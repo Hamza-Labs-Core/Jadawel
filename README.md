@@ -53,7 +53,7 @@ Jadawel/
 
 ### Text Engine (`nosos-text`)
 
-`jadawel-core` depends only on an abstract `TextMeasurer` trait (with a lightweight script-aware `MetricTextMeasurer` fallback). `jadawel-render` directly depends on **`nosos-text`** (`Hamza-Labs-Core/Nosos`, pinned to `8f77d80`) for:
+`jadawel-core` depends only on an abstract `TextMeasurer` trait (with a lightweight script-aware `MetricTextMeasurer` fallback). `jadawel-render` directly depends on **`nosos-text`** (`Hamza-Labs-Core/Nosos`, pinned to `d191947`) for:
 
 - Arabic + Latin BiDi shaping via `rustybuzz` and `unicode-bidi` with explicit `Options { rtl: Some(...) }` direction (no RLM workarounds).
 - Deterministic bundled font resolution via `nosos_text::Font::resolve` (mapping `Carlito`/`Calibri`, `Cambria`/`Caladea`, `Arial`, `Times New Roman`, `Courier New`, and variable-weight `Noto Naskh Arabic` Regular 400 + Bold 700).
