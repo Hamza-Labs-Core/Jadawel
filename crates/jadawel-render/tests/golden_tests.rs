@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use jadawel_core::formula::{recalculate_workbook, EvalLimits};
 use jadawel_core::layout::{SelectionRange, Viewport};
@@ -97,7 +98,7 @@ pub fn build_arabic_rtl_workbook() -> Workbook {
             ..Default::default()
         },
         num_fmt_id: 165,
-        num_fmt_code: Some("[$-060401]d mmmm yyyy".into()),
+        num_fmt_code: Some("[$-170401]d mmmm yyyy".into()),
     });
 
     // Style 5: Total row
@@ -224,7 +225,7 @@ pub fn build_arabic_rtl_workbook() -> Workbook {
             r,
             4,
             Cell {
-                formula: Some(format!("(C{}-D{})/C{}", r + 1, r + 1, r + 1)),
+                formula: Some(format!("(C{}-D{})/C{}", r + 1, r + 1, r + 1).into()),
                 style_id: s_pct,
                 ..Default::default()
             },
@@ -243,12 +244,12 @@ pub fn build_arabic_rtl_workbook() -> Workbook {
         0,
         Cell {
             value: CellValue::Text("بوابة التقارير المالية".into()),
-            hyperlink: Some(Hyperlink {
-                target: "https://example.sa/reports".into(),
+            hyperlink: Some(Arc::new(Hyperlink {
+                target: "https://example.test/reports".into(),
                 display: Some("بوابة التقارير المالية".into()),
                 tooltip: None,
                 is_external: true,
-            }),
+            })),
             ..Default::default()
         },
     );
@@ -474,8 +475,8 @@ pub fn build_english_ltr_workbook() -> Workbook {
         sheet.set_cell(r, 1, Cell { formula: Some((*date_f).into()), style_id: s_date, ..Default::default() });
         sheet.set_cell(r, 2, Cell { value: CellValue::Number(*rev), style_id: s_usd, ..Default::default() });
         sheet.set_cell(r, 3, Cell { value: CellValue::Number(*exp), style_id: s_usd, ..Default::default() });
-        sheet.set_cell(r, 4, Cell { formula: Some(format!("C{}-D{}", r + 1, r + 1)), style_id: s_usd, ..Default::default() });
-        sheet.set_cell(r, 5, Cell { formula: Some(format!("E{}/C{}", r + 1, r + 1)), style_id: s_pct, ..Default::default() });
+        sheet.set_cell(r, 4, Cell { formula: Some(format!("C{}-D{}", r + 1, r + 1).into()), style_id: s_usd, ..Default::default() });
+        sheet.set_cell(r, 5, Cell { formula: Some(format!("E{}/C{}", r + 1, r + 1).into()), style_id: s_pct, ..Default::default() });
     }
 
     sheet.set_cell(6, 0, Cell { value: CellValue::Text("Total".into()), style_id: s_total, ..Default::default() });
@@ -517,10 +518,21 @@ fn golden_dir() -> PathBuf {
 
 fn check_or_update_golden(name: &str, png: &[u8]) {
     let path = golden_dir().join(name);
-    if std::env::var("JADAWEL_UPDATE_GOLDEN").is_ok() || !path.exists() {
+    let update = std::env::var("JADAWEL_UPDATE_GOLDEN")
+        .map(|v| {
+            let t = v.trim();
+            t == "1" || t.eq_ignore_ascii_case("true")
+        })
+        .unwrap_or(false);
+    if update {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, png).unwrap();
     } else {
+        assert!(
+            path.exists(),
+            "missing golden PNG {} (run with JADAWEL_UPDATE_GOLDEN=1 to create)",
+            path.display()
+        );
         let expected = std::fs::read(&path).unwrap();
         assert_eq!(
             png, expected,

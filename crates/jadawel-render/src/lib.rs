@@ -1,4 +1,4 @@
-//! Pure-Rust `tiny-skia` + `cosmic-text` rasterizer for `jadawel-core` display lists.
+//! Pure-Rust `tiny-skia` + `nosos-text` rasterizer for `jadawel-core` display lists.
 //!
 //! Produces deterministic RGBA pixel buffers and PNGs for golden tests,
 //! attachment thumbnails, and the virtualized Slint viewport.
@@ -15,7 +15,7 @@ use jadawel_core::layout::{DisplayCommand, DisplayList, GridLayout, Rect, Viewpo
 use jadawel_core::model::{ChartKind, ChartModel, Color, HorizontalAlign, VerticalAlign, Workbook};
 use jadawel_core::text::TextStyleSpec;
 
-pub use text_shaper::CosmicShaper;
+pub use text_shaper::NososShaper;
 
 /// Light/dark color theme synchronized with Bareed's WCAG AA palette.
 #[derive(Debug, Clone)]
@@ -88,9 +88,9 @@ impl RenderTheme {
     }
 }
 
-/// Stateful rasterizer holding the embedded-font `CosmicShaper`.
+/// Stateful rasterizer holding the `NososShaper` text engine.
 pub struct Renderer {
-    shaper: CosmicShaper,
+    shaper: NososShaper,
 }
 
 impl Default for Renderer {
@@ -102,11 +102,11 @@ impl Default for Renderer {
 impl Renderer {
     pub fn new() -> Self {
         Self {
-            shaper: CosmicShaper::new(),
+            shaper: NososShaper::new(),
         }
     }
 
-    pub fn shaper(&self) -> &CosmicShaper {
+    pub fn shaper(&self) -> &NososShaper {
         &self.shaper
     }
 
@@ -189,7 +189,9 @@ impl Renderer {
                 }
                 DisplayCommand::DrawText {
                     rect,
+                    clip_rect,
                     text,
+                    runs,
                     style,
                     color,
                     h_align,
@@ -208,8 +210,10 @@ impl Renderer {
                     self.shaper.draw_text(
                         &mut pixmap,
                         *rect,
+                        *clip_rect,
                         cur_clip,
                         text,
+                        runs.as_deref(),
                         style,
                         eff_color,
                         *h_align,
@@ -271,8 +275,10 @@ impl Renderer {
                     self.shaper.draw_text(
                         &mut pixmap,
                         *rect,
+                        *rect,
                         cur_clip,
                         label,
+                        None,
                         &TextStyleSpec {
                             font_family: "Carlito".to_string(),
                             font_size_pt: 9.5 * dl.zoom,
@@ -356,8 +362,10 @@ impl Renderer {
                     self.shaper.draw_text(
                         &mut pixmap,
                         *rect,
+                        *rect,
                         cur_clip,
                         &label,
+                        None,
                         &TextStyleSpec {
                             font_family: "Carlito".into(),
                             font_size_pt: 10.0 * dl.zoom,
@@ -438,8 +446,10 @@ impl Renderer {
         self.shaper.draw_text(
             pixmap,
             title_rect,
+            title_rect,
             clip,
             title,
+            None,
             &TextStyleSpec {
                 font_family: "Carlito".into(),
                 font_size_pt: 10.5 * zoom,
@@ -502,11 +512,14 @@ impl Renderer {
         }
 
         let subtitle = format!("[{}]", chart.kind.label());
+        let plot_rect = Rect::new(plot_x, plot_y, plot_w, plot_h);
         self.shaper.draw_text(
             pixmap,
-            Rect::new(plot_x, plot_y, plot_w, plot_h),
+            plot_rect,
+            plot_rect,
             clip,
             &subtitle,
+            None,
             &TextStyleSpec {
                 font_family: "Carlito".into(),
                 font_size_pt: 9.5 * zoom,

@@ -58,9 +58,17 @@ fn excel_number_date_currency_percent_arabic_and_hijri_formats() {
     assert_eq!(fmt(46071.0, "yyyy-mm-dd").text, "2026-02-18");
     assert_eq!(fmt(46071.5, "yyyy-mm-dd hh:mm").text, "2026-02-18 12:00");
 
-    // Hijri dates via B2 and LCID 0x060401 / 0x2060401 (with Eastern Arabic-Indic digits)
-    assert_eq!(fmt(46071.0, "B2yyyy/mm/dd").text, "1447/09/01");
-    assert_eq!(fmt(46071.0, "[$-060401]d mmmm yyyy").text, "1 رمضان 1447");
-    assert_eq!(fmt(46071.0, "[$-2060401]dd/mm/yyyy").text, "٠١/٠٩/١٤٤٧");
+    // Hijri dates:
+    // - LCID 0x17 and [~hijri] use Umm al-Qura (2026-02-18 = 1 Ramadan 1447)
+    // - B2 and LCID 0x06 use Excel's Kuwaiti tabular algorithm (may differ by ±1 day from Umm al-Qura)
+    assert_eq!(fmt(46071.0, "[$-170401]d mmmm yyyy").text, "1 رمضان 1447");
+    assert_eq!(fmt(46071.0, "[$-2170401]dd/mm/yyyy").text, "٠١/٠٩/١٤٤٧");
     assert_eq!(fmt(46071.0, "[~hijri]d mmmm yyyy").text, "1 Ramadan 1447");
+    let b2 = fmt(46071.0, "B2yyyy/mm/dd").text;
+    let kuwaiti = fmt(46071.0, "[$-060401]yyyy/mm/dd").text;
+    assert_eq!(b2, kuwaiti, "B2 and LCID 0x06 should both use Kuwaiti tabular");
+    assert!(b2.starts_with("1447/"), "expected Hijri year 1447, got {b2}");
+    // Kuwaiti tabular round-trips cleanly
+    let d_tab = hijri::from_gregorian_tabular(NaiveDate::from_ymd_opt(2026, 2, 18).unwrap()).unwrap();
+    assert_eq!(hijri::to_gregorian_tabular(d_tab), NaiveDate::from_ymd_opt(2026, 2, 18));
 }

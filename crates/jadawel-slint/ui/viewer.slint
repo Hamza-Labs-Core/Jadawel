@@ -1,4 +1,4 @@
-import { LineEdit } from "std-widgets.slint";
+import { LineEdit, AboutSlint } from "std-widgets.slint";
 
 export struct SheetTabItem {
     name: string,
@@ -62,6 +62,8 @@ component ToolBtn inherits Rectangle {
 export component JadawelViewer inherits Rectangle {
     in-out property <bool> dark-theme: false;
     in-out property <bool> ui-rtl: false;
+    in property <bool> sheet-rtl: false;
+    in-out property <bool> show-about: false;
     in property <string> workbook-title: "Jadawel";
     in property <image> grid-image;
     in property <string> active-cell-ref: "A1";
@@ -202,6 +204,11 @@ export component JadawelViewer inherits Rectangle {
                         active: root.ui-rtl;
                         clicked => { root.toggle-ui-rtl(); }
                     }
+                    ToolBtn {
+                        label: root.ui-rtl ? "حول" : "About";
+                        active: root.show-about;
+                        clicked => { root.show-about = !root.show-about; }
+                    }
                 }
             }
 
@@ -313,28 +320,48 @@ export component JadawelViewer inherits Rectangle {
                     width: parent.width;
                     height: parent.height;
                     key-pressed(ev) => {
-                        if (ev.modifiers.control && (ev.text == "c" || ev.text == "C")) {
+                        if ((ev.modifiers.control || ev.modifiers.meta) && (ev.text == "c" || ev.text == "C")) {
                             root.copy-tsv();
                             return accept;
                         }
-                        if (ev.modifiers.control && (ev.text == "f" || ev.text == "F")) {
+                        if ((ev.modifiers.control || ev.modifiers.meta) && (ev.text == "f" || ev.text == "F")) {
                             find-input.focus();
                             return accept;
                         }
                         if (ev.text == Key.UpArrow) {
-                            root.key-navigate("up", ev.modifiers.shift);
+                            root.key-navigate((ev.modifiers.control || ev.modifiers.meta) ? "ctrl_up" : "up", ev.modifiers.shift);
                             return accept;
                         }
                         if (ev.text == Key.DownArrow) {
-                            root.key-navigate("down", ev.modifiers.shift);
+                            root.key-navigate((ev.modifiers.control || ev.modifiers.meta) ? "ctrl_down" : "down", ev.modifiers.shift);
                             return accept;
                         }
                         if (ev.text == Key.LeftArrow) {
-                            root.key-navigate("left", ev.modifiers.shift);
+                            root.key-navigate((ev.modifiers.control || ev.modifiers.meta) ? "ctrl_left" : "left", ev.modifiers.shift);
                             return accept;
                         }
                         if (ev.text == Key.RightArrow) {
-                            root.key-navigate("right", ev.modifiers.shift);
+                            root.key-navigate((ev.modifiers.control || ev.modifiers.meta) ? "ctrl_right" : "right", ev.modifiers.shift);
+                            return accept;
+                        }
+                        if (ev.text == Key.Home) {
+                            root.key-navigate((ev.modifiers.control || ev.modifiers.meta) ? "ctrl_home" : "home", ev.modifiers.shift);
+                            return accept;
+                        }
+                        if (ev.text == Key.End) {
+                            root.key-navigate((ev.modifiers.control || ev.modifiers.meta) ? "ctrl_end" : "end", ev.modifiers.shift);
+                            return accept;
+                        }
+                        if (ev.text == Key.PageUp) {
+                            root.key-navigate("page_up", ev.modifiers.shift);
+                            return accept;
+                        }
+                        if (ev.text == Key.PageDown) {
+                            root.key-navigate("page_down", ev.modifiers.shift);
+                            return accept;
+                        }
+                        if (ev.text == Key.Escape && root.show-about) {
+                            root.show-about = false;
                             return accept;
                         }
                         reject
@@ -358,7 +385,7 @@ export component JadawelViewer inherits Rectangle {
                         }
                     }
                     scroll-event(ev) => {
-                        root.wheel-scroll(ev.delta-x / 1px, ev.delta-y / 1px, ev.modifiers.control);
+                        root.wheel-scroll(ev.delta-x / 1px, ev.delta-y / 1px, ev.modifiers.control || ev.modifiers.meta);
                         accept
                     }
                 }
@@ -395,7 +422,7 @@ export component JadawelViewer inherits Rectangle {
                 }
             }
 
-            // Horizontal virtual scrollbar
+            // Horizontal virtual scrollbar (mirrored for RTL sheets)
             hbar := Rectangle {
                 x: 0px;
                 y: parent.height - 12px;
@@ -407,7 +434,9 @@ export component JadawelViewer inherits Rectangle {
                     y: 2px;
                     height: 8px;
                     width: max(28px, parent.width * root.thumb-x-ratio);
-                    x: (parent.width - self.width) * root.scroll-x-ratio;
+                    x: root.sheet-rtl
+                        ? (parent.width - self.width) * (1.0 - root.scroll-x-ratio)
+                        : (parent.width - self.width) * root.scroll-x-ratio;
                     border-radius: 4px;
                     background: hta.pressed ? JadawelTheme.accent : hta.has-hover ? JadawelTheme.muted : JadawelTheme.edge;
                 }
@@ -415,12 +444,16 @@ export component JadawelViewer inherits Rectangle {
                 hta := TouchArea {
                     pointer-event(ev) => {
                         if (ev.kind == PointerEventKind.down) {
-                            root.scroll-x-to(clamp(self.mouse-x / parent.width, 0.0, 1.0));
+                            root.scroll-x-to(root.sheet-rtl
+                                ? (1.0 - clamp(self.mouse-x / parent.width, 0.0, 1.0))
+                                : clamp(self.mouse-x / parent.width, 0.0, 1.0));
                         }
                     }
                     moved => {
                         if (self.pressed) {
-                            root.scroll-x-to(clamp(self.mouse-x / parent.width, 0.0, 1.0));
+                            root.scroll-x-to(root.sheet-rtl
+                                ? (1.0 - clamp(self.mouse-x / parent.width, 0.0, 1.0))
+                                : clamp(self.mouse-x / parent.width, 0.0, 1.0));
                         }
                     }
                 }
@@ -501,6 +534,64 @@ export component JadawelViewer inherits Rectangle {
                     font-size: 11px;
                     color: JadawelTheme.muted;
                     vertical-alignment: center;
+                }
+            }
+        }
+    }
+
+    // 5. About Dialog with Slint Attribution
+    if root.show-about: Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #00000066;
+
+        TouchArea {
+            clicked => { root.show-about = false; }
+        }
+
+        Rectangle {
+            width: 360px;
+            height: 290px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: JadawelTheme.edge;
+            background: JadawelTheme.paper;
+
+            VerticalLayout {
+                padding: 18px;
+                spacing: 10px;
+                alignment: center;
+
+                Text {
+                    text: root.ui-rtl ? "جداول (Jadawel)" : "Jadawel (جداول)";
+                    font-size: 16px;
+                    font-weight: 700;
+                    color: JadawelTheme.ink;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: root.ui-rtl
+                        ? "عارض الجداول العربية الأصيل — رخصة MPL-2.0"
+                        : "Arabic-native spreadsheet viewer — MPL-2.0";
+                    font-size: 12px;
+                    color: JadawelTheme.muted;
+                    horizontal-alignment: center;
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    AboutSlint {
+                        preferred-width: 130px;
+                    }
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    ToolBtn {
+                        label: root.ui-rtl ? "إغلاق" : "Close";
+                        accent-style: true;
+                        clicked => { root.show-about = false; }
+                    }
                 }
             }
         }

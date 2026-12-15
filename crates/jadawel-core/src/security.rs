@@ -30,6 +30,12 @@ pub struct SecurityLimits {
     pub max_xml_nodes: usize,
     /// Maximum number of non-empty cells materialized across a workbook.
     pub max_materialized_cells: usize,
+    /// Maximum total unique string/payload bytes materialized across a workbook.
+    pub max_materialized_bytes: usize,
+    /// Maximum work units (`repeats * cell_nodes`) when expanding ODS repeated rows.
+    pub max_ods_repeat_work: usize,
+    /// Maximum number of merged ranges per sheet.
+    pub max_merged_cells: usize,
     /// Maximum number of worksheets per workbook.
     pub max_sheets: usize,
     /// Maximum row index (0-based; Excel limit is 1,048,576 rows).
@@ -52,6 +58,9 @@ impl Default for SecurityLimits {
             max_xml_depth: 128,
             max_xml_nodes: 2_000_000,
             max_materialized_cells: 500_000,
+            max_materialized_bytes: 64 * 1024 * 1024, // 64 MiB
+            max_ods_repeat_work: 2_000_000,
+            max_merged_cells: 50_000,
             max_sheets: 256,
             max_row_index: 1_048_575,
             max_col_index: 16_383,

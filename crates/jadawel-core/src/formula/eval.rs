@@ -1,20 +1,21 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::{Datelike, Local, NaiveDate};
+use chrono::{Local, NaiveDate};
 use tracing::{debug, warn};
 
 use crate::error::Result;
 use crate::formula::ast::{BinaryOp, CellCoord, DependencyGraph, Expr, UnaryOp};
 use crate::formula::parser::parse_formula;
 use crate::hijri::{self, HijriDate, HijriLang};
-use crate::model::{CellError, CellValue, Workbook};
+use crate::model::{Cell, CellError, CellValue, Workbook, MAX_CELL_TEXT_CHARS};
 use crate::numfmt;
 
 /// Strict safety bounds for formula evaluation on untrusted spreadsheets.
 #[derive(Debug, Clone)]
 pub struct EvalLimits {
-    /// Maximum AST/call evaluation steps across a recalculation run.
+    /// Maximum AST/call/graph evaluation steps across a recalculation run.
     pub max_steps: usize,
     /// Maximum AST & call recursion depth.
     pub max_depth: usize,
@@ -44,18 +45,28 @@ pub struct RecalcReport {
     pub timed_out: bool,
 }
 
-/// Evaluates and updates every formula cell in `wb` in dependency order.
+/// Evaluates and updates formula cells in `wb` in dependency order.
 ///
-/// Circular references are marked `#CIRC!`. External workbook references are
-/// inert and evaluate to `#REF!`. Formulas never access disk or network.
+/// - Opt-in (loading stays cache-first).
+/// - Dependency graph construction and evaluation both run under [`EvalLimits`].
+/// - Circular references are marked `#CIRC!`.
+/// - External workbook references are inert and evaluate to `#REF!`.
+/// - Budget exhaustion (`#LIMIT!`) **never overwrites an existing cached value**.
 #[tracing::instrument(skip(wb, limits), fields(sheets = wb.sheets.len()))]
 pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<RecalcReport> {
+    let start = Instant::now();
     let mut parsed: HashMap<CellCoord, Expr> = HashMap::new();
     let mut parse_errors: Vec<(CellCoord, CellError)> = Vec::new();
+    let mut array_anchors: Vec<(CellCoord, crate::model::MergedRange, Arc<str>)> = Vec::new();
 
     for (s_idx, sheet) in wb.sheets.iter().enumerate() {
         for (&(r, c), cell) in &sheet.cells {
             if let Some(formula) = &cell.formula {
+                if let Some(ar) = cell.array_range {
+                    if ar.end_row > ar.start_row || ar.end_col > ar.start_col {
+                        array_anchors.push(((s_idx, r, c), ar, formula.clone()));
+                    }
+                }
                 match parse_formula(formula, limits.max_depth) {
                     Ok(expr) => {
                         parsed.insert((s_idx, r, c), expr);
@@ -71,12 +82,31 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
 
     for ((s, r, c), err) in parse_errors {
         if let Some(cell) = wb.sheets.get_mut(s).and_then(|sh| sh.get_cell_mut(r, c)) {
-            cell.value = CellValue::Error(err);
+            if cell.value.is_empty() {
+                cell.value = CellValue::Error(err);
+            }
         }
     }
 
+    let (graph, graph_steps, graph_timed_out) = DependencyGraph::build_budgeted(
+        wb,
+        &parsed,
+        start,
+        limits.max_duration,
+        limits.max_steps,
+    );
+    if graph_timed_out {
+        let report = RecalcReport {
+            evaluated_cells: 0,
+            circular_cells: 0,
+            steps_used: graph_steps,
+            timed_out: true,
+        };
+        warn!(?report, "dependency graph exceeded budget; preserving cached values");
+        return Ok(report);
+    }
+
     let nodes: Vec<CellCoord> = parsed.keys().copied().collect();
-    let graph = DependencyGraph::build(wb, &parsed);
     let (order, circular) = graph.topo_sort(&nodes);
 
     for &(s, r, c) in &circular {
@@ -87,8 +117,8 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
 
     let mut ctx = EvalCtx {
         limits,
-        start: Instant::now(),
-        steps: 0,
+        start,
+        steps: graph_steps,
         depth: 0,
         timed_out: false,
         circular: &circular,
@@ -97,12 +127,16 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
     let mut evaluated = 0usize;
     for coord in order {
         if ctx.is_exhausted() {
+            ctx.timed_out = true;
+            // Never overwrite an existing cached value with `#LIMIT!`.
             if let Some(cell) = wb
                 .sheets
                 .get_mut(coord.0)
                 .and_then(|sh| sh.get_cell_mut(coord.1, coord.2))
             {
-                cell.value = CellValue::Error(CellError::Limit);
+                if cell.value.is_empty() {
+                    cell.value = CellValue::Error(CellError::Limit);
+                }
             }
             continue;
         }
@@ -115,9 +149,71 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
             .get_mut(coord.0)
             .and_then(|sh| sh.get_cell_mut(coord.1, coord.2))
         {
+            if matches!(val, CellValue::Error(CellError::Limit)) && !cell.value.is_empty() {
+                // Keep valid cached value when evaluation budget runs out.
+                continue;
+            }
             cell.value = val;
         }
         evaluated += 1;
+    }
+
+    // Populate CSE/legacy array-formula follower cells within array_range when
+    // the range is bounded and within evaluation limits.
+    for ((s, ar_r, ar_c), range, formula) in array_anchors {
+        if ctx.is_exhausted() {
+            break;
+        }
+        let rows = range.end_row.saturating_sub(range.start_row).saturating_add(1) as usize;
+        let cols = range.end_col.saturating_sub(range.start_col).saturating_add(1) as usize;
+        if rows.saturating_mul(cols) > 4096 {
+            continue;
+        }
+        let Ok(base_expr) = parse_formula(&formula, limits.max_depth) else {
+            continue;
+        };
+        for r in range.start_row..=range.end_row {
+            for c in range.start_col..=range.end_col {
+                if ctx.is_exhausted() {
+                    break;
+                }
+                let dr = r.saturating_sub(range.start_row);
+                let dc = c.saturating_sub(range.start_col);
+                if !(r == ar_r && c == ar_c) {
+                    let already_has_formula = wb
+                        .sheets
+                        .get(s)
+                        .and_then(|sh| sh.get_cell(r, c))
+                        .is_some_and(|cell| cell.formula.is_some());
+                    if already_has_formula {
+                        continue;
+                    }
+                }
+                let elem_expr = project_array_expr(&base_expr, dr, dc);
+                let val = ctx.eval_expr(wb, s, r, c, &elem_expr);
+                if let Some(sh) = wb.sheets.get_mut(s) {
+                    if let Some(existing) = sh.get_cell_mut(r, c) {
+                        if !matches!(val, CellValue::Error(CellError::Limit))
+                            || existing.value.is_empty()
+                        {
+                            existing.value = val;
+                        }
+                    } else if !matches!(val, CellValue::Error(CellError::Limit)) {
+                        sh.set_cell(
+                            r,
+                            c,
+                            Cell {
+                                value: val,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
+                if !(r == ar_r && c == ar_c) {
+                    evaluated += 1;
+                }
+            }
+        }
     }
 
     let report = RecalcReport {
@@ -155,6 +251,14 @@ pub fn evaluate_formula_str(
     ctx.eval_expr(wb, sheet_idx, row, col, &expr)
 }
 
+fn bounded_text(s: String) -> CellValue {
+    if s.chars().count() > MAX_CELL_TEXT_CHARS {
+        CellValue::Error(CellError::Value)
+    } else {
+        CellValue::Text(Arc::from(s))
+    }
+}
+
 struct EvalCtx<'a> {
     limits: &'a EvalLimits,
     start: Instant,
@@ -171,7 +275,7 @@ impl<'a> EvalCtx<'a> {
             self.timed_out = true;
             return Some(CellError::Limit);
         }
-        if self.steps % 1024 == 0 && self.start.elapsed() > self.limits.max_duration {
+        if self.steps % 512 == 0 && self.start.elapsed() > self.limits.max_duration {
             self.timed_out = true;
             return Some(CellError::Limit);
         }
@@ -215,7 +319,7 @@ impl<'a> EvalCtx<'a> {
     ) -> CellValue {
         match expr {
             Expr::Number(n) => CellValue::Number(*n),
-            Expr::Text(s) => CellValue::Text(s.clone()),
+            Expr::Text(s) => bounded_text(s.clone()),
             Expr::Bool(b) => CellValue::Bool(*b),
             Expr::Error(e) => CellValue::Error(*e),
             Expr::ExternalInert(_) => CellValue::Error(CellError::Ref),
@@ -247,7 +351,6 @@ impl<'a> EvalCtx<'a> {
                     .unwrap_or(CellValue::Empty)
             }
             Expr::RangeRef { .. } => {
-                // Bare range in scalar context returns top-left value or #VALUE!.
                 let vals = self.collect_range_values(wb, sheet_idx, expr, false);
                 vals.into_iter().next().unwrap_or(CellValue::Empty)
             }
@@ -282,8 +385,6 @@ impl<'a> EvalCtx<'a> {
         }
     }
 
-    /// Collects values from an argument expression. If `expr` is a `RangeRef`,
-    /// reads sparsely from the sheet's `BTreeMap` when `include_empty == false`.
     fn collect_arg_values(
         &mut self,
         wb: &Workbook,
@@ -330,7 +431,6 @@ impl<'a> EvalCtx<'a> {
 
         let mut out = Vec::new();
         if !include_empty {
-            // Fast sparse range iteration: O(populated cells in range)!
             for (&(r, c), cell) in sh.cells.range((*start_row, 0)..=(*end_row, u32::MAX)) {
                 if c >= *start_col && c <= *end_col {
                     if let Some(err) = self.tick() {
@@ -347,8 +447,8 @@ impl<'a> EvalCtx<'a> {
                 }
             }
         } else {
-            let rows = (end_row - start_row + 1) as usize;
-            let cols = (end_col - start_col + 1) as usize;
+            let rows = (end_row.saturating_sub(*start_row)).saturating_add(1) as usize;
+            let cols = (end_col.saturating_sub(*start_col)).saturating_add(1) as usize;
             if rows.saturating_mul(cols) > self.limits.max_range_elements {
                 return vec![CellValue::Error(CellError::Limit)];
             }
@@ -532,7 +632,8 @@ impl<'a> EvalCtx<'a> {
                 else {
                     return CellValue::Error(CellError::Value);
                 };
-                let total = (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64;
+                let total = (r2.saturating_sub(r1).saturating_add(1)) as u64
+                    * (c2.saturating_sub(c1).saturating_add(1)) as u64;
                 let non_empty = wb
                     .sheets
                     .get(s)
@@ -600,8 +701,8 @@ impl<'a> EvalCtx<'a> {
                             continue;
                         }
                         if matches_criteria(&cell.value, &criteria) {
-                            let target_r = sr1 + (r - cr1);
-                            let target_c = sc1 + (c - cc1);
+                            let target_r = sr1.saturating_add(r.saturating_sub(cr1));
+                            let target_c = sc1.saturating_add(c.saturating_sub(cc1));
                             if let Some(CellValue::Number(n)) =
                                 s_sheet.get_cell(target_r, target_c).map(|x| &x.value)
                             {
@@ -894,7 +995,7 @@ impl<'a> EvalCtx<'a> {
                 }
             }
 
-            // === Text ===
+            // === Text (all bounded at MAX_CELL_TEXT_CHARS = 32,767) ===
             "LEN" => {
                 let s = self.eval_text_arg(wb, sheet_idx, cur_row, cur_col, args, 0);
                 CellValue::Number(s.chars().count() as f64)
@@ -905,7 +1006,7 @@ impl<'a> EvalCtx<'a> {
                     .eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 1)
                     .unwrap_or(1.0)
                     .max(0.0) as usize;
-                CellValue::Text(s.chars().take(n).collect())
+                bounded_text(s.chars().take(n).collect())
             }
             "RIGHT" => {
                 let s = self.eval_text_arg(wb, sheet_idx, cur_row, cur_col, args, 0);
@@ -915,7 +1016,7 @@ impl<'a> EvalCtx<'a> {
                     .max(0.0) as usize;
                 let chars: Vec<char> = s.chars().collect();
                 let start = chars.len().saturating_sub(n);
-                CellValue::Text(chars[start..].iter().collect())
+                bounded_text(chars[start..].iter().collect())
             }
             "MID" => {
                 let s = self.eval_text_arg(wb, sheet_idx, cur_row, cur_col, args, 0);
@@ -928,7 +1029,7 @@ impl<'a> EvalCtx<'a> {
                 if start1 < 1 || count < 0 {
                     return CellValue::Error(CellError::Value);
                 }
-                CellValue::Text(
+                bounded_text(
                     s.chars()
                         .skip((start1 - 1) as usize)
                         .take(count as usize)
@@ -938,38 +1039,47 @@ impl<'a> EvalCtx<'a> {
             "TRIM" => {
                 let s = self.eval_text_arg(wb, sheet_idx, cur_row, cur_col, args, 0);
                 let collapsed: Vec<&str> = s.split_whitespace().collect();
-                CellValue::Text(collapsed.join(" "))
+                bounded_text(collapsed.join(" "))
             }
             "UPPER" => {
                 let s = self.eval_text_arg(wb, sheet_idx, cur_row, cur_col, args, 0);
-                CellValue::Text(s.to_uppercase())
+                bounded_text(s.to_uppercase())
             }
             "LOWER" => {
                 let s = self.eval_text_arg(wb, sheet_idx, cur_row, cur_col, args, 0);
-                CellValue::Text(s.to_lowercase())
+                bounded_text(s.to_lowercase())
             }
             "CONCAT" | "CONCATENATE" => {
                 let mut out = String::new();
+                let mut char_count = 0usize;
                 for a in args {
                     for v in self.collect_arg_values(wb, sheet_idx, cur_row, cur_col, a, false) {
                         if let CellValue::Error(e) = v {
                             return CellValue::Error(e);
                         }
-                        out.push_str(&v.to_plain_string());
+                        let piece = v.to_plain_string();
+                        char_count = char_count.saturating_add(piece.chars().count());
+                        if char_count > MAX_CELL_TEXT_CHARS {
+                            return CellValue::Error(CellError::Value);
+                        }
+                        out.push_str(&piece);
                     }
                 }
-                CellValue::Text(out)
+                CellValue::Text(Arc::from(out))
             }
             "TEXTJOIN" => {
                 if args.len() < 3 {
                     return CellValue::Error(CellError::Value);
                 }
                 let delim = self.eval_text_arg(wb, sheet_idx, cur_row, cur_col, args, 0);
+                let delim_chars = delim.chars().count();
                 let ignore_empty = coerce_bool(&self.eval_expr(
                     wb, sheet_idx, cur_row, cur_col, &args[1],
                 ))
                 .unwrap_or(true);
-                let mut parts = Vec::new();
+                let mut out = String::new();
+                let mut char_count = 0usize;
+                let mut first = true;
                 for a in &args[2..] {
                     for v in
                         self.collect_arg_values(wb, sheet_idx, cur_row, cur_col, a, !ignore_empty)
@@ -979,11 +1089,40 @@ impl<'a> EvalCtx<'a> {
                         }
                         let s = v.to_plain_string();
                         if !ignore_empty || !s.is_empty() {
-                            parts.push(s);
+                            if !first {
+                                char_count = char_count.saturating_add(delim_chars);
+                                if char_count > MAX_CELL_TEXT_CHARS {
+                                    return CellValue::Error(CellError::Value);
+                                }
+                                out.push_str(&delim);
+                            }
+                            char_count = char_count.saturating_add(s.chars().count());
+                            if char_count > MAX_CELL_TEXT_CHARS {
+                                return CellValue::Error(CellError::Value);
+                            }
+                            out.push_str(&s);
+                            first = false;
                         }
                     }
                 }
-                CellValue::Text(parts.join(&delim))
+                CellValue::Text(Arc::from(out))
+            }
+            "REPT" => {
+                if args.len() != 2 {
+                    return CellValue::Error(CellError::Value);
+                }
+                let s = self.eval_text_arg(wb, sheet_idx, cur_row, cur_col, args, 0);
+                let Some(n) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 1) else {
+                    return CellValue::Error(CellError::Value);
+                };
+                if n < 0.0 || !n.is_finite() {
+                    return CellValue::Error(CellError::Value);
+                }
+                let count = n.trunc() as usize;
+                if s.chars().count().saturating_mul(count) > MAX_CELL_TEXT_CHARS {
+                    return CellValue::Error(CellError::Value);
+                }
+                CellValue::Text(Arc::from(s.repeat(count)))
             }
             "FIND" | "SEARCH" => {
                 if args.len() < 2 {
@@ -1019,9 +1158,18 @@ impl<'a> EvalCtx<'a> {
                 let old = self.eval_text_arg(wb, sheet_idx, cur_row, cur_col, args, 1);
                 let new_s = self.eval_text_arg(wb, sheet_idx, cur_row, cur_col, args, 2);
                 if old.is_empty() {
-                    return CellValue::Text(text);
+                    return bounded_text(text);
                 }
-                CellValue::Text(text.replace(&old, &new_s))
+                let matches = text.matches(&old).count();
+                let est = text
+                    .chars()
+                    .count()
+                    .saturating_sub(matches.saturating_mul(old.chars().count()))
+                    .saturating_add(matches.saturating_mul(new_s.chars().count()));
+                if est > MAX_CELL_TEXT_CHARS {
+                    return CellValue::Error(CellError::Value);
+                }
+                bounded_text(text.replace(&old, &new_s))
             }
             "VALUE" => {
                 let s = self.eval_text_arg(wb, sheet_idx, cur_row, cur_col, args, 0);
@@ -1036,7 +1184,7 @@ impl<'a> EvalCtx<'a> {
                 }
                 let v = self.eval_expr(wb, sheet_idx, cur_row, cur_col, &args[0]);
                 let fmt = self.eval_text_arg(wb, sheet_idx, cur_row, cur_col, args, 1);
-                CellValue::Text(numfmt::format_value(&v, Some(&fmt), wb.date_1904).text)
+                bounded_text(numfmt::format_value(&v, Some(&fmt), wb.date_1904).text)
             }
             "EXACT" => {
                 if args.len() != 2 {
@@ -1062,7 +1210,7 @@ impl<'a> EvalCtx<'a> {
                     return CellValue::Error(CellError::Value);
                 };
                 let col_idx = col_idx_1.trunc() as i64;
-                if col_idx < 1 || (c1 + (col_idx as u32 - 1)) > c2 {
+                if col_idx < 1 || (c1.saturating_add(col_idx as u32 - 1)) > c2 {
                     return CellValue::Error(CellError::Ref);
                 }
                 let approx = if args.len() >= 4 {
@@ -1074,9 +1222,12 @@ impl<'a> EvalCtx<'a> {
                 let Some(sh) = wb.sheets.get(s) else {
                     return CellValue::Error(CellError::Ref);
                 };
-                let target_col = c1 + (col_idx as u32 - 1);
+                let target_col = c1.saturating_add(col_idx as u32 - 1);
                 let mut best_row: Option<u32> = None;
                 for r in r1..=r2 {
+                    if let Some(err) = self.tick() {
+                        return CellValue::Error(err);
+                    }
                     let key = sh
                         .get_cell(r, c1)
                         .map(|c| c.value.clone())
@@ -1116,8 +1267,8 @@ impl<'a> EvalCtx<'a> {
                 if r_off < 1 || c_off < 1 {
                     return CellValue::Error(CellError::Value);
                 }
-                let tr = r1 + (r_off as u32 - 1);
-                let tc = c1 + (c_off as u32 - 1);
+                let tr = r1.saturating_add(r_off as u32 - 1);
+                let tc = c1.saturating_add(c_off as u32 - 1);
                 if tr > r2 || tc > c2 {
                     return CellValue::Error(CellError::Ref);
                 }
@@ -1217,7 +1368,7 @@ impl<'a> EvalCtx<'a> {
                 if let Some((_, r1, _, r2, _)) =
                     args.first().and_then(|a| self.resolve_range_bounds(wb, sheet_idx, a))
                 {
-                    CellValue::Number((r2 - r1 + 1) as f64)
+                    CellValue::Number((r2.saturating_sub(r1).saturating_add(1)) as f64)
                 } else {
                     CellValue::Error(CellError::Ref)
                 }
@@ -1226,7 +1377,7 @@ impl<'a> EvalCtx<'a> {
                 if let Some((_, _, c1, _, c2)) =
                     args.first().and_then(|a| self.resolve_range_bounds(wb, sheet_idx, a))
                 {
-                    CellValue::Number((c2 - c1 + 1) as f64)
+                    CellValue::Number((c2.saturating_sub(c1).saturating_add(1)) as f64)
                 } else {
                     CellValue::Error(CellError::Ref)
                 }
@@ -1296,11 +1447,12 @@ impl<'a> EvalCtx<'a> {
                     return CellValue::Error(CellError::Num);
                 };
                 let months_offset = m.trunc() as i32 - 1;
-                let target_month_total = months_offset;
-                let adj_y = year + target_month_total.div_euclid(12);
-                let adj_m = (target_month_total.rem_euclid(12) + 1) as u32;
+                let adj_y = year + months_offset.div_euclid(12);
+                let adj_m = (months_offset.rem_euclid(12) + 1) as u32;
                 let base = NaiveDate::from_ymd_opt(adj_y, adj_m, 1).unwrap_or(jan1);
-                let Some(final_date) = base.checked_add_signed(chrono::Duration::days(d.trunc() as i64 - 1)) else {
+                let Some(final_date) =
+                    base.checked_add_signed(chrono::Duration::days(d.trunc() as i64 - 1))
+                else {
                     return CellValue::Error(CellError::Num);
                 };
                 CellValue::Number(hijri::gregorian_to_excel_serial(final_date, wb.date_1904))
@@ -1309,8 +1461,8 @@ impl<'a> EvalCtx<'a> {
                 let Some(s) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
                     return CellValue::Error(CellError::Value);
                 };
-                match hijri::excel_serial_to_gregorian(s, wb.date_1904) {
-                    Some(d) => CellValue::Number(d.year() as f64),
+                match hijri::excel_serial_to_date_parts(s, wb.date_1904) {
+                    Some((y, _, _)) => CellValue::Number(y as f64),
                     None => CellValue::Error(CellError::Num),
                 }
             }
@@ -1318,8 +1470,8 @@ impl<'a> EvalCtx<'a> {
                 let Some(s) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
                     return CellValue::Error(CellError::Value);
                 };
-                match hijri::excel_serial_to_gregorian(s, wb.date_1904) {
-                    Some(d) => CellValue::Number(d.month() as f64),
+                match hijri::excel_serial_to_date_parts(s, wb.date_1904) {
+                    Some((_, m, _)) => CellValue::Number(m as f64),
                     None => CellValue::Error(CellError::Num),
                 }
             }
@@ -1327,8 +1479,8 @@ impl<'a> EvalCtx<'a> {
                 let Some(s) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
                     return CellValue::Error(CellError::Value);
                 };
-                match hijri::excel_serial_to_gregorian(s, wb.date_1904) {
-                    Some(d) => CellValue::Number(d.day() as f64),
+                match hijri::excel_serial_to_date_parts(s, wb.date_1904) {
+                    Some((_, _, d)) => CellValue::Number(d as f64),
                     None => CellValue::Error(CellError::Num),
                 }
             }
@@ -1426,7 +1578,7 @@ impl<'a> EvalCtx<'a> {
                         None => return CellValue::Error(CellError::Num),
                     }
                 };
-                CellValue::Text(hijri::month_full(month, lang).to_string())
+                CellValue::Text(Arc::from(hijri::month_full(month, lang)))
             }
             "HIJRI.TEXT" | "HIJRI_TEXT" => {
                 let Some(s) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
@@ -1439,26 +1591,24 @@ impl<'a> EvalCtx<'a> {
                     let arg2 = self.eval_text_arg(wb, sheet_idx, cur_row, cur_col, args, 1);
                     let lower = arg2.to_ascii_lowercase();
                     if lower == "en" {
-                        return CellValue::Text(hijri::format_long(h, HijriLang::English));
+                        return CellValue::Text(Arc::from(hijri::format_long(h, HijriLang::English)));
                     }
                     if lower == "ar" {
-                        return CellValue::Text(hijri::format_long(h, HijriLang::Arabic));
+                        return CellValue::Text(Arc::from(hijri::format_long(h, HijriLang::Arabic)));
                     }
                     if lower == "iso" {
-                        return CellValue::Text(hijri::format_numeric(h));
+                        return CellValue::Text(Arc::from(hijri::format_numeric(h)));
                     }
-                    let fmt = if arg2.to_ascii_lowercase().contains("b2")
-                        || arg2.to_ascii_lowercase().contains("hijri")
-                    {
+                    let fmt = if lower.contains("b2") || lower.contains("hijri") {
                         arg2
                     } else {
-                        format!("B2{arg2}")
+                        format!("[~hijri]{arg2}")
                     };
-                    return CellValue::Text(
+                    return bounded_text(
                         numfmt::format_value(&CellValue::Number(s), Some(&fmt), wb.date_1904).text,
                     );
                 }
-                CellValue::Text(hijri::format_long(h, HijriLang::Arabic))
+                CellValue::Text(Arc::from(hijri::format_long(h, HijriLang::Arabic)))
             }
             "HIJRI.TODAY" | "HIJRI_TODAY" => {
                 let today = Local::now().date_naive();
@@ -1518,12 +1668,9 @@ fn coerce_number(v: &CellValue) -> std::result::Result<f64, CellError> {
         CellValue::Empty => Ok(0.0),
         CellValue::Number(n) => Ok(*n),
         CellValue::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
-        CellValue::Text(s) => s
-            .trim()
-            .parse::<f64>()
-            .map_err(|_| CellError::Value),
+        CellValue::Text(s) => s.trim().parse::<f64>().map_err(|_| CellError::Value),
         CellValue::RichText(runs) => {
-            let s: String = runs.iter().map(|r| r.text.as_str()).collect();
+            let s: String = runs.iter().map(|r| r.text.as_ref()).collect();
             s.trim().parse::<f64>().map_err(|_| CellError::Value)
         }
         CellValue::Error(e) => Err(*e),
@@ -1551,7 +1698,14 @@ fn coerce_bool(v: &CellValue) -> std::result::Result<bool, CellError> {
 
 fn eval_binary(op: BinaryOp, lv: CellValue, rv: CellValue) -> CellValue {
     match op {
-        BinaryOp::Concat => CellValue::Text(format!("{}{}", lv.to_plain_string(), rv.to_plain_string())),
+        BinaryOp::Concat => {
+            let ls = lv.to_plain_string();
+            let rs = rv.to_plain_string();
+            if ls.chars().count().saturating_add(rs.chars().count()) > MAX_CELL_TEXT_CHARS {
+                return CellValue::Error(CellError::Value);
+            }
+            CellValue::Text(Arc::from(format!("{ls}{rs}")))
+        }
         BinaryOp::Eq => CellValue::Bool(values_equal(&lv, &rv)),
         BinaryOp::Neq => CellValue::Bool(!values_equal(&lv, &rv)),
         BinaryOp::Lt | BinaryOp::Lte | BinaryOp::Gt | BinaryOp::Gte => {
@@ -1623,8 +1777,12 @@ fn compare_values(a: &CellValue, b: &CellValue) -> Option<i32> {
             let yl = y.to_lowercase();
             Some(xl.cmp(&yl) as i32)
         }
-        (CellValue::Number(x), CellValue::Empty) => compare_values(&CellValue::Number(*x), &CellValue::Number(0.0)),
-        (CellValue::Empty, CellValue::Number(y)) => compare_values(&CellValue::Number(0.0), &CellValue::Number(*y)),
+        (CellValue::Number(x), CellValue::Empty) => {
+            compare_values(&CellValue::Number(*x), &CellValue::Number(0.0))
+        }
+        (CellValue::Empty, CellValue::Number(y)) => {
+            compare_values(&CellValue::Number(0.0), &CellValue::Number(*y))
+        }
         _ => None,
     }
 }
@@ -1644,7 +1802,7 @@ fn matches_criteria(val: &CellValue, criteria: &CellValue) -> bool {
                 let target = if let Ok(n) = rest.trim().parse::<f64>() {
                     CellValue::Number(n)
                 } else {
-                    CellValue::Text(rest.to_string())
+                    CellValue::Text(Arc::from(rest))
                 };
                 return match mode {
                     1 => compare_values(val, &target).is_some_and(|o| o >= 0),
@@ -1658,4 +1816,42 @@ fn matches_criteria(val: &CellValue, criteria: &CellValue) -> bool {
         }
     }
     values_equal(val, criteria)
+}
+
+/// Projects an array-formula AST to element offset `(dr, dc)` inside its target array range.
+/// Scalar cell references broadcast unchanged; `RangeRef` operands of elementwise unary/binary
+/// operators resolve to the `(dr, dc)` cell within that range (clamping 1-row/1-col axes).
+fn project_array_expr(expr: &Expr, dr: u32, dc: u32) -> Expr {
+    match expr {
+        Expr::RangeRef {
+            sheet,
+            start_row,
+            start_col,
+            end_row,
+            end_col,
+        } => {
+            let r_min = (*start_row).min(*end_row);
+            let r_max = (*start_row).max(*end_row);
+            let c_min = (*start_col).min(*end_col);
+            let c_max = (*start_col).max(*end_col);
+            let rr = r_min.saturating_add(dr).min(r_max);
+            let cc = c_min.saturating_add(dc).min(c_max);
+            Expr::CellRef {
+                sheet: sheet.clone(),
+                row: rr,
+                col: cc,
+            }
+        }
+        Expr::Unary { op, expr } => Expr::Unary {
+            op: *op,
+            expr: Box::new(project_array_expr(expr, dr, dc)),
+        },
+        Expr::Binary { op, left, right } => Expr::Binary {
+            op: *op,
+            left: Box::new(project_array_expr(left, dr, dc)),
+            right: Box::new(project_array_expr(right, dr, dc)),
+        },
+        // Keep RangeRef arguments intact inside aggregate/lookup function calls (e.g. SUM(A1:A2)).
+        other => other.clone(),
+    }
 }

@@ -6,11 +6,11 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 publish.workspace = true
-description = "Pure-Rust tiny-skia + cosmic-text display-list rasterizer for Jadawel."
+description = "Pure-Rust tiny-skia + nosos-text display-list rasterizer for Jadawel."
 
 [dependencies]
-cosmic-text.workspace = true
 jadawel-core.workspace = true
+nosos-text.workspace = true
 tiny-skia.workspace = true
 tracing.workspace = true
 

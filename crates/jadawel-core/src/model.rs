@@ -1,16 +1,19 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::sync::Arc;
 
 use crate::numfmt;
 
-/// Default Excel column width in logical pixels (~8.43 characters ≈ 76px).
-pub const DEFAULT_COL_WIDTH_PX: f32 = 84.0;
-/// Default Excel row height in logical pixels (15pt = 20px, slightly roomy for Arabic).
+/// Default Excel column width in logical pixels (MDW=7, 8.43 chars -> 64px).
+pub const DEFAULT_COL_WIDTH_PX: f32 = 64.0;
+/// Default Excel row height in logical pixels (15pt = 20px, 24px roomy for Arabic).
 pub const DEFAULT_ROW_HEIGHT_PX: f32 = 24.0;
 /// Maximum logical Excel row count (1,048,576).
 pub const MAX_EXCEL_ROWS: u32 = 1_048_576;
 /// Maximum logical Excel column count (16,384 = XFD).
 pub const MAX_EXCEL_COLS: u32 = 16_384;
+/// Excel maximum character count per cell.
+pub const MAX_CELL_TEXT_CHARS: usize = 32_767;
 
 /// Source format detected or requested when loading a workbook.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,19 +63,84 @@ impl Color {
         }
     }
 
-    /// Applies an OOXML tint factor in `[-1.0, 1.0]` (negative darkens, positive lightens).
+    /// Applies an OOXML tint factor in `[-1.0, 1.0]` in **HLS luminance space**
+    /// per ECMA-376 §18.8.31 (`tint < 0` darkens `L' = L * (1 + tint)`,
+    /// `tint > 0` lightens `L' = L * (1 - tint) + tint`).
     pub fn with_tint(self, tint: f64) -> Self {
         let t = tint.clamp(-1.0, 1.0);
-        let apply = |c: u8| -> u8 {
-            let cf = c as f64;
-            let v = if t < 0.0 {
-                cf * (1.0 + t)
+        if t.abs() < f64::EPSILON {
+            return self;
+        }
+        let r = self.r as f64 / 255.0;
+        let g = self.g as f64 / 255.0;
+        let b = self.b as f64 / 255.0;
+
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let l = (max + min) * 0.5;
+
+        let (h, s) = if (max - min).abs() < 1e-12 {
+            (0.0, 0.0)
+        } else {
+            let d = max - min;
+            let s = if l > 0.5 {
+                d / (2.0 - max - min)
             } else {
-                cf * (1.0 - t) + 255.0 * t
+                d / (max + min)
             };
-            v.round().clamp(0.0, 255.0) as u8
+            let mut h = if (max - r).abs() < 1e-12 {
+                (g - b) / d + if g < b { 6.0 } else { 0.0 }
+            } else if (max - g).abs() < 1e-12 {
+                (b - r) / d + 2.0
+            } else {
+                (r - g) / d + 4.0
+            };
+            h /= 6.0;
+            (h, s)
         };
-        Self::rgba(apply(self.r), apply(self.g), apply(self.b), self.a)
+
+        let new_l = if t < 0.0 {
+            l * (1.0 + t)
+        } else {
+            l * (1.0 - t) + t
+        }
+        .clamp(0.0, 1.0);
+
+        let (nr, ng, nb) = if s.abs() < 1e-12 {
+            (new_l, new_l, new_l)
+        } else {
+            let q = if new_l < 0.5 {
+                new_l * (1.0 + s)
+            } else {
+                new_l + s - new_l * s
+            };
+            let p = 2.0 * new_l - q;
+            let hue2rgb = |mut tc: f64| -> f64 {
+                if tc < 0.0 {
+                    tc += 1.0;
+                }
+                if tc > 1.0 {
+                    tc -= 1.0;
+                }
+                if tc < 1.0 / 6.0 {
+                    p + (q - p) * 6.0 * tc
+                } else if tc < 0.5 {
+                    q
+                } else if tc < 2.0 / 3.0 {
+                    p + (q - p) * (2.0 / 3.0 - tc) * 6.0
+                } else {
+                    p
+                }
+            };
+            (hue2rgb(h + 1.0 / 3.0), hue2rgb(h), hue2rgb(h - 1.0 / 3.0))
+        };
+
+        Self::rgba(
+            (nr * 255.0).round().clamp(0.0, 255.0) as u8,
+            (ng * 255.0).round().clamp(0.0, 255.0) as u8,
+            (nb * 255.0).round().clamp(0.0, 255.0) as u8,
+            self.a,
+        )
     }
 }
 
@@ -94,10 +162,28 @@ pub fn default_theme_colors() -> Vec<Color> {
     ]
 }
 
+/// Full standard ECMA-376 §18.8.27 legacy indexed color palette (indices 0..=63).
+pub fn default_indexed_colors() -> Vec<Color> {
+    const HEX: [&str; 64] = [
+        "000000", "FFFFFF", "FF0000", "00FF00", "0000FF", "FFFF00", "FF00FF", "00FFFF",
+        "000000", "FFFFFF", "FF0000", "00FF00", "0000FF", "FFFF00", "FF00FF", "00FFFF",
+        "800000", "008000", "000080", "808000", "800080", "008080", "C0C0C0", "808080",
+        "9999FF", "993366", "FFFFCC", "CCFFFF", "660066", "FF8080", "0066CC", "CCCCFF",
+        "000080", "FF00FF", "FFFF00", "00FFFF", "800080", "800000", "008080", "0000FF",
+        "00CCFF", "CCFFFF", "CCFFCC", "FFFF99", "99CCFF", "FF99CC", "CC99FF", "FFCC99",
+        "3366FF", "33CCCC", "99CC00", "FFCC00", "FF9900", "FF6600", "666699", "969696",
+        "003366", "339966", "003300", "333300", "993300", "993366", "333399", "333333",
+    ];
+    HEX.iter()
+        .map(|h| Color::from_hex(h).unwrap_or(Color::rgb(0, 0, 0)))
+        .collect()
+}
+
 /// Font styling for a cell or rich-text run.
+/// Uses `Arc<str>` for `family` to prevent O(fonts × xfs) memory amplification.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FontStyle {
-    pub family: String,
+    pub family: Arc<str>,
     pub size_pt: f32,
     pub bold: bool,
     pub italic: bool,
@@ -109,7 +195,7 @@ pub struct FontStyle {
 impl Default for FontStyle {
     fn default() -> Self {
         Self {
-            family: "Carlito".to_string(),
+            family: Arc::from("Carlito"),
             size_pt: 11.0,
             bold: false,
             italic: false,
@@ -210,7 +296,7 @@ pub struct CellStyle {
     pub borders: Borders,
     pub alignment: Alignment,
     pub num_fmt_id: u32,
-    pub num_fmt_code: Option<String>,
+    pub num_fmt_code: Option<Arc<str>>,
 }
 
 impl Default for CellStyle {
@@ -229,7 +315,7 @@ impl Default for CellStyle {
 /// A styled segment inside a rich-text cell.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RichTextRun {
-    pub text: String,
+    pub text: Arc<str>,
     pub font: Option<FontStyle>,
 }
 
@@ -285,13 +371,16 @@ impl fmt::Display for CellError {
 }
 
 /// Value stored in a spreadsheet cell (either literal or cached formula output).
+/// Text and rich-text runs use `Arc<str>` / `Arc<[RichTextRun]>` to prevent
+/// memory amplification when shared strings or repeated ODS cells are referenced
+/// across thousands of cells.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum CellValue {
     #[default]
     Empty,
     Number(f64),
-    Text(String),
-    RichText(Vec<RichTextRun>),
+    Text(Arc<str>),
+    RichText(Arc<[RichTextRun]>),
     Bool(bool),
     Error(CellError),
 }
@@ -301,13 +390,17 @@ impl CellValue {
         matches!(self, Self::Empty)
     }
 
+    pub fn text(s: impl Into<Arc<str>>) -> Self {
+        Self::Text(s.into())
+    }
+
     /// Plain unformatted string representation of the value.
     pub fn to_plain_string(&self) -> String {
         match self {
             Self::Empty => String::new(),
             Self::Number(n) => numfmt::format_general_number(*n),
-            Self::Text(s) => s.clone(),
-            Self::RichText(runs) => runs.iter().map(|r| r.text.as_str()).collect(),
+            Self::Text(s) => s.to_string(),
+            Self::RichText(runs) => runs.iter().map(|r| r.text.as_ref()).collect(),
             Self::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
             Self::Error(e) => e.as_str().to_string(),
         }
@@ -326,9 +419,9 @@ impl CellValue {
 /// metadata and never automatically fetched.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hyperlink {
-    pub target: String,
-    pub display: Option<String>,
-    pub tooltip: Option<String>,
+    pub target: Arc<str>,
+    pub display: Option<Arc<str>>,
+    pub tooltip: Option<Arc<str>>,
     pub is_external: bool,
 }
 
@@ -337,10 +430,12 @@ pub struct Hyperlink {
 pub struct Cell {
     pub value: CellValue,
     /// Formula text without leading `=` (e.g., `"SUM(A1:A10)"`).
-    pub formula: Option<String>,
+    pub formula: Option<Arc<str>>,
     /// Index into `Workbook::styles`.
     pub style_id: usize,
-    pub hyperlink: Option<Hyperlink>,
+    pub hyperlink: Option<Arc<Hyperlink>>,
+    /// If this cell is the anchor of an array formula, stores the array range.
+    pub array_range: Option<MergedRange>,
 }
 
 /// Inclusive rectangular range of merged cells (0-based coordinates).
@@ -353,6 +448,22 @@ pub struct MergedRange {
 }
 
 impl MergedRange {
+    /// Constructs a `MergedRange` clamped to Excel's maximum grid bounds.
+    pub fn clamped(start_row: u32, start_col: u32, end_row: u32, end_col: u32) -> Self {
+        let max_r = MAX_EXCEL_ROWS - 1;
+        let max_c = MAX_EXCEL_COLS - 1;
+        let sr = start_row.min(max_r);
+        let sc = start_col.min(max_c);
+        let er = end_row.min(max_r).max(sr);
+        let ec = end_col.min(max_c).max(sc);
+        Self {
+            start_row: sr,
+            start_col: sc,
+            end_row: er,
+            end_col: ec,
+        }
+    }
+
     pub fn contains(&self, row: u32, col: u32) -> bool {
         row >= self.start_row
             && row <= self.end_row
@@ -397,6 +508,18 @@ pub struct DrawingAnchor {
     pub to_col: u32,
     pub width_px: Option<f32>,
     pub height_px: Option<f32>,
+}
+
+impl DrawingAnchor {
+    pub fn clamped(mut self) -> Self {
+        let max_r = MAX_EXCEL_ROWS - 1;
+        let max_c = MAX_EXCEL_COLS - 1;
+        self.from_row = self.from_row.min(max_r);
+        self.from_col = self.from_col.min(max_c);
+        self.to_row = self.to_row.min(max_r).max(self.from_row);
+        self.to_col = self.to_col.min(max_c).max(self.from_col);
+        self
+    }
 }
 
 /// Placeholder for an embedded image in a worksheet.
@@ -467,6 +590,15 @@ pub struct ExternalReference {
     pub target: String,
 }
 
+/// Result of exporting a range to TSV, with explicit truncation reporting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TsvExport {
+    pub text: String,
+    pub truncated: bool,
+    pub rows_exported: usize,
+    pub cols_exported: usize,
+}
+
 /// A single worksheet inside a [`Workbook`].
 ///
 /// Cells are stored sparsely in a `BTreeMap<(row, col), Cell>` so a sheet with
@@ -476,11 +608,15 @@ pub struct Sheet {
     pub name: String,
     pub right_to_left: bool,
     pub show_gridlines: bool,
+    pub protected: bool,
+    pub truncated: bool,
     pub tab_color: Option<Color>,
     pub cells: BTreeMap<(u32, u32), Cell>,
     pub merged_cells: Vec<MergedRange>,
     pub columns: BTreeMap<u32, ColumnSpec>,
     pub rows: BTreeMap<u32, RowSpec>,
+    /// Compact inclusive `(start_row, end_row)` hidden empty-row runs (e.g. from ODS repeats).
+    pub hidden_row_ranges: Vec<(u32, u32)>,
     pub default_col_width_px: f32,
     pub default_row_height_px: f32,
     pub freeze_panes: FreezePanes,
@@ -498,11 +634,14 @@ impl Sheet {
             name: name.into(),
             right_to_left: false,
             show_gridlines: true,
+            protected: false,
+            truncated: false,
             tab_color: None,
             cells: BTreeMap::new(),
             merged_cells: Vec::new(),
             columns: BTreeMap::new(),
             rows: BTreeMap::new(),
+            hidden_row_ranges: Vec::new(),
             default_col_width_px: DEFAULT_COL_WIDTH_PX,
             default_row_height_px: DEFAULT_ROW_HEIGHT_PX,
             freeze_panes: FreezePanes::default(),
@@ -515,6 +654,8 @@ impl Sheet {
 
     /// Inserts or replaces a cell and updates `max_row` / `max_col`.
     pub fn set_cell(&mut self, row: u32, col: u32, cell: Cell) {
+        let row = row.min(MAX_EXCEL_ROWS - 1);
+        let col = col.min(MAX_EXCEL_COLS - 1);
         if row > self.max_row {
             self.max_row = row;
         }
@@ -543,6 +684,9 @@ impl Sheet {
 
     /// Effective row height in logical pixels (0 if hidden).
     pub fn row_height_px(&self, row: u32) -> f32 {
+        if self.is_row_in_hidden_range(row) {
+            return 0.0;
+        }
         match self.rows.get(&row) {
             Some(spec) if spec.hidden => 0.0,
             Some(spec) => spec.height_px.unwrap_or(self.default_row_height_px).max(0.0),
@@ -554,8 +698,15 @@ impl Sheet {
         self.columns.get(&col).map(|s| s.hidden).unwrap_or(false)
     }
 
+    fn is_row_in_hidden_range(&self, row: u32) -> bool {
+        self.hidden_row_ranges
+            .iter()
+            .any(|&(s, e)| row >= s && row <= e)
+    }
+
     pub fn is_row_hidden(&self, row: u32) -> bool {
-        self.rows.get(&row).map(|s| s.hidden).unwrap_or(false)
+        self.is_row_in_hidden_range(row)
+            || self.rows.get(&row).map(|s| s.hidden).unwrap_or(false)
     }
 
     /// Returns the merged range containing `(row, col)`, if any.
@@ -574,32 +725,40 @@ impl Sheet {
         wb.format_cell_value(&cell.value, cell.style_id)
     }
 
-    /// Exports an inclusive cell range as TSV (tab-separated values) for clipboard copy.
-    pub fn range_to_tsv(
+    /// Exports an inclusive cell range as TSV with explicit truncation reporting.
+    pub fn range_to_tsv_ex(
         &self,
         r1: u32,
         c1: u32,
         r2: u32,
         c2: u32,
         wb: &Workbook,
-    ) -> String {
+        max_cells: usize,
+        max_bytes: usize,
+    ) -> TsvExport {
         let (r_min, r_max) = (r1.min(r2), r1.max(r2));
         let (c_min, c_max) = (c1.min(c2), c1.max(c2));
-        // Bound TSV export to prevent accidental gigabyte allocation on huge selections.
-        let r_end = r_max.min(r_min.saturating_add(10_000));
-        let c_end = c_max.min(c_min.saturating_add(256));
 
         let mut out = String::new();
-        for r in r_min..=r_end {
+        let mut exported_cells = 0usize;
+        let mut truncated = false;
+        let mut rows_exported = 0usize;
+        let mut cols_exported = 0usize;
+
+        'outer: for r in r_min..=r_max {
+            let mut row_cols = 0usize;
             if r > r_min {
                 out.push('\n');
             }
-            for c in c_min..=c_end {
+            for c in c_min..=c_max {
+                if exported_cells >= max_cells || out.len() >= max_bytes {
+                    truncated = true;
+                    break 'outer;
+                }
                 if c > c_min {
                     out.push('\t');
                 }
                 let text = self.formatted_cell_text(r, c, wb);
-                // Replace internal tabs/newlines so TSV stays well-formed.
                 if text.contains('\t') || text.contains('\n') || text.contains('\r') {
                     out.push('"');
                     for ch in text.chars() {
@@ -613,9 +772,33 @@ impl Sheet {
                 } else {
                     out.push_str(&text);
                 }
+                exported_cells += 1;
+                row_cols += 1;
             }
+            rows_exported += 1;
+            cols_exported = cols_exported.max(row_cols);
         }
-        out
+
+        TsvExport {
+            text: out,
+            truncated,
+            rows_exported,
+            cols_exported,
+        }
+    }
+
+    /// Exports an inclusive cell range as TSV (tab-separated values) for clipboard copy.
+    /// Allows up to 250,000 cells / 16 MiB so wide selections (e.g. 258+ columns) are preserved.
+    pub fn range_to_tsv(
+        &self,
+        r1: u32,
+        c1: u32,
+        r2: u32,
+        c2: u32,
+        wb: &Workbook,
+    ) -> String {
+        self.range_to_tsv_ex(r1, c1, r2, c2, wb, 250_000, 16 * 1024 * 1024)
+            .text
     }
 
     /// Case-insensitive substring search across formatted values and formulas.
@@ -626,7 +809,9 @@ impl Sheet {
         }
         let mut hits = Vec::new();
         for (&(r, c), cell) in &self.cells {
-            let display = wb.format_cell_value(&cell.value, cell.style_id).to_lowercase();
+            let display = wb
+                .format_cell_value(&cell.value, cell.style_id)
+                .to_lowercase();
             let formula_hit = cell
                 .formula
                 .as_deref()
@@ -639,7 +824,55 @@ impl Sheet {
         hits
     }
 
-    /// Logical extent (number of rows and columns) to expose for scrolling.
+    /// Incremental find: scans up to `batch_limit` cells starting after `cursor`,
+    /// returning `(new_matches, next_cursor_or_none_if_done)`.
+    pub fn find_cells_batch(
+        &self,
+        query: &str,
+        wb: &Workbook,
+        after_cursor: Option<(u32, u32)>,
+        batch_limit: usize,
+    ) -> (Vec<(u32, u32)>, Option<(u32, u32)>) {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() || batch_limit == 0 {
+            return (Vec::new(), None);
+        }
+        let mut hits = Vec::new();
+        let mut scanned = 0usize;
+
+        let range_iter = match after_cursor {
+            Some((r, c)) => {
+                let start = if c == u32::MAX {
+                    (r.saturating_add(1), 0)
+                } else {
+                    (r, c + 1)
+                };
+                self.cells.range(start..)
+            }
+            None => self.cells.range(..),
+        };
+
+        for (&(r, c), cell) in range_iter {
+            let display = wb
+                .format_cell_value(&cell.value, cell.style_id)
+                .to_lowercase();
+            let formula_hit = cell
+                .formula
+                .as_deref()
+                .map(|f| f.to_lowercase().contains(&needle))
+                .unwrap_or(false);
+            if display.contains(&needle) || formula_hit {
+                hits.push((r, c));
+            }
+            scanned += 1;
+            if scanned >= batch_limit {
+                return (hits, Some((r, c)));
+            }
+        }
+        (hits, None)
+    }
+
+    /// Logical extent (number of rows) to expose for scrolling (overflow-safe).
     pub fn extent_rows(&self) -> u32 {
         let mut max_r = self.max_row;
         for m in &self.merged_cells {
@@ -651,9 +884,10 @@ impl Sheet {
         for ch in &self.charts {
             max_r = max_r.max(ch.anchor.to_row);
         }
-        (max_r + 1).max(50).min(MAX_EXCEL_ROWS)
+        max_r.saturating_add(1).clamp(50, MAX_EXCEL_ROWS)
     }
 
+    /// Logical extent (number of columns) to expose for scrolling (overflow-safe).
     pub fn extent_cols(&self) -> u32 {
         let mut max_c = self.max_col;
         for m in &self.merged_cells {
@@ -665,7 +899,7 @@ impl Sheet {
         for ch in &self.charts {
             max_c = max_c.max(ch.anchor.to_col);
         }
-        (max_c + 1).max(26).min(MAX_EXCEL_COLS)
+        max_c.saturating_add(1).clamp(26, MAX_EXCEL_COLS)
     }
 }
 
@@ -677,11 +911,15 @@ pub struct Workbook {
     pub date_1904: bool,
     pub sheets: Vec<Sheet>,
     pub styles: Vec<CellStyle>,
-    pub number_formats: HashMap<u32, String>,
+    /// Differential formatting records (`<dxfs>` from `xl/styles.xml`).
+    pub dxfs: Vec<CellStyle>,
+    pub number_formats: HashMap<u32, Arc<str>>,
     pub theme_colors: Vec<Color>,
+    pub indexed_colors: Vec<Color>,
     pub defined_names: HashMap<String, String>,
     pub external_references: Vec<ExternalReference>,
     pub ignored_active_parts: Vec<String>,
+    pub truncation_warnings: Vec<String>,
 }
 
 impl Workbook {
@@ -692,18 +930,19 @@ impl Workbook {
             date_1904: false,
             sheets: Vec::new(),
             styles: vec![CellStyle::default()],
+            dxfs: Vec::new(),
             number_formats: HashMap::new(),
             theme_colors: default_theme_colors(),
+            indexed_colors: default_indexed_colors(),
             defined_names: HashMap::new(),
             external_references: Vec::new(),
             ignored_active_parts: Vec::new(),
+            truncation_warnings: Vec::new(),
         }
     }
 
     pub fn style(&self, style_id: usize) -> &CellStyle {
-        self.styles
-            .get(style_id)
-            .unwrap_or(&self.styles[0])
+        self.styles.get(style_id).unwrap_or(&self.styles[0])
     }
 
     pub fn add_style(&mut self, style: CellStyle) -> usize {
@@ -718,7 +957,7 @@ impl Workbook {
         let code = style
             .num_fmt_code
             .as_deref()
-            .or_else(|| self.number_formats.get(&style.num_fmt_id).map(String::as_str))
+            .or_else(|| self.number_formats.get(&style.num_fmt_id).map(AsRef::as_ref))
             .or_else(|| numfmt::builtin_format_code(style.num_fmt_id));
         numfmt::format_value(value, code, self.date_1904).text
     }
@@ -730,7 +969,7 @@ impl Workbook {
         let code = style
             .num_fmt_code
             .as_deref()
-            .or_else(|| self.number_formats.get(&style.num_fmt_id).map(String::as_str))
+            .or_else(|| self.number_formats.get(&style.num_fmt_id).map(AsRef::as_ref))
             .or_else(|| numfmt::builtin_format_code(style.num_fmt_id));
         numfmt::format_value(value, code, self.date_1904)
     }
@@ -808,7 +1047,7 @@ pub fn parse_cell_ref(s: &str) -> Option<(u32, u32)> {
 
 /// Formats 0-based `(row, col)` as an A1 cell reference (`(0, 0) -> "A1"`).
 pub fn format_cell_ref(row: u32, col: u32) -> String {
-    format!("{}{}", col_index_to_name(col), row + 1)
+    format!("{}{}", col_index_to_name(col), row.saturating_add(1))
 }
 
 /// Parses an A1 range (`"A1:C3"` or single cell `"B2"`) into a [`MergedRange`].
@@ -816,19 +1055,14 @@ pub fn parse_range_ref(s: &str) -> Option<MergedRange> {
     if let Some((a, b)) = s.split_once(':') {
         let (r1, c1) = parse_cell_ref(a)?;
         let (r2, c2) = parse_cell_ref(b)?;
-        Some(MergedRange {
-            start_row: r1.min(r2),
-            start_col: c1.min(c2),
-            end_row: r1.max(r2),
-            end_col: c1.max(c2),
-        })
+        Some(MergedRange::clamped(
+            r1.min(r2),
+            c1.min(c2),
+            r1.max(r2),
+            c1.max(c2),
+        ))
     } else {
         let (r, c) = parse_cell_ref(s)?;
-        Some(MergedRange {
-            start_row: r,
-            start_col: c,
-            end_row: r,
-            end_col: c,
-        })
+        Some(MergedRange::clamped(r, c, r, c))
     }
 }

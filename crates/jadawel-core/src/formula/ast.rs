@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
 
 use crate::model::{CellError, Workbook};
 
@@ -74,14 +75,66 @@ pub struct DependencyGraph {
 }
 
 impl DependencyGraph {
-    /// Builds a dependency graph across all formula cells in `wb`, referencing
-    /// only populated/formula cells for ranges so huge sparse ranges stay fast.
+    /// Builds a dependency graph across all formula cells in `wb`.
     pub fn build(wb: &Workbook, parsed: &HashMap<CellCoord, Expr>) -> Self {
+        let (g, _, _) = Self::build_budgeted(
+            wb,
+            parsed,
+            Instant::now(),
+            Duration::from_secs(60),
+            usize::MAX,
+        );
+        g
+    }
+
+    /// Builds a dependency graph under strict step and wall-clock budgets so
+    /// adversarial range-formula fan-outs (e.g. 4,000 formulas each referencing
+    /// `A1:A1048576`) terminate promptly instead of hanging.
+    ///
+    /// Returns `(graph, steps_used, timed_out)`.
+    pub fn build_budgeted(
+        wb: &Workbook,
+        parsed: &HashMap<CellCoord, Expr>,
+        start: Instant,
+        max_duration: Duration,
+        max_steps: usize,
+    ) -> (Self, usize, bool) {
         let mut graph = Self::default();
+        let mut steps: usize = 0;
+
+        // Only formula cells participate in topological ordering / cycles, so
+        // pre-index formula coordinates per sheet for fast sparse range scans.
+        let mut formula_coords_by_sheet: Vec<Vec<(u32, u32)>> =
+            vec![Vec::new(); wb.sheets.len()];
+        for &(s, r, c) in parsed.keys() {
+            if let Some(list) = formula_coords_by_sheet.get_mut(s) {
+                list.push((r, c));
+            }
+        }
+        for list in &mut formula_coords_by_sheet {
+            list.sort_unstable();
+        }
 
         for (&coord, expr) in parsed {
+            steps += 1;
+            if steps > max_steps || (steps % 256 == 0 && start.elapsed() > max_duration) {
+                return (graph, steps, true);
+            }
+
             let mut cell_deps = Vec::new();
-            collect_expr_deps(wb, coord.0, expr, &mut cell_deps);
+            if collect_expr_deps_budgeted(
+                wb,
+                &formula_coords_by_sheet,
+                coord.0,
+                expr,
+                &mut cell_deps,
+                &mut steps,
+                max_steps,
+                start,
+                max_duration,
+            ) {
+                return (graph, steps, true);
+            }
             cell_deps.sort_unstable();
             cell_deps.dedup();
             for &dep in &cell_deps {
@@ -90,7 +143,7 @@ impl DependencyGraph {
             graph.deps.insert(coord, cell_deps);
         }
 
-        graph
+        (graph, steps, false)
     }
 
     /// Computes topological evaluation order for `nodes`. Returns
@@ -141,22 +194,34 @@ impl DependencyGraph {
     }
 }
 
-fn collect_expr_deps(
+#[allow(clippy::too_many_arguments)]
+fn collect_expr_deps_budgeted(
     wb: &Workbook,
+    formula_coords_by_sheet: &[Vec<(u32, u32)>],
     current_sheet: usize,
     expr: &Expr,
     out: &mut Vec<CellCoord>,
-) {
+    steps: &mut usize,
+    max_steps: usize,
+    start: Instant,
+    max_duration: Duration,
+) -> bool {
+    *steps += 1;
+    if *steps > max_steps || (*steps % 512 == 0 && start.elapsed() > max_duration) {
+        return true;
+    }
+
     match expr {
         Expr::CellRef { sheet, row, col } => {
             let s_idx = match sheet {
                 Some(name) => match wb.sheet_index_by_name(name) {
                     Some(idx) => idx,
-                    None => return,
+                    None => return false,
                 },
                 None => current_sheet,
             };
             out.push((s_idx, *row, *col));
+            false
         }
         Expr::RangeRef {
             sheet,
@@ -168,29 +233,83 @@ fn collect_expr_deps(
             let s_idx = match sheet {
                 Some(name) => match wb.sheet_index_by_name(name) {
                     Some(idx) => idx,
-                    None => return,
+                    None => return false,
                 },
                 None => current_sheet,
             };
-            if let Some(s) = wb.sheets.get(s_idx) {
-                // Only inspect populated cells inside the sparse BTreeMap!
-                for (&(r, c), _) in s.cells.range((*start_row, 0)..=(*end_row, u32::MAX)) {
+            if let Some(list) = formula_coords_by_sheet.get(s_idx) {
+                // Only formula cells inside the range can create formula-to-formula
+                // edges or cycles; binary-search directly into the sorted formula list!
+                let lo = list.partition_point(|&(r, _)| r < *start_row);
+                for &(r, c) in &list[lo..] {
+                    if r > *end_row {
+                        break;
+                    }
+                    *steps += 1;
+                    if *steps > max_steps
+                        || (*steps % 512 == 0 && start.elapsed() > max_duration)
+                    {
+                        return true;
+                    }
                     if c >= *start_col && c <= *end_col {
                         out.push((s_idx, r, c));
                     }
                 }
             }
+            false
         }
-        Expr::Unary { expr, .. } => collect_expr_deps(wb, current_sheet, expr, out),
+        Expr::Unary { expr, .. } => collect_expr_deps_budgeted(
+            wb,
+            formula_coords_by_sheet,
+            current_sheet,
+            expr,
+            out,
+            steps,
+            max_steps,
+            start,
+            max_duration,
+        ),
         Expr::Binary { left, right, .. } => {
-            collect_expr_deps(wb, current_sheet, left, out);
-            collect_expr_deps(wb, current_sheet, right, out);
+            collect_expr_deps_budgeted(
+                wb,
+                formula_coords_by_sheet,
+                current_sheet,
+                left,
+                out,
+                steps,
+                max_steps,
+                start,
+                max_duration,
+            ) || collect_expr_deps_budgeted(
+                wb,
+                formula_coords_by_sheet,
+                current_sheet,
+                right,
+                out,
+                steps,
+                max_steps,
+                start,
+                max_duration,
+            )
         }
         Expr::Call { args, .. } => {
             for a in args {
-                collect_expr_deps(wb, current_sheet, a, out);
+                if collect_expr_deps_budgeted(
+                    wb,
+                    formula_coords_by_sheet,
+                    current_sheet,
+                    a,
+                    out,
+                    steps,
+                    max_steps,
+                    start,
+                    max_duration,
+                ) {
+                    return true;
+                }
             }
+            false
         }
-        _ => {}
+        _ => false,
     }
 }

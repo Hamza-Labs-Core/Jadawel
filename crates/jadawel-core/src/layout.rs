@@ -1,16 +1,18 @@
 //! Virtualized spreadsheet grid layout engine.
 //!
 //! Computes only the visible cell range in `O(log K + visible_cells)` time
-//! (where `K` is the number of custom-sized/hidden rows or columns), allowing
-//! 1,000,000-row sheets to open and scroll instantaneously. Emits a
-//! renderer-agnostic [`DisplayList`] with zero GUI dependencies.
+//! (where `K` is the number of custom-sized/hidden row or column spans),
+//! clamps freeze panes to the viewport, indexes merged cells in O(1), supports
+//! text overflow into empty neighboring cells, and emits a renderer-agnostic
+//! [`DisplayList`] with zero GUI dependencies.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use tracing::trace;
 
 use crate::model::{
     col_index_to_name, BorderEdge, BorderLineStyle, CellValue, ChartModel, Color, HorizontalAlign,
-    MergedRange, Sheet, VerticalAlign, Workbook,
+    MergedRange, RichTextRun, Sheet, VerticalAlign, Workbook, MAX_CELL_TEXT_CHARS,
 };
 use crate::text::{is_rtl_text, TextMeasurer, TextStyleSpec};
 
@@ -156,8 +158,14 @@ pub enum DisplayCommand {
         y2: f32,
     },
     DrawText {
+        /// Anchor cell rectangle used for alignment and baseline positioning.
         rect: Rect,
+        /// Clip rectangle (equals `rect` normally, or expands into empty neighboring
+        /// cells when unwrapped text overflows).
+        clip_rect: Rect,
         text: String,
+        /// Optional rich-text runs for multi-styled cells.
+        runs: Option<Arc<[RichTextRun]>>,
         style: TextStyleSpec,
         color: Option<Color>,
         h_align: HorizontalAlign,
@@ -219,60 +227,115 @@ pub struct DisplayList {
     pub commands: Vec<DisplayCommand>,
 }
 
-/// Sparse prefix-delta axis index providing O(log K) offset lookups for sheets
-/// with up to 1,048,576 rows without allocating O(N) tables.
+/// Piecewise constant custom-size span `(start..=end)` for `SparseAxis`.
+#[derive(Debug, Clone, Copy)]
+struct AxisSpan {
+    start: u32,
+    end: u32,
+    size: f64,
+    /// Cumulative `(actual - default)` strictly before `start`.
+    prefix_delta_before: f64,
+}
+
+/// Sparse piecewise-delta axis index providing O(log K) offset lookups for
+/// sheets with up to 1,048,576 rows AND huge hidden empty-row runs.
 #[derive(Debug, Clone)]
 struct SparseAxis {
     default_size: f64,
     extent: u32,
-    /// Sorted `(index, cumulative_delta_including_index)` where
-    /// `delta = actual_size - default_size`.
-    deltas: Vec<(u32, f64)>,
+    spans: Vec<AxisSpan>,
 }
 
 impl SparseAxis {
-    fn from_iter<I: Iterator<Item = (u32, f64)>>(default_size: f64, extent: u32, custom: I) -> Self {
-        let mut deltas = Vec::new();
-        let mut acc = 0.0f64;
-        for (idx, actual) in custom {
-            if idx >= extent {
-                break;
-            }
-            let diff = actual - default_size;
-            if diff.abs() > 1e-6 {
-                acc += diff;
-                deltas.push((idx, acc));
+    fn build(
+        default_size: f64,
+        extent: u32,
+        point_sizes: impl Iterator<Item = (u32, f64)>,
+        hidden_ranges: &[(u32, u32)],
+    ) -> Self {
+        let mut raw: Vec<(u32, u32, f64)> = Vec::new();
+        for &(s, e) in hidden_ranges {
+            if s < extent {
+                raw.push((s, e.min(extent.saturating_sub(1)), 0.0));
             }
         }
+        for (idx, sz) in point_sizes {
+            if idx < extent && (sz - default_size).abs() > 1e-6 {
+                raw.push((idx, idx, sz));
+            }
+        }
+        raw.sort_by_key(|&(s, e, _)| (s, e));
+
+        // Coalesce overlapping/adjacent spans cleanly so `spans` is strictly disjoint and sorted.
+        let mut disjoint: Vec<(u32, u32, f64)> = Vec::with_capacity(raw.len());
+        for (s, e, sz) in raw {
+            let mut next_push: Option<(u32, u32, f64)> = Some((s, e, sz));
+            if let Some(last) = disjoint.last_mut() {
+                if s <= last.1 {
+                    if (last.2 - sz).abs() < 1e-6 {
+                        last.1 = last.1.max(e);
+                        next_push = None;
+                    } else if e > last.1 {
+                        next_push = Some((last.1.saturating_add(1), e, sz));
+                    } else {
+                        next_push = None;
+                    }
+                } else if s == last.1.saturating_add(1) && (last.2 - sz).abs() < 1e-6 {
+                    last.1 = e;
+                    next_push = None;
+                }
+            }
+            if let Some(item) = next_push {
+                disjoint.push(item);
+            }
+        }
+
+        let mut spans = Vec::with_capacity(disjoint.len());
+        let mut acc = 0.0f64;
+        for (s, e, sz) in disjoint {
+            spans.push(AxisSpan {
+                start: s,
+                end: e,
+                size: sz,
+                prefix_delta_before: acc,
+            });
+            let count = e.saturating_sub(s).saturating_add(1) as f64;
+            acc += count * (sz - default_size);
+        }
+
         Self {
             default_size,
             extent,
-            deltas,
+            spans,
         }
     }
 
     /// Logical start offset of item `index` (in unscaled sheet pixels).
     fn offset_of(&self, index: u32) -> f64 {
-        let base = index as f64 * self.default_size;
-        if index == 0 || self.deltas.is_empty() {
+        let idx = index.min(self.extent);
+        let base = idx as f64 * self.default_size;
+        if idx == 0 || self.spans.is_empty() {
             return base;
         }
-        // Find count of delta entries strictly before `index`.
-        let pos = self.deltas.partition_point(|&(idx, _)| idx < index);
+        // Last span with `start < idx`.
+        let pos = self.spans.partition_point(|sp| sp.start < idx);
         if pos == 0 {
-            base
+            return base;
+        }
+        let sp = self.spans[pos - 1];
+        if idx <= sp.end {
+            let inside = (idx - sp.start) as f64;
+            base + sp.prefix_delta_before + inside * (sp.size - self.default_size)
         } else {
-            base + self.deltas[pos - 1].1
+            let full = sp.end.saturating_sub(sp.start).saturating_add(1) as f64;
+            base + sp.prefix_delta_before + full * (sp.size - self.default_size)
         }
     }
 
-    /// Total logical extent of `0..self.extent`.
     fn total_size(&self) -> f64 {
         self.offset_of(self.extent)
     }
 
-    /// Finds the first index `i < self.extent` whose end offset (`offset_of(i + 1)`)
-    /// is greater than `pos`.
     fn index_at(&self, pos: f64) -> u32 {
         if pos <= 0.0 || self.extent == 0 {
             return 0;
@@ -281,8 +344,8 @@ impl SparseAxis {
         let mut hi = self.extent.saturating_sub(1);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            if self.offset_of(mid + 1) <= pos {
-                lo = mid + 1;
+            if self.offset_of(mid.saturating_add(1)) <= pos {
+                lo = mid.saturating_add(1);
             } else {
                 hi = mid;
             }
@@ -291,11 +354,61 @@ impl SparseAxis {
     }
 }
 
+/// Fast spatial index for merged ranges so per-cell lookup is O(1) even with
+/// tens of thousands of merges.
+#[derive(Debug, Clone, Default)]
+struct MergeIndex {
+    /// Direct lookup for small/medium merged cells (area <= 2,048).
+    cell_to_merge: HashMap<(u32, u32), MergedRange>,
+    /// Fallback list for giant merged ranges (deduplicated).
+    large_merges: Vec<MergedRange>,
+}
+
+impl MergeIndex {
+    fn build(merges: &[MergedRange]) -> Self {
+        let mut cell_to_merge = HashMap::new();
+        let mut large_merges = Vec::new();
+        let mut seen: HashSet<MergedRange> = HashSet::new();
+
+        for &m in merges {
+            if !seen.insert(m) {
+                continue;
+            }
+            let rows = m.end_row.saturating_sub(m.start_row).saturating_add(1) as u64;
+            let cols = m.end_col.saturating_sub(m.start_col).saturating_add(1) as u64;
+            if rows.saturating_mul(cols) <= 2_048 && cell_to_merge.len() < 250_000 {
+                for r in m.start_row..=m.end_row {
+                    for c in m.start_col..=m.end_col {
+                        cell_to_merge.entry((r, c)).or_insert(m);
+                    }
+                }
+            } else {
+                large_merges.push(m);
+            }
+        }
+        Self {
+            cell_to_merge,
+            large_merges,
+        }
+    }
+
+    fn get(&self, row: u32, col: u32) -> Option<MergedRange> {
+        if let Some(&m) = self.cell_to_merge.get(&(row, col)) {
+            return Some(m);
+        }
+        self.large_merges
+            .iter()
+            .copied()
+            .find(|m| m.contains(row, col))
+    }
+}
+
 /// Virtualized layout state for a single [`Sheet`].
 #[derive(Debug, Clone)]
 pub struct GridLayout {
     rows: SparseAxis,
     cols: SparseAxis,
+    merges: MergeIndex,
     frozen_rows: u32,
     frozen_cols: u32,
     right_to_left: bool,
@@ -309,7 +422,7 @@ impl GridLayout {
     pub fn for_sheet(sheet: &Sheet) -> Self {
         let extent_rows = sheet.extent_rows();
         let extent_cols = sheet.extent_cols();
-        let rows = SparseAxis::from_iter(
+        let rows = SparseAxis::build(
             sheet.default_row_height_px as f64,
             extent_rows,
             sheet.rows.iter().map(|(&r, spec)| {
@@ -320,8 +433,9 @@ impl GridLayout {
                 };
                 (r, h)
             }),
+            &sheet.hidden_row_ranges,
         );
-        let cols = SparseAxis::from_iter(
+        let cols = SparseAxis::build(
             sheet.default_col_width_px as f64,
             extent_cols,
             sheet.columns.iter().map(|(&c, spec)| {
@@ -332,18 +446,19 @@ impl GridLayout {
                 };
                 (c, w)
             }),
+            &[],
         );
 
         let frozen_rows = sheet.freeze_panes.frozen_rows.min(extent_rows);
         let frozen_cols = sheet.freeze_panes.frozen_cols.min(extent_cols);
 
-        // Size row header width cleanly to accommodate up to 7 digits (1,048,576).
         let digits = extent_rows.to_string().len().max(3);
         let header_col_width = (digits as f32 * 8.5 + 16.0).clamp(42.0, 80.0);
 
         Self {
             rows,
             cols,
+            merges: MergeIndex::build(&sheet.merged_cells),
             frozen_rows,
             frozen_cols,
             right_to_left: sheet.right_to_left,
@@ -392,9 +507,34 @@ impl GridLayout {
         self.cols.extent
     }
 
-    /// Converts a logical column interval `[col_start_px, col_end_px]` relative
-    /// to the grid origin (after/before the row header) into viewport X coordinates,
-    /// mirroring horizontally when `sheet.right_to_left` is true.
+    pub fn header_col_width(&self) -> f32 {
+        self.header_col_width
+    }
+
+    pub fn header_row_height(&self) -> f32 {
+        self.header_row_height
+    }
+
+    /// Computes effective visible frozen row/col counts clamped to viewport dimensions
+    /// so hostile `ySplit=1048575` cannot force emitting millions of off-screen rows.
+    fn effective_frozen_counts(&self, grid_view_w: f64, grid_view_h: f64) -> (u32, u32, f64, f64) {
+        let vis_frozen_rows = if self.frozen_rows == 0 || grid_view_h <= 0.0 {
+            0
+        } else {
+            let max_vis_row = self.rows.index_at(grid_view_h).saturating_add(1);
+            self.frozen_rows.min(max_vis_row)
+        };
+        let vis_frozen_cols = if self.frozen_cols == 0 || grid_view_w <= 0.0 {
+            0
+        } else {
+            let max_vis_col = self.cols.index_at(grid_view_w).saturating_add(1);
+            self.frozen_cols.min(max_vis_col)
+        };
+        let fh = self.rows.offset_of(vis_frozen_rows).min(grid_view_h);
+        let fw = self.cols.offset_of(vis_frozen_cols).min(grid_view_w);
+        (vis_frozen_rows, vis_frozen_cols, fw, fh)
+    }
+
     fn map_x(&self, grid_offset_px: f32, width_px: f32, vp: &Viewport) -> f32 {
         let hdr_w = if vp.show_headers {
             self.header_col_width * vp.zoom
@@ -402,7 +542,6 @@ impl GridLayout {
             0.0
         };
         if self.right_to_left {
-            // Row headers sit on the RIGHT edge; column 0 starts just left of them.
             vp.width - hdr_w - grid_offset_px - width_px
         } else {
             hdr_w + grid_offset_px
@@ -410,7 +549,8 @@ impl GridLayout {
     }
 
     /// Hit-tests viewport coordinates `(px, py)` back into a sheet cell `(row, col)`,
-    /// honoring RTL layout, zoom, headers, and freeze panes.
+    /// honoring RTL layout, zoom, headers, freeze panes, and resolving merged cells
+    /// to their anchor `(start_row, start_col)`.
     pub fn hit_test(&self, px: f32, py: f32, vp: &Viewport) -> Option<(u32, u32)> {
         let z = vp.zoom.clamp(0.25, 4.0) as f64;
         let hdr_w = if vp.show_headers {
@@ -440,8 +580,9 @@ impl GridLayout {
         };
         let grid_y = (py - hdr_h) as f64 / z;
 
-        let fw = self.frozen_width();
-        let fh = self.frozen_height();
+        let grid_view_w = ((vp.width - hdr_w).max(0.0)) as f64 / z;
+        let grid_view_h = ((vp.height - hdr_h).max(0.0)) as f64 / z;
+        let (_, _, fw, fh) = self.effective_frozen_counts(grid_view_w, grid_view_h);
 
         let sheet_x = if grid_x < fw {
             grid_x
@@ -456,17 +597,21 @@ impl GridLayout {
 
         let row = self.rows.index_at(sheet_y);
         let col = self.cols.index_at(sheet_x);
-        Some((row, col))
+        if let Some(m) = self.merges.get(row, col) {
+            Some((m.start_row, m.start_col))
+        } else {
+            Some((row, col))
+        }
     }
 
     /// Builds the virtualized [`DisplayList`] for only the visible cells in `vp`.
-    #[tracing::instrument(skip(self, wb, sheet, vp, _measurer), fields(sheet = %sheet.name, w = vp.width, h = vp.height, zoom = vp.zoom))]
+    #[tracing::instrument(skip(self, wb, sheet, vp, measurer), fields(sheet = %sheet.name, w = vp.width, h = vp.height, zoom = vp.zoom))]
     pub fn build_display_list(
         &self,
         wb: &Workbook,
         sheet: &Sheet,
         vp: &Viewport,
-        _measurer: &dyn TextMeasurer,
+        measurer: &dyn TextMeasurer,
     ) -> DisplayList {
         let zoom = vp.zoom.clamp(0.25, 4.0);
         let z = zoom as f64;
@@ -484,26 +629,22 @@ impl GridLayout {
         let grid_view_w = ((vp.width - hdr_w).max(0.0)) as f64 / z;
         let grid_view_h = ((vp.height - hdr_h).max(0.0)) as f64 / z;
 
-        let fw = self.frozen_width();
-        let fh = self.frozen_height();
+        let (vis_frozen_rows, vis_frozen_cols, fw, fh) =
+            self.effective_frozen_counts(grid_view_w, grid_view_h);
 
         let scroll_x = vp.scroll_x.max(0.0);
         let scroll_y = vp.scroll_y.max(0.0);
 
-        // Compute visible scrollable row & column spans in O(log N * log K).
-        let scroll_row_start = self
-            .rows
-            .index_at(fh + scroll_y)
-            .max(self.frozen_rows);
+        let has_scroll_rows = grid_view_h > fh + 0.5 && self.frozen_rows < self.rows.extent;
+        let has_scroll_cols = grid_view_w > fw + 0.5 && self.frozen_cols < self.cols.extent;
+
+        let scroll_row_start = self.rows.index_at(fh + scroll_y).max(self.frozen_rows);
         let scroll_row_end = self
             .rows
             .index_at(fh + scroll_y + (grid_view_h - fh).max(0.0))
             .min(self.rows.extent.saturating_sub(1));
 
-        let scroll_col_start = self
-            .cols
-            .index_at(fw + scroll_x)
-            .max(self.frozen_cols);
+        let scroll_col_start = self.cols.index_at(fw + scroll_x).max(self.frozen_cols);
         let scroll_col_end = self
             .cols
             .index_at(fw + scroll_x + (grid_view_w - fw).max(0.0))
@@ -512,8 +653,6 @@ impl GridLayout {
         let mut cmds = Vec::with_capacity(512);
         let find_set: HashSet<(u32, u32)> = vp.find_matches.iter().copied().collect();
 
-        // Helper to emit a quadrant of cells:
-        // (row_range, col_range, offset_x_scroll, offset_y_scroll, clip_rect)
         let body_clip = Rect::new(
             if self.right_to_left {
                 0.0
@@ -525,8 +664,12 @@ impl GridLayout {
             (vp.height - hdr_h - (fh as f32) * zoom).max(0.0),
         );
 
-        // 1. Scrollable body quadrant (bottom-right in LTR, bottom-left in RTL).
-        if scroll_row_start <= scroll_row_end && scroll_col_start <= scroll_col_end {
+        // 1. Scrollable body quadrant
+        if has_scroll_rows
+            && has_scroll_cols
+            && scroll_row_start <= scroll_row_end
+            && scroll_col_start <= scroll_col_end
+        {
             cmds.push(DisplayCommand::PushClip(body_clip));
             self.emit_quadrant(
                 wb,
@@ -534,39 +677,38 @@ impl GridLayout {
                 vp,
                 scroll_row_start..=scroll_row_end,
                 scroll_col_start..=scroll_col_end,
+                self.frozen_cols,
                 scroll_x,
                 scroll_y,
                 &find_set,
+                measurer,
                 &mut cmds,
             );
             cmds.push(DisplayCommand::PopClip);
         }
 
-        // 2. Frozen top strip (frozen rows × scrollable cols).
-        if self.frozen_rows > 0 && scroll_col_start <= scroll_col_end {
-            let clip = Rect::new(
-                body_clip.x,
-                hdr_h,
-                body_clip.w,
-                (fh as f32) * zoom,
-            );
+        // 2. Frozen top strip (visible frozen rows × scrollable cols)
+        if vis_frozen_rows > 0 && has_scroll_cols && scroll_col_start <= scroll_col_end {
+            let clip = Rect::new(body_clip.x, hdr_h, body_clip.w, (fh as f32) * zoom);
             cmds.push(DisplayCommand::PushClip(clip));
             self.emit_quadrant(
                 wb,
                 sheet,
                 vp,
-                0..=self.frozen_rows - 1,
+                0..=vis_frozen_rows - 1,
                 scroll_col_start..=scroll_col_end,
+                self.frozen_cols,
                 scroll_x,
                 0.0,
                 &find_set,
+                measurer,
                 &mut cmds,
             );
             cmds.push(DisplayCommand::PopClip);
         }
 
-        // 3. Frozen side strip (scrollable rows × frozen cols).
-        if self.frozen_cols > 0 && scroll_row_start <= scroll_row_end {
+        // 3. Frozen side strip (scrollable rows × visible frozen cols)
+        if vis_frozen_cols > 0 && has_scroll_rows && scroll_row_start <= scroll_row_end {
             let clip_x = if self.right_to_left {
                 vp.width - hdr_w - (fw as f32) * zoom
             } else {
@@ -584,17 +726,19 @@ impl GridLayout {
                 sheet,
                 vp,
                 scroll_row_start..=scroll_row_end,
-                0..=self.frozen_cols - 1,
+                0..=vis_frozen_cols - 1,
+                0,
                 0.0,
                 scroll_y,
                 &find_set,
+                measurer,
                 &mut cmds,
             );
             cmds.push(DisplayCommand::PopClip);
         }
 
-        // 4. Frozen corner (frozen rows × frozen cols).
-        if self.frozen_rows > 0 && self.frozen_cols > 0 {
+        // 4. Frozen corner (visible frozen rows × visible frozen cols)
+        if vis_frozen_rows > 0 && vis_frozen_cols > 0 {
             let clip_x = if self.right_to_left {
                 vp.width - hdr_w - (fw as f32) * zoom
             } else {
@@ -606,11 +750,13 @@ impl GridLayout {
                 wb,
                 sheet,
                 vp,
-                0..=self.frozen_rows - 1,
-                0..=self.frozen_cols - 1,
+                0..=vis_frozen_rows - 1,
+                0..=vis_frozen_cols - 1,
+                0,
                 0.0,
                 0.0,
                 &find_set,
+                measurer,
                 &mut cmds,
             );
             cmds.push(DisplayCommand::PopClip);
@@ -629,8 +775,8 @@ impl GridLayout {
             cmds.push(DisplayCommand::PopClip);
         }
 
-        // 6. Freeze pane divider lines.
-        if self.frozen_rows > 0 {
+        // 6. Freeze pane divider lines (only if divider falls inside viewport).
+        if vis_frozen_rows > 0 && fh < grid_view_h {
             let y = hdr_h + (fh as f32) * zoom;
             let (x1, x2) = if self.right_to_left {
                 (0.0, vp.width - hdr_w)
@@ -639,7 +785,7 @@ impl GridLayout {
             };
             cmds.push(DisplayCommand::DrawFreezeDivider { x1, y1: y, x2, y2: y });
         }
-        if self.frozen_cols > 0 {
+        if vis_frozen_cols > 0 && fw < grid_view_w {
             let x = if self.right_to_left {
                 vp.width - hdr_w - (fw as f32) * zoom
             } else {
@@ -653,34 +799,34 @@ impl GridLayout {
             });
         }
 
-        // 6. Column and row headers.
+        // 7. Column and row headers (strictly bounded to visible rows/cols).
         if vp.show_headers {
-            // Scrollable column headers
-            cmds.push(DisplayCommand::PushClip(Rect::new(
-                body_clip.x,
-                0.0,
-                body_clip.w,
-                hdr_h,
-            )));
-            for c in scroll_col_start..=scroll_col_end {
-                let w = sheet.col_width_px(c) * zoom;
-                if w <= 0.0 {
-                    continue;
+            if has_scroll_cols && scroll_col_start <= scroll_col_end {
+                cmds.push(DisplayCommand::PushClip(Rect::new(
+                    body_clip.x,
+                    0.0,
+                    body_clip.w,
+                    hdr_h,
+                )));
+                for c in scroll_col_start..=scroll_col_end {
+                    let w = sheet.col_width_px(c) * zoom;
+                    if w <= 0.0 {
+                        continue;
+                    }
+                    let gx = ((self.cols.offset_of(c) - scroll_x) as f32) * zoom;
+                    let x = self.map_x(gx, w, vp);
+                    cmds.push(DisplayCommand::DrawHeaderCell {
+                        rect: Rect::new(x, 0.0, w, hdr_h),
+                        label: col_index_to_name(c),
+                        selected: vp.selection.is_some_and(|s| s.contains_col(c)),
+                        is_row_header: false,
+                    });
                 }
-                let gx = ((self.cols.offset_of(c) - scroll_x) as f32) * zoom;
-                let x = self.map_x(gx, w, vp);
-                cmds.push(DisplayCommand::DrawHeaderCell {
-                    rect: Rect::new(x, 0.0, w, hdr_h),
-                    label: col_index_to_name(c),
-                    selected: vp.selection.is_some_and(|s| s.contains_col(c)),
-                    is_row_header: false,
-                });
+                cmds.push(DisplayCommand::PopClip);
             }
-            cmds.push(DisplayCommand::PopClip);
 
-            // Frozen column headers
-            if self.frozen_cols > 0 {
-                for c in 0..self.frozen_cols {
+            if vis_frozen_cols > 0 {
+                for c in 0..vis_frozen_cols {
                     let w = sheet.col_width_px(c) * zoom;
                     if w <= 0.0 {
                         continue;
@@ -696,35 +842,36 @@ impl GridLayout {
                 }
             }
 
-            // Row headers
             let row_hdr_x = if self.right_to_left {
                 vp.width - hdr_w
             } else {
                 0.0
             };
-            cmds.push(DisplayCommand::PushClip(Rect::new(
-                row_hdr_x,
-                hdr_h + (fh as f32) * zoom,
-                hdr_w,
-                body_clip.h,
-            )));
-            for r in scroll_row_start..=scroll_row_end {
-                let h = sheet.row_height_px(r) * zoom;
-                if h <= 0.0 {
-                    continue;
+            if has_scroll_rows && scroll_row_start <= scroll_row_end {
+                cmds.push(DisplayCommand::PushClip(Rect::new(
+                    row_hdr_x,
+                    hdr_h + (fh as f32) * zoom,
+                    hdr_w,
+                    body_clip.h,
+                )));
+                for r in scroll_row_start..=scroll_row_end {
+                    let h = sheet.row_height_px(r) * zoom;
+                    if h <= 0.0 {
+                        continue;
+                    }
+                    let y = hdr_h + ((self.rows.offset_of(r) - scroll_y) as f32) * zoom;
+                    cmds.push(DisplayCommand::DrawHeaderCell {
+                        rect: Rect::new(row_hdr_x, y, hdr_w, h),
+                        label: r.saturating_add(1).to_string(),
+                        selected: vp.selection.is_some_and(|s| s.contains_row(r)),
+                        is_row_header: true,
+                    });
                 }
-                let y = hdr_h + ((self.rows.offset_of(r) - scroll_y) as f32) * zoom;
-                cmds.push(DisplayCommand::DrawHeaderCell {
-                    rect: Rect::new(row_hdr_x, y, hdr_w, h),
-                    label: (r + 1).to_string(),
-                    selected: vp.selection.is_some_and(|s| s.contains_row(r)),
-                    is_row_header: true,
-                });
+                cmds.push(DisplayCommand::PopClip);
             }
-            cmds.push(DisplayCommand::PopClip);
 
-            if self.frozen_rows > 0 {
-                for r in 0..self.frozen_rows {
+            if vis_frozen_rows > 0 {
+                for r in 0..vis_frozen_rows {
                     let h = sheet.row_height_px(r) * zoom;
                     if h <= 0.0 {
                         continue;
@@ -732,14 +879,13 @@ impl GridLayout {
                     let y = hdr_h + (self.rows.offset_of(r) as f32) * zoom;
                     cmds.push(DisplayCommand::DrawHeaderCell {
                         rect: Rect::new(row_hdr_x, y, hdr_w, h),
-                        label: (r + 1).to_string(),
+                        label: r.saturating_add(1).to_string(),
                         selected: vp.selection.is_some_and(|s| s.contains_row(r)),
                         is_row_header: true,
                     });
                 }
             }
 
-            // Corner header
             cmds.push(DisplayCommand::DrawCornerHeader {
                 rect: Rect::new(row_hdr_x, 0.0, hdr_w, hdr_h),
             });
@@ -773,9 +919,11 @@ impl GridLayout {
         vp: &Viewport,
         row_range: std::ops::RangeInclusive<u32>,
         col_range: std::ops::RangeInclusive<u32>,
+        pane_col_min: u32,
         scroll_x: f64,
         scroll_y: f64,
         find_set: &HashSet<(u32, u32)>,
+        _measurer: &dyn TextMeasurer,
         cmds: &mut Vec<DisplayCommand>,
     ) {
         let zoom = vp.zoom.clamp(0.25, 4.0);
@@ -789,26 +937,19 @@ impl GridLayout {
         let r_end = *row_range.end();
         let c_start = *col_range.start();
         let c_end = *col_range.end();
+        let pane_col_max = if pane_col_min == 0 && self.frozen_cols > 0 {
+            self.frozen_cols.saturating_sub(1)
+        } else {
+            self.cols.extent.saturating_sub(1)
+        };
 
-        // Collect merged ranges intersecting this quadrant.
-        let active_merges: Vec<MergedRange> = sheet
-            .merged_cells
-            .iter()
-            .copied()
-            .filter(|m| {
-                m.end_row >= r_start
-                    && m.start_row <= r_end
-                    && m.end_col >= c_start
-                    && m.start_col <= c_end
-            })
-            .collect();
-
-        // Gridlines first (under cell fills & borders).
+        // 1. Gridlines first (under fills & borders).
         if sheet.show_gridlines {
             let y_top = hdr_h + ((self.rows.offset_of(r_start) - scroll_y) as f32) * zoom;
-            let y_bot = hdr_h + ((self.rows.offset_of(r_end + 1) - scroll_y) as f32) * zoom;
+            let y_bot =
+                hdr_h + ((self.rows.offset_of(r_end.saturating_add(1)) - scroll_y) as f32) * zoom;
             let gx_first = ((self.cols.offset_of(c_start) - scroll_x) as f32) * zoom;
-            let gx_last = ((self.cols.offset_of(c_end + 1) - scroll_x) as f32) * zoom;
+            let gx_last = ((self.cols.offset_of(c_end.saturating_add(1)) - scroll_x) as f32) * zoom;
             let x_a = self.map_x(gx_first, 0.0, vp);
             let x_b = self.map_x(gx_last, 0.0, vp);
             let (x_min, x_max) = (x_a.min(x_b), x_a.max(x_b));
@@ -818,7 +959,8 @@ impl GridLayout {
                 if h <= 0.0 {
                     continue;
                 }
-                let y = hdr_h + ((self.rows.offset_of(r + 1) - scroll_y) as f32) * zoom;
+                let y =
+                    hdr_h + ((self.rows.offset_of(r.saturating_add(1)) - scroll_y) as f32) * zoom;
                 cmds.push(DisplayCommand::DrawGridLine {
                     x1: x_min,
                     y1: y,
@@ -831,7 +973,7 @@ impl GridLayout {
                 if w <= 0.0 {
                     continue;
                 }
-                let gx = ((self.cols.offset_of(c + 1) - scroll_x) as f32) * zoom;
+                let gx = ((self.cols.offset_of(c.saturating_add(1)) - scroll_x) as f32) * zoom;
                 let x = self.map_x(gx, 0.0, vp);
                 cmds.push(DisplayCommand::DrawGridLine {
                     x1: x,
@@ -842,8 +984,11 @@ impl GridLayout {
             }
         }
 
-        // Track emitted merged anchors so a merged cell spanning rows/cols is drawn once.
+        // 2. Collect cell fills/borders first, then text (so overflowing text paints
+        //    cleanly on top of empty neighboring cells' gridlines!).
         let mut emitted_merges: HashSet<(u32, u32)> = HashSet::new();
+        let mut text_cmds: Vec<DisplayCommand> = Vec::new();
+        let mut overlay_cmds: Vec<DisplayCommand> = Vec::new();
 
         for r in r_start..=r_end {
             let row_h = sheet.row_height_px(r) * zoom;
@@ -858,20 +1003,27 @@ impl GridLayout {
                     continue;
                 }
 
-                // Check merged cell membership.
-                let merge = active_merges.iter().copied().find(|m| m.contains(r, c));
+                let merge = self.merges.get(r, c);
                 let (anchor_r, anchor_c, rect) = if let Some(m) = merge {
                     if !emitted_merges.insert((m.start_row, m.start_col)) {
                         continue;
                     }
-                    let y0 = hdr_h + ((self.rows.offset_of(m.start_row) - scroll_y) as f32) * zoom;
-                    let y1 =
-                        hdr_h + ((self.rows.offset_of(m.end_row + 1) - scroll_y) as f32) * zoom;
+                    let y0 =
+                        hdr_h + ((self.rows.offset_of(m.start_row) - scroll_y) as f32) * zoom;
+                    let y1 = hdr_h
+                        + ((self.rows.offset_of(m.end_row.saturating_add(1)) - scroll_y) as f32)
+                            * zoom;
                     let gx0 = ((self.cols.offset_of(m.start_col) - scroll_x) as f32) * zoom;
-                    let gx1 = ((self.cols.offset_of(m.end_col + 1) - scroll_x) as f32) * zoom;
+                    let gx1 = ((self.cols.offset_of(m.end_col.saturating_add(1)) - scroll_x)
+                        as f32)
+                        * zoom;
                     let w = (gx1 - gx0).max(0.0);
                     let x = self.map_x(gx0, w, vp);
-                    (m.start_row, m.start_col, Rect::new(x, y0, w, (y1 - y0).max(0.0)))
+                    (
+                        m.start_row,
+                        m.start_col,
+                        Rect::new(x, y0, w, (y1 - y0).max(0.0)),
+                    )
                 } else {
                     let gx = ((self.cols.offset_of(c) - scroll_x) as f32) * zoom;
                     let x = self.map_x(gx, col_w, vp);
@@ -881,15 +1033,10 @@ impl GridLayout {
                 if let Some(cell) = sheet.get_cell(anchor_r, anchor_c) {
                     let style = wb.style(cell.style_id);
 
-                    // Fill background (also paints over internal gridlines for merged cells).
                     if let Some(bg) = style.fill.background {
                         cmds.push(DisplayCommand::FillRect { rect, color: bg });
-                    } else if merge.is_some() {
-                        // Opaque paper-colored fill for unstyled merged cell would hide gridlines,
-                        // handled cleanly by emitting a subtle marker or letting renderer fill.
                     }
 
-                    // Borders (mirror left/right visually in RTL sheets for logical start/end).
                     let (left_edge, right_edge) = if self.right_to_left {
                         (style.borders.right, style.borders.left)
                     } else {
@@ -914,26 +1061,55 @@ impl GridLayout {
                         rect.bottom(),
                     );
 
-                    // Formatted display text.
                     let formatted = wb.format_cell_styled(&cell.value, cell.style_id);
                     if !formatted.text.is_empty() {
+                        // Cap text length to Excel's 32,767 char limit before display list emission.
+                        let text = truncate_chars(formatted.text, MAX_CELL_TEXT_CHARS);
                         let text_is_rtl = match style.alignment.reading_order {
                             2 => true,
                             1 => false,
-                            _ => is_rtl_text(&formatted.text) || self.right_to_left,
+                            _ => is_rtl_text(&text) || self.right_to_left,
                         };
                         let h_align = resolve_h_align(
                             style.alignment.horizontal,
                             &cell.value,
                             self.right_to_left,
+                            style.alignment.reading_order,
                             text_is_rtl,
                         );
                         let text_color = formatted.color.or(style.font.color);
-                        cmds.push(DisplayCommand::DrawText {
+                        let runs = match &cell.value {
+                            CellValue::RichText(r_arc) => Some(r_arc.clone()),
+                            _ => None,
+                        };
+
+                        // Compute overflow clip rect into empty neighboring cells when
+                        // unwrapped, unrotated, and non-merged.
+                        let clip_rect = if !style.alignment.wrap_text
+                            && style.alignment.text_rotation == 0
+                            && merge.is_none()
+                        {
+                            self.compute_overflow_clip_rect(
+                                sheet,
+                                anchor_r,
+                                anchor_c,
+                                rect,
+                                h_align,
+                                pane_col_min,
+                                pane_col_max,
+                                zoom,
+                            )
+                        } else {
+                            rect
+                        };
+
+                        text_cmds.push(DisplayCommand::DrawText {
                             rect,
-                            text: formatted.text,
+                            clip_rect,
+                            text,
+                            runs,
                             style: TextStyleSpec {
-                                font_family: style.font.family.clone(),
+                                font_family: style.font.family.to_string(),
                                 font_size_pt: style.font.size_pt * zoom,
                                 bold: style.font.bold,
                                 italic: style.font.italic,
@@ -951,19 +1127,17 @@ impl GridLayout {
                     }
                 }
 
-                // Find match highlight
                 if find_set.contains(&(anchor_r, anchor_c)) {
                     let is_current = vp.current_find_match == Some((anchor_r, anchor_c));
-                    cmds.push(DisplayCommand::DrawFindHighlight { rect, is_current });
+                    overlay_cmds.push(DisplayCommand::DrawFindHighlight { rect, is_current });
                 }
 
-                // Selection overlay
                 if let Some(sel) = vp.selection {
                     if sel.contains_cell(anchor_r, anchor_c) {
-                        cmds.push(DisplayCommand::DrawSelectionFill { rect });
+                        overlay_cmds.push(DisplayCommand::DrawSelectionFill { rect });
                     }
                     if sel.focus_row == anchor_r && sel.focus_col == anchor_c {
-                        cmds.push(DisplayCommand::DrawSelectionBorder {
+                        overlay_cmds.push(DisplayCommand::DrawSelectionBorder {
                             rect,
                             is_active: true,
                         });
@@ -971,6 +1145,102 @@ impl GridLayout {
                 }
             }
         }
+
+        cmds.extend(text_cmds);
+        cmds.extend(overlay_cmds);
+    }
+
+    /// Expands a cell's horizontal text clip rect into adjacent empty, unmerged
+    /// cells (up to 16 columns) within the same freeze-pane strip.
+    #[allow(clippy::too_many_arguments)]
+    fn compute_overflow_clip_rect(
+        &self,
+        sheet: &Sheet,
+        row: u32,
+        col: u32,
+        cell_rect: Rect,
+        h_align: HorizontalAlign,
+        pane_col_min: u32,
+        pane_col_max: u32,
+        zoom: f32,
+    ) -> Rect {
+        let is_empty_neighbor = |c: u32| -> bool {
+            if self.merges.get(row, c).is_some() {
+                return false;
+            }
+            sheet
+                .get_cell(row, c)
+                .map(|cell| cell.value.is_empty())
+                .unwrap_or(true)
+        };
+
+        // Visual direction helpers:
+        // In LTR, visual right = col + 1, visual left = col - 1.
+        // In RTL, visual right = col - 1, visual left = col + 1.
+        let step_visual_right = |c: u32| -> Option<u32> {
+            if self.right_to_left {
+                if c > pane_col_min {
+                    Some(c - 1)
+                } else {
+                    None
+                }
+            } else if c < pane_col_max {
+                Some(c + 1)
+            } else {
+                None
+            }
+        };
+        let step_visual_left = |c: u32| -> Option<u32> {
+            if self.right_to_left {
+                if c < pane_col_max {
+                    Some(c + 1)
+                } else {
+                    None
+                }
+            } else if c > pane_col_min {
+                Some(c - 1)
+            } else {
+                None
+            }
+        };
+
+        let mut x0 = cell_rect.x;
+        let mut x1 = cell_rect.right();
+
+        let expand_right = matches!(
+            h_align,
+            HorizontalAlign::Left | HorizontalAlign::Center | HorizontalAlign::General
+        );
+        let expand_left = matches!(h_align, HorizontalAlign::Right | HorizontalAlign::Center);
+
+        if expand_right {
+            let mut cur = col;
+            for _ in 0..16 {
+                let Some(next) = step_visual_right(cur) else {
+                    break;
+                };
+                if !is_empty_neighbor(next) {
+                    break;
+                }
+                x1 += sheet.col_width_px(next) * zoom;
+                cur = next;
+            }
+        }
+        if expand_left {
+            let mut cur = col;
+            for _ in 0..16 {
+                let Some(prev) = step_visual_left(cur) else {
+                    break;
+                };
+                if !is_empty_neighbor(prev) {
+                    break;
+                }
+                x0 -= sheet.col_width_px(prev) * zoom;
+                cur = prev;
+            }
+        }
+
+        Rect::new(x0, cell_rect.y, (x1 - x0).max(cell_rect.w), cell_rect.h)
     }
 
     fn emit_drawings(
@@ -992,12 +1262,14 @@ impl GridLayout {
         let anchor_to_rect = |a: &crate::model::DrawingAnchor| -> Rect {
             let y0 = hdr_h + ((self.rows.offset_of(a.from_row) - scroll_y) as f32) * zoom;
             let h = a.height_px.map(|px| px * zoom).unwrap_or_else(|| {
-                let y1 = hdr_h + ((self.rows.offset_of(a.to_row + 1) - scroll_y) as f32) * zoom;
+                let y1 = hdr_h
+                    + ((self.rows.offset_of(a.to_row.saturating_add(1)) - scroll_y) as f32) * zoom;
                 (y1 - y0).max(64.0 * zoom)
             });
             let gx0 = ((self.cols.offset_of(a.from_col) - scroll_x) as f32) * zoom;
             let w = a.width_px.map(|px| px * zoom).unwrap_or_else(|| {
-                let gx1 = ((self.cols.offset_of(a.to_col + 1) - scroll_x) as f32) * zoom;
+                let gx1 = ((self.cols.offset_of(a.to_col.saturating_add(1)) - scroll_x) as f32)
+                    * zoom;
                 (gx1 - gx0).max(120.0 * zoom)
             });
             let x = self.map_x(gx0, w, vp);
@@ -1023,6 +1295,16 @@ impl GridLayout {
                 });
             }
         }
+    }
+}
+
+fn truncate_chars(s: String, max_chars: usize) -> String {
+    if s.len() <= max_chars {
+        return s;
+    }
+    match s.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => s[..byte_idx].to_string(),
+        None => s,
     }
 }
 
@@ -1053,6 +1335,7 @@ fn resolve_h_align(
     explicit: HorizontalAlign,
     value: &CellValue,
     sheet_rtl: bool,
+    reading_order: u8,
     text_is_rtl: bool,
 ) -> HorizontalAlign {
     if explicit != HorizontalAlign::General {
@@ -1060,7 +1343,7 @@ fn resolve_h_align(
     }
     match value {
         CellValue::Number(_) => {
-            if sheet_rtl {
+            if sheet_rtl && reading_order != 1 {
                 HorizontalAlign::Left
             } else {
                 HorizontalAlign::Right
@@ -1068,10 +1351,18 @@ fn resolve_h_align(
         }
         CellValue::Bool(_) | CellValue::Error(_) => HorizontalAlign::Center,
         _ => {
-            if text_is_rtl || sheet_rtl {
-                HorizontalAlign::Right
-            } else {
-                HorizontalAlign::Left
+            // Respect explicit reading_order: 1 = LTR (Left), 2 = RTL (Right),
+            // even on an RTL or LTR sheet.
+            match reading_order {
+                1 => HorizontalAlign::Left,
+                2 => HorizontalAlign::Right,
+                _ => {
+                    if text_is_rtl || sheet_rtl {
+                        HorizontalAlign::Right
+                    } else {
+                        HorizontalAlign::Left
+                    }
+                }
             }
         }
     }

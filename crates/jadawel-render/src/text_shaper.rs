@@ -1,69 +1,165 @@
-use std::borrow::Cow;
-use std::sync::Mutex;
+//! Pure-Rust Arabic + Latin text shaper and glyph outline rasterizer backed by
+//! `nosos-text` (`rustybuzz` + `unicode-bidi` + `ttf-parser`) and `tiny-skia`.
 
-use cosmic_text::{
-    Align, Attrs, Buffer, Color as CosmicColor, Family, FontSystem, Metrics, Shaping, Style,
-    SwashCache, Weight, Wrap,
+use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex};
+
+use nosos_text::ttf_parser::{GlyphId, OutlineBuilder};
+use nosos_text::{Font, Line, Limits, Options, Span, Style};
+use tiny_skia::{
+    Color as SkiaColor, FillRule, FilterQuality, Paint, PathBuilder, Pixmap, PixmapPaint,
+    Rect as SkiaRect, Transform,
 };
-use tiny_skia::{Pixmap, PixmapPaint, Transform};
 
 use jadawel_core::layout::Rect;
-use jadawel_core::model::{Color, HorizontalAlign, VerticalAlign};
+use jadawel_core::model::{Color, HorizontalAlign, RichTextRun, VerticalAlign, MAX_CELL_TEXT_CHARS};
 use jadawel_core::text::{TextMeasurer, TextMetrics, TextStyleSpec};
 
-const CARLITO_REGULAR: &[u8] = include_bytes!("../assets/fonts/Carlito-Regular.ttf");
-const CARLITO_BOLD: &[u8] = include_bytes!("../assets/fonts/Carlito-Bold.ttf");
-const CARLITO_ITALIC: &[u8] = include_bytes!("../assets/fonts/Carlito-Italic.ttf");
-const CARLITO_BOLD_ITALIC: &[u8] = include_bytes!("../assets/fonts/Carlito-BoldItalic.ttf");
-const NOTO_NASKH_ARABIC: &[u8] = include_bytes!("../assets/fonts/NotoNaskhArabic.ttf");
+const MAX_SHAPED_CACHE_ENTRIES: usize = 2048;
+/// Matches `nosos-text`'s default byte budget (32 KiB) while also capping Excel's 32,767 char limit.
+const MAX_SHAPE_BYTES: usize = 32_767;
 
-/// Pure-Rust Arabic + Latin text shaper and glyph rasterizer backed by
-/// `cosmic-text` (`harfrust` + `unicode-bidi` + `swash`) using bundled OFL
-/// fonts for bit-for-bit deterministic rendering across platforms.
-pub struct CosmicShaper {
-    inner: Mutex<ShaperInner>,
+struct SkiaOutline(PathBuilder);
+
+impl OutlineBuilder for SkiaOutline {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.0.move_to(x, y);
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.0.line_to(x, y);
+    }
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        self.0.quad_to(x1, y1, x, y);
+    }
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        self.0.cubic_to(x1, y1, x2, y2, x, y);
+    }
+    fn close(&mut self) {
+        self.0.close();
+    }
 }
 
-struct ShaperInner {
-    font_system: FontSystem,
-    swash_cache: SwashCache,
+#[derive(Clone, Copy)]
+struct RunVisual {
+    color: Color,
+    underline: bool,
+    strikethrough: bool,
 }
 
-impl Default for CosmicShaper {
+/// Pure-Rust text shaper backed by `nosos-text` with bounded shaped-run caching.
+pub struct NososShaper {
+    cache: Mutex<HashMap<u64, Arc<Vec<Line>>>>,
+}
+
+impl Default for NososShaper {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl CosmicShaper {
+impl NososShaper {
     pub fn new() -> Self {
-        let mut db = cosmic_text::fontdb::Database::new();
-        db.load_font_data(CARLITO_REGULAR.to_vec());
-        db.load_font_data(CARLITO_BOLD.to_vec());
-        db.load_font_data(CARLITO_ITALIC.to_vec());
-        db.load_font_data(CARLITO_BOLD_ITALIC.to_vec());
-        db.load_font_data(NOTO_NASKH_ARABIC.to_vec());
-        db.set_sans_serif_family("Carlito");
-        db.set_serif_family("Noto Naskh Arabic");
-
-        let font_system = FontSystem::new_with_locale_and_db("en-US".to_string(), db);
-        let swash_cache = SwashCache::new();
         Self {
-            inner: Mutex::new(ShaperInner {
-                font_system,
-                swash_cache,
-            }),
+            cache: Mutex::new(HashMap::with_capacity(256)),
         }
     }
 
-    /// Rasterizes shaped text directly into `pixmap` within `rect` clipped by `clip`.
+    fn resolve_font(family: &str, bold: bool, italic: bool) -> Font {
+        let fam = family.trim();
+        let canonical = match fam.to_ascii_lowercase().as_str() {
+            "" | "calibri" | "carlito" | "sans-serif" => "Carlito",
+            "cambria" | "caladea" => "Cambria",
+            "arial" | "helvetica" | "liberation sans" => "Arial",
+            "times" | "times new roman" | "serif" | "liberation serif" => "Times",
+            "courier" | "courier new" | "consolas" | "monospace" | "liberation mono" => {
+                "Courier New"
+            }
+            "noto naskh arabic" | "arabic" | "tahoma" | "simplified arabic" => "Noto Naskh Arabic",
+            _ => fam,
+        };
+        Font::resolve(canonical, bold, italic)
+    }
+
+    /// Truncates `text` safely on UTF-8 character boundaries to at most `max_chars` characters
+    /// and `MAX_SHAPE_BYTES` bytes.
+    fn truncate_str(text: &str, max_chars: usize) -> &str {
+        let cap_chars = max_chars.min(MAX_CELL_TEXT_CHARS);
+        if text.len() <= MAX_SHAPE_BYTES && text.len() <= cap_chars {
+            return text;
+        }
+        let mut end = 0usize;
+        let mut count = 0usize;
+        for (idx, ch) in text.char_indices() {
+            let next_end = idx + ch.len_utf8();
+            if count >= cap_chars || next_end > MAX_SHAPE_BYTES {
+                break;
+            }
+            end = next_end;
+            count += 1;
+        }
+        &text[..end]
+    }
+
+    fn shape_cached(
+        &self,
+        text: &str,
+        spans: &[Span],
+        options: Options,
+        single_line: bool,
+    ) -> Arc<Vec<Line>> {
+        let mut hasher = DefaultHasher::new();
+        text.hash(&mut hasher);
+        single_line.hash(&mut hasher);
+        options.width.to_bits().hash(&mut hasher);
+        options.rtl.hash(&mut hasher);
+        options.max_lines.hash(&mut hasher);
+        for s in spans {
+            s.range.start.hash(&mut hasher);
+            s.range.end.hash(&mut hasher);
+            format!("{:?}", s.style.font).hash(&mut hasher);
+            s.style.size.to_bits().hash(&mut hasher);
+            s.style.rtl.hash(&mut hasher);
+        }
+        let key = hasher.finish();
+
+        if let Ok(guard) = self.cache.lock() {
+            if let Some(hit) = guard.get(&key) {
+                return Arc::clone(hit);
+            }
+        }
+
+        let lines = if single_line && !text.contains('\n') {
+            nosos_text::measure(text, spans, options)
+                .map(|line| vec![line])
+                .unwrap_or_default()
+        } else {
+            nosos_text::layout(text, spans, options).unwrap_or_default()
+        };
+        let arc = Arc::new(lines);
+
+        if let Ok(mut guard) = self.cache.lock() {
+            if guard.len() >= MAX_SHAPED_CACHE_ENTRIES {
+                guard.clear();
+            }
+            guard.insert(key, Arc::clone(&arc));
+        }
+        arc
+    }
+
+    /// Rasterizes shaped text outlines directly into `pixmap` within `rect`, clipped to
+    /// the intersection of `cell_clip` (which may widen into empty neighbors for overflow)
+    /// and `pane_clip` (the active viewport/pane clip).
     #[allow(clippy::too_many_arguments)]
     pub fn draw_text(
         &self,
         pixmap: &mut Pixmap,
         rect: Rect,
-        clip: Rect,
+        cell_clip: Rect,
+        pane_clip: Rect,
         text: &str,
+        runs: Option<&[RichTextRun]>,
         style: &TextStyleSpec,
         color: Color,
         h_align: HorizontalAlign,
@@ -78,344 +174,468 @@ impl CosmicShaper {
             return;
         }
 
-        let mut guard = self.inner.lock().expect("shaper mutex poisoned");
-        let ShaperInner {
-            font_system,
-            swash_cache,
-        } = &mut *guard;
+        // Compute effective clip rect in physical pixels.
+        let eff_x0 = (cell_clip.x.max(pane_clip.x) * scale).max(0.0);
+        let eff_y0 = (cell_clip.y.max(pane_clip.y) * scale).max(0.0);
+        let eff_x1 = (cell_clip.right().min(pane_clip.right()) * scale).min(pixmap.width() as f32);
+        let eff_y1 =
+            (cell_clip.bottom().min(pane_clip.bottom()) * scale).min(pixmap.height() as f32);
+        if eff_x1 <= eff_x0 || eff_y1 <= eff_y0 {
+            return;
+        }
+        let eff_clip = Rect::new(eff_x0, eff_y0, eff_x1 - eff_x0, eff_y1 - eff_y0);
 
-        let font_px = (style.font_size_pt * (96.0 / 72.0) * scale).clamp(6.0, 240.0);
-        let line_h = (font_px * 1.32).ceil();
+        let font_px = (style.font_size_pt * (96.0 / 72.0) * scale).clamp(4.0, 240.0);
         let pad_x = 5.0 * scale;
         let pad_y = 2.0 * scale;
-
         let inner_w = (rect.w * scale - 2.0 * pad_x).max(1.0);
+        let est_line_h = (font_px * 1.32).max(1.0);
 
-        let mut buffer = Buffer::new(font_system, Metrics::new(font_px, line_h));
-        buffer.set_wrap(if wrap { Wrap::WordOrGlyph } else { Wrap::None });
-        buffer.set_size(
-            if wrap { Some(inner_w) } else { None },
-            None,
-        );
-
-        let family = if jadawel_core::text::is_rtl_text(text) {
-            Family::Serif
+        // Truncate huge cells to the visible width & Excel's 32,767-char cap BEFORE shaping.
+        let max_lines = if wrap {
+            ((eff_clip.h / est_line_h).ceil() as usize + 3).clamp(1, 256)
         } else {
-            Family::SansSerif
+            ((eff_clip.h / est_line_h).ceil() as usize + 2).clamp(1, 64)
+        };
+        let char_budget = if wrap {
+            let chars_per_line = (inner_w / (font_px * 0.25)).ceil() as usize + 32;
+            (max_lines.saturating_mul(chars_per_line)).clamp(256, MAX_CELL_TEXT_CHARS)
+        } else {
+            let clip_w = if rotation_deg != 0 && rotation_deg != 255 {
+                eff_clip.w.hypot(eff_clip.h)
+            } else {
+                eff_clip.w
+            };
+            ((clip_w / (font_px * 0.25)).ceil() as usize + 64).clamp(128, 4_096)
         };
 
-        let mut attrs = Attrs::new()
-            .family(family)
-            .weight(if style.bold { Weight::BOLD } else { Weight::NORMAL })
-            .style(if style.italic {
-                Style::Italic
-            } else {
-                Style::Normal
-            });
-        attrs = attrs.color(CosmicColor::rgba(color.r, color.g, color.b, color.a));
+        // Build source string + nosos-text spans + per-span visuals (supporting rich-text runs).
+        let mut owned_buf = String::new();
+        let mut spans: Vec<Span> = Vec::new();
+        let mut visuals: Vec<RunVisual> = Vec::new();
 
-        // Always anchor layout runs at x=0 inside cosmic-text (while preserving full
-        // BiDi & Arabic RTL shaping), then position each run using `h_align` below.
-        let shaped_text = prepare_bidi_text(text);
-        buffer.set_text(&shaped_text, &attrs, Shaping::Advanced, Some(Align::Left));
-        buffer.shape_until_scroll(font_system, false);
-
-        // Compute content bounding box from shaped layout runs.
-        let mut content_w: f32 = 0.0;
-        let mut line_count: usize = 0;
-        for run in buffer.layout_runs() {
-            content_w = content_w.max(run.line_w);
-            line_count += 1;
-        }
-        let content_h = (line_count.max(1) as f32) * line_h;
-
-        // Handle rotated text via a compact scratch pixmap.
-        if rotation_deg != 0 && rotation_deg != 255 {
-            let sw = (content_w.ceil() as u32).clamp(4, 1024);
-            let sh = (content_h.ceil() as u32).clamp(4, 1024);
-            if let Some(mut scratch) = Pixmap::new(sw, sh) {
-                blit_buffer_runs(
-                    &buffer,
-                    font_system,
-                    swash_cache,
-                    &mut scratch,
-                    0.0,
-                    0.0,
-                    Rect::new(0.0, 0.0, sw as f32, sh as f32),
-                    color,
-                );
-                let cx = (rect.x + rect.w * 0.5) * scale;
-                let cy = (rect.y + rect.h * 0.5) * scale;
-                let tf = Transform::from_translate(cx - sw as f32 * 0.5, cy - sh as f32 * 0.5)
-                    .post_rotate_at(-(rotation_deg as f32), cx, cy);
-                let paint = PixmapPaint::default();
-                pixmap.draw_pixmap(0, 0, scratch.as_ref(), &paint, tf, None);
+        let shaped_slice: &str = if let Some(rich) = runs.filter(|r| !r.is_empty()) {
+            let mut chars_used = 0usize;
+            for run in rich {
+                if chars_used >= char_budget || owned_buf.len() >= MAX_SHAPE_BYTES {
+                    break;
+                }
+                let rem_bytes = MAX_SHAPE_BYTES - owned_buf.len();
+                let mut take = 0usize;
+                for (i, ch) in run.text.char_indices() {
+                    let next = i + ch.len_utf8();
+                    if chars_used >= char_budget || next > rem_bytes {
+                        break;
+                    }
+                    take = next;
+                    chars_used += 1;
+                }
+                if take == 0 {
+                    continue;
+                }
+                let start = owned_buf.len();
+                owned_buf.push_str(&run.text[..take]);
+                let end = owned_buf.len();
+                let (rfam, rsize, rbold, ritalic, rcolor, runder, rstrike) = match &run.font {
+                    Some(f) => (
+                        if f.family.is_empty() {
+                            style.font_family.as_str()
+                        } else {
+                            f.family.as_ref()
+                        },
+                        (f.size_pt * (96.0 / 72.0) * scale).clamp(4.0, 240.0),
+                        f.bold,
+                        f.italic,
+                        f.color.unwrap_or(color),
+                        f.underline || underline,
+                        f.strikethrough || strikethrough,
+                    ),
+                    None => (
+                        style.font_family.as_str(),
+                        font_px,
+                        style.bold,
+                        style.italic,
+                        color,
+                        underline,
+                        strikethrough,
+                    ),
+                };
+                spans.push(Span {
+                    range: start..end,
+                    style: Style {
+                        font: Self::resolve_font(rfam, rbold, ritalic),
+                        size: rsize,
+                        rtl: false,
+                        object_width: 0.0,
+                    },
+                });
+                visuals.push(RunVisual {
+                    color: rcolor,
+                    underline: runder,
+                    strikethrough: rstrike,
+                });
             }
+            &owned_buf
+        } else {
+            let truncated = Self::truncate_str(text, char_budget);
+            spans.push(Span {
+                range: 0..truncated.len(),
+                style: Style {
+                    font: Self::resolve_font(&style.font_family, style.bold, style.italic),
+                    size: font_px,
+                    rtl: false,
+                    object_width: 0.0,
+                },
+            });
+            visuals.push(RunVisual {
+                color,
+                underline,
+                strikethrough,
+            });
+            truncated
+        };
+
+        if shaped_slice.is_empty() {
             return;
         }
 
-        let origin_x = match h_align {
-            HorizontalAlign::Center => rect.x * scale + pad_x + (inner_w - content_w) * 0.5,
-            HorizontalAlign::Right => rect.x * scale + pad_x + (inner_w - content_w),
-            _ => rect.x * scale + pad_x,
+        let options = Options {
+            width: if wrap { inner_w } else { 1_000_000.0 },
+            rtl: Some(style.rtl),
+            max_lines,
+            ellipsis: false,
+            limits: Limits {
+                bytes: 32_768,
+                spans: 4096,
+                grapheme: 256,
+            },
+            ..Options::default()
         };
+
+        let lines = self.shape_cached(shaped_slice, &spans, options, !wrap);
+        if lines.is_empty() {
+            return;
+        }
+
+        let line_heights: Vec<f32> = lines
+            .iter()
+            .map(|l| {
+                let h = l.metrics.ascent + l.metrics.descent + l.metrics.line_gap.max(0.0);
+                h.max(est_line_h)
+            })
+            .collect();
+        let content_h: f32 = line_heights.iter().sum();
+        let content_w: f32 = lines.iter().fold(0.0f32, |acc, l| acc.max(l.width));
+
+        // Handle rotated text with strict clipping to `eff_clip`.
+        if rotation_deg != 0 && rotation_deg != 255 {
+            self.draw_rotated(
+                pixmap,
+                rect,
+                eff_clip,
+                &lines,
+                &line_heights,
+                &visuals,
+                content_w,
+                content_h,
+                color,
+                rotation_deg,
+                scale,
+            );
+            return;
+        }
+
         let origin_y = match v_align {
             VerticalAlign::Top => rect.y * scale + pad_y,
             VerticalAlign::Center => rect.y * scale + (rect.h * scale - content_h) * 0.5,
             VerticalAlign::Bottom => rect.y * scale + rect.h * scale - pad_y - content_h,
         };
 
-        // Intersect cell rect with active clip rect (in physical pixel coordinates).
-        let cell_px = Rect::new(
-            rect.x * scale,
-            rect.y * scale,
-            rect.w * scale,
-            rect.h * scale,
-        );
-        let clip_px = Rect::new(
-            clip.x * scale,
-            clip.y * scale,
-            clip.w * scale,
-            clip.h * scale,
-        );
-        let eff_x0 = cell_px.x.max(clip_px.x).max(0.0);
-        let eff_y0 = cell_px.y.max(clip_px.y).max(0.0);
-        let eff_x1 = cell_px.right().min(clip_px.right()).min(pixmap.width() as f32);
-        let eff_y1 = cell_px.bottom().min(clip_px.bottom()).min(pixmap.height() as f32);
-        if eff_x1 <= eff_x0 || eff_y1 <= eff_y0 {
-            return;
-        }
-        let eff_clip = Rect::new(eff_x0, eff_y0, eff_x1 - eff_x0, eff_y1 - eff_y0);
-
-        // Per-line horizontal alignment so multi-line right/center wrapped text aligns cleanly.
-        for run in buffer.layout_runs() {
-            let line_ox = match h_align {
-                HorizontalAlign::Center => rect.x * scale + pad_x + (inner_w - run.line_w) * 0.5,
-                HorizontalAlign::Right => rect.x * scale + pad_x + (inner_w - run.line_w),
+        // Check whether all lines fit cleanly inside `eff_clip` without per-pixel clipping.
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut line_origins: Vec<(f32, f32)> = Vec::with_capacity(lines.len());
+        let mut cur_y = origin_y;
+        for (line, &lh) in lines.iter().zip(&line_heights) {
+            let ox = match h_align {
+                HorizontalAlign::Center => rect.x * scale + pad_x + (inner_w - line.width) * 0.5,
+                HorizontalAlign::Right => rect.x * scale + pad_x + (inner_w - line.width),
                 _ => rect.x * scale + pad_x,
             };
-            let _ = origin_x;
-            for glyph in run.glyphs {
-                let physical = glyph.physical((line_ox, origin_y + run.line_y), 1.0);
-                if let Some(image) = swash_cache.get_image(font_system, physical.cache_key) {
-                    blit_glyph(
-                        pixmap,
-                        physical.x + image.placement.left,
-                        physical.y - image.placement.top,
-                        image.placement.width,
-                        image.placement.height,
-                        &image.data,
-                        image.content,
-                        color,
-                        eff_clip,
-                    );
-                }
-            }
-            if underline {
-                let uy = (origin_y + run.line_y + font_px * 0.14).round() as i32;
-                draw_hline_clipped(
-                    pixmap,
-                    line_ox.round() as i32,
-                    (line_ox + run.line_w).round() as i32,
-                    uy,
+            min_x = min_x.min(ox - 2.0);
+            max_x = max_x.max(ox + line.width + 2.0);
+            let baseline_y = cur_y + line.metrics.ascent.max(font_px * 0.8);
+            line_origins.push((ox, baseline_y));
+            cur_y += lh;
+        }
+
+        let needs_clip = min_x < eff_clip.x
+            || max_x > eff_clip.right()
+            || origin_y < eff_clip.y
+            || (origin_y + content_h) > eff_clip.bottom();
+
+        if !needs_clip {
+            render_lines_direct(
+                pixmap,
+                &lines,
+                &line_origins,
+                &visuals,
+                color,
+                0.0,
+                0.0,
+                eff_clip,
+            );
+        } else {
+            // Render into a tiny cell-sized scratch pixmap positioned at `eff_clip`'s integer origin.
+            let bx = eff_clip.x.floor();
+            let by = eff_clip.y.floor();
+            let sw = ((eff_clip.right().ceil() - bx) as u32).clamp(1, 4096);
+            let sh = ((eff_clip.bottom().ceil() - by) as u32).clamp(1, 4096);
+            if let Some(mut scratch) = Pixmap::new(sw, sh) {
+                render_lines_direct(
+                    &mut scratch,
+                    &lines,
+                    &line_origins,
+                    &visuals,
                     color,
+                    -bx,
+                    -by,
                     eff_clip,
                 );
-            }
-            if strikethrough {
-                let sy = (origin_y + run.line_y - font_px * 0.30).round() as i32;
-                draw_hline_clipped(
-                    pixmap,
-                    line_ox.round() as i32,
-                    (line_ox + run.line_w).round() as i32,
-                    sy,
-                    color,
-                    eff_clip,
+                pixmap.draw_pixmap(
+                    bx as i32,
+                    by as i32,
+                    scratch.as_ref(),
+                    &PixmapPaint::default(),
+                    Transform::identity(),
+                    None,
                 );
             }
         }
     }
-}
 
-#[allow(clippy::too_many_arguments)]
-fn blit_buffer_runs(
-    buffer: &Buffer,
-    font_system: &mut FontSystem,
-    swash_cache: &mut SwashCache,
-    pixmap: &mut Pixmap,
-    ox: f32,
-    oy: f32,
-    clip: Rect,
-    color: Color,
-) {
-    for run in buffer.layout_runs() {
-        for glyph in run.glyphs {
-            let physical = glyph.physical((ox, oy + run.line_y), 1.0);
-            if let Some(image) = swash_cache.get_image(font_system, physical.cache_key) {
-                blit_glyph(
-                    pixmap,
-                    physical.x + image.placement.left,
-                    physical.y - image.placement.top,
-                    image.placement.width,
-                    image.placement.height,
-                    &image.data,
-                    image.content,
-                    color,
-                    clip,
-                );
-            }
+    #[allow(clippy::too_many_arguments)]
+    fn draw_rotated(
+        &self,
+        pixmap: &mut Pixmap,
+        rect: Rect,
+        eff_clip: Rect,
+        lines: &[Line],
+        line_heights: &[f32],
+        visuals: &[RunVisual],
+        content_w: f32,
+        content_h: f32,
+        default_color: Color,
+        rotation_deg: i16,
+        scale: f32,
+    ) {
+        let pad = 4.0;
+        let tw = (content_w.ceil() as u32 + 8).clamp(4, 1024);
+        let th = (content_h.ceil() as u32 + 8).clamp(4, 1024);
+        let Some(mut text_pm) = Pixmap::new(tw, th) else {
+            return;
+        };
+        let mut cur_y = pad;
+        let mut origins = Vec::with_capacity(lines.len());
+        for (line, &lh) in lines.iter().zip(line_heights) {
+            let baseline_y = cur_y + line.metrics.ascent.max(lh * 0.72);
+            origins.push((pad, baseline_y));
+            cur_y += lh;
         }
-    }
-}
+        let text_clip = Rect::new(0.0, 0.0, tw as f32, th as f32);
+        render_lines_direct(
+            &mut text_pm,
+            lines,
+            &origins,
+            visuals,
+            default_color,
+            0.0,
+            0.0,
+            text_clip,
+        );
 
-#[allow(clippy::too_many_arguments)]
-fn blit_glyph(
-    pixmap: &mut Pixmap,
-    gx: i32,
-    gy: i32,
-    gw: u32,
-    gh: u32,
-    data: &[u8],
-    content: cosmic_text::SwashContent,
-    color: Color,
-    clip: Rect,
-) {
-    let pw = pixmap.width() as i32;
-    let ph = pixmap.height() as i32;
-    let cx0 = clip.x.floor() as i32;
-    let cy0 = clip.y.floor() as i32;
-    let cx1 = clip.right().ceil() as i32;
-    let cy1 = clip.bottom().ceil() as i32;
-    let pixels = pixmap.data_mut();
+        // Blit rotated text into a cell-sized clipped scratch pixmap, then into `pixmap`.
+        let bx = eff_clip.x.floor();
+        let by = eff_clip.y.floor();
+        let cw = ((eff_clip.right().ceil() - bx) as u32).clamp(1, 2048);
+        let ch = ((eff_clip.bottom().ceil() - by) as u32).clamp(1, 2048);
+        let Some(mut clip_pm) = Pixmap::new(cw, ch) else {
+            return;
+        };
 
-    for row in 0..gh as i32 {
-        let py = gy + row;
-        if py < cy0 || py >= cy1 || py < 0 || py >= ph {
-            continue;
-        }
-        for col in 0..gw as i32 {
-            let px = gx + col;
-            if px < cx0 || px >= cx1 || px < 0 || px >= pw {
-                continue;
-            }
-            let (sr, sg, sb, sa) = match content {
-                cosmic_text::SwashContent::Mask => {
-                    let cov = data[(row as u32 * gw + col as u32) as usize];
-                    if cov == 0 {
-                        continue;
-                    }
-                    let a = ((cov as u32 * color.a as u32 + 127) / 255) as u8;
-                    (color.r, color.g, color.b, a)
-                }
-                cosmic_text::SwashContent::Color => {
-                    let idx = ((row as u32 * gw + col as u32) * 4) as usize;
-                    if idx + 3 >= data.len() {
-                        continue;
-                    }
-                    (data[idx], data[idx + 1], data[idx + 2], data[idx + 3])
-                }
-                cosmic_text::SwashContent::SubpixelMask => {
-                    let idx = ((row as u32 * gw + col as u32) * 3) as usize;
-                    if idx + 2 >= data.len() {
-                        continue;
-                    }
-                    let cov = ((data[idx] as u32 + data[idx + 1] as u32 + data[idx + 2] as u32) / 3)
-                        as u8;
-                    if cov == 0 {
-                        continue;
-                    }
-                    let a = ((cov as u32 * color.a as u32 + 127) / 255) as u8;
-                    (color.r, color.g, color.b, a)
-                }
-            };
-            if sa == 0 {
-                continue;
-            }
-            blend_premul_pixel(pixels, (py * pw + px) as usize * 4, sr, sg, sb, sa);
-        }
-    }
-}
-
-fn draw_hline_clipped(pixmap: &mut Pixmap, x0: i32, x1: i32, y: i32, color: Color, clip: Rect) {
-    let pw = pixmap.width() as i32;
-    let ph = pixmap.height() as i32;
-    if y < clip.y.floor() as i32 || y >= clip.bottom().ceil() as i32 || y < 0 || y >= ph {
-        return;
-    }
-    let sx = x0.max(clip.x.floor() as i32).max(0);
-    let ex = x1.min(clip.right().ceil() as i32).min(pw);
-    let pixels = pixmap.data_mut();
-    for x in sx..ex {
-        blend_premul_pixel(
-            pixels,
-            (y * pw + x) as usize * 4,
-            color.r,
-            color.g,
-            color.b,
-            color.a,
+        let cx = (rect.x + rect.w * 0.5) * scale - bx;
+        let cy = (rect.y + rect.h * 0.5) * scale - by;
+        let tf = Transform::from_translate(cx - tw as f32 * 0.5, cy - th as f32 * 0.5)
+            .post_rotate_at(-(rotation_deg as f32), cx, cy);
+        let paint = PixmapPaint {
+            quality: FilterQuality::Bilinear,
+            ..Default::default()
+        };
+        clip_pm.draw_pixmap(0, 0, text_pm.as_ref(), &paint, tf, None);
+        pixmap.draw_pixmap(
+            bx as i32,
+            by as i32,
+            clip_pm.as_ref(),
+            &PixmapPaint::default(),
+            Transform::identity(),
+            None,
         );
     }
 }
 
-#[inline]
-fn blend_premul_pixel(buf: &mut [u8], idx: usize, sr: u8, sg: u8, sb: u8, sa: u8) {
-    let a = sa as u32;
-    let inv = 255 - a;
-    // tiny-skia stores premultiplied RGBA8888.
-    let src_r = (sr as u32 * a + 127) / 255;
-    let src_g = (sg as u32 * a + 127) / 255;
-    let src_b = (sb as u32 * a + 127) / 255;
+#[allow(clippy::too_many_arguments)]
+fn render_lines_direct(
+    pixmap: &mut Pixmap,
+    lines: &[Line],
+    origins: &[(f32, f32)],
+    visuals: &[RunVisual],
+    default_color: Color,
+    dx: f32,
+    dy: f32,
+    eff_clip: Rect,
+) {
+    let mut paint = Paint::default();
+    paint.anti_alias = true;
 
-    let dr = buf[idx] as u32;
-    let dg = buf[idx + 1] as u32;
-    let db = buf[idx + 2] as u32;
-    let da = buf[idx + 3] as u32;
+    for (line, &(ox, baseline_y)) in lines.iter().zip(origins) {
+        let mut ul_start: Option<(f32, f32, Color)> = None;
+        let mut st_start: Option<(f32, f32, Color)> = None;
 
-    buf[idx] = (src_r + (dr * inv + 127) / 255).min(255) as u8;
-    buf[idx + 1] = (src_g + (dg * inv + 127) / 255).min(255) as u8;
-    buf[idx + 2] = (src_b + (db * inv + 127) / 255).min(255) as u8;
-    buf[idx + 3] = (a + (da * inv + 127) / 255).min(255) as u8;
+        for g in &line.glyphs {
+            let gx = ox + g.x;
+            // Cull glyphs completely outside horizontal clip bounds (important for overflowing cells).
+            if gx + g.advance + g.size < eff_clip.x || gx - g.size > eff_clip.right() {
+                continue;
+            }
+            let vis = g
+                .span
+                .and_then(|idx| visuals.get(idx))
+                .copied()
+                .unwrap_or(RunVisual {
+                    color: default_color,
+                    underline: false,
+                    strikethrough: false,
+                });
+
+            if vis.underline {
+                let x0 = gx;
+                let x1 = gx + g.advance;
+                match &mut ul_start {
+                    Some((s0, s1, _)) => {
+                        *s0 = s0.min(x0);
+                        *s1 = s1.max(x1);
+                    }
+                    None => ul_start = Some((x0, x1, vis.color)),
+                }
+            }
+            if vis.strikethrough {
+                let x0 = gx;
+                let x1 = gx + g.advance;
+                match &mut st_start {
+                    Some((s0, s1, _)) => {
+                        *s0 = s0.min(x0);
+                        *s1 = s1.max(x1);
+                    }
+                    None => st_start = Some((x0, x1, vis.color)),
+                }
+            }
+
+            let face = g.font.face();
+            let upem = face.units_per_em() as f32;
+            if upem <= 0.0 {
+                continue;
+            }
+            let k = g.size / upem;
+            let mut outline = SkiaOutline(PathBuilder::new());
+            if face.outline_glyph(GlyphId(g.id), &mut outline).is_some() {
+                if let Some(path) = outline.0.finish() {
+                    paint.set_color(SkiaColor::from_rgba8(
+                        vis.color.r,
+                        vis.color.g,
+                        vis.color.b,
+                        vis.color.a,
+                    ));
+                    let tf = Transform::from_row(k, 0.0, 0.0, -k, gx + dx, baseline_y + g.y + dy);
+                    pixmap.fill_path(&path, &paint, FillRule::Winding, tf, None);
+                }
+            }
+        }
+
+        let ul_thick = line.metrics.underline_thickness.max(1.0);
+        if let Some((x0, x1, c)) = ul_start {
+            let uy = baseline_y + line.metrics.underline.max(1.5) + dy;
+            if let Some(sr) = SkiaRect::from_xywh(x0 + dx, uy, (x1 - x0).max(0.5), ul_thick) {
+                paint.set_color(SkiaColor::from_rgba8(c.r, c.g, c.b, c.a));
+                pixmap.fill_rect(sr, &paint, Transform::identity(), None);
+            }
+        }
+        if let Some((x0, x1, c)) = st_start {
+            let sy = baseline_y - line.metrics.ascent * 0.34 + dy;
+            if let Some(sr) = SkiaRect::from_xywh(x0 + dx, sy, (x1 - x0).max(0.5), ul_thick) {
+                paint.set_color(SkiaColor::from_rgba8(c.r, c.g, c.b, c.a));
+                pixmap.fill_rect(sr, &paint, Transform::identity(), None);
+            }
+        }
+    }
 }
 
-impl TextMeasurer for CosmicShaper {
+impl TextMeasurer for NososShaper {
     fn measure(&self, text: &str, style: &TextStyleSpec, max_width: Option<f32>) -> TextMetrics {
-        let mut guard = self.inner.lock().expect("shaper mutex poisoned");
-        let font_px = style.font_size_pt * (96.0 / 72.0);
-        let line_h = (font_px * 1.32).ceil();
-        let mut buffer = Buffer::new(&mut guard.font_system, Metrics::new(font_px, line_h));
-        buffer.set_wrap(if max_width.is_some() {
-            Wrap::WordOrGlyph
-        } else {
-            Wrap::None
-        });
-        buffer.set_size(max_width, None);
-        let family = if jadawel_core::text::is_rtl_text(text) {
-            Family::Serif
-        } else {
-            Family::SansSerif
-        };
-        let attrs = Attrs::new()
-            .family(family)
-            .weight(if style.bold { Weight::BOLD } else { Weight::NORMAL })
-            .style(if style.italic {
-                Style::Italic
-            } else {
-                Style::Normal
-            });
-        let shaped_text = prepare_bidi_text(text);
-        buffer.set_text(&shaped_text, &attrs, Shaping::Advanced, Some(Align::Left));
-        buffer.shape_until_scroll(&mut guard.font_system, false);
+        let font_px = (style.font_size_pt * (96.0 / 72.0)).clamp(4.0, 240.0);
+        let fallback_line_h = (font_px * 1.32).ceil();
+        if text.is_empty() {
+            return TextMetrics {
+                width: 0.0,
+                height: fallback_line_h,
+                line_count: 1,
+            };
+        }
 
-        let mut max_w: f32 = 0.0;
-        let mut lines: usize = 0;
-        for run in buffer.layout_runs() {
-            max_w = max_w.max(run.line_w);
-            lines += 1;
+        let truncated = Self::truncate_str(text, MAX_CELL_TEXT_CHARS);
+        let span = Span {
+            range: 0..truncated.len(),
+            style: Style {
+                font: Self::resolve_font(&style.font_family, style.bold, style.italic),
+                size: font_px,
+                rtl: false,
+                object_width: 0.0,
+            },
+        };
+        let options = Options {
+            width: max_width.map(|w| w.max(1.0)).unwrap_or(1_000_000.0),
+            rtl: Some(style.rtl),
+            max_lines: if max_width.is_some() { 256 } else { 64 },
+            ellipsis: false,
+            limits: Limits {
+                bytes: 32_768,
+                spans: 4096,
+                grapheme: 256,
+            },
+            ..Options::default()
+        };
+
+        let single_line = max_width.is_none() && !truncated.contains('\n');
+        let lines = self.shape_cached(truncated, &[span], options, single_line);
+        if lines.is_empty() {
+            return TextMetrics {
+                width: 0.0,
+                height: fallback_line_h,
+                line_count: 1,
+            };
+        }
+
+        let mut max_w = 0.0f32;
+        let mut total_h = 0.0f32;
+        for line in lines.iter() {
+            max_w = max_w.max(line.width);
+            let lh = (line.metrics.ascent + line.metrics.descent + line.metrics.line_gap.max(0.0))
+                .max(fallback_line_h);
+            total_h += lh;
         }
         TextMetrics {
             width: max_w,
-            height: lines.max(1) as f32 * line_h,
-            line_count: lines.max(1),
+            height: total_h.max(fallback_line_h),
+            line_count: lines.len().max(1),
         }
     }
 }
@@ -425,58 +645,84 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mixed_arabic_and_digits_shape_all_glyphs_in_bounds() {
-        let shaper = CosmicShaper::new();
+    fn mixed_arabic_and_digits_shape_without_rlm_hack_and_no_notdef() {
+        let shaper = NososShaper::new();
         for (sample, min_glyphs) in [
             ("148,500.00 ر.س", 13usize),
-            ("15 رمضان 1447", 14usize),
-            ("1 رمضان 1447 هـ", 16usize),
+            ("15 رمضان 1447", 12usize),
+            ("1 رمضان 1447 هـ", 13usize),
+            ("مَرْحَبًا بِالْعَالَمِ", 14usize),
         ] {
-            let m = shaper.measure(
-                sample,
-                &TextStyleSpec {
-                    font_size_pt: 11.0,
-                    rtl: true,
-                    ..Default::default()
-                },
-                None,
-            );
+            let style = TextStyleSpec {
+                font_family: "Noto Naskh Arabic".into(),
+                font_size_pt: 11.0,
+                rtl: true,
+                ..Default::default()
+            };
+            let m = shaper.measure(sample, &style, None);
             assert!(
-                m.width > 50.0,
+                m.width > 40.0,
                 "expected full measured width for '{sample}', got {:.1}",
                 m.width
             );
-            let mut guard = shaper.inner.lock().unwrap();
-            let mut buffer = Buffer::new(&mut guard.font_system, Metrics::new(16.0, 21.0));
-            buffer.set_wrap(Wrap::None);
-            buffer.set_size(None, None);
-            let attrs = Attrs::new().family(Family::Serif);
-            let prepared = prepare_bidi_text(sample);
-            buffer.set_text(&prepared, &attrs, Shaping::Advanced, Some(Align::Left));
-            buffer.shape_until_scroll(&mut guard.font_system, false);
-            let total_glyphs: usize = buffer.layout_runs().map(|r| r.glyphs.len()).sum();
+
+            let span = Span {
+                range: 0..sample.len(),
+                style: Style {
+                    font: NososShaper::resolve_font("Noto Naskh Arabic", false, false),
+                    size: 16.0,
+                    rtl: false,
+                    object_width: 0.0,
+                },
+            };
+            let line = nosos_text::measure(
+                sample,
+                &[span],
+                Options {
+                    width: 1000.0,
+                    rtl: Some(true),
+                    ..Options::default()
+                },
+            )
+            .expect("shape sample");
             assert!(
-                total_glyphs >= min_glyphs,
-                "expected >= {min_glyphs} glyphs for '{sample}', got {total_glyphs}"
+                line.glyphs.len() >= min_glyphs,
+                "expected >= {min_glyphs} glyphs for '{sample}', got {}",
+                line.glyphs.len()
+            );
+            // Every visible non-space glyph must resolve to a real glyph id (no .notdef == 0)
+            // and lie inside the line's horizontal bounds.
+            let mut covered_bytes = std::collections::HashSet::new();
+            for g in &line.glyphs {
+                assert_ne!(g.id, 0, "found .notdef glyph 0 in '{sample}' at byte {}", g.byte);
+                assert!(
+                    g.x >= -2.0 && g.x <= line.width + 2.0,
+                    "glyph x={} out of bounds [0..{}] in '{sample}'",
+                    g.x,
+                    line.width
+                );
+                covered_bytes.insert(g.byte);
+            }
+            assert!(
+                covered_bytes.contains(&0),
+                "leading byte 0 was dropped when shaping '{sample}'"
             );
         }
     }
-}
 
-/// Work around a `cosmic-text 0.19` BiDi bug where an RTL paragraph starting
-/// with a leading weak/numeric run (e.g. `"148,500.00 ر.س"` or `"15 رمضان 1447"`)
-/// drops the initial numeric span. Prepending an invisible Right-to-Left Mark
-/// (`U+200F`) anchors byte 0 as RTL with zero advance width so every digit and
-/// Arabic glyph shapes and orders accurately.
-fn prepare_bidi_text(text: &str) -> Cow<'_, str> {
-    if jadawel_core::text::is_rtl_text(text)
-        && !text
-            .chars()
-            .next()
-            .is_some_and(jadawel_core::text::is_rtl_char)
-    {
-        Cow::Owned(format!("\u{200F}{text}"))
-    } else {
-        Cow::Borrowed(text)
+    #[test]
+    fn font_resolve_maps_standard_families() {
+        assert_ne!(
+            NososShaper::resolve_font("Arial", false, false),
+            NososShaper::resolve_font("Times New Roman", false, false)
+        );
+        assert_ne!(
+            NososShaper::resolve_font("Courier New", false, false),
+            NososShaper::resolve_font("Cambria", false, false)
+        );
+        assert_ne!(
+            NososShaper::resolve_font("Noto Naskh Arabic", false, false),
+            NososShaper::resolve_font("Noto Naskh Arabic", true, false)
+        );
     }
 }

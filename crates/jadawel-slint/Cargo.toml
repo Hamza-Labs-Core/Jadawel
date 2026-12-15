@@ -9,6 +9,7 @@ publish.workspace = true
 description = "Embeddable Slint 1.19 spreadsheet viewer component for Bareed and Jadawel."
 
 [dependencies]
+arboard.workspace = true
 jadawel-core.workspace = true
 jadawel-render.workspace = true
 slint.workspace = true

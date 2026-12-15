@@ -1,9 +1,9 @@
-//! Excel / SpreadsheetML number, date, currency, percentage, Arabic locale, and
-//! Umm al-Qura Hijri date formatting.
+//! Excel / SpreadsheetML number, date, currency, percentage, Arabic locale,
+//! conditional section, and Hijri (Umm al-Qura + Kuwaiti tabular) formatting.
 
 use chrono::{Datelike, NaiveDate, Weekday};
 
-use crate::hijri::{self, HijriLang};
+use crate::hijri::{self, HijriCalendar, HijriLang};
 use crate::model::{CellValue, Color};
 
 /// Formatted display string plus optional format-driven color override (e.g. `[Red]`).
@@ -64,12 +64,11 @@ pub fn format_general_number(v: f64) -> String {
     let abs = v.abs();
     if abs >= 1e11 || (abs > 0.0 && abs < 1e-4) {
         let s = format!("{v:.5E}");
-        return s.replace("E", "E+");
+        return s.replace('E', "E+");
     }
     if (v.fract()).abs() < 1e-12 && abs < 1e15 {
         return format!("{}", v.round() as i64);
     }
-    // Trim trailing floating-point noise (e.g. 0.1 + 0.2 = 0.30000000000000004).
     let s = format!("{v:.10}");
     let trimmed = s.trim_end_matches('0').trim_end_matches('.');
     if trimmed == "-0" {
@@ -97,7 +96,7 @@ pub fn format_value(value: &CellValue, format_code: Option<&str>, date_1904: boo
         },
         CellValue::Text(s) => format_text_section(s, code),
         CellValue::RichText(runs) => {
-            let plain: String = runs.iter().map(|r| r.text.as_str()).collect();
+            let plain: String = runs.iter().map(|r| r.text.as_ref()).collect();
             format_text_section(&plain, code)
         }
         CellValue::Number(n) => format_number(*n, code, date_1904),
@@ -129,13 +128,59 @@ fn split_sections(code: &str) -> Vec<&str> {
     sections
 }
 
+fn render_text_pattern(pattern: &str, text: &str) -> String {
+    let mut out = String::new();
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0usize;
+    let mut in_quotes = false;
+    while i < chars.len() {
+        let ch = chars[i];
+        if !in_quotes && ch == '\\' {
+            if let Some(&next) = chars.get(i + 1) {
+                out.push(next);
+            }
+            i += 2;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            i += 1;
+            continue;
+        }
+        if in_quotes {
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '_' || ch == '*' {
+            i += 2;
+            continue;
+        }
+        if ch == '@' {
+            out.push_str(text);
+        } else {
+            out.push(ch);
+        }
+        i += 1;
+    }
+    out
+}
+
 fn format_text_section(text: &str, code: &str) -> FormattedCell {
     let sections = split_sections(code);
-    if sections.len() >= 4 {
-        let (sec, color, _, _) = extract_brackets(sections[3]);
-        if sec.contains('@') {
+    let candidate = if sections.len() >= 4 {
+        Some(sections[3])
+    } else if sections.len() == 1 && contains_unquoted_at(sections[0]) {
+        Some(sections[0])
+    } else {
+        None
+    };
+
+    if let Some(sec_raw) = candidate {
+        let (sec, color, _, _, _) = extract_brackets(sec_raw);
+        if contains_unquoted_at(&sec) {
             return FormattedCell {
-                text: sec.replace('@', text).replace('"', ""),
+                text: render_text_pattern(&sec, text),
                 color,
             };
         }
@@ -146,20 +191,87 @@ fn format_text_section(text: &str, code: &str) -> FormattedCell {
     }
 }
 
+fn contains_unquoted_at(s: &str) -> bool {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in s.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            '@' if !in_quotes => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SectionCond {
+    Ge(f64),
+    Le(f64),
+    Gt(f64),
+    Lt(f64),
+    Eq(f64),
+    Ne(f64),
+}
+
+impl SectionCond {
+    fn matches(self, v: f64) -> bool {
+        match self {
+            Self::Ge(x) => v >= x,
+            Self::Le(x) => v <= x,
+            Self::Gt(x) => v > x,
+            Self::Lt(x) => v < x,
+            Self::Eq(x) => (v - x).abs() < 1e-12,
+            Self::Ne(x) => (v - x).abs() >= 1e-12,
+        }
+    }
+}
+
+fn parse_condition(inner: &str) -> Option<SectionCond> {
+    let s = inner.trim();
+    if let Some(rest) = s.strip_prefix(">=") {
+        return rest.trim().parse::<f64>().ok().map(SectionCond::Ge);
+    }
+    if let Some(rest) = s.strip_prefix("<=") {
+        return rest.trim().parse::<f64>().ok().map(SectionCond::Le);
+    }
+    if let Some(rest) = s.strip_prefix("<>") {
+        return rest.trim().parse::<f64>().ok().map(SectionCond::Ne);
+    }
+    if let Some(rest) = s.strip_prefix('>') {
+        return rest.trim().parse::<f64>().ok().map(SectionCond::Gt);
+    }
+    if let Some(rest) = s.strip_prefix('<') {
+        return rest.trim().parse::<f64>().ok().map(SectionCond::Lt);
+    }
+    if let Some(rest) = s.strip_prefix('=') {
+        return rest.trim().parse::<f64>().ok().map(SectionCond::Eq);
+    }
+    None
+}
+
 #[derive(Debug, Default)]
 struct LocaleHints {
-    hijri: bool,
+    hijri: Option<HijriCalendar>,
     arabic_digits: bool,
     arabic_lang: bool,
     currency_symbol: Option<String>,
 }
 
-/// Extracts `[Red]`, `[$-...]`, `[$ر.س-401]`, `[~hijri]`, etc.
-fn extract_brackets(section: &str) -> (String, Option<Color>, LocaleHints, bool) {
+/// Extracts `[Red]`, `[>=1000]`, `[$-...]`, `[$ر.س-401]`, `[~hijri]`, etc.
+fn extract_brackets(
+    section: &str,
+) -> (String, Option<Color>, LocaleHints, bool, Option<SectionCond>) {
     let mut out = String::with_capacity(section.len());
     let mut color = None;
     let mut hints = LocaleHints::default();
     let mut is_elapsed_hour = false;
+    let mut condition = None;
 
     let chars: Vec<char> = section.chars().collect();
     let mut i = 0usize;
@@ -181,11 +293,12 @@ fn extract_brackets(section: &str) -> (String, Option<Color>, LocaleHints, bool)
                     is_elapsed_hour = true;
                     out.push_str(&inner);
                 } else if lower == "~hijri" || lower == "hijri" {
-                    hints.hijri = true;
+                    hints.hijri = Some(HijriCalendar::UmmAlQura);
+                } else if let Some(cond) = parse_condition(&inner) {
+                    condition = Some(cond);
                 } else if let Some(c) = parse_bracket_color(&lower) {
                     color = Some(c);
                 } else if let Some(rest) = inner.strip_prefix('$') {
-                    // Format: [$<currency>-<lcid_hex>]
                     let (sym, lcid) = match rest.split_once('-') {
                         Some((s, l)) => (s, l),
                         None => (rest, ""),
@@ -195,7 +308,6 @@ fn extract_brackets(section: &str) -> (String, Option<Color>, LocaleHints, bool)
                         if crate::text::is_rtl_text(sym) {
                             hints.arabic_lang = true;
                         }
-                        // Preserve currency symbol at the bracket's position as a quoted literal.
                         out.push('"');
                         out.push_str(sym);
                         out.push('"');
@@ -204,14 +316,19 @@ fn extract_brackets(section: &str) -> (String, Option<Color>, LocaleHints, bool)
                     if is_arabic_lcid(&lcid_upper) {
                         hints.arabic_lang = true;
                     }
-                    // Excel LCID calendar nibble: 0x06xxxxxx or 0x01xxxxxx or 0x2060401 = Hijri.
-                    // Native-digit flag: 0x2000000 / 0x2060401 / 0x3000000.
+                    // Excel LCID calendar byte (bits 16..23):
+                    //   0x01 = Localized Gregorian (NOT Hijri!)
+                    //   0x06 = Hijri (Kuwaiti / Islamic tabular)
+                    //   0x17 = Umm al-Qura Hijri
+                    // Number shape nibble (bits 24..31): 0x02 or 0x03 = native (Arabic-Indic) digits.
                     if lcid_upper.len() >= 6 {
                         if let Ok(code_num) = u32::from_str_radix(&lcid_upper, 16) {
                             let cal_id = (code_num >> 16) & 0xFF;
                             let num_shape = (code_num >> 24) & 0xFF;
-                            if cal_id == 0x06 || cal_id == 0x17 || cal_id == 0x01 {
-                                hints.hijri = true;
+                            match cal_id {
+                                0x06 => hints.hijri = Some(HijriCalendar::Tabular),
+                                0x17 => hints.hijri = Some(HijriCalendar::UmmAlQura),
+                                _ => {}
                             }
                             if num_shape == 0x02 || num_shape == 0x03 {
                                 hints.arabic_digits = true;
@@ -227,7 +344,7 @@ fn extract_brackets(section: &str) -> (String, Option<Color>, LocaleHints, bool)
         i += 1;
     }
 
-    (out, color, hints, is_elapsed_hour)
+    (out, color, hints, is_elapsed_hour, condition)
 }
 
 fn is_arabic_lcid(lcid_upper: &str) -> bool {
@@ -238,9 +355,12 @@ fn is_arabic_lcid(lcid_upper: &str) -> bool {
     };
     matches!(
         tail,
-        "0401" | "401"
-            | "0801" | "801"
-            | "0C01" | "C01"
+        "0401"
+            | "401"
+            | "0801"
+            | "801"
+            | "0C01"
+            | "C01"
             | "1001"
             | "1401"
             | "1801"
@@ -287,27 +407,54 @@ fn format_number(value: f64, code: &str, date_1904: bool) -> FormattedCell {
     }
 
     let sections = split_sections(code);
-    let (chosen_sec, auto_negative_sign) = if value < 0.0 {
-        if sections.len() >= 2 {
-            (sections[1], false)
+    let parsed_sections: Vec<_> = sections.iter().map(|s| extract_brackets(s)).collect();
+    let has_conditions = parsed_sections.iter().any(|p| p.4.is_some());
+
+    let (chosen_idx, auto_negative_sign) = if has_conditions {
+        // Evaluate conditional sections in order; fall back to first unconditional section.
+        let mut found = None;
+        for (idx, p) in parsed_sections.iter().enumerate() {
+            if let Some(cond) = p.4 {
+                if cond.matches(value) {
+                    found = Some((idx, value < 0.0));
+                    break;
+                }
+            }
+        }
+        if let Some(hit) = found {
+            hit
+        } else if let Some(idx) = parsed_sections.iter().position(|p| p.4.is_none()) {
+            (idx, value < 0.0)
         } else {
-            (sections[0], true)
+            return FormattedCell {
+                text: format_general_number(value),
+                color: None,
+            };
+        }
+    } else if value < 0.0 {
+        if sections.len() >= 2 {
+            (1, false)
+        } else {
+            (0, true)
         }
     } else if value == 0.0 && sections.len() >= 3 {
-        (sections[2], false)
+        (2, false)
     } else {
-        (sections[0], false)
+        (0, false)
     };
 
-    let (clean, color, mut hints, is_elapsed_hour) = extract_brackets(chosen_sec);
+    let (clean, color, mut hints, is_elapsed_hour, _) =
+        extract_brackets(sections[chosen_idx]);
 
-    // Excel's `B2` prefix marks Hijri calendar formatting (e.g. `B2dd/mm/yyyy`).
+    // Excel's `B2` prefix selects the Kuwaiti / Islamic tabular Hijri calendar.
     let clean_trimmed = clean.trim();
     let effective_fmt = if let Some(rest) = clean_trimmed
         .strip_prefix("B2")
         .or_else(|| clean_trimmed.strip_prefix("b2"))
     {
-        hints.hijri = true;
+        if hints.hijri.is_none() {
+            hints.hijri = Some(HijriCalendar::Tabular);
+        }
         rest
     } else if let Some(rest) = clean_trimmed
         .strip_prefix("B1")
@@ -432,19 +579,19 @@ fn format_date_time(
     hints: &LocaleHints,
     is_elapsed_hour: bool,
 ) -> String {
-    let Some(greg) = hijri::excel_serial_to_gregorian(serial, date_1904) else {
+    let Some((gy, gm, gd)) = hijri::excel_serial_to_date_parts(serial, date_1904) else {
         return "####".to_string();
     };
-    let hijri_date = if hints.hijri {
-        hijri::from_gregorian(greg)
-    } else {
-        None
+    let greg_opt = hijri::excel_serial_to_gregorian(serial, date_1904);
+    let hijri_date = match (hints.hijri, greg_opt) {
+        (Some(cal), Some(g)) => hijri::from_gregorian_with_calendar(g, cal),
+        _ => None,
     };
 
     let (year, month, day) = if let Some(h) = hijri_date {
         (h.year, h.month as u32, h.day as u32)
     } else {
-        (greg.year(), greg.month(), greg.day())
+        (gy, gm, gd)
     };
 
     let frac = serial.fract().abs();
@@ -496,7 +643,6 @@ fn format_date_time(
             continue;
         }
 
-        // Check AM/PM literal
         let rest: String = chars[i..].iter().collect();
         let rest_lower = rest.to_ascii_lowercase();
         if rest_lower.starts_with("am/pm") {
@@ -525,7 +671,6 @@ fn format_date_time(
             while i + count < chars.len() && chars[i + count].to_ascii_lowercase() == lower {
                 count += 1;
             }
-            // Look ahead for `:s` to distinguish minutes from months.
             let next_is_sec = {
                 let mut k = i + count;
                 while k < chars.len() && chars[k] == ':' {
@@ -588,7 +733,7 @@ fn format_date_time(
                     prev_was_hour = false;
                 }
                 'd' => {
-                    let wd = weekday_index(greg);
+                    let wd = greg_opt.map(weekday_index).unwrap_or(2);
                     match count {
                         1 => out.push_str(&day.to_string()),
                         2 => out.push_str(&format!("{day:02}")),
@@ -660,7 +805,6 @@ fn weekday_index(d: NaiveDate) -> usize {
 }
 
 fn format_numeric_pattern(raw_val: f64, pattern: &str, prepend_minus: bool) -> String {
-    // Parse prefix literals, numeric core, and suffix literals.
     let mut prefix = String::new();
     let mut suffix = String::new();
     let mut core = String::new();
@@ -704,10 +848,6 @@ fn format_numeric_pattern(raw_val: f64, pattern: &str, prepend_minus: bool) -> S
             continue;
         }
         if ch == '_' || ch == '*' {
-            // Skip alignment/fill control + following character.
-            if ch == '_' && seen_digit_token {
-                // Usually trailing `_)`, leave cleanly empty for crisp display.
-            }
             i += 2;
             continue;
         }
@@ -742,30 +882,34 @@ fn format_numeric_pattern(raw_val: f64, pattern: &str, prepend_minus: bool) -> S
         i += 1;
     }
 
+    // Count trailing scaling commas at the end of `core` (e.g. `0.0,,` or `#,##0,`).
+    let trailing_commas = core.chars().rev().take_while(|&c| c == ',').count();
+    let core_clean = &core[..core.len() - trailing_commas];
+
     let scaled = if is_percent {
         raw_val * 100.0
     } else {
         raw_val
     };
-    let mag = scaled.abs();
-
-    let (int_pat, frac_pat) = match core.split_once('.') {
-        Some((a, b)) => (a, b),
-        None => (core.as_str(), ""),
-    };
-
-    // Trailing commas after the integer part scale down by 1000 each.
-    let trailing_commas = int_pat.chars().rev().take_while(|&c| c == ',').count();
     let mag = if trailing_commas > 0 {
-        mag / 1000f64.powi(trailing_commas as i32)
+        scaled.abs() / 1000f64.powi(trailing_commas as i32)
     } else {
-        mag
+        scaled.abs()
     };
-    let int_pat_clean = &int_pat[..int_pat.len() - trailing_commas];
-    let use_grouping = int_pat_clean.contains(',');
 
-    let min_int_digits = int_pat_clean.chars().filter(|&c| c == '0').count();
-    let max_frac_digits = frac_pat.chars().filter(|&c| matches!(c, '0' | '#' | '?')).count();
+    let (int_pat, frac_pat) = match core_clean.split_once('.') {
+        Some((a, b)) => (a, b),
+        None => (core_clean, ""),
+    };
+
+    // Any remaining commas inside `int_pat` enable thousands grouping.
+    let use_grouping = int_pat.contains(',');
+
+    let min_int_digits = int_pat.chars().filter(|&c| c == '0').count();
+    let max_frac_digits = frac_pat
+        .chars()
+        .filter(|&c| matches!(c, '0' | '#' | '?'))
+        .count();
     let min_frac_digits = frac_pat.chars().filter(|&c| c == '0').count();
 
     let formatted_num = if is_scientific {

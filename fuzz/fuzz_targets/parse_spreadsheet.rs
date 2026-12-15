@@ -13,6 +13,8 @@ fuzz_target!(|data: &[u8]| {
         max_entry_uncompressed_bytes: 2 * 1024 * 1024,
         max_total_uncompressed_bytes: 4 * 1024 * 1024,
         max_materialized_cells: 10_000,
+        max_materialized_bytes: 4 * 1024 * 1024,
+        max_ods_repeat_work: 100_000,
         ..SecurityLimits::default()
     };
 

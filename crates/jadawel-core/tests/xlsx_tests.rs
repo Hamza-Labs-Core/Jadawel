@@ -236,7 +236,7 @@ fn xlsx_arabic_rtl_rich_text_styles_merged_freeze_hyperlinks_charts_and_recalc()
     // Check hyperlink (inert external link)
     let hl = sheet.get_cell(3, 0).unwrap().hyperlink.as_ref().unwrap();
     assert!(hl.is_external);
-    assert_eq!(hl.target, "https://hamzalabs.example");
+    assert_eq!(hl.target.as_ref(), "https://hamzalabs.example");
 
     // Check image placeholder & chart model
     assert_eq!(sheet.images.len(), 1);

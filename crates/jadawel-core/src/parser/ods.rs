@@ -1,5 +1,6 @@
-use std::collections::HashMap;
-use chrono::NaiveDate;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
 use roxmltree::Node;
 use tracing::{debug, warn};
 
@@ -9,7 +10,7 @@ use crate::model::{
     Alignment, BorderEdge, BorderLineStyle, Borders, Cell, CellError, CellStyle, CellValue,
     ChartKind, ChartModel, Color, ColumnSpec, DrawingAnchor, FillStyle, FontStyle, FreezePanes,
     HorizontalAlign, Hyperlink, ImagePlaceholder, MergedRange, RowSpec, Sheet, SourceFormat,
-    VerticalAlign, Workbook,
+    VerticalAlign, Workbook, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
 };
 use crate::security::{parse_xml_safe, SafeZip, SecurityLimits};
 
@@ -28,6 +29,29 @@ struct OdsTableStyle {
     rtl: bool,
 }
 
+enum ParsedOdsCellItem {
+    Covered {
+        repeat: u32,
+    },
+    Cell {
+        repeat: u32,
+        style_id: usize,
+        value: CellValue,
+        formula: Option<Arc<str>>,
+        hyperlink: Option<Arc<Hyperlink>>,
+        span_cols: u32,
+        span_rows: u32,
+        frames: Vec<ParsedOdsFrame>,
+    },
+}
+
+struct ParsedOdsFrame {
+    name: String,
+    is_chart: bool,
+    width_px: Option<f32>,
+    height_px: Option<f32>,
+}
+
 /// Parses an `.ods` (OpenDocument Spreadsheet) from an already-validated [`SafeZip`].
 #[tracing::instrument(skip(zip, limits), fields(title))]
 pub fn parse_ods_from_zip(
@@ -42,7 +66,8 @@ pub fn parse_ods_from_zip(
     let mut col_styles: HashMap<String, OdsColStyle> = HashMap::new();
     let mut row_styles: HashMap<String, OdsRowStyle> = HashMap::new();
     let mut table_styles: HashMap<String, OdsTableStyle> = HashMap::new();
-    let mut data_styles: HashMap<String, String> = HashMap::new();
+    let mut data_styles: HashMap<String, Arc<str>> = HashMap::new();
+    let mut total_bytes: usize = 0;
 
     if let Some(styles_xml) = zip.read_utf8("styles.xml")? {
         let doc = parse_xml_safe("styles.xml", &styles_xml, limits)?;
@@ -54,7 +79,9 @@ pub fn parse_ods_from_zip(
             &mut row_styles,
             &mut table_styles,
             &mut data_styles,
-        );
+            &mut total_bytes,
+            limits,
+        )?;
     }
 
     let content_xml = zip
@@ -70,7 +97,9 @@ pub fn parse_ods_from_zip(
         &mut row_styles,
         &mut table_styles,
         &mut data_styles,
-    );
+        &mut total_bytes,
+        limits,
+    )?;
 
     let freeze_map = if let Some(settings_xml) = zip.read_utf8("settings.xml")? {
         parse_ods_freeze_panes(&settings_xml, limits).unwrap_or_default()
@@ -79,6 +108,8 @@ pub fn parse_ods_from_zip(
     };
 
     let mut total_cells: usize = 0;
+    let mut repeat_work: usize = 0;
+    let date_1904 = wb.date_1904;
 
     for table in content_doc
         .descendants()
@@ -93,6 +124,11 @@ pub fn parse_ods_from_zip(
 
         let name = attr_local(table, "name").unwrap_or("Sheet").to_string();
         let mut sheet = Sheet::new(name.clone());
+        if attr_local(table, "protected")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
+        {
+            sheet.protected = true;
+        }
 
         if let Some(ts_name) = attr_local(table, "style-name") {
             if let Some(ts) = table_styles.get(ts_name) {
@@ -105,6 +141,7 @@ pub fn parse_ods_from_zip(
 
         let mut col_cursor: u32 = 0;
         let mut row_cursor: u32 = 0;
+        let mut seen_merges: HashSet<MergedRange> = HashSet::new();
 
         for child in table.children().filter(|n| n.is_element()) {
             match child.tag_name().name() {
@@ -123,7 +160,10 @@ pub fn parse_ods_from_zip(
                         .and_then(|s| style_map.get(s).copied());
 
                     if width_px.is_some() || hidden || default_style_id.is_some() {
-                        let capped = repeat.min(256);
+                        let capped = repeat.min(MAX_EXCEL_COLS.saturating_sub(col_cursor)).min(1024);
+                        if capped < repeat && col_cursor.saturating_add(repeat) <= limits.max_col_index {
+                            sheet.truncated = true;
+                        }
                         for offset in 0..capped {
                             let c = col_cursor.saturating_add(offset);
                             if c <= limits.max_col_index {
@@ -147,7 +187,11 @@ pub fn parse_ods_from_zip(
                         &mut sheet,
                         &style_map,
                         &row_styles,
+                        date_1904,
+                        &mut seen_merges,
                         &mut total_cells,
+                        &mut total_bytes,
+                        &mut repeat_work,
                         limits,
                     )?;
                 }
@@ -162,7 +206,11 @@ pub fn parse_ods_from_zip(
                             &mut sheet,
                             &style_map,
                             &row_styles,
+                            date_1904,
+                            &mut seen_merges,
                             &mut total_cells,
+                            &mut total_bytes,
+                            &mut repeat_work,
                             limits,
                         )?;
                     }
@@ -171,10 +219,19 @@ pub fn parse_ods_from_zip(
             }
         }
 
+        if sheet.truncated {
+            wb.truncation_warnings.push(format!(
+                "ODS sheet '{}' reached a repeat/cell safety cap and was truncated",
+                sheet.name
+            ));
+        }
+
         debug!(
             sheet = %sheet.name,
             cells = sheet.cells.len(),
             rtl = sheet.right_to_left,
+            protected = sheet.protected,
+            truncated = sheet.truncated,
             merged = sheet.merged_cells.len(),
             "parsed ODS worksheet"
         );
@@ -190,18 +247,37 @@ pub fn parse_ods_from_zip(
     Ok(wb)
 }
 
+fn account_bytes(total_bytes: &mut usize, add: usize, limits: &SecurityLimits) -> Result<()> {
+    *total_bytes = total_bytes.saturating_add(add);
+    if *total_bytes > limits.max_materialized_bytes {
+        return Err(JadawelError::SecurityLimit(format!(
+            "ODS materialized bytes {} exceeds limit {}",
+            *total_bytes, limits.max_materialized_bytes
+        )));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn parse_ods_row(
     row_node: Node<'_, '_>,
     row_cursor: &mut u32,
     sheet: &mut Sheet,
     style_map: &HashMap<String, usize>,
     row_styles: &HashMap<String, OdsRowStyle>,
+    date_1904: bool,
+    seen_merges: &mut HashSet<MergedRange>,
     total_cells: &mut usize,
+    total_bytes: &mut usize,
+    repeat_work: &mut usize,
     limits: &SecurityLimits,
 ) -> Result<()> {
     let repeat_rows = attr_local(row_node, "number-rows-repeated")
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(1);
+    if repeat_rows == 0 {
+        return Ok(());
+    }
     let hidden = matches!(
         attr_local(row_node, "visibility"),
         Some("collapse") | Some("filter")
@@ -210,25 +286,117 @@ fn parse_ods_row(
         .and_then(|s| row_styles.get(s))
         .and_then(|rs| rs.height_px);
 
-    // Check if the row has any non-empty cells before expanding huge trailing repeats.
-    let has_content = row_node.children().any(|n| {
-        n.is_element()
-            && n.tag_name().name() == "table-cell"
-            && (attr_local(n, "value-type").is_some()
-                || attr_local(n, "formula").is_some()
-                || n.children().any(|c| c.is_element()))
-    });
+    // Pre-parse every cell child ONCE (never re-walk XML on row repeats!) and count
+    // all nodes (including empty cells) toward the ODS repeat work budget.
+    let mut node_count: usize = 0;
+    let mut parsed_items: Vec<ParsedOdsCellItem> = Vec::new();
+    let mut has_content = false;
 
+    for cell_node in row_node.children().filter(|n| n.is_element()) {
+        node_count += 1;
+        let tag = cell_node.tag_name().name();
+        let repeat_cols = attr_local(cell_node, "number-columns-repeated")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(1);
+
+        if tag == "covered-table-cell" {
+            parsed_items.push(ParsedOdsCellItem::Covered {
+                repeat: repeat_cols,
+            });
+            continue;
+        }
+        if tag != "table-cell" {
+            continue;
+        }
+
+        let style_id = attr_local(cell_node, "style-name")
+            .and_then(|s| style_map.get(s).copied())
+            .unwrap_or(0);
+        let formula = if let Some(raw_f) = attr_local(cell_node, "formula") {
+            let conv = convert_ods_formula(raw_f);
+            account_bytes(total_bytes, conv.len(), limits)?;
+            Some(Arc::from(conv))
+        } else {
+            None
+        };
+        let (value, hyperlink) = parse_ods_cell_value(cell_node, date_1904, total_bytes, limits)?;
+
+        let mut frames = Vec::new();
+        for frame in cell_node
+            .descendants()
+            .filter(|n| n.is_element() && n.tag_name().name() == "frame")
+        {
+            let frame_name = attr_local(frame, "name").unwrap_or("Object").to_string();
+            let w = attr_local(frame, "width").and_then(parse_ods_length_px);
+            let h = attr_local(frame, "height").and_then(parse_ods_length_px);
+            let is_chart = frame.children().any(|ch| ch.tag_name().name() == "object");
+            let is_img = frame.children().any(|ch| ch.tag_name().name() == "image");
+            if is_chart || is_img {
+                frames.push(ParsedOdsFrame {
+                    name: frame_name,
+                    is_chart,
+                    width_px: w,
+                    height_px: h,
+                });
+            }
+        }
+
+        let span_cols = attr_local(cell_node, "number-columns-spanned")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(1)
+            .clamp(1, MAX_EXCEL_COLS);
+        let span_rows = attr_local(cell_node, "number-rows-spanned")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(1)
+            .clamp(1, MAX_EXCEL_ROWS);
+
+        if !value.is_empty()
+            || formula.is_some()
+            || hyperlink.is_some()
+            || !frames.is_empty()
+            || span_cols > 1
+            || span_rows > 1
+        {
+            has_content = true;
+        }
+
+        parsed_items.push(ParsedOdsCellItem::Cell {
+            repeat: repeat_cols,
+            style_id,
+            value,
+            formula,
+            hyperlink,
+            span_cols,
+            span_rows,
+            frames,
+        });
+    }
+
+    // Empty row (common trailing LibreOffice 1,048,500-row repeat):
     if !has_content {
-        if (hidden || height_px.is_some()) && repeat_rows <= 64 {
-            for r_off in 0..repeat_rows {
+        if hidden {
+            let start = *row_cursor;
+            let end = start
+                .saturating_add(repeat_rows.saturating_sub(1))
+                .min(limits.max_row_index);
+            if start <= limits.max_row_index {
+                sheet.hidden_row_ranges.push((start, end));
+            }
+        } else if height_px.is_some() {
+            let capped = repeat_rows.min(1024);
+            if capped < repeat_rows
+                && row_cursor.saturating_add(repeat_rows) <= limits.max_row_index
+            {
+                sheet.truncated = true;
+            }
+            for r_off in 0..capped {
                 let r = row_cursor.saturating_add(r_off);
                 if r <= limits.max_row_index {
                     sheet.rows.insert(
                         r,
                         RowSpec {
                             height_px,
-                            hidden,
+                            hidden: false,
                             default_style_id: None,
                         },
                     );
@@ -239,14 +407,48 @@ fn parse_ods_row(
         return Ok(());
     }
 
-    let capped_repeats = repeat_rows.min(10_000);
-    for r_off in 0..capped_repeats {
+    // Budget `repeat_rows * node_count` (counting empty cells as work!) so hostile
+    // 50,000-empty-cell rows repeated 1,000x fail fast instead of stalling CPU.
+    let work_for_row = (repeat_rows as usize).saturating_mul(node_count.max(1));
+    *repeat_work = repeat_work.saturating_add(work_for_row);
+    if *repeat_work > limits.max_ods_repeat_work {
+        return Err(JadawelError::SecurityLimit(format!(
+            "ODS repeated-row work ({}) exceeds limit {}",
+            *repeat_work, limits.max_ods_repeat_work
+        )));
+    }
+
+    // Strip trailing empty items once so we don't iterate empty cells on each repeat.
+    while matches!(
+        parsed_items.last(),
+        Some(ParsedOdsCellItem::Cell {
+            value,
+            formula: None,
+            hyperlink: None,
+            style_id: 0,
+            span_cols: 1,
+            span_rows: 1,
+            frames,
+            ..
+        }) if value.is_empty() && frames.is_empty()
+    ) {
+        parsed_items.pop();
+    }
+
+    let remaining_rows = limits
+        .max_row_index
+        .saturating_sub(*row_cursor)
+        .saturating_add(1);
+    let effective_repeats = repeat_rows.min(remaining_rows);
+    if effective_repeats < repeat_rows {
+        sheet.truncated = true;
+    }
+
+    for r_off in 0..effective_repeats {
         let r = row_cursor.saturating_add(r_off);
         if r > limits.max_row_index {
-            return Err(JadawelError::SecurityLimit(format!(
-                "ODS row index {r} exceeds limit {}",
-                limits.max_row_index
-            )));
+            sheet.truncated = true;
+            break;
         }
         if hidden || height_px.is_some() {
             sheet.rows.insert(
@@ -260,115 +462,114 @@ fn parse_ods_row(
         }
 
         let mut c_cursor: u32 = 0;
-        for cell_node in row_node.children().filter(|n| n.is_element()) {
-            let tag = cell_node.tag_name().name();
-            let repeat_cols = attr_local(cell_node, "number-columns-repeated")
-                .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or(1);
+        for item in &parsed_items {
+            match item {
+                ParsedOdsCellItem::Covered { repeat } => {
+                    c_cursor = c_cursor.saturating_add(*repeat);
+                }
+                ParsedOdsCellItem::Cell {
+                    repeat,
+                    style_id,
+                    value,
+                    formula,
+                    hyperlink,
+                    span_cols,
+                    span_rows,
+                    frames,
+                } => {
+                    for f in frames {
+                        let anchor = DrawingAnchor {
+                            from_row: r,
+                            from_col: c_cursor,
+                            to_row: r.saturating_add(8),
+                            to_col: c_cursor.saturating_add(4),
+                            width_px: f.width_px,
+                            height_px: f.height_px,
+                        }
+                        .clamped();
+                        if f.is_chart {
+                            sheet.charts.push(ChartModel {
+                                title: Some(f.name.clone()),
+                                kind: ChartKind::Column,
+                                series: Vec::new(),
+                                show_legend: true,
+                                anchor,
+                            });
+                        } else {
+                            sheet.images.push(ImagePlaceholder {
+                                name: f.name.clone(),
+                                description: None,
+                                target_part: None,
+                                anchor,
+                            });
+                        }
+                    }
 
-            if tag == "covered-table-cell" {
-                c_cursor = c_cursor.saturating_add(repeat_cols);
-                continue;
-            }
-            if tag != "table-cell" {
-                continue;
-            }
+                    if *span_cols > 1 || *span_rows > 1 {
+                        let range = MergedRange::clamped(
+                            r,
+                            c_cursor,
+                            r.saturating_add(span_rows.saturating_sub(1)),
+                            c_cursor.saturating_add(span_cols.saturating_sub(1)),
+                        );
+                        if seen_merges.insert(range) {
+                            if sheet.merged_cells.len() < limits.max_merged_cells {
+                                sheet.merged_cells.push(range);
+                            } else {
+                                sheet.truncated = true;
+                            }
+                        }
+                    }
 
-            let style_id = attr_local(cell_node, "style-name")
-                .and_then(|s| style_map.get(s).copied())
-                .unwrap_or(0);
-            let formula = attr_local(cell_node, "formula").map(convert_ods_formula);
-            let (value, hyperlink) = parse_ods_cell_value(cell_node);
+                    let empty_cell = value.is_empty() && formula.is_none() && hyperlink.is_none();
+                    if empty_cell && *style_id == 0 {
+                        c_cursor = c_cursor.saturating_add(*repeat);
+                        continue;
+                    }
 
-            // Detect embedded draw:frame inside cell (image or chart).
-            for frame in cell_node
-                .descendants()
-                .filter(|n| n.is_element() && n.tag_name().name() == "frame")
-            {
-                let frame_name = attr_local(frame, "name").unwrap_or("Object").to_string();
-                let w = attr_local(frame, "width").and_then(parse_ods_length_px);
-                let h = attr_local(frame, "height").and_then(parse_ods_length_px);
-                let anchor = DrawingAnchor {
-                    from_row: r,
-                    from_col: c_cursor,
-                    to_row: r + 8,
-                    to_col: c_cursor + 4,
-                    width_px: w,
-                    height_px: h,
-                };
-                if frame
-                    .children()
-                    .any(|ch| ch.tag_name().name() == "object")
-                {
-                    sheet.charts.push(ChartModel {
-                        title: Some(frame_name),
-                        kind: ChartKind::Column,
-                        series: Vec::new(),
-                        show_legend: true,
-                        anchor,
-                    });
-                } else if frame.children().any(|ch| ch.tag_name().name() == "image") {
-                    sheet.images.push(ImagePlaceholder {
-                        name: frame_name,
-                        description: None,
-                        target_part: None,
-                        anchor,
-                    });
+                    let remaining_cols = limits
+                        .max_col_index
+                        .saturating_sub(c_cursor)
+                        .saturating_add(1);
+                    let cell_repeats = if empty_cell {
+                        (*repeat).min(32).min(remaining_cols)
+                    } else {
+                        (*repeat).min(remaining_cols)
+                    };
+                    if !empty_cell && cell_repeats < *repeat {
+                        sheet.truncated = true;
+                    }
+
+                    for c_off in 0..cell_repeats {
+                        let c = c_cursor.saturating_add(c_off);
+                        if c > limits.max_col_index {
+                            warn!(col = c, "clamping ODS column beyond limit");
+                            sheet.truncated = true;
+                            break;
+                        }
+                        *total_cells += 1;
+                        if *total_cells > limits.max_materialized_cells {
+                            return Err(JadawelError::SecurityLimit(format!(
+                                "ODS exceeds materialized cell cap {}",
+                                limits.max_materialized_cells
+                            )));
+                        }
+                        // Cloning `value`, `formula`, `hyperlink` is O(1) via `Arc`!
+                        sheet.set_cell(
+                            r,
+                            c,
+                            Cell {
+                                value: value.clone(),
+                                formula: formula.clone(),
+                                style_id: *style_id,
+                                hyperlink: hyperlink.clone(),
+                                array_range: None,
+                            },
+                        );
+                    }
+                    c_cursor = c_cursor.saturating_add(*repeat);
                 }
             }
-
-            let span_cols = attr_local(cell_node, "number-columns-spanned")
-                .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or(1);
-            let span_rows = attr_local(cell_node, "number-rows-spanned")
-                .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or(1);
-            if span_cols > 1 || span_rows > 1 {
-                sheet.merged_cells.push(MergedRange {
-                    start_row: r,
-                    start_col: c_cursor,
-                    end_row: r.saturating_add(span_rows.saturating_sub(1)),
-                    end_col: c_cursor.saturating_add(span_cols.saturating_sub(1)),
-                });
-            }
-
-            let empty_cell = value.is_empty() && formula.is_none() && hyperlink.is_none();
-            if empty_cell && style_id == 0 {
-                c_cursor = c_cursor.saturating_add(repeat_cols);
-                continue;
-            }
-            // Don't expand huge empty styled trailing cells.
-            let cell_repeats = if empty_cell {
-                repeat_cols.min(32)
-            } else {
-                repeat_cols.min(1024)
-            };
-
-            for c_off in 0..cell_repeats {
-                let c = c_cursor.saturating_add(c_off);
-                if c > limits.max_col_index {
-                    warn!(col = c, "clamping ODS column beyond limit");
-                    break;
-                }
-                *total_cells += 1;
-                if *total_cells > limits.max_materialized_cells {
-                    return Err(JadawelError::SecurityLimit(format!(
-                        "ODS exceeds materialized cell cap {}",
-                        limits.max_materialized_cells
-                    )));
-                }
-                sheet.set_cell(
-                    r,
-                    c,
-                    Cell {
-                        value: value.clone(),
-                        formula: formula.clone(),
-                        style_id,
-                        hyperlink: hyperlink.clone(),
-                    },
-                );
-            }
-            c_cursor = c_cursor.saturating_add(repeat_cols);
         }
     }
 
@@ -376,9 +577,14 @@ fn parse_ods_row(
     Ok(())
 }
 
-fn parse_ods_cell_value(cell_node: Node<'_, '_>) -> (CellValue, Option<Hyperlink>) {
+fn parse_ods_cell_value(
+    cell_node: Node<'_, '_>,
+    date_1904: bool,
+    total_bytes: &mut usize,
+    limits: &SecurityLimits,
+) -> Result<(CellValue, Option<Arc<Hyperlink>>)> {
     let vtype = attr_local(cell_node, "value-type").unwrap_or("");
-    let mut link = None;
+    let mut link: Option<Arc<Hyperlink>> = None;
     let mut text_parts: Vec<String> = Vec::new();
 
     for p in cell_node
@@ -401,15 +607,17 @@ fn parse_ods_cell_value(cell_node: Node<'_, '_>) -> (CellValue, Option<Hyperlink
                 }
             } else if d.is_element() && d.tag_name().name() == "a" && link.is_none() {
                 if let Some(href) = attr_local(d, "href") {
+                    account_bytes(total_bytes, href.len(), limits)?;
                     let is_ext = href.starts_with("http://")
                         || href.starts_with("https://")
                         || href.starts_with("mailto:");
-                    link = Some(Hyperlink {
-                        target: href.to_string(),
-                        display: d.text().map(String::from),
+                    let disp = d.text().map(Arc::from);
+                    link = Some(Arc::new(Hyperlink {
+                        target: Arc::from(href),
+                        display: disp,
                         tooltip: None,
                         is_external: is_ext,
-                    });
+                    }));
                 }
             }
         }
@@ -422,7 +630,8 @@ fn parse_ods_cell_value(cell_node: Node<'_, '_>) -> (CellValue, Option<Hyperlink
             if let Some(num) = attr_local(cell_node, "value").and_then(|s| s.parse::<f64>().ok()) {
                 CellValue::Number(num)
             } else if !display_text.is_empty() {
-                CellValue::Text(display_text)
+                account_bytes(total_bytes, display_text.len(), limits)?;
+                CellValue::Text(Arc::from(display_text))
             } else {
                 CellValue::Empty
             }
@@ -430,39 +639,43 @@ fn parse_ods_cell_value(cell_node: Node<'_, '_>) -> (CellValue, Option<Hyperlink
         "boolean" => match attr_local(cell_node, "boolean-value") {
             Some("true") | Some("1") => CellValue::Bool(true),
             Some("false") | Some("0") => CellValue::Bool(false),
-            _ => CellValue::Text(display_text),
+            _ => {
+                account_bytes(total_bytes, display_text.len(), limits)?;
+                CellValue::Text(Arc::from(display_text))
+            }
         },
         "date" => {
             if let Some(iso) = attr_local(cell_node, "date-value") {
-                if let Some(date_part) = iso.split('T').next() {
-                    if let Ok(d) = NaiveDate::parse_from_str(date_part, "%Y-%m-%d") {
-                        return (
-                            CellValue::Number(hijri::gregorian_to_excel_serial(d, false)),
-                            link,
-                        );
-                    }
+                if let Some(serial) = hijri::parse_iso_datetime_to_serial(iso, date_1904) {
+                    return Ok((CellValue::Number(serial), link));
                 }
             }
-            CellValue::Text(display_text)
+            account_bytes(total_bytes, display_text.len(), limits)?;
+            CellValue::Text(Arc::from(display_text))
         }
         "string" => {
             if let Some(err) = CellError::from_code(&display_text) {
                 CellValue::Error(err)
             } else {
-                CellValue::Text(display_text)
+                account_bytes(total_bytes, display_text.len(), limits)?;
+                CellValue::Text(Arc::from(display_text))
             }
         }
         "" => {
             if display_text.is_empty() {
                 CellValue::Empty
             } else {
-                CellValue::Text(display_text)
+                account_bytes(total_bytes, display_text.len(), limits)?;
+                CellValue::Text(Arc::from(display_text))
             }
         }
-        _ => CellValue::Text(display_text),
+        _ => {
+            account_bytes(total_bytes, display_text.len(), limits)?;
+            CellValue::Text(Arc::from(display_text))
+        }
     };
 
-    (val, link)
+    Ok((val, link))
 }
 
 /// Converts OpenFormula syntax (`of:=SUM([.A1:.A5])` or `of:=SUM([Sheet2.A1:.B2])`)
@@ -496,7 +709,6 @@ pub fn convert_ods_formula(raw: &str) -> String {
                 continue;
             }
         }
-        // OpenFormula uses `;` as argument separator; normalize to `,` outside quotes.
         if !in_quotes && ch == ';' {
             out.push(',');
         } else {
@@ -529,6 +741,7 @@ fn convert_ods_single_ref(token: &str) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_ods_styles(
     root: Node<'_, '_>,
     wb: &mut Workbook,
@@ -536,14 +749,15 @@ fn collect_ods_styles(
     col_styles: &mut HashMap<String, OdsColStyle>,
     row_styles: &mut HashMap<String, OdsRowStyle>,
     table_styles: &mut HashMap<String, OdsTableStyle>,
-    data_styles: &mut HashMap<String, String>,
-) {
-    // First pass: number / currency / percentage / date styles.
+    data_styles: &mut HashMap<String, Arc<str>>,
+    total_bytes: &mut usize,
+    limits: &SecurityLimits,
+) -> Result<()> {
     for node in root.descendants().filter(|n| n.is_element()) {
         match node.tag_name().name() {
             "percentage-style" => {
                 if let Some(name) = attr_local(node, "name") {
-                    data_styles.insert(name.to_string(), "0.00%".to_string());
+                    data_styles.insert(name.to_string(), Arc::from("0.00%"));
                 }
             }
             "currency-style" => {
@@ -553,12 +767,14 @@ fn collect_ods_styles(
                         .find(|n| n.tag_name().name() == "currency-symbol")
                         .and_then(|n| n.text())
                         .unwrap_or("$");
-                    data_styles.insert(name.to_string(), format!("\"{sym}\"#,##0.00"));
+                    let fmt = format!("\"{sym}\"#,##0.00");
+                    account_bytes(total_bytes, fmt.len(), limits)?;
+                    data_styles.insert(name.to_string(), Arc::from(fmt));
                 }
             }
             "date-style" => {
                 if let Some(name) = attr_local(node, "name") {
-                    data_styles.insert(name.to_string(), "yyyy-mm-dd".to_string());
+                    data_styles.insert(name.to_string(), Arc::from("yyyy-mm-dd"));
                 }
             }
             "number-style" => {
@@ -581,14 +797,13 @@ fn collect_ods_styles(
                     } else {
                         base.to_string()
                     };
-                    data_styles.insert(name.to_string(), fmt);
+                    data_styles.insert(name.to_string(), Arc::from(fmt));
                 }
             }
             _ => {}
         }
     }
 
-    // Second pass: style:style records.
     for node in root
         .descendants()
         .filter(|n| n.is_element() && n.tag_name().name() == "style")
@@ -642,7 +857,9 @@ fn collect_ods_styles(
                             if let Some(ff) = attr_local(ch, "font-name")
                                 .or_else(|| attr_local(ch, "font-family"))
                             {
-                                font.family = ff.trim_matches('\'').to_string();
+                                let clean = ff.trim_matches('\'');
+                                account_bytes(total_bytes, clean.len(), limits)?;
+                                font.family = Arc::from(clean);
                             }
                             if let Some(sz) = attr_local(ch, "font-size")
                                 .and_then(|s| s.strip_suffix("pt"))
@@ -724,6 +941,7 @@ fn collect_ods_styles(
             _ => {}
         }
     }
+    Ok(())
 }
 
 fn parse_ods_border(spec: &str) -> BorderEdge {
@@ -731,9 +949,7 @@ fn parse_ods_border(spec: &str) -> BorderEdge {
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
         return BorderEdge::default();
     }
-    let color = trimmed
-        .split_whitespace()
-        .find_map(Color::from_hex);
+    let color = trimmed.split_whitespace().find_map(Color::from_hex);
     let style = if trimmed.contains("dashed") {
         BorderLineStyle::Dashed
     } else if trimmed.contains("dotted") {
@@ -797,8 +1013,16 @@ fn parse_ods_freeze_panes(
                 _ => {}
             }
         }
-        let frozen_cols = if h_mode == 2 { h_pos } else { 0 };
-        let frozen_rows = if v_mode == 2 { v_pos } else { 0 };
+        let frozen_cols = if h_mode == 2 {
+            h_pos.min(MAX_EXCEL_COLS - 1)
+        } else {
+            0
+        };
+        let frozen_rows = if v_mode == 2 {
+            v_pos.min(MAX_EXCEL_ROWS - 1)
+        } else {
+            0
+        };
         if frozen_rows > 0 || frozen_cols > 0 {
             map.insert(
                 sheet_name.to_string(),

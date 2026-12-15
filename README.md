@@ -1,5 +1,7 @@
 # Jadawel (جداول)
 
+[![Made with Slint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-light.svg)](https://slint.dev)
+
 **Jadawel** (*جداول*, Arabic for "tables" or "spreadsheets") is a pure-Rust, Arabic-native spreadsheet engine and viewer designed for untrusted email attachments, mobile screens, and full desktop editing.
 
 Jadawel is part of an Arabic-native office suite alongside **Nosos** (documents & shared `nosos-text` engine), **Shara2e7** (slides), and **Rosoom** (drawings). Its first consumer is **Bareed**, a Rust + Slint 1.19 mail client.
@@ -20,9 +22,9 @@ Jadawel is part of an Arabic-native office suite alongside **Nosos** (documents 
 
 ## Roadmap
 
-1. **Phase 1 — Desktop Viewer (Current):** Pure-Rust `.xlsx`, `.ods`, and `.csv`/`.tsv` viewer embeddable in **Bareed** for inspecting untrusted email attachments with RTL sheets, RTL UI, light/dark themes, freeze panes, formula inspection, TSV copy, find, and Umm al-Qura Hijri dates.
+1. **Phase 1 — Desktop Viewer (Current):** Pure-Rust `.xlsx`, `.ods`, and `.csv`/`.tsv` viewer embeddable in **Bareed** for inspecting untrusted email attachments with RTL sheets, RTL UI, light/dark themes, freeze panes, formula inspection, OS clipboard TSV copy, incremental find, and Umm al-Qura & Kuwaiti tabular Hijri dates.
 2. **Phase 2 — Mobile Viewer:** Embed `jadawel-core` + `jadawel-render` + `jadawel-slint` (no forced desktop `winit` backend in `jadawel-slint`) in **Bareed Mobile** with touch panning, pinch zoom, and low-memory virtualized tiles.
-3. **Phase 3 — Full Spreadsheet Editor:** Cell editing, undo/redo command log, live incremental recalculation over the dependency graph, `.xlsx`/`.ods`/`.csv` serialization, `nosos-text` integration for complex script shaping, and full vector chart rendering via **Rosoom**.
+3. **Phase 3 — Full Spreadsheet Editor:** Cell editing, undo/redo command log, live incremental recalculation over the dependency graph, `.xlsx`/`.ods`/`.csv` serialization, and full vector chart rendering via **Rosoom**.
 
 ---
 
@@ -37,19 +39,26 @@ Jadawel/
 │   │                    # Excel/Arabic/Hijri number formatter, bounded formula engine,
 │   │                    # virtualized O(log K) grid layout & renderer-agnostic DisplayList.
 │   │                    # Zero GUI or Slint dependencies.
-│   ├── jadawel-render/  # Deterministic tiny-skia + cosmic-text display-list rasterizer
-│   │                    # with bundled OFL fonts (Carlito & Noto Naskh Arabic) for golden
-│   │                    # PNG tests, attachment thumbnails, and viewport frames.
+│   ├── jadawel-render/  # Deterministic tiny-skia + nosos-text vector-outline display-list
+│   │                    # rasterizer for golden PNG tests, attachment thumbnails, and
+│   │                    # virtualized viewport frames.
 │   ├── jadawel-slint/   # Embeddable Slint 1.19 `JadawelViewer` component & `JadawelWindow`
-│   │                    # matching Bareed's WCAG AA light/dark theme and RTL UI conventions.
+│   │                    # matching Bareed's WCAG AA light/dark theme, RTL UI, coalescing
+│   │                    # background render worker, OS clipboard, and AboutSlint dialog.
 │   └── jadawel/         # Standalone CLI viewer binary (interactive window + --render-png).
-├── fuzz/                # cargo-fuzz target for untrusted spreadsheet inputs.
+├── fuzz/                # cargo-fuzz target for untrusted spreadsheet inputs (run in CI).
+├── deny.toml            # cargo-deny license policy (MPL-2.0 + permissive only).
 └── docs/                # Rendered Arabic RTL and English LTR showcase screenshots.
 ```
 
-### Text Engine Strategy (`nosos-text`)
+### Text Engine (`nosos-text`)
 
-`jadawel-core` depends only on an abstract `TextMeasurer` trait (with a lightweight script-aware `MetricTextMeasurer` fallback). `jadawel-render` currently provides a `cosmic-text` (`harfrust` + `unicode-bidi` + `swash`) implementation using bundled OFL fonts for deterministic Arabic shaping and golden renders. As soon as `nosos-text` (`Hamza-Labs-Core/Nosos`) publishes its Rust crate (currently only font assets exist in `Nosos/nosos-text`), Jadawel will switch its text shaping and measurement backend directly to `nosos-text`.
+`jadawel-core` depends only on an abstract `TextMeasurer` trait (with a lightweight script-aware `MetricTextMeasurer` fallback). `jadawel-render` directly depends on **`nosos-text`** (`Hamza-Labs-Core/Nosos`, pinned to `8f77d80`) for:
+
+- Arabic + Latin BiDi shaping via `rustybuzz` and `unicode-bidi` with explicit `Options { rtl: Some(...) }` direction (no RLM workarounds).
+- Deterministic bundled font resolution via `nosos_text::Font::resolve` (mapping `Carlito`/`Calibri`, `Cambria`/`Caladea`, `Arial`, `Times New Roman`, `Courier New`, and variable-weight `Noto Naskh Arabic` Regular 400 + Bold 700).
+- `TextMeasurer` backed by `nosos_text::measure` / `nosos_text::layout`, with pre-shaping truncation to visible bounds (capped at Excel's 32,767 characters) and bounded shaped-run caching.
+- Direct vector glyph outline rasterization via `tiny-skia` (`OutlineBuilder`), matching `nosos-render`, with multi-run rich text, cell overflow into empty neighbors, and clipped rotated text.
 
 ---
 
@@ -59,9 +68,9 @@ Before implementing `jadawel-core`'s formula engine, we evaluated **`ironcalc` /
 
 - **What IronCalc does well:** ~500 Excel functions, dynamic arrays, stack-depth unwinding (`DEFAULT_MAX_DEPTH = 64`), and permissive MIT/Apache-2.0 licensing.
 - **Why Jadawel implements its own core & formula engine instead of adopting `ironcalc_base`:**
-  1. **Closed function enum (blocks first-class Hijri functions):** `ironcalc_base::functions::Function` is a closed internal enum with no public UDF/extension hook, so adding native Umm al-Qura Hijri functions (`HIJRI.DATE`, `HIJRI.YEAR`, `HIJRI.MONTH`, `HIJRI.DAY`, `HIJRI.MONTH.NAME`, `HIJRI.TEXT`, `HIJRI.TODAY`, `GREGORIAN.FROM.HIJRI`) and Hijri Excel format codes (`B2`, `[$-060401]`, `[$-2060401]`, `[~hijri]`) would require maintaining a fork.
+  1. **Closed function enum (blocks first-class Hijri functions):** `ironcalc_base::functions::Function` is a closed internal enum with no public UDF/extension hook, so adding native Umm al-Qura Hijri functions (`HIJRI.DATE`, `HIJRI.YEAR`, `HIJRI.MONTH`, `HIJRI.DAY`, `HIJRI.MONTH.NAME`, `HIJRI.TEXT`, `HIJRI.TODAY`, `GREGORIAN.FROM.HIJRI`) and Hijri Excel format codes (`B2` / `0x06` Kuwaiti tabular and `0x17` / `[~hijri]` Umm al-Qura) would require maintaining a fork.
   2. **Missing Arabic RTL, rich text, and chart modeling:** `ironcalc_base::types::Worksheet` (v0.9.1) has no `right_to_left` property, stores `shared_strings` as plain `Vec<String>` without rich-text runs, and does not model embedded charts or ODS spreadsheets.
-  3. **Untrusted email-attachment security bounds:** While IronCalc guards recursion depth, it does not expose wall-clock deadlines or total evaluation step budgets against adversarial formulas, nor does its `.xlsx` loader enforce our strict ZIP-bomb ratio/size/entry limits, XML nesting-depth caps, sparse cell caps, or inert external-reference handling.
+  3. **Untrusted email-attachment security bounds:** While IronCalc guards recursion depth, it does not expose wall-clock deadlines or total evaluation step budgets against adversarial formulas, nor does its `.xlsx` loader enforce our strict ZIP-bomb ratio/size/entry limits, XML nesting-depth caps, materialized-byte budgets, sparse cell caps, or inert external-reference handling.
   4. **Pre-1.0 stability:** IronCalc's own crate documentation notes that APIs are pre-1.0 and recommends git dependencies until 1.0.0.
 
 Building a focused, security-hardened formula engine and sparse workbook model inside `jadawel-core` keeps the dependency tree lean, gives first-class Umm al-Qura Hijri and Arabic RTL support from day one, and guarantees bounded execution on untrusted attachments.
@@ -72,34 +81,33 @@ Building a focused, security-hardened formula engine and sparse workbook model i
 
 Every input is treated as hostile:
 
-- **ZIP bombs:** Caps entry count, per-entry uncompressed size, total decompressed size (enforced while streaming, not just via ZIP headers), and compression ratio.
+- **ZIP bombs & forged central directories:** Caps entry count, per-entry uncompressed size, total decompressed size (enforced while streaming deflate output, not just via ZIP central-directory headers), and compression ratio.
 - **ZIP path traversal:** Rejects `..`, leading `/`, NUL bytes, and drive-qualified paths in both ZIP entries and OOXML relationship targets.
 - **XML safety:** Disables DTDs and entity expansion (`allow_dtd: false` plus explicit `DOCTYPE`/`ENTITY` rejection) and enforces element nesting depth and node-count limits before DOM construction.
 - **No network or filesystem access:** External links, external workbook references, data connections, and web queries are recorded as inert metadata and never fetched.
 - **Active content ignored:** Macros (`vbaProject.bin`, `macrosheets/`), OLE (`embeddings/`), and ActiveX (`activeX/`) payloads are skipped safely.
-- **Bounded formula evaluation:** Enforces recursion depth, step count, range-element cap, and wall-clock deadline; circular references evaluate to `#CIRC!`.
-- **Bounded memory:** Sparse `BTreeMap<(row, col), Cell>` storage plus a hard cap on materialized cells.
-- **Fuzzing:** Includes a `cargo-fuzz` target in [`fuzz/`](fuzz/fuzz_targets/parse_spreadsheet.rs).
+- **Anti-amplification & bounded memory:** Deduplicated `Arc<str>` storage for shared strings, font families, ODS repeated cells, and hyperlinks; total materialized-bytes budget (`max_materialized_bytes`); hyperlinks counted toward `max_materialized_cells`; ODS `repeat_rows × node_count` work budget; `O(1)` spatial merge index; viewport-clamped freeze panes; saturating arithmetic throughout (verified by debug CI builds).
+- **Bounded formula evaluation:** Cache-first loading (recalculation is opt-in); dependency-graph construction and evaluation both run under step count, range-element, text-length (32,767 chars), and wall-clock budgets; timed-out evaluations never overwrite good cached values; circular references evaluate to `#CIRC!`.
+- **Fuzzing & license policy:** `cargo-fuzz` target in [`fuzz/`](fuzz/fuzz_targets/parse_spreadsheet.rs) and `cargo-deny` license check in [`deny.toml`](deny.toml), both run automatically in CI.
 
 ---
 
 ## What Works Today
 
 - **Parsers:**
-  - `.xlsx` (SpreadsheetML): sheets, shared strings, rich text runs, cached values & formulas (including shared formulas), styles (fonts, fills, borders, alignment, wrap, rotation, theme colors + tint), custom & built-in number formats, merged cells, column widths, row heights, hidden rows/columns, freeze panes, sheet RTL (`rightToLeft`), hyperlinks, image placeholders, and structured chart models (`ChartModel`).
-  - `.ods` (OpenDocument Spreadsheet): tables, RTL (`rl-tb`), styles, currency/percent/date/number formats, repeated rows/columns/cells, merged spans, OpenFormula-to-A1 translation, freeze panes (`settings.xml`), hyperlinks, and image/chart frames.
-  - `.csv` / `.tsv`: UTF-8 with or without BOM, UTF-16 LE/BE BOM, legacy encoding detection via `chardetng` + `encoding_rs` (including Windows-1256 Arabic), automatic delimiter detection (`,`, `\t`, `;`, `|`), RFC 4180 quoting, and RTL auto-detection.
-- **Number & Hijri Formatting:** Excel format codes (general, decimals, thousands, percentages, currency including SAR `ر.س` / USD, negative `[Red]` sections, Gregorian date/time, Eastern Arabic-Indic digits `[$-2000000]`, and Umm al-Qura Hijri dates via `B2`, `[$-060401]`, `[$-2060401]`, and `[~hijri]`).
-- **Formula Engine:** Lexer, depth-bounded parser, dependency graph with topological sort and circular-reference detection (`#CIRC!`), common Excel math/aggregation/logical/text/lookup/date functions, and first-class Umm al-Qura Hijri functions (ported with attribution from Bareed's `src/hijri.rs`).
-- **Virtualized Layout & Rasterizer:** `O(log K)` sparse coordinate mapping opens 1,000,000-row sheets instantaneously; renders 4 freeze-pane quadrants, RTL mirrored grids, merged cells, styled borders/fills, shaped Arabic + Latin text via `cosmic-text` + `tiny-skia`, image placeholders, and chart preview cards.
-- **Slint 1.19 Component (`jadawel-slint`) & CLI (`jadawel`):** Sheet tabs, smooth virtualized scrolling, frozen panes, zoom, click/drag/keyboard range selection, TSV copy (`Ctrl+C`), find (`Ctrl+F`) with next/prev and highlights, read-only formula bar, light/dark themes, and RTL UI toggle.
+  - `.xlsx` (SpreadsheetML): sheets, shared strings (`Arc<str>`), rich text runs, cached values & formulas (including UTF-8-safe shared formulas even when followers precede their anchor, and CSE array-formula ranges), styles (fonts, fills, borders, alignment, wrap, rotation, HLS theme tints, full 64-entry + workbook `<indexedColors>`, `<dxfs>`), custom & built-in number formats, `t="d"` ISO dates/times respecting `date1904`, merged cells, real Excel MDW column widths (`8.43 → 64 px`, `20 → 145 px`), row heights, hidden rows/columns, freeze panes, sheet protection, sheet RTL (`rightToLeft`), hyperlinks, image placeholders, and structured chart models (`ChartModel`).
+  - `.ods` (OpenDocument Spreadsheet): tables, `table:protected`, RTL (`rl-tb`), styles, currency/percent/date/number formats, ISO date-time with fractional day & `date1904`, repeated rows/columns/cells with explicit `truncated` flagging (no silent data loss), >64 hidden empty rows via compact ranges, merged spans, OpenFormula-to-A1 translation, freeze panes (`settings.xml`), hyperlinks, and image/chart frames.
+  - `.csv` / `.tsv`: UTF-8 with or without BOM, UTF-16 LE/BE with or without BOM, legacy encoding detection via `chardetng` + `encoding_rs` (including Windows-1256 Arabic), automatic delimiter detection (`,`, `\t`, `;`, `|`), RFC 4180 quoting, preserved blank lines, and RTL auto-detection.
+- **Number & Hijri Formatting:** Excel format codes (general, decimals, thousands, `,` thousands scaling, conditional sections like `[>=1000000]` / `[<100]`, single-section `@` text formats like `"ID-"@`, percentages, currency including SAR `ر.س` / USD, negative `[Red]` sections, Gregorian date/time including Excel serial `60 → 1900-02-29`, LCID calendar `0x01` localized Gregorian, Eastern Arabic-Indic digits `[$-2000000]`, Kuwaiti tabular Hijri via `B2` / LCID `0x06`, and Umm al-Qura Hijri via LCID `0x17` / `[~hijri]`).
+- **Formula Engine:** Lexer, depth-bounded parser, budgeted dependency graph with topological sort and circular-reference detection (`#CIRC!`), 32,767-character text cap, bounded CSE array-formula range evaluation, common Excel math/aggregation/logical/text/lookup/date functions, and first-class Umm al-Qura Hijri functions (ported with attribution from Bareed's `src/hijri.rs`).
+- **Virtualized Layout & Rasterizer (`nosos-text` + `tiny-skia`):** `O(log K)` sparse coordinate mapping opens 1,000,000-row sheets instantaneously; renders viewport-clamped 4-quadrant freeze panes, RTL mirrored grids with explicit LTR `readingOrder` support, merged cells (including merged hit-test resolution), cell text overflow into empty neighbors, multi-run rich text, font-family resolution, clipped rotated text, styled borders/fills, vector-outlined Arabic + Latin text via `nosos-text`, image placeholders, and chart preview cards.
+- **Slint 1.19 Component (`jadawel-slint`) & CLI (`jadawel`):** Sheet tabs, smooth virtualized scrolling with RTL-mirrored horizontal scrollbar, coalescing background render worker thread, frozen panes, zoom, click/drag/keyboard navigation (skipping hidden rows/cols, full-cell visibility scrolling, `Home`/`End`/`PageUp`/`PageDown`/`Ctrl|Cmd+Arrow`), real OS clipboard TSV copy (`arboard`) with explicit truncation reporting, incremental find (`Ctrl|Cmd+F`), read-only formula bar, light/dark themes, RTL UI toggle, and About dialog with `AboutSlint`.
 
 ### Not Yet Implemented (Planned for Later Phases)
 
 - Interactive cell editing, formula bar editing, undo/redo, and saving `.xlsx`/`.ods` files.
-- Rich text multi-run mixed styling within a single rendered cell (parsed and modeled in `CellValue::RichText`, currently rendered with the cell's primary font).
 - Full embedded image decoding and full vector chart rendering (charts are parsed into `ChartModel` and rendered as data-backed preview cards until **Rosoom** integration).
-- Conditional formatting rules, pivot tables, sparklines, and full array-spill evaluation.
+- Live conditional-formatting rule evaluation (DXF styles are parsed and modeled in `Workbook::dxfs`), pivot tables, and sparklines.
 
 ---
 
@@ -124,6 +132,6 @@ cargo run --release -p jadawel -- path/to/report.xlsx --render-png preview.png
 
 Jadawel is licensed under the **Mozilla Public License Version 2.0 (MPL-2.0)** — see [`LICENSE`](LICENSE).
 
-- All core Rust dependencies use MPL-2.0-compatible permissive licenses (MIT, Apache-2.0, BSD-3-Clause, Zlib, Unicode-3.0).
-- Bundled fallback fonts in `crates/jadawel-render/assets/fonts/` (`Carlito` and `Noto Naskh Arabic`) are licensed under the **SIL Open Font License 1.1 (OFL-1.1)**; their license notices are included alongside the font files.
-- **Slint notice:** `jadawel-slint` and the `jadawel` desktop binary depend on **Slint** (`1.19.1`), used under Slint's royalty-free license. Applications embedding `jadawel-slint` must comply with Slint's license terms (royalty-free attribution requirements, GPLv3, or a commercial Slint license).
+- All Rust dependencies are verified via [`deny.toml`](deny.toml) to use MPL-2.0-compatible permissive or MPL-2.0 licenses (MIT, Apache-2.0, BSD-2/3-Clause, BSL-1.0, ISC, Zlib, Unicode-3.0, CC0-1.0, 0BSD, Unlicense, MPL-2.0); `self_cell` (if ever pulled in transitively) is explicitly elected under `Apache-2.0`.
+- Text shaping and bundled open-source fonts (`Carlito`, `Caladea`, `Liberation`, `Noto Naskh Arabic`, `Noto Sans Symbols 2`, `Noto Emoji`) are provided by **`nosos-text`** (MPL-2.0).
+- **Slint notice:** `jadawel-slint` and the `jadawel` desktop binary depend on **Slint** (`1.19.1`), used under Slint's royalty-free license (`LicenseRef-Slint-Royalty-free-2.0`). Applications embedding `jadawel-slint` must comply with Slint's license terms (royalty-free attribution requirements such as `AboutSlint` and the "Made with Slint" badge, GPLv3, or a commercial Slint license).

@@ -3,10 +3,11 @@
 slint::include_modules!();
 
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 use slint::{Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
-use tracing::{debug, trace};
+use tracing::{debug, trace, warn};
 
 use jadawel_core::formula::{recalculate_workbook, EvalLimits};
 use jadawel_core::layout::{GridLayout, SelectionRange, Viewport};
@@ -19,23 +20,88 @@ use jadawel_core::model::{
 use jadawel_core::{parse_bytes, Result, SecurityLimits};
 use jadawel_render::{RenderTheme, Renderer};
 
+const FIND_BATCH_CELLS: usize = 2_000;
+
+/// Abstraction over the OS clipboard so desktop builds write to the real system clipboard
+/// while headless tests can inspect writes deterministically.
+pub trait ClipboardProvider: Send + Sync {
+    fn set_text(&self, text: &str) -> std::result::Result<(), String>;
+}
+
+/// Real OS clipboard backed by `arboard`.
+pub struct SystemClipboard;
+
+impl ClipboardProvider for SystemClipboard {
+    fn set_text(&self, text: &str) -> std::result::Result<(), String> {
+        let mut cb = arboard::Clipboard::new().map_err(|e| format!("clipboard init: {e}"))?;
+        cb.set_text(text.to_owned())
+            .map_err(|e| format!("clipboard write: {e}"))
+    }
+}
+
+/// In-memory clipboard implementation for deterministic unit & UI tests.
+#[derive(Default)]
+pub struct MemoryClipboard {
+    writes: Mutex<Vec<String>>,
+}
+
+impl MemoryClipboard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn last(&self) -> Option<String> {
+        self.writes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last()
+            .cloned()
+    }
+
+    pub fn write_count(&self) -> usize {
+        self.writes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+}
+
+impl ClipboardProvider for MemoryClipboard {
+    fn set_text(&self, text: &str) -> std::result::Result<(), String> {
+        self.writes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(text.to_owned());
+        Ok(())
+    }
+}
+
 /// Interactive state backing a [`JadawelViewer`] / [`JadawelWindow`].
 pub struct ViewerState {
-    pub workbook: Workbook,
+    pub workbook: Arc<Workbook>,
     pub active_sheet: usize,
-    pub layout: GridLayout,
+    pub layout: Arc<GridLayout>,
     pub viewport: Viewport,
     pub dark_theme: bool,
     pub ui_rtl: bool,
     pub find_query: String,
     pub find_index: Option<usize>,
+    pub find_cursor: Option<(u32, u32)>,
+    pub find_complete: bool,
     pub dragging: bool,
     pub last_copied_tsv: String,
-    renderer: Renderer,
+    pub last_copy_truncated: bool,
+    pub copy_notice: Option<String>,
+    clipboard: Arc<dyn ClipboardProvider>,
+    renderer: Arc<Renderer>,
 }
 
 impl ViewerState {
     pub fn new(workbook: Workbook) -> Self {
+        Self::with_clipboard(workbook, Arc::new(SystemClipboard))
+    }
+
+    pub fn with_clipboard(workbook: Workbook, clipboard: Arc<dyn ClipboardProvider>) -> Self {
         let first_rtl = workbook
             .sheets
             .first()
@@ -48,9 +114,9 @@ impl ViewerState {
             .unwrap_or_else(|| GridLayout::for_sheet(&Sheet::new("Sheet1")));
 
         Self {
-            workbook,
+            workbook: Arc::new(workbook),
             active_sheet: 0,
-            layout,
+            layout: Arc::new(layout),
             viewport: Viewport {
                 width: 960.0,
                 height: 540.0,
@@ -66,9 +132,14 @@ impl ViewerState {
             ui_rtl: first_rtl,
             find_query: String::new(),
             find_index: None,
+            find_cursor: None,
+            find_complete: true,
             dragging: false,
             last_copied_tsv: String::new(),
-            renderer: Renderer::new(),
+            last_copy_truncated: false,
+            copy_notice: None,
+            clipboard,
+            renderer: Arc::new(Renderer::new()),
         }
     }
 
@@ -86,11 +157,15 @@ impl ViewerState {
             return;
         }
         self.active_sheet = idx;
-        self.layout = GridLayout::for_sheet(&self.workbook.sheets[idx]);
+        self.layout = Arc::new(GridLayout::for_sheet(&self.workbook.sheets[idx]));
         self.viewport.scroll_x = 0.0;
         self.viewport.scroll_y = 0.0;
-        self.viewport.selection = Some(SelectionRange::single(0, 0));
-        self.recompute_find();
+        self.viewport.selection = Some(SelectionRange::single(
+            self.first_visible_row(),
+            self.first_visible_col(),
+        ));
+        self.copy_notice = None;
+        self.start_incremental_find();
         debug!(sheet = idx, name = %self.current_sheet().name, "switched active sheet");
     }
 
@@ -129,12 +204,22 @@ impl ViewerState {
     }
 
     pub fn max_scroll_x(&self) -> f64 {
-        let visible_w = (self.viewport.width as f64 / self.viewport.zoom as f64) - 60.0;
+        let hdr = if self.viewport.show_headers {
+            self.layout.header_col_width() as f64
+        } else {
+            0.0
+        };
+        let visible_w = (self.viewport.width as f64 - hdr).max(1.0) / self.viewport.zoom as f64;
         (self.layout.total_width() - visible_w).max(0.0)
     }
 
     pub fn max_scroll_y(&self) -> f64 {
-        let visible_h = (self.viewport.height as f64 / self.viewport.zoom as f64) - 24.0;
+        let hdr = if self.viewport.show_headers {
+            self.layout.header_row_height() as f64
+        } else {
+            0.0
+        };
+        let visible_h = (self.viewport.height as f64 - hdr).max(1.0) / self.viewport.zoom as f64;
         (self.layout.total_height() - visible_h).max(0.0)
     }
 
@@ -144,6 +229,7 @@ impl ViewerState {
     }
 
     pub fn pointer_down(&mut self, px: f32, py: f32, extend: bool) {
+        self.copy_notice = None;
         if let Some((r, c)) = self.layout.hit_test(px, py, &self.viewport) {
             self.dragging = true;
             if extend {
@@ -175,7 +261,238 @@ impl ViewerState {
         self.dragging = false;
     }
 
+    fn first_visible_row(&self) -> u32 {
+        let sheet = self.current_sheet();
+        let max_r = self.layout.extent_rows().saturating_sub(1);
+        self.next_visible_row(0, 1, max_r, sheet)
+    }
+
+    fn first_visible_col(&self) -> u32 {
+        let sheet = self.current_sheet();
+        let max_c = self.layout.extent_cols().saturating_sub(1);
+        self.next_visible_col(0, 1, max_c, sheet)
+    }
+
+    fn next_visible_row(&self, start: u32, dir: i32, max_r: u32, sheet: &Sheet) -> u32 {
+        let mut r = start;
+        let mut steps = 0usize;
+        while sheet.is_row_hidden(r) && steps < 100_000 {
+            if dir >= 0 {
+                if r >= max_r {
+                    return start;
+                }
+                r += 1;
+            } else {
+                if r == 0 {
+                    return start;
+                }
+                r -= 1;
+            }
+            steps += 1;
+        }
+        r
+    }
+
+    fn step_visible_row(&self, from: u32, delta: i32, max_r: u32) -> u32 {
+        let sheet = self.current_sheet();
+        let mut cur = from;
+        let step_dir = if delta >= 0 { 1 } else { -1 };
+        let remaining = delta.unsigned_abs();
+        let mut moved = 0u32;
+        let mut guard = 0usize;
+        while moved < remaining && guard < 200_000 {
+            let next = if step_dir > 0 {
+                if cur >= max_r {
+                    break;
+                }
+                cur + 1
+            } else {
+                if cur == 0 {
+                    break;
+                }
+                cur - 1
+            };
+            cur = next;
+            guard += 1;
+            if !sheet.is_row_hidden(cur) {
+                moved += 1;
+            }
+        }
+        if sheet.is_row_hidden(cur) {
+            // Walk back toward `from` if we hit sheet edge while hidden.
+            let mut back = cur;
+            while back != from && sheet.is_row_hidden(back) {
+                if back > from {
+                    back -= 1;
+                } else {
+                    back += 1;
+                }
+            }
+            back
+        } else {
+            cur
+        }
+    }
+
+    fn next_visible_col(&self, start: u32, dir: i32, max_c: u32, sheet: &Sheet) -> u32 {
+        let mut c = start;
+        let mut steps = 0usize;
+        while sheet.is_col_hidden(c) && steps < 20_000 {
+            if dir >= 0 {
+                if c >= max_c {
+                    return start;
+                }
+                c += 1;
+            } else {
+                if c == 0 {
+                    return start;
+                }
+                c -= 1;
+            }
+            steps += 1;
+        }
+        c
+    }
+
+    fn step_visible_col(&self, from: u32, delta: i32, max_c: u32) -> u32 {
+        let sheet = self.current_sheet();
+        let mut cur = from;
+        let step_dir = if delta >= 0 { 1 } else { -1 };
+        let remaining = delta.unsigned_abs();
+        let mut moved = 0u32;
+        let mut guard = 0usize;
+        while moved < remaining && guard < 20_000 {
+            let next = if step_dir > 0 {
+                if cur >= max_c {
+                    break;
+                }
+                cur + 1
+            } else {
+                if cur == 0 {
+                    break;
+                }
+                cur - 1
+            };
+            cur = next;
+            guard += 1;
+            if !sheet.is_col_hidden(cur) {
+                moved += 1;
+            }
+        }
+        if sheet.is_col_hidden(cur) {
+            let mut back = cur;
+            while back != from && sheet.is_col_hidden(back) {
+                if back > from {
+                    back -= 1;
+                } else {
+                    back += 1;
+                }
+            }
+            back
+        } else {
+            cur
+        }
+    }
+
+    fn cell_populated(&self, r: u32, c: u32) -> bool {
+        self.current_sheet()
+            .get_cell(r, c)
+            .map(|cell| !cell.value.is_empty() || cell.formula.is_some())
+            .unwrap_or(false)
+    }
+
+    fn jump_row(&self, from_r: u32, col: u32, down: bool, max_r: u32) -> u32 {
+        let sheet = self.current_sheet();
+        let step = if down { 1 } else { -1 };
+        let next = self.step_visible_row(from_r, step, max_r);
+        if next == from_r {
+            return from_r;
+        }
+        if self.cell_populated(from_r, col) && self.cell_populated(next, col) {
+            // Walk to edge of contiguous populated block.
+            let mut cur = next;
+            loop {
+                let cand = self.step_visible_row(cur, step, max_r);
+                if cand == cur || !self.cell_populated(cand, col) {
+                    return cur;
+                }
+                cur = cand;
+            }
+        } else {
+            // Jump to next populated visible cell in this column (or sheet boundary).
+            let mut best: Option<u32> = None;
+            if down {
+                for (&(r, c), cell) in sheet.cells.range((next, 0)..) {
+                    if c == col
+                        && !sheet.is_row_hidden(r)
+                        && (!cell.value.is_empty() || cell.formula.is_some())
+                    {
+                        best = Some(r);
+                        break;
+                    }
+                }
+                best.unwrap_or_else(|| self.next_visible_row(max_r, -1, max_r, sheet))
+            } else {
+                for (&(r, c), cell) in sheet.cells.range(..=(next, col)).rev() {
+                    if c == col
+                        && !sheet.is_row_hidden(r)
+                        && (!cell.value.is_empty() || cell.formula.is_some())
+                    {
+                        best = Some(r);
+                        break;
+                    }
+                }
+                best.unwrap_or_else(|| self.first_visible_row())
+            }
+        }
+    }
+
+    fn jump_col(&self, row: u32, from_c: u32, inc: bool, max_c: u32) -> u32 {
+        let sheet = self.current_sheet();
+        let step = if inc { 1 } else { -1 };
+        let next = self.step_visible_col(from_c, step, max_c);
+        if next == from_c {
+            return from_c;
+        }
+        if self.cell_populated(row, from_c) && self.cell_populated(row, next) {
+            let mut cur = next;
+            loop {
+                let cand = self.step_visible_col(cur, step, max_c);
+                if cand == cur || !self.cell_populated(row, cand) {
+                    return cur;
+                }
+                cur = cand;
+            }
+        } else {
+            let mut best: Option<u32> = None;
+            if inc {
+                for (&(r, c), cell) in sheet.cells.range((row, next)..=(row, max_c)) {
+                    if r == row
+                        && !sheet.is_col_hidden(c)
+                        && (!cell.value.is_empty() || cell.formula.is_some())
+                    {
+                        best = Some(c);
+                        break;
+                    }
+                }
+                best.unwrap_or_else(|| self.next_visible_col(max_c, -1, max_c, sheet))
+            } else {
+                for (&(r, c), cell) in sheet.cells.range((row, 0)..=(row, next)).rev() {
+                    if r == row
+                        && !sheet.is_col_hidden(c)
+                        && (!cell.value.is_empty() || cell.formula.is_some())
+                    {
+                        best = Some(c);
+                        break;
+                    }
+                }
+                best.unwrap_or_else(|| self.first_visible_col())
+            }
+        }
+    }
+
     pub fn key_navigate(&mut self, dir: &str, extend: bool) {
+        self.copy_notice = None;
         let sel = self
             .viewport
             .selection
@@ -183,25 +500,59 @@ impl ViewerState {
         let rtl = self.current_sheet().right_to_left;
         let max_r = self.layout.extent_rows().saturating_sub(1);
         let max_c = self.layout.extent_cols().saturating_sub(1);
+        let page_rows = (((self.viewport.height as f64 / self.viewport.zoom as f64)
+            - self.layout.header_row_height() as f64)
+            / self.current_sheet().default_row_height_px.max(12.0) as f64)
+            .floor()
+            .clamp(1.0, 200.0) as i32;
 
         let (mut nr, mut nc) = (sel.focus_row, sel.focus_col);
         match dir {
-            "up" => nr = nr.saturating_sub(1),
-            "down" => nr = (nr + 1).min(max_r),
-            "left" => {
-                if rtl {
-                    nc = (nc + 1).min(max_c);
-                } else {
-                    nc = nc.saturating_sub(1);
-                }
+            "up" => nr = self.step_visible_row(nr, -1, max_r),
+            "down" => nr = self.step_visible_row(nr, 1, max_r),
+            "left" => nc = self.step_visible_col(nc, if rtl { 1 } else { -1 }, max_c),
+            "right" => nc = self.step_visible_col(nc, if rtl { -1 } else { 1 }, max_c),
+            "ctrl_up" => nr = self.jump_row(nr, nc, false, max_r),
+            "ctrl_down" => nr = self.jump_row(nr, nc, true, max_r),
+            "ctrl_left" => nc = self.jump_col(nr, nc, rtl, max_c),
+            "ctrl_right" => nc = self.jump_col(nr, nc, !rtl, max_c),
+            "home" => nc = self.first_visible_col(),
+            "ctrl_home" => {
+                nr = self.first_visible_row();
+                nc = self.first_visible_col();
             }
-            "right" => {
-                if rtl {
-                    nc = nc.saturating_sub(1);
-                } else {
-                    nc = (nc + 1).min(max_c);
-                }
+            "end" => {
+                let sheet = self.current_sheet();
+                let last_in_row = sheet
+                    .cells
+                    .range((nr, 0)..=(nr, max_c))
+                    .rev()
+                    .find(|(&(_, c), cell)| {
+                        !sheet.is_col_hidden(c)
+                            && (!cell.value.is_empty() || cell.formula.is_some())
+                    })
+                    .map(|(&(_, c), _)| c);
+                nc = last_in_row.unwrap_or_else(|| self.next_visible_col(max_c, -1, max_c, sheet));
             }
+            "ctrl_end" => {
+                let sheet = self.current_sheet();
+                let mut max_pop_r = self.first_visible_row();
+                let mut max_pop_c = self.first_visible_col();
+                for (&(r, c), cell) in &sheet.cells {
+                    if !cell.value.is_empty() || cell.formula.is_some() {
+                        if !sheet.is_row_hidden(r) {
+                            max_pop_r = max_pop_r.max(r);
+                        }
+                        if !sheet.is_col_hidden(c) {
+                            max_pop_c = max_pop_c.max(c);
+                        }
+                    }
+                }
+                nr = max_pop_r;
+                nc = max_pop_c;
+            }
+            "page_up" => nr = self.step_visible_row(nr, -page_rows, max_r),
+            "page_down" => nr = self.step_visible_row(nr, page_rows, max_r),
             _ => {}
         }
         if extend {
@@ -217,75 +568,165 @@ impl ViewerState {
         self.ensure_cell_visible(nr, nc);
     }
 
+    /// Scrolls the viewport so the FULL bounds of `(row, col)` fit comfortably inside
+    /// the non-frozen scrollable area (accounting for headers and effective frozen panes).
     pub fn ensure_cell_visible(&mut self, row: u32, col: u32) {
-        let y = self.layout.row_offset(row);
-        let x = self.layout.col_offset(col);
-        let view_h = (self.viewport.height as f64 / self.viewport.zoom as f64) - 48.0;
-        let view_w = (self.viewport.width as f64 / self.viewport.zoom as f64) - 80.0;
-        let fh = self.layout.frozen_height();
-        let fw = self.layout.frozen_width();
+        let zoom = self.viewport.zoom.max(0.1) as f64;
+        let hdr_h = if self.viewport.show_headers {
+            self.layout.header_row_height() as f64
+        } else {
+            0.0
+        };
+        let hdr_w = if self.viewport.show_headers {
+            self.layout.header_col_width() as f64
+        } else {
+            0.0
+        };
+        let grid_h = (self.viewport.height as f64 - hdr_h).max(20.0) / zoom;
+        let grid_w = (self.viewport.width as f64 - hdr_w).max(20.0) / zoom;
 
-        if y >= fh {
-            if y < fh + self.viewport.scroll_y {
-                self.viewport.scroll_y = (y - fh).max(0.0);
-            } else if y > fh + self.viewport.scroll_y + (view_h - fh).max(40.0) {
-                self.viewport.scroll_y = (y - (view_h - fh).max(40.0)).max(0.0);
+        let fh = self.layout.frozen_height().min(grid_h * 0.75);
+        let fw = self.layout.frozen_width().min(grid_w * 0.75);
+        let scroll_view_h = (grid_h - fh).max(16.0);
+        let scroll_view_w = (grid_w - fw).max(16.0);
+
+        let y0 = self.layout.row_offset(row);
+        let y1 = self.layout.row_offset(row.saturating_add(1));
+        if y0 >= fh {
+            let vis_top = fh + self.viewport.scroll_y;
+            let vis_bot = vis_top + scroll_view_h;
+            if y0 < vis_top {
+                self.viewport.scroll_y = (y0 - fh).max(0.0);
+            } else if y1 > vis_bot {
+                self.viewport.scroll_y = (y1 - fh - scroll_view_h).max(0.0);
             }
         }
-        if x >= fw {
-            if x < fw + self.viewport.scroll_x {
-                self.viewport.scroll_x = (x - fw).max(0.0);
-            } else if x > fw + self.viewport.scroll_x + (view_w - fw).max(60.0) {
-                self.viewport.scroll_x = (x - (view_w - fw).max(60.0)).max(0.0);
+
+        let x0 = self.layout.col_offset(col);
+        let x1 = self.layout.col_offset(col.saturating_add(1));
+        if x0 >= fw {
+            let vis_start = fw + self.viewport.scroll_x;
+            let vis_end = vis_start + scroll_view_w;
+            if x0 < vis_start {
+                self.viewport.scroll_x = (x0 - fw).max(0.0);
+            } else if x1 > vis_end {
+                self.viewport.scroll_x = (x1 - fw - scroll_view_w).max(0.0);
             }
         }
         self.clamp_scroll();
     }
 
-    /// Exports the currently selected cell range as TSV.
+    /// Exports the currently selected cell range as TSV and writes it to the clipboard.
     pub fn copy_selection_tsv(&mut self) -> String {
         let sel = self
             .viewport
             .selection
             .unwrap_or_else(|| SelectionRange::single(0, 0));
         let (r1, c1, r2, c2) = sel.normalized();
-        let tsv = self
-            .current_sheet()
-            .range_to_tsv(r1, c1, r2, c2, &self.workbook);
-        self.last_copied_tsv = tsv.clone();
-        debug!(r1, c1, r2, c2, bytes = tsv.len(), "copied selection as TSV");
-        tsv
+        let export = self.current_sheet().range_to_tsv_ex(
+            r1,
+            c1,
+            r2,
+            c2,
+            &self.workbook,
+            250_000,
+            16 * 1024 * 1024,
+        );
+        self.last_copied_tsv = export.text.clone();
+        self.last_copy_truncated = export.truncated;
+
+        let clip_res = self.clipboard.set_text(&export.text);
+        self.copy_notice = match (clip_res, export.truncated) {
+            (Ok(()), true) => Some(format!(
+                "Copied {}×{} (truncated)",
+                export.rows_exported, export.cols_exported
+            )),
+            (Ok(()), false) => Some("Copied TSV".to_string()),
+            (Err(e), true) => {
+                warn!(error = %e, "OS clipboard write failed");
+                Some(format!("Copy truncated; clipboard unavailable ({e})"))
+            }
+            (Err(e), false) => {
+                warn!(error = %e, "OS clipboard write failed");
+                Some(format!("Clipboard unavailable ({e})"))
+            }
+        };
+
+        debug!(
+            r1,
+            c1,
+            r2,
+            c2,
+            bytes = export.text.len(),
+            truncated = export.truncated,
+            "copied selection as TSV"
+        );
+        export.text
     }
 
     pub fn set_find_query(&mut self, query: String) {
         self.find_query = query;
-        self.recompute_find();
+        self.start_incremental_find();
     }
 
-    fn recompute_find(&mut self) {
-        let matches = self
-            .current_sheet()
-            .find_cells(&self.find_query, &self.workbook);
-        self.viewport.find_matches = matches;
-        if self.viewport.find_matches.is_empty() {
-            self.find_index = None;
-            self.viewport.current_find_match = None;
-        } else {
+    /// Starts an incremental find scan (first batch of `FIND_BATCH_CELLS` cells).
+    pub fn start_incremental_find(&mut self) {
+        self.viewport.find_matches.clear();
+        self.find_index = None;
+        self.viewport.current_find_match = None;
+        self.find_cursor = None;
+
+        if self.find_query.trim().is_empty() {
+            self.find_complete = true;
+            return;
+        }
+        self.find_complete = false;
+        self.continue_find_batch();
+    }
+
+    /// Runs the next incremental batch of find scanning. Returns `true` if more cells remain.
+    pub fn continue_find_batch(&mut self) -> bool {
+        if self.find_complete || self.find_query.trim().is_empty() {
+            self.find_complete = true;
+            return false;
+        }
+        let had_any = !self.viewport.find_matches.is_empty();
+        let (hits, next_cursor) = self.current_sheet().find_cells_batch(
+            &self.find_query,
+            &self.workbook,
+            self.find_cursor,
+            FIND_BATCH_CELLS,
+        );
+        self.viewport.find_matches.extend(hits);
+        self.find_cursor = next_cursor;
+        self.find_complete = next_cursor.is_none();
+
+        if !had_any && !self.viewport.find_matches.is_empty() {
             self.find_index = Some(0);
             let hit = self.viewport.find_matches[0];
             self.viewport.current_find_match = Some(hit);
             self.viewport.selection = Some(SelectionRange::single(hit.0, hit.1));
             self.ensure_cell_visible(hit.0, hit.1);
         }
+        !self.find_complete
     }
 
     pub fn find_step(&mut self, forward: bool) {
+        while !self.find_complete && self.viewport.find_matches.is_empty() {
+            self.continue_find_batch();
+        }
         let len = self.viewport.find_matches.len();
         if len == 0 {
             return;
         }
         let next = match self.find_index {
-            Some(i) if forward => (i + 1) % len,
+            Some(i) if forward => {
+                if i + 1 >= len && !self.find_complete {
+                    self.continue_find_batch();
+                }
+                let new_len = self.viewport.find_matches.len();
+                (i + 1) % new_len
+            }
             Some(i) => (i + len - 1) % len,
             None => 0,
         };
@@ -319,7 +760,7 @@ impl ViewerState {
         (cell_ref, String::new(), false)
     }
 
-    /// Computes a concise status bar summary (sheet direction, selection count/sum).
+    /// Computes a concise status bar summary (sheet direction, selection count/sum, copy notice).
     pub fn status_summary(&self) -> String {
         let sheet = self.current_sheet();
         let dir = if sheet.right_to_left { "RTL" } else { "LTR" };
@@ -328,12 +769,8 @@ impl ViewerState {
             .selection
             .unwrap_or_else(|| SelectionRange::single(0, 0));
         let (r1, c1, r2, c2) = sel.normalized();
-        if r1 == r2 && c1 == c2 {
-            format!(
-                "{} • {} cells",
-                dir,
-                sheet.cells.len()
-            )
+        let mut base = if r1 == r2 && c1 == c2 {
+            format!("{} • {} cells", dir, sheet.cells.len())
         } else {
             let mut sum = 0.0;
             let mut num_count = 0usize;
@@ -362,25 +799,149 @@ impl ViewerState {
                     format_cell_ref(r2, c2)
                 )
             }
+        };
+        if sheet.truncated {
+            base.push_str(" • Truncated");
         }
+        if let Some(notice) = &self.copy_notice {
+            base.push_str(" • ");
+            base.push_str(notice);
+        }
+        base
     }
 
     /// Rasterizes the current visible viewport directly into a [`slint::Image`].
     pub fn render_slint_image(&self) -> Image {
-        let sheet = self.current_sheet();
-        let dl = self
-            .layout
-            .build_display_list(&self.workbook, sheet, &self.viewport, self.renderer.shaper());
-        let theme = if self.dark_theme {
-            RenderTheme::dark()
-        } else {
-            RenderTheme::light()
-        };
-        let pixmap = self.renderer.render(&dl, &theme, 1.0);
-        let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(pixmap.width(), pixmap.height());
-        buf.make_mut_bytes().copy_from_slice(pixmap.data());
-        trace!(w = pixmap.width(), h = pixmap.height(), "updated slint grid image");
+        let (w, h, bytes) = rasterize_snapshot(
+            &self.renderer,
+            &self.workbook,
+            self.active_sheet,
+            &self.layout,
+            &self.viewport,
+            self.dark_theme,
+        );
+        let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
+        buf.make_mut_bytes().copy_from_slice(&bytes);
+        trace!(w, h, "updated slint grid image");
         Image::from_rgba8_premultiplied(buf)
+    }
+}
+
+fn rasterize_snapshot(
+    renderer: &Renderer,
+    workbook: &Workbook,
+    active_sheet: usize,
+    layout: &GridLayout,
+    viewport: &Viewport,
+    dark_theme: bool,
+) -> (u32, u32, Vec<u8>) {
+    let sheet = &workbook.sheets[active_sheet];
+    let dl = layout.build_display_list(workbook, sheet, viewport, renderer.shaper());
+    let theme = if dark_theme {
+        RenderTheme::dark()
+    } else {
+        RenderTheme::light()
+    };
+    let pixmap = renderer.render(&dl, &theme, 1.0);
+    (pixmap.width(), pixmap.height(), pixmap.data().to_vec())
+}
+
+struct RenderJob {
+    generation: u64,
+    workbook: Arc<Workbook>,
+    active_sheet: usize,
+    layout: Arc<GridLayout>,
+    viewport: Viewport,
+    dark_theme: bool,
+    window: slint::Weak<JadawelWindow>,
+}
+
+struct WorkerShared {
+    pending: Mutex<Option<RenderJob>>,
+    cv: Condvar,
+    shutdown: AtomicBool,
+    latest_generation: AtomicU64,
+    completed_frames: AtomicU64,
+}
+
+/// Coalescing background rasterizer worker so wheel, drag, and find never block the UI thread.
+struct RenderWorker {
+    shared: Arc<WorkerShared>,
+}
+
+impl RenderWorker {
+    fn spawn(renderer: Arc<Renderer>) -> Self {
+        let shared = Arc::new(WorkerShared {
+            pending: Mutex::new(None),
+            cv: Condvar::new(),
+            shutdown: AtomicBool::new(false),
+            latest_generation: AtomicU64::new(0),
+            completed_frames: AtomicU64::new(0),
+        });
+        let worker_shared = Arc::clone(&shared);
+        let _ = std::thread::Builder::new()
+            .name("jadawel-render-worker".into())
+            .spawn(move || loop {
+                let job = {
+                    let mut guard = worker_shared
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    while guard.is_none() && !worker_shared.shutdown.load(Ordering::Acquire) {
+                        guard = worker_shared
+                            .cv
+                            .wait(guard)
+                            .unwrap_or_else(|e| e.into_inner());
+                    }
+                    if worker_shared.shutdown.load(Ordering::Acquire) {
+                        return;
+                    }
+                    guard.take()
+                };
+                if let Some(job) = job {
+                    let (w, h, data) = rasterize_snapshot(
+                        &renderer,
+                        &job.workbook,
+                        job.active_sheet,
+                        &job.layout,
+                        &job.viewport,
+                        job.dark_theme,
+                    );
+                    worker_shared.completed_frames.fetch_add(1, Ordering::Release);
+                    let latest = worker_shared.latest_generation.load(Ordering::Acquire);
+                    if job.generation == latest {
+                        let weak = job.window;
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(win) = weak.upgrade() {
+                                let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
+                                buf.make_mut_bytes().copy_from_slice(&data);
+                                win.set_grid_image(Image::from_rgba8_premultiplied(buf));
+                            }
+                        });
+                    }
+                }
+            });
+        Self { shared }
+    }
+
+    fn enqueue(&self, mut job: RenderJob) -> u64 {
+        let generation = self.shared.latest_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        job.generation = generation;
+        let mut guard = self.shared.pending.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(job); // Latest-wins coalescing
+        self.shared.cv.notify_one();
+        generation
+    }
+
+    fn completed_frames(&self) -> u64 {
+        self.shared.completed_frames.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for RenderWorker {
+    fn drop(&mut self) {
+        self.shared.shutdown.store(true, Ordering::Release);
+        self.shared.cv.notify_all();
     }
 }
 
@@ -388,12 +949,20 @@ impl ViewerState {
 #[derive(Clone)]
 pub struct JadawelController {
     state: Arc<Mutex<ViewerState>>,
+    worker: Arc<RenderWorker>,
 }
 
 impl JadawelController {
     pub fn new(workbook: Workbook) -> Self {
+        Self::with_clipboard(workbook, Arc::new(SystemClipboard))
+    }
+
+    pub fn with_clipboard(workbook: Workbook, clipboard: Arc<dyn ClipboardProvider>) -> Self {
+        let state = ViewerState::with_clipboard(workbook, clipboard);
+        let worker = Arc::new(RenderWorker::spawn(Arc::clone(&state.renderer)));
         Self {
-            state: Arc::new(Mutex::new(ViewerState::new(workbook))),
+            state: Arc::new(Mutex::new(state)),
+            worker,
         }
     }
 
@@ -401,13 +970,18 @@ impl JadawelController {
         &self.state
     }
 
-    /// Synchronizes all reactive Slint properties & renders the virtualized grid
-    /// image synchronously (zero flicker).
-    pub fn sync_to_window(&self, win: &JadawelWindow) {
-        let st = self.state.lock().expect("viewer state lock");
+    /// Number of frames rasterized by the background worker thread.
+    pub fn worker_completed_frames(&self) -> u64 {
+        self.worker.completed_frames()
+    }
+
+    /// Updates lightweight UI properties synchronously on the UI thread (no rasterization).
+    pub fn sync_properties_to_window(&self, win: &JadawelWindow) {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         win.set_workbook_title(SharedString::from(st.workbook.title.as_str()));
         win.set_dark_theme(st.dark_theme);
         win.set_ui_rtl(st.ui_rtl);
+        win.set_sheet_rtl(st.current_sheet().right_to_left);
         win.set_zoom_label(SharedString::from(format!(
             "{}%",
             (st.viewport.zoom * 100.0).round() as i32
@@ -422,10 +996,20 @@ impl JadawelController {
         let find_status = if st.find_query.is_empty() {
             String::new()
         } else if st.viewport.find_matches.is_empty() {
-            "0 / 0".to_string()
-        } else {
+            if st.find_complete {
+                "0 / 0".to_string()
+            } else {
+                "...".to_string()
+            }
+        } else if st.find_complete {
             format!(
                 "{} / {}",
+                st.find_index.unwrap_or(0) + 1,
+                st.viewport.find_matches.len()
+            )
+        } else {
+            format!(
+                "{} / {}+",
                 st.find_index.unwrap_or(0) + 1,
                 st.viewport.find_matches.len()
             )
@@ -459,45 +1043,95 @@ impl JadawelController {
         });
         let total_w = st.layout.total_width().max(1.0);
         let total_h = st.layout.total_height().max(1.0);
-        win.set_thumb_x_ratio(((st.viewport.width as f64 / st.viewport.zoom as f64) / total_w).clamp(0.05, 1.0) as f32);
-        win.set_thumb_y_ratio(((st.viewport.height as f64 / st.viewport.zoom as f64) / total_h).clamp(0.05, 1.0) as f32);
+        win.set_thumb_x_ratio(
+            ((st.viewport.width as f64 / st.viewport.zoom as f64) / total_w).clamp(0.05, 1.0)
+                as f32,
+        );
+        win.set_thumb_y_ratio(
+            ((st.viewport.height as f64 / st.viewport.zoom as f64) / total_h).clamp(0.05, 1.0)
+                as f32,
+        );
+    }
 
-        win.set_grid_image(st.render_slint_image());
+    /// Enqueues a coalesced rasterization job on the background worker thread.
+    pub fn request_render(&self, win: &JadawelWindow) {
+        self.sync_properties_to_window(win);
+        let job = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            RenderJob {
+                generation: 0,
+                workbook: Arc::clone(&st.workbook),
+                active_sheet: st.active_sheet,
+                layout: Arc::clone(&st.layout),
+                viewport: st.viewport.clone(),
+                dark_theme: st.dark_theme,
+                window: win.as_weak(),
+            }
+        };
+        self.worker.enqueue(job);
+    }
+
+    /// Synchronizes all reactive Slint properties & renders the virtualized grid
+    /// synchronously (used for the initial frame so startup has zero flicker).
+    pub fn sync_to_window(&self, win: &JadawelWindow) {
+        self.sync_properties_to_window(win);
+        let img = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.render_slint_image()
+        };
+        win.set_grid_image(img);
+    }
+
+    fn schedule_incremental_find(&self, win: &JadawelWindow) {
+        let ctrl = self.clone();
+        let weak = win.as_weak();
+        let _ = slint::invoke_from_event_loop(move || {
+            let more = {
+                let mut st = ctrl.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.continue_find_batch()
+            };
+            if let Some(w) = weak.upgrade() {
+                ctrl.request_render(&w);
+                if more {
+                    ctrl.schedule_incremental_find(&w);
+                }
+            }
+        });
     }
 
     /// Wires all UI callbacks on `win` to this controller.
     pub fn bind_window(&self, win: &JadawelWindow) {
         self.sync_to_window(win);
 
-        macro_rules! wire {
+        macro_rules! wire_async {
             ($cb:ident, |$st:ident, $w:ident $(, $arg:ident)*| $body:block) => {{
                 let ctrl = self.clone();
                 let weak = win.as_weak();
                 win.$cb(move |$($arg),*| {
                     {
-                        let mut $st = ctrl.state.lock().expect("viewer state lock");
+                        let mut $st = ctrl.state.lock().unwrap_or_else(|e| e.into_inner());
                         $body
                     }
                     if let Some($w) = weak.upgrade() {
-                        ctrl.sync_to_window(&$w);
+                        ctrl.request_render(&$w);
                     }
                 });
             }};
         }
 
-        wire!(on_viewport_resized, |st, _w, width, height| {
+        wire_async!(on_viewport_resized, |st, _w, width, height| {
             st.resize_viewport(width, height);
         });
-        wire!(on_pointer_down, |st, _w, x, y, shift| {
+        wire_async!(on_pointer_down, |st, _w, x, y, shift| {
             st.pointer_down(x, y, shift);
         });
-        wire!(on_pointer_move, |st, _w, x, y| {
+        wire_async!(on_pointer_move, |st, _w, x, y| {
             st.pointer_move(x, y);
         });
-        wire!(on_pointer_up, |st, _w| {
+        wire_async!(on_pointer_up, |st, _w| {
             st.pointer_up();
         });
-        wire!(on_wheel_scroll, |st, _w, dx, dy, ctrl_key| {
+        wire_async!(on_wheel_scroll, |st, _w, dx, dy, ctrl_key| {
             if ctrl_key {
                 let factor = if dy > 0.0 { 1.1 } else { 0.9 };
                 let z = st.viewport.zoom * factor;
@@ -506,32 +1140,32 @@ impl JadawelController {
                 st.scroll_by(dx as f64, dy as f64);
             }
         });
-        wire!(on_scroll_x_to, |st, _w, ratio| {
+        wire_async!(on_scroll_x_to, |st, _w, ratio| {
             st.scroll_x_ratio(ratio);
         });
-        wire!(on_scroll_y_to, |st, _w, ratio| {
+        wire_async!(on_scroll_y_to, |st, _w, ratio| {
             st.scroll_y_ratio(ratio);
         });
-        wire!(on_select_sheet, |st, _w, idx| {
+        wire_async!(on_select_sheet, |st, _w, idx| {
             if idx >= 0 {
                 st.select_sheet(idx as usize);
             }
         });
-        wire!(on_zoom_in, |st, _w| {
+        wire_async!(on_zoom_in, |st, _w| {
             let z = (st.viewport.zoom + 0.15).min(2.5);
             st.set_zoom(z);
         });
-        wire!(on_zoom_out, |st, _w| {
+        wire_async!(on_zoom_out, |st, _w| {
             let z = (st.viewport.zoom - 0.15).max(0.5);
             st.set_zoom(z);
         });
-        wire!(on_zoom_reset, |st, _w| {
+        wire_async!(on_zoom_reset, |st, _w| {
             st.set_zoom(1.0);
         });
-        wire!(on_toggle_theme, |st, _w| {
+        wire_async!(on_toggle_theme, |st, _w| {
             st.dark_theme = !st.dark_theme;
         });
-        wire!(on_toggle_ui_rtl, |st, _w| {
+        wire_async!(on_toggle_ui_rtl, |st, _w| {
             st.ui_rtl = !st.ui_rtl;
         });
         {
@@ -539,25 +1173,39 @@ impl JadawelController {
             let weak = win.as_weak();
             win.on_copy_tsv(move || {
                 let tsv = {
-                    let mut st = ctrl.state.lock().expect("viewer state lock");
+                    let mut st = ctrl.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.copy_selection_tsv()
                 };
                 if let Some(w) = weak.upgrade() {
                     w.set_last_copied_tsv(SharedString::from(tsv));
-                    ctrl.sync_to_window(&w);
+                    ctrl.sync_properties_to_window(&w);
                 }
             });
         }
-        wire!(on_find_changed, |st, _w, query| {
-            st.set_find_query(query.to_string());
-        });
-        wire!(on_find_next, |st, _w| {
+        {
+            let ctrl = self.clone();
+            let weak = win.as_weak();
+            win.on_find_changed(move |query| {
+                let more = {
+                    let mut st = ctrl.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.set_find_query(query.to_string());
+                    !st.find_complete
+                };
+                if let Some(w) = weak.upgrade() {
+                    ctrl.request_render(&w);
+                    if more {
+                        ctrl.schedule_incremental_find(&w);
+                    }
+                }
+            });
+        }
+        wire_async!(on_find_next, |st, _w| {
             st.find_step(true);
         });
-        wire!(on_find_prev, |st, _w| {
+        wire_async!(on_find_prev, |st, _w| {
             st.find_step(false);
         });
-        wire!(on_key_navigate, |st, _w, dir, shift| {
+        wire_async!(on_key_navigate, |st, _w, dir, shift| {
             st.key_navigate(dir.as_str(), shift);
         });
     }
@@ -639,7 +1287,7 @@ pub fn demo_workbook() -> Workbook {
             ..Default::default()
         },
         num_fmt_id: 165,
-        num_fmt_code: Some("[$-060401]d mmmm yyyy".into()),
+        num_fmt_code: Some("[$-170401]d mmmm yyyy".into()),
         ..Default::default()
     });
     let s_usd = wb.add_style(CellStyle {
@@ -717,7 +1365,7 @@ pub fn demo_workbook() -> Workbook {
         ar.set_cell(r, 1, Cell { formula: Some((*f).into()), style_id: s_hijri, ..Default::default() });
         ar.set_cell(r, 2, Cell { value: CellValue::Number(*sales), style_id: s_sar, ..Default::default() });
         ar.set_cell(r, 3, Cell { value: CellValue::Number(*cost), style_id: s_sar, ..Default::default() });
-        ar.set_cell(r, 4, Cell { formula: Some(format!("(C{}-D{})/C{}", r + 1, r + 1, r + 1)), style_id: s_pct, ..Default::default() });
+        ar.set_cell(r, 4, Cell { formula: Some(format!("(C{}-D{})/C{}", r + 1, r + 1, r + 1).into()), style_id: s_pct, ..Default::default() });
     }
     ar.set_cell(5, 0, Cell { value: CellValue::Text("الإجمالي".into()), style_id: s_total, ..Default::default() });
     ar.set_cell(5, 1, Cell { formula: Some("HIJRI.TEXT(B3, \"ar\")".into()), style_id: s_total, ..Default::default() });
@@ -729,12 +1377,12 @@ pub fn demo_workbook() -> Workbook {
         0,
         Cell {
             value: CellValue::Text("بوابة التقارير".into()),
-            hyperlink: Some(Hyperlink {
-                target: "https://example.sa".into(),
+            hyperlink: Some(Arc::new(Hyperlink {
+                target: "https://example.test".into(),
                 display: Some("بوابة التقارير".into()),
                 tooltip: None,
                 is_external: true,
-            }),
+            })),
             ..Default::default()
         },
     );

@@ -1,12 +1,17 @@
-//! Pure-Rust Umm al-Qura (Saudi civil) Hijri calendar conversion.
+//! Pure-Rust Hijri calendar conversions (Umm al-Qura and Kuwaiti/Islamic tabular)
+//! plus Excel 1900/1904 serial date/time utilities.
 //!
-//! Ported from Bareed (`src/hijri.rs`, Hamza Labs Core) with attribution.
-//! Uses the official KACST / ICU / .NET Umm al-Qura month-length table covering
-//! Hijri years 1318–1500 AH (Gregorian 1900-04-30 through 2077-11-16). Each
-//! year is encoded as a 12-bit mask where bit `m - 1` is `1` if month `m` has
-//! 30 days and `0` if it has 29 days.
+//! Umm al-Qura conversion is ported from Bareed (`src/hijri.rs`, Hamza Labs Core)
+//! with attribution. Uses the official KACST / ICU / .NET Umm al-Qura
+//! month-length table covering Hijri years 1318–1500 AH (Gregorian 1900-04-30
+//! through 2077-11-16).
+//!
+//! Kuwaiti / Islamic tabular conversion implements the standard 30-year
+//! arithmetic cycle used by Microsoft Excel's `B2` prefix and LCID calendar
+//! `0x06`, while LCID calendar `0x17` and Jadawel's `HIJRI.*` functions use
+//! Umm al-Qura.
 
-use chrono::{Duration, NaiveDate};
+use chrono::{Datelike, Duration, NaiveDate};
 
 /// First Hijri year in `MONTH_MASKS` (1 Muharram 1318 AH = 1900-04-30 CE).
 pub const MIN_HIJRI_YEAR: i32 = 1318;
@@ -39,7 +44,7 @@ const MONTH_MASKS: [u16; 183] = [
     0xAB5, 0x6AA, 0xE93,
 ];
 
-/// A date in the Umm al-Qura Hijri calendar.
+/// A date in the Hijri calendar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HijriDate {
     pub year: i32,
@@ -47,6 +52,15 @@ pub struct HijriDate {
     pub month: u8,
     /// Day of month 1..=30.
     pub day: u8,
+}
+
+/// Hijri calendar variant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HijriCalendar {
+    /// Saudi civil Umm al-Qura calendar (Excel LCID calendar `0x17`, `[~hijri]`, `HIJRI.*`).
+    UmmAlQura,
+    /// Kuwaiti / Islamic civil tabular calendar (Excel `B2` prefix and LCID calendar `0x06`).
+    Tabular,
 }
 
 /// Language for Hijri month names and suffixes.
@@ -120,10 +134,96 @@ pub fn to_gregorian(hijri: HijriDate) -> Option<NaiveDate> {
     Some(epoch_gregorian() + Duration::days(offset))
 }
 
+/// Converts a Gregorian date to Julian Day Number (integer astronomical JDN at noon).
+fn gregorian_to_jdn(y: i32, m: i32, d: i32) -> i64 {
+    let y = y as i64;
+    let m = m as i64;
+    let d = d as i64;
+    let a = (14 - m) / 12;
+    let y2 = y + 4800 - a;
+    let m2 = m + 12 * a - 3;
+    d + (153 * m2 + 2) / 5 + 365 * y2 + y2 / 4 - y2 / 100 + y2 / 400 - 32045
+}
+
+fn jdn_to_gregorian(jdn: i64) -> Option<NaiveDate> {
+    let a = jdn + 32044;
+    let b = (4 * a + 3) / 146097;
+    let c = a - (146097 * b) / 4;
+    let d = (4 * c + 3) / 1461;
+    let e = c - (1461 * d) / 4;
+    let m = (5 * e + 2) / 153;
+    let day = (e - (153 * m + 2) / 5 + 1) as u32;
+    let month = (m + 3 - 12 * (m / 10)) as u32;
+    let year = (100 * b + d - 4800 + m / 10) as i32;
+    NaiveDate::from_ymd_opt(year, month, day)
+}
+
+/// Converts a Gregorian `NaiveDate` to a Kuwaiti / Islamic tabular (civil)
+/// `HijriDate` matching Microsoft Excel's `B2` / LCID calendar `0x06` algorithm.
+///
+/// Epoch: 1 Muharram 1 AH = JDN 1948440 (622-07-16 CE Julian, civil epoch).
+pub fn from_gregorian_tabular(date: NaiveDate) -> Option<HijriDate> {
+    let jdn = gregorian_to_jdn(date.year(), date.month() as i32, date.day() as i32);
+    let mut l = jdn - 1_948_440 + 10_632;
+    if l < 0 {
+        return None;
+    }
+    let n = (l - 1) / 10_631;
+    l = l - 10_631 * n + 354;
+    let j = ((10_985 - l) / 5_316) * ((50 * l) / 17_719)
+        + (l / 5_670) * ((43 * l) / 15_238);
+    l = l - ((30 - j) / 15) * ((17_719 * j) / 50)
+        - (j / 16) * ((15_238 * j) / 43)
+        + 29;
+    let month = ((24 * l) / 709) as u8;
+    let day = (l - (709 * month as i64) / 24) as u8;
+    let year = (30 * n + j - 30) as i32;
+    if !(1..=12).contains(&month) || !(1..=30).contains(&day) {
+        return None;
+    }
+    Some(HijriDate { year, month, day })
+}
+
+/// Converts a Kuwaiti / Islamic tabular (civil) `HijriDate` back to Gregorian.
+pub fn to_gregorian_tabular(h: HijriDate) -> Option<NaiveDate> {
+    if h.year < 1 || !(1..=12).contains(&h.month) || !(1..=30).contains(&h.day) {
+        return None;
+    }
+    let y = h.year as i64;
+    let m = h.month as i64;
+    let d = h.day as i64;
+    let jdn = (11 * y + 3) / 30 + 354 * y + 30 * m - (m - 1) / 2 + d + 1_948_440 - 385;
+    jdn_to_gregorian(jdn)
+}
+
+/// Converts a Gregorian `NaiveDate` to a `HijriDate` using the requested calendar variant.
+pub fn from_gregorian_with_calendar(date: NaiveDate, cal: HijriCalendar) -> Option<HijriDate> {
+    match cal {
+        HijriCalendar::UmmAlQura => from_gregorian(date),
+        HijriCalendar::Tabular => from_gregorian_tabular(date),
+    }
+}
+
+/// Converts an Excel serial date into `(year, month, day)` honoring Excel's
+/// Lotus 1-2-3 1900 leap-year bug (serial `60` => `(1900, 2, 29)` in the 1900
+/// date system).
+pub fn excel_serial_to_date_parts(serial: f64, date_1904: bool) -> Option<(i32, u32, u32)> {
+    if !serial.is_finite() || serial < 0.0 || serial > 2_958_465.0 {
+        return None;
+    }
+    let whole_days = serial.floor() as i64;
+    if !date_1904 && whole_days == 60 {
+        return Some((1900, 2, 29));
+    }
+    let d = excel_serial_to_gregorian(serial, date_1904)?;
+    Some((d.year(), d.month(), d.day()))
+}
+
 /// Converts an Excel serial date number to a Gregorian `NaiveDate`.
 ///
-/// Supports both the standard 1900 date system (including Excel's historic
-/// 1900-02-29 leap-year bug) and the 1904 Mac date system.
+/// Supports both the standard 1900 date system and the 1904 Mac date system.
+/// Note: For serial `60` (`1900-02-29`, which does not exist in `NaiveDate`),
+/// callers displaying formatted dates should use [`excel_serial_to_date_parts`].
 pub fn excel_serial_to_gregorian(serial: f64, date_1904: bool) -> Option<NaiveDate> {
     if !serial.is_finite() || serial < 0.0 || serial > 2_958_465.0 {
         return None;
@@ -133,12 +233,14 @@ pub fn excel_serial_to_gregorian(serial: f64, date_1904: bool) -> Option<NaiveDa
         let base = NaiveDate::from_ymd_opt(1904, 1, 1)?;
         base.checked_add_signed(Duration::days(whole_days))
     } else {
-        // Day 1 = 1900-01-01; day 60 is the non-existent 1900-02-29;
-        // day 61 = 1900-03-01, so for days >= 61 base is 1899-12-30.
         if whole_days == 0 {
             return NaiveDate::from_ymd_opt(1900, 1, 1);
         }
-        let adjusted = if whole_days < 60 { whole_days } else { whole_days - 1 };
+        let adjusted = if whole_days < 60 {
+            whole_days
+        } else {
+            whole_days - 1
+        };
         let base = NaiveDate::from_ymd_opt(1899, 12, 31)?;
         base.checked_add_signed(Duration::days(adjusted))
     }
@@ -155,6 +257,42 @@ pub fn gregorian_to_excel_serial(date: NaiveDate, date_1904: bool) -> f64 {
         let adjusted = if days >= 60 { days + 1 } else { days };
         adjusted as f64
     }
+}
+
+/// Parses an ISO-8601 date or date-time string (`YYYY-MM-DD`,
+/// `YYYY-MM-DDTHH:MM`, `YYYY-MM-DDTHH:MM:SS[.fff][Z|±HH:MM]`) into an Excel
+/// serial number honoring `date_1904` and fractional time-of-day.
+pub fn parse_iso_datetime_to_serial(iso: &str, date_1904: bool) -> Option<f64> {
+    let trimmed = iso.trim();
+    let (date_str, time_opt) = match trimmed.split_once('T').or_else(|| trimmed.split_once(' ')) {
+        Some((d, t)) => (d, Some(t)),
+        None => (trimmed, None),
+    };
+    let date = NaiveDate::parse_from_str(date_str, "%Y-%m-%d").ok()?;
+    let day_serial = gregorian_to_excel_serial(date, date_1904);
+
+    let frac = if let Some(t_raw) = time_opt {
+        // Strip trailing 'Z' or timezone offset (+/-HH:MM) after time portion.
+        let t_clean = t_raw
+            .trim_end_matches('Z')
+            .trim_end_matches('z');
+        let t_clean = match t_clean.find(['+', '-']) {
+            Some(pos) => &t_clean[..pos],
+            None => t_clean,
+        };
+        let mut parts = t_clean.split(':');
+        let h: f64 = parts.next()?.parse().ok()?;
+        let m: f64 = parts.next().unwrap_or("0").parse().ok()?;
+        let s: f64 = parts.next().unwrap_or("0").parse().ok()?;
+        if !(0.0..24.0).contains(&h) || !(0.0..60.0).contains(&m) || !(0.0..60.0).contains(&s) {
+            return None;
+        }
+        (h * 3600.0 + m * 60.0 + s) / 86_400.0
+    } else {
+        0.0
+    };
+
+    Some(day_serial + frac)
 }
 
 /// Converts an Excel serial date directly to an Umm al-Qura `HijriDate`.
