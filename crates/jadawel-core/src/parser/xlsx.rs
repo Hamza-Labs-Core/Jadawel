@@ -1,0 +1,1290 @@
+use std::collections::HashMap;
+use chrono::NaiveDate;
+use roxmltree::Node;
+use tracing::{debug, trace, warn};
+
+use crate::error::{JadawelError, Result};
+use crate::hijri;
+use crate::model::{
+    parse_cell_ref, parse_range_ref, Alignment, BorderEdge, BorderLineStyle, Borders, Cell,
+    CellError, CellStyle, CellValue, ChartKind, ChartModel, ChartSeries, Color, ColumnSpec,
+    DrawingAnchor, ExternalReference, FillStyle, FontStyle, FreezePanes, HorizontalAlign,
+    Hyperlink, ImagePlaceholder, RichTextRun, RowSpec, Sheet, SourceFormat, VerticalAlign,
+    Workbook, DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PX,
+};
+use crate::security::{parse_xml_safe, resolve_ooxml_target, SafeZip, SecurityLimits};
+
+#[derive(Debug, Clone)]
+struct RelEntry {
+    target: String,
+    rel_type: String,
+    external: bool,
+}
+
+#[derive(Debug, Clone)]
+struct SharedFormulaDef {
+    anchor_row: u32,
+    anchor_col: u32,
+    formula: String,
+}
+
+/// Parses an `.xlsx` workbook from an already-validated [`SafeZip`].
+#[tracing::instrument(skip(zip, limits), fields(title))]
+pub fn parse_xlsx_from_zip(
+    zip: &mut SafeZip,
+    title: &str,
+    limits: &SecurityLimits,
+) -> Result<Workbook> {
+    let mut wb = Workbook::new(title, SourceFormat::Xlsx);
+    wb.ignored_active_parts = zip.ignored_active_parts.clone();
+
+    // 1. Optional theme colors (`xl/theme/theme1.xml`).
+    if let Some(theme_xml) = zip.read_utf8("xl/theme/theme1.xml")? {
+        if let Ok(colors) = parse_theme_colors(&theme_xml, limits) {
+            if !colors.is_empty() {
+                wb.theme_colors = colors;
+            }
+        }
+    }
+
+    // 2. Workbook relationships (`xl/_rels/workbook.xml.rels`).
+    let wb_rels = if let Some(rels_xml) = zip.read_utf8("xl/_rels/workbook.xml.rels")? {
+        parse_rels(&rels_xml, limits)?
+    } else {
+        HashMap::new()
+    };
+
+    // Record any external links / data connections as inert metadata (never fetch!).
+    for rel in wb_rels.values() {
+        if rel.external
+            || rel.rel_type.contains("externalLink")
+            || rel.rel_type.contains("connections")
+            || rel.rel_type.contains("webQuery")
+        {
+            wb.external_references.push(ExternalReference {
+                kind: rel.rel_type.clone(),
+                target: rel.target.clone(),
+            });
+        }
+    }
+    if zip.contains("xl/connections.xml") {
+        wb.external_references.push(ExternalReference {
+            kind: "connections".into(),
+            target: "xl/connections.xml".into(),
+        });
+    }
+
+    // 3. Styles (`xl/styles.xml`).
+    if let Some(styles_xml) = zip.read_utf8("xl/styles.xml")? {
+        parse_styles(&styles_xml, &mut wb, limits)?;
+    }
+
+    // 4. Shared strings (`xl/sharedStrings.xml`).
+    let shared_strings = if let Some(ss_xml) = zip.read_utf8("xl/sharedStrings.xml")? {
+        parse_shared_strings(&ss_xml, &wb.theme_colors, limits)?
+    } else {
+        Vec::new()
+    };
+
+    // 5. Workbook manifest (`xl/workbook.xml`).
+    let wb_xml = zip
+        .read_utf8("xl/workbook.xml")?
+        .ok_or_else(|| JadawelError::MalformedArchive("missing xl/workbook.xml".into()))?;
+    let wb_doc = parse_xml_safe("xl/workbook.xml", &wb_xml, limits)?;
+
+    let mut sheet_entries: Vec<(String, String)> = Vec::new();
+    for node in wb_doc.descendants() {
+        match node.tag_name().name() {
+            "workbookPr" => {
+                if is_xml_true(node.attribute("date1904")) {
+                    wb.date_1904 = true;
+                }
+            }
+            "definedName" => {
+                if let Some(name) = node.attribute("name") {
+                    if let Some(text) = node.text() {
+                        wb.defined_names
+                            .insert(name.to_string(), text.trim().to_string());
+                    }
+                }
+            }
+            "externalReference" => {
+                if let Some(rid) = attr_any_ns(node, "id") {
+                    if let Some(rel) = wb_rels.get(rid) {
+                        wb.external_references.push(ExternalReference {
+                            kind: "externalWorkbook".into(),
+                            target: rel.target.clone(),
+                        });
+                    }
+                }
+            }
+            "sheet" => {
+                let name = node.attribute("name").unwrap_or("Sheet").to_string();
+                let rid = attr_any_ns(node, "id").unwrap_or("");
+                let target = if let Some(rel) = wb_rels.get(rid) {
+                    if rel.external {
+                        warn!(sheet = %name, "skipping external worksheet target");
+                        continue;
+                    }
+                    resolve_ooxml_target("xl", &rel.target)?
+                } else {
+                    format!("xl/worksheets/sheet{}.xml", sheet_entries.len() + 1)
+                };
+                sheet_entries.push((name, target));
+                if sheet_entries.len() > limits.max_sheets {
+                    return Err(JadawelError::SecurityLimit(format!(
+                        "worksheet count exceeds limit {}",
+                        limits.max_sheets
+                    )));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if sheet_entries.is_empty() {
+        return Err(JadawelError::MalformedContent(
+            "workbook contains no worksheets".into(),
+        ));
+    }
+
+    // 6. Parse each worksheet.
+    let mut total_cells: usize = 0;
+    for (sheet_name, sheet_path) in sheet_entries {
+        let Some(sheet_xml) = zip.read_utf8(&sheet_path)? else {
+            warn!(part = %sheet_path, "worksheet XML missing, creating empty sheet");
+            wb.sheets.push(Sheet::new(sheet_name));
+            continue;
+        };
+
+        let sheet_rels = load_part_rels(zip, &sheet_path, limits)?;
+        let sheet = parse_worksheet(
+            zip,
+            &sheet_name,
+            &sheet_path,
+            &sheet_xml,
+            &sheet_rels,
+            &shared_strings,
+            &wb.theme_colors,
+            &mut total_cells,
+            limits,
+        )?;
+        debug!(
+            sheet = %sheet.name,
+            cells = sheet.cells.len(),
+            rtl = sheet.right_to_left,
+            merged = sheet.merged_cells.len(),
+            charts = sheet.charts.len(),
+            images = sheet.images.len(),
+            "parsed XLSX worksheet"
+        );
+        wb.sheets.push(sheet);
+    }
+
+    Ok(wb)
+}
+
+fn load_part_rels(
+    zip: &mut SafeZip,
+    part_path: &str,
+    limits: &SecurityLimits,
+) -> Result<HashMap<String, RelEntry>> {
+    let (dir, file) = match part_path.rsplit_once('/') {
+        Some((d, f)) => (d, f),
+        None => ("", part_path),
+    };
+    let rels_path = if dir.is_empty() {
+        format!("_rels/{file}.rels")
+    } else {
+        format!("{dir}/_rels/{file}.rels")
+    };
+    if let Some(xml) = zip.read_utf8(&rels_path)? {
+        parse_rels(&xml, limits)
+    } else {
+        Ok(HashMap::new())
+    }
+}
+
+fn parse_rels(xml: &str, limits: &SecurityLimits) -> Result<HashMap<String, RelEntry>> {
+    let doc = parse_xml_safe("rels", xml, limits)?;
+    let mut map = HashMap::new();
+    for node in doc.descendants() {
+        if node.tag_name().name() == "Relationship" {
+            if let (Some(id), Some(target)) = (node.attribute("Id"), node.attribute("Target")) {
+                let rel_type = node.attribute("Type").unwrap_or("").to_string();
+                let external = node
+                    .attribute("TargetMode")
+                    .map(|m| m.eq_ignore_ascii_case("External"))
+                    .unwrap_or(false);
+                map.insert(
+                    id.to_string(),
+                    RelEntry {
+                        target: target.to_string(),
+                        rel_type,
+                        external,
+                    },
+                );
+            }
+        }
+    }
+    Ok(map)
+}
+
+fn parse_theme_colors(xml: &str, limits: &SecurityLimits) -> Result<Vec<Color>> {
+    let doc = parse_xml_safe("xl/theme/theme1.xml", xml, limits)?;
+    let order = [
+        "lt1", "dk1", "lt2", "dk2", "accent1", "accent2", "accent3", "accent4", "accent5",
+        "accent6", "hlink", "folHlink",
+    ];
+    let mut found: HashMap<&str, Color> = HashMap::new();
+    for node in doc.descendants() {
+        if node.tag_name().name() == "clrScheme" {
+            for child in node.children().filter(|n| n.is_element()) {
+                let tag = child.tag_name().name();
+                if let Some(color_el) = child.children().find(|n| n.is_element()) {
+                    let hex = color_el
+                        .attribute("lastClr")
+                        .or_else(|| color_el.attribute("val"));
+                    if let Some(c) = hex.and_then(Color::from_hex) {
+                        found.insert(tag, c);
+                    }
+                }
+            }
+            break;
+        }
+    }
+    let defaults = crate::model::default_theme_colors();
+    let mut out = Vec::with_capacity(order.len());
+    for (idx, key) in order.iter().enumerate() {
+        out.push(found.get(key).copied().unwrap_or(defaults[idx]));
+    }
+    Ok(out)
+}
+
+fn parse_shared_strings(
+    xml: &str,
+    theme_colors: &[Color],
+    limits: &SecurityLimits,
+) -> Result<Vec<CellValue>> {
+    let doc = parse_xml_safe("xl/sharedStrings.xml", xml, limits)?;
+    let mut list = Vec::new();
+    for node in doc.root_element().children() {
+        if node.tag_name().name() != "si" {
+            continue;
+        }
+        if list.len() >= limits.max_shared_strings {
+            return Err(JadawelError::SecurityLimit(format!(
+                "sharedStrings count exceeds limit {}",
+                limits.max_shared_strings
+            )));
+        }
+        list.push(parse_si_or_is(node, theme_colors));
+    }
+    Ok(list)
+}
+
+fn parse_si_or_is(node: Node<'_, '_>, theme_colors: &[Color]) -> CellValue {
+    let mut runs = Vec::new();
+    let mut plain = String::new();
+    let mut has_runs = false;
+
+    for child in node.children().filter(|n| n.is_element()) {
+        match child.tag_name().name() {
+            "t" => {
+                if let Some(t) = child.text() {
+                    plain.push_str(t);
+                }
+            }
+            "r" => {
+                has_runs = true;
+                let mut font = None;
+                let mut text = String::new();
+                for rchild in child.children().filter(|n| n.is_element()) {
+                    match rchild.tag_name().name() {
+                        "rPr" => font = Some(parse_font_node(rchild, theme_colors)),
+                        "t" => {
+                            if let Some(t) = rchild.text() {
+                                text.push_str(t);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                runs.push(RichTextRun { text, font });
+            }
+            _ => {}
+        }
+    }
+
+    if has_runs {
+        if runs.len() == 1 && runs[0].font.is_none() {
+            CellValue::Text(runs.remove(0).text)
+        } else {
+            CellValue::RichText(runs)
+        }
+    } else {
+        CellValue::Text(plain)
+    }
+}
+
+fn parse_styles(xml: &str, wb: &mut Workbook, limits: &SecurityLimits) -> Result<()> {
+    let doc = parse_xml_safe("xl/styles.xml", xml, limits)?;
+    let root = doc.root_element();
+
+    let mut fonts: Vec<FontStyle> = Vec::new();
+    let mut fills: Vec<FillStyle> = Vec::new();
+    let mut borders: Vec<Borders> = Vec::new();
+
+    for section in root.children().filter(|n| n.is_element()) {
+        match section.tag_name().name() {
+            "numFmts" => {
+                for nf in section.children().filter(|n| n.tag_name().name() == "numFmt") {
+                    if let (Some(id_s), Some(code)) =
+                        (nf.attribute("numFmtId"), nf.attribute("formatCode"))
+                    {
+                        if let Ok(id) = id_s.parse::<u32>() {
+                            wb.number_formats.insert(id, code.to_string());
+                        }
+                    }
+                }
+            }
+            "fonts" => {
+                for f in section.children().filter(|n| n.tag_name().name() == "font") {
+                    fonts.push(parse_font_node(f, &wb.theme_colors));
+                }
+            }
+            "fills" => {
+                for fill in section.children().filter(|n| n.tag_name().name() == "fill") {
+                    fills.push(parse_fill_node(fill, &wb.theme_colors));
+                }
+            }
+            "borders" => {
+                for b in section.children().filter(|n| n.tag_name().name() == "border") {
+                    borders.push(parse_border_node(b, &wb.theme_colors));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(cell_xfs) = root
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "cellXfs")
+    {
+        let mut parsed_styles = Vec::new();
+        for xf in cell_xfs.children().filter(|n| n.tag_name().name() == "xf") {
+            let num_fmt_id = xf
+                .attribute("numFmtId")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+            let font_id = xf
+                .attribute("fontId")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            let fill_id = xf
+                .attribute("fillId")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            let border_id = xf
+                .attribute("borderId")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+
+            let alignment = xf
+                .children()
+                .find(|n| n.tag_name().name() == "alignment")
+                .map(parse_alignment_node)
+                .unwrap_or_default();
+
+            let style = CellStyle {
+                font: fonts.get(font_id).cloned().unwrap_or_default(),
+                fill: fills.get(fill_id).cloned().unwrap_or_default(),
+                borders: borders.get(border_id).copied().unwrap_or_default(),
+                alignment,
+                num_fmt_id,
+                num_fmt_code: wb.number_formats.get(&num_fmt_id).cloned(),
+            };
+            parsed_styles.push(style);
+        }
+        if !parsed_styles.is_empty() {
+            wb.styles = parsed_styles;
+        }
+    }
+
+    Ok(())
+}
+
+fn parse_font_node(node: Node<'_, '_>, theme_colors: &[Color]) -> FontStyle {
+    let mut f = FontStyle::default();
+    for ch in node.children().filter(|n| n.is_element()) {
+        match ch.tag_name().name() {
+            "name" | "rFont" => {
+                if let Some(v) = ch.attribute("val") {
+                    f.family = v.to_string();
+                }
+            }
+            "sz" => {
+                if let Some(v) = ch.attribute("val").and_then(|s| s.parse::<f32>().ok()) {
+                    f.size_pt = v.clamp(4.0, 144.0);
+                }
+            }
+            "b" => f.bold = ch.attribute("val").map(|v| v != "0" && v != "false").unwrap_or(true),
+            "i" => f.italic = ch.attribute("val").map(|v| v != "0" && v != "false").unwrap_or(true),
+            "u" => f.underline = ch.attribute("val").map(|v| v != "none").unwrap_or(true),
+            "strike" => {
+                f.strikethrough = ch.attribute("val").map(|v| v != "0" && v != "false").unwrap_or(true)
+            }
+            "color" => f.color = parse_color_node(ch, theme_colors),
+            _ => {}
+        }
+    }
+    f
+}
+
+fn parse_fill_node(node: Node<'_, '_>, theme_colors: &[Color]) -> FillStyle {
+    let mut fill = FillStyle::default();
+    if let Some(pf) = node.children().find(|n| n.tag_name().name() == "patternFill") {
+        let ptype = pf.attribute("patternType").unwrap_or("none");
+        if ptype == "solid" {
+            if let Some(fg) = pf.children().find(|n| n.tag_name().name() == "fgColor") {
+                fill.background = parse_color_node(fg, theme_colors);
+            }
+        } else if ptype != "none" && ptype != "gray125" {
+            if let Some(bg) = pf.children().find(|n| n.tag_name().name() == "bgColor") {
+                fill.background = parse_color_node(bg, theme_colors);
+            }
+        }
+    }
+    fill
+}
+
+fn parse_border_node(node: Node<'_, '_>, theme_colors: &[Color]) -> Borders {
+    let mut b = Borders::default();
+    for ch in node.children().filter(|n| n.is_element()) {
+        let edge = BorderEdge {
+            style: parse_border_style(ch.attribute("style")),
+            color: ch
+                .children()
+                .find(|n| n.tag_name().name() == "color")
+                .and_then(|c| parse_color_node(c, theme_colors)),
+        };
+        match ch.tag_name().name() {
+            "left" | "start" => b.left = edge,
+            "right" | "end" => b.right = edge,
+            "top" => b.top = edge,
+            "bottom" => b.bottom = edge,
+            _ => {}
+        }
+    }
+    b
+}
+
+fn parse_border_style(s: Option<&str>) -> BorderLineStyle {
+    match s.unwrap_or("") {
+        "hair" => BorderLineStyle::Hair,
+        "thin" => BorderLineStyle::Thin,
+        "medium" | "mediumDashed" | "mediumDashDot" | "mediumDashDotDot" => BorderLineStyle::Medium,
+        "thick" => BorderLineStyle::Thick,
+        "dashed" | "dashDot" | "dashDotDot" | "slantDashDot" => BorderLineStyle::Dashed,
+        "dotted" => BorderLineStyle::Dotted,
+        "double" => BorderLineStyle::Double,
+        _ => BorderLineStyle::None,
+    }
+}
+
+fn parse_alignment_node(node: Node<'_, '_>) -> Alignment {
+    let horizontal = match node.attribute("horizontal").unwrap_or("") {
+        "left" => HorizontalAlign::Left,
+        "center" | "centerContinuous" => HorizontalAlign::Center,
+        "right" => HorizontalAlign::Right,
+        "justify" | "distributed" => HorizontalAlign::Justify,
+        "fill" => HorizontalAlign::Fill,
+        _ => HorizontalAlign::General,
+    };
+    let vertical = match node.attribute("vertical").unwrap_or("") {
+        "top" => VerticalAlign::Top,
+        "center" | "justify" | "distributed" => VerticalAlign::Center,
+        _ => VerticalAlign::Bottom,
+    };
+    let wrap_text = is_xml_true(node.attribute("wrapText"));
+    let text_rotation = node
+        .attribute("textRotation")
+        .and_then(|s| s.parse::<i16>().ok())
+        .map(|raw| {
+            // OOXML encodes 91..=180 as clockwise -1..=-90 degrees.
+            if (91..=180).contains(&raw) {
+                -(raw - 90)
+            } else {
+                raw
+            }
+        })
+        .unwrap_or(0);
+    let reading_order = node
+        .attribute("readingOrder")
+        .and_then(|s| s.parse::<u8>().ok())
+        .unwrap_or(0);
+    let indent = node
+        .attribute("indent")
+        .and_then(|s| s.parse::<u8>().ok())
+        .unwrap_or(0);
+
+    Alignment {
+        horizontal,
+        vertical,
+        wrap_text,
+        text_rotation,
+        reading_order,
+        indent,
+    }
+}
+
+fn parse_color_node(node: Node<'_, '_>, theme_colors: &[Color]) -> Option<Color> {
+    let tint = node
+        .attribute("tint")
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(0.0);
+
+    if let Some(rgb) = node.attribute("rgb") {
+        let mut c = Color::from_hex(rgb)?;
+        if tint.abs() > f64::EPSILON {
+            c = c.with_tint(tint);
+        }
+        return Some(c);
+    }
+    if let Some(theme_idx) = node.attribute("theme").and_then(|s| s.parse::<usize>().ok()) {
+        let mut c = *theme_colors.get(theme_idx)?;
+        if tint.abs() > f64::EPSILON {
+            c = c.with_tint(tint);
+        }
+        return Some(c);
+    }
+    if let Some(idx) = node
+        .attribute("indexed")
+        .and_then(|s| s.parse::<usize>().ok())
+    {
+        return indexed_excel_color(idx);
+    }
+    None
+}
+
+fn indexed_excel_color(idx: usize) -> Option<Color> {
+    let c = match idx {
+        0 | 8 => Color::rgb(0, 0, 0),
+        1 | 9 => Color::rgb(255, 255, 255),
+        2 | 10 => Color::rgb(255, 0, 0),
+        3 | 11 => Color::rgb(0, 255, 0),
+        4 | 12 => Color::rgb(0, 0, 255),
+        5 | 13 => Color::rgb(255, 255, 0),
+        6 | 14 => Color::rgb(255, 0, 255),
+        7 | 15 => Color::rgb(0, 255, 255),
+        22 => Color::rgb(192, 192, 192),
+        23 => Color::rgb(128, 128, 128),
+        _ => return None,
+    };
+    Some(c)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_worksheet(
+    zip: &mut SafeZip,
+    name: &str,
+    part_path: &str,
+    xml: &str,
+    rels: &HashMap<String, RelEntry>,
+    shared_strings: &[CellValue],
+    theme_colors: &[Color],
+    total_cells: &mut usize,
+    limits: &SecurityLimits,
+) -> Result<Sheet> {
+    let doc = parse_xml_safe(part_path, xml, limits)?;
+    let root = doc.root_element();
+    let mut sheet = Sheet::new(name);
+    let mut shared_formulas: HashMap<u32, SharedFormulaDef> = HashMap::new();
+    let mut drawing_rids: Vec<String> = Vec::new();
+
+    for section in root.children().filter(|n| n.is_element()) {
+        match section.tag_name().name() {
+            "sheetPr" => {
+                if let Some(tc) = section.children().find(|n| n.tag_name().name() == "tabColor") {
+                    sheet.tab_color = parse_color_node(tc, theme_colors);
+                }
+            }
+            "sheetViews" => {
+                if let Some(sv) = section.children().find(|n| n.tag_name().name() == "sheetView") {
+                    sheet.right_to_left = is_xml_true(sv.attribute("rightToLeft"));
+                    if let Some(sg) = sv.attribute("showGridLines") {
+                        sheet.show_gridlines = sg != "0" && !sg.eq_ignore_ascii_case("false");
+                    }
+                    if let Some(pane) = sv.children().find(|n| n.tag_name().name() == "pane") {
+                        let state = pane.attribute("state").unwrap_or("");
+                        if state == "frozen" || state == "frozenSplit" {
+                            let x_split = pane
+                                .attribute("xSplit")
+                                .and_then(|s| s.parse::<f64>().ok())
+                                .unwrap_or(0.0)
+                                .max(0.0) as u32;
+                            let y_split = pane
+                                .attribute("ySplit")
+                                .and_then(|s| s.parse::<f64>().ok())
+                                .unwrap_or(0.0)
+                                .max(0.0) as u32;
+                            sheet.freeze_panes = FreezePanes {
+                                frozen_rows: y_split,
+                                frozen_cols: x_split,
+                            };
+                        }
+                    }
+                }
+            }
+            "sheetFormatPr" => {
+                if let Some(ht) = section
+                    .attribute("defaultRowHeight")
+                    .and_then(|s| s.parse::<f32>().ok())
+                {
+                    if ht > 0.0 {
+                        sheet.default_row_height_px = (ht * (96.0 / 72.0)).clamp(12.0, 400.0);
+                    }
+                }
+                if let Some(cw) = section
+                    .attribute("defaultColWidth")
+                    .and_then(|s| s.parse::<f32>().ok())
+                {
+                    if cw > 0.0 {
+                        sheet.default_col_width_px = excel_col_chars_to_px(cw);
+                    }
+                }
+            }
+            "cols" => {
+                for col_node in section.children().filter(|n| n.tag_name().name() == "col") {
+                    let min_c = col_node
+                        .attribute("min")
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(1)
+                        .saturating_sub(1);
+                    let max_c = col_node
+                        .attribute("max")
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(min_c + 1)
+                        .saturating_sub(1);
+                    let width_px = col_node
+                        .attribute("width")
+                        .and_then(|s| s.parse::<f32>().ok())
+                        .map(excel_col_chars_to_px);
+                    let hidden = is_xml_true(col_node.attribute("hidden"));
+                    let style = col_node
+                        .attribute("style")
+                        .and_then(|s| s.parse::<usize>().ok());
+
+                    // Bound expansion of wide trailing ranges like min="50" max="16384".
+                    let capped_max = max_c
+                        .min(limits.max_col_index)
+                        .min(min_c.saturating_add(1024));
+                    for c in min_c..=capped_max {
+                        sheet.columns.insert(
+                            c,
+                            ColumnSpec {
+                                width_px,
+                                hidden,
+                                default_style_id: style,
+                            },
+                        );
+                    }
+                }
+            }
+            "sheetData" => {
+                let mut current_row_idx: u32 = 0;
+                for row_node in section.children().filter(|n| n.tag_name().name() == "row") {
+                    let row_idx = row_node
+                        .attribute("r")
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .map(|r| r.saturating_sub(1))
+                        .unwrap_or(current_row_idx);
+                    current_row_idx = row_idx.saturating_add(1);
+
+                    if row_idx > limits.max_row_index {
+                        return Err(JadawelError::SecurityLimit(format!(
+                            "row index {row_idx} exceeds limit {}",
+                            limits.max_row_index
+                        )));
+                    }
+
+                    let height_px = row_node
+                        .attribute("ht")
+                        .and_then(|s| s.parse::<f32>().ok())
+                        .map(|pt| (pt * (96.0 / 72.0)).clamp(0.0, 800.0));
+                    let hidden = is_xml_true(row_node.attribute("hidden"));
+                    let row_style = row_node
+                        .attribute("s")
+                        .and_then(|s| s.parse::<usize>().ok());
+                    if height_px.is_some() || hidden || row_style.is_some() {
+                        sheet.rows.insert(
+                            row_idx,
+                            RowSpec {
+                                height_px,
+                                hidden,
+                                default_style_id: row_style,
+                            },
+                        );
+                    }
+
+                    let mut next_col_idx: u32 = 0;
+                    for c_node in row_node.children().filter(|n| n.tag_name().name() == "c") {
+                        let (r_idx, c_idx) = if let Some(ref_attr) = c_node.attribute("r") {
+                            parse_cell_ref(ref_attr).ok_or_else(|| {
+                                JadawelError::MalformedContent(format!(
+                                    "invalid cell reference '{ref_attr}'"
+                                ))
+                            })?
+                        } else {
+                            (row_idx, next_col_idx)
+                        };
+                        next_col_idx = c_idx.saturating_add(1);
+
+                        if r_idx > limits.max_row_index || c_idx > limits.max_col_index {
+                            return Err(JadawelError::SecurityLimit(format!(
+                                "cell ({r_idx}, {c_idx}) exceeds coordinate limits"
+                            )));
+                        }
+
+                        let cell = parse_cell_node(
+                            c_node,
+                            r_idx,
+                            c_idx,
+                            shared_strings,
+                            theme_colors,
+                            &mut shared_formulas,
+                        );
+                        if !cell.value.is_empty()
+                            || cell.formula.is_some()
+                            || cell.style_id != 0
+                        {
+                            *total_cells += 1;
+                            if *total_cells > limits.max_materialized_cells {
+                                return Err(JadawelError::SecurityLimit(format!(
+                                    "workbook exceeds materialized cell cap {}",
+                                    limits.max_materialized_cells
+                                )));
+                            }
+                            sheet.set_cell(r_idx, c_idx, cell);
+                        }
+                    }
+                }
+            }
+            "mergeCells" => {
+                for mc in section
+                    .children()
+                    .filter(|n| n.tag_name().name() == "mergeCell")
+                {
+                    if let Some(range) = mc.attribute("ref").and_then(parse_range_ref) {
+                        sheet.merged_cells.push(range);
+                    }
+                }
+            }
+            "hyperlinks" => {
+                for hl in section
+                    .children()
+                    .filter(|n| n.tag_name().name() == "hyperlink")
+                {
+                    if let Some((r, c)) = hl.attribute("ref").and_then(parse_cell_ref) {
+                        let rid = attr_any_ns(hl, "id");
+                        let location = hl.attribute("location").map(String::from);
+                        let display = hl.attribute("display").map(String::from);
+                        let tooltip = hl.attribute("tooltip").map(String::from);
+                        let (target, is_external) = if let Some(rel) = rid.and_then(|id| rels.get(id))
+                        {
+                            (rel.target.clone(), rel.external)
+                        } else if let Some(loc) = location {
+                            (loc, false)
+                        } else {
+                            continue;
+                        };
+                        let link = Hyperlink {
+                            target,
+                            display,
+                            tooltip,
+                            is_external,
+                        };
+                        if let Some(cell) = sheet.get_cell_mut(r, c) {
+                            cell.hyperlink = Some(link);
+                        } else {
+                            let mut cell = Cell::default();
+                            if let Some(disp) = &link.display {
+                                cell.value = CellValue::Text(disp.clone());
+                            }
+                            cell.hyperlink = Some(link);
+                            sheet.set_cell(r, c, cell);
+                        }
+                    }
+                }
+            }
+            "drawing" => {
+                if let Some(rid) = attr_any_ns(section, "id") {
+                    drawing_rids.push(rid.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Parse drawings (images & charts as placeholders / structured ChartModel).
+    let base_dir = part_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    for rid in drawing_rids {
+        if let Some(rel) = rels.get(&rid) {
+            if rel.external {
+                continue;
+            }
+            let drawing_path = resolve_ooxml_target(base_dir, &rel.target)?;
+            if let Some(drawing_xml) = zip.read_utf8(&drawing_path)? {
+                let drawing_rels = load_part_rels(zip, &drawing_path, limits)?;
+                parse_drawing(
+                    zip,
+                    &drawing_path,
+                    &drawing_xml,
+                    &drawing_rels,
+                    &mut sheet,
+                    limits,
+                )?;
+            }
+        }
+    }
+
+    // Ensure default dimensions remain sensible.
+    if sheet.default_col_width_px <= 0.0 {
+        sheet.default_col_width_px = DEFAULT_COL_WIDTH_PX;
+    }
+    if sheet.default_row_height_px <= 0.0 {
+        sheet.default_row_height_px = DEFAULT_ROW_HEIGHT_PX;
+    }
+
+    Ok(sheet)
+}
+
+fn parse_cell_node(
+    c_node: Node<'_, '_>,
+    row: u32,
+    col: u32,
+    shared_strings: &[CellValue],
+    theme_colors: &[Color],
+    shared_formulas: &mut HashMap<u32, SharedFormulaDef>,
+) -> Cell {
+    let style_id = c_node
+        .attribute("s")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    let cell_type = c_node.attribute("t").unwrap_or("n");
+
+    let mut formula: Option<String> = None;
+    let mut raw_val: Option<&str> = None;
+    let mut inline_val: Option<CellValue> = None;
+
+    for ch in c_node.children().filter(|n| n.is_element()) {
+        match ch.tag_name().name() {
+            "f" => {
+                let f_text = ch.text().unwrap_or("").trim();
+                let is_shared = ch.attribute("t") == Some("shared");
+                let si = ch.attribute("si").and_then(|s| s.parse::<u32>().ok());
+                if is_shared {
+                    if let Some(idx) = si {
+                        if !f_text.is_empty() {
+                            shared_formulas.insert(
+                                idx,
+                                SharedFormulaDef {
+                                    anchor_row: row,
+                                    anchor_col: col,
+                                    formula: f_text.to_string(),
+                                },
+                            );
+                            formula = Some(f_text.to_string());
+                        } else if let Some(def) = shared_formulas.get(&idx) {
+                            let dr = row as i64 - def.anchor_row as i64;
+                            let dc = col as i64 - def.anchor_col as i64;
+                            formula = Some(shift_formula_refs(&def.formula, dr, dc));
+                        }
+                    }
+                } else if !f_text.is_empty() {
+                    formula = Some(f_text.to_string());
+                }
+            }
+            "v" => raw_val = ch.text(),
+            "is" => inline_val = Some(parse_si_or_is(ch, theme_colors)),
+            _ => {}
+        }
+    }
+
+    let value = match cell_type {
+        "s" => raw_val
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .and_then(|idx| shared_strings.get(idx).cloned())
+            .unwrap_or(CellValue::Empty),
+        "inlineStr" => inline_val.unwrap_or(CellValue::Empty),
+        "str" => CellValue::Text(raw_val.unwrap_or("").to_string()),
+        "b" => match raw_val.map(str::trim) {
+            Some("1") | Some("true") | Some("TRUE") => CellValue::Bool(true),
+            Some("0") | Some("false") | Some("FALSE") => CellValue::Bool(false),
+            _ => CellValue::Empty,
+        },
+        "e" => {
+            let err = raw_val
+                .and_then(CellError::from_code)
+                .unwrap_or(CellError::Value);
+            CellValue::Error(err)
+        }
+        "d" => {
+            if let Some(iso) = raw_val.map(str::trim) {
+                if let Some(serial) = parse_iso_date_to_serial(iso) {
+                    CellValue::Number(serial)
+                } else {
+                    CellValue::Text(iso.to_string())
+                }
+            } else {
+                CellValue::Empty
+            }
+        }
+        _ => match raw_val.map(str::trim) {
+            Some(v) if !v.is_empty() => match v.parse::<f64>() {
+                Ok(n) if n.is_finite() => CellValue::Number(n),
+                _ => CellValue::Text(v.to_string()),
+            },
+            _ => CellValue::Empty,
+        },
+    };
+
+    Cell {
+        value,
+        formula,
+        style_id,
+        hyperlink: None,
+    }
+}
+
+/// Shifts relative A1 references inside a shared Excel formula by `(dr, dc)`.
+fn shift_formula_refs(formula: &str, dr: i64, dc: i64) -> String {
+    if dr == 0 && dc == 0 {
+        return formula.to_string();
+    }
+    let bytes = formula.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    let mut in_quotes = false;
+
+    while i < len {
+        let b = bytes[i];
+        if b == b'"' {
+            in_quotes = !in_quotes;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if in_quotes {
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+
+        // Check for cell reference boundary (not preceded by identifier/digit).
+        let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if !prev_is_ident && (b == b'$' || b.is_ascii_alphabetic()) {
+            let start = i;
+            let mut j = i;
+            let abs_col = bytes.get(j) == Some(&b'$');
+            if abs_col {
+                j += 1;
+            }
+            let col_start = j;
+            while j < len && bytes[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            let col_len = j - col_start;
+            if col_len > 0 && col_len <= 3 {
+                let abs_row = bytes.get(j) == Some(&b'$');
+                if abs_row {
+                    j += 1;
+                }
+                let row_start = j;
+                while j < len && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                let next_is_ident_or_paren = j < len
+                    && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'(');
+                if j > row_start && !next_is_ident_or_paren {
+                    if let (Some(col), Ok(row1)) = (
+                        crate::model::col_name_to_index(&formula[col_start..col_start + col_len]),
+                        formula[row_start..j].parse::<i64>(),
+                    ) {
+                        let new_col = if abs_col {
+                            col as i64
+                        } else {
+                            (col as i64 + dc).max(0)
+                        };
+                        let new_row = if abs_row {
+                            row1
+                        } else {
+                            (row1 + dr).max(1)
+                        };
+                        if abs_col {
+                            out.push('$');
+                        }
+                        out.push_str(&crate::model::col_index_to_name(new_col as u32));
+                        if abs_row {
+                            out.push('$');
+                        }
+                        out.push_str(&new_row.to_string());
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+            out.push(bytes[start] as char);
+            i = start + 1;
+            continue;
+        }
+        out.push(b as char);
+        i += 1;
+    }
+    out
+}
+
+fn parse_drawing(
+    zip: &mut SafeZip,
+    drawing_path: &str,
+    xml: &str,
+    rels: &HashMap<String, RelEntry>,
+    sheet: &mut Sheet,
+    limits: &SecurityLimits,
+) -> Result<()> {
+    let doc = parse_xml_safe(drawing_path, xml, limits)?;
+    let base_dir = drawing_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+
+    for anchor_node in doc.root_element().children().filter(|n| n.is_element()) {
+        let tag = anchor_node.tag_name().name();
+        if tag != "twoCellAnchor" && tag != "oneCellAnchor" && tag != "absoluteAnchor" {
+            continue;
+        }
+        let anchor = parse_drawing_anchor(anchor_node);
+
+        for child in anchor_node.children().filter(|n| n.is_element()) {
+            match child.tag_name().name() {
+                "pic" => {
+                    let mut img_name = "Image".to_string();
+                    let mut descr = None;
+                    let mut target_part = None;
+                    for d in child.descendants().filter(|n| n.is_element()) {
+                        if d.tag_name().name() == "cNvPr" {
+                            if let Some(n) = d.attribute("name") {
+                                img_name = n.to_string();
+                            }
+                            descr = d.attribute("descr").map(String::from);
+                        } else if d.tag_name().name() == "blip" {
+                            if let Some(rid) = attr_any_ns(d, "embed") {
+                                if let Some(rel) = rels.get(rid) {
+                                    if !rel.external {
+                                        target_part =
+                                            resolve_ooxml_target(base_dir, &rel.target).ok();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    sheet.images.push(ImagePlaceholder {
+                        name: img_name,
+                        description: descr,
+                        target_part,
+                        anchor: anchor.clone(),
+                    });
+                }
+                "graphicFrame" => {
+                    if let Some(chart_node) = child
+                        .descendants()
+                        .find(|n| n.is_element() && n.tag_name().name() == "chart")
+                    {
+                        if let Some(rid) = attr_any_ns(chart_node, "id") {
+                            if let Some(rel) = rels.get(rid) {
+                                if !rel.external {
+                                    let chart_path = resolve_ooxml_target(base_dir, &rel.target)?;
+                                    if let Some(chart_xml) = zip.read_utf8(&chart_path)? {
+                                        let model = parse_chart_xml(
+                                            &chart_path,
+                                            &chart_xml,
+                                            anchor.clone(),
+                                            limits,
+                                        )?;
+                                        sheet.charts.push(model);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_drawing_anchor(node: Node<'_, '_>) -> DrawingAnchor {
+    let mut a = DrawingAnchor::default();
+    if let Some(from) = node.children().find(|n| n.tag_name().name() == "from") {
+        a.from_col = child_u32(from, "col").unwrap_or(0);
+        a.from_row = child_u32(from, "row").unwrap_or(0);
+    }
+    if let Some(to) = node.children().find(|n| n.tag_name().name() == "to") {
+        a.to_col = child_u32(to, "col").unwrap_or(a.from_col + 4);
+        a.to_row = child_u32(to, "row").unwrap_or(a.from_row + 10);
+    } else {
+        a.to_col = a.from_col + 4;
+        a.to_row = a.from_row + 10;
+    }
+    if let Some(ext) = node.children().find(|n| n.tag_name().name() == "ext") {
+        // EMU -> logical pixels (914400 EMU per inch, 96 px per inch => 9525 EMU/px).
+        if let Some(cx) = ext.attribute("cx").and_then(|s| s.parse::<f64>().ok()) {
+            a.width_px = Some((cx / 9525.0) as f32);
+        }
+        if let Some(cy) = ext.attribute("cy").and_then(|s| s.parse::<f64>().ok()) {
+            a.height_px = Some((cy / 9525.0) as f32);
+        }
+    }
+    a
+}
+
+fn parse_chart_xml(
+    part_path: &str,
+    xml: &str,
+    anchor: DrawingAnchor,
+    limits: &SecurityLimits,
+) -> Result<ChartModel> {
+    let doc = parse_xml_safe(part_path, xml, limits)?;
+    let mut model = ChartModel {
+        anchor,
+        ..Default::default()
+    };
+
+    for node in doc.descendants().filter(|n| n.is_element()) {
+        match node.tag_name().name() {
+            "title" => {
+                if model.title.is_none() {
+                    let text: String = node
+                        .descendants()
+                        .filter(|n| n.tag_name().name() == "t")
+                        .filter_map(|n| n.text())
+                        .collect();
+                    if !text.trim().is_empty() {
+                        model.title = Some(text.trim().to_string());
+                    }
+                }
+            }
+            "legend" => model.show_legend = true,
+            "barChart" | "bar3DChart" => {
+                let is_col = node
+                    .children()
+                    .find(|n| n.tag_name().name() == "barDir")
+                    .and_then(|n| n.attribute("val"))
+                    .map(|v| v == "col")
+                    .unwrap_or(true);
+                model.kind = if is_col {
+                    ChartKind::Column
+                } else {
+                    ChartKind::Bar
+                };
+                parse_chart_series(node, &mut model.series);
+            }
+            "lineChart" | "line3DChart" => {
+                model.kind = ChartKind::Line;
+                parse_chart_series(node, &mut model.series);
+            }
+            "pieChart" | "pie3DChart" => {
+                model.kind = ChartKind::Pie;
+                parse_chart_series(node, &mut model.series);
+            }
+            "areaChart" | "area3DChart" => {
+                model.kind = ChartKind::Area;
+                parse_chart_series(node, &mut model.series);
+            }
+            "scatterChart" => {
+                model.kind = ChartKind::Scatter;
+                parse_chart_series(node, &mut model.series);
+            }
+            "doughnutChart" => {
+                model.kind = ChartKind::Doughnut;
+                parse_chart_series(node, &mut model.series);
+            }
+            "radarChart" => {
+                model.kind = ChartKind::Radar;
+                parse_chart_series(node, &mut model.series);
+            }
+            _ => {}
+        }
+    }
+    trace!(part = %part_path, kind = ?model.kind, series = model.series.len(), "parsed chart model");
+    Ok(model)
+}
+
+fn parse_chart_series(chart_el: Node<'_, '_>, out: &mut Vec<ChartSeries>) {
+    for ser in chart_el.children().filter(|n| n.tag_name().name() == "ser") {
+        let mut s = ChartSeries::default();
+        for ch in ser.children().filter(|n| n.is_element()) {
+            match ch.tag_name().name() {
+                "tx" => {
+                    if let Some(v) = ch.descendants().find(|n| n.tag_name().name() == "v").and_then(|n| n.text()) {
+                        s.name = Some(v.to_string());
+                    }
+                }
+                "cat" | "xVal" => {
+                    s.categories_formula = ch
+                        .descendants()
+                        .find(|n| n.tag_name().name() == "f")
+                        .and_then(|n| n.text())
+                        .map(String::from);
+                    for v in ch.descendants().filter(|n| n.tag_name().name() == "v") {
+                        if let Some(t) = v.text() {
+                            s.cached_categories.push(t.to_string());
+                        }
+                    }
+                }
+                "val" | "yVal" => {
+                    s.values_formula = ch
+                        .descendants()
+                        .find(|n| n.tag_name().name() == "f")
+                        .and_then(|n| n.text())
+                        .map(String::from);
+                    for v in ch.descendants().filter(|n| n.tag_name().name() == "v") {
+                        if let Some(num) = v.text().and_then(|t| t.trim().parse::<f64>().ok()) {
+                            s.cached_values.push(num);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push(s);
+    }
+}
+
+fn excel_col_chars_to_px(chars: f32) -> f32 {
+    // Standard Excel width conversion: ~7.5 px per character + 8px padding.
+    (chars * 7.5 + 8.0).clamp(16.0, 1200.0)
+}
+
+fn parse_iso_date_to_serial(iso: &str) -> Option<f64> {
+    let date_part = iso.split('T').next()?;
+    let d = NaiveDate::parse_from_str(date_part, "%Y-%m-%d").ok()?;
+    Some(hijri::gregorian_to_excel_serial(d, false))
+}
+
+fn attr_any_ns<'a>(node: Node<'a, 'a>, local_name: &str) -> Option<&'a str> {
+    node.attributes()
+        .find(|a| a.name() == local_name)
+        .map(|a| a.value())
+}
+
+fn child_u32(node: Node<'_, '_>, name: &str) -> Option<u32> {
+    node.children()
+        .find(|n| n.tag_name().name() == name)
+        .and_then(|n| n.text())
+        .and_then(|t| t.trim().parse::<u32>().ok())
+}
+
+fn is_xml_true(val: Option<&str>) -> bool {
+    matches!(val, Some("1") | Some("true") | Some("TRUE"))
+}

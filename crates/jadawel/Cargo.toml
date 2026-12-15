@@ -1,0 +1,16 @@
+[package]
+name = "jadawel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Standalone desktop spreadsheet viewer binary for Jadawel."
+
+[dependencies]
+jadawel-core.workspace = true
+jadawel-render.workspace = true
+jadawel-slint.workspace = true
+slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-2", "accessibility"] }
+tracing.workspace = true

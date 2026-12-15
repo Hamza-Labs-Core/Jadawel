@@ -1,0 +1,20 @@
+[package]
+name = "jadawel-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Spreadsheet parsing, workbook model, formula engine, Hijri dates, and virtualized grid layout for Jadawel."
+
+[dependencies]
+chrono.workspace = true
+chardetng.workspace = true
+encoding_rs.workspace = true
+roxmltree.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-appender.workspace = true
+tracing-subscriber.workspace = true
+zip.workspace = true

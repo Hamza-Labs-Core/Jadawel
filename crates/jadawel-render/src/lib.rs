@@ -1,0 +1,661 @@
+//! Pure-Rust `tiny-skia` + `cosmic-text` rasterizer for `jadawel-core` display lists.
+//!
+//! Produces deterministic RGBA pixel buffers and PNGs for golden tests,
+//! attachment thumbnails, and the virtualized Slint viewport.
+
+pub mod text_shaper;
+
+use tiny_skia::{
+    Color as SkiaColor, FillRule, LineCap, LineJoin, Mask, Paint, PathBuilder, Pixmap,
+    Rect as SkiaRect, Stroke, StrokeDash, Transform,
+};
+use tracing::trace;
+
+use jadawel_core::layout::{DisplayCommand, DisplayList, GridLayout, Rect, Viewport};
+use jadawel_core::model::{ChartKind, ChartModel, Color, HorizontalAlign, VerticalAlign, Workbook};
+use jadawel_core::text::TextStyleSpec;
+
+pub use text_shaper::CosmicShaper;
+
+/// Light/dark color theme synchronized with Bareed's WCAG AA palette.
+#[derive(Debug, Clone)]
+pub struct RenderTheme {
+    pub dark: bool,
+    pub paper: Color,
+    pub header_bg: Color,
+    pub header_selected_bg: Color,
+    pub header_border: Color,
+    pub header_ink: Color,
+    pub header_selected_ink: Color,
+    pub gridline: Color,
+    pub ink: Color,
+    pub muted: Color,
+    pub accent: Color,
+    pub hyperlink: Color,
+    pub selection_fill: Color,
+    pub freeze_divider: Color,
+    pub find_fill: Color,
+    pub find_current_fill: Color,
+    pub placeholder_bg: Color,
+    pub placeholder_border: Color,
+}
+
+impl RenderTheme {
+    pub fn light() -> Self {
+        Self {
+            dark: false,
+            paper: Color::rgb(255, 255, 255),
+            header_bg: Color::rgb(238, 236, 242),
+            header_selected_bg: Color::rgb(221, 212, 255),
+            header_border: Color::rgb(188, 182, 200),
+            header_ink: Color::rgb(79, 75, 87),
+            header_selected_ink: Color::rgb(34, 18, 122),
+            gridline: Color::rgb(226, 223, 234),
+            ink: Color::rgb(10, 9, 13),
+            muted: Color::rgb(79, 75, 87),
+            accent: Color::rgb(42, 0, 224),
+            hyperlink: Color::rgb(42, 0, 224),
+            selection_fill: Color::rgba(42, 0, 224, 34),
+            freeze_divider: Color::rgb(124, 110, 201),
+            find_fill: Color::rgba(255, 213, 79, 130),
+            find_current_fill: Color::rgba(255, 160, 0, 195),
+            placeholder_bg: Color::rgb(247, 246, 249),
+            placeholder_border: Color::rgb(188, 182, 200),
+        }
+    }
+
+    pub fn dark() -> Self {
+        Self {
+            dark: true,
+            paper: Color::rgb(23, 22, 28),
+            header_bg: Color::rgb(33, 31, 40),
+            header_selected_bg: Color::rgb(64, 54, 106),
+            header_border: Color::rgb(85, 80, 95),
+            header_ink: Color::rgb(198, 192, 210),
+            header_selected_ink: Color::rgb(235, 229, 255),
+            gridline: Color::rgb(52, 48, 64),
+            ink: Color::rgb(248, 246, 252),
+            muted: Color::rgb(198, 192, 210),
+            accent: Color::rgb(179, 162, 255),
+            hyperlink: Color::rgb(179, 162, 255),
+            selection_fill: Color::rgba(179, 162, 255, 44),
+            freeze_divider: Color::rgb(149, 131, 232),
+            find_fill: Color::rgba(255, 193, 7, 92),
+            find_current_fill: Color::rgba(255, 160, 0, 180),
+            placeholder_bg: Color::rgb(33, 31, 40),
+            placeholder_border: Color::rgb(85, 80, 95),
+        }
+    }
+}
+
+/// Stateful rasterizer holding the embedded-font `CosmicShaper`.
+pub struct Renderer {
+    shaper: CosmicShaper,
+}
+
+impl Default for Renderer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Renderer {
+    pub fn new() -> Self {
+        Self {
+            shaper: CosmicShaper::new(),
+        }
+    }
+
+    pub fn shaper(&self) -> &CosmicShaper {
+        &self.shaper
+    }
+
+    /// Rasterizes a [`DisplayList`] into a premultiplied RGBA8 [`Pixmap`].
+    #[tracing::instrument(skip(self, dl, theme), fields(w = dl.viewport_width, h = dl.viewport_height, cmds = dl.commands.len(), scale))]
+    pub fn render(&self, dl: &DisplayList, theme: &RenderTheme, scale: f32) -> Pixmap {
+        let scale = scale.clamp(0.5, 3.0);
+        let pw = ((dl.viewport_width * scale).ceil() as u32).clamp(1, 8192);
+        let ph = ((dl.viewport_height * scale).ceil() as u32).clamp(1, 8192);
+
+        let mut pixmap = Pixmap::new(pw, ph).expect("valid pixmap dimensions");
+        pixmap.fill(to_skia(theme.paper));
+
+        let full_clip = Rect::new(0.0, 0.0, dl.viewport_width, dl.viewport_height);
+        let mut clip_stack: Vec<Rect> = vec![full_clip];
+        let mut mask_cache: Option<(Rect, Mask)> = None;
+
+        for cmd in &dl.commands {
+            let cur_clip = *clip_stack.last().unwrap_or(&full_clip);
+            match cmd {
+                DisplayCommand::PushClip(r) => {
+                    let inter = intersect_rect(cur_clip, *r);
+                    clip_stack.push(inter);
+                }
+                DisplayCommand::PopClip => {
+                    if clip_stack.len() > 1 {
+                        clip_stack.pop();
+                    }
+                }
+                DisplayCommand::FillRect { rect, color } => {
+                    let mask = clip_mask(cur_clip, full_clip, pw, ph, scale, &mut mask_cache);
+                    fill_rect(&mut pixmap, *rect, *color, scale, mask);
+                }
+                DisplayCommand::DrawGridLine { x1, y1, x2, y2 } => {
+                    let mask = clip_mask(cur_clip, full_clip, pw, ph, scale, &mut mask_cache);
+                    stroke_line(
+                        &mut pixmap,
+                        *x1,
+                        *y1,
+                        *x2,
+                        *y2,
+                        1.0,
+                        theme.gridline,
+                        false,
+                        scale,
+                        mask,
+                    );
+                }
+                DisplayCommand::StrokeLine {
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    width,
+                    color,
+                    dashed,
+                } => {
+                    let mask = clip_mask(cur_clip, full_clip, pw, ph, scale, &mut mask_cache);
+                    stroke_line(
+                        &mut pixmap,
+                        *x1,
+                        *y1,
+                        *x2,
+                        *y2,
+                        *width,
+                        *color,
+                        *dashed,
+                        scale,
+                        mask,
+                    );
+                }
+                DisplayCommand::StrokeRect {
+                    rect,
+                    width,
+                    color,
+                    dashed,
+                } => {
+                    let mask = clip_mask(cur_clip, full_clip, pw, ph, scale, &mut mask_cache);
+                    stroke_rect(&mut pixmap, *rect, *width, *color, *dashed, scale, mask);
+                }
+                DisplayCommand::DrawText {
+                    rect,
+                    text,
+                    style,
+                    color,
+                    h_align,
+                    v_align,
+                    wrap,
+                    underline,
+                    strikethrough,
+                    rotation_deg,
+                    is_hyperlink,
+                } => {
+                    let eff_color = if *is_hyperlink && color.is_none() {
+                        theme.hyperlink
+                    } else {
+                        color.unwrap_or(theme.ink)
+                    };
+                    self.shaper.draw_text(
+                        &mut pixmap,
+                        *rect,
+                        cur_clip,
+                        text,
+                        style,
+                        eff_color,
+                        *h_align,
+                        *v_align,
+                        *wrap,
+                        *underline,
+                        *strikethrough,
+                        *rotation_deg,
+                        scale,
+                    );
+                }
+                DisplayCommand::DrawHeaderCell {
+                    rect,
+                    label,
+                    selected,
+                    is_row_header,
+                } => {
+                    let mask = clip_mask(cur_clip, full_clip, pw, ph, scale, &mut mask_cache);
+                    let bg = if *selected {
+                        theme.header_selected_bg
+                    } else {
+                        theme.header_bg
+                    };
+                    fill_rect(&mut pixmap, *rect, bg, scale, mask);
+                    stroke_line(
+                        &mut pixmap,
+                        rect.x,
+                        rect.bottom(),
+                        rect.right(),
+                        rect.bottom(),
+                        1.0,
+                        theme.header_border,
+                        false,
+                        scale,
+                        mask,
+                    );
+                    let edge_x = if dl.right_to_left && *is_row_header {
+                        rect.x
+                    } else {
+                        rect.right()
+                    };
+                    stroke_line(
+                        &mut pixmap,
+                        edge_x,
+                        rect.y,
+                        edge_x,
+                        rect.bottom(),
+                        1.0,
+                        theme.header_border,
+                        false,
+                        scale,
+                        mask,
+                    );
+                    let ink = if *selected {
+                        theme.header_selected_ink
+                    } else {
+                        theme.header_ink
+                    };
+                    self.shaper.draw_text(
+                        &mut pixmap,
+                        *rect,
+                        cur_clip,
+                        label,
+                        &TextStyleSpec {
+                            font_family: "Carlito".to_string(),
+                            font_size_pt: 9.5 * dl.zoom,
+                            bold: *selected,
+                            italic: false,
+                            rtl: false,
+                        },
+                        ink,
+                        HorizontalAlign::Center,
+                        VerticalAlign::Center,
+                        false,
+                        false,
+                        false,
+                        0,
+                        scale,
+                    );
+                }
+                DisplayCommand::DrawCornerHeader { rect } => {
+                    fill_rect(&mut pixmap, *rect, theme.header_bg, scale, None);
+                    stroke_rect(&mut pixmap, *rect, 1.0, theme.header_border, false, scale, None);
+                }
+                DisplayCommand::DrawFreezeDivider { x1, y1, x2, y2 } => {
+                    stroke_line(
+                        &mut pixmap,
+                        *x1,
+                        *y1,
+                        *x2,
+                        *y2,
+                        2.0,
+                        theme.freeze_divider,
+                        false,
+                        scale,
+                        None,
+                    );
+                }
+                DisplayCommand::DrawFindHighlight { rect, is_current } => {
+                    let mask = clip_mask(cur_clip, full_clip, pw, ph, scale, &mut mask_cache);
+                    let c = if *is_current {
+                        theme.find_current_fill
+                    } else {
+                        theme.find_fill
+                    };
+                    fill_rect(&mut pixmap, *rect, c, scale, mask);
+                }
+                DisplayCommand::DrawSelectionFill { rect } => {
+                    let mask = clip_mask(cur_clip, full_clip, pw, ph, scale, &mut mask_cache);
+                    fill_rect(&mut pixmap, *rect, theme.selection_fill, scale, mask);
+                }
+                DisplayCommand::DrawSelectionBorder { rect, is_active } => {
+                    let mask = clip_mask(cur_clip, full_clip, pw, ph, scale, &mut mask_cache);
+                    stroke_rect(
+                        &mut pixmap,
+                        *rect,
+                        if *is_active { 2.0 } else { 1.0 },
+                        theme.accent,
+                        false,
+                        scale,
+                        mask,
+                    );
+                }
+                DisplayCommand::DrawImagePlaceholder {
+                    rect,
+                    name,
+                    description,
+                } => {
+                    let mask = clip_mask(cur_clip, full_clip, pw, ph, scale, &mut mask_cache);
+                    fill_rect(&mut pixmap, *rect, theme.placeholder_bg, scale, mask);
+                    stroke_rect(
+                        &mut pixmap,
+                        *rect,
+                        1.5,
+                        theme.placeholder_border,
+                        true,
+                        scale,
+                        mask,
+                    );
+                    let label = match description {
+                        Some(d) if !d.is_empty() => format!("[Image: {name}] — {d}"),
+                        _ => format!("[Image: {name}]"),
+                    };
+                    self.shaper.draw_text(
+                        &mut pixmap,
+                        *rect,
+                        cur_clip,
+                        &label,
+                        &TextStyleSpec {
+                            font_family: "Carlito".into(),
+                            font_size_pt: 10.0 * dl.zoom,
+                            bold: false,
+                            italic: true,
+                            rtl: jadawel_core::text::is_rtl_text(&label),
+                        },
+                        theme.muted,
+                        HorizontalAlign::Center,
+                        VerticalAlign::Center,
+                        true,
+                        false,
+                        false,
+                        0,
+                        scale,
+                    );
+                }
+                DisplayCommand::DrawChartPlaceholder { rect, chart } => {
+                    let mask = clip_mask(cur_clip, full_clip, pw, ph, scale, &mut mask_cache);
+                    self.draw_chart_card(&mut pixmap, *rect, cur_clip, chart, theme, dl.zoom, scale, mask);
+                }
+            }
+        }
+
+        trace!(pw, ph, "finished tiny-skia display list render");
+        pixmap
+    }
+
+    /// Renders a [`DisplayList`] directly into PNG bytes.
+    pub fn render_png(
+        &self,
+        dl: &DisplayList,
+        theme: &RenderTheme,
+        scale: f32,
+    ) -> Result<Vec<u8>, String> {
+        let pm = self.render(dl, theme, scale);
+        pm.encode_png().map_err(|e| e.to_string())
+    }
+
+    /// Convenience helper: computes virtualized layout and renders a sheet to PNG bytes.
+    pub fn render_sheet_png(
+        &self,
+        wb: &Workbook,
+        sheet_idx: usize,
+        vp: &Viewport,
+        theme: &RenderTheme,
+        scale: f32,
+    ) -> Result<Vec<u8>, String> {
+        let sheet = wb
+            .sheets
+            .get(sheet_idx)
+            .ok_or_else(|| format!("sheet index {sheet_idx} out of range"))?;
+        let layout = GridLayout::for_sheet(sheet);
+        let dl = layout.build_display_list(wb, sheet, vp, &self.shaper);
+        self.render_png(&dl, theme, scale)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_chart_card(
+        &self,
+        pixmap: &mut Pixmap,
+        rect: Rect,
+        clip: Rect,
+        chart: &ChartModel,
+        theme: &RenderTheme,
+        zoom: f32,
+        scale: f32,
+        mask: Option<&Mask>,
+    ) {
+        fill_rect(pixmap, rect, theme.placeholder_bg, scale, mask);
+        stroke_rect(pixmap, rect, 1.5, theme.accent, false, scale, mask);
+
+        let title = chart
+            .title
+            .as_deref()
+            .unwrap_or_else(|| chart.kind.label());
+        let title_rect = Rect::new(rect.x + 8.0, rect.y + 6.0, (rect.w - 16.0).max(1.0), 22.0 * zoom);
+        self.shaper.draw_text(
+            pixmap,
+            title_rect,
+            clip,
+            title,
+            &TextStyleSpec {
+                font_family: "Carlito".into(),
+                font_size_pt: 10.5 * zoom,
+                bold: true,
+                italic: false,
+                rtl: jadawel_core::text::is_rtl_text(title),
+            },
+            theme.ink,
+            HorizontalAlign::Center,
+            VerticalAlign::Center,
+            false,
+            false,
+            false,
+            0,
+            scale,
+        );
+
+        // Draw a clean mini preview of cached series data (until Rosoom renders full vector charts).
+        let plot_y = rect.y + 32.0 * zoom;
+        let plot_h = (rect.h - 44.0 * zoom).max(12.0);
+        let plot_x = rect.x + 14.0;
+        let plot_w = (rect.w - 28.0).max(12.0);
+
+        if let Some(first_ser) = chart.series.first() {
+            let vals = &first_ser.cached_values;
+            if !vals.is_empty() && plot_h > 16.0 {
+                let max_v = vals
+                    .iter()
+                    .copied()
+                    .fold(0.0f64, |acc, v| acc.max(v.abs()))
+                    .max(1e-6);
+                let palette = [
+                    theme.accent,
+                    Color::rgb(68, 114, 196),
+                    Color::rgb(237, 125, 49),
+                    Color::rgb(112, 173, 71),
+                ];
+                let n = vals.len().min(12);
+                let slot_w = plot_w / n as f32;
+                for (i, &v) in vals.iter().take(n).enumerate() {
+                    let frac = (v.abs() / max_v) as f32;
+                    let bh = (frac * plot_h).max(2.0);
+                    let bx = plot_x + i as f32 * slot_w + slot_w * 0.16;
+                    let bw = (slot_w * 0.68).max(3.0);
+                    let by = plot_y + (plot_h - bh);
+                    let bar_color = palette[i % palette.len()];
+                    if matches!(chart.kind, ChartKind::Line | ChartKind::Area) && i > 0 {
+                        let prev_frac = (vals[i - 1].abs() / max_v) as f32;
+                        let px = plot_x + (i - 1) as f32 * slot_w + slot_w * 0.5;
+                        let py = plot_y + (plot_h - prev_frac * plot_h);
+                        let nx = plot_x + i as f32 * slot_w + slot_w * 0.5;
+                        let ny = by;
+                        stroke_line(pixmap, px, py, nx, ny, 2.0, theme.accent, false, scale, mask);
+                    } else {
+                        fill_rect(pixmap, Rect::new(bx, by, bw, bh), bar_color, scale, mask);
+                    }
+                }
+                return;
+            }
+        }
+
+        let subtitle = format!("[{}]", chart.kind.label());
+        self.shaper.draw_text(
+            pixmap,
+            Rect::new(plot_x, plot_y, plot_w, plot_h),
+            clip,
+            &subtitle,
+            &TextStyleSpec {
+                font_family: "Carlito".into(),
+                font_size_pt: 9.5 * zoom,
+                bold: false,
+                italic: true,
+                rtl: false,
+            },
+            theme.muted,
+            HorizontalAlign::Center,
+            VerticalAlign::Center,
+            false,
+            false,
+            false,
+            0,
+            scale,
+        );
+    }
+}
+
+fn to_skia(c: Color) -> SkiaColor {
+    SkiaColor::from_rgba8(c.r, c.g, c.b, c.a)
+}
+
+fn intersect_rect(a: Rect, b: Rect) -> Rect {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = a.right().min(b.right());
+    let y1 = a.bottom().min(b.bottom());
+    Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+}
+
+fn clip_mask<'a>(
+    cur: Rect,
+    full: Rect,
+    pw: u32,
+    ph: u32,
+    scale: f32,
+    cache: &'a mut Option<(Rect, Mask)>,
+) -> Option<&'a Mask> {
+    if (cur.x - full.x).abs() < 0.5
+        && (cur.y - full.y).abs() < 0.5
+        && (cur.w - full.w).abs() < 0.5
+        && (cur.h - full.h).abs() < 0.5
+    {
+        return None;
+    }
+    let needs_rebuild = match cache {
+        Some((cached_r, _)) => *cached_r != cur,
+        None => true,
+    };
+    if needs_rebuild {
+        if let Some(mut m) = Mask::new(pw, ph) {
+            if let Some(sr) = SkiaRect::from_xywh(
+                (cur.x * scale).max(0.0),
+                (cur.y * scale).max(0.0),
+                (cur.w * scale).max(0.01),
+                (cur.h * scale).max(0.01),
+            ) {
+                let path = PathBuilder::from_rect(sr);
+                m.fill_path(&path, FillRule::Winding, false, Transform::identity());
+            }
+            *cache = Some((cur, m));
+        } else {
+            return None;
+        }
+    }
+    cache.as_ref().map(|(_, m)| m)
+}
+
+fn fill_rect(pixmap: &mut Pixmap, rect: Rect, color: Color, scale: f32, mask: Option<&Mask>) {
+    let Some(sr) = SkiaRect::from_xywh(
+        rect.x * scale,
+        rect.y * scale,
+        rect.w * scale,
+        rect.h * scale,
+    ) else {
+        return;
+    };
+    let mut paint = Paint::default();
+    paint.set_color(to_skia(color));
+    paint.anti_alias = false;
+    pixmap.fill_rect(sr, &paint, Transform::identity(), mask);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stroke_line(
+    pixmap: &mut Pixmap,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    width: f32,
+    color: Color,
+    dashed: bool,
+    scale: f32,
+    mask: Option<&Mask>,
+) {
+    let mut pb = PathBuilder::new();
+    // Snap 1px strokes to half-pixel centers for razor-sharp gridlines.
+    let snap = |v: f32| (v * scale).round() + 0.5;
+    pb.move_to(snap(x1), snap(y1));
+    pb.line_to(snap(x2), snap(y2));
+    let Some(path) = pb.finish() else {
+        return;
+    };
+    let mut paint = Paint::default();
+    paint.set_color(to_skia(color));
+    paint.anti_alias = false;
+    let mut stroke = Stroke {
+        width: (width * scale).max(1.0),
+        line_cap: LineCap::Square,
+        line_join: LineJoin::Miter,
+        ..Default::default()
+    };
+    if dashed {
+        stroke.dash = StrokeDash::new(vec![4.0 * scale, 3.0 * scale], 0.0);
+    }
+    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), mask);
+}
+
+fn stroke_rect(
+    pixmap: &mut Pixmap,
+    rect: Rect,
+    width: f32,
+    color: Color,
+    dashed: bool,
+    scale: f32,
+    mask: Option<&Mask>,
+) {
+    let Some(sr) = SkiaRect::from_xywh(
+        (rect.x * scale).round() + 0.5,
+        (rect.y * scale).round() + 0.5,
+        ((rect.w * scale).round() - 1.0).max(1.0),
+        ((rect.h * scale).round() - 1.0).max(1.0),
+    ) else {
+        return;
+    };
+    let path = PathBuilder::from_rect(sr);
+    let mut paint = Paint::default();
+    paint.set_color(to_skia(color));
+    paint.anti_alias = false;
+    let mut stroke = Stroke {
+        width: (width * scale).max(1.0),
+        line_cap: LineCap::Square,
+        line_join: LineJoin::Miter,
+        ..Default::default()
+    };
+    if dashed {
+        stroke.dash = StrokeDash::new(vec![4.0 * scale, 3.0 * scale], 0.0);
+    }
+    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), mask);
+}

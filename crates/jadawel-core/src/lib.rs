@@ -1,0 +1,28 @@
+//! # `jadawel-core`
+//!
+//! Pure-Rust, GUI-agnostic spreadsheet engine for **Jadawel** (جداول):
+//! - Security-hardened `.xlsx`, `.ods`, and `.csv`/`.tsv` parsing
+//! - Sparse workbook model (scales to 1,048,576 rows)
+//! - Excel, Arabic locale, and Umm al-Qura Hijri number/date formatting
+//! - Bounded formula engine with dependency graph, circular-reference detection,
+//!   and first-class Hijri functions
+//! - Virtualized grid layout emitting renderer-agnostic display lists
+
+pub mod error;
+pub mod formula;
+pub mod hijri;
+pub mod layout;
+pub mod logging;
+pub mod model;
+pub mod numfmt;
+pub mod parser;
+pub mod security;
+pub mod text;
+
+pub use error::{JadawelError, Result};
+pub use formula::{evaluate_formula_str, recalculate_workbook, EvalLimits, RecalcReport};
+pub use layout::{DisplayCommand, DisplayList, GridLayout, Rect, SelectionRange, Viewport};
+pub use model::{Cell, CellError, CellStyle, CellValue, Sheet, SourceFormat, Workbook};
+pub use parser::{parse_bytes, parse_file};
+pub use security::SecurityLimits;
+pub use text::{MetricTextMeasurer, TextMeasurer, TextMetrics, TextStyleSpec};

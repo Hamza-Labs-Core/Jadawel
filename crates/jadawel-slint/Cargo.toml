@@ -1,0 +1,22 @@
+[package]
+name = "jadawel-slint"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Embeddable Slint 1.19 spreadsheet viewer component for Bareed and Jadawel."
+
+[dependencies]
+jadawel-core.workspace = true
+jadawel-render.workspace = true
+slint.workspace = true
+tracing.workspace = true
+
+[build-dependencies]
+slint-build.workspace = true
+
+[dev-dependencies]
+i-slint-backend-testing.workspace = true
+zip.workspace = true

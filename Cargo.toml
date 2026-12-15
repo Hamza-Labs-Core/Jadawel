@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/jadawel-core",
+    "crates/jadawel-render",
+    "crates/jadawel-slint",
+    "crates/jadawel",
+]
+exclude = ["fuzz"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+authors = ["Hamza Labs Core"]
+repository = "https://github.com/Hamza-Labs-Core/Jadawel"
+publish = false
+
+[workspace.dependencies]
+jadawel-core = { path = "crates/jadawel-core" }
+jadawel-render = { path = "crates/jadawel-render" }
+jadawel-slint = { path = "crates/jadawel-slint" }
+
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+chardetng = "1.0"
+cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"] }
+encoding_rs = "0.8"
+roxmltree = "0.21"
+thiserror = "2"
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd", "png-format"] }
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "accessibility"] }
+slint-build = "=1.19.1"
+i-slint-backend-testing = "=1.19.1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

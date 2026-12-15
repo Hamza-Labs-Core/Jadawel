@@ -1,0 +1,93 @@
+pub mod csv;
+pub mod ods;
+pub mod xlsx;
+
+use std::path::Path;
+use tracing::{debug, info};
+
+use crate::error::{JadawelError, Result};
+use crate::model::{SourceFormat, Workbook};
+use crate::security::{SafeZip, SecurityLimits};
+
+/// Parses a spreadsheet from raw bytes with automatic format detection
+/// (`.xlsx`, `.ods`, `.csv`, `.tsv`).
+#[tracing::instrument(skip(bytes, limits), fields(bytes_len = bytes.len(), filename = ?filename_hint))]
+pub fn parse_bytes(
+    bytes: &[u8],
+    filename_hint: Option<&str>,
+    limits: &SecurityLimits,
+) -> Result<Workbook> {
+    if bytes.len() as u64 > limits.max_input_bytes {
+        return Err(JadawelError::SecurityLimit(format!(
+            "input size {} exceeds max {} bytes",
+            bytes.len(),
+            limits.max_input_bytes
+        )));
+    }
+
+    let title = filename_hint
+        .and_then(|name| Path::new(name).file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("Workbook")
+        .to_string();
+
+    // Check ZIP magic bytes (`PK\x03\x04` or `PK\x05\x06` for empty zip).
+    if bytes.len() >= 4 && bytes[0] == b'P' && bytes[1] == b'K' && (bytes[2] == 3 || bytes[2] == 5)
+    {
+        let mut zip = SafeZip::open(bytes, limits.clone())?;
+        if zip.contains("xl/workbook.xml") {
+            info!(title = %title, "detected XLSX workbook");
+            return xlsx::parse_xlsx_from_zip(&mut zip, &title, limits);
+        }
+        if zip.contains("content.xml") {
+            info!(title = %title, "detected ODS workbook");
+            return ods::parse_ods_from_zip(&mut zip, &title, limits);
+        }
+        return Err(JadawelError::MalformedArchive(
+            "ZIP archive is neither XLSX (missing xl/workbook.xml) nor ODS (missing content.xml)"
+                .into(),
+        ));
+    }
+
+    let ext_lower = filename_hint
+        .and_then(|n| Path::new(n).extension())
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+
+    match ext_lower.as_deref() {
+        Some("xlsx" | "xlsm" | "xltx") => {
+            return Err(JadawelError::MalformedArchive(
+                "file has .xlsx extension but is not a valid ZIP archive".into(),
+            ));
+        }
+        Some("ods") => {
+            return Err(JadawelError::MalformedArchive(
+                "file has .ods extension but is not a valid ZIP archive".into(),
+            ));
+        }
+        Some("tsv" | "tab") => {
+            debug!(title = %title, "parsing as TSV based on extension");
+            return csv::parse_delimited(bytes, &title, Some(b'\t'), SourceFormat::Tsv, limits);
+        }
+        _ => {}
+    }
+
+    debug!(title = %title, "parsing as CSV/TSV with auto-detected delimiter");
+    csv::parse_delimited(bytes, &title, None, SourceFormat::Csv, limits)
+}
+
+/// Parses a spreadsheet file from disk using [`SecurityLimits`].
+pub fn parse_file(path: &Path, limits: &SecurityLimits) -> Result<Workbook> {
+    let meta = std::fs::metadata(path)?;
+    if meta.len() > limits.max_input_bytes {
+        return Err(JadawelError::SecurityLimit(format!(
+            "file '{}' size {} exceeds max {} bytes",
+            path.display(),
+            meta.len(),
+            limits.max_input_bytes
+        )));
+    }
+    let bytes = std::fs::read(path)?;
+    let hint = path.file_name().and_then(|s| s.to_str());
+    parse_bytes(&bytes, hint, limits)
+}

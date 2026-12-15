@@ -1,0 +1,20 @@
+[package]
+name = "jadawel-fuzz"
+version = "0.0.0"
+edition = "2021"
+license = "MPL-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+jadawel-core = { path = "../crates/jadawel-core" }
+
+[[bin]]
+name = "parse_spreadsheet"
+path = "fuzz_targets/parse_spreadsheet.rs"
+test = false
+doc = false
+bench = false

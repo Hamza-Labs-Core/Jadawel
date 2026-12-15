@@ -1,0 +1,53 @@
+import { JadawelViewer, SheetTabItem, JadawelTheme } from "viewer.slint";
+
+export { SheetTabItem, JadawelTheme }
+
+/// Standalone window wrapper around [`JadawelViewer`] for desktop use and tests.
+export component JadawelWindow inherits Window {
+    title: viewer.workbook-title + " — Jadawel";
+    preferred-width: 1100px;
+    preferred-height: 700px;
+    background: JadawelTheme.paper;
+
+    in-out property <bool> dark-theme <=> viewer.dark-theme;
+    in-out property <bool> ui-rtl <=> viewer.ui-rtl;
+    in property <string> workbook-title <=> viewer.workbook-title;
+    in property <image> grid-image <=> viewer.grid-image;
+    in property <string> active-cell-ref <=> viewer.active-cell-ref;
+    in property <string> formula-text <=> viewer.formula-text;
+    in property <bool> is-formula <=> viewer.is-formula;
+    in property <string> zoom-label <=> viewer.zoom-label;
+    in property <string> status-text <=> viewer.status-text;
+    in property <string> find-status <=> viewer.find-status;
+    in-out property <string> find-query <=> viewer.find-query;
+    in property <[SheetTabItem]> sheet-tabs <=> viewer.sheet-tabs;
+    in property <float> scroll-x-ratio <=> viewer.scroll-x-ratio;
+    in property <float> scroll-y-ratio <=> viewer.scroll-y-ratio;
+    in property <float> thumb-x-ratio <=> viewer.thumb-x-ratio;
+    in property <float> thumb-y-ratio <=> viewer.thumb-y-ratio;
+    in-out property <string> last-copied-tsv <=> viewer.last-copied-tsv;
+
+    callback viewport-resized <=> viewer.viewport-resized;
+    callback pointer-down <=> viewer.pointer-down;
+    callback pointer-move <=> viewer.pointer-move;
+    callback pointer-up <=> viewer.pointer-up;
+    callback wheel-scroll <=> viewer.wheel-scroll;
+    callback scroll-x-to <=> viewer.scroll-x-to;
+    callback scroll-y-to <=> viewer.scroll-y-to;
+    callback select-sheet <=> viewer.select-sheet;
+    callback zoom-in <=> viewer.zoom-in;
+    callback zoom-out <=> viewer.zoom-out;
+    callback zoom-reset <=> viewer.zoom-reset;
+    callback toggle-theme <=> viewer.toggle-theme;
+    callback toggle-ui-rtl <=> viewer.toggle-ui-rtl;
+    callback copy-tsv <=> viewer.copy-tsv;
+    callback find-changed <=> viewer.find-changed;
+    callback find-next <=> viewer.find-next;
+    callback find-prev <=> viewer.find-prev;
+    callback key-navigate <=> viewer.key-navigate;
+
+    viewer := JadawelViewer {
+        width: 100%;
+        height: 100%;
+    }
+}
