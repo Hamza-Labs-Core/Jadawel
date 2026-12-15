@@ -267,6 +267,7 @@ impl NososShaper {
                         size: rsize,
                         rtl: false,
                         object_width: 0.0,
+                        ..Style::default()
                     },
                 });
                 visuals.push(RunVisual {
@@ -285,6 +286,7 @@ impl NososShaper {
                     size: font_px,
                     rtl: false,
                     object_width: 0.0,
+                    ..Style::default()
                 },
             });
             visuals.push(RunVisual {
@@ -599,6 +601,7 @@ impl TextMeasurer for NososShaper {
                 size: font_px,
                 rtl: false,
                 object_width: 0.0,
+                ..Style::default()
             },
         };
         let options = Options {
@@ -673,6 +676,7 @@ mod tests {
                     size: 16.0,
                     rtl: false,
                     object_width: 0.0,
+                    ..Style::default()
                 },
             };
             let line = nosos_text::measure(

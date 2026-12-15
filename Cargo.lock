@@ -2789,7 +2789,7 @@ dependencies = [
 [[package]]
 name = "nosos-text"
 version = "0.1.0"
-source = "git+https://github.com/Hamza-Labs-Core/Nosos?rev=d191947056b210692934a62e5fce7eebaac6b41a#d191947056b210692934a62e5fce7eebaac6b41a"
+source = "git+https://github.com/Hamza-Labs-Core/Nosos?rev=7d678901150b21b2092872623137cd335b9dfe42#7d678901150b21b2092872623137cd335b9dfe42"
 dependencies = [
  "fontdb",
  "hyphenation",
