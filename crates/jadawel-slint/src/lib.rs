@@ -1252,34 +1252,37 @@ impl FindWorker {
 
     /// Makes `generation` the newest search; a scan of an older one stops. Generations
     /// only move forward, so a late caller with an older generation changes nothing.
+    /// A search that was queued but has not started is dropped if it is older.
     fn supersede(&self, generation: u64) {
+        let mut guard = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
         self.shared
             .latest_generation
             .fetch_max(generation, Ordering::AcqRel);
+        if guard
+            .pending
+            .as_ref()
+            .is_some_and(|job| job.generation < generation)
+        {
+            guard.pending = None;
+        }
         // A scan waiting for its batch allowance has to notice.
-        let _guard = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
         self.shared.cv.notify_all();
     }
 
     /// Queues `job`. A job older than the newest search already announced is dropped,
     /// so two racing callers can never leave the older search running.
     fn enqueue(&self, job: FindJob) {
+        // The generation is compared under the queue lock: otherwise a newer job could
+        // be queued between the comparison and the assignment, and be overwritten.
+        let mut guard = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
         let newest = self
             .shared
             .latest_generation
             .fetch_max(job.generation, Ordering::AcqRel)
             .max(job.generation);
-        let mut guard = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
         if job.generation == newest {
             guard.pending = Some(job); // Latest-wins: an unstarted older search is dropped.
         }
-        self.shared.cv.notify_all();
-    }
-
-    /// Drops a search that has not started yet.
-    fn clear_pending(&self) {
-        let mut guard = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-        guard.pending = None;
         self.shared.cv.notify_all();
     }
 
@@ -1500,7 +1503,6 @@ impl JadawelController {
         if st.find_complete {
             // Empty query: nothing to scan, but a running scan must stop.
             self.find.supersede(generation);
-            self.find.clear_pending();
             return;
         }
         if !self.find.alive {
@@ -1544,7 +1546,6 @@ impl JadawelController {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let generation = st.cancel_find();
         self.find.supersede(generation);
-        self.find.clear_pending();
     }
 
     /// Blocks until the background search is idle, or `timeout` passes. Returns `true`
