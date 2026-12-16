@@ -508,8 +508,8 @@ fn toolbar_buttons_are_declared_focusable_and_accessible() {
     assert!(source.contains("visible: root.frame-truncated"));
     // The sheet tabs are a tab list of tabs with a selected state.
     for needed in [
-        "accessible-role: tab-list;",
-        "accessible-role: tab;",
+        "accessible-role: AccessibleRole.tab-list;",
+        "accessible-role: AccessibleRole.tab;",
         "accessible-item-selected: tab.active;",
     ] {
         assert!(source.contains(needed), "the sheet bar must declare `{needed}`");

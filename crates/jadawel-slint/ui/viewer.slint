@@ -944,7 +944,7 @@ export component JadawelViewer inherits Rectangle {
                 height: parent.height;
                 // A click on a tab switches sheets and leaves the focus where it is.
                 focus-on-click: false;
-                accessible-role: tab-list;
+                accessible-role: AccessibleRole.tab-list;
                 accessible-label: root.ui-rtl ? "أوراق المصنف" : "Workbook sheets";
 
                 // Leaving the tabs without choosing one puts the keys back on the
@@ -1004,7 +1004,7 @@ export component JadawelViewer inherits Rectangle {
                         border-width: self.at-cursor ? 2px : (tab.active ? 1px : 0px);
                         border-color: self.at-cursor ? JadawelTheme.ink : JadawelTheme.accent;
                         background: tab.active ? JadawelTheme.paper : (tab-ta.has-hover ? JadawelTheme.hover : transparent);
-                        accessible-role: tab;
+                        accessible-role: AccessibleRole.tab;
                         accessible-label: tab.name;
                         accessible-item-selectable: true;
                         accessible-item-selected: tab.active;
