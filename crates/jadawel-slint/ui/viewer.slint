@@ -33,12 +33,13 @@ component ToolBtn inherits Rectangle {
     in property <bool> accent-style: false;
     out property <bool> has-focus: fs.has-focus;
     callback clicked;
-    /// The button was the focus item of an inactive window and the window took the
-    /// focus away from it (which it does when the button is hidden). Nothing else
-    /// shows this: `has-focus` was false already, because the window was inactive.
-    callback focus-dropped-while-inactive();
-    // Set while the button is the focus item of a window that is not active.
-    property <bool> window-inactive: false;
+    /// `true` while the button is the focus item of a window that is not active.
+    /// `has-focus` is false then, but the focus comes back to the button when the
+    /// window is activated. A button that would be hidden meanwhile must stay
+    /// `visible` (it can be given no size instead): the window drops the focus of a
+    /// hidden item, and nothing can be done about that from inside the notification
+    /// without leaving two controls that both report the focus.
+    out property <bool> holds-inactive-focus: false;
 
     accessible-role: button;
     accessible-label: root.description != "" ? root.description : root.label;
@@ -73,16 +74,12 @@ component ToolBtn inherits Rectangle {
     }
 
     fs := FocusScope {
+        // Only bookkeeping here: the focus is never moved from inside these.
         focus-gained => {
-            root.window-inactive = false;
+            root.holds-inactive-focus = false;
         }
         focus-lost(reason) => {
-            if (reason == FocusReason.window-activation) {
-                root.window-inactive = true;
-            } else if (root.window-inactive) {
-                root.window-inactive = false;
-                root.focus-dropped-while-inactive();
-            }
+            root.holds-inactive-focus = reason == FocusReason.window-activation;
         }
         key-pressed(ev) => {
             if (ev.text == Key.Return || ev.text == " ") {
@@ -120,7 +117,10 @@ export component JadawelViewer inherits Rectangle {
     /// Below 700 px the title in the toolbar is limited to 140 px instead of 320 px.
     /// The viewer cannot take this from its own `width`: the toolbar wraps, so its
     /// height - and with it the size the viewer asks for - depends on that limit, and
-    /// the limit would depend on the size in turn. Left at 0, the wide limit applies.
+    /// the limit would depend on the size in turn. For the same reason the host must
+    /// not bind this to anything the viewer's own layout produces (the viewer's
+    /// `width` inside a layout, for example): use a width the host decides, such as
+    /// its window's. Left at 0, the wide limit applies.
     in property <length> available-width: 0px;
     in property <image> grid-image;
     in property <string> active-cell-ref: "A1";
@@ -450,10 +450,10 @@ export component JadawelViewer inherits Rectangle {
             root.settle-about-closed();
         }
     }
-    // The hidden dialog must never hold the focus: keys would go nowhere. It gets it
-    // when the window is activated again after the dialog was closed through the
-    // property while the window was inactive (the focus was the dialog's then, but
-    // not active, so closing could not return it). It is returned now.
+    // The closed dialog must never hold the focus: keys would go nowhere. It has it
+    // when the window is activated again after the dialog was closed while the window
+    // was inactive (the Close button was the window's focus item then, but without
+    // the focus, so closing could not return it). It is returned now.
     changed about-dialog-has-focus => {
         if (!root.show-about && root.about-dialog-has-focus) {
             root.focus-control(root.about-return-focus);
@@ -1015,10 +1015,15 @@ export component JadawelViewer inherits Rectangle {
             }
 
             sheet-back-btn := ToolBtn {
-                visible: sheet-bar.tabs-overflow || self.has-focus;
+                // Gone when all tabs fit: no size, so it is not drawn, takes no pointer
+                // input and is skipped by Tab. It stays `visible` while it is the focus
+                // item (of an active or an inactive window), so the window does not
+                // drop its focus: the handlers below pass it to the tabs.
+                visible: sheet-bar.tabs-overflow || self.has-focus || self.holds-inactive-focus;
+                clip: true;
                 x: root.bar-x(sheet-bar.pad, sheet-bar.nav-w);
                 y: (parent.height - self.height) / 2;
-                width: sheet-bar.nav-w;
+                width: sheet-bar.tabs-overflow ? sheet-bar.nav-w : 0px;
                 label: root.ui-rtl ? "▶" : "◀";
                 description: root.ui-rtl ? "تمرير تبويبات الأوراق إلى البداية" : "Scroll sheet tabs back";
                 clicked => {
@@ -1028,12 +1033,6 @@ export component JadawelViewer inherits Rectangle {
                 // window was inactive when the tabs came to fit, and is active again.
                 changed has-focus => {
                     if (self.has-focus && !sheet-bar.tabs-overflow) {
-                        tabs-keys.focus();
-                    }
-                }
-                // Or the inactive window dropped the focus of the hidden button.
-                focus-dropped-while-inactive => {
-                    if (!sheet-bar.tabs-overflow) {
                         tabs-keys.focus();
                     }
                 }
@@ -1168,10 +1167,11 @@ export component JadawelViewer inherits Rectangle {
             }
 
             sheet-forward-btn := ToolBtn {
-                visible: sheet-bar.tabs-overflow || self.has-focus;
+                visible: sheet-bar.tabs-overflow || self.has-focus || self.holds-inactive-focus;
+                clip: true;
                 x: root.bar-x(sheet-bar.forward-x, sheet-bar.nav-w);
                 y: (parent.height - self.height) / 2;
-                width: sheet-bar.nav-w;
+                width: sheet-bar.tabs-overflow ? sheet-bar.nav-w : 0px;
                 label: root.ui-rtl ? "◀" : "▶";
                 description: root.ui-rtl ? "تمرير تبويبات الأوراق إلى النهاية" : "Scroll sheet tabs forward";
                 clicked => {
@@ -1182,12 +1182,6 @@ export component JadawelViewer inherits Rectangle {
                 // window was inactive when the tabs came to fit, and is active again.
                 changed has-focus => {
                     if (self.has-focus && !sheet-bar.tabs-overflow) {
-                        tabs-keys.focus();
-                    }
-                }
-                // Or the inactive window dropped the focus of the hidden button.
-                focus-dropped-while-inactive => {
-                    if (!sheet-bar.tabs-overflow) {
                         tabs-keys.focus();
                     }
                 }
@@ -1217,9 +1211,17 @@ export component JadawelViewer inherits Rectangle {
     about-overlay := Rectangle {
         // Hidden, not removed, while the dialog is closed: a hidden element takes no
         // pointer input and is skipped by Tab.
-        visible: root.show-about;
-        width: 100%;
-        height: 100%;
+        //
+        // While the Close button is still the focus item - the dialog was closed
+        // through the property and the focus is about to be returned, or the window
+        // is inactive - the dialog is not hidden but given no size: nothing is drawn
+        // and nothing can be clicked, and the window does not drop the focus. The
+        // focus is then returned by the handlers above, never from inside a focus
+        // notification.
+        visible: root.show-about || about-close.has-focus || about-close.holds-inactive-focus;
+        width: root.show-about ? root.width : 0px;
+        height: root.show-about ? root.height : 0px;
+        clip: true;
         background: #00000066;
 
         TouchArea {
@@ -1303,16 +1305,6 @@ export component JadawelViewer inherits Rectangle {
                         label: root.ui-rtl ? "إغلاق" : "Close";
                         accent-style: true;
                         clicked => { root.close-about(); }
-                        // Closed through the property while the window was inactive:
-                        // the dialog was its focus item, so nothing could be returned
-                        // then, and hiding the dialog drops the focus. It goes to the
-                        // control it came from, ready for when the window is active.
-                        focus-dropped-while-inactive => {
-                            if (!root.show-about) {
-                                root.focus-control(root.about-return-focus);
-                                root.about-return-captured = false;
-                            }
-                        }
                     }
                 }
             }

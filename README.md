@@ -115,8 +115,14 @@ Every input is treated as hostile:
 
 ```bash
 cargo build --release --locked -j 4
-cargo test --release --locked -j 4
+SLINT_EMIT_DEBUG_INFO=1 cargo test --release --locked -j 4
 ```
+
+`SLINT_EMIT_DEBUG_INFO=1` (PowerShell: `$env:SLINT_EMIT_DEBUG_INFO = "1"`) makes the test build of
+the UI carry Slint's debug info, which the tests that read the accessibility tree need. Without it
+those assertions are skipped with a message and everything else still runs; CI always sets it. Debug
+builds (`cargo test`) have the debug info without the variable. A release build without the variable
+carries none, and neither does a release build of an application that depends on `jadawel-slint`.
 
 Run the standalone viewer with the built-in bilingual demo workbook or a file:
 

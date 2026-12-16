@@ -9,6 +9,12 @@ fn main() {
     println!("cargo:rerun-if-env-changed=SLINT_EMIT_DEBUG_INFO");
     let debug_info = std::env::var_os("SLINT_EMIT_DEBUG_INFO").is_some()
         || std::env::var("PROFILE").is_ok_and(|profile| profile == "debug");
+    // Lets the tests tell "the accessibility tree cannot be read in this build" from
+    // "the element is not there" (see `ui_has_debug_info`).
+    println!(
+        "cargo:rustc-env=JADAWEL_UI_DEBUG_INFO={}",
+        if debug_info { "1" } else { "0" }
+    );
     let config = slint_build::CompilerConfiguration::new()
         .with_edition((1, 19))
         .with_debug_info(debug_info);

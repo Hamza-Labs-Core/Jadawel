@@ -30,6 +30,14 @@ const FIND_SYNC_FALLBACK_BATCHES: usize = 250;
 /// grow the match list (and the highlight work of every frame) without bound.
 pub const MAX_FIND_MATCHES: usize = 50_000;
 
+/// Whether the UI of this build was compiled with Slint's debug info, which the testing
+/// backend's `ElementHandle` needs to see any element. Debug builds have it; release
+/// builds only when `SLINT_EMIT_DEBUG_INFO` was set while building. For tests.
+#[doc(hidden)]
+pub fn ui_has_debug_info() -> bool {
+    env!("JADAWEL_UI_DEBUG_INFO") == "1"
+}
+
 /// Name of the thread that rasterizes frames.
 pub const RENDER_THREAD_NAME: &str = "jadawel-render-worker";
 /// Name of the thread that scans sheets for Find.

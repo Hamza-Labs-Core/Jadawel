@@ -1,4 +1,4 @@
-//! Review rounds 4 to 8: the viewer driven through a real event loop.
+//! Review rounds 4 to 9: the viewer driven through a real event loop.
 //!
 //! The other UI tests use the headless backend without an event loop and refresh the
 //! window by hand, which skips the path results really take: worker thread ->
@@ -30,7 +30,8 @@ mod embedding {
         // The edition build.rs compiles the viewer with.
         #[edition = "1.19"]
         #[include_path = "crates/jadawel-slint/tests"]
-        import { JadawelViewer } from "../ui/viewer.slint";
+        import { JadawelViewer, SheetTabItem } from "../ui/viewer.slint";
+        export { SheetTabItem }
 
         export component EmbedHost inherits Window {
             preferred-width: 900px;
@@ -42,6 +43,16 @@ mod embedding {
             out property <bool> about-dialog-has-focus: viewer.about-dialog-has-focus;
             out property <bool> host-has-focus: host-field.has-focus;
             out property <int> host-keys: 0;
+            in property <[SheetTabItem]> sheet-tabs <=> viewer.sheet-tabs;
+            in property <string> workbook-title <=> viewer.workbook-title;
+            // Whether the host tells the viewer how wide it is. The width is the
+            // window's, which the host decides; not the viewer's own.
+            in property <bool> pass-width: false;
+            out property <bool> sheet-tabs-overflow: viewer.sheet-tabs-overflow;
+            out property <length> toolbar-title-x: viewer.toolbar-title-x;
+            out property <length> toolbar-title-width: viewer.toolbar-title-width;
+            out property <length> toolbar-height: viewer.toolbar-height;
+            out property <bool> toolbar-controls-in-view: viewer.toolbar-controls-in-view;
 
             public function focus-host() {
                 host-field.focus();
@@ -67,7 +78,9 @@ mod embedding {
                         reject
                     }
                 }
-                viewer := JadawelViewer { }
+                viewer := JadawelViewer {
+                    available-width: root.pass-width ? root.width : 0px;
+                }
             }
         }
     }
@@ -239,29 +252,80 @@ fn tab_list_label(rtl: bool) -> &'static str {
     }
 }
 
+/// Whether the accessibility tree can be read: the testing backend's `ElementHandle`
+/// sees elements only when the UI was compiled with Slint's debug info. Debug builds
+/// have it; `cargo test --release` needs `SLINT_EMIT_DEBUG_INFO=1` (see `build.rs` and
+/// the README). Without it the assertions on the tree are skipped, with a message - but
+/// never in CI, which must run them.
+fn accessibility_tree_is_readable() -> bool {
+    let readable = jadawel_slint::ui_has_debug_info();
+    if !readable {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI must build the tests with SLINT_EMIT_DEBUG_INFO=1: the accessibility assertions would be skipped"
+        );
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            eprintln!(
+                "SKIPPED: the assertions on the accessibility tree. This build of the UI has no Slint \
+                 debug info; run the release tests as `SLINT_EMIT_DEBUG_INFO=1 cargo test --release`."
+            );
+        });
+    }
+    readable
+}
+
 /// What assistive technology reads as the value of the sheet tab list: read from the
-/// element in the accessibility tree, not from a property of the window.
-///
-/// `ElementHandle` only sees elements when the UI was compiled with Slint's debug info.
-/// `build.rs` turns it on for debug builds; for `cargo test --release` set
-/// `SLINT_EMIT_DEBUG_INFO=1` (CI does).
-fn tab_list_value(win: &JadawelWindow, rtl: bool) -> String {
+/// element in the accessibility tree, not from a property of the window. `None` when
+/// the tree cannot be read in this build.
+fn tab_list_value(win: &JadawelWindow, rtl: bool) -> Option<String> {
+    if !accessibility_tree_is_readable() {
+        return None;
+    }
     let mut found =
         i_slint_backend_testing::ElementHandle::find_by_accessible_label(win, tab_list_label(rtl));
     let list = found
         .next()
-        .expect(
-            "the sheet tab list is in the accessibility tree under its label \
-             (release test builds need SLINT_EMIT_DEBUG_INFO=1, see build.rs)",
-        );
-    list.accessible_value()
-        .expect("the sheet tab list has an accessible value")
-        .to_string()
+        .expect("the sheet tab list is in the accessibility tree under its label");
+    Some(
+        list.accessible_value()
+            .expect("the sheet tab list has an accessible value")
+            .to_string(),
+    )
 }
 
-/// How many visible elements carry the accessible label `label`.
-fn elements_labelled(win: &JadawelWindow, label: &str) -> usize {
-    i_slint_backend_testing::ElementHandle::find_by_accessible_label(win, label).count()
+/// Round 9, item 3: the tab list delegates the accessible focus to the tab with the
+/// index of the tab cursor (`accessible-delegate-focus: root.tab-cursor`, which the
+/// testing backend cannot read back). This checks what that index resolves to: exactly
+/// one visible tab element has it as its `accessible-item-index`, and that tab is the
+/// one the list's value names, at the place the value gives.
+fn assert_the_cursor_tab_is_the_one_announced(win: &JadawelWindow, value: &str) {
+    use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+
+    let cursor = win.get_sheet_tab_cursor();
+    let (name, place) = value
+        .rsplit_once(" (")
+        .unwrap_or_else(|| panic!("the value '{value}' is 'name (n/count)'"));
+    let tabs: Vec<ElementHandle> = ElementHandle::find_by_accessible_label(win, name)
+        .filter(|element| element.accessible_role() == Some(AccessibleRole::Tab))
+        .collect();
+    assert_eq!(tabs.len(), 1, "one visible tab is called '{name}'");
+    let tab = &tabs[0];
+    assert_eq!(
+        tab.accessible_item_index(),
+        Some(cursor as usize),
+        "the tab the list announces ('{name}') is the one the focus is delegated to"
+    );
+    let count = tab.accessible_item_count().expect("a tab knows how many tabs there are");
+    assert_eq!(place, format!("{}/{count})", cursor + 1));
+}
+
+/// How many visible elements carry the accessible label `label`; `None` when the tree
+/// cannot be read in this build.
+fn elements_labelled(win: &JadawelWindow, label: &str) -> Option<usize> {
+    accessibility_tree_is_readable().then(|| {
+        i_slint_backend_testing::ElementHandle::find_by_accessible_label(win, label).count()
+    })
 }
 
 /// Makes the window walk its item tree, which is what creates (and runs `init` of) the
@@ -311,6 +375,8 @@ fn viewer_through_a_real_event_loop() {
     sheets_switch_from_find_and_the_search_restarts();
     for rtl in [false, true] {
         closing_about_never_takes_the_focus_from_the_host(rtl);
+        the_host_keeps_the_focus_it_takes_from_a_hidden_scroll_button(rtl);
+        the_embedded_title_limit_follows_the_available_width(rtl);
     }
 }
 
@@ -1255,9 +1321,12 @@ fn the_sheet_bar_stays_one_row_and_works_from_the_keyboard(rtl: bool) {
     // Round 8, item 2: the value is read from the tab list in the accessibility tree,
     // and it is the same text the window reports.
     let label = |win: &JadawelWindow| {
-        let value = tab_list_value(win, rtl);
-        assert_eq!(value, win.get_sheet_tab_cursor_label().to_string());
-        value
+        let shown = win.get_sheet_tab_cursor_label().to_string();
+        if let Some(value) = tab_list_value(win, rtl) {
+            assert_eq!(value, shown);
+            assert_the_cursor_tab_is_the_one_announced(win, &value);
+        }
+        shown
     };
     assert_eq!(label(&win), format!("Sheet 1 (1/{SHEETS})"));
     press(&win, back.clone());
@@ -1556,8 +1625,10 @@ fn a_scroll_button_hidden_while_the_window_is_inactive_stays_hidden(rtl: bool) {
         settle_items(&win);
         assert!(win.get_sheet_tabs_overflow());
         // The labels are right: both buttons are found while they are shown.
-        assert_eq!(elements_labelled(&win, back_label), 1);
-        assert_eq!(elements_labelled(&win, forward_label), 1);
+        if accessibility_tree_is_readable() {
+            assert_eq!(elements_labelled(&win, back_label), Some(1));
+            assert_eq!(elements_labelled(&win, forward_label), Some(1));
+        }
 
         win.invoke_focus_grid();
         for _ in 0..tabs_to_it {
@@ -1581,9 +1652,11 @@ fn a_scroll_button_hidden_while_the_window_is_inactive_stays_hidden(rtl: bool) {
             SHEET_TABS,
             "the focus of the hidden button {button} is on the tabs (rtl: {rtl})"
         );
-        assert_eq!(elements_labelled(&win, back_label), 0, "scroll back is not shown");
-        assert_eq!(elements_labelled(&win, forward_label), 0, "scroll forward is not shown");
-        assert_eq!(elements_labelled(&win, tab_list_label(rtl)), 1);
+        if accessibility_tree_is_readable() {
+            assert_eq!(elements_labelled(&win, back_label), Some(0), "scroll back is not shown");
+            assert_eq!(elements_labelled(&win, forward_label), Some(0), "scroll forward is not shown");
+            assert_eq!(elements_labelled(&win, tab_list_label(rtl)), Some(1));
+        }
         // The keyboard works: the arrow key reaches the tabs.
         let forward: SharedString = if rtl {
             Key::LeftArrow.into()
@@ -1593,7 +1666,11 @@ fn a_scroll_button_hidden_while_the_window_is_inactive_stays_hidden(rtl: bool) {
         assert_eq!(win.get_sheet_tab_cursor(), 0);
         press(&win, forward);
         assert_eq!(win.get_sheet_tab_cursor(), 1);
-        assert_eq!(tab_list_value(&win, rtl), "Sheet 2 (2/4)");
+        assert_eq!(win.get_sheet_tab_cursor_label().as_str(), "Sheet 2 (2/4)");
+        if let Some(value) = tab_list_value(&win, rtl) {
+            assert_eq!(value, "Sheet 2 (2/4)");
+            assert_the_cursor_tab_is_the_one_announced(&win, &value);
+        }
         pump();
     }
 }
@@ -1843,5 +1920,158 @@ fn closing_about_never_takes_the_focus_from_the_host(rtl: bool) {
     let keys = host.get_host_keys();
     key(&host, "h");
     assert_eq!(host.get_host_keys(), keys + 1);
+    pump();
+
+    // Round 9, item 1: the window is inactive and About is its focus item. The host
+    // closes the dialog and focuses its own widget at once, with no turn of the event
+    // loop in between. Only the host's widget has the focus afterwards (Find used to
+    // be focused from inside the focus notification and went on reporting the focus).
+    for through_the_property in [false, true] {
+        host.invoke_focus_find();
+        host.invoke_open_about();
+        pump();
+        assert!(host.get_about_dialog_has_focus());
+        host.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(false));
+        pump();
+        if through_the_property {
+            host.set_show_about(false);
+        } else {
+            host.invoke_close_about();
+        }
+        host.invoke_focus_host();
+        assert_eq!(
+            host.get_focused_control(),
+            NO_CONTROL,
+            "no control of the viewer reports the focus (property: {through_the_property}, rtl: {rtl})"
+        );
+        assert!(!host.get_about_dialog_has_focus());
+        pump();
+        host.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(true));
+        pump();
+        assert!(!host.get_show_about());
+        assert!(
+            host.get_host_has_focus(),
+            "the host's widget has the focus (property: {through_the_property}, rtl: {rtl})"
+        );
+        assert_eq!(
+            host.get_focused_control(),
+            NO_CONTROL,
+            "and it is the only one (property: {through_the_property}, rtl: {rtl})"
+        );
+        assert!(!host.get_about_dialog_has_focus());
+        let keys = host.get_host_keys();
+        key(&host, "h");
+        assert_eq!(host.get_host_keys(), keys + 1, "the keys reach the host's widget");
+        pump();
+    }
+}
+
+/// Round 9, item 1, for the scroll buttons of the sheet bar: all tabs come to fit while
+/// a scroll button is the focus item of an inactive window, and the host focuses its own
+/// widget in the same turn. The host's widget is the only one with the focus (the tab
+/// list used to be focused from inside the focus notification and kept reporting it).
+fn the_host_keeps_the_focus_it_takes_from_a_hidden_scroll_button(rtl: bool) {
+    use embedding::{EmbedHost, SheetTabItem};
+
+    for button in [SHEET_SCROLL_BACK, SHEET_SCROLL_FORWARD] {
+        let host = EmbedHost::new().expect("create EmbedHost");
+        host.window().set_size(LogicalSize::new(480.0, 600.0));
+        host.set_ui_rtl(rtl);
+        let tabs: Vec<SheetTabItem> = (0..4)
+            .map(|i| SheetTabItem {
+                name: format!("Sheet {}", i + 1).into(),
+                rtl: false,
+                active: i == 0,
+            })
+            .collect();
+        host.set_sheet_tabs(slint::ModelRc::new(slint::VecModel::from(tabs)));
+        pump();
+        let key = |host: &EmbedHost, text: SharedString| {
+            host.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            host.window().dispatch_event(WindowEvent::KeyReleased { text });
+        };
+        assert!(host.get_sheet_tabs_overflow(), "four tabs do not fit at 480 px");
+
+        // Tab to the scroll button.
+        let mut presses = 0;
+        while host.get_focused_control() != button {
+            key(&host, Key::Tab.into());
+            presses += 1;
+            assert!(presses <= 40, "Tab never reaches scroll button {button} (rtl: {rtl})");
+        }
+        pump();
+
+        host.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(false));
+        pump();
+        host.window().set_size(LogicalSize::new(1_400.0, 600.0));
+        host.invoke_focus_host();
+        pump();
+        assert!(!host.get_sheet_tabs_overflow(), "four tabs fit at 1400 px");
+        host.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(true));
+        pump();
+
+        assert!(
+            host.get_host_has_focus(),
+            "the host's widget has the focus (button {button}, rtl: {rtl})"
+        );
+        assert_eq!(
+            host.get_focused_control(),
+            NO_CONTROL,
+            "no control of the viewer reports the focus (button {button}, rtl: {rtl})"
+        );
+        let keys = host.get_host_keys();
+        key(&host, "h".into());
+        assert_eq!(host.get_host_keys(), keys + 1, "the keys reach the host's widget");
+        pump();
+    }
+}
+
+/// Round 9, item 4: the title limit of an embedded viewer. A host that passes its width
+/// gets the 140 px limit at 480 px; one that does not gets the 320 px limit, and the
+/// toolbar still wraps without clipping anything.
+fn the_embedded_title_limit_follows_the_available_width(rtl: bool) {
+    use embedding::EmbedHost;
+
+    let width = 480.0f32;
+    let host = EmbedHost::new().expect("create EmbedHost");
+    host.window().set_size(LogicalSize::new(width, 600.0));
+    host.set_ui_rtl(rtl);
+    host.set_workbook_title("A very long workbook title that goes on and on ".repeat(8).into());
+    let title = |host: &EmbedHost| {
+        let x = host.get_toolbar_title_x();
+        (x, x + host.get_toolbar_title_width())
+    };
+
+    host.set_pass_width(true);
+    pump();
+    let narrow = title(&host);
+    assert!(
+        narrow.1 - narrow.0 >= 1.0 && narrow.1 - narrow.0 <= 140.5,
+        "with the host's width passed the title is limited to 140 px: {narrow:?} (rtl: {rtl})"
+    );
+    assert!(narrow.0 >= 0.0 && narrow.1 <= width, "the title is in view: {narrow:?}");
+    assert!(host.get_toolbar_controls_in_view(), "nothing is clipped (rtl: {rtl})");
+
+    // The default: no width passed. The wide limit applies; the toolbar wraps, and
+    // nothing is clipped.
+    host.set_pass_width(false);
+    pump();
+    let wide = title(&host);
+    assert!(
+        wide.1 - wide.0 > 140.5 && wide.1 - wide.0 <= 320.5,
+        "without a width the title is limited to 320 px: {wide:?} (rtl: {rtl})"
+    );
+    assert!(wide.0 >= 0.0 && wide.1 <= width, "the title is in view: {wide:?} (rtl: {rtl})");
+    assert!(
+        host.get_toolbar_height() > 42.0 + 20.0,
+        "the toolbar wraps onto more rows: {} px",
+        host.get_toolbar_height()
+    );
+    assert!(host.get_toolbar_controls_in_view(), "nothing is clipped (rtl: {rtl})");
     pump();
 }
