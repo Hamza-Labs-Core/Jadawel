@@ -118,9 +118,11 @@ export component JadawelViewer inherits Rectangle {
     /// The viewer cannot take this from its own `width`: the toolbar wraps, so its
     /// height - and with it the size the viewer asks for - depends on that limit, and
     /// the limit would depend on the size in turn. For the same reason the host must
-    /// not bind this to anything the viewer's own layout produces (the viewer's
-    /// `width` inside a layout, for example): use a width the host decides, such as
-    /// its window's. Left at 0, the wide limit applies.
+    /// not bind this to anything the viewer's own layout produces, and that includes
+    /// the width of a window the viewer is laid out in (the window's size is
+    /// constrained by its content). Assign it instead, from a `changed width` handler
+    /// of the host as `JadawelWindow` does, or from the host's code when it resizes.
+    /// Left at 0, the wide limit applies.
     in property <length> available-width: 0px;
     in property <image> grid-image;
     in property <string> active-cell-ref: "A1";

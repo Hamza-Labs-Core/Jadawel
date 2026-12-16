@@ -45,9 +45,21 @@ mod embedding {
             out property <int> host-keys: 0;
             in property <[SheetTabItem]> sheet-tabs <=> viewer.sheet-tabs;
             in property <string> workbook-title <=> viewer.workbook-title;
-            // Whether the host tells the viewer how wide it is. The width is the
-            // window's, which the host decides; not the viewer's own.
+            // Whether the host tells the viewer how wide it is. It does so by
+            // assignment (a binding to the window's width would be a loop).
             in property <bool> pass-width: false;
+            function tell-width() {
+                viewer.available-width = root.pass-width ? root.width : 0px;
+            }
+            init => {
+                root.tell-width();
+            }
+            changed width => {
+                root.tell-width();
+            }
+            changed pass-width => {
+                root.tell-width();
+            }
             out property <bool> sheet-tabs-overflow: viewer.sheet-tabs-overflow;
             out property <length> toolbar-title-x: viewer.toolbar-title-x;
             out property <length> toolbar-title-width: viewer.toolbar-title-width;
@@ -78,9 +90,7 @@ mod embedding {
                         reject
                     }
                 }
-                viewer := JadawelViewer {
-                    available-width: root.pass-width ? root.width : 0px;
-                }
+                viewer := JadawelViewer { }
             }
         }
     }
