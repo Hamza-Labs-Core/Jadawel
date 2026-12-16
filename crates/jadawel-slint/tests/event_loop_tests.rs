@@ -1,4 +1,4 @@
-//! Review rounds 4 to 9: the viewer driven through a real event loop.
+//! Review rounds 4 to 10: the viewer driven through a real event loop.
 //!
 //! The other UI tests use the headless backend without an event loop and refresh the
 //! window by hand, which skips the path results really take: worker thread ->
@@ -304,27 +304,39 @@ fn tab_list_value(win: &JadawelWindow, rtl: bool) -> Option<String> {
     )
 }
 
-/// Round 9, item 3: the tab list delegates the accessible focus to the tab with the
-/// index of the tab cursor (`accessible-delegate-focus: root.tab-cursor`, which the
-/// testing backend cannot read back). This checks what that index resolves to: exactly
-/// one visible tab element has it as its `accessible-item-index`, and that tab is the
-/// one the list's value names, at the place the value gives.
+/// Rounds 9 and 10: the tab list delegates the accessible focus to the tab with the
+/// index of the tab cursor (`accessible-delegate-focus: root.tab-cursor`). The testing
+/// backend has no accessor for that property, so the binding itself cannot be observed
+/// here; it is checked in the source by `toolbar_buttons_are_declared_focusable_and_accessible`.
+/// What is observable is what the index resolves to: of ALL the visible tab elements,
+/// exactly one has the cursor as its `accessible-item-index`, and that tab is the one
+/// the list's value names, at the place the value gives.
 fn assert_the_cursor_tab_is_the_one_announced(win: &JadawelWindow, value: &str) {
-    use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+    use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery};
 
     let cursor = win.get_sheet_tab_cursor();
     let (name, place) = value
         .rsplit_once(" (")
         .unwrap_or_else(|| panic!("the value '{value}' is 'name (n/count)'"));
-    let tabs: Vec<ElementHandle> = ElementHandle::find_by_accessible_label(win, name)
-        .filter(|element| element.accessible_role() == Some(AccessibleRole::Tab))
+    let all_tabs: Vec<ElementHandle> = ElementQuery::from_root(win)
+        .match_accessible_role(AccessibleRole::Tab)
+        .find_all();
+    assert!(!all_tabs.is_empty(), "the tabs are in the accessibility tree");
+    let at_cursor: Vec<&ElementHandle> = all_tabs
+        .iter()
+        .filter(|tab| tab.accessible_item_index() == Some(cursor as usize))
         .collect();
-    assert_eq!(tabs.len(), 1, "one visible tab is called '{name}'");
-    let tab = &tabs[0];
     assert_eq!(
-        tab.accessible_item_index(),
-        Some(cursor as usize),
-        "the tab the list announces ('{name}') is the one the focus is delegated to"
+        at_cursor.len(),
+        1,
+        "exactly one of the {} visible tabs has the index {cursor} the focus is delegated to",
+        all_tabs.len()
+    );
+    let tab = at_cursor[0];
+    assert_eq!(
+        tab.accessible_label().map(|label| label.to_string()),
+        Some(name.to_string()),
+        "the tab the focus is delegated to is the one the list announces"
     );
     let count = tab.accessible_item_count().expect("a tab knows how many tabs there are");
     assert_eq!(place, format!("{}/{count})", cursor + 1));
@@ -387,6 +399,7 @@ fn viewer_through_a_real_event_loop() {
         closing_about_never_takes_the_focus_from_the_host(rtl);
         the_host_keeps_the_focus_it_takes_from_a_hidden_scroll_button(rtl);
         the_embedded_title_limit_follows_the_available_width(rtl);
+        about_closed_while_the_window_is_inactive_gives_the_keyboard_back(rtl);
     }
 }
 
@@ -1620,7 +1633,12 @@ fn a_scroll_button_hidden_while_the_window_is_inactive_stays_hidden(rtl: bool) {
     } else {
         ("Scroll sheet tabs back", "Scroll sheet tabs forward")
     };
-    for (button, tabs_to_it) in [(SHEET_SCROLL_BACK, 1), (SHEET_SCROLL_FORWARD, 3)] {
+    for (button, tabs_to_it, pointer_moves) in [
+        (SHEET_SCROLL_BACK, 1, false),
+        (SHEET_SCROLL_FORWARD, 3, false),
+        (SHEET_SCROLL_BACK, 1, true),
+        (SHEET_SCROLL_FORWARD, 3, true),
+    ] {
         let mut sheets = Vec::new();
         for i in 0..4 {
             let mut sheet = Sheet::new(format!("Sheet {}", i + 1).as_str());
@@ -1653,6 +1671,15 @@ fn a_scroll_button_hidden_while_the_window_is_inactive_stays_hidden(rtl: bool) {
         win.window().set_size(LogicalSize::new(1_400.0, 600.0));
         pump();
         assert!(!win.get_sheet_tabs_overflow(), "four tabs fit at 1400 px");
+        if pointer_moves {
+            // Round 10: an inactive window still gets pointer input, and pointer
+            // input makes the window drop the focus of the button, which has no size
+            // now. Nothing had the focus after that, and keys went nowhere.
+            win.window().dispatch_event(WindowEvent::PointerMoved {
+                position: LogicalPosition::new(10.0, 10.0),
+            });
+            pump();
+        }
         win.window()
             .dispatch_event(WindowEvent::WindowActiveChanged(true));
         pump();
@@ -1660,7 +1687,7 @@ fn a_scroll_button_hidden_while_the_window_is_inactive_stays_hidden(rtl: bool) {
         assert_eq!(
             win.get_focused_control(),
             SHEET_TABS,
-            "the focus of the hidden button {button} is on the tabs (rtl: {rtl})"
+            "the focus of the hidden button {button} is on the tabs (pointer moved: {pointer_moves}, rtl: {rtl})"
         );
         if accessibility_tree_is_readable() {
             assert_eq!(elements_labelled(&win, back_label), Some(0), "scroll back is not shown");
@@ -1910,6 +1937,12 @@ fn closing_about_never_takes_the_focus_from_the_host(rtl: bool) {
     pump();
     host.set_show_about(false);
     pump();
+    // Round 10: pointer input over the inactive window makes it drop the focus of the
+    // Close button, which has no size any more. The focus still comes back to Find.
+    host.window().dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(10.0, 10.0),
+    });
+    pump();
     host.window()
         .dispatch_event(WindowEvent::WindowActiveChanged(true));
     pump();
@@ -2044,6 +2077,10 @@ fn the_host_keeps_the_focus_it_takes_from_a_hidden_scroll_button(rtl: bool) {
 /// Round 9, item 4: the title limit of an embedded viewer. A host that passes its width
 /// gets the 140 px limit at 480 px; one that does not gets the 320 px limit, and the
 /// toolbar still wraps without clipping anything.
+///
+/// This is about the embedding host of this file. What guards `JadawelWindow`'s own
+/// `init` / `changed width` assignment is the 140 px assertion at 480 px in
+/// `the_toolbar_mirrors_as_a_whole_and_keeps_its_controls_in_view` (round 6).
 fn the_embedded_title_limit_follows_the_available_width(rtl: bool) {
     use embedding::EmbedHost;
 
@@ -2084,4 +2121,82 @@ fn the_embedded_title_limit_follows_the_available_width(rtl: bool) {
     );
     assert!(host.get_toolbar_controls_in_view(), "nothing is clipped (rtl: {rtl})");
     pump();
+}
+
+/// Round 10, P1: Find has the focus, About is opened and settles. Then the window is
+/// deactivated, `close-about()` is called and the window is activated again, with no
+/// turn of the event loop between the three. The closed dialog used to keep the focus:
+/// invisible, swallowing Tab, still announced as "Close". The focus must be in Find, and
+/// typing must arrive there. Also with pointer input over the window while it is
+/// inactive, with a turn of the event loop between the steps, and closed by the property.
+fn about_closed_while_the_window_is_inactive_gives_the_keyboard_back(rtl: bool) {
+    for (pumps, pointer_moves, through_the_property) in [
+        (false, false, false),
+        (false, true, false),
+        (true, false, false),
+        (true, true, false),
+        (false, false, true),
+        (true, true, true),
+    ] {
+        let what = format!(
+            "pumps: {pumps}, pointer moved: {pointer_moves}, property: {through_the_property}, rtl: {rtl}"
+        );
+        let mut sheet = Sheet::new("S");
+        sheet.set_cell(0, 0, text_cell("x"));
+        let (ctrl, win) = open(workbook(vec![sheet]));
+        if rtl {
+            win.invoke_toggle_ui_rtl();
+            pump();
+        }
+        settle_items(&win);
+        let turn = || {
+            if pumps {
+                pump();
+            }
+        };
+
+        win.invoke_focus_find();
+        assert_eq!(win.get_focused_control(), FIND);
+        win.invoke_open_about();
+        settle_items(&win);
+        assert!(win.get_about_dialog_has_focus(), "{what}");
+
+        win.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(false));
+        turn();
+        if through_the_property {
+            win.set_show_about(false);
+        } else {
+            win.invoke_close_about();
+        }
+        turn();
+        if pointer_moves {
+            win.window().dispatch_event(WindowEvent::PointerMoved {
+                position: LogicalPosition::new(10.0, 10.0),
+            });
+            turn();
+        }
+        win.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(true));
+        pump();
+
+        assert!(!win.get_show_about(), "{what}");
+        assert!(
+            !win.get_about_dialog_has_focus(),
+            "the closed dialog holds the focus ({what})"
+        );
+        assert_eq!(win.get_focused_control(), FIND, "the focus is back in Find ({what})");
+        assert!(win.get_find_has_focus(), "{what}");
+        // Typing arrives in Find, and Tab leaves it for the next control.
+        press(&win, "q");
+        assert_eq!(win.get_find_query().as_str(), "q", "typing reaches Find ({what})");
+        assert_eq!(
+            ctrl.state().lock().unwrap().find_query.as_str(),
+            "q",
+            "and the viewer searches for it ({what})"
+        );
+        press(&win, Key::Tab);
+        assert_eq!(win.get_focused_control(), PREVIOUS_MATCH, "Tab is not swallowed ({what})");
+        pump();
+    }
 }

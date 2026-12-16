@@ -40,6 +40,13 @@ component ToolBtn inherits Rectangle {
     /// hidden item, and nothing can be done about that from inside the notification
     /// without leaving two controls that both report the focus.
     out property <bool> holds-inactive-focus: false;
+    /// Counts the times the window dropped the focus of this button while it was the
+    /// focus item of an inactive window and had no size to be seen: pointer input,
+    /// which an inactive window still gets, makes the window drop the focus of an item
+    /// that is not visible. Whoever gave the button no size watches this and puts the
+    /// focus where it belongs (from a `changed` handler, so never from inside the
+    /// notification).
+    out property <int> hidden-drops: 0;
 
     accessible-role: button;
     accessible-label: root.description != "" ? root.description : root.label;
@@ -79,6 +86,9 @@ component ToolBtn inherits Rectangle {
             root.holds-inactive-focus = false;
         }
         focus-lost(reason) => {
+            if (root.holds-inactive-focus && reason == FocusReason.tab-navigation) {
+                root.hidden-drops += 1;
+            }
             root.holds-inactive-focus = reason == FocusReason.window-activation;
         }
         key-pressed(ev) => {
@@ -452,12 +462,18 @@ export component JadawelViewer inherits Rectangle {
             root.settle-about-closed();
         }
     }
-    // The closed dialog must never hold the focus: keys would go nowhere. It has it
-    // when the window is activated again after the dialog was closed while the window
-    // was inactive (the Close button was the window's focus item then, but without
-    // the focus, so closing could not return it). It is returned now.
-    changed about-dialog-has-focus => {
-        if (!root.show-about && root.about-dialog-has-focus) {
+    // The closed dialog must never hold the focus: keys would go nowhere and nothing
+    // would show where they went. It has it when the window is activated again after
+    // the dialog was closed while the window was inactive (the Close button was the
+    // window's focus item then, but without the focus, so closing could not return
+    // it). The two facts are watched as one condition: the dialog can lose and regain
+    // the focus, and be closed in between, within one turn of the event loop, and
+    // then neither `show-about` alone nor the focus alone reads differently from the
+    // turn before. The focus goes to the control recorded when the dialog opened
+    // (the grid if there was none), whatever else has been cleared since.
+    property <bool> about-closed-with-focus: !root.show-about && about-close.has-focus;
+    changed about-closed-with-focus => {
+        if (root.about-closed-with-focus) {
             root.focus-control(root.about-return-focus);
             root.about-return-captured = false;
         }
@@ -1017,10 +1033,14 @@ export component JadawelViewer inherits Rectangle {
             }
 
             sheet-back-btn := ToolBtn {
-                // Gone when all tabs fit: no size, so it is not drawn, takes no pointer
-                // input and is skipped by Tab. It stays `visible` while it is the focus
-                // item (of an active or an inactive window), so the window does not
-                // drop its focus: the handlers below pass it to the tabs.
+                // Gone when all tabs fit: no width, and `clip` then removes what is
+                // inside, so nothing is drawn, the button takes no pointer input and Tab
+                // skips it. (The button's own rectangle still counts as visible for the
+                // window, with no width; it is `visible: false` as soon as it is not
+                // the focus item.) It stays `visible` while it is the focus item, of an
+                // active or an inactive window, so that hiding it does not drop the
+                // focus; the handlers below pass the focus to the tabs. Pointer input
+                // can still make the window drop it: see `hidden-drops`.
                 visible: sheet-bar.tabs-overflow || self.has-focus || self.holds-inactive-focus;
                 clip: true;
                 x: root.bar-x(sheet-bar.pad, sheet-bar.nav-w);
@@ -1031,10 +1051,19 @@ export component JadawelViewer inherits Rectangle {
                 clicked => {
                     root.tab-first = max(0, sheet-bar.first - sheet-bar.visible-count);
                 }
-                // The button is gone (all tabs fit) and gets the focus anyway: the
+                // The button is gone (all tabs fit) and has the focus anyway: the
                 // window was inactive when the tabs came to fit, and is active again.
-                changed has-focus => {
-                    if (self.has-focus && !sheet-bar.tabs-overflow) {
+                // One condition, so that losing and regaining the focus around the
+                // change within one turn of the event loop is still noticed.
+                property <bool> focused-while-gone: self.has-focus && !sheet-bar.tabs-overflow;
+                changed focused-while-gone => {
+                    if (self.focused-while-gone) {
+                        tabs-keys.focus();
+                    }
+                }
+                // Or the inactive window dropped its focus meanwhile.
+                changed hidden-drops => {
+                    if (!sheet-bar.tabs-overflow) {
                         tabs-keys.focus();
                     }
                 }
@@ -1180,10 +1209,19 @@ export component JadawelViewer inherits Rectangle {
                     root.tab-first = min(max(0, root.sheet-count - sheet-bar.visible-count),
                         sheet-bar.first + sheet-bar.visible-count);
                 }
-                // The button is gone (all tabs fit) and gets the focus anyway: the
+                // The button is gone (all tabs fit) and has the focus anyway: the
                 // window was inactive when the tabs came to fit, and is active again.
-                changed has-focus => {
-                    if (self.has-focus && !sheet-bar.tabs-overflow) {
+                // One condition, so that losing and regaining the focus around the
+                // change within one turn of the event loop is still noticed.
+                property <bool> focused-while-gone: self.has-focus && !sheet-bar.tabs-overflow;
+                changed focused-while-gone => {
+                    if (self.focused-while-gone) {
+                        tabs-keys.focus();
+                    }
+                }
+                // Or the inactive window dropped its focus meanwhile.
+                changed hidden-drops => {
+                    if (!sheet-bar.tabs-overflow) {
                         tabs-keys.focus();
                     }
                 }
@@ -1307,6 +1345,16 @@ export component JadawelViewer inherits Rectangle {
                         label: root.ui-rtl ? "إغلاق" : "Close";
                         accent-style: true;
                         clicked => { root.close-about(); }
+                        // Closed while the window was inactive, and then the window
+                        // dropped the focus of the Close button (pointer input over
+                        // the inactive window does that): the focus goes where closing
+                        // would have returned it.
+                        changed hidden-drops => {
+                            if (!root.show-about) {
+                                root.focus-control(root.about-return-focus);
+                                root.about-return-captured = false;
+                            }
+                        }
                     }
                 }
             }
