@@ -40,12 +40,16 @@ component ToolBtn inherits Rectangle {
     /// hidden item, and nothing can be done about that from inside the notification
     /// without leaving two controls that both report the focus.
     out property <bool> holds-inactive-focus: false;
-    /// Counts the times the window dropped the focus of this button while it was the
-    /// focus item of an inactive window and had no size to be seen: pointer input,
-    /// which an inactive window still gets, makes the window drop the focus of an item
-    /// that is not visible. Whoever gave the button no size watches this and puts the
-    /// focus where it belongs (from a `changed` handler, so never from inside the
-    /// notification).
+    /// Set by whoever gives the button no size, or hides what it is in, without
+    /// making it `visible: false`: the button cannot be seen although it may still be
+    /// the focus item.
+    in property <bool> concealed: false;
+    /// Counts the times the window dropped the focus of this button because it could
+    /// not be seen: while `concealed`, or while it was the focus item of an inactive
+    /// window. Pointer input and key presses make a window drop the focus of an item
+    /// that is not visible, whether the window is active or not. Whoever conceals the
+    /// button watches this and puts the focus where it belongs (from a `changed`
+    /// handler, so never from inside the notification).
     out property <int> hidden-drops: 0;
 
     accessible-role: button;
@@ -86,7 +90,7 @@ component ToolBtn inherits Rectangle {
             root.holds-inactive-focus = false;
         }
         focus-lost(reason) => {
-            if (root.holds-inactive-focus && reason == FocusReason.tab-navigation) {
+            if (reason == FocusReason.tab-navigation && (root.concealed || root.holds-inactive-focus)) {
                 root.hidden-drops += 1;
             }
             root.holds-inactive-focus = reason == FocusReason.window-activation;
@@ -121,6 +125,18 @@ export component JadawelViewer inherits Rectangle {
     /// assignment and that turn without any input (the host focusing a widget of its
     /// own, a timer), the property path cannot tell what happened first, and in that
     /// narrow case the focus stays where it was put.
+    ///
+    /// The contract for a host that embeds the viewer:
+    ///
+    /// - The viewer sometimes has to put the focus back one turn of the event loop
+    ///   after it was lost: when the window dropped the focus of a control that had
+    ///   just been hidden (the closed dialog's Close button, a sheet scroll button
+    ///   that is no longer needed). It does so only while none of its controls has
+    ///   the focus, so a host that focuses one of them (`focus-find()`,
+    ///   `focus-grid()`, ...) in that turn keeps what it chose.
+    /// - The viewer cannot see a widget of the host. A host that gives the focus to a
+    ///   widget of its own calls `cancel-focus-recovery()` when it does, and the
+    ///   viewer leaves the focus alone.
     in-out property <bool> show-about: false;
     in property <string> workbook-title: "Jadawel";
     /// The width the host gives the viewer (for a window: the width of the window).
@@ -323,6 +339,22 @@ export component JadawelViewer inherits Rectangle {
     changed sheet-count => {
         root.tab-cursor = root.active-sheet;
         root.reveal-tab(root.active-sheet);
+    }
+
+    // The value `hidden-drops` of each concealable button had when the host last
+    // called `cancel-focus-recovery`: a drop counted up to there is not acted on.
+    property <int> back-drops-cancelled: 0;
+    property <int> forward-drops-cancelled: 0;
+    property <int> close-drops-cancelled: 0;
+
+    /// Tells the viewer that the host has just given the keyboard focus to a widget
+    /// of its own. The viewer then does not put the focus back on one of its controls
+    /// for a focus it lost before this call (see `show-about`). Call it whenever the
+    /// host focuses something outside the viewer.
+    public function cancel-focus-recovery() {
+        root.back-drops-cancelled = sheet-back-btn.hidden-drops;
+        root.forward-drops-cancelled = sheet-forward-btn.hidden-drops;
+        root.close-drops-cancelled = about-close.hidden-drops;
     }
 
     public function focus-find() {
@@ -1042,6 +1074,7 @@ export component JadawelViewer inherits Rectangle {
                 // focus; the handlers below pass the focus to the tabs. Pointer input
                 // can still make the window drop it: see `hidden-drops`.
                 visible: sheet-bar.tabs-overflow || self.has-focus || self.holds-inactive-focus;
+                concealed: !sheet-bar.tabs-overflow;
                 clip: true;
                 x: root.bar-x(sheet-bar.pad, sheet-bar.nav-w);
                 y: (parent.height - self.height) / 2;
@@ -1061,10 +1094,17 @@ export component JadawelViewer inherits Rectangle {
                         tabs-keys.focus();
                     }
                 }
-                // Or the inactive window dropped its focus meanwhile.
+                // Or the window dropped its focus because it could not be seen (pointer
+                // input does that, in an active window too). Only while no control of
+                // the viewer has the focus and the host has not said it took it. If
+                // the tabs overflow again by now, the button is back and keeps it.
                 changed hidden-drops => {
-                    if (!sheet-bar.tabs-overflow) {
-                        tabs-keys.focus();
+                    if (self.hidden-drops != root.back-drops-cancelled && root.focused-control == 0) {
+                        if (!sheet-bar.tabs-overflow) {
+                            tabs-keys.focus();
+                        } else {
+                            self.focus();
+                        }
                     }
                 }
             }
@@ -1199,6 +1239,7 @@ export component JadawelViewer inherits Rectangle {
 
             sheet-forward-btn := ToolBtn {
                 visible: sheet-bar.tabs-overflow || self.has-focus || self.holds-inactive-focus;
+                concealed: !sheet-bar.tabs-overflow;
                 clip: true;
                 x: root.bar-x(sheet-bar.forward-x, sheet-bar.nav-w);
                 y: (parent.height - self.height) / 2;
@@ -1219,10 +1260,17 @@ export component JadawelViewer inherits Rectangle {
                         tabs-keys.focus();
                     }
                 }
-                // Or the inactive window dropped its focus meanwhile.
+                // Or the window dropped its focus because it could not be seen (pointer
+                // input does that, in an active window too). Only while no control of
+                // the viewer has the focus and the host has not said it took it. If
+                // the tabs overflow again by now, the button is back and keeps it.
                 changed hidden-drops => {
-                    if (!sheet-bar.tabs-overflow) {
-                        tabs-keys.focus();
+                    if (self.hidden-drops != root.forward-drops-cancelled && root.focused-control == 0) {
+                        if (!sheet-bar.tabs-overflow) {
+                            tabs-keys.focus();
+                        } else {
+                            self.focus();
+                        }
                     }
                 }
             }
@@ -1345,14 +1393,21 @@ export component JadawelViewer inherits Rectangle {
                         label: root.ui-rtl ? "إغلاق" : "Close";
                         accent-style: true;
                         clicked => { root.close-about(); }
-                        // Closed while the window was inactive, and then the window
-                        // dropped the focus of the Close button (pointer input over
-                        // the inactive window does that): the focus goes where closing
-                        // would have returned it.
+                        concealed: !root.show-about;
+                        // The dialog was closed and, before the focus was returned,
+                        // the window dropped the focus of the Close button because it
+                        // could not be seen (pointer input does that): the focus goes
+                        // where closing would have returned it. Only while no control
+                        // of the viewer has the focus and the host has not said it
+                        // took it. If the dialog is shown again by now, it keeps it.
                         changed hidden-drops => {
-                            if (!root.show-about) {
-                                root.focus-control(root.about-return-focus);
-                                root.about-return-captured = false;
+                            if (self.hidden-drops != root.close-drops-cancelled && root.focused-control == 0) {
+                                if (!root.show-about) {
+                                    root.focus-control(root.about-return-focus);
+                                    root.about-return-captured = false;
+                                } else {
+                                    self.focus();
+                                }
                             }
                         }
                     }

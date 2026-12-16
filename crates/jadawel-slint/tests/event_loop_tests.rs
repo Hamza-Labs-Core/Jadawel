@@ -1,4 +1,4 @@
-//! Review rounds 4 to 10: the viewer driven through a real event loop.
+//! Review rounds 4 to 11: the viewer driven through a real event loop.
 //!
 //! The other UI tests use the headless backend without an event loop and refresh the
 //! window by hand, which skips the path results really take: worker thread ->
@@ -71,6 +71,9 @@ mod embedding {
             }
             public function focus-find() {
                 viewer.focus-find();
+            }
+            public function cancel-focus-recovery() {
+                viewer.cancel-focus-recovery();
             }
             public function open-about() {
                 viewer.open-about();
@@ -400,6 +403,8 @@ fn viewer_through_a_real_event_loop() {
         the_host_keeps_the_focus_it_takes_from_a_hidden_scroll_button(rtl);
         the_embedded_title_limit_follows_the_available_width(rtl);
         about_closed_while_the_window_is_inactive_gives_the_keyboard_back(rtl);
+        the_focus_survives_pointer_input_right_after_a_control_is_hidden(rtl);
+        the_host_cancels_a_pending_focus_recovery(rtl);
     }
 }
 
@@ -2197,6 +2202,264 @@ fn about_closed_while_the_window_is_inactive_gives_the_keyboard_back(rtl: bool) 
         );
         press(&win, Key::Tab);
         assert_eq!(win.get_focused_control(), PREVIOUS_MATCH, "Tab is not swallowed ({what})");
+        pump();
+    }
+}
+
+/// Four sheets in a 480 x 600 window: the sheet tabs overflow, so the scroll buttons are
+/// shown; at 1400 px they all fit.
+fn open_four_sheets(rtl: bool) -> (JadawelController, JadawelWindow) {
+    let mut sheets = Vec::new();
+    for i in 0..4 {
+        let mut sheet = Sheet::new(format!("Sheet {}", i + 1).as_str());
+        sheet.set_cell(0, 0, number_cell(1.0));
+        sheets.push(sheet);
+    }
+    let (ctrl, win) = open_sized(workbook(sheets), 480.0, 600.0);
+    if rtl {
+        win.invoke_toggle_ui_rtl();
+        pump();
+    }
+    settle_items(&win);
+    assert!(win.get_sheet_tabs_overflow(), "four tabs do not fit at 480 px");
+    (ctrl, win)
+}
+
+/// A pointer move at `(10, 10)`, with no turn of the event loop after it.
+fn move_pointer(window: &slint::Window) {
+    window.dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(10.0, 10.0),
+    });
+}
+
+/// Round 11. A control that has the focus is hidden (the tabs come to fit, About is
+/// closed through the property) and pointer input arrives before the event loop turns.
+/// The window drops the focus of what it cannot see, in an ACTIVE window too, and the
+/// focus must still end up where it belongs (item 1) - unless the host focused one of
+/// the viewer's controls meanwhile, which then keeps it (item 2) - and never on nothing,
+/// also when the control is back by the time the viewer looks (item 3).
+fn the_focus_survives_pointer_input_right_after_a_control_is_hidden(rtl: bool) {
+    let forward_key = || -> SharedString {
+        if rtl {
+            Key::LeftArrow.into()
+        } else {
+            Key::RightArrow.into()
+        }
+    };
+
+    for (button, tabs_to_it) in [(SHEET_SCROLL_BACK, 1), (SHEET_SCROLL_FORWARD, 3)] {
+        let focus_the_button = |win: &JadawelWindow| {
+            win.invoke_focus_grid();
+            for _ in 0..tabs_to_it {
+                press(win, Key::Tab);
+            }
+            assert_eq!(win.get_focused_control(), button);
+            pump();
+        };
+
+        // Item 1: active window, the tabs come to fit, pointer input at once.
+        let (_ctrl, win) = open_four_sheets(rtl);
+        focus_the_button(&win);
+        win.window().set_size(LogicalSize::new(1_400.0, 600.0));
+        move_pointer(win.window());
+        pump();
+        assert!(!win.get_sheet_tabs_overflow());
+        assert_eq!(
+            win.get_focused_control(),
+            SHEET_TABS,
+            "active window: the focus of button {button} went to the tabs (rtl: {rtl})"
+        );
+        assert_eq!(win.get_sheet_tab_cursor(), 0);
+        press(&win, forward_key());
+        assert_eq!(win.get_sheet_tab_cursor(), 1, "the arrow key arrives (rtl: {rtl})");
+        pump();
+
+        // Item 2: the same, but the host focuses the grid before the event loop
+        // turns. The grid keeps the focus.
+        let (_ctrl, win) = open_four_sheets(rtl);
+        focus_the_button(&win);
+        win.window().set_size(LogicalSize::new(1_400.0, 600.0));
+        move_pointer(win.window());
+        win.invoke_focus_grid();
+        pump();
+        assert_eq!(
+            win.get_focused_control(),
+            GRID,
+            "the grid the host focused keeps the focus (button {button}, rtl: {rtl})"
+        );
+        // And in an inactive window.
+        let (_ctrl, win) = open_four_sheets(rtl);
+        focus_the_button(&win);
+        win.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(false));
+        pump();
+        win.window().set_size(LogicalSize::new(1_400.0, 600.0));
+        pump();
+        move_pointer(win.window());
+        win.invoke_focus_grid();
+        pump();
+        win.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(true));
+        pump();
+        assert_eq!(
+            win.get_focused_control(),
+            GRID,
+            "inactive window: the grid keeps the focus (button {button}, rtl: {rtl})"
+        );
+
+        // Item 3: inactive window, the tabs fit, the window drops the focus, and the
+        // tabs overflow again before the event loop turns. The button is back; the
+        // focus is on it or on the tabs, not on nothing.
+        let (_ctrl, win) = open_four_sheets(rtl);
+        focus_the_button(&win);
+        win.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(false));
+        pump();
+        win.window().set_size(LogicalSize::new(1_400.0, 600.0));
+        pump();
+        assert!(!win.get_sheet_tabs_overflow());
+        move_pointer(win.window());
+        win.window().set_size(LogicalSize::new(480.0, 600.0));
+        pump();
+        win.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(true));
+        pump();
+        assert!(win.get_sheet_tabs_overflow());
+        let focus = win.get_focused_control();
+        assert!(
+            focus == button || focus == SHEET_TABS,
+            "the focus is on the button or on the tabs, it was on {focus} (button {button}, rtl: {rtl})"
+        );
+        // Tab goes on from there.
+        press(&win, Key::Tab);
+        assert_ne!(win.get_focused_control(), NO_CONTROL);
+        assert_ne!(win.get_focused_control(), focus);
+        pump();
+    }
+
+    // Item 1 for About: active window, closed through the property, pointer input at
+    // once. The focus goes back to Find and typing arrives there.
+    let mut sheet = Sheet::new("S");
+    sheet.set_cell(0, 0, text_cell("x"));
+    let (_ctrl, win) = open(workbook(vec![sheet]));
+    if rtl {
+        win.invoke_toggle_ui_rtl();
+        pump();
+    }
+    settle_items(&win);
+    win.invoke_focus_find();
+    win.invoke_open_about();
+    settle_items(&win);
+    assert!(win.get_about_dialog_has_focus());
+    win.set_show_about(false);
+    move_pointer(win.window());
+    pump();
+    assert!(!win.get_show_about());
+    assert!(!win.get_about_dialog_has_focus());
+    assert_eq!(
+        win.get_focused_control(),
+        FIND,
+        "active window: closing About by the property returns the focus to Find (rtl: {rtl})"
+    );
+    press(&win, "q");
+    assert_eq!(win.get_find_query().as_str(), "q", "typing reaches Find (rtl: {rtl})");
+    pump();
+
+    // Item 2 for About: the host focuses the grid before the event loop turns.
+    win.invoke_focus_find();
+    win.invoke_open_about();
+    settle_items(&win);
+    assert!(win.get_about_dialog_has_focus());
+    win.set_show_about(false);
+    move_pointer(win.window());
+    win.invoke_focus_grid();
+    pump();
+    assert_eq!(
+        win.get_focused_control(),
+        GRID,
+        "the grid the host focused keeps the focus after About closed (rtl: {rtl})"
+    );
+    pump();
+}
+
+/// Round 11, item 2: the viewer cannot see a widget of the host. A host that focuses its
+/// own widget says so with `cancel-focus-recovery()`, and a focus the viewer lost before
+/// that is not put back: the host's widget keeps the focus and gets the keys.
+fn the_host_cancels_a_pending_focus_recovery(rtl: bool) {
+    use embedding::{EmbedHost, SheetTabItem};
+
+    let key = |host: &EmbedHost, text: SharedString| {
+        host.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        host.window().dispatch_event(WindowEvent::KeyReleased { text });
+    };
+    let host_has_the_keyboard = |host: &EmbedHost, what: &str| {
+        assert!(host.get_host_has_focus(), "the host's widget has the focus ({what}, rtl: {rtl})");
+        assert_eq!(
+            host.get_focused_control(),
+            NO_CONTROL,
+            "no control of the viewer has it ({what}, rtl: {rtl})"
+        );
+        assert!(!host.get_about_dialog_has_focus());
+        let keys = host.get_host_keys();
+        key(host, "h".into());
+        assert_eq!(host.get_host_keys(), keys + 1, "the keys reach the host ({what})");
+    };
+
+    // About, closed through the property; the window drops the focus of Close.
+    let host = EmbedHost::new().expect("create EmbedHost");
+    host.window().set_size(LogicalSize::new(900.0, 600.0));
+    host.set_ui_rtl(rtl);
+    pump();
+    host.invoke_focus_find();
+    host.invoke_open_about();
+    pump();
+    assert!(host.get_about_dialog_has_focus());
+    host.set_show_about(false);
+    move_pointer(host.window());
+    host.invoke_cancel_focus_recovery();
+    host.invoke_focus_host();
+    pump();
+    host_has_the_keyboard(&host, "About");
+    pump();
+    // A later loss is recovered as usual: the cancellation is not left behind.
+    host.invoke_focus_find();
+    host.invoke_open_about();
+    pump();
+    host.set_show_about(false);
+    move_pointer(host.window());
+    pump();
+    assert_eq!(host.get_focused_control(), FIND, "the next recovery still happens (rtl: {rtl})");
+
+    // The scroll buttons, when the tabs come to fit.
+    for button in [SHEET_SCROLL_BACK, SHEET_SCROLL_FORWARD] {
+        let host = EmbedHost::new().expect("create EmbedHost");
+        host.window().set_size(LogicalSize::new(480.0, 600.0));
+        host.set_ui_rtl(rtl);
+        let tabs: Vec<SheetTabItem> = (0..4)
+            .map(|i| SheetTabItem {
+                name: format!("Sheet {}", i + 1).into(),
+                rtl: false,
+                active: i == 0,
+            })
+            .collect();
+        host.set_sheet_tabs(slint::ModelRc::new(slint::VecModel::from(tabs)));
+        pump();
+        assert!(host.get_sheet_tabs_overflow());
+        let mut presses = 0;
+        while host.get_focused_control() != button {
+            key(&host, Key::Tab.into());
+            presses += 1;
+            assert!(presses <= 40, "Tab never reaches scroll button {button} (rtl: {rtl})");
+        }
+        pump();
+        host.window().set_size(LogicalSize::new(1_400.0, 600.0));
+        move_pointer(host.window());
+        host.invoke_cancel_focus_recovery();
+        host.invoke_focus_host();
+        pump();
+        assert!(!host.get_sheet_tabs_overflow());
+        host_has_the_keyboard(&host, "scroll button");
         pump();
     }
 }
