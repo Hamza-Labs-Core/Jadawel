@@ -506,6 +506,10 @@ fn toolbar_buttons_are_declared_focusable_and_accessible() {
     }
     // The truncation notice is part of the viewer.
     assert!(source.contains("visible: root.frame-truncated"));
+    // ...and the probe the tests read follows the chip itself, not the flag.
+    assert!(source.contains("notice-chip.visible &&"));
+    // The tab list says where the arrow keys are.
+    assert!(source.contains("accessible-value: root.tab-cursor-label;"));
     // The sheet tabs are a tab list of tabs with a selected state.
     for needed in [
         "accessible-role: AccessibleRole.tab-list;",

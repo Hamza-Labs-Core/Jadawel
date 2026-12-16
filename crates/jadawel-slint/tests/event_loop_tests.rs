@@ -1,4 +1,4 @@
-//! Review rounds 4, 5 and 6: the viewer driven through a real event loop.
+//! Review rounds 4 to 7: the viewer driven through a real event loop.
 //!
 //! The other UI tests use the headless backend without an event loop and refresh the
 //! window by hand, which skips the path results really take: worker thread ->
@@ -22,6 +22,54 @@ use jadawel_core::model::{Cell, CellValue, Sheet, SourceFormat, Workbook};
 use jadawel_slint::{JadawelController, JadawelWindow, MemoryClipboard, MAX_FIND_MATCHES};
 
 const PATIENCE: Duration = Duration::from_secs(180);
+
+/// A host window with a focusable widget of its own next to the viewer, for what only
+/// shows when the viewer is embedded (round 7, items 2 and 5).
+mod embedding {
+    slint::slint! {
+        #[include_path = "crates/jadawel-slint/tests"]
+        import { JadawelViewer } from "../ui/viewer.slint";
+
+        export component EmbedHost inherits Window {
+            preferred-width: 900px;
+            preferred-height: 600px;
+
+            in-out property <bool> show-about <=> viewer.show-about;
+            in-out property <bool> ui-rtl <=> viewer.ui-rtl;
+            out property <int> focused-control: viewer.focused-control;
+            out property <bool> about-dialog-has-focus: viewer.about-dialog-has-focus;
+            out property <bool> host-has-focus: host-field.has-focus;
+            out property <int> host-keys: 0;
+
+            public function focus-host() {
+                host-field.focus();
+            }
+            public function focus-find() {
+                viewer.focus-find();
+            }
+            public function open-about() {
+                viewer.open-about();
+            }
+            public function close-about() {
+                viewer.close-about();
+            }
+
+            VerticalLayout {
+                host-field := FocusScope {
+                    height: 30px;
+                    key-pressed(ev) => {
+                        if (ev.text == "h") {
+                            root.host-keys += 1;
+                            return accept;
+                        }
+                        reject
+                    }
+                }
+                viewer := JadawelViewer { }
+            }
+        }
+    }
+}
 
 /// Runs everything queued on the event loop (worker results, change callbacks) and
 /// returns. `quit_event_loop` queues a quit behind what is already there, so the loop
@@ -221,6 +269,11 @@ fn viewer_through_a_real_event_loop() {
         toolbar_and_about_dialog_work_from_the_keyboard(rtl);
         the_toolbar_mirrors_as_a_whole_and_keeps_its_controls_in_view(rtl);
         the_sheet_bar_stays_one_row_and_works_from_the_keyboard(rtl);
+        a_scroll_button_that_goes_away_hands_the_focus_to_the_tabs(rtl);
+    }
+    sheets_switch_from_find_and_the_search_restarts();
+    for rtl in [false, true] {
+        closing_about_never_takes_the_focus_from_the_host(rtl);
     }
 }
 
@@ -1160,11 +1213,17 @@ fn the_sheet_bar_stays_one_row_and_works_from_the_keyboard(rtl: bool) {
         (Key::RightArrow.into(), Key::LeftArrow.into())
     };
     assert_eq!(win.get_sheet_tab_cursor(), 0);
+    // Round 7, item 1: the focus stays on the tab list, so its accessible value is what
+    // tells a screen reader where the arrow keys are.
+    let label = |win: &JadawelWindow| win.get_sheet_tab_cursor_label().to_string();
+    assert_eq!(label(&win), format!("Sheet 1 (1/{SHEETS})"));
     press(&win, back.clone());
     assert_eq!(win.get_sheet_tab_cursor(), 0, "the first tab is the end of the line");
     press(&win, forward.clone());
+    assert_eq!(label(&win), format!("Sheet 2 (2/{SHEETS})"), "after one arrow (rtl: {rtl})");
     press(&win, forward.clone());
     assert_eq!(win.get_sheet_tab_cursor(), 2, "two tabs forward (rtl: {rtl})");
+    assert_eq!(label(&win), format!("Sheet 3 (3/{SHEETS})"), "after two (rtl: {rtl})");
     assert_eq!(active(&ctrl), 0, "moving along the tabs does not switch sheets");
     press(&win, Key::Return);
     assert_eq!(active(&ctrl), 2, "Enter shows the sheet of the tab (rtl: {rtl})");
@@ -1180,6 +1239,7 @@ fn the_sheet_bar_stays_one_row_and_works_from_the_keyboard(rtl: bool) {
     // End goes to the last tab and scrolls it into view; Home comes back.
     press(&win, Key::End);
     assert_eq!(win.get_sheet_tab_cursor(), SHEETS - 1);
+    assert_eq!(label(&win), format!("Sheet {SHEETS} ({SHEETS}/{SHEETS})"), "after End");
     let first = win.get_sheet_tab_first();
     assert!(
         first > 0 && first + win.get_sheet_tabs_in_view() == SHEETS,
@@ -1270,5 +1330,304 @@ fn the_sheet_bar_stays_one_row_and_works_from_the_keyboard(rtl: bool) {
     );
     assert!((win.get_sheet_bar_height() - 34.0).abs() < 0.5);
     assert!(win.get_grid_height() >= 300.0);
+    pump();
+
+    // Round 7, item 3: the tab cursor is never on a tab that is clipped away.
+    let in_view_now = |win: &JadawelWindow, tab: i32| {
+        let first = win.get_sheet_tab_first();
+        tab >= first && tab < first + win.get_sheet_tabs_in_view()
+    };
+    win.invoke_focus_grid();
+    press(&win, Key::Tab);
+    press(&win, Key::Tab);
+    assert_eq!(focus(&win), SHEET_TABS);
+    pump();
+    press(&win, Key::Home);
+    press(&win, Key::Return);
+    assert_eq!(active(&ctrl), 0);
+    assert_eq!(win.get_sheet_tab_first(), 0);
+    pump();
+    // The strip is scrolled with the forward button, from the keyboard, and the tabs
+    // are entered again: the cursor was on sheet 1, which is no longer in view.
+    press(&win, Key::Tab);
+    assert_eq!(focus(&win), SHEET_SCROLL_FORWARD);
+    press(&win, " ");
+    let first = win.get_sheet_tab_first();
+    assert!(first > 0, "Space on the forward button scrolls the strip");
+    assert!(!in_view_now(&win, 0));
+    press_with_shift(&win, Key::Tab);
+    assert_eq!(focus(&win), SHEET_TABS);
+    // Enter at once, before the event loop turns: it shows a sheet whose tab is in
+    // view (it used to show sheet 1, which the user could not see).
+    press(&win, Key::Return);
+    let shown = active(&ctrl);
+    assert_eq!(win.get_sheet_tab_first(), first, "entering the tabs does not scroll them");
+    assert!(
+        shown != 0 && in_view_now(&win, shown),
+        "Enter showed sheet {shown}, the strip starts at {first} (rtl: {rtl})"
+    );
+    pump();
+    assert_eq!(win.get_sheet_tab_cursor(), shown);
+    // The same after End and leaving the strip: the cursor goes back to the sheet on
+    // screen, whose tab is clipped by then, and re-entering moves it into view.
+    press(&win, Key::End);
+    assert!(!in_view_now(&win, shown), "End scrolled the tab of the shown sheet away");
+    press(&win, Key::Tab);
+    assert_eq!(focus(&win), SHEET_SCROLL_FORWARD);
+    pump();
+    assert_eq!(win.get_sheet_tab_cursor(), shown, "leaving puts the cursor on the shown sheet");
+    press_with_shift(&win, Key::Tab);
+    assert_eq!(focus(&win), SHEET_TABS);
+    pump();
+    let cursor = win.get_sheet_tab_cursor();
+    assert!(
+        in_view_now(&win, cursor),
+        "the cursor ({cursor}) is on a tab in view after re-entering (rtl: {rtl})"
+    );
+    assert_eq!(
+        label(&win),
+        format!("Sheet {} ({}/{SHEETS})", cursor + 1, cursor + 1),
+        "and the tab list says so"
+    );
+
+    // Resize: at a wider size the last tab in view is made the shown sheet; narrowing
+    // the window keeps that tab in view (it used to be left clipped).
+    win.invoke_focus_grid();
+    win.window().set_size(LogicalSize::new(1_000.0, height));
+    pump();
+    settle_items(&win);
+    win.invoke_select_sheet(0);
+    pump();
+    assert_eq!(win.get_sheet_tab_first(), 0);
+    let wide = win.get_sheet_tabs_in_view();
+    assert!(wide >= 3, "{wide} tabs fit at 1000 px");
+    win.invoke_select_sheet(wide - 1);
+    pump();
+    assert_eq!(active(&ctrl), wide - 1);
+    assert_eq!(win.get_sheet_tab_first(), 0, "it was in view already");
+    win.window().set_size(LogicalSize::new(width, height));
+    pump();
+    settle_items(&win);
+    let narrow = win.get_sheet_tabs_in_view();
+    assert!(narrow < wide, "fewer tabs fit at {width} px: {narrow} of {wide}");
+    assert!(
+        in_view_now(&win, wide - 1),
+        "the tab of the shown sheet stays in view when the window narrows: first {}, {narrow} in view (rtl: {rtl})",
+        win.get_sheet_tab_first()
+    );
+    pump();
+}
+
+/// Round 7, items 4 and 8. Item 8: a click on a sheet tab while nothing of the viewer
+/// has the keyboard gives it to the grid. Item 4: the scroll buttons go away when all
+/// tabs fit; if one of them had the focus, the tabs get it, and keys keep working.
+fn a_scroll_button_that_goes_away_hands_the_focus_to_the_tabs(rtl: bool) {
+    let mut sheets = Vec::new();
+    for i in 0..4 {
+        let mut sheet = Sheet::new(format!("Sheet {}", i + 1).as_str());
+        sheet.set_cell(0, 0, number_cell(1.0));
+        sheets.push(sheet);
+    }
+    let (ctrl, win) = open_sized(workbook(sheets), 480.0, 600.0);
+    if rtl {
+        win.invoke_toggle_ui_rtl();
+        pump();
+    }
+    settle_items(&win);
+    let focus = |win: &JadawelWindow| win.get_focused_control();
+    let active = |ctrl: &JadawelController| ctrl.state().lock().unwrap().active_sheet as i32;
+    assert!(win.get_sheet_tabs_overflow(), "four tabs do not fit at 480 px");
+
+    // Item 8.
+    assert_eq!(focus(&win), NO_CONTROL, "nothing has the focus in a new window");
+    let (tabs_x, tabs_width) = (win.get_sheet_tabs_x(), win.get_sheet_tabs_width());
+    let tab_width = win.get_sheet_tab_width();
+    let first_tab_x = if rtl {
+        tabs_x + tabs_width - tab_width / 2.0
+    } else {
+        tabs_x + tab_width / 2.0
+    };
+    click(
+        &win,
+        first_tab_x,
+        win.get_sheet_bar_y() + win.get_sheet_bar_height() / 2.0,
+    );
+    assert_eq!(focus(&win), GRID, "the click on a tab gave the keyboard to the grid");
+    press_with_control(&win, Key::PageDown);
+    assert_eq!(active(&ctrl), 1, "and Ctrl+PageDown works right after it (rtl: {rtl})");
+    pump();
+
+    // Item 4.
+    press(&win, Key::Tab);
+    assert_eq!(focus(&win), SHEET_SCROLL_BACK);
+    press(&win, Key::Tab);
+    assert_eq!(focus(&win), SHEET_TABS);
+    press(&win, Key::Tab);
+    assert_eq!(focus(&win), SHEET_SCROLL_FORWARD);
+    win.window().set_size(LogicalSize::new(1_400.0, 600.0));
+    pump();
+    settle_items(&win);
+    assert!(!win.get_sheet_tabs_overflow(), "four tabs fit at 1400 px");
+    assert_eq!(
+        focus(&win),
+        SHEET_TABS,
+        "the focus of the scroll button that went away is on the tabs (rtl: {rtl})"
+    );
+    // The next key is not swallowed.
+    let forward: SharedString = if rtl {
+        Key::LeftArrow.into()
+    } else {
+        Key::RightArrow.into()
+    };
+    assert_eq!(win.get_sheet_tab_cursor(), 1);
+    press(&win, forward);
+    assert_eq!(win.get_sheet_tab_cursor(), 2, "the arrow key reached the tabs (rtl: {rtl})");
+    press(&win, Key::Return);
+    assert_eq!(active(&ctrl), 2);
+    // Without scroll buttons Tab goes from the tabs straight to Find.
+    press(&win, Key::Tab);
+    assert_eq!(focus(&win), FIND);
+    pump();
+}
+
+/// Round 7, item 7: Ctrl+PageDown / Ctrl+PageUp while typing in Find, with a query
+/// entered. The sheet changes, the focus stays in Find, and the query is searched again
+/// on the new sheet.
+fn sheets_switch_from_find_and_the_search_restarts() {
+    let mut first = Sheet::new("First");
+    for r in 0..2u32 {
+        first.set_cell(r, 0, text_cell("needle"));
+    }
+    let mut second = Sheet::new("Second");
+    for r in 0..3u32 {
+        second.set_cell(r, 2, text_cell("needle"));
+    }
+    let (ctrl, win) = open(workbook(vec![first, second]));
+    settle_items(&win);
+    let active = |ctrl: &JadawelController| ctrl.state().lock().unwrap().active_sheet as i32;
+
+    win.invoke_focus_find();
+    assert_eq!(win.get_focused_control(), FIND);
+    win.invoke_find_changed("needle".into());
+    assert!(ctrl.wait_for_find(PATIENCE));
+    pump_until("the matches of the first sheet", || status(&win) == "1 / 2");
+    assert_eq!(matches(&ctrl), vec![(0, 0), (1, 0)]);
+
+    press_with_control(&win, Key::PageDown);
+    assert_eq!(active(&ctrl), 1, "Ctrl+PageDown in Find shows the next sheet");
+    assert_eq!(win.get_active_sheet(), 1);
+    assert_eq!(win.get_focused_control(), FIND, "the focus stays in Find");
+    assert!(ctrl.wait_for_find(PATIENCE));
+    pump_until("the matches of the second sheet", || status(&win) == "1 / 3");
+    assert_eq!(
+        matches(&ctrl),
+        vec![(0, 2), (1, 2), (2, 2)],
+        "the query was searched again on the new sheet"
+    );
+    assert!(win.get_find_has_focus());
+
+    press_with_control(&win, Key::PageUp);
+    assert_eq!(active(&ctrl), 0, "Ctrl+PageUp in Find shows the previous sheet");
+    assert_eq!(win.get_focused_control(), FIND);
+    assert!(ctrl.wait_for_find(PATIENCE));
+    pump_until("the matches of the first sheet again", || status(&win) == "1 / 2");
+    assert_eq!(matches(&ctrl), vec![(0, 0), (1, 0)]);
+    assert!(win.get_find_has_focus());
+    pump();
+}
+
+/// Round 7, items 2 and 5: the viewer embedded next to a focusable widget of the host.
+/// Closing About returns the focus to the viewer only when the dialog has it; a widget
+/// of the host that took it keeps it, also when it took it in the same turn of the
+/// event loop in which the host closed the dialog (that used to give the focus to Find).
+/// And the hidden dialog never ends up holding the focus.
+fn closing_about_never_takes_the_focus_from_the_host(rtl: bool) {
+    use embedding::EmbedHost;
+
+    let host = EmbedHost::new().expect("create EmbedHost");
+    host.window().set_size(LogicalSize::new(900.0, 600.0));
+    host.set_ui_rtl(rtl);
+    pump();
+    let key = |host: &EmbedHost, text: &str| {
+        let text: SharedString = text.into();
+        host.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        host.window().dispatch_event(WindowEvent::KeyReleased { text });
+    };
+
+    // The dialog has the focus and the host closes it: the focus goes back to Find.
+    host.invoke_focus_find();
+    assert_eq!(host.get_focused_control(), FIND);
+    host.set_show_about(true);
+    pump();
+    assert!(host.get_about_dialog_has_focus());
+    host.set_show_about(false);
+    pump();
+    assert!(!host.get_about_dialog_has_focus());
+    assert_eq!(host.get_focused_control(), FIND, "the dialog had the focus: it is returned");
+
+    // The host focuses its own widget and closes the dialog in the same turn.
+    host.invoke_open_about();
+    pump();
+    assert!(host.get_about_dialog_has_focus());
+    host.invoke_focus_host();
+    assert!(host.get_host_has_focus());
+    host.set_show_about(false);
+    pump();
+    assert!(!host.get_show_about());
+    assert!(
+        host.get_host_has_focus(),
+        "closing About took the focus from the host's own widget (rtl: {rtl})"
+    );
+    assert_eq!(host.get_focused_control(), NO_CONTROL, "and gave it to the viewer");
+    assert!(!host.get_about_dialog_has_focus());
+    let keys = host.get_host_keys();
+    key(&host, "h");
+    assert_eq!(host.get_host_keys(), keys + 1, "the host's widget gets the keys");
+
+    // The same with a turn of the event loop between the two, and with `close-about`.
+    host.invoke_focus_find();
+    host.invoke_open_about();
+    pump();
+    host.invoke_focus_host();
+    pump();
+    assert!(host.get_host_has_focus(), "the dialog only takes the focus back from the viewer");
+    host.set_show_about(false);
+    pump();
+    assert!(host.get_host_has_focus());
+    assert_eq!(host.get_focused_control(), NO_CONTROL);
+    host.invoke_focus_find();
+    host.invoke_open_about();
+    pump();
+    host.invoke_focus_host();
+    host.invoke_close_about();
+    assert!(host.get_host_has_focus(), "`close-about` leaves the focus with the host too");
+    pump();
+    assert!(host.get_host_has_focus());
+
+    // Item 5: closed through the property while the window is inactive. When the
+    // window is active again the hidden dialog must not hold the focus.
+    host.invoke_focus_find();
+    host.invoke_open_about();
+    pump();
+    assert!(host.get_about_dialog_has_focus());
+    host.window()
+        .dispatch_event(WindowEvent::WindowActiveChanged(false));
+    pump();
+    host.set_show_about(false);
+    pump();
+    host.window()
+        .dispatch_event(WindowEvent::WindowActiveChanged(true));
+    pump();
+    assert!(!host.get_show_about());
+    assert!(
+        !host.get_about_dialog_has_focus(),
+        "the hidden dialog holds the focus after the window is active again (rtl: {rtl})"
+    );
+    // No key is swallowed by it: the host's widget can be focused and typed in.
+    host.invoke_focus_host();
+    let keys = host.get_host_keys();
+    key(&host, "h");
+    assert_eq!(host.get_host_keys(), keys + 1);
     pump();
 }
