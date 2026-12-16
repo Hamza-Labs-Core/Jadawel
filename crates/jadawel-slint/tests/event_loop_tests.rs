@@ -689,6 +689,8 @@ fn toolbar_and_about_dialog_work_from_the_keyboard(rtl: bool) {
     assert_eq!(focus(&win), COPY, "focus returns to the button it came from");
     pump();
     assert_eq!(focus(&win), COPY);
+    // A frame passes, as in the application: the closed dialog is taken down.
+    settle_items(&win);
 
     // And Escape after such an opening goes back there as well.
     win.set_show_about(true);
