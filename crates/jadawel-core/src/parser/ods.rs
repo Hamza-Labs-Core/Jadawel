@@ -427,6 +427,16 @@ fn parse_ods_row(
     // flagged as truncated instead.
     let mut repeat_rows_to_expand = repeat_rows;
     if styled_only {
+        if hidden {
+            // Only part of the run is expanded below; the whole run is hidden.
+            let start = *row_cursor;
+            let end = start
+                .saturating_add(repeat_rows.saturating_sub(1))
+                .min(limits.max_row_index);
+            if start <= limits.max_row_index {
+                sheet.hidden_row_ranges.push((start, end));
+            }
+        }
         let per_row_cells: usize = parsed_items
             .iter()
             .map(|item| match item {

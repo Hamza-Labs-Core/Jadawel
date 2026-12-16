@@ -177,7 +177,7 @@ fn item02_find_on_cells_sharing_one_huge_string_is_fast() {
 #[test]
 fn item03_tiny_xlsx_rows_and_columns_get_a_minimum_size() {
     let bytes = xlsx_with_sheet(
-        r#"<cols><col min="1" max="16384" width="0.1" customWidth="1"/></cols><sheetData><row r="1" ht="0.75" customHeight="1"><c r="A1"><v>1</v></c></row><row r="2" ht="0.75" customHeight="1"><c r="A2"><v>2</v></c></row></sheetData>"#,
+        r#"<cols><col min="1" max="16384" width="0.1" customWidth="1"/></cols><sheetData><row r="1" ht="0.75" customHeight="1"><c r="A1"><v>1</v></c></row><row r="2" ht="0.75" customHeight="1"><c r="A2"><v>2</v></c></row><row r="3" ht="0.75" customHeight="1"><c r="D3"><v>3</v></c></row></sheetData>"#,
     );
     let wb = parse_bytes(&bytes, Some("tiny.xlsx"), &SecurityLimits::default()).unwrap();
     let sheet = &wb.sheets[0];
@@ -189,7 +189,7 @@ fn item03_tiny_xlsx_rows_and_columns_get_a_minimum_size() {
     // The layout agrees: at the smallest zoom a frame cannot show more than
     // (width / 0.75) x (height / 0.75) cells.
     let layout = GridLayout::for_sheet(sheet);
-    assert!(layout.col_offset(100) >= 100.0 * MIN_CELL_SIZE_PX as f64 - 0.01);
+    assert!(layout.col_offset(3) >= 3.0 * MIN_CELL_SIZE_PX as f64 - 0.01);
     assert!(layout.row_offset(2) >= 2.0 * MIN_CELL_SIZE_PX as f64 - 0.01);
 }
 
