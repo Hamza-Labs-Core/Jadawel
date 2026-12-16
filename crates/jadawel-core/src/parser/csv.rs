@@ -61,9 +61,11 @@ fn detect_utf16_without_bom(bytes: &[u8]) -> Option<Utf16Endian> {
         return None;
     }
     let sample = &bytes[..bytes.len().min(4096)];
-    if !sample.contains(&0) {
-        return None;
-    }
+    let mut pairs = 0usize;
+    // Code units in the Arabic block (U+0600..U+06FF). Short Arabic-only files contain
+    // no NUL byte at all, so ASCII evidence alone would miss them.
+    let mut le_arabic = 0usize;
+    let mut be_arabic = 0usize;
     let mut le_ascii = 0usize;
     let mut be_ascii = 0usize;
     let mut le_non_nul = 0usize;
@@ -72,6 +74,13 @@ fn detect_utf16_without_bom(bytes: &[u8]) -> Option<Utf16Endian> {
     for pair in sample.chunks_exact(2) {
         let a = pair[0];
         let b = pair[1];
+        pairs += 1;
+        if b == 0x06 {
+            le_arabic += 1;
+        }
+        if a == 0x06 {
+            be_arabic += 1;
+        }
         if b == 0 && (a == b'\n' || a == b'\r' || a == b'\t' || (0x20..=0x7E).contains(&a)) {
             le_ascii += 1;
         }
@@ -90,6 +99,16 @@ fn detect_utf16_without_bom(bytes: &[u8]) -> Option<Utf16Endian> {
         return Some(Utf16Endian::Le);
     }
     if be_ascii >= 2 && be_ascii > le_ascii.saturating_mul(2) && be_non_nul > 0 {
+        return Some(Utf16Endian::Be);
+    }
+    // Arabic text: 0x06 is the ACK control byte, which real UTF-8 or legacy-codepage text
+    // never carries, so a file where nearly every 16-bit unit is Arabic or ASCII in one
+    // byte order is UTF-16 in that order.
+    let mostly = |arabic: usize, ascii: usize| (arabic + ascii) * 4 >= pairs * 3;
+    if le_arabic >= 2 && le_arabic > be_arabic && mostly(le_arabic, le_ascii) {
+        return Some(Utf16Endian::Le);
+    }
+    if be_arabic >= 2 && be_arabic > le_arabic && mostly(be_arabic, be_ascii) {
         return Some(Utf16Endian::Be);
     }
     None
@@ -335,6 +354,25 @@ pub fn parse_delimited(
     Ok(wb)
 }
 
+/// `false` when `text` is a plain integer that `n` (its `f64` parse) cannot represent
+/// exactly. Such values are identifiers (order numbers, national IDs) far more often
+/// than quantities, and two different ones must never collapse into the same number, so
+/// they stay text. Anything that is not a plain integer is unaffected.
+fn integer_survives_f64(text: &str, n: f64) -> bool {
+    let (negative, digits) = match text.as_bytes().first() {
+        Some(b'-') => (true, &text[1..]),
+        Some(b'+') => (false, &text[1..]),
+        _ => (false, text),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    let canonical = digits.trim_start_matches('0');
+    let canonical = if canonical.is_empty() { "0" } else { canonical };
+    let printed = format!("{:.0}", n.abs());
+    printed == canonical && (negative == (n < 0.0) || n == 0.0)
+}
+
 fn parse_csv_scalar(raw: &str) -> CellValue {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -352,7 +390,7 @@ fn parse_csv_scalar(raw: &str) -> CellValue {
         && trimmed.bytes().all(|b| b.is_ascii_digit());
     if !looks_like_leading_zero_id {
         if let Ok(n) = trimmed.parse::<f64>() {
-            if n.is_finite() {
+            if n.is_finite() && integer_survives_f64(trimmed, n) {
                 return CellValue::Number(n);
             }
         }

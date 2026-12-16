@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
+use crate::formula::parser::parse_formula;
 use crate::model::{CellError, Workbook};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +133,7 @@ impl DependencyGraph {
                 max_steps,
                 start,
                 max_duration,
+                0,
             ) {
                 return (graph, steps, true);
             }
@@ -194,6 +196,12 @@ impl DependencyGraph {
     }
 }
 
+/// How many defined names may be followed through one another while collecting
+/// dependencies (a name that refers to itself must not recurse forever).
+const MAX_NAME_DEPTH: usize = 8;
+/// Parser nesting allowed inside a defined name's definition.
+const NAME_PARSE_DEPTH: usize = 64;
+
 #[allow(clippy::too_many_arguments)]
 fn collect_expr_deps_budgeted(
     wb: &Workbook,
@@ -205,6 +213,7 @@ fn collect_expr_deps_budgeted(
     max_steps: usize,
     start: Instant,
     max_duration: Duration,
+    name_depth: usize,
 ) -> bool {
     *steps += 1;
     if *steps > max_steps || (*steps % 512 == 0 && start.elapsed() > max_duration) {
@@ -268,6 +277,7 @@ fn collect_expr_deps_budgeted(
             max_steps,
             start,
             max_duration,
+            name_depth,
         ),
         Expr::Binary { left, right, .. } => {
             collect_expr_deps_budgeted(
@@ -280,6 +290,7 @@ fn collect_expr_deps_budgeted(
                 max_steps,
                 start,
                 max_duration,
+                name_depth,
             ) || collect_expr_deps_budgeted(
                 wb,
                 formula_coords_by_sheet,
@@ -290,6 +301,7 @@ fn collect_expr_deps_budgeted(
                 max_steps,
                 start,
                 max_duration,
+                name_depth,
             )
         }
         Expr::Call { args, .. } => {
@@ -304,11 +316,37 @@ fn collect_expr_deps_budgeted(
                     max_steps,
                     start,
                     max_duration,
+                    name_depth,
                 ) {
                     return true;
                 }
             }
             false
+        }
+        // A defined name is a reference in disguise: follow its definition so the cell
+        // is ordered after (and participates in cycles with) whatever the name points at.
+        Expr::Name(name) => {
+            if name_depth >= MAX_NAME_DEPTH {
+                return false;
+            }
+            let Some(def) = wb.defined_names.get(name) else {
+                return false;
+            };
+            let Ok(sub) = parse_formula(def, NAME_PARSE_DEPTH) else {
+                return false;
+            };
+            collect_expr_deps_budgeted(
+                wb,
+                formula_coords_by_sheet,
+                current_sheet,
+                &sub,
+                out,
+                steps,
+                max_steps,
+                start,
+                max_duration,
+                name_depth + 1,
+            )
         }
         _ => false,
     }

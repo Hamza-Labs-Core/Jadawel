@@ -16,6 +16,9 @@ use crate::model::{
 };
 use crate::security::{parse_xml_safe, resolve_ooxml_target, SafeZip, SecurityLimits};
 
+/// Most cells a single `<hyperlink ref="A1:Z99">` range is applied to.
+const MAX_HYPERLINK_RANGE_CELLS: usize = 4096;
+
 #[derive(Debug, Clone)]
 struct RelEntry {
     target: String,
@@ -972,7 +975,9 @@ fn parse_worksheet(
                     .children()
                     .filter(|n| n.tag_name().name() == "hyperlink")
                 {
-                    if let Some((r, c)) = hl.attribute("ref").and_then(parse_cell_ref) {
+                    // `ref` may name a single cell or a whole range ("A1:B2").
+                    if let Some(link_range) = hl.attribute("ref").and_then(parse_range_ref) {
+                        let (r, c) = (link_range.start_row, link_range.start_col);
                         if r > limits.max_row_index || c > limits.max_col_index {
                             continue;
                         }
@@ -1022,23 +1027,40 @@ fn parse_worksheet(
                             tooltip: tooltip_arc,
                             is_external,
                         });
-                        if let Some(cell) = sheet.get_cell_mut(r, c) {
-                            cell.hyperlink = Some(link);
-                        } else {
-                            // Count hyperlink-created cells toward `max_materialized_cells`!
-                            *total_cells += 1;
-                            if *total_cells > limits.max_materialized_cells {
-                                return Err(JadawelError::SecurityLimit(format!(
-                                    "workbook exceeds materialized cell cap {} (via hyperlinks)",
-                                    limits.max_materialized_cells
-                                )));
+                        let last_row = link_range.end_row.min(limits.max_row_index);
+                        let last_col = link_range.end_col.min(limits.max_col_index);
+                        let mut linked = 0usize;
+                        'link_cells: for lr in r..=last_row {
+                            for lc in c..=last_col {
+                                linked += 1;
+                                if linked > MAX_HYPERLINK_RANGE_CELLS {
+                                    // A link stretched over a huge range keeps working on
+                                    // its first cells; the rest is reported, not silent.
+                                    sheet.truncated = true;
+                                    break 'link_cells;
+                                }
+                                if let Some(cell) = sheet.get_cell_mut(lr, lc) {
+                                    cell.hyperlink = Some(link.clone());
+                                    continue;
+                                }
+                                // Count hyperlink-created cells toward `max_materialized_cells`!
+                                *total_cells += 1;
+                                if *total_cells > limits.max_materialized_cells {
+                                    return Err(JadawelError::SecurityLimit(format!(
+                                        "workbook exceeds materialized cell cap {} (via hyperlinks)",
+                                        limits.max_materialized_cells
+                                    )));
+                                }
+                                let mut cell = Cell::default();
+                                // Only the range's first cell shows the display text.
+                                if lr == r && lc == c {
+                                    if let Some(disp) = display_arc.clone() {
+                                        cell.value = CellValue::Text(disp);
+                                    }
+                                }
+                                cell.hyperlink = Some(link.clone());
+                                sheet.set_cell(lr, lc, cell);
                             }
-                            let mut cell = Cell::default();
-                            if let Some(disp) = display_arc {
-                                cell.value = CellValue::Text(disp);
-                            }
-                            cell.hyperlink = Some(link);
-                            sheet.set_cell(r, c, cell);
                         }
                     }
                 }

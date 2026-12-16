@@ -258,6 +258,11 @@ fn account_bytes(total_bytes: &mut usize, add: usize, limits: &SecurityLimits) -
     Ok(())
 }
 
+/// Most rows a run of repeated rows that carries only formatting (no values) expands to.
+const STYLED_ROW_REPEAT_CAP: u32 = 1024;
+/// Most columns one repeated, formatted-but-empty cell expands to.
+const STYLED_CELL_REPEAT_CAP: u32 = 32;
+
 #[allow(clippy::too_many_arguments)]
 fn parse_ods_row(
     row_node: Node<'_, '_>,
@@ -291,6 +296,9 @@ fn parse_ods_row(
     let mut node_count: usize = 0;
     let mut parsed_items: Vec<ParsedOdsCellItem> = Vec::new();
     let mut has_content = false;
+    // Cells that hold nothing but a style (a fill, a border): they are still part of
+    // what the author sees, so a row made only of them must not be thrown away.
+    let mut has_styled = false;
 
     for cell_node in row_node.children().filter(|n| n.is_element()) {
         node_count += 1;
@@ -358,6 +366,8 @@ fn parse_ods_row(
             || span_rows > 1
         {
             has_content = true;
+        } else if style_id != 0 {
+            has_styled = true;
         }
 
         parsed_items.push(ParsedOdsCellItem::Cell {
@@ -373,7 +383,8 @@ fn parse_ods_row(
     }
 
     // Empty row (common trailing LibreOffice 1,048,500-row repeat):
-    if !has_content {
+    let styled_only = !has_content && has_styled;
+    if !has_content && !has_styled {
         if hidden {
             let start = *row_cursor;
             let end = start
@@ -409,7 +420,36 @@ fn parse_ods_row(
 
     // Budget `repeat_rows * node_count` (counting empty cells as work!) so hostile
     // 50,000-empty-cell rows repeated 1,000x fail fast instead of stalling CPU.
-    let work_for_row = (repeat_rows as usize).saturating_mul(node_count.max(1));
+    //
+    // A formatting-only run (LibreOffice writes one for every "format the whole column")
+    // is expanded for a bounded number of rows and must never make the file fail to
+    // open: when a budget would be exceeded the run is cut short and the sheet is
+    // flagged as truncated instead.
+    let mut repeat_rows_to_expand = repeat_rows;
+    if styled_only {
+        let per_row_cells: usize = parsed_items
+            .iter()
+            .map(|item| match item {
+                ParsedOdsCellItem::Cell {
+                    repeat, style_id, ..
+                } if *style_id != 0 => (*repeat).min(STYLED_CELL_REPEAT_CAP) as usize,
+                _ => 0,
+            })
+            .sum::<usize>()
+            .max(1);
+        // Formatting may use at most half of the cell budget, so real data that follows
+        // still fits.
+        let cells_room = (limits.max_materialized_cells / 2).saturating_sub(*total_cells);
+        let work_room = limits.max_ods_repeat_work.saturating_sub(*repeat_work);
+        let fit = (cells_room / per_row_cells)
+            .min(work_room / node_count.max(1))
+            .min(STYLED_ROW_REPEAT_CAP as usize) as u32;
+        if fit < repeat_rows {
+            sheet.truncated = true;
+            repeat_rows_to_expand = fit;
+        }
+    }
+    let work_for_row = (repeat_rows_to_expand as usize).saturating_mul(node_count.max(1));
     *repeat_work = repeat_work.saturating_add(work_for_row);
     if *repeat_work > limits.max_ods_repeat_work {
         return Err(JadawelError::SecurityLimit(format!(
@@ -439,8 +479,8 @@ fn parse_ods_row(
         .max_row_index
         .saturating_sub(*row_cursor)
         .saturating_add(1);
-    let effective_repeats = repeat_rows.min(remaining_rows);
-    if effective_repeats < repeat_rows {
+    let effective_repeats = repeat_rows_to_expand.min(remaining_rows);
+    if effective_repeats < repeat_rows_to_expand {
         sheet.truncated = true;
     }
 
@@ -532,11 +572,12 @@ fn parse_ods_row(
                         .saturating_sub(c_cursor)
                         .saturating_add(1);
                     let cell_repeats = if empty_cell {
-                        (*repeat).min(32).min(remaining_cols)
+                        (*repeat).min(STYLED_CELL_REPEAT_CAP).min(remaining_cols)
                     } else {
                         (*repeat).min(remaining_cols)
                     };
-                    if !empty_cell && cell_repeats < *repeat {
+                    // Formatting dropped by the cap is reported too, not only data.
+                    if cell_repeats < *repeat {
                         sheet.truncated = true;
                     }
 
@@ -605,6 +646,10 @@ fn parse_ods_cell_value(
                 for _ in 0..count {
                     line.push(' ');
                 }
+            } else if d.is_element() && d.tag_name().name() == "line-break" {
+                line.push('\n');
+            } else if d.is_element() && d.tag_name().name() == "tab" {
+                line.push('\t');
             } else if d.is_element() && d.tag_name().name() == "a" && link.is_none() {
                 if let Some(href) = attr_local(d, "href") {
                     account_bytes(total_bytes, href.len(), limits)?;
@@ -623,7 +668,14 @@ fn parse_ods_cell_value(
         }
         text_parts.push(line);
     }
-    let display_text = text_parts.join("\n");
+    let mut display_text = text_parts.join("\n");
+    // `office:string-value` is the cell's real value when present; the paragraphs are
+    // only how it is shown (and are often missing altogether).
+    if vtype == "string" {
+        if let Some(explicit) = attr_local(cell_node, "string-value") {
+            display_text = explicit.to_string();
+        }
+    }
 
     let val = match vtype {
         "float" | "currency" | "percentage" => {

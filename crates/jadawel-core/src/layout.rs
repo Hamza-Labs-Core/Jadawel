@@ -11,10 +11,28 @@ use std::sync::Arc;
 use tracing::trace;
 
 use crate::model::{
-    col_index_to_name, BorderEdge, BorderLineStyle, CellValue, ChartModel, Color, HorizontalAlign,
-    MergedRange, RichTextRun, Sheet, VerticalAlign, Workbook, MAX_CELL_TEXT_CHARS,
+    col_index_to_name, visible_size_px, BorderEdge, BorderLineStyle, CellValue, ChartModel, Color,
+    HorizontalAlign, MergedRange, RichTextRun, Sheet, VerticalAlign, Workbook,
+    MAX_CELL_TEXT_CHARS, MIN_CELL_SIZE_PX,
 };
-use crate::text::{is_rtl_text, TextMeasurer, TextStyleSpec};
+use crate::text::{is_rtl_char, is_rtl_text, TextMeasurer, TextStyleSpec};
+
+/// Most visible cells one frame lays out across all four freeze-pane quadrants.
+///
+/// A 4096 x 4096 viewport at 50 % zoom with default row and column sizes shows about
+/// 44,000 cells, so ordinary sheets never reach this. A sheet made of minimum-size rows
+/// and columns would otherwise put hundreds of thousands of cells into every frame.
+pub const MAX_FRAME_CELLS: usize = 80_000;
+
+/// Rows per band in the large-merge index.
+const MERGE_ROW_BAND: u32 = 32;
+/// A large merge spanning more bands than this is kept in the short "tall" list instead.
+const MERGE_MAX_BANDS_PER_RANGE: u32 = 512;
+/// Most large merges indexed in one row band (valid sheets cannot overlap merges, so
+/// only overlapping, hostile input gets anywhere near this).
+const MERGE_MAX_PER_BAND: usize = 1_024;
+/// Most "tall" large merges kept.
+const MERGE_MAX_TALL: usize = 1_024;
 
 /// Logical 2D rectangle in viewport coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -224,7 +242,17 @@ pub struct DisplayList {
     pub header_row_height: f32,
     pub visible_row_range: (u32, u32),
     pub visible_col_range: (u32, u32),
+    /// `true` when the frame hit [`MAX_FRAME_CELLS`] and the remaining visible cells
+    /// were left out.
+    pub cells_truncated: bool,
     pub commands: Vec<DisplayCommand>,
+}
+
+/// Remaining per-frame cell allowance shared by the freeze-pane quadrants.
+#[derive(Debug, Clone, Copy)]
+struct FrameBudget {
+    cells_left: usize,
+    truncated: bool,
 }
 
 /// Piecewise constant custom-size span `(start..=end)` for `SparseAxis`.
@@ -354,20 +382,26 @@ impl SparseAxis {
     }
 }
 
-/// Fast spatial index for merged ranges so per-cell lookup is O(1) even with
+/// Fast spatial index for merged ranges so per-cell lookup stays cheap even with
 /// tens of thousands of merges.
 #[derive(Debug, Clone, Default)]
 struct MergeIndex {
     /// Direct lookup for small/medium merged cells (area <= 2,048).
     cell_to_merge: HashMap<(u32, u32), MergedRange>,
-    /// Fallback list for giant merged ranges (deduplicated).
+    /// Giant merged ranges (deduplicated), addressed by the two indexes below.
     large_merges: Vec<MergedRange>,
+    /// `row / MERGE_ROW_BAND` -> indices into `large_merges` that touch that band.
+    row_bands: HashMap<u32, Vec<u32>>,
+    /// Indices of large merges too tall to list in every band they cross.
+    tall_merges: Vec<u32>,
 }
 
 impl MergeIndex {
     fn build(merges: &[MergedRange]) -> Self {
         let mut cell_to_merge = HashMap::new();
-        let mut large_merges = Vec::new();
+        let mut large_merges: Vec<MergedRange> = Vec::new();
+        let mut row_bands: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut tall_merges: Vec<u32> = Vec::new();
         let mut seen: HashSet<MergedRange> = HashSet::new();
 
         for &m in merges {
@@ -382,13 +416,31 @@ impl MergeIndex {
                         cell_to_merge.entry((r, c)).or_insert(m);
                     }
                 }
-            } else {
-                large_merges.push(m);
+                continue;
             }
+            if large_merges.len() >= u32::MAX as usize {
+                break;
+            }
+            let idx = large_merges.len() as u32;
+            let first_band = m.start_row / MERGE_ROW_BAND;
+            let last_band = m.end_row.max(m.start_row) / MERGE_ROW_BAND;
+            if last_band - first_band < MERGE_MAX_BANDS_PER_RANGE {
+                for band in first_band..=last_band {
+                    let list = row_bands.entry(band).or_default();
+                    if list.len() < MERGE_MAX_PER_BAND {
+                        list.push(idx);
+                    }
+                }
+            } else if tall_merges.len() < MERGE_MAX_TALL {
+                tall_merges.push(idx);
+            }
+            large_merges.push(m);
         }
         Self {
             cell_to_merge,
             large_merges,
+            row_bands,
+            tall_merges,
         }
     }
 
@@ -396,9 +448,20 @@ impl MergeIndex {
         if let Some(&m) = self.cell_to_merge.get(&(row, col)) {
             return Some(m);
         }
-        self.large_merges
+        if self.large_merges.is_empty() {
+            return None;
+        }
+        if let Some(list) = self.row_bands.get(&(row / MERGE_ROW_BAND)) {
+            for &idx in list {
+                let m = self.large_merges[idx as usize];
+                if m.contains(row, col) {
+                    return Some(m);
+                }
+            }
+        }
+        self.tall_merges
             .iter()
-            .copied()
+            .map(|&idx| self.large_merges[idx as usize])
             .find(|m| m.contains(row, col))
     }
 }
@@ -422,27 +485,29 @@ impl GridLayout {
     pub fn for_sheet(sheet: &Sheet) -> Self {
         let extent_rows = sheet.extent_rows();
         let extent_cols = sheet.extent_cols();
+        // Sizes go through `visible_size_px`, exactly like `Sheet::row_height_px` and
+        // `Sheet::col_width_px`, so offsets and per-cell sizes can never disagree.
         let rows = SparseAxis::build(
-            sheet.default_row_height_px as f64,
+            sheet.default_row_height_px.max(MIN_CELL_SIZE_PX) as f64,
             extent_rows,
             sheet.rows.iter().map(|(&r, spec)| {
                 let h = if spec.hidden {
                     0.0
                 } else {
-                    spec.height_px.unwrap_or(sheet.default_row_height_px) as f64
+                    visible_size_px(spec.height_px, sheet.default_row_height_px) as f64
                 };
                 (r, h)
             }),
             &sheet.hidden_row_ranges,
         );
         let cols = SparseAxis::build(
-            sheet.default_col_width_px as f64,
+            sheet.default_col_width_px.max(MIN_CELL_SIZE_PX) as f64,
             extent_cols,
             sheet.columns.iter().map(|(&c, spec)| {
                 let w = if spec.hidden {
                     0.0
                 } else {
-                    spec.width_px.unwrap_or(sheet.default_col_width_px) as f64
+                    visible_size_px(spec.width_px, sheet.default_col_width_px) as f64
                 };
                 (c, w)
             }),
@@ -652,6 +717,10 @@ impl GridLayout {
 
         let mut cmds = Vec::with_capacity(512);
         let find_set: HashSet<(u32, u32)> = vp.find_matches.iter().copied().collect();
+        let mut budget = FrameBudget {
+            cells_left: MAX_FRAME_CELLS,
+            truncated: false,
+        };
 
         let body_clip = Rect::new(
             if self.right_to_left {
@@ -682,6 +751,7 @@ impl GridLayout {
                 scroll_y,
                 &find_set,
                 measurer,
+                &mut budget,
                 &mut cmds,
             );
             cmds.push(DisplayCommand::PopClip);
@@ -702,6 +772,7 @@ impl GridLayout {
                 0.0,
                 &find_set,
                 measurer,
+                &mut budget,
                 &mut cmds,
             );
             cmds.push(DisplayCommand::PopClip);
@@ -732,6 +803,7 @@ impl GridLayout {
                 scroll_y,
                 &find_set,
                 measurer,
+                &mut budget,
                 &mut cmds,
             );
             cmds.push(DisplayCommand::PopClip);
@@ -757,6 +829,7 @@ impl GridLayout {
                 0.0,
                 &find_set,
                 measurer,
+                &mut budget,
                 &mut cmds,
             );
             cmds.push(DisplayCommand::PopClip);
@@ -907,6 +980,7 @@ impl GridLayout {
             header_row_height: hdr_h,
             visible_row_range: (scroll_row_start, scroll_row_end),
             visible_col_range: (scroll_col_start, scroll_col_end),
+            cells_truncated: budget.truncated,
             commands: cmds,
         }
     }
@@ -924,6 +998,7 @@ impl GridLayout {
         scroll_y: f64,
         find_set: &HashSet<(u32, u32)>,
         _measurer: &dyn TextMeasurer,
+        budget: &mut FrameBudget,
         cmds: &mut Vec<DisplayCommand>,
     ) {
         let zoom = vp.zoom.clamp(0.25, 4.0);
@@ -990,7 +1065,7 @@ impl GridLayout {
         let mut text_cmds: Vec<DisplayCommand> = Vec::new();
         let mut overlay_cmds: Vec<DisplayCommand> = Vec::new();
 
-        for r in r_start..=r_end {
+        'rows: for r in r_start..=r_end {
             let row_h = sheet.row_height_px(r) * zoom;
             if row_h <= 0.0 {
                 continue;
@@ -1002,6 +1077,11 @@ impl GridLayout {
                 if col_w <= 0.0 {
                     continue;
                 }
+                if budget.cells_left == 0 {
+                    budget.truncated = true;
+                    break 'rows;
+                }
+                budget.cells_left -= 1;
 
                 let merge = self.merges.get(r, c);
                 let (anchor_r, anchor_c, rect) = if let Some(m) = merge {
@@ -1065,11 +1145,8 @@ impl GridLayout {
                     if !formatted.text.is_empty() {
                         // Cap text length to Excel's 32,767 char limit before display list emission.
                         let text = truncate_chars(formatted.text, MAX_CELL_TEXT_CHARS);
-                        let text_is_rtl = match style.alignment.reading_order {
-                            2 => true,
-                            1 => false,
-                            _ => is_rtl_text(&text) || self.right_to_left,
-                        };
+                        let text_is_rtl =
+                            resolve_base_rtl(&cell.value, &text, style.alignment.reading_order);
                         let h_align = resolve_h_align(
                             style.alignment.horizontal,
                             &cell.value,
@@ -1329,6 +1406,30 @@ fn emit_border_edge(
         color: edge.color.unwrap_or(Color::rgb(64, 64, 64)),
         dashed,
     });
+}
+
+/// Base (paragraph) direction a cell's displayed text is shaped with.
+///
+/// The sheet's own right-to-left flag is deliberately not an input: it mirrors the grid
+/// and picks the default alignment, but it must not reorder the characters inside a cell.
+/// - A number, boolean or error whose displayed text has no right-to-left letters is
+///   always left-to-right, so `-1,234.50` or `58.0%` can never come out reordered.
+/// - Otherwise an explicit reading order wins (`1` = LTR, `2` = RTL).
+/// - Otherwise the first strong character of the displayed text decides, and text with
+///   no strong character at all is left-to-right.
+fn resolve_base_rtl(value: &CellValue, text: &str, reading_order: u8) -> bool {
+    let numeric_like = matches!(
+        value,
+        CellValue::Number(_) | CellValue::Bool(_) | CellValue::Error(_)
+    );
+    if numeric_like && !text.chars().any(is_rtl_char) {
+        return false;
+    }
+    match reading_order {
+        2 => true,
+        1 => false,
+        _ => is_rtl_text(text),
+    }
 }
 
 fn resolve_h_align(
