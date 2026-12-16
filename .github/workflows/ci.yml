@@ -48,6 +48,11 @@ jobs:
         run: cargo build --release --locked -j 4
 
       - name: Run release tests (locked, zero warnings)
+        # The UI tests read the accessibility tree through the testing backend, which
+        # needs Slint's debug info in the generated code. The release build above has
+        # none; the test build is made with it.
+        env:
+          SLINT_EMIT_DEBUG_INFO: "1"
         run: cargo test --release --locked -j 4
 
   debug-tests:

@@ -116,6 +116,12 @@ export component JadawelViewer inherits Rectangle {
     /// narrow case the focus stays where it was put.
     in-out property <bool> show-about: false;
     in property <string> workbook-title: "Jadawel";
+    /// The width the host gives the viewer (for a window: the width of the window).
+    /// Below 700 px the title in the toolbar is limited to 140 px instead of 320 px.
+    /// The viewer cannot take this from its own `width`: the toolbar wraps, so its
+    /// height - and with it the size the viewer asks for - depends on that limit, and
+    /// the limit would depend on the size in turn. Left at 0, the wide limit applies.
+    in property <length> available-width: 0px;
     in property <image> grid-image;
     in property <string> active-cell-ref: "A1";
     in property <string> formula-text: "";
@@ -534,7 +540,7 @@ export component JadawelViewer inherits Rectangle {
                         // A long title is cut with an ellipsis instead of pushing
                         // Find and the buttons out of view.
                         overflow: elide;
-                        max-width: root.width < 700px ? 140px : 320px;
+                        max-width: (root.available-width > 0px && root.available-width < 700px) ? 140px : 320px;
                         horizontal-stretch: 0;
                     }
 

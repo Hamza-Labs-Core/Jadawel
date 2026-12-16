@@ -241,12 +241,19 @@ fn tab_list_label(rtl: bool) -> &'static str {
 
 /// What assistive technology reads as the value of the sheet tab list: read from the
 /// element in the accessibility tree, not from a property of the window.
+///
+/// `ElementHandle` only sees elements when the UI was compiled with Slint's debug info.
+/// `build.rs` turns it on for debug builds; for `cargo test --release` set
+/// `SLINT_EMIT_DEBUG_INFO=1` (CI does).
 fn tab_list_value(win: &JadawelWindow, rtl: bool) -> String {
     let mut found =
         i_slint_backend_testing::ElementHandle::find_by_accessible_label(win, tab_list_label(rtl));
     let list = found
         .next()
-        .expect("the sheet tab list is in the accessibility tree under its label");
+        .expect(
+            "the sheet tab list is in the accessibility tree under its label \
+             (release test builds need SLINT_EMIT_DEBUG_INFO=1, see build.rs)",
+        );
     list.accessible_value()
         .expect("the sheet tab list has an accessible value")
         .to_string()
