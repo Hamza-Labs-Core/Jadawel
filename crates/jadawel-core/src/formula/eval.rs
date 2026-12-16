@@ -359,7 +359,7 @@ impl<'a> EvalCtx<'a> {
     }
 
     /// Tests one value against a criterion, charging the matching work to the budget.
-    fn criteria_matches(&mut self, crit: &Criteria, val: &CellValue) -> Result<bool, CellError> {
+    fn criteria_matches(&mut self, crit: &Criteria, val: &CellValue) -> std::result::Result<bool, CellError> {
         let mut work = 0u64;
         let hit = crit.matches(val, &mut work, self.work_allowance());
         if let Some(err) = self.charge_work(work) {
@@ -2180,7 +2180,7 @@ fn wildcard_match(
 impl Criteria {
     /// Parses a criterion value. A text criterion longer than [`MAX_CRITERIA_CHARS`]
     /// characters is `#VALUE!`, as in Excel.
-    fn parse(criteria: &CellValue) -> Result<Self, CellError> {
+    fn parse(criteria: &CellValue) -> std::result::Result<Self, CellError> {
         let raw = match criteria {
             CellValue::Number(n) => {
                 return Ok(Self {
