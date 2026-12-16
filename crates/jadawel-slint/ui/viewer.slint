@@ -741,11 +741,36 @@ export component JadawelViewer inherits Rectangle {
         height: 100%;
         background: #00000066;
 
+        // While the dialog is shown the keyboard focus belongs to it. That is enforced
+        // in three places, because this element is not always new when the dialog
+        // opens: a host can set `show-about` to false and back to true before the item
+        // tree is updated, and then this same instance is shown again and `init` does
+        // not run a second time. Each place remembers who had the focus, then takes it.
         init => {
-            // Remember who had the focus before taking it.
-            root.about-return-focus = root.focused-control;
-            about-close.focus();
-            root.about-dialog-has-focus = about-close.has-focus;
+            if (root.show-about && !about-close.has-focus) {
+                root.about-return-focus = root.focused-control;
+                about-close.focus();
+                root.about-dialog-has-focus = about-close.has-focus;
+            }
+        }
+        // The dialog was closed and opened again after the event loop saw it closed.
+        property <bool> watched-show: root.show-about;
+        changed watched-show => {
+            if (root.show-about && !about-close.has-focus) {
+                root.about-return-focus = root.focused-control;
+                about-close.focus();
+                root.about-dialog-has-focus = about-close.has-focus;
+            }
+        }
+        // Closed and opened again at once (closing gave the focus back to a control),
+        // or something else took the focus while the dialog is shown.
+        property <int> watched-focus: root.focused-control;
+        changed watched-focus => {
+            if (root.show-about && !about-close.has-focus) {
+                root.about-return-focus = root.focused-control;
+                about-close.focus();
+                root.about-dialog-has-focus = about-close.has-focus;
+            }
         }
 
         TouchArea {

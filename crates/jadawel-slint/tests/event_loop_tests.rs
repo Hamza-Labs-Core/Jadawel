@@ -689,18 +689,78 @@ fn toolbar_and_about_dialog_work_from_the_keyboard(rtl: bool) {
     assert_eq!(focus(&win), COPY, "focus returns to the button it came from");
     pump();
     assert_eq!(focus(&win), COPY);
-    // A frame passes, as in the application: the closed dialog is taken down.
-    settle_items(&win);
 
-    // And Escape after such an opening goes back there as well.
+    // Reopened by the host right away, with no frame in between: the dialog that was
+    // just closed has not been taken down yet and is shown again. It must take the
+    // focus all the same (it used to stay on the toolbar button).
     win.set_show_about(true);
-    settle_items(&win);
+    pump();
+    assert!(win.get_show_about());
+    assert!(
+        win.get_about_dialog_has_focus(),
+        "a dialog reopened without a frame in between must take the focus"
+    );
+    assert_eq!(focus(&win), NO_CONTROL);
+    press(&win, Key::Escape);
+    assert!(!win.get_show_about());
+    assert_eq!(focus(&win), COPY, "and closing it still returns the focus");
+    pump();
+    assert_eq!(focus(&win), COPY);
+
+    // Closed and reopened without even one turn of the event loop in between.
+    win.set_show_about(true);
+    pump();
+    assert!(win.get_about_dialog_has_focus());
+    assert_eq!(focus(&win), NO_CONTROL);
+    win.invoke_close_about();
+    assert_eq!(focus(&win), COPY);
+    win.set_show_about(true);
+    pump();
+    assert!(win.get_show_about());
+    assert!(
+        win.get_about_dialog_has_focus(),
+        "closed and reopened in one go: the dialog must have the focus"
+    );
+    assert_eq!(focus(&win), NO_CONTROL);
+    // Tab stays inside this reused dialog too.
+    press(&win, Key::Tab);
+    pump();
+    assert!(win.get_about_dialog_has_focus());
     assert_eq!(focus(&win), NO_CONTROL);
     press(&win, Key::Escape);
     assert!(!win.get_show_about());
     assert_eq!(focus(&win), COPY);
     pump();
     assert_eq!(focus(&win), COPY);
+
+    // The same host toggling while the grid has the focus and the property closes it.
+    win.invoke_focus_grid();
+    win.set_show_about(true);
+    pump();
+    assert!(win.get_about_dialog_has_focus());
+    win.set_show_about(false);
+    win.set_show_about(true);
+    pump();
+    assert!(win.get_show_about());
+    assert!(win.get_about_dialog_has_focus(), "off and on at once keeps the focus inside");
+    assert_eq!(focus(&win), NO_CONTROL);
+    press(&win, Key::Escape);
+    assert_eq!(focus(&win), GRID);
+    pump();
+    assert_eq!(focus(&win), GRID);
+
+    // With a frame in between (the closed dialog is taken down and a new one is
+    // built), as everywhere above.
+    settle_items(&win);
+    win.set_show_about(true);
+    settle_items(&win);
+    assert!(win.get_about_dialog_has_focus());
+    assert_eq!(focus(&win), NO_CONTROL);
+    press(&win, Key::Escape);
+    assert!(!win.get_show_about());
+    assert_eq!(focus(&win), GRID);
+    pump();
+    assert_eq!(focus(&win), GRID);
 }
 
 /// Round 5, item 3: the toolbar is mirrored as a whole in right-to-left, a long title is
