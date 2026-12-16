@@ -690,9 +690,8 @@ fn toolbar_and_about_dialog_work_from_the_keyboard(rtl: bool) {
     pump();
     assert_eq!(focus(&win), COPY);
 
-    // Reopened by the host right away, with no frame in between: the dialog that was
-    // just closed has not been taken down yet and is shown again. It must take the
-    // focus all the same (it used to stay on the toolbar button).
+    // Reopened by the host right away, with no frame in between. Taking the focus must
+    // not depend on a frame (it used to: the focus stayed on the toolbar button).
     win.set_show_about(true);
     pump();
     assert!(win.get_show_about());
@@ -749,8 +748,7 @@ fn toolbar_and_about_dialog_work_from_the_keyboard(rtl: bool) {
     pump();
     assert_eq!(focus(&win), GRID);
 
-    // With a frame in between (the closed dialog is taken down and a new one is
-    // built), as everywhere above.
+    // With a frame in between, as everywhere above.
     settle_items(&win);
     win.set_show_about(true);
     settle_items(&win);
@@ -758,6 +756,17 @@ fn toolbar_and_about_dialog_work_from_the_keyboard(rtl: bool) {
     assert_eq!(focus(&win), NO_CONTROL);
     press(&win, Key::Escape);
     assert!(!win.get_show_about());
+    assert_eq!(focus(&win), GRID);
+    pump();
+    assert_eq!(focus(&win), GRID);
+
+    // `open-about` takes the focus at once, without waiting for the event loop.
+    win.invoke_open_about();
+    assert!(win.get_show_about());
+    assert!(win.get_about_dialog_has_focus());
+    assert_eq!(focus(&win), NO_CONTROL);
+    win.invoke_close_about();
+    assert!(!win.get_about_dialog_has_focus());
     assert_eq!(focus(&win), GRID);
     pump();
     assert_eq!(focus(&win), GRID);

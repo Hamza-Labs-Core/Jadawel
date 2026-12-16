@@ -107,11 +107,8 @@ export component JadawelViewer inherits Rectangle {
     out property <bool> find-has-focus: find-input.has-focus;
     out property <bool> grid-has-focus: grid-keys.has-focus;
     out property <bool> about-button-has-focus: about-btn.has-focus;
-    /// `true` while keyboard focus is on the About dialog's Close button. The dialog
-    /// only exists while it is shown, so this cannot be a plain binding to the button:
-    /// the dialog copies the button's real `has-focus` here when it opens and whenever
-    /// that changes.
-    out property <bool> about-dialog-has-focus: false;
+    /// `true` while keyboard focus is on the About dialog's Close button.
+    out property <bool> about-dialog-has-focus: about-close.has-focus;
     /// Which of the viewer's controls has the keyboard focus: 1 Find, 2 the grid,
     /// 3 previous match, 4 next match, 5 copy, 6 zoom out, 7 reset zoom, 8 zoom in,
     /// 9 theme, 10 direction, 11 About; 0 when it is none of them (for example while
@@ -149,9 +146,27 @@ export component JadawelViewer inherits Rectangle {
     }
 
     // The control (see `focused-control`) that had the keyboard focus when the About
-    // dialog opened. The dialog records it before it takes the focus, whichever way
-    // it was opened, and every way of closing gives the focus back to it.
+    // dialog took it. It is recorded right before the focus is taken, whichever way
+    // the dialog was opened, and every way of closing gives the focus back to it.
     property <int> about-return-focus: 0;
+
+    // While the About dialog is shown the keyboard focus belongs to its Close button.
+    // The dialog is always part of the item tree (hidden with `visible`, not created
+    // by an `if`), so taking the focus never depends on a frame having been rendered
+    // since `show-about` changed.
+    function take-about-focus() {
+        if (root.show-about && !about-close.has-focus) {
+            root.about-return-focus = root.focused-control;
+            about-close.focus();
+        }
+    }
+
+    /// Opens the About dialog and gives it the keyboard focus at once. Setting
+    /// `show-about` to true does the same on the next turn of the event loop.
+    public function open-about() {
+        root.show-about = true;
+        root.take-about-focus();
+    }
 
     function focus-control(id: int) {
         if (id == 1) {
@@ -188,14 +203,22 @@ export component JadawelViewer inherits Rectangle {
     }
 
     changed show-about => {
-        if (!root.show-about) {
-            root.about-dialog-has-focus = false;
+        if (root.show-about) {
+            // Opened by the host through the property.
+            root.take-about-focus();
+        } else if (root.focused-control == 0) {
             // Closed by the host through the property: the focus is still on the
-            // dialog that is going away, so give it back here.
-            if (root.focused-control == 0) {
-                root.focus-control(root.about-return-focus);
-            }
+            // hidden dialog (or nowhere), so give it back here.
+            root.focus-control(root.about-return-focus);
         }
+    }
+    // Covers what `changed show-about` cannot see: a host that closes the dialog and
+    // shows it again within one turn of the event loop. The property then reads the
+    // same as before, but closing has moved the focus to a control, and that change
+    // is noticed here. It also keeps the dialog modal if something else takes the
+    // focus while it is shown.
+    changed focused-control => {
+        root.take-about-focus();
     }
 
     callback viewport-resized(float, float);
@@ -360,7 +383,7 @@ export component JadawelViewer inherits Rectangle {
                             if (root.show-about) {
                                 root.close-about();
                             } else {
-                                root.show-about = true;
+                                root.open-about();
                             }
                         }
                     }
@@ -733,45 +756,16 @@ export component JadawelViewer inherits Rectangle {
 
     // 5. About Dialog with Slint Attribution
     //
-    // The dialog is modal for the keyboard too: it takes focus when it opens, keeps Tab
+    // The dialog is modal for the keyboard too: it takes focus when it is shown, keeps Tab
     // inside (Close is its only control), closes on Escape, and gives focus back to
     // the control it came from however it is closed (see `close-about` above).
-    if root.show-about: Rectangle {
+    about-overlay := Rectangle {
+        // Hidden, not removed, while the dialog is closed: a hidden element takes no
+        // pointer input and is skipped by Tab.
+        visible: root.show-about;
         width: 100%;
         height: 100%;
         background: #00000066;
-
-        // While the dialog is shown the keyboard focus belongs to it. That is enforced
-        // in three places, because this element is not always new when the dialog
-        // opens: a host can set `show-about` to false and back to true before the item
-        // tree is updated, and then this same instance is shown again and `init` does
-        // not run a second time. Each place remembers who had the focus, then takes it.
-        init => {
-            if (root.show-about && !about-close.has-focus) {
-                root.about-return-focus = root.focused-control;
-                about-close.focus();
-                root.about-dialog-has-focus = about-close.has-focus;
-            }
-        }
-        // The dialog was closed and opened again after the event loop saw it closed.
-        property <bool> watched-show: root.show-about;
-        changed watched-show => {
-            if (root.show-about && !about-close.has-focus) {
-                root.about-return-focus = root.focused-control;
-                about-close.focus();
-                root.about-dialog-has-focus = about-close.has-focus;
-            }
-        }
-        // Closed and opened again at once (closing gave the focus back to a control),
-        // or something else took the focus while the dialog is shown.
-        property <int> watched-focus: root.focused-control;
-        changed watched-focus => {
-            if (root.show-about && !about-close.has-focus) {
-                root.about-return-focus = root.focused-control;
-                about-close.focus();
-                root.about-dialog-has-focus = about-close.has-focus;
-            }
-        }
 
         TouchArea {
             clicked => { root.close-about(); }
@@ -854,9 +848,6 @@ export component JadawelViewer inherits Rectangle {
                         label: root.ui-rtl ? "إغلاق" : "Close";
                         accent-style: true;
                         clicked => { root.close-about(); }
-                        changed has-focus => {
-                            root.about-dialog-has-focus = self.has-focus;
-                        }
                     }
                 }
             }

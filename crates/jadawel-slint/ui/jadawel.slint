@@ -53,6 +53,9 @@ export component JadawelWindow inherits Window {
     public function close-about() {
         viewer.close-about();
     }
+    public function open-about() {
+        viewer.open-about();
+    }
 
     callback viewport-resized <=> viewer.viewport-resized;
     callback pointer-down <=> viewer.pointer-down;
