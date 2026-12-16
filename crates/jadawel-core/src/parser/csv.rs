@@ -7,7 +7,7 @@ use tracing::debug;
 use crate::error::{JadawelError, Result};
 use crate::model::{Cell, CellValue, Sheet, SourceFormat, Workbook};
 use crate::security::SecurityLimits;
-use crate::text::is_rtl_char;
+use crate::text::strong_direction;
 
 /// Decodes raw bytes to UTF-8 text, supporting UTF-8 BOM, UTF-16 LE/BE with
 /// or without BOM, plain valid UTF-8, and legacy encodings (e.g. Windows-1256
@@ -252,10 +252,13 @@ pub fn parse_delimited(
         }
         if row < 20 {
             for ch in raw.chars() {
-                if is_rtl_char(ch) {
-                    *rtl_chars += 1;
-                } else if ch.is_ascii_alphabetic() {
-                    *ltr_chars += 1;
+                // Only strong characters vote: Arabic-Indic digits, Arabic separators
+                // and marks are not right-to-left text, and letters of any
+                // left-to-right script (not just ASCII) count against it.
+                match strong_direction(ch) {
+                    Some(true) => *rtl_chars += 1,
+                    Some(false) => *ltr_chars += 1,
+                    None => {}
                 }
             }
         }

@@ -507,3 +507,250 @@ fn toolbar_buttons_are_declared_focusable_and_accessible() {
     // The truncation notice is part of the viewer.
     assert!(source.contains("if root.frame-truncated"));
 }
+
+/// A [`jadawel_slint::ThreadSpawner`] that refuses to start the thread called `refused`
+/// and starts every other one normally.
+struct RefusingSpawner {
+    refused: &'static str,
+    asked: std::sync::Mutex<Vec<String>>,
+}
+
+impl jadawel_slint::ThreadSpawner for RefusingSpawner {
+    fn spawn(
+        &self,
+        name: &str,
+        body: Box<dyn FnOnce() + Send + 'static>,
+    ) -> std::io::Result<()> {
+        self.asked.lock().unwrap().push(name.to_string());
+        if name == self.refused {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "refused by the test",
+            ));
+        }
+        jadawel_slint::OsThreads.spawn(name, body)
+    }
+}
+
+/// Review round 5, item 4: when the render worker thread cannot be started the grid must
+/// keep following the user. Every repaint is then rasterized synchronously.
+#[test]
+fn a_render_worker_that_cannot_start_falls_back_to_synchronous_frames() {
+    i_slint_backend_testing::init_no_event_loop();
+
+    let mut first = Sheet::new("Rows");
+    for r in 0..500u32 {
+        first.set_cell(r, 0, Cell {
+            value: CellValue::Text(format!("row {r}").into()),
+            ..Default::default()
+        });
+    }
+    let mut second = Sheet::new("Other");
+    second.set_cell(0, 0, Cell {
+        value: CellValue::Text("the other sheet".into()),
+        ..Default::default()
+    });
+    let mut wb = Workbook::new("example.test", SourceFormat::Xlsx);
+    wb.sheets.push(first);
+    wb.sheets.push(second);
+
+    let spawner = RefusingSpawner {
+        refused: jadawel_slint::RENDER_THREAD_NAME,
+        asked: std::sync::Mutex::new(Vec::new()),
+    };
+    let ctrl = JadawelController::with_thread_spawner(
+        wb,
+        Arc::new(MemoryClipboard::new()),
+        &spawner,
+    );
+    assert_eq!(
+        *spawner.asked.lock().unwrap(),
+        vec![
+            jadawel_slint::RENDER_THREAD_NAME.to_string(),
+            jadawel_slint::FIND_THREAD_NAME.to_string()
+        ],
+        "both threads are started through the injected spawner"
+    );
+    assert!(!ctrl.has_render_thread());
+
+    let win = JadawelWindow::new().expect("create JadawelWindow");
+    ctrl.bind_window(&win);
+    assert_eq!(ctrl.sync_frames_rendered(), 1, "the first frame");
+    let mut frames = ctrl.sync_frames_rendered();
+    let mut shown = win.get_grid_image();
+    assert!(shown.size().width > 0 && shown.size().height > 0);
+
+    // After each action a new frame must be on screen, painted by the calling thread.
+    let mut expect_new_frame = |what: &str| {
+        let now = ctrl.sync_frames_rendered();
+        assert!(now > frames, "{what}: no frame was rendered, the grid is frozen");
+        assert_eq!(
+            ctrl.applied_frame_generation(),
+            ctrl.latest_frame_generation(),
+            "{what}: the newest frame is not the one on screen"
+        );
+        let image = win.get_grid_image();
+        assert!(image != shown, "{what}: the picture did not change");
+        frames = now;
+        shown = image;
+    };
+
+    // Scroll.
+    win.invoke_wheel_scroll(0.0, -400.0, false);
+    assert!(ctrl.state().lock().unwrap().viewport.scroll_y > 0.0);
+    expect_new_frame("scroll");
+
+    // Zoom.
+    win.invoke_zoom_in();
+    assert_eq!(win.get_zoom_label().as_str(), "115%");
+    expect_new_frame("zoom");
+
+    // Switch sheets.
+    win.invoke_select_sheet(1);
+    assert_eq!(ctrl.state().lock().unwrap().active_sheet, 1);
+    expect_new_frame("sheet switch");
+
+    // A repaint asked for by the host goes the same way.
+    win.invoke_toggle_theme();
+    expect_new_frame("theme");
+
+    // Nothing ever went through a render worker.
+    assert_eq!(ctrl.worker_completed_frames(), 0);
+    assert_eq!(ctrl.frames_posted(), 0);
+
+    // With the thread, the same controller type renders in the background.
+    let with_thread = JadawelController::with_clipboard(
+        jadawel_slint::demo_workbook(),
+        Arc::new(MemoryClipboard::new()),
+    );
+    assert!(with_thread.has_render_thread());
+}
+
+/// Review round 5, item 6: the selection statistics are cached for one workbook, and a
+/// workbook assigned later must never be mistaken for it, even when the allocator gives
+/// it the address the old one had.
+#[test]
+fn selection_statistics_follow_a_replaced_workbook() {
+    fn column_of(value: f64) -> Workbook {
+        let mut sheet = Sheet::new("Numbers");
+        for r in 0..10u32 {
+            sheet.set_cell(r, 0, Cell {
+                value: CellValue::Number(value),
+                ..Default::default()
+            });
+        }
+        let mut wb = Workbook::new("example.test", SourceFormat::Xlsx);
+        wb.sheets.push(sheet);
+        wb
+    }
+
+    let mut st =
+        jadawel_slint::ViewerState::with_clipboard(column_of(1.0), Arc::new(MemoryClipboard::new()));
+    st.viewport.selection = Some(jadawel_core::layout::SelectionRange {
+        anchor_row: 0,
+        anchor_col: 0,
+        focus_row: 9,
+        focus_col: 0,
+    });
+    assert!(st.status_summary().ends_with("Count: 10 • Sum: 10"));
+    assert_eq!(st.selection_stats_computations(), 1);
+    // Same workbook, same selection: served from the cache.
+    assert!(st.status_summary().ends_with("Count: 10 • Sum: 10"));
+    assert_eq!(st.selection_stats_computations(), 1);
+
+    let spare = Arc::new(column_of(0.0));
+    for round in 2..40u32 {
+        let next = column_of(round as f64);
+        // Let go of the current workbook first, so its allocation is free to be handed
+        // to the next one (an address-keyed cache then sees "the same" workbook).
+        st.workbook = Arc::clone(&spare);
+        st.workbook = Arc::new(next);
+        let status = st.status_summary();
+        assert!(
+            status.ends_with(&format!("Count: 10 • Sum: {}", round * 10)),
+            "round {round}: stale statistics of an earlier workbook: '{status}'"
+        );
+        assert_eq!(st.selection_stats_computations(), round as u64);
+    }
+}
+
+/// Review round 5, item 10: when the synchronous Find fallback stops before the end of
+/// the sheet, "no match so far" must not be shown as "0 / 0".
+#[test]
+fn a_synchronous_find_that_stops_early_says_the_scan_is_incomplete() {
+    i_slint_backend_testing::init_no_event_loop();
+
+    // 520,000 cells; the fallback reads 250 batches of 2,000 = 500,000 of them. The
+    // only "needle" is in the part it never reaches.
+    let hay: Arc<str> = Arc::from("hay");
+    let mut sheet = Sheet::new("Long");
+    for r in 0..520_000u32 {
+        sheet.set_cell(r, 0, Cell {
+            value: CellValue::Text(Arc::clone(&hay)),
+            ..Default::default()
+        });
+    }
+    sheet.set_cell(519_999, 0, Cell {
+        value: CellValue::Text("needle".into()),
+        ..Default::default()
+    });
+    let mut wb = Workbook::new("example.test", SourceFormat::Xlsx);
+    wb.sheets.push(sheet);
+    let ctrl = JadawelController::without_find_thread(wb, Arc::new(MemoryClipboard::new()));
+    let win = JadawelWindow::new().expect("create JadawelWindow");
+    ctrl.bind_window(&win);
+
+    win.invoke_find_changed("needle".into());
+    {
+        let st = ctrl.state().lock().unwrap();
+        assert_eq!(st.find_sync_batches, 250, "the fallback is bounded");
+        assert!(st.viewport.find_matches.is_empty());
+        assert!(st.find_complete, "the search does not stay in progress");
+        assert!(st.find_scan_incomplete, "but it did not reach the end of the sheet");
+        assert!(!st.find_capped, "the match cap had nothing to do with it");
+    }
+    assert_eq!(
+        win.get_find_status().as_str(),
+        "0 / 0+",
+        "an incomplete scan without matches must not read as \"0 / 0\""
+    );
+    assert!(
+        win.get_status_text().as_str().contains("Search stopped early"),
+        "status was '{}'",
+        win.get_status_text()
+    );
+
+    // Any other query that is not in the part that was read gets the same answer.
+    win.invoke_find_changed("zzz".into());
+    assert_eq!(win.get_find_status().as_str(), "0 / 0+");
+    // An empty query clears the notice.
+    win.invoke_find_changed("".into());
+    assert_eq!(win.get_find_status().as_str(), "");
+    assert!(!ctrl.state().lock().unwrap().find_scan_incomplete);
+    assert!(!win.get_status_text().as_str().contains("Search stopped early"));
+
+    // A scan that does reach the end of its sheet still says "0 / 0".
+    let mut small = Sheet::new("Short");
+    for r in 0..5_000u32 {
+        small.set_cell(r, 0, Cell {
+            value: CellValue::Text(Arc::clone(&hay)),
+            ..Default::default()
+        });
+    }
+    let mut wb = Workbook::new("example.test", SourceFormat::Xlsx);
+    wb.sheets.push(small);
+    let ctrl = JadawelController::without_find_thread(wb, Arc::new(MemoryClipboard::new()));
+    let win = JadawelWindow::new().expect("create JadawelWindow");
+    ctrl.bind_window(&win);
+    win.invoke_find_changed("needle".into());
+    assert_eq!(win.get_find_status().as_str(), "0 / 0");
+    assert!(!ctrl.state().lock().unwrap().find_scan_incomplete);
+    // Cancelling a search that has not finished marks it incomplete as well.
+    {
+        let mut st = ctrl.state().lock().unwrap();
+        st.begin_find("needle".to_string());
+        assert!(!st.find_complete);
+        st.cancel_find();
+        assert!(st.find_complete && st.find_scan_incomplete);
+    }
+}

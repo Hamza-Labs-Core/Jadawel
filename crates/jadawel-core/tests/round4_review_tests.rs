@@ -15,7 +15,8 @@ use zip::ZipWriter;
 use jadawel_core::formula::eval::MAX_CRITERIA_CHARS;
 use jadawel_core::formula::{evaluate_formula_str, EvalLimits};
 use jadawel_core::layout::{
-    DisplayCommand, GridLayout, Viewport, MERGE_MAX_PER_TILE, MERGE_MAX_SIZE_CLASSES,
+    DisplayCommand, GridLayout, Viewport, MERGE_MAX_PER_BAND, MERGE_MAX_PER_TILE,
+    MERGE_MAX_SIZE_CLASSES,
 };
 use jadawel_core::model::{
     Alignment, Cell, CellError, CellStyle, CellValue, FindMatcher, HorizontalAlign, MergedRange,
@@ -311,6 +312,7 @@ fn item14_countif_blank_over_a_whole_column_counts_without_walking_it() {
     let rows = MAX_EXCEL_ROWS as f64;
 
     // 12 stored cells, one of which is an empty string: it used to be #LIMIT!.
+    // The criterion "" matches the empty string as well as the cells that hold nothing.
     assert_eq!(eval_num(&wb, "COUNTIF(A1:A1048576,\"\")"), rows - 11.0);
     assert_eq!(
         eval_num(&wb, "COUNTIF(A1:B1048576,\"\")"),
@@ -318,8 +320,9 @@ fn item14_countif_blank_over_a_whole_column_counts_without_walking_it() {
         "the empty column B counts in full"
     );
     assert_eq!(eval_num(&wb, "COUNTIF(A1:A20,\"\")"), 9.0);
-    // "Not blank" and "not x" over the same column.
-    assert_eq!(eval_num(&wb, "COUNTIF(A1:A1048576,\"<>\")"), 11.0);
+    // "Not blank" and "not x" over the same column. A cell holding an empty string is
+    // not blank for "<>" (round 5, item 10), so all 12 stored cells count.
+    assert_eq!(eval_num(&wb, "COUNTIF(A1:A1048576,\"<>\")"), 12.0);
     assert_eq!(
         eval_num(&wb, "COUNTIF(A1:A1048576,\"<>x\")"),
         rows - 1.0,
@@ -428,8 +431,9 @@ fn item02_overlapping_hyperlink_ranges_share_one_workbook_wide_visit_budget() {
 // ---------------------------------------------------------------------------------------
 
 /// Upper bound of one lookup: a probe of the cell map, then per size class one probe
-/// and a full tile list.
-const MERGE_LOOKUP_BOUND: usize = 1 + MERGE_MAX_SIZE_CLASSES * (1 + MERGE_MAX_PER_TILE);
+/// and a full tile list, then one probe and one full band of the row-band list.
+const MERGE_LOOKUP_BOUND: usize =
+    2 + MERGE_MAX_SIZE_CLASSES * (1 + MERGE_MAX_PER_TILE) + MERGE_MAX_PER_BAND;
 
 #[test]
 fn item03_dense_valid_merges_are_all_found() {
@@ -559,8 +563,10 @@ fn item03_overlapping_merges_are_capped_in_total_and_the_loss_is_reported() {
 
 #[test]
 fn item03_size_classes_and_tiles_have_explicit_caps() {
-    // Ranges anchored at A1 with every combination of 21 heights and 4 widths, all too
-    // large for the per-cell map: 84 size classes, 20 more than are kept.
+    // Ranges anchored at A1 with every combination of 21 heights and 4 widths. All but
+    // the smallest are too large for the per-cell map: 83 size classes, 19 more than
+    // the tile index keeps. Since round 5 those 19 go to the row-band list instead of
+    // being dropped (see `round5_review_tests.rs`).
     let mut many = Sheet::new("Many");
     for i in 0..21u32 {
         for j in 11..15u32 {
@@ -574,8 +580,9 @@ fn item03_size_classes_and_tiles_have_explicit_caps() {
     }
     let layout = GridLayout::for_sheet(&many);
     assert_eq!(MERGE_MAX_SIZE_CLASSES, 64);
-    assert!(layout.merges_truncated(), "the 20 classes left out are reported");
+    assert!(!layout.merges_truncated(), "the classes past the cap are kept in bands");
     assert_eq!(layout.merge_index_entries(), 64);
+    assert!(layout.merge_band_entries() > 0);
     assert!(layout.merge_lookup_cost(0, 0) <= MERGE_LOOKUP_BOUND);
     assert!(layout.merge_lookup_cost(1_000_000, 16_000) <= MERGE_LOOKUP_BOUND);
 

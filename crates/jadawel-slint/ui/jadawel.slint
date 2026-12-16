@@ -33,6 +33,13 @@ export component JadawelWindow inherits Window {
     out property <bool> grid-has-focus: viewer.grid-has-focus;
     out property <bool> about-button-has-focus: viewer.about-button-has-focus;
     out property <bool> about-dialog-has-focus: viewer.about-dialog-has-focus;
+    out property <int> focused-control: viewer.focused-control;
+    out property <length> toolbar-title-x: viewer.toolbar-title-x;
+    out property <length> toolbar-title-width: viewer.toolbar-title-width;
+    out property <length> toolbar-find-x: viewer.toolbar-find-x;
+    out property <length> toolbar-find-width: viewer.toolbar-find-width;
+    out property <length> toolbar-about-x: viewer.toolbar-about-x;
+    out property <length> toolbar-about-width: viewer.toolbar-about-width;
 
     public function focus-find() {
         viewer.focus-find();
@@ -42,6 +49,9 @@ export component JadawelWindow inherits Window {
     }
     public function focus-about-button() {
         viewer.focus-about-button();
+    }
+    public function close-about() {
+        viewer.close-about();
     }
 
     callback viewport-resized <=> viewer.viewport-resized;

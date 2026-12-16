@@ -32,8 +32,18 @@ const MERGE_DIRECT_MAX_CELLS: usize = 250_000;
 /// not overlap, and at most 16 non-overlapping ranges of one size class can touch a
 /// tile, so only overlapping (invalid) input reaches this.
 pub const MERGE_MAX_PER_TILE: usize = 32;
-/// Most size classes (height class x width class) the tile index keeps.
+/// Most size classes (height class x width class) the tile index keeps. A sheet can
+/// have more (there are 21 x 15 possible classes); ranges of the classes past this cap
+/// go to the row-band list instead (see [`MERGE_MAX_PER_BAND`]).
 pub const MERGE_MAX_SIZE_CLASSES: usize = 64;
+/// The row-band list files a range under every band of `2^MERGE_BAND_SHIFT` rows it
+/// touches.
+const MERGE_BAND_SHIFT: u32 = 8;
+/// Most ranges one row band of the row-band list holds.
+pub const MERGE_MAX_PER_BAND: usize = 64;
+/// Most `(band, range)` entries the row-band list holds in total. A range as tall as
+/// the sheet takes 4,096 of them.
+pub const MERGE_MAX_BAND_ENTRIES: usize = 65_536;
 
 /// Logical 2D rectangle in viewport coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -387,8 +397,9 @@ impl SparseAxis {
     }
 }
 
-/// Spatial index for merged ranges. A lookup costs the same few steps whether the sheet
-/// has ten merges or a million, and memory is linear in the number of ranges.
+/// Spatial index for merged ranges. The cost of a lookup is bounded by constants
+/// (see [`MergeIndex::lookup`]), not by the number of ranges, and memory is linear in
+/// the number of ranges.
 ///
 /// Small ranges are listed cell by cell. Every other range goes into a tile index:
 /// the range is filed under its size class `(i, j)`, the smallest powers of two with
@@ -399,11 +410,19 @@ impl SparseAxis {
 ///
 /// The ranges of a valid sheet do not overlap. Then at most 16 ranges of one class can
 /// touch a tile (each covers more than a quarter tile inside the tile grown by half its
-/// size on every side), so no valid range is ever left out, however many there are and
-/// however tall or wide they are. Only overlapping ranges can fill a tile past
-/// [`MERGE_MAX_PER_TILE`], or a sheet with more than [`MERGE_MAX_SIZE_CLASSES`]
-/// different classes of large ranges; what does not fit is left out and `truncated` is
-/// set, so the loss is reported instead of silent.
+/// size on every side), so the per-tile cap [`MERGE_MAX_PER_TILE`] never leaves out a
+/// range of a valid sheet; only overlapping ranges can fill a tile past it.
+///
+/// The number of classes is capped as well ([`MERGE_MAX_SIZE_CLASSES`]), and a valid
+/// sheet *can* use more: one whose large ranges come in more than 64 different size
+/// classes. Ranges of the classes past the cap are kept in a row-band list: each is
+/// filed under every band of 256 rows it touches, and a lookup reads the one band of
+/// its row. That list is small on purpose - [`MERGE_MAX_PER_BAND`] ranges per band and
+/// [`MERGE_MAX_BAND_ENTRIES`] entries in total - so it is not a guarantee: a sheet that
+/// overflows it too loses ranges, valid or not.
+///
+/// Whatever does not fit anywhere is left out and `truncated` is set, so the loss is
+/// reported instead of silent.
 #[derive(Debug, Clone, Default)]
 struct MergeIndex {
     /// Direct lookup for small merged ranges (area <= [`MERGE_DIRECT_MAX_AREA`]).
@@ -412,6 +431,11 @@ struct MergeIndex {
     classes: Vec<(u8, u8)>,
     /// `(i, j, row >> i, col >> j)` -> ranges of class `(i, j)` touching that tile.
     tiles: HashMap<(u8, u8, u32, u32), Vec<MergedRange>>,
+    /// `row >> MERGE_BAND_SHIFT` -> ranges of classes past the class cap touching that
+    /// band of rows.
+    bands: HashMap<u32, Vec<MergedRange>>,
+    /// Number of `(band, range)` entries in `bands`.
+    band_entries: usize,
     /// `true` when at least one range could not be indexed.
     truncated: bool,
 }
@@ -451,7 +475,7 @@ impl MergeIndex {
             let class = (size_class(rows), size_class(cols));
             if !index.classes.contains(&class) {
                 if index.classes.len() >= MERGE_MAX_SIZE_CLASSES {
-                    index.truncated = true;
+                    index.add_to_bands(m, r1, r2);
                     continue;
                 }
                 index.classes.push(class);
@@ -475,10 +499,30 @@ impl MergeIndex {
         if index.truncated {
             tracing::warn!(
                 merges = merges.len(),
-                "merged ranges overlap too densely to index; some are ignored"
+                "more merged ranges than the merge index holds; some are ignored"
             );
         }
         index
+    }
+
+    /// Files `m` (rows `r1..=r2`) in the row-band list, or sets `truncated` when the
+    /// list has no room for it.
+    fn add_to_bands(&mut self, m: MergedRange, r1: u32, r2: u32) {
+        let (b1, b2) = (r1 >> MERGE_BAND_SHIFT, r2 >> MERGE_BAND_SHIFT);
+        let needed = (b2 - b1) as usize + 1;
+        if self.band_entries.saturating_add(needed) > MERGE_MAX_BAND_ENTRIES {
+            self.truncated = true;
+            return;
+        }
+        for band in b1..=b2 {
+            let list = self.bands.entry(band).or_default();
+            if list.len() < MERGE_MAX_PER_BAND {
+                list.push(m);
+                self.band_entries += 1;
+            } else {
+                self.truncated = true;
+            }
+        }
     }
 
     fn get(&self, row: u32, col: u32) -> Option<MergedRange> {
@@ -487,7 +531,7 @@ impl MergeIndex {
 
     /// Finds the merged range holding `(row, col)` and reports how many map probes and
     /// range tests the lookup made (at most
-    /// `1 + MERGE_MAX_SIZE_CLASSES * (1 + MERGE_MAX_PER_TILE)`).
+    /// `2 + MERGE_MAX_SIZE_CLASSES * (1 + MERGE_MAX_PER_TILE) + MERGE_MAX_PER_BAND`).
     fn lookup(&self, row: u32, col: u32) -> (Option<MergedRange>, usize) {
         let mut cost = 1usize;
         if let Some(&m) = self.cell_to_merge.get(&(row, col)) {
@@ -505,7 +549,23 @@ impl MergeIndex {
                 }
             }
         }
+        if !self.bands.is_empty() {
+            cost += 1;
+            if let Some(list) = self.bands.get(&(row >> MERGE_BAND_SHIFT)) {
+                for &m in list {
+                    cost += 1;
+                    if m.contains(row, col) {
+                        return (Some(m), cost);
+                    }
+                }
+            }
+        }
         (None, cost)
+    }
+
+    /// Number of `(band, range)` entries held by the row-band list.
+    fn band_entries(&self) -> usize {
+        self.band_entries
     }
 
     /// Number of `(tile, range)` entries held by the tile index.
@@ -586,9 +646,11 @@ impl GridLayout {
     }
 
     /// `true` when some of the sheet's merged ranges could not be indexed and are
-    /// therefore ignored by layout and hit testing. That only happens to ranges that
-    /// overlap each other far beyond anything a valid file contains (see
-    /// [`MERGE_MAX_PER_TILE`] and [`MERGE_MAX_SIZE_CLASSES`]).
+    /// therefore ignored by layout and hit testing. That happens to ranges that overlap
+    /// each other far beyond anything a valid file contains ([`MERGE_MAX_PER_TILE`]),
+    /// and to a sheet whose large ranges come in more than [`MERGE_MAX_SIZE_CLASSES`]
+    /// size classes *and* overflow the row-band list that takes the rest
+    /// ([`MERGE_MAX_PER_BAND`], [`MERGE_MAX_BAND_ENTRIES`]).
     pub fn merges_truncated(&self) -> bool {
         self.merges.truncated
     }
@@ -603,6 +665,12 @@ impl GridLayout {
     #[doc(hidden)]
     pub fn merge_index_entries(&self) -> usize {
         self.merges.tile_entries()
+    }
+
+    /// Entries held by the row-band list for ranges past the size-class cap.
+    #[doc(hidden)]
+    pub fn merge_band_entries(&self) -> usize {
+        self.merges.band_entries()
     }
 
     pub fn total_width(&self) -> f64 {

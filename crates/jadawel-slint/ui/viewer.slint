@@ -40,7 +40,8 @@ component ToolBtn inherits Rectangle {
     forward-focus: fs;
 
     height: 28px;
-    min-width: 30px;
+    // Never narrower than its label: a crowded toolbar must not squeeze the text out.
+    min-width: max(30px, btn-row.min-width);
     border-radius: 5px;
     border-width: fs.has-focus ? 2px : 1px;
     border-color: fs.has-focus ? JadawelTheme.ink
@@ -48,7 +49,7 @@ component ToolBtn inherits Rectangle {
     background: accent-style ? (ta.pressed ? JadawelTheme.accent.darker(0.15) : JadawelTheme.accent)
         : (active ? JadawelTheme.chip : (ta.pressed ? JadawelTheme.hover.darker(0.1) : ta.has-hover ? JadawelTheme.hover : JadawelTheme.paper));
 
-    HorizontalLayout {
+    btn-row := HorizontalLayout {
         padding-left: 8px;
         padding-right: 8px;
         alignment: center;
@@ -106,8 +107,36 @@ export component JadawelViewer inherits Rectangle {
     out property <bool> find-has-focus: find-input.has-focus;
     out property <bool> grid-has-focus: grid-keys.has-focus;
     out property <bool> about-button-has-focus: about-btn.has-focus;
-    /// `true` while keyboard focus is on the About dialog's Close button.
+    /// `true` while keyboard focus is on the About dialog's Close button. The dialog
+    /// only exists while it is shown, so this cannot be a plain binding to the button:
+    /// the dialog copies the button's real `has-focus` here when it opens and whenever
+    /// that changes.
     out property <bool> about-dialog-has-focus: false;
+    /// Which of the viewer's controls has the keyboard focus: 1 Find, 2 the grid,
+    /// 3 previous match, 4 next match, 5 copy, 6 zoom out, 7 reset zoom, 8 zoom in,
+    /// 9 theme, 10 direction, 11 About; 0 when it is none of them (for example while
+    /// the About dialog has it).
+    out property <int> focused-control:
+        find-input.has-focus ? 1
+        : grid-keys.has-focus ? 2
+        : find-prev-btn.has-focus ? 3
+        : find-next-btn.has-focus ? 4
+        : copy-btn.has-focus ? 5
+        : zoom-out-btn.has-focus ? 6
+        : zoom-reset-btn.has-focus ? 7
+        : zoom-in-btn.has-focus ? 8
+        : theme-btn.has-focus ? 9
+        : rtl-btn.has-focus ? 10
+        : about-btn.has-focus ? 11
+        : 0;
+    // Toolbar geometry in window coordinates, for hosts and tests that need to know
+    // where the mirrored toolbar put things.
+    out property <length> toolbar-title-x: title-text.absolute-position.x;
+    out property <length> toolbar-title-width: title-text.width;
+    out property <length> toolbar-find-x: find-input.absolute-position.x;
+    out property <length> toolbar-find-width: find-input.width;
+    out property <length> toolbar-about-x: about-btn.absolute-position.x;
+    out property <length> toolbar-about-width: about-btn.width;
 
     public function focus-find() {
         find-input.focus();
@@ -119,17 +148,53 @@ export component JadawelViewer inherits Rectangle {
         about-btn.focus();
     }
 
-    // Where keyboard focus goes back to when the About dialog closes.
-    property <bool> about-opened-from-button: false;
+    // The control (see `focused-control`) that had the keyboard focus when the About
+    // dialog opened. The dialog records it before it takes the focus, whichever way
+    // it was opened, and every way of closing gives the focus back to it.
+    property <int> about-return-focus: 0;
+
+    function focus-control(id: int) {
+        if (id == 1) {
+            find-input.focus();
+        } else if (id == 3) {
+            find-prev-btn.focus();
+        } else if (id == 4) {
+            find-next-btn.focus();
+        } else if (id == 5) {
+            copy-btn.focus();
+        } else if (id == 6) {
+            zoom-out-btn.focus();
+        } else if (id == 7) {
+            zoom-reset-btn.focus();
+        } else if (id == 8) {
+            zoom-in-btn.focus();
+        } else if (id == 9) {
+            theme-btn.focus();
+        } else if (id == 10) {
+            rtl-btn.focus();
+        } else if (id == 11) {
+            about-btn.focus();
+        } else {
+            // Nothing of the viewer had the focus: the grid is the sensible home.
+            grid-keys.focus();
+        }
+    }
+
+    /// Closes the About dialog and returns the keyboard focus to the control that had
+    /// it when the dialog opened.
+    public function close-about() {
+        root.show-about = false;
+        root.focus-control(root.about-return-focus);
+    }
+
     changed show-about => {
         if (!root.show-about) {
             root.about-dialog-has-focus = false;
-            if (root.about-opened-from-button) {
-                about-btn.focus();
-            } else {
-                grid-keys.focus();
+            // Closed by the host through the property: the focus is still on the
+            // dialog that is going away, so give it back here.
+            if (root.focused-control == 0) {
+                root.focus-control(root.about-return-focus);
             }
-            root.about-opened-from-button = false;
         }
     }
 
@@ -169,29 +234,43 @@ export component JadawelViewer inherits Rectangle {
         // 1. Top Toolbar
         Rectangle {
             height: 42px;
+            // The toolbar never dictates the width of the viewer: when the viewer is
+            // narrower than the controls need, the end of the row is clipped.
+            min-width: 0px;
             background: JadawelTheme.toolbar;
 
-            HorizontalLayout {
+            // The whole row follows the UI direction, not only the inside of each
+            // group: in right-to-left the title and Find are at the right edge and the
+            // buttons at the left one. Nothing wraps; when space runs out the title
+            // gives way first (it is elided), then Find narrows down to its minimum.
+            FlexboxLayout {
+                flex-direction: root.row-dir;
+                flex-wrap: no-wrap;
+                alignment: space-between;
                 padding-left: 10px;
                 padding-right: 10px;
                 padding-top: 6px;
                 padding-bottom: 6px;
                 spacing: 8px;
-                alignment: space-between;
 
-                // Left/Start group: Title + Find
+                // Start group: Title + Find
                 FlexboxLayout {
                     flex-direction: root.row-dir;
+                    flex-wrap: no-wrap;
                     cross-axis-alignment: center;
                     spacing: 8px;
 
-                    Text {
+                    title-text := Text {
                         text: root.workbook-title;
                         font-size: 13px;
                         font-weight: 600;
                         color: JadawelTheme.ink;
                         vertical-alignment: center;
                         horizontal-alignment: root.text-start;
+                        // A long title is cut with an ellipsis instead of pushing
+                        // Find and the buttons out of view.
+                        overflow: elide;
+                        max-width: 320px;
                     }
 
                     Rectangle {
@@ -201,7 +280,9 @@ export component JadawelViewer inherits Rectangle {
                     }
 
                     find-input := LineEdit {
-                        width: 170px;
+                        min-width: 80px;
+                        preferred-width: 170px;
+                        max-width: 170px;
                         height: 28px;
                         text <=> root.find-query;
                         placeholder-text: root.ui-rtl ? "بحث في الورقة..." : "Find in sheet...";
@@ -218,12 +299,12 @@ export component JadawelViewer inherits Rectangle {
                         accepted => { root.find-next(); }
                     }
 
-                    ToolBtn {
+                    find-prev-btn := ToolBtn {
                         label: root.ui-rtl ? "▶" : "◀";
                         description: root.ui-rtl ? "المطابقة السابقة" : "Previous match";
                         clicked => { root.find-prev(); }
                     }
-                    ToolBtn {
+                    find-next-btn := ToolBtn {
                         label: root.ui-rtl ? "◀" : "▶";
                         description: root.ui-rtl ? "المطابقة التالية" : "Next match";
                         clicked => { root.find-next(); }
@@ -236,37 +317,38 @@ export component JadawelViewer inherits Rectangle {
                     }
                 }
 
-                // Right/End group: Copy TSV, Zoom, Theme, RTL UI
+                // End group: Copy TSV, Zoom, Theme, RTL UI, About
                 FlexboxLayout {
                     flex-direction: root.row-dir;
+                    flex-wrap: no-wrap;
                     cross-axis-alignment: center;
                     spacing: 6px;
 
-                    ToolBtn {
+                    copy-btn := ToolBtn {
                         label: root.ui-rtl ? "نسخ TSV" : "Copy TSV";
                         clicked => { root.copy-tsv(); }
                     }
-                    ToolBtn {
+                    zoom-out-btn := ToolBtn {
                         label: "−";
                         description: root.ui-rtl ? "تصغير" : "Zoom out";
                         clicked => { root.zoom-out(); }
                     }
-                    ToolBtn {
+                    zoom-reset-btn := ToolBtn {
                         label: root.zoom-label;
                         description: root.ui-rtl ? "إعادة ضبط التكبير" : "Reset zoom";
                         clicked => { root.zoom-reset(); }
                     }
-                    ToolBtn {
+                    zoom-in-btn := ToolBtn {
                         label: "+";
                         description: root.ui-rtl ? "تكبير" : "Zoom in";
                         clicked => { root.zoom-in(); }
                     }
-                    ToolBtn {
+                    theme-btn := ToolBtn {
                         label: root.dark-theme ? (root.ui-rtl ? "فاتح" : "Light") : (root.ui-rtl ? "داكن" : "Dark");
                         active: root.dark-theme;
                         clicked => { root.toggle-theme(); }
                     }
-                    ToolBtn {
+                    rtl-btn := ToolBtn {
                         label: root.ui-rtl ? "LTR" : "RTL";
                         active: root.ui-rtl;
                         clicked => { root.toggle-ui-rtl(); }
@@ -275,10 +357,11 @@ export component JadawelViewer inherits Rectangle {
                         label: root.ui-rtl ? "حول" : "About";
                         active: root.show-about;
                         clicked => {
-                            if (!root.show-about) {
-                                root.about-opened-from-button = true;
+                            if (root.show-about) {
+                                root.close-about();
+                            } else {
+                                root.show-about = true;
                             }
-                            root.show-about = !root.show-about;
                         }
                     }
                 }
@@ -433,7 +516,7 @@ export component JadawelViewer inherits Rectangle {
                             return accept;
                         }
                         if (ev.text == Key.Escape && root.show-about) {
-                            root.show-about = false;
+                            root.close-about();
                             return accept;
                         }
                         reject
@@ -574,6 +657,7 @@ export component JadawelViewer inherits Rectangle {
         // 4. Bottom Sheet Tabs & Status Bar
         Rectangle {
             height: 34px;
+            min-width: 0px;
             background: JadawelTheme.toolbar;
 
             Rectangle {
@@ -583,16 +667,21 @@ export component JadawelViewer inherits Rectangle {
                 background: JadawelTheme.edge;
             }
 
-            HorizontalLayout {
+            // Mirrored as a whole, like the toolbar: sheet tabs at the start edge of
+            // the UI direction, the status text at the end edge.
+            FlexboxLayout {
+                flex-direction: root.row-dir;
+                flex-wrap: no-wrap;
+                alignment: space-between;
                 padding-left: 10px;
                 padding-right: 10px;
                 padding-top: 4px;
                 padding-bottom: 4px;
                 spacing: 8px;
-                alignment: space-between;
 
                 FlexboxLayout {
                     flex-direction: root.row-dir;
+                    flex-wrap: no-wrap;
                     cross-axis-alignment: center;
                     spacing: 4px;
 
@@ -636,6 +725,7 @@ export component JadawelViewer inherits Rectangle {
                     font-size: 11px;
                     color: JadawelTheme.muted;
                     vertical-alignment: center;
+                    overflow: elide;
                 }
             }
         }
@@ -645,19 +735,21 @@ export component JadawelViewer inherits Rectangle {
     //
     // The dialog is modal for the keyboard too: it takes focus when it opens, keeps Tab
     // inside (Close is its only control), closes on Escape, and gives focus back to
-    // where it came from when it closes (see `changed show-about` above).
+    // the control it came from however it is closed (see `close-about` above).
     if root.show-about: Rectangle {
         width: 100%;
         height: 100%;
         background: #00000066;
 
         init => {
+            // Remember who had the focus before taking it.
+            root.about-return-focus = root.focused-control;
             about-close.focus();
-            root.about-dialog-has-focus = true;
+            root.about-dialog-has-focus = about-close.has-focus;
         }
 
         TouchArea {
-            clicked => { root.show-about = false; }
+            clicked => { root.close-about(); }
         }
 
         about-keys := FocusScope {
@@ -670,7 +762,7 @@ export component JadawelViewer inherits Rectangle {
             focus-on-tab-navigation: false;
             capture-key-pressed(ev) => {
                 if (ev.text == Key.Escape) {
-                    root.show-about = false;
+                    root.close-about();
                     return accept;
                 }
                 if (ev.text == Key.Tab || ev.text == Key.Backtab) {
@@ -736,7 +828,10 @@ export component JadawelViewer inherits Rectangle {
                     about-close := ToolBtn {
                         label: root.ui-rtl ? "إغلاق" : "Close";
                         accent-style: true;
-                        clicked => { root.show-about = false; }
+                        clicked => { root.close-about(); }
+                        changed has-focus => {
+                            root.about-dialog-has-focus = self.has-focus;
+                        }
                     }
                 }
             }

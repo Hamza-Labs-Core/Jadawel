@@ -1,4 +1,4 @@
-//! Review round 4: the viewer driven through a real event loop.
+//! Review rounds 4 and 5: the viewer driven through a real event loop.
 //!
 //! The other UI tests use the headless backend without an event loop and refresh the
 //! window by hand, which skips the path results really take: worker thread ->
@@ -15,7 +15,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use slint::platform::{Key, WindowEvent};
+use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize, SharedString};
 
 use jadawel_core::model::{Cell, CellValue, Sheet, SourceFormat, Workbook};
@@ -91,6 +91,57 @@ fn open_sized(wb: Workbook, width: f32, height: f32) -> (JadawelController, Jada
     (ctrl, win)
 }
 
+/// Pumps the event loop until the frame on screen is the newest one that was requested.
+/// The assertions that follow are then about that frame, not about whichever frame
+/// happened to arrive first.
+fn wait_for_latest_frame(ctrl: &JadawelController) {
+    pump_until("the newest frame on screen", || {
+        ctrl.applied_frame_generation() == ctrl.latest_frame_generation()
+    });
+}
+
+/// A left click at `(x, y)` in window coordinates.
+fn click(win: &JadawelWindow, x: f32, y: f32) {
+    let position = LogicalPosition::new(x, y);
+    win.window()
+        .dispatch_event(WindowEvent::PointerMoved { position });
+    win.window().dispatch_event(WindowEvent::PointerPressed {
+        position,
+        button: PointerEventButton::Left,
+    });
+    win.window().dispatch_event(WindowEvent::PointerReleased {
+        position,
+        button: PointerEventButton::Left,
+    });
+}
+
+// Values of the window's `focused-control` property.
+const NO_CONTROL: i32 = 0;
+const FIND: i32 = 1;
+const GRID: i32 = 2;
+const PREVIOUS_MATCH: i32 = 3;
+const NEXT_MATCH: i32 = 4;
+const COPY: i32 = 5;
+const ZOOM_OUT: i32 = 6;
+const ZOOM_RESET: i32 = 7;
+const ZOOM_IN: i32 = 8;
+const THEME: i32 = 9;
+const DIRECTION: i32 = 10;
+const ABOUT: i32 = 11;
+
+/// The toolbar's focus stops after Find, in Tab order.
+const TOOLBAR_AFTER_FIND: [i32; 9] = [
+    PREVIOUS_MATCH,
+    NEXT_MATCH,
+    COPY,
+    ZOOM_OUT,
+    ZOOM_RESET,
+    ZOOM_IN,
+    THEME,
+    DIRECTION,
+    ABOUT,
+];
+
 fn status(win: &JadawelWindow) -> String {
     win.get_find_status().to_string()
 }
@@ -150,9 +201,13 @@ fn viewer_through_a_real_event_loop() {
     find_keeps_keyboard_focus_and_shift_enter_goes_back();
     match_cap_is_reached_through_the_worker();
     a_queued_frame_never_lands_on_a_newer_request();
+    a_queued_frame_never_lands_on_a_synchronous_one();
     truncated_frames_show_a_notice();
     selection_statistics_are_not_recomputed_on_repaint();
-    toolbar_and_about_dialog_work_from_the_keyboard();
+    for rtl in [false, true] {
+        toolbar_and_about_dialog_work_from_the_keyboard(rtl);
+        the_toolbar_mirrors_as_a_whole_and_keeps_its_controls_in_view(rtl);
+    }
 }
 
 /// Test 17: partial results, and replacing the query mid-scan.
@@ -280,8 +335,11 @@ fn find_keeps_keyboard_focus_and_shift_enter_goes_back() {
     assert!(ctrl.wait_for_find(PATIENCE));
     pump_until("results", || status(&win) == "1 / 3");
     assert_eq!(win.get_active_cell_ref().as_str(), "B1");
-    // Results arrived, the selection jumped, frames were painted: focus stays in Find.
-    pump_until("the frame for the results", || ctrl.frames_posted() > 0);
+    // Results arrived, the selection jumped, and the frame that shows them is the one
+    // on screen: focus stays in Find.
+    wait_for_latest_frame(&ctrl);
+    assert!(ctrl.frames_posted() > 0, "the results were painted by the worker");
+    assert_eq!(ctrl.applied_frame_generation(), ctrl.latest_frame_generation());
     assert!(win.get_find_has_focus(), "typing must be able to continue");
     assert!(!win.get_grid_has_focus());
 
@@ -369,7 +427,9 @@ fn truncated_frames_show_a_notice() {
     sheet.set_cell(0, 0, number_cell(1.0));
     sheet.set_cell(3_000, 3_000, number_cell(2.0));
     let (ctrl, win) = open_sized(workbook(vec![sheet]), 800.0, 500.0);
-    pump_until("the first frame", || ctrl.frames_posted() > 0 || !win.get_frame_truncated());
+    // Each check below first waits for the frame of the state it is about: the flag is
+    // read from the frame that is on screen, not from one that was still on its way.
+    wait_for_latest_frame(&ctrl);
     assert!(
         !win.get_frame_truncated(),
         "an 800 x 500 window of 3 px cells is below the frame budget"
@@ -378,15 +438,75 @@ fn truncated_frames_show_a_notice() {
     // About 520 x 390 cells of 3 px: far more than one frame lays out.
     win.window().set_size(LogicalSize::new(1_700.0, 1_300.0));
     pump();
+    let before_resize = ctrl.latest_frame_generation();
     win.invoke_viewport_resized(1_600.0, 1_200.0);
-    pump_until("the truncation notice", || win.get_frame_truncated());
+    let large_frame = ctrl.latest_frame_generation();
+    assert!(large_frame > before_resize, "the resize asked for a new frame");
+    wait_for_latest_frame(&ctrl);
+    assert!(ctrl.applied_frame_generation() >= large_frame);
+    assert!(
+        win.get_frame_truncated(),
+        "the frame of the large viewport is on screen and it is cut short"
+    );
 
     // Zooming in brings the frame back under the budget and the notice goes away.
     for _ in 0..12 {
         win.invoke_zoom_in();
     }
     assert_eq!(win.get_zoom_label().as_str(), "250%");
-    pump_until("the notice to clear", || !win.get_frame_truncated());
+    let zoomed_frame = ctrl.latest_frame_generation();
+    assert!(zoomed_frame > large_frame);
+    wait_for_latest_frame(&ctrl);
+    assert!(ctrl.applied_frame_generation() >= zoomed_frame);
+    assert!(
+        !win.get_frame_truncated(),
+        "the zoomed frame is on screen and it is complete"
+    );
+}
+
+/// Round 5, item 1: a frame painted synchronously is newer than every frame requested
+/// before it, so one of those that was already queued for the UI thread must be dropped.
+fn a_queued_frame_never_lands_on_a_synchronous_one() {
+    let mut first = Sheet::new("First");
+    first.set_cell(0, 0, text_cell("first sheet"));
+    let mut second = Sheet::new("Second");
+    second.set_cell(0, 0, text_cell("second sheet"));
+    let (ctrl, win) = open(workbook(vec![first, second]));
+    wait_for_latest_frame(&ctrl);
+    let posted = ctrl.frames_posted();
+    let stale = ctrl.stale_frames_discarded();
+
+    // An asynchronous frame of the first sheet is rasterized and queued for the UI
+    // thread. The event loop is not running, so it is not delivered yet.
+    ctrl.request_render(&win);
+    wait_without_pumping("a frame of the first sheet to be queued", || {
+        ctrl.frames_posted() > posted
+    });
+    let queued_generation = ctrl.latest_frame_generation();
+    assert!(ctrl.applied_frame_generation() < queued_generation, "it is still queued");
+
+    // The host now paints the second sheet synchronously.
+    ctrl.state().lock().unwrap().select_sheet(1);
+    ctrl.sync_to_window(&win);
+    let sync_generation = ctrl.applied_frame_generation();
+    assert!(sync_generation > queued_generation, "the synchronous frame is newer");
+    assert_eq!(ctrl.latest_frame_generation(), sync_generation);
+    let shown = win.get_grid_image();
+    assert!(shown.size().width > 0);
+
+    // Deliver the queued frame: it must be refused, and the synchronous one stays.
+    pump();
+    assert_eq!(
+        ctrl.stale_frames_discarded(),
+        stale + 1,
+        "the queued frame of the first sheet was not discarded"
+    );
+    assert_eq!(ctrl.applied_frame_generation(), sync_generation);
+    assert!(
+        win.get_grid_image() == shown,
+        "an older queued frame was painted over the synchronous one"
+    );
+    assert_eq!(ctrl.state().lock().unwrap().active_sheet, 1);
 }
 
 /// Item 6: repaints that do not change the selection do not walk the selected cells.
@@ -446,66 +566,222 @@ fn selection_statistics_are_not_recomputed_on_repaint() {
     pump();
 }
 
-/// Item 8: toolbar buttons and the About dialog from the keyboard.
-fn toolbar_and_about_dialog_work_from_the_keyboard() {
+/// Round 4 item 8 and round 5 items 2 and 11: the toolbar and the About dialog from the
+/// keyboard. About is reached by Tab, focus is asserted after every key, and closing
+/// the dialog gives the focus back to the control that had it, however it was opened
+/// and however it is closed. Run once per UI direction.
+fn toolbar_and_about_dialog_work_from_the_keyboard(rtl: bool) {
     let mut sheet = Sheet::new("S");
     sheet.set_cell(0, 0, text_cell("x"));
     let (_ctrl, win) = open(workbook(vec![sheet]));
-    assert!(!win.get_ui_rtl());
+    if rtl {
+        win.invoke_toggle_ui_rtl();
+        pump();
+    }
+    assert_eq!(win.get_ui_rtl(), rtl);
     settle_items(&win);
+    let focus = |win: &JadawelWindow| win.get_focused_control();
 
-    // The About button takes focus and Enter activates it.
-    win.invoke_focus_about_button();
+    // Tab walks the toolbar from Find to About, in reading order in both directions.
+    win.invoke_focus_find();
+    assert_eq!(focus(&win), FIND);
+    for expected in TOOLBAR_AFTER_FIND {
+        press(&win, Key::Tab);
+        assert_eq!(focus(&win), expected, "Tab order (rtl: {rtl})");
+    }
+    // Shift+Tab goes back, Tab forward again.
+    press_with_shift(&win, Key::Tab);
+    assert_eq!(focus(&win), DIRECTION);
+    press(&win, Key::Backtab);
+    assert_eq!(focus(&win), THEME);
+    press(&win, Key::Tab);
+    assert_eq!(focus(&win), DIRECTION);
+    press(&win, Key::Tab);
+    assert_eq!(focus(&win), ABOUT);
     assert!(win.get_about_button_has_focus());
     assert!(!win.get_show_about());
+
+    // Enter on the About button opens the dialog, and the dialog takes the focus.
     press(&win, Key::Return);
     assert!(win.get_show_about(), "Enter on the focused About button opens the dialog");
-
-    // The dialog takes the focus as soon as it exists.
     settle_items(&win);
-    assert!(win.get_about_dialog_has_focus());
-    assert!(!win.get_about_button_has_focus(), "focus moved into the dialog");
+    assert!(win.get_about_dialog_has_focus(), "the Close button has the focus");
+    assert_eq!(focus(&win), NO_CONTROL, "focus left the toolbar for the dialog");
 
-    // Tab and Shift+Tab stay inside (Close is the only control).
+    // Tab, Shift+Tab and Backtab stay inside (Close is the only control).
     press(&win, Key::Tab);
+    pump();
+    assert!(win.get_about_dialog_has_focus());
+    assert_eq!(focus(&win), NO_CONTROL);
     press_with_shift(&win, Key::Tab);
+    pump();
+    assert!(win.get_about_dialog_has_focus());
+    assert_eq!(focus(&win), NO_CONTROL);
     press(&win, Key::Backtab);
+    pump();
+    assert!(win.get_about_dialog_has_focus());
+    assert_eq!(focus(&win), NO_CONTROL);
     assert!(win.get_show_about());
-    assert!(!win.get_about_button_has_focus());
-    assert!(!win.get_find_has_focus());
-    assert!(!win.get_grid_has_focus());
 
-    // Escape closes it and focus returns to the button it was opened from.
+    // Escape closes it and the focus is back on the button it was opened from.
     press(&win, Key::Escape);
     assert!(!win.get_show_about(), "Escape closes the dialog");
+    assert_eq!(focus(&win), ABOUT, "focus returns to the About button at once");
     pump();
     assert!(!win.get_about_dialog_has_focus());
-    assert!(
-        win.get_about_button_has_focus(),
-        "focus goes back to where the dialog was opened from"
-    );
+    assert_eq!(focus(&win), ABOUT);
     settle_items(&win);
 
-    // Space activates a focused button too; Enter on Close closes the dialog again.
+    // Space opens it too; Enter on the focused Close button closes it.
     press(&win, " ");
     assert!(win.get_show_about(), "Space on the focused About button opens the dialog");
     settle_items(&win);
     assert!(win.get_about_dialog_has_focus());
+    assert_eq!(focus(&win), NO_CONTROL);
     press(&win, Key::Return);
     assert!(!win.get_show_about(), "Enter on the focused Close button closes it");
+    assert_eq!(focus(&win), ABOUT);
     pump();
-    assert!(win.get_about_button_has_focus());
+    assert_eq!(focus(&win), ABOUT);
     settle_items(&win);
 
-    // Opened from elsewhere (the grid had the focus): Escape gives the focus back there.
-    win.invoke_focus_grid();
-    assert!(win.get_grid_has_focus());
+    // Opened while Find has the focus; closed by clicking outside the dialog. The focus
+    // used to go to the grid: it must go back to Find.
+    win.invoke_focus_find();
+    assert_eq!(focus(&win), FIND);
     win.set_show_about(true);
     settle_items(&win);
     assert!(win.get_about_dialog_has_focus());
-    assert!(!win.get_grid_has_focus());
+    assert_eq!(focus(&win), NO_CONTROL);
+    click(&win, 6.0, 6.0);
+    assert!(!win.get_show_about(), "a click on the backdrop closes the dialog");
+    assert_eq!(focus(&win), FIND, "focus returns to Find, not to the grid");
+    pump();
+    assert_eq!(focus(&win), FIND);
+    assert!(win.get_find_has_focus());
+    settle_items(&win);
+
+    // Opened while the grid has the focus; closed by the host through the property.
+    win.invoke_focus_grid();
+    assert_eq!(focus(&win), GRID);
+    win.set_show_about(true);
+    settle_items(&win);
+    assert!(win.get_about_dialog_has_focus());
+    assert_eq!(focus(&win), NO_CONTROL);
+    win.set_show_about(false);
+    pump();
+    assert!(!win.get_about_dialog_has_focus());
+    assert_eq!(focus(&win), GRID, "focus returns to the grid");
+    settle_items(&win);
+
+    // Opened while another toolbar button has the focus; closed with `close-about`.
+    win.invoke_focus_find();
+    for _ in 0..3 {
+        press(&win, Key::Tab);
+    }
+    assert_eq!(focus(&win), COPY);
+    win.set_show_about(true);
+    settle_items(&win);
+    assert!(win.get_about_dialog_has_focus());
+    assert_eq!(focus(&win), NO_CONTROL);
+    win.invoke_close_about();
+    assert!(!win.get_show_about());
+    assert_eq!(focus(&win), COPY, "focus returns to the button it came from");
+    pump();
+    assert_eq!(focus(&win), COPY);
+
+    // And Escape after such an opening goes back there as well.
+    win.set_show_about(true);
+    settle_items(&win);
+    assert_eq!(focus(&win), NO_CONTROL);
     press(&win, Key::Escape);
     assert!(!win.get_show_about());
+    assert_eq!(focus(&win), COPY);
     pump();
-    assert!(win.get_grid_has_focus(), "focus returns to the grid");
+    assert_eq!(focus(&win), COPY);
+}
+
+/// Round 5, item 3: the toolbar is mirrored as a whole in right-to-left, a long title is
+/// elided instead of pushing Find away, and every control stays in view (and so can be
+/// reached with Tab, which skips what is clipped away). Run once per UI direction.
+fn the_toolbar_mirrors_as_a_whole_and_keeps_its_controls_in_view(rtl: bool) {
+    let title = "A very long workbook title that goes on and on ".repeat(8);
+    let mut wb = Workbook::new(title.as_str(), SourceFormat::Xlsx);
+    let mut sheet = Sheet::new("S");
+    sheet.set_cell(0, 0, text_cell("x"));
+    wb.sheets.push(sheet);
+    let width = 1_000.0f32;
+    let (_ctrl, win) = open_sized(wb, width, 600.0);
+    if rtl {
+        win.invoke_toggle_ui_rtl();
+        pump();
+    }
+    assert_eq!(win.get_ui_rtl(), rtl);
+    settle_items(&win);
+    let focus = |win: &JadawelWindow| win.get_focused_control();
+    // `(left edge, right edge)` in window coordinates.
+    let title_span = |win: &JadawelWindow| {
+        let x = win.get_toolbar_title_x();
+        (x, x + win.get_toolbar_title_width())
+    };
+    let find_span = |win: &JadawelWindow| {
+        let x = win.get_toolbar_find_x();
+        (x, x + win.get_toolbar_find_width())
+    };
+    let about_span = |win: &JadawelWindow| {
+        let x = win.get_toolbar_about_x();
+        (x, x + win.get_toolbar_about_width())
+    };
+
+    let (title, find, about) = (title_span(&win), find_span(&win), about_span(&win));
+    // The title is cut short: its text alone is several times the window width.
+    assert!(title.1 - title.0 >= 1.0, "the title is still there: {title:?}");
+    assert!(
+        title.1 - title.0 <= 320.5,
+        "the title is limited and elided, it was {} px wide",
+        title.1 - title.0
+    );
+    assert!(find.1 - find.0 >= 79.5, "Find keeps a usable width: {find:?}");
+    if rtl {
+        // Mirrored as a whole: buttons at the left edge, then Find, title at the right.
+        assert!(about.0 >= 0.0, "About is in view: {about:?}");
+        assert!(about.1 <= find.0, "About {about:?} is left of Find {find:?}");
+        assert!(find.1 <= title.0, "Find {find:?} is left of the title {title:?}");
+        assert!(title.1 <= width, "the title ends inside the window: {title:?}");
+    } else {
+        assert!(title.0 >= 0.0, "the title starts inside the window: {title:?}");
+        assert!(title.1 <= find.0, "the title {title:?} is left of Find {find:?}");
+        assert!(find.1 <= about.0, "Find {find:?} is left of About {about:?}");
+        assert!(about.1 <= width, "About is in view: {about:?}");
+    }
+
+    // Every control can be reached with Tab, which only stops at what is in view; after
+    // About come the grid and then Find again.
+    win.invoke_focus_find();
+    assert_eq!(focus(&win), FIND);
+    for expected in TOOLBAR_AFTER_FIND {
+        press(&win, Key::Tab);
+        assert_eq!(focus(&win), expected, "Tab order (rtl: {rtl})");
+    }
+    press(&win, Key::Tab);
+    assert_eq!(focus(&win), GRID);
+    press(&win, Key::Tab);
+    assert_eq!(focus(&win), FIND, "Tab wraps around to Find");
+
+    // Much narrower than the toolbar needs: the end of the row is clipped, but the long
+    // title still cannot push Find out of view, and Tab still reaches it.
+    let narrow = 480.0f32;
+    win.window().set_size(LogicalSize::new(narrow, 600.0));
+    pump();
+    settle_items(&win);
+    let find = find_span(&win);
+    assert!(find.1 - find.0 >= 79.5, "Find keeps its minimum width: {find:?}");
+    assert!(
+        find.0 >= 0.0 && find.1 <= narrow,
+        "Find is fully in view at {narrow} px (rtl: {rtl}): {find:?}"
+    );
+    win.invoke_focus_grid();
+    assert_eq!(focus(&win), GRID);
+    press(&win, Key::Tab);
+    assert_eq!(focus(&win), FIND, "Find is in view, so Tab stops at it");
 }

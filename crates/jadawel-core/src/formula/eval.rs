@@ -892,36 +892,84 @@ impl<'a> EvalCtx<'a> {
                 } else {
                     (cs, cr1, cc1)
                 };
+                // Criteria cells that hold nothing can satisfy the criterion too (`""`,
+                // `"<>x"`), exactly as in COUNTIF.
+                let empty_matches = match self.criteria_matches(&crit, &CellValue::Empty) {
+                    Ok(hit) => hit,
+                    Err(e) => return CellValue::Error(e),
+                };
                 let mut sum = 0.0;
                 let mut count = 0usize;
                 let mut scanned = 0usize;
                 if let (Some(c_sheet), Some(s_sheet)) = (wb.sheets.get(cs), wb.sheets.get(ss)) {
-                    for (&(r, c), cell) in c_sheet.cells.range((cr1, 0)..=(cr2, u32::MAX)) {
-                        if c < cc1 || c > cc2 {
-                            if let Some(err) = self.tick_skip() {
+                    if empty_matches {
+                        // The criteria cells that match are then mostly cells that do
+                        // not exist, so the walk is over the stored cells of the sum
+                        // range instead: only a number stored there can add to the
+                        // result, whatever the size of the criteria range.
+                        let empty = CellValue::Empty;
+                        let sr2 = sr1.saturating_add(cr2.saturating_sub(cr1));
+                        let sc2 = sc1.saturating_add(cc2.saturating_sub(cc1));
+                        for (&(r, c), cell) in s_sheet.cells.range((sr1, 0)..=(sr2, u32::MAX)) {
+                            if c < sc1 || c > sc2 {
+                                if let Some(err) = self.tick_skip() {
+                                    return CellValue::Error(err);
+                                }
+                                continue;
+                            }
+                            if let Some(err) = self.tick() {
                                 return CellValue::Error(err);
                             }
-                            continue;
+                            scanned += 1;
+                            if scanned > self.limits.max_range_elements {
+                                return CellValue::Error(CellError::Limit);
+                            }
+                            let CellValue::Number(n) = cell.value else {
+                                continue;
+                            };
+                            let crit_r = cr1.saturating_add(r - sr1);
+                            let crit_c = cc1.saturating_add(c - sc1);
+                            let crit_value = c_sheet
+                                .get_cell(crit_r, crit_c)
+                                .map(|x| &x.value)
+                                .unwrap_or(&empty);
+                            match self.criteria_matches(&crit, crit_value) {
+                                Ok(true) => {
+                                    sum += n;
+                                    count += 1;
+                                }
+                                Ok(false) => {}
+                                Err(e) => return CellValue::Error(e),
+                            }
                         }
-                        if let Some(err) = self.tick() {
-                            return CellValue::Error(err);
-                        }
-                        scanned += 1;
-                        if scanned > self.limits.max_range_elements {
-                            return CellValue::Error(CellError::Limit);
-                        }
-                        let hit = match self.criteria_matches(&crit, &cell.value) {
-                            Ok(hit) => hit,
-                            Err(e) => return CellValue::Error(e),
-                        };
-                        if hit {
-                            let target_r = sr1.saturating_add(r.saturating_sub(cr1));
-                            let target_c = sc1.saturating_add(c.saturating_sub(cc1));
-                            if let Some(CellValue::Number(n)) =
-                                s_sheet.get_cell(target_r, target_c).map(|x| &x.value)
-                            {
-                                sum += n;
-                                count += 1;
+                    } else {
+                        for (&(r, c), cell) in c_sheet.cells.range((cr1, 0)..=(cr2, u32::MAX)) {
+                            if c < cc1 || c > cc2 {
+                                if let Some(err) = self.tick_skip() {
+                                    return CellValue::Error(err);
+                                }
+                                continue;
+                            }
+                            if let Some(err) = self.tick() {
+                                return CellValue::Error(err);
+                            }
+                            scanned += 1;
+                            if scanned > self.limits.max_range_elements {
+                                return CellValue::Error(CellError::Limit);
+                            }
+                            let hit = match self.criteria_matches(&crit, &cell.value) {
+                                Ok(hit) => hit,
+                                Err(e) => return CellValue::Error(e),
+                            };
+                            if hit {
+                                let target_r = sr1.saturating_add(r.saturating_sub(cr1));
+                                let target_c = sc1.saturating_add(c.saturating_sub(cc1));
+                                if let Some(CellValue::Number(n)) =
+                                    s_sheet.get_cell(target_r, target_c).map(|x| &x.value)
+                                {
+                                    sum += n;
+                                    count += 1;
+                                }
                             }
                         }
                     }
@@ -2080,8 +2128,12 @@ enum PatternToken {
 
 #[derive(Debug, Clone)]
 enum CriteriaTarget {
-    /// `""` or a bare operator such as `"="` / `"<>"`.
-    Blank,
+    /// `""` (`operator == false`) or a bare operator such as `"="` / `"<>"`.
+    ///
+    /// The two differ on a cell that holds an empty string (typically a formula that
+    /// returned `""`): the criterion `""` matches it, while `"="` only matches cells
+    /// that hold nothing, so its opposite `"<>"` counts the empty string as not blank.
+    Blank { operator: bool },
     Number(f64),
     Bool(bool),
     Text {
@@ -2208,6 +2260,7 @@ impl Criteria {
         }
         let trimmed = raw.trim();
         let mut op = CriteriaOp::Eq;
+        let mut explicit_op = false;
         let mut rest = trimmed;
         for (prefix, candidate) in [
             (">=", CriteriaOp::Ge),
@@ -2219,13 +2272,16 @@ impl Criteria {
         ] {
             if let Some(stripped) = trimmed.strip_prefix(prefix) {
                 op = candidate;
+                explicit_op = true;
                 rest = stripped;
                 break;
             }
         }
         let rest_trimmed = rest.trim();
         let target = if rest.is_empty() {
-            CriteriaTarget::Blank
+            CriteriaTarget::Blank {
+                operator: explicit_op,
+            }
         } else if let Some(n) = rest_trimmed.parse::<f64>().ok().filter(|n| n.is_finite()) {
             CriteriaTarget::Number(n)
         } else if rest_trimmed.eq_ignore_ascii_case("true") {
@@ -2245,9 +2301,9 @@ impl Criteria {
     /// Equality test. `None` means the wildcard match ran out of its work allowance.
     fn is_equal(&self, val: &CellValue, work: &mut u64, max_work: u64) -> Option<bool> {
         Some(match &self.target {
-            CriteriaTarget::Blank => match val {
+            CriteriaTarget::Blank { operator } => match val {
                 CellValue::Empty => true,
-                CellValue::Text(s) => s.is_empty(),
+                CellValue::Text(s) => !*operator && s.is_empty(),
                 _ => false,
             },
             // `"5"` matches both the number 5 and the text "5".
