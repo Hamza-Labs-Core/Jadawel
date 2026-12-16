@@ -108,6 +108,7 @@ pub fn parse_ods_from_zip(
     };
 
     let mut total_cells: usize = 0;
+    let mut styled_cells: usize = 0;
     let mut repeat_work: usize = 0;
     let date_1904 = wb.date_1904;
 
@@ -190,6 +191,7 @@ pub fn parse_ods_from_zip(
                         date_1904,
                         &mut seen_merges,
                         &mut total_cells,
+                        &mut styled_cells,
                         &mut total_bytes,
                         &mut repeat_work,
                         limits,
@@ -209,6 +211,7 @@ pub fn parse_ods_from_zip(
                             date_1904,
                             &mut seen_merges,
                             &mut total_cells,
+                            &mut styled_cells,
                             &mut total_bytes,
                             &mut repeat_work,
                             limits,
@@ -260,8 +263,17 @@ fn account_bytes(total_bytes: &mut usize, add: usize, limits: &SecurityLimits) -
 
 /// Most rows a run of repeated rows that carries only formatting (no values) expands to.
 const STYLED_ROW_REPEAT_CAP: u32 = 1024;
-/// Most columns one repeated, formatted-but-empty cell expands to.
-const STYLED_CELL_REPEAT_CAP: u32 = 32;
+/// Most columns one repeated, formatted-but-empty cell expands to. Wide enough for the
+/// fills people really make (`A:AZ` is 52 columns, `A:IV` is 256).
+const STYLED_CELL_REPEAT_CAP: u32 = 256;
+
+/// Formatted-but-empty cells are counted apart from cells that hold data, against half
+/// of `max_materialized_cells`. Running out of that allowance drops formatting (and sets
+/// [`Sheet::formatting_truncated`]); it never fails the file and never uses up room that
+/// data needs.
+fn styled_cell_budget(limits: &SecurityLimits) -> usize {
+    limits.max_materialized_cells / 2
+}
 
 #[allow(clippy::too_many_arguments)]
 fn parse_ods_row(
@@ -273,6 +285,7 @@ fn parse_ods_row(
     date_1904: bool,
     seen_merges: &mut HashSet<MergedRange>,
     total_cells: &mut usize,
+    styled_cells: &mut usize,
     total_bytes: &mut usize,
     repeat_work: &mut usize,
     limits: &SecurityLimits,
@@ -424,7 +437,8 @@ fn parse_ods_row(
     // A formatting-only run (LibreOffice writes one for every "format the whole column")
     // is expanded for a bounded number of rows and must never make the file fail to
     // open: when a budget would be exceeded the run is cut short and the sheet is
-    // flagged as truncated instead.
+    // flagged `formatting_truncated`. That is not the data-loss flag (`truncated`): no
+    // value is missing, so the viewer must not warn that the sheet is incomplete.
     let mut repeat_rows_to_expand = repeat_rows;
     if styled_only {
         if hidden {
@@ -447,15 +461,14 @@ fn parse_ods_row(
             })
             .sum::<usize>()
             .max(1);
-        // Formatting may use at most half of the cell budget, so real data that follows
-        // still fits.
-        let cells_room = (limits.max_materialized_cells / 2).saturating_sub(*total_cells);
+        // Formatting has its own allowance, so real data that follows still fits.
+        let cells_room = styled_cell_budget(limits).saturating_sub(*styled_cells);
         let work_room = limits.max_ods_repeat_work.saturating_sub(*repeat_work);
         let fit = (cells_room / per_row_cells)
             .min(work_room / node_count.max(1))
             .min(STYLED_ROW_REPEAT_CAP as usize) as u32;
         if fit < repeat_rows {
-            sheet.truncated = true;
+            sheet.formatting_truncated = true;
             repeat_rows_to_expand = fit;
         }
     }
@@ -491,7 +504,11 @@ fn parse_ods_row(
         .saturating_add(1);
     let effective_repeats = repeat_rows_to_expand.min(remaining_rows);
     if effective_repeats < repeat_rows_to_expand {
-        sheet.truncated = true;
+        if styled_only {
+            sheet.formatting_truncated = true;
+        } else {
+            sheet.truncated = true;
+        }
     }
 
     for r_off in 0..effective_repeats {
@@ -586,9 +603,14 @@ fn parse_ods_row(
                     } else {
                         (*repeat).min(remaining_cols)
                     };
-                    // Formatting dropped by the cap is reported too, not only data.
+                    // Formatting dropped by the cap is reported apart from data: an
+                    // ordinary wide fill must not raise the "sheet is incomplete" banner.
                     if cell_repeats < *repeat {
-                        sheet.truncated = true;
+                        if empty_cell {
+                            sheet.formatting_truncated = true;
+                        } else {
+                            sheet.truncated = true;
+                        }
                     }
 
                     for c_off in 0..cell_repeats {
@@ -598,12 +620,20 @@ fn parse_ods_row(
                             sheet.truncated = true;
                             break;
                         }
-                        *total_cells += 1;
-                        if *total_cells > limits.max_materialized_cells {
-                            return Err(JadawelError::SecurityLimit(format!(
-                                "ODS exceeds materialized cell cap {}",
-                                limits.max_materialized_cells
-                            )));
+                        if empty_cell {
+                            if *styled_cells >= styled_cell_budget(limits) {
+                                sheet.formatting_truncated = true;
+                                break;
+                            }
+                            *styled_cells += 1;
+                        } else {
+                            *total_cells += 1;
+                            if *total_cells > limits.max_materialized_cells {
+                                return Err(JadawelError::SecurityLimit(format!(
+                                    "ODS exceeds materialized cell cap {}",
+                                    limits.max_materialized_cells
+                                )));
+                            }
                         }
                         // Cloning `value`, `formula`, `hyperlink` is O(1) via `Arc`!
                         sheet.set_cell(

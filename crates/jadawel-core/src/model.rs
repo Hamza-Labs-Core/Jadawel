@@ -71,6 +71,7 @@ fn contains_case_insensitive(hay: &str, needle: &[char], max_chars: usize) -> bo
 pub struct FindMatcher {
     needle: Vec<char>,
     memo: HashMap<(usize, usize, usize), bool>,
+    scans: u64,
 }
 
 impl FindMatcher {
@@ -83,7 +84,14 @@ impl FindMatcher {
                 .take(FIND_MAX_NEEDLE_CHARS)
                 .collect(),
             memo: HashMap::new(),
+            scans: 0,
         }
+    }
+
+    /// How many texts this matcher really scanned: memoized answers are not counted.
+    /// A deterministic measure of Find work, for tests and diagnostics.
+    pub fn scans(&self) -> u64 {
+        self.scans
     }
 
     /// `true` when the query was blank, in which case nothing ever matches.
@@ -104,6 +112,7 @@ impl FindMatcher {
         if let Some(&hit) = self.memo.get(&key) {
             return hit;
         }
+        self.scans += 1;
         let hit = compute(&self.needle);
         if self.memo.len() < FIND_MEMO_MAX_ENTRIES {
             self.memo.insert(key, hit);
@@ -747,7 +756,13 @@ pub struct Sheet {
     pub right_to_left: bool,
     pub show_gridlines: bool,
     pub protected: bool,
+    /// Data was left out while loading (a cell, row, column or range cap was reached).
+    /// Viewers show a warning for this.
     pub truncated: bool,
+    /// Only formatting was left out while loading: a run of formatted but empty cells
+    /// was longer than the loader expands. No value is missing, so this is not a reason
+    /// to warn that the sheet is incomplete.
+    pub formatting_truncated: bool,
     pub tab_color: Option<Color>,
     pub cells: BTreeMap<(u32, u32), Cell>,
     pub merged_cells: Vec<MergedRange>,
@@ -774,6 +789,7 @@ impl Sheet {
             show_gridlines: true,
             protected: false,
             truncated: false,
+            formatting_truncated: false,
             tab_color: None,
             cells: BTreeMap::new(),
             merged_cells: Vec::new(),

@@ -296,18 +296,27 @@ fn find_callbacks_return_immediately_and_scan_on_the_worker_thread() {
     let win = JadawelWindow::new().expect("create JadawelWindow");
     ctrl.bind_window(&win);
 
-    let started = std::time::Instant::now();
+    // Hold the worker before its first batch: whatever the callbacks do, they do it
+    // without a single cell having been scanned anywhere.
+    ctrl.set_find_batch_allowance(Some(0));
     win.invoke_find_changed("needle".into());
     win.invoke_find_next();
     win.invoke_find_next();
     win.invoke_find_prev();
-    let on_ui_thread = started.elapsed();
-    assert!(
-        on_ui_thread < std::time::Duration::from_secs(2),
-        "find callbacks blocked the calling thread for {on_ui_thread:?}"
-    );
+    {
+        let st = ctrl.state().lock().unwrap();
+        assert_eq!(
+            st.find_sync_batches, 0,
+            "the find callbacks scanned cells on the calling thread"
+        );
+        assert!(!st.find_complete, "the search is queued for the worker");
+        assert!(st.viewport.find_matches.is_empty());
+    }
+    assert_eq!(ctrl.find_batches_run(), 0, "the callbacks returned before any scan");
+    ctrl.set_find_batch_allowance(None);
 
     settle_find(&ctrl, &win);
+    assert_eq!(ctrl.state().lock().unwrap().find_sync_batches, 0);
     let scan_thread = ctrl.find_scan_thread().expect("a scan ran");
     assert_ne!(
         scan_thread,
@@ -329,4 +338,172 @@ fn find_callbacks_return_immediately_and_scan_on_the_worker_thread() {
     settle_find(&ctrl, &win);
     assert_eq!(win.get_find_status().as_str(), "");
     assert!(ctrl.state().lock().unwrap().viewport.find_matches.is_empty());
+}
+
+/// Review round 4, item 11: searches started from several threads at once. Whatever the
+/// interleaving, the search that ends up running is the newest one; it used to be
+/// possible for an older caller to replace the newest job, leaving the last query
+/// without any scan.
+#[test]
+fn racing_searches_always_finish_the_newest_one() {
+    let mut sheet = Sheet::new("Race");
+    for r in 0..6_000u32 {
+        sheet.set_cell(r, 0, Cell {
+            value: CellValue::Text(format!("q{} row", r % 8).into()),
+            ..Default::default()
+        });
+    }
+    let mut wb = Workbook::new("example.test", SourceFormat::Xlsx);
+    wb.sheets.push(sheet);
+    let ctrl = JadawelController::with_clipboard(wb, Arc::new(MemoryClipboard::new()));
+
+    for round in 0..40 {
+        let threads: Vec<_> = (0..8u32)
+            .map(|t| {
+                let ctrl = ctrl.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..5 {
+                        ctrl.find(&format!("q{t} "), None);
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().expect("search thread");
+        }
+        assert!(
+            ctrl.wait_for_find(std::time::Duration::from_secs(120)),
+            "round {round}: find did not settle"
+        );
+        let st = ctrl.state().lock().unwrap();
+        assert!(
+            st.find_complete,
+            "round {round}: the newest search ('{}') was dropped and never ran",
+            st.find_query
+        );
+        // 750 cells hold each of the eight texts, and the matches are the ones of the
+        // query that is current now.
+        let wanted: u32 = st.find_query[1..2].parse().expect("query digit");
+        assert_eq!(st.viewport.find_matches.len(), 750, "round {round}");
+        assert!(
+            st.viewport.find_matches.iter().all(|&(r, c)| c == 0 && r % 8 == wanted),
+            "round {round}: matches belong to another query than '{}'",
+            st.find_query
+        );
+        assert_eq!(st.find_sync_batches, 0);
+    }
+}
+
+/// Review round 4, item 12: when the find worker thread cannot be started, a search must
+/// still finish (scanned in bounded batches by the caller) instead of staying "in
+/// progress" forever.
+#[test]
+fn find_without_a_worker_thread_scans_synchronously_and_completes() {
+    let mut sheet = Sheet::new("NoThread");
+    for r in 0..5_000u32 {
+        sheet.set_cell(r, 0, Cell {
+            value: CellValue::Text(if r % 1_000 == 999 { "needle".into() } else { "hay".into() }),
+            ..Default::default()
+        });
+    }
+    let mut wb = Workbook::new("example.test", SourceFormat::Xlsx);
+    wb.sheets.push(sheet);
+    let ctrl = JadawelController::without_find_thread(wb, Arc::new(MemoryClipboard::new()));
+
+    ctrl.find("needle", None);
+    assert!(ctrl.wait_for_find(std::time::Duration::from_secs(1)), "nothing is pending");
+    assert!(ctrl.find_scan_thread().is_none(), "there is no worker thread");
+    {
+        let st = ctrl.state().lock().unwrap();
+        assert!(st.find_complete, "the search must not stay in progress");
+        assert!(!st.find_capped);
+        assert_eq!(
+            st.viewport.find_matches,
+            vec![(999, 0), (1_999, 0), (2_999, 0), (3_999, 0), (4_999, 0)]
+        );
+        assert!(st.find_sync_batches >= 3, "5,000 cells take three 2,000-cell batches");
+    }
+
+    // An empty query and a cancelled search both read as complete as well.
+    ctrl.find("", None);
+    assert!(ctrl.state().lock().unwrap().find_complete);
+    ctrl.find("hay", None);
+    ctrl.cancel_find();
+    assert!(ctrl.state().lock().unwrap().find_complete);
+}
+
+/// Review round 4, item 13: the documented `ViewerState` behaviour when it is driven
+/// without a controller, and `cancel_find`.
+#[test]
+fn viewer_state_find_primitives_without_a_controller() {
+    let mut first = Sheet::new("One");
+    let mut second = Sheet::new("Two");
+    for r in 0..3u32 {
+        first.set_cell(r, 0, Cell {
+            value: CellValue::Text("needle".into()),
+            ..Default::default()
+        });
+        second.set_cell(r, 1, Cell {
+            value: CellValue::Text("needle".into()),
+            ..Default::default()
+        });
+    }
+    let mut wb = Workbook::new("example.test", SourceFormat::Xlsx);
+    wb.sheets.push(first);
+    wb.sheets.push(second);
+    let mut st = jadawel_slint::ViewerState::with_clipboard(wb, Arc::new(MemoryClipboard::new()));
+
+    st.set_find_query("needle".to_string());
+    assert!(st.find_complete);
+    assert_eq!(st.viewport.find_matches.len(), 3);
+
+    // Switching sheets clears the results and scans nothing by itself (documented): the
+    // caller continues the scan.
+    st.select_sheet(1);
+    assert!(st.viewport.find_matches.is_empty());
+    assert!(!st.find_complete);
+    while st.continue_find_batch() {}
+    assert!(st.find_complete);
+    assert_eq!(st.viewport.find_matches, vec![(0, 1), (1, 1), (2, 1)]);
+
+    // cancel_find keeps what was found, reads as complete, and refuses late batches.
+    let generation = st.begin_find("needle".to_string());
+    assert!(!st.find_complete);
+    assert!(st.apply_find_batch(generation, vec![(0, 1)], Some((0, 1))));
+    let cancelled = st.cancel_find();
+    assert_ne!(cancelled, generation);
+    assert!(st.find_complete);
+    assert_eq!(st.viewport.find_matches, vec![(0, 1)]);
+    assert!(!st.apply_find_batch(generation, vec![(1, 1)], None));
+    assert_eq!(st.viewport.find_matches, vec![(0, 1)]);
+}
+
+/// Review round 4, item 8: toolbar buttons are real buttons for assistive technology and
+/// the keyboard (the behaviour itself is exercised in `event_loop_tests.rs`).
+#[test]
+fn toolbar_buttons_are_declared_focusable_and_accessible() {
+    let ui_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+    let source = std::fs::read_to_string(ui_dir.join("viewer.slint")).expect("viewer.slint");
+    let start = source.find("component ToolBtn").expect("ToolBtn component");
+    let end = source[start..]
+        .find("export component JadawelViewer")
+        .expect("viewer component after ToolBtn")
+        + start;
+    let tool_btn = &source[start..end];
+    for needed in [
+        "accessible-role: button;",
+        "accessible-label:",
+        "accessible-action-default =>",
+        "forward-focus: fs;",
+        "FocusScope",
+        "Key.Return",
+    ] {
+        assert!(tool_btn.contains(needed), "ToolBtn must declare `{needed}`");
+    }
+    // Symbol-only buttons carry a spoken name.
+    for name in ["Previous match", "Next match", "Zoom out", "Zoom in", "Reset zoom"] {
+        assert!(source.contains(name), "missing accessible name `{name}`");
+    }
+    // The truncation notice is part of the viewer.
+    assert!(source.contains("if root.frame-truncated"));
 }

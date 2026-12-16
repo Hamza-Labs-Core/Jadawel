@@ -17,7 +17,14 @@ use crate::model::{
 use crate::security::{parse_xml_safe, resolve_ooxml_target, SafeZip, SecurityLimits};
 
 /// Most cells a single `<hyperlink ref="A1:Z99">` range is applied to.
-const MAX_HYPERLINK_RANGE_CELLS: usize = 4096;
+pub const MAX_HYPERLINK_RANGE_CELLS: usize = 4096;
+
+/// Most cell visits hyperlink ranges get across the whole workbook. Every cell a range
+/// touches counts, including cells an earlier range already linked, so a file with a
+/// hundred thousand overlapping ranges cannot buy hundreds of millions of visits. Once
+/// the budget is spent the remaining ranges are not applied and the sheet is marked
+/// truncated.
+pub const MAX_HYPERLINK_CELL_VISITS: usize = 1_000_000;
 
 #[derive(Debug, Clone)]
 struct RelEntry {
@@ -162,6 +169,7 @@ pub fn parse_xlsx_from_zip(
 
     // 6. Parse each worksheet.
     let mut total_cells: usize = 0;
+    let mut link_visits: usize = 0;
     let date_1904 = wb.date_1904;
     let theme_colors = wb.theme_colors.clone();
     let indexed_colors = wb.indexed_colors.clone();
@@ -185,6 +193,7 @@ pub fn parse_xlsx_from_zip(
             &indexed_colors,
             date_1904,
             &mut total_cells,
+            &mut link_visits,
             &mut total_bytes,
             limits,
         )?;
@@ -758,6 +767,7 @@ fn parse_worksheet(
     indexed_colors: &[Color],
     date_1904: bool,
     total_cells: &mut usize,
+    link_visits: &mut usize,
     total_bytes: &mut usize,
     limits: &SecurityLimits,
 ) -> Result<Sheet> {
@@ -1039,6 +1049,13 @@ fn parse_worksheet(
                                     sheet.truncated = true;
                                     break 'link_cells;
                                 }
+                                // Overwrites are charged too: the budget is on visits,
+                                // not on cells created, and it spans every sheet.
+                                if *link_visits >= MAX_HYPERLINK_CELL_VISITS {
+                                    sheet.truncated = true;
+                                    break 'link_cells;
+                                }
+                                *link_visits += 1;
                                 if let Some(cell) = sheet.get_cell_mut(lr, lc) {
                                     cell.hyperlink = Some(link.clone());
                                     continue;

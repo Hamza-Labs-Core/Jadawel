@@ -15,7 +15,7 @@ use crate::model::{
     HorizontalAlign, MergedRange, RichTextRun, Sheet, VerticalAlign, Workbook,
     MAX_CELL_TEXT_CHARS, MIN_CELL_SIZE_PX,
 };
-use crate::text::{is_rtl_char, is_rtl_text, TextMeasurer, TextStyleSpec};
+use crate::text::{is_rtl_text, is_strong_rtl_char, TextMeasurer, TextStyleSpec};
 
 /// Most visible cells one frame lays out across all four freeze-pane quadrants.
 ///
@@ -24,15 +24,16 @@ use crate::text::{is_rtl_char, is_rtl_text, TextMeasurer, TextStyleSpec};
 /// and columns would otherwise put hundreds of thousands of cells into every frame.
 pub const MAX_FRAME_CELLS: usize = 80_000;
 
-/// Rows per band in the large-merge index.
-const MERGE_ROW_BAND: u32 = 32;
-/// A large merge spanning more bands than this is kept in the short "tall" list instead.
-const MERGE_MAX_BANDS_PER_RANGE: u32 = 512;
-/// Most large merges indexed in one row band (valid sheets cannot overlap merges, so
-/// only overlapping, hostile input gets anywhere near this).
-const MERGE_MAX_PER_BAND: usize = 1_024;
-/// Most "tall" large merges kept.
-const MERGE_MAX_TALL: usize = 1_024;
+/// A merged range of at most this many cells is listed cell by cell in a hash map.
+const MERGE_DIRECT_MAX_AREA: u64 = 2_048;
+/// Most cells the cell-by-cell merge map holds; further ranges go to the tile index.
+const MERGE_DIRECT_MAX_CELLS: usize = 250_000;
+/// Most merged ranges listed in one tile of the tile index. Ranges of a valid sheet do
+/// not overlap, and at most 16 non-overlapping ranges of one size class can touch a
+/// tile, so only overlapping (invalid) input reaches this.
+pub const MERGE_MAX_PER_TILE: usize = 32;
+/// Most size classes (height class x width class) the tile index keeps.
+pub const MERGE_MAX_SIZE_CLASSES: usize = 64;
 
 /// Logical 2D rectangle in viewport coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -232,7 +233,11 @@ pub enum DisplayCommand {
 }
 
 /// Visible display list produced for a single frame.
+///
+/// Marked `#[non_exhaustive]`: it is produced by [`GridLayout::build_display_list`] and
+/// read by renderers; fields may be added.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct DisplayList {
     pub viewport_width: f32,
     pub viewport_height: f32,
@@ -382,87 +387,130 @@ impl SparseAxis {
     }
 }
 
-/// Fast spatial index for merged ranges so per-cell lookup stays cheap even with
-/// tens of thousands of merges.
+/// Spatial index for merged ranges. A lookup costs the same few steps whether the sheet
+/// has ten merges or a million, and memory is linear in the number of ranges.
+///
+/// Small ranges are listed cell by cell. Every other range goes into a tile index:
+/// the range is filed under its size class `(i, j)`, the smallest powers of two with
+/// `height <= 2^i` and `width <= 2^j`, in each tile of the `2^i x 2^j` grid it touches.
+/// Because a range is never larger than a tile of its class it touches at most four
+/// tiles, and a cell lies in exactly one tile per class, so a lookup reads one short
+/// list per class in use.
+///
+/// The ranges of a valid sheet do not overlap. Then at most 16 ranges of one class can
+/// touch a tile (each covers more than a quarter tile inside the tile grown by half its
+/// size on every side), so no valid range is ever left out, however many there are and
+/// however tall or wide they are. Only overlapping ranges can fill a tile past
+/// [`MERGE_MAX_PER_TILE`], or a sheet with more than [`MERGE_MAX_SIZE_CLASSES`]
+/// different classes of large ranges; what does not fit is left out and `truncated` is
+/// set, so the loss is reported instead of silent.
 #[derive(Debug, Clone, Default)]
 struct MergeIndex {
-    /// Direct lookup for small/medium merged cells (area <= 2,048).
+    /// Direct lookup for small merged ranges (area <= [`MERGE_DIRECT_MAX_AREA`]).
     cell_to_merge: HashMap<(u32, u32), MergedRange>,
-    /// Giant merged ranges (deduplicated), addressed by the two indexes below.
-    large_merges: Vec<MergedRange>,
-    /// `row / MERGE_ROW_BAND` -> indices into `large_merges` that touch that band.
-    row_bands: HashMap<u32, Vec<u32>>,
-    /// Indices of large merges too tall to list in every band they cross.
-    tall_merges: Vec<u32>,
+    /// Size classes in use, in order of first appearance.
+    classes: Vec<(u8, u8)>,
+    /// `(i, j, row >> i, col >> j)` -> ranges of class `(i, j)` touching that tile.
+    tiles: HashMap<(u8, u8, u32, u32), Vec<MergedRange>>,
+    /// `true` when at least one range could not be indexed.
+    truncated: bool,
+}
+
+/// Smallest `k` with `len <= 2^k`.
+fn size_class(len: u64) -> u8 {
+    if len <= 1 {
+        0
+    } else {
+        (64 - (len - 1).leading_zeros()) as u8
+    }
 }
 
 impl MergeIndex {
     fn build(merges: &[MergedRange]) -> Self {
-        let mut cell_to_merge = HashMap::new();
-        let mut large_merges: Vec<MergedRange> = Vec::new();
-        let mut row_bands: HashMap<u32, Vec<u32>> = HashMap::new();
-        let mut tall_merges: Vec<u32> = Vec::new();
+        let mut index = Self::default();
         let mut seen: HashSet<MergedRange> = HashSet::new();
 
         for &m in merges {
             if !seen.insert(m) {
                 continue;
             }
-            let rows = m.end_row.saturating_sub(m.start_row).saturating_add(1) as u64;
-            let cols = m.end_col.saturating_sub(m.start_col).saturating_add(1) as u64;
-            if rows.saturating_mul(cols) <= 2_048 && cell_to_merge.len() < 250_000 {
-                for r in m.start_row..=m.end_row {
-                    for c in m.start_col..=m.end_col {
-                        cell_to_merge.entry((r, c)).or_insert(m);
+            let (r1, r2) = (m.start_row.min(m.end_row), m.start_row.max(m.end_row));
+            let (c1, c2) = (m.start_col.min(m.end_col), m.start_col.max(m.end_col));
+            let rows = (r2 - r1) as u64 + 1;
+            let cols = (c2 - c1) as u64 + 1;
+            if rows.saturating_mul(cols) <= MERGE_DIRECT_MAX_AREA
+                && index.cell_to_merge.len() < MERGE_DIRECT_MAX_CELLS
+            {
+                for r in r1..=r2 {
+                    for c in c1..=c2 {
+                        index.cell_to_merge.entry((r, c)).or_insert(m);
                     }
                 }
                 continue;
             }
-            if large_merges.len() >= u32::MAX as usize {
-                break;
+            let class = (size_class(rows), size_class(cols));
+            if !index.classes.contains(&class) {
+                if index.classes.len() >= MERGE_MAX_SIZE_CLASSES {
+                    index.truncated = true;
+                    continue;
+                }
+                index.classes.push(class);
             }
-            let idx = large_merges.len() as u32;
-            let first_band = m.start_row / MERGE_ROW_BAND;
-            let last_band = m.end_row.max(m.start_row) / MERGE_ROW_BAND;
-            if last_band - first_band < MERGE_MAX_BANDS_PER_RANGE {
-                for band in first_band..=last_band {
-                    let list = row_bands.entry(band).or_default();
-                    if list.len() < MERGE_MAX_PER_BAND {
-                        list.push(idx);
+            let (i, j) = class;
+            // A range is at most one tile high and one tile wide, so these loops run
+            // once or twice each.
+            let (tr1, tr2) = ((r1 as u64 >> i) as u32, (r2 as u64 >> i) as u32);
+            let (tc1, tc2) = ((c1 as u64 >> j) as u32, (c2 as u64 >> j) as u32);
+            for tr in tr1..=tr2 {
+                for tc in tc1..=tc2 {
+                    let list = index.tiles.entry((i, j, tr, tc)).or_default();
+                    if list.len() < MERGE_MAX_PER_TILE {
+                        list.push(m);
+                    } else {
+                        index.truncated = true;
                     }
                 }
-            } else if tall_merges.len() < MERGE_MAX_TALL {
-                tall_merges.push(idx);
             }
-            large_merges.push(m);
         }
-        Self {
-            cell_to_merge,
-            large_merges,
-            row_bands,
-            tall_merges,
+        if index.truncated {
+            tracing::warn!(
+                merges = merges.len(),
+                "merged ranges overlap too densely to index; some are ignored"
+            );
         }
+        index
     }
 
     fn get(&self, row: u32, col: u32) -> Option<MergedRange> {
+        self.lookup(row, col).0
+    }
+
+    /// Finds the merged range holding `(row, col)` and reports how many map probes and
+    /// range tests the lookup made (at most
+    /// `1 + MERGE_MAX_SIZE_CLASSES * (1 + MERGE_MAX_PER_TILE)`).
+    fn lookup(&self, row: u32, col: u32) -> (Option<MergedRange>, usize) {
+        let mut cost = 1usize;
         if let Some(&m) = self.cell_to_merge.get(&(row, col)) {
-            return Some(m);
+            return (Some(m), cost);
         }
-        if self.large_merges.is_empty() {
-            return None;
-        }
-        if let Some(list) = self.row_bands.get(&(row / MERGE_ROW_BAND)) {
-            for &idx in list {
-                let m = self.large_merges[idx as usize];
-                if m.contains(row, col) {
-                    return Some(m);
+        for &(i, j) in &self.classes {
+            cost += 1;
+            let key = (i, j, (row as u64 >> i) as u32, (col as u64 >> j) as u32);
+            if let Some(list) = self.tiles.get(&key) {
+                for &m in list {
+                    cost += 1;
+                    if m.contains(row, col) {
+                        return (Some(m), cost);
+                    }
                 }
             }
         }
-        self.tall_merges
-            .iter()
-            .map(|&idx| self.large_merges[idx as usize])
-            .find(|m| m.contains(row, col))
+        (None, cost)
+    }
+
+    /// Number of `(tile, range)` entries held by the tile index.
+    fn tile_entries(&self) -> usize {
+        self.tiles.values().map(Vec::len).sum()
     }
 }
 
@@ -530,6 +578,31 @@ impl GridLayout {
             header_col_width,
             header_row_height: 24.0,
         }
+    }
+
+    /// The merged range that holds `(row, col)`, if any.
+    pub fn merged_range_at(&self, row: u32, col: u32) -> Option<MergedRange> {
+        self.merges.get(row, col)
+    }
+
+    /// `true` when some of the sheet's merged ranges could not be indexed and are
+    /// therefore ignored by layout and hit testing. That only happens to ranges that
+    /// overlap each other far beyond anything a valid file contains (see
+    /// [`MERGE_MAX_PER_TILE`] and [`MERGE_MAX_SIZE_CLASSES`]).
+    pub fn merges_truncated(&self) -> bool {
+        self.merges.truncated
+    }
+
+    /// Work one merged-range lookup at `(row, col)` takes: map probes plus range tests.
+    #[doc(hidden)]
+    pub fn merge_lookup_cost(&self, row: u32, col: u32) -> usize {
+        self.merges.lookup(row, col).1
+    }
+
+    /// Entries held by the merged-range tile index (at most four per range).
+    #[doc(hidden)]
+    pub fn merge_index_entries(&self) -> usize {
+        self.merges.tile_entries()
     }
 
     pub fn total_width(&self) -> f64 {
@@ -1412,17 +1485,20 @@ fn emit_border_edge(
 ///
 /// The sheet's own right-to-left flag is deliberately not an input: it mirrors the grid
 /// and picks the default alignment, but it must not reorder the characters inside a cell.
-/// - A number, boolean or error whose displayed text has no right-to-left letters is
-///   always left-to-right, so `-1,234.50` or `58.0%` can never come out reordered.
+/// - A number, boolean or error whose displayed text has no strong right-to-left
+///   character (bidi class R or AL) is always left-to-right, so `-1,234.50`, `58.0%` or
+///   the same number in Arabic-Indic digits can never come out reordered. Digits,
+///   separators and signs of the Arabic blocks are weak, not strong.
 /// - Otherwise an explicit reading order wins (`1` = LTR, `2` = RTL).
-/// - Otherwise the first strong character of the displayed text decides, and text with
-///   no strong character at all is left-to-right.
+/// - Otherwise the first strong character of the displayed text decides (weak and
+///   neutral characters are skipped), and text with no strong character at all is
+///   left-to-right.
 fn resolve_base_rtl(value: &CellValue, text: &str, reading_order: u8) -> bool {
     let numeric_like = matches!(
         value,
         CellValue::Number(_) | CellValue::Bool(_) | CellValue::Error(_)
     );
-    if numeric_like && !text.chars().any(is_rtl_char) {
+    if numeric_like && !text.chars().any(is_strong_rtl_char) {
         return false;
     }
     match reading_order {
