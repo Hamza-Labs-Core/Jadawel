@@ -2308,10 +2308,13 @@ fn the_focus_survives_pointer_input_right_after_a_control_is_hidden(rtl: bool) {
             "inactive window: the grid keeps the focus (button {button}, rtl: {rtl})"
         );
 
-        // Round 12: the button is hidden, pointer input, the host focuses the grid,
-        // and the window is deactivated - all before the event loop turns. The grid
-        // has no `has-focus` when the pending recovery would run; it still must not
-        // run, and the grid has the keyboard when the window is active again.
+        // Round 12, a regression guard for "the host's focus survives a deactivate":
+        // the button is hidden, pointer input, the host focuses the grid, and the
+        // window is deactivated - all before the event loop turns. The grid has the
+        // keyboard when the window is active again. (In Slint 1.19.1 no recovery is
+        // still pending when `focus-grid()` runs: the window runs the change handlers
+        // inside the pointer event, before and after it drops the focus. The cancel
+        // in `focus-*` is defensive.)
         let (_ctrl, win) = open_four_sheets(rtl);
         focus_the_button(&win);
         win.window().set_size(LogicalSize::new(1_400.0, 600.0));
@@ -2414,8 +2417,9 @@ fn the_focus_survives_pointer_input_right_after_a_control_is_hidden(rtl: bool) {
     );
     pump();
 
-    // Round 12, for About: closed through the property, pointer input, the host
-    // focuses the grid, and the window is deactivated, with no turn in between.
+    // Round 12, the same regression guard for About: closed through the property,
+    // pointer input, the host focuses the grid, and the window is deactivated, with
+    // no turn in between. The host's focus survives the deactivate.
     let mut sheet = Sheet::new("S");
     sheet.set_cell(0, 0, text_cell("x"));
     sheet.set_cell(3, 0, text_cell("y"));

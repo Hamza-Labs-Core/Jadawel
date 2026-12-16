@@ -140,6 +140,10 @@ export component JadawelViewer inherits Rectangle {
     ///   that call themselves before they focus their control, so what the host
     ///   chose through them stays chosen even if the window is deactivated before
     ///   the next turn.
+    /// - An open About dialog keeps the keyboard, whatever was cancelled: a
+    ///   `focus-grid()` (or any other `focus-*`) while it is shown puts the focus
+    ///   back on its Close button. A host closes the dialog (`show-about = false`
+    ///   or `close-about()`) before it focuses another control of the viewer.
     /// - Recovery may override a host widget reached by Tab within the same turn as
     ///   the hide; hosts that share the window should call `cancel-focus-recovery()`
     ///   from their focus-in handlers.
@@ -363,9 +367,10 @@ export component JadawelViewer inherits Rectangle {
         root.close-drops-cancelled = about-close.hidden-drops;
     }
 
-    // Each of these is the host choosing where the focus goes, so a recovery that is
-    // still pending is cancelled first: the choice must hold even if the control
-    // loses `has-focus` (the window is deactivated) before the recovery would run.
+    // Each of these is the host choosing where the focus goes, so a recovery that
+    // might still be pending is cancelled first. This is defensive: the window runs
+    // the change handlers inside the input event that drops a focus, so a recovery
+    // is normally done by the time a host can call these.
     public function focus-find() {
         root.cancel-focus-recovery();
         find-input.focus();
@@ -1108,8 +1113,11 @@ export component JadawelViewer inherits Rectangle {
                 }
                 // Or the window dropped its focus because it could not be seen (pointer
                 // input does that, in an active window too). Only while no control of
-                // the viewer has the focus and the host has not said it took it. If
-                // the tabs overflow again by now, the button is back and keeps it.
+                // the viewer has the focus and the host has not said it took it. The
+                // else branch is a defensive guard: the window runs this handler
+                // inside the input event that dropped the focus, so the tabs can only
+                // overflow again by now if a host callback resized things during
+                // that dispatch. The button is back then, and takes the focus.
                 changed hidden-drops => {
                     if (self.hidden-drops != root.back-drops-cancelled && root.focused-control == 0) {
                         if (!sheet-bar.tabs-overflow) {
@@ -1274,8 +1282,11 @@ export component JadawelViewer inherits Rectangle {
                 }
                 // Or the window dropped its focus because it could not be seen (pointer
                 // input does that, in an active window too). Only while no control of
-                // the viewer has the focus and the host has not said it took it. If
-                // the tabs overflow again by now, the button is back and keeps it.
+                // the viewer has the focus and the host has not said it took it. The
+                // else branch is a defensive guard: the window runs this handler
+                // inside the input event that dropped the focus, so the tabs can only
+                // overflow again by now if a host callback resized things during
+                // that dispatch. The button is back then, and takes the focus.
                 changed hidden-drops => {
                     if (self.hidden-drops != root.forward-drops-cancelled && root.focused-control == 0) {
                         if (!sheet-bar.tabs-overflow) {
@@ -1411,7 +1422,10 @@ export component JadawelViewer inherits Rectangle {
                         // could not be seen (pointer input does that): the focus goes
                         // where closing would have returned it. Only while no control
                         // of the viewer has the focus and the host has not said it
-                        // took it. If the dialog is shown again by now, it keeps it.
+                        // took it. The else branch is a defensive guard: this runs
+                        // inside the input event that dropped the focus, so the
+                        // dialog can only be shown again by now if a host callback
+                        // reopened it during that dispatch. Close takes the focus then.
                         changed hidden-drops => {
                             if (self.hidden-drops != root.close-drops-cancelled && root.focused-control == 0) {
                                 if (!root.show-about) {
