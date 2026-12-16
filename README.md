@@ -44,7 +44,7 @@ Jadawel/
 │   │                    # virtualized viewport frames.
 │   ├── jadawel-slint/   # Embeddable Slint 1.19 `JadawelViewer` component & `JadawelWindow`
 │   │                    # matching Bareed's WCAG AA light/dark theme, RTL UI, coalescing
-│   │                    # background render worker, OS clipboard, and AboutSlint dialog.
+│   │                    # background render worker, OS clipboard, and About dialog.
 │   └── jadawel/         # Standalone CLI viewer binary (interactive window + --render-png).
 ├── fuzz/                # cargo-fuzz target for untrusted spreadsheet inputs (run in CI).
 ├── deny.toml            # cargo-deny license policy (MPL-2.0 + permissive only).
@@ -101,7 +101,7 @@ Every input is treated as hostile:
 - **Number & Hijri Formatting:** Excel format codes (general, decimals, thousands, `,` thousands scaling, conditional sections like `[>=1000000]` / `[<100]`, single-section `@` text formats like `"ID-"@`, percentages, currency including SAR `ر.س` / USD, negative `[Red]` sections, Gregorian date/time including Excel serial `60 → 1900-02-29`, LCID calendar `0x01` localized Gregorian, Eastern Arabic-Indic digits `[$-2000000]`, Kuwaiti tabular Hijri via `B2` / LCID `0x06`, and Umm al-Qura Hijri via LCID `0x17` / `[~hijri]`).
 - **Formula Engine:** Lexer, depth-bounded parser, budgeted dependency graph with topological sort and circular-reference detection (`#CIRC!`), 32,767-character text cap, bounded CSE array-formula range evaluation, common Excel math/aggregation/logical/text/lookup/date functions, and first-class Umm al-Qura Hijri functions (ported with attribution from Bareed's `src/hijri.rs`).
 - **Virtualized Layout & Rasterizer (`nosos-text` + `tiny-skia`):** `O(log K)` sparse coordinate mapping opens 1,000,000-row sheets instantaneously; renders viewport-clamped 4-quadrant freeze panes, RTL mirrored grids with explicit LTR `readingOrder` support, merged cells (including merged hit-test resolution), cell text overflow into empty neighbors, multi-run rich text, font-family resolution, clipped rotated text, styled borders/fills, vector-outlined Arabic + Latin text via `nosos-text`, image placeholders, and chart preview cards.
-- **Slint 1.19 Component (`jadawel-slint`) & CLI (`jadawel`):** Sheet tabs, smooth virtualized scrolling with RTL-mirrored horizontal scrollbar, coalescing background render worker thread, frozen panes, zoom, click/drag/keyboard navigation (skipping hidden rows/cols, full-cell visibility scrolling, `Home`/`End`/`PageUp`/`PageDown`/`Ctrl|Cmd+Arrow`), real OS clipboard TSV copy (`arboard`) with explicit truncation reporting, incremental find (`Ctrl|Cmd+F`), read-only formula bar, light/dark themes, RTL UI toggle, and About dialog with `AboutSlint`.
+- **Slint 1.19 Component (`jadawel-slint`) & CLI (`jadawel`):** Sheet tabs, smooth virtualized scrolling with RTL-mirrored horizontal scrollbar, coalescing background render worker thread, frozen panes, zoom, click/drag/keyboard navigation (skipping hidden rows/cols, full-cell visibility scrolling, `Home`/`End`/`PageUp`/`PageDown`/`Ctrl|Cmd+Arrow`), real OS clipboard TSV copy (`arboard`) with explicit truncation reporting, find on a background thread (`Ctrl|Cmd+F`), read-only formula bar, light/dark themes, RTL UI toggle, and About dialog with a static "Made with Slint" attribution (plain text: the viewer never opens a browser).
 
 ### Not Yet Implemented (Planned for Later Phases)
 
@@ -115,8 +115,14 @@ Every input is treated as hostile:
 
 ```bash
 cargo build --release --locked -j 4
-cargo test --release --locked -j 4
+SLINT_EMIT_DEBUG_INFO=1 cargo test --release --locked -j 4
 ```
+
+`SLINT_EMIT_DEBUG_INFO=1` (PowerShell: `$env:SLINT_EMIT_DEBUG_INFO = "1"`) makes the test build of
+the UI carry Slint's debug info, which the tests that read the accessibility tree need. Without it
+those assertions are skipped with a message and everything else still runs; CI always sets it. Debug
+builds (`cargo test`) have the debug info without the variable. A release build without the variable
+carries none, and neither does a release build of an application that depends on `jadawel-slint`.
 
 Run the standalone viewer with the built-in bilingual demo workbook or a file:
 
@@ -134,4 +140,7 @@ Jadawel is licensed under the **Mozilla Public License Version 2.0 (MPL-2.0)** �
 
 - All Rust dependencies are verified via [`deny.toml`](deny.toml) to use MPL-2.0-compatible permissive or MPL-2.0 licenses (MIT, Apache-2.0, BSD-2/3-Clause, BSL-1.0, ISC, Zlib, Unicode-3.0, CC0-1.0, 0BSD, Unlicense, MPL-2.0); `self_cell` (if ever pulled in transitively) is explicitly elected under `Apache-2.0`.
 - Text shaping and bundled open-source fonts (`Carlito`, `Caladea`, `Liberation`, `Noto Naskh Arabic`, `Noto Sans Symbols 2`, `Noto Emoji`) are provided by **`nosos-text`** (MPL-2.0).
-- **Slint notice:** `jadawel-slint` and the `jadawel` desktop binary depend on **Slint** (`1.19.1`), used under Slint's royalty-free license (`LicenseRef-Slint-Royalty-free-2.0`). Applications embedding `jadawel-slint` must comply with Slint's license terms (royalty-free attribution requirements such as `AboutSlint` and the "Made with Slint" badge, GPLv3, or a commercial Slint license).
+- **Slint notice:** `jadawel-slint` and the `jadawel` desktop binary depend on **Slint** (`1.19.1`), used under the Slint Royalty-free Desktop, Mobile, and Web Applications License, version 2.0 (`LicenseRef-Slint-Royalty-free-2.0`). That licence accepts exactly two forms of attribution: **(a)** showing Slint's own `AboutSlint` widget in an "About" screen or a similar place of the application, or **(b)** showing the Slint attribution badge on a public webpage where the application's binaries can be downloaded.
+  - **Jadawel will comply through (b).** No Jadawel binaries are distributed yet: this repository publishes source code only, and there is no release or download page. Every future release page (and any other public page Jadawel binaries can be downloaded from) will carry the Slint attribution badge. The "Made with Slint" badge at the top of this README is the same badge, shown ahead of the first release.
+  - The "Made with Slint" line in the viewer's About dialog is a courtesy. It is static text, has no link, and the viewer has no code that opens a URL; on its own it does **not** satisfy the licence.
+  - **Every application that embeds `jadawel-slint` must satisfy (a) or (b) itself** (or use Slint under GPLv3 or a commercial Slint licence instead); Jadawel's badge does not cover it.

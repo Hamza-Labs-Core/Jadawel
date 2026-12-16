@@ -37,12 +37,19 @@ impl Default for EvalLimits {
 }
 
 /// Summary of a workbook recalculation pass.
+///
+/// Marked `#[non_exhaustive]`: read the fields, but do not build or exhaustively
+/// destructure the struct outside this crate, so counters can be added later.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct RecalcReport {
     pub evaluated_cells: usize,
     pub circular_cells: usize,
     pub steps_used: usize,
     pub timed_out: bool,
+    /// Formula cells that use a function or name this engine does not implement and
+    /// therefore kept the value cached in the file.
+    pub unsupported_cells: usize,
 }
 
 /// Evaluates and updates formula cells in `wb` in dependency order.
@@ -52,6 +59,9 @@ pub struct RecalcReport {
 /// - Circular references are marked `#CIRC!`.
 /// - External workbook references are inert and evaluate to `#REF!`.
 /// - Budget exhaustion (`#LIMIT!`) **never overwrites an existing cached value**.
+/// - A formula that uses a function or name this engine does not implement keeps the
+///   value cached in the file, so its dependents are computed from that value. It only
+///   becomes `#NAME?` when the file carried no cached value for it.
 #[tracing::instrument(skip(wb, limits), fields(sheets = wb.sheets.len()))]
 pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<RecalcReport> {
     let start = Instant::now();
@@ -101,6 +111,7 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
             circular_cells: 0,
             steps_used: graph_steps,
             timed_out: true,
+            unsupported_cells: 0,
         };
         warn!(?report, "dependency graph exceeded budget; preserving cached values");
         return Ok(report);
@@ -119,12 +130,16 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
         limits,
         start,
         steps: graph_steps,
+        skips: 0,
+        work_carry: 0,
         depth: 0,
         timed_out: false,
+        unsupported: false,
         circular: &circular,
     };
 
     let mut evaluated = 0usize;
+    let mut unsupported_cells = 0usize;
     for coord in order {
         if ctx.is_exhausted() {
             ctx.timed_out = true;
@@ -143,7 +158,9 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
         let Some(expr) = parsed.get(&coord) else {
             continue;
         };
+        ctx.unsupported = false;
         let val = ctx.eval_expr(wb, coord.0, coord.1, coord.2, expr);
+        let used_unsupported = ctx.unsupported;
         if let Some(cell) = wb
             .sheets
             .get_mut(coord.0)
@@ -151,6 +168,12 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
         {
             if matches!(val, CellValue::Error(CellError::Limit)) && !cell.value.is_empty() {
                 // Keep valid cached value when evaluation budget runs out.
+                continue;
+            }
+            if used_unsupported && !cell.value.is_empty() {
+                // The formula needs something this engine cannot compute: whatever the
+                // authoring application cached is the only trustworthy result.
+                unsupported_cells += 1;
                 continue;
             }
             cell.value = val;
@@ -190,12 +213,13 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
                     }
                 }
                 let elem_expr = project_array_expr(&base_expr, dr, dc);
+                ctx.unsupported = false;
                 let val = ctx.eval_expr(wb, s, r, c, &elem_expr);
+                let keep_cached =
+                    matches!(val, CellValue::Error(CellError::Limit)) || ctx.unsupported;
                 if let Some(sh) = wb.sheets.get_mut(s) {
                     if let Some(existing) = sh.get_cell_mut(r, c) {
-                        if !matches!(val, CellValue::Error(CellError::Limit))
-                            || existing.value.is_empty()
-                        {
+                        if !keep_cached || existing.value.is_empty() {
                             existing.value = val;
                         }
                     } else if !matches!(val, CellValue::Error(CellError::Limit)) {
@@ -221,6 +245,7 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
         circular_cells: circular.len(),
         steps_used: ctx.steps,
         timed_out: ctx.timed_out,
+        unsupported_cells,
     };
     debug!(?report, "recalculated workbook");
     Ok(report)
@@ -244,8 +269,11 @@ pub fn evaluate_formula_str(
         limits,
         start: Instant::now(),
         steps: 0,
+        skips: 0,
+        work_carry: 0,
         depth: 0,
         timed_out: false,
+        unsupported: false,
         circular: &empty,
     };
     ctx.eval_expr(wb, sheet_idx, row, col, &expr)
@@ -263,8 +291,14 @@ struct EvalCtx<'a> {
     limits: &'a EvalLimits,
     start: Instant,
     steps: usize,
+    /// Cells walked past without being evaluated (outside a range's columns).
+    skips: usize,
+    /// Inner-loop iterations (wildcard matching) not yet converted into steps.
+    work_carry: u64,
     depth: usize,
     timed_out: bool,
+    /// Set when the formula being evaluated used an unknown function or name.
+    unsupported: bool,
     circular: &'a HashSet<CellCoord>,
 }
 
@@ -280,6 +314,64 @@ impl<'a> EvalCtx<'a> {
             return Some(CellError::Limit);
         }
         None
+    }
+
+    /// Cheap bookkeeping for a cell a range scan walks past without using it: it costs no
+    /// step, but the wall-clock deadline is still checked regularly.
+    fn tick_skip(&mut self) -> Option<CellError> {
+        self.skips = self.skips.wrapping_add(1);
+        if self.skips % 4096 == 0 && self.start.elapsed() > self.limits.max_duration {
+            self.timed_out = true;
+            return Some(CellError::Limit);
+        }
+        None
+    }
+
+    /// Charges inner-loop work that happens inside one step, such as the iterations of a
+    /// wildcard match: every [`WORK_PER_STEP`] iterations cost one step, so a pattern
+    /// that makes each comparison expensive runs into the same step and time budget as
+    /// everything else.
+    fn charge_work(&mut self, work: u64) -> Option<CellError> {
+        let total = self.work_carry.saturating_add(work);
+        let whole = total / WORK_PER_STEP;
+        self.work_carry = total % WORK_PER_STEP;
+        if whole == 0 {
+            return None;
+        }
+        self.steps = self
+            .steps
+            .saturating_add(usize::try_from(whole).unwrap_or(usize::MAX));
+        if self.steps > self.limits.max_steps || self.start.elapsed() > self.limits.max_duration
+        {
+            self.timed_out = true;
+            return Some(CellError::Limit);
+        }
+        None
+    }
+
+    /// Inner-loop iterations the step budget still allows.
+    fn work_allowance(&self) -> u64 {
+        let steps_left = self.limits.max_steps.saturating_sub(self.steps) as u64;
+        steps_left
+            .saturating_add(1)
+            .saturating_mul(WORK_PER_STEP)
+            .saturating_sub(self.work_carry)
+    }
+
+    /// Tests one value against a criterion, charging the matching work to the budget.
+    fn criteria_matches(&mut self, crit: &Criteria, val: &CellValue) -> std::result::Result<bool, CellError> {
+        let mut work = 0u64;
+        let hit = crit.matches(val, &mut work, self.work_allowance());
+        if let Some(err) = self.charge_work(work) {
+            return Err(err);
+        }
+        match hit {
+            Some(hit) => Ok(hit),
+            None => {
+                self.timed_out = true;
+                Err(CellError::Limit)
+            }
+        }
     }
 
     fn is_exhausted(&self) -> bool {
@@ -327,9 +419,13 @@ impl<'a> EvalCtx<'a> {
                 if let Some(def) = wb.defined_names.get(name) {
                     match parse_formula(def, self.limits.max_depth) {
                         Ok(sub) => self.eval_expr(wb, sheet_idx, cur_row, cur_col, &sub),
-                        Err(_) => CellValue::Error(CellError::Name),
+                        Err(_) => {
+                            self.unsupported = true;
+                            CellValue::Error(CellError::Name)
+                        }
                     }
                 } else {
+                    self.unsupported = true;
                     CellValue::Error(CellError::Name)
                 }
             }
@@ -394,11 +490,93 @@ impl<'a> EvalCtx<'a> {
         expr: &Expr,
         include_empty: bool,
     ) -> Vec<CellValue> {
-        if matches!(expr, Expr::RangeRef { .. }) {
-            self.collect_range_values(wb, sheet_idx, expr, include_empty)
-        } else {
-            vec![self.eval_expr(wb, sheet_idx, cur_row, cur_col, expr)]
+        self.collect_arg_values_ex(wb, sheet_idx, cur_row, cur_col, expr, include_empty)
+            .0
+    }
+
+    /// Collects an argument's values and reports whether they were reached through a
+    /// reference (a cell, a range, or a defined name that is one). Aggregates treat the
+    /// two differently: `SUM("5", TRUE)` is 6, but text and booleans found in referenced
+    /// cells are ignored.
+    fn collect_arg_values_ex(
+        &mut self,
+        wb: &Workbook,
+        sheet_idx: usize,
+        cur_row: u32,
+        cur_col: u32,
+        expr: &Expr,
+        include_empty: bool,
+    ) -> (Vec<CellValue>, bool) {
+        match expr {
+            Expr::RangeRef { .. } => (
+                self.collect_range_values(wb, sheet_idx, expr, include_empty),
+                true,
+            ),
+            Expr::CellRef { .. } => (
+                vec![self.eval_expr(wb, sheet_idx, cur_row, cur_col, expr)],
+                true,
+            ),
+            Expr::Name(name) => {
+                let target = wb
+                    .defined_names
+                    .get(name)
+                    .and_then(|def| parse_formula(def, self.limits.max_depth).ok())
+                    .filter(|sub| matches!(sub, Expr::RangeRef { .. } | Expr::CellRef { .. }));
+                match target {
+                    Some(sub @ Expr::RangeRef { .. }) => (
+                        self.collect_range_values(wb, sheet_idx, &sub, include_empty),
+                        true,
+                    ),
+                    Some(sub) => (
+                        vec![self.eval_expr(wb, sheet_idx, cur_row, cur_col, &sub)],
+                        true,
+                    ),
+                    None => (
+                        vec![self.eval_expr(wb, sheet_idx, cur_row, cur_col, expr)],
+                        false,
+                    ),
+                }
+            }
+            _ => (
+                vec![self.eval_expr(wb, sheet_idx, cur_row, cur_col, expr)],
+                false,
+            ),
         }
+    }
+
+    /// Gathers the numbers an aggregate (`SUM`, `AVERAGE`, `MIN`, ...) works on.
+    ///
+    /// Values reached through a reference count only when they are numbers. Values written
+    /// directly in the formula are coerced: `TRUE` is 1, `"5"` is 5, and text that is not
+    /// a number is `#VALUE!`. Errors always propagate.
+    fn numeric_args(
+        &mut self,
+        wb: &Workbook,
+        sheet_idx: usize,
+        cur_row: u32,
+        cur_col: u32,
+        args: &[Expr],
+    ) -> std::result::Result<Vec<f64>, CellError> {
+        let mut out = Vec::new();
+        for arg in args {
+            let (vals, by_ref) =
+                self.collect_arg_values_ex(wb, sheet_idx, cur_row, cur_col, arg, false);
+            for v in &vals {
+                match v {
+                    CellValue::Error(e) => return Err(*e),
+                    CellValue::Number(n) => out.push(*n),
+                    CellValue::Bool(b) if !by_ref => out.push(if *b { 1.0 } else { 0.0 }),
+                    CellValue::Text(_) | CellValue::RichText(_) if !by_ref => {
+                        match coerce_number(v) {
+                            Ok(n) => out.push(n),
+                            Err(_) => return Err(CellError::Value),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn collect_range_values(
@@ -432,18 +610,22 @@ impl<'a> EvalCtx<'a> {
         let mut out = Vec::new();
         if !include_empty {
             for (&(r, c), cell) in sh.cells.range((*start_row, 0)..=(*end_row, u32::MAX)) {
-                if c >= *start_col && c <= *end_col {
-                    if let Some(err) = self.tick() {
+                if c < *start_col || c > *end_col {
+                    if let Some(err) = self.tick_skip() {
                         return vec![CellValue::Error(err)];
                     }
-                    if out.len() >= self.limits.max_range_elements {
-                        return vec![CellValue::Error(CellError::Limit)];
-                    }
-                    if self.circular.contains(&(s_idx, r, c)) {
-                        out.push(CellValue::Error(CellError::Circular));
-                    } else {
-                        out.push(cell.value.clone());
-                    }
+                    continue;
+                }
+                if let Some(err) = self.tick() {
+                    return vec![CellValue::Error(err)];
+                }
+                if out.len() >= self.limits.max_range_elements {
+                    return vec![CellValue::Error(CellError::Limit)];
+                }
+                if self.circular.contains(&(s_idx, r, c)) {
+                    out.push(CellValue::Error(CellError::Circular));
+                } else {
+                    out.push(cell.value.clone());
                 }
             }
         } else {
@@ -510,86 +692,28 @@ impl<'a> EvalCtx<'a> {
     ) -> CellValue {
         match name {
             // === Aggregation ===
-            "SUM" => {
-                let mut sum = 0.0;
-                for arg in args {
-                    for v in self.collect_arg_values(wb, sheet_idx, cur_row, cur_col, arg, false) {
-                        match v {
-                            CellValue::Error(e) => return CellValue::Error(e),
-                            CellValue::Number(n) => sum += n,
-                            CellValue::Bool(b) if !matches!(arg, Expr::RangeRef { .. }) => {
-                                if b {
-                                    sum += 1.0;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                CellValue::Number(sum)
-            }
-            "AVERAGE" => {
-                let mut sum = 0.0;
-                let mut count = 0usize;
-                for arg in args {
-                    for v in self.collect_arg_values(wb, sheet_idx, cur_row, cur_col, arg, false) {
-                        match v {
-                            CellValue::Error(e) => return CellValue::Error(e),
-                            CellValue::Number(n) => {
-                                sum += n;
-                                count += 1;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                if count == 0 {
-                    CellValue::Error(CellError::Div0)
-                } else {
-                    CellValue::Number(sum / count as f64)
-                }
-            }
-            "MIN" => {
-                let mut best: Option<f64> = None;
-                for arg in args {
-                    for v in self.collect_arg_values(wb, sheet_idx, cur_row, cur_col, arg, false) {
-                        match v {
-                            CellValue::Error(e) => return CellValue::Error(e),
-                            CellValue::Number(n) => {
-                                best = Some(best.map_or(n, |b| b.min(n)));
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                CellValue::Number(best.unwrap_or(0.0))
-            }
-            "MAX" => {
-                let mut best: Option<f64> = None;
-                for arg in args {
-                    for v in self.collect_arg_values(wb, sheet_idx, cur_row, cur_col, arg, false) {
-                        match v {
-                            CellValue::Error(e) => return CellValue::Error(e),
-                            CellValue::Number(n) => {
-                                best = Some(best.map_or(n, |b| b.max(n)));
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                CellValue::Number(best.unwrap_or(0.0))
-            }
+            "SUM" => match self.numeric_args(wb, sheet_idx, cur_row, cur_col, args) {
+                Ok(nums) => CellValue::Number(nums.iter().sum()),
+                Err(e) => CellValue::Error(e),
+            },
+            "AVERAGE" => match self.numeric_args(wb, sheet_idx, cur_row, cur_col, args) {
+                Ok(nums) if nums.is_empty() => CellValue::Error(CellError::Div0),
+                Ok(nums) => CellValue::Number(nums.iter().sum::<f64>() / nums.len() as f64),
+                Err(e) => CellValue::Error(e),
+            },
+            "MIN" => match self.numeric_args(wb, sheet_idx, cur_row, cur_col, args) {
+                Ok(nums) => CellValue::Number(nums.iter().copied().reduce(f64::min).unwrap_or(0.0)),
+                Err(e) => CellValue::Error(e),
+            },
+            "MAX" => match self.numeric_args(wb, sheet_idx, cur_row, cur_col, args) {
+                Ok(nums) => CellValue::Number(nums.iter().copied().reduce(f64::max).unwrap_or(0.0)),
+                Err(e) => CellValue::Error(e),
+            },
             "MEDIAN" => {
-                let mut nums = Vec::new();
-                for arg in args {
-                    for v in self.collect_arg_values(wb, sheet_idx, cur_row, cur_col, arg, false) {
-                        match v {
-                            CellValue::Error(e) => return CellValue::Error(e),
-                            CellValue::Number(n) => nums.push(n),
-                            _ => {}
-                        }
-                    }
-                }
+                let mut nums = match self.numeric_args(wb, sheet_idx, cur_row, cur_col, args) {
+                    Ok(nums) => nums,
+                    Err(e) => return CellValue::Error(e),
+                };
                 if nums.is_empty() {
                     return CellValue::Error(CellError::Num);
                 }
@@ -634,45 +758,116 @@ impl<'a> EvalCtx<'a> {
                 };
                 let total = (r2.saturating_sub(r1).saturating_add(1)) as u64
                     * (c2.saturating_sub(c1).saturating_add(1)) as u64;
-                let non_empty = wb
-                    .sheets
-                    .get(s)
-                    .map(|sh| {
-                        sh.cells
-                            .range((r1, 0)..=(r2, u32::MAX))
-                            .filter(|(&(_, c), cell)| c >= c1 && c <= c2 && !cell.value.is_empty())
-                            .count() as u64
-                    })
-                    .unwrap_or(0);
-                CellValue::Number((total.saturating_sub(non_empty)) as f64)
-            }
-            "PRODUCT" => {
-                let mut prod = 1.0;
-                let mut seen = false;
-                for arg in args {
-                    for v in self.collect_arg_values(wb, sheet_idx, cur_row, cur_col, arg, false) {
-                        match v {
-                            CellValue::Error(e) => return CellValue::Error(e),
-                            CellValue::Number(n) => {
-                                prod *= n;
-                                seen = true;
+                let mut non_empty = 0u64;
+                let mut scanned = 0usize;
+                if let Some(sh) = wb.sheets.get(s) {
+                    for (&(_, c), cell) in sh.cells.range((r1, 0)..=(r2, u32::MAX)) {
+                        if c < c1 || c > c2 {
+                            if let Some(err) = self.tick_skip() {
+                                return CellValue::Error(err);
                             }
-                            _ => {}
+                            continue;
+                        }
+                        // Every inspected cell counts against the step and time budget
+                        // and against the per-range element cap, like any other range.
+                        if let Some(err) = self.tick() {
+                            return CellValue::Error(err);
+                        }
+                        scanned += 1;
+                        if scanned > self.limits.max_range_elements {
+                            return CellValue::Error(CellError::Limit);
+                        }
+                        if !cell.value.is_empty() {
+                            non_empty += 1;
                         }
                     }
                 }
-                CellValue::Number(if seen { prod } else { 0.0 })
+                CellValue::Number((total.saturating_sub(non_empty)) as f64)
             }
+            "PRODUCT" => match self.numeric_args(wb, sheet_idx, cur_row, cur_col, args) {
+                Ok(nums) if nums.is_empty() => CellValue::Number(0.0),
+                Ok(nums) => CellValue::Number(nums.iter().product()),
+                Err(e) => CellValue::Error(e),
+            },
             "COUNTIF" => {
                 if args.len() != 2 {
                     return CellValue::Error(CellError::Value);
                 }
                 let criteria = self.eval_expr(wb, sheet_idx, cur_row, cur_col, &args[1]);
-                let vals = self.collect_arg_values(wb, sheet_idx, cur_row, cur_col, &args[0], false);
-                let count = vals
-                    .iter()
-                    .filter(|v| matches_criteria(v, &criteria))
-                    .count();
+                let crit = match Criteria::parse(&criteria) {
+                    Ok(crit) => crit,
+                    Err(e) => return CellValue::Error(e),
+                };
+                // Cells that hold nothing can satisfy a criterion too (`""`, `"<>x"`).
+                let empty_matches = match self.criteria_matches(&crit, &CellValue::Empty) {
+                    Ok(hit) => hit,
+                    Err(e) => return CellValue::Error(e),
+                };
+                if let Some((s, r1, c1, r2, c2)) =
+                    self.resolve_range_bounds(wb, sheet_idx, &args[0])
+                {
+                    // Only the cells that exist are visited: the ones that do not are
+                    // counted as area minus stored cells, like COUNTBLANK, so a criterion
+                    // that matches blanks works on a whole column without walking it.
+                    let area = (r2.saturating_sub(r1).saturating_add(1)) as u64
+                        * (c2.saturating_sub(c1).saturating_add(1)) as u64;
+                    let mut stored = 0u64;
+                    let mut hits = 0u64;
+                    let circular_value = CellValue::Error(CellError::Circular);
+                    if let Some(sh) = wb.sheets.get(s) {
+                        for (&(r, c), cell) in sh.cells.range((r1, 0)..=(r2, u32::MAX)) {
+                            if c < c1 || c > c2 {
+                                if let Some(err) = self.tick_skip() {
+                                    return CellValue::Error(err);
+                                }
+                                continue;
+                            }
+                            if let Some(err) = self.tick() {
+                                return CellValue::Error(err);
+                            }
+                            stored += 1;
+                            if stored > self.limits.max_range_elements as u64 {
+                                return CellValue::Error(CellError::Limit);
+                            }
+                            let value = if self.circular.contains(&(s, r, c)) {
+                                &circular_value
+                            } else {
+                                &cell.value
+                            };
+                            match self.criteria_matches(&crit, value) {
+                                Ok(true) => hits += 1,
+                                Ok(false) => {}
+                                Err(e) => return CellValue::Error(e),
+                            }
+                        }
+                    }
+                    if empty_matches {
+                        hits = hits.saturating_add(area.saturating_sub(stored));
+                    }
+                    return CellValue::Number(hits as f64);
+                }
+                let vals = self.collect_arg_values(
+                    wb,
+                    sheet_idx,
+                    cur_row,
+                    cur_col,
+                    &args[0],
+                    empty_matches,
+                );
+                if let [CellValue::Error(CellError::Limit)] = vals.as_slice() {
+                    return CellValue::Error(CellError::Limit);
+                }
+                let mut count = 0u64;
+                for v in &vals {
+                    if let Some(err) = self.tick() {
+                        return CellValue::Error(err);
+                    }
+                    match self.criteria_matches(&crit, v) {
+                        Ok(true) => count += 1,
+                        Ok(false) => {}
+                        Err(e) => return CellValue::Error(e),
+                    }
+                }
                 CellValue::Number(count as f64)
             }
             "SUMIF" | "AVERAGEIF" => {
@@ -680,6 +875,10 @@ impl<'a> EvalCtx<'a> {
                     return CellValue::Error(CellError::Value);
                 }
                 let criteria = self.eval_expr(wb, sheet_idx, cur_row, cur_col, &args[1]);
+                let crit = match Criteria::parse(&criteria) {
+                    Ok(crit) => crit,
+                    Err(e) => return CellValue::Error(e),
+                };
                 let Some((cs, cr1, cc1, cr2, cc2)) =
                     self.resolve_range_bounds(wb, sheet_idx, &args[0])
                 else {
@@ -693,21 +892,84 @@ impl<'a> EvalCtx<'a> {
                 } else {
                     (cs, cr1, cc1)
                 };
+                // Criteria cells that hold nothing can satisfy the criterion too (`""`,
+                // `"<>x"`), exactly as in COUNTIF.
+                let empty_matches = match self.criteria_matches(&crit, &CellValue::Empty) {
+                    Ok(hit) => hit,
+                    Err(e) => return CellValue::Error(e),
+                };
                 let mut sum = 0.0;
                 let mut count = 0usize;
+                let mut scanned = 0usize;
                 if let (Some(c_sheet), Some(s_sheet)) = (wb.sheets.get(cs), wb.sheets.get(ss)) {
-                    for (&(r, c), cell) in c_sheet.cells.range((cr1, 0)..=(cr2, u32::MAX)) {
-                        if c < cc1 || c > cc2 {
-                            continue;
+                    if empty_matches {
+                        // The criteria cells that match are then mostly cells that do
+                        // not exist, so the walk is over the stored cells of the sum
+                        // range instead: only a number stored there can add to the
+                        // result, whatever the size of the criteria range.
+                        let empty = CellValue::Empty;
+                        let sr2 = sr1.saturating_add(cr2.saturating_sub(cr1));
+                        let sc2 = sc1.saturating_add(cc2.saturating_sub(cc1));
+                        for (&(r, c), cell) in s_sheet.cells.range((sr1, 0)..=(sr2, u32::MAX)) {
+                            if c < sc1 || c > sc2 {
+                                if let Some(err) = self.tick_skip() {
+                                    return CellValue::Error(err);
+                                }
+                                continue;
+                            }
+                            if let Some(err) = self.tick() {
+                                return CellValue::Error(err);
+                            }
+                            scanned += 1;
+                            if scanned > self.limits.max_range_elements {
+                                return CellValue::Error(CellError::Limit);
+                            }
+                            let CellValue::Number(n) = cell.value else {
+                                continue;
+                            };
+                            let crit_r = cr1.saturating_add(r - sr1);
+                            let crit_c = cc1.saturating_add(c - sc1);
+                            let crit_value = c_sheet
+                                .get_cell(crit_r, crit_c)
+                                .map(|x| &x.value)
+                                .unwrap_or(&empty);
+                            match self.criteria_matches(&crit, crit_value) {
+                                Ok(true) => {
+                                    sum += n;
+                                    count += 1;
+                                }
+                                Ok(false) => {}
+                                Err(e) => return CellValue::Error(e),
+                            }
                         }
-                        if matches_criteria(&cell.value, &criteria) {
-                            let target_r = sr1.saturating_add(r.saturating_sub(cr1));
-                            let target_c = sc1.saturating_add(c.saturating_sub(cc1));
-                            if let Some(CellValue::Number(n)) =
-                                s_sheet.get_cell(target_r, target_c).map(|x| &x.value)
-                            {
-                                sum += n;
-                                count += 1;
+                    } else {
+                        for (&(r, c), cell) in c_sheet.cells.range((cr1, 0)..=(cr2, u32::MAX)) {
+                            if c < cc1 || c > cc2 {
+                                if let Some(err) = self.tick_skip() {
+                                    return CellValue::Error(err);
+                                }
+                                continue;
+                            }
+                            if let Some(err) = self.tick() {
+                                return CellValue::Error(err);
+                            }
+                            scanned += 1;
+                            if scanned > self.limits.max_range_elements {
+                                return CellValue::Error(CellError::Limit);
+                            }
+                            let hit = match self.criteria_matches(&crit, &cell.value) {
+                                Ok(hit) => hit,
+                                Err(e) => return CellValue::Error(e),
+                            };
+                            if hit {
+                                let target_r = sr1.saturating_add(r.saturating_sub(cr1));
+                                let target_c = sc1.saturating_add(c.saturating_sub(cc1));
+                                if let Some(CellValue::Number(n)) =
+                                    s_sheet.get_cell(target_r, target_c).map(|x| &x.value)
+                                {
+                                    sum += n;
+                                    count += 1;
+                                }
                             }
                         }
                     }
@@ -824,7 +1086,10 @@ impl<'a> EvalCtx<'a> {
                     0
                 };
                 let factor = 10f64.powi(digits.clamp(-15, 15));
-                let scaled = n * factor;
+                // Excel rounds the decimal value it displays (15 significant digits), not
+                // the binary one: 1.005 * 100 is 100.49999999999999 in binary and must
+                // still round up to 101.
+                let scaled = snap_to_15_significant_digits(n * factor);
                 let res = match name {
                     "ROUND" => scaled.round() / factor,
                     "ROUNDUP" => {
@@ -1236,7 +1501,7 @@ impl<'a> EvalCtx<'a> {
                         best_row = Some(r);
                         break;
                     }
-                    if approx && compare_values(&key, &lookup).is_some_and(|ord| ord <= 0) {
+                    if approx && compare_same_type(&key, &lookup).is_some_and(|ord| ord <= 0) {
                         best_row = Some(r);
                     }
                 }
@@ -1298,7 +1563,7 @@ impl<'a> EvalCtx<'a> {
                 } else {
                     let mut best: Option<usize> = None;
                     for (idx, v) in vals.iter().enumerate() {
-                        if let Some(ord) = compare_values(v, &lookup) {
+                        if let Some(ord) = compare_same_type(v, &lookup) {
                             if (match_type > 0 && ord <= 0) || (match_type < 0 && ord >= 0) {
                                 best = Some(idx + 1);
                             }
@@ -1615,7 +1880,10 @@ impl<'a> EvalCtx<'a> {
                 CellValue::Number(hijri::gregorian_to_excel_serial(today, wb.date_1904))
             }
 
-            _ => CellValue::Error(CellError::Name),
+            _ => {
+                self.unsupported = true;
+                CellValue::Error(CellError::Name)
+            }
         }
     }
 
@@ -1709,7 +1977,7 @@ fn eval_binary(op: BinaryOp, lv: CellValue, rv: CellValue) -> CellValue {
         BinaryOp::Eq => CellValue::Bool(values_equal(&lv, &rv)),
         BinaryOp::Neq => CellValue::Bool(!values_equal(&lv, &rv)),
         BinaryOp::Lt | BinaryOp::Lte | BinaryOp::Gt | BinaryOp::Gte => {
-            let ord = compare_values(&lv, &rv).unwrap_or(0);
+            let ord = compare_values(&lv, &rv);
             let res = match op {
                 BinaryOp::Lt => ord < 0,
                 BinaryOp::Lte => ord <= 0,
@@ -1745,77 +2013,351 @@ fn eval_binary(op: BinaryOp, lv: CellValue, rv: CellValue) -> CellValue {
     }
 }
 
+/// Rounds `x` to 15 significant decimal digits, the precision Excel calculates with.
+fn snap_to_15_significant_digits(x: f64) -> f64 {
+    if x == 0.0 || !x.is_finite() {
+        return x;
+    }
+    format!("{x:.14e}").parse::<f64>().unwrap_or(x)
+}
+
+/// Number equality with a relative tolerance, so `0.1+0.2=0.3` holds while two different
+/// tiny numbers such as `1E-13` and `2E-13` stay different.
+fn numbers_equal(x: f64, y: f64) -> bool {
+    if x == y {
+        return true;
+    }
+    let scale = x.abs().max(y.abs());
+    (x - y).abs() <= scale * 1e-14
+}
+
+fn compare_numbers(x: f64, y: f64) -> i32 {
+    if numbers_equal(x, y) {
+        0
+    } else if x < y {
+        -1
+    } else {
+        1
+    }
+}
+
+fn compare_text(x: &str, y: &str) -> i32 {
+    x.to_lowercase().cmp(&y.to_lowercase()) as i32
+}
+
+/// Excel's type order for comparison operators: numbers sort before text, text before
+/// booleans, and errors last. `0` stands for a blank cell.
+fn type_rank(v: &CellValue) -> u8 {
+    match v {
+        CellValue::Empty => 0,
+        CellValue::Number(_) => 1,
+        CellValue::Text(_) | CellValue::RichText(_) => 2,
+        CellValue::Bool(_) => 3,
+        CellValue::Error(_) => 4,
+    }
+}
+
+/// Equality as the `=` operator and exact-match lookups see it: values of different
+/// types are never equal (`1 = "1"` is `FALSE`), and a blank equals `0`, `""` and `FALSE`.
 fn values_equal(a: &CellValue, b: &CellValue) -> bool {
-    match (a, b) {
-        (CellValue::Empty, CellValue::Empty) => true,
-        (CellValue::Number(x), CellValue::Number(y)) => (x - y).abs() < 1e-12,
-        (CellValue::Bool(x), CellValue::Bool(y)) => x == y,
-        (CellValue::Text(x), CellValue::Text(y)) => x.to_lowercase() == y.to_lowercase(),
-        (CellValue::Number(0.0), CellValue::Empty) | (CellValue::Empty, CellValue::Number(0.0)) => {
-            true
-        }
-        (CellValue::Text(s), CellValue::Empty) | (CellValue::Empty, CellValue::Text(s)) => {
-            s.is_empty()
-        }
-        _ => a.to_plain_string().to_lowercase() == b.to_plain_string().to_lowercase(),
+    let (ra, rb) = (type_rank(a), type_rank(b));
+    if ra == 4 || rb == 4 {
+        return matches!((a, b), (CellValue::Error(x), CellValue::Error(y)) if x == y);
     }
+    if ra != rb && ra != 0 && rb != 0 {
+        return false;
+    }
+    compare_values(a, b) == 0
 }
 
-fn compare_values(a: &CellValue, b: &CellValue) -> Option<i32> {
+/// Total ordering used by `<`, `<=`, `>` and `>=`: same-type values compare naturally
+/// (numbers with a relative tolerance, text case-insensitively), a blank takes the type of
+/// the other operand, and different types follow [`type_rank`].
+fn compare_values(a: &CellValue, b: &CellValue) -> i32 {
     match (a, b) {
-        (CellValue::Number(x), CellValue::Number(y)) => {
-            if (x - y).abs() < 1e-12 {
-                Some(0)
-            } else if x < y {
-                Some(-1)
+        (CellValue::Empty, CellValue::Empty) => 0,
+        (CellValue::Number(x), CellValue::Number(y)) => compare_numbers(*x, *y),
+        (CellValue::Empty, CellValue::Number(y)) => compare_numbers(0.0, *y),
+        (CellValue::Number(x), CellValue::Empty) => compare_numbers(*x, 0.0),
+        (CellValue::Bool(x), CellValue::Bool(y)) => (*x as i32) - (*y as i32),
+        (CellValue::Empty, CellValue::Bool(y)) => -(*y as i32),
+        (CellValue::Bool(x), CellValue::Empty) => *x as i32,
+        _ => {
+            let (ra, rb) = (type_rank(a), type_rank(b));
+            let a_textual = ra == 0 || ra == 2;
+            let b_textual = rb == 0 || rb == 2;
+            if a_textual && b_textual {
+                compare_text(&a.to_plain_string(), &b.to_plain_string())
             } else {
-                Some(1)
+                (ra as i32 - rb as i32).signum()
             }
         }
-        (CellValue::Text(x), CellValue::Text(y)) => {
-            let xl = x.to_lowercase();
-            let yl = y.to_lowercase();
-            Some(xl.cmp(&yl) as i32)
-        }
-        (CellValue::Number(x), CellValue::Empty) => {
-            compare_values(&CellValue::Number(*x), &CellValue::Number(0.0))
-        }
-        (CellValue::Empty, CellValue::Number(y)) => {
-            compare_values(&CellValue::Number(0.0), &CellValue::Number(*y))
-        }
-        _ => None,
     }
 }
 
-fn matches_criteria(val: &CellValue, criteria: &CellValue) -> bool {
-    if let CellValue::Text(crit) = criteria {
-        let c = crit.trim();
-        for (prefix, mode) in [
-            (">=", 1),
-            ("<=", 2),
-            ("<>", 3),
-            (">", 4),
-            ("<", 5),
-            ("=", 6),
-        ] {
-            if let Some(rest) = c.strip_prefix(prefix) {
-                let target = if let Ok(n) = rest.trim().parse::<f64>() {
-                    CellValue::Number(n)
-                } else {
-                    CellValue::Text(Arc::from(rest))
-                };
-                return match mode {
-                    1 => compare_values(val, &target).is_some_and(|o| o >= 0),
-                    2 => compare_values(val, &target).is_some_and(|o| o <= 0),
-                    3 => !values_equal(val, &target),
-                    4 => compare_values(val, &target).is_some_and(|o| o > 0),
-                    5 => compare_values(val, &target).is_some_and(|o| o < 0),
-                    _ => values_equal(val, &target),
-                };
-            }
+/// Ordering for approximate lookups (`VLOOKUP`, `MATCH`), which skip blanks and values
+/// whose type differs from the lookup value instead of ranking them.
+fn compare_same_type(a: &CellValue, b: &CellValue) -> Option<i32> {
+    let (ra, rb) = (type_rank(a), type_rank(b));
+    if ra != rb || ra == 0 || ra == 4 {
+        return None;
+    }
+    Some(compare_values(a, b))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CriteriaOp {
+    Eq,
+    Ne,
+    Gt,
+    Ge,
+    Lt,
+    Le,
+}
+
+/// One element of a `COUNTIF` / `SUMIF` text pattern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PatternToken {
+    /// `*`: any run of characters, including none.
+    AnyRun,
+    /// `?`: exactly one character.
+    AnyOne,
+    /// A literal (already lowercased) character; `~*`, `~?` and `~~` escape to literals.
+    Literal(char),
+}
+
+#[derive(Debug, Clone)]
+enum CriteriaTarget {
+    /// `""` (`operator == false`) or a bare operator such as `"="` / `"<>"`.
+    ///
+    /// The two differ on a cell that holds an empty string (typically a formula that
+    /// returned `""`): the criterion `""` matches it, while `"="` only matches cells
+    /// that hold nothing, so its opposite `"<>"` counts the empty string as not blank.
+    Blank { operator: bool },
+    Number(f64),
+    Bool(bool),
+    Text {
+        pattern: Vec<PatternToken>,
+        lower: String,
+    },
+}
+
+/// A parsed `COUNTIF` / `SUMIF` / `AVERAGEIF` criterion.
+#[derive(Debug, Clone)]
+struct Criteria {
+    op: CriteriaOp,
+    target: CriteriaTarget,
+}
+
+fn lower_chars(s: &str) -> Vec<char> {
+    s.chars().flat_map(char::to_lowercase).collect()
+}
+
+fn parse_wildcard_pattern(lower: &str) -> Vec<PatternToken> {
+    let mut out = Vec::new();
+    let mut chars = lower.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '~' => match chars.peek().copied() {
+                Some(next) if matches!(next, '*' | '?' | '~') => {
+                    chars.next();
+                    out.push(PatternToken::Literal(next));
+                }
+                _ => out.push(PatternToken::Literal('~')),
+            },
+            '*' => out.push(PatternToken::AnyRun),
+            '?' => out.push(PatternToken::AnyOne),
+            other => out.push(PatternToken::Literal(other)),
         }
     }
-    values_equal(val, criteria)
+    out
+}
+
+/// Longest text criterion `COUNTIF` / `SUMIF` / `AVERAGEIF` accept, in characters.
+/// Excel answers `#VALUE!` for a longer one, and so does Jadawel: it also keeps a
+/// pattern from being long enough to make every single comparison expensive.
+pub const MAX_CRITERIA_CHARS: usize = 255;
+
+/// Inner-loop iterations (wildcard matching, text folding) that cost one evaluation step.
+pub const WORK_PER_STEP: u64 = 1_024;
+
+/// Whole-string wildcard match (`*`, `?`) over already-lowercased characters.
+///
+/// A pattern such as `*aaaa...b` makes the matcher restart once per text position, so
+/// the cost of one call is up to `pattern x text`. Every loop iteration is added to
+/// `work`; once `work` passes `max_work` the match is abandoned and `None` is returned,
+/// which the caller reports as `#LIMIT!`.
+fn wildcard_match(
+    pattern: &[PatternToken],
+    text: &[char],
+    work: &mut u64,
+    max_work: u64,
+) -> Option<bool> {
+    let (mut p, mut t) = (0usize, 0usize);
+    let mut star: Option<(usize, usize)> = None;
+    while t < text.len() {
+        *work += 1;
+        if *work > max_work {
+            return None;
+        }
+        match pattern.get(p) {
+            Some(PatternToken::AnyRun) => {
+                star = Some((p, t));
+                p += 1;
+            }
+            Some(PatternToken::AnyOne) => {
+                p += 1;
+                t += 1;
+            }
+            Some(PatternToken::Literal(c)) if *c == text[t] => {
+                p += 1;
+                t += 1;
+            }
+            _ => match star {
+                Some((star_p, star_t)) => {
+                    p = star_p + 1;
+                    t = star_t + 1;
+                    star = Some((star_p, star_t + 1));
+                }
+                None => return Some(false),
+            },
+        }
+    }
+    while matches!(pattern.get(p), Some(PatternToken::AnyRun)) {
+        p += 1;
+    }
+    Some(p == pattern.len())
+}
+
+impl Criteria {
+    /// Parses a criterion value. A text criterion longer than [`MAX_CRITERIA_CHARS`]
+    /// characters is `#VALUE!`, as in Excel.
+    fn parse(criteria: &CellValue) -> std::result::Result<Self, CellError> {
+        let raw = match criteria {
+            CellValue::Number(n) => {
+                return Ok(Self {
+                    op: CriteriaOp::Eq,
+                    target: CriteriaTarget::Number(*n),
+                })
+            }
+            CellValue::Bool(b) => {
+                return Ok(Self {
+                    op: CriteriaOp::Eq,
+                    target: CriteriaTarget::Bool(*b),
+                })
+            }
+            // A criterion taken from an empty cell means "equal to 0".
+            CellValue::Empty => {
+                return Ok(Self {
+                    op: CriteriaOp::Eq,
+                    target: CriteriaTarget::Number(0.0),
+                })
+            }
+            other => other.to_plain_string(),
+        };
+        if raw.chars().nth(MAX_CRITERIA_CHARS).is_some() {
+            return Err(CellError::Value);
+        }
+        let trimmed = raw.trim();
+        let mut op = CriteriaOp::Eq;
+        let mut explicit_op = false;
+        let mut rest = trimmed;
+        for (prefix, candidate) in [
+            (">=", CriteriaOp::Ge),
+            ("<=", CriteriaOp::Le),
+            ("<>", CriteriaOp::Ne),
+            (">", CriteriaOp::Gt),
+            ("<", CriteriaOp::Lt),
+            ("=", CriteriaOp::Eq),
+        ] {
+            if let Some(stripped) = trimmed.strip_prefix(prefix) {
+                op = candidate;
+                explicit_op = true;
+                rest = stripped;
+                break;
+            }
+        }
+        let rest_trimmed = rest.trim();
+        let target = if rest.is_empty() {
+            CriteriaTarget::Blank {
+                operator: explicit_op,
+            }
+        } else if let Some(n) = rest_trimmed.parse::<f64>().ok().filter(|n| n.is_finite()) {
+            CriteriaTarget::Number(n)
+        } else if rest_trimmed.eq_ignore_ascii_case("true") {
+            CriteriaTarget::Bool(true)
+        } else if rest_trimmed.eq_ignore_ascii_case("false") {
+            CriteriaTarget::Bool(false)
+        } else {
+            let lower: String = rest.chars().flat_map(char::to_lowercase).collect();
+            CriteriaTarget::Text {
+                pattern: parse_wildcard_pattern(&lower),
+                lower,
+            }
+        };
+        Ok(Self { op, target })
+    }
+
+    /// Equality test. `None` means the wildcard match ran out of its work allowance.
+    fn is_equal(&self, val: &CellValue, work: &mut u64, max_work: u64) -> Option<bool> {
+        Some(match &self.target {
+            CriteriaTarget::Blank { operator } => match val {
+                CellValue::Empty => true,
+                CellValue::Text(s) => !*operator && s.is_empty(),
+                _ => false,
+            },
+            // `"5"` matches both the number 5 and the text "5".
+            CriteriaTarget::Number(n) => match val {
+                CellValue::Number(x) => numbers_equal(*x, *n),
+                CellValue::Text(s) => s
+                    .trim()
+                    .parse::<f64>()
+                    .is_ok_and(|x| numbers_equal(x, *n)),
+                _ => false,
+            },
+            CriteriaTarget::Bool(b) => matches!(val, CellValue::Bool(x) if x == b),
+            CriteriaTarget::Text { pattern, .. } => match val {
+                CellValue::Text(_) | CellValue::RichText(_) => {
+                    let text = lower_chars(&val.to_plain_string());
+                    // Folding the text is work too, and long cells make it add up.
+                    *work = work.saturating_add(text.len() as u64);
+                    return wildcard_match(pattern, &text, work, max_work);
+                }
+                _ => false,
+            },
+        })
+    }
+
+    /// Tests `val` against the criterion. Loop iterations are added to `work`; `None`
+    /// means more than `max_work` of them were needed and the test was abandoned.
+    fn matches(&self, val: &CellValue, work: &mut u64, max_work: u64) -> Option<bool> {
+        Some(match self.op {
+            CriteriaOp::Eq => self.is_equal(val, work, max_work)?,
+            CriteriaOp::Ne => !self.is_equal(val, work, max_work)?,
+            op => {
+                // Ordering criteria only ever match values of the criterion's own type.
+                let ord = match (&self.target, val) {
+                    (CriteriaTarget::Number(n), CellValue::Number(x)) => compare_numbers(*x, *n),
+                    (CriteriaTarget::Bool(b), CellValue::Bool(x)) => (*x as i32) - (*b as i32),
+                    (
+                        CriteriaTarget::Text { lower, .. },
+                        CellValue::Text(_) | CellValue::RichText(_),
+                    ) => {
+                        let text = val.to_plain_string();
+                        *work = work.saturating_add(text.len() as u64);
+                        compare_text(&text, lower)
+                    }
+                    _ => return Some(false),
+                };
+                match op {
+                    CriteriaOp::Gt => ord > 0,
+                    CriteriaOp::Ge => ord >= 0,
+                    CriteriaOp::Lt => ord < 0,
+                    _ => ord <= 0,
+                }
+            }
+        })
+    }
 }
 
 /// Projects an array-formula AST to element offset `(dr, dc)` inside its target array range.

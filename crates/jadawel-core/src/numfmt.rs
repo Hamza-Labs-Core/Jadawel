@@ -64,7 +64,12 @@ pub fn format_general_number(v: f64) -> String {
     let abs = v.abs();
     if abs >= 1e11 || (abs > 0.0 && abs < 1e-4) {
         let s = format!("{v:.5E}");
-        return s.replace('E', "E+");
+        // Only a non-negative exponent takes an explicit plus ("1.5E+11", "1.5E-5").
+        return if s.contains("E-") {
+            s
+        } else {
+            s.replace('E', "E+")
+        };
     }
     if (v.fract()).abs() < 1e-12 && abs < 1e15 {
         return format!("{}", v.round() as i64);
@@ -486,7 +491,11 @@ fn format_number(value: f64, code: &str, date_1904: bool) -> FormattedCell {
     } else {
         value.abs()
     };
-    let mut text = format_numeric_pattern(num_val, effective_fmt, auto_negative_sign && value < 0.0);
+    let minus = auto_negative_sign && value < 0.0;
+    let mut text = match format_fraction_pattern(value.abs(), effective_fmt, minus) {
+        Some(fraction) => fraction,
+        None => format_numeric_pattern(num_val, effective_fmt, minus),
+    };
     if hints.arabic_digits {
         text = hijri::to_arabic_indic_digits(&text);
     }
@@ -813,6 +822,9 @@ fn format_numeric_pattern(raw_val: f64, pattern: &str, prepend_minus: bool) -> S
     let mut escaped = false;
     let mut is_percent = false;
     let mut is_scientific = false;
+    // `E+00` always shows the exponent's sign; `E-00` only shows a minus.
+    let mut exp_always_signed = true;
+    let mut exp_min_digits = 1usize;
 
     let chars: Vec<char> = pattern.chars().collect();
     let mut i = 0usize;
@@ -868,10 +880,16 @@ fn format_numeric_pattern(raw_val: f64, pattern: &str, prepend_minus: bool) -> S
             && matches!(chars.get(i + 1), Some('+' | '-'))
         {
             is_scientific = true;
+            exp_always_signed = chars.get(i + 1) == Some(&'+');
             i += 2;
+            let mut zeros = 0usize;
             while i < chars.len() && matches!(chars[i], '0' | '#') {
+                if chars[i] == '0' {
+                    zeros += 1;
+                }
                 i += 1;
             }
+            exp_min_digits = zeros.max(1);
             continue;
         }
         if seen_digit_token {
@@ -913,7 +931,19 @@ fn format_numeric_pattern(raw_val: f64, pattern: &str, prepend_minus: bool) -> S
     let min_frac_digits = frac_pat.chars().filter(|&c| c == '0').count();
 
     let formatted_num = if is_scientific {
-        format!("{mag:.prec$E}", prec = max_frac_digits.max(1))
+        let int_slots = int_pat
+            .chars()
+            .filter(|&c| matches!(c, '0' | '#' | '?'))
+            .count()
+            .max(1);
+        format_scientific(
+            mag,
+            int_slots,
+            min_frac_digits,
+            max_frac_digits,
+            exp_always_signed,
+            exp_min_digits,
+        )
     } else {
         let rounded = format!("{mag:.prec$}", prec = max_frac_digits);
         let (int_part, frac_part) = match rounded.split_once('.') {
@@ -951,6 +981,170 @@ fn format_numeric_pattern(raw_val: f64, pattern: &str, prepend_minus: bool) -> S
 
     let sign = if prepend_minus { "-" } else { "" };
     format!("{sign}{prefix}{formatted_num}{suffix}")
+}
+
+/// Splits `{:e}` output into its significant digits (no decimal point) and exponent.
+fn scientific_parts(mag: f64, significant: usize) -> (String, i32) {
+    let formatted = format!("{mag:.prec$e}", prec = significant.saturating_sub(1));
+    let (mantissa, exp) = formatted.split_once('e').unwrap_or((formatted.as_str(), "0"));
+    (
+        mantissa.chars().filter(char::is_ascii_digit).collect(),
+        exp.parse::<i32>().unwrap_or(0),
+    )
+}
+
+/// Renders the number part of a scientific format such as `0.00E+00` (`1.23E+04`) or the
+/// engineering form `##0.0E+0` (`12.3E+3`), where the exponent is a multiple of the
+/// number of integer placeholders.
+fn format_scientific(
+    mag: f64,
+    int_slots: usize,
+    min_frac_digits: usize,
+    max_frac_digits: usize,
+    exp_always_signed: bool,
+    exp_min_digits: usize,
+) -> String {
+    let step = int_slots.clamp(1, 15) as i32;
+    let max_frac = max_frac_digits.min(30);
+    let (digits, exp) = if mag == 0.0 {
+        ("0".repeat(1 + max_frac), 0)
+    } else {
+        // How many digits sit before the decimal point depends on the exponent, and the
+        // exponent can move when rounding carries (9.99 -> 10.0), so settle it first.
+        let (_, mut raw_exp) = scientific_parts(mag, 1 + max_frac);
+        let mut parts = (String::new(), raw_exp);
+        for _ in 0..3 {
+            let lead = raw_exp.rem_euclid(step) as usize;
+            parts = scientific_parts(mag, 1 + lead + max_frac);
+            if parts.1 == raw_exp {
+                break;
+            }
+            raw_exp = parts.1;
+        }
+        parts
+    };
+    let lead = exp.rem_euclid(step) as usize;
+    let shown_exp = exp - lead as i32;
+    let split = (1 + lead).min(digits.len());
+    let (int_str, frac_all) = digits.split_at(split);
+    let mut frac_str: String = frac_all.chars().take(max_frac).collect();
+    while frac_str.len() > min_frac_digits && frac_str.ends_with('0') {
+        frac_str.pop();
+    }
+    let exp_sign = if shown_exp < 0 {
+        "-"
+    } else if exp_always_signed {
+        "+"
+    } else {
+        ""
+    };
+    let exp_digits = format!("{:0width$}", shown_exp.unsigned_abs(), width = exp_min_digits);
+    if frac_str.is_empty() {
+        format!("{int_str}E{exp_sign}{exp_digits}")
+    } else {
+        format!("{int_str}.{frac_str}E{exp_sign}{exp_digits}")
+    }
+}
+
+fn is_digit_placeholder(c: char) -> bool {
+    matches!(c, '0' | '#' | '?')
+}
+
+/// Renders a fraction format such as `# ?/?` (`1 1/2`), `# ??/??` or a fixed denominator
+/// like `# ?/8` (`2 1/8`). Returns `None` when `pattern` is not a fraction format.
+///
+/// Excel pads the unused placeholder positions with spaces so fractions line up in a
+/// column; a viewer cell is laid out on its own, so the padding is left out.
+fn format_fraction_pattern(mag: f64, pattern: &str, prepend_minus: bool) -> Option<String> {
+    if pattern
+        .chars()
+        .any(|c| matches!(c, '"' | '\\' | '%' | '.' | 'E' | 'e' | '_' | '*' | '@'))
+    {
+        return None;
+    }
+    let (left, right) = pattern.split_once('/')?;
+    if right.contains('/') {
+        return None;
+    }
+
+    // Right of the slash: the denominator, either placeholders or a fixed number.
+    let den_len = right
+        .chars()
+        .take_while(|c| is_digit_placeholder(*c) || c.is_ascii_digit())
+        .count();
+    if den_len == 0 {
+        return None;
+    }
+    let (den_pat, suffix) = right.split_at(den_len);
+    let fixed_den = if den_pat.chars().any(|c| matches!(c, '1'..='9')) {
+        if !den_pat.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        Some(den_pat.parse::<u64>().ok().filter(|d| (1..=99_999).contains(d))?)
+    } else {
+        None
+    };
+
+    // Left of the slash: an optional integer part, a gap, then the numerator.
+    let num_len = left.chars().rev().take_while(|c| is_digit_placeholder(*c)).count();
+    if num_len == 0 {
+        return None;
+    }
+    let before_num = &left[..left.len() - num_len];
+    let before_trimmed = before_num.trim_end_matches(' ');
+    let int_len = before_trimmed
+        .chars()
+        .rev()
+        .take_while(|c| is_digit_placeholder(*c) || *c == ',')
+        .count();
+    let has_int = int_len > 0 && before_trimmed.len() < before_num.len();
+    let prefix = if has_int {
+        &before_trimmed[..before_trimmed.len() - int_len]
+    } else {
+        before_num
+    };
+    if prefix.chars().any(is_digit_placeholder) || suffix.chars().any(is_digit_placeholder) {
+        return None;
+    }
+
+    let mut whole = if has_int { mag.floor() } else { 0.0 };
+    let part = mag - whole;
+    let (mut numerator, denominator) = match fixed_den {
+        Some(d) => ((part * d as f64).round() as u64, d),
+        None => {
+            // Closest fraction whose denominator fits the placeholders (at most 3 digits).
+            let max_den = 10u64.pow(den_len.min(3) as u32) - 1;
+            let mut best = (part.round() as u64, 1u64);
+            let mut best_err = (part - part.round()).abs();
+            for d in 2..=max_den {
+                let n = (part * d as f64).round();
+                let err = (part - n / d as f64).abs();
+                if err < best_err - 1e-12 {
+                    best_err = err;
+                    best = (n as u64, d);
+                }
+            }
+            best
+        }
+    };
+    if has_int && numerator >= denominator {
+        whole += 1.0;
+        numerator = 0;
+    }
+
+    let body = if has_int {
+        if numerator == 0 {
+            format!("{whole:.0}")
+        } else if whole == 0.0 {
+            format!("{numerator}/{denominator}")
+        } else {
+            format!("{whole:.0} {numerator}/{denominator}")
+        }
+    } else {
+        format!("{numerator}/{denominator}")
+    };
+    let sign = if prepend_minus { "-" } else { "" };
+    Some(format!("{sign}{prefix}{body}{suffix}"))
 }
 
 fn insert_thousands_sep(digits: &str, sep: char) -> String {

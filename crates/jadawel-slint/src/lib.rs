@@ -4,7 +4,7 @@ slint::include_modules!();
 
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 
 use slint::{Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
 use tracing::{debug, trace, warn};
@@ -13,14 +13,102 @@ use jadawel_core::formula::{recalculate_workbook, EvalLimits};
 use jadawel_core::layout::{GridLayout, SelectionRange, Viewport};
 use jadawel_core::model::{
     format_cell_ref, Alignment, BorderEdge, BorderLineStyle, Borders, Cell, CellStyle, CellValue,
-    ChartKind, ChartModel, ChartSeries, Color, ColumnSpec, DrawingAnchor, FillStyle, FontStyle,
-    FreezePanes, HorizontalAlign, Hyperlink, ImagePlaceholder, MergedRange, RowSpec, Sheet,
+    ChartKind, ChartModel, ChartSeries, Color, ColumnSpec, DrawingAnchor, FillStyle, FindMatcher,
+    FontStyle, FreezePanes, HorizontalAlign, Hyperlink, ImagePlaceholder, MergedRange, RowSpec, Sheet,
     SourceFormat, VerticalAlign, Workbook,
 };
 use jadawel_core::{parse_bytes, Result, SecurityLimits};
 use jadawel_render::{RenderTheme, Renderer};
 
 const FIND_BATCH_CELLS: usize = 2_000;
+
+/// Most batches the synchronous fallback scans when the find worker thread could not be
+/// started (250 batches cover a sheet at the default 500,000-cell limit).
+const FIND_SYNC_FALLBACK_BATCHES: usize = 250;
+
+/// Most matches a single Find keeps. A query such as "a" on a huge sheet would otherwise
+/// grow the match list (and the highlight work of every frame) without bound.
+pub const MAX_FIND_MATCHES: usize = 50_000;
+
+/// Whether the UI of this build was compiled with Slint's debug info, which the testing
+/// backend's `ElementHandle` needs to see any element. Debug builds have it; release
+/// builds only when `SLINT_EMIT_DEBUG_INFO` was set while building. For tests.
+#[doc(hidden)]
+pub fn ui_has_debug_info() -> bool {
+    env!("JADAWEL_UI_DEBUG_INFO") == "1"
+}
+
+/// Name of the thread that rasterizes frames.
+pub const RENDER_THREAD_NAME: &str = "jadawel-render-worker";
+/// Name of the thread that scans sheets for Find.
+pub const FIND_THREAD_NAME: &str = "jadawel-find-worker";
+
+/// Starts the viewer's background threads ([`RENDER_THREAD_NAME`], [`FIND_THREAD_NAME`]).
+///
+/// The default, [`OsThreads`], asks the operating system. A host can pass its own to
+/// [`JadawelController::with_thread_spawner`], for example to run the work on threads
+/// it manages. When `spawn` returns an error the viewer keeps working without that
+/// thread: frames are then rasterized, and sheets searched, on the calling thread.
+///
+/// # Contract
+///
+/// `body` is a worker loop: it blocks waiting for work and returns only when the
+/// viewer is dropped. An implementation must therefore
+///
+/// - run `body` on a thread of its own, dedicated to it for as long as it runs: never
+///   on the thread that called `spawn` (that would block the caller, usually the UI
+///   thread, forever), and never on a shared pool thread whose other tasks would then
+///   never run;
+/// - start it promptly: until it runs, no frame is rasterized and no search makes
+///   progress, and nothing falls back to the calling thread, because `Ok` told the
+///   viewer that the thread exists;
+/// - return `Err` when it cannot guarantee both. Only an error switches the viewer to
+///   its synchronous fallbacks.
+pub trait ThreadSpawner {
+    /// Runs `body` on a new, dedicated thread called `name` and returns without
+    /// waiting for it, or reports why it could not (see the contract above).
+    fn spawn(
+        &self,
+        name: &str,
+        body: Box<dyn FnOnce() + Send + 'static>,
+    ) -> std::io::Result<()>;
+}
+
+/// [`ThreadSpawner`] backed by [`std::thread::Builder`].
+pub struct OsThreads;
+
+impl ThreadSpawner for OsThreads {
+    fn spawn(
+        &self,
+        name: &str,
+        body: Box<dyn FnOnce() + Send + 'static>,
+    ) -> std::io::Result<()> {
+        std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(body)
+            .map(|_| ())
+    }
+}
+
+/// Starts every thread except the find worker (see
+/// [`JadawelController::without_find_thread`]).
+struct NoFindThread;
+
+impl ThreadSpawner for NoFindThread {
+    fn spawn(
+        &self,
+        name: &str,
+        body: Box<dyn FnOnce() + Send + 'static>,
+    ) -> std::io::Result<()> {
+        if name == FIND_THREAD_NAME {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "the find worker thread is disabled",
+            ));
+        }
+        OsThreads.spawn(name, body)
+    }
+}
 
 /// Abstraction over the OS clipboard so desktop builds write to the real system clipboard
 /// while headless tests can inspect writes deterministically.
@@ -76,7 +164,37 @@ impl ClipboardProvider for MemoryClipboard {
     }
 }
 
+/// Sum and count of the numeric cells in one selection, remembered so that repaints which
+/// do not change the selection (find edits, worker repaints, scrolling) do not walk the
+/// selected cells again.
+struct SelectionStats {
+    /// The workbook the numbers were read from. A weak reference, not an address: it
+    /// keeps the allocation from being reused, so a workbook assigned later can never
+    /// be mistaken for this one, and it does not keep the cells themselves alive.
+    workbook: Weak<Workbook>,
+    sheet: usize,
+    /// `(r1, c1, r2, c2)`.
+    range: (u32, u32, u32, u32),
+    sum: f64,
+    num_count: usize,
+}
+
 /// Interactive state backing a [`JadawelViewer`] / [`JadawelWindow`].
+///
+/// # Find and threads
+///
+/// This type only holds state; it never starts a thread. [`JadawelController`] owns the
+/// find worker and is what interactive hosts should use. When driving a `ViewerState`
+/// directly, note that:
+///
+/// - [`ViewerState::select_sheet`], [`ViewerState::begin_find`] and
+///   [`ViewerState::reset_find`] leave `find_complete == false` with **no scan running**
+///   when the query is not empty. Call [`ViewerState::continue_find_batch`] until it
+///   returns `false`, or use [`JadawelController::restart_find`].
+/// - [`JadawelController::wait_for_find`] must not be called while the state mutex is
+///   held: the worker needs that mutex to deliver each batch, so the wait would only end
+///   by timing out.
+#[non_exhaustive]
 pub struct ViewerState {
     pub workbook: Arc<Workbook>,
     pub active_sheet: usize,
@@ -88,12 +206,29 @@ pub struct ViewerState {
     pub find_index: Option<usize>,
     pub find_cursor: Option<(u32, u32)>,
     pub find_complete: bool,
+    /// `true` when the scan stopped early because [`MAX_FIND_MATCHES`] was reached.
+    pub find_capped: bool,
+    /// `true` when the scan stopped before the end of the sheet for another reason: it
+    /// was cancelled, or the synchronous fallback used up its batches. Cells that were
+    /// not examined may hold matches, so "no match" is not a statement about the sheet.
+    pub find_scan_incomplete: bool,
+    /// Identifies the current search; results of an older search are discarded.
+    pub find_generation: u64,
+    /// Batches scanned synchronously on the caller's thread by
+    /// [`ViewerState::continue_find_batch`]. Stays at zero when Find goes through
+    /// [`JadawelController`], whose scans run on the find worker thread.
+    pub find_sync_batches: u64,
+    /// `true` when the frame last rendered synchronously hit the per-frame cell budget,
+    /// so part of the visible area was left blank.
+    pub frame_truncated: bool,
     pub dragging: bool,
     pub last_copied_tsv: String,
     pub last_copy_truncated: bool,
     pub copy_notice: Option<String>,
     clipboard: Arc<dyn ClipboardProvider>,
     renderer: Arc<Renderer>,
+    selection_stats: Mutex<Option<SelectionStats>>,
+    selection_stats_computed: AtomicU64,
 }
 
 impl ViewerState {
@@ -134,12 +269,19 @@ impl ViewerState {
             find_index: None,
             find_cursor: None,
             find_complete: true,
+            find_capped: false,
+            find_scan_incomplete: false,
+            find_generation: 0,
+            find_sync_batches: 0,
+            frame_truncated: false,
             dragging: false,
             last_copied_tsv: String::new(),
             last_copy_truncated: false,
             copy_notice: None,
             clipboard,
             renderer: Arc::new(Renderer::new()),
+            selection_stats: Mutex::new(None),
+            selection_stats_computed: AtomicU64::new(0),
         }
     }
 
@@ -165,7 +307,9 @@ impl ViewerState {
             self.first_visible_col(),
         ));
         self.copy_notice = None;
-        self.start_incremental_find();
+        // Results belong to the previous sheet. Scanning the new one is the caller's
+        // job (the controller hands it to the find worker), never this UI-thread call.
+        self.reset_find();
         debug!(sheet = idx, name = %self.current_sheet().name, "switched active sheet");
     }
 
@@ -664,24 +808,40 @@ impl ViewerState {
         export.text
     }
 
+    /// Sets the query and scans the first batch synchronously. Interactive callers use
+    /// [`JadawelController`], which scans on a background thread instead.
     pub fn set_find_query(&mut self, query: String) {
         self.find_query = query;
         self.start_incremental_find();
     }
 
-    /// Starts an incremental find scan (first batch of `FIND_BATCH_CELLS` cells).
-    pub fn start_incremental_find(&mut self) {
+    /// Starts a new search for `query` without scanning anything: results are cleared and
+    /// a new generation is returned for [`ViewerState::apply_find_batch`].
+    pub fn begin_find(&mut self, query: String) -> u64 {
+        self.find_query = query;
+        self.reset_find()
+    }
+
+    /// Clears the results of the current query and restarts it from the top of the
+    /// active sheet (nothing is scanned here). Returns the new search generation.
+    pub fn reset_find(&mut self) -> u64 {
         self.viewport.find_matches.clear();
         self.find_index = None;
         self.viewport.current_find_match = None;
         self.find_cursor = None;
+        self.find_capped = false;
+        self.find_scan_incomplete = false;
+        self.find_complete = self.find_query.trim().is_empty();
+        self.find_generation = self.find_generation.wrapping_add(1);
+        self.find_generation
+    }
 
-        if self.find_query.trim().is_empty() {
-            self.find_complete = true;
-            return;
+    /// Starts an incremental find scan (first batch of `FIND_BATCH_CELLS` cells).
+    pub fn start_incremental_find(&mut self) {
+        self.reset_find();
+        if !self.find_complete {
+            self.continue_find_batch();
         }
-        self.find_complete = false;
-        self.continue_find_batch();
     }
 
     /// Runs the next incremental batch of find scanning. Returns `true` if more cells remain.
@@ -690,16 +850,48 @@ impl ViewerState {
             self.find_complete = true;
             return false;
         }
-        let had_any = !self.viewport.find_matches.is_empty();
+        self.find_sync_batches += 1;
         let (hits, next_cursor) = self.current_sheet().find_cells_batch(
             &self.find_query,
             &self.workbook,
             self.find_cursor,
             FIND_BATCH_CELLS,
         );
-        self.viewport.find_matches.extend(hits);
-        self.find_cursor = next_cursor;
-        self.find_complete = next_cursor.is_none();
+        self.absorb_find_batch(hits, next_cursor)
+    }
+
+    /// Merges one batch scanned elsewhere (the find worker thread) into the results.
+    /// Returns `true` while that search should keep scanning: `false` once it finished,
+    /// hit the match cap, or was replaced by a newer search (`generation` is stale).
+    pub fn apply_find_batch(
+        &mut self,
+        generation: u64,
+        hits: Vec<(u32, u32)>,
+        next_cursor: Option<(u32, u32)>,
+    ) -> bool {
+        if generation != self.find_generation || self.find_complete {
+            return false;
+        }
+        self.absorb_find_batch(hits, next_cursor)
+    }
+
+    fn absorb_find_batch(
+        &mut self,
+        hits: Vec<(u32, u32)>,
+        next_cursor: Option<(u32, u32)>,
+    ) -> bool {
+        let had_any = !self.viewport.find_matches.is_empty();
+        let room = MAX_FIND_MATCHES.saturating_sub(self.viewport.find_matches.len());
+        let overflow = hits.len() > room;
+        self.viewport.find_matches.extend(hits.into_iter().take(room));
+        if overflow {
+            self.find_capped = true;
+            self.find_cursor = None;
+            self.find_complete = true;
+        } else {
+            self.find_cursor = next_cursor;
+            self.find_complete = next_cursor.is_none();
+        }
 
         if !had_any && !self.viewport.find_matches.is_empty() {
             self.find_index = Some(0);
@@ -711,22 +903,29 @@ impl ViewerState {
         !self.find_complete
     }
 
-    pub fn find_step(&mut self, forward: bool) {
-        while !self.find_complete && self.viewport.find_matches.is_empty() {
-            self.continue_find_batch();
+    /// Stops the current search where it is: matches found so far stay, results still on
+    /// their way from a worker are refused, and the search reads as complete. When cells
+    /// were left unexamined, `find_scan_incomplete` is set. Returns the new generation.
+    pub fn cancel_find(&mut self) -> u64 {
+        if !self.find_complete {
+            self.find_scan_incomplete = true;
         }
+        self.find_cursor = None;
+        self.find_complete = true;
+        self.find_generation = self.find_generation.wrapping_add(1);
+        self.find_generation
+    }
+
+    /// Moves to the next / previous match that has been found so far. This never scans:
+    /// while a search is still running it cycles through the matches already known, and
+    /// later ones join the cycle as the background scan reports them.
+    pub fn find_step(&mut self, forward: bool) {
         let len = self.viewport.find_matches.len();
         if len == 0 {
             return;
         }
         let next = match self.find_index {
-            Some(i) if forward => {
-                if i + 1 >= len && !self.find_complete {
-                    self.continue_find_batch();
-                }
-                let new_len = self.viewport.find_matches.len();
-                (i + 1) % new_len
-            }
+            Some(i) if forward => (i + 1) % len,
             Some(i) => (i + len - 1) % len,
             None => 0,
         };
@@ -772,16 +971,7 @@ impl ViewerState {
         let mut base = if r1 == r2 && c1 == c2 {
             format!("{} • {} cells", dir, sheet.cells.len())
         } else {
-            let mut sum = 0.0;
-            let mut num_count = 0usize;
-            for (&(_r, c), cell) in sheet.cells.range((r1, 0)..=(r2, u32::MAX)) {
-                if c >= c1 && c <= c2 {
-                    if let CellValue::Number(n) = cell.value {
-                        sum += n;
-                        num_count += 1;
-                    }
-                }
-            }
+            let (sum, num_count) = self.selection_stats(r1, c1, r2, c2);
             if num_count > 0 {
                 format!(
                     "{} • {}:{} • Count: {} • Sum: {}",
@@ -803,6 +993,9 @@ impl ViewerState {
         if sheet.truncated {
             base.push_str(" • Truncated");
         }
+        if self.find_scan_incomplete && !self.find_query.is_empty() {
+            base.push_str(" • Search stopped early");
+        }
         if let Some(notice) = &self.copy_notice {
             base.push_str(" • ");
             base.push_str(notice);
@@ -810,9 +1003,64 @@ impl ViewerState {
         base
     }
 
+    /// Sum and count of the numbers in the selection `(r1, c1)..=(r2, c2)` of the active
+    /// sheet. The result is remembered for the selection it was computed for, so the
+    /// status bar can be refreshed on every repaint without walking the cells again.
+    fn selection_stats(&self, r1: u32, c1: u32, r2: u32, c2: u32) -> (f64, usize) {
+        let range = (r1, c1, r2, c2);
+        let mut cache = self
+            .selection_stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(stats) = cache.as_ref().filter(|stats| {
+            stats.sheet == self.active_sheet
+                && stats.range == range
+                && std::ptr::eq(stats.workbook.as_ptr(), Arc::as_ptr(&self.workbook))
+        }) {
+            return (stats.sum, stats.num_count);
+        }
+        let mut sum = 0.0;
+        let mut num_count = 0usize;
+        for (&(_r, c), cell) in self
+            .current_sheet()
+            .cells
+            .range((r1, 0)..=(r2, u32::MAX))
+        {
+            if c >= c1 && c <= c2 {
+                if let CellValue::Number(n) = cell.value {
+                    sum += n;
+                    num_count += 1;
+                }
+            }
+        }
+        self.selection_stats_computed.fetch_add(1, Ordering::Relaxed);
+        *cache = Some(SelectionStats {
+            workbook: Arc::downgrade(&self.workbook),
+            sheet: self.active_sheet,
+            range,
+            sum,
+            num_count,
+        });
+        (sum, num_count)
+    }
+
+    /// How many times the selection statistics were actually computed (as opposed to
+    /// served from the cache). For tests.
+    #[doc(hidden)]
+    pub fn selection_stats_computations(&self) -> u64 {
+        self.selection_stats_computed.load(Ordering::Relaxed)
+    }
+
     /// Rasterizes the current visible viewport directly into a [`slint::Image`].
     pub fn render_slint_image(&self) -> Image {
-        let (w, h, bytes) = rasterize_snapshot(
+        self.render_slint_frame().0
+    }
+
+    /// Like [`ViewerState::render_slint_image`], and also reports whether the frame hit
+    /// the per-frame cell budget (part of the visible area is then blank and the host
+    /// should say so; [`JadawelController`] sets the window's `frame-truncated`).
+    pub fn render_slint_frame(&self) -> (Image, bool) {
+        let frame = rasterize_snapshot(
             &self.renderer,
             &self.workbook,
             self.active_sheet,
@@ -820,11 +1068,19 @@ impl ViewerState {
             &self.viewport,
             self.dark_theme,
         );
-        let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
-        buf.make_mut_bytes().copy_from_slice(&bytes);
-        trace!(w, h, "updated slint grid image");
-        Image::from_rgba8_premultiplied(buf)
+        let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(frame.width, frame.height);
+        buf.make_mut_bytes().copy_from_slice(&frame.data);
+        trace!(w = frame.width, h = frame.height, "updated slint grid image");
+        (Image::from_rgba8_premultiplied(buf), frame.cells_truncated)
     }
+}
+
+/// One rasterized frame, with what the layout had to leave out of it.
+struct RasterFrame {
+    width: u32,
+    height: u32,
+    data: Vec<u8>,
+    cells_truncated: bool,
 }
 
 fn rasterize_snapshot(
@@ -834,7 +1090,7 @@ fn rasterize_snapshot(
     layout: &GridLayout,
     viewport: &Viewport,
     dark_theme: bool,
-) -> (u32, u32, Vec<u8>) {
+) -> RasterFrame {
     let sheet = &workbook.sheets[active_sheet];
     let dl = layout.build_display_list(workbook, sheet, viewport, renderer.shaper());
     let theme = if dark_theme {
@@ -843,7 +1099,12 @@ fn rasterize_snapshot(
         RenderTheme::light()
     };
     let pixmap = renderer.render(&dl, &theme, 1.0);
-    (pixmap.width(), pixmap.height(), pixmap.data().to_vec())
+    RasterFrame {
+        width: pixmap.width(),
+        height: pixmap.height(),
+        data: pixmap.data().to_vec(),
+        cells_truncated: dl.cells_truncated,
+    }
 }
 
 struct RenderJob {
@@ -862,26 +1123,43 @@ struct WorkerShared {
     shutdown: AtomicBool,
     latest_generation: AtomicU64,
     completed_frames: AtomicU64,
+    /// Finished frames thrown away on the UI thread because a newer one was requested
+    /// while they waited in the event queue.
+    stale_frames: AtomicU64,
+    /// Finished frames handed to the UI event loop (whether shown or found stale there).
+    posted_frames: AtomicU64,
+    /// Generation of the frame that is on screen: the last one assigned to the window
+    /// on the UI thread, by the worker's callback or by a synchronous render.
+    applied_generation: AtomicU64,
+    /// Frames rasterized synchronously on the UI thread.
+    sync_frames: AtomicU64,
 }
 
 /// Coalescing background rasterizer worker so wheel, drag, and find never block the UI thread.
 struct RenderWorker {
     shared: Arc<WorkerShared>,
+    /// `false` when the thread could not be started; frames are then rasterized
+    /// synchronously by [`JadawelController::request_render`].
+    alive: bool,
 }
 
 impl RenderWorker {
-    fn spawn(renderer: Arc<Renderer>) -> Self {
+    fn spawn(renderer: Arc<Renderer>, spawner: &dyn ThreadSpawner) -> Self {
         let shared = Arc::new(WorkerShared {
             pending: Mutex::new(None),
             cv: Condvar::new(),
             shutdown: AtomicBool::new(false),
             latest_generation: AtomicU64::new(0),
             completed_frames: AtomicU64::new(0),
+            stale_frames: AtomicU64::new(0),
+            posted_frames: AtomicU64::new(0),
+            applied_generation: AtomicU64::new(0),
+            sync_frames: AtomicU64::new(0),
         });
         let worker_shared = Arc::clone(&shared);
-        let _ = std::thread::Builder::new()
-            .name("jadawel-render-worker".into())
-            .spawn(move || loop {
+        let spawned = spawner.spawn(
+            RENDER_THREAD_NAME,
+            Box::new(move || loop {
                 let job = {
                     let mut guard = worker_shared
                         .pending
@@ -899,7 +1177,7 @@ impl RenderWorker {
                     guard.take()
                 };
                 if let Some(job) = job {
-                    let (w, h, data) = rasterize_snapshot(
+                    let frame = rasterize_snapshot(
                         &renderer,
                         &job.workbook,
                         job.active_sheet,
@@ -911,37 +1189,390 @@ impl RenderWorker {
                     let latest = worker_shared.latest_generation.load(Ordering::Acquire);
                     if job.generation == latest {
                         let weak = job.window;
-                        let _ = slint::invoke_from_event_loop(move || {
+                        let generation = job.generation;
+                        let shared_for_ui = Arc::clone(&worker_shared);
+                        let posted = slint::invoke_from_event_loop(move || {
+                            // The frame waited in the event queue: a newer sheet, search
+                            // or scroll position may have been requested meanwhile, and
+                            // an old picture must never be painted over it.
+                            if shared_for_ui.latest_generation.load(Ordering::Acquire)
+                                != generation
+                            {
+                                shared_for_ui.stale_frames.fetch_add(1, Ordering::Release);
+                                return;
+                            }
                             if let Some(win) = weak.upgrade() {
-                                let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
-                                buf.make_mut_bytes().copy_from_slice(&data);
+                                let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(
+                                    frame.width,
+                                    frame.height,
+                                );
+                                buf.make_mut_bytes().copy_from_slice(&frame.data);
                                 win.set_grid_image(Image::from_rgba8_premultiplied(buf));
+                                win.set_frame_truncated(frame.cells_truncated);
+                                shared_for_ui
+                                    .applied_generation
+                                    .store(generation, Ordering::Release);
                             }
                         });
+                        if posted.is_ok() {
+                            worker_shared.posted_frames.fetch_add(1, Ordering::Release);
+                        }
                     }
                 }
-            });
-        Self { shared }
+            }),
+        );
+        if let Err(err) = &spawned {
+            warn!(error = %err, "could not start the render worker thread; frames will be rasterized synchronously");
+        }
+        Self {
+            shared,
+            alive: spawned.is_ok(),
+        }
     }
 
     fn enqueue(&self, mut job: RenderJob) -> u64 {
+        let mut guard = self.shared.pending.lock().unwrap_or_else(|e| e.into_inner());
         let generation = self.shared.latest_generation.fetch_add(1, Ordering::AcqRel) + 1;
         job.generation = generation;
-        let mut guard = self.shared.pending.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(job); // Latest-wins coalescing
         self.shared.cv.notify_one();
         generation
     }
 
+    /// Starts a new generation without queueing a frame for it, for a frame the caller
+    /// paints itself. Every frame requested earlier is older than that one: a job still
+    /// waiting is dropped, one being rasterized is discarded when it finishes, and one
+    /// already queued for the UI thread is refused there.
+    fn supersede(&self) -> u64 {
+        let mut guard = self.shared.pending.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+        self.shared.latest_generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn latest_generation(&self) -> u64 {
+        self.shared.latest_generation.load(Ordering::Acquire)
+    }
+
+    fn applied_generation(&self) -> u64 {
+        self.shared.applied_generation.load(Ordering::Acquire)
+    }
+
+    fn sync_frames(&self) -> u64 {
+        self.shared.sync_frames.load(Ordering::Acquire)
+    }
+
     fn completed_frames(&self) -> u64 {
         self.shared.completed_frames.load(Ordering::Acquire)
+    }
+
+    fn stale_frames(&self) -> u64 {
+        self.shared.stale_frames.load(Ordering::Acquire)
+    }
+
+    fn posted_frames(&self) -> u64 {
+        self.shared.posted_frames.load(Ordering::Acquire)
     }
 }
 
 impl Drop for RenderWorker {
     fn drop(&mut self) {
         self.shared.shutdown.store(true, Ordering::Release);
+        // Notify with the lock held. Without it the worker could test `shutdown`, be
+        // preempted before it starts waiting, miss this notification, and sleep forever.
+        let _guard = self.shared.pending.lock().unwrap_or_else(|e| e.into_inner());
         self.shared.cv.notify_all();
+    }
+}
+
+/// One search handed to the find worker.
+///
+/// It holds only weak references to the viewer: closing the viewer (dropping the last
+/// [`JadawelController`] and its window) ends the scan instead of being kept alive by it.
+struct FindJob {
+    generation: u64,
+    workbook: Arc<Workbook>,
+    sheet: usize,
+    query: String,
+    ctrl: WeakController,
+    window: Option<slint::Weak<JadawelWindow>>,
+}
+
+#[derive(Default)]
+struct FindQueue {
+    pending: Option<FindJob>,
+    running: bool,
+    /// Thread that ran the most recent scan (for tests: it must not be the UI thread).
+    last_scan_thread: Option<std::thread::ThreadId>,
+    /// Test hook: `Some(n)` lets the worker scan `n` more batches and then wait.
+    batch_allowance: Option<u64>,
+    /// Batches scanned and delivered since the worker started.
+    batches_run: u64,
+}
+
+struct FindShared {
+    queue: Mutex<FindQueue>,
+    cv: Condvar,
+    shutdown: AtomicBool,
+    /// Generation of the newest search; an older one stops at its next batch.
+    latest_generation: AtomicU64,
+}
+
+/// Background thread that scans a sheet for Find matches, so typing in the Find box and
+/// stepping through matches never wait on a scan, whatever the size of the sheet.
+struct FindWorker {
+    shared: Arc<FindShared>,
+    /// `false` when the operating system refused to start the thread; searches then
+    /// fall back to bounded synchronous batches.
+    alive: bool,
+}
+
+impl FindWorker {
+    fn spawn(spawner: &dyn ThreadSpawner) -> Self {
+        let shared = Arc::new(FindShared {
+            queue: Mutex::new(FindQueue::default()),
+            cv: Condvar::new(),
+            shutdown: AtomicBool::new(false),
+            latest_generation: AtomicU64::new(0),
+        });
+        let worker_shared = Arc::clone(&shared);
+        let spawned = spawner.spawn(
+            FIND_THREAD_NAME,
+            Box::new(move || loop {
+                let job = {
+                    let mut guard = worker_shared
+                        .queue
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    while guard.pending.is_none() && !worker_shared.shutdown.load(Ordering::Acquire)
+                    {
+                        guard = worker_shared
+                            .cv
+                            .wait(guard)
+                            .unwrap_or_else(|e| e.into_inner());
+                    }
+                    if worker_shared.shutdown.load(Ordering::Acquire) {
+                        guard.pending = None;
+                        return;
+                    }
+                    guard.running = true;
+                    guard.last_scan_thread = Some(std::thread::current().id());
+                    guard.pending.take()
+                };
+                if let Some(job) = job {
+                    run_find_job(&worker_shared, &job);
+                }
+                let mut guard = worker_shared
+                    .queue
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.running = false;
+                worker_shared.cv.notify_all();
+            }),
+        );
+        if let Err(err) = &spawned {
+            warn!(error = %err, "could not start the find worker thread; Find will scan synchronously");
+        }
+        Self {
+            shared,
+            alive: spawned.is_ok(),
+        }
+    }
+
+    /// Makes `generation` the newest search; a scan of an older one stops. Generations
+    /// only move forward, so a late caller with an older generation changes nothing.
+    /// A search that was queued but has not started is dropped if it is older.
+    fn supersede(&self, generation: u64) {
+        let mut guard = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+        self.shared
+            .latest_generation
+            .fetch_max(generation, Ordering::AcqRel);
+        if guard
+            .pending
+            .as_ref()
+            .is_some_and(|job| job.generation < generation)
+        {
+            guard.pending = None;
+        }
+        // A scan waiting for its batch allowance has to notice.
+        self.shared.cv.notify_all();
+    }
+
+    /// Queues `job`. A job older than the newest search already announced is dropped,
+    /// so two racing callers can never leave the older search running.
+    fn enqueue(&self, job: FindJob) {
+        // The generation is compared under the queue lock: otherwise a newer job could
+        // be queued between the comparison and the assignment, and be overwritten.
+        let mut guard = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let newest = self
+            .shared
+            .latest_generation
+            .fetch_max(job.generation, Ordering::AcqRel)
+            .max(job.generation);
+        if job.generation == newest {
+            guard.pending = Some(job); // Latest-wins: an unstarted older search is dropped.
+        }
+        self.shared.cv.notify_all();
+    }
+
+    fn wait_idle(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut guard = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.pending.is_some() || guard.running {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            guard = self
+                .shared
+                .cv
+                .wait_timeout(guard, deadline - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        true
+    }
+
+    fn last_scan_thread(&self) -> Option<std::thread::ThreadId> {
+        self.shared
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_scan_thread
+    }
+
+    fn set_batch_allowance(&self, allowance: Option<u64>) {
+        let mut guard = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+        guard.batch_allowance = allowance;
+        self.shared.cv.notify_all();
+    }
+
+    fn batches_run(&self) -> u64 {
+        self.shared
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .batches_run
+    }
+
+    /// Blocks until at least `count` batches were delivered, or `timeout` passes.
+    fn wait_batches_run(&self, count: u64, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut guard = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.batches_run < count {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            guard = self
+                .shared
+                .cv
+                .wait_timeout(guard, deadline - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        true
+    }
+}
+
+impl Drop for FindWorker {
+    fn drop(&mut self) {
+        self.shared.shutdown.store(true, Ordering::Release);
+        let _guard = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+        self.shared.cv.notify_all();
+    }
+}
+
+/// `true` when `job` should stop: the viewer is closing or a newer search replaced it.
+fn find_job_is_stale(shared: &FindShared, job: &FindJob) -> bool {
+    shared.shutdown.load(Ordering::Acquire)
+        || shared.latest_generation.load(Ordering::Acquire) != job.generation
+}
+
+/// Scans `job`'s sheet in batches on the find worker thread. The viewer state is locked
+/// only to merge each finished batch, never while cells are being examined.
+fn run_find_job(shared: &FindShared, job: &FindJob) {
+    let Some(sheet) = job.workbook.sheets.get(job.sheet) else {
+        return;
+    };
+    let mut matcher = FindMatcher::new(&job.query);
+    let mut cursor: Option<(u32, u32)> = None;
+    let mut first_batch = true;
+    loop {
+        // Wait for permission to scan the next batch (always granted outside tests).
+        {
+            let mut guard = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if find_job_is_stale(shared, job) {
+                    return;
+                }
+                match guard.batch_allowance {
+                    Some(0) => {
+                        guard = shared.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    }
+                    Some(left) => {
+                        guard.batch_allowance = Some(left - 1);
+                        break;
+                    }
+                    None => break,
+                }
+            }
+        }
+        let (hits, next_cursor) =
+            sheet.find_cells_batch_with(&mut matcher, &job.workbook, cursor, FIND_BATCH_CELLS);
+        let found_some = !hits.is_empty();
+        let keep_going = {
+            // The viewer may have been closed while this batch was scanned.
+            let Some(ctrl) = job.ctrl.upgrade() else {
+                return;
+            };
+            let mut st = ctrl.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.find_generation != job.generation {
+                return;
+            }
+            st.apply_find_batch(job.generation, hits, next_cursor)
+        };
+        // Repaint when there is something new to show: the first batch, new matches,
+        // and the end of the scan (the counter loses its "+").
+        if first_batch || found_some || !keep_going {
+            if let Some(weak) = &job.window {
+                let weak = weak.clone();
+                let ctrl = job.ctrl.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let (Some(win), Some(ctrl)) = (weak.upgrade(), ctrl.upgrade()) {
+                        ctrl.request_render(&win);
+                    }
+                });
+            }
+        }
+        {
+            let mut guard = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+            guard.batches_run += 1;
+            shared.cv.notify_all();
+        }
+        first_batch = false;
+        if !keep_going {
+            return;
+        }
+        cursor = next_cursor;
+    }
+}
+
+/// Weak counterpart of [`JadawelController`], held by background work so that it never
+/// keeps a closed viewer alive.
+#[derive(Clone)]
+struct WeakController {
+    state: Weak<Mutex<ViewerState>>,
+    worker: Weak<RenderWorker>,
+    find: Weak<FindWorker>,
+}
+
+impl WeakController {
+    fn upgrade(&self) -> Option<JadawelController> {
+        Some(JadawelController {
+            state: self.state.upgrade()?,
+            worker: self.worker.upgrade()?,
+            find: self.find.upgrade()?,
+        })
     }
 }
 
@@ -950,6 +1581,7 @@ impl Drop for RenderWorker {
 pub struct JadawelController {
     state: Arc<Mutex<ViewerState>>,
     worker: Arc<RenderWorker>,
+    find: Arc<FindWorker>,
 }
 
 impl JadawelController {
@@ -958,12 +1590,167 @@ impl JadawelController {
     }
 
     pub fn with_clipboard(workbook: Workbook, clipboard: Arc<dyn ClipboardProvider>) -> Self {
+        Self::with_thread_spawner(workbook, clipboard, &OsThreads)
+    }
+
+    /// Like [`JadawelController::with_clipboard`], starting the background threads
+    /// through `spawner`. A thread that cannot be started is not fatal: without the
+    /// render worker every frame is rasterized synchronously on the calling thread, and
+    /// without the find worker a search scans a bounded number of batches there.
+    ///
+    /// `spawner` must honour the [`ThreadSpawner`] contract: each body gets a thread
+    /// of its own, starts promptly, and is never run on the calling thread.
+    pub fn with_thread_spawner(
+        workbook: Workbook,
+        clipboard: Arc<dyn ClipboardProvider>,
+        spawner: &dyn ThreadSpawner,
+    ) -> Self {
         let state = ViewerState::with_clipboard(workbook, clipboard);
-        let worker = Arc::new(RenderWorker::spawn(Arc::clone(&state.renderer)));
+        let worker = Arc::new(RenderWorker::spawn(Arc::clone(&state.renderer), spawner));
         Self {
             state: Arc::new(Mutex::new(state)),
             worker,
+            find: Arc::new(FindWorker::spawn(spawner)),
         }
+    }
+
+    /// A controller whose find worker thread could not be started. Find then scans a
+    /// bounded number of batches on the calling thread. For tests of that fallback.
+    #[doc(hidden)]
+    pub fn without_find_thread(workbook: Workbook, clipboard: Arc<dyn ClipboardProvider>) -> Self {
+        Self::with_thread_spawner(workbook, clipboard, &NoFindThread)
+    }
+
+    fn downgrade(&self) -> WeakController {
+        WeakController {
+            state: Arc::downgrade(&self.state),
+            worker: Arc::downgrade(&self.worker),
+            find: Arc::downgrade(&self.find),
+        }
+    }
+
+    /// Starts (or restarts) the search for the state's current query on the find worker
+    /// thread and returns immediately. `win`, when given, is repainted as matches arrive.
+    ///
+    /// Safe to call from several threads at once: the search that ends up running is the
+    /// one with the newest generation.
+    pub fn restart_find(&self, win: Option<&JadawelWindow>) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = st.reset_find();
+        if st.find_complete {
+            // Empty query: nothing to scan, but a running scan must stop.
+            self.find.supersede(generation);
+            return;
+        }
+        if !self.find.alive {
+            // No worker thread: scan a bounded number of batches here instead of
+            // leaving the search "in progress" forever.
+            let mut batches = 0usize;
+            while st.continue_find_batch() {
+                batches += 1;
+                if batches >= FIND_SYNC_FALLBACK_BATCHES {
+                    // Marks the scan incomplete: the rest of the sheet was not read.
+                    st.cancel_find();
+                    break;
+                }
+            }
+            return;
+        }
+        // Queued while the state is still locked, so the order in which racing callers
+        // took their generation is the order in which their jobs are queued.
+        self.find.enqueue(FindJob {
+            generation,
+            workbook: Arc::clone(&st.workbook),
+            sheet: st.active_sheet,
+            query: st.find_query.clone(),
+            ctrl: self.downgrade(),
+            window: win.map(|w| w.as_weak()),
+        });
+    }
+
+    /// Sets the Find query and searches for it in the background.
+    pub fn find(&self, query: &str, win: Option<&JadawelWindow>) {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.find_query = query.to_string();
+        }
+        self.restart_find(win);
+    }
+
+    /// Stops the running search, keeping the matches found so far. Dropping the last
+    /// controller (closing the viewer) stops it as well.
+    pub fn cancel_find(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = st.cancel_find();
+        self.find.supersede(generation);
+    }
+
+    /// Blocks until the background search is idle, or `timeout` passes. Returns `true`
+    /// when it is idle. Meant for tests and for hosts that export results.
+    ///
+    /// Do not call this while holding the [`JadawelController::state`] mutex: the
+    /// worker needs it to deliver each batch, so the wait could only time out.
+    pub fn wait_for_find(&self, timeout: std::time::Duration) -> bool {
+        self.find.wait_idle(timeout)
+    }
+
+    /// Thread on which the most recent search scanned cells, if one has run.
+    pub fn find_scan_thread(&self) -> Option<std::thread::ThreadId> {
+        self.find.last_scan_thread()
+    }
+
+    /// Test hook: `Some(n)` lets the find worker scan `n` more batches and then wait;
+    /// `None` (the default) lets it run freely.
+    #[doc(hidden)]
+    pub fn set_find_batch_allowance(&self, allowance: Option<u64>) {
+        self.find.set_batch_allowance(allowance);
+    }
+
+    /// Test hook: batches the find worker has scanned and delivered so far.
+    #[doc(hidden)]
+    pub fn find_batches_run(&self) -> u64 {
+        self.find.batches_run()
+    }
+
+    /// Test hook: blocks until the find worker has delivered `count` batches in total.
+    #[doc(hidden)]
+    pub fn wait_for_find_batches(&self, count: u64, timeout: std::time::Duration) -> bool {
+        self.find.wait_batches_run(count, timeout)
+    }
+
+    /// Finished frames that were discarded on the UI thread because a newer frame had
+    /// been requested by the time they were about to be shown.
+    pub fn stale_frames_discarded(&self) -> u64 {
+        self.worker.stale_frames()
+    }
+
+    /// Test hook: finished frames handed to the UI event loop so far (shown or not).
+    #[doc(hidden)]
+    pub fn frames_posted(&self) -> u64 {
+        self.worker.posted_frames()
+    }
+
+    /// Generation of the newest frame requested (asynchronously or synchronously).
+    /// Together with [`JadawelController::applied_frame_generation`] it tells whether
+    /// the picture on screen is the one last asked for.
+    pub fn latest_frame_generation(&self) -> u64 {
+        self.worker.latest_generation()
+    }
+
+    /// Generation of the frame last assigned to the window on the UI thread.
+    pub fn applied_frame_generation(&self) -> u64 {
+        self.worker.applied_generation()
+    }
+
+    /// Frames rasterized synchronously on the calling thread: the first frame of a
+    /// window, and every frame when the render worker thread could not be started.
+    pub fn sync_frames_rendered(&self) -> u64 {
+        self.worker.sync_frames()
+    }
+
+    /// `false` when the render worker thread could not be started.
+    pub fn has_render_thread(&self) -> bool {
+        self.worker.alive
     }
 
     pub fn state(&self) -> &Arc<Mutex<ViewerState>> {
@@ -982,6 +1769,7 @@ impl JadawelController {
         win.set_dark_theme(st.dark_theme);
         win.set_ui_rtl(st.ui_rtl);
         win.set_sheet_rtl(st.current_sheet().right_to_left);
+        win.set_active_sheet(st.active_sheet as i32);
         win.set_zoom_label(SharedString::from(format!(
             "{}%",
             (st.viewport.zoom * 100.0).round() as i32
@@ -996,12 +1784,15 @@ impl JadawelController {
         let find_status = if st.find_query.is_empty() {
             String::new()
         } else if st.viewport.find_matches.is_empty() {
-            if st.find_complete {
-                "0 / 0".to_string()
-            } else {
+            if !st.find_complete {
                 "...".to_string()
+            } else if st.find_scan_incomplete {
+                // The scan stopped early: none found so far, not none in the sheet.
+                "0 / 0+".to_string()
+            } else {
+                "0 / 0".to_string()
             }
-        } else if st.find_complete {
+        } else if st.find_complete && !st.find_capped && !st.find_scan_incomplete {
             format!(
                 "{} / {}",
                 st.find_index.unwrap_or(0) + 1,
@@ -1053,8 +1844,14 @@ impl JadawelController {
         );
     }
 
-    /// Enqueues a coalesced rasterization job on the background worker thread.
+    /// Enqueues a coalesced rasterization job on the background worker thread. When
+    /// that thread could not be started the frame is rasterized here instead, so the
+    /// grid keeps following scrolling, zooming and sheet switches.
     pub fn request_render(&self, win: &JadawelWindow) {
+        if !self.worker.alive {
+            self.sync_to_window(win);
+            return;
+        }
         self.sync_properties_to_window(win);
         let job = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1073,30 +1870,26 @@ impl JadawelController {
 
     /// Synchronizes all reactive Slint properties & renders the virtualized grid
     /// synchronously (used for the initial frame so startup has zero flicker).
+    ///
+    /// The frame painted here is newer than everything requested before it, so frames
+    /// of the background worker that are still waiting, being rasterized, or already
+    /// queued for the UI thread are discarded instead of being painted over it.
     pub fn sync_to_window(&self, win: &JadawelWindow) {
         self.sync_properties_to_window(win);
-        let img = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.render_slint_image()
+        let generation = self.worker.supersede();
+        let (img, truncated) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let frame = st.render_slint_frame();
+            st.frame_truncated = frame.1;
+            frame
         };
         win.set_grid_image(img);
-    }
-
-    fn schedule_incremental_find(&self, win: &JadawelWindow) {
-        let ctrl = self.clone();
-        let weak = win.as_weak();
-        let _ = slint::invoke_from_event_loop(move || {
-            let more = {
-                let mut st = ctrl.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.continue_find_batch()
-            };
-            if let Some(w) = weak.upgrade() {
-                ctrl.request_render(&w);
-                if more {
-                    ctrl.schedule_incremental_find(&w);
-                }
-            }
-        });
+        win.set_frame_truncated(truncated);
+        self.worker
+            .shared
+            .applied_generation
+            .store(generation, Ordering::Release);
+        self.worker.shared.sync_frames.fetch_add(1, Ordering::Release);
     }
 
     /// Wires all UI callbacks on `win` to this controller.
@@ -1146,11 +1939,28 @@ impl JadawelController {
         wire_async!(on_scroll_y_to, |st, _w, ratio| {
             st.scroll_y_ratio(ratio);
         });
-        wire_async!(on_select_sheet, |st, _w, idx| {
-            if idx >= 0 {
-                st.select_sheet(idx as usize);
-            }
-        });
+        {
+            let ctrl = self.clone();
+            let weak = win.as_weak();
+            win.on_select_sheet(move |idx| {
+                let search_again = {
+                    let mut st = ctrl.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let before = st.active_sheet;
+                    if idx >= 0 {
+                        st.select_sheet(idx as usize);
+                    }
+                    st.active_sheet != before && !st.find_query.trim().is_empty()
+                };
+                let win = weak.upgrade();
+                if search_again {
+                    // The query now applies to the new sheet; scan it in the background.
+                    ctrl.restart_find(win.as_ref());
+                }
+                if let Some(w) = win {
+                    ctrl.request_render(&w);
+                }
+            });
+        }
         wire_async!(on_zoom_in, |st, _w| {
             let z = (st.viewport.zoom + 0.15).min(2.5);
             st.set_zoom(z);
@@ -1186,16 +1996,11 @@ impl JadawelController {
             let ctrl = self.clone();
             let weak = win.as_weak();
             win.on_find_changed(move |query| {
-                let more = {
-                    let mut st = ctrl.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.set_find_query(query.to_string());
-                    !st.find_complete
-                };
-                if let Some(w) = weak.upgrade() {
+                // Only hands the query to the find worker: no cell is examined here.
+                let win = weak.upgrade();
+                ctrl.find(query.as_str(), win.as_ref());
+                if let Some(w) = win {
                     ctrl.request_render(&w);
-                    if more {
-                        ctrl.schedule_incremental_find(&w);
-                    }
                 }
             });
         }

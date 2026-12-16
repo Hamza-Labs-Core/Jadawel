@@ -16,6 +16,16 @@ use crate::model::{
 };
 use crate::security::{parse_xml_safe, resolve_ooxml_target, SafeZip, SecurityLimits};
 
+/// Most cells a single `<hyperlink ref="A1:Z99">` range is applied to.
+pub const MAX_HYPERLINK_RANGE_CELLS: usize = 4096;
+
+/// Most cell visits hyperlink ranges get across the whole workbook. Every cell a range
+/// touches counts, including cells an earlier range already linked, so a file with a
+/// hundred thousand overlapping ranges cannot buy hundreds of millions of visits. Once
+/// the budget is spent the remaining ranges are not applied and the sheet is marked
+/// truncated.
+pub const MAX_HYPERLINK_CELL_VISITS: usize = 1_000_000;
+
 #[derive(Debug, Clone)]
 struct RelEntry {
     target: String,
@@ -159,6 +169,7 @@ pub fn parse_xlsx_from_zip(
 
     // 6. Parse each worksheet.
     let mut total_cells: usize = 0;
+    let mut link_visits: usize = 0;
     let date_1904 = wb.date_1904;
     let theme_colors = wb.theme_colors.clone();
     let indexed_colors = wb.indexed_colors.clone();
@@ -182,6 +193,7 @@ pub fn parse_xlsx_from_zip(
             &indexed_colors,
             date_1904,
             &mut total_cells,
+            &mut link_visits,
             &mut total_bytes,
             limits,
         )?;
@@ -755,6 +767,7 @@ fn parse_worksheet(
     indexed_colors: &[Color],
     date_1904: bool,
     total_cells: &mut usize,
+    link_visits: &mut usize,
     total_bytes: &mut usize,
     limits: &SecurityLimits,
 ) -> Result<Sheet> {
@@ -972,7 +985,9 @@ fn parse_worksheet(
                     .children()
                     .filter(|n| n.tag_name().name() == "hyperlink")
                 {
-                    if let Some((r, c)) = hl.attribute("ref").and_then(parse_cell_ref) {
+                    // `ref` may name a single cell or a whole range ("A1:B2").
+                    if let Some(link_range) = hl.attribute("ref").and_then(parse_range_ref) {
+                        let (r, c) = (link_range.start_row, link_range.start_col);
                         if r > limits.max_row_index || c > limits.max_col_index {
                             continue;
                         }
@@ -1022,23 +1037,47 @@ fn parse_worksheet(
                             tooltip: tooltip_arc,
                             is_external,
                         });
-                        if let Some(cell) = sheet.get_cell_mut(r, c) {
-                            cell.hyperlink = Some(link);
-                        } else {
-                            // Count hyperlink-created cells toward `max_materialized_cells`!
-                            *total_cells += 1;
-                            if *total_cells > limits.max_materialized_cells {
-                                return Err(JadawelError::SecurityLimit(format!(
-                                    "workbook exceeds materialized cell cap {} (via hyperlinks)",
-                                    limits.max_materialized_cells
-                                )));
+                        let last_row = link_range.end_row.min(limits.max_row_index);
+                        let last_col = link_range.end_col.min(limits.max_col_index);
+                        let mut linked = 0usize;
+                        'link_cells: for lr in r..=last_row {
+                            for lc in c..=last_col {
+                                linked += 1;
+                                if linked > MAX_HYPERLINK_RANGE_CELLS {
+                                    // A link stretched over a huge range keeps working on
+                                    // its first cells; the rest is reported, not silent.
+                                    sheet.truncated = true;
+                                    break 'link_cells;
+                                }
+                                // Overwrites are charged too: the budget is on visits,
+                                // not on cells created, and it spans every sheet.
+                                if *link_visits >= MAX_HYPERLINK_CELL_VISITS {
+                                    sheet.truncated = true;
+                                    break 'link_cells;
+                                }
+                                *link_visits += 1;
+                                if let Some(cell) = sheet.get_cell_mut(lr, lc) {
+                                    cell.hyperlink = Some(link.clone());
+                                    continue;
+                                }
+                                // Count hyperlink-created cells toward `max_materialized_cells`!
+                                *total_cells += 1;
+                                if *total_cells > limits.max_materialized_cells {
+                                    return Err(JadawelError::SecurityLimit(format!(
+                                        "workbook exceeds materialized cell cap {} (via hyperlinks)",
+                                        limits.max_materialized_cells
+                                    )));
+                                }
+                                let mut cell = Cell::default();
+                                // Only the range's first cell shows the display text.
+                                if lr == r && lc == c {
+                                    if let Some(disp) = display_arc.clone() {
+                                        cell.value = CellValue::Text(disp);
+                                    }
+                                }
+                                cell.hyperlink = Some(link.clone());
+                                sheet.set_cell(lr, lc, cell);
                             }
-                            let mut cell = Cell::default();
-                            if let Some(disp) = display_arc {
-                                cell.value = CellValue::Text(disp);
-                            }
-                            cell.hyperlink = Some(link);
-                            sheet.set_cell(r, c, cell);
                         }
                     }
                 }

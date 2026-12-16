@@ -28,6 +28,66 @@ export component JadawelWindow inherits Window {
     in property <float> thumb-x-ratio <=> viewer.thumb-x-ratio;
     in property <float> thumb-y-ratio <=> viewer.thumb-y-ratio;
     in-out property <string> last-copied-tsv <=> viewer.last-copied-tsv;
+    in property <bool> frame-truncated <=> viewer.frame-truncated;
+    in property <int> active-sheet <=> viewer.active-sheet;
+    out property <bool> find-has-focus: viewer.find-has-focus;
+    out property <bool> grid-has-focus: viewer.grid-has-focus;
+    out property <bool> about-button-has-focus: viewer.about-button-has-focus;
+    out property <bool> about-dialog-has-focus: viewer.about-dialog-has-focus;
+    out property <int> focused-control: viewer.focused-control;
+    out property <length> toolbar-title-x: viewer.toolbar-title-x;
+    out property <length> toolbar-title-width: viewer.toolbar-title-width;
+    out property <length> toolbar-find-x: viewer.toolbar-find-x;
+    out property <length> toolbar-find-width: viewer.toolbar-find-width;
+    out property <length> toolbar-about-x: viewer.toolbar-about-x;
+    out property <length> toolbar-about-width: viewer.toolbar-about-width;
+    out property <length> toolbar-about-y: viewer.toolbar-about-y;
+    out property <length> toolbar-about-height: viewer.toolbar-about-height;
+    out property <length> toolbar-height: viewer.toolbar-height;
+    out property <bool> toolbar-controls-in-view: viewer.toolbar-controls-in-view;
+    out property <length> grid-y: viewer.grid-y;
+    out property <length> grid-width: viewer.grid-width;
+    out property <length> grid-height: viewer.grid-height;
+    out property <length> sheet-bar-y: viewer.sheet-bar-y;
+    out property <length> sheet-bar-height: viewer.sheet-bar-height;
+    out property <length> sheet-tabs-x: viewer.sheet-tabs-x;
+    out property <length> sheet-tabs-width: viewer.sheet-tabs-width;
+    out property <length> sheet-tab-width: viewer.sheet-tab-width;
+    out property <length> sheet-tab-pitch: viewer.sheet-tab-pitch;
+    out property <length> sheet-scroll-back-x: viewer.sheet-scroll-back-x;
+    out property <length> sheet-scroll-forward-x: viewer.sheet-scroll-forward-x;
+    out property <length> sheet-scroll-button-width: viewer.sheet-scroll-button-width;
+    out property <length> status-x: viewer.status-x;
+    out property <length> status-width: viewer.status-width;
+    out property <length> truncation-notice-x: viewer.truncation-notice-x;
+    out property <length> truncation-notice-y: viewer.truncation-notice-y;
+    out property <length> truncation-notice-width: viewer.truncation-notice-width;
+    out property <length> truncation-notice-height: viewer.truncation-notice-height;
+    out property <bool> sheet-tabs-overflow: viewer.sheet-tabs-overflow;
+    out property <bool> truncation-notice-visible: viewer.truncation-notice-visible;
+    out property <int> sheet-tab-first: viewer.sheet-tab-first;
+    out property <int> sheet-tabs-in-view: viewer.sheet-tabs-in-view;
+    out property <int> sheet-tab-cursor: viewer.sheet-tab-cursor;
+    out property <string> sheet-tab-cursor-label: viewer.sheet-tab-cursor-label;
+
+    public function focus-find() {
+        viewer.focus-find();
+    }
+    public function focus-grid() {
+        viewer.focus-grid();
+    }
+    public function focus-about-button() {
+        viewer.focus-about-button();
+    }
+    public function cancel-focus-recovery() {
+        viewer.cancel-focus-recovery();
+    }
+    public function close-about() {
+        viewer.close-about();
+    }
+    public function open-about() {
+        viewer.open-about();
+    }
 
     callback viewport-resized <=> viewer.viewport-resized;
     callback pointer-down <=> viewer.pointer-down;
@@ -47,6 +107,16 @@ export component JadawelWindow inherits Window {
     callback find-next <=> viewer.find-next;
     callback find-prev <=> viewer.find-prev;
     callback key-navigate <=> viewer.key-navigate;
+
+    // The viewer is told the width of the window by assignment, not by a binding: the
+    // size the window asks for depends on the viewer's toolbar, which depends on this
+    // value, so a binding to `width` would be a loop for the compiler.
+    init => {
+        viewer.available-width = self.width;
+    }
+    changed width => {
+        viewer.available-width = self.width;
+    }
 
     viewer := JadawelViewer {
         width: 100%;

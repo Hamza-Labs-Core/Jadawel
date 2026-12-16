@@ -1,4 +1,4 @@
-import { LineEdit, AboutSlint } from "std-widgets.slint";
+import { LineEdit } from "std-widgets.slint";
 
 export struct SheetTabItem {
     name: string,
@@ -23,21 +23,53 @@ export global JadawelTheme {
     out property <color> chip-ink: dark ? #ebe5ff : #22127a;
 }
 
+/// Toolbar button. It takes keyboard focus (Tab / Shift+Tab), is activated with Enter
+/// or Space, shows a focus ring, and is exposed to assistive technology as a button.
 component ToolBtn inherits Rectangle {
     in property <string> label;
+    /// Spoken name, for buttons whose visible label is only a symbol.
+    in property <string> description;
     in property <bool> active: false;
     in property <bool> accent-style: false;
+    out property <bool> has-focus: fs.has-focus;
     callback clicked;
+    /// `true` while the button is the focus item of a window that is not active.
+    /// `has-focus` is false then, but the focus comes back to the button when the
+    /// window is activated. A button that would be hidden meanwhile must stay
+    /// `visible` (it can be given no size instead): the window drops the focus of a
+    /// hidden item, and nothing can be done about that from inside the notification
+    /// without leaving two controls that both report the focus.
+    out property <bool> holds-inactive-focus: false;
+    /// Set by whoever gives the button no size, or hides what it is in, without
+    /// making it `visible: false`: the button cannot be seen although it may still be
+    /// the focus item.
+    in property <bool> concealed: false;
+    /// Counts the times the window dropped the focus of this button because it could
+    /// not be seen: while `concealed`, or while it was the focus item of an inactive
+    /// window. Pointer input and key presses make a window drop the focus of an item
+    /// that is not visible, whether the window is active or not. Whoever conceals the
+    /// button watches this and puts the focus where it belongs (from a `changed`
+    /// handler, so never from inside the notification).
+    out property <int> hidden-drops: 0;
+
+    accessible-role: button;
+    accessible-label: root.description != "" ? root.description : root.label;
+    accessible-action-default => { root.clicked(); }
+    forward-focus: fs;
 
     height: 28px;
-    min-width: 30px;
+    // Its own size only: a row that hands out spare room gives it to the spacer.
+    horizontal-stretch: 0;
+    // Never narrower than its label: a crowded toolbar must not squeeze the text out.
+    min-width: max(30px, btn-row.min-width);
     border-radius: 5px;
-    border-width: 1px;
-    border-color: accent-style ? JadawelTheme.accent : (active ? JadawelTheme.accent : JadawelTheme.edge);
+    border-width: fs.has-focus ? 2px : 1px;
+    border-color: fs.has-focus ? JadawelTheme.ink
+        : (accent-style ? JadawelTheme.accent : (active ? JadawelTheme.accent : JadawelTheme.edge));
     background: accent-style ? (ta.pressed ? JadawelTheme.accent.darker(0.15) : JadawelTheme.accent)
         : (active ? JadawelTheme.chip : (ta.pressed ? JadawelTheme.hover.darker(0.1) : ta.has-hover ? JadawelTheme.hover : JadawelTheme.paper));
 
-    HorizontalLayout {
+    btn-row := HorizontalLayout {
         padding-left: 8px;
         padding-right: 8px;
         alignment: center;
@@ -52,9 +84,29 @@ component ToolBtn inherits Rectangle {
         }
     }
 
-    ta := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+    fs := FocusScope {
+        // Only bookkeeping here: the focus is never moved from inside these.
+        focus-gained => {
+            root.holds-inactive-focus = false;
+        }
+        focus-lost(reason) => {
+            if (reason == FocusReason.tab-navigation && (root.concealed || root.holds-inactive-focus)) {
+                root.hidden-drops += 1;
+            }
+            root.holds-inactive-focus = reason == FocusReason.window-activation;
+        }
+        key-pressed(ev) => {
+            if (ev.text == Key.Return || ev.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+
+        ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.clicked(); }
+        }
     }
 }
 
@@ -63,8 +115,51 @@ export component JadawelViewer inherits Rectangle {
     in-out property <bool> dark-theme: false;
     in-out property <bool> ui-rtl: false;
     in property <bool> sheet-rtl: false;
+    /// Whether the About dialog is shown. Hosts should open it with `open-about()` and
+    /// close it with `close-about()`: those take and return the keyboard focus at
+    /// once. `close-about()` is the only way of closing that is never late.
+    ///
+    /// Setting the property works too, but one turn of the event loop later, and it
+    /// decides by what it finds then: closing returns the focus only if the dialog
+    /// still has it at that moment. If something moves the focus between the
+    /// assignment and that turn without any input (the host focusing a widget of its
+    /// own, a timer), the property path cannot tell what happened first, and in that
+    /// narrow case the focus stays where it was put.
+    ///
+    /// The contract for a host that embeds the viewer:
+    ///
+    /// - The viewer sometimes has to put the focus back one turn of the event loop
+    ///   after it was lost: when the window dropped the focus of a control that had
+    ///   just been hidden (the closed dialog's Close button, a sheet scroll button
+    ///   that is no longer needed). It does so only while none of its controls has
+    ///   the focus, so a host that focuses one of them (`focus-find()`,
+    ///   `focus-grid()`, ...) in that turn keeps what it chose.
+    /// - The viewer cannot see a widget of the host. A host that gives the focus to a
+    ///   widget of its own calls `cancel-focus-recovery()` when it does, and the
+    ///   viewer leaves the focus alone. The viewer's own `focus-*` functions make
+    ///   that call themselves before they focus their control, so what the host
+    ///   chose through them stays chosen even if the window is deactivated before
+    ///   the next turn.
+    /// - An open About dialog keeps the keyboard, whatever was cancelled: a
+    ///   `focus-grid()` (or any other `focus-*`) while it is shown puts the focus
+    ///   back on its Close button. A host closes the dialog (`show-about = false`
+    ///   or `close-about()`) before it focuses another control of the viewer.
+    /// - Recovery may override a host widget reached by Tab within the same turn as
+    ///   the hide; hosts that share the window should call `cancel-focus-recovery()`
+    ///   from their focus-in handlers.
     in-out property <bool> show-about: false;
     in property <string> workbook-title: "Jadawel";
+    /// The width the host gives the viewer (for a window: the width of the window).
+    /// Below 700 px the title in the toolbar is limited to 140 px instead of 320 px.
+    /// The viewer cannot take this from its own `width`: the toolbar wraps, so its
+    /// height - and with it the size the viewer asks for - depends on that limit, and
+    /// the limit would depend on the size in turn. For the same reason the host must
+    /// not bind this to anything the viewer's own layout produces, and that includes
+    /// the width of a window the viewer is laid out in (the window's size is
+    /// constrained by its content). Assign it instead, from a `changed width` handler
+    /// of the host as `JadawelWindow` does, or from the host's code when it resizes.
+    /// Left at 0, the wide limit applies.
+    in property <length> available-width: 0px;
     in property <image> grid-image;
     in property <string> active-cell-ref: "A1";
     in property <string> formula-text: "";
@@ -79,6 +174,365 @@ export component JadawelViewer inherits Rectangle {
     in property <float> thumb-x-ratio: 1.0;
     in property <float> thumb-y-ratio: 1.0;
     in-out property <string> last-copied-tsv: "";
+    /// Set by the host when the frame on screen hit the per-frame cell budget, so part
+    /// of the visible area is blank. A notice is shown over the grid while it is set.
+    in property <bool> frame-truncated: false;
+    /// Index of the sheet on screen, set by the host. The keyboard shortcuts that go to
+    /// the previous and next sheet count from it, and the sheet bar keeps it in view.
+    in property <int> active-sheet: 0;
+    out property <bool> find-has-focus: find-input.has-focus;
+    out property <bool> grid-has-focus: grid-keys.has-focus;
+    out property <bool> about-button-has-focus: about-btn.has-focus;
+    /// `true` while keyboard focus is on the About dialog's Close button.
+    out property <bool> about-dialog-has-focus: about-close.has-focus;
+    /// Which of the viewer's controls has the keyboard focus: 1 Find, 2 the grid,
+    /// 3 previous match, 4 next match, 5 copy, 6 zoom out, 7 reset zoom, 8 zoom in,
+    /// 9 theme, 10 direction, 11 About, 12 the sheet tabs, 13 and 14 the buttons that
+    /// scroll the sheet tabs back and forward; 0 when it is none of them (for example
+    /// while the About dialog has it).
+    out property <int> focused-control:
+        find-input.has-focus ? 1
+        : grid-keys.has-focus ? 2
+        : find-prev-btn.has-focus ? 3
+        : find-next-btn.has-focus ? 4
+        : copy-btn.has-focus ? 5
+        : zoom-out-btn.has-focus ? 6
+        : zoom-reset-btn.has-focus ? 7
+        : zoom-in-btn.has-focus ? 8
+        : theme-btn.has-focus ? 9
+        : rtl-btn.has-focus ? 10
+        : about-btn.has-focus ? 11
+        : tabs-keys.has-focus ? 12
+        : sheet-back-btn.has-focus ? 13
+        : sheet-forward-btn.has-focus ? 14
+        : 0;
+    // Toolbar geometry in window coordinates, for hosts and tests that need to know
+    // where the mirrored toolbar put things.
+    out property <length> toolbar-title-x: title-text.absolute-position.x;
+    out property <length> toolbar-title-width: title-text.width;
+    out property <length> toolbar-find-x: find-input.absolute-position.x;
+    out property <length> toolbar-find-width: find-input.width;
+    out property <length> toolbar-about-x: about-btn.absolute-position.x;
+    out property <length> toolbar-about-width: about-btn.width;
+    out property <length> toolbar-about-y: about-btn.absolute-position.y;
+    out property <length> toolbar-about-height: about-btn.height;
+    out property <length> toolbar-height: toolbar.height;
+    pure function in-toolbar(x: length, y: length, w: length, h: length) -> bool {
+        x >= 0px && y >= 0px && x + w <= toolbar.width && y + h <= toolbar.height
+    }
+    /// `true` when every toolbar control lies completely inside the toolbar, so none
+    /// of them is clipped away.
+    out property <bool> toolbar-controls-in-view:
+        root.in-toolbar(find-input.x, find-input.y, find-input.width, find-input.height)
+        && root.in-toolbar(find-prev-btn.x, find-prev-btn.y, find-prev-btn.width, find-prev-btn.height)
+        && root.in-toolbar(find-next-btn.x, find-next-btn.y, find-next-btn.width, find-next-btn.height)
+        && root.in-toolbar(copy-btn.x, copy-btn.y, copy-btn.width, copy-btn.height)
+        && root.in-toolbar(zoom-out-btn.x, zoom-out-btn.y, zoom-out-btn.width, zoom-out-btn.height)
+        && root.in-toolbar(zoom-reset-btn.x, zoom-reset-btn.y, zoom-reset-btn.width, zoom-reset-btn.height)
+        && root.in-toolbar(zoom-in-btn.x, zoom-in-btn.y, zoom-in-btn.width, zoom-in-btn.height)
+        && root.in-toolbar(theme-btn.x, theme-btn.y, theme-btn.width, theme-btn.height)
+        && root.in-toolbar(rtl-btn.x, rtl-btn.y, rtl-btn.width, rtl-btn.height)
+        && root.in-toolbar(about-btn.x, about-btn.y, about-btn.width, about-btn.height);
+
+    // Geometry of the grid, the sheet bar and the notice, in window coordinates.
+    out property <length> grid-y: grid-host.absolute-position.y;
+    out property <length> grid-width: grid-host.width;
+    out property <length> grid-height: grid-host.height;
+    out property <length> sheet-bar-y: sheet-bar.absolute-position.y;
+    out property <length> sheet-bar-height: sheet-bar.height;
+    out property <length> sheet-tabs-x: sheet-bar.absolute-position.x + root.bar-x(sheet-bar.strip-x, sheet-bar.strip-w);
+    out property <length> sheet-tabs-width: sheet-bar.strip-w;
+    out property <length> sheet-tab-width: sheet-bar.tab-w;
+    out property <length> sheet-tab-pitch: sheet-bar.tab-w + sheet-bar.gap;
+    /// `true` when the sheets do not all fit and the bar shows its scroll buttons.
+    out property <bool> sheet-tabs-overflow: sheet-bar.tabs-overflow;
+    /// Index of the first sheet tab in view, and how many fit completely.
+    out property <int> sheet-tab-first: sheet-bar.first;
+    out property <int> sheet-tabs-in-view: sheet-bar.visible-count;
+    /// The tab the arrow keys are on while the sheet tabs have the keyboard focus.
+    out property <int> sheet-tab-cursor: root.tab-cursor;
+    /// What assistive technology reads as the value of the sheet tabs: the name of the
+    /// tab the arrow keys are on and its place, such as `Sheet 3 (3/40)`.
+    out property <string> sheet-tab-cursor-label: root.tab-cursor-label;
+    out property <length> sheet-scroll-back-x: sheet-bar.absolute-position.x + root.bar-x(sheet-bar.pad, sheet-bar.nav-w);
+    out property <length> sheet-scroll-forward-x: sheet-bar.absolute-position.x + root.bar-x(sheet-bar.forward-x, sheet-bar.nav-w);
+    out property <length> sheet-scroll-button-width: sheet-bar.nav-w;
+    out property <length> status-x: sheet-bar.absolute-position.x + root.bar-x(sheet-bar.status-x, sheet-bar.status-w);
+    out property <length> status-width: sheet-bar.status-w;
+    /// `true` while the notice about an incomplete frame is on screen.
+    out property <bool> truncation-notice-visible:
+        notice-chip.visible && notice-chip.width > 0px && notice-chip.height > 0px;
+    out property <length> truncation-notice-x: notice-box.absolute-position.x;
+    out property <length> truncation-notice-y: notice-box.absolute-position.y;
+    out property <length> truncation-notice-width: notice-box.width;
+    out property <length> truncation-notice-height: notice-box.height;
+
+    // Mirrors a span of the sheet bar: `x` is counted from the start edge of the UI
+    // direction.
+    pure function bar-x(x: length, w: length) -> length {
+        root.ui-rtl ? sheet-bar.width - x - w : x
+    }
+
+    // The tab the arrow keys are on, and the first tab the bar shows.
+    property <int> tab-cursor: 0;
+    property <int> tab-first: 0;
+    property <int> sheet-count: root.sheet-tabs.length;
+    // The focus stays on the tab list while the arrow keys move along the tabs, so the
+    // list itself has to say where they are: this is its accessible value.
+    property <string> tab-cursor-label: root.sheet-count > 0
+        ? root.sheet-tabs[root.tab-cursor].name + " (" + (root.tab-cursor + 1) + "/" + root.sheet-count + ")"
+        : "";
+
+    // Scrolls the sheet tabs so that tab `i` is completely in view.
+    function reveal-tab(i: int) {
+        if (i < sheet-bar.first) {
+            root.tab-first = max(0, i);
+        } else if (i >= sheet-bar.first + sheet-bar.visible-count) {
+            root.tab-first = i - sheet-bar.visible-count + 1;
+        }
+    }
+    // Puts the tab cursor on a tab that is completely in view. The strip can have been
+    // scrolled away from it with the scroll buttons, and Enter must never show a sheet
+    // whose tab the user cannot see.
+    function clamp-tab-cursor() {
+        if (root.sheet-count > 0) {
+            root.tab-cursor = clamp(root.tab-cursor, sheet-bar.first,
+                min(root.sheet-count - 1, sheet-bar.first + sheet-bar.visible-count - 1));
+        }
+    }
+    // The first tab and the number of tabs in view the last time the strip was looked
+    // at, to tell what a change of the strip did to the tab in use.
+    property <int> seen-tab-first: 0;
+    property <int> seen-tab-count: 0;
+    function keep-tab-in-view(t: int) {
+        if (t >= root.seen-tab-first && t < root.seen-tab-first + root.seen-tab-count) {
+            root.reveal-tab(t);
+        }
+    }
+    // Called when the first tab in view or the number of tabs that fit changed. When
+    // the number changed (the window was resized, the status text got longer or
+    // shorter), the tab in use - the tab the keys are on while the tabs have the
+    // focus, the tab of the sheet on screen otherwise - stays in view if it was in
+    // view. If the user had scrolled it away, the strip stays where they put it.
+    function strip-changed() {
+        if (sheet-bar.visible-count != root.seen-tab-count && root.seen-tab-count > 0) {
+            if (tabs-keys.has-focus) {
+                root.keep-tab-in-view(root.tab-cursor);
+            } else {
+                root.keep-tab-in-view(root.active-sheet);
+            }
+        }
+        root.seen-tab-first = sheet-bar.first;
+        root.seen-tab-count = sheet-bar.visible-count;
+    }
+    function move-tab-cursor(i: int) {
+        if (root.sheet-count > 0) {
+            root.tab-cursor = clamp(i, 0, root.sheet-count - 1);
+            root.reveal-tab(root.tab-cursor);
+        }
+    }
+    function activate-tab(i: int) {
+        if (i >= 0 && i < root.sheet-count) {
+            root.select-sheet(i);
+        }
+    }
+    // Ctrl+PageUp / Ctrl+PageDown: the previous or next sheet, stopping at the ends.
+    function switch-sheet(delta: int) {
+        if (root.sheet-count > 0) {
+            root.activate-tab(clamp(root.active-sheet + delta, 0, root.sheet-count - 1));
+        }
+    }
+    changed active-sheet => {
+        root.tab-cursor = root.active-sheet;
+        root.reveal-tab(root.active-sheet);
+    }
+    changed sheet-count => {
+        root.tab-cursor = root.active-sheet;
+        root.reveal-tab(root.active-sheet);
+    }
+
+    // The value `hidden-drops` of each concealable button had when the host last
+    // called `cancel-focus-recovery`: a drop counted up to there is not acted on.
+    property <int> back-drops-cancelled: 0;
+    property <int> forward-drops-cancelled: 0;
+    property <int> close-drops-cancelled: 0;
+
+    /// Tells the viewer that the host has just given the keyboard focus to a widget
+    /// of its own. The viewer then does not put the focus back on one of its controls
+    /// for a focus it lost before this call (see `show-about`). Call it whenever the
+    /// host focuses something outside the viewer.
+    public function cancel-focus-recovery() {
+        root.back-drops-cancelled = sheet-back-btn.hidden-drops;
+        root.forward-drops-cancelled = sheet-forward-btn.hidden-drops;
+        root.close-drops-cancelled = about-close.hidden-drops;
+    }
+
+    // Each of these is the host choosing where the focus goes, so a recovery that
+    // might still be pending is cancelled first. This is defensive: the window runs
+    // the change handlers inside the input event that drops a focus, so a recovery
+    // is normally done by the time a host can call these.
+    public function focus-find() {
+        root.cancel-focus-recovery();
+        find-input.focus();
+    }
+    public function focus-grid() {
+        root.cancel-focus-recovery();
+        grid-keys.focus();
+    }
+    public function focus-about-button() {
+        root.cancel-focus-recovery();
+        about-btn.focus();
+    }
+
+    // The control (see `focused-control`) that had the keyboard focus when the About
+    // dialog was opened. It is recorded once per opening, the first time the dialog
+    // takes the focus, and it stays what it is when the dialog has to take the focus
+    // back later (a host that moves the focus while the dialog is shown must not
+    // change where closing returns it).
+    property <int> about-return-focus: 0;
+    property <bool> about-return-captured: false;
+    // Counts the calls of `open-about`, so that the turn of the event loop after each
+    // of them can check that the dialog is still shown (see below).
+    property <int> about-open-calls: 0;
+
+    // While the About dialog is shown the keyboard focus belongs to its Close button.
+    // The dialog is always part of the item tree (hidden with `visible`, not created
+    // by an `if`), so taking the focus never depends on a frame having been rendered
+    // since `show-about` changed.
+    function take-about-focus() {
+        if (root.show-about && !about-close.has-focus) {
+            if (!root.about-return-captured) {
+                // The opening itself: the dialog takes the focus from wherever it is.
+                root.about-return-focus = root.focused-control;
+                root.about-return-captured = true;
+                about-close.focus();
+            } else if (root.focused-control != 0) {
+                // Already open and a control of the viewer took the focus: the dialog
+                // is modal for the viewer and takes it back. If the focus is nowhere
+                // in the viewer, the host has it (or the window is inactive), and it
+                // is left alone - also when this runs for an `open-about()` of a
+                // moment ago, after which the host focused a widget of its own.
+                about-close.focus();
+            }
+        }
+    }
+
+    /// Opens the About dialog and gives it the keyboard focus at once. Setting
+    /// `show-about` to true does the same on the next turn of the event loop.
+    public function open-about() {
+        if (!root.show-about) {
+            // A new opening records its own return control - unless the dialog still
+            // has the focus, because the host hid it a moment ago: that is the same
+            // opening going on.
+            root.about-return-captured = about-close.has-focus;
+        }
+        root.about-open-calls += 1;
+        root.show-about = true;
+        root.take-about-focus();
+    }
+
+    function focus-control(id: int) {
+        if (id == 1) {
+            find-input.focus();
+        } else if (id == 3) {
+            find-prev-btn.focus();
+        } else if (id == 4) {
+            find-next-btn.focus();
+        } else if (id == 5) {
+            copy-btn.focus();
+        } else if (id == 6) {
+            zoom-out-btn.focus();
+        } else if (id == 7) {
+            zoom-reset-btn.focus();
+        } else if (id == 8) {
+            zoom-in-btn.focus();
+        } else if (id == 9) {
+            theme-btn.focus();
+        } else if (id == 10) {
+            rtl-btn.focus();
+        } else if (id == 11) {
+            about-btn.focus();
+        } else if (id == 12) {
+            tabs-keys.focus();
+        } else if (id == 13 && sheet-bar.tabs-overflow) {
+            sheet-back-btn.focus();
+        } else if (id == 14 && sheet-bar.tabs-overflow) {
+            sheet-forward-btn.focus();
+        } else {
+            // Nothing of the viewer had the focus: the grid is the sensible home.
+            grid-keys.focus();
+        }
+    }
+
+    /// Closes the About dialog. If the dialog has the keyboard focus, the focus goes
+    /// back to the control that had it when the dialog opened; if something else took
+    /// the focus in the meantime, it keeps it.
+    public function close-about() {
+        root.show-about = false;
+        if (about-close.has-focus) {
+            root.focus-control(root.about-return-focus);
+        }
+        root.about-return-captured = false;
+    }
+
+    // The dialog was closed through the property, so nothing has returned the focus
+    // yet. It is returned if the dialog still has it, and only then: if it is anywhere
+    // else - on a control of the viewer or on something of the host outside it - its
+    // holder keeps it. (A hidden item keeps the focus until the window next looks at
+    // it, so the dialog still has it here when nobody took it.)
+    function settle-about-closed() {
+        if (!root.show-about && root.about-return-captured) {
+            if (about-close.has-focus) {
+                root.focus-control(root.about-return-focus);
+            }
+            root.about-return-captured = false;
+        }
+    }
+
+    changed show-about => {
+        if (root.show-about) {
+            // Opened by the host through the property.
+            root.take-about-focus();
+        } else {
+            // Closed by the host through the property.
+            root.settle-about-closed();
+        }
+    }
+    // Covers what `changed show-about` cannot see: a host that closes the dialog and
+    // shows it again within one turn of the event loop. The property then reads the
+    // same as before, but closing has moved the focus to a control, and that change
+    // is noticed here. It also keeps the dialog modal if another control of the
+    // viewer takes the focus while it is shown; the control the focus returns to on
+    // closing stays the one recorded when the dialog opened.
+    changed focused-control => {
+        if (root.show-about) {
+            root.take-about-focus();
+        } else {
+            root.settle-about-closed();
+        }
+    }
+    // The closed dialog must never hold the focus: keys would go nowhere and nothing
+    // would show where they went. It has it when the window is activated again after
+    // the dialog was closed while the window was inactive (the Close button was the
+    // window's focus item then, but without the focus, so closing could not return
+    // it). The two facts are watched as one condition: the dialog can lose and regain
+    // the focus, and be closed in between, within one turn of the event loop, and
+    // then neither `show-about` alone nor the focus alone reads differently from the
+    // turn before. The focus goes to the control recorded when the dialog opened
+    // (the grid if there was none), whatever else has been cleared since.
+    property <bool> about-closed-with-focus: !root.show-about && about-close.has-focus;
+    changed about-closed-with-focus => {
+        if (root.about-closed-with-focus) {
+            root.focus-control(root.about-return-focus);
+            root.about-return-captured = false;
+        }
+    }
+    // A dialog opened with `open-about` and hidden through the property within the
+    // same turn of the event loop leaves `show-about` as it was, so nothing above
+    // needs to fire. This does, one turn after every `open-about`.
+    changed about-open-calls => {
+        root.settle-about-closed();
+    }
 
     callback viewport-resized(float, float);
     callback pointer-down(float, float, bool);
@@ -114,54 +568,93 @@ export component JadawelViewer inherits Rectangle {
         spacing: 0px;
 
         // 1. Top Toolbar
-        Rectangle {
-            height: 42px;
+        toolbar := Rectangle {
+            // As tall as its rows: one row when the viewer is wide enough, more when
+            // it is not (see below).
+            min-height: 42px;
+            vertical-stretch: 0;
+            // The toolbar never dictates the width of the viewer.
+            min-width: 0px;
             background: JadawelTheme.toolbar;
 
-            HorizontalLayout {
+            // One row of controls that follows the UI direction as a whole: in
+            // right-to-left the title and Find are at the right edge and the buttons
+            // at the left one. A spacer between the two halves takes the spare room.
+            //
+            // When the viewer is too narrow for one row the controls wrap onto further
+            // rows and the toolbar grows, so nothing is ever clipped away: every
+            // control stays reachable with the pointer and with Tab, in both
+            // directions. (A row that overflows instead loses its far end, and in
+            // right-to-left that end is where Find is.)
+            FlexboxLayout {
+                flex-direction: root.row-dir;
+                flex-wrap: wrap;
+                alignment: stretch;
+                cross-axis-alignment: center;
                 padding-left: 10px;
                 padding-right: 10px;
                 padding-top: 6px;
                 padding-bottom: 6px;
                 spacing: 8px;
-                alignment: space-between;
 
-                // Left/Start group: Title + Find
-                FlexboxLayout {
-                    flex-direction: root.row-dir;
-                    cross-axis-alignment: center;
-                    spacing: 8px;
-
-                    Text {
+                    title-text := Text {
                         text: root.workbook-title;
                         font-size: 13px;
                         font-weight: 600;
                         color: JadawelTheme.ink;
                         vertical-alignment: center;
                         horizontal-alignment: root.text-start;
+                        // A long title is cut with an ellipsis instead of pushing
+                        // Find and the buttons out of view.
+                        overflow: elide;
+                        max-width: (root.available-width > 0px && root.available-width < 700px) ? 140px : 320px;
+                        horizontal-stretch: 0;
                     }
 
                     Rectangle {
                         width: 1px;
                         height: 20px;
+                        horizontal-stretch: 0;
                         background: JadawelTheme.edge;
                     }
 
                     find-input := LineEdit {
-                        width: 170px;
+                        min-width: 80px;
+                        preferred-width: 170px;
+                        max-width: 170px;
+                        horizontal-stretch: 0;
                         height: 28px;
                         text <=> root.find-query;
                         placeholder-text: root.ui-rtl ? "بحث في الورقة..." : "Find in sheet...";
+                        accessible-label: root.ui-rtl ? "بحث في الورقة" : "Find in sheet";
                         edited(val) => { root.find-changed(val); }
+                        // Enter goes to the next match, Shift+Enter to the previous one.
+                        key-pressed(ev) => {
+                            if (ev.text == Key.Return && ev.modifiers.shift) {
+                                root.find-prev();
+                                return accept;
+                            }
+                            if ((ev.modifiers.control || ev.modifiers.meta) && ev.text == Key.PageUp) {
+                                root.switch-sheet(-1);
+                                return accept;
+                            }
+                            if ((ev.modifiers.control || ev.modifiers.meta) && ev.text == Key.PageDown) {
+                                root.switch-sheet(1);
+                                return accept;
+                            }
+                            reject
+                        }
                         accepted => { root.find-next(); }
                     }
 
-                    ToolBtn {
+                    find-prev-btn := ToolBtn {
                         label: root.ui-rtl ? "▶" : "◀";
+                        description: root.ui-rtl ? "المطابقة السابقة" : "Previous match";
                         clicked => { root.find-prev(); }
                     }
-                    ToolBtn {
+                    find-next-btn := ToolBtn {
                         label: root.ui-rtl ? "◀" : "▶";
+                        description: root.ui-rtl ? "المطابقة التالية" : "Next match";
                         clicked => { root.find-next(); }
                     }
                     if root.find-status != "": Text {
@@ -169,47 +662,59 @@ export component JadawelViewer inherits Rectangle {
                         font-size: 11px;
                         color: JadawelTheme.muted;
                         vertical-alignment: center;
+                        horizontal-stretch: 0;
                     }
+
+                // Takes the spare room of its row, which puts what follows at the end
+                // edge of the UI direction.
+                Rectangle {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    preferred-width: 0px;
+                    height: 1px;
                 }
 
-                // Right/End group: Copy TSV, Zoom, Theme, RTL UI
-                FlexboxLayout {
-                    flex-direction: root.row-dir;
-                    cross-axis-alignment: center;
-                    spacing: 6px;
-
-                    ToolBtn {
+                // Copy TSV, Zoom, Theme, RTL UI, About
+                    copy-btn := ToolBtn {
                         label: root.ui-rtl ? "نسخ TSV" : "Copy TSV";
                         clicked => { root.copy-tsv(); }
                     }
-                    ToolBtn {
+                    zoom-out-btn := ToolBtn {
                         label: "−";
+                        description: root.ui-rtl ? "تصغير" : "Zoom out";
                         clicked => { root.zoom-out(); }
                     }
-                    ToolBtn {
+                    zoom-reset-btn := ToolBtn {
                         label: root.zoom-label;
+                        description: root.ui-rtl ? "إعادة ضبط التكبير" : "Reset zoom";
                         clicked => { root.zoom-reset(); }
                     }
-                    ToolBtn {
+                    zoom-in-btn := ToolBtn {
                         label: "+";
+                        description: root.ui-rtl ? "تكبير" : "Zoom in";
                         clicked => { root.zoom-in(); }
                     }
-                    ToolBtn {
+                    theme-btn := ToolBtn {
                         label: root.dark-theme ? (root.ui-rtl ? "فاتح" : "Light") : (root.ui-rtl ? "داكن" : "Dark");
                         active: root.dark-theme;
                         clicked => { root.toggle-theme(); }
                     }
-                    ToolBtn {
+                    rtl-btn := ToolBtn {
                         label: root.ui-rtl ? "LTR" : "RTL";
                         active: root.ui-rtl;
                         clicked => { root.toggle-ui-rtl(); }
                     }
-                    ToolBtn {
+                    about-btn := ToolBtn {
                         label: root.ui-rtl ? "حول" : "About";
                         active: root.show-about;
-                        clicked => { root.show-about = !root.show-about; }
+                        clicked => {
+                            if (root.show-about) {
+                                root.close-about();
+                            } else {
+                                root.open-about();
+                            }
+                        }
                     }
-                }
             }
 
             Rectangle {
@@ -290,6 +795,9 @@ export component JadawelViewer inherits Rectangle {
         // 3. Virtualized Grid Viewport + Scrollbars
         Rectangle {
             vertical-stretch: 1;
+            // The bars above and below have a bounded height, and the grid always
+            // keeps at least this much.
+            min-height: 96px;
             background: JadawelTheme.paper;
             clip: true;
 
@@ -352,6 +860,15 @@ export component JadawelViewer inherits Rectangle {
                             root.key-navigate((ev.modifiers.control || ev.modifiers.meta) ? "ctrl_end" : "end", ev.modifiers.shift);
                             return accept;
                         }
+                        // Ctrl+PageUp / Ctrl+PageDown: previous / next sheet.
+                        if ((ev.modifiers.control || ev.modifiers.meta) && ev.text == Key.PageUp) {
+                            root.switch-sheet(-1);
+                            return accept;
+                        }
+                        if ((ev.modifiers.control || ev.modifiers.meta) && ev.text == Key.PageDown) {
+                            root.switch-sheet(1);
+                            return accept;
+                        }
                         if (ev.text == Key.PageUp) {
                             root.key-navigate("page_up", ev.modifiers.shift);
                             return accept;
@@ -361,7 +878,7 @@ export component JadawelViewer inherits Rectangle {
                             return accept;
                         }
                         if (ev.text == Key.Escape && root.show-about) {
-                            root.show-about = false;
+                            root.close-about();
                             return accept;
                         }
                         reject
@@ -387,6 +904,44 @@ export component JadawelViewer inherits Rectangle {
                     scroll-event(ev) => {
                         root.wheel-scroll(ev.delta-x / 1px, ev.delta-y / 1px, ev.modifiers.control || ev.modifiers.meta);
                         accept
+                    }
+                }
+            }
+
+            // Shown while the frame on screen is incomplete: the layout stops at a fixed
+            // number of cells per frame, and blank space must not pass for empty cells.
+            // Always part of the item tree and hidden with `visible`, so its place on
+            // screen can be read (and tested) whether or not it is shown.
+            notice-box := Rectangle {
+                x: (parent.width - 12px - self.width) / 2;
+                y: 8px;
+                width: max(0px, min(parent.width - 28px, notice-text.preferred-width + 24px));
+                height: 26px;
+
+                notice-chip := Rectangle {
+                    visible: root.frame-truncated;
+                    width: 100%;
+                    height: 100%;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: JadawelTheme.accent;
+                    background: JadawelTheme.chip;
+                    accessible-role: text;
+                    accessible-label: notice-text.text;
+
+                    notice-text := Text {
+                        x: 12px;
+                        width: max(0px, parent.width - 24px);
+                        height: parent.height;
+                        text: root.ui-rtl
+                            ? "عدد الخلايا الظاهرة كبير جدًا: بعضها غير معروض. كبّر العرض لرؤيتها."
+                            : "Too many cells in view: some are not drawn. Zoom in to see them.";
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: JadawelTheme.chip-ink;
+                        vertical-alignment: center;
+                        horizontal-alignment: center;
+                        overflow: elide;
                     }
                 }
             }
@@ -470,9 +1025,54 @@ export component JadawelViewer inherits Rectangle {
         }
 
         // 4. Bottom Sheet Tabs & Status Bar
-        Rectangle {
+        //
+        // One row of a fixed height, whatever the number of sheets and the length of
+        // their names: it never takes room from the grid. From the start edge of the
+        // UI direction: the sheet tabs, then the status text at the end edge. Every tab
+        // has the same width and a long name is elided. When the tabs do not all fit,
+        // the strip scrolls: a button at each end of it moves a screenful, and the
+        // keyboard brings the tab it is on into view.
+        sheet-bar := Rectangle {
             height: 34px;
+            vertical-stretch: 0;
+            min-width: 0px;
             background: JadawelTheme.toolbar;
+            clip: true;
+
+            property <length> pad: 10px;
+            property <length> gap: 4px;
+            property <length> nav-w: 30px;
+            // The status text gets what it needs, up to 40% of the bar; past that it
+            // is elided, so it never runs out of the bar and never crowds out the tabs.
+            property <length> status-w: root.status-text == "" ? 0px
+                : max(0px, min(status-label.preferred-width, self.width * 0.4));
+            property <length> status-x: self.width - self.pad - self.status-w;
+            // Room for the tabs, and for the scroll buttons when they are needed.
+            property <length> avail-w: max(0px,
+                self.width - 2 * self.pad - (self.status-w > 0px ? self.status-w + 8px : 0px));
+            property <bool> tabs-overflow: root.sheet-count * (132px + self.gap) - self.gap > self.avail-w;
+            property <length> strip-x: self.pad + (self.tabs-overflow ? self.nav-w + self.gap : 0px);
+            property <length> strip-w: max(0px,
+                self.avail-w - (self.tabs-overflow ? 2 * (self.nav-w + self.gap) : 0px));
+            property <length> forward-x: self.strip-x + self.strip-w + self.gap;
+            property <length> tab-w: min(132px, max(24px, self.strip-w));
+            // How many tabs fit completely, and the first one shown.
+            property <int> visible-count: max(1, Math.floor((self.strip-w + self.gap) / (self.tab-w + self.gap)));
+            property <int> first: clamp(root.tab-first, 0, max(0, root.sheet-count - self.visible-count));
+            changed visible-count => {
+                root.strip-changed();
+            }
+            changed first => {
+                root.strip-changed();
+            }
+            // The scroll buttons go away when all tabs fit again. One of them may have
+            // the focus: it goes to the tabs, so the keyboard is never left on a
+            // control that is not there. (A focused button stays shown until then.)
+            changed tabs-overflow => {
+                if (!self.tabs-overflow && (sheet-back-btn.has-focus || sheet-forward-btn.has-focus)) {
+                    tabs-keys.focus();
+                }
+            }
 
             Rectangle {
                 y: 0px;
@@ -481,83 +1081,295 @@ export component JadawelViewer inherits Rectangle {
                 background: JadawelTheme.edge;
             }
 
-            HorizontalLayout {
-                padding-left: 10px;
-                padding-right: 10px;
-                padding-top: 4px;
-                padding-bottom: 4px;
-                spacing: 8px;
-                alignment: space-between;
+            sheet-back-btn := ToolBtn {
+                // Gone when all tabs fit: no width, and `clip` then removes what is
+                // inside, so nothing is drawn, the button takes no pointer input and Tab
+                // skips it. (The button's own rectangle still counts as visible for the
+                // window, with no width; it is `visible: false` as soon as it is not
+                // the focus item.) It stays `visible` while it is the focus item, of an
+                // active or an inactive window, so that hiding it does not drop the
+                // focus; the handlers below pass the focus to the tabs. Pointer input
+                // can still make the window drop it: see `hidden-drops`.
+                visible: sheet-bar.tabs-overflow || self.has-focus || self.holds-inactive-focus;
+                concealed: !sheet-bar.tabs-overflow;
+                clip: true;
+                x: root.bar-x(sheet-bar.pad, sheet-bar.nav-w);
+                y: (parent.height - self.height) / 2;
+                width: sheet-bar.tabs-overflow ? sheet-bar.nav-w : 0px;
+                label: root.ui-rtl ? "▶" : "◀";
+                description: root.ui-rtl ? "تمرير تبويبات الأوراق إلى البداية" : "Scroll sheet tabs back";
+                clicked => {
+                    root.tab-first = max(0, sheet-bar.first - sheet-bar.visible-count);
+                }
+                // The button is gone (all tabs fit) and has the focus anyway: the
+                // window was inactive when the tabs came to fit, and is active again.
+                // One condition, so that losing and regaining the focus around the
+                // change within one turn of the event loop is still noticed.
+                property <bool> focused-while-gone: self.has-focus && !sheet-bar.tabs-overflow;
+                changed focused-while-gone => {
+                    if (self.focused-while-gone) {
+                        tabs-keys.focus();
+                    }
+                }
+                // Or the window dropped its focus because it could not be seen (pointer
+                // input does that, in an active window too). Only while no control of
+                // the viewer has the focus and the host has not said it took it. The
+                // else branch is a defensive guard: the window runs this handler
+                // inside the input event that dropped the focus, so the tabs can only
+                // overflow again by now if a host callback resized things during
+                // that dispatch. The button is back then, and takes the focus.
+                changed hidden-drops => {
+                    if (self.hidden-drops != root.back-drops-cancelled && root.focused-control == 0) {
+                        if (!sheet-bar.tabs-overflow) {
+                            tabs-keys.focus();
+                        } else {
+                            self.focus();
+                        }
+                    }
+                }
+            }
 
-                FlexboxLayout {
-                    flex-direction: root.row-dir;
-                    cross-axis-alignment: center;
-                    spacing: 4px;
+            // The sheet tabs are one focus stop. Left and Right move along the tabs
+            // (following the UI direction), Home and End go to the first and last one,
+            // Enter or Space shows the sheet of the tab the keys are on.
+            tabs-keys := FocusScope {
+                x: root.bar-x(sheet-bar.strip-x, sheet-bar.strip-w);
+                y: 0px;
+                width: sheet-bar.strip-w;
+                height: parent.height;
+                // A click on a tab switches sheets and leaves the focus where it is.
+                focus-on-click: false;
+                accessible-role: AccessibleRole.tab-list;
+                accessible-label: root.ui-rtl ? "أوراق المصنف" : "Workbook sheets";
+                accessible-value: root.tab-cursor-label;
+                // The tab the keys are on is the focused element for assistive
+                // technology (the tabs carry `accessible-item-index`), so moving along
+                // the tabs is announced like a focus change.
+                accessible-delegate-focus: root.tab-cursor;
+
+                // Leaving the tabs without choosing one puts the keys back on the
+                // sheet that is shown. Coming in, they start on a tab that is in view.
+                changed has-focus => {
+                    if (self.has-focus) {
+                        root.clamp-tab-cursor();
+                    } else {
+                        root.tab-cursor = root.active-sheet;
+                    }
+                }
+
+                key-pressed(ev) => {
+                    // Whatever scrolled the strip since the keys were last here.
+                    root.clamp-tab-cursor();
+                    if ((ev.modifiers.control || ev.modifiers.meta) && ev.text == Key.PageUp) {
+                        root.switch-sheet(-1);
+                        return accept;
+                    }
+                    if ((ev.modifiers.control || ev.modifiers.meta) && ev.text == Key.PageDown) {
+                        root.switch-sheet(1);
+                        return accept;
+                    }
+                    if (ev.text == Key.RightArrow) {
+                        root.move-tab-cursor(root.tab-cursor + (root.ui-rtl ? -1 : 1));
+                        return accept;
+                    }
+                    if (ev.text == Key.LeftArrow) {
+                        root.move-tab-cursor(root.tab-cursor + (root.ui-rtl ? 1 : -1));
+                        return accept;
+                    }
+                    if (ev.text == Key.Home) {
+                        root.move-tab-cursor(0);
+                        return accept;
+                    }
+                    if (ev.text == Key.End) {
+                        root.move-tab-cursor(root.sheet-count - 1);
+                        return accept;
+                    }
+                    if (ev.text == Key.Return || ev.text == " ") {
+                        root.activate-tab(root.tab-cursor);
+                        return accept;
+                    }
+                    reject
+                }
+
+                Rectangle {
+                    width: 100%;
+                    height: 100%;
+                    clip: true;
 
                     for tab[idx] in root.sheet-tabs: Rectangle {
+                        property <bool> at-cursor: tabs-keys.has-focus && idx == root.tab-cursor;
+                        x: root.ui-rtl
+                            ? parent.width - self.width - (idx - sheet-bar.first) * (sheet-bar.tab-w + sheet-bar.gap)
+                            : (idx - sheet-bar.first) * (sheet-bar.tab-w + sheet-bar.gap);
+                        y: (parent.height - self.height) / 2;
+                        width: sheet-bar.tab-w;
                         height: 25px;
                         border-radius: 5px;
-                        border-width: tab.active ? 1px : 0px;
-                        border-color: JadawelTheme.accent;
+                        border-width: self.at-cursor ? 2px : (tab.active ? 1px : 0px);
+                        border-color: self.at-cursor ? JadawelTheme.ink : JadawelTheme.accent;
                         background: tab.active ? JadawelTheme.paper : (tab-ta.has-hover ? JadawelTheme.hover : transparent);
+                        accessible-role: AccessibleRole.tab;
+                        accessible-label: tab.name;
+                        accessible-item-selectable: true;
+                        accessible-item-selected: tab.active;
+                        accessible-item-index: idx;
+                        accessible-item-count: root.sheet-count;
+                        accessible-action-default => { root.activate-tab(idx); }
 
-                        HorizontalLayout {
-                            padding-left: 10px;
-                            padding-right: 10px;
-                            spacing: 4px;
-                            alignment: center;
-                            Text {
-                                text: tab.name;
-                                font-size: 12px;
-                                font-weight: tab.active ? 600 : 400;
-                                color: tab.active ? JadawelTheme.accent : JadawelTheme.body;
-                                vertical-alignment: center;
-                            }
-                            if tab.rtl: Text {
-                                text: "RTL";
-                                font-size: 9px;
-                                font-weight: 700;
-                                color: JadawelTheme.muted;
-                                vertical-alignment: center;
-                            }
+                        // A long sheet name is cut with an ellipsis.
+                        Text {
+                            x: 8px + (tab.rtl && root.ui-rtl ? 26px : 0px);
+                            width: max(0px, parent.width - 16px - (tab.rtl ? 26px : 0px));
+                            height: parent.height;
+                            text: tab.name;
+                            font-size: 12px;
+                            font-weight: tab.active ? 600 : 400;
+                            color: tab.active ? JadawelTheme.accent : JadawelTheme.body;
+                            vertical-alignment: center;
+                            horizontal-alignment: center;
+                            overflow: elide;
+                        }
+                        if tab.rtl: Text {
+                            x: root.ui-rtl ? 8px : parent.width - 8px - self.width;
+                            width: 22px;
+                            height: parent.height;
+                            text: "RTL";
+                            font-size: 9px;
+                            font-weight: 700;
+                            color: JadawelTheme.muted;
+                            vertical-alignment: center;
+                            horizontal-alignment: center;
                         }
 
                         tab-ta := TouchArea {
                             mouse-cursor: pointer;
-                            clicked => { root.select-sheet(idx); }
+                            clicked => {
+                                root.activate-tab(idx);
+                                if (root.focused-control == 0 && !root.show-about) {
+                                    // Nothing of the viewer has the keyboard: give
+                                    // it to the grid, so the keys work on the sheet
+                                    // that was just chosen.
+                                    grid-keys.focus();
+                                }
+                            }
                         }
                     }
                 }
+            }
 
-                Text {
-                    text: root.status-text;
-                    font-size: 11px;
-                    color: JadawelTheme.muted;
-                    vertical-alignment: center;
+            sheet-forward-btn := ToolBtn {
+                visible: sheet-bar.tabs-overflow || self.has-focus || self.holds-inactive-focus;
+                concealed: !sheet-bar.tabs-overflow;
+                clip: true;
+                x: root.bar-x(sheet-bar.forward-x, sheet-bar.nav-w);
+                y: (parent.height - self.height) / 2;
+                width: sheet-bar.tabs-overflow ? sheet-bar.nav-w : 0px;
+                label: root.ui-rtl ? "◀" : "▶";
+                description: root.ui-rtl ? "تمرير تبويبات الأوراق إلى النهاية" : "Scroll sheet tabs forward";
+                clicked => {
+                    root.tab-first = min(max(0, root.sheet-count - sheet-bar.visible-count),
+                        sheet-bar.first + sheet-bar.visible-count);
                 }
+                // The button is gone (all tabs fit) and has the focus anyway: the
+                // window was inactive when the tabs came to fit, and is active again.
+                // One condition, so that losing and regaining the focus around the
+                // change within one turn of the event loop is still noticed.
+                property <bool> focused-while-gone: self.has-focus && !sheet-bar.tabs-overflow;
+                changed focused-while-gone => {
+                    if (self.focused-while-gone) {
+                        tabs-keys.focus();
+                    }
+                }
+                // Or the window dropped its focus because it could not be seen (pointer
+                // input does that, in an active window too). Only while no control of
+                // the viewer has the focus and the host has not said it took it. The
+                // else branch is a defensive guard: the window runs this handler
+                // inside the input event that dropped the focus, so the tabs can only
+                // overflow again by now if a host callback resized things during
+                // that dispatch. The button is back then, and takes the focus.
+                changed hidden-drops => {
+                    if (self.hidden-drops != root.forward-drops-cancelled && root.focused-control == 0) {
+                        if (!sheet-bar.tabs-overflow) {
+                            tabs-keys.focus();
+                        } else {
+                            self.focus();
+                        }
+                    }
+                }
+            }
+
+            status-label := Text {
+                x: root.bar-x(sheet-bar.status-x, sheet-bar.status-w);
+                y: 0px;
+                width: sheet-bar.status-w;
+                height: parent.height;
+                min-width: 0px;
+                text: root.status-text;
+                font-size: 11px;
+                color: JadawelTheme.muted;
+                vertical-alignment: center;
+                horizontal-alignment: root.ui-rtl ? TextHorizontalAlignment.left : TextHorizontalAlignment.right;
+                overflow: elide;
             }
         }
     }
 
     // 5. About Dialog with Slint Attribution
-    if root.show-about: Rectangle {
-        width: 100%;
-        height: 100%;
+    //
+    // The dialog is modal for the keyboard too: it takes focus when it is shown, keeps Tab
+    // inside (Close is its only control), closes on Escape, and gives focus back to
+    // the control it came from however it is closed (see `close-about` above).
+    about-overlay := Rectangle {
+        // Hidden, not removed, while the dialog is closed: a hidden element takes no
+        // pointer input and is skipped by Tab.
+        //
+        // While the Close button is still the focus item - the dialog was closed
+        // through the property and the focus is about to be returned, or the window
+        // is inactive - the dialog is not hidden but given no size: nothing is drawn
+        // and nothing can be clicked, and the window does not drop the focus. The
+        // focus is then returned by the handlers above, never from inside a focus
+        // notification.
+        visible: root.show-about || about-close.has-focus || about-close.holds-inactive-focus;
+        width: root.show-about ? root.width : 0px;
+        height: root.show-about ? root.height : 0px;
+        clip: true;
         background: #00000066;
 
         TouchArea {
-            clicked => { root.show-about = false; }
+            clicked => { root.close-about(); }
         }
 
-        Rectangle {
+        about-keys := FocusScope {
             width: 360px;
             height: 290px;
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
+            // Never a focus target itself: it only watches the keys of the dialog.
+            focus-on-click: false;
+            focus-on-tab-navigation: false;
+            capture-key-pressed(ev) => {
+                if (ev.text == Key.Escape) {
+                    root.close-about();
+                    return accept;
+                }
+                if (ev.text == Key.Tab || ev.text == Key.Backtab) {
+                    // Close is the only control: focus stays on it.
+                    return accept;
+                }
+                reject
+            }
+
+          Rectangle {
+            width: 100%;
+            height: 100%;
             border-radius: 10px;
             border-width: 1px;
             border-color: JadawelTheme.edge;
             background: JadawelTheme.paper;
+            accessible-role: none;
+
+            // Clicks inside the dialog must not reach the backdrop and close it.
+            TouchArea { }
 
             VerticalLayout {
                 padding: 18px;
@@ -579,21 +1391,55 @@ export component JadawelViewer inherits Rectangle {
                     color: JadawelTheme.muted;
                     horizontal-alignment: center;
                 }
-                HorizontalLayout {
-                    alignment: center;
-                    AboutSlint {
-                        preferred-width: 130px;
-                    }
+                // Slint royalty-free attribution. This is deliberately plain text: a
+                // document viewer embedded in a mail client must never start a browser,
+                // so there is no link, no click handler, and not the stock Slint "about"
+                // widget either (it opens the Slint website when clicked).
+                Text {
+                    text: root.ui-rtl ? "صُنع باستخدام Slint" : "Made with Slint";
+                    font-size: 13px;
+                    font-weight: 600;
+                    color: JadawelTheme.ink;
+                    horizontal-alignment: center;
+                    accessible-role: text;
+                }
+                Text {
+                    text: "slint.dev";
+                    font-size: 12px;
+                    color: JadawelTheme.muted;
+                    horizontal-alignment: center;
+                    accessible-role: text;
                 }
                 HorizontalLayout {
                     alignment: center;
-                    ToolBtn {
+                    about-close := ToolBtn {
                         label: root.ui-rtl ? "إغلاق" : "Close";
                         accent-style: true;
-                        clicked => { root.show-about = false; }
+                        clicked => { root.close-about(); }
+                        concealed: !root.show-about;
+                        // The dialog was closed and, before the focus was returned,
+                        // the window dropped the focus of the Close button because it
+                        // could not be seen (pointer input does that): the focus goes
+                        // where closing would have returned it. Only while no control
+                        // of the viewer has the focus and the host has not said it
+                        // took it. The else branch is a defensive guard: this runs
+                        // inside the input event that dropped the focus, so the
+                        // dialog can only be shown again by now if a host callback
+                        // reopened it during that dispatch. Close takes the focus then.
+                        changed hidden-drops => {
+                            if (self.hidden-drops != root.close-drops-cancelled && root.focused-control == 0) {
+                                if (!root.show-about) {
+                                    root.focus-control(root.about-return-focus);
+                                    root.about-return-captured = false;
+                                } else {
+                                    self.focus();
+                                }
+                            }
+                        }
                     }
                 }
             }
+          }
         }
     }
 }
