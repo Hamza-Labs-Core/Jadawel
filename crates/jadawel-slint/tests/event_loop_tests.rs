@@ -27,6 +27,8 @@ const PATIENCE: Duration = Duration::from_secs(180);
 /// shows when the viewer is embedded (round 7, items 2 and 5).
 mod embedding {
     slint::slint! {
+        // The edition build.rs compiles the viewer with.
+        #[edition = "1.19"]
         #[include_path = "crates/jadawel-slint/tests"]
         import { JadawelViewer } from "../ui/viewer.slint";
 
