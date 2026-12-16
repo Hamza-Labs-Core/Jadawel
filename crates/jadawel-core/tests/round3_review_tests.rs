@@ -394,9 +394,14 @@ fn item07_large_merges_are_found_through_the_row_band_index() {
         let dl = layout.build_display_list(&wb, sheet, &vp, &MetricTextMeasurer);
         assert!(!dl.commands.is_empty());
     }
+    // Pointer moves over unmerged cells take the same lookup, once per event.
+    for i in 0..50_000u32 {
+        let px = 200.0 + (i % 300) as f32;
+        assert!(layout.hit_test(px, 100.0, &vp).is_some());
+    }
     assert!(
         started.elapsed() < Duration::from_secs(4),
-        "5 frames took {:?}",
+        "5 frames and 50,000 hit tests took {:?}",
         started.elapsed()
     );
 
