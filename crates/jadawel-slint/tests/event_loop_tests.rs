@@ -2338,8 +2338,11 @@ fn the_focus_survives_pointer_input_right_after_a_control_is_hidden(rtl: bool) {
         pump();
 
         // Item 3: inactive window, the tabs fit, the window drops the focus, and the
-        // tabs overflow again before the event loop turns. The button is back and
-        // has the focus again.
+        // tabs overflow again before the event loop turns. The window runs the
+        // change handlers at the end of the pointer event that dropped the focus
+        // (`process_mouse_input` calls `ensure_tree_instantiated`), so the focus is
+        // already on the tabs when the resize comes, and that is where it stays:
+        // the tabs are a focus stop of their own, with or without scroll buttons.
         let (_ctrl, win) = open_four_sheets(rtl);
         focus_the_button(&win);
         win.window()
@@ -2357,8 +2360,8 @@ fn the_focus_survives_pointer_input_right_after_a_control_is_hidden(rtl: bool) {
         assert!(win.get_sheet_tabs_overflow());
         let focus = win.get_focused_control();
         assert_eq!(
-            focus, button,
-            "the button that is shown again has the focus (rtl: {rtl})"
+            focus, SHEET_TABS,
+            "the tabs have the focus of button {button} (rtl: {rtl})"
         );
         // Tab goes on from there.
         press(&win, Key::Tab);
