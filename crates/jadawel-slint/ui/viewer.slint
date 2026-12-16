@@ -40,6 +40,8 @@ component ToolBtn inherits Rectangle {
     forward-focus: fs;
 
     height: 28px;
+    // Its own size only: a row that hands out spare room gives it to the spacer.
+    horizontal-stretch: 0;
     // Never narrower than its label: a crowded toolbar must not squeeze the text out.
     min-width: max(30px, btn-row.min-width);
     border-radius: 5px;
@@ -134,6 +136,25 @@ export component JadawelViewer inherits Rectangle {
     out property <length> toolbar-find-width: find-input.width;
     out property <length> toolbar-about-x: about-btn.absolute-position.x;
     out property <length> toolbar-about-width: about-btn.width;
+    out property <length> toolbar-about-y: about-btn.absolute-position.y;
+    out property <length> toolbar-about-height: about-btn.height;
+    out property <length> toolbar-height: toolbar.height;
+    pure function in-toolbar(x: length, y: length, w: length, h: length) -> bool {
+        x >= 0px && y >= 0px && x + w <= toolbar.width && y + h <= toolbar.height
+    }
+    /// `true` when every toolbar control lies completely inside the toolbar, so none
+    /// of them is clipped away.
+    out property <bool> toolbar-controls-in-view:
+        root.in-toolbar(find-input.x, find-input.y, find-input.width, find-input.height)
+        && root.in-toolbar(find-prev-btn.x, find-prev-btn.y, find-prev-btn.width, find-prev-btn.height)
+        && root.in-toolbar(find-next-btn.x, find-next-btn.y, find-next-btn.width, find-next-btn.height)
+        && root.in-toolbar(copy-btn.x, copy-btn.y, copy-btn.width, copy-btn.height)
+        && root.in-toolbar(zoom-out-btn.x, zoom-out-btn.y, zoom-out-btn.width, zoom-out-btn.height)
+        && root.in-toolbar(zoom-reset-btn.x, zoom-reset-btn.y, zoom-reset-btn.width, zoom-reset-btn.height)
+        && root.in-toolbar(zoom-in-btn.x, zoom-in-btn.y, zoom-in-btn.width, zoom-in-btn.height)
+        && root.in-toolbar(theme-btn.x, theme-btn.y, theme-btn.width, theme-btn.height)
+        && root.in-toolbar(rtl-btn.x, rtl-btn.y, rtl-btn.width, rtl-btn.height)
+        && root.in-toolbar(about-btn.x, about-btn.y, about-btn.width, about-btn.height);
 
     public function focus-find() {
         find-input.focus();
@@ -255,33 +276,34 @@ export component JadawelViewer inherits Rectangle {
         spacing: 0px;
 
         // 1. Top Toolbar
-        Rectangle {
-            height: 42px;
-            // The toolbar never dictates the width of the viewer: when the viewer is
-            // narrower than the controls need, the end of the row is clipped.
+        toolbar := Rectangle {
+            // As tall as its rows: one row when the viewer is wide enough, more when
+            // it is not (see below).
+            min-height: 42px;
+            vertical-stretch: 0;
+            // The toolbar never dictates the width of the viewer.
             min-width: 0px;
             background: JadawelTheme.toolbar;
 
-            // The whole row follows the UI direction, not only the inside of each
-            // group: in right-to-left the title and Find are at the right edge and the
-            // buttons at the left one. Nothing wraps; when space runs out the title
-            // gives way first (it is elided), then Find narrows down to its minimum.
+            // One row of controls that follows the UI direction as a whole: in
+            // right-to-left the title and Find are at the right edge and the buttons
+            // at the left one. A spacer between the two halves takes the spare room.
+            //
+            // When the viewer is too narrow for one row the controls wrap onto further
+            // rows and the toolbar grows, so nothing is ever clipped away: every
+            // control stays reachable with the pointer and with Tab, in both
+            // directions. (A row that overflows instead loses its far end, and in
+            // right-to-left that end is where Find is.)
             FlexboxLayout {
                 flex-direction: root.row-dir;
-                flex-wrap: no-wrap;
-                alignment: space-between;
+                flex-wrap: wrap;
+                alignment: stretch;
+                cross-axis-alignment: center;
                 padding-left: 10px;
                 padding-right: 10px;
                 padding-top: 6px;
                 padding-bottom: 6px;
                 spacing: 8px;
-
-                // Start group: Title + Find
-                FlexboxLayout {
-                    flex-direction: root.row-dir;
-                    flex-wrap: no-wrap;
-                    cross-axis-alignment: center;
-                    spacing: 8px;
 
                     title-text := Text {
                         text: root.workbook-title;
@@ -293,12 +315,14 @@ export component JadawelViewer inherits Rectangle {
                         // A long title is cut with an ellipsis instead of pushing
                         // Find and the buttons out of view.
                         overflow: elide;
-                        max-width: 320px;
+                        max-width: root.width < 700px ? 140px : 320px;
+                        horizontal-stretch: 0;
                     }
 
                     Rectangle {
                         width: 1px;
                         height: 20px;
+                        horizontal-stretch: 0;
                         background: JadawelTheme.edge;
                     }
 
@@ -306,6 +330,7 @@ export component JadawelViewer inherits Rectangle {
                         min-width: 80px;
                         preferred-width: 170px;
                         max-width: 170px;
+                        horizontal-stretch: 0;
                         height: 28px;
                         text <=> root.find-query;
                         placeholder-text: root.ui-rtl ? "بحث في الورقة..." : "Find in sheet...";
@@ -337,16 +362,19 @@ export component JadawelViewer inherits Rectangle {
                         font-size: 11px;
                         color: JadawelTheme.muted;
                         vertical-alignment: center;
+                        horizontal-stretch: 0;
                     }
+
+                // Takes the spare room of its row, which puts what follows at the end
+                // edge of the UI direction.
+                Rectangle {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    preferred-width: 0px;
+                    height: 1px;
                 }
 
-                // End group: Copy TSV, Zoom, Theme, RTL UI, About
-                FlexboxLayout {
-                    flex-direction: root.row-dir;
-                    flex-wrap: no-wrap;
-                    cross-axis-alignment: center;
-                    spacing: 6px;
-
+                // Copy TSV, Zoom, Theme, RTL UI, About
                     copy-btn := ToolBtn {
                         label: root.ui-rtl ? "نسخ TSV" : "Copy TSV";
                         clicked => { root.copy-tsv(); }
@@ -387,7 +415,6 @@ export component JadawelViewer inherits Rectangle {
                             }
                         }
                     }
-                }
             }
 
             Rectangle {
@@ -679,7 +706,8 @@ export component JadawelViewer inherits Rectangle {
 
         // 4. Bottom Sheet Tabs & Status Bar
         Rectangle {
-            height: 34px;
+            min-height: 34px;
+            vertical-stretch: 0;
             min-width: 0px;
             background: JadawelTheme.toolbar;
 
@@ -691,25 +719,22 @@ export component JadawelViewer inherits Rectangle {
             }
 
             // Mirrored as a whole, like the toolbar: sheet tabs at the start edge of
-            // the UI direction, the status text at the end edge.
+            // the UI direction, the status text at the end edge, a spacer in between.
+            // Tabs that do not fit wrap onto further rows instead of being clipped.
             FlexboxLayout {
                 flex-direction: root.row-dir;
-                flex-wrap: no-wrap;
-                alignment: space-between;
+                flex-wrap: wrap;
+                alignment: stretch;
+                cross-axis-alignment: center;
                 padding-left: 10px;
                 padding-right: 10px;
                 padding-top: 4px;
                 padding-bottom: 4px;
-                spacing: 8px;
-
-                FlexboxLayout {
-                    flex-direction: root.row-dir;
-                    flex-wrap: no-wrap;
-                    cross-axis-alignment: center;
-                    spacing: 4px;
+                spacing: 6px;
 
                     for tab[idx] in root.sheet-tabs: Rectangle {
                         height: 25px;
+                        horizontal-stretch: 0;
                         border-radius: 5px;
                         border-width: tab.active ? 1px : 0px;
                         border-color: JadawelTheme.accent;
@@ -741,6 +766,12 @@ export component JadawelViewer inherits Rectangle {
                             clicked => { root.select-sheet(idx); }
                         }
                     }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    preferred-width: 0px;
+                    height: 1px;
                 }
 
                 Text {
@@ -749,6 +780,7 @@ export component JadawelViewer inherits Rectangle {
                     color: JadawelTheme.muted;
                     vertical-alignment: center;
                     overflow: elide;
+                    horizontal-stretch: 0;
                 }
             }
         }

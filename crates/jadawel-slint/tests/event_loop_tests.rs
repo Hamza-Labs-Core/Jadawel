@@ -773,15 +773,17 @@ fn toolbar_and_about_dialog_work_from_the_keyboard(rtl: bool) {
 }
 
 /// Round 5, item 3: the toolbar is mirrored as a whole in right-to-left, a long title is
-/// elided instead of pushing Find away, and every control stays in view (and so can be
-/// reached with Tab, which skips what is clipped away). Run once per UI direction.
+/// elided instead of pushing Find away, and at a narrow width the controls wrap onto
+/// more rows instead of being clipped: every one of them stays in view and reachable
+/// with Tab and with the pointer. Run once per UI direction.
 fn the_toolbar_mirrors_as_a_whole_and_keeps_its_controls_in_view(rtl: bool) {
     let title = "A very long workbook title that goes on and on ".repeat(8);
     let mut wb = Workbook::new(title.as_str(), SourceFormat::Xlsx);
     let mut sheet = Sheet::new("S");
     sheet.set_cell(0, 0, text_cell("x"));
     wb.sheets.push(sheet);
-    let width = 1_000.0f32;
+    // Wide enough for one row whatever the font metrics of the test backend.
+    let width = 1_600.0f32;
     let (_ctrl, win) = open_sized(wb, width, 600.0);
     if rtl {
         win.invoke_toggle_ui_rtl();
@@ -803,9 +805,26 @@ fn the_toolbar_mirrors_as_a_whole_and_keeps_its_controls_in_view(rtl: bool) {
         let x = win.get_toolbar_about_x();
         (x, x + win.get_toolbar_about_width())
     };
+    // Tab from Find through every toolbar control, then the grid, then Find again.
+    // Tab only stops at what is in view, so this also shows nothing is clipped away.
+    let tab_through_everything = |win: &JadawelWindow, what: &str| {
+        win.invoke_focus_find();
+        assert_eq!(focus(win), FIND);
+        for expected in TOOLBAR_AFTER_FIND {
+            press(win, Key::Tab);
+            assert_eq!(focus(win), expected, "Tab order, {what} (rtl: {rtl})");
+        }
+        press(win, Key::Tab);
+        assert_eq!(focus(win), GRID, "{what} (rtl: {rtl})");
+        press(win, Key::Tab);
+        assert_eq!(focus(win), FIND, "Tab wraps around to Find, {what} (rtl: {rtl})");
+    };
 
+    // One row.
+    let one_row_height = win.get_toolbar_height();
+    assert!(win.get_toolbar_controls_in_view(), "wide (rtl: {rtl})");
     let (title, find, about) = (title_span(&win), find_span(&win), about_span(&win));
-    // The title is cut short: its text alone is several times the window width.
+    // The title is cut short: its text alone is wider than the window.
     assert!(title.1 - title.0 >= 1.0, "the title is still there: {title:?}");
     assert!(
         title.1 - title.0 <= 320.5,
@@ -816,43 +835,59 @@ fn the_toolbar_mirrors_as_a_whole_and_keeps_its_controls_in_view(rtl: bool) {
     if rtl {
         // Mirrored as a whole: buttons at the left edge, then Find, title at the right.
         assert!(about.0 >= 0.0, "About is in view: {about:?}");
+        assert!(about.0 < width / 4.0, "About is at the left edge: {about:?}");
         assert!(about.1 <= find.0, "About {about:?} is left of Find {find:?}");
         assert!(find.1 <= title.0, "Find {find:?} is left of the title {title:?}");
         assert!(title.1 <= width, "the title ends inside the window: {title:?}");
+        assert!(title.1 > width * 0.75, "the title is at the right edge: {title:?}");
     } else {
         assert!(title.0 >= 0.0, "the title starts inside the window: {title:?}");
+        assert!(title.0 < width / 4.0, "the title is at the left edge: {title:?}");
         assert!(title.1 <= find.0, "the title {title:?} is left of Find {find:?}");
         assert!(find.1 <= about.0, "Find {find:?} is left of About {about:?}");
         assert!(about.1 <= width, "About is in view: {about:?}");
+        assert!(about.1 > width * 0.75, "About is at the right edge: {about:?}");
     }
+    tab_through_everything(&win, "one row");
 
-    // Every control can be reached with Tab, which only stops at what is in view; after
-    // About come the grid and then Find again.
-    win.invoke_focus_find();
-    assert_eq!(focus(&win), FIND);
-    for expected in TOOLBAR_AFTER_FIND {
-        press(&win, Key::Tab);
-        assert_eq!(focus(&win), expected, "Tab order (rtl: {rtl})");
-    }
-    press(&win, Key::Tab);
-    assert_eq!(focus(&win), GRID);
-    press(&win, Key::Tab);
-    assert_eq!(focus(&win), FIND, "Tab wraps around to Find");
-
-    // Much narrower than the toolbar needs: the end of the row is clipped, but the long
-    // title still cannot push Find out of view, and Tab still reaches it.
+    // Much narrower than one row needs. The controls wrap: the toolbar gets taller and
+    // every control is still completely inside it, in both directions. (With a single
+    // row the far end was clipped, and in right-to-left that was Find.)
     let narrow = 480.0f32;
     win.window().set_size(LogicalSize::new(narrow, 600.0));
     pump();
     settle_items(&win);
-    let find = find_span(&win);
+    assert!(
+        win.get_toolbar_height() > one_row_height + 20.0,
+        "the toolbar wraps onto more rows: {} px, one row is {} px",
+        win.get_toolbar_height(),
+        one_row_height
+    );
+    assert!(
+        win.get_toolbar_controls_in_view(),
+        "every control is inside the toolbar at {narrow} px (rtl: {rtl})"
+    );
+    let (find, about) = (find_span(&win), about_span(&win));
     assert!(find.1 - find.0 >= 79.5, "Find keeps its minimum width: {find:?}");
     assert!(
         find.0 >= 0.0 && find.1 <= narrow,
         "Find is fully in view at {narrow} px (rtl: {rtl}): {find:?}"
     );
-    win.invoke_focus_grid();
-    assert_eq!(focus(&win), GRID);
-    press(&win, Key::Tab);
-    assert_eq!(focus(&win), FIND, "Find is in view, so Tab stops at it");
+    assert!(
+        about.0 >= 0.0 && about.1 <= narrow,
+        "About is fully in view at {narrow} px (rtl: {rtl}): {about:?}"
+    );
+    tab_through_everything(&win, "wrapped");
+
+    // And with the pointer: the last control of the toolbar can be clicked.
+    assert!(!win.get_show_about());
+    click(
+        &win,
+        (about.0 + about.1) / 2.0,
+        win.get_toolbar_about_y() + win.get_toolbar_about_height() / 2.0,
+    );
+    assert!(win.get_show_about(), "About can be clicked at {narrow} px (rtl: {rtl})");
+    win.invoke_close_about();
+    assert!(!win.get_show_about());
+    pump();
 }
