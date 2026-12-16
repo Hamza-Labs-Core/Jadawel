@@ -1,4 +1,4 @@
-//! Review rounds 4 to 11: the viewer driven through a real event loop.
+//! Review rounds 4 to 12: the viewer driven through a real event loop.
 //!
 //! The other UI tests use the headless backend without an event loop and refresh the
 //! window by hand, which skips the path results really take: worker thread ->
@@ -2213,6 +2213,7 @@ fn open_four_sheets(rtl: bool) -> (JadawelController, JadawelWindow) {
     for i in 0..4 {
         let mut sheet = Sheet::new(format!("Sheet {}", i + 1).as_str());
         sheet.set_cell(0, 0, number_cell(1.0));
+        sheet.set_cell(3, 0, number_cell(2.0));
         sheets.push(sheet);
     }
     let (ctrl, win) = open_sized(workbook(sheets), 480.0, 600.0);
@@ -2307,9 +2308,38 @@ fn the_focus_survives_pointer_input_right_after_a_control_is_hidden(rtl: bool) {
             "inactive window: the grid keeps the focus (button {button}, rtl: {rtl})"
         );
 
+        // Round 12: the button is hidden, pointer input, the host focuses the grid,
+        // and the window is deactivated - all before the event loop turns. The grid
+        // has no `has-focus` when the pending recovery would run; it still must not
+        // run, and the grid has the keyboard when the window is active again.
+        let (_ctrl, win) = open_four_sheets(rtl);
+        focus_the_button(&win);
+        win.window().set_size(LogicalSize::new(1_400.0, 600.0));
+        move_pointer(win.window());
+        win.invoke_focus_grid();
+        win.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(false));
+        pump();
+        win.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(true));
+        pump();
+        assert_eq!(
+            win.get_focused_control(),
+            GRID,
+            "the grid is focused after the window comes back (button {button}, rtl: {rtl})"
+        );
+        assert_eq!(win.get_active_cell_ref().as_str(), "A1");
+        press(&win, Key::DownArrow);
+        assert_eq!(
+            win.get_active_cell_ref().as_str(),
+            "A2",
+            "the arrow key reaches the grid (button {button}, rtl: {rtl})"
+        );
+        pump();
+
         // Item 3: inactive window, the tabs fit, the window drops the focus, and the
-        // tabs overflow again before the event loop turns. The button is back; the
-        // focus is on it or on the tabs, not on nothing.
+        // tabs overflow again before the event loop turns. The button is back and
+        // has the focus again.
         let (_ctrl, win) = open_four_sheets(rtl);
         focus_the_button(&win);
         win.window()
@@ -2326,9 +2356,9 @@ fn the_focus_survives_pointer_input_right_after_a_control_is_hidden(rtl: bool) {
         pump();
         assert!(win.get_sheet_tabs_overflow());
         let focus = win.get_focused_control();
-        assert!(
-            focus == button || focus == SHEET_TABS,
-            "the focus is on the button or on the tabs, it was on {focus} (button {button}, rtl: {rtl})"
+        assert_eq!(
+            focus, button,
+            "the button that is shown again has the focus (rtl: {rtl})"
         );
         // Tab goes on from there.
         press(&win, Key::Tab);
@@ -2378,6 +2408,45 @@ fn the_focus_survives_pointer_input_right_after_a_control_is_hidden(rtl: bool) {
         win.get_focused_control(),
         GRID,
         "the grid the host focused keeps the focus after About closed (rtl: {rtl})"
+    );
+    pump();
+
+    // Round 12, for About: closed through the property, pointer input, the host
+    // focuses the grid, and the window is deactivated, with no turn in between.
+    let mut sheet = Sheet::new("S");
+    sheet.set_cell(0, 0, text_cell("x"));
+    sheet.set_cell(3, 0, text_cell("y"));
+    let (_ctrl, win) = open(workbook(vec![sheet]));
+    if rtl {
+        win.invoke_toggle_ui_rtl();
+        pump();
+    }
+    settle_items(&win);
+    win.invoke_focus_find();
+    win.invoke_open_about();
+    settle_items(&win);
+    assert!(win.get_about_dialog_has_focus());
+    win.set_show_about(false);
+    move_pointer(win.window());
+    win.invoke_focus_grid();
+    win.window()
+        .dispatch_event(WindowEvent::WindowActiveChanged(false));
+    pump();
+    win.window()
+        .dispatch_event(WindowEvent::WindowActiveChanged(true));
+    pump();
+    assert!(!win.get_about_dialog_has_focus());
+    assert_eq!(
+        win.get_focused_control(),
+        GRID,
+        "the grid is focused after About closed and the window came back (rtl: {rtl})"
+    );
+    assert_eq!(win.get_active_cell_ref().as_str(), "A1");
+    press(&win, Key::DownArrow);
+    assert_eq!(
+        win.get_active_cell_ref().as_str(),
+        "A2",
+        "the arrow key reaches the grid after About closed (rtl: {rtl})"
     );
     pump();
 }
