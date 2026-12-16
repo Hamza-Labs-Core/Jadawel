@@ -106,6 +106,9 @@ export component JadawelViewer inherits Rectangle {
     /// Set by the host when the frame on screen hit the per-frame cell budget, so part
     /// of the visible area is blank. A notice is shown over the grid while it is set.
     in property <bool> frame-truncated: false;
+    /// Index of the sheet on screen, set by the host. The keyboard shortcuts that go to
+    /// the previous and next sheet count from it, and the sheet bar keeps it in view.
+    in property <int> active-sheet: 0;
     out property <bool> find-has-focus: find-input.has-focus;
     out property <bool> grid-has-focus: grid-keys.has-focus;
     out property <bool> about-button-has-focus: about-btn.has-focus;
@@ -113,8 +116,9 @@ export component JadawelViewer inherits Rectangle {
     out property <bool> about-dialog-has-focus: about-close.has-focus;
     /// Which of the viewer's controls has the keyboard focus: 1 Find, 2 the grid,
     /// 3 previous match, 4 next match, 5 copy, 6 zoom out, 7 reset zoom, 8 zoom in,
-    /// 9 theme, 10 direction, 11 About; 0 when it is none of them (for example while
-    /// the About dialog has it).
+    /// 9 theme, 10 direction, 11 About, 12 the sheet tabs, 13 and 14 the buttons that
+    /// scroll the sheet tabs back and forward; 0 when it is none of them (for example
+    /// while the About dialog has it).
     out property <int> focused-control:
         find-input.has-focus ? 1
         : grid-keys.has-focus ? 2
@@ -127,6 +131,9 @@ export component JadawelViewer inherits Rectangle {
         : theme-btn.has-focus ? 9
         : rtl-btn.has-focus ? 10
         : about-btn.has-focus ? 11
+        : tabs-keys.has-focus ? 12
+        : sheet-back-btn.has-focus ? 13
+        : sheet-forward-btn.has-focus ? 14
         : 0;
     // Toolbar geometry in window coordinates, for hosts and tests that need to know
     // where the mirrored toolbar put things.
@@ -156,6 +163,81 @@ export component JadawelViewer inherits Rectangle {
         && root.in-toolbar(rtl-btn.x, rtl-btn.y, rtl-btn.width, rtl-btn.height)
         && root.in-toolbar(about-btn.x, about-btn.y, about-btn.width, about-btn.height);
 
+    // Geometry of the grid, the sheet bar and the notice, in window coordinates.
+    out property <length> grid-y: grid-host.absolute-position.y;
+    out property <length> grid-width: grid-host.width;
+    out property <length> grid-height: grid-host.height;
+    out property <length> sheet-bar-y: sheet-bar.absolute-position.y;
+    out property <length> sheet-bar-height: sheet-bar.height;
+    out property <length> sheet-tabs-x: sheet-bar.absolute-position.x + root.bar-x(sheet-bar.strip-x, sheet-bar.strip-w);
+    out property <length> sheet-tabs-width: sheet-bar.strip-w;
+    out property <length> sheet-tab-width: sheet-bar.tab-w;
+    out property <length> sheet-tab-pitch: sheet-bar.tab-w + sheet-bar.gap;
+    /// `true` when the sheets do not all fit and the bar shows its scroll buttons.
+    out property <bool> sheet-tabs-overflow: sheet-bar.tabs-overflow;
+    /// Index of the first sheet tab in view, and how many fit completely.
+    out property <int> sheet-tab-first: sheet-bar.first;
+    out property <int> sheet-tabs-in-view: sheet-bar.visible-count;
+    /// The tab the arrow keys are on while the sheet tabs have the keyboard focus.
+    out property <int> sheet-tab-cursor: root.tab-cursor;
+    out property <length> sheet-scroll-back-x: sheet-bar.absolute-position.x + root.bar-x(sheet-bar.pad, sheet-bar.nav-w);
+    out property <length> sheet-scroll-forward-x: sheet-bar.absolute-position.x + root.bar-x(sheet-bar.forward-x, sheet-bar.nav-w);
+    out property <length> sheet-scroll-button-width: sheet-bar.nav-w;
+    out property <length> status-x: sheet-bar.absolute-position.x + root.bar-x(sheet-bar.status-x, sheet-bar.status-w);
+    out property <length> status-width: sheet-bar.status-w;
+    /// `true` while the notice about an incomplete frame is on screen.
+    out property <bool> truncation-notice-visible:
+        root.frame-truncated && notice-box.width > 0px && notice-box.height > 0px;
+    out property <length> truncation-notice-x: notice-box.absolute-position.x;
+    out property <length> truncation-notice-y: notice-box.absolute-position.y;
+    out property <length> truncation-notice-width: notice-box.width;
+    out property <length> truncation-notice-height: notice-box.height;
+
+    // Mirrors a span of the sheet bar: `x` is counted from the start edge of the UI
+    // direction.
+    pure function bar-x(x: length, w: length) -> length {
+        root.ui-rtl ? sheet-bar.width - x - w : x
+    }
+
+    // The tab the arrow keys are on, and the first tab the bar shows.
+    property <int> tab-cursor: 0;
+    property <int> tab-first: 0;
+    property <int> sheet-count: root.sheet-tabs.length;
+
+    // Scrolls the sheet tabs so that tab `i` is completely in view.
+    function reveal-tab(i: int) {
+        if (i < sheet-bar.first) {
+            root.tab-first = max(0, i);
+        } else if (i >= sheet-bar.first + sheet-bar.visible-count) {
+            root.tab-first = i - sheet-bar.visible-count + 1;
+        }
+    }
+    function move-tab-cursor(i: int) {
+        if (root.sheet-count > 0) {
+            root.tab-cursor = clamp(i, 0, root.sheet-count - 1);
+            root.reveal-tab(root.tab-cursor);
+        }
+    }
+    function activate-tab(i: int) {
+        if (i >= 0 && i < root.sheet-count) {
+            root.select-sheet(i);
+        }
+    }
+    // Ctrl+PageUp / Ctrl+PageDown: the previous or next sheet, stopping at the ends.
+    function switch-sheet(delta: int) {
+        if (root.sheet-count > 0) {
+            root.activate-tab(clamp(root.active-sheet + delta, 0, root.sheet-count - 1));
+        }
+    }
+    changed active-sheet => {
+        root.tab-cursor = root.active-sheet;
+        root.reveal-tab(root.active-sheet);
+    }
+    changed sheet-count => {
+        root.tab-cursor = root.active-sheet;
+        root.reveal-tab(root.active-sheet);
+    }
+
     public function focus-find() {
         find-input.focus();
     }
@@ -167,9 +249,18 @@ export component JadawelViewer inherits Rectangle {
     }
 
     // The control (see `focused-control`) that had the keyboard focus when the About
-    // dialog took it. It is recorded right before the focus is taken, whichever way
-    // the dialog was opened, and every way of closing gives the focus back to it.
+    // dialog was opened. It is recorded once per opening, the first time the dialog
+    // takes the focus, and it stays what it is when the dialog has to take the focus
+    // back later (a host that moves the focus while the dialog is shown must not
+    // change where closing returns it).
     property <int> about-return-focus: 0;
+    property <bool> about-return-captured: false;
+    // Set when the focus left the dialog for something outside the viewer while the
+    // dialog was shown: the host has it, and closing must not pull it back.
+    property <bool> about-focus-left: false;
+    // Counts the calls of `open-about`, so that the turn of the event loop after each
+    // of them can check that the dialog is still shown (see below).
+    property <int> about-open-calls: 0;
 
     // While the About dialog is shown the keyboard focus belongs to its Close button.
     // The dialog is always part of the item tree (hidden with `visible`, not created
@@ -177,7 +268,11 @@ export component JadawelViewer inherits Rectangle {
     // since `show-about` changed.
     function take-about-focus() {
         if (root.show-about && !about-close.has-focus) {
-            root.about-return-focus = root.focused-control;
+            if (!root.about-return-captured) {
+                root.about-return-focus = root.focused-control;
+                root.about-return-captured = true;
+            }
+            root.about-focus-left = false;
             about-close.focus();
         }
     }
@@ -185,6 +280,13 @@ export component JadawelViewer inherits Rectangle {
     /// Opens the About dialog and gives it the keyboard focus at once. Setting
     /// `show-about` to true does the same on the next turn of the event loop.
     public function open-about() {
+        if (!root.show-about) {
+            // A new opening records its own return control - unless the dialog still
+            // has the focus, because the host hid it a moment ago: that is the same
+            // opening going on.
+            root.about-return-captured = about-close.has-focus;
+        }
+        root.about-open-calls += 1;
         root.show-about = true;
         root.take-about-focus();
     }
@@ -210,36 +312,81 @@ export component JadawelViewer inherits Rectangle {
             rtl-btn.focus();
         } else if (id == 11) {
             about-btn.focus();
+        } else if (id == 12) {
+            tabs-keys.focus();
+        } else if (id == 13 && sheet-bar.tabs-overflow) {
+            sheet-back-btn.focus();
+        } else if (id == 14 && sheet-bar.tabs-overflow) {
+            sheet-forward-btn.focus();
         } else {
             // Nothing of the viewer had the focus: the grid is the sensible home.
             grid-keys.focus();
         }
     }
 
-    /// Closes the About dialog and returns the keyboard focus to the control that had
-    /// it when the dialog opened.
+    /// Closes the About dialog. If the dialog has the keyboard focus, the focus goes
+    /// back to the control that had it when the dialog opened; if something else took
+    /// the focus in the meantime, it keeps it.
     public function close-about() {
         root.show-about = false;
-        root.focus-control(root.about-return-focus);
+        if (about-close.has-focus) {
+            root.focus-control(root.about-return-focus);
+        }
+        root.about-return-captured = false;
+    }
+
+    // The dialog was closed through the property, so nothing has returned the focus
+    // yet. It is returned if the dialog still has it, or if hiding the dialog has
+    // already dropped it (the window does that for a hidden item, and whether it
+    // happens before or after this runs is not defined). It is not returned if the
+    // focus had left the dialog for something outside the viewer: that is the host's.
+    function settle-about-closed() {
+        if (!root.show-about && root.about-return-captured) {
+            if (about-close.has-focus || (!root.about-focus-left && root.focused-control == 0)) {
+                root.focus-control(root.about-return-focus);
+            }
+            root.about-return-captured = false;
+        }
     }
 
     changed show-about => {
         if (root.show-about) {
             // Opened by the host through the property.
             root.take-about-focus();
-        } else if (root.focused-control == 0) {
-            // Closed by the host through the property: the focus is still on the
-            // hidden dialog (or nowhere), so give it back here.
-            root.focus-control(root.about-return-focus);
+        } else {
+            // Closed by the host through the property.
+            root.settle-about-closed();
         }
     }
     // Covers what `changed show-about` cannot see: a host that closes the dialog and
     // shows it again within one turn of the event loop. The property then reads the
     // same as before, but closing has moved the focus to a control, and that change
-    // is noticed here. It also keeps the dialog modal if something else takes the
-    // focus while it is shown.
+    // is noticed here. It also keeps the dialog modal if another control of the
+    // viewer takes the focus while it is shown; the control the focus returns to on
+    // closing stays the one recorded when the dialog opened.
     changed focused-control => {
-        root.take-about-focus();
+        if (root.show-about) {
+            root.take-about-focus();
+        } else {
+            root.settle-about-closed();
+        }
+    }
+    changed about-dialog-has-focus => {
+        if (!root.show-about) {
+            root.settle-about-closed();
+        } else if (root.about-dialog-has-focus) {
+            root.about-focus-left = false;
+        } else if (root.focused-control == 0) {
+            // Not on the dialog and not on a control of the viewer: the host moved
+            // the focus to something of its own.
+            root.about-focus-left = true;
+        }
+    }
+    // A dialog opened with `open-about` and hidden through the property within the
+    // same turn of the event loop leaves `show-about` as it was, so nothing above
+    // needs to fire. This does, one turn after every `open-about`.
+    changed about-open-calls => {
+        root.settle-about-closed();
     }
 
     callback viewport-resized(float, float);
@@ -340,6 +487,14 @@ export component JadawelViewer inherits Rectangle {
                         key-pressed(ev) => {
                             if (ev.text == Key.Return && ev.modifiers.shift) {
                                 root.find-prev();
+                                return accept;
+                            }
+                            if ((ev.modifiers.control || ev.modifiers.meta) && ev.text == Key.PageUp) {
+                                root.switch-sheet(-1);
+                                return accept;
+                            }
+                            if ((ev.modifiers.control || ev.modifiers.meta) && ev.text == Key.PageDown) {
+                                root.switch-sheet(1);
                                 return accept;
                             }
                             reject
@@ -495,6 +650,9 @@ export component JadawelViewer inherits Rectangle {
         // 3. Virtualized Grid Viewport + Scrollbars
         Rectangle {
             vertical-stretch: 1;
+            // The bars above and below have a bounded height, and the grid always
+            // keeps at least this much.
+            min-height: 96px;
             background: JadawelTheme.paper;
             clip: true;
 
@@ -557,6 +715,15 @@ export component JadawelViewer inherits Rectangle {
                             root.key-navigate((ev.modifiers.control || ev.modifiers.meta) ? "ctrl_end" : "end", ev.modifiers.shift);
                             return accept;
                         }
+                        // Ctrl+PageUp / Ctrl+PageDown: previous / next sheet.
+                        if ((ev.modifiers.control || ev.modifiers.meta) && ev.text == Key.PageUp) {
+                            root.switch-sheet(-1);
+                            return accept;
+                        }
+                        if ((ev.modifiers.control || ev.modifiers.meta) && ev.text == Key.PageDown) {
+                            root.switch-sheet(1);
+                            return accept;
+                        }
                         if (ev.text == Key.PageUp) {
                             root.key-navigate("page_up", ev.modifiers.shift);
                             return accept;
@@ -598,31 +765,39 @@ export component JadawelViewer inherits Rectangle {
 
             // Shown while the frame on screen is incomplete: the layout stops at a fixed
             // number of cells per frame, and blank space must not pass for empty cells.
-            if root.frame-truncated: Rectangle {
+            // Always part of the item tree and hidden with `visible`, so its place on
+            // screen can be read (and tested) whether or not it is shown.
+            notice-box := Rectangle {
                 x: (parent.width - 12px - self.width) / 2;
                 y: 8px;
-                width: min(parent.width - 28px, notice-text.preferred-width + 24px);
+                width: max(0px, min(parent.width - 28px, notice-text.preferred-width + 24px));
                 height: 26px;
-                border-radius: 6px;
-                border-width: 1px;
-                border-color: JadawelTheme.accent;
-                background: JadawelTheme.chip;
-                accessible-role: text;
-                accessible-label: notice-text.text;
 
-                notice-text := Text {
-                    x: 12px;
-                    width: parent.width - 24px;
-                    height: parent.height;
-                    text: root.ui-rtl
-                        ? "عدد الخلايا الظاهرة كبير جدًا: بعضها غير معروض. كبّر العرض لرؤيتها."
-                        : "Too many cells in view: some are not drawn. Zoom in to see them.";
-                    font-size: 11px;
-                    font-weight: 600;
-                    color: JadawelTheme.chip-ink;
-                    vertical-alignment: center;
-                    horizontal-alignment: center;
-                    overflow: elide;
+                Rectangle {
+                    visible: root.frame-truncated;
+                    width: 100%;
+                    height: 100%;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: JadawelTheme.accent;
+                    background: JadawelTheme.chip;
+                    accessible-role: text;
+                    accessible-label: notice-text.text;
+
+                    notice-text := Text {
+                        x: 12px;
+                        width: max(0px, parent.width - 24px);
+                        height: parent.height;
+                        text: root.ui-rtl
+                            ? "عدد الخلايا الظاهرة كبير جدًا: بعضها غير معروض. كبّر العرض لرؤيتها."
+                            : "Too many cells in view: some are not drawn. Zoom in to see them.";
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: JadawelTheme.chip-ink;
+                        vertical-alignment: center;
+                        horizontal-alignment: center;
+                        overflow: elide;
+                    }
                 }
             }
 
@@ -705,11 +880,40 @@ export component JadawelViewer inherits Rectangle {
         }
 
         // 4. Bottom Sheet Tabs & Status Bar
-        Rectangle {
-            min-height: 34px;
+        //
+        // One row of a fixed height, whatever the number of sheets and the length of
+        // their names: it never takes room from the grid. From the start edge of the
+        // UI direction: the sheet tabs, then the status text at the end edge. Every tab
+        // has the same width and a long name is elided. When the tabs do not all fit,
+        // the strip scrolls: a button at each end of it moves a screenful, and the
+        // keyboard brings the tab it is on into view.
+        sheet-bar := Rectangle {
+            height: 34px;
             vertical-stretch: 0;
             min-width: 0px;
             background: JadawelTheme.toolbar;
+            clip: true;
+
+            property <length> pad: 10px;
+            property <length> gap: 4px;
+            property <length> nav-w: 30px;
+            // The status text gets what it needs, up to 40% of the bar; past that it
+            // is elided, so it never runs out of the bar and never crowds out the tabs.
+            property <length> status-w: root.status-text == "" ? 0px
+                : max(0px, min(status-label.preferred-width, self.width * 0.4));
+            property <length> status-x: self.width - self.pad - self.status-w;
+            // Room for the tabs, and for the scroll buttons when they are needed.
+            property <length> avail-w: max(0px,
+                self.width - 2 * self.pad - (self.status-w > 0px ? self.status-w + 8px : 0px));
+            property <bool> tabs-overflow: root.sheet-count * (132px + self.gap) - self.gap > self.avail-w;
+            property <length> strip-x: self.pad + (self.tabs-overflow ? self.nav-w + self.gap : 0px);
+            property <length> strip-w: max(0px,
+                self.avail-w - (self.tabs-overflow ? 2 * (self.nav-w + self.gap) : 0px));
+            property <length> forward-x: self.strip-x + self.strip-w + self.gap;
+            property <length> tab-w: min(132px, max(24px, self.strip-w));
+            // How many tabs fit completely, and the first one shown.
+            property <int> visible-count: max(1, Math.floor((self.strip-w + self.gap) / (self.tab-w + self.gap)));
+            property <int> first: clamp(root.tab-first, 0, max(0, root.sheet-count - self.visible-count));
 
             Rectangle {
                 y: 0px;
@@ -718,70 +922,154 @@ export component JadawelViewer inherits Rectangle {
                 background: JadawelTheme.edge;
             }
 
-            // Mirrored as a whole, like the toolbar: sheet tabs at the start edge of
-            // the UI direction, the status text at the end edge, a spacer in between.
-            // Tabs that do not fit wrap onto further rows instead of being clipped.
-            FlexboxLayout {
-                flex-direction: root.row-dir;
-                flex-wrap: wrap;
-                alignment: stretch;
-                cross-axis-alignment: center;
-                padding-left: 10px;
-                padding-right: 10px;
-                padding-top: 4px;
-                padding-bottom: 4px;
-                spacing: 6px;
+            sheet-back-btn := ToolBtn {
+                visible: sheet-bar.tabs-overflow;
+                x: root.bar-x(sheet-bar.pad, sheet-bar.nav-w);
+                y: (parent.height - self.height) / 2;
+                width: sheet-bar.nav-w;
+                label: root.ui-rtl ? "▶" : "◀";
+                description: root.ui-rtl ? "تمرير تبويبات الأوراق إلى البداية" : "Scroll sheet tabs back";
+                clicked => {
+                    root.tab-first = max(0, sheet-bar.first - sheet-bar.visible-count);
+                }
+            }
+
+            // The sheet tabs are one focus stop. Left and Right move along the tabs
+            // (following the UI direction), Home and End go to the first and last one,
+            // Enter or Space shows the sheet of the tab the keys are on.
+            tabs-keys := FocusScope {
+                x: root.bar-x(sheet-bar.strip-x, sheet-bar.strip-w);
+                y: 0px;
+                width: sheet-bar.strip-w;
+                height: parent.height;
+                // A click on a tab switches sheets and leaves the focus where it is.
+                focus-on-click: false;
+                accessible-role: tab-list;
+                accessible-label: root.ui-rtl ? "أوراق المصنف" : "Workbook sheets";
+
+                // Leaving the tabs without choosing one puts the keys back on the
+                // sheet that is shown.
+                changed has-focus => {
+                    if (!self.has-focus) {
+                        root.tab-cursor = root.active-sheet;
+                    }
+                }
+
+                key-pressed(ev) => {
+                    if ((ev.modifiers.control || ev.modifiers.meta) && ev.text == Key.PageUp) {
+                        root.switch-sheet(-1);
+                        return accept;
+                    }
+                    if ((ev.modifiers.control || ev.modifiers.meta) && ev.text == Key.PageDown) {
+                        root.switch-sheet(1);
+                        return accept;
+                    }
+                    if (ev.text == Key.RightArrow) {
+                        root.move-tab-cursor(root.tab-cursor + (root.ui-rtl ? -1 : 1));
+                        return accept;
+                    }
+                    if (ev.text == Key.LeftArrow) {
+                        root.move-tab-cursor(root.tab-cursor + (root.ui-rtl ? 1 : -1));
+                        return accept;
+                    }
+                    if (ev.text == Key.Home) {
+                        root.move-tab-cursor(0);
+                        return accept;
+                    }
+                    if (ev.text == Key.End) {
+                        root.move-tab-cursor(root.sheet-count - 1);
+                        return accept;
+                    }
+                    if (ev.text == Key.Return || ev.text == " ") {
+                        root.activate-tab(root.tab-cursor);
+                        return accept;
+                    }
+                    reject
+                }
+
+                Rectangle {
+                    width: 100%;
+                    height: 100%;
+                    clip: true;
 
                     for tab[idx] in root.sheet-tabs: Rectangle {
+                        property <bool> at-cursor: tabs-keys.has-focus && idx == root.tab-cursor;
+                        x: root.ui-rtl
+                            ? parent.width - self.width - (idx - sheet-bar.first) * (sheet-bar.tab-w + sheet-bar.gap)
+                            : (idx - sheet-bar.first) * (sheet-bar.tab-w + sheet-bar.gap);
+                        y: (parent.height - self.height) / 2;
+                        width: sheet-bar.tab-w;
                         height: 25px;
-                        horizontal-stretch: 0;
                         border-radius: 5px;
-                        border-width: tab.active ? 1px : 0px;
-                        border-color: JadawelTheme.accent;
+                        border-width: self.at-cursor ? 2px : (tab.active ? 1px : 0px);
+                        border-color: self.at-cursor ? JadawelTheme.ink : JadawelTheme.accent;
                         background: tab.active ? JadawelTheme.paper : (tab-ta.has-hover ? JadawelTheme.hover : transparent);
+                        accessible-role: tab;
+                        accessible-label: tab.name;
+                        accessible-item-selectable: true;
+                        accessible-item-selected: tab.active;
+                        accessible-item-index: idx;
+                        accessible-item-count: root.sheet-count;
+                        accessible-action-default => { root.activate-tab(idx); }
 
-                        HorizontalLayout {
-                            padding-left: 10px;
-                            padding-right: 10px;
-                            spacing: 4px;
-                            alignment: center;
-                            Text {
-                                text: tab.name;
-                                font-size: 12px;
-                                font-weight: tab.active ? 600 : 400;
-                                color: tab.active ? JadawelTheme.accent : JadawelTheme.body;
-                                vertical-alignment: center;
-                            }
-                            if tab.rtl: Text {
-                                text: "RTL";
-                                font-size: 9px;
-                                font-weight: 700;
-                                color: JadawelTheme.muted;
-                                vertical-alignment: center;
-                            }
+                        // A long sheet name is cut with an ellipsis.
+                        Text {
+                            x: 8px + (tab.rtl && root.ui-rtl ? 26px : 0px);
+                            width: max(0px, parent.width - 16px - (tab.rtl ? 26px : 0px));
+                            height: parent.height;
+                            text: tab.name;
+                            font-size: 12px;
+                            font-weight: tab.active ? 600 : 400;
+                            color: tab.active ? JadawelTheme.accent : JadawelTheme.body;
+                            vertical-alignment: center;
+                            horizontal-alignment: center;
+                            overflow: elide;
+                        }
+                        if tab.rtl: Text {
+                            x: root.ui-rtl ? 8px : parent.width - 8px - self.width;
+                            width: 22px;
+                            height: parent.height;
+                            text: "RTL";
+                            font-size: 9px;
+                            font-weight: 700;
+                            color: JadawelTheme.muted;
+                            vertical-alignment: center;
+                            horizontal-alignment: center;
                         }
 
                         tab-ta := TouchArea {
                             mouse-cursor: pointer;
-                            clicked => { root.select-sheet(idx); }
+                            clicked => { root.activate-tab(idx); }
                         }
                     }
-
-                Rectangle {
-                    horizontal-stretch: 1;
-                    min-width: 0px;
-                    preferred-width: 0px;
-                    height: 1px;
                 }
+            }
 
-                Text {
-                    text: root.status-text;
-                    font-size: 11px;
-                    color: JadawelTheme.muted;
-                    vertical-alignment: center;
-                    overflow: elide;
-                    horizontal-stretch: 0;
+            sheet-forward-btn := ToolBtn {
+                visible: sheet-bar.tabs-overflow;
+                x: root.bar-x(sheet-bar.forward-x, sheet-bar.nav-w);
+                y: (parent.height - self.height) / 2;
+                width: sheet-bar.nav-w;
+                label: root.ui-rtl ? "◀" : "▶";
+                description: root.ui-rtl ? "تمرير تبويبات الأوراق إلى النهاية" : "Scroll sheet tabs forward";
+                clicked => {
+                    root.tab-first = min(max(0, root.sheet-count - sheet-bar.visible-count),
+                        sheet-bar.first + sheet-bar.visible-count);
                 }
+            }
+
+            status-label := Text {
+                x: root.bar-x(sheet-bar.status-x, sheet-bar.status-w);
+                y: 0px;
+                width: sheet-bar.status-w;
+                height: parent.height;
+                min-width: 0px;
+                text: root.status-text;
+                font-size: 11px;
+                color: JadawelTheme.muted;
+                vertical-alignment: center;
+                horizontal-alignment: root.ui-rtl ? TextHorizontalAlignment.left : TextHorizontalAlignment.right;
+                overflow: elide;
             }
         }
     }

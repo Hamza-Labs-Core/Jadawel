@@ -41,8 +41,24 @@ pub const FIND_THREAD_NAME: &str = "jadawel-find-worker";
 /// [`JadawelController::with_thread_spawner`], for example to run the work on threads
 /// it manages. When `spawn` returns an error the viewer keeps working without that
 /// thread: frames are then rasterized, and sheets searched, on the calling thread.
+///
+/// # Contract
+///
+/// `body` is a worker loop: it blocks waiting for work and returns only when the
+/// viewer is dropped. An implementation must therefore
+///
+/// - run `body` on a thread of its own, dedicated to it for as long as it runs: never
+///   on the thread that called `spawn` (that would block the caller, usually the UI
+///   thread, forever), and never on a shared pool thread whose other tasks would then
+///   never run;
+/// - start it promptly: until it runs, no frame is rasterized and no search makes
+///   progress, and nothing falls back to the calling thread, because `Ok` told the
+///   viewer that the thread exists;
+/// - return `Err` when it cannot guarantee both. Only an error switches the viewer to
+///   its synchronous fallbacks.
 pub trait ThreadSpawner {
-    /// Runs `body` on a new thread called `name`, or reports why it could not.
+    /// Runs `body` on a new, dedicated thread called `name` and returns without
+    /// waiting for it, or reports why it could not (see the contract above).
     fn spawn(
         &self,
         name: &str,
@@ -1573,6 +1589,9 @@ impl JadawelController {
     /// through `spawner`. A thread that cannot be started is not fatal: without the
     /// render worker every frame is rasterized synchronously on the calling thread, and
     /// without the find worker a search scans a bounded number of batches there.
+    ///
+    /// `spawner` must honour the [`ThreadSpawner`] contract: each body gets a thread
+    /// of its own, starts promptly, and is never run on the calling thread.
     pub fn with_thread_spawner(
         workbook: Workbook,
         clipboard: Arc<dyn ClipboardProvider>,
@@ -1742,6 +1761,7 @@ impl JadawelController {
         win.set_dark_theme(st.dark_theme);
         win.set_ui_rtl(st.ui_rtl);
         win.set_sheet_rtl(st.current_sheet().right_to_left);
+        win.set_active_sheet(st.active_sheet as i32);
         win.set_zoom_label(SharedString::from(format!(
             "{}%",
             (st.viewport.zoom * 100.0).round() as i32

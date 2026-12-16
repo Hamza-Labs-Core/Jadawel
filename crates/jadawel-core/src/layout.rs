@@ -44,6 +44,11 @@ pub const MERGE_MAX_PER_BAND: usize = 64;
 /// Most `(band, range)` entries the row-band list holds in total. A range as tall as
 /// the sheet takes 4,096 of them.
 pub const MERGE_MAX_BAND_ENTRIES: usize = 65_536;
+/// Most bands the row-band list visits while it is built, whether or not the visit
+/// adds an entry. A band that is already full costs a visit and adds nothing, so
+/// without this budget tens of thousands of tall ranges over full bands would each walk
+/// thousands of bands for nothing.
+pub const MERGE_MAX_BAND_WORK: usize = 2 * MERGE_MAX_BAND_ENTRIES;
 
 /// Logical 2D rectangle in viewport coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -417,9 +422,10 @@ impl SparseAxis {
 /// sheet *can* use more: one whose large ranges come in more than 64 different size
 /// classes. Ranges of the classes past the cap are kept in a row-band list: each is
 /// filed under every band of 256 rows it touches, and a lookup reads the one band of
-/// its row. That list is small on purpose - [`MERGE_MAX_PER_BAND`] ranges per band and
-/// [`MERGE_MAX_BAND_ENTRIES`] entries in total - so it is not a guarantee: a sheet that
-/// overflows it too loses ranges, valid or not.
+/// its row. That list is small on purpose - [`MERGE_MAX_PER_BAND`] ranges per band,
+/// [`MERGE_MAX_BAND_ENTRIES`] entries in total and [`MERGE_MAX_BAND_WORK`] band visits
+/// to build it - so it is not a guarantee: a sheet that overflows it too loses ranges,
+/// valid or not.
 ///
 /// Whatever does not fit anywhere is left out and `truncated` is set, so the loss is
 /// reported instead of silent.
@@ -436,6 +442,8 @@ struct MergeIndex {
     bands: HashMap<u32, Vec<MergedRange>>,
     /// Number of `(band, range)` entries in `bands`.
     band_entries: usize,
+    /// Bands visited while building `bands` (at most [`MERGE_MAX_BAND_WORK`]).
+    band_work: usize,
     /// `true` when at least one range could not be indexed.
     truncated: bool,
 }
@@ -510,10 +518,14 @@ impl MergeIndex {
     fn add_to_bands(&mut self, m: MergedRange, r1: u32, r2: u32) {
         let (b1, b2) = (r1 >> MERGE_BAND_SHIFT, r2 >> MERGE_BAND_SHIFT);
         let needed = (b2 - b1) as usize + 1;
-        if self.band_entries.saturating_add(needed) > MERGE_MAX_BAND_ENTRIES {
+        if self.band_entries.saturating_add(needed) > MERGE_MAX_BAND_ENTRIES
+            || self.band_work.saturating_add(needed) > MERGE_MAX_BAND_WORK
+        {
             self.truncated = true;
             return;
         }
+        // Charged whether or not the bands have room: a full band is still visited.
+        self.band_work += needed;
         for band in b1..=b2 {
             let list = self.bands.entry(band).or_default();
             if list.len() < MERGE_MAX_PER_BAND {
@@ -566,6 +578,11 @@ impl MergeIndex {
     /// Number of `(band, range)` entries held by the row-band list.
     fn band_entries(&self) -> usize {
         self.band_entries
+    }
+
+    /// Bands visited while the row-band list was built.
+    fn band_work(&self) -> usize {
+        self.band_work
     }
 
     /// Number of `(tile, range)` entries held by the tile index.
@@ -671,6 +688,13 @@ impl GridLayout {
     #[doc(hidden)]
     pub fn merge_band_entries(&self) -> usize {
         self.merges.band_entries()
+    }
+
+    /// Bands the row-band list visited while it was built (bounded by
+    /// [`MERGE_MAX_BAND_WORK`] whatever the sheet contains).
+    #[doc(hidden)]
+    pub fn merge_band_visits(&self) -> usize {
+        self.merges.band_work()
     }
 
     pub fn total_width(&self) -> f64 {

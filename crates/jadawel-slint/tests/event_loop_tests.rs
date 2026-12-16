@@ -1,4 +1,4 @@
-//! Review rounds 4 and 5: the viewer driven through a real event loop.
+//! Review rounds 4, 5 and 6: the viewer driven through a real event loop.
 //!
 //! The other UI tests use the headless backend without an event loop and refresh the
 //! window by hand, which skips the path results really take: worker thread ->
@@ -128,6 +128,9 @@ const ZOOM_IN: i32 = 8;
 const THEME: i32 = 9;
 const DIRECTION: i32 = 10;
 const ABOUT: i32 = 11;
+const SHEET_TABS: i32 = 12;
+const SHEET_SCROLL_BACK: i32 = 13;
+const SHEET_SCROLL_FORWARD: i32 = 14;
 
 /// The toolbar's focus stops after Find, in Tab order.
 const TOOLBAR_AFTER_FIND: [i32; 9] = [
@@ -165,6 +168,16 @@ fn press_with_shift(win: &JadawelWindow, key: impl Into<SharedString>) {
     press(win, key);
     win.window()
         .dispatch_event(WindowEvent::KeyReleased { text: shift });
+}
+
+fn press_with_control(win: &JadawelWindow, key: impl Into<SharedString>) {
+    let control: SharedString = Key::Control.into();
+    win.window().dispatch_event(WindowEvent::KeyPressed {
+        text: control.clone(),
+    });
+    press(win, key);
+    win.window()
+        .dispatch_event(WindowEvent::KeyReleased { text: control });
 }
 
 /// Makes the window walk its item tree, which is what creates (and runs `init` of) the
@@ -207,6 +220,7 @@ fn viewer_through_a_real_event_loop() {
     for rtl in [false, true] {
         toolbar_and_about_dialog_work_from_the_keyboard(rtl);
         the_toolbar_mirrors_as_a_whole_and_keeps_its_controls_in_view(rtl);
+        the_sheet_bar_stays_one_row_and_works_from_the_keyboard(rtl);
     }
 }
 
@@ -419,7 +433,9 @@ fn a_queued_frame_never_lands_on_a_newer_request() {
     assert_eq!(ctrl.state().lock().unwrap().active_sheet, 1);
 }
 
-/// Item 5: a frame cut short by the cell budget says so on screen.
+/// Item 5, and round 6 item 8: a frame cut short by the cell budget says so on screen.
+/// The window is resized for real and nothing tells the viewer its new size by hand:
+/// the size has to reach the viewport, and the frame, through the window.
 fn truncated_frames_show_a_notice() {
     let mut sheet = Sheet::new("Tiny");
     sheet.default_col_width_px = 3.0;
@@ -427,26 +443,66 @@ fn truncated_frames_show_a_notice() {
     sheet.set_cell(0, 0, number_cell(1.0));
     sheet.set_cell(3_000, 3_000, number_cell(2.0));
     let (ctrl, win) = open_sized(workbook(vec![sheet]), 800.0, 500.0);
+    // The viewport of the state is the grid of the window, and the frame on screen has
+    // exactly its size.
+    let assert_frame_fills_the_grid = |what: &str| {
+        let (grid_w, grid_h) = (win.get_grid_width(), win.get_grid_height());
+        let (view_w, view_h) = {
+            let st = ctrl.state().lock().unwrap();
+            (st.viewport.width, st.viewport.height)
+        };
+        assert!(
+            (view_w - grid_w).abs() < 0.5 && (view_h - grid_h).abs() < 0.5,
+            "{what}: the viewport is {view_w} x {view_h}, the grid is {grid_w} x {grid_h}"
+        );
+        let image = win.get_grid_image().size();
+        assert_eq!(
+            (image.width, image.height),
+            (grid_w.ceil() as u32, grid_h.ceil() as u32),
+            "{what}: the frame on screen has the size of the grid"
+        );
+    };
     // Each check below first waits for the frame of the state it is about: the flag is
     // read from the frame that is on screen, not from one that was still on its way.
     wait_for_latest_frame(&ctrl);
+    assert!(win.get_grid_width() < 800.0 && win.get_grid_height() < 500.0);
+    assert_frame_fills_the_grid("800 x 500");
     assert!(
         !win.get_frame_truncated(),
         "an 800 x 500 window of 3 px cells is below the frame budget"
     );
+    assert!(!win.get_truncation_notice_visible());
 
-    // About 520 x 390 cells of 3 px: far more than one frame lays out.
-    win.window().set_size(LogicalSize::new(1_700.0, 1_300.0));
-    pump();
+    // More than 500 x 350 cells of 3 px: far more than one frame lays out.
     let before_resize = ctrl.latest_frame_generation();
-    win.invoke_viewport_resized(1_600.0, 1_200.0);
+    win.window().set_size(LogicalSize::new(1_700.0, 1_300.0));
+    pump_until("the size of the resized window to reach the viewport", || {
+        let st = ctrl.state().lock().unwrap();
+        st.viewport.width > 1_600.0 && st.viewport.height > 1_100.0
+    });
     let large_frame = ctrl.latest_frame_generation();
     assert!(large_frame > before_resize, "the resize asked for a new frame");
     wait_for_latest_frame(&ctrl);
     assert!(ctrl.applied_frame_generation() >= large_frame);
+    let (grid_w, grid_h) = (win.get_grid_width(), win.get_grid_height());
+    assert!(
+        grid_w > 1_600.0 && grid_w < 1_700.0 && grid_h > 1_100.0 && grid_h < 1_300.0,
+        "the grid follows the window: {grid_w} x {grid_h}"
+    );
+    assert_frame_fills_the_grid("1700 x 1300");
     assert!(
         win.get_frame_truncated(),
         "the frame of the large viewport is on screen and it is cut short"
+    );
+    // The notice is really there: shown, of a readable size, and inside the grid.
+    assert!(win.get_truncation_notice_visible(), "the notice is shown");
+    let (x, y) = (win.get_truncation_notice_x(), win.get_truncation_notice_y());
+    let (w, h) = (win.get_truncation_notice_width(), win.get_truncation_notice_height());
+    assert!(w >= 60.0 && h >= 16.0, "the notice has a readable size: {w} x {h}");
+    let grid_top = win.get_grid_y();
+    assert!(
+        x >= 0.0 && x + w <= grid_w && y >= grid_top && y + h <= grid_top + grid_h,
+        "the notice ({x}, {y}, {w} x {h}) is inside the grid (top {grid_top}, {grid_w} x {grid_h})"
     );
 
     // Zooming in brings the frame back under the budget and the notice goes away.
@@ -462,6 +518,8 @@ fn truncated_frames_show_a_notice() {
         !win.get_frame_truncated(),
         "the zoomed frame is on screen and it is complete"
     );
+    assert!(!win.get_truncation_notice_visible(), "the notice is gone");
+    assert_frame_fills_the_grid("zoomed");
 }
 
 /// Round 5, item 1: a frame painted synchronously is newer than every frame requested
@@ -770,6 +828,81 @@ fn toolbar_and_about_dialog_work_from_the_keyboard(rtl: bool) {
     assert_eq!(focus(&win), GRID);
     pump();
     assert_eq!(focus(&win), GRID);
+
+    // Round 6, item 2: opened from Find, then the host moves the focus to the grid
+    // while the dialog is shown. The dialog takes the focus back, and closing still
+    // returns it to Find (it used to go to the grid, which had become the "return"
+    // control when the dialog took the focus back).
+    win.invoke_focus_find();
+    assert_eq!(focus(&win), FIND);
+    win.invoke_open_about();
+    assert!(win.get_about_dialog_has_focus());
+    pump();
+    assert!(win.get_about_dialog_has_focus());
+    win.invoke_focus_grid();
+    assert_eq!(focus(&win), GRID, "the host stole the focus");
+    pump();
+    assert!(win.get_about_dialog_has_focus(), "the dialog took the focus back");
+    assert_eq!(focus(&win), NO_CONTROL);
+    press(&win, Key::Escape);
+    assert!(!win.get_show_about());
+    assert_eq!(focus(&win), FIND, "closing returns the focus to Find, not to the grid");
+    pump();
+    assert_eq!(focus(&win), FIND);
+
+    // The same when it is stolen twice and the host closes through the property.
+    win.set_show_about(true);
+    pump();
+    assert!(win.get_about_dialog_has_focus());
+    win.invoke_focus_grid();
+    pump();
+    assert!(win.get_about_dialog_has_focus());
+    win.invoke_focus_about_button();
+    assert_eq!(focus(&win), ABOUT);
+    pump();
+    assert!(win.get_about_dialog_has_focus());
+    assert_eq!(focus(&win), NO_CONTROL);
+    win.set_show_about(false);
+    pump();
+    assert!(!win.get_about_dialog_has_focus());
+    assert_eq!(focus(&win), FIND, "the first focus is the one that is restored");
+
+    // Round 6, item 5: closing gives the focus back only if the dialog has it. If
+    // something else holds it at that moment, it keeps it.
+    win.invoke_open_about();
+    assert!(win.get_about_dialog_has_focus());
+    win.invoke_focus_grid();
+    win.invoke_close_about();
+    assert!(!win.get_show_about());
+    assert_eq!(focus(&win), GRID, "`close-about` must not take the focus from its holder");
+    pump();
+    assert_eq!(focus(&win), GRID);
+    // And through the property.
+    win.invoke_focus_find();
+    win.invoke_open_about();
+    assert!(win.get_about_dialog_has_focus());
+    win.invoke_focus_grid();
+    win.set_show_about(false);
+    pump();
+    assert!(!win.get_show_about());
+    assert_eq!(focus(&win), GRID, "closing by the property must not take the focus either");
+    // Nothing was left behind: the next opening records its own return control.
+    win.invoke_focus_about_button();
+    assert_eq!(focus(&win), ABOUT);
+    win.invoke_open_about();
+    assert!(win.get_about_dialog_has_focus());
+    press(&win, Key::Escape);
+    assert_eq!(focus(&win), ABOUT, "the return control of an earlier opening was reused");
+    pump();
+    assert_eq!(focus(&win), ABOUT);
+    win.invoke_focus_find();
+    win.set_show_about(true);
+    pump();
+    assert!(win.get_about_dialog_has_focus());
+    press(&win, Key::Escape);
+    assert_eq!(focus(&win), FIND);
+    pump();
+    assert_eq!(focus(&win), FIND);
 }
 
 /// Round 5, item 3: the toolbar is mirrored as a whole in right-to-left, a long title is
@@ -805,7 +938,8 @@ fn the_toolbar_mirrors_as_a_whole_and_keeps_its_controls_in_view(rtl: bool) {
         let x = win.get_toolbar_about_x();
         (x, x + win.get_toolbar_about_width())
     };
-    // Tab from Find through every toolbar control, then the grid, then Find again.
+    // Tab from Find through every toolbar control, then the grid, then the sheet tabs
+    // (one sheet: no scroll buttons), then Find again.
     // Tab only stops at what is in view, so this also shows nothing is clipped away.
     let tab_through_everything = |win: &JadawelWindow, what: &str| {
         win.invoke_focus_find();
@@ -816,6 +950,8 @@ fn the_toolbar_mirrors_as_a_whole_and_keeps_its_controls_in_view(rtl: bool) {
         }
         press(win, Key::Tab);
         assert_eq!(focus(win), GRID, "{what} (rtl: {rtl})");
+        press(win, Key::Tab);
+        assert_eq!(focus(win), SHEET_TABS, "{what} (rtl: {rtl})");
         press(win, Key::Tab);
         assert_eq!(focus(win), FIND, "Tab wraps around to Find, {what} (rtl: {rtl})");
     };
@@ -867,7 +1003,17 @@ fn the_toolbar_mirrors_as_a_whole_and_keeps_its_controls_in_view(rtl: bool) {
         win.get_toolbar_controls_in_view(),
         "every control is inside the toolbar at {narrow} px (rtl: {rtl})"
     );
-    let (find, about) = (find_span(&win), about_span(&win));
+    let (title, find, about) = (title_span(&win), find_span(&win), about_span(&win));
+    // Round 6, item 8: below 700 px the title is limited to 140 px.
+    assert!(
+        title.1 - title.0 >= 1.0 && title.1 - title.0 <= 140.5,
+        "the title is limited to 140 px at {narrow} px, it was {} px wide (rtl: {rtl})",
+        title.1 - title.0
+    );
+    assert!(
+        title.0 >= 0.0 && title.1 <= narrow,
+        "the title is in view at {narrow} px (rtl: {rtl}): {title:?}"
+    );
     assert!(find.1 - find.0 >= 79.5, "Find keeps its minimum width: {find:?}");
     assert!(
         find.0 >= 0.0 && find.1 <= narrow,
@@ -889,5 +1035,240 @@ fn the_toolbar_mirrors_as_a_whole_and_keeps_its_controls_in_view(rtl: bool) {
     assert!(win.get_show_about(), "About can be clicked at {narrow} px (rtl: {rtl})");
     win.invoke_close_about();
     assert!(!win.get_show_about());
+    pump();
+}
+
+/// Round 6, items 3, 4, 7 and 8: forty sheets, one of them with a very long name, in a
+/// 480 x 600 viewer. The sheet bar stays one row (it used to wrap until it had taken the
+/// grid away), the status text stays inside it, every sheet can be reached with the
+/// pointer, and sheets can be switched from the keyboard. Run once per UI direction.
+fn the_sheet_bar_stays_one_row_and_works_from_the_keyboard(rtl: bool) {
+    const SHEETS: i32 = 40;
+    let title = "A very long workbook title that goes on and on ".repeat(8);
+    let mut wb = Workbook::new(title.as_str(), SourceFormat::Xlsx);
+    for i in 0..SHEETS {
+        let name = if i == 3 {
+            "A sheet name that is much too long for a tab ".repeat(20)
+        } else {
+            format!("Sheet {}", i + 1)
+        };
+        let mut sheet = Sheet::new(name.as_str());
+        for r in 0..3u32 {
+            sheet.set_cell(r, 0, number_cell(123_456_789.25 + f64::from(i)));
+        }
+        wb.sheets.push(sheet);
+    }
+    let (width, height) = (480.0f32, 600.0f32);
+    let (ctrl, win) = open_sized(wb, width, height);
+    if rtl {
+        win.invoke_toggle_ui_rtl();
+        pump();
+    }
+    assert_eq!(win.get_ui_rtl(), rtl);
+    settle_items(&win);
+    wait_for_latest_frame(&ctrl);
+    let focus = |win: &JadawelWindow| win.get_focused_control();
+    let active = |ctrl: &JadawelController| ctrl.state().lock().unwrap().active_sheet as i32;
+
+    // One row of a fixed height, at the bottom of the window, and a grid above it that
+    // kept most of the window.
+    let bar_height = win.get_sheet_bar_height();
+    let bar_y = win.get_sheet_bar_y();
+    assert!(
+        (bar_height - 34.0).abs() < 0.5,
+        "the sheet bar is one row whatever the number of sheets: {bar_height} px (rtl: {rtl})"
+    );
+    assert!((bar_y + bar_height - height).abs() < 0.5, "the bar ends the window: {bar_y}");
+    let (grid_y, grid_height) = (win.get_grid_y(), win.get_grid_height());
+    assert!(
+        grid_height >= 300.0,
+        "the grid keeps a usable height: {grid_height} px of {height} (rtl: {rtl})"
+    );
+    assert!(grid_y + grid_height <= bar_y + 0.5, "the grid ends above the sheet bar");
+    assert!((win.get_grid_width() - (width - 12.0)).abs() < 0.5);
+
+    // The tabs do not all fit: the strip scrolls. Every tab has the same bounded width,
+    // so the long name is elided instead of taking the bar.
+    assert!(win.get_sheet_tabs_overflow(), "{SHEETS} sheets do not fit in {width} px");
+    let in_view = win.get_sheet_tabs_in_view();
+    assert!(in_view >= 1 && in_view < SHEETS, "{in_view} tabs in view");
+    let tab_width = win.get_sheet_tab_width();
+    assert!(tab_width >= 24.0 && tab_width <= 132.5, "tab width {tab_width}");
+    let (tabs_x, tabs_width) = (win.get_sheet_tabs_x(), win.get_sheet_tabs_width());
+    assert!(tabs_x >= 0.0 && tabs_x + tabs_width <= width, "the tabs are in view");
+    assert!(tab_width <= tabs_width + 0.5, "a whole tab fits in the strip");
+    assert_eq!(win.get_sheet_tab_first(), 0);
+
+    // Item 7: a long status text stays inside the bar, at most 40% of it.
+    ctrl.state().lock().unwrap().viewport.selection =
+        Some(jadawel_core::layout::SelectionRange {
+            anchor_row: 0,
+            anchor_col: 0,
+            focus_row: 999,
+            focus_col: 99,
+        });
+    ctrl.request_render(&win);
+    assert!(
+        win.get_status_text().as_str().contains("Count: 3"),
+        "status was '{}'",
+        win.get_status_text()
+    );
+    let (status_x, status_width) = (win.get_status_x(), win.get_status_width());
+    assert!(status_width >= 1.0, "the status text is shown");
+    assert!(
+        status_width <= width * 0.4 + 0.5,
+        "the status text is limited and elided: {status_width} px (rtl: {rtl})"
+    );
+    assert!(
+        status_x >= 0.0 && status_x + status_width <= width,
+        "the status text is inside the bar: ({status_x}, {status_width}) (rtl: {rtl})"
+    );
+    // It is at the end edge of the UI direction, the tabs at the start edge.
+    let (tabs_x, tabs_width) = (win.get_sheet_tabs_x(), win.get_sheet_tabs_width());
+    if rtl {
+        assert!(status_x + status_width <= tabs_x + 0.5, "status left of the tabs");
+    } else {
+        assert!(tabs_x + tabs_width <= status_x + 0.5, "tabs left of the status");
+    }
+    let in_view = win.get_sheet_tabs_in_view();
+    assert!(in_view >= 1 && in_view < SHEETS);
+    assert!((bar_height - win.get_sheet_bar_height()).abs() < 0.01);
+
+    // Item 4: Tab reaches the sheet bar after the grid: scroll back, the tabs (one
+    // stop), scroll forward, and then Find again.
+    win.invoke_focus_find();
+    assert_eq!(focus(&win), FIND);
+    for expected in TOOLBAR_AFTER_FIND {
+        press(&win, Key::Tab);
+        assert_eq!(focus(&win), expected, "Tab order (rtl: {rtl})");
+    }
+    for expected in [GRID, SHEET_SCROLL_BACK, SHEET_TABS, SHEET_SCROLL_FORWARD, FIND] {
+        press(&win, Key::Tab);
+        assert_eq!(focus(&win), expected, "Tab order after the toolbar (rtl: {rtl})");
+    }
+    press_with_shift(&win, Key::Tab);
+    assert_eq!(focus(&win), SHEET_SCROLL_FORWARD);
+    press_with_shift(&win, Key::Tab);
+    assert_eq!(focus(&win), SHEET_TABS);
+    pump();
+
+    // Arrow keys move along the tabs in the direction they point on screen; nothing is
+    // switched until Enter or Space.
+    let (forward, back): (SharedString, SharedString) = if rtl {
+        (Key::LeftArrow.into(), Key::RightArrow.into())
+    } else {
+        (Key::RightArrow.into(), Key::LeftArrow.into())
+    };
+    assert_eq!(win.get_sheet_tab_cursor(), 0);
+    press(&win, back.clone());
+    assert_eq!(win.get_sheet_tab_cursor(), 0, "the first tab is the end of the line");
+    press(&win, forward.clone());
+    press(&win, forward.clone());
+    assert_eq!(win.get_sheet_tab_cursor(), 2, "two tabs forward (rtl: {rtl})");
+    assert_eq!(active(&ctrl), 0, "moving along the tabs does not switch sheets");
+    press(&win, Key::Return);
+    assert_eq!(active(&ctrl), 2, "Enter shows the sheet of the tab (rtl: {rtl})");
+    assert_eq!(win.get_active_sheet(), 2);
+    assert_eq!(focus(&win), SHEET_TABS, "the focus stays on the tabs");
+    press(&win, back.clone());
+    assert_eq!(win.get_sheet_tab_cursor(), 1);
+    press(&win, " ");
+    assert_eq!(active(&ctrl), 1, "Space shows the sheet of the tab (rtl: {rtl})");
+    pump();
+    assert_eq!(win.get_sheet_tab_cursor(), 1);
+
+    // End goes to the last tab and scrolls it into view; Home comes back.
+    press(&win, Key::End);
+    assert_eq!(win.get_sheet_tab_cursor(), SHEETS - 1);
+    let first = win.get_sheet_tab_first();
+    assert!(
+        first > 0 && first + win.get_sheet_tabs_in_view() == SHEETS,
+        "the last tab was scrolled into view: first {first} (rtl: {rtl})"
+    );
+    press(&win, forward.clone());
+    assert_eq!(win.get_sheet_tab_cursor(), SHEETS - 1, "the last tab is the end");
+    press(&win, Key::Return);
+    assert_eq!(active(&ctrl), SHEETS - 1);
+    press(&win, Key::Home);
+    assert_eq!(win.get_sheet_tab_cursor(), 0);
+    assert_eq!(win.get_sheet_tab_first(), 0, "the first tab was scrolled into view");
+    press(&win, Key::Return);
+    assert_eq!(active(&ctrl), 0);
+    pump();
+
+    // Ctrl+PageDown / Ctrl+PageUp switch sheets, on the tabs and in the grid, and stop
+    // at the first and last sheet. Without Ctrl they still page through the grid.
+    press_with_control(&win, Key::PageDown);
+    assert_eq!(active(&ctrl), 1, "Ctrl+PageDown on the tabs (rtl: {rtl})");
+    pump();
+    assert_eq!(win.get_sheet_tab_cursor(), 1, "the tab cursor follows the sheet");
+    win.invoke_focus_grid();
+    assert_eq!(focus(&win), GRID);
+    press_with_control(&win, Key::PageDown);
+    assert_eq!(active(&ctrl), 2, "Ctrl+PageDown in the grid (rtl: {rtl})");
+    assert_eq!(win.get_active_sheet(), 2);
+    press(&win, Key::PageDown);
+    assert_eq!(active(&ctrl), 2, "PageDown alone does not switch sheets");
+    press_with_control(&win, Key::PageUp);
+    assert_eq!(active(&ctrl), 1, "Ctrl+PageUp in the grid (rtl: {rtl})");
+    press_with_control(&win, Key::PageUp);
+    assert_eq!(active(&ctrl), 0);
+    press_with_control(&win, Key::PageUp);
+    assert_eq!(active(&ctrl), 0, "the first sheet is the end");
+    assert_eq!(focus(&win), GRID, "the focus stays in the grid");
+    pump();
+    assert_eq!(win.get_sheet_tab_first(), 0);
+
+    // With the pointer: the forward button scrolls a screenful at a time until the last
+    // sheet is in view, so every sheet can be reached; a click on a tab shows its sheet.
+    let in_view = win.get_sheet_tabs_in_view();
+    assert!(win.get_sheet_tabs_overflow() && in_view >= 1 && in_view < SHEETS);
+    let tab_width = win.get_sheet_tab_width();
+    let (tabs_x, tabs_width) = (win.get_sheet_tabs_x(), win.get_sheet_tabs_width());
+    let button = win.get_sheet_scroll_button_width();
+    let row_y = win.get_sheet_bar_y() + win.get_sheet_bar_height() / 2.0;
+    let (back_x, forward_x) = (win.get_sheet_scroll_back_x(), win.get_sheet_scroll_forward_x());
+    assert!(back_x >= 0.0 && back_x + button <= width, "scroll back is in view");
+    assert!(forward_x >= 0.0 && forward_x + button <= width, "scroll forward is in view");
+    if rtl {
+        assert!(forward_x + button <= tabs_x + 0.5 && tabs_x + tabs_width <= back_x + 0.5);
+    } else {
+        assert!(back_x + button <= tabs_x + 0.5 && tabs_x + tabs_width <= forward_x + 0.5);
+    }
+    // The centre of the first tab in view: at the start edge of the UI direction.
+    let first_tab_x = if rtl {
+        tabs_x + tabs_width - tab_width / 2.0
+    } else {
+        tabs_x + tab_width / 2.0
+    };
+    click(&win, forward_x + button / 2.0, row_y);
+    let first = win.get_sheet_tab_first();
+    assert_eq!(first, in_view.min(SHEETS - in_view), "one screenful forward (rtl: {rtl})");
+    click(&win, first_tab_x, row_y);
+    assert_eq!(active(&ctrl), first, "a click shows the first tab in view (rtl: {rtl})");
+    pump();
+    assert_eq!(win.get_sheet_tab_first(), first, "the tab was in view already");
+    let mut clicks = 0;
+    while win.get_sheet_tab_first() + in_view < SHEETS {
+        click(&win, forward_x + button / 2.0, row_y);
+        clicks += 1;
+        assert!(clicks <= SHEETS, "the forward button never reaches the last sheet");
+    }
+    let last_tab_x = if rtl {
+        first_tab_x - (in_view - 1) as f32 * win.get_sheet_tab_pitch()
+    } else {
+        first_tab_x + (in_view - 1) as f32 * win.get_sheet_tab_pitch()
+    };
+    click(&win, last_tab_x, row_y);
+    assert_eq!(active(&ctrl), SHEETS - 1, "the last sheet can be reached (rtl: {rtl})");
+    pump();
+    click(&win, back_x + button / 2.0, row_y);
+    assert_eq!(
+        win.get_sheet_tab_first(),
+        (SHEETS - 2 * in_view).max(0),
+        "one screenful back (rtl: {rtl})"
+    );
+    assert!((win.get_sheet_bar_height() - 34.0).abs() < 0.5);
+    assert!(win.get_grid_height() >= 300.0);
     pump();
 }
