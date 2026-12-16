@@ -33,6 +33,12 @@ component ToolBtn inherits Rectangle {
     in property <bool> accent-style: false;
     out property <bool> has-focus: fs.has-focus;
     callback clicked;
+    /// The button was the focus item of an inactive window and the window took the
+    /// focus away from it (which it does when the button is hidden). Nothing else
+    /// shows this: `has-focus` was false already, because the window was inactive.
+    callback focus-dropped-while-inactive();
+    // Set while the button is the focus item of a window that is not active.
+    property <bool> window-inactive: false;
 
     accessible-role: button;
     accessible-label: root.description != "" ? root.description : root.label;
@@ -67,6 +73,17 @@ component ToolBtn inherits Rectangle {
     }
 
     fs := FocusScope {
+        focus-gained => {
+            root.window-inactive = false;
+        }
+        focus-lost(reason) => {
+            if (reason == FocusReason.window-activation) {
+                root.window-inactive = true;
+            } else if (root.window-inactive) {
+                root.window-inactive = false;
+                root.focus-dropped-while-inactive();
+            }
+        }
         key-pressed(ev) => {
             if (ev.text == Key.Return || ev.text == " ") {
                 root.clicked();
@@ -89,8 +106,14 @@ export component JadawelViewer inherits Rectangle {
     in property <bool> sheet-rtl: false;
     /// Whether the About dialog is shown. Hosts should open it with `open-about()` and
     /// close it with `close-about()`: those take and return the keyboard focus at
-    /// once. Setting the property works too, one turn of the event loop later; closing
-    /// that way returns the focus only if the dialog still has it then.
+    /// once. `close-about()` is the only way of closing that is never late.
+    ///
+    /// Setting the property works too, but one turn of the event loop later, and it
+    /// decides by what it finds then: closing returns the focus only if the dialog
+    /// still has it at that moment. If something moves the focus between the
+    /// assignment and that turn without any input (the host focusing a widget of its
+    /// own, a timer), the property path cannot tell what happened first, and in that
+    /// narrow case the focus stays where it was put.
     in-out property <bool> show-about: false;
     in property <string> workbook-title: "Jadawel";
     in property <image> grid-image;
@@ -233,6 +256,31 @@ export component JadawelViewer inherits Rectangle {
                 min(root.sheet-count - 1, sheet-bar.first + sheet-bar.visible-count - 1));
         }
     }
+    // The first tab and the number of tabs in view the last time the strip was looked
+    // at, to tell what a change of the strip did to the tab in use.
+    property <int> seen-tab-first: 0;
+    property <int> seen-tab-count: 0;
+    function keep-tab-in-view(t: int) {
+        if (t >= root.seen-tab-first && t < root.seen-tab-first + root.seen-tab-count) {
+            root.reveal-tab(t);
+        }
+    }
+    // Called when the first tab in view or the number of tabs that fit changed. When
+    // the number changed (the window was resized, the status text got longer or
+    // shorter), the tab in use - the tab the keys are on while the tabs have the
+    // focus, the tab of the sheet on screen otherwise - stays in view if it was in
+    // view. If the user had scrolled it away, the strip stays where they put it.
+    function strip-changed() {
+        if (sheet-bar.visible-count != root.seen-tab-count && root.seen-tab-count > 0) {
+            if (tabs-keys.has-focus) {
+                root.keep-tab-in-view(root.tab-cursor);
+            } else {
+                root.keep-tab-in-view(root.active-sheet);
+            }
+        }
+        root.seen-tab-first = sheet-bar.first;
+        root.seen-tab-count = sheet-bar.visible-count;
+    }
     function move-tab-cursor(i: int) {
         if (root.sheet-count > 0) {
             root.tab-cursor = clamp(i, 0, root.sheet-count - 1);
@@ -287,10 +335,18 @@ export component JadawelViewer inherits Rectangle {
     function take-about-focus() {
         if (root.show-about && !about-close.has-focus) {
             if (!root.about-return-captured) {
+                // The opening itself: the dialog takes the focus from wherever it is.
                 root.about-return-focus = root.focused-control;
                 root.about-return-captured = true;
+                about-close.focus();
+            } else if (root.focused-control != 0) {
+                // Already open and a control of the viewer took the focus: the dialog
+                // is modal for the viewer and takes it back. If the focus is nowhere
+                // in the viewer, the host has it (or the window is inactive), and it
+                // is left alone - also when this runs for an `open-about()` of a
+                // moment ago, after which the host focused a widget of its own.
+                about-close.focus();
             }
-            about-close.focus();
         }
     }
 
@@ -930,16 +986,11 @@ export component JadawelViewer inherits Rectangle {
             // How many tabs fit completely, and the first one shown.
             property <int> visible-count: max(1, Math.floor((self.strip-w + self.gap) / (self.tab-w + self.gap)));
             property <int> first: clamp(root.tab-first, 0, max(0, root.sheet-count - self.visible-count));
-            // When the number of tabs that fit changes (the window was resized, the
-            // status text got longer), the tab in use must not end up clipped: the tab
-            // the keys are on while the tabs have the focus, the tab of the sheet on
-            // screen otherwise.
             changed visible-count => {
-                if (tabs-keys.has-focus) {
-                    root.reveal-tab(root.tab-cursor);
-                } else {
-                    root.reveal-tab(root.active-sheet);
-                }
+                root.strip-changed();
+            }
+            changed first => {
+                root.strip-changed();
             }
             // The scroll buttons go away when all tabs fit again. One of them may have
             // the focus: it goes to the tabs, so the keyboard is never left on a
@@ -967,6 +1018,19 @@ export component JadawelViewer inherits Rectangle {
                 clicked => {
                     root.tab-first = max(0, sheet-bar.first - sheet-bar.visible-count);
                 }
+                // The button is gone (all tabs fit) and gets the focus anyway: the
+                // window was inactive when the tabs came to fit, and is active again.
+                changed has-focus => {
+                    if (self.has-focus && !sheet-bar.tabs-overflow) {
+                        tabs-keys.focus();
+                    }
+                }
+                // Or the inactive window dropped the focus of the hidden button.
+                focus-dropped-while-inactive => {
+                    if (!sheet-bar.tabs-overflow) {
+                        tabs-keys.focus();
+                    }
+                }
             }
 
             // The sheet tabs are one focus stop. Left and Right move along the tabs
@@ -982,6 +1046,10 @@ export component JadawelViewer inherits Rectangle {
                 accessible-role: AccessibleRole.tab-list;
                 accessible-label: root.ui-rtl ? "أوراق المصنف" : "Workbook sheets";
                 accessible-value: root.tab-cursor-label;
+                // The tab the keys are on is the focused element for assistive
+                // technology (the tabs carry `accessible-item-index`), so moving along
+                // the tabs is announced like a focus change.
+                accessible-delegate-focus: root.tab-cursor;
 
                 // Leaving the tabs without choosing one puts the keys back on the
                 // sheet that is shown. Coming in, they start on a tab that is in view.
@@ -1104,6 +1172,19 @@ export component JadawelViewer inherits Rectangle {
                     root.tab-first = min(max(0, root.sheet-count - sheet-bar.visible-count),
                         sheet-bar.first + sheet-bar.visible-count);
                 }
+                // The button is gone (all tabs fit) and gets the focus anyway: the
+                // window was inactive when the tabs came to fit, and is active again.
+                changed has-focus => {
+                    if (self.has-focus && !sheet-bar.tabs-overflow) {
+                        tabs-keys.focus();
+                    }
+                }
+                // Or the inactive window dropped the focus of the hidden button.
+                focus-dropped-while-inactive => {
+                    if (!sheet-bar.tabs-overflow) {
+                        tabs-keys.focus();
+                    }
+                }
             }
 
             status-label := Text {
@@ -1216,6 +1297,16 @@ export component JadawelViewer inherits Rectangle {
                         label: root.ui-rtl ? "إغلاق" : "Close";
                         accent-style: true;
                         clicked => { root.close-about(); }
+                        // Closed through the property while the window was inactive:
+                        // the dialog was its focus item, so nothing could be returned
+                        // then, and hiding the dialog drops the focus. It goes to the
+                        // control it came from, ready for when the window is active.
+                        focus-dropped-while-inactive => {
+                            if (!root.show-about) {
+                                root.focus-control(root.about-return-focus);
+                                root.about-return-captured = false;
+                            }
+                        }
                     }
                 }
             }

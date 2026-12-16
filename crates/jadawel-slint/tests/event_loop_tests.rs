@@ -1,4 +1,4 @@
-//! Review rounds 4 to 7: the viewer driven through a real event loop.
+//! Review rounds 4 to 8: the viewer driven through a real event loop.
 //!
 //! The other UI tests use the headless backend without an event loop and refresh the
 //! window by hand, which skips the path results really take: worker thread ->
@@ -230,6 +230,33 @@ fn press_with_control(win: &JadawelWindow, key: impl Into<SharedString>) {
         .dispatch_event(WindowEvent::KeyReleased { text: control });
 }
 
+/// The accessible label of the sheet tab list, in the UI language.
+fn tab_list_label(rtl: bool) -> &'static str {
+    if rtl {
+        "أوراق المصنف"
+    } else {
+        "Workbook sheets"
+    }
+}
+
+/// What assistive technology reads as the value of the sheet tab list: read from the
+/// element in the accessibility tree, not from a property of the window.
+fn tab_list_value(win: &JadawelWindow, rtl: bool) -> String {
+    let mut found =
+        i_slint_backend_testing::ElementHandle::find_by_accessible_label(win, tab_list_label(rtl));
+    let list = found
+        .next()
+        .expect("the sheet tab list is in the accessibility tree under its label");
+    list.accessible_value()
+        .expect("the sheet tab list has an accessible value")
+        .to_string()
+}
+
+/// How many visible elements carry the accessible label `label`.
+fn elements_labelled(win: &JadawelWindow, label: &str) -> usize {
+    i_slint_backend_testing::ElementHandle::find_by_accessible_label(win, label).count()
+}
+
 /// Makes the window walk its item tree, which is what creates (and runs `init` of) the
 /// elements behind an `if`, as a rendered frame does in the application.
 fn settle_items(win: &JadawelWindow) {
@@ -272,6 +299,7 @@ fn viewer_through_a_real_event_loop() {
         the_toolbar_mirrors_as_a_whole_and_keeps_its_controls_in_view(rtl);
         the_sheet_bar_stays_one_row_and_works_from_the_keyboard(rtl);
         a_scroll_button_that_goes_away_hands_the_focus_to_the_tabs(rtl);
+        a_scroll_button_hidden_while_the_window_is_inactive_stays_hidden(rtl);
     }
     sheets_switch_from_find_and_the_search_restarts();
     for rtl in [false, true] {
@@ -1217,7 +1245,13 @@ fn the_sheet_bar_stays_one_row_and_works_from_the_keyboard(rtl: bool) {
     assert_eq!(win.get_sheet_tab_cursor(), 0);
     // Round 7, item 1: the focus stays on the tab list, so its accessible value is what
     // tells a screen reader where the arrow keys are.
-    let label = |win: &JadawelWindow| win.get_sheet_tab_cursor_label().to_string();
+    // Round 8, item 2: the value is read from the tab list in the accessibility tree,
+    // and it is the same text the window reports.
+    let label = |win: &JadawelWindow| {
+        let value = tab_list_value(win, rtl);
+        assert_eq!(value, win.get_sheet_tab_cursor_label().to_string());
+        value
+    };
     assert_eq!(label(&win), format!("Sheet 1 (1/{SHEETS})"));
     press(&win, back.clone());
     assert_eq!(win.get_sheet_tab_cursor(), 0, "the first tab is the end of the line");
@@ -1226,6 +1260,10 @@ fn the_sheet_bar_stays_one_row_and_works_from_the_keyboard(rtl: bool) {
     press(&win, forward.clone());
     assert_eq!(win.get_sheet_tab_cursor(), 2, "two tabs forward (rtl: {rtl})");
     assert_eq!(label(&win), format!("Sheet 3 (3/{SHEETS})"), "after two (rtl: {rtl})");
+    press(&win, back.clone());
+    assert_eq!(label(&win), format!("Sheet 2 (2/{SHEETS})"), "one back (rtl: {rtl})");
+    press(&win, forward.clone());
+    assert_eq!(label(&win), format!("Sheet 3 (3/{SHEETS})"));
     assert_eq!(active(&ctrl), 0, "moving along the tabs does not switch sheets");
     press(&win, Key::Return);
     assert_eq!(active(&ctrl), 2, "Enter shows the sheet of the tab (rtl: {rtl})");
@@ -1253,6 +1291,7 @@ fn the_sheet_bar_stays_one_row_and_works_from_the_keyboard(rtl: bool) {
     assert_eq!(active(&ctrl), SHEETS - 1);
     press(&win, Key::Home);
     assert_eq!(win.get_sheet_tab_cursor(), 0);
+    assert_eq!(label(&win), format!("Sheet 1 (1/{SHEETS})"), "after Home (rtl: {rtl})");
     assert_eq!(win.get_sheet_tab_first(), 0, "the first tab was scrolled into view");
     press(&win, Key::Return);
     assert_eq!(active(&ctrl), 0);
@@ -1418,6 +1457,138 @@ fn the_sheet_bar_stays_one_row_and_works_from_the_keyboard(rtl: bool) {
         win.get_sheet_tab_first()
     );
     pump();
+
+    // Round 8, item 4: a longer status text leaves room for fewer tabs. That is not a
+    // reason to undo the user's scrolling: the strip only moves if the tab of the shown
+    // sheet was in view and would be clipped.
+    let long_status = |ctrl: &JadawelController, win: &JadawelWindow| {
+        ctrl.state().lock().unwrap().viewport.selection =
+            Some(jadawel_core::layout::SelectionRange {
+                anchor_row: 0,
+                anchor_col: 0,
+                focus_row: 999,
+                focus_col: 99,
+            });
+        ctrl.request_render(win);
+        assert!(win.get_status_text().as_str().contains("Count: 3"));
+        pump();
+    };
+    // Sheet 1 shown with the short status text, strip at the start.
+    let first_sheet_at_the_start = |win: &JadawelWindow| {
+        win.invoke_select_sheet(1);
+        pump();
+        win.invoke_select_sheet(0);
+        pump();
+        assert_eq!(win.get_sheet_tab_first(), 0);
+    };
+    win.window().set_size(LogicalSize::new(1_000.0, height));
+    pump();
+    settle_items(&win);
+    first_sheet_at_the_start(&win);
+    let wide = win.get_sheet_tabs_in_view();
+    assert!(wide >= 3 && 2 * wide <= SHEETS);
+    // The user scrolls one screenful forward: sheet 1 is not in view any more.
+    click(
+        &win,
+        win.get_sheet_scroll_forward_x() + win.get_sheet_scroll_button_width() / 2.0,
+        win.get_sheet_bar_y() + win.get_sheet_bar_height() / 2.0,
+    );
+    assert_eq!(win.get_sheet_tab_first(), wide);
+    pump();
+    long_status(&ctrl, &win);
+    let fewer = win.get_sheet_tabs_in_view();
+    assert!(fewer < wide, "the longer status text leaves fewer tabs: {fewer} of {wide}");
+    assert_eq!(
+        win.get_sheet_tab_first(),
+        wide,
+        "a status change must not undo the user's scrolling (rtl: {rtl})"
+    );
+    // The tab of the shown sheet is the last one in view, and the status text grows:
+    // now the strip moves, by just enough to keep that tab in view.
+    first_sheet_at_the_start(&win);
+    assert_eq!(win.get_sheet_tabs_in_view(), wide);
+    win.invoke_select_sheet(wide - 1);
+    pump();
+    assert_eq!(win.get_sheet_tab_first(), 0);
+    long_status(&ctrl, &win);
+    let fewer = win.get_sheet_tabs_in_view();
+    assert!(fewer < wide);
+    assert_eq!(
+        win.get_sheet_tab_first(),
+        wide - fewer,
+        "the tab of the shown sheet is kept in view (rtl: {rtl})"
+    );
+    assert!(in_view_now(&win, wide - 1));
+    pump();
+}
+
+/// Round 8, item 1: all tabs come to fit while a scroll button is the focus item of an
+/// inactive window. When the window is active again the focus is on the tabs, and the
+/// button is not back on screen (it used to be drawn over the first tab, with the focus).
+fn a_scroll_button_hidden_while_the_window_is_inactive_stays_hidden(rtl: bool) {
+    let (back_label, forward_label) = if rtl {
+        (
+            "تمرير تبويبات الأوراق إلى البداية",
+            "تمرير تبويبات الأوراق إلى النهاية",
+        )
+    } else {
+        ("Scroll sheet tabs back", "Scroll sheet tabs forward")
+    };
+    for (button, tabs_to_it) in [(SHEET_SCROLL_BACK, 1), (SHEET_SCROLL_FORWARD, 3)] {
+        let mut sheets = Vec::new();
+        for i in 0..4 {
+            let mut sheet = Sheet::new(format!("Sheet {}", i + 1).as_str());
+            sheet.set_cell(0, 0, number_cell(1.0));
+            sheets.push(sheet);
+        }
+        let (_ctrl, win) = open_sized(workbook(sheets), 480.0, 600.0);
+        if rtl {
+            win.invoke_toggle_ui_rtl();
+            pump();
+        }
+        settle_items(&win);
+        assert!(win.get_sheet_tabs_overflow());
+        // The labels are right: both buttons are found while they are shown.
+        assert_eq!(elements_labelled(&win, back_label), 1);
+        assert_eq!(elements_labelled(&win, forward_label), 1);
+
+        win.invoke_focus_grid();
+        for _ in 0..tabs_to_it {
+            press(&win, Key::Tab);
+        }
+        assert_eq!(win.get_focused_control(), button);
+        pump();
+
+        win.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(false));
+        pump();
+        win.window().set_size(LogicalSize::new(1_400.0, 600.0));
+        pump();
+        assert!(!win.get_sheet_tabs_overflow(), "four tabs fit at 1400 px");
+        win.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(true));
+        pump();
+
+        assert_eq!(
+            win.get_focused_control(),
+            SHEET_TABS,
+            "the focus of the hidden button {button} is on the tabs (rtl: {rtl})"
+        );
+        assert_eq!(elements_labelled(&win, back_label), 0, "scroll back is not shown");
+        assert_eq!(elements_labelled(&win, forward_label), 0, "scroll forward is not shown");
+        assert_eq!(elements_labelled(&win, tab_list_label(rtl)), 1);
+        // The keyboard works: the arrow key reaches the tabs.
+        let forward: SharedString = if rtl {
+            Key::LeftArrow.into()
+        } else {
+            Key::RightArrow.into()
+        };
+        assert_eq!(win.get_sheet_tab_cursor(), 0);
+        press(&win, forward);
+        assert_eq!(win.get_sheet_tab_cursor(), 1);
+        assert_eq!(tab_list_value(&win, rtl), "Sheet 2 (2/4)");
+        pump();
+    }
 }
 
 /// Round 7, items 4 and 8. Item 8: a click on a sheet tab while nothing of the viewer
@@ -1607,6 +1778,33 @@ fn closing_about_never_takes_the_focus_from_the_host(rtl: bool) {
     pump();
     assert!(host.get_host_has_focus());
 
+    // Round 8, item 3: `open-about()`, and before the event loop turns the host focuses
+    // its own widget and leaves the dialog open. The opening that is still on its way
+    // through the event loop must not take the focus back from the host.
+    host.invoke_focus_find();
+    assert_eq!(host.get_focused_control(), FIND);
+    host.invoke_open_about();
+    assert!(host.get_about_dialog_has_focus());
+    host.invoke_focus_host();
+    assert!(host.get_host_has_focus());
+    pump();
+    assert!(host.get_show_about(), "the dialog stays open");
+    assert!(
+        host.get_host_has_focus(),
+        "the pending opening took the focus back from the host (rtl: {rtl})"
+    );
+    assert!(!host.get_about_dialog_has_focus());
+    let keys = host.get_host_keys();
+    key(&host, "h");
+    assert_eq!(host.get_host_keys(), keys + 1);
+    // A control of the viewer that takes the focus still loses it to the dialog.
+    host.invoke_focus_find();
+    pump();
+    assert!(host.get_about_dialog_has_focus(), "the dialog is modal for the viewer");
+    host.invoke_close_about();
+    assert_eq!(host.get_focused_control(), FIND);
+    pump();
+
     // Item 5: closed through the property while the window is inactive. When the
     // window is active again the hidden dialog must not hold the focus.
     host.invoke_focus_find();
@@ -1626,6 +1824,13 @@ fn closing_about_never_takes_the_focus_from_the_host(rtl: bool) {
         !host.get_about_dialog_has_focus(),
         "the hidden dialog holds the focus after the window is active again (rtl: {rtl})"
     );
+    // Round 8: and it went back to Find, where it came from, by itself.
+    assert_eq!(
+        host.get_focused_control(),
+        FIND,
+        "the focus is back in Find once the window is active again (rtl: {rtl})"
+    );
+    assert!(!host.get_host_has_focus());
     // No key is swallowed by it: the host's widget can be focused and typed in.
     host.invoke_focus_host();
     let keys = host.get_host_keys();

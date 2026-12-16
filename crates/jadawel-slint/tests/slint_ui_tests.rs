@@ -510,6 +510,8 @@ fn toolbar_buttons_are_declared_focusable_and_accessible() {
     assert!(source.contains("notice-chip.visible &&"));
     // The tab list says where the arrow keys are.
     assert!(source.contains("accessible-value: root.tab-cursor-label;"));
+    assert!(source.contains("accessible-delegate-focus: root.tab-cursor;"));
+    assert!(source.contains("accessible-item-index: idx;"));
     // The sheet tabs are a tab list of tabs with a selected state.
     for needed in [
         "accessible-role: AccessibleRole.tab-list;",
