@@ -1033,7 +1033,7 @@ mod tests {
 
         // Circular reference detected cleanly without panic.
         let rep = s.set_cell_input(0, 0, 0, "=B1+1").unwrap();
-        assert!(rep.cycles_detected > 0);
+        assert!(rep.circular_cells > 0);
         assert!(matches!(
             s.workbook().sheets[0].get_cell(0, 0).unwrap().value,
             CellValue::Error(CellError::Circular)
