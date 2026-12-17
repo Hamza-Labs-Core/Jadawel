@@ -162,6 +162,7 @@ export component JadawelEditor inherits Window {
     in property <bool> dirty;
     in property <bool> read-only;
     in property <bool> frame-truncated;
+    in property <bool> recalc-incomplete;
     in property <bool> can-undo;
     in property <bool> can-redo;
     in property <bool> sheet-rtl;
@@ -203,7 +204,8 @@ export component JadawelEditor inherits Window {
         : ["General", "Number", "Currency · SAR", "Currency · USD", "Percent", "Hijri date", "Gregorian date", "Custom"];
     private property <string> warning: root.message != "" ? root.message
         : root.read-only ? (root.ui-rtl ? "للقراءة فقط · تجاوز المصنف حدود التحميل" : "Read only · workbook truncated or over budget")
-        : root.frame-truncated ? (root.ui-rtl ? "عرض جزئي · كبّر الورقة" : "Incomplete grid · zoom in") : "";
+        : root.frame-truncated ? (root.ui-rtl ? "عرض جزئي · كبّر الورقة" : "Incomplete grid · zoom in")
+        : root.recalc-incomplete ? (root.ui-rtl ? "لم تكتمل إعادة الحساب · قد تكون بعض النتائج قديمة" : "Recalculation incomplete · some results may be stale") : "";
 
     callback action(EditAction, int) -> bool;
     callback navigate(int, int, bool) -> bool;

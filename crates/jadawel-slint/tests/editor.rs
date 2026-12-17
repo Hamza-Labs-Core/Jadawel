@@ -293,3 +293,18 @@ fn number_presets_preserve_raw_input_and_recalculate_after_shifts() {
     input(&w, "=A2");
     assert_eq!(w.get_display_value(), "46071");
 }
+
+#[test]
+fn bounded_recalculation_warns_about_stale_values() {
+    let mut session = EditSession::new_blank(false);
+    session.set_eval_limits(jadawel_core::EvalLimits {
+        max_duration: std::time::Duration::ZERO,
+        ..Default::default()
+    });
+    let w = editor(session);
+    input(&w, "=A2+1");
+    assert!(w.get_recalc_incomplete());
+    press(&w, Key::DownArrow);
+    assert!(w.get_recalc_incomplete());
+    assert!(w.get_dirty());
+}

@@ -242,8 +242,13 @@ impl Editor {
         let draft = w.get_draft();
         if draft != w.get_original() {
             let s = self.selection();
-            self.session
-                .set_cell_input(self.sheet, s.focus_row, s.focus_col, draft.as_str())?;
+            let report = self.session.set_cell_input(
+                self.sheet,
+                s.focus_row,
+                s.focus_col,
+                draft.as_str(),
+            )?;
+            w.set_recalc_incomplete(report.timed_out);
             // An action after a successful commit may itself fail. Never apply
             // the same edit twice on retry.
             w.set_original(draft);
@@ -253,7 +258,27 @@ impl Editor {
 
     fn finish(&mut self, w: &Window, result: Result<()>) -> bool {
         if let Err(err) = result {
-            w.set_message(err.to_string().into());
+            // The CLI's overwrite suggestion is unavailable in the editor.
+            let message = match &err {
+                JadawelError::SecurityLimit(reason)
+                    if reason.starts_with("destination file already exists")
+                        || reason.starts_with("refusing to overwrite protected input") =>
+                {
+                    if w.get_ui_rtl() {
+                        "الملف موجود بالفعل. اختر اسمًا جديدًا."
+                    } else {
+                        "This file already exists. Choose a new name."
+                    }
+                    .to_owned()
+                }
+                JadawelError::MalformedContent(reason)
+                    if reason.starts_with("sheet name") && w.get_ui_rtl() =>
+                {
+                    "اختر اسمًا فريدًا وصالحًا للورقة من ١ إلى ٣١ حرفًا.".to_owned()
+                }
+                _ => err.to_string(),
+            };
+            w.set_message(message.into());
             w.set_dirty(self.session.is_dirty());
             w.set_can_undo(self.session.can_undo());
             w.set_can_redo(self.session.can_redo());
@@ -286,19 +311,19 @@ impl Editor {
                 self.session.redo();
             }
             Clear => {
-                self.session.clear_range(sheet, r, c, r2, c2)?;
+                w.set_recalc_incomplete(self.session.clear_range(sheet, r, c, r2, c2)?.timed_out);
             }
             InsertRow => {
-                self.session.insert_rows(sheet, r, 1)?;
+                w.set_recalc_incomplete(self.session.insert_rows(sheet, r, 1)?.timed_out);
             }
             DeleteRow => {
-                self.session.delete_rows(sheet, r, 1)?;
+                w.set_recalc_incomplete(self.session.delete_rows(sheet, r, 1)?.timed_out);
             }
             InsertCol => {
-                self.session.insert_cols(sheet, c, 1)?;
+                w.set_recalc_incomplete(self.session.insert_cols(sheet, c, 1)?.timed_out);
             }
             DeleteCol => {
-                self.session.delete_cols(sheet, c, 1)?;
+                w.set_recalc_incomplete(self.session.delete_cols(sheet, c, 1)?.timed_out);
             }
             Merge => {
                 if (r, c) == (r2, c2) {
