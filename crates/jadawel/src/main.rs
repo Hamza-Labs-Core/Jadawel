@@ -6,30 +6,38 @@ use tracing::{error, info};
 use jadawel_core::edit::EditSession;
 use jadawel_core::layout::Viewport;
 use jadawel_core::logging::init_file_logging;
-use jadawel_core::write::{save_xlsx_atomic, write_delimited, CsvExportOptions};
+use jadawel_core::write::{save_xlsx_atomic, write_bytes_atomic, write_delimited, CsvExportOptions};
 use jadawel_core::{parse_file, SecurityLimits};
 use jadawel_render::{RenderTheme, Renderer};
 use jadawel_slint::{demo_workbook, JadawelController, JadawelWindow};
 
 fn run_cli_new(args: &[String]) -> Result<(), String> {
     let mut rtl = false;
+    let mut force = false;
     let mut out: Option<PathBuf> = None;
     for arg in args {
         match arg.as_str() {
             "--rtl" => rtl = true,
             "--ltr" => rtl = false,
+            "--force" => force = true,
+            s if s.starts_with('-') => {
+                return Err("usage: jadawel new [--rtl|--ltr] [--force] <output.xlsx>".to_string());
+            }
             _ if out.is_none() => out = Some(PathBuf::from(arg)),
-            _ => return Err("usage: jadawel new [--rtl|--ltr] <output.xlsx>".to_string()),
+            _ => return Err("usage: jadawel new [--rtl|--ltr] [--force] <output.xlsx>".to_string()),
         }
     }
-    let out = out.ok_or_else(|| "usage: jadawel new [--rtl|--ltr] <output.xlsx>".to_string())?;
+    let out = out
+        .ok_or_else(|| "usage: jadawel new [--rtl|--ltr] [--force] <output.xlsx>".to_string())?;
     let session = EditSession::new_blank(rtl);
-    save_xlsx_atomic(session.workbook(), &out, None).map_err(|e| e.to_string())
+    save_xlsx_atomic(session.workbook(), &out, None, force).map_err(|e| e.to_string())
 }
 
 fn run_cli_export(args: &[String]) -> Result<(), String> {
     let mut format = "csv".to_string();
-    let mut sheet_idx: usize = 0;
+    let mut sheet_idx: Option<usize> = None;
+    let mut force = false;
+    let mut allow_partial = false;
     let mut input: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
     let mut i = 0usize;
@@ -49,11 +57,14 @@ fn run_cli_export(args: &[String]) -> Result<(), String> {
             }
             "--sheet" => {
                 i += 1;
-                sheet_idx = args
+                let idx = args
                     .get(i)
                     .and_then(|v| v.parse::<usize>().ok())
                     .ok_or_else(|| "invalid --sheet index".to_string())?;
+                sheet_idx = Some(idx);
             }
+            "--force" => force = true,
+            "--allow-partial" => allow_partial = true,
             "-o" | "--output" => {
                 i += 1;
                 let v = args
@@ -61,10 +72,16 @@ fn run_cli_export(args: &[String]) -> Result<(), String> {
                     .ok_or_else(|| "missing value for -o/--output".to_string())?;
                 output = Some(PathBuf::from(v));
             }
+            s if s.starts_with('-') => {
+                return Err(
+                    "usage: jadawel export [--format=xlsx|csv|tsv] [--sheet N] [--force] [--allow-partial] <input> -o <out>"
+                        .to_string(),
+                );
+            }
             other if input.is_none() => input = Some(PathBuf::from(other)),
             _ => {
                 return Err(
-                    "usage: jadawel export [--format=xlsx|csv|tsv] [--sheet N] <input> -o <out>"
+                    "usage: jadawel export [--format=xlsx|csv|tsv] [--sheet N] [--force] [--allow-partial] <input> -o <out>"
                         .to_string(),
                 )
             }
@@ -72,39 +89,47 @@ fn run_cli_export(args: &[String]) -> Result<(), String> {
         i += 1;
     }
     let input = input.ok_or_else(|| {
-        "usage: jadawel export [--format=xlsx|csv|tsv] [--sheet N] <input> -o <out>".to_string()
+        "usage: jadawel export [--format=xlsx|csv|tsv] [--sheet N] [--force] [--allow-partial] <input> -o <out>"
+            .to_string()
     })?;
     let output = output.ok_or_else(|| "missing required -o <out> path".to_string())?;
     let wb = parse_file(&input, &SecurityLimits::default()).map_err(|e| e.to_string())?;
     match format.to_ascii_lowercase().as_str() {
-        "xlsx" => save_xlsx_atomic(&wb, &output, Some(&input)).map_err(|e| e.to_string()),
+        "xlsx" => {
+            if sheet_idx.is_some() {
+                return Err("--sheet is only valid for csv/tsv export (xlsx exports all sheets)".to_string());
+            }
+            save_xlsx_atomic(&wb, &output, Some(&input), force).map_err(|e| e.to_string())
+        }
         "csv" => {
             let bytes = write_delimited(
                 &wb,
-                sheet_idx,
+                sheet_idx.unwrap_or(0),
                 CsvExportOptions {
                     delimiter: b',',
                     utf8_bom: true,
                     neutralize_formula_injection: true,
+                    allow_partial,
                     ..Default::default()
                 },
             )
             .map_err(|e| e.to_string())?;
-            std::fs::write(&output, bytes).map_err(|e| e.to_string())
+            write_bytes_atomic(&bytes, &output, Some(&input), force).map_err(|e| e.to_string())
         }
         "tsv" => {
             let bytes = write_delimited(
                 &wb,
-                sheet_idx,
+                sheet_idx.unwrap_or(0),
                 CsvExportOptions {
                     delimiter: b'\t',
                     utf8_bom: true,
                     neutralize_formula_injection: true,
+                    allow_partial,
                     ..Default::default()
                 },
             )
             .map_err(|e| e.to_string())?;
-            std::fs::write(&output, bytes).map_err(|e| e.to_string())
+            write_bytes_atomic(&bytes, &output, Some(&input), force).map_err(|e| e.to_string())
         }
         _ => Err("unsupported --format value (expected xlsx, csv, or tsv)".to_string()),
     }
@@ -160,8 +185,10 @@ fn main() {
             }
             "--help" | "-h" => {
                 eprintln!(
-                    "Jadawel (جداول) — Arabic-native spreadsheet viewer\n\n\
-                     USAGE:\n  jadawel [FILE.xlsx|FILE.ods|FILE.csv|FILE.tsv] [--render-png OUT.png] [--sheet N] [--dark]\n\n\
+                    "Jadawel (جداول) — Arabic-native spreadsheet viewer & editor\n\n\
+                     USAGE:\n  jadawel [FILE.xlsx|FILE.ods|FILE.csv|FILE.tsv] [--render-png OUT.png] [--sheet N] [--dark]\n\
+                       jadawel new [--rtl|--ltr] [--force] <OUT.xlsx>\n\
+                       jadawel export [--format=xlsx|csv|tsv] [--sheet N] [--force] [--allow-partial] <IN> -o <OUT>\n\n\
                      Running with no file opens the built-in bilingual Arabic RTL / English demo workbook."
                 );
                 return;
@@ -244,7 +271,22 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let xlsx = dir.join("arabic.xlsx");
         let csv = dir.join("arabic.csv");
+        let _ = std::fs::remove_file(&xlsx);
+        let _ = std::fs::remove_file(&csv);
+        // Unknown flag rejected cleanly.
+        assert!(run_cli_new(&["--bad-flag".into(), xlsx.to_string_lossy().into_owned()]).is_err());
         run_cli_new(&["--rtl".into(), xlsx.to_string_lossy().into_owned()]).unwrap();
+        // Refuses overwrite without --force.
+        assert!(run_cli_new(&[xlsx.to_string_lossy().into_owned()]).is_err());
+        // Refuses to clobber input workbook even with --force.
+        assert!(run_cli_export(&[
+            "--format=csv".into(),
+            "--force".into(),
+            xlsx.to_string_lossy().into_owned(),
+            "-o".into(),
+            xlsx.to_string_lossy().into_owned(),
+        ])
+        .is_err());
         run_cli_export(&[
             "--format=csv".into(),
             xlsx.to_string_lossy().into_owned(),

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Deterministic OOXML `.xlsx` serializer and RFC 4180 `.csv`/`.tsv` exporter.
 
-use std::collections::HashMap;
-use std::fs;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, OpenOptions};
 use std::io::{Cursor, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
 use crate::error::{JadawelError, Result};
@@ -102,35 +102,65 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
     }
 
     // 1. Build deduplicated shared string table across all sheets.
-    let mut sst: Vec<String> = Vec::new();
+    // 1. Shared Strings Table (supports both plain text and rich-text runs).
+    enum SstEntry {
+        Plain(String),
+        Rich(Vec<crate::model::RichTextRun>),
+    }
+    let mut sst: Vec<SstEntry> = Vec::new();
     let mut sst_map: HashMap<String, usize> = HashMap::new();
+    let mut sst_total_count: usize = 0;
     let mut intern_str = |text: &str| -> usize {
+        sst_total_count = sst_total_count.saturating_add(1);
         if let Some(&idx) = sst_map.get(text) {
             idx
         } else {
             let idx = sst.len();
-            sst.push(text.to_string());
+            sst.push(SstEntry::Plain(text.to_string()));
             sst_map.insert(text.to_string(), idx);
             idx
         }
     };
+    let mut intern_rich = |runs: &[crate::model::RichTextRun]| -> usize {
+        sst_total_count = sst_total_count.saturating_add(1);
+        let idx = sst.len();
+        sst.push(SstEntry::Rich(runs.to_vec()));
+        idx
+    };
 
-    // 2. Build `xl/styles.xml` preserving every `CellStyle` in `wb.styles`.
+    // 2. Build `xl/styles.xml` preserving every `CellStyle` in `wb.styles` without custom-ID collisions.
     let mut custom_fmts: Vec<(u32, String)> = Vec::new();
-    let mut next_custom_fmt_id = 164u32;
+    let mut used_ids: HashSet<u32> = wb
+        .styles
+        .iter()
+        .filter(|s| s.num_fmt_code.is_some() && s.num_fmt_id >= 164)
+        .map(|s| s.num_fmt_id)
+        .collect();
+    let mut next_custom_fmt_id = used_ids.iter().copied().max().map_or(164, |m| m.saturating_add(1));
     let mut style_num_fmt_ids: Vec<u32> = Vec::with_capacity(wb.styles.len());
     for style in &wb.styles {
         if let Some(ref code) = style.num_fmt_code {
-            let id = if style.num_fmt_id >= 164 {
+            let code_str = code.as_ref();
+            let id = if let Some(&(existing_id, _)) =
+                custom_fmts.iter().find(|(_, existing_code)| existing_code == code_str)
+            {
+                existing_id
+            } else if style.num_fmt_id >= 164
+                && !custom_fmts.iter().any(|(existing_id, _)| *existing_id == style.num_fmt_id)
+            {
+                used_ids.insert(style.num_fmt_id);
+                custom_fmts.push((style.num_fmt_id, code_str.to_string()));
                 style.num_fmt_id
             } else {
+                while used_ids.contains(&next_custom_fmt_id) {
+                    next_custom_fmt_id = next_custom_fmt_id.saturating_add(1);
+                }
                 let assigned = next_custom_fmt_id;
-                next_custom_fmt_id += 1;
+                used_ids.insert(assigned);
+                next_custom_fmt_id = next_custom_fmt_id.saturating_add(1);
+                custom_fmts.push((assigned, code_str.to_string()));
                 assigned
             };
-            if !custom_fmts.iter().any(|(existing, _)| *existing == id) {
-                custom_fmts.push((id, code.to_string()));
-            }
             style_num_fmt_ids.push(id);
         } else {
             style_num_fmt_ids.push(style.num_fmt_id);
@@ -273,8 +303,31 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
     styles_xml.push_str("</cellXfs></styleSheet>");
 
     // 3. Serialize each worksheet XML.
-    let mut sheet_xmls: Vec<String> = Vec::with_capacity(wb.sheets.len());
+    // 3. Stream worksheets one at a time directly into the ZIP archive (bounded memory).
+    const MAX_XLSX_PART_BYTES: usize = 32 * 1024 * 1024;
+    const MAX_XLSX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let mut zip = ZipWriter::new(Cursor::new(Vec::with_capacity(8192)));
+    let mut total_uncompressed = 0usize;
+
+    // Validate all sheet names before writing any archive entries.
+    let mut seen_sheet_names: HashSet<String> = HashSet::new();
     for sheet in &wb.sheets {
+        let trimmed = sheet.name.trim();
+        if trimmed.is_empty()
+            || trimmed.chars().count() > 31
+            || trimmed
+                .chars()
+                .any(|c| matches!(c, '\\' | '/' | '?' | '*' | '[' | ']' | ':') || c.is_control())
+            || !seen_sheet_names.insert(trimmed.to_ascii_lowercase())
+        {
+            return Err(JadawelError::MalformedContent(
+                "invalid or duplicate worksheet name".to_string(),
+            ));
+        }
+    }
+
+    for (idx, sheet) in wb.sheets.iter().enumerate() {
         let mut sxml = String::with_capacity(2048);
         sxml.push_str(&format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
@@ -304,15 +357,18 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         }
         sxml.push_str("</sheetView></sheetViews>");
 
-        // Custom column widths / hidden columns.
+        // Custom column widths / hidden columns (exact inverse of `excel_col_chars_to_px`).
         if !sheet.columns.is_empty() {
             sxml.push_str("<cols>");
             for (&col, spec) in &sheet.columns {
                 let c1 = col + 1;
                 sxml.push_str(&format!("<col min=\"{c1}\" max=\"{c1}\""));
                 if let Some(w_px) = spec.width_px.filter(|v| v.is_finite() && *v > 0.0) {
-                    // Convert logical px back to OOXML character width (~px / 7.0).
-                    let width_chars = (w_px / 7.0).clamp(0.5, 255.0);
+                    let width_chars = if w_px < 12.0 {
+                        (w_px / 12.0).clamp(0.1, 0.99)
+                    } else {
+                        ((w_px - 5.0) / 7.0 + 0.005).clamp(1.0, 255.0)
+                    };
                     sxml.push_str(&format!(" width=\"{width_chars:.2}\" customWidth=\"1\""));
                 }
                 if spec.hidden {
@@ -364,7 +420,14 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                         CellValue::Error(_) => " t=\"e\"",
                         CellValue::Number(_) | CellValue::Empty => "",
                     };
-                    sxml.push_str(&format!("<c r=\"{aref}\"{style_attr}{t_attr}><f>"));
+                    let f_attrs = if let Some(ar) = cell.array_range {
+                        let a = cell_ref_a1(ar.start_row, ar.start_col);
+                        let b = cell_ref_a1(ar.end_row, ar.end_col);
+                        format!(" t=\"array\" ref=\"{a}:{b}\"")
+                    } else {
+                        String::new()
+                    };
+                    sxml.push_str(&format!("<c r=\"{aref}\"{style_attr}{t_attr}><f{f_attrs}>"));
                     escape_xml_text(formula, &mut sxml);
                     sxml.push_str("</f>");
                     match &cell.value {
@@ -421,8 +484,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                             ));
                         }
                         CellValue::RichText(runs) => {
-                            let plain: String = runs.iter().map(|rr| rr.text.as_ref()).collect();
-                            let idx = intern_str(&plain);
+                            let idx = intern_rich(runs);
                             sxml.push_str(&format!(
                                 "<c r=\"{aref}\"{style_attr} t=\"s\"><v>{idx}</v></c>"
                             ));
@@ -431,8 +493,17 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                 }
             }
             sxml.push_str("</row>");
+            if sxml.len() > MAX_XLSX_PART_BYTES {
+                return Err(JadawelError::SecurityLimit(
+                    "serialized worksheet XML exceeds 32 MiB budget".to_string(),
+                ));
+            }
         }
         sxml.push_str("</sheetData>");
+
+        if sheet.protected {
+            sxml.push_str("<sheetProtection sheet=\"1\"/>");
+        }
 
         // Merged cells.
         if !sheet.merged_cells.is_empty() {
@@ -448,24 +519,83 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             sxml.push_str("</mergeCells>");
         }
         sxml.push_str("</worksheet>");
-        sheet_xmls.push(sxml);
+
+        total_uncompressed = total_uncompressed.saturating_add(sxml.len());
+        if sxml.len() > MAX_XLSX_PART_BYTES || total_uncompressed > MAX_XLSX_TOTAL_BYTES {
+            return Err(JadawelError::SecurityLimit(
+                "serialized workbook exceeds 64 MiB expanded budget".to_string(),
+            ));
+        }
+        let name = format!("xl/worksheets/sheet{}.xml", idx + 1);
+        zip.start_file(name, opts)
+            .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
+        zip.write_all(sxml.as_bytes())?;
     }
 
-    // 4. Shared Strings XML.
+    // 4. Shared Strings XML (preserving both plain strings and rich-text runs).
     let mut sst_xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
          <sst xmlns=\"{SS_NS}\" count=\"{}\" uniqueCount=\"{}\">",
-        sst.len(),
+        sst_total_count,
         sst.len()
     );
-    for s in &sst {
-        sst_xml.push_str("<si><t xml:space=\"preserve\">");
-        escape_xml_text(s, &mut sst_xml);
-        sst_xml.push_str("</t></si>");
+    for entry in &sst {
+        match entry {
+            SstEntry::Plain(s) => {
+                sst_xml.push_str("<si><t xml:space=\"preserve\">");
+                escape_xml_text(s, &mut sst_xml);
+                sst_xml.push_str("</t></si>");
+            }
+            SstEntry::Rich(runs) => {
+                sst_xml.push_str("<si>");
+                for rr in runs {
+                    sst_xml.push_str("<r>");
+                    if let Some(ref f) = rr.font {
+                        sst_xml.push_str("<rPr>");
+                        if f.bold {
+                            sst_xml.push_str("<b/>");
+                        }
+                        if f.italic {
+                            sst_xml.push_str("<i/>");
+                        }
+                        if f.underline {
+                            sst_xml.push_str("<u/>");
+                        }
+                        if f.strikethrough {
+                            sst_xml.push_str("<strike/>");
+                        }
+                        if f.size_pt.is_finite() && f.size_pt > 0.0 {
+                            sst_xml.push_str(&format!("<sz val=\"{:.1}\"/>", f.size_pt));
+                        }
+                        if let Some(col) = f.color {
+                            sst_xml.push_str(&format!(
+                                "<color rgb=\"{:02X}{:02X}{:02X}{:02X}\"/>",
+                                col.a, col.r, col.g, col.b
+                            ));
+                        }
+                        if !f.family.is_empty() {
+                            sst_xml.push_str("<rFont val=\"");
+                            escape_xml_attr(&f.family, &mut sst_xml);
+                            sst_xml.push_str("\"/>");
+                        }
+                        sst_xml.push_str("</rPr>");
+                    }
+                    sst_xml.push_str("<t xml:space=\"preserve\">");
+                    escape_xml_text(&rr.text, &mut sst_xml);
+                    sst_xml.push_str("</t></r>");
+                }
+                sst_xml.push_str("</si>");
+            }
+        }
+        if sst_xml.len() > MAX_XLSX_PART_BYTES {
+            return Err(JadawelError::SecurityLimit(
+                "serialized sharedStrings.xml exceeds 32 MiB budget".to_string(),
+            ));
+        }
     }
     sst_xml.push_str("</sst>");
 
-    // 5. Workbook XML & relationships.
+    // 5. Workbook XML (including definedNames) & relationships.
     let mut wb_xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
          <workbook xmlns=\"{SS_NS}\" xmlns:r=\"{R_NS}\">"
@@ -502,7 +632,21 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             "<Override PartName=\"/xl/worksheets/sheet{sid}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
         ));
     }
-    wb_xml.push_str("</sheets></workbook>");
+    wb_xml.push_str("</sheets>");
+    if !wb.defined_names.is_empty() {
+        wb_xml.push_str("<definedNames>");
+        let mut sorted: Vec<(&String, &String)> = wb.defined_names.iter().collect();
+        sorted.sort_by(|a, b| a.0.cmp(b.0));
+        for (name, expr) in sorted {
+            wb_xml.push_str("<definedName name=\"");
+            escape_xml_attr(name, &mut wb_xml);
+            wb_xml.push_str("\">");
+            escape_xml_text(expr, &mut wb_xml);
+            wb_xml.push_str("</definedName>");
+        }
+        wb_xml.push_str("</definedNames>");
+    }
+    wb_xml.push_str("</workbook>");
     wb_rels.push_str("</Relationships>");
     ct_xml.push_str("</Types>");
 
@@ -513,8 +657,6 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
          </Relationships>"
     );
 
-    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-    let mut zip = ZipWriter::new(Cursor::new(Vec::with_capacity(8192)));
     for (name, data) in [
         ("[Content_Types].xml", ct_xml.as_bytes()),
         ("_rels/.rels", root_rels.as_bytes()),
@@ -523,15 +665,15 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         ("xl/styles.xml", styles_xml.as_bytes()),
         ("xl/sharedStrings.xml", sst_xml.as_bytes()),
     ] {
+        total_uncompressed = total_uncompressed.saturating_add(data.len());
+        if data.len() > MAX_XLSX_PART_BYTES || total_uncompressed > MAX_XLSX_TOTAL_BYTES {
+            return Err(JadawelError::SecurityLimit(
+                "serialized workbook exceeds 64 MiB expanded budget".to_string(),
+            ));
+        }
         zip.start_file(name, opts)
             .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
         zip.write_all(data)?;
-    }
-    for (idx, sxml) in sheet_xmls.iter().enumerate() {
-        let name = format!("xl/worksheets/sheet{}.xml", idx + 1);
-        zip.start_file(name, opts)
-            .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
-        zip.write_all(sxml.as_bytes())?;
     }
     let cursor = zip
         .finish()
@@ -551,6 +693,10 @@ pub struct CsvExportOptions {
     pub neutralize_formula_injection: bool,
     /// Hard cap on exported cells (`max_rows * max_cols`).
     pub max_cells: usize,
+    /// Hard cap on serialized delimited output bytes (default 32 MiB).
+    pub max_output_bytes: usize,
+    /// Explicitly permit exporting a truncated workbook (default `false`, fail-closed).
+    pub allow_partial: bool,
 }
 
 impl Default for CsvExportOptions {
@@ -560,6 +706,8 @@ impl Default for CsvExportOptions {
             utf8_bom: true,
             neutralize_formula_injection: false,
             max_cells: 1_000_000,
+            max_output_bytes: 32 * 1024 * 1024,
+            allow_partial: false,
         }
     }
 }
@@ -570,6 +718,13 @@ pub fn write_delimited(
     sheet_idx: usize,
     opts: CsvExportOptions,
 ) -> Result<Vec<u8>> {
+    if !opts.allow_partial
+        && (!wb.truncation_warnings.is_empty() || wb.sheets.iter().any(|s| s.truncated))
+    {
+        return Err(JadawelError::SecurityLimit(
+            "refusing to export truncated workbook to CSV/TSV".to_string(),
+        ));
+    }
     let sheet = wb.sheets.get(sheet_idx).ok_or_else(|| {
         JadawelError::MalformedContent("sheet index out of bounds".to_string())
     })?;
@@ -597,12 +752,16 @@ pub fn write_delimited(
                 out.push(opts.delimiter);
             }
             let raw = sheet.formatted_cell_text(r, c, wb);
-            let field = if opts.neutralize_formula_injection
+            let is_numeric_cell = matches!(
+                sheet.get_cell(r, c).map(|cell| &cell.value),
+                Some(CellValue::Number(_))
+            );
+            let dangerous_prefix = !is_numeric_cell
                 && raw
                     .chars()
                     .next()
-                    .is_some_and(|ch| matches!(ch, '=' | '+' | '-' | '@' | '\t' | '\r'))
-            {
+                    .is_some_and(|ch| matches!(ch, '=' | '+' | '-' | '@' | '\t' | '\r' | '\n'));
+            let field = if opts.neutralize_formula_injection && dangerous_prefix {
                 format!("'{raw}")
             } else {
                 raw
@@ -624,50 +783,119 @@ pub fn write_delimited(
             } else {
                 out.extend_from_slice(field.as_bytes());
             }
+            if out.len() > opts.max_output_bytes {
+                return Err(JadawelError::SecurityLimit(
+                    "delimited export output exceeds byte budget".to_string(),
+                ));
+            }
         }
     }
     Ok(out)
 }
 
-/// Atomically save a [`Workbook`] as `.xlsx` to `target`, refusing to silently clobber
-/// `protected_input` when provided.
-pub fn save_xlsx_atomic(
-    wb: &Workbook,
+/// Atomically write raw bytes to `target` using exclusive temporary-file creation (`create_new`),
+/// fsync, rename, and source-file identity protection.
+pub fn write_bytes_atomic(
+    bytes: &[u8],
     target: &Path,
     protected_input: Option<&Path>,
+    allow_overwrite: bool,
 ) -> Result<()> {
-    if protected_input.is_some_and(|src| paths_alias(src, target)) {
+    if protected_input.is_some_and(|src| same_file_identity(src, target)) {
         return Err(JadawelError::SecurityLimit(
             "refusing to overwrite protected input workbook".to_string(),
         ));
     }
-    let bytes = write_xlsx(wb)?;
+    if !allow_overwrite && target.exists() {
+        return Err(JadawelError::SecurityLimit(
+            "destination file already exists (pass --force to overwrite)".to_string(),
+        ));
+    }
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     let stem = target
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("workbook.xlsx");
     let pid = std::process::id();
-    let mut temp = parent.join(format!(".{stem}.tmp.{pid}"));
-    let mut attempt = 0u32;
-    while temp.exists() && attempt < 64 {
-        attempt += 1;
-        temp = parent.join(format!(".{stem}.tmp.{pid}.{attempt}"));
+    let existing_perms = fs::metadata(target).ok().map(|m| m.permissions());
+    let mut created: Option<(PathBuf, fs::File)> = None;
+    for attempt in 0u32..64 {
+        let candidate = parent.join(format!(".{stem}.tmp.{pid}.{attempt}"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => {
+                created = Some((candidate, file));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
+        }
     }
-    fs::write(&temp, &bytes)?;
+    let Some((temp, mut file)) = created else {
+        return Err(JadawelError::SecurityLimit(
+            "failed to allocate unique temporary file".to_string(),
+        ));
+    };
+    if let Err(err) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&temp);
+        return Err(err.into());
+    }
+    if let Some(perms) = existing_perms {
+        let _ = file.set_permissions(perms);
+    }
+    drop(file);
     if let Err(err) = fs::rename(&temp, target) {
         let _ = fs::remove_file(&temp);
         return Err(err.into());
     }
+    #[cfg(unix)]
+    if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
     Ok(())
 }
 
-fn paths_alias(a: &Path, b: &Path) -> bool {
+/// Atomically save a [`Workbook`] as `.xlsx` to `target`, refusing to silently clobber
+/// `protected_input` when provided and refusing to overwrite an existing file unless
+/// `allow_overwrite` is `true`.
+pub fn save_xlsx_atomic(
+    wb: &Workbook,
+    target: &Path,
+    protected_input: Option<&Path>,
+    allow_overwrite: bool,
+) -> Result<()> {
+    let bytes = write_xlsx(wb)?;
+    write_bytes_atomic(&bytes, target, protected_input, allow_overwrite)
+}
+
+fn same_file_identity(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
-    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
-        return ca == cb;
+    if fs::canonicalize(a)
+        .ok()
+        .zip(fs::canonicalize(b).ok())
+        .is_some_and(|(ca, cb)| ca == cb)
+    {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fs::metadata(a)
+            .ok()
+            .zip(fs::metadata(b).ok())
+            .is_some_and(|(ma, mb)| ma.dev() == mb.dev() && ma.ino() == mb.ino())
+        {
+            return true;
+        }
     }
     false
 }
@@ -731,8 +959,9 @@ mod tests {
         );
         assert_eq!(sh.merged_cells.len(), 1);
 
-        // CSV export with formula injection neutralization + UTF-8 BOM.
-        s.set_cell_input(0, 5, 0, "=cmd|' /C calc'!A0").unwrap();
+        // CSV export with formula injection neutralization + UTF-8 BOM (preserving negative numbers).
+        s.set_cell_input(0, 5, 0, "+cmd|' /C calc'!A0").unwrap();
+        s.set_cell_input(0, 5, 1, "-42.5").unwrap();
         let csv_bytes = write_delimited(
             s.workbook(),
             0,
@@ -748,15 +977,38 @@ mod tests {
         let csv_str = std::str::from_utf8(&csv_bytes[3..]).unwrap();
         assert!(csv_str.contains("الميزانية") || csv_str.contains("البند & <ملاحظات>"));
         assert!(csv_str.contains("2000"));
+        assert!(csv_str.contains("'+cmd|' /C calc'!A0"));
+        assert!(csv_str.contains(",-42.5"));
+        assert!(!csv_str.contains("'-42.5"));
 
-        // Atomic save protects source input from silent clobber and round-trips cleanly.
+        // Column width 140px round-trips back to exact 140px without drift.
+        assert_eq!(sh.columns.get(&0).and_then(|c| c.width_px), Some(140.0));
+
+        // Truncated workbook refuses delimited export unless allow_partial is set.
+        let mut trunc_wb = s.workbook().clone();
+        trunc_wb.truncation_warnings.push("truncated".to_string());
+        assert!(write_delimited(&trunc_wb, 0, CsvExportOptions::default()).is_err());
+        assert!(write_delimited(
+            &trunc_wb,
+            0,
+            CsvExportOptions {
+                allow_partial: true,
+                ..Default::default()
+            }
+        )
+        .is_ok());
+
+        // Atomic save protects source input and existing files unless allow_overwrite is true.
         let dir = std::env::temp_dir().join(format!("jadawel-save-test-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let src = dir.join("orig.xlsx");
         let dst = dir.join("copy.xlsx");
-        save_xlsx_atomic(s.workbook(), &src, None).unwrap();
-        assert!(save_xlsx_atomic(s.workbook(), &src, Some(&src)).is_err());
-        save_xlsx_atomic(s.workbook(), &dst, Some(&src)).unwrap();
+        let _ = fs::remove_file(&src);
+        let _ = fs::remove_file(&dst);
+        save_xlsx_atomic(s.workbook(), &src, None, false).unwrap();
+        assert!(save_xlsx_atomic(s.workbook(), &src, None, false).is_err());
+        assert!(save_xlsx_atomic(s.workbook(), &src, Some(&src), true).is_err());
+        save_xlsx_atomic(s.workbook(), &dst, Some(&src), false).unwrap();
         let disk_wb = parse_bytes(
             &fs::read(&dst).unwrap(),
             Some("copy.xlsx"),
@@ -767,5 +1019,50 @@ mod tests {
         let _ = fs::remove_file(&src);
         let _ = fs::remove_file(&dst);
         let _ = fs::remove_dir(&dir);
+
+        // Cross-sheet formula shifting, range shrinking, sheet rename, and branching dirty state.
+        let mut cs = EditSession::new_blank(false);
+        cs.set_cell_input(0, 0, 0, "10").unwrap();
+        cs.set_cell_input(0, 1, 0, "20").unwrap();
+        cs.set_cell_input(0, 2, 0, "30").unwrap();
+        cs.set_cell_input(0, 3, 0, "=SUM(A1:A3)").unwrap();
+        let s2 = cs.add_sheet("Summary", false).unwrap();
+        cs.set_cell_input(s2, 0, 0, "=Sheet1!A2*2").unwrap();
+        cs.mark_saved();
+        assert!(!cs.is_dirty());
+        // Delete row 0 of Sheet1 -> SUM(A1:A3) shrinks to SUM(A1:A2) (50) and Summary!A1 shifts to Sheet1!A1*2 (40)!
+        cs.delete_rows(0, 0, 1).unwrap();
+        assert_eq!(
+            cs.workbook().sheets[0].get_cell(2, 0).unwrap().formula.as_deref(),
+            Some("SUM(A1:A2)")
+        );
+        assert_eq!(
+            cs.workbook().sheets[0].get_cell(2, 0).unwrap().value,
+            CellValue::Number(50.0)
+        );
+        assert_eq!(
+            cs.workbook().sheets[1].get_cell(0, 0).unwrap().formula.as_deref(),
+            Some("Sheet1!A1*2")
+        );
+        assert_eq!(
+            cs.workbook().sheets[1].get_cell(0, 0).unwrap().value,
+            CellValue::Number(40.0)
+        );
+        // Rename Sheet1 -> Data updates Summary!A1 formula.
+        cs.rename_sheet(0, "Data").unwrap();
+        assert_eq!(
+            cs.workbook().sheets[1].get_cell(0, 0).unwrap().formula.as_deref(),
+            Some("Data!A1*2")
+        );
+        // Branching dirty state: save -> undo -> different edit stays dirty.
+        cs.mark_saved();
+        assert!(cs.undo());
+        assert!(cs.is_dirty());
+        cs.set_cell_input(0, 5, 0, "00123").unwrap();
+        assert!(cs.is_dirty());
+        assert_eq!(
+            cs.workbook().sheets[0].get_cell(5, 0).unwrap().value,
+            CellValue::text("00123")
+        );
     }
 }
