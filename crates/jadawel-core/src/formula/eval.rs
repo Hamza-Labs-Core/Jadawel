@@ -371,6 +371,10 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
             }
 
             if !parsed_anchors.is_empty() {
+                let original_extents: Vec<(u32, u32)> =
+                    wb.sheets.iter().map(|s| (s.max_row, s.max_col)).collect();
+                let mut materialized_followers: HashSet<CellCoord> = HashSet::new();
+                let mut discarded_sheets: HashSet<usize> = HashSet::new();
                 let mut live_total_cells: usize = wb
                     .sheets
                     .iter()
@@ -417,10 +421,15 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
                                 let hit_limit = ctx.limit_hit;
                                 let keep_cached = hit_limit || ctx.unsupported;
                                 if let Some(sh) = wb.sheets.get_mut(s) {
-                                    if let Some(existing) = sh.get_cell_mut(r, c) {
-                                        if !keep_cached
-                                            || (existing.value.is_empty()
-                                                && !original_values.contains_key(&(s, r, c)))
+                                    if hit_limit && materialized_followers.remove(&(s, r, c)) {
+                                        sh.cells.remove(&(r, c));
+                                        live_total_cells = live_total_cells.saturating_sub(1);
+                                        discarded_sheets.insert(s);
+                                        ctx.limit_coords.insert((s, r, c));
+                                        unsupported_coords.insert((s, r, c));
+                                        any_array_changed = true;
+                                    } else if let Some(existing) = sh.get_cell_mut(r, c) {
+                                        if !keep_cached || !original_values.contains_key(&(s, r, c))
                                         {
                                             if hit_limit {
                                                 ctx.limit_coords.insert((s, r, c));
@@ -473,6 +482,7 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
                                                 ..Default::default()
                                             },
                                         );
+                                        materialized_followers.insert((s, r, c));
                                         live_total_cells = live_total_cells.saturating_add(1);
                                         any_array_changed = true;
                                     }
@@ -506,6 +516,7 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
                         let Some(expr) = parsed.get(&coord) else {
                             continue;
                         };
+                        let was_limited = ctx.limit_coords.contains(&coord);
                         ctx.unsupported = false;
                         ctx.limit_hit = false;
                         let val = ctx.eval_expr(wb, coord.0, coord.1, coord.2, expr);
@@ -519,17 +530,21 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
                             if hit_limit {
                                 ctx.limit_coords.insert(coord);
                                 unsupported_coords.insert(coord);
+                                if !was_limited {
+                                    any_ordinary_changed = true;
+                                }
                                 if let Some(orig) = original_values.get(&coord) {
                                     if cell.value != *orig {
                                         cell.value = orig.clone();
                                         any_ordinary_changed = true;
                                     }
-                                    continue;
-                                }
-                                if !cell.value.is_empty() {
                                     continue;
                                 }
                             } else if used_unsupported {
+                                if was_limited {
+                                    ctx.limit_coords.remove(&coord);
+                                    any_ordinary_changed = true;
+                                }
                                 if let Some(orig) = original_values.get(&coord) {
                                     unsupported_coords.insert(coord);
                                     if cell.value != *orig {
@@ -538,12 +553,11 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
                                     }
                                     continue;
                                 }
-                                if !cell.value.is_empty() {
-                                    unsupported_coords.insert(coord);
-                                    continue;
-                                }
                             } else {
-                                ctx.limit_coords.remove(&coord);
+                                if was_limited {
+                                    ctx.limit_coords.remove(&coord);
+                                    any_ordinary_changed = true;
+                                }
                                 unsupported_coords.remove(&coord);
                             }
                             if cell.value != val {
@@ -560,6 +574,22 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
                     if parsed_anchors.len() <= 1 && !any_ordinary_changed {
                         converged = true;
                         break;
+                    }
+                }
+                for s in discarded_sheets {
+                    if let (Some(sh), Some(&(orig_r, orig_c))) =
+                        (wb.sheets.get_mut(s), original_extents.get(s))
+                    {
+                        let mut max_r = orig_r;
+                        let mut max_c = orig_c;
+                        for &(ms, mr, mc) in &materialized_followers {
+                            if ms == s {
+                                max_r = max_r.max(mr);
+                                max_c = max_c.max(mc);
+                            }
+                        }
+                        sh.max_row = max_r;
+                        sh.max_col = max_c;
                     }
                 }
                 if !converged {

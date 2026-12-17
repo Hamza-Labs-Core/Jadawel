@@ -1255,6 +1255,19 @@ fn dependent_array_anchor_restores_original_cache_on_follower_limit() {
             ..Default::default()
         },
     );
+    let mut session = EditSession::from_workbook(wb.clone());
+    session.set_cell_input(0, 0, 4, "2").unwrap();
+    assert_eq!(
+        session.workbook().sheets[0]
+            .get_cell(0, 5)
+            .map(|c| &c.value),
+        Some(&CellValue::Number(1.)),
+        "dependent array anchor F1 must restore original cached 1 when B2 becomes limited"
+    );
+    assert!(
+        session.workbook().sheets[0].get_cell(1, 5).is_none(),
+        "originally absent array follower F2 must remain unmaterialized when B2 becomes limited"
+    );
     let w = editor(EditSession::from_workbook(wb));
     for _ in 0..4 {
         assert!(w.invoke_navigate(0, 1, false));
@@ -1267,5 +1280,12 @@ fn dependent_array_anchor_restores_original_cache_on_follower_limit() {
         w.get_display_value(),
         "1",
         "dependent array anchor F1 must restore original cached 1 when B2 becomes limited"
+    );
+    assert!(w.invoke_navigate(1, 0, false));
+    assert_eq!(w.get_address(), "F2");
+    assert_eq!(
+        w.get_display_value(),
+        "",
+        "originally absent array follower F2 must not retain provisional value 2"
     );
 }
