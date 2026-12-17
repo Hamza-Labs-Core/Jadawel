@@ -850,3 +850,69 @@ fn unparseable_array_with_empty_anchor_marks_recalc_incomplete() {
         "unparseable multi-cell array with empty anchor and cached follower must mark recalc incomplete"
     );
 }
+
+#[test]
+fn nested_iferror_range_limit_marks_recalc_incomplete() {
+    let mut wb = EditSession::new_blank(false).workbook().clone();
+    let sh = &mut wb.sheets[0];
+    sh.set_cell(
+        0,
+        0,
+        Cell {
+            value: CellValue::Number(1.),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        1,
+        0,
+        Cell {
+            value: CellValue::Number(0.),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        0,
+        1,
+        Cell {
+            value: CellValue::Number(1.),
+            formula: Some("A1:A2".into()),
+            array_range: Some(MergedRange::clamped(0, 1, 1, 1)),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        1,
+        1,
+        Cell {
+            value: CellValue::Number(0.),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        0,
+        2,
+        Cell {
+            value: CellValue::Number(0.),
+            formula: Some("IF(B2,IFERROR(SUMPRODUCT(D1:D200001),0),0)".into()),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        0,
+        3,
+        Cell {
+            value: CellValue::Number(7.),
+            ..Default::default()
+        },
+    );
+    let w = editor(EditSession::from_workbook(wb));
+    assert!(!w.get_recalc_incomplete());
+    assert!(w.invoke_navigate(1, 0, false));
+    assert_eq!(w.get_address(), "A2");
+    input(&w, "1");
+    assert!(
+        w.get_recalc_incomplete() && w.get_unsupported_formulas(),
+        "IFERROR swallowing a nested pass-2 range limit must still mark recalculation incomplete"
+    );
+}
