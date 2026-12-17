@@ -1728,4 +1728,185 @@ mod tests {
             "expected 2,000,000 XML node limit error, got: {err}"
         );
     }
+
+    #[test]
+    fn round6_regressions_insert_projection_populated_history_deadline_identifiers_and_chained_arrays() {
+        // 1. Small workbook (<= 16 MiB) with POPULATED undo history preserves workbook, revision,
+        //    AND populated undo stack on failed recalculation.
+        let mut small_wb = Workbook::new("small_atomic", crate::model::SourceFormat::Xlsx);
+        let mut sm0 = crate::model::Sheet::new("Main");
+        // 125 non-overlapping 64x64 (4096-cell) array anchors = 512,000 cells > 500,000,
+        // while the workbook itself holds only 125 cells (~20 KiB << 16 MiB history threshold).
+        for idx in 0..125u32 {
+            let r0 = idx * 64;
+            sm0.cells.insert(
+                (r0, 0),
+                crate::model::Cell {
+                    value: CellValue::Empty,
+                    formula: Some(std::sync::Arc::from("1")),
+                    array_range: Some(crate::model::MergedRange::clamped(r0, 0, r0 + 63, 63)),
+                    ..Default::default()
+                },
+            );
+        }
+        let sm1 = crate::model::Sheet::new("KeepMe");
+        small_wb.sheets.push(sm0);
+        small_wb.sheets.push(sm1);
+        let mut small_sess = EditSession::from_workbook(small_wb);
+        small_sess.set_sheet_rtl(1, true).unwrap();
+        assert!(small_sess.can_undo(), "small workbook must retain populated undo history");
+        let rev_before = small_sess.revision();
+        assert!(
+            small_sess.delete_sheet(1).is_err(),
+            "delete_sheet triggering array cell-budget overflow must fail"
+        );
+        assert_eq!(small_sess.workbook().sheets.len(), 2);
+        assert_eq!(small_sess.workbook().sheets[1].name, "KeepMe");
+        assert_eq!(small_sess.revision(), rev_before);
+        assert!(
+            small_sess.can_undo(),
+            "populated undo history must remain intact after failed recalculation"
+        );
+        assert!(small_sess.undo());
+        assert!(!small_sess.workbook().sheets[1].right_to_left);
+
+        // 2. Large (> 16 MiB) 500,000-cell workbook with fully populated B1:B2 array:
+        //    inserting a row inside B1:B2 expands it to B1:B3 (cell 500,001) and must fail atomically!
+        let mut ins_wb = Workbook::new("ins_atomic", crate::model::SourceFormat::Xlsx);
+        let mut ish = crate::model::Sheet::new("Main");
+        for r in 0..499_998u32 {
+            ish.cells.insert(
+                (r, 0),
+                crate::model::Cell {
+                    value: CellValue::Number(1.0),
+                    ..Default::default()
+                },
+            );
+        }
+        ish.cells.insert(
+            (0, 1),
+            crate::model::Cell {
+                value: CellValue::Number(2.0),
+                formula: Some(std::sync::Arc::from("A1:A2*2")),
+                array_range: Some(crate::model::MergedRange::clamped(0, 1, 1, 1)),
+                ..Default::default()
+            },
+        );
+        ish.cells.insert(
+            (1, 1),
+            crate::model::Cell {
+                value: CellValue::Number(2.0),
+                ..Default::default()
+            },
+        );
+        assert_eq!(ish.cells.len(), 500_000);
+        ins_wb.sheets.push(ish);
+        let mut ins_sess = EditSession::from_workbook(ins_wb);
+        let ins_rev = ins_sess.revision();
+        assert!(
+            ins_sess.insert_rows(0, 1, 1).is_err(),
+            "insert_rows expanding array past 500,000 cells must fail atomically"
+        );
+        assert_eq!(ins_sess.revision(), ins_rev);
+        assert_eq!(ins_sess.workbook().sheets[0].cells.len(), 500_000);
+        assert_eq!(
+            ins_sess.workbook().sheets[0].get_cell(0, 1).unwrap().array_range,
+            Some(crate::model::MergedRange::clamped(0, 1, 1, 1)),
+            "failed insert_rows must not mutate array_range or shift rows"
+        );
+
+        // 3. Array preflight catches Duration::ZERO deadline immediately even for a 2-cell array.
+        let mut zero_wb = Workbook::new("zero_dur", crate::model::SourceFormat::Xlsx);
+        let mut zsh = crate::model::Sheet::new("S1");
+        zsh.set_cell(
+            0,
+            0,
+            crate::model::Cell {
+                value: CellValue::Number(7.0),
+                formula: Some(std::sync::Arc::from("B1:B2*2")),
+                array_range: Some(crate::model::MergedRange::clamped(0, 0, 1, 0)),
+                ..Default::default()
+            },
+        );
+        zero_wb.sheets.push(zsh);
+        let zero_limits = crate::formula::EvalLimits {
+            max_duration: std::time::Duration::ZERO,
+            ..Default::default()
+        };
+        let zrep = crate::formula::recalculate_workbook(&mut zero_wb, &zero_limits).unwrap();
+        assert!(zrep.timed_out, "Duration::ZERO must time out preflight immediately");
+        assert_eq!(zero_wb.sheets[0].cells.len(), 1);
+        assert_eq!(zero_wb.sheets[0].get_cell(0, 0).unwrap().value, CellValue::Number(7.0));
+
+        // 4. Deleting sheet 0 invalidates unqualified defined-name refs while preserving qualified
+        //    surviving-sheet refs and lexer-valid dotted identifiers containing A1-like prefixes.
+        let mut dn_wb = Workbook::new("dn_del0", crate::model::SourceFormat::Xlsx);
+        dn_wb.sheets.push(crate::model::Sheet::new("First"));
+        dn_wb.sheets.push(crate::model::Sheet::new("Second"));
+        dn_wb.defined_names.insert("Unqual".into(), "$A$2".into());
+        dn_wb.defined_names.insert("QualSecond".into(), "Second!$B$3".into());
+        dn_wb.defined_names.insert("Alias".into(), "A1.Total+1".into());
+        let mut dn_sess = EditSession::from_workbook(dn_wb);
+        dn_sess.delete_sheet(0).unwrap();
+        assert_eq!(
+            dn_sess.workbook().defined_names.get("Unqual").map(String::as_str),
+            Some("#REF!")
+        );
+        assert_eq!(
+            dn_sess.workbook().defined_names.get("QualSecond").map(String::as_str),
+            Some("Second!$B$3")
+        );
+        assert_eq!(
+            dn_sess.workbook().defined_names.get("Alias").map(String::as_str),
+            Some("A1.Total+1"),
+            "dotted identifier A1.Total must not be corrupted into #REF!.Total"
+        );
+
+        // 5. Chained arrays (B1:B2 depends on C1:C2 which depends on A1:A2, and D2 = B2+1):
+        //    updating A2 from 5 -> 9 converges C2=18, B2=180, D2=181 regardless of column order!
+        let mut ch_wb = Workbook::new("chained_arr", crate::model::SourceFormat::Xlsx);
+        let mut csh = crate::model::Sheet::new("S1");
+        csh.set_cell(0, 0, crate::model::Cell { value: CellValue::Number(3.0), ..Default::default() });
+        csh.set_cell(1, 0, crate::model::Cell { value: CellValue::Number(5.0), ..Default::default() });
+        // B1:B2 = C1:C2*10 (placed at lower column index than C1:C2!)
+        csh.set_cell(
+            0,
+            1,
+            crate::model::Cell {
+                value: CellValue::Number(60.0),
+                formula: Some(std::sync::Arc::from("C1:C2*10")),
+                array_range: Some(crate::model::MergedRange::clamped(0, 1, 1, 1)),
+                ..Default::default()
+            },
+        );
+        csh.set_cell(1, 1, crate::model::Cell { value: CellValue::Number(100.0), ..Default::default() });
+        // C1:C2 = A1:A2*2
+        csh.set_cell(
+            0,
+            2,
+            crate::model::Cell {
+                value: CellValue::Number(6.0),
+                formula: Some(std::sync::Arc::from("A1:A2*2")),
+                array_range: Some(crate::model::MergedRange::clamped(0, 2, 1, 2)),
+                ..Default::default()
+            },
+        );
+        csh.set_cell(1, 2, crate::model::Cell { value: CellValue::Number(10.0), ..Default::default() });
+        // D2 = B2+1
+        csh.set_cell(
+            1,
+            3,
+            crate::model::Cell {
+                value: CellValue::Number(101.0),
+                formula: Some(std::sync::Arc::from("B2+1")),
+                ..Default::default()
+            },
+        );
+        ch_wb.sheets.push(csh);
+        let mut ch_sess = EditSession::from_workbook(ch_wb);
+        ch_sess.set_cell_input(0, 1, 0, "9").unwrap();
+        assert_eq!(ch_sess.workbook().sheets[0].get_cell(1, 2).unwrap().value, CellValue::Number(18.0));
+        assert_eq!(ch_sess.workbook().sheets[0].get_cell(1, 1).unwrap().value, CellValue::Number(180.0));
+        assert_eq!(ch_sess.workbook().sheets[0].get_cell(1, 3).unwrap().value, CellValue::Number(181.0));
+    }
 }

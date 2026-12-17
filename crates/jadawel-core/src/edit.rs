@@ -605,13 +605,19 @@ impl EditSession {
                 "inserting rows would exceed Excel row limit".to_string(),
             ));
         }
-        self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
-            let target_sheet_name = wb.sheets[sheet_idx].name.clone();
-            {
-                let sheet = &mut wb.sheets[sheet_idx];
-                let old_cells = std::mem::take(&mut sheet.cells);
-                let mut new_max_row = 0u32;
-                for ((r, c), mut cell) in old_cells {
+        self.run_recalc_transaction(
+            ArrayBudgetProjection::InsertRows {
+                sheet: sheet_idx,
+                at: at_row,
+                count,
+            },
+            |wb| {
+                let target_sheet_name = wb.sheets[sheet_idx].name.clone();
+                {
+                    let sheet = &mut wb.sheets[sheet_idx];
+                    let old_cells = std::mem::take(&mut sheet.cells);
+                    let mut new_max_row = 0u32;
+                    for ((r, c), mut cell) in old_cells {
                     let nr = if r >= at_row { r + count } else { r };
                     if let Some(ref mut ar) = cell.array_range {
                         if ar.start_row >= at_row {
@@ -737,13 +743,19 @@ impl EditSession {
                 "inserting columns would exceed Excel column limit".to_string(),
             ));
         }
-        self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
-            let target_sheet_name = wb.sheets[sheet_idx].name.clone();
-            {
-                let sheet = &mut wb.sheets[sheet_idx];
-                let old_cells = std::mem::take(&mut sheet.cells);
-                let mut new_max_col = 0u32;
-                for ((r, c), mut cell) in old_cells {
+        self.run_recalc_transaction(
+            ArrayBudgetProjection::InsertCols {
+                sheet: sheet_idx,
+                at: at_col,
+                count,
+            },
+            |wb| {
+                let target_sheet_name = wb.sheets[sheet_idx].name.clone();
+                {
+                    let sheet = &mut wb.sheets[sheet_idx];
+                    let old_cells = std::mem::take(&mut sheet.cells);
+                    let mut new_max_col = 0u32;
+                    for ((r, c), mut cell) in old_cells {
                     let nc = if c >= at_col { c + count } else { c };
                     if let Some(ref mut ar) = cell.array_range {
                         if ar.start_col >= at_col {
@@ -1069,6 +1081,16 @@ enum ArrayBudgetProjection {
         c_lo: u32,
         c_hi: u32,
     },
+    InsertRows {
+        sheet: usize,
+        at: u32,
+        count: u32,
+    },
+    InsertCols {
+        sheet: usize,
+        at: u32,
+        count: u32,
+    },
     DeleteRows {
         sheet: usize,
         at: u32,
@@ -1090,6 +1112,11 @@ fn preflight_projected_array_budget(
     proj: ArrayBudgetProjection,
 ) -> Result<()> {
     let start = Instant::now();
+    if start.elapsed() >= limits.max_duration {
+        return Err(JadawelError::SecurityLimit(
+            "projected array preflight exceeded evaluation deadline".to_string(),
+        ));
+    }
     let mut existing_total = 0usize;
     for (s_idx, sheet) in wb.sheets.iter().enumerate() {
         match proj {
@@ -1169,6 +1196,12 @@ fn preflight_projected_array_budget(
             let Some(orig_ar) = cell.array_range else {
                 continue;
             };
+            steps = steps.saturating_add(1);
+            if steps > limits.max_steps || start.elapsed() >= limits.max_duration {
+                return Err(JadawelError::SecurityLimit(
+                    "projected array preflight exceeded evaluation budget".to_string(),
+                ));
+            }
             let (anchor_r, anchor_c, range) = match proj {
                 ArrayBudgetProjection::SetCell {
                     sheet: ss,
@@ -1183,6 +1216,36 @@ fn preflight_projected_array_budget(
                     c_lo,
                     c_hi,
                 } if s_idx == cs && r >= r_lo && r <= r_hi && c >= c_lo && c <= c_hi => continue,
+                ArrayBudgetProjection::InsertRows {
+                    sheet: is,
+                    at,
+                    count,
+                } if s_idx == is => {
+                    let mut shifted = orig_ar;
+                    if shifted.start_row >= at {
+                        shifted.start_row = shifted.start_row.saturating_add(count);
+                    }
+                    if shifted.end_row >= at {
+                        shifted.end_row = shifted.end_row.saturating_add(count);
+                    }
+                    let nr = if r >= at { r.saturating_add(count) } else { r };
+                    (nr, c, shifted)
+                }
+                ArrayBudgetProjection::InsertCols {
+                    sheet: is,
+                    at,
+                    count,
+                } if s_idx == is => {
+                    let mut shifted = orig_ar;
+                    if shifted.start_col >= at {
+                        shifted.start_col = shifted.start_col.saturating_add(count);
+                    }
+                    if shifted.end_col >= at {
+                        shifted.end_col = shifted.end_col.saturating_add(count);
+                    }
+                    let nc = if c >= at { c.saturating_add(count) } else { c };
+                    (r, nc, shifted)
+                }
                 ArrayBudgetProjection::DeleteRows {
                     sheet: ds,
                     at,
@@ -1233,7 +1296,9 @@ fn preflight_projected_array_budget(
                     if steps > limits.max_steps
                         || (steps & 0xFF == 0 && start.elapsed() >= limits.max_duration)
                     {
-                        return Ok(());
+                        return Err(JadawelError::SecurityLimit(
+                            "projected array preflight exceeded evaluation budget".to_string(),
+                        ));
                     }
                     if fr == anchor_r && fc == anchor_c {
                         continue;
@@ -1261,6 +1326,32 @@ fn preflight_projected_array_budget(
                             && fc <= c_hi =>
                         {
                             sheet.get_cell(fr, fc).is_none_or(|cell| cell.style_id == 0)
+                        }
+                        ArrayBudgetProjection::InsertRows {
+                            sheet: is,
+                            at,
+                            count,
+                        } if s_idx == is => {
+                            let ins_end = at.saturating_add(count);
+                            if fr >= at && fr < ins_end {
+                                true
+                            } else {
+                                let orig_r = if fr >= ins_end { fr - count } else { fr };
+                                sheet.get_cell(orig_r, fc).is_none()
+                            }
+                        }
+                        ArrayBudgetProjection::InsertCols {
+                            sheet: is,
+                            at,
+                            count,
+                        } if s_idx == is => {
+                            let ins_end = at.saturating_add(count);
+                            if fc >= at && fc < ins_end {
+                                true
+                            } else {
+                                let orig_c = if fc >= ins_end { fc - count } else { fc };
+                                sheet.get_cell(fr, orig_c).is_none()
+                            }
                         }
                         ArrayBudgetProjection::DeleteRows {
                             sheet: ds,
@@ -1295,6 +1386,11 @@ fn preflight_projected_array_budget(
                 }
             }
         }
+    }
+    if start.elapsed() >= limits.max_duration {
+        return Err(JadawelError::SecurityLimit(
+            "projected array preflight exceeded evaluation deadline".to_string(),
+        ));
     }
     Ok(())
 }
@@ -1657,11 +1753,10 @@ fn replace_sheet_refs_in_formula(formula: &str, old_name: &str, new_name: Option
             out.push_str(&formula[start..i]);
             continue;
         }
-        let prev_ok = i == 0
-            || !(bytes[i - 1].is_ascii_alphanumeric()
-                || bytes[i - 1] == b'_'
-                || bytes[i - 1] == b'!'
-                || bytes[i - 1] == b'.');
+        let prev_ok = match formula[..i].chars().next_back() {
+            None => true,
+            Some(prev) => !(prev.is_alphanumeric() || matches!(prev, '_' | '!' | '.' | '$')),
+        };
         if prev_ok {
             if let Some((prefix_len, ref_sheet)) = parse_sheet_prefix(&formula[i..]) {
                 if ref_sheet.to_lowercase() == old_name.to_lowercase() {
@@ -1741,8 +1836,12 @@ fn parse_single_a1(slice: &str) -> Option<(usize, ParsedA1)> {
     if i == row_start {
         return None;
     }
-    if let Some(&next) = bytes.get(i) {
-        if next == b'(' || next.is_ascii_alphanumeric() || next == b'_' || next == b'!' {
+    if let Some(next) = slice[i..].chars().next() {
+        if next == '('
+            || next == '!'
+            || next.is_alphanumeric()
+            || matches!(next, '_' | '.' | '$')
+        {
             return None;
         }
     }
@@ -1901,11 +2000,10 @@ fn shift_formula_refs_scoped(
             continue;
         }
 
-        let prev_ok = i == 0
-            || !(bytes[i - 1].is_ascii_alphanumeric()
-                || bytes[i - 1] == b'_'
-                || bytes[i - 1] == b'!'
-                || bytes[i - 1] == b'.');
+        let prev_ok = match formula[..i].chars().next_back() {
+            None => true,
+            Some(prev) => !(prev.is_alphanumeric() || matches!(prev, '_' | '!' | '.' | '$')),
+        };
         if prev_ok {
             // Check sheet-qualified ref/range first (`Sheet2!A1:B3` or `'My Sheet'!A1`).
             if let Some((prefix_len, qual_sheet)) = parse_sheet_prefix(&formula[i..]) {
