@@ -653,8 +653,10 @@ fn array_activated_unsupported_and_oversized_arrays_flag_stale_exports() {
     );
     assert!(!target.exists());
     let _ = std::fs::remove_dir_all(&dir);
+}
 
-    // 2. Oversized array (> 4096 cells) skipped during recalc must also mark workbook stale.
+#[test]
+fn oversized_array_skipped_during_recalc_flags_stale_exports() {
     let mut big_wb = EditSession::new_blank(false).workbook().clone();
     big_wb.sheets[0].set_cell(
         0,
@@ -674,10 +676,10 @@ fn array_activated_unsupported_and_oversized_arrays_flag_stale_exports() {
             ..Default::default()
         },
     );
-    let w2 = editor(EditSession::from_workbook(big_wb));
-    input(&w2, "2");
+    let w = editor(EditSession::from_workbook(big_wb));
+    input(&w, "2");
     assert!(
-        w2.get_recalc_incomplete() && w2.get_unsupported_formulas(),
+        w.get_recalc_incomplete() && w.get_unsupported_formulas(),
         "skipped >4096-cell array must mark recalculation incomplete"
     );
 }
@@ -691,11 +693,13 @@ fn hidden_merged_anchor_click_preserves_merge_identity() {
     s.set_col_width(0, 1, 0.).unwrap();
     s.set_col_width(0, 2, 0.).unwrap();
 
+    let layout = jadawel_core::GridLayout::for_editor(&s.workbook().sheets[0]);
+    let x_in_a1 = layout.header_col_width() + 10.;
+    let x_in_d1 = layout.header_col_width() + layout.col_offset(3) as f32 + 10.;
+    let y_in_row1 = layout.header_row_height() + 10.;
+
     let w = editor(s);
     assert_eq!(w.get_address(), "A1");
-    // Column A ends around header(46) + col_width(64) = 110; visible D1 starts right after it.
-    let x_in_d1 = 46. + 64. + 20.;
-    let y_in_row1 = 24. + 10.;
     assert!(w.invoke_pick(x_in_d1, y_in_row1, false));
     assert_eq!(
         w.get_address(),
@@ -705,7 +709,7 @@ fn hidden_merged_anchor_click_preserves_merge_identity() {
     input(&w, "updated-merge");
     assert_eq!(w.get_display_value(), "updated-merge");
     // Move left to A1 and confirm A1 was untouched.
-    assert!(w.invoke_pick(46. + 20., y_in_row1, false));
+    assert!(w.invoke_pick(x_in_a1, y_in_row1, false));
     assert_eq!(w.get_address(), "A1");
     assert_eq!(w.get_display_value(), "keep");
 }
