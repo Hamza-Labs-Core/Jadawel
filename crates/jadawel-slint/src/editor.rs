@@ -40,11 +40,13 @@ const ALIGN: [HorizontalAlign; 4] = [
 /// Connect a standalone editor to its journal. The original input path stays
 /// protected for the entire session, including after saving a copy.
 pub fn bind_editor(win: &Window, session: EditSession, source: Option<PathBuf>) -> Result<()> {
-    let sheet = session
-        .workbook()
-        .sheets
-        .first()
-        .ok_or_else(|| invalid("workbook has no sheets"))?;
+    let sheet = session.workbook().sheets.first().ok_or_else(|| {
+        invalid(if win.get_ui_rtl() {
+            "لا توجد أوراق في المصنف."
+        } else {
+            "workbook has no sheets"
+        })
+    })?;
     let mut state = Editor {
         layout: GridLayout::for_editor(sheet),
         session,
@@ -53,7 +55,7 @@ pub fn bind_editor(win: &Window, session: EditSession, source: Option<PathBuf>) 
         viewport: Viewport::default(),
         renderer: Renderer::new(),
     };
-    win.set_read_only(state.session.ensure_editable().is_err());
+    state.normalize_selection();
     win.set_workbook_title(state.session.workbook().title.as_str().into());
     win.set_save_path(state.suggested_path("edited").into());
     win.set_export_path(state.suggested_path("export").into());
@@ -102,9 +104,10 @@ pub fn bind_editor(win: &Window, session: EditSession, source: Option<PathBuf>) 
         e.finish(&w, result)
     });
     let weak = win.as_weak();
+    let model = editor.clone();
     win.on_redraw(move |dx, dy| {
         if let Some(w) = weak.upgrade() {
-            let mut e = editor.borrow_mut();
+            let mut e = model.borrow_mut();
             let z = f64::from(e.viewport.zoom);
             e.viewport.scroll_x -= f64::from(dx) / z;
             e.viewport.scroll_y -= f64::from(dy) / z;
@@ -112,6 +115,10 @@ pub fn bind_editor(win: &Window, session: EditSession, source: Option<PathBuf>) 
         }
     });
     let weak = win.as_weak();
+    win.on_xlsx_omissions(move |arabic| {
+        let e = editor.borrow();
+        xlsx_omissions(&e.session.workbook().sheets, arabic).into()
+    });
     win.on_change_extension(move |ext| {
         if let Some(w) = weak.upgrade() {
             let name = w.get_parameter();
@@ -148,6 +155,115 @@ fn invalid(message: &str) -> JadawelError {
     JadawelError::MalformedContent(message.into())
 }
 
+fn xlsx_omissions(sheets: &[Sheet], arabic: bool) -> String {
+    let mut features = Vec::new();
+    if sheets
+        .iter()
+        .any(|s| s.cells.values().any(|c| c.hyperlink.is_some()))
+    {
+        features.push(if arabic {
+            "الارتباطات التشعبية"
+        } else {
+            "hyperlinks"
+        });
+    }
+    if sheets.iter().any(|s| !s.charts.is_empty()) {
+        features.push(if arabic { "المخططات" } else { "charts" });
+    }
+    if sheets.iter().any(|s| !s.images.is_empty()) {
+        features.push(if arabic {
+            "العناصر النائبة للصور"
+        } else {
+            "image placeholders"
+        });
+    }
+    if features.is_empty() {
+        String::new()
+    } else if arabic {
+        format!("ستُحذف من نسخة XLSX {}", features.join("، "))
+    } else {
+        format!("The XLSX copy will omit {}.", features.join(", "))
+    }
+}
+
+fn editor_error(err: &JadawelError, arabic: bool) -> String {
+    use JadawelError::*;
+    if let SecurityLimit(reason) = err {
+        if reason.starts_with("destination file already exists")
+            || reason.starts_with("refusing to overwrite protected input")
+        {
+            return if arabic {
+                "الملف موجود بالفعل. اختر اسمًا جديدًا."
+            } else {
+                "This file already exists. Choose a new name."
+            }
+            .into();
+        }
+    }
+    if !arabic {
+        return match err {
+            MalformedContent(reason) => reason.clone(),
+            _ => err.to_string(),
+        };
+    }
+    match err {
+        MalformedContent(reason) => match reason.as_str() {
+            "Expected .xlsx, .csv or .tsv" => "اختر امتداد ‎.xlsx أو ‎.csv أو ‎.tsv للتصدير.",
+            "Save requires .xlsx" => "يتطلب الحفظ امتداد ‎.xlsx.",
+            "Confirm use of potentially stale formula results" => {
+                "أكّد استخدام نتائج الصيغ التي قد تكون قديمة."
+            }
+            "Select a range to merge" => "حدّد خليتين أو أكثر للدمج.",
+            "merged range overlaps an existing merge" => {
+                "يتداخل النطاق مع خلايا مدمجة. ألغِ الدمج أولًا."
+            }
+            r if r.contains("part of an array formula") => {
+                "لا يمكن تغيير جزء من صيغة صفيف. حدّد الصفيف بأكمله."
+            }
+            "cannot delete the only remaining sheet" => "لا يمكن حذف الورقة الوحيدة المتبقية.",
+            "Invalid sheet" | "sheet index out of bounds" => "الورقة المحددة غير موجودة.",
+            "No visible cells" => "لا توجد خلايا ظاهرة في هذه الورقة.",
+            "cell coordinates exceed Excel grid bounds" => "تتجاوز الخلية حدود الورقة.",
+            "Invalid alignment" => "المحاذاة المحددة غير صالحة.",
+            "Invalid number format" => "تنسيق الأرقام غير صالح.",
+            "Invalid swatch" => "اللون المحدد غير صالح.",
+            "Nothing to undo" => "لا يوجد إجراء للتراجع عنه.",
+            "Nothing to redo" => "لا يوجد إجراء لإعادته.",
+            r if r.starts_with("Undo unavailable") => {
+                "التراجع غير متاح. حدّ السجل ١٦ ميبيبايت و١٢٨ خطوة."
+            }
+            r if r.starts_with("sheet name") || r.contains("worksheet name") => {
+                "اختر اسمًا فريدًا وصالحًا للورقة من ١ إلى ٣١ حرفًا."
+            }
+            _ => "تعذّر إكمال العملية. تحقّق من بيانات المصنف.",
+        },
+        SecurityLimit(reason) => match reason.as_str() {
+            r if r.contains("truncated") => "لا يمكن تعديل مصنف لم يُحمّل بالكامل أو حفظه.",
+            r if r.contains("cell text") => "يتجاوز نص الخلية الحد الأقصى لعدد الأحرف.",
+            r if r.contains("styled range") => "نطاق التنسيق كبير جدًا. حدّد عددًا أقل من الخلايا.",
+            r if r.contains("sheet limit") => "بلغ المصنف الحد الأقصى لعدد الأوراق.",
+            r if r.contains("row limit") => "سيؤدي الإدراج إلى تجاوز الحد الأقصى للصفوف.",
+            r if r.contains("column limit") => "سيؤدي الإدراج إلى تجاوز الحد الأقصى للأعمدة.",
+            r if r.contains("preflight") => "تجاوز فحص صيغ الصفيف حدود الحساب المسموح بها.",
+            r if r.contains("cell budget") => "تجاوز المصنف الحد الأقصى لعدد الخلايا.",
+            r if r.starts_with("delimited export") || r.starts_with("serialized") => {
+                "يتجاوز حجم الملف حدود التصدير المسموح بها."
+            }
+            r if r.contains("number format") => "بلغ المصنف الحد الأقصى لتنسيقات الأرقام.",
+            r if r.contains("temporary file") => {
+                "تعذّر إنشاء ملف مؤقت. تحقّق من المجلد وصلاحيات الكتابة."
+            }
+            _ => "تجاوزت العملية حدود الأمان المسموح بها.",
+        },
+        Io(_) => "تعذّر الوصول إلى الملف. تحقّق من المسار وصلاحيات الكتابة.",
+        UnsupportedFormat => "تنسيق الملف غير مدعوم.",
+        MalformedArchive(_) | MalformedXml { .. } => "تعذّرت معالجة بنية ملف المصنف.",
+        FormulaParse(_) => "تعذّر تحليل الصيغة.",
+        FormulaEval(_) => "تعذّر حساب نتيجة الصيغة.",
+    }
+    .into()
+}
+
 struct Editor {
     session: EditSession,
     source: Option<PathBuf>,
@@ -175,6 +291,15 @@ impl Editor {
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
+        // Only the second, explicit confirmation in this file dialog authorizes
+        // writing cached results. Direct action calls must pass the same guard.
+        if self.session.recalc_report().incomplete() {
+            let dialog = if export { "export" } else { "save" };
+            if !w.get_confirming_stale() || w.get_dialog() != dialog {
+                return Err(invalid("Confirm use of potentially stale formula results"));
+            }
+            w.set_confirming_stale(false);
+        }
         let source = self.source.as_deref();
         let book = self.session.workbook();
         match ext.as_str() {
@@ -242,13 +367,12 @@ impl Editor {
         let draft = w.get_draft();
         if draft != w.get_original() {
             let s = self.selection();
-            let report = self.session.set_cell_input(
-                self.sheet,
-                s.focus_row,
-                s.focus_col,
-                draft.as_str(),
-            )?;
-            w.set_recalc_incomplete(report.timed_out);
+            if self.viewport.selection.is_none() {
+                return Err(invalid("No visible cells"));
+            }
+            self.session
+                .set_cell_input(self.sheet, s.focus_row, s.focus_col, draft.as_str())?;
+            w.set_confirming_stale(false);
             // An action after a successful commit may itself fail. Never apply
             // the same edit twice on retry.
             w.set_original(draft);
@@ -258,30 +382,8 @@ impl Editor {
 
     fn finish(&mut self, w: &Window, result: Result<()>) -> bool {
         if let Err(err) = result {
-            // The CLI's overwrite suggestion is unavailable in the editor.
-            let message = match &err {
-                JadawelError::SecurityLimit(reason)
-                    if reason.starts_with("destination file already exists")
-                        || reason.starts_with("refusing to overwrite protected input") =>
-                {
-                    if w.get_ui_rtl() {
-                        "الملف موجود بالفعل. اختر اسمًا جديدًا."
-                    } else {
-                        "This file already exists. Choose a new name."
-                    }
-                    .to_owned()
-                }
-                JadawelError::MalformedContent(reason)
-                    if reason.starts_with("sheet name") && w.get_ui_rtl() =>
-                {
-                    "اختر اسمًا فريدًا وصالحًا للورقة من ١ إلى ٣١ حرفًا.".to_owned()
-                }
-                _ => err.to_string(),
-            };
-            w.set_message(message.into());
-            w.set_dirty(self.session.is_dirty());
-            w.set_can_undo(self.session.can_undo());
-            w.set_can_redo(self.session.can_redo());
+            w.set_message(editor_error(&err, w.get_ui_rtl()).into());
+            self.sync_revision(w);
             self.paint(w);
             return false;
         }
@@ -293,10 +395,30 @@ impl Editor {
 
     fn execute(&mut self, w: &Window, action: Action, arg: i32) -> Result<()> {
         use Action::*;
-        if action == Cancel {
+        if action == Cancel
+            || (action == Undo && (w.get_inline_edit() || w.get_draft() != w.get_original()))
+        {
             return Ok(());
         }
         self.commit(w)?;
+        if self.viewport.selection.is_none()
+            && !matches!(
+                action,
+                Commit
+                    | Save
+                    | Export
+                    | Zoom
+                    | Undo
+                    | Redo
+                    | Direction
+                    | Rename
+                    | DeleteSheet
+                    | AddSheet
+                    | SelectSheet
+            )
+        {
+            return Err(invalid("No visible cells"));
+        }
         let sheet = self.sheet;
         let (r, c, r2, c2) = self.selection().normalized();
         let rtl = self.current().right_to_left;
@@ -305,25 +427,33 @@ impl Editor {
             Save | Export => return self.save(w, action == Export),
             Zoom => self.viewport.zoom = (arg as f32 / 100.).clamp(0.5, 2.),
             Undo => {
-                self.session.undo();
+                if !self.session.undo() {
+                    return Err(invalid(if self.session.revision() == 0 {
+                        "Nothing to undo"
+                    } else {
+                        "Undo unavailable. History is limited to 16 MiB and 128 steps."
+                    }));
+                }
             }
             Redo => {
-                self.session.redo();
+                if !self.session.redo() {
+                    return Err(invalid("Nothing to redo"));
+                }
             }
             Clear => {
-                w.set_recalc_incomplete(self.session.clear_range(sheet, r, c, r2, c2)?.timed_out);
+                self.session.clear_range(sheet, r, c, r2, c2)?;
             }
             InsertRow => {
-                w.set_recalc_incomplete(self.session.insert_rows(sheet, r, 1)?.timed_out);
+                self.session.insert_rows(sheet, r, 1)?;
             }
             DeleteRow => {
-                w.set_recalc_incomplete(self.session.delete_rows(sheet, r, 1)?.timed_out);
+                self.session.delete_rows(sheet, r, 1)?;
             }
             InsertCol => {
-                w.set_recalc_incomplete(self.session.insert_cols(sheet, c, 1)?.timed_out);
+                self.session.insert_cols(sheet, c, 1)?;
             }
             DeleteCol => {
-                w.set_recalc_incomplete(self.session.delete_cols(sheet, c, 1)?.timed_out);
+                self.session.delete_cols(sheet, c, 1)?;
             }
             Merge => {
                 if (r, c) == (r2, c2) {
@@ -351,7 +481,6 @@ impl Editor {
                 .rename_sheet(sheet, w.get_parameter().as_str())?,
             DeleteSheet => {
                 self.session.delete_sheet(sheet)?;
-                self.select(0, 0, false);
             }
             AddSheet => {
                 let mut n = self.session.workbook().sheets.len() + 1;
@@ -411,8 +540,8 @@ impl Editor {
             }
         }
         self.sheet = self.sheet.min(self.session.workbook().sheets.len() - 1);
-        if self.sheet != sheet {
-            self.select(0, 0, false);
+        if self.sheet != sheet || action == DeleteSheet {
+            self.viewport.selection = Some(SelectionRange::single(0, 0));
             self.viewport.scroll_x = 0.;
             self.viewport.scroll_y = 0.;
         }
@@ -432,6 +561,7 @@ impl Editor {
                 | DeleteSheet
         ) {
             self.layout = GridLayout::for_editor(self.current());
+            self.normalize_selection();
         }
         self.reveal();
         Ok(())
@@ -440,6 +570,53 @@ impl Editor {
     fn frozen(&self) -> bool {
         let f = &self.current().freeze_panes;
         f.frozen_rows != 0 || f.frozen_cols != 0
+    }
+
+    fn normalize_selection(&mut self) {
+        // The two sides of a zero-width run map to its nearest visible
+        // neighbours, even for an ODS range hiding hundreds of thousands of rows.
+        fn nearest(
+            index: u32,
+            offset: f64,
+            at: impl Fn(f64) -> u32,
+            hidden: impl Fn(u32) -> bool,
+        ) -> Option<u32> {
+            if !hidden(index) {
+                return Some(index);
+            }
+            [at(offset + 0.5), at(offset - 0.5)]
+                .into_iter()
+                .filter(|&i| !hidden(i))
+                .min_by_key(|&i| i.abs_diff(index))
+        }
+        let sheet = self.current();
+        let l = &self.layout;
+        let row = |r| {
+            nearest(
+                r,
+                l.row_offset(r),
+                |y| l.row_at_y(y),
+                |i| sheet.is_row_hidden(i),
+            )
+        };
+        let col = |c| {
+            nearest(
+                c,
+                l.col_offset(c),
+                |x| l.col_at_x(x),
+                |i| sheet.is_col_hidden(i),
+            )
+        };
+        let s = self.selection();
+        self.viewport.selection =
+            row(s.focus_row)
+                .zip(col(s.focus_col))
+                .map(|(r, c)| SelectionRange {
+                    anchor_row: row(s.anchor_row).unwrap_or(r),
+                    anchor_col: col(s.anchor_col).unwrap_or(c),
+                    focus_row: r,
+                    focus_col: c,
+                });
     }
 
     fn select(&mut self, row: u32, col: u32, extend: bool) {
@@ -452,6 +629,7 @@ impl Editor {
         } else {
             SelectionRange::single(row, col)
         });
+        self.normalize_selection();
         self.reveal();
     }
 
@@ -524,12 +702,24 @@ impl Editor {
         );
     }
 
-    fn sync(&mut self, w: &Window) {
-        let sheet = self.current();
-        let book = self.session.workbook();
+    fn sync_revision(&self, w: &Window) {
+        let report = self.session.recalc_report();
+        w.set_recalc_incomplete(report.incomplete());
+        w.set_unsupported_formulas(report.unsupported_cells != 0);
+        w.set_history_limited(self.session.revision() != 0 && !self.session.can_undo());
         w.set_dirty(self.session.is_dirty());
         w.set_can_undo(self.session.can_undo());
         w.set_can_redo(self.session.can_redo());
+    }
+
+    fn sync(&mut self, w: &Window) {
+        let sheet = self.current();
+        let book = self.session.workbook();
+        self.sync_revision(w);
+        w.set_no_visible_cells(self.viewport.selection.is_none());
+        w.set_read_only(
+            self.viewport.selection.is_none() || self.session.ensure_editable().is_err(),
+        );
         w.set_sheet_rtl(sheet.right_to_left);
         w.set_frozen(self.frozen());
         w.set_active_sheet(self.sheet as i32);
@@ -553,15 +743,21 @@ impl Editor {
         let s = self.selection();
         let (r, c) = (s.focus_row, s.focus_col);
         w.set_merged(self.layout.merged_range_at(r, c).is_some());
-        w.set_address(format_cell_ref(r, c).into());
+        w.set_address(if self.viewport.selection.is_some() {
+            format_cell_ref(r, c).into()
+        } else {
+            "".into()
+        });
         let (r1, c1, r2, c2) = s.normalized();
         w.set_count(
             (u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1))
                 .to_string()
                 .into(),
         );
-        let raw = sheet
-            .get_cell(r, c)
+        let raw = self
+            .viewport
+            .selection
+            .and_then(|_| sheet.get_cell(r, c))
             .map(|cell| {
                 if let Some(formula) = &cell.formula {
                     format!("={formula}")
@@ -574,7 +770,11 @@ impl Editor {
             .unwrap_or_default();
         w.set_draft(raw.as_str().into());
         w.set_original(raw.into());
-        w.set_display_value(sheet.formatted_cell_text(r, c, book).into());
+        w.set_display_value(if self.viewport.selection.is_some() {
+            sheet.formatted_cell_text(r, c, book).into()
+        } else {
+            "".into()
+        });
         w.set_zoom((self.viewport.zoom * 100.).round() as i32);
         let style = self.style();
         w.set_bold(style.font.bold);

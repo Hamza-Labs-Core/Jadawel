@@ -105,6 +105,23 @@ component Tool inherits Rectangle {
     }
 }
 
+component DialogButton inherits Tool {
+    forward-focus: scope;
+    out property <bool> has-focus: scope.has-focus;
+    border-width: scope.has-focus ? 2px : root.ghost ? 1px : 0px;
+    border-color: scope.has-focus ? Maktab.blue : Maktab.line;
+    scope := FocusScope {
+        focus-on-click: false;
+        key-pressed(ev) => {
+            if (ev.text == Key.Return || ev.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+}
+
 component Caption inherits Rectangle {
     in property <string> ar;
     in property <string> en;
@@ -163,6 +180,16 @@ export component JadawelEditor inherits Window {
     in property <bool> read-only;
     in property <bool> frame-truncated;
     in property <bool> recalc-incomplete;
+    in property <bool> unsupported-formulas;
+    in property <bool> history-limited;
+    in property <bool> no-visible-cells;
+    in-out property <bool> confirming-stale;
+    out property <string> omissions;
+    private property <bool> file-dialog: root.dialog == "save" || root.dialog == "export";
+    private property <bool> buttons-only: root.dialog == "discard" || root.dialog == "delete" || root.confirming-stale;
+    out property <string> recalc-warning: !root.recalc-incomplete ? ""
+        : root.unsupported-formulas ? (root.ui-rtl ? "صيغ غير مدعومة · قد تكون النتائج المحفوظة قديمة" : "Unsupported formulas · cached results may be stale")
+        : (root.ui-rtl ? "لم تكتمل إعادة الحساب · قد تكون بعض النتائج قديمة" : "Recalculation incomplete · some results may be stale");
     in property <bool> can-undo;
     in property <bool> can-redo;
     in property <bool> sheet-rtl;
@@ -203,10 +230,13 @@ export component JadawelEditor inherits Window {
         ? ["عام", "رقم", "ريال سعودي", "دولار أمريكي", "نسبة مئوية", "تاريخ هجري", "تاريخ ميلادي", "مخصص"]
         : ["General", "Number", "Currency · SAR", "Currency · USD", "Percent", "Hijri date", "Gregorian date", "Custom"];
     private property <string> warning: root.message != "" ? root.message
+        : root.no-visible-cells ? (root.ui-rtl ? "لا توجد خلايا ظاهرة في هذه الورقة." : "No visible cells on this sheet")
         : root.read-only ? (root.ui-rtl ? "للقراءة فقط · تجاوز المصنف حدود التحميل" : "Read only · workbook truncated or over budget")
-        : root.frame-truncated ? (root.ui-rtl ? "عرض جزئي · كبّر الورقة" : "Incomplete grid · zoom in")
-        : root.recalc-incomplete ? (root.ui-rtl ? "لم تكتمل إعادة الحساب · قد تكون بعض النتائج قديمة" : "Recalculation incomplete · some results may be stale") : "";
+        : root.recalc-incomplete ? root.recalc-warning
+        : root.history-limited ? (root.ui-rtl ? "التراجع غير متاح · حدّ السجل ١٦ ميبيبايت و١٢٨ خطوة" : "Undo unavailable · history limited to 16 MiB and 128 steps")
+        : root.frame-truncated ? (root.ui-rtl ? "عرض جزئي · كبّر الورقة" : "Incomplete grid · zoom in") : "";
 
+    callback xlsx-omissions(bool) -> string;
     callback action(EditAction, int) -> bool;
     callback navigate(int, int, bool) -> bool;
     callback pick(float, float, bool) -> bool;
@@ -233,24 +263,42 @@ export component JadawelEditor inherits Window {
     }
     public function open-dialog(kind: string, value: string) {
         if (kind == "discard" || root.action(EditAction.commit,0)) {
+            root.confirming-stale = false;
+            root.omissions = kind == "save" || kind == "export" ? root.xlsx-omissions(root.ui-rtl) : "";
             root.dialog = kind;
             root.parameter = value;
             root.formats-open = false;
             if (kind == "discard" || kind == "delete") {
-                grid-keys.focus();
+                cancel-button.focus();
             } else {
                 parameter-field.focus();
                 parameter-field.select-all();
             }
         }
     }
+    function cycle-dialog(backwards: bool) {
+        if (cancel-button.has-focus) {
+            if (backwards && !root.buttons-only) { parameter-field.focus(); }
+            else { confirm-button.focus(); }
+        } else if (confirm-button.has-focus) {
+            if (backwards || root.buttons-only) { cancel-button.focus(); }
+            else { parameter-field.focus(); }
+        } else if (backwards) { confirm-button.focus(); }
+        else { cancel-button.focus(); }
+    }
     function dismiss() {
+        root.confirming-stale = false;
+        root.omissions = "";
         root.dialog = "";
         root.message = "";
         root.focus-grid();
     }
     function confirm() {
-        if (root.dialog == "discard") { root.discard(); }
+        if (root.file-dialog && root.recalc-incomplete && !root.confirming-stale) {
+            root.confirming-stale = true;
+            root.message = "";
+            cancel-button.focus();
+        } else if (root.dialog == "discard") { root.discard(); }
         else if (root.action(root.dialog == "export" ? EditAction.export :
                      root.dialog == "save" ? EditAction.save :
                      root.dialog == "delete" ? EditAction.delete-sheet : EditAction.rename,0)) {
@@ -277,8 +325,11 @@ export component JadawelEditor inherits Window {
         capture-key-pressed(ev) => {
             if (root.dialog != "") {
                 if (ev.text == Key.Escape) { root.dismiss(); return accept; }
-                if (ev.text == Key.Return && root.dialog != "discard" && root.dialog != "delete") { root.confirm(); return accept; }
-                if (ev.text == Key.Tab || ev.text == Key.Backtab) { return accept; }
+                if (ev.text == Key.Return && parameter-field.has-focus && !root.buttons-only) { root.confirm(); return accept; }
+                if (ev.text == Key.Tab || ev.text == Key.Backtab) {
+                    root.cycle-dialog(ev.modifiers.shift || ev.text == Key.Backtab);
+                    return accept;
+                }
                 return reject;
             }
             if (ev.modifiers.control || ev.modifiers.meta) {
@@ -364,7 +415,7 @@ export component JadawelEditor inherits Window {
                     x: tools.start(offset,1px); y: 12px; width: 1px; height: 20px; background: Maktab.inner;
                 }
                 Tool { x: tools.start(0px,30px); y: 7px; size: 17px; label: root.ui-rtl ? "↷" : "↶";
-                    description: root.ui-rtl ? "تراجع" : "Undo"; available: root.can-undo;
+                    description: root.ui-rtl ? "تراجع" : "Undo"; available: root.can-undo || root.pending || root.inline-edit;
                     clicked => { root.run-action(EditAction.undo,0); } }
                 Tool { x: tools.start(34px,30px); y: 7px; size: 17px; label: root.ui-rtl ? "↶" : "↷";
                     description: root.ui-rtl ? "إعادة" : "Redo"; available: root.can-redo;
@@ -620,7 +671,9 @@ export component JadawelEditor inherits Window {
             visible: root.dialog != ""; width: 100%; height: 100%; background: #00000055;
             TouchArea { scroll-event(ev) => { accept } }
             Rectangle {
-                width: 480px; height: 218px; x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
+                property <length> loss-height: root.omissions != "" ? 46px : 0px;
+                property <length> stale-height: root.file-dialog && root.recalc-incomplete ? 46px : 0px;
+                width: 480px; height: 218px + self.loss-height + self.stale-height; x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
                 background: Maktab.page; border-color: Maktab.edge; border-width: 1px; border-radius: 12px;
                 Label { x: 20px; y: 16px; width: 440px; height: 24px; font-weight: 600; font-size: 13.5px;
                     text: root.dialog == "save" ? (root.ui-rtl ? "حفظ نسخة جديدة  ·  XLSX" : "Save a new copy  ·  XLSX")
@@ -632,22 +685,29 @@ export component JadawelEditor inherits Window {
                     x: 20px; y: 50px; width: 440px; height: 30px;
                     visible: root.dialog != "delete" && root.dialog != "discard";
                     border-radius: 6px; background: Maktab.subtle; border-width: 1px; border-color: Maktab.inner; clip: true;
-                    parameter-field := Field { x: 8px; width: 424px; height: 100%; text <=> root.parameter; }
+                    parameter-field := Field { x: 8px; width: 424px; height: 100%; text <=> root.parameter; read-only: root.confirming-stale; }
                 }
                 if root.dialog == "delete": Label { x: 20px; y: 50px; width: 440px; height: 30px; text: root.sheet-name; }
                 if root.dialog == "export": HorizontalLayout {
                     x: 20px; y: 86px; width: 440px; height: 30px; spacing: 4px;
-                    for ext in ["xlsx","csv","tsv"]: Tool { width: 144px; ghost: true;
+                    for ext in ["xlsx","csv","tsv"]: Tool { width: 144px; ghost: true; available: !root.confirming-stale;
                         label: ext == "xlsx" ? "XLSX" : ext == "csv" ? "CSV" : "TSV";
                         clicked => { root.change-extension(ext); } }
                 }
                 Label { x: 20px; y: 118px; width: 440px; height: 46px; wrap: word-wrap; color: Maktab.info-ink;
-                    text: root.message != "" ? root.message : root.dialog == "export" || root.dialog == "save"
+                    text: root.message != "" ? root.message : root.confirming-stale
+                        ? (root.ui-rtl ? "هل تريد المتابعة باستخدام نتائج قديمة محتملة؟" : "Continue with potentially stale formula results?")
+                        : root.file-dialog
                         ? (root.ui-rtl ? "أدخل مسار ملف جديد. لن يُستبدل أي ملف موجود." : "Enter a new file path. Existing files are never replaced.") : ""; }
-                Tool { x: root.ui-rtl ? 140px : 228px; y: 168px; width: 112px; ghost: true; label: root.ui-rtl ? "إلغاء" : "Cancel";
+                Label { x: 20px; y: 164px; width: 440px; height: parent.loss-height; visible: self.height > 0px;
+                    wrap: word-wrap; color: Maktab.info-ink; text: root.omissions; }
+                Label { x: 20px; y: 164px + parent.loss-height; width: 440px; height: parent.stale-height; visible: self.height > 0px;
+                    wrap: word-wrap; color: Maktab.info-ink; text: root.recalc-warning; }
+                cancel-button := DialogButton { x: root.ui-rtl ? 180px : 188px; y: parent.height - 50px; width: 112px; ghost: true; label: root.ui-rtl ? "إلغاء" : "Cancel";
                     clicked => { root.dismiss(); } }
-                Tool { x: root.ui-rtl ? 20px : 348px; y: 168px; width: 112px; primary: true;
-                    label: root.dialog == "discard" ? (root.ui-rtl ? "تجاهل" : "Discard")
+                confirm-button := DialogButton { x: root.ui-rtl ? 20px : 308px; y: parent.height - 50px; width: 152px; primary: true;
+                    label: root.confirming-stale ? (root.ui-rtl ? "استخدام النتائج المحفوظة" : "Use cached results")
+                        : root.dialog == "discard" ? (root.ui-rtl ? "تجاهل" : "Discard")
                         : root.dialog == "delete" ? (root.ui-rtl ? "حذف" : "Delete")
                         : root.dialog == "export" ? (root.ui-rtl ? "تصدير" : "Export")
                         : root.dialog == "save" ? (root.ui-rtl ? "حفظ" : "Save") : (root.ui-rtl ? "تطبيق" : "Apply");

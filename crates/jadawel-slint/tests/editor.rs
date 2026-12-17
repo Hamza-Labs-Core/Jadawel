@@ -1,5 +1,6 @@
 //! Drive the same Slint actions and key capture path as the desktop editor.
-use jadawel_core::{parse_file, EditSession, SecurityLimits};
+use jadawel_core::model::{Hyperlink, ImagePlaceholder, MergedRange};
+use jadawel_core::{parse_file, Cell, CellValue, EditSession, SecurityLimits, Sheet, Workbook};
 use jadawel_slint::{bind_editor, EditAction as A, JadawelEditor};
 use slint::platform::{Key, WindowEvent};
 use slint::{ComponentHandle, LogicalSize, Model, SharedString};
@@ -307,4 +308,289 @@ fn bounded_recalculation_warns_about_stale_values() {
     press(&w, Key::DownArrow);
     assert!(w.get_recalc_incomplete());
     assert!(w.get_dirty());
+    act(&w, A::Undo, 0);
+    assert!(!w.get_recalc_incomplete());
+    act(&w, A::Redo, 0);
+    assert!(w.get_recalc_incomplete());
+    assert!(!w.get_unsupported_formulas());
+}
+
+#[test]
+fn array_follower_rejection_keeps_draft_focus_and_revision() {
+    let mut wb = EditSession::new_blank(false).workbook().clone();
+    wb.sheets[0].set_cell(
+        0,
+        0,
+        Cell {
+            formula: Some("B1:B2".into()),
+            array_range: Some(MergedRange::clamped(0, 0, 1, 0)),
+            ..Default::default()
+        },
+    );
+    let w = editor(EditSession::from_workbook(wb));
+    w.set_ui_rtl(true);
+    press(&w, Key::DownArrow);
+    press(&w, "7");
+    press(&w, Key::Return);
+    assert_eq!(w.get_address(), "A2");
+    assert_eq!(w.get_draft(), "7");
+    assert!(w.get_inline_edit() && w.get_message().contains("صفيف"));
+    assert!(!w.get_dirty() && !w.get_can_undo());
+    ctrl(&w, "z");
+    assert_eq!(w.get_draft(), "");
+    assert!(!w.invoke_action(A::Clear, 0));
+    assert!(w.get_message().contains("صفيف"));
+}
+
+fn cached_workbook() -> Workbook {
+    let mut wb = EditSession::new_blank(false).workbook().clone();
+    wb.sheets[0].set_cell(
+        0,
+        0,
+        Cell {
+            value: CellValue::Number(5.),
+            ..Default::default()
+        },
+    );
+    wb.sheets[0].set_cell(
+        0,
+        1,
+        Cell {
+            value: CellValue::Number(120.),
+            formula: Some("FACT(A1)".into()),
+            ..Default::default()
+        },
+    );
+    wb
+}
+
+#[test]
+fn stale_exports_and_save_require_fresh_confirmation_each_time() {
+    let w = editor(EditSession::from_workbook(cached_workbook()));
+    assert!(!w.get_recalc_incomplete());
+    input(&w, "6");
+    assert!(w.get_recalc_incomplete() && w.get_unsupported_formulas());
+    w.set_ui_rtl(true);
+    assert!(w.get_recalc_warning().contains("غير مدعومة"));
+    w.set_ui_rtl(false);
+    let dir = std::env::temp_dir().join(format!("jadawel-stale-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (kind, ext, action) in [
+        ("export", "csv", A::Export),
+        ("export", "tsv", A::Export),
+        ("export", "xlsx", A::Export),
+        ("save", "xlsx", A::Save),
+    ] {
+        let target = dir.join(format!("{kind}.{ext}"));
+        let path = target.to_string_lossy();
+        w.set_parameter(path.as_ref().into());
+        assert!(!w.invoke_action(action, 0));
+        assert!(!target.exists());
+        w.invoke_open_dialog(kind.into(), path.as_ref().into());
+        press(&w, Key::Return);
+        assert!(w.get_confirming_stale());
+        assert!(!target.exists());
+        press(&w, Key::Escape);
+        assert!(!w.get_confirming_stale() && !target.exists());
+        w.invoke_open_dialog(kind.into(), path.as_ref().into());
+        press(&w, Key::Return);
+        assert!(!target.exists());
+        press(&w, Key::Tab);
+        press(&w, Key::Return);
+        assert!(target.exists(), "{}", w.get_message());
+        assert!(w.get_dialog().is_empty() && !w.get_confirming_stale());
+        assert!(w.get_recalc_incomplete());
+        std::fs::remove_file(target).unwrap();
+    }
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn sheet_recalculation_warnings_follow_undo_redo_and_style_revisions() {
+    let mut wb = cached_workbook();
+    wb.sheets.push(Sheet::new("Other"));
+    let w = editor(EditSession::from_workbook(wb));
+    w.set_parameter("Renamed".into());
+    act(&w, A::Rename, 0);
+    assert!(w.get_unsupported_formulas());
+    act(&w, A::Undo, 0);
+    assert!(!w.get_recalc_incomplete());
+    act(&w, A::Redo, 0);
+    assert!(w.get_unsupported_formulas());
+    act(&w, A::Bold, 0);
+    assert!(w.get_recalc_incomplete());
+    act(&w, A::DeleteSheet, 0);
+    assert!(!w.get_recalc_incomplete());
+    act(&w, A::Undo, 0);
+    assert!(w.get_unsupported_formulas());
+    act(&w, A::Redo, 0);
+    assert!(!w.get_recalc_incomplete());
+}
+
+#[test]
+fn selection_avoids_hidden_axes_on_open_switch_and_structural_edits() {
+    let mut s = EditSession::new_blank(false);
+    s.set_row_height(0, 0, 0.).unwrap();
+    s.set_col_width(0, 0, 0.).unwrap();
+    s.set_row_height(0, 2, 0.).unwrap();
+    s.set_col_width(0, 2, 0.).unwrap();
+    s.add_sheet("Other", false).unwrap();
+    let mut wb = s.workbook().clone();
+    wb.sheets[1].hidden_row_ranges = vec![(0, 9), (11, 12)];
+    let w = editor(EditSession::from_workbook(wb));
+    assert_eq!(w.get_address(), "B2");
+    act(&w, A::SelectSheet, 1);
+    assert_eq!(w.get_address(), "A11");
+    act(&w, A::DeleteRow, 0);
+    assert_eq!(w.get_address(), "A13");
+    act(&w, A::SelectSheet, 0);
+    assert_eq!(w.get_address(), "B2");
+    act(&w, A::DeleteRow, 0);
+    act(&w, A::DeleteCol, 0);
+    assert_eq!(w.get_address(), "C3");
+    input(&w, "visible");
+    assert_eq!(w.get_display_value(), "visible");
+    act(&w, A::Undo, 0);
+    act(&w, A::Undo, 0);
+    assert_eq!(w.get_address(), "D3");
+}
+
+#[test]
+fn undo_cancels_draft_even_above_history_limit_and_reports_barrier() {
+    let mut wb = EditSession::new_blank(false).workbook().clone();
+    let large = Cell {
+        value: CellValue::text("x".repeat(32767)),
+        ..Default::default()
+    };
+    for row in 1000..1513 {
+        wb.sheets[0].set_cell(row, 0, large.clone());
+    }
+    let w = editor(EditSession::from_workbook(wb));
+    input(&w, "original");
+    assert!(!w.get_can_undo() && w.get_history_limited());
+    w.invoke_focus_formula();
+    w.set_draft("pending".into());
+    ctrl(&w, "z");
+    assert_eq!(w.get_draft(), "original");
+    assert!(w.get_message().is_empty());
+    w.set_ui_rtl(false);
+    ctrl(&w, "z");
+    assert!(w.get_message().contains("16 MiB"));
+    w.set_ui_rtl(true);
+    ctrl(&w, "z");
+    assert!(w.get_message().contains("التراجع"));
+    assert_eq!(w.get_display_value(), "original");
+}
+
+#[test]
+fn draft_undo_leaves_prior_history_and_redo_intact() {
+    let w = editor(EditSession::new_blank(false));
+    input(&w, "one");
+    input(&w, "two");
+    act(&w, A::Undo, 0);
+    press(&w, "3");
+    ctrl(&w, "z");
+    assert_eq!(w.get_draft(), "one");
+    assert!(w.get_can_redo() && w.get_can_undo());
+    act(&w, A::Redo, 0);
+    assert_eq!(w.get_draft(), "two");
+}
+
+#[test]
+fn save_lists_only_features_present_across_the_workbook() {
+    let mut wb = EditSession::new_blank(false).workbook().clone();
+    let mut other = Sheet::new("Other");
+    other.charts.push(Default::default());
+    other.images.push(ImagePlaceholder {
+        name: "Image".into(),
+        description: None,
+        target_part: None,
+        anchor: Default::default(),
+    });
+    other.set_cell(
+        2,
+        3,
+        Cell {
+            hyperlink: Some(
+                Hyperlink {
+                    target: "#A1".into(),
+                    display: None,
+                    tooltip: None,
+                    is_external: false,
+                }
+                .into(),
+            ),
+            ..Default::default()
+        },
+    );
+    wb.sheets.push(other);
+    let w = editor(EditSession::from_workbook(wb));
+    w.set_ui_rtl(false);
+    ctrl(&w, "s");
+    for feature in ["hyperlinks", "charts", "image placeholders"] {
+        assert!(w.get_omissions().contains(feature));
+    }
+    press(&w, Key::Escape);
+    w.set_ui_rtl(true);
+    ctrl(&w, "s");
+    assert!(w.get_omissions().contains("المخططات"));
+    press(&w, Key::Escape);
+    act(&w, A::SelectSheet, 1);
+    act(&w, A::DeleteSheet, 0);
+    ctrl(&w, "s");
+    assert!(w.get_omissions().is_empty());
+}
+
+#[test]
+fn destructive_dialogs_cycle_keyboard_focus_and_default_to_cancel() {
+    let w = editor(EditSession::new_blank(false));
+    act(&w, A::AddSheet, 0);
+    let open = |kind: &str| w.invoke_open_dialog(kind.into(), "".into());
+    open("delete");
+    press(&w, Key::Return);
+    assert!(w.get_dialog().is_empty());
+    assert_eq!(w.get_sheets().row_count(), 2);
+    open("delete");
+    press(&w, Key::Tab);
+    press(&w, Key::Backtab);
+    press(&w, " ");
+    assert!(w.get_dialog().is_empty());
+    assert_eq!(w.get_sheets().row_count(), 2);
+    open("delete");
+    press(&w, Key::Backtab);
+    press(&w, Key::Return);
+    assert_eq!(w.get_sheets().row_count(), 1);
+    open("discard");
+    press(&w, Key::Tab);
+    press(&w, Key::Escape);
+    assert!(w.get_dialog().is_empty());
+    let discarded = std::rc::Rc::new(std::cell::Cell::new(false));
+    let flag = discarded.clone();
+    w.on_discard(move || flag.set(true));
+    open("discard");
+    press(&w, Key::Tab);
+    press(&w, " ");
+    assert!(discarded.get());
+}
+
+#[test]
+fn arabic_errors_cover_merges_extensions_limits_and_sheet_operations() {
+    let w = editor(EditSession::new_blank(false));
+    w.set_ui_rtl(true);
+    assert!(!w.invoke_action(A::Merge, 0));
+    assert!(w.get_message().contains("للدمج"));
+    w.set_parameter("file.bad".into());
+    for action in [A::Save, A::Export] {
+        assert!(!w.invoke_action(action, 0));
+        assert!(w.get_message().contains("امتداد"));
+    }
+    assert!(!w.invoke_action(A::DeleteSheet, 0));
+    assert!(w.get_message().contains("الورقة"));
+    w.set_draft("a".repeat(32768).into());
+    assert!(!w.invoke_action(A::Commit, 0));
+    assert!(w.get_message().contains("الأحرف"));
+    act(&w, A::Cancel, 0);
+    assert!(w.invoke_navigate(500, 500, true));
+    assert!(!w.invoke_action(A::Bold, 0));
+    assert!(w.get_message().contains("نطاق التنسيق"));
 }
