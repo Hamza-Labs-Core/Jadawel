@@ -117,7 +117,7 @@ impl DependencyGraph {
 
         for (&coord, expr) in parsed {
             steps += 1;
-            if steps > max_steps || (steps % 256 == 0 && start.elapsed() > max_duration) {
+            if steps > max_steps || (steps.is_multiple_of(256) && start.elapsed() > max_duration) {
                 return (graph, steps, true);
             }
 
@@ -215,7 +215,7 @@ fn collect_expr_deps_budgeted(
     name_depth: usize,
 ) -> bool {
     *steps += 1;
-    if *steps > max_steps || (*steps % 512 == 0 && start.elapsed() > max_duration) {
+    if *steps > max_steps || (steps.is_multiple_of(512) && start.elapsed() > max_duration) {
         return true;
     }
 
@@ -254,7 +254,9 @@ fn collect_expr_deps_budgeted(
                         break;
                     }
                     *steps += 1;
-                    if *steps > max_steps || (*steps % 512 == 0 && start.elapsed() > max_duration) {
+                    if *steps > max_steps
+                        || (steps.is_multiple_of(512) && start.elapsed() > max_duration)
+                    {
                         return true;
                     }
                     if c >= *start_col && c <= *end_col {

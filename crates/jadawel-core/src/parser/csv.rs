@@ -57,7 +57,7 @@ enum Utf16Endian {
 }
 
 fn detect_utf16_without_bom(bytes: &[u8]) -> Option<Utf16Endian> {
-    if bytes.len() < 4 || bytes.len() % 2 != 0 {
+    if bytes.len() < 4 || !bytes.len().is_multiple_of(2) {
         return None;
     }
     let sample = &bytes[..bytes.len().min(4096)];
@@ -71,7 +71,7 @@ fn detect_utf16_without_bom(bytes: &[u8]) -> Option<Utf16Endian> {
     let mut le_non_nul = 0usize;
     let mut be_non_nul = 0usize;
 
-    for pair in sample.chunks_exact(2) {
+    for pair in sample.as_chunks::<2>().0 {
         let a = pair[0];
         let b = pair[1];
         pairs += 1;

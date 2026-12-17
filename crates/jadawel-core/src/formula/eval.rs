@@ -62,6 +62,7 @@ pub struct RecalcReport {
 /// - A formula that uses a function or name this engine does not implement keeps the
 ///   value cached in the file, so its dependents are computed from that value. It only
 ///   becomes `#NAME?` when the file carried no cached value for it.
+///
 /// Bounded preflight checking whether materializing array follower cells would exceed
 /// `MAX_EDIT_WORKBOOK_CELLS`. Respects `limits.max_steps` and `limits.max_duration`, deduplicates
 /// overlapping follower coordinates, and exits immediately once the cap is exceeded.
@@ -124,10 +125,7 @@ pub(crate) fn preflight_array_cell_budget(
             }
         }
     }
-    if start.elapsed() >= limits.max_duration {
-        return Ok(false);
-    }
-    Ok(true)
+    Ok(start.elapsed() < limits.max_duration)
 }
 
 #[tracing::instrument(skip(wb, limits), fields(sheets = wb.sheets.len()))]
@@ -508,7 +506,7 @@ impl<'a> EvalCtx<'a> {
             self.timed_out = true;
             return Some(CellError::Limit);
         }
-        if self.steps % 512 == 0 && self.start.elapsed() > self.limits.max_duration {
+        if self.steps.is_multiple_of(512) && self.start.elapsed() > self.limits.max_duration {
             self.timed_out = true;
             return Some(CellError::Limit);
         }
@@ -519,7 +517,7 @@ impl<'a> EvalCtx<'a> {
     /// step, but the wall-clock deadline is still checked regularly.
     fn tick_skip(&mut self) -> Option<CellError> {
         self.skips = self.skips.wrapping_add(1);
-        if self.skips % 4096 == 0 && self.start.elapsed() > self.limits.max_duration {
+        if self.skips.is_multiple_of(4096) && self.start.elapsed() > self.limits.max_duration {
             self.timed_out = true;
             return Some(CellError::Limit);
         }
@@ -1370,10 +1368,10 @@ impl<'a> EvalCtx<'a> {
                 }
             }
             "IFS" => {
-                if args.len() < 2 || args.len() % 2 != 0 {
+                if args.len() < 2 || !args.len().is_multiple_of(2) {
                     return CellValue::Error(CellError::Value);
                 }
-                for pair in args.chunks_exact(2) {
+                for pair in args.as_chunks::<2>().0 {
                     let cond = self.eval_expr(wb, sheet_idx, cur_row, cur_col, &pair[0]);
                     if let CellValue::Error(e) = cond {
                         return CellValue::Error(e);

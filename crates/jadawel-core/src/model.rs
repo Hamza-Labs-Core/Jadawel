@@ -436,7 +436,7 @@ pub struct Alignment {
 }
 
 /// Complete resolved cell style record.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct CellStyle {
     pub font: FontStyle,
     pub fill: FillStyle,
@@ -444,19 +444,6 @@ pub struct CellStyle {
     pub alignment: Alignment,
     pub num_fmt_id: u32,
     pub num_fmt_code: Option<Arc<str>>,
-}
-
-impl Default for CellStyle {
-    fn default() -> Self {
-        Self {
-            font: FontStyle::default(),
-            fill: FillStyle::default(),
-            borders: Borders::default(),
-            alignment: Alignment::default(),
-            num_fmt_id: 0,
-            num_fmt_code: None,
-        }
-    }
 }
 
 /// A styled segment inside a rich-text cell.
@@ -778,6 +765,9 @@ pub struct Sheet {
     pub max_col: u32,
 }
 
+/// Matching cells and the next search cursor.
+pub type FindBatch = (Vec<(u32, u32)>, Option<(u32, u32)>);
+
 impl Sheet {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
@@ -878,6 +868,7 @@ impl Sheet {
     }
 
     /// Exports an inclusive cell range as TSV with explicit truncation reporting.
+    #[expect(clippy::too_many_arguments, reason = "stable viewer clipboard API")]
     pub fn range_to_tsv_ex(
         &self,
         r1: u32,
@@ -969,7 +960,7 @@ impl Sheet {
         wb: &Workbook,
         after_cursor: Option<(u32, u32)>,
         batch_limit: usize,
-    ) -> (Vec<(u32, u32)>, Option<(u32, u32)>) {
+    ) -> FindBatch {
         let mut matcher = FindMatcher::new(query);
         self.find_cells_batch_with(&mut matcher, wb, after_cursor, batch_limit)
     }
@@ -982,7 +973,7 @@ impl Sheet {
         wb: &Workbook,
         after_cursor: Option<(u32, u32)>,
         batch_limit: usize,
-    ) -> (Vec<(u32, u32)>, Option<(u32, u32)>) {
+    ) -> FindBatch {
         if matcher.is_empty() || batch_limit == 0 {
             return (Vec::new(), None);
         }

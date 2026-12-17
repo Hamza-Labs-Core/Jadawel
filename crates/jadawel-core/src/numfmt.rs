@@ -702,7 +702,7 @@ fn format_date_time(
                 while k < chars.len() && chars[k] == ':' {
                     k += 1;
                 }
-                k < chars.len() && chars[k].to_ascii_lowercase() == 's'
+                k < chars.len() && chars[k].eq_ignore_ascii_case(&'s')
             };
 
             match lower {
@@ -1179,7 +1179,7 @@ fn insert_thousands_sep(digits: &str, sep: char) -> String {
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     let len = digits.len();
     for (idx, ch) in digits.chars().enumerate() {
-        if idx > 0 && (len - idx) % 3 == 0 {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
             out.push(sep);
         }
         out.push(ch);

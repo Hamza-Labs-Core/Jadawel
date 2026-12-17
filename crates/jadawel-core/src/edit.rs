@@ -9,9 +9,9 @@ use std::time::Instant;
 use crate::error::{JadawelError, Result};
 use crate::formula::{recalculate_workbook, EvalLimits, RecalcReport};
 use crate::model::{
-    Cell, CellError, CellStyle, CellValue, Color, ColumnSpec, FreezePanes, HorizontalAlign,
-    MergedRange, RowSpec, Sheet, SourceFormat, VerticalAlign, Workbook, MAX_CELL_TEXT_CHARS,
-    MAX_EXCEL_COLS, MAX_EXCEL_ROWS, MIN_CELL_SIZE_PX,
+    Cell, CellError, CellStyle, CellValue, Color, FreezePanes, HorizontalAlign, MergedRange, Sheet,
+    SourceFormat, VerticalAlign, Workbook, MAX_CELL_TEXT_CHARS, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
+    MIN_CELL_SIZE_PX,
 };
 use crate::parser::parse_bytes;
 use crate::security::SecurityLimits;
@@ -851,10 +851,7 @@ impl EditSession {
             ));
         }
         self.push_undo_checkpoint();
-        let entry = self.wb.sheets[sheet_idx]
-            .rows
-            .entry(row)
-            .or_insert_with(RowSpec::default);
+        let entry = self.wb.sheets[sheet_idx].rows.entry(row).or_default();
         if height_px <= 0.0 {
             entry.hidden = true;
             entry.height_px = Some(0.0);
@@ -875,10 +872,7 @@ impl EditSession {
             ));
         }
         self.push_undo_checkpoint();
-        let entry = self.wb.sheets[sheet_idx]
-            .columns
-            .entry(col)
-            .or_insert_with(ColumnSpec::default);
+        let entry = self.wb.sheets[sheet_idx].columns.entry(col).or_default();
         if width_px <= 0.0 {
             entry.hidden = true;
             entry.width_px = Some(0.0);

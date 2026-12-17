@@ -757,14 +757,7 @@ fn parse_ods_cell_value(
                 CellValue::Text(Arc::from(display_text))
             }
         }
-        "" => {
-            if display_text.is_empty() {
-                CellValue::Empty
-            } else {
-                account_bytes(total_bytes, display_text.len(), limits)?;
-                CellValue::Text(Arc::from(display_text))
-            }
-        }
+        "" if display_text.is_empty() => CellValue::Empty,
         _ => {
             account_bytes(total_bytes, display_text.len(), limits)?;
             CellValue::Text(Arc::from(display_text))
