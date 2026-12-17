@@ -161,7 +161,7 @@ impl EditSession {
                 "cannot edit a truncated workbook (saving would lose omitted data)".to_string(),
             ));
         }
-        if self.total_cells() > MAX_SESSION_CELLS {
+        if self.total_cells() > MAX_EDIT_WORKBOOK_CELLS {
             return Err(JadawelError::SecurityLimit(
                 "workbook exceeds session cell budget".to_string(),
             ));
@@ -292,11 +292,11 @@ impl EditSession {
         self.revision = self.alloc_revision();
     }
 
-    /// Recalculate formulas and enforce `MAX_SESSION_CELLS` even when array formulas materialize
+    /// Recalculate formulas and enforce `MAX_EDIT_WORKBOOK_CELLS` even when array formulas materialize
     /// follower cells (rolling back the mutation if the cap is exceeded).
     fn recalc_bounded(&mut self) -> Result<RecalcReport> {
         let report = recalculate_workbook(&mut self.wb, &self.eval_limits)?;
-        if self.total_cells() > MAX_SESSION_CELLS {
+        if self.total_cells() > MAX_EDIT_WORKBOOK_CELLS {
             if let Some(prev) = self.undo_stack.pop_back() {
                 self.history_bytes = self.history_bytes.saturating_sub(prev.approx_bytes);
                 self.wb = prev.wb;
