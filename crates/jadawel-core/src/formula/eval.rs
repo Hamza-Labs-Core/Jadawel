@@ -62,6 +62,58 @@ pub struct RecalcReport {
 /// - A formula that uses a function or name this engine does not implement keeps the
 ///   value cached in the file, so its dependents are computed from that value. It only
 ///   becomes `#NAME?` when the file carried no cached value for it.
+/// Bounded preflight checking whether materializing array follower cells would exceed
+/// `MAX_EDIT_WORKBOOK_CELLS`. Respects `limits.max_steps` and `limits.max_duration`, deduplicates
+/// overlapping follower coordinates, and exits immediately once the cap is exceeded.
+///
+/// Returns `Ok(true)` if within budget, `Ok(false)` if work/time limits were exhausted, or
+/// `Err(SecurityLimit)` if the materialized workbook would exceed `MAX_EDIT_WORKBOOK_CELLS`.
+pub(crate) fn preflight_array_cell_budget(
+    wb: &Workbook,
+    array_anchors: &[(CellCoord, crate::model::MergedRange, Arc<str>)],
+    limits: &EvalLimits,
+    start: Instant,
+    steps: &mut usize,
+) -> Result<bool> {
+    let existing_total: usize = wb
+        .sheets
+        .iter()
+        .map(|s| s.cells.len())
+        .fold(0usize, usize::saturating_add);
+    let mut new_coords: HashSet<CellCoord> = HashSet::new();
+    for &((s, ar_r, ar_c), range, _) in array_anchors {
+        let rows = range.end_row.saturating_sub(range.start_row).saturating_add(1) as usize;
+        let cols = range.end_col.saturating_sub(range.start_col).saturating_add(1) as usize;
+        if rows.saturating_mul(cols) > 4096 {
+            continue;
+        }
+        if let Some(sh) = wb.sheets.get(s) {
+            for r in range.start_row..=range.end_row {
+                for c in range.start_col..=range.end_col {
+                    *steps = steps.saturating_add(1);
+                    if *steps > limits.max_steps
+                        || (*steps & 0xFF == 0 && start.elapsed() >= limits.max_duration)
+                    {
+                        return Ok(false);
+                    }
+                    if !(r == ar_r && c == ar_c) && sh.get_cell(r, c).is_none() {
+                        new_coords.insert((s, r, c));
+                        if existing_total.saturating_add(new_coords.len())
+                            > crate::edit::MAX_EDIT_WORKBOOK_CELLS
+                        {
+                            return Err(crate::error::JadawelError::SecurityLimit(
+                                "array formula materialization exceeded session cell budget"
+                                    .to_string(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
 #[tracing::instrument(skip(wb, limits), fields(sheets = wb.sheets.len()))]
 pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<RecalcReport> {
     let start = Instant::now();
@@ -90,6 +142,20 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
         }
     }
 
+    // Run bounded array-follower preflight BEFORE mutating any cell in `wb`.
+    let mut preflight_steps = 0usize;
+    if !preflight_array_cell_budget(wb, &array_anchors, limits, start, &mut preflight_steps)? {
+        let report = RecalcReport {
+            evaluated_cells: 0,
+            circular_cells: 0,
+            steps_used: preflight_steps,
+            timed_out: true,
+            unsupported_cells: 0,
+        };
+        warn!(?report, "array preflight exceeded budget; preserving cached values");
+        return Ok(report);
+    }
+
     for ((s, r, c), err) in parse_errors {
         if let Some(cell) = wb.sheets.get_mut(s).and_then(|sh| sh.get_cell_mut(r, c)) {
             if cell.value.is_empty() {
@@ -103,13 +169,13 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
         &parsed,
         start,
         limits.max_duration,
-        limits.max_steps,
+        limits.max_steps.saturating_sub(preflight_steps),
     );
     if graph_timed_out {
         let report = RecalcReport {
             evaluated_cells: 0,
             circular_cells: 0,
-            steps_used: graph_steps,
+            steps_used: preflight_steps.saturating_add(graph_steps),
             timed_out: true,
             unsupported_cells: 0,
         };
@@ -129,7 +195,7 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
     let mut ctx = EvalCtx {
         limits,
         start,
-        steps: graph_steps,
+        steps: preflight_steps.saturating_add(graph_steps),
         skips: 0,
         work_carry: 0,
         depth: 0,
@@ -140,7 +206,7 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
 
     let mut evaluated = 0usize;
     let mut unsupported_cells = 0usize;
-    for coord in order {
+    for &coord in &order {
         if ctx.is_exhausted() {
             ctx.timed_out = true;
             // Never overwrite an existing cached value with `#LIMIT!`.
@@ -181,40 +247,18 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
         evaluated += 1;
     }
 
-    // Populate CSE/legacy array-formula follower cells within array_range when
-    // Pre-check that materializing array follower cells will not exceed the 500,000-cell budget
-    // so failure is atomic before any follower cell is inserted.
-    let existing_total: usize = wb
+    // Evaluate CSE / dynamic array follower cells and track whether any follower value changed.
+    let mut live_total_cells: usize = wb
         .sheets
         .iter()
         .map(|s| s.cells.len())
         .fold(0usize, usize::saturating_add);
-    let mut new_follower_cells = 0usize;
-    for &((s, ar_r, ar_c), range, _) in &array_anchors {
-        let rows = range.end_row.saturating_sub(range.start_row).saturating_add(1) as usize;
-        let cols = range.end_col.saturating_sub(range.start_col).saturating_add(1) as usize;
-        if rows.saturating_mul(cols) > 4096 {
-            continue;
-        }
-        if let Some(sh) = wb.sheets.get(s) {
-            for r in range.start_row..=range.end_row {
-                for c in range.start_col..=range.end_col {
-                    if !(r == ar_r && c == ar_c) && sh.get_cell(r, c).is_none() {
-                        new_follower_cells = new_follower_cells.saturating_add(1);
-                    }
-                }
-            }
-        }
-    }
-    if existing_total.saturating_add(new_follower_cells) > crate::edit::MAX_EDIT_WORKBOOK_CELLS {
-        return Err(crate::error::JadawelError::SecurityLimit(
-            "array formula materialization exceeded session cell budget".to_string(),
-        ));
-    }
-
-    // Evaluate CSE / dynamic array follower cells.
+    let mut any_follower_changed = false;
+    let mut anchor_coords: HashSet<CellCoord> = HashSet::with_capacity(array_anchors.len());
     for ((s, ar_r, ar_c), range, formula) in array_anchors {
+        anchor_coords.insert((s, ar_r, ar_c));
         if ctx.is_exhausted() {
+            ctx.timed_out = true;
             break;
         }
         let rows = range.end_row.saturating_sub(range.start_row).saturating_add(1) as usize;
@@ -228,11 +272,13 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
         for r in range.start_row..=range.end_row {
             for c in range.start_col..=range.end_col {
                 if ctx.is_exhausted() {
+                    ctx.timed_out = true;
                     break;
                 }
                 let dr = r.saturating_sub(range.start_row);
                 let dc = c.saturating_sub(range.start_col);
-                if !(r == ar_r && c == ar_c) {
+                let is_follower = !(r == ar_r && c == ar_c);
+                if is_follower {
                     let already_has_formula = wb
                         .sheets
                         .get(s)
@@ -250,9 +296,14 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
                 if let Some(sh) = wb.sheets.get_mut(s) {
                     if let Some(existing) = sh.get_cell_mut(r, c) {
                         if !keep_cached || existing.value.is_empty() {
+                            if is_follower && existing.value != val {
+                                any_follower_changed = true;
+                            }
                             existing.value = val;
                         }
-                    } else if !matches!(val, CellValue::Error(CellError::Limit)) {
+                    } else if !matches!(val, CellValue::Error(CellError::Limit))
+                        && live_total_cells < crate::edit::MAX_EDIT_WORKBOOK_CELLS
+                    {
                         sh.set_cell(
                             r,
                             c,
@@ -261,12 +312,50 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
                                 ..Default::default()
                             },
                         );
+                        live_total_cells = live_total_cells.saturating_add(1);
+                        if is_follower {
+                            any_follower_changed = true;
+                        }
                     }
                 }
-                if !(r == ar_r && c == ar_c) {
+                if is_follower {
                     evaluated += 1;
                 }
             }
+        }
+    }
+
+    // Re-evaluate dependent ordinary formulas in topological order whenever any array follower
+    // materialized or changed value so downstream dependents never keep stale cached results.
+    if any_follower_changed && !ctx.is_exhausted() {
+        for &coord in &order {
+            if anchor_coords.contains(&coord) {
+                continue;
+            }
+            if ctx.is_exhausted() {
+                ctx.timed_out = true;
+                break;
+            }
+            let Some(expr) = parsed.get(&coord) else {
+                continue;
+            };
+            ctx.unsupported = false;
+            let val = ctx.eval_expr(wb, coord.0, coord.1, coord.2, expr);
+            let used_unsupported = ctx.unsupported;
+            if let Some(cell) = wb
+                .sheets
+                .get_mut(coord.0)
+                .and_then(|sh| sh.get_cell_mut(coord.1, coord.2))
+            {
+                if matches!(val, CellValue::Error(CellError::Limit)) && !cell.value.is_empty() {
+                    continue;
+                }
+                if used_unsupported && !cell.value.is_empty() {
+                    continue;
+                }
+                cell.value = val;
+            }
+            evaluated += 1;
         }
     }
 
@@ -448,7 +537,7 @@ impl<'a> EvalCtx<'a> {
             Expr::Name(name) => {
                 if let Some(def) = wb.defined_names.get(name) {
                     match parse_formula(def, self.limits.max_depth) {
-                        Ok(sub) => self.eval_expr(wb, sheet_idx, cur_row, cur_col, &sub),
+                        Ok(sub) => self.eval_expr(wb, 0, cur_row, cur_col, &sub),
                         Err(_) => {
                             self.unsupported = true;
                             CellValue::Error(CellError::Name)
@@ -554,11 +643,11 @@ impl<'a> EvalCtx<'a> {
                     .filter(|sub| matches!(sub, Expr::RangeRef { .. } | Expr::CellRef { .. }));
                 match target {
                     Some(sub @ Expr::RangeRef { .. }) => (
-                        self.collect_range_values(wb, sheet_idx, &sub, include_empty),
+                        self.collect_range_values(wb, 0, &sub, include_empty),
                         true,
                     ),
                     Some(sub) => (
-                        vec![self.eval_expr(wb, sheet_idx, cur_row, cur_col, &sub)],
+                        vec![self.eval_expr(wb, 0, cur_row, cur_col, &sub)],
                         true,
                     ),
                     None => (

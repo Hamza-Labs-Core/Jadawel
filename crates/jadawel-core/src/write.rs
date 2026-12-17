@@ -362,21 +362,26 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         zip.start_file("xl/styles.xml", opts)
             .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
         let mut w = BudgetZipWriter::new(&mut zip, &mut total_uncompressed);
+        w.charge_nodes(2)?;
         w.push_str(&format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
              <styleSheet xmlns=\"{SS_NS}\">"
         ))?;
         if !custom_fmts.is_empty() {
+            w.charge_nodes(1)?;
             w.push_str(&format!("<numFmts count=\"{}\">", custom_fmts.len()))?;
             for (id, code) in &custom_fmts {
+                w.charge_nodes(1)?;
                 w.push_str(&format!("<numFmt numFmtId=\"{id}\" formatCode=\""))?;
                 w.write_escaped_attr(code)?;
                 w.push_str("\"/>")?;
             }
             w.push_str("</numFmts>")?;
         }
+        w.charge_nodes(1)?;
         w.push_str(&format!("<fonts count=\"{}\">", wb.styles.len()))?;
         for st in &wb.styles {
+            w.charge_nodes(8)?;
             w.push_str("<font>")?;
             if st.font.bold {
                 w.push_str("<b/>")?;
@@ -421,10 +426,12 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                 fill_ids.push(0);
             }
         }
+        w.charge_nodes(5)?;
         w.push_str(&format!("<fills count=\"{}\">", 2 + custom_fills.len()))?;
         w.push_str("<fill><patternFill patternType=\"none\"/></fill>")?;
         w.push_str("<fill><patternFill patternType=\"gray125\"/></fill>")?;
         for bg in &custom_fills {
+            w.charge_nodes(3)?;
             w.push_str(&format!(
                 "<fill><patternFill patternType=\"solid\"><fgColor rgb=\"{}\"/></patternFill></fill>",
                 argb_hex(*bg)
@@ -432,8 +439,10 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         }
         w.push_str("</fills>")?;
 
+        w.charge_nodes(1)?;
         w.push_str(&format!("<borders count=\"{}\">", wb.styles.len()))?;
         for st in &wb.styles {
+            w.charge_nodes(10)?;
             w.push_str("<border>")?;
             for (tag, edge) in [
                 ("left", st.borders.left),
@@ -455,6 +464,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         }
         w.push_str("</borders>")?;
 
+        w.charge_nodes(1)?;
         w.push_str(&format!("<cellXfs count=\"{}\">", wb.styles.len()))?;
         for (idx, st) in wb.styles.iter().enumerate() {
             let nf = style_num_fmt_ids[idx];
@@ -727,14 +737,17 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         w.push_str("</sheetData>")?;
 
         if sheet.protected {
+            w.charge_nodes(1)?;
             w.push_str("<sheetProtection sheet=\"1\"/>")?;
         }
         if !sheet.merged_cells.is_empty() {
+            w.charge_nodes(1)?;
             w.push_str(&format!(
                 "<mergeCells count=\"{}\">",
                 sheet.merged_cells.len()
             ))?;
             for m in &sheet.merged_cells {
+                w.charge_nodes(1)?;
                 let a = cell_ref_a1(m.start_row, m.start_col);
                 let b = cell_ref_a1(m.end_row, m.end_col);
                 w.push_str(&format!("<mergeCell ref=\"{a}:{b}\"/>"))?;
@@ -749,6 +762,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         zip.start_file("xl/sharedStrings.xml", opts)
             .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
         let mut w = BudgetZipWriter::new(&mut zip, &mut total_uncompressed);
+        w.charge_nodes(2)?;
         w.push_str(&format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
              <sst xmlns=\"{SS_NS}\" count=\"{}\" uniqueCount=\"{}\">",
@@ -767,7 +781,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                     w.charge_nodes(1)?;
                     w.push_str("<si>")?;
                     for rr in *runs {
-                        w.charge_nodes(10)?;
+                        w.charge_nodes(12)?;
                         w.push_str("<r>")?;
                         if let Some(ref f) = rr.font {
                             w.push_str("<rPr>")?;
@@ -815,6 +829,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         zip.start_file("xl/workbook.xml", opts)
             .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
         let mut w = BudgetZipWriter::new(&mut zip, &mut total_uncompressed);
+        w.charge_nodes(4)?;
         w.push_str(&format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
              <workbook xmlns=\"{SS_NS}\" xmlns:r=\"{R_NS}\">"
@@ -824,6 +839,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         }
         w.push_str("<sheets>")?;
         for (idx, sheet) in wb.sheets.iter().enumerate() {
+            w.charge_nodes(1)?;
             let sid = idx + 1;
             let rid = idx + 3;
             w.push_str("<sheet name=\"")?;
@@ -832,10 +848,12 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         }
         w.push_str("</sheets>")?;
         if !wb.defined_names.is_empty() {
+            w.charge_nodes(1)?;
             w.push_str("<definedNames>")?;
             let mut sorted: Vec<(&String, &String)> = wb.defined_names.iter().collect();
             sorted.sort_by(|a, b| a.0.cmp(b.0));
             for (name, expr) in sorted {
+                w.charge_nodes(2)?;
                 w.push_str("<definedName name=\"")?;
                 w.write_escaped_attr(name)?;
                 w.push_str("\">")?;
@@ -850,6 +868,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         zip.start_file("xl/_rels/workbook.xml.rels", opts)
             .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
         let mut w = BudgetZipWriter::new(&mut zip, &mut total_uncompressed);
+        w.charge_nodes(4usize.saturating_add(wb.sheets.len()))?;
         w.push_str(&format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
              <Relationships xmlns=\"{REL_NS}\">\
@@ -869,6 +888,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         zip.start_file("[Content_Types].xml", opts)
             .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
         let mut w = BudgetZipWriter::new(&mut zip, &mut total_uncompressed);
+        w.charge_nodes(7usize.saturating_add(wb.sheets.len()))?;
         w.push_str(&format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
              <Types xmlns=\"{CT_NS}\">\
@@ -890,6 +910,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         zip.start_file("_rels/.rels", opts)
             .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
         let mut w = BudgetZipWriter::new(&mut zip, &mut total_uncompressed);
+        w.charge_nodes(3)?;
         w.push_str(&format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
              <Relationships xmlns=\"{REL_NS}\">\
@@ -1503,6 +1524,208 @@ mod tests {
                 .get(&0)
                 .and_then(|c| c.default_style_id),
             Some(rot_sid)
+        );
+    }
+
+    #[test]
+    fn round5_regressions_atomic_recalc_unicode_defined_names_array_dependents_and_merge_nodes() {
+        // 1. Failed recalculation (array cell budget exceeded) rolls back destructive edits atomically
+        //    leaving workbook, revision, and undo/redo history untouched.
+        let mut big_wb = Workbook::new("atomic", crate::model::SourceFormat::Xlsx);
+        let mut s0 = crate::model::Sheet::new("Main");
+        // Populate 499,990 cells + an array anchor spanning 20 cells (499,990 + 19 > 500,000).
+        for r in 0..499_990u32 {
+            s0.cells.insert(
+                (r, 0),
+                crate::model::Cell {
+                    value: CellValue::Number(1.0),
+                    ..Default::default()
+                },
+            );
+        }
+        s0.cells.insert(
+            (0, 1),
+            crate::model::Cell {
+                value: CellValue::Empty,
+                formula: Some(std::sync::Arc::from("A1:A20*2")),
+                array_range: Some(crate::model::MergedRange::clamped(0, 1, 19, 1)),
+                ..Default::default()
+            },
+        );
+        let mut s1 = crate::model::Sheet::new("DropMe");
+        s1.set_cell(
+            0,
+            0,
+            crate::model::Cell {
+                value: CellValue::Number(99.0),
+                ..Default::default()
+            },
+        );
+        big_wb.sheets.push(s0);
+        big_wb.sheets.push(s1);
+        let mut big_sess = EditSession::from_workbook(big_wb);
+        // Push one harmless non-recalc edit so undo_stack is non-empty, then verify failed delete_sheet
+        // leaves sheet count, revision, and undo stack intact (and also works when workbook > 16 MiB!).
+        big_sess.set_sheet_rtl(1, true).unwrap();
+        let rev_before = big_sess.revision();
+        let sheets_before = big_sess.workbook().sheets.len();
+        let can_undo_before = big_sess.can_undo();
+        assert!(
+            big_sess.delete_sheet(1).is_err(),
+            "delete_sheet triggering array cell-budget overflow must fail"
+        );
+        assert_eq!(big_sess.workbook().sheets.len(), sheets_before);
+        assert_eq!(big_sess.workbook().sheets[1].name, "DropMe");
+        assert_eq!(big_sess.revision(), rev_before);
+        assert_eq!(big_sess.can_undo(), can_undo_before);
+
+        // 2. Array preflight respects EvalLimits.max_steps and times out cleanly without mutating cells.
+        let mut lim_wb = Workbook::new("lim", crate::model::SourceFormat::Xlsx);
+        let mut lim_s = crate::model::Sheet::new("S1");
+        lim_s.set_cell(
+            0,
+            0,
+            crate::model::Cell {
+                value: CellValue::Number(7.0),
+                formula: Some(std::sync::Arc::from("B1:B100*2")),
+                array_range: Some(crate::model::MergedRange::clamped(0, 0, 99, 0)),
+                ..Default::default()
+            },
+        );
+        lim_wb.sheets.push(lim_s);
+        let tiny_limits = crate::formula::EvalLimits {
+            max_steps: 5,
+            ..Default::default()
+        };
+        let rep = crate::formula::recalculate_workbook(&mut lim_wb, &tiny_limits).unwrap();
+        assert!(rep.timed_out, "array preflight must respect EvalLimits.max_steps");
+        assert_eq!(lim_wb.sheets[0].cells.len(), 1, "timed-out preflight must not insert followers");
+
+        // 3. Unicode case-insensitive sheet matching in formulas (`'équipe'!A1` -> `Équipe`)
+        //    and workbook-scoped unqualified defined names evaluate/rewrite consistently on sheet 1.
+        let mut uni = EditSession::new_blank(false);
+        uni.rename_sheet(0, "Équipe").unwrap();
+        uni.add_sheet("Summary", false).unwrap();
+        uni.set_cell_input(0, 0, 0, "42").unwrap(); // Équipe!A1 = 42
+        uni.set_cell_input(0, 1, 0, "100").unwrap(); // Équipe!A2 = 100
+        uni.set_cell_input(1, 0, 0, "='équipe'!A1").unwrap();
+        assert_eq!(
+            uni.workbook().sheets[1].get_cell(0, 0).unwrap().value,
+            CellValue::Number(42.0),
+            "Unicode case-folded sheet ref must resolve in evaluator"
+        );
+        let mut d_wb = uni.workbook().clone();
+        d_wb.defined_names.insert("FirstSheetCell".into(), "$A$2".into());
+        let mut ds = EditSession::from_workbook(d_wb);
+        ds.set_cell_input(1, 1, 0, "=FirstSheetCell").unwrap();
+        assert_eq!(
+            ds.workbook().sheets[1].get_cell(1, 0).unwrap().value,
+            CellValue::Number(100.0),
+            "unqualified workbook-scoped defined name must resolve against sheet 0 even from sheet 1"
+        );
+        // Inserting a row on sheet 0 shifts `$A$2` -> `$A$3`, and sheet 1 formula still reads 100!
+        ds.insert_rows(0, 0, 1).unwrap();
+        assert_eq!(
+            ds.workbook().defined_names.get("FirstSheetCell").map(String::as_str),
+            Some("$A$3")
+        );
+        assert_eq!(
+            ds.workbook().sheets[1].get_cell(1, 0).unwrap().value,
+            CellValue::Number(100.0)
+        );
+
+        // 4. Live recalculation updates ordinary formulas depending on array-formula follower cells!
+        let mut arr_wb = Workbook::new("arr_dep", crate::model::SourceFormat::Xlsx);
+        let mut arr_s = crate::model::Sheet::new("S1");
+        arr_s.set_cell(
+            0,
+            0,
+            crate::model::Cell {
+                value: CellValue::Number(3.0),
+                ..Default::default()
+            },
+        );
+        arr_s.set_cell(
+            1,
+            0,
+            crate::model::Cell {
+                value: CellValue::Number(5.0),
+                ..Default::default()
+            },
+        );
+        // B1:B2 = A1:A2*2 (B1 = 6, B2 follower = 10)
+        arr_s.set_cell(
+            0,
+            1,
+            crate::model::Cell {
+                value: CellValue::Empty,
+                formula: Some(std::sync::Arc::from("A1:A2*2")),
+                array_range: Some(crate::model::MergedRange::clamped(0, 1, 1, 1)),
+                ..Default::default()
+            },
+        );
+        // C2 = B2*10 (depends on follower B2), D2 = C2+1 (transitive dependent)
+        arr_s.set_cell(
+            1,
+            2,
+            crate::model::Cell {
+                value: CellValue::Empty,
+                formula: Some(std::sync::Arc::from("B2*10")),
+                ..Default::default()
+            },
+        );
+        arr_s.set_cell(
+            1,
+            3,
+            crate::model::Cell {
+                value: CellValue::Empty,
+                formula: Some(std::sync::Arc::from("C2+1")),
+                ..Default::default()
+            },
+        );
+        arr_wb.sheets.push(arr_s);
+        let mut arr_sess = EditSession::from_workbook(arr_wb);
+        // Trigger recalculation by updating A2 from 5 -> 9 (B2 = 18, C2 = 180, D2 = 181).
+        arr_sess.set_cell_input(0, 1, 0, "9").unwrap();
+        assert_eq!(
+            arr_sess.workbook().sheets[0].get_cell(1, 1).unwrap().value,
+            CellValue::Number(18.0)
+        );
+        assert_eq!(
+            arr_sess.workbook().sheets[0].get_cell(1, 2).unwrap().value,
+            CellValue::Number(180.0),
+            "formula depending on array follower must update immediately"
+        );
+        assert_eq!(
+            arr_sess.workbook().sheets[0].get_cell(1, 3).unwrap().value,
+            CellValue::Number(181.0),
+            "transitive dependent of array follower must update immediately"
+        );
+
+        // 5. Merge cells count toward the 2,000,000 XML node limit per worksheet (below the 32 MiB byte cap).
+        let mut mwb = Workbook::new("merges", crate::model::SourceFormat::Xlsx);
+        let mut msh = crate::model::Sheet::new("S1");
+        // 499,990 single-cell rows = 1,999,960 cell/row nodes + 18 header nodes = 1,999,978 nodes (~18 MiB XML).
+        for r in 0..499_990u32 {
+            msh.cells.insert(
+                (r, 0),
+                crate::model::Cell {
+                    value: CellValue::Number(1.0),
+                    ..Default::default()
+                },
+            );
+        }
+        for i in 0..50u32 {
+            msh.merged_cells
+                .push(crate::model::MergedRange::clamped(i, 1, i, 2));
+        }
+        mwb.sheets.push(msh);
+        let err = write_xlsx(&mwb).expect_err(
+            "worksheet exceeding 2,000,000 XML nodes via mergeCells must be rejected",
+        );
+        assert!(
+            err.to_string().contains("2,000,000"),
+            "expected 2,000,000 XML node limit error, got: {err}"
         );
     }
 }

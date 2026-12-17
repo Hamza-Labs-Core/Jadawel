@@ -2,8 +2,9 @@
 //! Reversible spreadsheet editing session (`EditSession`), live formula recalculation,
 //! structural row/column shifting with A1 reference rewriting, and bounded undo/redo.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::error::{JadawelError, Result};
 use crate::formula::{recalculate_workbook, EvalLimits, RecalcReport};
@@ -292,21 +293,60 @@ impl EditSession {
         self.revision = self.alloc_revision();
     }
 
-    /// Recalculate formulas and enforce `MAX_EDIT_WORKBOOK_CELLS` even when array formulas materialize
-    /// follower cells (rolling back the mutation if the cap is exceeded).
-    fn recalc_bounded(&mut self) -> Result<RecalcReport> {
-        let report = recalculate_workbook(&mut self.wb, &self.eval_limits)?;
-        if self.total_cells() > MAX_EDIT_WORKBOOK_CELLS {
-            if let Some(prev) = self.undo_stack.pop_back() {
-                self.history_bytes = self.history_bytes.saturating_sub(prev.approx_bytes);
-                self.wb = prev.wb;
-                self.revision = prev.revision;
+    /// Execute a mutating edit + formula recalculation atomically so any recalculation error
+    /// (such as array-follower cell-budget exhaustion) leaves the workbook, revision, and
+    /// undo/redo history completely unchanged.
+    fn run_recalc_transaction<F>(
+        &mut self,
+        proj: ArrayBudgetProjection,
+        mutate: F,
+    ) -> Result<RecalcReport>
+    where
+        F: FnOnce(&mut Workbook),
+    {
+        let cur_bytes = approx_workbook_bytes(&self.wb);
+        if cur_bytes <= MAX_HISTORY_BYTES {
+            let prev_wb = self.wb.clone();
+            mutate(&mut self.wb);
+            match recalculate_workbook(&mut self.wb, &self.eval_limits) {
+                Ok(report) if self.total_cells() <= MAX_EDIT_WORKBOOK_CELLS => {
+                    for ev in self.redo_stack.drain(..) {
+                        self.history_bytes = self.history_bytes.saturating_sub(ev.approx_bytes);
+                    }
+                    self.history_bytes = self.history_bytes.saturating_add(cur_bytes);
+                    self.undo_stack.push_back(UndoEntry {
+                        wb: prev_wb,
+                        revision: self.revision,
+                        approx_bytes: cur_bytes,
+                    });
+                    self.trim_history();
+                    self.revision = self.alloc_revision();
+                    Ok(report)
+                }
+                Ok(_) => {
+                    self.wb = prev_wb;
+                    Err(JadawelError::SecurityLimit(
+                        "recalculation exceeded session cell budget".to_string(),
+                    ))
+                }
+                Err(e) => {
+                    self.wb = prev_wb;
+                    Err(e)
+                }
             }
-            return Err(JadawelError::SecurityLimit(
-                "recalculation exceeded session cell budget".to_string(),
-            ));
+        } else {
+            // Workbook exceeds the 16 MiB history threshold: validate the exact post-mutation
+            // array cell budget BEFORE mutating `self.wb` or history so rejection is atomic
+            // without allocating an out-of-budget workbook clone.
+            preflight_projected_array_budget(&self.wb, &self.eval_limits, proj)?;
+            mutate(&mut self.wb);
+            let report = recalculate_workbook(&mut self.wb, &self.eval_limits)?;
+            self.redo_stack.clear();
+            self.undo_stack.clear();
+            self.history_bytes = 0;
+            self.revision = self.alloc_revision();
+            Ok(report)
         }
-        Ok(report)
     }
 
     fn total_cells(&self) -> usize {
@@ -353,66 +393,75 @@ impl EditSession {
                 "workbook cell budget exceeded".to_string(),
             ));
         }
-        self.push_undo_checkpoint();
-
         let existing_style = self.wb.sheets[sheet_idx]
             .get_cell(row, col)
             .map(|c| c.style_id)
             .unwrap_or(0);
+        let removes_cell = raw.is_empty() && already_exists && existing_style == 0;
+        let adds_cell = !raw.is_empty() && !already_exists;
 
-        if raw.is_empty() {
-            if existing_style == 0 {
-                self.wb.sheets[sheet_idx].cells.remove(&(row, col));
-                recompute_sheet_extents(&mut self.wb.sheets[sheet_idx]);
-            } else {
-                self.wb.sheets[sheet_idx].set_cell(
-                    row,
-                    col,
-                    Cell {
-                        style_id: existing_style,
-                        ..Cell::default()
-                    },
-                );
-            }
-        } else if let Some(expr) = raw.strip_prefix('=') {
-            let trimmed = expr.trim();
-            if trimmed.is_empty() {
-                self.wb.sheets[sheet_idx].set_cell(
-                    row,
-                    col,
-                    Cell {
-                        value: CellValue::text(raw),
-                        style_id: existing_style,
-                        ..Cell::default()
-                    },
-                );
-            } else {
-                self.wb.sheets[sheet_idx].set_cell(
-                    row,
-                    col,
-                    Cell {
-                        value: CellValue::Empty,
-                        formula: Some(Arc::from(trimmed)),
-                        style_id: existing_style,
-                        ..Cell::default()
-                    },
-                );
-            }
-        } else {
-            let val = parse_literal_input(raw);
-            self.wb.sheets[sheet_idx].set_cell(
+        self.run_recalc_transaction(
+            ArrayBudgetProjection::SetCell {
+                sheet: sheet_idx,
                 row,
                 col,
-                Cell {
-                    value: val,
-                    formula: None,
-                    style_id: existing_style,
-                    ..Cell::default()
-                },
-            );
-        }
-
-        self.recalc_bounded()
+                removes_cell,
+                adds_cell,
+            },
+            |wb| {
+                if raw.is_empty() {
+                    if existing_style == 0 {
+                        wb.sheets[sheet_idx].cells.remove(&(row, col));
+                        recompute_sheet_extents(&mut wb.sheets[sheet_idx]);
+                    } else {
+                        wb.sheets[sheet_idx].set_cell(
+                            row,
+                            col,
+                            Cell {
+                                style_id: existing_style,
+                                ..Cell::default()
+                            },
+                        );
+                    }
+                } else if let Some(expr) = raw.strip_prefix('=') {
+                    let trimmed = expr.trim();
+                    if trimmed.is_empty() {
+                        wb.sheets[sheet_idx].set_cell(
+                            row,
+                            col,
+                            Cell {
+                                value: CellValue::text(raw),
+                                style_id: existing_style,
+                                ..Cell::default()
+                            },
+                        );
+                    } else {
+                        wb.sheets[sheet_idx].set_cell(
+                            row,
+                            col,
+                            Cell {
+                                value: CellValue::Empty,
+                                formula: Some(Arc::from(trimmed)),
+                                style_id: existing_style,
+                                ..Cell::default()
+                            },
+                        );
+                    }
+                } else {
+                    let val = parse_literal_input(raw);
+                    wb.sheets[sheet_idx].set_cell(
+                        row,
+                        col,
+                        Cell {
+                            value: val,
+                            formula: None,
+                            style_id: existing_style,
+                            ..Cell::default()
+                        },
+                    );
+                }
+            },
+        )
     }
 
     /// Clear values and formulas across an inclusive rectangular range while preserving cell styles.
@@ -430,28 +479,37 @@ impl EditSession {
         let (r_lo, r_hi) = (r1.min(r2), r1.max(r2));
         let (c_lo, c_hi) = (c1.min(c2), c1.max(c2));
 
-        self.push_undo_checkpoint();
-        let sheet = &mut self.wb.sheets[sheet_idx];
-        let keys: Vec<(u32, u32)> = sheet
-            .cells
-            .range((r_lo, c_lo)..=(r_hi, c_hi))
-            .filter_map(|(&(r, c), _)| {
-                (r >= r_lo && r <= r_hi && c >= c_lo && c <= c_hi).then_some((r, c))
-            })
-            .collect();
-        for key in keys {
-            if let Some(cell) = sheet.cells.get_mut(&key) {
-                if cell.style_id == 0 {
-                    sheet.cells.remove(&key);
-                } else {
-                    cell.value = CellValue::Empty;
-                    cell.formula = None;
-                    cell.array_range = None;
+        self.run_recalc_transaction(
+            ArrayBudgetProjection::ClearRange {
+                sheet: sheet_idx,
+                r_lo,
+                r_hi,
+                c_lo,
+                c_hi,
+            },
+            |wb| {
+                let sheet = &mut wb.sheets[sheet_idx];
+                let keys: Vec<(u32, u32)> = sheet
+                    .cells
+                    .range((r_lo, c_lo)..=(r_hi, c_hi))
+                    .filter_map(|(&(r, c), _)| {
+                        (r >= r_lo && r <= r_hi && c >= c_lo && c <= c_hi).then_some((r, c))
+                    })
+                    .collect();
+                for key in keys {
+                    if let Some(cell) = sheet.cells.get_mut(&key) {
+                        if cell.style_id == 0 {
+                            sheet.cells.remove(&key);
+                        } else {
+                            cell.value = CellValue::Empty;
+                            cell.formula = None;
+                            cell.array_range = None;
+                        }
+                    }
                 }
-            }
-        }
-        recompute_sheet_extents(sheet);
-        self.recalc_bounded()
+                recompute_sheet_extents(sheet);
+            },
+        )
     }
 
     /// Apply a [`StylePatch`] to every cell in an inclusive rectangular range (deduplicating styles).
@@ -539,7 +597,7 @@ impl EditSession {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, at_row, 0)?;
         if count == 0 {
-            return self.recalc_bounded();
+            return recalculate_workbook(&mut self.wb, &self.eval_limits);
         }
         let max_row_used = sheet_max_row_extent(&self.wb.sheets[sheet_idx]);
         if max_row_used.saturating_add(count) >= MAX_EXCEL_ROWS {
@@ -547,50 +605,49 @@ impl EditSession {
                 "inserting rows would exceed Excel row limit".to_string(),
             ));
         }
-        self.push_undo_checkpoint();
-        let target_sheet_name = self.wb.sheets[sheet_idx].name.clone();
-
-        {
-            let sheet = &mut self.wb.sheets[sheet_idx];
-            let old_cells = std::mem::take(&mut sheet.cells);
-            let mut new_max_row = 0u32;
-            for ((r, c), mut cell) in old_cells {
-                let nr = if r >= at_row { r + count } else { r };
-                if let Some(ref mut ar) = cell.array_range {
-                    if ar.start_row >= at_row {
-                        ar.start_row += count;
+        self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
+            let target_sheet_name = wb.sheets[sheet_idx].name.clone();
+            {
+                let sheet = &mut wb.sheets[sheet_idx];
+                let old_cells = std::mem::take(&mut sheet.cells);
+                let mut new_max_row = 0u32;
+                for ((r, c), mut cell) in old_cells {
+                    let nr = if r >= at_row { r + count } else { r };
+                    if let Some(ref mut ar) = cell.array_range {
+                        if ar.start_row >= at_row {
+                            ar.start_row += count;
+                        }
+                        if ar.end_row >= at_row {
+                            ar.end_row += count;
+                        }
                     }
-                    if ar.end_row >= at_row {
-                        ar.end_row += count;
+                    new_max_row = new_max_row.max(nr);
+                    sheet.cells.insert((nr, c), cell);
+                }
+                sheet.max_row = new_max_row;
+
+                let old_rows = std::mem::take(&mut sheet.rows);
+                for (r, spec) in old_rows {
+                    let nr = if r >= at_row { r + count } else { r };
+                    sheet.rows.insert(nr, spec);
+                }
+                for m in &mut sheet.merged_cells {
+                    if m.start_row >= at_row {
+                        m.start_row += count;
+                    }
+                    if m.end_row >= at_row {
+                        m.end_row += count;
                     }
                 }
-                new_max_row = new_max_row.max(nr);
-                sheet.cells.insert((nr, c), cell);
             }
-            sheet.max_row = new_max_row;
-
-            let old_rows = std::mem::take(&mut sheet.rows);
-            for (r, spec) in old_rows {
-                let nr = if r >= at_row { r + count } else { r };
-                sheet.rows.insert(nr, spec);
-            }
-            for m in &mut sheet.merged_cells {
-                if m.start_row >= at_row {
-                    m.start_row += count;
-                }
-                if m.end_row >= at_row {
-                    m.end_row += count;
-                }
-            }
-        }
-        rewrite_all_sheet_formulas(
-            &mut self.wb,
-            &target_sheet_name,
-            at_row,
-            count as i64,
-            true,
-        );
-        self.recalc_bounded()
+            rewrite_all_sheet_formulas(
+                wb,
+                &target_sheet_name,
+                at_row,
+                count as i64,
+                true,
+            );
+        })
     }
 
     /// Delete `count` rows starting at `at_row`, shifting cells and rewriting deleted refs to `#REF!`.
@@ -603,55 +660,63 @@ impl EditSession {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, at_row, 0)?;
         if count == 0 {
-            return self.recalc_bounded();
+            return recalculate_workbook(&mut self.wb, &self.eval_limits);
         }
-        self.push_undo_checkpoint();
-        let target_sheet_name = self.wb.sheets[sheet_idx].name.clone();
-
         let del_end = at_row.saturating_add(count);
-        {
-            let sheet = &mut self.wb.sheets[sheet_idx];
-            let old_cells = std::mem::take(&mut sheet.cells);
-            for ((r, c), mut cell) in old_cells {
-                if r >= at_row && r < del_end {
-                    continue;
-                }
-                let nr = if r >= del_end { r - count } else { r };
-                if let Some(ar) = cell.array_range {
-                    cell.array_range = shift_merged_range_delete(ar, at_row, del_end, count, true);
-                }
-                sheet.cells.insert((nr, c), cell);
-            }
-            recompute_sheet_extents(sheet);
+        self.run_recalc_transaction(
+            ArrayBudgetProjection::DeleteRows {
+                sheet: sheet_idx,
+                at: at_row,
+                del_end,
+                count,
+            },
+            |wb| {
+                let target_sheet_name = wb.sheets[sheet_idx].name.clone();
+                {
+                    let sheet = &mut wb.sheets[sheet_idx];
+                    let old_cells = std::mem::take(&mut sheet.cells);
+                    for ((r, c), mut cell) in old_cells {
+                        if r >= at_row && r < del_end {
+                            continue;
+                        }
+                        let nr = if r >= del_end { r - count } else { r };
+                        if let Some(ar) = cell.array_range {
+                            cell.array_range =
+                                shift_merged_range_delete(ar, at_row, del_end, count, true);
+                        }
+                        sheet.cells.insert((nr, c), cell);
+                    }
+                    recompute_sheet_extents(sheet);
 
-            let old_rows = std::mem::take(&mut sheet.rows);
-            for (r, spec) in old_rows {
-                if r >= at_row && r < del_end {
-                    continue;
+                    let old_rows = std::mem::take(&mut sheet.rows);
+                    for (r, spec) in old_rows {
+                        if r >= at_row && r < del_end {
+                            continue;
+                        }
+                        let nr = if r >= del_end { r - count } else { r };
+                        sheet.rows.insert(nr, spec);
+                    }
+                    sheet.merged_cells.retain_mut(|m| {
+                        if m.end_row < at_row {
+                            true
+                        } else if m.start_row >= del_end {
+                            m.start_row -= count;
+                            m.end_row -= count;
+                            true
+                        } else {
+                            false
+                        }
+                    });
                 }
-                let nr = if r >= del_end { r - count } else { r };
-                sheet.rows.insert(nr, spec);
-            }
-            sheet.merged_cells.retain_mut(|m| {
-                if m.end_row < at_row {
-                    true
-                } else if m.start_row >= del_end {
-                    m.start_row -= count;
-                    m.end_row -= count;
-                    true
-                } else {
-                    false
-                }
-            });
-        }
-        rewrite_all_sheet_formulas(
-            &mut self.wb,
-            &target_sheet_name,
-            at_row,
-            -(count as i64),
-            true,
-        );
-        self.recalc_bounded()
+                rewrite_all_sheet_formulas(
+                    wb,
+                    &target_sheet_name,
+                    at_row,
+                    -(count as i64),
+                    true,
+                );
+            },
+        )
     }
 
     /// Insert `count` empty columns at `at_col`, shifting cells, col specs, merges, and formula refs.
@@ -664,7 +729,7 @@ impl EditSession {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, 0, at_col)?;
         if count == 0 {
-            return self.recalc_bounded();
+            return recalculate_workbook(&mut self.wb, &self.eval_limits);
         }
         let max_col_used = sheet_max_col_extent(&self.wb.sheets[sheet_idx]);
         if max_col_used.saturating_add(count) >= MAX_EXCEL_COLS {
@@ -672,50 +737,49 @@ impl EditSession {
                 "inserting columns would exceed Excel column limit".to_string(),
             ));
         }
-        self.push_undo_checkpoint();
-        let target_sheet_name = self.wb.sheets[sheet_idx].name.clone();
-
-        {
-            let sheet = &mut self.wb.sheets[sheet_idx];
-            let old_cells = std::mem::take(&mut sheet.cells);
-            let mut new_max_col = 0u32;
-            for ((r, c), mut cell) in old_cells {
-                let nc = if c >= at_col { c + count } else { c };
-                if let Some(ref mut ar) = cell.array_range {
-                    if ar.start_col >= at_col {
-                        ar.start_col += count;
+        self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
+            let target_sheet_name = wb.sheets[sheet_idx].name.clone();
+            {
+                let sheet = &mut wb.sheets[sheet_idx];
+                let old_cells = std::mem::take(&mut sheet.cells);
+                let mut new_max_col = 0u32;
+                for ((r, c), mut cell) in old_cells {
+                    let nc = if c >= at_col { c + count } else { c };
+                    if let Some(ref mut ar) = cell.array_range {
+                        if ar.start_col >= at_col {
+                            ar.start_col += count;
+                        }
+                        if ar.end_col >= at_col {
+                            ar.end_col += count;
+                        }
                     }
-                    if ar.end_col >= at_col {
-                        ar.end_col += count;
+                    new_max_col = new_max_col.max(nc);
+                    sheet.cells.insert((r, nc), cell);
+                }
+                sheet.max_col = new_max_col;
+
+                let old_cols = std::mem::take(&mut sheet.columns);
+                for (c, spec) in old_cols {
+                    let nc = if c >= at_col { c + count } else { c };
+                    sheet.columns.insert(nc, spec);
+                }
+                for m in &mut sheet.merged_cells {
+                    if m.start_col >= at_col {
+                        m.start_col += count;
+                    }
+                    if m.end_col >= at_col {
+                        m.end_col += count;
                     }
                 }
-                new_max_col = new_max_col.max(nc);
-                sheet.cells.insert((r, nc), cell);
             }
-            sheet.max_col = new_max_col;
-
-            let old_cols = std::mem::take(&mut sheet.columns);
-            for (c, spec) in old_cols {
-                let nc = if c >= at_col { c + count } else { c };
-                sheet.columns.insert(nc, spec);
-            }
-            for m in &mut sheet.merged_cells {
-                if m.start_col >= at_col {
-                    m.start_col += count;
-                }
-                if m.end_col >= at_col {
-                    m.end_col += count;
-                }
-            }
-        }
-        rewrite_all_sheet_formulas(
-            &mut self.wb,
-            &target_sheet_name,
-            at_col,
-            count as i64,
-            false,
-        );
-        self.recalc_bounded()
+            rewrite_all_sheet_formulas(
+                wb,
+                &target_sheet_name,
+                at_col,
+                count as i64,
+                false,
+            );
+        })
     }
 
     /// Delete `count` columns starting at `at_col`, shifting cells and rewriting deleted refs to `#REF!`.
@@ -728,56 +792,63 @@ impl EditSession {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, 0, at_col)?;
         if count == 0 {
-            return self.recalc_bounded();
+            return recalculate_workbook(&mut self.wb, &self.eval_limits);
         }
-        self.push_undo_checkpoint();
-        let target_sheet_name = self.wb.sheets[sheet_idx].name.clone();
-
         let del_end = at_col.saturating_add(count);
-        {
-            let sheet = &mut self.wb.sheets[sheet_idx];
-            let old_cells = std::mem::take(&mut sheet.cells);
-            for ((r, c), mut cell) in old_cells {
-                if c >= at_col && c < del_end {
-                    continue;
-                }
-                let nc = if c >= del_end { c - count } else { c };
-                if let Some(ar) = cell.array_range {
-                    cell.array_range =
-                        shift_merged_range_delete(ar, at_col, del_end, count, false);
-                }
-                sheet.cells.insert((r, nc), cell);
-            }
-            recompute_sheet_extents(sheet);
+        self.run_recalc_transaction(
+            ArrayBudgetProjection::DeleteCols {
+                sheet: sheet_idx,
+                at: at_col,
+                del_end,
+                count,
+            },
+            |wb| {
+                let target_sheet_name = wb.sheets[sheet_idx].name.clone();
+                {
+                    let sheet = &mut wb.sheets[sheet_idx];
+                    let old_cells = std::mem::take(&mut sheet.cells);
+                    for ((r, c), mut cell) in old_cells {
+                        if c >= at_col && c < del_end {
+                            continue;
+                        }
+                        let nc = if c >= del_end { c - count } else { c };
+                        if let Some(ar) = cell.array_range {
+                            cell.array_range =
+                                shift_merged_range_delete(ar, at_col, del_end, count, false);
+                        }
+                        sheet.cells.insert((r, nc), cell);
+                    }
+                    recompute_sheet_extents(sheet);
 
-            let old_cols = std::mem::take(&mut sheet.columns);
-            for (c, spec) in old_cols {
-                if c >= at_col && c < del_end {
-                    continue;
+                    let old_cols = std::mem::take(&mut sheet.columns);
+                    for (c, spec) in old_cols {
+                        if c >= at_col && c < del_end {
+                            continue;
+                        }
+                        let nc = if c >= del_end { c - count } else { c };
+                        sheet.columns.insert(nc, spec);
+                    }
+                    sheet.merged_cells.retain_mut(|m| {
+                        if m.end_col < at_col {
+                            true
+                        } else if m.start_col >= del_end {
+                            m.start_col -= count;
+                            m.end_col -= count;
+                            true
+                        } else {
+                            false
+                        }
+                    });
                 }
-                let nc = if c >= del_end { c - count } else { c };
-                sheet.columns.insert(nc, spec);
-            }
-            sheet.merged_cells.retain_mut(|m| {
-                if m.end_col < at_col {
-                    true
-                } else if m.start_col >= del_end {
-                    m.start_col -= count;
-                    m.end_col -= count;
-                    true
-                } else {
-                    false
-                }
-            });
-        }
-        rewrite_all_sheet_formulas(
-            &mut self.wb,
-            &target_sheet_name,
-            at_col,
-            -(count as i64),
-            false,
-        );
-        self.recalc_bounded()
+                rewrite_all_sheet_formulas(
+                    wb,
+                    &target_sheet_name,
+                    at_col,
+                    -(count as i64),
+                    false,
+                );
+            },
+        )
     }
 
     /// Set row height in logical pixels (`<= 0.0` hides the row; positive values clamp to `MIN_CELL_SIZE_PX`).
@@ -912,10 +983,26 @@ impl EditSession {
                 "cannot delete the only remaining sheet".to_string(),
             ));
         }
-        self.push_undo_checkpoint();
-        let removed_name = self.wb.sheets.remove(sheet_idx).name;
-        rewrite_sheet_name_in_formulas(&mut self.wb, &removed_name, None);
-        self.recalc_bounded()?;
+        self.run_recalc_transaction(ArrayBudgetProjection::DeleteSheet(sheet_idx), |wb| {
+            let removed_name = wb.sheets.remove(sheet_idx).name;
+            if sheet_idx == 0 {
+                // Invalidate unqualified references in workbook-scoped defined names that targeted sheet 0.
+                for expr in wb.defined_names.values_mut() {
+                    let updated = shift_formula_refs_scoped(
+                        expr,
+                        &removed_name,
+                        &removed_name,
+                        0,
+                        -(MAX_EXCEL_ROWS as i64),
+                        true,
+                    );
+                    if updated != *expr {
+                        *expr = updated;
+                    }
+                }
+            }
+            rewrite_sheet_name_in_formulas(wb, &removed_name, None);
+        })?;
         Ok(())
     }
 
@@ -928,10 +1015,10 @@ impl EditSession {
             ));
         }
         let clean = validate_sheet_name(new_name, &self.wb.sheets, Some(sheet_idx))?;
-        self.push_undo_checkpoint();
-        let old_name = std::mem::replace(&mut self.wb.sheets[sheet_idx].name, clean.clone());
-        rewrite_sheet_name_in_formulas(&mut self.wb, &old_name, Some(&clean));
-        self.recalc_bounded()?;
+        self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
+            let old_name = std::mem::replace(&mut wb.sheets[sheet_idx].name, clean.clone());
+            rewrite_sheet_name_in_formulas(wb, &old_name, Some(&clean));
+        })?;
         Ok(())
     }
 
@@ -964,6 +1051,252 @@ impl EditSession {
         };
         Ok(())
     }
+}
+
+enum ArrayBudgetProjection {
+    None,
+    SetCell {
+        sheet: usize,
+        row: u32,
+        col: u32,
+        removes_cell: bool,
+        adds_cell: bool,
+    },
+    ClearRange {
+        sheet: usize,
+        r_lo: u32,
+        r_hi: u32,
+        c_lo: u32,
+        c_hi: u32,
+    },
+    DeleteRows {
+        sheet: usize,
+        at: u32,
+        del_end: u32,
+        count: u32,
+    },
+    DeleteCols {
+        sheet: usize,
+        at: u32,
+        del_end: u32,
+        count: u32,
+    },
+    DeleteSheet(usize),
+}
+
+fn preflight_projected_array_budget(
+    wb: &Workbook,
+    limits: &EvalLimits,
+    proj: ArrayBudgetProjection,
+) -> Result<()> {
+    let start = Instant::now();
+    let mut existing_total = 0usize;
+    for (s_idx, sheet) in wb.sheets.iter().enumerate() {
+        match proj {
+            ArrayBudgetProjection::DeleteSheet(del_s) if s_idx == del_s => continue,
+            ArrayBudgetProjection::ClearRange {
+                sheet: cs,
+                r_lo,
+                r_hi,
+                c_lo,
+                c_hi,
+            } if s_idx == cs => {
+                let removed = sheet
+                    .cells
+                    .range((r_lo, c_lo)..=(r_hi, c_hi))
+                    .filter(|(&(r, c), cell)| {
+                        r >= r_lo && r <= r_hi && c >= c_lo && c <= c_hi && cell.style_id == 0
+                    })
+                    .count();
+                existing_total = existing_total.saturating_add(sheet.cells.len().saturating_sub(removed));
+            }
+            ArrayBudgetProjection::DeleteRows {
+                sheet: ds,
+                at,
+                del_end,
+                ..
+            } if s_idx == ds => {
+                let removed = sheet
+                    .cells
+                    .keys()
+                    .filter(|&&(r, _)| r >= at && r < del_end)
+                    .count();
+                existing_total = existing_total.saturating_add(sheet.cells.len().saturating_sub(removed));
+            }
+            ArrayBudgetProjection::DeleteCols {
+                sheet: ds,
+                at,
+                del_end,
+                ..
+            } if s_idx == ds => {
+                let removed = sheet
+                    .cells
+                    .keys()
+                    .filter(|&&(_, c)| c >= at && c < del_end)
+                    .count();
+                existing_total = existing_total.saturating_add(sheet.cells.len().saturating_sub(removed));
+            }
+            ArrayBudgetProjection::SetCell {
+                sheet: ss,
+                removes_cell,
+                adds_cell,
+                ..
+            } if s_idx == ss => {
+                let mut count = sheet.cells.len();
+                if adds_cell {
+                    count = count.saturating_add(1);
+                } else if removes_cell {
+                    count = count.saturating_sub(1);
+                }
+                existing_total = existing_total.saturating_add(count);
+            }
+            _ => {
+                existing_total = existing_total.saturating_add(sheet.cells.len());
+            }
+        }
+    }
+
+    let mut steps = 0usize;
+    let mut new_coords: HashSet<(usize, u32, u32)> = HashSet::new();
+    for (s_idx, sheet) in wb.sheets.iter().enumerate() {
+        if matches!(proj, ArrayBudgetProjection::DeleteSheet(del_s) if s_idx == del_s) {
+            continue;
+        }
+        for (&(r, c), cell) in &sheet.cells {
+            if cell.formula.is_none() {
+                continue;
+            }
+            let Some(orig_ar) = cell.array_range else {
+                continue;
+            };
+            let (anchor_r, anchor_c, range) = match proj {
+                ArrayBudgetProjection::SetCell {
+                    sheet: ss,
+                    row,
+                    col,
+                    ..
+                } if s_idx == ss && r == row && c == col => continue,
+                ArrayBudgetProjection::ClearRange {
+                    sheet: cs,
+                    r_lo,
+                    r_hi,
+                    c_lo,
+                    c_hi,
+                } if s_idx == cs && r >= r_lo && r <= r_hi && c >= c_lo && c <= c_hi => continue,
+                ArrayBudgetProjection::DeleteRows {
+                    sheet: ds,
+                    at,
+                    del_end,
+                    count,
+                } if s_idx == ds => {
+                    if r >= at && r < del_end {
+                        continue;
+                    }
+                    let Some(shifted) =
+                        shift_merged_range_delete(orig_ar, at, del_end, count, true)
+                    else {
+                        continue;
+                    };
+                    let nr = if r >= del_end { r - count } else { r };
+                    (nr, c, shifted)
+                }
+                ArrayBudgetProjection::DeleteCols {
+                    sheet: ds,
+                    at,
+                    del_end,
+                    count,
+                } if s_idx == ds => {
+                    if c >= at && c < del_end {
+                        continue;
+                    }
+                    let Some(shifted) =
+                        shift_merged_range_delete(orig_ar, at, del_end, count, false)
+                    else {
+                        continue;
+                    };
+                    let nc = if c >= del_end { c - count } else { c };
+                    (r, nc, shifted)
+                }
+                _ => (r, c, orig_ar),
+            };
+            if !(range.end_row > range.start_row || range.end_col > range.start_col) {
+                continue;
+            }
+            let rows = range.end_row.saturating_sub(range.start_row).saturating_add(1) as usize;
+            let cols = range.end_col.saturating_sub(range.start_col).saturating_add(1) as usize;
+            if rows.saturating_mul(cols) > 4096 {
+                continue;
+            }
+            for fr in range.start_row..=range.end_row {
+                for fc in range.start_col..=range.end_col {
+                    steps = steps.saturating_add(1);
+                    if steps > limits.max_steps
+                        || (steps & 0xFF == 0 && start.elapsed() >= limits.max_duration)
+                    {
+                        return Ok(());
+                    }
+                    if fr == anchor_r && fc == anchor_c {
+                        continue;
+                    }
+                    let missing_after = match proj {
+                        ArrayBudgetProjection::SetCell {
+                            sheet: ss,
+                            row,
+                            col,
+                            removes_cell,
+                            adds_cell,
+                        } if s_idx == ss && fr == row && fc == col => {
+                            removes_cell || (!adds_cell && sheet.get_cell(fr, fc).is_none())
+                        }
+                        ArrayBudgetProjection::ClearRange {
+                            sheet: cs,
+                            r_lo,
+                            r_hi,
+                            c_lo,
+                            c_hi,
+                        } if s_idx == cs
+                            && fr >= r_lo
+                            && fr <= r_hi
+                            && fc >= c_lo
+                            && fc <= c_hi =>
+                        {
+                            sheet.get_cell(fr, fc).is_none_or(|cell| cell.style_id == 0)
+                        }
+                        ArrayBudgetProjection::DeleteRows {
+                            sheet: ds,
+                            at,
+                            count,
+                            ..
+                        } if s_idx == ds => {
+                            let orig_r = if fr >= at { fr + count } else { fr };
+                            sheet.get_cell(orig_r, fc).is_none()
+                        }
+                        ArrayBudgetProjection::DeleteCols {
+                            sheet: ds,
+                            at,
+                            count,
+                            ..
+                        } if s_idx == ds => {
+                            let orig_c = if fc >= at { fc + count } else { fc };
+                            sheet.get_cell(fr, orig_c).is_none()
+                        }
+                        _ => sheet.get_cell(fr, fc).is_none(),
+                    };
+                    if missing_after {
+                        new_coords.insert((s_idx, fr, fc));
+                        if existing_total.saturating_add(new_coords.len()) > MAX_EDIT_WORKBOOK_CELLS
+                        {
+                            return Err(JadawelError::SecurityLimit(
+                                "array formula materialization exceeded session cell budget"
+                                    .to_string(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_sheet_name(

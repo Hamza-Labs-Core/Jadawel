@@ -338,7 +338,7 @@ fn collect_expr_deps_budgeted(
             collect_expr_deps_budgeted(
                 wb,
                 formula_coords_by_sheet,
-                current_sheet,
+                0,
                 &sub,
                 out,
                 steps,
