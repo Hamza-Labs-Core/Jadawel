@@ -1055,3 +1055,90 @@ fn array_clearing_limit_triggers_pass2_recalc_for_dependents() {
         "C1=B1+E1 must recompute to 12 when B1 clears Pass-1 limit during array projection"
     );
 }
+
+#[test]
+fn unmaterialized_limited_follower_preserves_countblank_and_dependent_cache() {
+    // Omitting B2 (unmaterialized follower) while A2 hits a range limit:
+    // - C1 = COUNTBLANK(B1:B2)+E1 (cached 10) must see unmaterialized limited B2 and keep 10.
+    // - F1 = B2+E1 (cached 1) must not keep Pass-1's provisional 2 once Pass 2 sees B2 limited.
+    let mut wb = EditSession::new_blank(false).workbook().clone();
+    let sh = &mut wb.sheets[0];
+    sh.set_cell(
+        0,
+        0,
+        Cell {
+            value: CellValue::Number(10.),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        1,
+        0,
+        Cell {
+            value: CellValue::Number(0.),
+            formula: Some("SUMPRODUCT(D1:D200001)".into()),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        0,
+        1,
+        Cell {
+            value: CellValue::Number(10.),
+            formula: Some("A1:A2".into()),
+            array_range: Some(MergedRange::clamped(0, 1, 1, 1)),
+            ..Default::default()
+        },
+    );
+    // B2 intentionally omitted (unmaterialized follower).
+    sh.set_cell(
+        0,
+        2,
+        Cell {
+            value: CellValue::Number(10.),
+            formula: Some("COUNTBLANK(B1:B2)+E1".into()),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        0,
+        4,
+        Cell {
+            value: CellValue::Number(1.),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        0,
+        5,
+        Cell {
+            value: CellValue::Number(1.),
+            formula: Some("B2+E1".into()),
+            ..Default::default()
+        },
+    );
+    let w = editor(EditSession::from_workbook(wb));
+    for _ in 0..4 {
+        assert!(w.invoke_navigate(0, 1, false));
+    }
+    assert_eq!(w.get_address(), "E1");
+    input(&w, "2");
+    assert!(w.get_recalc_incomplete());
+    assert!(w.invoke_navigate(0, -1, false));
+    assert!(w.invoke_navigate(0, -1, false));
+    assert_eq!(w.get_address(), "C1");
+    assert_eq!(
+        w.get_display_value(),
+        "10",
+        "COUNTBLANK over unmaterialized limited follower B2 must preserve cached 10"
+    );
+    for _ in 0..3 {
+        assert!(w.invoke_navigate(0, 1, false));
+    }
+    assert_eq!(w.get_address(), "F1");
+    assert_eq!(
+        w.get_display_value(),
+        "1",
+        "F1=B2+E1 must restore original cached 1 instead of provisional Pass-1 value 2"
+    );
+}

@@ -236,6 +236,25 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
         circular: &circular,
     };
 
+    // Snapshot original cached values of ordinary formula cells before Pass 1 when arrays
+    // exist so Pass 2 can restore the true pre-recalc cache if an array follower later
+    // acquires a limit (instead of keeping a provisional Pass-1 overwrite).
+    let original_values: HashMap<CellCoord, CellValue> = if array_anchors.is_empty() {
+        HashMap::new()
+    } else {
+        order
+            .iter()
+            .filter_map(|&coord| {
+                let val = wb
+                    .sheets
+                    .get(coord.0)
+                    .and_then(|sh| sh.get_cell(coord.1, coord.2))
+                    .map(|c| c.value.clone())?;
+                (!val.is_empty()).then_some((coord, val))
+            })
+            .collect()
+    };
+
     let mut evaluated = 0usize;
     for &coord in &order {
         if ctx.is_exhausted() {
@@ -408,6 +427,10 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
                                     } else if live_total_cells
                                         < crate::edit::MAX_EDIT_WORKBOOK_CELLS
                                     {
+                                        ctx.limit_coords.remove(&(s, r, c));
+                                        if !ctx.unsupported {
+                                            unsupported_coords.remove(&(s, r, c));
+                                        }
                                         sh.set_cell(
                                             r,
                                             c,
@@ -462,12 +485,29 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
                             if hit_limit {
                                 ctx.limit_coords.insert(coord);
                                 unsupported_coords.insert(coord);
+                                if let Some(orig) = original_values.get(&coord) {
+                                    if cell.value != *orig {
+                                        cell.value = orig.clone();
+                                        any_ordinary_changed = true;
+                                    }
+                                    continue;
+                                }
                                 if !cell.value.is_empty() {
                                     continue;
                                 }
-                            } else if used_unsupported && !cell.value.is_empty() {
-                                unsupported_coords.insert(coord);
-                                continue;
+                            } else if used_unsupported {
+                                if let Some(orig) = original_values.get(&coord) {
+                                    unsupported_coords.insert(coord);
+                                    if cell.value != *orig {
+                                        cell.value = orig.clone();
+                                        any_ordinary_changed = true;
+                                    }
+                                    continue;
+                                }
+                                if !cell.value.is_empty() {
+                                    unsupported_coords.insert(coord);
+                                    continue;
+                                }
                             } else {
                                 ctx.limit_coords.remove(&coord);
                                 unsupported_coords.remove(&coord);
@@ -570,6 +610,15 @@ impl<'a> EvalCtx<'a> {
     fn hit_limit(&mut self) -> CellError {
         self.limit_hit = true;
         CellError::Limit
+    }
+
+    /// Returns `true` if any coordinate in `(s, r1..=r2, c1..=c2)` currently holds an
+    /// evaluator-generated limit error — including unmaterialized array followers that are
+    /// absent from `sheet.cells`.
+    fn range_has_limited(&self, s: usize, r1: u32, c1: u32, r2: u32, c2: u32) -> bool {
+        self.limit_coords
+            .iter()
+            .any(|&(ls, lr, lc)| ls == s && lr >= r1 && lr <= r2 && lc >= c1 && lc <= c2)
     }
 
     fn tick(&mut self) -> Option<CellError> {
@@ -879,6 +928,9 @@ impl<'a> EvalCtx<'a> {
         };
 
         let mut out = Vec::new();
+        if self.range_has_limited(s_idx, *start_row, *start_col, *end_row, *end_col) {
+            self.limit_hit = true;
+        }
         if !include_empty {
             for (&(r, c), cell) in sh.cells.range((*start_row, 0)..=(*end_row, u32::MAX)) {
                 if c < *start_col || c > *end_col {
@@ -1037,6 +1089,9 @@ impl<'a> EvalCtx<'a> {
                     * (c2.saturating_sub(c1).saturating_add(1)) as u64;
                 let mut non_empty = 0u64;
                 let mut scanned = 0usize;
+                if self.range_has_limited(s, r1, c1, r2, c2) {
+                    self.limit_hit = true;
+                }
                 if let Some(sh) = wb.sheets.get(s) {
                     for (&(r, c), cell) in sh.cells.range((r1, 0)..=(r2, u32::MAX)) {
                         if c < c1 || c > c2 {
@@ -1094,6 +1149,9 @@ impl<'a> EvalCtx<'a> {
                     let mut stored = 0u64;
                     let mut hits = 0u64;
                     let circular_value = CellValue::Error(CellError::Circular);
+                    if self.range_has_limited(s, r1, c1, r2, c2) {
+                        self.limit_hit = true;
+                    }
                     if let Some(sh) = wb.sheets.get(s) {
                         for (&(r, c), cell) in sh.cells.range((r1, 0)..=(r2, u32::MAX)) {
                             if c < c1 || c > c2 {
@@ -1184,6 +1242,13 @@ impl<'a> EvalCtx<'a> {
                 let mut sum = 0.0;
                 let mut count = 0usize;
                 let mut scanned = 0usize;
+                let sum_r2 = sr1.saturating_add(cr2.saturating_sub(cr1));
+                let sum_c2 = sc1.saturating_add(cc2.saturating_sub(cc1));
+                if self.range_has_limited(cs, cr1, cc1, cr2, cc2)
+                    || self.range_has_limited(ss, sr1, sc1, sum_r2, sum_c2)
+                {
+                    self.limit_hit = true;
+                }
                 if let (Some(c_sheet), Some(s_sheet)) = (wb.sheets.get(cs), wb.sheets.get(ss)) {
                     if empty_matches {
                         // The criteria cells that match are then mostly cells that do
