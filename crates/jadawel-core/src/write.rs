@@ -1283,8 +1283,22 @@ mod tests {
                 font: None,
             },
         ]);
-        sh.set_cell(0, 0, crate::model::Cell::with_value(CellValue::RichText(runs.clone())));
-        sh.set_cell(1, 0, crate::model::Cell::with_value(CellValue::RichText(runs)));
+        sh.set_cell(
+            0,
+            0,
+            crate::model::Cell {
+                value: CellValue::RichText(runs.clone()),
+                ..Default::default()
+            },
+        );
+        sh.set_cell(
+            1,
+            0,
+            crate::model::Cell {
+                value: CellValue::RichText(runs),
+                ..Default::default()
+            },
+        );
         rwb.sheets.push(sh);
         let rbytes = write_xlsx(&rwb).unwrap();
         let mut rz = zip::ZipArchive::new(Cursor::new(&rbytes)).unwrap();
@@ -1336,7 +1350,10 @@ mod tests {
         bad_fmt.num_fmt_id = 165;
         bad_fmt.num_fmt_code = Some(std::sync::Arc::from("\"=CMD|\"0"));
         let sid = cwb.add_style(bad_fmt);
-        let mut num_cell = crate::model::Cell::with_value(CellValue::Number(5.0));
+        let mut num_cell = crate::model::Cell {
+            value: CellValue::Number(5.0),
+            ..Default::default()
+        };
         num_cell.style_id = sid;
         csh.set_cell(0, 0, num_cell);
         cwb.sheets.push(csh);
