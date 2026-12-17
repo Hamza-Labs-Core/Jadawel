@@ -934,3 +934,23 @@ fn literal_limit_error_in_iferror_updates_without_incomplete_flag() {
     assert_eq!(w.get_address(), "B1");
     assert_eq!(w.get_display_value(), "0");
 }
+
+#[test]
+fn genuine_limit_error_preserves_dependent_cached_values() {
+    let mut s = EditSession::new_blank(false);
+    s.set_cell_input(0, 0, 3, "5").unwrap();
+    s.set_cell_input(0, 0, 0, "=D1").unwrap();
+    s.set_cell_input(0, 0, 1, "=A1").unwrap();
+    s.set_cell_input(0, 0, 2, "=IFERROR(A1,0)").unwrap();
+    let w = editor(s);
+    assert_eq!(w.get_address(), "A1");
+    input(&w, "=SUMPRODUCT(D1:D200001)");
+    assert!(w.get_recalc_incomplete() && w.get_unsupported_formulas());
+    // Dependent B1 (=A1) and C1 (=IFERROR(A1,0)) must both preserve their cached 5.
+    assert!(w.invoke_navigate(0, 1, false));
+    assert_eq!(w.get_address(), "B1");
+    assert_eq!(w.get_display_value(), "5");
+    assert!(w.invoke_navigate(0, 1, false));
+    assert_eq!(w.get_address(), "C1");
+    assert_eq!(w.get_display_value(), "5");
+}
