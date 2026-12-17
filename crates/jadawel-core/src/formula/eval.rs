@@ -258,7 +258,7 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
         ctx.limit_hit = false;
         let val = ctx.eval_expr(wb, coord.0, coord.1, coord.2, expr);
         let used_unsupported = ctx.unsupported;
-        let hit_limit = ctx.limit_hit || matches!(val, CellValue::Error(CellError::Limit));
+        let hit_limit = ctx.limit_hit;
         if let Some(cell) = wb
             .sheets
             .get_mut(coord.0)
@@ -365,8 +365,7 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
                                 ctx.unsupported = false;
                                 ctx.limit_hit = false;
                                 let val = ctx.eval_expr(wb, s, r, c, &elem_expr);
-                                let hit_limit = ctx.limit_hit
-                                    || matches!(val, CellValue::Error(CellError::Limit));
+                                let hit_limit = ctx.limit_hit;
                                 let keep_cached = hit_limit || ctx.unsupported;
                                 if let Some(sh) = wb.sheets.get_mut(s) {
                                     if let Some(existing) = sh.get_cell_mut(r, c) {
@@ -433,8 +432,7 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
                         ctx.limit_hit = false;
                         let val = ctx.eval_expr(wb, coord.0, coord.1, coord.2, expr);
                         let used_unsupported = ctx.unsupported;
-                        let hit_limit =
-                            ctx.limit_hit || matches!(val, CellValue::Error(CellError::Limit));
+                        let hit_limit = ctx.limit_hit;
                         if let Some(cell) = wb
                             .sheets
                             .get_mut(coord.0)
@@ -1433,9 +1431,6 @@ impl<'a> EvalCtx<'a> {
                     return CellValue::Error(CellError::Value);
                 }
                 let v = self.eval_expr(wb, sheet_idx, cur_row, cur_col, &args[0]);
-                if matches!(v, CellValue::Error(CellError::Limit)) {
-                    self.limit_hit = true;
-                }
                 if matches!(v, CellValue::Error(_)) {
                     self.eval_expr(wb, sheet_idx, cur_row, cur_col, &args[1])
                 } else {

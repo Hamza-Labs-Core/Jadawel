@@ -916,3 +916,21 @@ fn nested_iferror_range_limit_marks_recalc_incomplete() {
         "IFERROR swallowing a nested pass-2 range limit must still mark recalculation incomplete"
     );
 }
+
+#[test]
+fn literal_limit_error_in_iferror_updates_without_incomplete_flag() {
+    let mut s = EditSession::new_blank(false);
+    s.set_cell_input(0, 0, 0, "5").unwrap();
+    s.set_cell_input(0, 0, 1, "=IFERROR(A1,0)").unwrap();
+    let w = editor(s);
+    assert!(!w.get_recalc_incomplete());
+    assert_eq!(w.get_address(), "A1");
+    input(&w, "#LIMIT!");
+    assert!(
+        !w.get_recalc_incomplete() && !w.get_unsupported_formulas(),
+        "literal #LIMIT! handled by IFERROR must not mark recalculation incomplete"
+    );
+    assert!(w.invoke_navigate(0, 1, false));
+    assert_eq!(w.get_address(), "B1");
+    assert_eq!(w.get_display_value(), "0");
+}
