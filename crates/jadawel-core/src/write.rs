@@ -101,32 +101,43 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         ));
     }
 
-    // 1. Build deduplicated shared string table across all sheets.
     // 1. Shared Strings Table (supports both plain text and rich-text runs).
     enum SstEntry {
         Plain(String),
         Rich(Vec<crate::model::RichTextRun>),
     }
-    let mut sst: Vec<SstEntry> = Vec::new();
-    let mut sst_map: HashMap<String, usize> = HashMap::new();
-    let mut sst_total_count: usize = 0;
-    let mut intern_str = |text: &str| -> usize {
-        sst_total_count = sst_total_count.saturating_add(1);
-        if let Some(&idx) = sst_map.get(text) {
-            idx
-        } else {
-            let idx = sst.len();
-            sst.push(SstEntry::Plain(text.to_string()));
-            sst_map.insert(text.to_string(), idx);
+    struct SstBuilder {
+        entries: Vec<SstEntry>,
+        map: HashMap<String, usize>,
+        total_count: usize,
+    }
+    impl SstBuilder {
+        fn new() -> Self {
+            Self {
+                entries: Vec::new(),
+                map: HashMap::new(),
+                total_count: 0,
+            }
+        }
+        fn intern_str(&mut self, text: &str) -> usize {
+            self.total_count = self.total_count.saturating_add(1);
+            if let Some(&idx) = self.map.get(text) {
+                idx
+            } else {
+                let idx = self.entries.len();
+                self.entries.push(SstEntry::Plain(text.to_string()));
+                self.map.insert(text.to_string(), idx);
+                idx
+            }
+        }
+        fn intern_rich(&mut self, runs: &[crate::model::RichTextRun]) -> usize {
+            self.total_count = self.total_count.saturating_add(1);
+            let idx = self.entries.len();
+            self.entries.push(SstEntry::Rich(runs.to_vec()));
             idx
         }
-    };
-    let mut intern_rich = |runs: &[crate::model::RichTextRun]| -> usize {
-        sst_total_count = sst_total_count.saturating_add(1);
-        let idx = sst.len();
-        sst.push(SstEntry::Rich(runs.to_vec()));
-        idx
-    };
+    }
+    let mut sst = SstBuilder::new();
 
     // 2. Build `xl/styles.xml` preserving every `CellStyle` in `wb.styles` without custom-ID collisions.
     let mut custom_fmts: Vec<(u32, String)> = Vec::new();
@@ -478,13 +489,13 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                             ));
                         }
                         CellValue::Text(t) => {
-                            let idx = intern_str(t);
+                            let idx = sst.intern_str(t);
                             sxml.push_str(&format!(
                                 "<c r=\"{aref}\"{style_attr} t=\"s\"><v>{idx}</v></c>"
                             ));
                         }
                         CellValue::RichText(runs) => {
-                            let idx = intern_rich(runs);
+                            let idx = sst.intern_rich(runs);
                             sxml.push_str(&format!(
                                 "<c r=\"{aref}\"{style_attr} t=\"s\"><v>{idx}</v></c>"
                             ));
@@ -536,10 +547,10 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
     let mut sst_xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
          <sst xmlns=\"{SS_NS}\" count=\"{}\" uniqueCount=\"{}\">",
-        sst_total_count,
-        sst.len()
+        sst.total_count,
+        sst.entries.len()
     );
-    for entry in &sst {
+    for entry in &sst.entries {
         match entry {
             SstEntry::Plain(s) => {
                 sst_xml.push_str("<si><t xml:space=\"preserve\">");
@@ -811,13 +822,20 @@ pub fn write_bytes_atomic(
             "destination file already exists (pass --force to overwrite)".to_string(),
         ));
     }
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let stem = target
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("workbook.xlsx");
     let pid = std::process::id();
-    let existing_perms = fs::metadata(target).ok().map(|m| m.permissions());
+    let existing_perms = if allow_overwrite {
+        fs::metadata(target).ok().map(|m| m.permissions())
+    } else {
+        None
+    };
     let mut created: Option<(PathBuf, fs::File)> = None;
     for attempt in 0u32..64 {
         let candidate = parent.join(format!(".{stem}.tmp.{pid}.{attempt}"));
@@ -842,22 +860,42 @@ pub fn write_bytes_atomic(
             "failed to allocate unique temporary file".to_string(),
         ));
     };
-    if let Err(err) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+    let write_res = file
+        .write_all(bytes)
+        .and_then(|_| {
+            if let Some(perms) = existing_perms {
+                file.set_permissions(perms)?;
+            }
+            Ok(())
+        })
+        .and_then(|_| file.sync_all());
+    if let Err(err) = write_res {
         drop(file);
         let _ = fs::remove_file(&temp);
         return Err(err.into());
     }
-    if let Some(perms) = existing_perms {
-        let _ = file.set_permissions(perms);
-    }
     drop(file);
-    if let Err(err) = fs::rename(&temp, target) {
+    if allow_overwrite {
+        if let Err(err) = fs::rename(&temp, target) {
+            let _ = fs::remove_file(&temp);
+            return Err(err.into());
+        }
+    } else {
+        let link_res = fs::hard_link(&temp, target);
         let _ = fs::remove_file(&temp);
-        return Err(err.into());
+        match link_res {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(JadawelError::SecurityLimit(
+                    "destination file already exists (pass --force to overwrite)".to_string(),
+                ));
+            }
+            Err(err) => return Err(err.into()),
+        }
     }
     #[cfg(unix)]
-    if let Ok(dir) = fs::File::open(parent) {
-        let _ = dir.sync_all();
+    {
+        fs::File::open(parent)?.sync_all()?;
     }
     Ok(())
 }
