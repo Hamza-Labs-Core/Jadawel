@@ -1,6 +1,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=ui/viewer.slint");
     println!("cargo:rerun-if-changed=ui/jadawel.slint");
+    println!("cargo:rerun-if-changed=../../assets/logo.png");
     // The UI tests find elements in the accessibility tree with the testing backend's
     // `ElementHandle`, which only sees elements when the generated code carries Slint's
     // debug info. Debug builds always have it. Release builds have it only when

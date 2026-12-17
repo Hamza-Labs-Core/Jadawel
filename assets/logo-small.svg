@@ -1,0 +1,12 @@
+<svg width="16" height="16" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <defs>
+    <linearGradient id="tile" x2=".25" y2="1">
+      <stop stop-color="#92efba"/>
+      <stop offset="1" stop-color="#29b27b"/>
+    </linearGradient>
+  </defs>
+  <rect width="16" height="16" rx="4" fill="url(#tile)"/>
+  <path fill="#082b24" d="M2 5Q2 3 4 3H12Q14 3 14 5V11Q14 13 12 13H4Q2 13 2 11Z"/>
+  <path fill="#fff" d="M4 6H7V8H4ZM8 6H12V8H8ZM4 9H7V11H4ZM8 9H12V11H8Z"/>
+  <path fill="#fff" d="M10 3.3L11 4.3L10 5.3L9 4.3Z"/>
+</svg>

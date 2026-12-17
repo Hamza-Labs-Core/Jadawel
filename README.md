@@ -1,3 +1,5 @@
+<img src="assets/logo.svg" alt="Jadawel logo" width="64" height="64">
+
 # Jadawel (جداول)
 
 [![Made with Slint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-light.svg)](https://slint.dev)
