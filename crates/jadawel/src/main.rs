@@ -17,6 +17,10 @@ fn run_cli_new(args: &[String]) -> Result<(), String> {
     let mut out: Option<PathBuf> = None;
     for arg in args {
         match arg.as_str() {
+            "-h" | "--help" => {
+                println!("usage: jadawel new [--rtl|--ltr] [--force] <output.xlsx>");
+                return Ok(());
+            }
             "--rtl" => rtl = true,
             "--ltr" => rtl = false,
             "--force" => force = true,
@@ -43,12 +47,20 @@ fn run_cli_export(args: &[String]) -> Result<(), String> {
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "usage: jadawel export [--format=xlsx|csv|tsv] [--sheet N] [--force] [--allow-partial] <input> -o <out>"
+                );
+                return Ok(());
+            }
             "--format" => {
                 i += 1;
-                format = args
+                let v = args
                     .get(i)
+                    .filter(|s| !s.starts_with('-'))
                     .cloned()
                     .ok_or_else(|| "missing value for --format (xlsx|csv|tsv)".to_string())?;
+                format = v;
             }
             s if s.strip_prefix("--format=").is_some() => {
                 if let Some(v) = s.strip_prefix("--format=") {
@@ -69,6 +81,7 @@ fn run_cli_export(args: &[String]) -> Result<(), String> {
                 i += 1;
                 let v = args
                     .get(i)
+                    .filter(|s| !s.starts_with('-'))
                     .ok_or_else(|| "missing value for -o/--output".to_string())?;
                 output = Some(PathBuf::from(v));
             }
@@ -98,6 +111,9 @@ fn run_cli_export(args: &[String]) -> Result<(), String> {
         "xlsx" => {
             if sheet_idx.is_some() {
                 return Err("--sheet is only valid for csv/tsv export (xlsx exports all sheets)".to_string());
+            }
+            if allow_partial {
+                return Err("--allow-partial is only supported for csv/tsv export (xlsx refuses truncated workbooks)".to_string());
             }
             save_xlsx_atomic(&wb, &output, Some(&input), force).map_err(|e| e.to_string())
         }

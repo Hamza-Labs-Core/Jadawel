@@ -44,33 +44,6 @@ fn cell_ref_a1(row: u32, col: u32) -> String {
     format!("{}{}", col_index_to_letters(col), row + 1)
 }
 
-fn escape_xml_text(s: &str, out: &mut String) {
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '\t' | '\n' | '\r' => out.push(ch),
-            c if (c as u32) < 0x20 || c == '\u{FFFE}' || c == '\u{FFFF}' => {}
-            c => out.push(c),
-        }
-    }
-}
-
-fn escape_xml_attr(s: &str, out: &mut String) {
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            c if (c as u32) < 0x20 || c == '\u{FFFE}' || c == '\u{FFFF}' => {}
-            c => out.push(c),
-        }
-    }
-}
-
 fn argb_hex(c: Color) -> String {
     format!("{:02X}{:02X}{:02X}{:02X}", c.a, c.r, c.g, c.b)
 }
@@ -101,74 +74,258 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         ));
     }
 
-    // 1. Shared Strings Table (supports both plain text and rich-text runs).
-    enum SstEntry {
-        Plain(String),
-        Rich(Vec<crate::model::RichTextRun>),
+    // 1. Streaming budget writer into ZIP (enforces 32 MiB/part and 64 MiB total BEFORE writing).
+    const MAX_XLSX_PART_BYTES: usize = 32 * 1024 * 1024;
+    const MAX_XLSX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+
+    struct BudgetZipWriter<'a> {
+        zip: &'a mut ZipWriter<Cursor<Vec<u8>>>,
+        part_written: usize,
+        total_written: &'a mut usize,
     }
-    struct SstBuilder {
-        entries: Vec<SstEntry>,
-        map: HashMap<String, usize>,
+    impl<'a> BudgetZipWriter<'a> {
+        fn new(zip: &'a mut ZipWriter<Cursor<Vec<u8>>>, total_written: &'a mut usize) -> Self {
+            Self {
+                zip,
+                part_written: 0,
+                total_written,
+            }
+        }
+        fn write_bytes(&mut self, data: &[u8]) -> Result<()> {
+            let next_part = self.part_written.saturating_add(data.len());
+            let next_total = self.total_written.saturating_add(data.len());
+            if next_part > MAX_XLSX_PART_BYTES || next_total > MAX_XLSX_TOTAL_BYTES {
+                return Err(JadawelError::SecurityLimit(
+                    "serialized workbook exceeds 32 MiB part or 64 MiB expanded budget".to_string(),
+                ));
+            }
+            self.zip.write_all(data)?;
+            self.part_written = next_part;
+            *self.total_written = next_total;
+            Ok(())
+        }
+        fn push_str(&mut self, s: &str) -> Result<()> {
+            self.write_bytes(s.as_bytes())
+        }
+        fn write_escaped_text(&mut self, text: &str) -> Result<()> {
+            let mut buf = String::with_capacity(text.len().min(4096));
+            for ch in text.chars() {
+                match ch {
+                    '&' => buf.push_str("&amp;"),
+                    '<' => buf.push_str("&lt;"),
+                    '>' => buf.push_str("&gt;"),
+                    '\t' | '\n' | '\r' => buf.push(ch),
+                    c if (c as u32) < 0x20 || c == '\u{FFFE}' || c == '\u{FFFF}' => {}
+                    c => buf.push(c),
+                }
+                if buf.len() >= 4096 {
+                    self.push_str(&buf)?;
+                    buf.clear();
+                }
+            }
+            if !buf.is_empty() {
+                self.push_str(&buf)?;
+            }
+            Ok(())
+        }
+        fn write_escaped_attr(&mut self, text: &str) -> Result<()> {
+            let mut buf = String::with_capacity(text.len().min(4096));
+            for ch in text.chars() {
+                match ch {
+                    '&' => buf.push_str("&amp;"),
+                    '<' => buf.push_str("&lt;"),
+                    '>' => buf.push_str("&gt;"),
+                    '"' => buf.push_str("&quot;"),
+                    '\'' => buf.push_str("&apos;"),
+                    '\t' | '\n' | '\r' => buf.push(' '),
+                    c if (c as u32) < 0x20 || c == '\u{FFFE}' || c == '\u{FFFF}' => {}
+                    c => buf.push(c),
+                }
+                if buf.len() >= 4096 {
+                    self.push_str(&buf)?;
+                    buf.clear();
+                }
+            }
+            if !buf.is_empty() {
+                self.push_str(&buf)?;
+            }
+            Ok(())
+        }
+    }
+
+    // Validate all sheet names before writing any archive entries.
+    let mut seen_sheet_names: HashSet<String> = HashSet::new();
+    for sheet in &wb.sheets {
+        let trimmed = sheet.name.trim();
+        if trimmed.is_empty()
+            || trimmed.chars().count() > 31
+            || trimmed.starts_with('\'')
+            || trimmed.ends_with('\'')
+            || trimmed
+                .chars()
+                .any(|c| matches!(c, '\\' | '/' | '?' | '*' | '[' | ']' | ':') || c.is_control())
+            || !seen_sheet_names.insert(trimmed.to_lowercase())
+        {
+            return Err(JadawelError::MalformedContent(
+                "invalid or duplicate worksheet name".to_string(),
+            ));
+        }
+    }
+
+    // 2. Borrowed, deduplicated Shared Strings Table (supports plain strings and shared Arc rich text).
+    enum SstEntry<'a> {
+        Plain(&'a str),
+        Rich(&'a [crate::model::RichTextRun]),
+    }
+    #[derive(Hash, PartialEq, Eq)]
+    struct RichFontKey<'a> {
+        family: &'a str,
+        size_bits: u32,
+        bold: bool,
+        italic: bool,
+        underline: bool,
+        strikethrough: bool,
+        color: Option<(u8, u8, u8, u8)>,
+    }
+    #[derive(Hash, PartialEq, Eq)]
+    struct RichRunKey<'a> {
+        text: &'a str,
+        font: Option<RichFontKey<'a>>,
+    }
+    struct SstBuilder<'a> {
+        entries: Vec<SstEntry<'a>>,
+        plain_map: HashMap<&'a str, usize>,
+        rich_ptr_map: HashMap<(usize, usize), usize>,
+        rich_key_map: HashMap<Vec<RichRunKey<'a>>, usize>,
         total_count: usize,
+        estimated_xml_bytes: usize,
     }
-    impl SstBuilder {
+    impl<'a> SstBuilder<'a> {
         fn new() -> Self {
             Self {
                 entries: Vec::new(),
-                map: HashMap::new(),
+                plain_map: HashMap::new(),
+                rich_ptr_map: HashMap::new(),
+                rich_key_map: HashMap::new(),
                 total_count: 0,
+                estimated_xml_bytes: 256,
             }
         }
-        fn intern_str(&mut self, text: &str) -> usize {
+        fn intern_str(&mut self, text: &'a str) -> Result<usize> {
             self.total_count = self.total_count.saturating_add(1);
-            if let Some(&idx) = self.map.get(text) {
-                idx
-            } else {
-                let idx = self.entries.len();
-                self.entries.push(SstEntry::Plain(text.to_string()));
-                self.map.insert(text.to_string(), idx);
-                idx
+            if let Some(&idx) = self.plain_map.get(text) {
+                return Ok(idx);
             }
-        }
-        fn intern_rich(&mut self, runs: &[crate::model::RichTextRun]) -> usize {
-            self.total_count = self.total_count.saturating_add(1);
+            let added = 40usize.saturating_add(text.len());
+            self.estimated_xml_bytes = self.estimated_xml_bytes.saturating_add(added);
+            if self.estimated_xml_bytes > MAX_XLSX_PART_BYTES {
+                return Err(JadawelError::SecurityLimit(
+                    "serialized sharedStrings.xml exceeds 32 MiB budget".to_string(),
+                ));
+            }
             let idx = self.entries.len();
-            self.entries.push(SstEntry::Rich(runs.to_vec()));
-            idx
+            self.entries.push(SstEntry::Plain(text));
+            self.plain_map.insert(text, idx);
+            Ok(idx)
+        }
+        fn intern_rich(&mut self, runs: &'a [crate::model::RichTextRun]) -> Result<usize> {
+            self.total_count = self.total_count.saturating_add(1);
+            let ptr_key = (runs.as_ptr() as usize, runs.len());
+            if let Some(&idx) = self.rich_ptr_map.get(&ptr_key) {
+                return Ok(idx);
+            }
+            let key: Vec<RichRunKey<'a>> = runs
+                .iter()
+                .map(|rr| RichRunKey {
+                    text: rr.text.as_ref(),
+                    font: rr.font.as_ref().map(|f| RichFontKey {
+                        family: f.family.as_ref(),
+                        size_bits: if f.size_pt.is_finite() && f.size_pt > 0.0 {
+                            (f.size_pt * 10.0).round() as u32
+                        } else {
+                            0
+                        },
+                        bold: f.bold,
+                        italic: f.italic,
+                        underline: f.underline,
+                        strikethrough: f.strikethrough,
+                        color: f.color.map(|c| (c.a, c.r, c.g, c.b)),
+                    }),
+                })
+                .collect();
+            if let Some(&idx) = self.rich_key_map.get(&key) {
+                self.rich_ptr_map.insert(ptr_key, idx);
+                return Ok(idx);
+            }
+            let added = 16usize.saturating_add(
+                runs.iter()
+                    .map(|rr| 48usize.saturating_add(rr.text.len()))
+                    .fold(0usize, usize::saturating_add),
+            );
+            self.estimated_xml_bytes = self.estimated_xml_bytes.saturating_add(added);
+            if self.estimated_xml_bytes > MAX_XLSX_PART_BYTES {
+                return Err(JadawelError::SecurityLimit(
+                    "serialized sharedStrings.xml exceeds 32 MiB budget".to_string(),
+                ));
+            }
+            let idx = self.entries.len();
+            self.entries.push(SstEntry::Rich(runs));
+            self.rich_ptr_map.insert(ptr_key, idx);
+            self.rich_key_map.insert(key, idx);
+            Ok(idx)
         }
     }
     let mut sst = SstBuilder::new();
 
-    // 2. Build `xl/styles.xml` preserving every `CellStyle` in `wb.styles` without custom-ID collisions.
+    // 3. Resolve custom number formats (consulting both inline `style.num_fmt_code` and `wb.number_formats`)
+    //    using checked ID allocation starting at 164 (never loops infinitely even if `u32::MAX` is used).
     let mut custom_fmts: Vec<(u32, String)> = Vec::new();
     let mut used_ids: HashSet<u32> = wb
-        .styles
-        .iter()
-        .filter(|s| s.num_fmt_code.is_some() && s.num_fmt_id >= 164)
-        .map(|s| s.num_fmt_id)
+        .number_formats
+        .keys()
+        .copied()
+        .filter(|&id| id >= 164)
         .collect();
-    let mut next_custom_fmt_id = used_ids.iter().copied().max().map_or(164, |m| m.saturating_add(1));
+    for st in &wb.styles {
+        if st.num_fmt_id >= 164 {
+            used_ids.insert(st.num_fmt_id);
+        }
+    }
+    let mut next_custom_fmt_id: u32 = 164;
+    let mut alloc_custom_id = |used: &mut HashSet<u32>| -> Result<u32> {
+        loop {
+            if !used.contains(&next_custom_fmt_id) {
+                let assigned = next_custom_fmt_id;
+                used.insert(assigned);
+                next_custom_fmt_id = next_custom_fmt_id.saturating_add(1);
+                return Ok(assigned);
+            }
+            next_custom_fmt_id = next_custom_fmt_id.checked_add(1).ok_or_else(|| {
+                JadawelError::SecurityLimit("custom number format ID space exhausted".to_string())
+            })?;
+        }
+    };
     let mut style_num_fmt_ids: Vec<u32> = Vec::with_capacity(wb.styles.len());
     for style in &wb.styles {
-        if let Some(ref code) = style.num_fmt_code {
-            let code_str = code.as_ref();
+        let resolved_code = style
+            .num_fmt_code
+            .as_deref()
+            .or_else(|| wb.number_formats.get(&style.num_fmt_id).map(AsRef::as_ref));
+        if let Some(code_str) = resolved_code {
             let id = if let Some(&(existing_id, _)) =
                 custom_fmts.iter().find(|(_, existing_code)| existing_code == code_str)
             {
                 existing_id
             } else if style.num_fmt_id >= 164
-                && !custom_fmts.iter().any(|(existing_id, _)| *existing_id == style.num_fmt_id)
+                && !custom_fmts
+                    .iter()
+                    .any(|(existing_id, _)| *existing_id == style.num_fmt_id)
             {
                 used_ids.insert(style.num_fmt_id);
                 custom_fmts.push((style.num_fmt_id, code_str.to_string()));
                 style.num_fmt_id
             } else {
-                while used_ids.contains(&next_custom_fmt_id) {
-                    next_custom_fmt_id = next_custom_fmt_id.saturating_add(1);
-                }
-                let assigned = next_custom_fmt_id;
-                used_ids.insert(assigned);
-                next_custom_fmt_id = next_custom_fmt_id.saturating_add(1);
+                let assigned = alloc_custom_id(&mut used_ids)?;
                 custom_fmts.push((assigned, code_str.to_string()));
                 assigned
             };
@@ -178,246 +335,243 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         }
     }
 
-    let mut styles_xml = String::with_capacity(2048);
-    styles_xml.push_str(&format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-         <styleSheet xmlns=\"{SS_NS}\">"
-    ));
-    if !custom_fmts.is_empty() {
-        styles_xml.push_str(&format!("<numFmts count=\"{}\">", custom_fmts.len()));
-        for (id, code) in &custom_fmts {
-            styles_xml.push_str(&format!("<numFmt numFmtId=\"{id}\" formatCode=\""));
-            escape_xml_attr(code, &mut styles_xml);
-            styles_xml.push_str("\"/>");
-        }
-        styles_xml.push_str("</numFmts>");
-    }
-    // Fonts (1:1 with styles for simplicity & exactness).
-    styles_xml.push_str(&format!("<fonts count=\"{}\">", wb.styles.len()));
-    for st in &wb.styles {
-        styles_xml.push_str("<font>");
-        if st.font.bold {
-            styles_xml.push_str("<b/>");
-        }
-        if st.font.italic {
-            styles_xml.push_str("<i/>");
-        }
-        if st.font.underline {
-            styles_xml.push_str("<u/>");
-        }
-        if st.font.strikethrough {
-            styles_xml.push_str("<strike/>");
-        }
-        let sz = if st.font.size_pt.is_finite() {
-            st.font.size_pt.clamp(4.0, 144.0)
-        } else {
-            11.0
-        };
-        styles_xml.push_str(&format!("<sz val=\"{sz}\"/>"));
-        if let Some(c) = st.font.color {
-            styles_xml.push_str(&format!("<color rgb=\"{}\"/>", argb_hex(c)));
-        }
-        styles_xml.push_str("<name val=\"");
-        escape_xml_attr(&st.font.family, &mut styles_xml);
-        styles_xml.push_str("\"/></font>");
-    }
-    styles_xml.push_str("</fonts>");
-
-    // Fills (index 0 = none, index 1 = gray125 per ECMA-376 requirement, then custom solid fills).
-    let mut fill_ids: Vec<usize> = Vec::with_capacity(wb.styles.len());
-    let mut custom_fills: Vec<Color> = Vec::new();
-    for st in &wb.styles {
-        if let Some(bg) = st.fill.background {
-            let pos = match custom_fills.iter().position(|&c| c == bg) {
-                Some(i) => i,
-                None => {
-                    custom_fills.push(bg);
-                    custom_fills.len() - 1
-                }
-            };
-            fill_ids.push(pos + 2);
-        } else {
-            fill_ids.push(0);
-        }
-    }
-    styles_xml.push_str(&format!("<fills count=\"{}\">", 2 + custom_fills.len()));
-    styles_xml.push_str("<fill><patternFill patternType=\"none\"/></fill>");
-    styles_xml.push_str("<fill><patternFill patternType=\"gray125\"/></fill>");
-    for bg in &custom_fills {
-        styles_xml.push_str(&format!(
-            "<fill><patternFill patternType=\"solid\"><fgColor rgb=\"{}\"/></patternFill></fill>",
-            argb_hex(*bg)
-        ));
-    }
-    styles_xml.push_str("</fills>");
-
-    // Borders (1:1 with styles).
-    styles_xml.push_str(&format!("<borders count=\"{}\">", wb.styles.len()));
-    for st in &wb.styles {
-        styles_xml.push_str("<border>");
-        for (tag, edge) in [
-            ("left", st.borders.left),
-            ("right", st.borders.right),
-            ("top", st.borders.top),
-            ("bottom", st.borders.bottom),
-        ] {
-            if let Some(name) = border_style_str(edge.style) {
-                styles_xml.push_str(&format!("<{tag} style=\"{name}\">"));
-                if let Some(col) = edge.color {
-                    styles_xml.push_str(&format!("<color rgb=\"{}\"/>", argb_hex(col)));
-                }
-                styles_xml.push_str(&format!("</{tag}>"));
-            } else {
-                styles_xml.push_str(&format!("<{tag}/>"));
-            }
-        }
-        styles_xml.push_str("<diagonal/></border>");
-    }
-    styles_xml.push_str("</borders>");
-
-    // CellXfs.
-    styles_xml.push_str(&format!("<cellXfs count=\"{}\">", wb.styles.len()));
-    for (idx, st) in wb.styles.iter().enumerate() {
-        let nf = style_num_fmt_ids[idx];
-        let fill_id = fill_ids[idx];
-        styles_xml.push_str(&format!(
-            "<xf numFmtId=\"{nf}\" fontId=\"{idx}\" fillId=\"{fill_id}\" borderId=\"{idx}\" \
-             applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyNumberFormat=\"1\" applyAlignment=\"1\">"
-        ));
-        let h_str = match st.alignment.horizontal {
-            HorizontalAlign::General => "general",
-            HorizontalAlign::Left => "left",
-            HorizontalAlign::Center => "center",
-            HorizontalAlign::Right => "right",
-            HorizontalAlign::Justify => "justify",
-            HorizontalAlign::Fill => "fill",
-        };
-        let v_str = match st.alignment.vertical {
-            VerticalAlign::Top => "top",
-            VerticalAlign::Center => "center",
-            VerticalAlign::Bottom => "bottom",
-        };
-        styles_xml.push_str(&format!(
-            "<alignment horizontal=\"{h_str}\" vertical=\"{v_str}\""
-        ));
-        if st.alignment.wrap_text {
-            styles_xml.push_str(" wrapText=\"1\"");
-        }
-        if st.alignment.reading_order > 0 {
-            styles_xml.push_str(&format!(" readingOrder=\"{}\"", st.alignment.reading_order));
-        }
-        if st.alignment.indent > 0 {
-            styles_xml.push_str(&format!(" indent=\"{}\"", st.alignment.indent));
-        }
-        styles_xml.push_str("/></xf>");
-    }
-    styles_xml.push_str("</cellXfs></styleSheet>");
-
-    // 3. Serialize each worksheet XML.
-    // 3. Stream worksheets one at a time directly into the ZIP archive (bounded memory).
-    const MAX_XLSX_PART_BYTES: usize = 32 * 1024 * 1024;
-    const MAX_XLSX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
     let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     let mut zip = ZipWriter::new(Cursor::new(Vec::with_capacity(8192)));
     let mut total_uncompressed = 0usize;
 
-    // Validate all sheet names before writing any archive entries.
-    let mut seen_sheet_names: HashSet<String> = HashSet::new();
-    for sheet in &wb.sheets {
-        let trimmed = sheet.name.trim();
-        if trimmed.is_empty()
-            || trimmed.chars().count() > 31
-            || trimmed
-                .chars()
-                .any(|c| matches!(c, '\\' | '/' | '?' | '*' | '[' | ']' | ':') || c.is_control())
-            || !seen_sheet_names.insert(trimmed.to_ascii_lowercase())
-        {
-            return Err(JadawelError::MalformedContent(
-                "invalid or duplicate worksheet name".to_string(),
-            ));
+    // 4. Stream `xl/styles.xml` directly into ZIP under byte budget.
+    {
+        zip.start_file("xl/styles.xml", opts)
+            .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
+        let mut w = BudgetZipWriter::new(&mut zip, &mut total_uncompressed);
+        w.push_str(&format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+             <styleSheet xmlns=\"{SS_NS}\">"
+        ))?;
+        if !custom_fmts.is_empty() {
+            w.push_str(&format!("<numFmts count=\"{}\">", custom_fmts.len()))?;
+            for (id, code) in &custom_fmts {
+                w.push_str(&format!("<numFmt numFmtId=\"{id}\" formatCode=\""))?;
+                w.write_escaped_attr(code)?;
+                w.push_str("\"/>")?;
+            }
+            w.push_str("</numFmts>")?;
         }
+        w.push_str(&format!("<fonts count=\"{}\">", wb.styles.len()))?;
+        for st in &wb.styles {
+            w.push_str("<font>")?;
+            if st.font.bold {
+                w.push_str("<b/>")?;
+            }
+            if st.font.italic {
+                w.push_str("<i/>")?;
+            }
+            if st.font.underline {
+                w.push_str("<u/>")?;
+            }
+            if st.font.strikethrough {
+                w.push_str("<strike/>")?;
+            }
+            let sz = if st.font.size_pt.is_finite() {
+                st.font.size_pt.clamp(4.0, 144.0)
+            } else {
+                11.0
+            };
+            w.push_str(&format!("<sz val=\"{sz}\"/>"))?;
+            if let Some(c) = st.font.color {
+                w.push_str(&format!("<color rgb=\"{}\"/>", argb_hex(c)))?;
+            }
+            w.push_str("<name val=\"")?;
+            w.write_escaped_attr(&st.font.family)?;
+            w.push_str("\"/></font>")?;
+        }
+        w.push_str("</fonts>")?;
+
+        let mut fill_ids: Vec<usize> = Vec::with_capacity(wb.styles.len());
+        let mut custom_fills: Vec<Color> = Vec::new();
+        for st in &wb.styles {
+            if let Some(bg) = st.fill.background {
+                let pos = match custom_fills.iter().position(|&c| c == bg) {
+                    Some(i) => i,
+                    None => {
+                        custom_fills.push(bg);
+                        custom_fills.len() - 1
+                    }
+                };
+                fill_ids.push(pos + 2);
+            } else {
+                fill_ids.push(0);
+            }
+        }
+        w.push_str(&format!("<fills count=\"{}\">", 2 + custom_fills.len()))?;
+        w.push_str("<fill><patternFill patternType=\"none\"/></fill>")?;
+        w.push_str("<fill><patternFill patternType=\"gray125\"/></fill>")?;
+        for bg in &custom_fills {
+            w.push_str(&format!(
+                "<fill><patternFill patternType=\"solid\"><fgColor rgb=\"{}\"/></patternFill></fill>",
+                argb_hex(*bg)
+            ))?;
+        }
+        w.push_str("</fills>")?;
+
+        w.push_str(&format!("<borders count=\"{}\">", wb.styles.len()))?;
+        for st in &wb.styles {
+            w.push_str("<border>")?;
+            for (tag, edge) in [
+                ("left", st.borders.left),
+                ("right", st.borders.right),
+                ("top", st.borders.top),
+                ("bottom", st.borders.bottom),
+            ] {
+                if let Some(name) = border_style_str(edge.style) {
+                    w.push_str(&format!("<{tag} style=\"{name}\">"))?;
+                    if let Some(col) = edge.color {
+                        w.push_str(&format!("<color rgb=\"{}\"/>", argb_hex(col)))?;
+                    }
+                    w.push_str(&format!("</{tag}>"))?;
+                } else {
+                    w.push_str(&format!("<{tag}/>"))?;
+                }
+            }
+            w.push_str("<diagonal/></border>")?;
+        }
+        w.push_str("</borders>")?;
+
+        w.push_str(&format!("<cellXfs count=\"{}\">", wb.styles.len()))?;
+        for (idx, st) in wb.styles.iter().enumerate() {
+            let nf = style_num_fmt_ids[idx];
+            let fill_id = fill_ids[idx];
+            w.push_str(&format!(
+                "<xf numFmtId=\"{nf}\" fontId=\"{idx}\" fillId=\"{fill_id}\" borderId=\"{idx}\" \
+                 applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyNumberFormat=\"1\" applyAlignment=\"1\">"
+            ))?;
+            let h_str = match st.alignment.horizontal {
+                HorizontalAlign::General => "general",
+                HorizontalAlign::Left => "left",
+                HorizontalAlign::Center => "center",
+                HorizontalAlign::Right => "right",
+                HorizontalAlign::Justify => "justify",
+                HorizontalAlign::Fill => "fill",
+            };
+            let v_str = match st.alignment.vertical {
+                VerticalAlign::Top => "top",
+                VerticalAlign::Center => "center",
+                VerticalAlign::Bottom => "bottom",
+            };
+            w.push_str(&format!(
+                "<alignment horizontal=\"{h_str}\" vertical=\"{v_str}\""
+            ))?;
+            if st.alignment.wrap_text {
+                w.push_str(" wrapText=\"1\"")?;
+            }
+            if st.alignment.reading_order > 0 {
+                w.push_str(&format!(" readingOrder=\"{}\"", st.alignment.reading_order))?;
+            }
+            if st.alignment.indent > 0 {
+                w.push_str(&format!(" indent=\"{}\"", st.alignment.indent))?;
+            }
+            w.push_str("/></xf>")?;
+        }
+        w.push_str("</cellXfs></styleSheet>")?;
     }
 
+    // 5. Stream each worksheet directly into ZIP with O(1) extra memory (no secondary row index or String).
     for (idx, sheet) in wb.sheets.iter().enumerate() {
-        let mut sxml = String::with_capacity(2048);
-        sxml.push_str(&format!(
+        let name = format!("xl/worksheets/sheet{}.xml", idx + 1);
+        zip.start_file(name, opts)
+            .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
+        let mut w = BudgetZipWriter::new(&mut zip, &mut total_uncompressed);
+        w.push_str(&format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
              <worksheet xmlns=\"{SS_NS}\">"
-        ));
-        // Sheet view (RTL, gridlines, freeze panes).
-        sxml.push_str("<sheetViews><sheetView workbookViewId=\"0\"");
+        ))?;
+        w.push_str("<sheetViews><sheetView workbookViewId=\"0\"")?;
         if sheet.right_to_left {
-            sxml.push_str(" rightToLeft=\"1\"");
+            w.push_str(" rightToLeft=\"1\"")?;
         }
         if !sheet.show_gridlines {
-            sxml.push_str(" showGridLines=\"0\"");
+            w.push_str(" showGridLines=\"0\"")?;
         }
-        sxml.push('>');
+        w.push_str(">")?;
         if sheet.freeze_panes.frozen_rows > 0 || sheet.freeze_panes.frozen_cols > 0 {
             let fr = sheet.freeze_panes.frozen_rows;
             let fc = sheet.freeze_panes.frozen_cols;
             let top_left = cell_ref_a1(fr, fc);
-            sxml.push_str("<pane state=\"frozen\"");
+            w.push_str("<pane state=\"frozen\"")?;
             if fc > 0 {
-                sxml.push_str(&format!(" xSplit=\"{fc}\""));
+                w.push_str(&format!(" xSplit=\"{fc}\""))?;
             }
             if fr > 0 {
-                sxml.push_str(&format!(" ySplit=\"{fr}\""));
+                w.push_str(&format!(" ySplit=\"{fr}\""))?;
             }
-            sxml.push_str(&format!(" topLeftCell=\"{top_left}\"/>"));
+            w.push_str(&format!(" topLeftCell=\"{top_left}\"/>"))?;
         }
-        sxml.push_str("</sheetView></sheetViews>");
+        w.push_str("</sheetView></sheetViews>")?;
 
-        // Custom column widths / hidden columns (exact inverse of `excel_col_chars_to_px`).
         if !sheet.columns.is_empty() {
-            sxml.push_str("<cols>");
+            w.push_str("<cols>")?;
             for (&col, spec) in &sheet.columns {
                 let c1 = col + 1;
-                sxml.push_str(&format!("<col min=\"{c1}\" max=\"{c1}\""));
+                w.push_str(&format!("<col min=\"{c1}\" max=\"{c1}\""))?;
                 if let Some(w_px) = spec.width_px.filter(|v| v.is_finite() && *v > 0.0) {
                     let width_chars = if w_px < 12.0 {
                         (w_px / 12.0).clamp(0.1, 0.99)
                     } else {
                         ((w_px - 5.0) / 7.0 + 0.005).clamp(1.0, 255.0)
                     };
-                    sxml.push_str(&format!(" width=\"{width_chars:.2}\" customWidth=\"1\""));
+                    w.push_str(&format!(" width=\"{width_chars:.2}\" customWidth=\"1\""))?;
                 }
                 if spec.hidden {
-                    sxml.push_str(" hidden=\"1\"");
+                    w.push_str(" hidden=\"1\"")?;
                 }
-                sxml.push_str("/>");
+                w.push_str("/>")?;
             }
-            sxml.push_str("</cols>");
+            w.push_str("</cols>")?;
         }
 
-        // Sparse `<sheetData>` grouped by row index.
-        sxml.push_str("<sheetData>");
-        let mut by_row: std::collections::BTreeMap<u32, Vec<(u32, &crate::model::Cell)>> =
-            std::collections::BTreeMap::new();
-        for (&(r, c), cell) in &sheet.cells {
-            if r < MAX_EXCEL_ROWS && c < MAX_EXCEL_COLS {
-                by_row.entry(r).or_default().push((c, cell));
-            }
-        }
-        for (&r, spec) in &sheet.rows {
-            if (spec.height_px.is_some() || spec.hidden) && r < MAX_EXCEL_ROWS {
-                by_row.entry(r).or_default();
-            }
-        }
-        for (r, row_cells) in by_row {
+        // Merge sorted `sheet.cells` and `sheet.rows` iterators in O(1) memory!
+        w.push_str("<sheetData>")?;
+        let mut cell_iter = sheet
+            .cells
+            .iter()
+            .filter(|&(&(r, c), _)| r < MAX_EXCEL_ROWS && c < MAX_EXCEL_COLS)
+            .peekable();
+        let mut row_iter = sheet
+            .rows
+            .iter()
+            .filter(|&(&r, spec)| r < MAX_EXCEL_ROWS && (spec.height_px.is_some() || spec.hidden))
+            .peekable();
+        loop {
+            let next_cell_row = cell_iter.peek().map(|&(&(r, _), _)| r);
+            let next_spec_row = row_iter.peek().map(|&(&r, _)| r);
+            let r = match (next_cell_row, next_spec_row) {
+                (Some(cr), Some(sr)) => cr.min(sr),
+                (Some(cr), None) => cr,
+                (None, Some(sr)) => sr,
+                (None, None) => break,
+            };
+            let spec_opt = if next_spec_row == Some(r) {
+                row_iter.next().map(|(_, s)| s)
+            } else {
+                None
+            };
             let r1 = r + 1;
-            sxml.push_str(&format!("<row r=\"{r1}\""));
-            if let Some(spec) = sheet.rows.get(&r) {
+            w.push_str(&format!("<row r=\"{r1}\""))?;
+            if let Some(spec) = spec_opt {
                 if let Some(h_px) = spec.height_px.filter(|v| v.is_finite() && *v > 0.0) {
                     let h_pt = (h_px * 0.75).clamp(2.25, 409.5);
-                    sxml.push_str(&format!(" ht=\"{h_pt:.2}\" customHeight=\"1\""));
+                    w.push_str(&format!(" ht=\"{h_pt:.2}\" customHeight=\"1\""))?;
                 }
                 if spec.hidden {
-                    sxml.push_str(" hidden=\"1\"");
+                    w.push_str(" hidden=\"1\"")?;
                 }
             }
-            sxml.push('>');
-            for (c, cell) in row_cells {
+            w.push_str(">")?;
+            while let Some(&(&(cr, c), cell)) = cell_iter.peek() {
+                if cr != r {
+                    break;
+                }
+                cell_iter.next();
                 let aref = cell_ref_a1(r, c);
                 let style_attr = if cell.style_id > 0 && cell.style_id < wb.styles.len() {
                     format!(" s=\"{}\"", cell.style_id)
@@ -438,253 +592,243 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                     } else {
                         String::new()
                     };
-                    sxml.push_str(&format!("<c r=\"{aref}\"{style_attr}{t_attr}><f{f_attrs}>"));
-                    escape_xml_text(formula, &mut sxml);
-                    sxml.push_str("</f>");
+                    w.push_str(&format!("<c r=\"{aref}\"{style_attr}{t_attr}><f{f_attrs}>"))?;
+                    w.write_escaped_text(formula)?;
+                    w.push_str("</f>")?;
                     match &cell.value {
                         CellValue::Number(n) if n.is_finite() => {
-                            sxml.push_str(&format!("<v>{n}</v>"));
+                            w.push_str(&format!("<v>{n}</v>"))?;
                         }
                         CellValue::Bool(b) => {
-                            sxml.push_str(if *b { "<v>1</v>" } else { "<v>0</v>" });
+                            w.push_str(if *b { "<v>1</v>" } else { "<v>0</v>" })?;
                         }
                         CellValue::Error(e) => {
-                            sxml.push_str(&format!("<v>{}</v>", e.as_str()));
+                            w.push_str(&format!("<v>{}</v>", e.as_str()))?;
                         }
                         CellValue::Text(t) => {
-                            sxml.push_str("<v>");
-                            escape_xml_text(t, &mut sxml);
-                            sxml.push_str("</v>");
+                            w.push_str("<v>")?;
+                            w.write_escaped_text(t)?;
+                            w.push_str("</v>")?;
                         }
                         CellValue::RichText(runs) => {
-                            let plain: String = runs.iter().map(|rr| rr.text.as_ref()).collect();
-                            sxml.push_str("<v>");
-                            escape_xml_text(&plain, &mut sxml);
-                            sxml.push_str("</v>");
+                            w.push_str("<v>")?;
+                            for rr in runs.iter() {
+                                w.write_escaped_text(&rr.text)?;
+                            }
+                            w.push_str("</v>")?;
                         }
                         _ => {}
                     }
-                    sxml.push_str("</c>");
+                    w.push_str("</c>")?;
                 } else {
                     match &cell.value {
                         CellValue::Empty => {
                             if !style_attr.is_empty() {
-                                sxml.push_str(&format!("<c r=\"{aref}\"{style_attr}/>"));
+                                w.push_str(&format!("<c r=\"{aref}\"{style_attr}/>"))?;
                             }
                         }
                         CellValue::Number(n) if n.is_finite() => {
-                            sxml.push_str(&format!("<c r=\"{aref}\"{style_attr}><v>{n}</v></c>"));
+                            w.push_str(&format!("<c r=\"{aref}\"{style_attr}><v>{n}</v></c>"))?;
                         }
                         CellValue::Number(_) => {}
                         CellValue::Bool(b) => {
                             let bv = if *b { "1" } else { "0" };
-                            sxml.push_str(&format!(
+                            w.push_str(&format!(
                                 "<c r=\"{aref}\"{style_attr} t=\"b\"><v>{bv}</v></c>"
-                            ));
+                            ))?;
                         }
                         CellValue::Error(e) => {
-                            sxml.push_str(&format!(
+                            w.push_str(&format!(
                                 "<c r=\"{aref}\"{style_attr} t=\"e\"><v>{}</v></c>",
                                 e.as_str()
-                            ));
+                            ))?;
                         }
                         CellValue::Text(t) => {
-                            let idx = sst.intern_str(t);
-                            sxml.push_str(&format!(
+                            let idx = sst.intern_str(t.as_ref())?;
+                            w.push_str(&format!(
                                 "<c r=\"{aref}\"{style_attr} t=\"s\"><v>{idx}</v></c>"
-                            ));
+                            ))?;
                         }
                         CellValue::RichText(runs) => {
-                            let idx = sst.intern_rich(runs);
-                            sxml.push_str(&format!(
+                            let idx = sst.intern_rich(runs.as_ref())?;
+                            w.push_str(&format!(
                                 "<c r=\"{aref}\"{style_attr} t=\"s\"><v>{idx}</v></c>"
-                            ));
+                            ))?;
                         }
                     }
                 }
             }
-            sxml.push_str("</row>");
-            if sxml.len() > MAX_XLSX_PART_BYTES {
-                return Err(JadawelError::SecurityLimit(
-                    "serialized worksheet XML exceeds 32 MiB budget".to_string(),
-                ));
-            }
+            w.push_str("</row>")?;
         }
-        sxml.push_str("</sheetData>");
+        w.push_str("</sheetData>")?;
 
         if sheet.protected {
-            sxml.push_str("<sheetProtection sheet=\"1\"/>");
+            w.push_str("<sheetProtection sheet=\"1\"/>")?;
         }
-
-        // Merged cells.
         if !sheet.merged_cells.is_empty() {
-            sxml.push_str(&format!(
+            w.push_str(&format!(
                 "<mergeCells count=\"{}\">",
                 sheet.merged_cells.len()
-            ));
+            ))?;
             for m in &sheet.merged_cells {
                 let a = cell_ref_a1(m.start_row, m.start_col);
                 let b = cell_ref_a1(m.end_row, m.end_col);
-                sxml.push_str(&format!("<mergeCell ref=\"{a}:{b}\"/>"));
+                w.push_str(&format!("<mergeCell ref=\"{a}:{b}\"/>"))?;
             }
-            sxml.push_str("</mergeCells>");
+            w.push_str("</mergeCells>")?;
         }
-        sxml.push_str("</worksheet>");
-
-        total_uncompressed = total_uncompressed.saturating_add(sxml.len());
-        if sxml.len() > MAX_XLSX_PART_BYTES || total_uncompressed > MAX_XLSX_TOTAL_BYTES {
-            return Err(JadawelError::SecurityLimit(
-                "serialized workbook exceeds 64 MiB expanded budget".to_string(),
-            ));
-        }
-        let name = format!("xl/worksheets/sheet{}.xml", idx + 1);
-        zip.start_file(name, opts)
-            .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
-        zip.write_all(sxml.as_bytes())?;
+        w.push_str("</worksheet>")?;
     }
 
-    // 4. Shared Strings XML (preserving both plain strings and rich-text runs).
-    let mut sst_xml = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-         <sst xmlns=\"{SS_NS}\" count=\"{}\" uniqueCount=\"{}\">",
-        sst.total_count,
-        sst.entries.len()
-    );
-    for entry in &sst.entries {
-        match entry {
-            SstEntry::Plain(s) => {
-                sst_xml.push_str("<si><t xml:space=\"preserve\">");
-                escape_xml_text(s, &mut sst_xml);
-                sst_xml.push_str("</t></si>");
-            }
-            SstEntry::Rich(runs) => {
-                sst_xml.push_str("<si>");
-                for rr in runs {
-                    sst_xml.push_str("<r>");
-                    if let Some(ref f) = rr.font {
-                        sst_xml.push_str("<rPr>");
-                        if f.bold {
-                            sst_xml.push_str("<b/>");
-                        }
-                        if f.italic {
-                            sst_xml.push_str("<i/>");
-                        }
-                        if f.underline {
-                            sst_xml.push_str("<u/>");
-                        }
-                        if f.strikethrough {
-                            sst_xml.push_str("<strike/>");
-                        }
-                        if f.size_pt.is_finite() && f.size_pt > 0.0 {
-                            sst_xml.push_str(&format!("<sz val=\"{:.1}\"/>", f.size_pt));
-                        }
-                        if let Some(col) = f.color {
-                            sst_xml.push_str(&format!(
-                                "<color rgb=\"{:02X}{:02X}{:02X}{:02X}\"/>",
-                                col.a, col.r, col.g, col.b
-                            ));
-                        }
-                        if !f.family.is_empty() {
-                            sst_xml.push_str("<rFont val=\"");
-                            escape_xml_attr(&f.family, &mut sst_xml);
-                            sst_xml.push_str("\"/>");
-                        }
-                        sst_xml.push_str("</rPr>");
-                    }
-                    sst_xml.push_str("<t xml:space=\"preserve\">");
-                    escape_xml_text(&rr.text, &mut sst_xml);
-                    sst_xml.push_str("</t></r>");
+    // 6. Stream `xl/sharedStrings.xml` directly into ZIP under byte budget.
+    {
+        zip.start_file("xl/sharedStrings.xml", opts)
+            .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
+        let mut w = BudgetZipWriter::new(&mut zip, &mut total_uncompressed);
+        w.push_str(&format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+             <sst xmlns=\"{SS_NS}\" count=\"{}\" uniqueCount=\"{}\">",
+            sst.total_count,
+            sst.entries.len()
+        ))?;
+        for entry in &sst.entries {
+            match entry {
+                SstEntry::Plain(s) => {
+                    w.push_str("<si><t xml:space=\"preserve\">")?;
+                    w.write_escaped_text(s)?;
+                    w.push_str("</t></si>")?;
                 }
-                sst_xml.push_str("</si>");
+                SstEntry::Rich(runs) => {
+                    w.push_str("<si>")?;
+                    for rr in *runs {
+                        w.push_str("<r>")?;
+                        if let Some(ref f) = rr.font {
+                            w.push_str("<rPr>")?;
+                            if f.bold {
+                                w.push_str("<b/>")?;
+                            }
+                            if f.italic {
+                                w.push_str("<i/>")?;
+                            }
+                            if f.underline {
+                                w.push_str("<u/>")?;
+                            }
+                            if f.strikethrough {
+                                w.push_str("<strike/>")?;
+                            }
+                            if f.size_pt.is_finite() && f.size_pt > 0.0 {
+                                w.push_str(&format!("<sz val=\"{:.1}\"/>", f.size_pt))?;
+                            }
+                            if let Some(col) = f.color {
+                                w.push_str(&format!(
+                                    "<color rgb=\"{:02X}{:02X}{:02X}{:02X}\"/>",
+                                    col.a, col.r, col.g, col.b
+                                ))?;
+                            }
+                            if !f.family.is_empty() {
+                                w.push_str("<rFont val=\"")?;
+                                w.write_escaped_attr(&f.family)?;
+                                w.push_str("\"/>")?;
+                            }
+                            w.push_str("</rPr>")?;
+                        }
+                        w.push_str("<t xml:space=\"preserve\">")?;
+                        w.write_escaped_text(&rr.text)?;
+                        w.push_str("</t></r>")?;
+                    }
+                    w.push_str("</si>")?;
+                }
             }
         }
-        if sst_xml.len() > MAX_XLSX_PART_BYTES {
-            return Err(JadawelError::SecurityLimit(
-                "serialized sharedStrings.xml exceeds 32 MiB budget".to_string(),
-            ));
-        }
+        w.push_str("</sst>")?;
     }
-    sst_xml.push_str("</sst>");
 
-    // 5. Workbook XML (including definedNames) & relationships.
-    let mut wb_xml = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-         <workbook xmlns=\"{SS_NS}\" xmlns:r=\"{R_NS}\">"
-    );
-    if wb.date_1904 {
-        wb_xml.push_str("<workbookPr date1904=\"1\"/>");
-    }
-    wb_xml.push_str("<sheets>");
-    let mut wb_rels = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-         <Relationships xmlns=\"{REL_NS}\">\
-         <Relationship Id=\"rId1\" Type=\"{STYLES_REL_TYPE}\" Target=\"styles.xml\"/>\
-         <Relationship Id=\"rId2\" Type=\"{SST_REL_TYPE}\" Target=\"sharedStrings.xml\"/>"
-    );
-    let mut ct_xml = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-         <Types xmlns=\"{CT_NS}\">\
-         <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
-         <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
-         <Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>\
-         <Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>\
-         <Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/>"
-    );
-    for (idx, sheet) in wb.sheets.iter().enumerate() {
-        let sid = idx + 1;
-        let rid = idx + 3;
-        wb_xml.push_str("<sheet name=\"");
-        escape_xml_attr(&sheet.name, &mut wb_xml);
-        wb_xml.push_str(&format!("\" sheetId=\"{sid}\" r:id=\"rId{rid}\"/>"));
-        wb_rels.push_str(&format!(
-            "<Relationship Id=\"rId{rid}\" Type=\"{WORKSHEET_REL_TYPE}\" Target=\"worksheets/sheet{sid}.xml\"/>"
-        ));
-        ct_xml.push_str(&format!(
-            "<Override PartName=\"/xl/worksheets/sheet{sid}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
-        ));
-    }
-    wb_xml.push_str("</sheets>");
-    if !wb.defined_names.is_empty() {
-        wb_xml.push_str("<definedNames>");
-        let mut sorted: Vec<(&String, &String)> = wb.defined_names.iter().collect();
-        sorted.sort_by(|a, b| a.0.cmp(b.0));
-        for (name, expr) in sorted {
-            wb_xml.push_str("<definedName name=\"");
-            escape_xml_attr(name, &mut wb_xml);
-            wb_xml.push_str("\">");
-            escape_xml_text(expr, &mut wb_xml);
-            wb_xml.push_str("</definedName>");
-        }
-        wb_xml.push_str("</definedNames>");
-    }
-    wb_xml.push_str("</workbook>");
-    wb_rels.push_str("</Relationships>");
-    ct_xml.push_str("</Types>");
-
-    let root_rels = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-         <Relationships xmlns=\"{REL_NS}\">\
-         <Relationship Id=\"rId1\" Type=\"{WORKBOOK_REL_TYPE}\" Target=\"xl/workbook.xml\"/>\
-         </Relationships>"
-    );
-
-    for (name, data) in [
-        ("[Content_Types].xml", ct_xml.as_bytes()),
-        ("_rels/.rels", root_rels.as_bytes()),
-        ("xl/workbook.xml", wb_xml.as_bytes()),
-        ("xl/_rels/workbook.xml.rels", wb_rels.as_bytes()),
-        ("xl/styles.xml", styles_xml.as_bytes()),
-        ("xl/sharedStrings.xml", sst_xml.as_bytes()),
-    ] {
-        total_uncompressed = total_uncompressed.saturating_add(data.len());
-        if data.len() > MAX_XLSX_PART_BYTES || total_uncompressed > MAX_XLSX_TOTAL_BYTES {
-            return Err(JadawelError::SecurityLimit(
-                "serialized workbook exceeds 64 MiB expanded budget".to_string(),
-            ));
-        }
-        zip.start_file(name, opts)
+    // 7. Stream workbook, relationships, and content types directly into ZIP under byte budget.
+    {
+        zip.start_file("xl/workbook.xml", opts)
             .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
-        zip.write_all(data)?;
+        let mut w = BudgetZipWriter::new(&mut zip, &mut total_uncompressed);
+        w.push_str(&format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+             <workbook xmlns=\"{SS_NS}\" xmlns:r=\"{R_NS}\">"
+        ))?;
+        if wb.date_1904 {
+            w.push_str("<workbookPr date1904=\"1\"/>")?;
+        }
+        w.push_str("<sheets>")?;
+        for (idx, sheet) in wb.sheets.iter().enumerate() {
+            let sid = idx + 1;
+            let rid = idx + 3;
+            w.push_str("<sheet name=\"")?;
+            w.write_escaped_attr(&sheet.name)?;
+            w.push_str(&format!("\" sheetId=\"{sid}\" r:id=\"rId{rid}\"/>"))?;
+        }
+        w.push_str("</sheets>")?;
+        if !wb.defined_names.is_empty() {
+            w.push_str("<definedNames>")?;
+            let mut sorted: Vec<(&String, &String)> = wb.defined_names.iter().collect();
+            sorted.sort_by(|a, b| a.0.cmp(b.0));
+            for (name, expr) in sorted {
+                w.push_str("<definedName name=\"")?;
+                w.write_escaped_attr(name)?;
+                w.push_str("\">")?;
+                w.write_escaped_text(expr)?;
+                w.push_str("</definedName>")?;
+            }
+            w.push_str("</definedNames>")?;
+        }
+        w.push_str("</workbook>")?;
+    }
+    {
+        zip.start_file("xl/_rels/workbook.xml.rels", opts)
+            .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
+        let mut w = BudgetZipWriter::new(&mut zip, &mut total_uncompressed);
+        w.push_str(&format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+             <Relationships xmlns=\"{REL_NS}\">\
+             <Relationship Id=\"rId1\" Type=\"{STYLES_REL_TYPE}\" Target=\"styles.xml\"/>\
+             <Relationship Id=\"rId2\" Type=\"{SST_REL_TYPE}\" Target=\"sharedStrings.xml\"/>"
+        ))?;
+        for idx in 0..wb.sheets.len() {
+            let sid = idx + 1;
+            let rid = idx + 3;
+            w.push_str(&format!(
+                "<Relationship Id=\"rId{rid}\" Type=\"{WORKSHEET_REL_TYPE}\" Target=\"worksheets/sheet{sid}.xml\"/>"
+            ))?;
+        }
+        w.push_str("</Relationships>")?;
+    }
+    {
+        zip.start_file("[Content_Types].xml", opts)
+            .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
+        let mut w = BudgetZipWriter::new(&mut zip, &mut total_uncompressed);
+        w.push_str(&format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+             <Types xmlns=\"{CT_NS}\">\
+             <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+             <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+             <Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>\
+             <Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>\
+             <Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/>"
+        ))?;
+        for idx in 0..wb.sheets.len() {
+            let sid = idx + 1;
+            w.push_str(&format!(
+                "<Override PartName=\"/xl/worksheets/sheet{sid}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
+            ))?;
+        }
+        w.push_str("</Types>")?;
+    }
+    {
+        zip.start_file("_rels/.rels", opts)
+            .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
+        let mut w = BudgetZipWriter::new(&mut zip, &mut total_uncompressed);
+        w.push_str(&format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+             <Relationships xmlns=\"{REL_NS}\">\
+             <Relationship Id=\"rId1\" Type=\"{WORKBOOK_REL_TYPE}\" Target=\"xl/workbook.xml\"/>\
+             </Relationships>"
+        ))?;
     }
     let cursor = zip
         .finish()
@@ -743,6 +887,11 @@ pub fn write_delimited(
     if opts.utf8_bom {
         out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
     }
+    if out.len() > opts.max_output_bytes {
+        return Err(JadawelError::SecurityLimit(
+            "delimited export output exceeds byte budget".to_string(),
+        ));
+    }
     if sheet.cells.is_empty() {
         return Ok(out);
     }
@@ -763,11 +912,11 @@ pub fn write_delimited(
                 out.push(opts.delimiter);
             }
             let raw = sheet.formatted_cell_text(r, c, wb);
-            let is_numeric_cell = matches!(
+            let is_plain_numeric = matches!(
                 sheet.get_cell(r, c).map(|cell| &cell.value),
                 Some(CellValue::Number(_))
-            );
-            let dangerous_prefix = !is_numeric_cell
+            ) && raw.trim().parse::<f64>().is_ok_and(f64::is_finite);
+            let dangerous_prefix = !is_plain_numeric
                 && raw
                     .chars()
                     .next()
@@ -1102,5 +1251,113 @@ mod tests {
             cs.workbook().sheets[0].get_cell(5, 0).unwrap().value,
             CellValue::text("00123")
         );
+    }
+
+    #[test]
+    fn round3_regressions_numfmt_max_richtext_dedup_defined_names_and_csv_guards() {
+        // 1. Custom numFmtId == u32::MAX + wb.number_formats resolution never loops infinitely.
+        let mut wb = Workbook::new("numfmt", crate::model::SourceFormat::Xlsx);
+        wb.sheets.push(crate::model::Sheet::new("Sheet1"));
+        wb.number_formats.insert(164, std::sync::Arc::from("#,##0.00"));
+        let mut st1 = crate::model::CellStyle::default();
+        st1.num_fmt_id = u32::MAX;
+        st1.num_fmt_code = Some(std::sync::Arc::from("0.000"));
+        wb.styles.push(st1);
+        let mut st2 = crate::model::CellStyle::default();
+        st2.num_fmt_id = u32::MAX; // collides with st1's ID -> must allocate lower free ID!
+        st2.num_fmt_code = Some(std::sync::Arc::from("0.0000"));
+        wb.styles.push(st2);
+        let mut st3 = crate::model::CellStyle::default();
+        st3.num_fmt_id = 164; // resolved via wb.number_formats!
+        wb.styles.push(st3);
+        let bytes = write_xlsx(&wb).expect("u32::MAX numFmtId must allocate cleanly");
+        let parsed = parse_bytes(&bytes, Some("nf.xlsx"), &SecurityLimits::default()).unwrap();
+        assert!(parsed.styles.len() >= 4);
+
+        // 2. Identical RichText cells deduplicate in SST (count=2, uniqueCount=1).
+        let mut rwb = Workbook::new("rich", crate::model::SourceFormat::Xlsx);
+        let mut sh = crate::model::Sheet::new("Sheet1");
+        let runs: std::sync::Arc<[crate::model::RichTextRun]> = std::sync::Arc::from(vec![
+            crate::model::RichTextRun {
+                text: std::sync::Arc::from("Bold"),
+                font: None,
+            },
+        ]);
+        sh.set_cell(0, 0, crate::model::Cell::with_value(CellValue::RichText(runs.clone())));
+        sh.set_cell(1, 0, crate::model::Cell::with_value(CellValue::RichText(runs)));
+        rwb.sheets.push(sh);
+        let rbytes = write_xlsx(&rwb).unwrap();
+        let mut rz = zip::ZipArchive::new(Cursor::new(&rbytes)).unwrap();
+        let mut sst_str = String::new();
+        std::io::Read::read_to_string(&mut rz.by_name("xl/sharedStrings.xml").unwrap(), &mut sst_str)
+            .unwrap();
+        assert!(sst_str.contains("count=\"2\" uniqueCount=\"1\""), "got: {sst_str}");
+
+        // 3. Defined names update on row insert & sheet rename, and spaced ranges `A1 : A3` rewrite!
+        let mut ds = EditSession::new_blank(false);
+        ds.set_cell_input(0, 0, 0, "10").unwrap();
+        ds.set_cell_input(0, 1, 0, "20").unwrap();
+        ds.set_cell_input(0, 2, 0, "30").unwrap();
+        ds.set_cell_input(0, 3, 0, "=SUM(Sheet1!A1 : A3)").unwrap();
+        // Seed a defined name pointing to Sheet1!$A$2.
+        let mut wb_dn = ds.workbook().clone();
+        wb_dn
+            .defined_names
+            .insert("MyRate".to_string(), "Sheet1!$A$2".to_string());
+        let mut ds = EditSession::from_workbook(wb_dn);
+        ds.insert_rows(0, 0, 1).unwrap();
+        assert_eq!(
+            ds.workbook().defined_names.get("MyRate").map(String::as_str),
+            Some("Sheet1!$A$3")
+        );
+        assert_eq!(
+            ds.workbook().sheets[0].get_cell(4, 0).unwrap().formula.as_deref(),
+            Some("SUM(Sheet1!A2:A4)")
+        );
+        ds.rename_sheet(0, "Rates").unwrap();
+        assert_eq!(
+            ds.workbook().defined_names.get("MyRate").map(String::as_str),
+            Some("Rates!$A$3")
+        );
+
+        // 4. Deleting sole rightmost row recomputes max_col too.
+        let mut ex = EditSession::new_blank(false);
+        ex.set_cell_input(0, 0, 0, "a").unwrap();
+        ex.set_cell_input(0, 1, 5, "far").unwrap();
+        assert_eq!(ex.workbook().sheets[0].max_col, 5);
+        ex.delete_rows(0, 1, 1).unwrap();
+        assert_eq!(ex.workbook().sheets[0].max_col, 0);
+
+        // 5. Numeric cell formatted with dangerous literal prefix is neutralized in CSV,
+        //    and empty CSV respects max_output_bytes even with UTF-8 BOM.
+        let mut cwb = Workbook::new("csv", crate::model::SourceFormat::Xlsx);
+        let mut csh = crate::model::Sheet::new("Sheet1");
+        let mut bad_fmt = crate::model::CellStyle::default();
+        bad_fmt.num_fmt_id = 165;
+        bad_fmt.num_fmt_code = Some(std::sync::Arc::from("\"=CMD|\"0"));
+        let sid = cwb.add_style(bad_fmt);
+        let mut num_cell = crate::model::Cell::with_value(CellValue::Number(5.0));
+        num_cell.style_id = sid;
+        csh.set_cell(0, 0, num_cell);
+        cwb.sheets.push(csh);
+        let csv_out = write_delimited(&cwb, 0, CsvExportOptions::default()).unwrap();
+        let csv_txt = String::from_utf8(csv_out).unwrap();
+        assert!(csv_txt.contains("'=CMD|5"), "formatted numeric formula prefix must be neutralized, got: {csv_txt:?}");
+
+        let empty_wb = EditSession::new_blank(false);
+        assert!(write_delimited(
+            empty_wb.workbook(),
+            0,
+            CsvExportOptions {
+                max_output_bytes: 2,
+                ..Default::default()
+            }
+        )
+        .is_err());
+
+        // 6. Leading/trailing apostrophe sheet names rejected.
+        let mut ns = EditSession::new_blank(false);
+        assert!(ns.add_sheet("'Bad", false).is_err());
+        assert!(ns.add_sheet("Bad'", false).is_err());
     }
 }
