@@ -594,3 +594,118 @@ fn arabic_errors_cover_merges_extensions_limits_and_sheet_operations() {
     assert!(!w.invoke_action(A::Bold, 0));
     assert!(w.get_message().contains("نطاق التنسيق"));
 }
+
+#[test]
+fn array_activated_unsupported_and_oversized_arrays_flag_stale_exports() {
+    // 1. Array B1:B2 = A1:A2, C1 = IF(B2, FACT(5), 0) cached as 0.
+    // Changing A2 from 0 to 1 activates the unsupported FACT() branch in pass 2.
+    let mut wb = EditSession::new_blank(false).workbook().clone();
+    wb.sheets[0].set_cell(
+        0,
+        0,
+        Cell {
+            value: CellValue::Number(0.),
+            ..Default::default()
+        },
+    );
+    wb.sheets[0].set_cell(
+        1,
+        0,
+        Cell {
+            value: CellValue::Number(0.),
+            ..Default::default()
+        },
+    );
+    wb.sheets[0].set_cell(
+        0,
+        1,
+        Cell {
+            value: CellValue::Number(0.),
+            formula: Some("A1:A2".into()),
+            array_range: Some(MergedRange::clamped(0, 1, 1, 1)),
+            ..Default::default()
+        },
+    );
+    wb.sheets[0].set_cell(
+        0,
+        2,
+        Cell {
+            value: CellValue::Number(0.),
+            formula: Some("IF(B2,FACT(5),0)".into()),
+            ..Default::default()
+        },
+    );
+    let w = editor(EditSession::from_workbook(wb));
+    press(&w, Key::DownArrow);
+    assert_eq!(w.get_address(), "A2");
+    input(&w, "1");
+    assert!(
+        w.get_recalc_incomplete() && w.get_unsupported_formulas(),
+        "second-pass unsupported formula must trigger stale recalculation warning"
+    );
+    let dir = std::env::temp_dir().join(format!("jadawel-stale-arr-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("out.csv");
+    w.set_parameter(target.to_string_lossy().as_ref().into());
+    assert!(
+        !w.invoke_action(A::Export, 0),
+        "CSV export must require confirmation when pass-2 unsupported formula is stale"
+    );
+    assert!(!target.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 2. Oversized array (> 4096 cells) skipped during recalc must also mark workbook stale.
+    let mut big_wb = EditSession::new_blank(false).workbook().clone();
+    big_wb.sheets[0].set_cell(
+        0,
+        0,
+        Cell {
+            value: CellValue::Number(1.),
+            ..Default::default()
+        },
+    );
+    big_wb.sheets[0].set_cell(
+        0,
+        1,
+        Cell {
+            value: CellValue::Number(1.),
+            formula: Some("A1:A4097".into()),
+            array_range: Some(MergedRange::clamped(0, 1, 4096, 1)),
+            ..Default::default()
+        },
+    );
+    let w2 = editor(EditSession::from_workbook(big_wb));
+    input(&w2, "2");
+    assert!(
+        w2.get_recalc_incomplete() && w2.get_unsupported_formulas(),
+        "skipped >4096-cell array must mark recalculation incomplete"
+    );
+}
+
+#[test]
+fn hidden_merged_anchor_click_preserves_merge_identity() {
+    let mut s = EditSession::new_blank(false);
+    s.set_cell_input(0, 0, 0, "keep").unwrap();
+    s.set_cell_input(0, 0, 1, "merged").unwrap();
+    s.merge_cells(0, 0, 1, 0, 3).unwrap();
+    s.set_col_width(0, 1, 0.).unwrap();
+    s.set_col_width(0, 2, 0.).unwrap();
+
+    let w = editor(s);
+    assert_eq!(w.get_address(), "A1");
+    // Column A ends around header(46) + col_width(64) = 110; visible D1 starts right after it.
+    let x_in_d1 = 46. + 64. + 20.;
+    let y_in_row1 = 24. + 10.;
+    assert!(w.invoke_pick(x_in_d1, y_in_row1, false));
+    assert_eq!(
+        w.get_address(),
+        "B1",
+        "clicking visible D1 of B1:D1 with hidden B/C must keep merge anchor B1"
+    );
+    input(&w, "updated-merge");
+    assert_eq!(w.get_display_value(), "updated-merge");
+    // Move left to A1 and confirm A1 was untouched.
+    assert!(w.invoke_pick(46. + 20., y_in_row1, false));
+    assert_eq!(w.get_address(), "A1");
+    assert_eq!(w.get_display_value(), "keep");
+}

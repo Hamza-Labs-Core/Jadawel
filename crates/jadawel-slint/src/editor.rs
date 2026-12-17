@@ -607,16 +607,32 @@ impl Editor {
                 |i| sheet.is_col_hidden(i),
             )
         };
+        let normalize_point = |r: u32, c: u32| -> Option<(u32, u32)> {
+            if let Some(m) = l.merged_range_at(r, c) {
+                let visible_h =
+                    l.row_offset(m.end_row.saturating_add(1)) - l.row_offset(m.start_row);
+                let visible_w =
+                    l.col_offset(m.end_col.saturating_add(1)) - l.col_offset(m.start_col);
+                if visible_h > 0.0 && visible_w > 0.0 {
+                    return Some((m.start_row, m.start_col));
+                }
+            }
+            let (nr, nc) = row(r).zip(col(c))?;
+            if let Some(m) = l.merged_range_at(nr, nc) {
+                return Some((m.start_row, m.start_col));
+            }
+            Some((nr, nc))
+        };
         let s = self.selection();
-        self.viewport.selection =
-            row(s.focus_row)
-                .zip(col(s.focus_col))
-                .map(|(r, c)| SelectionRange {
-                    anchor_row: row(s.anchor_row).unwrap_or(r),
-                    anchor_col: col(s.anchor_col).unwrap_or(c),
-                    focus_row: r,
-                    focus_col: c,
-                });
+        self.viewport.selection = normalize_point(s.focus_row, s.focus_col).map(|(r, c)| {
+            let (ar, ac) = normalize_point(s.anchor_row, s.anchor_col).unwrap_or((r, c));
+            SelectionRange {
+                anchor_row: ar,
+                anchor_col: ac,
+                focus_row: r,
+                focus_col: c,
+            }
+        });
     }
 
     fn select(&mut self, row: u32, col: u32, extend: bool) {
@@ -686,20 +702,24 @@ impl Editor {
         let (width, height) = self.grid_size();
         let l = &self.layout;
         let v = &mut self.viewport;
-        v.scroll_x = offset(
-            v.scroll_x,
-            l.col_offset(s.focus_col),
-            l.col_offset(s.focus_col + 1),
-            l.frozen_width(),
-            width,
-        );
-        v.scroll_y = offset(
-            v.scroll_y,
-            l.row_offset(s.focus_row),
-            l.row_offset(s.focus_row + 1),
-            l.frozen_height(),
-            height,
-        );
+        let (r_lo, r_hi, c_lo, c_hi) = if let Some(m) = l.merged_range_at(s.focus_row, s.focus_col)
+        {
+            (
+                l.row_offset(m.start_row),
+                l.row_offset(m.end_row.saturating_add(1)),
+                l.col_offset(m.start_col),
+                l.col_offset(m.end_col.saturating_add(1)),
+            )
+        } else {
+            (
+                l.row_offset(s.focus_row),
+                l.row_offset(s.focus_row + 1),
+                l.col_offset(s.focus_col),
+                l.col_offset(s.focus_col + 1),
+            )
+        };
+        v.scroll_x = offset(v.scroll_x, c_lo, c_hi, l.frozen_width(), width);
+        v.scroll_y = offset(v.scroll_y, r_lo, r_hi, l.frozen_height(), height);
     }
 
     fn sync_revision(&self, w: &Window) {
@@ -819,23 +839,40 @@ impl Editor {
         v.scroll_y = v.scroll_y.clamp(0., (l.total_height() - height).max(0.));
         let book = self.session.workbook();
         let sheet = &book.sheets[self.sheet];
-        let x = l.col_offset(s.focus_col);
-        let y = l.row_offset(s.focus_row);
+        let (raw_x, raw_y, raw_w, raw_h) =
+            if let Some(m) = l.merged_range_at(s.focus_row, s.focus_col) {
+                let x0 = l.col_offset(m.start_col);
+                let y0 = l.row_offset(m.start_row);
+                let w0 = (l.col_offset(m.end_col.saturating_add(1)) - x0) as f32;
+                let h0 = (l.row_offset(m.end_row.saturating_add(1)) - y0) as f32;
+                (x0, y0, w0, h0)
+            } else {
+                (
+                    l.col_offset(s.focus_col),
+                    l.row_offset(s.focus_row),
+                    sheet.col_width_px(s.focus_col),
+                    sheet.row_height_px(s.focus_row),
+                )
+            };
         let x = (l.header_col_width()
-            + (x - if x < l.frozen_width() { 0. } else { v.scroll_x }) as f32)
+            + (raw_x
+                - if raw_x < l.frozen_width() {
+                    0.
+                } else {
+                    v.scroll_x
+                }) as f32)
             * v.zoom;
         let y = (l.header_row_height()
-            + (y - if y < l.frozen_height() {
-                0.
-            } else {
-                v.scroll_y
-            }) as f32)
+            + (raw_y
+                - if raw_y < l.frozen_height() {
+                    0.
+                } else {
+                    v.scroll_y
+                }) as f32)
             * v.zoom;
-        let cell_width = (sheet.col_width_px(s.focus_col) * v.zoom)
-            .max(64.)
-            .min(v.width);
+        let cell_width = (raw_w * v.zoom).max(64.).min(v.width);
         w.set_cell_width(cell_width);
-        w.set_cell_height((sheet.row_height_px(s.focus_row) * v.zoom).max(24.));
+        w.set_cell_height((raw_h * v.zoom).max(24.));
         w.set_cell_x(if sheet.right_to_left {
             v.width - x - cell_width
         } else {

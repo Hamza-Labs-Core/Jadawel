@@ -180,13 +180,13 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
         return Ok(report);
     }
 
-    let mut unsupported_cells = 0usize;
+    let mut unsupported_coords: HashSet<CellCoord> = HashSet::new();
     for ((s, r, c), err) in parse_errors {
         if let Some(cell) = wb.sheets.get_mut(s).and_then(|sh| sh.get_cell_mut(r, c)) {
             if cell.value.is_empty() {
                 cell.value = CellValue::Error(err);
             } else {
-                unsupported_cells += 1;
+                unsupported_coords.insert((s, r, c));
             }
         }
     }
@@ -204,7 +204,7 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
             circular_cells: 0,
             steps_used: preflight_steps.saturating_add(graph_steps),
             timed_out: true,
-            unsupported_cells,
+            unsupported_cells: unsupported_coords.len(),
         };
         warn!(
             ?report,
@@ -268,7 +268,7 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
             if used_unsupported && !cell.value.is_empty() {
                 // The formula needs something this engine cannot compute: whatever the
                 // authoring application cached is the only trustworthy result.
-                unsupported_cells += 1;
+                unsupported_coords.insert(coord);
                 continue;
             }
             cell.value = val;
@@ -291,25 +291,25 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
                 .sort_by_key(|&(coord, _, _)| topo_rank.get(&coord).copied().unwrap_or(usize::MAX));
             let anchor_coords: HashSet<CellCoord> =
                 array_anchors.iter().map(|&(coord, _, _)| coord).collect();
-            let parsed_anchors: Vec<(CellCoord, crate::model::MergedRange, Expr)> = array_anchors
-                .into_iter()
-                .filter_map(|(coord, range, formula)| {
-                    let rows = range
-                        .end_row
-                        .saturating_sub(range.start_row)
-                        .saturating_add(1) as usize;
-                    let cols = range
-                        .end_col
-                        .saturating_sub(range.start_col)
-                        .saturating_add(1) as usize;
-                    if rows.saturating_mul(cols) > 4096 {
-                        return None;
-                    }
-                    parse_formula(&formula, limits.max_depth)
-                        .ok()
-                        .map(|expr| (coord, range, expr))
-                })
-                .collect();
+            let mut parsed_anchors: Vec<(CellCoord, crate::model::MergedRange, Expr)> = Vec::new();
+            for (coord, range, formula) in array_anchors {
+                let rows = range
+                    .end_row
+                    .saturating_sub(range.start_row)
+                    .saturating_add(1) as usize;
+                let cols = range
+                    .end_col
+                    .saturating_sub(range.start_col)
+                    .saturating_add(1) as usize;
+                if rows.saturating_mul(cols) > 4096 {
+                    // Skipping an oversized array leaves its cached followers stale.
+                    unsupported_coords.insert(coord);
+                    continue;
+                }
+                if let Ok(expr) = parse_formula(&formula, limits.max_depth) {
+                    parsed_anchors.push((coord, range, expr));
+                }
+            }
 
             if !parsed_anchors.is_empty() {
                 let mut live_total_cells: usize = wb
@@ -358,10 +358,20 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
                                 if let Some(sh) = wb.sheets.get_mut(s) {
                                     if let Some(existing) = sh.get_cell_mut(r, c) {
                                         if !keep_cached || existing.value.is_empty() {
+                                            if !ctx.unsupported
+                                                && !matches!(
+                                                    val,
+                                                    CellValue::Error(CellError::Limit)
+                                                )
+                                            {
+                                                unsupported_coords.remove(&(s, r, c));
+                                            }
                                             if existing.value != val {
                                                 any_array_changed = true;
                                             }
                                             existing.value = val;
+                                        } else if ctx.unsupported {
+                                            unsupported_coords.insert((s, r, c));
                                         }
                                     } else if !matches!(val, CellValue::Error(CellError::Limit))
                                         && live_total_cells < crate::edit::MAX_EDIT_WORKBOOK_CELLS
@@ -421,8 +431,10 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
                                 continue;
                             }
                             if used_unsupported && !cell.value.is_empty() {
+                                unsupported_coords.insert(coord);
                                 continue;
                             }
+                            unsupported_coords.remove(&coord);
                             if cell.value != val {
                                 any_ordinary_changed = true;
                             }
@@ -451,7 +463,7 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
         circular_cells: circular.len(),
         steps_used: ctx.steps,
         timed_out: ctx.timed_out,
-        unsupported_cells,
+        unsupported_cells: unsupported_coords.len(),
     };
     debug!(?report, "recalculated workbook");
     Ok(report)
