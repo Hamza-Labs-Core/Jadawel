@@ -182,7 +182,37 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
     }
 
     // Populate CSE/legacy array-formula follower cells within array_range when
-    // the range is bounded and within evaluation limits.
+    // Pre-check that materializing array follower cells will not exceed the 500,000-cell budget
+    // so failure is atomic before any follower cell is inserted.
+    let existing_total: usize = wb
+        .sheets
+        .iter()
+        .map(|s| s.cells.len())
+        .fold(0usize, usize::saturating_add);
+    let mut new_follower_cells = 0usize;
+    for &((s, ar_r, ar_c), range, _) in &array_anchors {
+        let rows = range.end_row.saturating_sub(range.start_row).saturating_add(1) as usize;
+        let cols = range.end_col.saturating_sub(range.start_col).saturating_add(1) as usize;
+        if rows.saturating_mul(cols) > 4096 {
+            continue;
+        }
+        if let Some(sh) = wb.sheets.get(s) {
+            for r in range.start_row..=range.end_row {
+                for c in range.start_col..=range.end_col {
+                    if !(r == ar_r && c == ar_c) && sh.get_cell(r, c).is_none() {
+                        new_follower_cells = new_follower_cells.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+    if existing_total.saturating_add(new_follower_cells) > crate::edit::MAX_EDIT_WORKBOOK_CELLS {
+        return Err(crate::error::JadawelError::SecurityLimit(
+            "array formula materialization exceeded session cell budget".to_string(),
+        ));
+    }
+
+    // Evaluate CSE / dynamic array follower cells.
     for ((s, ar_r, ar_c), range, formula) in array_anchors {
         if ctx.is_exhausted() {
             break;

@@ -74,13 +74,15 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         ));
     }
 
-    // 1. Streaming budget writer into ZIP (enforces 32 MiB/part and 64 MiB total BEFORE writing).
+    // 1. Streaming budget writer into ZIP (enforces 32 MiB/part, 64 MiB total, and 2M XML nodes/part BEFORE writing).
     const MAX_XLSX_PART_BYTES: usize = 32 * 1024 * 1024;
     const MAX_XLSX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+    const MAX_XLSX_XML_NODES: usize = 2_000_000;
 
     struct BudgetZipWriter<'a> {
         zip: &'a mut ZipWriter<Cursor<Vec<u8>>>,
         part_written: usize,
+        part_nodes: usize,
         total_written: &'a mut usize,
     }
     impl<'a> BudgetZipWriter<'a> {
@@ -88,8 +90,19 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             Self {
                 zip,
                 part_written: 0,
+                part_nodes: 0,
                 total_written,
             }
+        }
+        fn charge_nodes(&mut self, count: usize) -> Result<()> {
+            let next_nodes = self.part_nodes.saturating_add(count);
+            if next_nodes > MAX_XLSX_XML_NODES {
+                return Err(JadawelError::SecurityLimit(
+                    "serialized XML part exceeds 2,000,000 reader node limit".to_string(),
+                ));
+            }
+            self.part_nodes = next_nodes;
+            Ok(())
         }
         fn write_bytes(&mut self, data: &[u8]) -> Result<()> {
             let next_part = self.part_written.saturating_add(data.len());
@@ -234,6 +247,21 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             if let Some(&idx) = self.rich_ptr_map.get(&ptr_key) {
                 return Ok(idx);
             }
+            // Enforce byte budget (including font-family payloads) BEFORE allocating run-key vector.
+            let added = 16usize.saturating_add(
+                runs.iter()
+                    .map(|rr| {
+                        48usize
+                            .saturating_add(rr.text.len())
+                            .saturating_add(rr.font.as_ref().map_or(0, |f| 32usize.saturating_add(f.family.len())))
+                    })
+                    .fold(0usize, usize::saturating_add),
+            );
+            if self.estimated_xml_bytes.saturating_add(added) > MAX_XLSX_PART_BYTES {
+                return Err(JadawelError::SecurityLimit(
+                    "serialized sharedStrings.xml exceeds 32 MiB budget".to_string(),
+                ));
+            }
             let key: Vec<RichRunKey<'a>> = runs
                 .iter()
                 .map(|rr| RichRunKey {
@@ -257,17 +285,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                 self.rich_ptr_map.insert(ptr_key, idx);
                 return Ok(idx);
             }
-            let added = 16usize.saturating_add(
-                runs.iter()
-                    .map(|rr| 48usize.saturating_add(rr.text.len()))
-                    .fold(0usize, usize::saturating_add),
-            );
             self.estimated_xml_bytes = self.estimated_xml_bytes.saturating_add(added);
-            if self.estimated_xml_bytes > MAX_XLSX_PART_BYTES {
-                return Err(JadawelError::SecurityLimit(
-                    "serialized sharedStrings.xml exceeds 32 MiB budget".to_string(),
-                ));
-            }
             let idx = self.entries.len();
             self.entries.push(SstEntry::Rich(runs));
             self.rich_ptr_map.insert(ptr_key, idx);
@@ -464,12 +482,23 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             if st.alignment.wrap_text {
                 w.push_str(" wrapText=\"1\"")?;
             }
+            if st.alignment.text_rotation != 0 {
+                let raw_rot = if st.alignment.text_rotation < 0 {
+                    90 + (-st.alignment.text_rotation).min(90)
+                } else if st.alignment.text_rotation == 255 {
+                    255
+                } else {
+                    st.alignment.text_rotation.min(90)
+                };
+                w.push_str(&format!(" textRotation=\"{raw_rot}\""))?;
+            }
             if st.alignment.reading_order > 0 {
                 w.push_str(&format!(" readingOrder=\"{}\"", st.alignment.reading_order))?;
             }
             if st.alignment.indent > 0 {
                 w.push_str(&format!(" indent=\"{}\"", st.alignment.indent))?;
             }
+            w.charge_nodes(2)?;
             w.push_str("/></xf>")?;
         }
         w.push_str("</cellXfs></styleSheet>")?;
@@ -506,11 +535,26 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             }
             w.push_str(&format!(" topLeftCell=\"{top_left}\"/>"))?;
         }
+        w.charge_nodes(16)?;
         w.push_str("</sheetView></sheetViews>")?;
 
+        // Default row height & column width (`<sheetFormatPr>`).
+        let def_rh_pt = (sheet.default_row_height_px * 0.75).clamp(9.0, 300.0);
+        let def_cw_chars = if sheet.default_col_width_px < 12.0 {
+            (sheet.default_col_width_px / 12.0).clamp(0.1, 0.99)
+        } else {
+            ((sheet.default_col_width_px - 5.0) / 7.0 + 0.005).clamp(1.0, 255.0)
+        };
+        w.charge_nodes(1)?;
+        w.push_str(&format!(
+            "<sheetFormatPr defaultRowHeight=\"{def_rh_pt:.2}\" defaultColWidth=\"{def_cw_chars:.2}\"/>"
+        ))?;
+
         if !sheet.columns.is_empty() {
+            w.charge_nodes(1)?;
             w.push_str("<cols>")?;
             for (&col, spec) in &sheet.columns {
+                w.charge_nodes(1)?;
                 let c1 = col + 1;
                 w.push_str(&format!("<col min=\"{c1}\" max=\"{c1}\""))?;
                 if let Some(w_px) = spec.width_px.filter(|v| v.is_finite() && *v > 0.0) {
@@ -524,12 +568,16 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                 if spec.hidden {
                     w.push_str(" hidden=\"1\"")?;
                 }
+                if let Some(sid) = spec.default_style_id.filter(|&id| id < wb.styles.len()) {
+                    w.push_str(&format!(" style=\"{sid}\""))?;
+                }
                 w.push_str("/>")?;
             }
             w.push_str("</cols>")?;
         }
 
         // Merge sorted `sheet.cells` and `sheet.rows` iterators in O(1) memory!
+        w.charge_nodes(1)?;
         w.push_str("<sheetData>")?;
         let mut cell_iter = sheet
             .cells
@@ -539,7 +587,12 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         let mut row_iter = sheet
             .rows
             .iter()
-            .filter(|&(&r, spec)| r < MAX_EXCEL_ROWS && (spec.height_px.is_some() || spec.hidden))
+            .filter(|&(&r, spec)| {
+                r < MAX_EXCEL_ROWS
+                    && (spec.height_px.is_some()
+                        || spec.hidden
+                        || spec.default_style_id.is_some())
+            })
             .peekable();
         loop {
             let next_cell_row = cell_iter.peek().map(|&(&(r, _), _)| r);
@@ -555,6 +608,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             } else {
                 None
             };
+            w.charge_nodes(1)?;
             let r1 = r + 1;
             w.push_str(&format!("<row r=\"{r1}\""))?;
             if let Some(spec) = spec_opt {
@@ -564,6 +618,9 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                 }
                 if spec.hidden {
                     w.push_str(" hidden=\"1\"")?;
+                }
+                if let Some(sid) = spec.default_style_id.filter(|&id| id < wb.styles.len()) {
+                    w.push_str(&format!(" s=\"{sid}\" customFormat=\"1\""))?;
                 }
             }
             w.push_str(">")?;
@@ -579,6 +636,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                     String::new()
                 };
                 if let Some(ref formula) = cell.formula {
+                    w.charge_nodes(5)?;
                     let t_attr = match &cell.value {
                         CellValue::Text(_) | CellValue::RichText(_) => " t=\"str\"",
                         CellValue::Bool(_) => " t=\"b\"",
@@ -624,32 +682,38 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                     match &cell.value {
                         CellValue::Empty => {
                             if !style_attr.is_empty() {
+                                w.charge_nodes(1)?;
                                 w.push_str(&format!("<c r=\"{aref}\"{style_attr}/>"))?;
                             }
                         }
                         CellValue::Number(n) if n.is_finite() => {
+                            w.charge_nodes(3)?;
                             w.push_str(&format!("<c r=\"{aref}\"{style_attr}><v>{n}</v></c>"))?;
                         }
                         CellValue::Number(_) => {}
                         CellValue::Bool(b) => {
+                            w.charge_nodes(3)?;
                             let bv = if *b { "1" } else { "0" };
                             w.push_str(&format!(
                                 "<c r=\"{aref}\"{style_attr} t=\"b\"><v>{bv}</v></c>"
                             ))?;
                         }
                         CellValue::Error(e) => {
+                            w.charge_nodes(3)?;
                             w.push_str(&format!(
                                 "<c r=\"{aref}\"{style_attr} t=\"e\"><v>{}</v></c>",
                                 e.as_str()
                             ))?;
                         }
                         CellValue::Text(t) => {
+                            w.charge_nodes(3)?;
                             let idx = sst.intern_str(t.as_ref())?;
                             w.push_str(&format!(
                                 "<c r=\"{aref}\"{style_attr} t=\"s\"><v>{idx}</v></c>"
                             ))?;
                         }
                         CellValue::RichText(runs) => {
+                            w.charge_nodes(3)?;
                             let idx = sst.intern_rich(runs.as_ref())?;
                             w.push_str(&format!(
                                 "<c r=\"{aref}\"{style_attr} t=\"s\"><v>{idx}</v></c>"
@@ -694,13 +758,16 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         for entry in &sst.entries {
             match entry {
                 SstEntry::Plain(s) => {
+                    w.charge_nodes(3)?;
                     w.push_str("<si><t xml:space=\"preserve\">")?;
                     w.write_escaped_text(s)?;
                     w.push_str("</t></si>")?;
                 }
                 SstEntry::Rich(runs) => {
+                    w.charge_nodes(1)?;
                     w.push_str("<si>")?;
                     for rr in *runs {
+                        w.charge_nodes(10)?;
                         w.push_str("<r>")?;
                         if let Some(ref f) = rr.font {
                             w.push_str("<rPr>")?;
@@ -1384,5 +1451,58 @@ mod tests {
         let mut ns = EditSession::new_blank(false);
         assert!(ns.add_sheet("'Bad", false).is_err());
         assert!(ns.add_sheet("Bad'", false).is_err());
+
+        // 7. Unqualified defined names shift on sheet 0 insert, and textRotation/sheetFormatPr/row+col default style round-trip!
+        let mut uwb = Workbook::new("round4", crate::model::SourceFormat::Xlsx);
+        let mut ush = crate::model::Sheet::new("Sheet1");
+        ush.default_row_height_px = 36.0;
+        ush.default_col_width_px = 140.0;
+        let mut rot_style = crate::model::CellStyle::default();
+        rot_style.alignment.text_rotation = -45;
+        let rot_sid = uwb.add_style(rot_style);
+        ush.rows.insert(
+            0,
+            crate::model::RowSpec {
+                height_px: Some(40.0),
+                hidden: false,
+                default_style_id: Some(rot_sid),
+            },
+        );
+        ush.columns.insert(
+            0,
+            crate::model::ColumnSpec {
+                width_px: Some(120.0),
+                hidden: false,
+                default_style_id: Some(rot_sid),
+            },
+        );
+        uwb.sheets.push(ush);
+        uwb.defined_names.insert("LocalRef".into(), "$A$2".into());
+        let mut us = EditSession::from_workbook(uwb);
+        us.insert_rows(0, 0, 1).unwrap();
+        assert_eq!(
+            us.workbook().defined_names.get("LocalRef").map(String::as_str),
+            Some("$A$3")
+        );
+        let fmt_bytes = write_xlsx(us.workbook()).unwrap();
+        let fmt_reopened =
+            parse_bytes(&fmt_bytes, Some("fmt.xlsx"), &SecurityLimits::default()).unwrap();
+        assert_eq!(fmt_reopened.styles[rot_sid].alignment.text_rotation, -45);
+        assert!((fmt_reopened.sheets[0].default_row_height_px - 36.0).abs() < 0.5);
+        assert!((fmt_reopened.sheets[0].default_col_width_px - 140.0).abs() < 1.0);
+        assert_eq!(
+            fmt_reopened.sheets[0]
+                .rows
+                .get(&1)
+                .and_then(|r| r.default_style_id),
+            Some(rot_sid)
+        );
+        assert_eq!(
+            fmt_reopened.sheets[0]
+                .columns
+                .get(&0)
+                .and_then(|c| c.default_style_id),
+            Some(rot_sid)
+        );
     }
 }

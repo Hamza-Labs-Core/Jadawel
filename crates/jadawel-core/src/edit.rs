@@ -412,7 +412,7 @@ impl EditSession {
             );
         }
 
-        recalculate_workbook(&mut self.wb, &self.eval_limits)
+        self.recalc_bounded()
     }
 
     /// Clear values and formulas across an inclusive rectangular range while preserving cell styles.
@@ -451,7 +451,7 @@ impl EditSession {
             }
         }
         recompute_sheet_extents(sheet);
-        recalculate_workbook(&mut self.wb, &self.eval_limits)
+        self.recalc_bounded()
     }
 
     /// Apply a [`StylePatch`] to every cell in an inclusive rectangular range (deduplicating styles).
@@ -539,7 +539,7 @@ impl EditSession {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, at_row, 0)?;
         if count == 0 {
-            return recalculate_workbook(&mut self.wb, &self.eval_limits);
+            return self.recalc_bounded();
         }
         let max_row_used = sheet_max_row_extent(&self.wb.sheets[sheet_idx]);
         if max_row_used.saturating_add(count) >= MAX_EXCEL_ROWS {
@@ -603,7 +603,7 @@ impl EditSession {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, at_row, 0)?;
         if count == 0 {
-            return recalculate_workbook(&mut self.wb, &self.eval_limits);
+            return self.recalc_bounded();
         }
         self.push_undo_checkpoint();
         let target_sheet_name = self.wb.sheets[sheet_idx].name.clone();
@@ -664,7 +664,7 @@ impl EditSession {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, 0, at_col)?;
         if count == 0 {
-            return recalculate_workbook(&mut self.wb, &self.eval_limits);
+            return self.recalc_bounded();
         }
         let max_col_used = sheet_max_col_extent(&self.wb.sheets[sheet_idx]);
         if max_col_used.saturating_add(count) >= MAX_EXCEL_COLS {
@@ -728,7 +728,7 @@ impl EditSession {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, 0, at_col)?;
         if count == 0 {
-            return recalculate_workbook(&mut self.wb, &self.eval_limits);
+            return self.recalc_bounded();
         }
         self.push_undo_checkpoint();
         let target_sheet_name = self.wb.sheets[sheet_idx].name.clone();
@@ -915,7 +915,7 @@ impl EditSession {
         self.push_undo_checkpoint();
         let removed_name = self.wb.sheets.remove(sheet_idx).name;
         rewrite_sheet_name_in_formulas(&mut self.wb, &removed_name, None);
-        let _ = self.recalc_bounded();
+        self.recalc_bounded()?;
         Ok(())
     }
 
@@ -931,7 +931,7 @@ impl EditSession {
         self.push_undo_checkpoint();
         let old_name = std::mem::replace(&mut self.wb.sheets[sheet_idx].name, clean.clone());
         rewrite_sheet_name_in_formulas(&mut self.wb, &old_name, Some(&clean));
-        let _ = self.recalc_bounded();
+        self.recalc_bounded()?;
         Ok(())
     }
 
@@ -1052,8 +1052,13 @@ fn approx_workbook_bytes(wb: &Workbook) -> usize {
     }
     total = total
         .saturating_add(wb.theme_colors.len().saturating_mul(4))
-        .saturating_add(wb.indexed_colors.len().saturating_mul(4))
-        .saturating_add(wb.external_references.len().saturating_mul(64));
+        .saturating_add(wb.indexed_colors.len().saturating_mul(4));
+    for er in &wb.external_references {
+        total = total
+            .saturating_add(64)
+            .saturating_add(er.kind.len())
+            .saturating_add(er.target.len());
+    }
     for (k, v) in &wb.defined_names {
         total = total
             .saturating_add(48)
@@ -1074,6 +1079,29 @@ fn approx_workbook_bytes(wb: &Workbook) -> usize {
             .saturating_add(s.columns.len().saturating_mul(32))
             .saturating_add(s.merged_cells.len().saturating_mul(24))
             .saturating_add(s.hidden_row_ranges.len().saturating_mul(8));
+        for img in &s.images {
+            total = total
+                .saturating_add(96)
+                .saturating_add(img.name.len())
+                .saturating_add(img.description.as_ref().map_or(0, String::len))
+                .saturating_add(img.target_part.as_ref().map_or(0, String::len));
+        }
+        for chart in &s.charts {
+            total = total
+                .saturating_add(128)
+                .saturating_add(chart.title.as_ref().map_or(0, String::len));
+            for ser in &chart.series {
+                total = total
+                    .saturating_add(96)
+                    .saturating_add(ser.name.as_ref().map_or(0, String::len))
+                    .saturating_add(ser.categories_formula.as_ref().map_or(0, String::len))
+                    .saturating_add(ser.values_formula.as_ref().map_or(0, String::len))
+                    .saturating_add(ser.cached_values.len().saturating_mul(8));
+                for cat in &ser.cached_categories {
+                    total = total.saturating_add(24).saturating_add(cat.len());
+                }
+            }
+        }
         for cell in s.cells.values() {
             total = total.saturating_add(128);
             if let Some(ref f) = cell.formula {
@@ -1186,8 +1214,9 @@ fn rewrite_all_sheet_formulas(
             }
         }
     }
+    let default_sheet = wb.sheets.first().map(|s| s.name.clone()).unwrap_or_default();
     for expr in wb.defined_names.values_mut() {
-        let updated = shift_formula_refs_scoped(expr, "", target_sheet, at, delta, is_row);
+        let updated = shift_formula_refs_scoped(expr, &default_sheet, target_sheet, at, delta, is_row);
         if updated != *expr {
             *expr = updated;
         }
@@ -1302,7 +1331,7 @@ fn replace_sheet_refs_in_formula(formula: &str, old_name: &str, new_name: Option
                 || bytes[i - 1] == b'.');
         if prev_ok {
             if let Some((prefix_len, ref_sheet)) = parse_sheet_prefix(&formula[i..]) {
-                if ref_sheet.eq_ignore_ascii_case(old_name) {
+                if ref_sheet.to_lowercase() == old_name.to_lowercase() {
                     if let Some(nn) = new_name {
                         out.push_str(&format_sheet_qualifier(nn));
                         i += prefix_len;
@@ -1514,7 +1543,7 @@ fn shift_formula_refs_scoped(
     delta: i64,
     is_row: bool,
 ) -> String {
-    let same_sheet = current_sheet.eq_ignore_ascii_case(target_sheet);
+    let same_sheet = current_sheet.to_lowercase() == target_sheet.to_lowercase();
     let bytes = formula.as_bytes();
     let n = bytes.len();
     let mut out = String::with_capacity(n + 8);
@@ -1549,7 +1578,7 @@ fn shift_formula_refs_scoped(
             if let Some((prefix_len, qual_sheet)) = parse_sheet_prefix(&formula[i..]) {
                 let rest = &formula[i + prefix_len..];
                 if let Some((ref_len, (a, b_opt))) = parse_a1_cell_or_range(rest) {
-                    if qual_sheet.eq_ignore_ascii_case(target_sheet) {
+                    if qual_sheet.to_lowercase() == target_sheet.to_lowercase() {
                         match shift_a1_or_range(a, b_opt, at, delta, is_row) {
                             Some(shifted) => {
                                 out.push_str(&formula[i..i + prefix_len]);
