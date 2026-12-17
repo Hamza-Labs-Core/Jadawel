@@ -712,4 +712,143 @@ fn hidden_merged_anchor_click_preserves_merge_identity() {
     assert!(w.invoke_pick(x_in_a1, y_in_row1, false));
     assert_eq!(w.get_address(), "A1");
     assert_eq!(w.get_display_value(), "keep");
+    // Click visible D1 again and press Enter: must stay in visible column D (D2), not jump to A2.
+    assert!(w.invoke_pick(x_in_d1, y_in_row1, false));
+    assert_eq!(w.get_address(), "B1");
+    press(&w, Key::Return);
+    assert_eq!(
+        w.get_address(),
+        "D2",
+        "Enter from visible D1 of B1:D1 with hidden B/C must land on D2, not A2"
+    );
+}
+
+#[test]
+fn hidden_merged_row_anchor_tab_preserves_visible_row() {
+    let mut s = EditSession::new_blank(false);
+    s.set_cell_input(0, 1, 0, "merged-rows").unwrap();
+    s.merge_cells(0, 1, 0, 3, 0).unwrap();
+    s.set_row_height(0, 1, 0.).unwrap();
+    s.set_row_height(0, 2, 0.).unwrap();
+
+    let layout = jadawel_core::GridLayout::for_editor(&s.workbook().sheets[0]);
+    let x_in_col_a = layout.header_col_width() + 10.;
+    let y_in_a4 = layout.header_row_height() + layout.row_offset(3) as f32 + 10.;
+
+    let w = editor(s);
+    assert!(w.invoke_pick(x_in_col_a, y_in_a4, false));
+    assert_eq!(w.get_address(), "A2");
+    press(&w, Key::Tab);
+    assert_eq!(
+        w.get_address(),
+        "B4",
+        "Tab from visible A4 of A2:A4 with hidden rows 2/3 must land on B4"
+    );
+}
+
+#[test]
+fn pass2_range_limit_marks_recalc_incomplete() {
+    let mut wb = Workbook::default();
+    wb.sheets.push(Sheet::new("Sheet1"));
+    let sh = &mut wb.sheets[0];
+    sh.set_cell(
+        0,
+        0,
+        Cell {
+            value: CellValue::Number(1.),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        1,
+        0,
+        Cell {
+            value: CellValue::Number(0.),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        0,
+        1,
+        Cell {
+            value: CellValue::Number(1.),
+            formula: Some("A1:A2".into()),
+            array_range: Some(MergedRange::clamped(0, 1, 1, 1)),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        1,
+        1,
+        Cell {
+            value: CellValue::Number(0.),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        0,
+        2,
+        Cell {
+            value: CellValue::Number(0.),
+            formula: Some("IF(B2,SUMPRODUCT(D1:D200001),0)".into()),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        0,
+        3,
+        Cell {
+            value: CellValue::Number(7.),
+            ..Default::default()
+        },
+    );
+    let w = editor(EditSession::from_workbook(wb));
+    assert!(!w.get_recalc_incomplete());
+    assert!(w.invoke_navigate(1, 0, false));
+    assert_eq!(w.get_address(), "A2");
+    input(&w, "1");
+    assert!(
+        w.get_recalc_incomplete() && w.get_unsupported_formulas(),
+        "pass-2 range limit retaining cached C1=0 must require export confirmation"
+    );
+}
+
+#[test]
+fn unparseable_array_with_empty_anchor_marks_recalc_incomplete() {
+    let mut wb = Workbook::default();
+    wb.sheets.push(Sheet::new("Sheet1"));
+    let sh = &mut wb.sheets[0];
+    sh.set_cell(
+        0,
+        0,
+        Cell {
+            value: CellValue::Number(2.),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        0,
+        1,
+        Cell {
+            value: CellValue::Empty,
+            formula: Some("A1*{1;2}".into()),
+            array_range: Some(MergedRange::clamped(0, 1, 1, 1)),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        1,
+        1,
+        Cell {
+            value: CellValue::Number(4.),
+            ..Default::default()
+        },
+    );
+    let w = editor(EditSession::from_workbook(wb));
+    assert_eq!(w.get_address(), "A1");
+    input(&w, "3");
+    assert!(
+        w.get_recalc_incomplete() && w.get_unsupported_formulas(),
+        "unparseable multi-cell array with empty anchor and cached follower must mark recalc incomplete"
+    );
 }

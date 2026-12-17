@@ -655,9 +655,31 @@ impl Editor {
         if let Some(m) = self.layout.merged_range_at(r, c) {
             if dr > 0 {
                 r = m.end_row;
+            } else if dr < 0 {
+                r = m.start_row;
+            } else if self.current().is_row_hidden(r) {
+                let y0 = self.layout.row_offset(m.start_row);
+                let y1 = self.layout.row_offset(m.end_row.saturating_add(1));
+                if y1 > y0 {
+                    let vr = self.layout.row_at_y(y0 + ((y1 - y0) * 0.5).min(0.5));
+                    if vr >= m.start_row && vr <= m.end_row && !self.current().is_row_hidden(vr) {
+                        r = vr;
+                    }
+                }
             }
             if dc > 0 {
                 c = m.end_col;
+            } else if dc < 0 {
+                c = m.start_col;
+            } else if self.current().is_col_hidden(c) {
+                let x0 = self.layout.col_offset(m.start_col);
+                let x1 = self.layout.col_offset(m.end_col.saturating_add(1));
+                if x1 > x0 {
+                    let vc = self.layout.col_at_x(x0 + ((x1 - x0) * 0.5).min(0.5));
+                    if vc >= m.start_col && vc <= m.end_col && !self.current().is_col_hidden(vc) {
+                        c = vc;
+                    }
+                }
             }
         }
         r = r.saturating_add_signed(dr).min(MAX_EXCEL_ROWS - 1);

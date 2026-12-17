@@ -262,7 +262,9 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
             .and_then(|sh| sh.get_cell_mut(coord.1, coord.2))
         {
             if matches!(val, CellValue::Error(CellError::Limit)) && !cell.value.is_empty() {
-                // Keep valid cached value when evaluation budget runs out.
+                // Keep valid cached value when evaluation budget or range limit runs out,
+                // and record incompleteness so callers cannot skip stale-result confirmation.
+                unsupported_coords.insert(coord);
                 continue;
             }
             if used_unsupported && !cell.value.is_empty() {
@@ -308,6 +310,11 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
                 }
                 if let Ok(expr) = parse_formula(&formula, limits.max_depth) {
                     parsed_anchors.push((coord, range, expr));
+                } else {
+                    // Skipping an unparseable multi-cell array leaves its follower range
+                    // unevaluated, so cached followers can become stale even when the anchor
+                    // itself had no cached value.
+                    unsupported_coords.insert(coord);
                 }
             }
 
@@ -370,11 +377,13 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
                                                 any_array_changed = true;
                                             }
                                             existing.value = val;
-                                        } else if ctx.unsupported {
+                                        } else {
                                             unsupported_coords.insert((s, r, c));
                                         }
-                                    } else if !matches!(val, CellValue::Error(CellError::Limit))
-                                        && live_total_cells < crate::edit::MAX_EDIT_WORKBOOK_CELLS
+                                    } else if matches!(val, CellValue::Error(CellError::Limit)) {
+                                        unsupported_coords.insert((s, r, c));
+                                    } else if live_total_cells
+                                        < crate::edit::MAX_EDIT_WORKBOOK_CELLS
                                     {
                                         sh.set_cell(
                                             r,
@@ -428,6 +437,7 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
                             if matches!(val, CellValue::Error(CellError::Limit))
                                 && !cell.value.is_empty()
                             {
+                                unsupported_coords.insert(coord);
                                 continue;
                             }
                             if used_unsupported && !cell.value.is_empty() {
