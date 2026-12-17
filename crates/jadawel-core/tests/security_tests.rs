@@ -9,7 +9,8 @@ fn make_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut cur = std::io::Cursor::new(Vec::new());
     {
         let mut zw = ZipWriter::new(&mut cur);
-        let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let opts =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
         for (name, data) in entries {
             zw.start_file(*name, opts).unwrap();
             zw.write_all(data).unwrap();
@@ -25,7 +26,10 @@ fn rejects_zip_path_traversal() {
     assert!(sanitize_zip_path("xl/../../etc/passwd").is_err());
     assert!(sanitize_zip_path("/abs/path.xml").is_err());
     assert!(sanitize_zip_path("C:\\Windows\\system32").is_err());
-    assert_eq!(sanitize_zip_path("xl/workbook.xml").unwrap(), "xl/workbook.xml");
+    assert_eq!(
+        sanitize_zip_path("xl/workbook.xml").unwrap(),
+        "xl/workbook.xml"
+    );
 }
 
 #[test]
@@ -33,7 +37,10 @@ fn rejects_zip_bomb_compression_ratio_and_uncompressed_limit() {
     // 1 MiB of zeros compresses to ~1 KiB (ratio > 1000x!)
     let bomb_payload = vec![b'A'; 1024 * 1024];
     let zip_bytes = make_zip(&[
-        ("xl/workbook.xml", b"<workbook><sheets><sheet name=\"S1\" sheetId=\"1\"/></sheets></workbook>"),
+        (
+            "xl/workbook.xml",
+            b"<workbook><sheets><sheet name=\"S1\" sheetId=\"1\"/></sheets></workbook>",
+        ),
         ("xl/worksheets/sheet1.xml", &bomb_payload),
     ]);
 
@@ -48,7 +55,10 @@ fn rejects_zip_entry_count_limit() {
     for i in 0..30 {
         entries.push((format!("f{i}.txt"), b"x".to_vec()));
     }
-    let refs: Vec<(&str, &[u8])> = entries.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
+    let refs: Vec<(&str, &[u8])> = entries
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
     let zip_bytes = make_zip(&refs);
 
     let limits = SecurityLimits {

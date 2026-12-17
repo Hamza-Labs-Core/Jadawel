@@ -312,14 +312,14 @@ pub fn default_theme_colors() -> Vec<Color> {
 /// Full standard ECMA-376 §18.8.27 legacy indexed color palette (indices 0..=63).
 pub fn default_indexed_colors() -> Vec<Color> {
     const HEX: [&str; 64] = [
-        "000000", "FFFFFF", "FF0000", "00FF00", "0000FF", "FFFF00", "FF00FF", "00FFFF",
-        "000000", "FFFFFF", "FF0000", "00FF00", "0000FF", "FFFF00", "FF00FF", "00FFFF",
-        "800000", "008000", "000080", "808000", "800080", "008080", "C0C0C0", "808080",
-        "9999FF", "993366", "FFFFCC", "CCFFFF", "660066", "FF8080", "0066CC", "CCCCFF",
-        "000080", "FF00FF", "FFFF00", "00FFFF", "800080", "800000", "008080", "0000FF",
-        "00CCFF", "CCFFFF", "CCFFCC", "FFFF99", "99CCFF", "FF99CC", "CC99FF", "FFCC99",
-        "3366FF", "33CCCC", "99CC00", "FFCC00", "FF9900", "FF6600", "666699", "969696",
-        "003366", "339966", "003300", "333300", "993300", "993366", "333399", "333333",
+        "000000", "FFFFFF", "FF0000", "00FF00", "0000FF", "FFFF00", "FF00FF", "00FFFF", "000000",
+        "FFFFFF", "FF0000", "00FF00", "0000FF", "FFFF00", "FF00FF", "00FFFF", "800000", "008000",
+        "000080", "808000", "800080", "008080", "C0C0C0", "808080", "9999FF", "993366", "FFFFCC",
+        "CCFFFF", "660066", "FF8080", "0066CC", "CCCCFF", "000080", "FF00FF", "FFFF00", "00FFFF",
+        "800080", "800000", "008080", "0000FF", "00CCFF", "CCFFFF", "CCFFCC", "FFFF99", "99CCFF",
+        "FF99CC", "CC99FF", "FFCC99", "3366FF", "33CCCC", "99CC00", "FFCC00", "FF9900", "FF6600",
+        "666699", "969696", "003366", "339966", "003300", "333300", "993300", "993366", "333399",
+        "333333",
     ];
     HEX.iter()
         .map(|h| Color::from_hex(h).unwrap_or(Color::rgb(0, 0, 0)))
@@ -612,10 +612,7 @@ impl MergedRange {
     }
 
     pub fn contains(&self, row: u32, col: u32) -> bool {
-        row >= self.start_row
-            && row <= self.end_row
-            && col >= self.start_col
-            && col <= self.end_col
+        row >= self.start_row && row <= self.end_row && col >= self.start_col && col <= self.end_col
     }
 
     pub fn is_anchor(&self, row: u32, col: u32) -> bool {
@@ -861,8 +858,7 @@ impl Sheet {
     }
 
     pub fn is_row_hidden(&self, row: u32) -> bool {
-        self.is_row_in_hidden_range(row)
-            || self.rows.get(&row).map(|s| s.hidden).unwrap_or(false)
+        self.is_row_in_hidden_range(row) || self.rows.get(&row).map(|s| s.hidden).unwrap_or(false)
     }
 
     /// Returns the merged range containing `(row, col)`, if any.
@@ -945,14 +941,7 @@ impl Sheet {
 
     /// Exports an inclusive cell range as TSV (tab-separated values) for clipboard copy.
     /// Allows up to 250,000 cells / 16 MiB so wide selections (e.g. 258+ columns) are preserved.
-    pub fn range_to_tsv(
-        &self,
-        r1: u32,
-        c1: u32,
-        r2: u32,
-        c2: u32,
-        wb: &Workbook,
-    ) -> String {
+    pub fn range_to_tsv(&self, r1: u32, c1: u32, r2: u32, c2: u32, wb: &Workbook) -> String {
         self.range_to_tsv_ex(r1, c1, r2, c2, wb, 250_000, 16 * 1024 * 1024)
             .text
     }
@@ -1109,7 +1098,11 @@ impl Workbook {
         style
             .num_fmt_code
             .as_deref()
-            .or_else(|| self.number_formats.get(&style.num_fmt_id).map(AsRef::as_ref))
+            .or_else(|| {
+                self.number_formats
+                    .get(&style.num_fmt_id)
+                    .map(AsRef::as_ref)
+            })
             .or_else(|| numfmt::builtin_format_code(style.num_fmt_id))
     }
 

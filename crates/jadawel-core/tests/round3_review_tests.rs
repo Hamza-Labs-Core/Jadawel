@@ -201,7 +201,10 @@ fn item03_a_frame_never_emits_more_than_the_cell_budget() {
             sheet.set_cell(r, c, num(1.0));
         }
     }
-    assert!(sheet.col_width_px(0) >= MIN_CELL_SIZE_PX, "defaults are clamped too");
+    assert!(
+        sheet.col_width_px(0) >= MIN_CELL_SIZE_PX,
+        "defaults are clamped too"
+    );
     assert!(sheet.row_height_px(0) >= MIN_CELL_SIZE_PX);
     let wb = workbook_with(sheet);
     let sheet = &wb.sheets[0];
@@ -223,7 +226,10 @@ fn item03_a_frame_never_emits_more_than_the_cell_budget() {
         texts <= MAX_FRAME_CELLS,
         "{texts} text commands exceed the per-frame budget"
     );
-    assert!(dl.cells_truncated, "320,000 visible cells must hit the budget");
+    assert!(
+        dl.cells_truncated,
+        "320,000 visible cells must hit the budget"
+    );
 
     // A normal frame is not affected.
     let normal = layout.build_display_list(&wb, sheet, &Viewport::default(), &MetricTextMeasurer);
@@ -267,13 +273,19 @@ fn item04_ods_styled_empty_cells_are_content_and_caps_are_reported() {
     assert_ne!(styled.style_id, 0, "the fill style is attached");
     assert!(sheet.get_cell(2, 1).is_some(), "repeated fill starts at B3");
     assert_ne!(sheet.get_cell(2, 1).unwrap().style_id, 0);
-    assert!(sheet.get_cell(2, 256).is_some(), "256 columns of fill are kept");
+    assert!(
+        sheet.get_cell(2, 256).is_some(),
+        "256 columns of fill are kept"
+    );
     assert!(sheet.get_cell(2, 500).is_none(), "the repeat is capped");
     assert!(
         sheet.formatting_truncated,
         "dropping formatting to a cap must be reported"
     );
-    assert!(!sheet.truncated, "formatting is not data: no truncation banner");
+    assert!(
+        !sheet.truncated,
+        "formatting is not data: no truncation banner"
+    );
 
     // No cap involved: nothing is reported.
     let small = ods_with_rows(
@@ -298,10 +310,23 @@ fn item04_ods_million_row_formatting_run_still_opens() {
         .expect("a formatting-only run must never make the file fail to open");
     let sheet = &wb.sheets[0];
     assert_eq!(plain(&wb, 0, 0), "head");
-    assert_eq!(plain(&wb, 1_000_001, 0), "tail", "rows after the run keep their place");
-    assert!(sheet.get_cell(1, 0).is_some(), "the start of the run is kept");
-    assert!(sheet.formatting_truncated, "the run was not expanded in full");
-    assert!(!sheet.truncated, "no value is missing, so no truncation banner");
+    assert_eq!(
+        plain(&wb, 1_000_001, 0),
+        "tail",
+        "rows after the run keep their place"
+    );
+    assert!(
+        sheet.get_cell(1, 0).is_some(),
+        "the start of the run is kept"
+    );
+    assert!(
+        sheet.formatting_truncated,
+        "the run was not expanded in full"
+    );
+    assert!(
+        !sheet.truncated,
+        "no value is missing, so no truncation banner"
+    );
     assert!(wb.truncation_warnings.is_empty());
     // Work is bounded by counts, not by a clock: at most 1,024 rows of the run exist.
     assert!(sheet.get_cell(1_024, 0).is_some() || sheet.get_cell(900, 0).is_some());
@@ -324,12 +349,23 @@ fn item05_csv_integers_beyond_f64_precision_stay_text() {
     let wb = parse_bytes(csv.as_bytes(), Some("ids.csv"), &SecurityLimits::default()).unwrap();
     let cell = |r: u32| wb.sheets[0].get_cell(r, 0).unwrap().value.clone();
 
-    assert!(matches!(cell(1), CellValue::Text(_)), "2^53+1 must not be rounded");
+    assert!(
+        matches!(cell(1), CellValue::Text(_)),
+        "2^53+1 must not be rounded"
+    );
     assert_eq!(plain(&wb, 1, 0), "9007199254740993");
-    assert_eq!(cell(2), CellValue::Number(9_007_199_254_740_992.0), "2^53 is exact");
+    assert_eq!(
+        cell(2),
+        CellValue::Number(9_007_199_254_740_992.0),
+        "2^53 is exact"
+    );
     assert_eq!(plain(&wb, 3, 0), "12345678901234567890");
     assert_eq!(plain(&wb, 4, 0), "12345678901234567891");
-    assert_ne!(plain(&wb, 3, 0), plain(&wb, 4, 0), "adjacent ids stay distinct");
+    assert_ne!(
+        plain(&wb, 3, 0),
+        plain(&wb, 4, 0),
+        "adjacent ids stay distinct"
+    );
     assert!(matches!(cell(5), CellValue::Text(_)));
     assert_eq!(plain(&wb, 5, 0), "-9007199254740993");
     assert_eq!(cell(6), CellValue::Number(42.0));
@@ -356,8 +392,16 @@ fn item06_recalc_keeps_cached_results_of_unsupported_functions() {
 
     let report = recalculate_workbook(&mut wb, &EvalLimits::default()).unwrap();
     let value = |c: u32| wb.sheets[0].get_cell(0, c).unwrap().value.clone();
-    assert_eq!(value(1), CellValue::Number(120.0), "cached FACT result survives");
-    assert_eq!(value(2), CellValue::Number(121.0), "dependent uses the cached value");
+    assert_eq!(
+        value(1),
+        CellValue::Number(120.0),
+        "cached FACT result survives"
+    );
+    assert_eq!(
+        value(2),
+        CellValue::Number(121.0),
+        "dependent uses the cached value"
+    );
     assert_eq!(value(3), CellValue::Error(CellError::Name));
     assert_eq!(value(4), CellValue::Number(7.0));
     assert_eq!(report.unsupported_cells, 2);
@@ -407,7 +451,13 @@ fn item07_large_merges_are_found_through_the_merge_index() {
     // Counted, not timed: a lookup probes the cell map and one tile of the single size
     // class in use, whether or not the cell is merged. It used to test all 300,300.
     assert!(!layout.merges_truncated());
-    for (row, col) in [(0, 0), (5, 9), (9_999, 0), (FIRST_ROW, 0), (FIRST_ROW + 35_000, 8_000)] {
+    for (row, col) in [
+        (0, 0),
+        (5, 9),
+        (9_999, 0),
+        (FIRST_ROW, 0),
+        (FIRST_ROW + 35_000, 8_000),
+    ] {
         let cost = layout.merge_lookup_cost(row, col);
         // Two probes, plus at most 16 non-overlapping ranges of one class per tile.
         assert!(cost <= 18, "lookup at ({row},{col}) took {cost} steps");
@@ -422,7 +472,10 @@ fn item07_large_merges_are_found_through_the_merge_index() {
         scroll_y: layout.row_offset(anchor_row + 40),
         ..Default::default()
     };
-    assert_eq!(layout.hit_test(2.0, 2.0, &vp), Some((anchor_row, anchor_col)));
+    assert_eq!(
+        layout.hit_test(2.0, 2.0, &vp),
+        Some((anchor_row, anchor_col))
+    );
     // The row just above the first stripe is not merged.
     let vp = Viewport {
         show_headers: false,
@@ -489,14 +542,22 @@ fn item09_sheet_direction_aligns_cells_but_does_not_reorder_their_text() {
     let mut sheet = Sheet::new("S");
     sheet.right_to_left = true;
     sheet.set_cell(0, 0, num(-1234.5));
-    sheet.set_cell(1, 0, Cell {
-        value: CellValue::Bool(true),
-        ..Default::default()
-    });
-    sheet.set_cell(2, 0, Cell {
-        value: CellValue::Error(CellError::Div0),
-        ..Default::default()
-    });
+    sheet.set_cell(
+        1,
+        0,
+        Cell {
+            value: CellValue::Bool(true),
+            ..Default::default()
+        },
+    );
+    sheet.set_cell(
+        2,
+        0,
+        Cell {
+            value: CellValue::Error(CellError::Div0),
+            ..Default::default()
+        },
+    );
     sheet.set_cell(3, 0, text("Total: 5"));
     sheet.set_cell(4, 0, text("مرحبا"));
     let wb = workbook_with(sheet);
@@ -513,7 +574,10 @@ fn item09_sheet_direction_aligns_cells_but_does_not_reorder_their_text() {
     let mut arabic_rtl = None;
     for cmd in &dl.commands {
         if let DisplayCommand::DrawText {
-            text, style, h_align, ..
+            text,
+            style,
+            h_align,
+            ..
         } = cmd
         {
             seen += 1;
@@ -548,7 +612,13 @@ fn item09_sheet_direction_aligns_cells_but_does_not_reorder_their_text() {
 
 fn utf16(s: &str, little_endian: bool) -> Vec<u8> {
     s.encode_utf16()
-        .flat_map(|u| if little_endian { u.to_le_bytes() } else { u.to_be_bytes() })
+        .flat_map(|u| {
+            if little_endian {
+                u.to_le_bytes()
+            } else {
+                u.to_be_bytes()
+            }
+        })
         .collect()
 }
 
@@ -598,7 +668,8 @@ fn item11_defined_names_create_dependencies() {
     for (name, target) in names {
         wb.defined_names.insert(name, target);
     }
-    wb.defined_names.insert("Loop".to_string(), "A201".to_string());
+    wb.defined_names
+        .insert("Loop".to_string(), "A201".to_string());
 
     recalculate_workbook(&mut wb, &EvalLimits::default()).unwrap();
     for r in 0..150u32 {
@@ -665,8 +736,16 @@ fn item11_countif_and_sumif_support_wildcards() {
 
     assert_eq!(eval_num(&wb, "COUNTIF(A1:A5,\"a*\")"), 3.0);
     assert_eq!(eval_num(&wb, "COUNTIF(A1:A5,\"*an*\")"), 1.0);
-    assert_eq!(eval_num(&wb, "COUNTIF(A1:A5,\"?????\")"), 2.0, "apple and what?");
-    assert_eq!(eval_num(&wb, "COUNTIF(A1:A5,\"a~*b\")"), 1.0, "~* is a literal star");
+    assert_eq!(
+        eval_num(&wb, "COUNTIF(A1:A5,\"?????\")"),
+        2.0,
+        "apple and what?"
+    );
+    assert_eq!(
+        eval_num(&wb, "COUNTIF(A1:A5,\"a~*b\")"),
+        1.0,
+        "~* is a literal star"
+    );
     assert_eq!(eval_num(&wb, "COUNTIF(A1:A5,\"what~?\")"), 1.0);
     assert_eq!(eval_num(&wb, "COUNTIF(A1:A5,\"apple\")"), 1.0);
     assert_eq!(eval_num(&wb, "COUNTIF(A1:A5,\"<>a*\")"), 2.0);
@@ -680,7 +759,10 @@ fn item11_round_uses_the_decimal_value() {
     let wb = workbook_with(Sheet::new("S"));
     let close = |f: &str, expected: f64| {
         let got = eval_num(&wb, f);
-        assert!((got - expected).abs() < 1e-12, "{f} = {got}, expected {expected}");
+        assert!(
+            (got - expected).abs() < 1e-12,
+            "{f} = {got}, expected {expected}"
+        );
     };
     close("ROUND(1.005,2)", 1.01);
     close("ROUND(2.675,2)", 2.68);
@@ -693,19 +775,27 @@ fn item11_round_uses_the_decimal_value() {
 #[test]
 fn item11_sum_coerces_literals_and_ignores_referenced_text_and_booleans() {
     let mut sheet = Sheet::new("S");
-    sheet.set_cell(0, 0, Cell {
-        value: CellValue::Bool(true),
-        ..Default::default()
-    });
+    sheet.set_cell(
+        0,
+        0,
+        Cell {
+            value: CellValue::Bool(true),
+            ..Default::default()
+        },
+    );
     sheet.set_cell(1, 0, text("5"));
     sheet.set_cell(2, 0, num(10.0));
     let mut wb = workbook_with(sheet);
-    wb.defined_names.insert("Flag".to_string(), "A1".to_string());
+    wb.defined_names
+        .insert("Flag".to_string(), "A1".to_string());
 
     // Written in the formula: coerced.
     assert_eq!(eval_num(&wb, "SUM(\"5\",1)"), 6.0);
     assert_eq!(eval_num(&wb, "SUM(TRUE,1)"), 2.0);
-    assert_eq!(eval(&wb, "SUM(\"abc\")"), CellValue::Error(CellError::Value));
+    assert_eq!(
+        eval(&wb, "SUM(\"abc\")"),
+        CellValue::Error(CellError::Value)
+    );
     // Reached by reference: only numbers count, for a single cell and a range alike.
     assert_eq!(eval_num(&wb, "SUM(A1)"), 0.0);
     assert_eq!(eval_num(&wb, "SUM(A1:A1)"), 0.0);
@@ -739,7 +829,14 @@ fn item12_xlsx_hyperlink_on_a_range_reaches_every_cell() {
     assert_eq!(plain(&wb, 0, 0), "7", "an existing value is kept");
     assert!(sheet.get_cell(2, 0).is_none(), "nothing outside the range");
     assert_eq!(
-        sheet.get_cell(3, 3).unwrap().hyperlink.as_ref().unwrap().target.as_ref(),
+        sheet
+            .get_cell(3, 3)
+            .unwrap()
+            .hyperlink
+            .as_ref()
+            .unwrap()
+            .target
+            .as_ref(),
         "S!A1",
         "single-cell refs still work"
     );

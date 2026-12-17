@@ -160,7 +160,10 @@ fn drawn_texts(wb: &Workbook) -> Vec<(String, bool, HorizontalAlign)> {
         .iter()
         .filter_map(|c| match c {
             DisplayCommand::DrawText {
-                text, style, h_align, ..
+                text,
+                style,
+                h_align,
+                ..
             } => Some((text.clone(), style.rtl, *h_align)),
             _ => None,
         })
@@ -352,7 +355,11 @@ fn item14_countif_blank_over_a_whole_column_counts_without_walking_it() {
 // ---------------------------------------------------------------------------------------
 
 fn linked_cells(sheet: &Sheet) -> usize {
-    sheet.cells.values().filter(|c| c.hyperlink.is_some()).count()
+    sheet
+        .cells
+        .values()
+        .filter(|c| c.hyperlink.is_some())
+        .count()
 }
 
 fn link_target(sheet: &Sheet, row: u32, col: u32) -> String {
@@ -403,8 +410,7 @@ fn item02_overlapping_hyperlink_ranges_share_one_workbook_wide_visit_budget() {
         links.push_str(&format!(r#"<hyperlink ref="A1:BL64" location="S!A{i}"/>"#));
     }
     let first = format!("<sheetData/><hyperlinks>{links}</hyperlinks>");
-    let second =
-        r#"<sheetData/><hyperlinks><hyperlink ref="A1:B2" location="T!A1"/></hyperlinks>"#;
+    let second = r#"<sheetData/><hyperlinks><hyperlink ref="A1:B2" location="T!A1"/></hyperlinks>"#;
     let bytes = xlsx_with_sheets(&first, second);
     let wb = parse_bytes(&bytes, Some("overlap.xlsx"), &SecurityLimits::default())
         .expect("too many link visits must not make the file fail to open");
@@ -547,12 +553,25 @@ fn item03_overlapping_merges_are_capped_in_total_and_the_loss_is_reported() {
     // range, let alone one per range and band.
     let entries = layout.merge_index_entries();
     assert!(entries > 0);
-    assert!(entries <= 5_000, "{entries} entries for 50,000 overlapping ranges");
+    assert!(
+        entries <= 5_000,
+        "{entries} entries for 50,000 overlapping ranges"
+    );
 
     // Every lookup stays within the documented bound, inside and outside the ranges.
-    for (row, col) in [(0, 0), (3, 1), (10_000, 20), (60_000, 49), (70_000, 60), (5, 9_000)] {
+    for (row, col) in [
+        (0, 0),
+        (3, 1),
+        (10_000, 20),
+        (60_000, 49),
+        (70_000, 60),
+        (5, 9_000),
+    ] {
         let cost = layout.merge_lookup_cost(row, col);
-        assert!(cost <= MERGE_LOOKUP_BOUND, "lookup at ({row},{col}) took {cost} steps");
+        assert!(
+            cost <= MERGE_LOOKUP_BOUND,
+            "lookup at ({row},{col}) took {cost} steps"
+        );
     }
     // What was indexed still works, and a frame can be built.
     assert!(layout.merged_range_at(10_000, 1).is_some());
@@ -580,7 +599,10 @@ fn item03_size_classes_and_tiles_have_explicit_caps() {
     }
     let layout = GridLayout::for_sheet(&many);
     assert_eq!(MERGE_MAX_SIZE_CLASSES, 64);
-    assert!(!layout.merges_truncated(), "the classes past the cap are kept in bands");
+    assert!(
+        !layout.merges_truncated(),
+        "the classes past the cap are kept in bands"
+    );
     assert_eq!(layout.merge_index_entries(), 64);
     assert!(layout.merge_band_entries() > 0);
     assert!(layout.merge_lookup_cost(0, 0) <= MERGE_LOOKUP_BOUND);
@@ -601,10 +623,17 @@ fn item03_size_classes_and_tiles_have_explicit_caps() {
     let layout = GridLayout::for_sheet(&fits);
     assert!(!layout.merges_truncated());
     assert_eq!(layout.merge_index_entries(), 60);
-    let tallest = layout.merged_range_at((1 << 19) - 1, 0).expect("tallest ranges");
+    let tallest = layout
+        .merged_range_at((1 << 19) - 1, 0)
+        .expect("tallest ranges");
     assert_eq!(tallest.end_row, (1 << 19) - 1);
-    let widest = layout.merged_range_at((1 << 19) - 1, (1 << 14) - 1).expect("widest");
-    assert_eq!((widest.end_row, widest.end_col), ((1 << 19) - 1, (1 << 14) - 1));
+    let widest = layout
+        .merged_range_at((1 << 19) - 1, (1 << 14) - 1)
+        .expect("widest");
+    assert_eq!(
+        (widest.end_row, widest.end_col),
+        ((1 << 19) - 1, (1 << 14) - 1)
+    );
 
     // More identical-size ranges in one tile than a tile lists (only overlapping input
     // can do that): the extra ones are left out, and that is reported.
@@ -629,7 +658,9 @@ fn item03_size_classes_and_tiles_have_explicit_caps() {
 #[test]
 fn item04_bidi_classes_of_the_arabic_blocks() {
     // Strong right-to-left: letters (R, AL).
-    for c in ['\u{05D0}', '\u{0627}', '\u{0645}', '\u{06CC}', '\u{0710}', '\u{FE8D}', '\u{200F}'] {
+    for c in [
+        '\u{05D0}', '\u{0627}', '\u{0645}', '\u{06CC}', '\u{0710}', '\u{FE8D}', '\u{200F}',
+    ] {
         assert_eq!(strong_direction(c), Some(true), "U+{:04X}", c as u32);
         assert!(is_strong_rtl_char(c));
     }
@@ -644,18 +675,33 @@ fn item04_bidi_classes_of_the_arabic_blocks() {
         '\u{0660}', '\u{0665}', '\u{0669}', '\u{06F0}', '\u{06F9}', '\u{066A}', '\u{066B}',
         '\u{066C}', '\u{060C}', '\u{0600}', '\u{064B}', '5', '-', '%', ' ', ',',
     ] {
-        assert_eq!(strong_direction(c), None, "U+{:04X} is not a strong character", c as u32);
+        assert_eq!(
+            strong_direction(c),
+            None,
+            "U+{:04X} is not a strong character",
+            c as u32
+        );
         assert!(!is_strong_rtl_char(c));
     }
 
     // First strong character decides; weak ones are skipped.
-    assert!(!is_rtl_text("\u{0661}\u{0662}\u{0663} Total"), "Arabic-Indic digits, then Latin");
+    assert!(
+        !is_rtl_text("\u{0661}\u{0662}\u{0663} Total"),
+        "Arabic-Indic digits, then Latin"
+    );
     assert!(!is_rtl_text("\u{060C}Total"), "Arabic comma, then Latin");
-    assert!(!is_rtl_text("\u{0661}\u{0662}\u{066B}\u{0665}\u{066A}"), "a number has no direction");
+    assert!(
+        !is_rtl_text("\u{0661}\u{0662}\u{066B}\u{0665}\u{066A}"),
+        "a number has no direction"
+    );
     assert!(!is_rtl_text("-1,234.50"));
-    assert!(is_rtl_text("\u{0661}\u{0662}\u{0663} \u{0645}\u{062C}\u{0645}\u{0648}\u{0639}"));
+    assert!(is_rtl_text(
+        "\u{0661}\u{0662}\u{0663} \u{0645}\u{062C}\u{0645}\u{0648}\u{0639}"
+    ));
     assert!(is_rtl_text("123 \u{05E9}\u{05DC}\u{05D5}\u{05DD}"));
-    assert!(!is_rtl_text("Total \u{0645}\u{062C}\u{0645}\u{0648}\u{0639}"));
+    assert!(!is_rtl_text(
+        "Total \u{0645}\u{062C}\u{0645}\u{0648}\u{0639}"
+    ));
 }
 
 #[test]
@@ -678,21 +724,37 @@ fn item04_numbers_in_arabic_indic_digits_stay_left_to_right() {
     });
     {
         let sheet = &mut wb.sheets[0];
-        sheet.set_cell(0, 0, Cell {
-            style_id: native_number,
-            ..num(-1234.5)
-        });
-        sheet.set_cell(1, 0, Cell {
-            style_id: native_fraction,
-            ..num(-1.5)
-        });
-        sheet.set_cell(2, 0, Cell {
-            style_id: fraction,
-            ..num(-1.5)
-        });
+        sheet.set_cell(
+            0,
+            0,
+            Cell {
+                style_id: native_number,
+                ..num(-1234.5)
+            },
+        );
+        sheet.set_cell(
+            1,
+            0,
+            Cell {
+                style_id: native_fraction,
+                ..num(-1.5)
+            },
+        );
+        sheet.set_cell(
+            2,
+            0,
+            Cell {
+                style_id: fraction,
+                ..num(-1.5)
+            },
+        );
         sheet.set_cell(3, 0, text("\u{0661}\u{0662}\u{0663} Total"));
         sheet.set_cell(4, 0, text("\u{060C}Total"));
-        sheet.set_cell(5, 0, text("\u{0661}\u{0662}\u{0663} \u{0645}\u{062C}\u{0645}\u{0648}\u{0639}"));
+        sheet.set_cell(
+            5,
+            0,
+            text("\u{0661}\u{0662}\u{0663} \u{0645}\u{062C}\u{0645}\u{0648}\u{0639}"),
+        );
     }
     let texts = drawn_texts(&wb);
     assert_eq!(texts.len(), 6, "{texts:?}");
@@ -706,8 +768,15 @@ fn item04_numbers_in_arabic_indic_digits_stay_left_to_right() {
         "the native-digit number",
     );
     assert_eq!(shown, "-\u{0661},\u{0662}\u{0663}\u{0664}.\u{0665}");
-    assert!(!rtl, "a number in Arabic-Indic digits was laid out right-to-left");
-    assert_eq!(*align, HorizontalAlign::Right, "numbers stay right-aligned on an LTR sheet");
+    assert!(
+        !rtl,
+        "a number in Arabic-Indic digits was laid out right-to-left"
+    );
+    assert_eq!(
+        *align,
+        HorizontalAlign::Right,
+        "numbers stay right-aligned on an LTR sheet"
+    );
 
     // A negative fraction, in native and in ASCII digits.
     let (shown, rtl, _) = drawn(
@@ -716,16 +785,29 @@ fn item04_numbers_in_arabic_indic_digits_stay_left_to_right() {
         "the native-digit fraction",
     );
     assert_eq!(shown, "-\u{0661} \u{0661}/\u{0662}");
-    assert!(!rtl, "a fraction in Arabic-Indic digits was laid out right-to-left");
+    assert!(
+        !rtl,
+        "a fraction in Arabic-Indic digits was laid out right-to-left"
+    );
     let (_, rtl, _) = drawn(&texts, |t| t == "-1 1/2", "the fraction");
     assert!(!rtl);
 
     // Text: digits and the Arabic comma do not make English text right-to-left...
-    let (_, rtl, align) = drawn(&texts, |t| t == "\u{0661}\u{0662}\u{0663} Total", "digits + Latin");
-    assert!(!rtl, "Arabic-Indic digits before Latin text resolved right-to-left");
+    let (_, rtl, align) = drawn(
+        &texts,
+        |t| t == "\u{0661}\u{0662}\u{0663} Total",
+        "digits + Latin",
+    );
+    assert!(
+        !rtl,
+        "Arabic-Indic digits before Latin text resolved right-to-left"
+    );
     assert_eq!(*align, HorizontalAlign::Left);
     let (_, rtl, align) = drawn(&texts, |t| t == "\u{060C}Total", "comma + Latin");
-    assert!(!rtl, "an Arabic comma before Latin text resolved right-to-left");
+    assert!(
+        !rtl,
+        "an Arabic comma before Latin text resolved right-to-left"
+    );
     assert_eq!(*align, HorizontalAlign::Left);
     // ...and Arabic letters after digits still do.
     let (_, rtl, align) = drawn(&texts, |t| t.ends_with('\u{0639}'), "digits + Arabic");
@@ -745,16 +827,24 @@ fn item04_explicit_reading_order_still_wins_for_text() {
     });
     {
         let sheet = &mut wb.sheets[0];
-        sheet.set_cell(0, 0, Cell {
-            style_id: forced_rtl,
-            ..text("\u{0661}\u{0662}\u{0663} Total")
-        });
+        sheet.set_cell(
+            0,
+            0,
+            Cell {
+                style_id: forced_rtl,
+                ..text("\u{0661}\u{0662}\u{0663} Total")
+            },
+        );
         // A number has no strong right-to-left character: left-to-right whatever the
         // reading order says.
-        sheet.set_cell(1, 0, Cell {
-            style_id: forced_rtl,
-            ..num(-7.25)
-        });
+        sheet.set_cell(
+            1,
+            0,
+            Cell {
+                style_id: forced_rtl,
+                ..num(-7.25)
+            },
+        );
     }
     let texts = drawn_texts(&wb);
     assert!(drawn(&texts, |t| t.ends_with("Total"), "forced RTL text").1);
@@ -785,7 +875,10 @@ fn item15_an_ordinary_wide_fill_does_not_raise_the_truncation_banner() {
     assert_eq!(plain(&wb, 1, 0), "x");
     assert!(sheet.get_cell(0, 52).is_none());
     assert!(!sheet.truncated, "a 52-column fill is not truncation");
-    assert!(!sheet.formatting_truncated, "and no formatting was dropped either");
+    assert!(
+        !sheet.formatting_truncated,
+        "and no formatting was dropped either"
+    );
     assert!(wb.truncation_warnings.is_empty());
 }
 
@@ -798,7 +891,10 @@ fn item15_dropped_formatting_has_its_own_flag_and_never_costs_data() {
     );
     let wb = parse_bytes(&bytes, Some("wide.ods"), &SecurityLimits::default()).unwrap();
     let sheet = &wb.sheets[0];
-    assert!(sheet.get_cell(0, 256).is_some(), "256 columns of fill are kept");
+    assert!(
+        sheet.get_cell(0, 256).is_some(),
+        "256 columns of fill are kept"
+    );
     assert!(sheet.get_cell(0, 257).is_none());
     assert!(sheet.formatting_truncated);
     assert!(!sheet.truncated, "no value was lost");
@@ -827,7 +923,11 @@ fn item15_dropped_formatting_has_its_own_flag_and_never_costs_data() {
         styled <= limits.max_materialized_cells / 2,
         "{styled} formatted empty cells exceed the formatting allowance"
     );
-    assert_eq!(sheet.cells.len() - styled, 3_001, "all data cells are present");
+    assert_eq!(
+        sheet.cells.len() - styled,
+        3_001,
+        "all data cells are present"
+    );
 }
 
 // ---------------------------------------------------------------------------------------
@@ -849,18 +949,31 @@ fn test19_hidden_styled_only_ods_runs_are_hidden_in_full() {
     let wb = parse_bytes(&bytes, Some("hidden.ods"), &SecurityLimits::default()).unwrap();
     let sheet = &wb.sheets[0];
     assert_eq!(plain(&wb, 0, 0), "head");
-    assert_eq!(plain(&wb, 5_001, 0), "middle", "rows after the run keep their place");
+    assert_eq!(
+        plain(&wb, 5_001, 0),
+        "middle",
+        "rows after the run keep their place"
+    );
     assert_eq!(plain(&wb, 5_005, 0), "tail");
 
     // The whole run is hidden, including the part beyond what was expanded.
     for row in [1u32, 2, 500, 1_024, 1_025, 2_000, 4_999, 5_000] {
-        assert!(sheet.is_row_hidden(row), "row {row} of the hidden run is visible");
+        assert!(
+            sheet.is_row_hidden(row),
+            "row {row} of the hidden run is visible"
+        );
     }
     for row in [5_002u32, 5_003, 5_004] {
-        assert!(sheet.is_row_hidden(row), "row {row} of the short hidden run is visible");
+        assert!(
+            sheet.is_row_hidden(row),
+            "row {row} of the short hidden run is visible"
+        );
     }
     for row in [0u32, 5_001, 5_005] {
-        assert!(!sheet.is_row_hidden(row), "data row {row} must stay visible");
+        assert!(
+            !sheet.is_row_hidden(row),
+            "data row {row} must stay visible"
+        );
     }
 
     // The formatting of the expanded part is kept, on hidden rows.
@@ -894,10 +1007,14 @@ fn test18_find_scans_a_shared_string_once_whatever_the_number_of_cells() {
     let big: Arc<str> = Arc::from("A".repeat(4 << 20));
     let mut sheet = Sheet::new("S");
     for r in 0..20_000u32 {
-        sheet.set_cell(r, 0, Cell {
-            value: CellValue::Text(Arc::clone(&big)),
-            ..Default::default()
-        });
+        sheet.set_cell(
+            r,
+            0,
+            Cell {
+                value: CellValue::Text(Arc::clone(&big)),
+                ..Default::default()
+            },
+        );
     }
     for r in 0..3u32 {
         sheet.set_cell(r, 1, text(&format!("own text {r}")));

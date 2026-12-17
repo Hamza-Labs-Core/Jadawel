@@ -89,8 +89,14 @@ pub(crate) fn preflight_array_cell_budget(
         if *steps > limits.max_steps || start.elapsed() >= limits.max_duration {
             return Ok(false);
         }
-        let rows = range.end_row.saturating_sub(range.start_row).saturating_add(1) as usize;
-        let cols = range.end_col.saturating_sub(range.start_col).saturating_add(1) as usize;
+        let rows = range
+            .end_row
+            .saturating_sub(range.start_row)
+            .saturating_add(1) as usize;
+        let cols = range
+            .end_col
+            .saturating_sub(range.start_col)
+            .saturating_add(1) as usize;
         if rows.saturating_mul(cols) > 4096 {
             continue;
         }
@@ -162,7 +168,10 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
             timed_out: true,
             unsupported_cells: 0,
         };
-        warn!(?report, "array preflight exceeded budget; preserving cached values");
+        warn!(
+            ?report,
+            "array preflight exceeded budget; preserving cached values"
+        );
         return Ok(report);
     }
 
@@ -189,7 +198,10 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
             timed_out: true,
             unsupported_cells: 0,
         };
-        warn!(?report, "dependency graph exceeded budget; preserving cached values");
+        warn!(
+            ?report,
+            "dependency graph exceeded budget; preserving cached values"
+        );
         return Ok(report);
     }
 
@@ -268,18 +280,21 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
                 .enumerate()
                 .map(|(idx, &coord)| (coord, idx))
                 .collect();
-            array_anchors.sort_by_key(|&(coord, _, _)| {
-                topo_rank.get(&coord).copied().unwrap_or(usize::MAX)
-            });
+            array_anchors
+                .sort_by_key(|&(coord, _, _)| topo_rank.get(&coord).copied().unwrap_or(usize::MAX));
             let anchor_coords: HashSet<CellCoord> =
                 array_anchors.iter().map(|&(coord, _, _)| coord).collect();
             let parsed_anchors: Vec<(CellCoord, crate::model::MergedRange, Expr)> = array_anchors
                 .into_iter()
                 .filter_map(|(coord, range, formula)| {
-                    let rows =
-                        range.end_row.saturating_sub(range.start_row).saturating_add(1) as usize;
-                    let cols =
-                        range.end_col.saturating_sub(range.start_col).saturating_add(1) as usize;
+                    let rows = range
+                        .end_row
+                        .saturating_sub(range.start_row)
+                        .saturating_add(1) as usize;
+                    let cols = range
+                        .end_col
+                        .saturating_sub(range.start_col)
+                        .saturating_add(1) as usize;
                     if rows.saturating_mul(cols) > 4096 {
                         return None;
                     }
@@ -525,8 +540,7 @@ impl<'a> EvalCtx<'a> {
         self.steps = self
             .steps
             .saturating_add(usize::try_from(whole).unwrap_or(usize::MAX));
-        if self.steps > self.limits.max_steps || self.start.elapsed() > self.limits.max_duration
-        {
+        if self.steps > self.limits.max_steps || self.start.elapsed() > self.limits.max_duration {
             self.timed_out = true;
             return Some(CellError::Limit);
         }
@@ -543,7 +557,11 @@ impl<'a> EvalCtx<'a> {
     }
 
     /// Tests one value against a criterion, charging the matching work to the budget.
-    fn criteria_matches(&mut self, crit: &Criteria, val: &CellValue) -> std::result::Result<bool, CellError> {
+    fn criteria_matches(
+        &mut self,
+        crit: &Criteria,
+        val: &CellValue,
+    ) -> std::result::Result<bool, CellError> {
         let mut work = 0u64;
         let hit = crit.matches(val, &mut work, self.work_allowance());
         if let Some(err) = self.charge_work(work) {
@@ -707,14 +725,10 @@ impl<'a> EvalCtx<'a> {
                     .and_then(|def| parse_formula(def, self.limits.max_depth).ok())
                     .filter(|sub| matches!(sub, Expr::RangeRef { .. } | Expr::CellRef { .. }));
                 match target {
-                    Some(sub @ Expr::RangeRef { .. }) => (
-                        self.collect_range_values(wb, 0, &sub, include_empty),
-                        true,
-                    ),
-                    Some(sub) => (
-                        vec![self.eval_expr(wb, 0, cur_row, cur_col, &sub)],
-                        true,
-                    ),
+                    Some(sub @ Expr::RangeRef { .. }) => {
+                        (self.collect_range_values(wb, 0, &sub, include_empty), true)
+                    }
+                    Some(sub) => (vec![self.eval_expr(wb, 0, cur_row, cur_col, &sub)], true),
                     None => (
                         vec![self.eval_expr(wb, sheet_idx, cur_row, cur_col, expr)],
                         false,
@@ -1522,10 +1536,9 @@ impl<'a> EvalCtx<'a> {
                 }
                 let delim = self.eval_text_arg(wb, sheet_idx, cur_row, cur_col, args, 0);
                 let delim_chars = delim.chars().count();
-                let ignore_empty = coerce_bool(&self.eval_expr(
-                    wb, sheet_idx, cur_row, cur_col, &args[1],
-                ))
-                .unwrap_or(true);
+                let ignore_empty =
+                    coerce_bool(&self.eval_expr(wb, sheet_idx, cur_row, cur_col, &args[1]))
+                        .unwrap_or(true);
                 let mut out = String::new();
                 let mut char_count = 0usize;
                 let mut first = true;
@@ -1814,8 +1827,9 @@ impl<'a> EvalCtx<'a> {
                 }
             }
             "ROWS" => {
-                if let Some((_, r1, _, r2, _)) =
-                    args.first().and_then(|a| self.resolve_range_bounds(wb, sheet_idx, a))
+                if let Some((_, r1, _, r2, _)) = args
+                    .first()
+                    .and_then(|a| self.resolve_range_bounds(wb, sheet_idx, a))
                 {
                     CellValue::Number((r2.saturating_sub(r1).saturating_add(1)) as f64)
                 } else {
@@ -1823,8 +1837,9 @@ impl<'a> EvalCtx<'a> {
                 }
             }
             "COLUMNS" => {
-                if let Some((_, _, c1, _, c2)) =
-                    args.first().and_then(|a| self.resolve_range_bounds(wb, sheet_idx, a))
+                if let Some((_, _, c1, _, c2)) = args
+                    .first()
+                    .and_then(|a| self.resolve_range_bounds(wb, sheet_idx, a))
                 {
                     CellValue::Number((c2.saturating_sub(c1).saturating_add(1)) as f64)
                 } else {
@@ -1835,7 +1850,10 @@ impl<'a> EvalCtx<'a> {
             // === Information ===
             "ISBLANK" => CellValue::Bool(
                 args.first()
-                    .map(|a| self.eval_expr(wb, sheet_idx, cur_row, cur_col, a).is_empty())
+                    .map(|a| {
+                        self.eval_expr(wb, sheet_idx, cur_row, cur_col, a)
+                            .is_empty()
+                    })
                     .unwrap_or(false),
             ),
             "ISERROR" => CellValue::Bool(
@@ -2040,10 +2058,16 @@ impl<'a> EvalCtx<'a> {
                     let arg2 = self.eval_text_arg(wb, sheet_idx, cur_row, cur_col, args, 1);
                     let lower = arg2.to_ascii_lowercase();
                     if lower == "en" {
-                        return CellValue::Text(Arc::from(hijri::format_long(h, HijriLang::English)));
+                        return CellValue::Text(Arc::from(hijri::format_long(
+                            h,
+                            HijriLang::English,
+                        )));
                     }
                     if lower == "ar" {
-                        return CellValue::Text(Arc::from(hijri::format_long(h, HijriLang::Arabic)));
+                        return CellValue::Text(Arc::from(hijri::format_long(
+                            h,
+                            HijriLang::Arabic,
+                        )));
                     }
                     if lower == "iso" {
                         return CellValue::Text(Arc::from(hijri::format_numeric(h)));
@@ -2110,7 +2134,10 @@ impl<'a> EvalCtx<'a> {
         idx: usize,
     ) -> String {
         args.get(idx)
-            .map(|a| self.eval_expr(wb, sheet_idx, cur_row, cur_col, a).to_plain_string())
+            .map(|a| {
+                self.eval_expr(wb, sheet_idx, cur_row, cur_col, a)
+                    .to_plain_string()
+            })
             .unwrap_or_default()
     }
 }
@@ -2317,7 +2344,9 @@ enum CriteriaTarget {
     /// The two differ on a cell that holds an empty string (typically a formula that
     /// returned `""`): the criterion `""` matches it, while `"="` only matches cells
     /// that hold nothing, so its opposite `"<>"` counts the empty string as not blank.
-    Blank { operator: bool },
+    Blank {
+        operator: bool,
+    },
     Number(f64),
     Bool(bool),
     Text {
@@ -2493,10 +2522,7 @@ impl Criteria {
             // `"5"` matches both the number 5 and the text "5".
             CriteriaTarget::Number(n) => match val {
                 CellValue::Number(x) => numbers_equal(*x, *n),
-                CellValue::Text(s) => s
-                    .trim()
-                    .parse::<f64>()
-                    .is_ok_and(|x| numbers_equal(x, *n)),
+                CellValue::Text(s) => s.trim().parse::<f64>().is_ok_and(|x| numbers_equal(x, *n)),
                 _ => false,
             },
             CriteriaTarget::Bool(b) => matches!(val, CellValue::Bool(x) if x == b),

@@ -74,7 +74,11 @@ fn item07_merges_past_the_size_class_cap_are_found_through_the_row_bands() {
         !layout.merges_truncated(),
         "19 classes past the cap used to be dropped and reported; now they are kept"
     );
-    assert_eq!(layout.merge_index_entries(), 64, "the tile index is still capped");
+    assert_eq!(
+        layout.merge_index_entries(),
+        64,
+        "the tile index is still capped"
+    );
     // 3 ranges of 65,536 rows (256 bands each) and 4 each of 2^17 .. 2^20 rows.
     assert_eq!(
         layout.merge_band_entries(),
@@ -100,8 +104,16 @@ fn item07_merges_past_the_size_class_cap_are_found_through_the_row_bands() {
 
     // The lookup stays bounded by constants.
     let bound = 2 + MERGE_MAX_SIZE_CLASSES * (1 + MERGE_MAX_PER_TILE) + MERGE_MAX_PER_BAND;
-    for (r, c) in [(0, 0), ((1 << 20) - 1, (1 << 14) - 1), (70_000, 3), (5, 16_383)] {
-        assert!(layout.merge_lookup_cost(r, c) <= bound, "lookup at ({r}, {c})");
+    for (r, c) in [
+        (0, 0),
+        ((1 << 20) - 1, (1 << 14) - 1),
+        (70_000, 3),
+        (5, 16_383),
+    ] {
+        assert!(
+            layout.merge_lookup_cost(r, c) <= bound,
+            "lookup at ({r}, {c})"
+        );
     }
 }
 
@@ -120,7 +132,10 @@ fn item07_the_row_band_list_is_small_and_says_so_when_it_overflows() {
     }
     assert!(19 + 50 > MERGE_MAX_PER_BAND);
     let layout = GridLayout::for_sheet(&crowded);
-    assert!(layout.merges_truncated(), "a full band is reported, not silent");
+    assert!(
+        layout.merges_truncated(),
+        "a full band is reported, not silent"
+    );
     assert!(layout.merged_range_at(0, 0).is_some());
 
     // The list as a whole holds MERGE_MAX_BAND_ENTRIES entries: ten more full-height
@@ -136,7 +151,10 @@ fn item07_the_row_band_list_is_small_and_says_so_when_it_overflows() {
     }
     let layout = GridLayout::for_sheet(&tall);
     assert!(layout.merge_band_entries() <= MERGE_MAX_BAND_ENTRIES);
-    assert!(layout.merges_truncated(), "the total cap is reported as well");
+    assert!(
+        layout.merges_truncated(),
+        "the total cap is reported as well"
+    );
 }
 
 // ---------------------------------------------------------------------------------------
@@ -144,8 +162,12 @@ fn item07_the_row_band_list_is_small_and_says_so_when_it_overflows() {
 // ---------------------------------------------------------------------------------------
 
 fn csv_is_rtl(content: &str) -> bool {
-    let wb = parse_bytes(content.as_bytes(), Some("data.csv"), &SecurityLimits::default())
-        .expect("csv parses");
+    let wb = parse_bytes(
+        content.as_bytes(),
+        Some("data.csv"),
+        &SecurityLimits::default(),
+    )
+    .expect("csv parses");
     wb.sheets[0].right_to_left
 }
 
@@ -183,7 +205,11 @@ fn item09_sumif_and_averageif_count_blank_criteria_cells_like_countif() {
     // The example of the review: every (blank) criteria cell is "not x".
     assert_eq!(eval_num(&wb, "SUMIF(A1:A3,\"<>x\",B1:B3)"), 6.0);
     assert_eq!(eval_num(&wb, "AVERAGEIF(A1:A3,\"<>x\",B1:B3)"), 2.0);
-    assert_eq!(eval_num(&wb, "COUNTIF(A1:A3,\"<>x\")"), 3.0, "same cells as COUNTIF");
+    assert_eq!(
+        eval_num(&wb, "COUNTIF(A1:A3,\"<>x\")"),
+        3.0,
+        "same cells as COUNTIF"
+    );
     assert_eq!(eval_num(&wb, "SUMIF(A1:A3,\"\",B1:B3)"), 6.0);
     assert_eq!(eval_num(&wb, "SUMIF(A1:A3,\"=\",B1:B3)"), 6.0);
     // Criteria that a blank cell does not meet still give nothing.
@@ -228,7 +254,14 @@ fn item09_sumif_and_averageif_count_blank_criteria_cells_like_countif() {
         ..Default::default()
     };
     assert_eq!(
-        evaluate_formula_str(&wb, 0, 50, 50, "SUMIF(A1:A1048576,\"<>x\",B1:B1048576)", &tight),
+        evaluate_formula_str(
+            &wb,
+            0,
+            50,
+            50,
+            "SUMIF(A1:A1048576,\"<>x\",B1:B1048576)",
+            &tight
+        ),
         CellValue::Error(CellError::Limit)
     );
     let few = EvalLimits {
@@ -236,7 +269,14 @@ fn item09_sumif_and_averageif_count_blank_criteria_cells_like_countif() {
         ..Default::default()
     };
     assert_eq!(
-        evaluate_formula_str(&wb, 0, 50, 50, "SUMIF(A1:A1048576,\"<>x\",B1:B1048576)", &few),
+        evaluate_formula_str(
+            &wb,
+            0,
+            50,
+            50,
+            "SUMIF(A1:A1048576,\"<>x\",B1:B1048576)",
+            &few
+        ),
         CellValue::Error(CellError::Limit)
     );
 }

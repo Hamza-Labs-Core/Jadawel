@@ -14,8 +14,8 @@ use jadawel_core::layout::{GridLayout, SelectionRange, Viewport};
 use jadawel_core::model::{
     format_cell_ref, Alignment, BorderEdge, BorderLineStyle, Borders, Cell, CellStyle, CellValue,
     ChartKind, ChartModel, ChartSeries, Color, ColumnSpec, DrawingAnchor, FillStyle, FindMatcher,
-    FontStyle, FreezePanes, HorizontalAlign, Hyperlink, ImagePlaceholder, MergedRange, RowSpec, Sheet,
-    SourceFormat, VerticalAlign, Workbook,
+    FontStyle, FreezePanes, HorizontalAlign, Hyperlink, ImagePlaceholder, MergedRange, RowSpec,
+    Sheet, SourceFormat, VerticalAlign, Workbook,
 };
 use jadawel_core::{parse_bytes, Result, SecurityLimits};
 use jadawel_render::{RenderTheme, Renderer};
@@ -67,22 +67,14 @@ pub const FIND_THREAD_NAME: &str = "jadawel-find-worker";
 pub trait ThreadSpawner {
     /// Runs `body` on a new, dedicated thread called `name` and returns without
     /// waiting for it, or reports why it could not (see the contract above).
-    fn spawn(
-        &self,
-        name: &str,
-        body: Box<dyn FnOnce() + Send + 'static>,
-    ) -> std::io::Result<()>;
+    fn spawn(&self, name: &str, body: Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()>;
 }
 
 /// [`ThreadSpawner`] backed by [`std::thread::Builder`].
 pub struct OsThreads;
 
 impl ThreadSpawner for OsThreads {
-    fn spawn(
-        &self,
-        name: &str,
-        body: Box<dyn FnOnce() + Send + 'static>,
-    ) -> std::io::Result<()> {
+    fn spawn(&self, name: &str, body: Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()> {
         std::thread::Builder::new()
             .name(name.to_owned())
             .spawn(body)
@@ -95,11 +87,7 @@ impl ThreadSpawner for OsThreads {
 struct NoFindThread;
 
 impl ThreadSpawner for NoFindThread {
-    fn spawn(
-        &self,
-        name: &str,
-        body: Box<dyn FnOnce() + Send + 'static>,
-    ) -> std::io::Result<()> {
+    fn spawn(&self, name: &str, body: Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()> {
         if name == FIND_THREAD_NAME {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Other,
@@ -147,10 +135,7 @@ impl MemoryClipboard {
     }
 
     pub fn write_count(&self) -> usize {
-        self.writes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        self.writes.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 }
 
@@ -883,7 +868,9 @@ impl ViewerState {
         let had_any = !self.viewport.find_matches.is_empty();
         let room = MAX_FIND_MATCHES.saturating_sub(self.viewport.find_matches.len());
         let overflow = hits.len() > room;
-        self.viewport.find_matches.extend(hits.into_iter().take(room));
+        self.viewport
+            .find_matches
+            .extend(hits.into_iter().take(room));
         if overflow {
             self.find_capped = true;
             self.find_cursor = None;
@@ -1021,11 +1008,7 @@ impl ViewerState {
         }
         let mut sum = 0.0;
         let mut num_count = 0usize;
-        for (&(_r, c), cell) in self
-            .current_sheet()
-            .cells
-            .range((r1, 0)..=(r2, u32::MAX))
-        {
+        for (&(_r, c), cell) in self.current_sheet().cells.range((r1, 0)..=(r2, u32::MAX)) {
             if c >= c1 && c <= c2 {
                 if let CellValue::Number(n) = cell.value {
                     sum += n;
@@ -1033,7 +1016,8 @@ impl ViewerState {
                 }
             }
         }
-        self.selection_stats_computed.fetch_add(1, Ordering::Relaxed);
+        self.selection_stats_computed
+            .fetch_add(1, Ordering::Relaxed);
         *cache = Some(SelectionStats {
             workbook: Arc::downgrade(&self.workbook),
             sheet: self.active_sheet,
@@ -1070,7 +1054,11 @@ impl ViewerState {
         );
         let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(frame.width, frame.height);
         buf.make_mut_bytes().copy_from_slice(&frame.data);
-        trace!(w = frame.width, h = frame.height, "updated slint grid image");
+        trace!(
+            w = frame.width,
+            h = frame.height,
+            "updated slint grid image"
+        );
         (Image::from_rgba8_premultiplied(buf), frame.cells_truncated)
     }
 }
@@ -1185,7 +1173,9 @@ impl RenderWorker {
                         &job.viewport,
                         job.dark_theme,
                     );
-                    worker_shared.completed_frames.fetch_add(1, Ordering::Release);
+                    worker_shared
+                        .completed_frames
+                        .fetch_add(1, Ordering::Release);
                     let latest = worker_shared.latest_generation.load(Ordering::Acquire);
                     if job.generation == latest {
                         let weak = job.window;
@@ -1195,17 +1185,14 @@ impl RenderWorker {
                             // The frame waited in the event queue: a newer sheet, search
                             // or scroll position may have been requested meanwhile, and
                             // an old picture must never be painted over it.
-                            if shared_for_ui.latest_generation.load(Ordering::Acquire)
-                                != generation
+                            if shared_for_ui.latest_generation.load(Ordering::Acquire) != generation
                             {
                                 shared_for_ui.stale_frames.fetch_add(1, Ordering::Release);
                                 return;
                             }
                             if let Some(win) = weak.upgrade() {
-                                let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(
-                                    frame.width,
-                                    frame.height,
-                                );
+                                let mut buf =
+                                    SharedPixelBuffer::<Rgba8Pixel>::new(frame.width, frame.height);
                                 buf.make_mut_bytes().copy_from_slice(&frame.data);
                                 win.set_grid_image(Image::from_rgba8_premultiplied(buf));
                                 win.set_frame_truncated(frame.cells_truncated);
@@ -1231,7 +1218,11 @@ impl RenderWorker {
     }
 
     fn enqueue(&self, mut job: RenderJob) -> u64 {
-        let mut guard = self.shared.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self
+            .shared
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let generation = self.shared.latest_generation.fetch_add(1, Ordering::AcqRel) + 1;
         job.generation = generation;
         *guard = Some(job); // Latest-wins coalescing
@@ -1244,7 +1235,11 @@ impl RenderWorker {
     /// waiting is dropped, one being rasterized is discarded when it finishes, and one
     /// already queued for the UI thread is refused there.
     fn supersede(&self) -> u64 {
-        let mut guard = self.shared.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self
+            .shared
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         *guard = None;
         self.shared.latest_generation.fetch_add(1, Ordering::AcqRel) + 1
     }
@@ -1279,7 +1274,11 @@ impl Drop for RenderWorker {
         self.shared.shutdown.store(true, Ordering::Release);
         // Notify with the lock held. Without it the worker could test `shutdown`, be
         // preempted before it starts waiting, miss this notification, and sleep forever.
-        let _guard = self.shared.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self
+            .shared
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.shared.cv.notify_all();
     }
 }
@@ -1889,7 +1888,10 @@ impl JadawelController {
             .shared
             .applied_generation
             .store(generation, Ordering::Release);
-        self.worker.shared.sync_frames.fetch_add(1, Ordering::Release);
+        self.worker
+            .shared
+            .sync_frames
+            .fetch_add(1, Ordering::Release);
     }
 
     /// Wires all UI callbacks on `win` to this controller.
@@ -2140,22 +2142,90 @@ pub fn demo_workbook() -> Workbook {
         frozen_rows: 2,
         frozen_cols: 1,
     };
-    ar.columns.insert(0, ColumnSpec { width_px: Some(150.0), hidden: false, default_style_id: None });
-    ar.columns.insert(1, ColumnSpec { width_px: Some(140.0), hidden: false, default_style_id: None });
-    ar.columns.insert(2, ColumnSpec { width_px: Some(135.0), hidden: false, default_style_id: None });
-    ar.columns.insert(3, ColumnSpec { width_px: Some(135.0), hidden: false, default_style_id: None });
-    ar.columns.insert(4, ColumnSpec { width_px: Some(100.0), hidden: false, default_style_id: None });
-    ar.rows.insert(0, RowSpec { height_px: Some(36.0), hidden: false, default_style_id: None });
-    ar.rows.insert(1, RowSpec { height_px: Some(28.0), hidden: false, default_style_id: None });
+    ar.columns.insert(
+        0,
+        ColumnSpec {
+            width_px: Some(150.0),
+            hidden: false,
+            default_style_id: None,
+        },
+    );
+    ar.columns.insert(
+        1,
+        ColumnSpec {
+            width_px: Some(140.0),
+            hidden: false,
+            default_style_id: None,
+        },
+    );
+    ar.columns.insert(
+        2,
+        ColumnSpec {
+            width_px: Some(135.0),
+            hidden: false,
+            default_style_id: None,
+        },
+    );
+    ar.columns.insert(
+        3,
+        ColumnSpec {
+            width_px: Some(135.0),
+            hidden: false,
+            default_style_id: None,
+        },
+    );
+    ar.columns.insert(
+        4,
+        ColumnSpec {
+            width_px: Some(100.0),
+            hidden: false,
+            default_style_id: None,
+        },
+    );
+    ar.rows.insert(
+        0,
+        RowSpec {
+            height_px: Some(36.0),
+            hidden: false,
+            default_style_id: None,
+        },
+    );
+    ar.rows.insert(
+        1,
+        RowSpec {
+            height_px: Some(28.0),
+            hidden: false,
+            default_style_id: None,
+        },
+    );
     ar.merged_cells.push(MergedRange {
         start_row: 0,
         start_col: 0,
         end_row: 0,
         end_col: 4,
     });
-    ar.set_cell(0, 0, Cell { value: CellValue::Text("ملخص مبيعات الفروع — رمضان ١٤٤٧ هـ".into()), style_id: s_banner, ..Default::default() });
-    for (c, h) in ["الفرع", "التاريخ الهجري", "المبيعات", "المصروفات", "الهامش"].iter().enumerate() {
-        ar.set_cell(1, c as u32, Cell { value: CellValue::Text((*h).into()), style_id: s_hdr, ..Default::default() });
+    ar.set_cell(
+        0,
+        0,
+        Cell {
+            value: CellValue::Text("ملخص مبيعات الفروع — رمضان ١٤٤٧ هـ".into()),
+            style_id: s_banner,
+            ..Default::default()
+        },
+    );
+    for (c, h) in ["الفرع", "التاريخ الهجري", "المبيعات", "المصروفات", "الهامش"]
+        .iter()
+        .enumerate()
+    {
+        ar.set_cell(
+            1,
+            c as u32,
+            Cell {
+                value: CellValue::Text((*h).into()),
+                style_id: s_hdr,
+                ..Default::default()
+            },
+        );
     }
     for (i, (b, f, sales, cost)) in [
         ("فرع الرياض", "HIJRI.DATE(1447, 9, 1)", 148_500.0, 62_300.0),
@@ -2166,17 +2236,96 @@ pub fn demo_workbook() -> Workbook {
     .enumerate()
     {
         let r = (i + 2) as u32;
-        ar.set_cell(r, 0, Cell { value: CellValue::Text((*b).into()), ..Default::default() });
-        ar.set_cell(r, 1, Cell { formula: Some((*f).into()), style_id: s_hijri, ..Default::default() });
-        ar.set_cell(r, 2, Cell { value: CellValue::Number(*sales), style_id: s_sar, ..Default::default() });
-        ar.set_cell(r, 3, Cell { value: CellValue::Number(*cost), style_id: s_sar, ..Default::default() });
-        ar.set_cell(r, 4, Cell { formula: Some(format!("(C{}-D{})/C{}", r + 1, r + 1, r + 1).into()), style_id: s_pct, ..Default::default() });
+        ar.set_cell(
+            r,
+            0,
+            Cell {
+                value: CellValue::Text((*b).into()),
+                ..Default::default()
+            },
+        );
+        ar.set_cell(
+            r,
+            1,
+            Cell {
+                formula: Some((*f).into()),
+                style_id: s_hijri,
+                ..Default::default()
+            },
+        );
+        ar.set_cell(
+            r,
+            2,
+            Cell {
+                value: CellValue::Number(*sales),
+                style_id: s_sar,
+                ..Default::default()
+            },
+        );
+        ar.set_cell(
+            r,
+            3,
+            Cell {
+                value: CellValue::Number(*cost),
+                style_id: s_sar,
+                ..Default::default()
+            },
+        );
+        ar.set_cell(
+            r,
+            4,
+            Cell {
+                formula: Some(format!("(C{}-D{})/C{}", r + 1, r + 1, r + 1).into()),
+                style_id: s_pct,
+                ..Default::default()
+            },
+        );
     }
-    ar.set_cell(5, 0, Cell { value: CellValue::Text("الإجمالي".into()), style_id: s_total, ..Default::default() });
-    ar.set_cell(5, 1, Cell { formula: Some("HIJRI.TEXT(B3, \"ar\")".into()), style_id: s_total, ..Default::default() });
-    ar.set_cell(5, 2, Cell { formula: Some("SUM(C3:C5)".into()), style_id: s_total, ..Default::default() });
-    ar.set_cell(5, 3, Cell { formula: Some("SUM(D3:D5)".into()), style_id: s_total, ..Default::default() });
-    ar.set_cell(5, 4, Cell { formula: Some("(C6-D6)/C6".into()), style_id: s_pct, ..Default::default() });
+    ar.set_cell(
+        5,
+        0,
+        Cell {
+            value: CellValue::Text("الإجمالي".into()),
+            style_id: s_total,
+            ..Default::default()
+        },
+    );
+    ar.set_cell(
+        5,
+        1,
+        Cell {
+            formula: Some("HIJRI.TEXT(B3, \"ar\")".into()),
+            style_id: s_total,
+            ..Default::default()
+        },
+    );
+    ar.set_cell(
+        5,
+        2,
+        Cell {
+            formula: Some("SUM(C3:C5)".into()),
+            style_id: s_total,
+            ..Default::default()
+        },
+    );
+    ar.set_cell(
+        5,
+        3,
+        Cell {
+            formula: Some("SUM(D3:D5)".into()),
+            style_id: s_total,
+            ..Default::default()
+        },
+    );
+    ar.set_cell(
+        5,
+        4,
+        Cell {
+            formula: Some("(C6-D6)/C6".into()),
+            style_id: s_pct,
+            ..Default::default()
+        },
+    );
     ar.set_cell(
         6,
         0,
@@ -2201,36 +2350,174 @@ pub fn demo_workbook() -> Workbook {
             ..Default::default()
         }],
         show_legend: true,
-        anchor: DrawingAnchor { from_row: 7, from_col: 0, to_row: 13, to_col: 2, width_px: None, height_px: None },
+        anchor: DrawingAnchor {
+            from_row: 7,
+            from_col: 0,
+            to_row: 13,
+            to_col: 2,
+            width_px: None,
+            height_px: None,
+        },
     });
     ar.images.push(ImagePlaceholder {
         name: "شعار".into(),
         description: Some("PNG".into()),
         target_part: None,
-        anchor: DrawingAnchor { from_row: 7, from_col: 3, to_row: 11, to_col: 4, width_px: None, height_px: None },
+        anchor: DrawingAnchor {
+            from_row: 7,
+            from_col: 3,
+            to_row: 11,
+            to_col: 4,
+            width_px: None,
+            height_px: None,
+        },
     });
 
     // Sheet 2: English LTR
     let mut en = Sheet::new("Q1 Summary");
-    en.freeze_panes = FreezePanes { frozen_rows: 2, frozen_cols: 1 };
-    en.columns.insert(0, ColumnSpec { width_px: Some(140.0), hidden: false, default_style_id: None });
-    en.columns.insert(1, ColumnSpec { width_px: Some(125.0), hidden: false, default_style_id: None });
-    en.columns.insert(2, ColumnSpec { width_px: Some(125.0), hidden: false, default_style_id: None });
-    en.columns.insert(3, ColumnSpec { width_px: Some(125.0), hidden: false, default_style_id: None });
-    en.rows.insert(0, RowSpec { height_px: Some(36.0), hidden: false, default_style_id: None });
-    en.merged_cells.push(MergedRange { start_row: 0, start_col: 0, end_row: 0, end_col: 3 });
-    en.set_cell(0, 0, Cell { value: CellValue::Text("Q1 2026 Financial Summary".into()), style_id: s_banner, ..Default::default() });
-    for (c, h) in ["Region", "Revenue", "Expenses", "Net Income"].iter().enumerate() {
-        en.set_cell(1, c as u32, Cell { value: CellValue::Text((*h).into()), style_id: s_hdr, ..Default::default() });
+    en.freeze_panes = FreezePanes {
+        frozen_rows: 2,
+        frozen_cols: 1,
+    };
+    en.columns.insert(
+        0,
+        ColumnSpec {
+            width_px: Some(140.0),
+            hidden: false,
+            default_style_id: None,
+        },
+    );
+    en.columns.insert(
+        1,
+        ColumnSpec {
+            width_px: Some(125.0),
+            hidden: false,
+            default_style_id: None,
+        },
+    );
+    en.columns.insert(
+        2,
+        ColumnSpec {
+            width_px: Some(125.0),
+            hidden: false,
+            default_style_id: None,
+        },
+    );
+    en.columns.insert(
+        3,
+        ColumnSpec {
+            width_px: Some(125.0),
+            hidden: false,
+            default_style_id: None,
+        },
+    );
+    en.rows.insert(
+        0,
+        RowSpec {
+            height_px: Some(36.0),
+            hidden: false,
+            default_style_id: None,
+        },
+    );
+    en.merged_cells.push(MergedRange {
+        start_row: 0,
+        start_col: 0,
+        end_row: 0,
+        end_col: 3,
+    });
+    en.set_cell(
+        0,
+        0,
+        Cell {
+            value: CellValue::Text("Q1 2026 Financial Summary".into()),
+            style_id: s_banner,
+            ..Default::default()
+        },
+    );
+    for (c, h) in ["Region", "Revenue", "Expenses", "Net Income"]
+        .iter()
+        .enumerate()
+    {
+        en.set_cell(
+            1,
+            c as u32,
+            Cell {
+                value: CellValue::Text((*h).into()),
+                style_id: s_hdr,
+                ..Default::default()
+            },
+        );
     }
-    en.set_cell(2, 0, Cell { value: CellValue::Text("MENA".into()), ..Default::default() });
-    en.set_cell(2, 1, Cell { value: CellValue::Number(198_500.0), style_id: s_usd, ..Default::default() });
-    en.set_cell(2, 2, Cell { value: CellValue::Number(89_200.0), style_id: s_usd, ..Default::default() });
-    en.set_cell(2, 3, Cell { formula: Some("B3-C3".into()), style_id: s_usd, ..Default::default() });
-    en.set_cell(3, 0, Cell { value: CellValue::Text("APAC Pilot".into()), ..Default::default() });
-    en.set_cell(3, 1, Cell { value: CellValue::Number(52_000.0), style_id: s_usd, ..Default::default() });
-    en.set_cell(3, 2, Cell { value: CellValue::Number(64_500.0), style_id: s_usd, ..Default::default() });
-    en.set_cell(3, 3, Cell { formula: Some("B4-C4".into()), style_id: s_usd, ..Default::default() });
+    en.set_cell(
+        2,
+        0,
+        Cell {
+            value: CellValue::Text("MENA".into()),
+            ..Default::default()
+        },
+    );
+    en.set_cell(
+        2,
+        1,
+        Cell {
+            value: CellValue::Number(198_500.0),
+            style_id: s_usd,
+            ..Default::default()
+        },
+    );
+    en.set_cell(
+        2,
+        2,
+        Cell {
+            value: CellValue::Number(89_200.0),
+            style_id: s_usd,
+            ..Default::default()
+        },
+    );
+    en.set_cell(
+        2,
+        3,
+        Cell {
+            formula: Some("B3-C3".into()),
+            style_id: s_usd,
+            ..Default::default()
+        },
+    );
+    en.set_cell(
+        3,
+        0,
+        Cell {
+            value: CellValue::Text("APAC Pilot".into()),
+            ..Default::default()
+        },
+    );
+    en.set_cell(
+        3,
+        1,
+        Cell {
+            value: CellValue::Number(52_000.0),
+            style_id: s_usd,
+            ..Default::default()
+        },
+    );
+    en.set_cell(
+        3,
+        2,
+        Cell {
+            value: CellValue::Number(64_500.0),
+            style_id: s_usd,
+            ..Default::default()
+        },
+    );
+    en.set_cell(
+        3,
+        3,
+        Cell {
+            formula: Some("B4-C4".into()),
+            style_id: s_usd,
+            ..Default::default()
+        },
+    );
 
     wb.sheets.push(ar);
     wb.sheets.push(en);

@@ -7,13 +7,62 @@ use jadawel_core::numfmt;
 fn hijri_umm_al_qura_known_dates_and_full_round_trip() {
     let g = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
     let cases = [
-        (g(1900, 4, 30), HijriDate { year: 1318, month: 1, day: 1 }),
-        (g(2024, 3, 11), HijriDate { year: 1445, month: 9, day: 1 }),
-        (g(2025, 3, 1), HijriDate { year: 1446, month: 9, day: 1 }),
-        (g(2026, 2, 18), HijriDate { year: 1447, month: 9, day: 1 }),
-        (g(2026, 3, 20), HijriDate { year: 1447, month: 10, day: 1 }),
-        (g(2026, 12, 13), HijriDate { year: 1448, month: 7, day: 4 }),
-        (g(2077, 11, 16), HijriDate { year: 1500, month: 12, day: 30 }),
+        (
+            g(1900, 4, 30),
+            HijriDate {
+                year: 1318,
+                month: 1,
+                day: 1,
+            },
+        ),
+        (
+            g(2024, 3, 11),
+            HijriDate {
+                year: 1445,
+                month: 9,
+                day: 1,
+            },
+        ),
+        (
+            g(2025, 3, 1),
+            HijriDate {
+                year: 1446,
+                month: 9,
+                day: 1,
+            },
+        ),
+        (
+            g(2026, 2, 18),
+            HijriDate {
+                year: 1447,
+                month: 9,
+                day: 1,
+            },
+        ),
+        (
+            g(2026, 3, 20),
+            HijriDate {
+                year: 1447,
+                month: 10,
+                day: 1,
+            },
+        ),
+        (
+            g(2026, 12, 13),
+            HijriDate {
+                year: 1448,
+                month: 7,
+                day: 4,
+            },
+        ),
+        (
+            g(2077, 11, 16),
+            HijriDate {
+                year: 1500,
+                month: 12,
+                day: 30,
+            },
+        ),
     ];
     for (greg, want) in cases {
         assert_eq!(hijri::from_gregorian(greg), Some(want));
@@ -35,7 +84,14 @@ fn hijri_umm_al_qura_known_dates_and_full_round_trip() {
     }
     assert_eq!(count, 64_850);
     assert_eq!(
-        hijri::format_long(HijriDate { year: 1447, month: 9, day: 1 }, HijriLang::Arabic),
+        hijri::format_long(
+            HijriDate {
+                year: 1447,
+                month: 9,
+                day: 1
+            },
+            HijriLang::Arabic
+        ),
         "1 رمضان 1447 هـ"
     );
 }
@@ -66,9 +122,19 @@ fn excel_number_date_currency_percent_arabic_and_hijri_formats() {
     assert_eq!(fmt(46071.0, "[~hijri]d mmmm yyyy").text, "1 Ramadan 1447");
     let b2 = fmt(46071.0, "B2yyyy/mm/dd").text;
     let kuwaiti = fmt(46071.0, "[$-060401]yyyy/mm/dd").text;
-    assert_eq!(b2, kuwaiti, "B2 and LCID 0x06 should both use Kuwaiti tabular");
-    assert!(b2.starts_with("1447/"), "expected Hijri year 1447, got {b2}");
+    assert_eq!(
+        b2, kuwaiti,
+        "B2 and LCID 0x06 should both use Kuwaiti tabular"
+    );
+    assert!(
+        b2.starts_with("1447/"),
+        "expected Hijri year 1447, got {b2}"
+    );
     // Kuwaiti tabular round-trips cleanly
-    let d_tab = hijri::from_gregorian_tabular(NaiveDate::from_ymd_opt(2026, 2, 18).unwrap()).unwrap();
-    assert_eq!(hijri::to_gregorian_tabular(d_tab), NaiveDate::from_ymd_opt(2026, 2, 18));
+    let d_tab =
+        hijri::from_gregorian_tabular(NaiveDate::from_ymd_opt(2026, 2, 18).unwrap()).unwrap();
+    assert_eq!(
+        hijri::to_gregorian_tabular(d_tab),
+        NaiveDate::from_ymd_opt(2026, 2, 18)
+    );
 }

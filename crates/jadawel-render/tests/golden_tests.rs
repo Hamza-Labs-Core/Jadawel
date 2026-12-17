@@ -167,16 +167,72 @@ pub fn build_arabic_rtl_workbook() -> Workbook {
         frozen_rows: 2,
         frozen_cols: 1,
     };
-    sheet.columns.insert(0, ColumnSpec { width_px: Some(150.0), hidden: false, default_style_id: None });
-    sheet.columns.insert(1, ColumnSpec { width_px: Some(135.0), hidden: false, default_style_id: None });
-    sheet.columns.insert(2, ColumnSpec { width_px: Some(135.0), hidden: false, default_style_id: None });
-    sheet.columns.insert(3, ColumnSpec { width_px: Some(140.0), hidden: false, default_style_id: None });
-    sheet.columns.insert(4, ColumnSpec { width_px: Some(105.0), hidden: false, default_style_id: None });
+    sheet.columns.insert(
+        0,
+        ColumnSpec {
+            width_px: Some(150.0),
+            hidden: false,
+            default_style_id: None,
+        },
+    );
+    sheet.columns.insert(
+        1,
+        ColumnSpec {
+            width_px: Some(135.0),
+            hidden: false,
+            default_style_id: None,
+        },
+    );
+    sheet.columns.insert(
+        2,
+        ColumnSpec {
+            width_px: Some(135.0),
+            hidden: false,
+            default_style_id: None,
+        },
+    );
+    sheet.columns.insert(
+        3,
+        ColumnSpec {
+            width_px: Some(140.0),
+            hidden: false,
+            default_style_id: None,
+        },
+    );
+    sheet.columns.insert(
+        4,
+        ColumnSpec {
+            width_px: Some(105.0),
+            hidden: false,
+            default_style_id: None,
+        },
+    );
 
-    sheet.rows.insert(0, RowSpec { height_px: Some(36.0), hidden: false, default_style_id: None });
-    sheet.rows.insert(1, RowSpec { height_px: Some(28.0), hidden: false, default_style_id: None });
+    sheet.rows.insert(
+        0,
+        RowSpec {
+            height_px: Some(36.0),
+            hidden: false,
+            default_style_id: None,
+        },
+    );
+    sheet.rows.insert(
+        1,
+        RowSpec {
+            height_px: Some(28.0),
+            hidden: false,
+            default_style_id: None,
+        },
+    );
     for r in 2..=7 {
-        sheet.rows.insert(r, RowSpec { height_px: Some(26.0), hidden: false, default_style_id: None });
+        sheet.rows.insert(
+            r,
+            RowSpec {
+                height_px: Some(26.0),
+                hidden: false,
+                default_style_id: None,
+            },
+        );
     }
 
     sheet.merged_cells.push(MergedRange {
@@ -195,7 +251,13 @@ pub fn build_arabic_rtl_workbook() -> Workbook {
         },
     );
 
-    let headers = ["الفرع", "التاريخ الهجري", "المبيعات", "المصروفات", "هامش الربح"];
+    let headers = [
+        "الفرع",
+        "التاريخ الهجري",
+        "المبيعات",
+        "المصروفات",
+        "هامش الربح",
+    ];
     for (c, h) in headers.iter().enumerate() {
         sheet.set_cell(
             1,
@@ -212,15 +274,52 @@ pub fn build_arabic_rtl_workbook() -> Workbook {
         ("فرع الرياض", "HIJRI.DATE(1447, 9, 1)", 148_500.0, 62_300.0),
         ("فرع جدة", "HIJRI.DATE(1447, 9, 5)", 119_200.0, 51_800.0),
         ("فرع الدمام", "HIJRI.DATE(1447, 9, 10)", 94_750.0, 40_100.0),
-        ("فرع مكة المكرمة", "HIJRI.DATE(1447, 9, 15)", 132_400.0, 54_900.0),
+        (
+            "فرع مكة المكرمة",
+            "HIJRI.DATE(1447, 9, 15)",
+            132_400.0,
+            54_900.0,
+        ),
     ];
 
     for (idx, (branch, hdate, sales, cost)) in rows_data.iter().enumerate() {
         let r = (idx + 2) as u32;
-        sheet.set_cell(r, 0, Cell { value: CellValue::Text((*branch).into()), style_id: s_text, ..Default::default() });
-        sheet.set_cell(r, 1, Cell { formula: Some((*hdate).into()), style_id: s_hijri, ..Default::default() });
-        sheet.set_cell(r, 2, Cell { value: CellValue::Number(*sales), style_id: s_sar, ..Default::default() });
-        sheet.set_cell(r, 3, Cell { value: CellValue::Number(*cost), style_id: s_sar, ..Default::default() });
+        sheet.set_cell(
+            r,
+            0,
+            Cell {
+                value: CellValue::Text((*branch).into()),
+                style_id: s_text,
+                ..Default::default()
+            },
+        );
+        sheet.set_cell(
+            r,
+            1,
+            Cell {
+                formula: Some((*hdate).into()),
+                style_id: s_hijri,
+                ..Default::default()
+            },
+        );
+        sheet.set_cell(
+            r,
+            2,
+            Cell {
+                value: CellValue::Number(*sales),
+                style_id: s_sar,
+                ..Default::default()
+            },
+        );
+        sheet.set_cell(
+            r,
+            3,
+            Cell {
+                value: CellValue::Number(*cost),
+                style_id: s_sar,
+                ..Default::default()
+            },
+        );
         sheet.set_cell(
             r,
             4,
@@ -233,11 +332,51 @@ pub fn build_arabic_rtl_workbook() -> Workbook {
     }
 
     // Total row (row index 6 = Excel row 7)
-    sheet.set_cell(6, 0, Cell { value: CellValue::Text("الإجمالي".into()), style_id: s_total, ..Default::default() });
-    sheet.set_cell(6, 1, Cell { formula: Some("HIJRI.TEXT(B3, \"ar\")".into()), style_id: s_total, ..Default::default() });
-    sheet.set_cell(6, 2, Cell { formula: Some("SUM(C3:C6)".into()), style_id: s_total, ..Default::default() });
-    sheet.set_cell(6, 3, Cell { formula: Some("SUM(D3:D6)".into()), style_id: s_total, ..Default::default() });
-    sheet.set_cell(6, 4, Cell { formula: Some("(C7-D7)/C7".into()), style_id: s_pct, ..Default::default() });
+    sheet.set_cell(
+        6,
+        0,
+        Cell {
+            value: CellValue::Text("الإجمالي".into()),
+            style_id: s_total,
+            ..Default::default()
+        },
+    );
+    sheet.set_cell(
+        6,
+        1,
+        Cell {
+            formula: Some("HIJRI.TEXT(B3, \"ar\")".into()),
+            style_id: s_total,
+            ..Default::default()
+        },
+    );
+    sheet.set_cell(
+        6,
+        2,
+        Cell {
+            formula: Some("SUM(C3:C6)".into()),
+            style_id: s_total,
+            ..Default::default()
+        },
+    );
+    sheet.set_cell(
+        6,
+        3,
+        Cell {
+            formula: Some("SUM(D3:D6)".into()),
+            style_id: s_total,
+            ..Default::default()
+        },
+    );
+    sheet.set_cell(
+        6,
+        4,
+        Cell {
+            formula: Some("(C7-D7)/C7".into()),
+            style_id: s_pct,
+            ..Default::default()
+        },
+    );
 
     sheet.set_cell(
         7,
@@ -420,17 +559,80 @@ pub fn build_english_ltr_workbook() -> Workbook {
         frozen_rows: 2,
         frozen_cols: 1,
     };
-    sheet.columns.insert(0, ColumnSpec { width_px: Some(150.0), hidden: false, default_style_id: None });
-    sheet.columns.insert(1, ColumnSpec { width_px: Some(110.0), hidden: false, default_style_id: None });
-    sheet.columns.insert(2, ColumnSpec { width_px: Some(125.0), hidden: false, default_style_id: None });
-    sheet.columns.insert(3, ColumnSpec { width_px: Some(125.0), hidden: false, default_style_id: None });
-    sheet.columns.insert(4, ColumnSpec { width_px: Some(125.0), hidden: false, default_style_id: None });
-    sheet.columns.insert(5, ColumnSpec { width_px: Some(95.0), hidden: false, default_style_id: None });
+    sheet.columns.insert(
+        0,
+        ColumnSpec {
+            width_px: Some(150.0),
+            hidden: false,
+            default_style_id: None,
+        },
+    );
+    sheet.columns.insert(
+        1,
+        ColumnSpec {
+            width_px: Some(110.0),
+            hidden: false,
+            default_style_id: None,
+        },
+    );
+    sheet.columns.insert(
+        2,
+        ColumnSpec {
+            width_px: Some(125.0),
+            hidden: false,
+            default_style_id: None,
+        },
+    );
+    sheet.columns.insert(
+        3,
+        ColumnSpec {
+            width_px: Some(125.0),
+            hidden: false,
+            default_style_id: None,
+        },
+    );
+    sheet.columns.insert(
+        4,
+        ColumnSpec {
+            width_px: Some(125.0),
+            hidden: false,
+            default_style_id: None,
+        },
+    );
+    sheet.columns.insert(
+        5,
+        ColumnSpec {
+            width_px: Some(95.0),
+            hidden: false,
+            default_style_id: None,
+        },
+    );
 
-    sheet.rows.insert(0, RowSpec { height_px: Some(36.0), hidden: false, default_style_id: None });
-    sheet.rows.insert(1, RowSpec { height_px: Some(28.0), hidden: false, default_style_id: None });
+    sheet.rows.insert(
+        0,
+        RowSpec {
+            height_px: Some(36.0),
+            hidden: false,
+            default_style_id: None,
+        },
+    );
+    sheet.rows.insert(
+        1,
+        RowSpec {
+            height_px: Some(28.0),
+            hidden: false,
+            default_style_id: None,
+        },
+    );
     for r in 2..=6 {
-        sheet.rows.insert(r, RowSpec { height_px: Some(26.0), hidden: false, default_style_id: None });
+        sheet.rows.insert(
+            r,
+            RowSpec {
+                height_px: Some(26.0),
+                hidden: false,
+                default_style_id: None,
+            },
+        );
     }
 
     sheet.merged_cells.push(MergedRange {
@@ -449,7 +651,14 @@ pub fn build_english_ltr_workbook() -> Workbook {
         },
     );
 
-    let headers = ["Region", "Close Date", "Revenue", "Expenses", "Net Income", "Margin"];
+    let headers = [
+        "Region",
+        "Close Date",
+        "Revenue",
+        "Expenses",
+        "Net Income",
+        "Margin",
+    ];
     for (c, h) in headers.iter().enumerate() {
         sheet.set_cell(
             1,
@@ -471,20 +680,116 @@ pub fn build_english_ltr_workbook() -> Workbook {
 
     for (idx, (region, date_f, rev, exp)) in data.iter().enumerate() {
         let r = (idx + 2) as u32;
-        sheet.set_cell(r, 0, Cell { value: CellValue::Text((*region).into()), style_id: s_text, ..Default::default() });
-        sheet.set_cell(r, 1, Cell { formula: Some((*date_f).into()), style_id: s_date, ..Default::default() });
-        sheet.set_cell(r, 2, Cell { value: CellValue::Number(*rev), style_id: s_usd, ..Default::default() });
-        sheet.set_cell(r, 3, Cell { value: CellValue::Number(*exp), style_id: s_usd, ..Default::default() });
-        sheet.set_cell(r, 4, Cell { formula: Some(format!("C{}-D{}", r + 1, r + 1).into()), style_id: s_usd, ..Default::default() });
-        sheet.set_cell(r, 5, Cell { formula: Some(format!("E{}/C{}", r + 1, r + 1).into()), style_id: s_pct, ..Default::default() });
+        sheet.set_cell(
+            r,
+            0,
+            Cell {
+                value: CellValue::Text((*region).into()),
+                style_id: s_text,
+                ..Default::default()
+            },
+        );
+        sheet.set_cell(
+            r,
+            1,
+            Cell {
+                formula: Some((*date_f).into()),
+                style_id: s_date,
+                ..Default::default()
+            },
+        );
+        sheet.set_cell(
+            r,
+            2,
+            Cell {
+                value: CellValue::Number(*rev),
+                style_id: s_usd,
+                ..Default::default()
+            },
+        );
+        sheet.set_cell(
+            r,
+            3,
+            Cell {
+                value: CellValue::Number(*exp),
+                style_id: s_usd,
+                ..Default::default()
+            },
+        );
+        sheet.set_cell(
+            r,
+            4,
+            Cell {
+                formula: Some(format!("C{}-D{}", r + 1, r + 1).into()),
+                style_id: s_usd,
+                ..Default::default()
+            },
+        );
+        sheet.set_cell(
+            r,
+            5,
+            Cell {
+                formula: Some(format!("E{}/C{}", r + 1, r + 1).into()),
+                style_id: s_pct,
+                ..Default::default()
+            },
+        );
     }
 
-    sheet.set_cell(6, 0, Cell { value: CellValue::Text("Total".into()), style_id: s_total, ..Default::default() });
-    sheet.set_cell(6, 1, Cell { value: CellValue::Text("Q1 2026".into()), style_id: s_total, ..Default::default() });
-    sheet.set_cell(6, 2, Cell { formula: Some("SUM(C3:C6)".into()), style_id: s_total, ..Default::default() });
-    sheet.set_cell(6, 3, Cell { formula: Some("SUM(D3:D6)".into()), style_id: s_total, ..Default::default() });
-    sheet.set_cell(6, 4, Cell { formula: Some("SUM(E3:E6)".into()), style_id: s_total, ..Default::default() });
-    sheet.set_cell(6, 5, Cell { formula: Some("E7/C7".into()), style_id: s_pct, ..Default::default() });
+    sheet.set_cell(
+        6,
+        0,
+        Cell {
+            value: CellValue::Text("Total".into()),
+            style_id: s_total,
+            ..Default::default()
+        },
+    );
+    sheet.set_cell(
+        6,
+        1,
+        Cell {
+            value: CellValue::Text("Q1 2026".into()),
+            style_id: s_total,
+            ..Default::default()
+        },
+    );
+    sheet.set_cell(
+        6,
+        2,
+        Cell {
+            formula: Some("SUM(C3:C6)".into()),
+            style_id: s_total,
+            ..Default::default()
+        },
+    );
+    sheet.set_cell(
+        6,
+        3,
+        Cell {
+            formula: Some("SUM(D3:D6)".into()),
+            style_id: s_total,
+            ..Default::default()
+        },
+    );
+    sheet.set_cell(
+        6,
+        4,
+        Cell {
+            formula: Some("SUM(E3:E6)".into()),
+            style_id: s_total,
+            ..Default::default()
+        },
+    );
+    sheet.set_cell(
+        6,
+        5,
+        Cell {
+            formula: Some("E7/C7".into()),
+            style_id: s_pct,
+            ..Default::default()
+        },
+    );
 
     sheet.charts.push(ChartModel {
         title: Some("Revenue by Region (USD)".into()),

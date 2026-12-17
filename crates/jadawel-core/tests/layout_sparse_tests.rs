@@ -1,7 +1,9 @@
 use std::time::Instant;
 
 use jadawel_core::layout::{DisplayCommand, GridLayout, SelectionRange, Viewport};
-use jadawel_core::model::{Cell, CellValue, FreezePanes, MergedRange, Sheet, SourceFormat, Workbook};
+use jadawel_core::model::{
+    Cell, CellValue, FreezePanes, MergedRange, Sheet, SourceFormat, Workbook,
+};
 use jadawel_core::MetricTextMeasurer;
 
 #[test]
@@ -12,9 +14,30 @@ fn million_row_sparse_sheet_opens_and_layouts_instantly() {
         frozen_rows: 1,
         frozen_cols: 1,
     };
-    s.set_cell(0, 0, Cell { value: CellValue::Text("Header".into()), ..Default::default() });
-    s.set_cell(999_999, 0, Cell { value: CellValue::Text("Row 1,000,000".into()), ..Default::default() });
-    s.set_cell(999_999, 1, Cell { value: CellValue::Number(42.0), ..Default::default() });
+    s.set_cell(
+        0,
+        0,
+        Cell {
+            value: CellValue::Text("Header".into()),
+            ..Default::default()
+        },
+    );
+    s.set_cell(
+        999_999,
+        0,
+        Cell {
+            value: CellValue::Text("Row 1,000,000".into()),
+            ..Default::default()
+        },
+    );
+    s.set_cell(
+        999_999,
+        1,
+        Cell {
+            value: CellValue::Number(42.0),
+            ..Default::default()
+        },
+    );
     wb.sheets.push(s);
 
     let t0 = Instant::now();
@@ -34,10 +57,17 @@ fn million_row_sparse_sheet_opens_and_layouts_instantly() {
     let dl = layout.build_display_list(&wb, &wb.sheets[0], &vp, &MetricTextMeasurer);
     let elapsed = t0.elapsed();
 
-    assert!(elapsed.as_millis() < 200, "1M-row virtualized layout took {elapsed:?}");
+    assert!(
+        elapsed.as_millis() < 200,
+        "1M-row virtualized layout took {elapsed:?}"
+    );
     assert!(dl.visible_row_range.0 >= 999_985);
     assert!(dl.visible_row_range.1 <= 1_000_000);
-    assert!(dl.commands.len() < 2_000, "only visible cells emitted, got {}", dl.commands.len());
+    assert!(
+        dl.commands.len() < 2_000,
+        "only visible cells emitted, got {}",
+        dl.commands.len()
+    );
 
     // Verify Row 1,000,000 text and frozen header both appear in the display list!
     let texts: Vec<&str> = dl
@@ -58,8 +88,22 @@ fn rtl_layout_mirrors_columns_and_hit_tests_accurately() {
     let mut wb = Workbook::new("RTL", SourceFormat::Xlsx);
     let mut s = Sheet::new("عربي");
     s.right_to_left = true;
-    s.set_cell(0, 0, Cell { value: CellValue::Text("العمود أ".into()), ..Default::default() });
-    s.set_cell(0, 1, Cell { value: CellValue::Text("العمود ب".into()), ..Default::default() });
+    s.set_cell(
+        0,
+        0,
+        Cell {
+            value: CellValue::Text("العمود أ".into()),
+            ..Default::default()
+        },
+    );
+    s.set_cell(
+        0,
+        1,
+        Cell {
+            value: CellValue::Text("العمود ب".into()),
+            ..Default::default()
+        },
+    );
     s.merged_cells.push(MergedRange {
         start_row: 2,
         start_col: 0,
@@ -89,7 +133,10 @@ fn rtl_layout_mirrors_columns_and_hit_tests_accurately() {
             }
         }
     }
-    assert!(x_a.unwrap() > x_b.unwrap(), "RTL col A ({x_a:?}) should be right of col B ({x_b:?})");
+    assert!(
+        x_a.unwrap() > x_b.unwrap(),
+        "RTL col A ({x_a:?}) should be right of col B ({x_b:?})"
+    );
 
     // Hit-test the center of col A cell -> must return (0, 0)
     let hit = layout.hit_test(x_a.unwrap() + 10.0, dl.header_row_height + 10.0, &vp);

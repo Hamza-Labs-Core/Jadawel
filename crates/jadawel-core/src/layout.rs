@@ -12,8 +12,8 @@ use tracing::trace;
 
 use crate::model::{
     col_index_to_name, visible_size_px, BorderEdge, BorderLineStyle, CellValue, ChartModel, Color,
-    HorizontalAlign, MergedRange, RichTextRun, Sheet, VerticalAlign, Workbook,
-    MAX_CELL_TEXT_CHARS, MIN_CELL_SIZE_PX,
+    HorizontalAlign, MergedRange, RichTextRun, Sheet, VerticalAlign, Workbook, MAX_CELL_TEXT_CHARS,
+    MIN_CELL_SIZE_PX,
 };
 use crate::text::{is_rtl_text, is_strong_rtl_char, TextMeasurer, TextStyleSpec};
 
@@ -1021,7 +1021,12 @@ impl GridLayout {
             } else {
                 (hdr_w, vp.width)
             };
-            cmds.push(DisplayCommand::DrawFreezeDivider { x1, y1: y, x2, y2: y });
+            cmds.push(DisplayCommand::DrawFreezeDivider {
+                x1,
+                y1: y,
+                x2,
+                y2: y,
+            });
         }
         if vis_frozen_cols > 0 && fw < grid_view_w {
             let x = if self.right_to_left {
@@ -1253,8 +1258,7 @@ impl GridLayout {
                     if !emitted_merges.insert((m.start_row, m.start_col)) {
                         continue;
                     }
-                    let y0 =
-                        hdr_h + ((self.rows.offset_of(m.start_row) - scroll_y) as f32) * zoom;
+                    let y0 = hdr_h + ((self.rows.offset_of(m.start_row) - scroll_y) as f32) * zoom;
                     let y1 = hdr_h
                         + ((self.rows.offset_of(m.end_row.saturating_add(1)) - scroll_y) as f32)
                             * zoom;
@@ -1296,7 +1300,14 @@ impl GridLayout {
                         rect.right(),
                         rect.bottom(),
                     );
-                    emit_border_edge(cmds, style.borders.top, rect.x, rect.y, rect.right(), rect.y);
+                    emit_border_edge(
+                        cmds,
+                        style.borders.top,
+                        rect.x,
+                        rect.y,
+                        rect.right(),
+                        rect.y,
+                    );
                     emit_border_edge(
                         cmds,
                         style.borders.bottom,
@@ -1510,8 +1521,8 @@ impl GridLayout {
             });
             let gx0 = ((self.cols.offset_of(a.from_col) - scroll_x) as f32) * zoom;
             let w = a.width_px.map(|px| px * zoom).unwrap_or_else(|| {
-                let gx1 = ((self.cols.offset_of(a.to_col.saturating_add(1)) - scroll_x) as f32)
-                    * zoom;
+                let gx1 =
+                    ((self.cols.offset_of(a.to_col.saturating_add(1)) - scroll_x) as f32) * zoom;
                 (gx1 - gx0).max(120.0 * zoom)
             });
             let x = self.map_x(gx0, w, vp);
@@ -1561,7 +1572,10 @@ fn emit_border_edge(
     if edge.style == BorderLineStyle::None {
         return;
     }
-    let dashed = matches!(edge.style, BorderLineStyle::Dashed | BorderLineStyle::Dotted);
+    let dashed = matches!(
+        edge.style,
+        BorderLineStyle::Dashed | BorderLineStyle::Dotted
+    );
     cmds.push(DisplayCommand::StrokeLine {
         x1,
         y1,

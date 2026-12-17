@@ -6,7 +6,9 @@ use tracing::{error, info};
 use jadawel_core::edit::EditSession;
 use jadawel_core::layout::Viewport;
 use jadawel_core::logging::init_file_logging;
-use jadawel_core::write::{save_xlsx_atomic, write_bytes_atomic, write_delimited, CsvExportOptions};
+use jadawel_core::write::{
+    save_xlsx_atomic, write_bytes_atomic, write_delimited, CsvExportOptions,
+};
 use jadawel_core::{parse_file, SecurityLimits};
 use jadawel_render::{RenderTheme, Renderer};
 use jadawel_slint::{demo_workbook, JadawelController, JadawelWindow};
@@ -31,8 +33,8 @@ fn run_cli_new(args: &[String]) -> Result<(), String> {
             _ => return Err("usage: jadawel new [--rtl|--ltr] [--force] <output.xlsx>".to_string()),
         }
     }
-    let out = out
-        .ok_or_else(|| "usage: jadawel new [--rtl|--ltr] [--force] <output.xlsx>".to_string())?;
+    let out =
+        out.ok_or_else(|| "usage: jadawel new [--rtl|--ltr] [--force] <output.xlsx>".to_string())?;
     let session = EditSession::new_blank(rtl);
     save_xlsx_atomic(session.workbook(), &out, None, force).map_err(|e| e.to_string())
 }
@@ -110,7 +112,10 @@ fn run_cli_export(args: &[String]) -> Result<(), String> {
     match format.to_ascii_lowercase().as_str() {
         "xlsx" => {
             if sheet_idx.is_some() {
-                return Err("--sheet is only valid for csv/tsv export (xlsx exports all sheets)".to_string());
+                return Err(
+                    "--sheet is only valid for csv/tsv export (xlsx exports all sheets)"
+                        .to_string(),
+                );
             }
             if allow_partial {
                 return Err("--allow-partial is only supported for csv/tsv export (xlsx refuses truncated workbooks)".to_string());
