@@ -1142,3 +1142,130 @@ fn unmaterialized_limited_follower_preserves_countblank_and_dependent_cache() {
         "F1=B2+E1 must restore original cached 1 instead of provisional Pass-1 value 2"
     );
 }
+
+#[test]
+fn sumif_updates_when_limited_sum_row_is_excluded_by_criteria() {
+    // A1:A2 = {1, 0}, B1 = 10, B2 hits range limit (excluded by A2 = 0 != 1).
+    // Changing B1 from 10 to 25 must update C1 = SUMIF(A1:A2,1,B1:B2) to 25!
+    let mut wb = EditSession::new_blank(false).workbook().clone();
+    let sh = &mut wb.sheets[0];
+    sh.set_cell(
+        0,
+        0,
+        Cell {
+            value: CellValue::Number(1.),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        1,
+        0,
+        Cell {
+            value: CellValue::Number(0.),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        0,
+        1,
+        Cell {
+            value: CellValue::Number(10.),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        1,
+        1,
+        Cell {
+            value: CellValue::Number(0.),
+            formula: Some("SUMPRODUCT(D1:D200001)".into()),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        0,
+        2,
+        Cell {
+            value: CellValue::Number(10.),
+            formula: Some("SUMIF(A1:A2,1,B1:B2)".into()),
+            ..Default::default()
+        },
+    );
+    let w = editor(EditSession::from_workbook(wb));
+    assert!(w.invoke_navigate(0, 1, false));
+    assert_eq!(w.get_address(), "B1");
+    input(&w, "25");
+    assert!(w.invoke_navigate(0, 1, false));
+    assert_eq!(w.get_address(), "C1");
+    assert_eq!(
+        w.get_display_value(),
+        "25",
+        "excluded limited row B2 must not freeze SUMIF(A1:A2,1,B1:B2)"
+    );
+}
+
+#[test]
+fn dependent_array_anchor_restores_original_cache_on_follower_limit() {
+    // F1:F2 is an array formula `B2+E1` cached at 1; when E1 changes 1->2 and unmaterialized
+    // B2 acquires a limit from A2, F1 must restore original cached 1 rather than Pass-1's 2.
+    let mut wb = EditSession::new_blank(false).workbook().clone();
+    let sh = &mut wb.sheets[0];
+    sh.set_cell(
+        0,
+        0,
+        Cell {
+            value: CellValue::Number(10.),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        1,
+        0,
+        Cell {
+            value: CellValue::Number(0.),
+            formula: Some("SUMPRODUCT(D1:D200001)".into()),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        0,
+        1,
+        Cell {
+            value: CellValue::Number(10.),
+            formula: Some("A1:A2".into()),
+            array_range: Some(MergedRange::clamped(0, 1, 1, 1)),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        0,
+        4,
+        Cell {
+            value: CellValue::Number(1.),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        0,
+        5,
+        Cell {
+            value: CellValue::Number(1.),
+            formula: Some("B2+E1".into()),
+            array_range: Some(MergedRange::clamped(0, 5, 1, 5)),
+            ..Default::default()
+        },
+    );
+    let w = editor(EditSession::from_workbook(wb));
+    for _ in 0..4 {
+        assert!(w.invoke_navigate(0, 1, false));
+    }
+    assert_eq!(w.get_address(), "E1");
+    input(&w, "2");
+    assert!(w.invoke_navigate(0, 1, false));
+    assert_eq!(w.get_address(), "F1");
+    assert_eq!(
+        w.get_display_value(),
+        "1",
+        "dependent array anchor F1 must restore original cached 1 when B2 becomes limited"
+    );
+}
