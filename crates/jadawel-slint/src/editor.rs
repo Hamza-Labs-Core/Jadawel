@@ -15,7 +15,7 @@ use jadawel_core::{
 };
 use jadawel_render::{RenderTheme, Renderer};
 use slint::{
-    CloseRequestResponse, ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer,
+    CloseRequestResponse, ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer,
     SharedString, VecModel,
 };
 
@@ -90,6 +90,14 @@ pub fn bind_editor(win: &Window, session: EditSession, source: Option<PathBuf>) 
         let Some((row, col)) = e.layout.hit_test(x, y, &e.viewport) else {
             return false;
         };
+        let current = e.selection();
+        if extend
+            && (row, col) == (current.focus_row, current.focus_col)
+            && w.get_draft() == w.get_original()
+            && !w.get_inline_edit()
+        {
+            return true;
+        }
         let result = e.commit(&w).map(|()| e.select(row, col, extend));
         e.finish(&w, result)
     });
@@ -501,12 +509,22 @@ impl Editor {
         w.set_frozen(self.frozen());
         w.set_active_sheet(self.sheet as i32);
         w.set_sheet_name(sheet.name.as_str().into());
-        w.set_sheets(ModelRc::from(Rc::new(VecModel::from(
-            book.sheets
+        // Preserve the existing sheet list and its scroll position on cell edits.
+        let names = w.get_sheets();
+        if names.row_count() != book.sheets.len()
+            || book
+                .sheets
                 .iter()
-                .map(|s| SharedString::from(s.name.as_str()))
-                .collect::<Vec<_>>(),
-        ))));
+                .enumerate()
+                .any(|(i, sheet)| names.row_data(i).as_deref() != Some(sheet.name.as_str()))
+        {
+            w.set_sheets(ModelRc::from(Rc::new(VecModel::from(
+                book.sheets
+                    .iter()
+                    .map(|s| SharedString::from(s.name.as_str()))
+                    .collect::<Vec<_>>(),
+            ))));
+        }
         let s = self.selection();
         let (r, c) = (s.focus_row, s.focus_col);
         w.set_merged(self.layout.merged_range_at(r, c).is_some());
