@@ -366,6 +366,7 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
                                     }
                                 }
                                 let elem_expr = project_array_expr(base_expr, dr, dc);
+                                let was_limited = ctx.limit_coords.contains(&(s, r, c));
                                 ctx.unsupported = false;
                                 ctx.limit_hit = false;
                                 let val = ctx.eval_expr(wb, s, r, c, &elem_expr);
@@ -383,19 +384,27 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
                                                     unsupported_coords.remove(&(s, r, c));
                                                 }
                                             }
-                                            if existing.value != val {
+                                            if existing.value != val || hit_limit != was_limited {
                                                 any_array_changed = true;
                                             }
                                             existing.value = val;
                                         } else {
                                             if hit_limit {
                                                 ctx.limit_coords.insert((s, r, c));
+                                            } else {
+                                                ctx.limit_coords.remove(&(s, r, c));
+                                            }
+                                            if hit_limit != was_limited {
+                                                any_array_changed = true;
                                             }
                                             unsupported_coords.insert((s, r, c));
                                         }
                                     } else if hit_limit {
                                         ctx.limit_coords.insert((s, r, c));
                                         unsupported_coords.insert((s, r, c));
+                                        if !was_limited {
+                                            any_array_changed = true;
+                                        }
                                     } else if live_total_cells
                                         < crate::edit::MAX_EDIT_WORKBOOK_CELLS
                                     {
@@ -1029,7 +1038,7 @@ impl<'a> EvalCtx<'a> {
                 let mut non_empty = 0u64;
                 let mut scanned = 0usize;
                 if let Some(sh) = wb.sheets.get(s) {
-                    for (&(_, c), cell) in sh.cells.range((r1, 0)..=(r2, u32::MAX)) {
+                    for (&(r, c), cell) in sh.cells.range((r1, 0)..=(r2, u32::MAX)) {
                         if c < c1 || c > c2 {
                             if let Some(err) = self.tick_skip() {
                                 return CellValue::Error(err);
@@ -1044,6 +1053,9 @@ impl<'a> EvalCtx<'a> {
                         scanned += 1;
                         if scanned > self.limits.max_range_elements {
                             return CellValue::Error(self.hit_limit());
+                        }
+                        if self.limit_coords.contains(&(s, r, c)) {
+                            self.limit_hit = true;
                         }
                         if !cell.value.is_empty() {
                             non_empty += 1;
@@ -1195,9 +1207,6 @@ impl<'a> EvalCtx<'a> {
                             if scanned > self.limits.max_range_elements {
                                 return CellValue::Error(self.hit_limit());
                             }
-                            let CellValue::Number(n) = cell.value else {
-                                continue;
-                            };
                             let crit_r = cr1.saturating_add(r - sr1);
                             let crit_c = cc1.saturating_add(c - sc1);
                             if self.limit_coords.contains(&(ss, r, c))
@@ -1205,6 +1214,9 @@ impl<'a> EvalCtx<'a> {
                             {
                                 self.limit_hit = true;
                             }
+                            let CellValue::Number(n) = cell.value else {
+                                continue;
+                            };
                             let crit_value = c_sheet
                                 .get_cell(crit_r, crit_c)
                                 .map(|x| &x.value)
@@ -1774,6 +1786,9 @@ impl<'a> EvalCtx<'a> {
                     if let Some(err) = self.tick() {
                         return CellValue::Error(err);
                     }
+                    if self.limit_coords.contains(&(s, r, c1)) {
+                        self.limit_hit = true;
+                    }
                     let key = sh
                         .get_cell(r, c1)
                         .map(|c| c.value.clone())
@@ -1787,10 +1802,14 @@ impl<'a> EvalCtx<'a> {
                     }
                 }
                 match best_row {
-                    Some(r) => sh
-                        .get_cell(r, target_col)
-                        .map(|c| c.value.clone())
-                        .unwrap_or(CellValue::Empty),
+                    Some(r) => {
+                        if self.limit_coords.contains(&(s, r, target_col)) {
+                            self.limit_hit = true;
+                        }
+                        sh.get_cell(r, target_col)
+                            .map(|c| c.value.clone())
+                            .unwrap_or(CellValue::Empty)
+                    }
                     None => CellValue::Error(CellError::Na),
                 }
             }
@@ -1817,6 +1836,9 @@ impl<'a> EvalCtx<'a> {
                 let tc = c1.saturating_add(c_off as u32 - 1);
                 if tr > r2 || tc > c2 {
                     return CellValue::Error(CellError::Ref);
+                }
+                if self.limit_coords.contains(&(s, tr, tc)) {
+                    self.limit_hit = true;
                 }
                 wb.sheets
                     .get(s)

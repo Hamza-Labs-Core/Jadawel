@@ -954,3 +954,104 @@ fn genuine_limit_error_preserves_dependent_cached_values() {
     assert_eq!(w.get_address(), "C1");
     assert_eq!(w.get_display_value(), "5");
 }
+
+#[test]
+fn lookup_and_aggregate_dependents_preserve_cached_values_on_limit() {
+    let mut s = EditSession::new_blank(false);
+    s.set_cell_input(0, 0, 3, "5").unwrap();
+    s.set_cell_input(0, 0, 0, "=D1").unwrap();
+    s.set_cell_input(0, 0, 1, "=INDEX(A1:A1,1)").unwrap();
+    s.set_cell_input(0, 0, 2, "=IFERROR(INDEX(A1:A1,1),0)")
+        .unwrap();
+    // E1 (col 4) is blank; F1 (col 5) uses blank-matching SUMIF against A1:A1.
+    s.set_cell_input(0, 0, 5, r#"=SUMIF(E1:E1,"",A1:A1)"#)
+        .unwrap();
+    let w = editor(s);
+    assert_eq!(w.get_address(), "A1");
+    input(&w, "=SUMPRODUCT(D1:D200001)");
+    assert!(w.get_recalc_incomplete() && w.get_unsupported_formulas());
+    for (col_step, addr) in [(1, "B1"), (1, "C1"), (3, "F1")] {
+        for _ in 0..col_step {
+            assert!(w.invoke_navigate(0, 1, false));
+        }
+        assert_eq!(w.get_address(), addr);
+        assert_eq!(
+            w.get_display_value(),
+            "5",
+            "{addr} must preserve cached 5 when A1 hits range limit"
+        );
+    }
+}
+
+#[test]
+fn array_clearing_limit_triggers_pass2_recalc_for_dependents() {
+    let mut wb = EditSession::new_blank(false).workbook().clone();
+    let sh = &mut wb.sheets[0];
+    sh.set_cell(
+        0,
+        0,
+        Cell {
+            value: CellValue::Number(10.),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        1,
+        0,
+        Cell {
+            value: CellValue::Number(0.),
+            formula: Some("SUMPRODUCT(D1:D200001)".into()),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        0,
+        1,
+        Cell {
+            value: CellValue::Number(10.),
+            formula: Some("A1:A2".into()),
+            array_range: Some(MergedRange::clamped(0, 1, 1, 1)),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        1,
+        1,
+        Cell {
+            value: CellValue::Number(0.),
+            ..Default::default()
+        },
+    );
+    // C1 = B1 + E1 (cached 11 with E1 = 1); changing E1 to 2 must recompute C1 = 12.
+    sh.set_cell(
+        0,
+        2,
+        Cell {
+            value: CellValue::Number(11.),
+            formula: Some("B1+E1".into()),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        0,
+        4,
+        Cell {
+            value: CellValue::Number(1.),
+            ..Default::default()
+        },
+    );
+    let w = editor(EditSession::from_workbook(wb));
+    for _ in 0..4 {
+        assert!(w.invoke_navigate(0, 1, false));
+    }
+    assert_eq!(w.get_address(), "E1");
+    input(&w, "2");
+    assert!(w.invoke_navigate(0, -1, false));
+    assert!(w.invoke_navigate(0, -1, false));
+    assert_eq!(w.get_address(), "C1");
+    assert_eq!(
+        w.get_display_value(),
+        "12",
+        "C1=B1+E1 must recompute to 12 when B1 clears Pass-1 limit during array projection"
+    );
+}
