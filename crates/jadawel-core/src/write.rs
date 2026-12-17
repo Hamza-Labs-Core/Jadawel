@@ -1735,9 +1735,18 @@ mod tests {
         //    AND populated undo stack on failed recalculation.
         let mut small_wb = Workbook::new("small_atomic", crate::model::SourceFormat::Xlsx);
         let mut sm0 = crate::model::Sheet::new("Main");
-        // 125 non-overlapping 64x64 (4096-cell) array anchors = 512,000 cells > 500,000,
-        // while the workbook itself holds only 125 cells (~20 KiB << 16 MiB history threshold).
-        for idx in 0..125u32 {
+        // 100,000 numeric cells (~8.8 MiB << 16 MiB) + 98 non-overlapping 64x64 (4096-cell)
+        // array anchors = 501,408 total cells > 500,000 while staying below 500,000 preflight steps!
+        for r in 0..100_000u32 {
+            sm0.cells.insert(
+                (r, 100),
+                crate::model::Cell {
+                    value: CellValue::Number(1.0),
+                    ..Default::default()
+                },
+            );
+        }
+        for idx in 0..98u32 {
             let r0 = idx * 64;
             sm0.cells.insert(
                 (r0, 0),
