@@ -748,8 +748,7 @@ fn hidden_merged_row_anchor_tab_preserves_visible_row() {
 
 #[test]
 fn pass2_range_limit_marks_recalc_incomplete() {
-    let mut wb = Workbook::default();
-    wb.sheets.push(Sheet::new("Sheet1"));
+    let mut wb = EditSession::new_blank(false).workbook().clone();
     let sh = &mut wb.sheets[0];
     sh.set_cell(
         0,
@@ -815,8 +814,7 @@ fn pass2_range_limit_marks_recalc_incomplete() {
 
 #[test]
 fn unparseable_array_with_empty_anchor_marks_recalc_incomplete() {
-    let mut wb = Workbook::default();
-    wb.sheets.push(Sheet::new("Sheet1"));
+    let mut wb = EditSession::new_blank(false).workbook().clone();
     let sh = &mut wb.sheets[0];
     sh.set_cell(
         0,
