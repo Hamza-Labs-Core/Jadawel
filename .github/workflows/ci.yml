@@ -77,7 +77,18 @@ jobs:
           cache-on-failure: true
 
       - name: Run debug test suite (overflow & assertion checks)
+        env:
+          JADAWEL_SNAPSHOT_DIR: ${{ runner.temp }}/editor
         run: cargo test --workspace --locked -j 4
+
+      - name: Upload editor snapshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: editor-snapshots
+          path: ${{ runner.temp }}/editor/*.png
+          if-no-files-found: ignore
+          retention-days: 7
 
   license-check:
     name: cargo-deny (licenses)

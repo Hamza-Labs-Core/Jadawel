@@ -2312,6 +2312,7 @@ dependencies = [
  "jadawel-render",
  "slint",
  "slint-build",
+ "tiny-skia",
  "tracing",
  "zip",
 ]

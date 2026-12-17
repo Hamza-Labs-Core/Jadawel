@@ -97,7 +97,7 @@ component Swatches inherits Rectangle {
     in property <int> selected;
     callback pick(int);
     height: 28px;
-    for shade[i] in [transparent, #080808, #2686eb, #3f8f52, #e37435, #e7f0fd, #e8f4e8]: Rectangle {
+    for shade[i] in [#00000000, #080808, #2686eb, #3f8f52, #e37435, #e7f0fd, #e8f4e8]: Rectangle {
         x: Maktab.rtl ? root.width - 28px - i * 30px : i * 30px;
         y: 0px; width: 28px; height: 28px;
         border-radius: 14px; border-width: 2px;
@@ -241,7 +241,7 @@ export component JadawelEditor inherits Window {
     function choose-format() {
         root.inspector-open = true;
         root.formats-open = !root.formats-open;
-        inspector.viewport-y = 0px;
+        inspector.content-y = 0px;
     }
     callback change-extension(string);
     changed dark-theme => { root.redraw(0,0); }
@@ -388,7 +388,7 @@ export component JadawelEditor inherits Window {
                 Rectangle { y: 50px; width: 100%; height: 1px; background: Maktab.line; }
                 if !root.structure: Flickable {
                     x: 10px; y: 61px; width: 204px; height: parent.height - 151px; clip: true;
-                    viewport-width: self.width; viewport-height: max(self.height, root.sheets.length * 36px);
+                    content-width: self.width; content-height: max(self.height, root.sheets.length * 36px);
                     for sheet[i] in root.sheets: Tool {
                         x: 0px; y: i * 36px; width: 204px; height: 34px; size: 12px;
                         label: sheet; list-item: true; active: i == root.active-sheet;
@@ -407,7 +407,7 @@ export component JadawelEditor inherits Window {
                 }
                 if root.structure: Flickable {
                     x: 10px; y: 61px; width: 204px; height: parent.height - 71px; clip: true;
-                    viewport-width: self.width; viewport-height: max(self.height, 270px);
+                    content-width: self.width; content-height: max(self.height, 270px);
                     for op[i] in [EditAction.insert-row,EditAction.delete-row,EditAction.insert-col,EditAction.delete-col,EditAction.merge,EditAction.unmerge,EditAction.clear]: Tool {
                         x: 0px; y: i * 38px; width: 204px; list-item: true; size: 12px;
                         label: root.ui-rtl ? ["إدراج صف","حذف صف","إدراج عمود","حذف عمود","دمج الخلايا","فك الدمج","مسح المحتوى"][i]
@@ -423,8 +423,8 @@ export component JadawelEditor inherits Window {
                 visible: root.inspector-open; clip: true;
                 Rectangle { x: root.ui-rtl ? 243px : 0px; width: 1px; height: 100%; background: Maktab.edge; }
                 inspector := Flickable {
-                    width: 100%; height: 100%; viewport-width: self.width;
-                    viewport-height: max(self.height,sections.height); clip: true;
+                    width: 100%; height: 100%; content-width: self.width;
+                    content-height: max(self.height,sections.height); clip: true;
                     sections := VerticalLayout {
                         x: 0px; y: 0px; width: 244px; height: 530px + (root.formats-open ? 210px : 0px);
                         VerticalLayout {
@@ -498,7 +498,7 @@ export component JadawelEditor inherits Window {
                 x: root.ui-rtl ? panel.width : rail.width;
                 y: 126px; width: parent.width - panel.width - rail.width; height: parent.height - 158px;
                 background: Maktab.stage; clip: true;
-                Image { source: root.grid-image; width: 100%; height: 100%; image-fit: fill; }
+                Image { source: root.grid-image; width: 100%; height: 100%; image-fit: ImageFit.fill; }
                 grid-keys := FocusScope {
                     width: 100%; height: 100%;
                     key-pressed(ev) => {

@@ -185,3 +185,55 @@ fn truncation_fails_closed() {
     assert!(!w.get_dirty());
     assert!(!w.invoke_action(A::Save, 0));
 }
+
+/// Check the actual rendered rail, grid bounds, and click dispatch in both
+/// directions. The optional snapshots also let reviewers inspect CI's output.
+#[test]
+fn desktop_shell_and_pointer_input() {
+    use i_slint_backend_testing::{TestingBackend, TestingBackendOptions};
+    use slint::{platform::PointerEventButton, LogicalPosition};
+    slint::platform::set_platform(Box::new(TestingBackend::new(TestingBackendOptions {
+        mock_time: true,
+        threading: false,
+        renderer_name: Some("software".into()),
+    })))
+    .unwrap();
+    let w = JadawelEditor::new().unwrap();
+    bind_editor(&w, EditSession::new_blank(true), None).unwrap();
+    w.window().set_size(LogicalSize::new(1360., 840.));
+    w.show().unwrap();
+    w.invoke_redraw(0., 0.);
+    assert_eq!(w.get_grid_width(), 844.);
+    assert_eq!(w.get_grid_height(), 682.);
+    let position = LogicalPosition::new(
+        w.get_grid_x() + w.get_grid_width() - 160.,
+        w.get_grid_y() + 60.,
+    );
+    let button = PointerEventButton::Left;
+    w.window()
+        .dispatch_event(WindowEvent::PointerPressed { position, button });
+    w.window()
+        .dispatch_event(WindowEvent::PointerReleased { position, button });
+    assert_eq!(w.get_address(), "B2");
+    input(&w, "جداول");
+    for (name, dark, rtl) in [
+        ("light", false, true),
+        ("dark", true, true),
+        ("english", false, false),
+    ] {
+        w.set_ui_rtl(rtl);
+        w.set_dark_theme(dark);
+        w.invoke_redraw(0., 0.);
+        let image = w.window().take_snapshot().unwrap();
+        let rail_x = if rtl { 1340 } else { 20 };
+        let p = image.as_slice()[400 * image.width() as usize + rail_x];
+        assert_eq!((p.r, p.g, p.b), (0, 0, 0));
+        if let Some(dir) = std::env::var_os("JADAWEL_SNAPSHOT_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut pixmap = tiny_skia::Pixmap::new(image.width(), image.height()).unwrap();
+            pixmap.data_mut().copy_from_slice(image.as_bytes());
+            pixmap.save_png(dir.join(format!("{name}.png"))).unwrap();
+        }
+    }
+}
