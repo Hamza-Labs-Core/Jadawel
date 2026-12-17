@@ -3,17 +3,134 @@ use std::path::PathBuf;
 use slint::ComponentHandle;
 use tracing::{error, info};
 
+use jadawel_core::edit::EditSession;
 use jadawel_core::layout::Viewport;
 use jadawel_core::logging::init_file_logging;
+use jadawel_core::write::{save_xlsx_atomic, write_delimited, CsvExportOptions};
 use jadawel_core::{parse_file, SecurityLimits};
 use jadawel_render::{RenderTheme, Renderer};
 use jadawel_slint::{demo_workbook, JadawelController, JadawelWindow};
+
+fn run_cli_new(args: &[String]) -> Result<(), String> {
+    let mut rtl = false;
+    let mut out: Option<PathBuf> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--rtl" => rtl = true,
+            "--ltr" => rtl = false,
+            _ if out.is_none() => out = Some(PathBuf::from(arg)),
+            _ => return Err("usage: jadawel new [--rtl|--ltr] <output.xlsx>".to_string()),
+        }
+    }
+    let out = out.ok_or_else(|| "usage: jadawel new [--rtl|--ltr] <output.xlsx>".to_string())?;
+    let session = EditSession::new_blank(rtl);
+    save_xlsx_atomic(session.workbook(), &out, None).map_err(|e| e.to_string())
+}
+
+fn run_cli_export(args: &[String]) -> Result<(), String> {
+    let mut format = "csv".to_string();
+    let mut sheet_idx: usize = 0;
+    let mut input: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--format" => {
+                i += 1;
+                format = args
+                    .get(i)
+                    .cloned()
+                    .ok_or_else(|| "missing value for --format (xlsx|csv|tsv)".to_string())?;
+            }
+            s if s.strip_prefix("--format=").is_some() => {
+                if let Some(v) = s.strip_prefix("--format=") {
+                    format = v.to_string();
+                }
+            }
+            "--sheet" => {
+                i += 1;
+                sheet_idx = args
+                    .get(i)
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .ok_or_else(|| "invalid --sheet index".to_string())?;
+            }
+            "-o" | "--output" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for -o/--output".to_string())?;
+                output = Some(PathBuf::from(v));
+            }
+            other if input.is_none() => input = Some(PathBuf::from(other)),
+            _ => {
+                return Err(
+                    "usage: jadawel export [--format=xlsx|csv|tsv] [--sheet N] <input> -o <out>"
+                        .to_string(),
+                )
+            }
+        }
+        i += 1;
+    }
+    let input = input.ok_or_else(|| {
+        "usage: jadawel export [--format=xlsx|csv|tsv] [--sheet N] <input> -o <out>".to_string()
+    })?;
+    let output = output.ok_or_else(|| "missing required -o <out> path".to_string())?;
+    let wb = parse_file(&input, &SecurityLimits::default()).map_err(|e| e.to_string())?;
+    match format.to_ascii_lowercase().as_str() {
+        "xlsx" => save_xlsx_atomic(&wb, &output, Some(&input)).map_err(|e| e.to_string()),
+        "csv" => {
+            let bytes = write_delimited(
+                &wb,
+                sheet_idx,
+                CsvExportOptions {
+                    delimiter: b',',
+                    utf8_bom: true,
+                    neutralize_formula_injection: true,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            std::fs::write(&output, bytes).map_err(|e| e.to_string())
+        }
+        "tsv" => {
+            let bytes = write_delimited(
+                &wb,
+                sheet_idx,
+                CsvExportOptions {
+                    delimiter: b'\t',
+                    utf8_bom: true,
+                    neutralize_formula_injection: true,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            std::fs::write(&output, bytes).map_err(|e| e.to_string())
+        }
+        _ => Err("unsupported --format value (expected xlsx, csv, or tsv)".to_string()),
+    }
+}
 
 fn main() {
     let log_dir = std::env::temp_dir().join("jadawel-logs");
     let _log_guard = init_file_logging(&log_dir, "jadawel.log").ok();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(cmd) = args.first().map(String::as_str) {
+        if cmd == "new" {
+            if let Err(e) = run_cli_new(&args[1..]) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        if cmd == "export" {
+            if let Err(e) = run_cli_export(&args[1..]) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+    }
     let mut input_path: Option<PathBuf> = None;
     let mut render_out: Option<PathBuf> = None;
     let mut sheet_idx: usize = 0;
@@ -114,5 +231,31 @@ fn main() {
     if let Err(e) = window.run() {
         error!(error = %e, "window event loop exited with error");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_new_and_export_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("jadawel-cli-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let xlsx = dir.join("arabic.xlsx");
+        let csv = dir.join("arabic.csv");
+        run_cli_new(&["--rtl".into(), xlsx.to_string_lossy().into_owned()]).unwrap();
+        run_cli_export(&[
+            "--format=csv".into(),
+            xlsx.to_string_lossy().into_owned(),
+            "-o".into(),
+            csv.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        let csv_bytes = std::fs::read(&csv).unwrap();
+        assert!(csv_bytes.starts_with(&[0xEF, 0xBB, 0xBF]));
+        let _ = std::fs::remove_file(&xlsx);
+        let _ = std::fs::remove_file(&csv);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

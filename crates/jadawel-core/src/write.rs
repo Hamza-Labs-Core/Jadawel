@@ -2,7 +2,9 @@
 //! Deterministic OOXML `.xlsx` serializer and RFC 4180 `.csv`/`.tsv` exporter.
 
 use std::collections::HashMap;
+use std::fs;
 use std::io::{Cursor, Write};
+use std::path::Path;
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
 use crate::error::{JadawelError, Result};
@@ -627,6 +629,49 @@ pub fn write_delimited(
     Ok(out)
 }
 
+/// Atomically save a [`Workbook`] as `.xlsx` to `target`, refusing to silently clobber
+/// `protected_input` when provided.
+pub fn save_xlsx_atomic(
+    wb: &Workbook,
+    target: &Path,
+    protected_input: Option<&Path>,
+) -> Result<()> {
+    if protected_input.is_some_and(|src| paths_alias(src, target)) {
+        return Err(JadawelError::SecurityLimit(
+            "refusing to overwrite protected input workbook".to_string(),
+        ));
+    }
+    let bytes = write_xlsx(wb)?;
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let stem = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("workbook.xlsx");
+    let pid = std::process::id();
+    let mut temp = parent.join(format!(".{stem}.tmp.{pid}"));
+    let mut attempt = 0u32;
+    while temp.exists() && attempt < 64 {
+        attempt += 1;
+        temp = parent.join(format!(".{stem}.tmp.{pid}.{attempt}"));
+    }
+    fs::write(&temp, &bytes)?;
+    if let Err(err) = fs::rename(&temp, target) {
+        let _ = fs::remove_file(&temp);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+fn paths_alias(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -703,5 +748,24 @@ mod tests {
         let csv_str = std::str::from_utf8(&csv_bytes[3..]).unwrap();
         assert!(csv_str.contains("الميزانية") || csv_str.contains("البند & <ملاحظات>"));
         assert!(csv_str.contains("2000"));
+
+        // Atomic save protects source input from silent clobber and round-trips cleanly.
+        let dir = std::env::temp_dir().join(format!("jadawel-save-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let src = dir.join("orig.xlsx");
+        let dst = dir.join("copy.xlsx");
+        save_xlsx_atomic(s.workbook(), &src, None).unwrap();
+        assert!(save_xlsx_atomic(s.workbook(), &src, Some(&src)).is_err());
+        save_xlsx_atomic(s.workbook(), &dst, Some(&src)).unwrap();
+        let disk_wb = parse_bytes(
+            &fs::read(&dst).unwrap(),
+            Some("copy.xlsx"),
+            &SecurityLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(disk_wb.sheets[0].name, "الميزانية");
+        let _ = fs::remove_file(&src);
+        let _ = fs::remove_file(&dst);
+        let _ = fs::remove_dir(&dir);
     }
 }
