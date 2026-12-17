@@ -1913,9 +1913,52 @@ mod tests {
         );
         ch_wb.sheets.push(csh);
         let mut ch_sess = EditSession::from_workbook(ch_wb);
-        ch_sess.set_cell_input(0, 1, 0, "9").unwrap();
+        let ch_rep = ch_sess.set_cell_input(0, 1, 0, "9").unwrap();
+        assert!(!ch_rep.timed_out, "2-array chain must converge cleanly");
         assert_eq!(ch_sess.workbook().sheets[0].get_cell(1, 2).unwrap().value, CellValue::Number(18.0));
         assert_eq!(ch_sess.workbook().sheets[0].get_cell(1, 1).unwrap().value, CellValue::Number(180.0));
         assert_eq!(ch_sess.workbook().sheets[0].get_cell(1, 3).unwrap().value, CellValue::Number(181.0));
+
+        // 6. Deep alternating array-ordinary chain exceeding the pass bound reports timed_out = true
+        //    explicitly instead of silently returning incomplete convergence as success.
+        let mut deep_wb = Workbook::new("deep_arr", crate::model::SourceFormat::Xlsx);
+        let mut dsh = crate::model::Sheet::new("S1");
+        dsh.set_cell(0, 0, crate::model::Cell { value: CellValue::Number(1.0), ..Default::default() });
+        dsh.set_cell(1, 0, crate::model::Cell { value: CellValue::Number(1.0), ..Default::default() });
+        // 35 alternating stages: even col = 2-cell array reading previous odd col, odd col = ordinary cell reading prev follower.
+        for stage in 0..35u32 {
+            let arr_col = stage * 2 + 1;
+            let ord_col = stage * 2 + 2;
+            let src_col = if stage == 0 { 0 } else { stage * 2 };
+            let src_letters = col_index_to_letters(src_col);
+            dsh.set_cell(
+                0,
+                arr_col,
+                crate::model::Cell {
+                    value: CellValue::Number(0.0),
+                    formula: Some(std::sync::Arc::from(format!("{src_letters}1:{src_letters}2+1"))),
+                    array_range: Some(crate::model::MergedRange::clamped(0, arr_col, 1, arr_col)),
+                    ..Default::default()
+                },
+            );
+            dsh.set_cell(1, arr_col, crate::model::Cell { value: CellValue::Number(0.0), ..Default::default() });
+            let arr_letters = col_index_to_letters(arr_col);
+            dsh.set_cell(
+                1,
+                ord_col,
+                crate::model::Cell {
+                    value: CellValue::Number(0.0),
+                    formula: Some(std::sync::Arc::from(format!("{arr_letters}2+1"))),
+                    ..Default::default()
+                },
+            );
+        }
+        deep_wb.sheets.push(dsh);
+        let mut deep_sess = EditSession::from_workbook(deep_wb);
+        let deep_rep = deep_sess.set_cell_input(0, 1, 0, "2").unwrap();
+        assert!(
+            deep_rep.timed_out,
+            "35-stage alternating array-ordinary chain exceeding pass bound must report timed_out = true"
+        );
     }
 }
