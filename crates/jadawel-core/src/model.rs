@@ -1136,9 +1136,10 @@ impl Workbook {
     }
 
     pub fn sheet_index_by_name(&self, name: &str) -> Option<usize> {
+        let target = name.to_lowercase();
         self.sheets
             .iter()
-            .position(|s| s.name.eq_ignore_ascii_case(name))
+            .position(|s| s.name.to_lowercase() == target)
     }
 }
 

@@ -1,0 +1,2135 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Reversible spreadsheet editing session (`EditSession`), live formula recalculation,
+//! structural row/column shifting with A1 reference rewriting, and bounded undo/redo.
+
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::sync::Arc;
+use std::time::Instant;
+
+use crate::error::{JadawelError, Result};
+use crate::formula::{recalculate_workbook, EvalLimits, RecalcReport};
+use crate::model::{
+    Cell, CellError, CellStyle, CellValue, Color, ColumnSpec, FreezePanes,
+    HorizontalAlign, MergedRange, RowSpec, Sheet, SourceFormat, VerticalAlign, Workbook,
+    MAX_CELL_TEXT_CHARS, MAX_EXCEL_COLS, MAX_EXCEL_ROWS, MIN_CELL_SIZE_PX,
+};
+use crate::parser::parse_bytes;
+use crate::security::SecurityLimits;
+
+/// Maximum undo/redo snapshots retained per session.
+pub const MAX_UNDO_STEPS: usize = 128;
+/// Maximum cumulative memory retained across undo + redo history (16 MiB).
+pub const MAX_HISTORY_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum cumulative populated cells across an edited workbook (matches loader 500k cap).
+pub const MAX_EDIT_WORKBOOK_CELLS: usize = 500_000;
+/// Maximum sheets permitted in an edited workbook.
+pub const MAX_SHEETS: usize = 256;
+/// Maximum cells modified in a single range operation.
+pub const MAX_RANGE_EDIT_CELLS: usize = 250_000;
+
+/// Partial style update applied to a cell or range via [`EditSession::set_range_style`].
+#[derive(Debug, Clone, Default)]
+pub struct StylePatch {
+    pub bold: Option<bool>,
+    pub italic: Option<bool>,
+    pub underline: Option<bool>,
+    pub strikethrough: Option<bool>,
+    pub font_family: Option<Arc<str>>,
+    pub font_size_pt: Option<f32>,
+    pub text_color: Option<Option<Color>>,
+    pub fill_color: Option<Option<Color>>,
+    pub horizontal_align: Option<HorizontalAlign>,
+    pub vertical_align: Option<VerticalAlign>,
+    pub wrap_text: Option<bool>,
+    pub reading_order: Option<u8>,
+    pub num_fmt_id: Option<u32>,
+    pub num_fmt_code: Option<Option<Arc<str>>>,
+}
+
+impl StylePatch {
+    pub fn apply_to(&self, style: &mut CellStyle) {
+        if let Some(b) = self.bold {
+            style.font.bold = b;
+        }
+        if let Some(i) = self.italic {
+            style.font.italic = i;
+        }
+        if let Some(u) = self.underline {
+            style.font.underline = u;
+        }
+        if let Some(s) = self.strikethrough {
+            style.font.strikethrough = s;
+        }
+        if let Some(ref fam) = self.font_family {
+            style.font.family = Arc::clone(fam);
+        }
+        if let Some(sz) = self.font_size_pt {
+            if sz.is_finite() {
+                style.font.size_pt = sz.clamp(4.0, 144.0);
+            }
+        }
+        if let Some(c) = self.text_color {
+            style.font.color = c;
+        }
+        if let Some(bg) = self.fill_color {
+            style.fill.background = bg;
+        }
+        if let Some(h) = self.horizontal_align {
+            style.alignment.horizontal = h;
+        }
+        if let Some(v) = self.vertical_align {
+            style.alignment.vertical = v;
+        }
+        if let Some(w) = self.wrap_text {
+            style.alignment.wrap_text = w;
+        }
+        if let Some(ro) = self.reading_order {
+            style.alignment.reading_order = ro.min(2);
+        }
+        if let Some(id) = self.num_fmt_id {
+            style.num_fmt_id = id;
+        }
+        if let Some(ref code) = self.num_fmt_code {
+            style.num_fmt_code = code.clone();
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct UndoEntry {
+    wb: Workbook,
+    revision: u64,
+    approx_bytes: usize,
+}
+
+/// Interactive spreadsheet editing session wrapping a [`Workbook`] with live recalculation
+/// and bounded undo/redo history.
+#[derive(Debug)]
+pub struct EditSession {
+    wb: Workbook,
+    eval_limits: EvalLimits,
+    revision: u64,
+    next_revision: u64,
+    saved_revision: u64,
+    undo_stack: VecDeque<UndoEntry>,
+    redo_stack: VecDeque<UndoEntry>,
+    history_bytes: usize,
+}
+
+impl EditSession {
+    /// Create a fresh blank workbook with one sheet (`"ورقة 1"` for RTL, `"Sheet1"` for LTR).
+    pub fn new_blank(rtl: bool) -> Self {
+        let mut wb = Workbook::new(
+            if rtl { "مصنف جديد" } else { "Untitled" },
+            SourceFormat::Xlsx,
+        );
+        let mut sheet = Sheet::new(if rtl { "ورقة 1" } else { "Sheet1" });
+        sheet.right_to_left = rtl;
+        wb.sheets.push(sheet);
+        Self::from_workbook(wb)
+    }
+
+    /// Parse spreadsheet bytes into an editable session.
+    pub fn open(bytes: &[u8], filename: Option<&str>, limits: &SecurityLimits) -> Result<Self> {
+        let wb = parse_bytes(bytes, filename, limits)?;
+        Ok(Self::from_workbook(wb))
+    }
+
+    /// Wrap an already-loaded [`Workbook`] in an editing session.
+    pub fn from_workbook(wb: Workbook) -> Self {
+        Self {
+            wb,
+            eval_limits: EvalLimits::default(),
+            revision: 0,
+            next_revision: 1,
+            saved_revision: 0,
+            undo_stack: VecDeque::new(),
+            redo_stack: VecDeque::new(),
+            history_bytes: 0,
+        }
+    }
+
+    /// Configure formula recalculation budgets for this session.
+    pub fn set_eval_limits(&mut self, limits: EvalLimits) {
+        self.eval_limits = limits;
+    }
+
+    /// Fail closed if the workbook or any sheet was truncated during bounded loading or exceeds
+    /// the session cell budget.
+    pub fn ensure_editable(&self) -> Result<()> {
+        if !self.wb.truncation_warnings.is_empty() || self.wb.sheets.iter().any(|s| s.truncated) {
+            return Err(JadawelError::SecurityLimit(
+                "cannot edit a truncated workbook (saving would lose omitted data)".to_string(),
+            ));
+        }
+        if self.total_cells() > MAX_EDIT_WORKBOOK_CELLS {
+            return Err(JadawelError::SecurityLimit(
+                "workbook exceeds session cell budget".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn workbook(&self) -> &Workbook {
+        &self.wb
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.revision != self.saved_revision
+    }
+
+    pub fn mark_saved(&mut self) {
+        self.saved_revision = self.revision;
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    /// Undo the most recent editing mutation.
+    pub fn undo(&mut self) -> bool {
+        let Some(prev) = self.undo_stack.pop_back() else {
+            return false;
+        };
+        self.history_bytes = self.history_bytes.saturating_sub(prev.approx_bytes);
+        let cur_bytes = approx_workbook_bytes(&self.wb);
+        if cur_bytes <= MAX_HISTORY_BYTES {
+            self.history_bytes = self.history_bytes.saturating_add(cur_bytes);
+            self.redo_stack.push_back(UndoEntry {
+                wb: self.wb.clone(),
+                revision: self.revision,
+                approx_bytes: cur_bytes,
+            });
+        } else {
+            for ev in self.redo_stack.drain(..) {
+                self.history_bytes = self.history_bytes.saturating_sub(ev.approx_bytes);
+            }
+        }
+        self.wb = prev.wb;
+        self.revision = prev.revision;
+        self.trim_history();
+        true
+    }
+
+    /// Redo the most recently undone editing mutation.
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo_stack.pop_back() else {
+            return false;
+        };
+        self.history_bytes = self.history_bytes.saturating_sub(next.approx_bytes);
+        let cur_bytes = approx_workbook_bytes(&self.wb);
+        if cur_bytes <= MAX_HISTORY_BYTES {
+            self.history_bytes = self.history_bytes.saturating_add(cur_bytes);
+            self.undo_stack.push_back(UndoEntry {
+                wb: self.wb.clone(),
+                revision: self.revision,
+                approx_bytes: cur_bytes,
+            });
+        } else {
+            for ev in self.undo_stack.drain(..) {
+                self.history_bytes = self.history_bytes.saturating_sub(ev.approx_bytes);
+            }
+        }
+        self.wb = next.wb;
+        self.revision = next.revision;
+        self.trim_history();
+        true
+    }
+
+    fn alloc_revision(&mut self) -> u64 {
+        let rev = self.next_revision;
+        self.next_revision = self.next_revision.saturating_add(1);
+        rev
+    }
+
+    fn trim_history(&mut self) {
+        while self.undo_stack.len() > MAX_UNDO_STEPS {
+            if let Some(ev) = self.undo_stack.pop_front() {
+                self.history_bytes = self.history_bytes.saturating_sub(ev.approx_bytes);
+            }
+        }
+        while self.redo_stack.len() > MAX_UNDO_STEPS {
+            if let Some(ev) = self.redo_stack.pop_front() {
+                self.history_bytes = self.history_bytes.saturating_sub(ev.approx_bytes);
+            }
+        }
+        while self.history_bytes > MAX_HISTORY_BYTES {
+            if let Some(ev) = self.redo_stack.pop_front() {
+                self.history_bytes = self.history_bytes.saturating_sub(ev.approx_bytes);
+            } else if let Some(ev) = self.undo_stack.pop_front() {
+                self.history_bytes = self.history_bytes.saturating_sub(ev.approx_bytes);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn push_undo_checkpoint(&mut self) {
+        for ev in self.redo_stack.drain(..) {
+            self.history_bytes = self.history_bytes.saturating_sub(ev.approx_bytes);
+        }
+        let cur_bytes = approx_workbook_bytes(&self.wb);
+        if cur_bytes <= MAX_HISTORY_BYTES {
+            self.history_bytes = self.history_bytes.saturating_add(cur_bytes);
+            self.undo_stack.push_back(UndoEntry {
+                wb: self.wb.clone(),
+                revision: self.revision,
+                approx_bytes: cur_bytes,
+            });
+            self.trim_history();
+        } else {
+            // Establish a hard history barrier so undo never jumps across skipped edits.
+            self.undo_stack.clear();
+            self.history_bytes = 0;
+        }
+        self.revision = self.alloc_revision();
+    }
+
+    /// Execute a mutating edit + formula recalculation atomically so any recalculation error
+    /// (such as array-follower cell-budget exhaustion) leaves the workbook, revision, and
+    /// undo/redo history completely unchanged.
+    fn run_recalc_transaction<F>(
+        &mut self,
+        proj: ArrayBudgetProjection,
+        mutate: F,
+    ) -> Result<RecalcReport>
+    where
+        F: FnOnce(&mut Workbook),
+    {
+        let cur_bytes = approx_workbook_bytes(&self.wb);
+        if cur_bytes <= MAX_HISTORY_BYTES {
+            let prev_wb = self.wb.clone();
+            mutate(&mut self.wb);
+            match recalculate_workbook(&mut self.wb, &self.eval_limits) {
+                Ok(report) if self.total_cells() <= MAX_EDIT_WORKBOOK_CELLS => {
+                    for ev in self.redo_stack.drain(..) {
+                        self.history_bytes = self.history_bytes.saturating_sub(ev.approx_bytes);
+                    }
+                    self.history_bytes = self.history_bytes.saturating_add(cur_bytes);
+                    self.undo_stack.push_back(UndoEntry {
+                        wb: prev_wb,
+                        revision: self.revision,
+                        approx_bytes: cur_bytes,
+                    });
+                    self.trim_history();
+                    self.revision = self.alloc_revision();
+                    Ok(report)
+                }
+                Ok(_) => {
+                    self.wb = prev_wb;
+                    Err(JadawelError::SecurityLimit(
+                        "recalculation exceeded session cell budget".to_string(),
+                    ))
+                }
+                Err(e) => {
+                    self.wb = prev_wb;
+                    Err(e)
+                }
+            }
+        } else {
+            // Workbook exceeds the 16 MiB history threshold: validate the exact post-mutation
+            // array cell budget BEFORE mutating `self.wb` or history so rejection is atomic
+            // without allocating an out-of-budget workbook clone.
+            preflight_projected_array_budget(&self.wb, &self.eval_limits, proj)?;
+            mutate(&mut self.wb);
+            let report = recalculate_workbook(&mut self.wb, &self.eval_limits)?;
+            self.redo_stack.clear();
+            self.undo_stack.clear();
+            self.history_bytes = 0;
+            self.revision = self.alloc_revision();
+            Ok(report)
+        }
+    }
+
+    fn total_cells(&self) -> usize {
+        self.wb
+            .sheets
+            .iter()
+            .map(|s| s.cells.len())
+            .fold(0usize, usize::saturating_add)
+    }
+
+    fn check_coords(&self, sheet_idx: usize, row: u32, col: u32) -> Result<()> {
+        if sheet_idx >= self.wb.sheets.len() {
+            return Err(JadawelError::MalformedContent(
+                "sheet index out of bounds".to_string(),
+            ));
+        }
+        if row >= MAX_EXCEL_ROWS || col >= MAX_EXCEL_COLS {
+            return Err(JadawelError::MalformedContent(
+                "cell coordinates exceed Excel grid bounds".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Parse raw user input (`""`, `"=SUM(A1:A5)"`, `"42.5"`, `"TRUE"`, `"#N/A"`, or text),
+    /// update cell `(row, col)` on `sheet_idx`, and immediately recalculate dependent formulas.
+    pub fn set_cell_input(
+        &mut self,
+        sheet_idx: usize,
+        row: u32,
+        col: u32,
+        raw: &str,
+    ) -> Result<RecalcReport> {
+        self.ensure_editable()?;
+        self.check_coords(sheet_idx, row, col)?;
+        if raw.chars().count() > MAX_CELL_TEXT_CHARS {
+            return Err(JadawelError::SecurityLimit(
+                "cell text exceeds maximum character limit".to_string(),
+            ));
+        }
+        let already_exists = self.wb.sheets[sheet_idx].get_cell(row, col).is_some();
+        if !raw.is_empty() && !already_exists && self.total_cells() >= MAX_EDIT_WORKBOOK_CELLS {
+            return Err(JadawelError::SecurityLimit(
+                "workbook cell budget exceeded".to_string(),
+            ));
+        }
+        let existing_style = self.wb.sheets[sheet_idx]
+            .get_cell(row, col)
+            .map(|c| c.style_id)
+            .unwrap_or(0);
+        let removes_cell = raw.is_empty() && already_exists && existing_style == 0;
+        let adds_cell = !raw.is_empty() && !already_exists;
+
+        self.run_recalc_transaction(
+            ArrayBudgetProjection::SetCell {
+                sheet: sheet_idx,
+                row,
+                col,
+                removes_cell,
+                adds_cell,
+            },
+            |wb| {
+                if raw.is_empty() {
+                    if existing_style == 0 {
+                        wb.sheets[sheet_idx].cells.remove(&(row, col));
+                        recompute_sheet_extents(&mut wb.sheets[sheet_idx]);
+                    } else {
+                        wb.sheets[sheet_idx].set_cell(
+                            row,
+                            col,
+                            Cell {
+                                style_id: existing_style,
+                                ..Cell::default()
+                            },
+                        );
+                    }
+                } else if let Some(expr) = raw.strip_prefix('=') {
+                    let trimmed = expr.trim();
+                    if trimmed.is_empty() {
+                        wb.sheets[sheet_idx].set_cell(
+                            row,
+                            col,
+                            Cell {
+                                value: CellValue::text(raw),
+                                style_id: existing_style,
+                                ..Cell::default()
+                            },
+                        );
+                    } else {
+                        wb.sheets[sheet_idx].set_cell(
+                            row,
+                            col,
+                            Cell {
+                                value: CellValue::Empty,
+                                formula: Some(Arc::from(trimmed)),
+                                style_id: existing_style,
+                                ..Cell::default()
+                            },
+                        );
+                    }
+                } else {
+                    let val = parse_literal_input(raw);
+                    wb.sheets[sheet_idx].set_cell(
+                        row,
+                        col,
+                        Cell {
+                            value: val,
+                            formula: None,
+                            style_id: existing_style,
+                            ..Cell::default()
+                        },
+                    );
+                }
+            },
+        )
+    }
+
+    /// Clear values and formulas across an inclusive rectangular range while preserving cell styles.
+    pub fn clear_range(
+        &mut self,
+        sheet_idx: usize,
+        r1: u32,
+        c1: u32,
+        r2: u32,
+        c2: u32,
+    ) -> Result<RecalcReport> {
+        self.ensure_editable()?;
+        self.check_coords(sheet_idx, r1, c1)?;
+        self.check_coords(sheet_idx, r2, c2)?;
+        let (r_lo, r_hi) = (r1.min(r2), r1.max(r2));
+        let (c_lo, c_hi) = (c1.min(c2), c1.max(c2));
+
+        self.run_recalc_transaction(
+            ArrayBudgetProjection::ClearRange {
+                sheet: sheet_idx,
+                r_lo,
+                r_hi,
+                c_lo,
+                c_hi,
+            },
+            |wb| {
+                let sheet = &mut wb.sheets[sheet_idx];
+                let keys: Vec<(u32, u32)> = sheet
+                    .cells
+                    .range((r_lo, c_lo)..=(r_hi, c_hi))
+                    .filter_map(|(&(r, c), _)| {
+                        (r >= r_lo && r <= r_hi && c >= c_lo && c <= c_hi).then_some((r, c))
+                    })
+                    .collect();
+                for key in keys {
+                    if let Some(cell) = sheet.cells.get_mut(&key) {
+                        if cell.style_id == 0 {
+                            sheet.cells.remove(&key);
+                        } else {
+                            cell.value = CellValue::Empty;
+                            cell.formula = None;
+                            cell.array_range = None;
+                        }
+                    }
+                }
+                recompute_sheet_extents(sheet);
+            },
+        )
+    }
+
+    /// Apply a [`StylePatch`] to every cell in an inclusive rectangular range (deduplicating styles).
+    pub fn set_range_style(
+        &mut self,
+        sheet_idx: usize,
+        r1: u32,
+        c1: u32,
+        r2: u32,
+        c2: u32,
+        patch: &StylePatch,
+    ) -> Result<()> {
+        self.ensure_editable()?;
+        self.check_coords(sheet_idx, r1, c1)?;
+        self.check_coords(sheet_idx, r2, c2)?;
+        let (r_lo, r_hi) = (r1.min(r2), r1.max(r2));
+        let (c_lo, c_hi) = (c1.min(c2), c1.max(c2));
+        let area = u64::from(r_hi - r_lo + 1).saturating_mul(u64::from(c_hi - c_lo + 1));
+        if area > MAX_RANGE_EDIT_CELLS as u64 {
+            return Err(JadawelError::SecurityLimit(
+                "styled range exceeds maximum cell count".to_string(),
+            ));
+        }
+        let existing_in_range = self.wb.sheets[sheet_idx]
+            .cells
+            .range((r_lo, c_lo)..=(r_hi, c_hi))
+            .filter(|(&(r, c), _)| r >= r_lo && r <= r_hi && c >= c_lo && c <= c_hi)
+            .count();
+        let new_cells = (area as usize).saturating_sub(existing_in_range);
+        if self.total_cells().saturating_add(new_cells) > MAX_EDIT_WORKBOOK_CELLS {
+            return Err(JadawelError::SecurityLimit(
+                "workbook cell budget exceeded".to_string(),
+            ));
+        }
+
+        self.push_undo_checkpoint();
+        let mut style_cache: BTreeMap<usize, usize> = BTreeMap::new();
+        for r in r_lo..=r_hi {
+            for c in c_lo..=c_hi {
+                let old_id = self.wb.sheets[sheet_idx]
+                    .get_cell(r, c)
+                    .map(|cell| cell.style_id)
+                    .unwrap_or(0);
+                let new_id = if let Some(&cached) = style_cache.get(&old_id) {
+                    cached
+                } else {
+                    let mut next = self.wb.style(old_id).clone();
+                    patch.apply_to(&mut next);
+                    let id = self.intern_style(next);
+                    style_cache.insert(old_id, id);
+                    id
+                };
+                if let Some(cell) = self.wb.sheets[sheet_idx].get_cell_mut(r, c) {
+                    cell.style_id = new_id;
+                } else {
+                    self.wb.sheets[sheet_idx].set_cell(
+                        r,
+                        c,
+                        Cell {
+                            style_id: new_id,
+                            ..Cell::default()
+                        },
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn intern_style(&mut self, style: CellStyle) -> usize {
+        if let Some(pos) = self.wb.styles.iter().position(|s| s == &style) {
+            pos
+        } else {
+            self.wb.add_style(style)
+        }
+    }
+
+    /// Insert `count` empty rows at `at_row`, shifting cells, row specs, merges, and A1 formula refs.
+    pub fn insert_rows(
+        &mut self,
+        sheet_idx: usize,
+        at_row: u32,
+        count: u32,
+    ) -> Result<RecalcReport> {
+        self.ensure_editable()?;
+        self.check_coords(sheet_idx, at_row, 0)?;
+        if count == 0 {
+            return recalculate_workbook(&mut self.wb, &self.eval_limits);
+        }
+        let max_row_used = sheet_max_row_extent(&self.wb.sheets[sheet_idx]);
+        if max_row_used.saturating_add(count) >= MAX_EXCEL_ROWS {
+            return Err(JadawelError::SecurityLimit(
+                "inserting rows would exceed Excel row limit".to_string(),
+            ));
+        }
+        self.run_recalc_transaction(
+            ArrayBudgetProjection::InsertRows {
+                sheet: sheet_idx,
+                at: at_row,
+                count,
+            },
+            |wb| {
+                let target_sheet_name = wb.sheets[sheet_idx].name.clone();
+                {
+                    let sheet = &mut wb.sheets[sheet_idx];
+                    let old_cells = std::mem::take(&mut sheet.cells);
+                    let mut new_max_row = 0u32;
+                    for ((r, c), mut cell) in old_cells {
+                    let nr = if r >= at_row { r + count } else { r };
+                    if let Some(ref mut ar) = cell.array_range {
+                        if ar.start_row >= at_row {
+                            ar.start_row += count;
+                        }
+                        if ar.end_row >= at_row {
+                            ar.end_row += count;
+                        }
+                    }
+                    new_max_row = new_max_row.max(nr);
+                    sheet.cells.insert((nr, c), cell);
+                }
+                sheet.max_row = new_max_row;
+
+                let old_rows = std::mem::take(&mut sheet.rows);
+                for (r, spec) in old_rows {
+                    let nr = if r >= at_row { r + count } else { r };
+                    sheet.rows.insert(nr, spec);
+                }
+                for m in &mut sheet.merged_cells {
+                    if m.start_row >= at_row {
+                        m.start_row += count;
+                    }
+                    if m.end_row >= at_row {
+                        m.end_row += count;
+                    }
+                }
+            }
+            rewrite_all_sheet_formulas(
+                wb,
+                &target_sheet_name,
+                at_row,
+                count as i64,
+                true,
+            );
+        })
+    }
+
+    /// Delete `count` rows starting at `at_row`, shifting cells and rewriting deleted refs to `#REF!`.
+    pub fn delete_rows(
+        &mut self,
+        sheet_idx: usize,
+        at_row: u32,
+        count: u32,
+    ) -> Result<RecalcReport> {
+        self.ensure_editable()?;
+        self.check_coords(sheet_idx, at_row, 0)?;
+        if count == 0 {
+            return recalculate_workbook(&mut self.wb, &self.eval_limits);
+        }
+        let del_end = at_row.saturating_add(count);
+        self.run_recalc_transaction(
+            ArrayBudgetProjection::DeleteRows {
+                sheet: sheet_idx,
+                at: at_row,
+                del_end,
+                count,
+            },
+            |wb| {
+                let target_sheet_name = wb.sheets[sheet_idx].name.clone();
+                {
+                    let sheet = &mut wb.sheets[sheet_idx];
+                    let old_cells = std::mem::take(&mut sheet.cells);
+                    for ((r, c), mut cell) in old_cells {
+                        if r >= at_row && r < del_end {
+                            continue;
+                        }
+                        let nr = if r >= del_end { r - count } else { r };
+                        if let Some(ar) = cell.array_range {
+                            cell.array_range =
+                                shift_merged_range_delete(ar, at_row, del_end, count, true);
+                        }
+                        sheet.cells.insert((nr, c), cell);
+                    }
+                    recompute_sheet_extents(sheet);
+
+                    let old_rows = std::mem::take(&mut sheet.rows);
+                    for (r, spec) in old_rows {
+                        if r >= at_row && r < del_end {
+                            continue;
+                        }
+                        let nr = if r >= del_end { r - count } else { r };
+                        sheet.rows.insert(nr, spec);
+                    }
+                    sheet.merged_cells.retain_mut(|m| {
+                        if m.end_row < at_row {
+                            true
+                        } else if m.start_row >= del_end {
+                            m.start_row -= count;
+                            m.end_row -= count;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                }
+                rewrite_all_sheet_formulas(
+                    wb,
+                    &target_sheet_name,
+                    at_row,
+                    -(count as i64),
+                    true,
+                );
+            },
+        )
+    }
+
+    /// Insert `count` empty columns at `at_col`, shifting cells, col specs, merges, and formula refs.
+    pub fn insert_cols(
+        &mut self,
+        sheet_idx: usize,
+        at_col: u32,
+        count: u32,
+    ) -> Result<RecalcReport> {
+        self.ensure_editable()?;
+        self.check_coords(sheet_idx, 0, at_col)?;
+        if count == 0 {
+            return recalculate_workbook(&mut self.wb, &self.eval_limits);
+        }
+        let max_col_used = sheet_max_col_extent(&self.wb.sheets[sheet_idx]);
+        if max_col_used.saturating_add(count) >= MAX_EXCEL_COLS {
+            return Err(JadawelError::SecurityLimit(
+                "inserting columns would exceed Excel column limit".to_string(),
+            ));
+        }
+        self.run_recalc_transaction(
+            ArrayBudgetProjection::InsertCols {
+                sheet: sheet_idx,
+                at: at_col,
+                count,
+            },
+            |wb| {
+                let target_sheet_name = wb.sheets[sheet_idx].name.clone();
+                {
+                    let sheet = &mut wb.sheets[sheet_idx];
+                    let old_cells = std::mem::take(&mut sheet.cells);
+                    let mut new_max_col = 0u32;
+                    for ((r, c), mut cell) in old_cells {
+                    let nc = if c >= at_col { c + count } else { c };
+                    if let Some(ref mut ar) = cell.array_range {
+                        if ar.start_col >= at_col {
+                            ar.start_col += count;
+                        }
+                        if ar.end_col >= at_col {
+                            ar.end_col += count;
+                        }
+                    }
+                    new_max_col = new_max_col.max(nc);
+                    sheet.cells.insert((r, nc), cell);
+                }
+                sheet.max_col = new_max_col;
+
+                let old_cols = std::mem::take(&mut sheet.columns);
+                for (c, spec) in old_cols {
+                    let nc = if c >= at_col { c + count } else { c };
+                    sheet.columns.insert(nc, spec);
+                }
+                for m in &mut sheet.merged_cells {
+                    if m.start_col >= at_col {
+                        m.start_col += count;
+                    }
+                    if m.end_col >= at_col {
+                        m.end_col += count;
+                    }
+                }
+            }
+            rewrite_all_sheet_formulas(
+                wb,
+                &target_sheet_name,
+                at_col,
+                count as i64,
+                false,
+            );
+        })
+    }
+
+    /// Delete `count` columns starting at `at_col`, shifting cells and rewriting deleted refs to `#REF!`.
+    pub fn delete_cols(
+        &mut self,
+        sheet_idx: usize,
+        at_col: u32,
+        count: u32,
+    ) -> Result<RecalcReport> {
+        self.ensure_editable()?;
+        self.check_coords(sheet_idx, 0, at_col)?;
+        if count == 0 {
+            return recalculate_workbook(&mut self.wb, &self.eval_limits);
+        }
+        let del_end = at_col.saturating_add(count);
+        self.run_recalc_transaction(
+            ArrayBudgetProjection::DeleteCols {
+                sheet: sheet_idx,
+                at: at_col,
+                del_end,
+                count,
+            },
+            |wb| {
+                let target_sheet_name = wb.sheets[sheet_idx].name.clone();
+                {
+                    let sheet = &mut wb.sheets[sheet_idx];
+                    let old_cells = std::mem::take(&mut sheet.cells);
+                    for ((r, c), mut cell) in old_cells {
+                        if c >= at_col && c < del_end {
+                            continue;
+                        }
+                        let nc = if c >= del_end { c - count } else { c };
+                        if let Some(ar) = cell.array_range {
+                            cell.array_range =
+                                shift_merged_range_delete(ar, at_col, del_end, count, false);
+                        }
+                        sheet.cells.insert((r, nc), cell);
+                    }
+                    recompute_sheet_extents(sheet);
+
+                    let old_cols = std::mem::take(&mut sheet.columns);
+                    for (c, spec) in old_cols {
+                        if c >= at_col && c < del_end {
+                            continue;
+                        }
+                        let nc = if c >= del_end { c - count } else { c };
+                        sheet.columns.insert(nc, spec);
+                    }
+                    sheet.merged_cells.retain_mut(|m| {
+                        if m.end_col < at_col {
+                            true
+                        } else if m.start_col >= del_end {
+                            m.start_col -= count;
+                            m.end_col -= count;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                }
+                rewrite_all_sheet_formulas(
+                    wb,
+                    &target_sheet_name,
+                    at_col,
+                    -(count as i64),
+                    false,
+                );
+            },
+        )
+    }
+
+    /// Set row height in logical pixels (`<= 0.0` hides the row; positive values clamp to `MIN_CELL_SIZE_PX`).
+    pub fn set_row_height(&mut self, sheet_idx: usize, row: u32, height_px: f32) -> Result<()> {
+        self.ensure_editable()?;
+        self.check_coords(sheet_idx, row, 0)?;
+        if !height_px.is_finite() {
+            return Err(JadawelError::MalformedContent(
+                "row height must be finite".to_string(),
+            ));
+        }
+        self.push_undo_checkpoint();
+        let entry = self.wb.sheets[sheet_idx]
+            .rows
+            .entry(row)
+            .or_insert_with(RowSpec::default);
+        if height_px <= 0.0 {
+            entry.hidden = true;
+            entry.height_px = Some(0.0);
+        } else {
+            entry.hidden = false;
+            entry.height_px = Some(height_px.clamp(MIN_CELL_SIZE_PX, 2000.0));
+        }
+        Ok(())
+    }
+
+    /// Set column width in logical pixels (`<= 0.0` hides the column; positive values clamp to `MIN_CELL_SIZE_PX`).
+    pub fn set_col_width(&mut self, sheet_idx: usize, col: u32, width_px: f32) -> Result<()> {
+        self.ensure_editable()?;
+        self.check_coords(sheet_idx, 0, col)?;
+        if !width_px.is_finite() {
+            return Err(JadawelError::MalformedContent(
+                "column width must be finite".to_string(),
+            ));
+        }
+        self.push_undo_checkpoint();
+        let entry = self.wb.sheets[sheet_idx]
+            .columns
+            .entry(col)
+            .or_insert_with(ColumnSpec::default);
+        if width_px <= 0.0 {
+            entry.hidden = true;
+            entry.width_px = Some(0.0);
+        } else {
+            entry.hidden = false;
+            // Excel max column width is 255 characters = 255 * 7 + 5 = 1790 logical px.
+            entry.width_px = Some(width_px.clamp(MIN_CELL_SIZE_PX, 1790.0));
+        }
+        Ok(())
+    }
+
+    /// Merge an inclusive rectangular range if it does not overlap an existing merged range.
+    pub fn merge_cells(
+        &mut self,
+        sheet_idx: usize,
+        r1: u32,
+        c1: u32,
+        r2: u32,
+        c2: u32,
+    ) -> Result<()> {
+        self.ensure_editable()?;
+        self.check_coords(sheet_idx, r1, c1)?;
+        self.check_coords(sheet_idx, r2, c2)?;
+        let mr = MergedRange::clamped(r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2));
+        if mr.start_row == mr.end_row && mr.start_col == mr.end_col {
+            return Ok(());
+        }
+        let overlaps = self.wb.sheets[sheet_idx].merged_cells.iter().any(|existing| {
+            existing.start_row <= mr.end_row
+                && existing.end_row >= mr.start_row
+                && existing.start_col <= mr.end_col
+                && existing.end_col >= mr.start_col
+        });
+        if overlaps {
+            return Err(JadawelError::MalformedContent(
+                "merged range overlaps an existing merge".to_string(),
+            ));
+        }
+        self.push_undo_checkpoint();
+        self.wb.sheets[sheet_idx].merged_cells.push(mr);
+        Ok(())
+    }
+
+    /// Unmerge any merged ranges intersecting `(r1, c1)..=(r2, c2)`.
+    pub fn unmerge_cells(
+        &mut self,
+        sheet_idx: usize,
+        r1: u32,
+        c1: u32,
+        r2: u32,
+        c2: u32,
+    ) -> Result<()> {
+        self.ensure_editable()?;
+        self.check_coords(sheet_idx, r1, c1)?;
+        self.check_coords(sheet_idx, r2, c2)?;
+        let (r_lo, r_hi) = (r1.min(r2), r1.max(r2));
+        let (c_lo, c_hi) = (c1.min(c2), c1.max(c2));
+        self.push_undo_checkpoint();
+        self.wb.sheets[sheet_idx].merged_cells.retain(|m| {
+            !(m.start_row <= r_hi && m.end_row >= r_lo && m.start_col <= c_hi && m.end_col >= c_lo)
+        });
+        Ok(())
+    }
+
+    /// Add a new sheet with validated Excel sheet name rules (1..=31 chars, unique case-insensitively).
+    pub fn add_sheet(&mut self, name: &str, rtl: bool) -> Result<usize> {
+        self.ensure_editable()?;
+        if self.wb.sheets.len() >= MAX_SHEETS {
+            return Err(JadawelError::SecurityLimit(
+                "workbook sheet limit exceeded".to_string(),
+            ));
+        }
+        let clean = validate_sheet_name(name, &self.wb.sheets, None)?;
+        self.push_undo_checkpoint();
+        let mut sheet = Sheet::new(clean);
+        sheet.right_to_left = rtl;
+        let idx = self.wb.sheets.len();
+        self.wb.sheets.push(sheet);
+        Ok(idx)
+    }
+
+    /// Delete sheet `sheet_idx` (refusing to delete the last remaining sheet).
+    pub fn delete_sheet(&mut self, sheet_idx: usize) -> Result<()> {
+        self.ensure_editable()?;
+        if sheet_idx >= self.wb.sheets.len() {
+            return Err(JadawelError::MalformedContent(
+                "sheet index out of bounds".to_string(),
+            ));
+        }
+        if self.wb.sheets.len() <= 1 {
+            return Err(JadawelError::MalformedContent(
+                "cannot delete the only remaining sheet".to_string(),
+            ));
+        }
+        self.run_recalc_transaction(ArrayBudgetProjection::DeleteSheet(sheet_idx), |wb| {
+            let removed_name = wb.sheets.remove(sheet_idx).name;
+            if sheet_idx == 0 {
+                // Invalidate unqualified references in workbook-scoped defined names that targeted sheet 0.
+                for expr in wb.defined_names.values_mut() {
+                    let updated = shift_formula_refs_scoped(
+                        expr,
+                        &removed_name,
+                        &removed_name,
+                        0,
+                        -(MAX_EXCEL_ROWS as i64),
+                        true,
+                    );
+                    if updated != *expr {
+                        *expr = updated;
+                    }
+                }
+            }
+            rewrite_sheet_name_in_formulas(wb, &removed_name, None);
+        })?;
+        Ok(())
+    }
+
+    /// Rename sheet `sheet_idx`, updating cross-sheet formula references and recalculating caches.
+    pub fn rename_sheet(&mut self, sheet_idx: usize, new_name: &str) -> Result<()> {
+        self.ensure_editable()?;
+        if sheet_idx >= self.wb.sheets.len() {
+            return Err(JadawelError::MalformedContent(
+                "sheet index out of bounds".to_string(),
+            ));
+        }
+        let clean = validate_sheet_name(new_name, &self.wb.sheets, Some(sheet_idx))?;
+        self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
+            let old_name = std::mem::replace(&mut wb.sheets[sheet_idx].name, clean.clone());
+            rewrite_sheet_name_in_formulas(wb, &old_name, Some(&clean));
+        })?;
+        Ok(())
+    }
+
+    /// Toggle right-to-left sheet layout direction.
+    pub fn set_sheet_rtl(&mut self, sheet_idx: usize, rtl: bool) -> Result<()> {
+        self.ensure_editable()?;
+        if sheet_idx >= self.wb.sheets.len() {
+            return Err(JadawelError::MalformedContent(
+                "sheet index out of bounds".to_string(),
+            ));
+        }
+        self.push_undo_checkpoint();
+        self.wb.sheets[sheet_idx].right_to_left = rtl;
+        Ok(())
+    }
+
+    /// Configure frozen header rows and columns on `sheet_idx`.
+    pub fn set_freeze_panes(
+        &mut self,
+        sheet_idx: usize,
+        frozen_rows: u32,
+        frozen_cols: u32,
+    ) -> Result<()> {
+        self.ensure_editable()?;
+        self.check_coords(sheet_idx, frozen_rows, frozen_cols)?;
+        self.push_undo_checkpoint();
+        self.wb.sheets[sheet_idx].freeze_panes = FreezePanes {
+            frozen_rows,
+            frozen_cols,
+        };
+        Ok(())
+    }
+}
+
+enum ArrayBudgetProjection {
+    None,
+    SetCell {
+        sheet: usize,
+        row: u32,
+        col: u32,
+        removes_cell: bool,
+        adds_cell: bool,
+    },
+    ClearRange {
+        sheet: usize,
+        r_lo: u32,
+        r_hi: u32,
+        c_lo: u32,
+        c_hi: u32,
+    },
+    InsertRows {
+        sheet: usize,
+        at: u32,
+        count: u32,
+    },
+    InsertCols {
+        sheet: usize,
+        at: u32,
+        count: u32,
+    },
+    DeleteRows {
+        sheet: usize,
+        at: u32,
+        del_end: u32,
+        count: u32,
+    },
+    DeleteCols {
+        sheet: usize,
+        at: u32,
+        del_end: u32,
+        count: u32,
+    },
+    DeleteSheet(usize),
+}
+
+fn preflight_projected_array_budget(
+    wb: &Workbook,
+    limits: &EvalLimits,
+    proj: ArrayBudgetProjection,
+) -> Result<()> {
+    let start = Instant::now();
+    if start.elapsed() >= limits.max_duration {
+        return Err(JadawelError::SecurityLimit(
+            "projected array preflight exceeded evaluation deadline".to_string(),
+        ));
+    }
+    let mut existing_total = 0usize;
+    for (s_idx, sheet) in wb.sheets.iter().enumerate() {
+        match proj {
+            ArrayBudgetProjection::DeleteSheet(del_s) if s_idx == del_s => continue,
+            ArrayBudgetProjection::ClearRange {
+                sheet: cs,
+                r_lo,
+                r_hi,
+                c_lo,
+                c_hi,
+            } if s_idx == cs => {
+                let removed = sheet
+                    .cells
+                    .range((r_lo, c_lo)..=(r_hi, c_hi))
+                    .filter(|(&(r, c), cell)| {
+                        r >= r_lo && r <= r_hi && c >= c_lo && c <= c_hi && cell.style_id == 0
+                    })
+                    .count();
+                existing_total = existing_total.saturating_add(sheet.cells.len().saturating_sub(removed));
+            }
+            ArrayBudgetProjection::DeleteRows {
+                sheet: ds,
+                at,
+                del_end,
+                ..
+            } if s_idx == ds => {
+                let removed = sheet
+                    .cells
+                    .keys()
+                    .filter(|&&(r, _)| r >= at && r < del_end)
+                    .count();
+                existing_total = existing_total.saturating_add(sheet.cells.len().saturating_sub(removed));
+            }
+            ArrayBudgetProjection::DeleteCols {
+                sheet: ds,
+                at,
+                del_end,
+                ..
+            } if s_idx == ds => {
+                let removed = sheet
+                    .cells
+                    .keys()
+                    .filter(|&&(_, c)| c >= at && c < del_end)
+                    .count();
+                existing_total = existing_total.saturating_add(sheet.cells.len().saturating_sub(removed));
+            }
+            ArrayBudgetProjection::SetCell {
+                sheet: ss,
+                removes_cell,
+                adds_cell,
+                ..
+            } if s_idx == ss => {
+                let mut count = sheet.cells.len();
+                if adds_cell {
+                    count = count.saturating_add(1);
+                } else if removes_cell {
+                    count = count.saturating_sub(1);
+                }
+                existing_total = existing_total.saturating_add(count);
+            }
+            _ => {
+                existing_total = existing_total.saturating_add(sheet.cells.len());
+            }
+        }
+    }
+
+    let mut steps = 0usize;
+    let mut new_coords: HashSet<(usize, u32, u32)> = HashSet::new();
+    for (s_idx, sheet) in wb.sheets.iter().enumerate() {
+        if matches!(proj, ArrayBudgetProjection::DeleteSheet(del_s) if s_idx == del_s) {
+            continue;
+        }
+        for (&(r, c), cell) in &sheet.cells {
+            if cell.formula.is_none() {
+                continue;
+            }
+            let Some(orig_ar) = cell.array_range else {
+                continue;
+            };
+            steps = steps.saturating_add(1);
+            if steps > limits.max_steps || start.elapsed() >= limits.max_duration {
+                return Err(JadawelError::SecurityLimit(
+                    "projected array preflight exceeded evaluation budget".to_string(),
+                ));
+            }
+            let (anchor_r, anchor_c, range) = match proj {
+                ArrayBudgetProjection::SetCell {
+                    sheet: ss,
+                    row,
+                    col,
+                    ..
+                } if s_idx == ss && r == row && c == col => continue,
+                ArrayBudgetProjection::ClearRange {
+                    sheet: cs,
+                    r_lo,
+                    r_hi,
+                    c_lo,
+                    c_hi,
+                } if s_idx == cs && r >= r_lo && r <= r_hi && c >= c_lo && c <= c_hi => continue,
+                ArrayBudgetProjection::InsertRows {
+                    sheet: is,
+                    at,
+                    count,
+                } if s_idx == is => {
+                    let mut shifted = orig_ar;
+                    if shifted.start_row >= at {
+                        shifted.start_row = shifted.start_row.saturating_add(count);
+                    }
+                    if shifted.end_row >= at {
+                        shifted.end_row = shifted.end_row.saturating_add(count);
+                    }
+                    let nr = if r >= at { r.saturating_add(count) } else { r };
+                    (nr, c, shifted)
+                }
+                ArrayBudgetProjection::InsertCols {
+                    sheet: is,
+                    at,
+                    count,
+                } if s_idx == is => {
+                    let mut shifted = orig_ar;
+                    if shifted.start_col >= at {
+                        shifted.start_col = shifted.start_col.saturating_add(count);
+                    }
+                    if shifted.end_col >= at {
+                        shifted.end_col = shifted.end_col.saturating_add(count);
+                    }
+                    let nc = if c >= at { c.saturating_add(count) } else { c };
+                    (r, nc, shifted)
+                }
+                ArrayBudgetProjection::DeleteRows {
+                    sheet: ds,
+                    at,
+                    del_end,
+                    count,
+                } if s_idx == ds => {
+                    if r >= at && r < del_end {
+                        continue;
+                    }
+                    let Some(shifted) =
+                        shift_merged_range_delete(orig_ar, at, del_end, count, true)
+                    else {
+                        continue;
+                    };
+                    let nr = if r >= del_end { r - count } else { r };
+                    (nr, c, shifted)
+                }
+                ArrayBudgetProjection::DeleteCols {
+                    sheet: ds,
+                    at,
+                    del_end,
+                    count,
+                } if s_idx == ds => {
+                    if c >= at && c < del_end {
+                        continue;
+                    }
+                    let Some(shifted) =
+                        shift_merged_range_delete(orig_ar, at, del_end, count, false)
+                    else {
+                        continue;
+                    };
+                    let nc = if c >= del_end { c - count } else { c };
+                    (r, nc, shifted)
+                }
+                _ => (r, c, orig_ar),
+            };
+            if !(range.end_row > range.start_row || range.end_col > range.start_col) {
+                continue;
+            }
+            let rows = range.end_row.saturating_sub(range.start_row).saturating_add(1) as usize;
+            let cols = range.end_col.saturating_sub(range.start_col).saturating_add(1) as usize;
+            if rows.saturating_mul(cols) > 4096 {
+                continue;
+            }
+            for fr in range.start_row..=range.end_row {
+                for fc in range.start_col..=range.end_col {
+                    steps = steps.saturating_add(1);
+                    if steps > limits.max_steps
+                        || (steps & 0xFF == 0 && start.elapsed() >= limits.max_duration)
+                    {
+                        return Err(JadawelError::SecurityLimit(
+                            "projected array preflight exceeded evaluation budget".to_string(),
+                        ));
+                    }
+                    if fr == anchor_r && fc == anchor_c {
+                        continue;
+                    }
+                    let missing_after = match proj {
+                        ArrayBudgetProjection::SetCell {
+                            sheet: ss,
+                            row,
+                            col,
+                            removes_cell,
+                            adds_cell,
+                        } if s_idx == ss && fr == row && fc == col => {
+                            removes_cell || (!adds_cell && sheet.get_cell(fr, fc).is_none())
+                        }
+                        ArrayBudgetProjection::ClearRange {
+                            sheet: cs,
+                            r_lo,
+                            r_hi,
+                            c_lo,
+                            c_hi,
+                        } if s_idx == cs
+                            && fr >= r_lo
+                            && fr <= r_hi
+                            && fc >= c_lo
+                            && fc <= c_hi =>
+                        {
+                            sheet.get_cell(fr, fc).is_none_or(|cell| cell.style_id == 0)
+                        }
+                        ArrayBudgetProjection::InsertRows {
+                            sheet: is,
+                            at,
+                            count,
+                        } if s_idx == is => {
+                            let ins_end = at.saturating_add(count);
+                            if fr >= at && fr < ins_end {
+                                true
+                            } else {
+                                let orig_r = if fr >= ins_end { fr - count } else { fr };
+                                sheet.get_cell(orig_r, fc).is_none()
+                            }
+                        }
+                        ArrayBudgetProjection::InsertCols {
+                            sheet: is,
+                            at,
+                            count,
+                        } if s_idx == is => {
+                            let ins_end = at.saturating_add(count);
+                            if fc >= at && fc < ins_end {
+                                true
+                            } else {
+                                let orig_c = if fc >= ins_end { fc - count } else { fc };
+                                sheet.get_cell(fr, orig_c).is_none()
+                            }
+                        }
+                        ArrayBudgetProjection::DeleteRows {
+                            sheet: ds,
+                            at,
+                            count,
+                            ..
+                        } if s_idx == ds => {
+                            let orig_r = if fr >= at { fr + count } else { fr };
+                            sheet.get_cell(orig_r, fc).is_none()
+                        }
+                        ArrayBudgetProjection::DeleteCols {
+                            sheet: ds,
+                            at,
+                            count,
+                            ..
+                        } if s_idx == ds => {
+                            let orig_c = if fc >= at { fc + count } else { fc };
+                            sheet.get_cell(fr, orig_c).is_none()
+                        }
+                        _ => sheet.get_cell(fr, fc).is_none(),
+                    };
+                    if missing_after {
+                        new_coords.insert((s_idx, fr, fc));
+                        if existing_total.saturating_add(new_coords.len()) > MAX_EDIT_WORKBOOK_CELLS
+                        {
+                            return Err(JadawelError::SecurityLimit(
+                                "array formula materialization exceeded session cell budget"
+                                    .to_string(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if start.elapsed() >= limits.max_duration {
+        return Err(JadawelError::SecurityLimit(
+            "projected array preflight exceeded evaluation deadline".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_sheet_name(
+    raw: &str,
+    existing: &[Sheet],
+    skip_idx: Option<usize>,
+) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 31 {
+        return Err(JadawelError::MalformedContent(
+            "sheet name must be 1..=31 characters".to_string(),
+        ));
+    }
+    if trimmed.starts_with('\'') || trimmed.ends_with('\'') {
+        return Err(JadawelError::MalformedContent(
+            "sheet name cannot start or end with an apostrophe".to_string(),
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|c| matches!(c, '\\' | '/' | '?' | '*' | '[' | ']' | ':') || c.is_control())
+    {
+        return Err(JadawelError::MalformedContent(
+            "sheet name contains forbidden characters".to_string(),
+        ));
+    }
+    let lowered = trimmed.to_lowercase();
+    let dup = existing.iter().enumerate().any(|(i, s)| {
+        skip_idx != Some(i) && s.name.to_lowercase() == lowered
+    });
+    if dup {
+        return Err(JadawelError::MalformedContent(
+            "sheet name already exists".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_literal_input(raw: &str) -> CellValue {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("TRUE") {
+        return CellValue::Bool(true);
+    }
+    if trimmed.eq_ignore_ascii_case("FALSE") {
+        return CellValue::Bool(false);
+    }
+    if let Some(err) = CellError::from_code(trimmed) {
+        return CellValue::Error(err);
+    }
+    // Preserve leading-zero identifiers (`"00123"`, `"+012"`) and >15-digit integer IDs as text.
+    let unsigned = trimmed
+        .strip_prefix('+')
+        .or_else(|| trimmed.strip_prefix('-'))
+        .unwrap_or(trimmed);
+    let has_leading_zero_id = unsigned.len() > 1
+        && unsigned.starts_with('0')
+        && !unsigned.starts_with("0.")
+        && unsigned.bytes().all(|b| b.is_ascii_digit());
+    let is_long_int_id = unsigned.len() > 15 && unsigned.bytes().all(|b| b.is_ascii_digit());
+    if !has_leading_zero_id && !is_long_int_id {
+        if let Ok(n) = trimmed.parse::<f64>() {
+            if n.is_finite() {
+                return CellValue::Number(n);
+            }
+        }
+    }
+    CellValue::text(raw)
+}
+
+fn approx_workbook_bytes(wb: &Workbook) -> usize {
+    let mut total = 1024usize.saturating_add(wb.title.len());
+    for st in &wb.styles {
+        total = total
+            .saturating_add(192)
+            .saturating_add(st.font.family.len())
+            .saturating_add(st.num_fmt_code.as_ref().map_or(0, |s| s.len()));
+    }
+    for st in &wb.dxfs {
+        total = total
+            .saturating_add(192)
+            .saturating_add(st.font.family.len())
+            .saturating_add(st.num_fmt_code.as_ref().map_or(0, |s| s.len()));
+    }
+    for v in wb.number_formats.values() {
+        total = total.saturating_add(32).saturating_add(v.len());
+    }
+    total = total
+        .saturating_add(wb.theme_colors.len().saturating_mul(4))
+        .saturating_add(wb.indexed_colors.len().saturating_mul(4));
+    for er in &wb.external_references {
+        total = total
+            .saturating_add(64)
+            .saturating_add(er.kind.len())
+            .saturating_add(er.target.len());
+    }
+    for (k, v) in &wb.defined_names {
+        total = total
+            .saturating_add(48)
+            .saturating_add(k.len())
+            .saturating_add(v.len());
+    }
+    for s in &wb.ignored_active_parts {
+        total = total.saturating_add(24).saturating_add(s.len());
+    }
+    for s in &wb.truncation_warnings {
+        total = total.saturating_add(24).saturating_add(s.len());
+    }
+    for s in &wb.sheets {
+        total = total
+            .saturating_add(512)
+            .saturating_add(s.name.len())
+            .saturating_add(s.rows.len().saturating_mul(32))
+            .saturating_add(s.columns.len().saturating_mul(32))
+            .saturating_add(s.merged_cells.len().saturating_mul(24))
+            .saturating_add(s.hidden_row_ranges.len().saturating_mul(8));
+        for img in &s.images {
+            total = total
+                .saturating_add(96)
+                .saturating_add(img.name.len())
+                .saturating_add(img.description.as_ref().map_or(0, String::len))
+                .saturating_add(img.target_part.as_ref().map_or(0, String::len));
+        }
+        for chart in &s.charts {
+            total = total
+                .saturating_add(128)
+                .saturating_add(chart.title.as_ref().map_or(0, String::len));
+            for ser in &chart.series {
+                total = total
+                    .saturating_add(96)
+                    .saturating_add(ser.name.as_ref().map_or(0, String::len))
+                    .saturating_add(ser.categories_formula.as_ref().map_or(0, String::len))
+                    .saturating_add(ser.values_formula.as_ref().map_or(0, String::len))
+                    .saturating_add(ser.cached_values.len().saturating_mul(8));
+                for cat in &ser.cached_categories {
+                    total = total.saturating_add(24).saturating_add(cat.len());
+                }
+            }
+        }
+        for cell in s.cells.values() {
+            total = total.saturating_add(128);
+            if let Some(ref f) = cell.formula {
+                total = total.saturating_add(f.len());
+            }
+            match &cell.value {
+                CellValue::Text(t) => total = total.saturating_add(t.len()),
+                CellValue::RichText(runs) => {
+                    for r in runs.iter() {
+                        total = total
+                            .saturating_add(48)
+                            .saturating_add(r.text.len())
+                            .saturating_add(r.font.as_ref().map_or(0, |f| f.family.len()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    total
+}
+
+fn recompute_sheet_extents(sheet: &mut Sheet) {
+    sheet.max_row = sheet.cells.keys().map(|&(r, _)| r).max().unwrap_or(0);
+    sheet.max_col = sheet.cells.keys().map(|&(_, c)| c).max().unwrap_or(0);
+}
+
+fn sheet_max_row_extent(sheet: &Sheet) -> u32 {
+    let mut m = sheet.max_row;
+    if let Some(&r) = sheet.rows.keys().next_back() {
+        m = m.max(r);
+    }
+    for mr in &sheet.merged_cells {
+        m = m.max(mr.end_row);
+    }
+    for cell in sheet.cells.values() {
+        if let Some(ar) = cell.array_range {
+            m = m.max(ar.end_row);
+        }
+    }
+    m
+}
+
+fn sheet_max_col_extent(sheet: &Sheet) -> u32 {
+    let mut m = sheet.max_col;
+    if let Some(&c) = sheet.columns.keys().next_back() {
+        m = m.max(c);
+    }
+    for mr in &sheet.merged_cells {
+        m = m.max(mr.end_col);
+    }
+    for cell in sheet.cells.values() {
+        if let Some(ar) = cell.array_range {
+            m = m.max(ar.end_col);
+        }
+    }
+    m
+}
+
+fn shift_merged_range_delete(
+    mut mr: MergedRange,
+    at: u32,
+    del_end: u32,
+    count: u32,
+    is_row: bool,
+) -> Option<MergedRange> {
+    let (s, e) = if is_row {
+        (&mut mr.start_row, &mut mr.end_row)
+    } else {
+        (&mut mr.start_col, &mut mr.end_col)
+    };
+    if *s >= at && *e < del_end {
+        return None;
+    }
+    if *e < at {
+        return Some(mr);
+    }
+    if *s >= del_end {
+        *s -= count;
+        *e -= count;
+        return Some(mr);
+    }
+    let ns = if *s < at { *s } else { at };
+    let ne = if *e >= del_end { *e - count } else { at - 1 };
+    if ns <= ne {
+        *s = ns;
+        *e = ne;
+        Some(mr)
+    } else {
+        None
+    }
+}
+
+fn rewrite_all_sheet_formulas(
+    wb: &mut Workbook,
+    target_sheet: &str,
+    at: u32,
+    delta: i64,
+    is_row: bool,
+) {
+    for sheet in wb.sheets.iter_mut() {
+        let current_name = sheet.name.clone();
+        for cell in sheet.cells.values_mut() {
+            if let Some(ref f) = cell.formula {
+                let updated =
+                    shift_formula_refs_scoped(f, &current_name, target_sheet, at, delta, is_row);
+                if updated != f.as_ref() {
+                    cell.formula = Some(Arc::from(updated));
+                }
+            }
+        }
+    }
+    let default_sheet = wb.sheets.first().map(|s| s.name.clone()).unwrap_or_default();
+    for expr in wb.defined_names.values_mut() {
+        let updated = shift_formula_refs_scoped(expr, &default_sheet, target_sheet, at, delta, is_row);
+        if updated != *expr {
+            *expr = updated;
+        }
+    }
+}
+
+fn format_sheet_qualifier(name: &str) -> String {
+    let simple = !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !name.as_bytes()[0].is_ascii_digit();
+    if simple {
+        format!("{name}!")
+    } else {
+        format!("'{}'!", name.replace('\'', "''"))
+    }
+}
+
+fn rewrite_sheet_name_in_formulas(wb: &mut Workbook, old_name: &str, new_name: Option<&str>) {
+    for sheet in wb.sheets.iter_mut() {
+        for cell in sheet.cells.values_mut() {
+            if let Some(ref f) = cell.formula {
+                let updated = replace_sheet_refs_in_formula(f, old_name, new_name);
+                if updated != f.as_ref() {
+                    cell.formula = Some(Arc::from(updated));
+                }
+            }
+        }
+    }
+    for expr in wb.defined_names.values_mut() {
+        let updated = replace_sheet_refs_in_formula(expr, old_name, new_name);
+        if updated != *expr {
+            *expr = updated;
+        }
+    }
+}
+
+fn parse_sheet_prefix(slice: &str) -> Option<(usize, String)> {
+    let bytes = slice.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    if bytes[0] == b'\'' {
+        let mut i = 1usize;
+        let mut name = String::new();
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    name.push('\'');
+                    i += 2;
+                    continue;
+                }
+                if i + 1 < bytes.len() && bytes[i + 1] == b'!' {
+                    return Some((i + 2, name));
+                }
+                return None;
+            }
+            let ch = slice[i..].chars().next()?;
+            name.push(ch);
+            i += ch.len_utf8();
+        }
+        None
+    } else {
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'!' {
+                if i == 0 {
+                    return None;
+                }
+                return Some((i + 1, slice[..i].to_string()));
+            }
+            if b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || !b.is_ascii() {
+                let ch = slice[i..].chars().next()?;
+                i += ch.len_utf8();
+            } else {
+                return None;
+            }
+        }
+        None
+    }
+}
+
+fn replace_sheet_refs_in_formula(formula: &str, old_name: &str, new_name: Option<&str>) -> String {
+    let bytes = formula.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n + 8);
+    let mut i = 0usize;
+    while i < n {
+        if bytes[i] == b'"' {
+            let start = i;
+            i += 1;
+            while i < n {
+                if bytes[i] == b'"' {
+                    i += 1;
+                    if i < n && bytes[i] == b'"' {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&formula[start..i]);
+            continue;
+        }
+        let prev_ok = match formula[..i].chars().next_back() {
+            None => true,
+            Some(prev) => !(prev.is_alphanumeric() || matches!(prev, '_' | '!' | '.' | '$')),
+        };
+        if prev_ok {
+            if let Some((prefix_len, ref_sheet)) = parse_sheet_prefix(&formula[i..]) {
+                if ref_sheet.to_lowercase() == old_name.to_lowercase() {
+                    if let Some(nn) = new_name {
+                        out.push_str(&format_sheet_qualifier(nn));
+                        i += prefix_len;
+                        continue;
+                    } else {
+                        // Deleted sheet: invalidate the entire qualified ref/range to `#REF!`.
+                        let rest = &formula[i + prefix_len..];
+                        if let Some((ref_len, _)) = parse_a1_cell_or_range(rest) {
+                            out.push_str("#REF!");
+                            i += prefix_len + ref_len;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        let ch = formula[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+#[derive(Clone, Copy)]
+struct ParsedA1 {
+    abs_col: bool,
+    col: u32,
+    abs_row: bool,
+    row: u32,
+}
+
+impl ParsedA1 {
+    fn format(self) -> String {
+        let mut s = String::with_capacity(10);
+        if self.abs_col {
+            s.push('$');
+        }
+        s.push_str(&crate::write::col_index_to_letters(self.col));
+        if self.abs_row {
+            s.push('$');
+        }
+        s.push_str(&(self.row + 1).to_string());
+        s
+    }
+}
+
+fn parse_single_a1(slice: &str) -> Option<(usize, ParsedA1)> {
+    let bytes = slice.as_bytes();
+    let mut i = 0usize;
+    let abs_col = if bytes.get(i) == Some(&b'$') {
+        i += 1;
+        true
+    } else {
+        false
+    };
+    let col_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+        i += 1;
+    }
+    let col_len = i - col_start;
+    if col_len == 0 || col_len > 3 {
+        return None;
+    }
+    let abs_row = if bytes.get(i) == Some(&b'$') {
+        i += 1;
+        true
+    } else {
+        false
+    };
+    let row_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == row_start {
+        return None;
+    }
+    if let Some(next) = slice[i..].chars().next() {
+        if next == '('
+            || next == '!'
+            || next.is_alphanumeric()
+            || matches!(next, '_' | '.' | '$')
+        {
+            return None;
+        }
+    }
+    let col = parse_col_letters(&slice[col_start..col_start + col_len])?;
+    let row_one: u32 = slice[row_start..i].parse().ok()?;
+    if row_one == 0 || row_one > MAX_EXCEL_ROWS {
+        return None;
+    }
+    Some((
+        i,
+        ParsedA1 {
+            abs_col,
+            col,
+            abs_row,
+            row: row_one - 1,
+        },
+    ))
+}
+
+fn parse_a1_cell_or_range(slice: &str) -> Option<(usize, (ParsedA1, Option<ParsedA1>))> {
+    let (len1, a) = parse_single_a1(slice)?;
+    let bytes = slice.as_bytes();
+    let mut p = len1;
+    while bytes.get(p).is_some_and(u8::is_ascii_whitespace) {
+        p += 1;
+    }
+    if bytes.get(p) == Some(&b':') {
+        p += 1;
+        while bytes.get(p).is_some_and(u8::is_ascii_whitespace) {
+            p += 1;
+        }
+        if let Some((len2, b)) = parse_single_a1(&slice[p..]) {
+            return Some((p + len2, (a, Some(b))));
+        }
+    }
+    Some((len1, (a, None)))
+}
+
+fn shift_a1_or_range(
+    a: ParsedA1,
+    b_opt: Option<ParsedA1>,
+    at: u32,
+    delta: i64,
+    is_row: bool,
+) -> Option<String> {
+    let limit = if is_row {
+        MAX_EXCEL_ROWS
+    } else {
+        MAX_EXCEL_COLS
+    };
+    let shift_single = |idx: u32| -> Option<u32> {
+        if delta > 0 {
+            if idx >= at {
+                let s = i64::from(idx) + delta;
+                (s < i64::from(limit)).then_some(s as u32)
+            } else {
+                Some(idx)
+            }
+        } else {
+            let del = (-delta) as u32;
+            let del_end = at.saturating_add(del);
+            if idx >= at && idx < del_end {
+                None
+            } else if idx >= del_end {
+                Some(idx - del)
+            } else {
+                Some(idx)
+            }
+        }
+    };
+
+    if let Some(b) = b_opt {
+        let (c1, c2) = if is_row { (a.row, b.row) } else { (a.col, b.col) };
+        let (lo, hi) = (c1.min(c2), c1.max(c2));
+        let (new_lo, new_hi) = if delta > 0 {
+            (shift_single(lo)?, shift_single(hi)?)
+        } else {
+            let del = (-delta) as u32;
+            let del_end = at.saturating_add(del);
+            if lo >= at && hi < del_end {
+                return None;
+            } else if hi < at {
+                (lo, hi)
+            } else if lo >= del_end {
+                (lo - del, hi - del)
+            } else {
+                // Partial overlap: shrink range instead of turning endpoint into #REF!.
+                let nlo = if lo < at { lo } else { at };
+                let nhi = if hi >= del_end { hi - del } else { at - 1 };
+                if nlo > nhi {
+                    return None;
+                }
+                (nlo, nhi)
+            }
+        };
+        let (mut na, mut nb) = (a, b);
+        if is_row {
+            if a.row <= b.row {
+                na.row = new_lo;
+                nb.row = new_hi;
+            } else {
+                na.row = new_hi;
+                nb.row = new_lo;
+            }
+        } else if a.col <= b.col {
+            na.col = new_lo;
+            nb.col = new_hi;
+        } else {
+            na.col = new_hi;
+            nb.col = new_lo;
+        }
+        Some(format!("{}:{}", na.format(), nb.format()))
+    } else {
+        let mut na = a;
+        if is_row {
+            na.row = shift_single(a.row)?;
+        } else {
+            na.col = shift_single(a.col)?;
+        }
+        Some(na.format())
+    }
+}
+
+/// Shift A1 cell and range references targeting `target_sheet` (whether unqualified on `target_sheet`
+/// or cross-sheet qualified as `TargetSheet!A1:B3` / `'Target Sheet'!A1:B3`).
+fn shift_formula_refs_scoped(
+    formula: &str,
+    current_sheet: &str,
+    target_sheet: &str,
+    at: u32,
+    delta: i64,
+    is_row: bool,
+) -> String {
+    let same_sheet = current_sheet.to_lowercase() == target_sheet.to_lowercase();
+    let bytes = formula.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n + 8);
+    let mut i = 0usize;
+
+    while i < n {
+        if bytes[i] == b'"' {
+            let start = i;
+            i += 1;
+            while i < n {
+                if bytes[i] == b'"' {
+                    i += 1;
+                    if i < n && bytes[i] == b'"' {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&formula[start..i]);
+            continue;
+        }
+
+        let prev_ok = match formula[..i].chars().next_back() {
+            None => true,
+            Some(prev) => !(prev.is_alphanumeric() || matches!(prev, '_' | '!' | '.' | '$')),
+        };
+        if prev_ok {
+            // Check sheet-qualified ref/range first (`Sheet2!A1:B3` or `'My Sheet'!A1`).
+            if let Some((prefix_len, qual_sheet)) = parse_sheet_prefix(&formula[i..]) {
+                let rest = &formula[i + prefix_len..];
+                if let Some((ref_len, (a, b_opt))) = parse_a1_cell_or_range(rest) {
+                    if qual_sheet.to_lowercase() == target_sheet.to_lowercase() {
+                        match shift_a1_or_range(a, b_opt, at, delta, is_row) {
+                            Some(shifted) => {
+                                out.push_str(&formula[i..i + prefix_len]);
+                                out.push_str(&shifted);
+                            }
+                            None => out.push_str("#REF!"),
+                        }
+                    } else {
+                        out.push_str(&formula[i..i + prefix_len + ref_len]);
+                    }
+                    i += prefix_len + ref_len;
+                    continue;
+                }
+            }
+            // Unqualified ref/range on the edited sheet itself.
+            if same_sheet && (bytes[i] == b'$' || bytes[i].is_ascii_alphabetic()) {
+                if let Some((ref_len, (a, b_opt))) = parse_a1_cell_or_range(&formula[i..]) {
+                    match shift_a1_or_range(a, b_opt, at, delta, is_row) {
+                        Some(shifted) => out.push_str(&shifted),
+                        None => out.push_str("#REF!"),
+                    }
+                    i += ref_len;
+                    continue;
+                }
+            }
+        }
+
+        let ch = formula[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn parse_col_letters(s: &str) -> Option<u32> {
+    let mut val = 0u32;
+    for b in s.bytes() {
+        let u = b.to_ascii_uppercase();
+        if !u.is_ascii_uppercase() {
+            return None;
+        }
+        val = val.checked_mul(26)?.checked_add(u32::from(u - b'A') + 1)?;
+    }
+    let idx = val.checked_sub(1)?;
+    (idx < MAX_EXCEL_COLS).then_some(idx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_formula_recalculation_circular_detection_and_undo_redo() {
+        let mut s = EditSession::new_blank(true);
+        assert!(!s.is_dirty());
+        assert!(s.workbook().sheets[0].right_to_left);
+
+        // Chained formulas: A1 = 10, A2 = 20, A3 = SUM(A1:A2), B1 = A3 * 2
+        s.set_cell_input(0, 0, 0, "10").unwrap();
+        s.set_cell_input(0, 1, 0, "20").unwrap();
+        s.set_cell_input(0, 2, 0, "=SUM(A1:A2)").unwrap();
+        s.set_cell_input(0, 0, 1, "=A3*2").unwrap();
+        assert_eq!(s.workbook().sheets[0].get_cell(2, 0).unwrap().value, CellValue::Number(30.0));
+        assert_eq!(s.workbook().sheets[0].get_cell(0, 1).unwrap().value, CellValue::Number(60.0));
+
+        // Update A1 -> live cascade updates A3 and B1!
+        s.set_cell_input(0, 0, 0, "25").unwrap();
+        assert_eq!(s.workbook().sheets[0].get_cell(2, 0).unwrap().value, CellValue::Number(45.0));
+        assert_eq!(s.workbook().sheets[0].get_cell(0, 1).unwrap().value, CellValue::Number(90.0));
+
+        // Circular reference detected cleanly without panic.
+        let rep = s.set_cell_input(0, 0, 0, "=B1+1").unwrap();
+        assert!(rep.circular_cells > 0);
+        assert!(matches!(
+            s.workbook().sheets[0].get_cell(0, 0).unwrap().value,
+            CellValue::Error(CellError::Circular)
+        ));
+
+        // Undo restores non-circular value and cached dependents!
+        assert!(s.undo());
+        assert_eq!(s.workbook().sheets[0].get_cell(0, 0).unwrap().value, CellValue::Number(25.0));
+        assert_eq!(s.workbook().sheets[0].get_cell(0, 1).unwrap().value, CellValue::Number(90.0));
+        assert!(s.redo());
+        assert!(matches!(
+            s.workbook().sheets[0].get_cell(0, 0).unwrap().value,
+            CellValue::Error(CellError::Circular)
+        ));
+    }
+
+    #[test]
+    fn row_and_col_insert_delete_shift_formulas_and_invalidate_deleted_targets() {
+        let mut s = EditSession::new_blank(false);
+        s.set_cell_input(0, 0, 0, "5").unwrap(); // A1
+        s.set_cell_input(0, 1, 0, "7").unwrap(); // A2
+        s.set_cell_input(0, 2, 0, "=A1+A2").unwrap(); // A3 = 12
+        assert_eq!(s.workbook().sheets[0].get_cell(2, 0).unwrap().value, CellValue::Number(12.0));
+
+        // Insert 2 rows before row 1 -> A2 moves to A4, A3 moves to A5 with formula `=A1+A4`!
+        s.insert_rows(0, 1, 2).unwrap();
+        let moved = s.workbook().sheets[0].get_cell(4, 0).unwrap();
+        assert_eq!(moved.formula.as_deref(), Some("A1+A4"));
+        assert_eq!(moved.value, CellValue::Number(12.0));
+
+        // Delete row 3 (which holds A4 = 7) -> A5 moves to A4 with formula `=A1+#REF!`!
+        s.delete_rows(0, 3, 1).unwrap();
+        let broken = s.workbook().sheets[0].get_cell(3, 0).unwrap();
+        assert_eq!(broken.formula.as_deref(), Some("A1+#REF!"));
+        assert_eq!(broken.value, CellValue::Error(CellError::Ref));
+    }
+
+    #[test]
+    fn truncated_workbook_refuses_all_mutations() {
+        let mut wb = Workbook::new("Trunc", SourceFormat::Xlsx);
+        let mut sh = Sheet::new("S1");
+        sh.truncated = true;
+        wb.sheets.push(sh);
+        let mut s = EditSession::from_workbook(wb);
+        assert!(s.set_cell_input(0, 0, 0, "1").is_err());
+        assert!(s.add_sheet("S2", false).is_err());
+        assert!(!s.is_dirty());
+        assert_eq!(s.revision(), 0);
+    }
+}

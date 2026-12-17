@@ -8,6 +8,7 @@
 //!   and first-class Hijri functions
 //! - Virtualized grid layout emitting renderer-agnostic display lists
 
+pub mod edit;
 pub mod error;
 pub mod formula;
 pub mod hijri;
@@ -18,7 +19,9 @@ pub mod numfmt;
 pub mod parser;
 pub mod security;
 pub mod text;
+pub mod write;
 
+pub use edit::{EditSession, StylePatch};
 pub use error::{JadawelError, Result};
 pub use formula::{evaluate_formula_str, recalculate_workbook, EvalLimits, RecalcReport};
 pub use layout::{DisplayCommand, DisplayList, GridLayout, Rect, SelectionRange, Viewport};
@@ -26,3 +29,4 @@ pub use model::{Cell, CellError, CellStyle, CellValue, Sheet, SourceFormat, Work
 pub use parser::{parse_bytes, parse_file};
 pub use security::SecurityLimits;
 pub use text::{MetricTextMeasurer, TextMeasurer, TextMetrics, TextStyleSpec};
+pub use write::{col_index_to_letters, write_delimited, write_xlsx, CsvExportOptions};
