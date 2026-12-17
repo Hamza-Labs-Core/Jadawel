@@ -68,6 +68,15 @@ fn typing_formula_navigation_recalc_cancel_and_history() {
     assert_eq!(w.get_display_value(), "15");
     ctrl(&w, "y");
     assert_eq!(w.get_draft(), "");
+    ctrl(&w, "z");
+    let shift: SharedString = Key::Shift.into();
+    w.window().dispatch_event(WindowEvent::KeyPressed {
+        text: shift.clone(),
+    });
+    ctrl(&w, "Z");
+    w.window()
+        .dispatch_event(WindowEvent::KeyReleased { text: shift });
+    assert_eq!(w.get_draft(), "");
 }
 
 #[test]
@@ -205,15 +214,20 @@ fn desktop_shell_and_pointer_input() {
     w.invoke_redraw(0., 0.);
     assert_eq!(w.get_grid_width(), 844.);
     assert_eq!(w.get_grid_height(), 682.);
-    let position = LogicalPosition::new(
+    let click = |x, y| {
+        let position = LogicalPosition::new(x, y);
+        let button = PointerEventButton::Left;
+        w.window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        w.window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        w.window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+    };
+    click(
         w.get_grid_x() + w.get_grid_width() - 160.,
         w.get_grid_y() + 60.,
     );
-    let button = PointerEventButton::Left;
-    w.window()
-        .dispatch_event(WindowEvent::PointerPressed { position, button });
-    w.window()
-        .dispatch_event(WindowEvent::PointerReleased { position, button });
     assert_eq!(w.get_address(), "B2");
     input(&w, "جداول");
     for (name, dark, rtl) in [
@@ -236,6 +250,19 @@ fn desktop_shell_and_pointer_input() {
             pixmap.save_png(dir.join(format!("{name}.png"))).unwrap();
         }
     }
+    // The English UI puts the app rail on the left, independently of sheet order.
+    click(295., 68.);
+    assert!(w.get_bold());
+    click(1204., 463.);
+    assert_eq!(w.get_fill(), 2);
+    click(24., 79.);
+    assert!(!w.get_rail_open());
+    click(24., 163.);
+    assert!(!w.get_inspector_open());
+    click(1310., 23.);
+    assert_eq!(w.get_dialog(), "export");
+    press(&w, Key::Escape);
+    assert!(w.get_dialog().is_empty());
 }
 
 #[test]

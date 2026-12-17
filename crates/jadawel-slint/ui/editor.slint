@@ -36,6 +36,16 @@ component Label inherits Text {
     overflow: elide;
 }
 
+component DownloadIcon inherits Rectangle {
+    in property <color> ink;
+    width: 14px; height: 14px;
+    Path {
+        width: 100%; height: 100%; viewbox-width: 16; viewbox-height: 16;
+        stroke: root.ink; stroke-width: 1.2px;
+        commands: "M8 1V10 M4 6L8 10L12 6 M2 10V13Q2 14 3 14H13Q14 14 14 13V10";
+    }
+}
+
 component Tool inherits Rectangle {
     in property <string> label;
     in property <string> description: label;
@@ -46,6 +56,7 @@ component Tool inherits Rectangle {
     in property <bool> segment;
     in property <bool> rail;
     in property <bool> list-item;
+    in property <bool> file-icon;
     in property <length> size: rail ? 18px : 12.5px;
     in property <int> weight: primary || active ? 600 : 500;
     callback clicked();
@@ -67,7 +78,8 @@ component Tool inherits Rectangle {
         y: 8px; width: 3px; height: 18px; background: Maktab.blue;
     }
     Label {
-        x: root.list-item ? 9px : 2px; width: parent.width - 2 * self.x; height: 100%;
+        x: root.file-icon ? (Maktab.rtl ? 4px : 22px) : root.list-item ? 9px : 2px;
+        width: parent.width - (root.file-icon ? 26px : 2 * self.x); height: 100%;
         text: root.label;
         font-size: root.segment ? 11.5px : root.size;
         font-weight: root.weight;
@@ -77,6 +89,14 @@ component Tool inherits Rectangle {
             : root.primary ? (Maktab.dark ? #080808 : #ffffff)
             : root.segment || root.list-item ? (root.active ? Maktab.ink : Maktab.muted)
             : root.active ? Maktab.blue : Maktab.icon;
+    }
+    if root.file-icon && root.primary: DownloadIcon {
+        x: Maktab.rtl ? parent.width - 24px : 10px; y: 8px; ink: Maktab.dark ? #080808 : #ffffff;
+    }
+    if root.file-icon && !root.primary: Path {
+        x: Maktab.rtl ? parent.width - 22px : 8px; y: 8px; width: 14px; height: 14px;
+        viewbox-width: 16; viewbox-height: 16; stroke: Maktab.icon; stroke-width: 1.2px;
+        commands: "M2 2H11L14 5V14H2Z M5 2V6H10V2 M5 14V9H11V14";
     }
     touch := TouchArea {
         enabled: root.available;
@@ -280,15 +300,30 @@ export component JadawelEditor inherits Window {
         Rectangle {
             width: 48px; x: root.ui-rtl ? root.width - 48px : 0px; height: 100%; background: #000000;
             Image { source: @image-url("../../../assets/logo.png"); width: 30px; height: 30px; x: 9px; y: 12px; }
-            Tool { x: 7px; y: 54px; rail: true; label: "◫"; active: root.rail-open;
+            Tool { x: 7px; y: 62px; rail: true; active: root.rail-open;
+                Path {
+                    x: 10px; y: 10px; width: 14px; height: 14px; viewbox-width: 16; viewbox-height: 16;
+                    stroke: parent.active ? #ffffff : #ffffff9e; stroke-width: 1.2px;
+                    commands: "M3 1.5H13Q15 1.5 15 3.5V12.5Q15 14.5 13 14.5H3Q1 14.5 1 12.5V3.5Q1 1.5 3 1.5Z M10 2V14";
+                }
                 description: root.ui-rtl ? "الأوراق" : "Sheets"; clicked => { root.toggle-rail(); } }
-            Tool { x: 7px; y: 96px; rail: true; label: "▦"; active: !root.rail-open && !root.inspector-open;
+            Tool { x: 7px; y: 104px; rail: true; active: !root.rail-open && !root.inspector-open;
+                Path {
+                    x: 10px; y: 10px; width: 14px; height: 14px; viewbox-width: 16; viewbox-height: 16;
+                    stroke: parent.active ? #ffffff : #ffffff9e; stroke-width: 1.2px;
+                    commands: "M3 1.5H13Q15 1.5 15 3.5V12.5Q15 14.5 13 14.5H3Q1 14.5 1 12.5V3.5Q1 1.5 3 1.5Z M6 2V14 M1 6H15";
+                }
                 description: root.ui-rtl ? "تركيز" : "Focus grid";
                 clicked => { root.rail-open = self.active; root.inspector-open = root.rail-open; root.focus-grid(); } }
-            Tool { x: 7px; y: 138px; rail: true; label: "☷"; active: root.inspector-open;
+            Tool { x: 7px; y: 146px; rail: true; active: root.inspector-open;
+                for pos[i] in [4px,9px,5px]: Rectangle {
+                    x: 10px; y: 12px + 5px * i; width: 14px; height: 1px;
+                    background: root.inspector-open ? #ffffff : #ffffff9e;
+                    Rectangle { x: pos - 2px; y: -1.5px; width: 4px; height: 4px; border-radius: 2px; background: parent.background; }
+                }
                 description: root.ui-rtl ? "تنسيق" : "Inspector"; clicked => { root.toggle-inspector(); } }
             Rectangle { x: 14px; y: parent.height - 60px; width: 20px; height: 1px; background: #ffffff24; }
-            Tool { x: 7px; y: parent.height - 48px; rail: true; label: "⇩"; description: root.ui-rtl ? "تصدير" : "Export";
+            Tool { x: 7px; y: parent.height - 48px; rail: true; DownloadIcon { ink: #ffffff9e; } description: root.ui-rtl ? "تصدير" : "Export";
                 clicked => { root.open-dialog("export",root.export-path); } }
         }
 
@@ -311,10 +346,10 @@ export component JadawelEditor inherits Window {
                         text: root.dirty || root.pending ? (root.ui-rtl ? "غير محفوظ" : "Unsaved") : (root.ui-rtl ? "محفوظ" : "Saved"); }
                 }
                 Tool { x: root.ui-rtl ? 124px : parent.width - 196px; y: 8px; width: 72px; ghost: true;
-                    label: root.ui-rtl ? "حفظ" : "Save"; available: !root.read-only;
+                    file-icon: true; label: root.ui-rtl ? "حفظ" : "Save"; available: !root.read-only;
                     clicked => { root.open-dialog("save",root.save-path); } }
                 Tool { x: root.ui-rtl ? 16px : parent.width - 116px; y: 8px; width: 100px; primary: true;
-                    label: root.ui-rtl ? "تصدير  ⇩" : "⇩  Export"; available: !root.read-only;
+                    file-icon: true; label: root.ui-rtl ? "تصدير" : "Export"; available: !root.read-only;
                     clicked => { root.open-dialog("export",root.export-path); } }
                 Rectangle { y: 45px; height: 1px; width: 100%; background: Maktab.edge; }
             }
