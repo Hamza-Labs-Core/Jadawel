@@ -581,14 +581,14 @@ fn intersect_rect(a: Rect, b: Rect) -> Rect {
     Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
 }
 
-fn clip_mask<'a>(
+fn clip_mask(
     cur: Rect,
     full: Rect,
     pw: u32,
     ph: u32,
     scale: f32,
-    cache: &'a mut Option<(Rect, Mask)>,
-) -> Option<&'a Mask> {
+    cache: &mut Option<(Rect, Mask)>,
+) -> Option<&Mask> {
     if (cur.x - full.x).abs() < 0.5
         && (cur.y - full.y).abs() < 0.5
         && (cur.w - full.w).abs() < 0.5
@@ -601,20 +601,17 @@ fn clip_mask<'a>(
         None => true,
     };
     if needs_rebuild {
-        if let Some(mut m) = Mask::new(pw, ph) {
-            if let Some(sr) = SkiaRect::from_xywh(
-                (cur.x * scale).max(0.0),
-                (cur.y * scale).max(0.0),
-                (cur.w * scale).max(0.01),
-                (cur.h * scale).max(0.01),
-            ) {
-                let path = PathBuilder::from_rect(sr);
-                m.fill_path(&path, FillRule::Winding, false, Transform::identity());
-            }
-            *cache = Some((cur, m));
-        } else {
-            return None;
+        let mut m = Mask::new(pw, ph)?;
+        if let Some(sr) = SkiaRect::from_xywh(
+            (cur.x * scale).max(0.0),
+            (cur.y * scale).max(0.0),
+            (cur.w * scale).max(0.01),
+            (cur.h * scale).max(0.01),
+        ) {
+            let path = PathBuilder::from_rect(sr);
+            m.fill_path(&path, FillRule::Winding, false, Transform::identity());
         }
+        *cache = Some((cur, m));
     }
     cache.as_ref().map(|(_, m)| m)
 }

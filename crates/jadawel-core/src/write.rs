@@ -1366,16 +1366,22 @@ mod tests {
         wb.sheets.push(crate::model::Sheet::new("Sheet1"));
         wb.number_formats
             .insert(164, std::sync::Arc::from("#,##0.00"));
-        let mut st1 = crate::model::CellStyle::default();
-        st1.num_fmt_id = u32::MAX;
-        st1.num_fmt_code = Some(std::sync::Arc::from("0.000"));
+        let st1 = crate::model::CellStyle {
+            num_fmt_id: u32::MAX,
+            num_fmt_code: Some(std::sync::Arc::from("0.000")),
+            ..Default::default()
+        };
         wb.styles.push(st1);
-        let mut st2 = crate::model::CellStyle::default();
-        st2.num_fmt_id = u32::MAX; // collides with st1's ID -> must allocate lower free ID!
-        st2.num_fmt_code = Some(std::sync::Arc::from("0.0000"));
+        let st2 = crate::model::CellStyle {
+            num_fmt_id: u32::MAX, // collides with st1's ID -> must allocate lower free ID!
+            num_fmt_code: Some(std::sync::Arc::from("0.0000")),
+            ..Default::default()
+        };
         wb.styles.push(st2);
-        let mut st3 = crate::model::CellStyle::default();
-        st3.num_fmt_id = 164; // resolved via wb.number_formats!
+        let st3 = crate::model::CellStyle {
+            num_fmt_id: 164, // resolved via wb.number_formats!
+            ..Default::default()
+        };
         wb.styles.push(st3);
         let bytes = write_xlsx(&wb).expect("u32::MAX numFmtId must allocate cleanly");
         let parsed = parse_bytes(&bytes, Some("nf.xlsx"), &SecurityLimits::default()).unwrap();
@@ -1468,9 +1474,11 @@ mod tests {
         //    and empty CSV respects max_output_bytes even with UTF-8 BOM.
         let mut cwb = Workbook::new("csv", crate::model::SourceFormat::Xlsx);
         let mut csh = crate::model::Sheet::new("Sheet1");
-        let mut bad_fmt = crate::model::CellStyle::default();
-        bad_fmt.num_fmt_id = 165;
-        bad_fmt.num_fmt_code = Some(std::sync::Arc::from("\"=CMD|\"0"));
+        let bad_fmt = crate::model::CellStyle {
+            num_fmt_id: 165,
+            num_fmt_code: Some(std::sync::Arc::from("\"=CMD|\"0")),
+            ..Default::default()
+        };
         let sid = cwb.add_style(bad_fmt);
         let mut num_cell = crate::model::Cell {
             value: CellValue::Number(5.0),

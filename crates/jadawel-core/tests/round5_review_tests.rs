@@ -130,7 +130,7 @@ fn item07_the_row_band_list_is_small_and_says_so_when_it_overflows() {
             end_col: (1 << 14) - 1,
         });
     }
-    assert!(19 + 50 > MERGE_MAX_PER_BAND);
+    const { assert!(19 + 50 > MERGE_MAX_PER_BAND) };
     let layout = GridLayout::for_sheet(&crowded);
     assert!(
         layout.merges_truncated(),

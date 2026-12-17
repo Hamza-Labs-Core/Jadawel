@@ -92,14 +92,12 @@ impl NososShaper {
             return text;
         }
         let mut end = 0usize;
-        let mut count = 0usize;
-        for (idx, ch) in text.char_indices() {
+        for (count, (idx, ch)) in text.char_indices().enumerate() {
             let next_end = idx + ch.len_utf8();
             if count >= cap_chars || next_end > MAX_SHAPE_BYTES {
                 break;
             }
             end = next_end;
-            count += 1;
         }
         &text[..end]
     }
@@ -498,8 +496,10 @@ fn render_lines_direct(
     dy: f32,
     eff_clip: Rect,
 ) {
-    let mut paint = Paint::default();
-    paint.anti_alias = true;
+    let mut paint = Paint {
+        anti_alias: true,
+        ..Default::default()
+    };
 
     for (line, &(ox, baseline_y)) in lines.iter().zip(origins) {
         let mut ul_start: Option<(f32, f32, Color)> = None;
