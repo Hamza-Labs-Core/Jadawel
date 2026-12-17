@@ -1436,12 +1436,9 @@ fn the_sheet_bar_stays_one_row_and_works_from_the_keyboard(rtl: bool) {
         "{SHEETS} sheets do not fit in {width} px"
     );
     let in_view = win.get_sheet_tabs_in_view();
-    assert!(in_view >= 1 && in_view < SHEETS, "{in_view} tabs in view");
+    assert!((1..SHEETS).contains(&in_view), "{in_view} tabs in view");
     let tab_width = win.get_sheet_tab_width();
-    assert!(
-        tab_width >= 24.0 && tab_width <= 132.5,
-        "tab width {tab_width}"
-    );
+    assert!((24.0..=132.5).contains(&tab_width), "tab width {tab_width}");
     let (tabs_x, tabs_width) = (win.get_sheet_tabs_x(), win.get_sheet_tabs_width());
     assert!(
         tabs_x >= 0.0 && tabs_x + tabs_width <= width,
@@ -1490,7 +1487,7 @@ fn the_sheet_bar_stays_one_row_and_works_from_the_keyboard(rtl: bool) {
         );
     }
     let in_view = win.get_sheet_tabs_in_view();
-    assert!(in_view >= 1 && in_view < SHEETS);
+    assert!((1..SHEETS).contains(&in_view));
     assert!((bar_height - win.get_sheet_bar_height()).abs() < 0.01);
 
     // Item 4: Tab reaches the sheet bar after the grid: scroll back, the tabs (one
@@ -1664,7 +1661,7 @@ fn the_sheet_bar_stays_one_row_and_works_from_the_keyboard(rtl: bool) {
     // With the pointer: the forward button scrolls a screenful at a time until the last
     // sheet is in view, so every sheet can be reached; a click on a tab shows its sheet.
     let in_view = win.get_sheet_tabs_in_view();
-    assert!(win.get_sheet_tabs_overflow() && in_view >= 1 && in_view < SHEETS);
+    assert!(win.get_sheet_tabs_overflow() && (1..SHEETS).contains(&in_view));
     let tab_width = win.get_sheet_tab_width();
     let (tabs_x, tabs_width) = (win.get_sheet_tabs_x(), win.get_sheet_tabs_width());
     let button = win.get_sheet_scroll_button_width();

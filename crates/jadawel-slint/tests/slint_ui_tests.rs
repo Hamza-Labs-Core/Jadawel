@@ -618,10 +618,7 @@ impl jadawel_slint::ThreadSpawner for RefusingSpawner {
     fn spawn(&self, name: &str, body: Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()> {
         self.asked.lock().unwrap().push(name.to_string());
         if name == self.refused {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "refused by the test",
-            ));
+            return Err(std::io::Error::other("refused by the test"));
         }
         jadawel_slint::OsThreads.spawn(name, body)
     }
