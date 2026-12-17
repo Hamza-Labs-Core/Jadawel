@@ -508,6 +508,7 @@ pub fn evaluate_formula_str(
         depth: 0,
         timed_out: false,
         unsupported: false,
+        limit_hit: false,
         circular: &empty,
     };
     ctx.eval_expr(wb, sheet_idx, row, col, &expr)
