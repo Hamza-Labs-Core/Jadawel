@@ -2,6 +2,9 @@
 
 slint::include_modules!();
 
+mod editor;
+pub use editor::bind_editor;
+
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
@@ -89,10 +92,7 @@ struct NoFindThread;
 impl ThreadSpawner for NoFindThread {
     fn spawn(&self, name: &str, body: Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()> {
         if name == FIND_THREAD_NAME {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "the find worker thread is disabled",
-            ));
+            return Err(std::io::Error::other("the find worker thread is disabled"));
         }
         OsThreads.spawn(name, body)
     }

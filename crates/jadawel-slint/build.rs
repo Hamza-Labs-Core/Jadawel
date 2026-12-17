@@ -1,4 +1,5 @@
 fn main() {
+    println!("cargo:rerun-if-changed=ui/editor.slint");
     println!("cargo:rerun-if-changed=ui/viewer.slint");
     println!("cargo:rerun-if-changed=ui/jadawel.slint");
     println!("cargo:rerun-if-changed=../../assets/logo.png");

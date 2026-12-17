@@ -608,8 +608,20 @@ impl GridLayout {
     /// Builds a virtualized layout index for `sheet` in `O(custom_rows + custom_cols)` time.
     #[tracing::instrument(skip(sheet), fields(sheet = %sheet.name, custom_rows = sheet.rows.len(), custom_cols = sheet.columns.len()))]
     pub fn for_sheet(sheet: &Sheet) -> Self {
-        let extent_rows = sheet.extent_rows();
-        let extent_cols = sheet.extent_cols();
+        Self::with_extent(sheet, sheet.extent_rows(), sheet.extent_cols())
+    }
+
+    /// An editable sheet also exposes empty cells beyond its used range.
+    /// Sparse axes keep the cost independent of these bounds.
+    pub fn for_editor(sheet: &Sheet) -> Self {
+        Self::with_extent(
+            sheet,
+            crate::model::MAX_EXCEL_ROWS,
+            crate::model::MAX_EXCEL_COLS,
+        )
+    }
+
+    fn with_extent(sheet: &Sheet, extent_rows: u32, extent_cols: u32) -> Self {
         // Sizes go through `visible_size_px`, exactly like `Sheet::row_height_px` and
         // `Sheet::col_width_px`, so offsets and per-cell sizes can never disagree.
         let rows = SparseAxis::build(
