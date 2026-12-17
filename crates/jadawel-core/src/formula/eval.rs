@@ -47,9 +47,16 @@ pub struct RecalcReport {
     pub circular_cells: usize,
     pub steps_used: usize,
     pub timed_out: bool,
-    /// Formula cells that use a function or name this engine does not implement and
-    /// therefore kept the value cached in the file.
+    /// Formula cells that kept a cached value because their syntax, function
+    /// or name is unsupported.
     pub unsupported_cells: usize,
+}
+
+impl RecalcReport {
+    /// Cached formula values may no longer match their inputs.
+    pub fn incomplete(&self) -> bool {
+        self.timed_out || self.unsupported_cells != 0
+    }
 }
 
 /// Evaluates and updates formula cells in `wb` in dependency order.
@@ -173,10 +180,13 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
         return Ok(report);
     }
 
+    let mut unsupported_cells = 0usize;
     for ((s, r, c), err) in parse_errors {
         if let Some(cell) = wb.sheets.get_mut(s).and_then(|sh| sh.get_cell_mut(r, c)) {
             if cell.value.is_empty() {
                 cell.value = CellValue::Error(err);
+            } else {
+                unsupported_cells += 1;
             }
         }
     }
@@ -194,7 +204,7 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
             circular_cells: 0,
             steps_used: preflight_steps.saturating_add(graph_steps),
             timed_out: true,
-            unsupported_cells: 0,
+            unsupported_cells,
         };
         warn!(
             ?report,
@@ -225,7 +235,6 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
     };
 
     let mut evaluated = 0usize;
-    let mut unsupported_cells = 0usize;
     for &coord in &order {
         if ctx.is_exhausted() {
             ctx.timed_out = true;

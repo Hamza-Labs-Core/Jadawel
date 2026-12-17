@@ -98,6 +98,7 @@ impl StylePatch {
 #[derive(Debug, Clone)]
 struct UndoEntry {
     wb: Workbook,
+    recalc: RecalcReport,
     revision: u64,
     approx_bytes: usize,
 }
@@ -108,6 +109,7 @@ struct UndoEntry {
 pub struct EditSession {
     wb: Workbook,
     eval_limits: EvalLimits,
+    recalc: RecalcReport,
     revision: u64,
     next_revision: u64,
     saved_revision: u64,
@@ -140,6 +142,7 @@ impl EditSession {
         Self {
             wb,
             eval_limits: EvalLimits::default(),
+            recalc: RecalcReport::default(),
             revision: 0,
             next_revision: 1,
             saved_revision: 0,
@@ -174,6 +177,12 @@ impl EditSession {
         &self.wb
     }
 
+    /// Most recent recalculation for this revision, including sheet operations.
+    /// Style and view edits inherit it. Opening a workbook is cache-first.
+    pub fn recalc_report(&self) -> &RecalcReport {
+        &self.recalc
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision
     }
@@ -205,6 +214,7 @@ impl EditSession {
             self.history_bytes = self.history_bytes.saturating_add(cur_bytes);
             self.redo_stack.push_back(UndoEntry {
                 wb: self.wb.clone(),
+                recalc: self.recalc.clone(),
                 revision: self.revision,
                 approx_bytes: cur_bytes,
             });
@@ -214,6 +224,7 @@ impl EditSession {
             }
         }
         self.wb = prev.wb;
+        self.recalc = prev.recalc;
         self.revision = prev.revision;
         self.trim_history();
         true
@@ -230,6 +241,7 @@ impl EditSession {
             self.history_bytes = self.history_bytes.saturating_add(cur_bytes);
             self.undo_stack.push_back(UndoEntry {
                 wb: self.wb.clone(),
+                recalc: self.recalc.clone(),
                 revision: self.revision,
                 approx_bytes: cur_bytes,
             });
@@ -239,6 +251,7 @@ impl EditSession {
             }
         }
         self.wb = next.wb;
+        self.recalc = next.recalc;
         self.revision = next.revision;
         self.trim_history();
         true
@@ -281,6 +294,7 @@ impl EditSession {
             self.history_bytes = self.history_bytes.saturating_add(cur_bytes);
             self.undo_stack.push_back(UndoEntry {
                 wb: self.wb.clone(),
+                recalc: self.recalc.clone(),
                 revision: self.revision,
                 approx_bytes: cur_bytes,
             });
@@ -316,10 +330,12 @@ impl EditSession {
                     self.history_bytes = self.history_bytes.saturating_add(cur_bytes);
                     self.undo_stack.push_back(UndoEntry {
                         wb: prev_wb,
+                        recalc: self.recalc.clone(),
                         revision: self.revision,
                         approx_bytes: cur_bytes,
                     });
                     self.trim_history();
+                    self.recalc = report.clone();
                     self.revision = self.alloc_revision();
                     Ok(report)
                 }
@@ -344,6 +360,7 @@ impl EditSession {
             self.redo_stack.clear();
             self.undo_stack.clear();
             self.history_bytes = 0;
+            self.recalc = report.clone();
             self.revision = self.alloc_revision();
             Ok(report)
         }
@@ -371,6 +388,29 @@ impl EditSession {
         Ok(())
     }
 
+    // Followers can be absent from the sparse cell map. Check declared arrays
+    // before taking a checkpoint, including on the no-history transaction path.
+    fn check_array_edit(&self, sheet: usize, target: MergedRange) -> Result<()> {
+        for cell in self.wb.sheets[sheet].cells.values() {
+            let Some(array) = cell.array_range else {
+                continue;
+            };
+            if cell.formula.is_some()
+                && array.start_row <= target.end_row
+                && array.end_row >= target.start_row
+                && array.start_col <= target.end_col
+                && array.end_col >= target.start_col
+                && !(target.contains(array.start_row, array.start_col)
+                    && target.contains(array.end_row, array.end_col))
+            {
+                return Err(JadawelError::MalformedContent(
+                    "Cannot change part of an array formula. Select the entire array.".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Parse raw user input (`""`, `"=SUM(A1:A5)"`, `"42.5"`, `"TRUE"`, `"#N/A"`, or text),
     /// update cell `(row, col)` on `sheet_idx`, and immediately recalculate dependent formulas.
     pub fn set_cell_input(
@@ -382,6 +422,7 @@ impl EditSession {
     ) -> Result<RecalcReport> {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, row, col)?;
+        self.check_array_edit(sheet_idx, MergedRange::clamped(row, col, row, col))?;
         if raw.chars().count() > MAX_CELL_TEXT_CHARS {
             return Err(JadawelError::SecurityLimit(
                 "cell text exceeds maximum character limit".to_string(),
@@ -479,6 +520,7 @@ impl EditSession {
         let (r_lo, r_hi) = (r1.min(r2), r1.max(r2));
         let (c_lo, c_hi) = (c1.min(c2), c1.max(c2));
 
+        self.check_array_edit(sheet_idx, MergedRange::clamped(r_lo, c_lo, r_hi, c_hi))?;
         self.run_recalc_transaction(
             ArrayBudgetProjection::ClearRange {
                 sheet: sheet_idx,
@@ -597,7 +639,8 @@ impl EditSession {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, at_row, 0)?;
         if count == 0 {
-            return recalculate_workbook(&mut self.wb, &self.eval_limits);
+            self.recalc = recalculate_workbook(&mut self.wb, &self.eval_limits)?;
+            return Ok(self.recalc.clone());
         }
         let max_row_used = sheet_max_row_extent(&self.wb.sheets[sheet_idx]);
         if max_row_used.saturating_add(count) >= MAX_EXCEL_ROWS {
@@ -637,6 +680,14 @@ impl EditSession {
                         let nr = if r >= at_row { r + count } else { r };
                         sheet.rows.insert(nr, spec);
                     }
+                    for (start, end) in &mut sheet.hidden_row_ranges {
+                        if *start >= at_row {
+                            *start += count;
+                        }
+                        if *end >= at_row {
+                            *end += count;
+                        }
+                    }
                     for m in &mut sheet.merged_cells {
                         if m.start_row >= at_row {
                             m.start_row += count;
@@ -661,7 +712,8 @@ impl EditSession {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, at_row, 0)?;
         if count == 0 {
-            return recalculate_workbook(&mut self.wb, &self.eval_limits);
+            self.recalc = recalculate_workbook(&mut self.wb, &self.eval_limits)?;
+            return Ok(self.recalc.clone());
         }
         let del_end = at_row.saturating_add(count);
         self.run_recalc_transaction(
@@ -697,17 +749,17 @@ impl EditSession {
                         let nr = if r >= del_end { r - count } else { r };
                         sheet.rows.insert(nr, spec);
                     }
-                    sheet.merged_cells.retain_mut(|m| {
-                        if m.end_row < at_row {
-                            true
-                        } else if m.start_row >= del_end {
-                            m.start_row -= count;
-                            m.end_row -= count;
-                            true
-                        } else {
-                            false
-                        }
+                    sheet.hidden_row_ranges.retain_mut(|(start, end)| {
+                        let rows = MergedRange::clamped(*start, 0, *end, 0);
+                        let Some(range) =
+                            shift_merged_range_delete(rows, at_row, del_end, count, true)
+                        else {
+                            return false;
+                        };
+                        (*start, *end) = (range.start_row, range.end_row);
+                        true
                     });
+                    shrink_merges(&mut sheet.merged_cells, at_row, del_end, count, true);
                 }
                 rewrite_all_sheet_formulas(wb, &target_sheet_name, at_row, -(count as i64), true);
             },
@@ -724,7 +776,8 @@ impl EditSession {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, 0, at_col)?;
         if count == 0 {
-            return recalculate_workbook(&mut self.wb, &self.eval_limits);
+            self.recalc = recalculate_workbook(&mut self.wb, &self.eval_limits)?;
+            return Ok(self.recalc.clone());
         }
         let max_col_used = sheet_max_col_extent(&self.wb.sheets[sheet_idx]);
         if max_col_used.saturating_add(count) >= MAX_EXCEL_COLS {
@@ -788,7 +841,8 @@ impl EditSession {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, 0, at_col)?;
         if count == 0 {
-            return recalculate_workbook(&mut self.wb, &self.eval_limits);
+            self.recalc = recalculate_workbook(&mut self.wb, &self.eval_limits)?;
+            return Ok(self.recalc.clone());
         }
         let del_end = at_col.saturating_add(count);
         self.run_recalc_transaction(
@@ -824,17 +878,7 @@ impl EditSession {
                         let nc = if c >= del_end { c - count } else { c };
                         sheet.columns.insert(nc, spec);
                     }
-                    sheet.merged_cells.retain_mut(|m| {
-                        if m.end_col < at_col {
-                            true
-                        } else if m.start_col >= del_end {
-                            m.start_col -= count;
-                            m.end_col -= count;
-                            true
-                        } else {
-                            false
-                        }
-                    });
+                    shrink_merges(&mut sheet.merged_cells, at_col, del_end, count, false);
                 }
                 rewrite_all_sheet_formulas(wb, &target_sheet_name, at_col, -(count as i64), false);
             },
@@ -1541,6 +1585,9 @@ fn recompute_sheet_extents(sheet: &mut Sheet) {
 
 fn sheet_max_row_extent(sheet: &Sheet) -> u32 {
     let mut m = sheet.max_row;
+    for &(_, end) in &sheet.hidden_row_ranges {
+        m = m.max(end);
+    }
     if let Some(&r) = sheet.rows.keys().next_back() {
         m = m.max(r);
     }
@@ -1569,6 +1616,16 @@ fn sheet_max_col_extent(sheet: &Sheet) -> u32 {
         }
     }
     m
+}
+
+fn shrink_merges(merges: &mut Vec<MergedRange>, at: u32, del_end: u32, count: u32, is_row: bool) {
+    merges.retain_mut(|m| {
+        let Some(range) = shift_merged_range_delete(*m, at, del_end, count, is_row) else {
+            return false;
+        };
+        *m = range;
+        m.start_row != m.end_row || m.start_col != m.end_col
+    });
 }
 
 fn shift_merged_range_delete(
@@ -2044,6 +2101,74 @@ fn parse_col_letters(s: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_array_edits_are_atomic_even_for_missing_followers() {
+        let mut wb = EditSession::new_blank(false).wb;
+        wb.sheets[0].set_cell(
+            0,
+            0,
+            Cell {
+                formula: Some(Arc::from("B1:B3")),
+                array_range: Some(MergedRange::clamped(0, 0, 2, 0)),
+                ..Default::default()
+            },
+        );
+        wb.sheets[0].set_cell(
+            1,
+            0,
+            Cell {
+                value: CellValue::Number(7.),
+                ..Default::default()
+            },
+        );
+        let mut s = EditSession::from_workbook(wb);
+        s.set_sheet_rtl(0, true).unwrap();
+        assert!(s.undo());
+        let before = s.wb.sheets[0].cells.clone();
+        for (row, input) in [(1, "99"), (2, "=1"), (1, ""), (0, "replace")] {
+            assert!(s.set_cell_input(0, row, 0, input).is_err());
+        }
+        assert!(s.clear_range(0, 1, 0, 2, 3).is_err());
+        assert!(s.clear_range(0, 0, 0, 1, 0).is_err());
+        assert_eq!(s.wb.sheets[0].cells, before);
+        assert_eq!(s.revision(), 0);
+        assert!(!s.can_undo() && s.can_redo());
+        s.clear_range(0, 2, 0, 0, 0).unwrap();
+        assert!(s.wb.sheets[0].cells.is_empty());
+        assert!(s.undo());
+        assert_eq!(s.wb.sheets[0].cells, before);
+    }
+
+    #[test]
+    fn deletion_shrinks_merges_until_only_one_cell_remains() {
+        for rows in [true, false] {
+            let mut s = EditSession::new_blank(false);
+            let range = |end| {
+                if rows {
+                    MergedRange::clamped(0, 0, end, 0)
+                } else {
+                    MergedRange::clamped(0, 0, 0, end)
+                }
+            };
+            let original = range(2);
+            s.merge_cells(0, 0, 0, original.end_row, original.end_col)
+                .unwrap();
+            let delete = if rows {
+                EditSession::delete_rows
+            } else {
+                EditSession::delete_cols
+            };
+            delete(&mut s, 0, 1, 1).unwrap();
+            assert_eq!(s.wb.sheets[0].merged_cells, [range(1)]);
+            delete(&mut s, 0, 0, 1).unwrap();
+            assert!(s.wb.sheets[0].merged_cells.is_empty());
+            assert!(s.undo());
+            assert_eq!(s.wb.sheets[0].merged_cells, [range(1)]);
+            assert!(s.undo());
+            assert_eq!(s.wb.sheets[0].merged_cells, [original]);
+        }
+    }
 
     #[test]
     fn live_formula_recalculation_circular_detection_and_undo_redo() {
