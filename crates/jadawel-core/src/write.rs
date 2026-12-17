@@ -1357,7 +1357,15 @@ mod tests {
         num_cell.style_id = sid;
         csh.set_cell(0, 0, num_cell);
         cwb.sheets.push(csh);
-        let csv_out = write_delimited(&cwb, 0, CsvExportOptions::default()).unwrap();
+        let csv_out = write_delimited(
+            &cwb,
+            0,
+            CsvExportOptions {
+                neutralize_formula_injection: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let csv_txt = String::from_utf8(csv_out).unwrap();
         assert!(csv_txt.contains("'=CMD|5"), "formatted numeric formula prefix must be neutralized, got: {csv_txt:?}");
 
