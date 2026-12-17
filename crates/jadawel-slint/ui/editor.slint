@@ -387,7 +387,7 @@ export component JadawelEditor inherits Window {
                 }
                 Rectangle { y: 50px; width: 100%; height: 1px; background: Maktab.line; }
                 if !root.structure: Flickable {
-                    x: 10px; y: 61px; width: 204px; height: parent.height - 151px; clip: true;
+                    x: 10px; y: 61px; width: 204px; height: parent.height - 151px;
                     content-width: self.width; content-height: max(self.height, root.sheets.length * 36px);
                     for sheet[i] in root.sheets: Tool {
                         x: 0px; y: i * 36px; width: 204px; height: 34px; size: 12px;
@@ -406,7 +406,7 @@ export component JadawelEditor inherits Window {
                         available: root.sheets.length > 1; clicked => { root.open-dialog("delete",root.sheet-name); } }
                 }
                 if root.structure: Flickable {
-                    x: 10px; y: 61px; width: 204px; height: parent.height - 71px; clip: true;
+                    x: 10px; y: 61px; width: 204px; height: parent.height - 71px;
                     content-width: self.width; content-height: max(self.height, 270px);
                     for op[i] in [EditAction.insert-row,EditAction.delete-row,EditAction.insert-col,EditAction.delete-col,EditAction.merge,EditAction.unmerge,EditAction.clear]: Tool {
                         x: 0px; y: i * 38px; width: 204px; list-item: true; size: 12px;
@@ -424,7 +424,7 @@ export component JadawelEditor inherits Window {
                 Rectangle { x: root.ui-rtl ? 243px : 0px; width: 1px; height: 100%; background: Maktab.edge; }
                 inspector := Flickable {
                     width: 100%; height: 100%; content-width: self.width;
-                    content-height: max(self.height,sections.height); clip: true;
+                    content-height: max(self.height,sections.height);
                     sections := VerticalLayout {
                         x: 0px; y: 0px; width: 244px; height: 530px + (root.formats-open ? 210px : 0px);
                         VerticalLayout {

@@ -237,3 +237,32 @@ fn desktop_shell_and_pointer_input() {
         }
     }
 }
+
+#[test]
+fn number_presets_preserve_raw_input_and_recalculate_after_shifts() {
+    let w = editor(EditSession::new_blank(false));
+    input(&w, "46071");
+    for (preset, expected) in [
+        (1, "46,071.00"),
+        (2, "46,071.00 SAR"),
+        (3, "$46,071.00"),
+        (5, "1447-09-01"),
+        (6, "2026-02-18"),
+        (0, "46071"),
+    ] {
+        act(&w, A::Format, preset);
+        assert_eq!(w.get_display_value(), expected);
+        assert_eq!(w.get_draft(), "46071");
+    }
+    press(&w, Key::Tab);
+    input(&w, "=A1+1");
+    press(&w, Key::LeftArrow);
+    act(&w, A::InsertRow, 0);
+    press(&w, Key::DownArrow);
+    press(&w, Key::RightArrow);
+    assert_eq!(w.get_draft(), "=A2+1");
+    assert_eq!(w.get_display_value(), "46072");
+    assert!(w.invoke_navigate(100, 30, false));
+    input(&w, "=A2");
+    assert_eq!(w.get_display_value(), "46071");
+}
