@@ -1,13 +1,14 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use chrono::{Local, NaiveDate};
+use chrono::{NaiveDate, NaiveDateTime, Timelike};
 use tracing::{debug, warn};
 
 use crate::error::Result;
 use crate::formula::ast::{BinaryOp, CellCoord, DependencyGraph, Expr, UnaryOp};
 use crate::formula::parser::parse_formula;
+use crate::formula::EvalStart;
 use crate::hijri::{self, HijriDate, HijriLang};
 use crate::model::{Cell, CellError, CellValue, Workbook, MAX_CELL_TEXT_CHARS};
 use crate::numfmt;
@@ -20,6 +21,7 @@ pub struct EvalLimits {
     /// Maximum AST & call recursion depth.
     pub max_depth: usize,
     /// Wall-clock deadline for recalculating a workbook.
+    /// On wasm32 only zero-duration preflights expire. Work is bounded by steps instead.
     pub max_duration: Duration,
     /// Maximum materialized range elements inspected in a single range operation.
     pub max_range_elements: usize,
@@ -59,17 +61,6 @@ impl RecalcReport {
     }
 }
 
-/// Evaluates and updates formula cells in `wb` in dependency order.
-///
-/// - Opt-in (loading stays cache-first).
-/// - Dependency graph construction and evaluation both run under [`EvalLimits`].
-/// - Circular references are marked `#CIRC!`.
-/// - External workbook references are inert and evaluate to `#REF!`.
-/// - Budget exhaustion (`#LIMIT!`) **never overwrites an existing cached value**.
-/// - A formula that uses a function or name this engine does not implement keeps the
-///   value cached in the file, so its dependents are computed from that value. It only
-///   becomes `#NAME?` when the file carried no cached value for it.
-///
 /// Bounded preflight checking whether materializing array follower cells would exceed
 /// `MAX_EDIT_WORKBOOK_CELLS`. Respects `limits.max_steps` and `limits.max_duration`, deduplicates
 /// overlapping follower coordinates, and exits immediately once the cap is exceeded.
@@ -80,7 +71,7 @@ pub(crate) fn preflight_array_cell_budget(
     wb: &Workbook,
     array_anchors: &[(CellCoord, crate::model::MergedRange, Arc<str>)],
     limits: &EvalLimits,
-    start: Instant,
+    start: EvalStart,
     steps: &mut usize,
 ) -> Result<bool> {
     if start.elapsed() >= limits.max_duration {
@@ -135,9 +126,43 @@ pub(crate) fn preflight_array_cell_budget(
     Ok(start.elapsed() < limits.max_duration)
 }
 
-#[tracing::instrument(skip(wb, limits), fields(sheets = wb.sheets.len()))]
+pub(crate) fn local_now() -> Option<NaiveDateTime> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Some(chrono::Local::now().naive_local())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
+}
+
+/// Evaluates and updates formula cells in `wb` in dependency order.
+///
+/// - Opt-in (loading stays cache-first).
+/// - Dependency graph construction and evaluation both run under [`EvalLimits`].
+/// - Circular references are marked `#CIRC!`.
+/// - External workbook references are inert and evaluate to `#REF!`.
+/// - Budget exhaustion (`#LIMIT!`) **never overwrites an existing cached value**.
+/// - A formula that uses a function or name this engine does not implement keeps the
+///   value cached in the file, so its dependents are computed from that value. It only
+///   becomes `#NAME?` when the file carried no cached value for it.
+///
+/// Recalculate using local time on native targets. On wasm32, use
+/// [`recalculate_workbook_at`] to supply the host's time.
 pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<RecalcReport> {
-    let start = Instant::now();
+    recalculate_workbook_at(wb, limits, local_now())
+}
+
+/// Use one timestamp for the entire pass. With no clock, preserve cached
+/// results for clock-dependent formulas and report them as unsupported.
+#[tracing::instrument(skip(wb, limits, now), fields(sheets = wb.sheets.len()))]
+pub fn recalculate_workbook_at(
+    wb: &mut Workbook,
+    limits: &EvalLimits,
+    now: Option<NaiveDateTime>,
+) -> Result<RecalcReport> {
+    let start = EvalStart::now();
     let mut parsed: HashMap<CellCoord, Expr> = HashMap::new();
     let mut parse_errors: Vec<(CellCoord, CellError)> = Vec::new();
     let mut array_anchors: Vec<(CellCoord, crate::model::MergedRange, Arc<str>)> = Vec::new();
@@ -224,8 +249,10 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
 
     let mut ctx = EvalCtx {
         limits,
+        now,
         start,
         steps: preflight_steps.saturating_add(graph_steps),
+        #[cfg(not(target_arch = "wasm32"))]
         skips: 0,
         work_carry: 0,
         depth: 0,
@@ -623,6 +650,20 @@ pub fn evaluate_formula_str(
     formula: &str,
     limits: &EvalLimits,
 ) -> CellValue {
+    evaluate_formula_str_at(wb, sheet_idx, row, col, formula, limits, local_now())
+}
+
+/// Evaluate with an explicit local timestamp. `None` yields `#N/A` for
+/// TODAY, HIJRI.TODAY and NOW, as on wasm32 without an injected clock.
+pub fn evaluate_formula_str_at(
+    wb: &Workbook,
+    sheet_idx: usize,
+    row: u32,
+    col: u32,
+    formula: &str,
+    limits: &EvalLimits,
+    now: Option<NaiveDateTime>,
+) -> CellValue {
     let expr = match parse_formula(formula, limits.max_depth) {
         Ok(e) => e,
         Err(_) => return CellValue::Error(CellError::Value),
@@ -630,8 +671,10 @@ pub fn evaluate_formula_str(
     let empty = HashSet::new();
     let mut ctx = EvalCtx {
         limits,
-        start: Instant::now(),
+        now,
+        start: EvalStart::now(),
         steps: 0,
+        #[cfg(not(target_arch = "wasm32"))]
         skips: 0,
         work_carry: 0,
         depth: 0,
@@ -654,9 +697,11 @@ fn bounded_text(s: String) -> CellValue {
 
 struct EvalCtx<'a> {
     limits: &'a EvalLimits,
-    start: Instant,
+    now: Option<NaiveDateTime>,
+    start: EvalStart,
     steps: usize,
     /// Cells walked past without being evaluated (outside a range's columns).
+    #[cfg(not(target_arch = "wasm32"))]
     skips: usize,
     /// Inner-loop iterations (wildcard matching) not yet converted into steps.
     work_carry: u64,
@@ -702,8 +747,15 @@ impl<'a> EvalCtx<'a> {
         None
     }
 
+    // Without a wall clock, charge skipped cells against the inner-loop budget.
+    #[cfg(target_arch = "wasm32")]
+    fn tick_skip(&mut self) -> Option<CellError> {
+        self.charge_work(1)
+    }
+
     /// Cheap bookkeeping for a cell a range scan walks past without using it: it costs no
     /// step, but the wall-clock deadline is still checked regularly.
+    #[cfg(not(target_arch = "wasm32"))]
     fn tick_skip(&mut self) -> Option<CellError> {
         self.skips = self.skips.wrapping_add(1);
         if self.skips.is_multiple_of(4096) && self.start.elapsed() > self.limits.max_duration {
@@ -2217,9 +2269,18 @@ impl<'a> EvalCtx<'a> {
                 };
                 CellValue::Number(end_s.floor() - start_s.floor())
             }
-            "TODAY" => {
-                let today = Local::now().date_naive();
-                CellValue::Number(hijri::gregorian_to_excel_serial(today, wb.date_1904))
+            "TODAY" | "HIJRI.TODAY" | "HIJRI_TODAY" | "NOW" => {
+                let Some(now) = self.now else {
+                    self.unsupported = true;
+                    return CellValue::Error(CellError::Na);
+                };
+                let mut serial = hijri::gregorian_to_excel_serial(now.date(), wb.date_1904);
+                if name == "NOW" {
+                    serial += (now.num_seconds_from_midnight() as f64
+                        + now.nanosecond() as f64 / 1e9)
+                        / 86_400.0;
+                }
+                CellValue::Number(serial)
             }
 
             // === First-class Umm al-Qura Hijri Functions ===
@@ -2339,10 +2400,6 @@ impl<'a> EvalCtx<'a> {
                     );
                 }
                 CellValue::Text(Arc::from(hijri::format_long(h, HijriLang::Arabic)))
-            }
-            "HIJRI.TODAY" | "HIJRI_TODAY" => {
-                let today = Local::now().date_naive();
-                CellValue::Number(hijri::gregorian_to_excel_serial(today, wb.date_1904))
             }
 
             _ => {

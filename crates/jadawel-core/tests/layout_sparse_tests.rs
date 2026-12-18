@@ -1,3 +1,4 @@
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
 use jadawel_core::layout::{DisplayCommand, GridLayout, SelectionRange, Viewport};
@@ -40,6 +41,7 @@ fn million_row_sparse_sheet_opens_and_layouts_instantly() {
     );
     wb.sheets.push(s);
 
+    #[cfg(not(target_arch = "wasm32"))]
     let t0 = Instant::now();
     let layout = GridLayout::for_sheet(&wb.sheets[0]);
     let target_y = layout.row_offset(999_990);
@@ -55,12 +57,15 @@ fn million_row_sparse_sheet_opens_and_layouts_instantly() {
         current_find_match: None,
     };
     let dl = layout.build_display_list(&wb, &wb.sheets[0], &vp, &MetricTextMeasurer);
-    let elapsed = t0.elapsed();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let elapsed = t0.elapsed();
 
-    assert!(
-        elapsed.as_millis() < 200,
-        "1M-row virtualized layout took {elapsed:?}"
-    );
+        assert!(
+            elapsed.as_millis() < 200,
+            "1M-row virtualized layout took {elapsed:?}"
+        );
+    }
     assert!(dl.visible_row_range.0 >= 999_985);
     assert!(dl.visible_row_range.1 <= 1_000_000);
     assert!(

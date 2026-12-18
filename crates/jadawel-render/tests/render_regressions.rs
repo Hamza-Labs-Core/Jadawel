@@ -1,5 +1,8 @@
 //! Rendering regression tests reproducing review findings (overflow, bold Arabic, huge cell perf).
 
+#![cfg(feature = "bundled-fonts")]
+
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
 use jadawel_core::layout::{GridLayout, Viewport};
@@ -85,6 +88,7 @@ fn repro_bold_arabic_differs_from_regular() {
     );
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn repro_huge_cell_text_frame_cost() {
     let big = "word ".repeat(200_000);

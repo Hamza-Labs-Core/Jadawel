@@ -15,6 +15,9 @@ encoding_rs.workspace = true
 roxmltree.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+zip.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+chrono = { workspace = true, features = ["clock"] }
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
-zip.workspace = true

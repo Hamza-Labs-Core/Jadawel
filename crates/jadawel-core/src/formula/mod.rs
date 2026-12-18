@@ -4,5 +4,29 @@ pub mod lexer;
 pub mod parser;
 
 pub use ast::{CellCoord, DependencyGraph, Expr};
-pub use eval::{evaluate_formula_str, recalculate_workbook, EvalLimits, RecalcReport};
+pub use eval::{
+    evaluate_formula_str, evaluate_formula_str_at, recalculate_workbook, recalculate_workbook_at,
+    EvalLimits, RecalcReport,
+};
 pub use parser::parse_formula;
+
+// Keep the native build_budgeted API compatible with std::time::Instant.
+#[cfg(not(target_arch = "wasm32"))]
+pub use std::time::Instant as EvalStart;
+
+/// Without a monotonic clock, rely on the step, depth and range budgets.
+/// Zero-duration preflights still expire immediately.
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Copy)]
+pub struct EvalStart;
+
+#[cfg(target_arch = "wasm32")]
+impl EvalStart {
+    pub fn now() -> Self {
+        Self
+    }
+
+    pub(crate) fn elapsed(self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+}

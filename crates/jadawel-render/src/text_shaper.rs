@@ -131,11 +131,13 @@ impl NososShaper {
         }
 
         let lines = if single_line && !text.contains('\n') {
-            nosos_text::measure(text, spans, options)
-                .map(|line| vec![line])
-                .unwrap_or_default()
+            nosos_text::measure(text, spans, options).map(|line| vec![line])
         } else {
-            nosos_text::layout(text, spans, options).unwrap_or_default()
+            nosos_text::layout(text, spans, options)
+        };
+        // A host can register fonts after the first frame. Retry failed shapes.
+        let Ok(lines) = lines else {
+            return Arc::default();
         };
         let arc = Arc::new(lines);
 
@@ -544,7 +546,9 @@ fn render_lines_direct(
                 }
             }
 
-            let face = g.font.face();
+            let Some(face) = g.font.try_face() else {
+                continue;
+            };
             let upem = face.units_per_em() as f32;
             if upem <= 0.0 {
                 continue;
@@ -650,6 +654,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(feature = "bundled-fonts")]
     fn mixed_arabic_and_digits_shape_without_rlm_hack_and_no_notdef() {
         let shaper = NososShaper::new();
         for (sample, min_glyphs) in [

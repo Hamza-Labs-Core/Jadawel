@@ -10,6 +10,42 @@ permissions:
   contents: read
 
 jobs:
+  wasm32-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check portable libraries and compile their tests
+        run: |
+          cargo check -p jadawel-core -p jadawel-render --target wasm32-unknown-unknown --no-default-features --locked
+          cargo check -p jadawel-core -p jadawel-render --target wasm32-unknown-unknown --no-default-features --locked --tests
+          cargo clippy -p jadawel-core -p jadawel-render --target wasm32-unknown-unknown --no-default-features --locked -- -D warnings
+          cargo check -p jadawel-core -p jadawel-render --target wasm32-unknown-unknown --locked --tests
+
+      - name: Reject native dependencies and bundled fonts
+        shell: bash
+        run: |
+          cargo tree --locked -p jadawel-core -p jadawel-render --target wasm32-unknown-unknown --no-default-features -e normal --prefix none --format '{p} {f}' > "$RUNNER_TEMP/wasm-tree"
+          grep '^nosos-text ' "$RUNNER_TEMP/wasm-tree"
+          if grep -E '^(tracing-appender|tracing-subscriber|symlink|fontdb) |^nosos-text .*bundled-fonts|^chrono .*clock' "$RUNNER_TEMP/wasm-tree"; then
+            exit 1
+          fi
+
+      - name: Run native tests with runtime fonts from the locked Nosos checkout
+        shell: bash
+        run: |
+          manifest=$(cargo metadata --locked --format-version 1 --filter-platform wasm32-unknown-unknown | jq -er '.packages[] | select(.name == "nosos-text") | .manifest_path')
+          export JADAWEL_TEST_FONT_DIR="$(dirname "$manifest")/fonts"
+          cargo test -p jadawel-core -p jadawel-render --no-default-features --locked
+
   build-and-test:
     name: ${{ matrix.platform }}
     strategy:

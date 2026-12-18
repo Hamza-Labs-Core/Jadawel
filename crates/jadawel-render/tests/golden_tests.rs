@@ -1,3 +1,5 @@
+#![cfg(all(feature = "bundled-fonts", not(target_arch = "wasm32")))]
+
 use std::path::PathBuf;
 use std::sync::Arc;
 

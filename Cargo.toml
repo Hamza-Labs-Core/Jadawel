@@ -22,10 +22,10 @@ jadawel-render = { path = "crates/jadawel-render" }
 jadawel-slint = { path = "crates/jadawel-slint" }
 
 arboard = { version = "3.7", default-features = false }
-chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 chardetng = "1.0"
 encoding_rs = "0.8"
-nosos-text = { git = "https://github.com/Hamza-Labs-Core/Nosos", rev = "7d678901150b21b2092872623137cd335b9dfe42" }
+nosos-text = { git = "https://github.com/Hamza-Labs-Core/Nosos", rev = "746ede466bcee2179308d473bdcc7d0c04dffa48", default-features = false }
 roxmltree = "0.21"
 thiserror = "2"
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd", "png-format"] }
