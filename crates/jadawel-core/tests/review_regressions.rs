@@ -47,7 +47,9 @@ fn repro_shared_string_amplification() {
     );
     let mut cells = String::new();
     for r in 1..=400 {
-        cells.push_str(&format!(r#"<row r="{r}"><c r="A{r}" t="s"><v>0</v></c></row>"#));
+        cells.push_str(&format!(
+            r#"<row r="{r}"><c r="A{r}" t="s"><v>0</v></c></row>"#
+        ));
     }
     let sheet = format!(
         r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{cells}</sheetData></worksheet>"#
@@ -91,11 +93,8 @@ fn repro_style_font_amplification() {
         ("xl/worksheets/sheet1.xml", sheet.as_bytes()),
     ]);
     let wb = parse_bytes(&z, Some("example.test.xlsx"), &SecurityLimits::default()).unwrap();
-    let unique_ptrs: std::collections::HashSet<*const u8> = wb
-        .styles
-        .iter()
-        .map(|s| s.font.family.as_ptr())
-        .collect();
+    let unique_ptrs: std::collections::HashSet<*const u8> =
+        wb.styles.iter().map(|s| s.font.family.as_ptr()).collect();
     assert_eq!(
         unique_ptrs.len(),
         1,
@@ -112,7 +111,10 @@ fn repro_ods_repeat_text_amplification() {
         r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:spreadsheet><table:table table:name="S"><table:table-row table:number-rows-repeated="4"><table:table-cell office:value-type="string" table:number-columns-repeated="1024"><text:p>{big}</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"#
     );
     let z = zip_stored(&[
-        ("mimetype", b"application/vnd.oasis.opendocument.spreadsheet"),
+        (
+            "mimetype",
+            b"application/vnd.oasis.opendocument.spreadsheet",
+        ),
         ("content.xml", content.as_bytes()),
     ]);
     let wb = parse_bytes(&z, Some("example.test.ods"), &SecurityLimits::default()).unwrap();
@@ -206,7 +208,10 @@ fn repro_merge_scan_frame_dos() {
 fn repro_ods_span_overflow() {
     let content = r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"><office:body><office:spreadsheet><table:table table:name="S"><table:table-row><table:table-cell/></table:table-row><table:table-row><table:table-cell office:value-type="float" office:value="1" table:number-rows-spanned="4294967295" table:number-columns-spanned="4294967295"/></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"#;
     let z = zip_stored(&[
-        ("mimetype", b"application/vnd.oasis.opendocument.spreadsheet"),
+        (
+            "mimetype",
+            b"application/vnd.oasis.opendocument.spreadsheet",
+        ),
         ("content.xml", content.as_bytes()),
     ]);
     let wb = parse_bytes(&z, Some("example.test.ods"), &SecurityLimits::default()).unwrap();
@@ -242,7 +247,10 @@ fn repro_ods_row_repeat_cpu() {
         r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:spreadsheet><table:table table:name="S"><table:table-row table:number-rows-repeated="1000"><table:table-cell office:value-type="float" office:value="1"/>{empties}</table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"#
     );
     let z = zip_stored(&[
-        ("mimetype", b"application/vnd.oasis.opendocument.spreadsheet"),
+        (
+            "mimetype",
+            b"application/vnd.oasis.opendocument.spreadsheet",
+        ),
         ("content.xml", content.as_bytes()),
     ]);
     let t = Instant::now();
@@ -313,7 +321,10 @@ fn repro_dependency_graph_budget_and_preserve_cached_values() {
     let t = Instant::now();
     let rep = recalculate_workbook(&mut wb, &limits).unwrap();
     let el = t.elapsed();
-    assert!(el.as_secs_f64() < 1.0, "recalc took {el:?} against 200ms budget");
+    assert!(
+        el.as_secs_f64() < 1.0,
+        "recalc took {el:?} against 200ms budget"
+    );
     assert!(rep.timed_out);
     // Good cached values must NOT be overwritten with #LIMIT!
     assert_eq!(
@@ -336,7 +347,12 @@ fn repro_shared_formula_utf8_mojibake() {
         ("xl/worksheets/sheet1.xml", sheet.as_bytes()),
     ]);
     let wb = parse_bytes(&z, Some("example.test.xlsx"), &SecurityLimits::default()).unwrap();
-    let f = wb.sheets[0].get_cell(1, 1).unwrap().formula.clone().unwrap();
+    let f = wb.sheets[0]
+        .get_cell(1, 1)
+        .unwrap()
+        .formula
+        .clone()
+        .unwrap();
     assert_eq!(f.as_ref(), r#"IF(A2>0,"نعم","لا")"#);
 }
 
@@ -345,7 +361,10 @@ fn repro_shared_formula_utf8_mojibake() {
 fn repro_ods_repeat_over_1024_preserves_cells() {
     let content = br#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"><office:body><office:spreadsheet><table:table table:name="Data"><table:table-row><table:table-cell office:value-type="float" office:value="7" table:number-columns-repeated="1025"/></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"#;
     let z = zip_stored(&[
-        ("mimetype", b"application/vnd.oasis.opendocument.spreadsheet"),
+        (
+            "mimetype",
+            b"application/vnd.oasis.opendocument.spreadsheet",
+        ),
         ("content.xml", content),
     ]);
     let wb = parse_bytes(&z, Some("example.test.ods"), &SecurityLimits::default()).unwrap();
@@ -367,7 +386,10 @@ fn repro_iso_date_cell_1904_and_time() {
     let wb = parse_bytes(&z, Some("example.test.xlsx"), &SecurityLimits::default()).unwrap();
     let txt = wb.sheets[0].formatted_cell_text(0, 0, &wb);
     assert_eq!(txt, "2024-03-15");
-    assert_eq!(wb.sheets[0].get_cell(0, 1).unwrap().value, CellValue::Number(0.5));
+    assert_eq!(
+        wb.sheets[0].get_cell(0, 1).unwrap().value,
+        CellValue::Number(0.5)
+    );
 }
 
 /// #10b: Serial 60 displays as 1900-02-29; LCID calendar 0x01 is Gregorian.
@@ -377,13 +399,23 @@ fn repro_serial_60_and_lcid_01_gregorian() {
         format_value(&CellValue::Number(60.0), Some("yyyy-mm-dd"), false).text,
         "1900-02-29"
     );
-    let greg_ar = format_value(&CellValue::Number(45366.0), Some("[$-1010401]dd/mm/yyyy"), false).text;
+    let greg_ar = format_value(
+        &CellValue::Number(45366.0),
+        Some("[$-1010401]dd/mm/yyyy"),
+        false,
+    )
+    .text;
     assert!(
         greg_ar.contains("2024") || greg_ar.contains("٢٠٢٤"),
         "LCID 0x01 should be Gregorian, got {greg_ar}"
     );
     assert_eq!(
-        format_value(&CellValue::Number(46071.0), Some("[$-010409]yyyy-mm-dd"), false).text,
+        format_value(
+            &CellValue::Number(46071.0),
+            Some("[$-010409]yyyy-mm-dd"),
+            false
+        )
+        .text,
         "2026-02-18"
     );
 }
@@ -401,9 +433,18 @@ fn repro_tsv_width_over_257() {
 #[test]
 fn repro_numfmt_conditional_scaling_and_single_at() {
     let code = r#"[>=1000000]0.0,,"M";[>=1000]0.0,"K";0"#;
-    assert_eq!(format_value(&CellValue::Number(2_500_000.0), Some(code), false).text, "2.5M");
-    assert_eq!(format_value(&CellValue::Number(2_500.0), Some(code), false).text, "2.5K");
-    assert_eq!(format_value(&CellValue::Number(25.0), Some(code), false).text, "25");
+    assert_eq!(
+        format_value(&CellValue::Number(2_500_000.0), Some(code), false).text,
+        "2.5M"
+    );
+    assert_eq!(
+        format_value(&CellValue::Number(2_500.0), Some(code), false).text,
+        "2.5K"
+    );
+    assert_eq!(
+        format_value(&CellValue::Number(25.0), Some(code), false).text,
+        "25"
+    );
 
     assert_eq!(
         format_value(&CellValue::Number(5.0), Some("[>=100]0.00;[<100]0"), false).text,
@@ -441,7 +482,12 @@ fn repro_csv_utf16_no_bom_and_blank_lines() {
     let wb = parse_bytes(&bytes, Some("example.test.csv"), &SecurityLimits::default()).unwrap();
     assert_eq!(wb.sheets[0].formatted_cell_text(0, 0, &wb), "الاسم");
 
-    let wb2 = parse_bytes(b"a\n\nb\n", Some("example.test.csv"), &SecurityLimits::default()).unwrap();
+    let wb2 = parse_bytes(
+        b"a\n\nb\n",
+        Some("example.test.csv"),
+        &SecurityLimits::default(),
+    )
+    .unwrap();
     assert_eq!(wb2.sheets[0].formatted_cell_text(2, 0, &wb2), "b");
 }
 
@@ -450,7 +496,10 @@ fn repro_csv_utf16_no_bom_and_blank_lines() {
 fn repro_ods_hidden_rows_over_64_and_truncation_flag() {
     let content = r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"><office:body><office:spreadsheet><table:table table:name="S" table:protected="true"><table:table-row table:visibility="collapse" table:number-rows-repeated="500"><table:table-cell/></table:table-row><table:table-row><table:table-cell office:value-type="float" office:value="42"/></table:table-row><table:table-row><table:table-cell office:value-type="float" office:value="1" table:number-columns-repeated="20000"/></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"#;
     let z = zip_stored(&[
-        ("mimetype", b"application/vnd.oasis.opendocument.spreadsheet"),
+        (
+            "mimetype",
+            b"application/vnd.oasis.opendocument.spreadsheet",
+        ),
         ("content.xml", content.as_bytes()),
     ]);
     let wb = parse_bytes(&z, Some("example.test.ods"), &SecurityLimits::default()).unwrap();
@@ -460,7 +509,10 @@ fn repro_ods_hidden_rows_over_64_and_truncation_flag() {
     assert!(sh.is_row_hidden(499), "row 499 (>64) must remain hidden");
     assert!(!sh.is_row_hidden(500));
     assert_eq!(sh.get_cell(500, 0).unwrap().value, CellValue::Number(42.0));
-    assert!(sh.truncated, "exceeding col limit should mark sheet.truncated");
+    assert!(
+        sh.truncated,
+        "exceeding col limit should mark sheet.truncated"
+    );
     assert!(!wb.truncation_warnings.is_empty());
 }
 
@@ -469,12 +521,18 @@ fn repro_ods_hidden_rows_over_64_and_truncation_flag() {
 fn repro_ods_iso_datetime() {
     let content = r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"><office:body><office:spreadsheet><table:table table:name="S"><table:table-row><table:table-cell office:value-type="date" office:date-value="2024-03-15T12:00:00"/></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"#;
     let z = zip_stored(&[
-        ("mimetype", b"application/vnd.oasis.opendocument.spreadsheet"),
+        (
+            "mimetype",
+            b"application/vnd.oasis.opendocument.spreadsheet",
+        ),
         ("content.xml", content.as_bytes()),
     ]);
     let wb = parse_bytes(&z, Some("example.test.ods"), &SecurityLimits::default()).unwrap();
     let serial = wb.sheets[0].get_cell(0, 0).unwrap().value.as_f64().unwrap();
-    assert!((serial - 45366.5).abs() < 1e-6, "expected 45366.5, got {serial}");
+    assert!(
+        (serial - 45366.5).abs() < 1e-6,
+        "expected 45366.5, got {serial}"
+    );
 }
 
 /// #15b: HLS theme tint, custom indexedColors, dxfs, array formula range, shared-formula follower before anchor.
@@ -483,7 +541,10 @@ fn repro_hls_tint_palette_dxfs_array_and_unordered_shared_formula() {
     use jadawel_core::model::Color;
     // HLS luminance tint test: pure blue (0, 0, 255) with tint +0.5 -> L moves from 0.5 to 0.75 -> (128, 128, 255)
     let tinted = Color::rgb(0, 0, 255).with_tint(0.5);
-    assert!((tinted.r as i32 - 128).abs() <= 1 && (tinted.g as i32 - 128).abs() <= 1 && tinted.b == 255, "got {tinted:?}");
+    assert!(
+        (tinted.r as i32 - 128).abs() <= 1 && (tinted.g as i32 - 128).abs() <= 1 && tinted.b == 255,
+        "got {tinted:?}"
+    );
 
     let styles = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
       <colors><indexedColors><rgbColor rgb="FF112233"/><rgbColor rgb="FF445566"/></indexedColors></colors>
@@ -510,14 +571,26 @@ fn repro_hls_tint_palette_dxfs_array_and_unordered_shared_formula() {
     // DXF parsed
     assert_eq!(wb.dxfs.len(), 1);
     assert!(wb.dxfs[0].font.bold);
-    assert_eq!(wb.dxfs[0].fill.background, Some(Color::rgb(0xFF, 0xFF, 0x00)));
+    assert_eq!(
+        wb.dxfs[0].fill.background,
+        Some(Color::rgb(0xFF, 0xFF, 0x00))
+    );
     // Shared formula follower appearing BEFORE anchor was resolved!
-    assert_eq!(wb.sheets[0].get_cell(0, 1).unwrap().formula.as_deref(), Some("A1*2"));
+    assert_eq!(
+        wb.sheets[0].get_cell(0, 1).unwrap().formula.as_deref(),
+        Some("A1*2")
+    );
     // Array formula range preserved & evaluated across C3:C4
     assert!(wb.sheets[0].get_cell(2, 2).unwrap().array_range.is_some());
     recalculate_workbook(&mut wb, &EvalLimits::default()).unwrap();
-    assert_eq!(wb.sheets[0].get_cell(2, 2).unwrap().value, CellValue::Number(15.0));
-    assert_eq!(wb.sheets[0].get_cell(3, 2).unwrap().value, CellValue::Number(15.0));
+    assert_eq!(
+        wb.sheets[0].get_cell(2, 2).unwrap().value,
+        CellValue::Number(15.0)
+    );
+    assert_eq!(
+        wb.sheets[0].get_cell(3, 2).unwrap().value,
+        CellValue::Number(15.0)
+    );
 }
 
 /// #14 & #18: General alignment respects explicit LTR readingOrder on RTL sheet; hit_test resolves merged anchor.
@@ -532,18 +605,44 @@ fn repro_ltr_reading_order_on_rtl_sheet_and_merged_hit_test() {
 
     let mut sh = Sheet::new("عربي");
     sh.right_to_left = true;
-    sh.set_cell(0, 0, Cell { value: CellValue::Text("ABC-123".into()), style_id, ..Default::default() });
-    sh.merged_cells.push(MergedRange { start_row: 2, start_col: 1, end_row: 4, end_col: 3 });
+    sh.set_cell(
+        0,
+        0,
+        Cell {
+            value: CellValue::Text("ABC-123".into()),
+            style_id,
+            ..Default::default()
+        },
+    );
+    sh.merged_cells.push(MergedRange {
+        start_row: 2,
+        start_col: 1,
+        end_row: 4,
+        end_col: 3,
+    });
     wb.sheets.push(sh);
 
     let layout = GridLayout::for_sheet(&wb.sheets[0]);
     let vp = Viewport::default();
     let dl = layout.build_display_list(&wb, &wb.sheets[0], &vp, &MetricTextMeasurer);
-    let (h_align, style) = dl.commands.iter().find_map(|c| match c {
-        DisplayCommand::DrawText { text, style, h_align, .. } if text == "ABC-123" => Some((*h_align, style.clone())),
-        _ => None,
-    }).unwrap();
-    assert_eq!(h_align, HorizontalAlign::Left, "explicit LTR readingOrder=1 must align Left even on RTL sheet");
+    let (h_align, style) = dl
+        .commands
+        .iter()
+        .find_map(|c| match c {
+            DisplayCommand::DrawText {
+                text,
+                style,
+                h_align,
+                ..
+            } if text == "ABC-123" => Some((*h_align, style.clone())),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        h_align,
+        HorizontalAlign::Left,
+        "explicit LTR readingOrder=1 must align Left even on RTL sheet"
+    );
     assert!(!style.rtl);
 
     // Hit-test inside merged cell (row 3, col 2) on RTL sheet must return anchor (2, 1)
@@ -552,7 +651,11 @@ fn repro_ltr_reading_order_on_rtl_sheet_and_merged_hit_test() {
     let x_col2 = (vp.width - hdr_w) - layout.col_offset(2) as f32 - 10.0;
     let y_row3 = hdr_h + layout.row_offset(3) as f32 + 10.0;
     let hit = layout.hit_test(x_col2, y_row3, &vp);
-    assert_eq!(hit, Some((2, 1)), "merged hit_test must resolve to anchor (2, 1)");
+    assert_eq!(
+        hit,
+        Some((2, 1)),
+        "merged hit_test must resolve to anchor (2, 1)"
+    );
 }
 
 /// #19: Forged central-directory ZIP declaring tiny uncompressed size while actual deflate stream exceeds cap.
@@ -563,7 +666,8 @@ fn repro_forged_central_directory_zip() {
     let mut cur = std::io::Cursor::new(Vec::new());
     {
         let mut zw = ZipWriter::new(&mut cur);
-        let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let opts =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
         zw.start_file("xl/workbook.xml", opts).unwrap();
         zw.write_all(WB.as_bytes()).unwrap();
         zw.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
@@ -588,5 +692,8 @@ fn repro_forged_central_directory_zip() {
         ..Default::default()
     };
     let res = parse_bytes(&bytes, Some("example.test.xlsx"), &limits);
-    assert!(res.is_err(), "forged central directory ZIP must be rejected when stream exceeds cap");
+    assert!(
+        res.is_err(),
+        "forged central directory ZIP must be rejected when stream exceeds cap"
+    );
 }

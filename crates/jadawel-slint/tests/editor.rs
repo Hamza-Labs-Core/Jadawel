@@ -1,0 +1,1355 @@
+//! Drive the same Slint actions and key capture path as the desktop editor.
+use jadawel_core::model::{Hyperlink, ImagePlaceholder, MergedRange};
+use jadawel_core::{parse_file, Cell, CellValue, EditSession, SecurityLimits, Sheet, Workbook};
+use jadawel_slint::{bind_editor, EditAction as A, JadawelEditor};
+use slint::platform::{Key, WindowEvent};
+use slint::{ComponentHandle, LogicalSize, Model, SharedString};
+
+fn editor(session: EditSession) -> JadawelEditor {
+    i_slint_backend_testing::init_no_event_loop();
+    let w = JadawelEditor::new().unwrap();
+    bind_editor(&w, session, None).unwrap();
+    w.window().set_size(LogicalSize::new(1360., 840.));
+    w.show().unwrap();
+    w.invoke_focus_grid();
+    w
+}
+
+fn press(w: &JadawelEditor, key: impl Into<SharedString>) {
+    let text = key.into();
+    w.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+    w.window().dispatch_event(WindowEvent::KeyReleased { text });
+}
+
+fn ctrl(w: &JadawelEditor, key: &str) {
+    let text: SharedString = Key::Control.into();
+    w.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+    press(w, key);
+    w.window().dispatch_event(WindowEvent::KeyReleased { text });
+}
+
+fn act(w: &JadawelEditor, action: A, arg: i32) {
+    assert!(w.invoke_action(action, arg), "{}", w.get_message());
+}
+
+fn input(w: &JadawelEditor, raw: &str) {
+    w.set_draft(raw.into());
+    act(w, A::Commit, 0);
+}
+
+#[test]
+fn typing_formula_navigation_recalc_cancel_and_history() {
+    let w = editor(EditSession::new_blank(true));
+    press(&w, "4");
+    assert!(w.get_inline_edit());
+    press(&w, Key::Tab);
+    assert_eq!(w.get_address(), "B1");
+    w.invoke_focus_formula();
+    w.set_draft("=A1*3".into());
+    press(&w, Key::Return);
+    assert_eq!(w.get_address(), "B2");
+    press(&w, Key::UpArrow);
+    assert_eq!(w.get_draft(), "=A1*3");
+    assert_eq!(w.get_display_value(), "12");
+    press(&w, Key::RightArrow);
+    input(&w, "5");
+    assert!(w.get_dirty() && w.get_can_undo());
+    press(&w, Key::LeftArrow);
+    assert_eq!(w.get_display_value(), "15");
+    press(&w, Key::F2);
+    w.set_draft("discard".into());
+    press(&w, Key::Escape);
+    assert_eq!(w.get_draft(), "=A1*3");
+    press(&w, Key::Delete);
+    assert_eq!(w.get_draft(), "");
+    ctrl(&w, "z");
+    assert!(w.get_can_redo());
+    assert_eq!(w.get_display_value(), "15");
+    ctrl(&w, "y");
+    assert_eq!(w.get_draft(), "");
+    ctrl(&w, "z");
+    let shift: SharedString = Key::Shift.into();
+    w.window().dispatch_event(WindowEvent::KeyPressed {
+        text: shift.clone(),
+    });
+    ctrl(&w, "Z");
+    w.window()
+        .dispatch_event(WindowEvent::KeyReleased { text: shift });
+    assert_eq!(w.get_draft(), "");
+}
+
+#[test]
+fn ranges_styles_and_structure() {
+    let w = editor(EditSession::new_blank(false));
+    input(&w, "0.5");
+    assert!(w.invoke_navigate(0, 1, true));
+    assert_eq!(w.get_count(), "2");
+    ctrl(&w, "b");
+    ctrl(&w, "i");
+    act(&w, A::Fill, 2);
+    act(&w, A::Ink, 3);
+    act(&w, A::Align, 2);
+    act(&w, A::Format, 4);
+    assert!(w.get_bold() && w.get_italic());
+    assert_eq!((w.get_fill(), w.get_ink(), w.get_alignment()), (2, 3, 2));
+    act(&w, A::Merge, 0);
+    assert!(w.get_merged());
+    act(&w, A::Unmerge, 0);
+    assert!(!w.get_merged());
+    assert!(w.invoke_navigate(0, -1, false));
+    assert!(w.get_display_value().contains("50%"));
+    assert!(w.get_bold());
+    for (insert, delete) in [(A::InsertRow, A::DeleteRow), (A::InsertCol, A::DeleteCol)] {
+        act(&w, insert, 0);
+        assert_eq!(w.get_draft(), "");
+        act(&w, delete, 0);
+        assert_eq!(w.get_draft(), "0.5");
+    }
+    act(&w, A::Freeze, 0);
+    assert!(w.get_frozen());
+    act(&w, A::Freeze, 0);
+    assert!(!w.get_frozen());
+}
+
+#[test]
+fn sheet_commands_and_shell() {
+    let w = editor(EditSession::new_blank(false));
+    act(&w, A::AddSheet, 0);
+    assert_eq!(w.get_sheets().row_count(), 2);
+    assert_eq!(w.get_active_sheet(), 1);
+    w.set_parameter("تكاليف".into());
+    act(&w, A::Rename, 0);
+    assert_eq!(w.get_sheets().row_data(1).unwrap(), "تكاليف");
+    act(&w, A::Direction, 0);
+    assert!(w.get_sheet_rtl());
+    act(&w, A::DeleteSheet, 0);
+    assert_eq!(w.get_active_sheet(), 0);
+    assert!(!w.invoke_action(A::DeleteSheet, 0));
+    act(&w, A::Undo, 0);
+    act(&w, A::SelectSheet, 1);
+    assert!(w.get_sheet_rtl());
+    let width = w.get_grid_width();
+    w.invoke_toggle_rail();
+    assert!(!w.get_rail_open());
+    w.invoke_toggle_inspector();
+    assert!(!w.get_inspector_open());
+    assert_eq!(w.get_grid_width(), width + 468.);
+    w.set_ui_rtl(false);
+    w.set_dark_theme(true);
+    assert!(w.get_sheet_rtl());
+}
+
+#[test]
+fn protected_save_roundtrip_and_exports() {
+    let dir = std::env::temp_dir().join(format!("jadawel-ui-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("new.xlsx");
+    let w = editor(EditSession::new_blank(false));
+    input(&w, "=2+3");
+    ctrl(&w, "s");
+    assert_eq!(w.get_dialog(), "save");
+    w.set_parameter(target.to_string_lossy().as_ref().into());
+    act(&w, A::Save, 0);
+    assert!(!w.get_dirty());
+    let book = parse_file(&target, &SecurityLimits::default()).unwrap();
+    assert_eq!(
+        book.sheets[0].get_cell(0, 0).unwrap().formula.as_deref(),
+        Some("2+3")
+    );
+    input(&w, "10");
+    assert!(!w.invoke_action(A::Save, 0));
+    assert!(w.get_dirty());
+    let copy = JadawelEditor::new().unwrap();
+    bind_editor(
+        &copy,
+        EditSession::from_workbook(book),
+        Some(target.clone()),
+    )
+    .unwrap();
+    input(&copy, "11");
+    copy.set_parameter(target.to_string_lossy().as_ref().into());
+    assert!(!copy.invoke_action(A::Save, 0));
+    assert!(!copy.get_message().is_empty());
+    for ext in ["csv", "tsv", "xlsx"] {
+        let out = dir.join(format!("export.{ext}"));
+        copy.set_parameter(out.to_string_lossy().as_ref().into());
+        act(&copy, A::Export, 0);
+        assert!(copy.get_dirty());
+        assert!(std::fs::metadata(&out).unwrap().len() > 3);
+        std::fs::remove_file(out).unwrap();
+    }
+    std::fs::remove_file(target).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn truncation_fails_closed() {
+    let mut wb = EditSession::new_blank(false).workbook().clone();
+    wb.sheets[0].truncated = true;
+    let w = editor(EditSession::from_workbook(wb));
+    assert!(w.get_read_only());
+    w.set_draft("data".into());
+    assert!(!w.invoke_action(A::Commit, 0));
+    assert!(!w.get_dirty());
+    assert!(!w.invoke_action(A::Save, 0));
+}
+
+/// Check the actual rendered rail, grid bounds, and click dispatch in both
+/// directions. The optional snapshots also let reviewers inspect CI's output.
+#[test]
+fn desktop_shell_and_pointer_input() {
+    use i_slint_backend_testing::{TestingBackend, TestingBackendOptions};
+    use slint::{platform::PointerEventButton, LogicalPosition};
+    slint::platform::set_platform(Box::new(TestingBackend::new(TestingBackendOptions {
+        mock_time: true,
+        threading: false,
+        renderer_name: Some("software".into()),
+    })))
+    .unwrap();
+    let w = JadawelEditor::new().unwrap();
+    bind_editor(&w, EditSession::new_blank(true), None).unwrap();
+    w.window().set_size(LogicalSize::new(1360., 840.));
+    w.show().unwrap();
+    w.invoke_redraw(0., 0.);
+    assert_eq!(w.get_grid_width(), 844.);
+    assert_eq!(w.get_grid_height(), 682.);
+    let click = |x, y| {
+        let position = LogicalPosition::new(x, y);
+        let button = PointerEventButton::Left;
+        w.window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        w.window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        w.window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+    };
+    click(
+        w.get_grid_x() + w.get_grid_width() - 160.,
+        w.get_grid_y() + 60.,
+    );
+    assert_eq!(w.get_address(), "B2");
+    input(&w, "جداول");
+    for (name, dark, rtl) in [
+        ("light", false, true),
+        ("dark", true, true),
+        ("english", false, false),
+    ] {
+        w.set_ui_rtl(rtl);
+        w.set_dark_theme(dark);
+        w.invoke_redraw(0., 0.);
+        let image = w.window().take_snapshot().unwrap();
+        let rail_x = if rtl { 1340 } else { 20 };
+        let p = image.as_slice()[400 * image.width() as usize + rail_x];
+        assert_eq!((p.r, p.g, p.b), (0, 0, 0));
+        if let Some(dir) = std::env::var_os("JADAWEL_SNAPSHOT_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut pixmap = tiny_skia::Pixmap::new(image.width(), image.height()).unwrap();
+            pixmap.data_mut().copy_from_slice(image.as_bytes());
+            pixmap.save_png(dir.join(format!("{name}.png"))).unwrap();
+        }
+    }
+    // The English UI puts the app rail on the left, independently of sheet order.
+    click(295., 68.);
+    assert!(w.get_bold());
+    click(1204., 463.);
+    assert_eq!(w.get_fill(), 2);
+    click(24., 79.);
+    assert!(!w.get_rail_open());
+    click(24., 163.);
+    assert!(!w.get_inspector_open());
+    click(1310., 23.);
+    assert_eq!(w.get_dialog(), "export");
+    press(&w, Key::Escape);
+    assert!(w.get_dialog().is_empty());
+}
+
+#[test]
+fn number_presets_preserve_raw_input_and_recalculate_after_shifts() {
+    let w = editor(EditSession::new_blank(false));
+    input(&w, "46071");
+    for (preset, expected) in [
+        (1, "46,071.00"),
+        (2, "46,071.00 SAR"),
+        (3, "$46,071.00"),
+        (5, "1447-09-01"),
+        (6, "2026-02-18"),
+        (0, "46071"),
+    ] {
+        act(&w, A::Format, preset);
+        assert_eq!(w.get_display_value(), expected);
+        assert_eq!(w.get_draft(), "46071");
+    }
+    press(&w, Key::Tab);
+    input(&w, "=A1+1");
+    press(&w, Key::LeftArrow);
+    act(&w, A::InsertRow, 0);
+    press(&w, Key::DownArrow);
+    press(&w, Key::RightArrow);
+    assert_eq!(w.get_draft(), "=A2+1");
+    assert_eq!(w.get_display_value(), "46072");
+    assert!(w.invoke_navigate(100, 30, false));
+    input(&w, "=A2");
+    assert_eq!(w.get_display_value(), "46071");
+}
+
+#[test]
+fn bounded_recalculation_warns_about_stale_values() {
+    let mut session = EditSession::new_blank(false);
+    session.set_eval_limits(jadawel_core::EvalLimits {
+        max_duration: std::time::Duration::ZERO,
+        ..Default::default()
+    });
+    let w = editor(session);
+    input(&w, "=A2+1");
+    assert!(w.get_recalc_incomplete());
+    press(&w, Key::DownArrow);
+    assert!(w.get_recalc_incomplete());
+    assert!(w.get_dirty());
+    act(&w, A::Undo, 0);
+    assert!(!w.get_recalc_incomplete());
+    act(&w, A::Redo, 0);
+    assert!(w.get_recalc_incomplete());
+    assert!(!w.get_unsupported_formulas());
+}
+
+#[test]
+fn array_follower_rejection_keeps_draft_focus_and_revision() {
+    let mut wb = EditSession::new_blank(false).workbook().clone();
+    wb.sheets[0].set_cell(
+        0,
+        0,
+        Cell {
+            formula: Some("B1:B2".into()),
+            array_range: Some(MergedRange::clamped(0, 0, 1, 0)),
+            ..Default::default()
+        },
+    );
+    let w = editor(EditSession::from_workbook(wb));
+    w.set_ui_rtl(true);
+    press(&w, Key::DownArrow);
+    press(&w, "7");
+    press(&w, Key::Return);
+    assert_eq!(w.get_address(), "A2");
+    assert_eq!(w.get_draft(), "7");
+    assert!(w.get_inline_edit() && w.get_message().contains("صفيف"));
+    assert!(!w.get_dirty() && !w.get_can_undo());
+    ctrl(&w, "z");
+    assert_eq!(w.get_draft(), "");
+    assert!(!w.invoke_action(A::Clear, 0));
+    assert!(w.get_message().contains("صفيف"));
+}
+
+fn cached_workbook() -> Workbook {
+    let mut wb = EditSession::new_blank(false).workbook().clone();
+    wb.sheets[0].set_cell(
+        0,
+        0,
+        Cell {
+            value: CellValue::Number(5.),
+            ..Default::default()
+        },
+    );
+    wb.sheets[0].set_cell(
+        0,
+        1,
+        Cell {
+            value: CellValue::Number(120.),
+            formula: Some("FACT(A1)".into()),
+            ..Default::default()
+        },
+    );
+    wb
+}
+
+#[test]
+fn stale_exports_and_save_require_fresh_confirmation_each_time() {
+    let w = editor(EditSession::from_workbook(cached_workbook()));
+    assert!(!w.get_recalc_incomplete());
+    input(&w, "6");
+    assert!(w.get_recalc_incomplete() && w.get_unsupported_formulas());
+    w.set_ui_rtl(true);
+    assert!(w.get_recalc_warning().contains("غير مدعومة"));
+    w.set_ui_rtl(false);
+    let dir = std::env::temp_dir().join(format!("jadawel-stale-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (kind, ext, action) in [
+        ("export", "csv", A::Export),
+        ("export", "tsv", A::Export),
+        ("export", "xlsx", A::Export),
+        ("save", "xlsx", A::Save),
+    ] {
+        let target = dir.join(format!("{kind}.{ext}"));
+        let path = target.to_string_lossy();
+        w.set_parameter(path.as_ref().into());
+        assert!(!w.invoke_action(action, 0));
+        assert!(!target.exists());
+        w.invoke_open_dialog(kind.into(), path.as_ref().into());
+        press(&w, Key::Return);
+        assert!(w.get_confirming_stale());
+        assert!(!target.exists());
+        press(&w, Key::Escape);
+        assert!(!w.get_confirming_stale() && !target.exists());
+        w.invoke_open_dialog(kind.into(), path.as_ref().into());
+        press(&w, Key::Return);
+        assert!(!target.exists());
+        press(&w, Key::Tab);
+        press(&w, Key::Return);
+        assert!(target.exists(), "{}", w.get_message());
+        assert!(w.get_dialog().is_empty() && !w.get_confirming_stale());
+        assert!(w.get_recalc_incomplete());
+        std::fs::remove_file(target).unwrap();
+    }
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn sheet_recalculation_warnings_follow_undo_redo_and_style_revisions() {
+    let mut wb = cached_workbook();
+    wb.sheets.push(Sheet::new("Other"));
+    let w = editor(EditSession::from_workbook(wb));
+    w.set_parameter("Renamed".into());
+    act(&w, A::Rename, 0);
+    assert!(w.get_unsupported_formulas());
+    act(&w, A::Undo, 0);
+    assert!(!w.get_recalc_incomplete());
+    act(&w, A::Redo, 0);
+    assert!(w.get_unsupported_formulas());
+    act(&w, A::Bold, 0);
+    assert!(w.get_recalc_incomplete());
+    act(&w, A::DeleteSheet, 0);
+    assert!(!w.get_recalc_incomplete());
+    act(&w, A::Undo, 0);
+    assert!(w.get_unsupported_formulas());
+    act(&w, A::Redo, 0);
+    assert!(!w.get_recalc_incomplete());
+}
+
+#[test]
+fn selection_avoids_hidden_axes_on_open_switch_and_structural_edits() {
+    let mut s = EditSession::new_blank(false);
+    s.set_row_height(0, 0, 0.).unwrap();
+    s.set_col_width(0, 0, 0.).unwrap();
+    s.set_row_height(0, 2, 0.).unwrap();
+    s.set_col_width(0, 2, 0.).unwrap();
+    s.add_sheet("Other", false).unwrap();
+    let mut wb = s.workbook().clone();
+    wb.sheets[1].hidden_row_ranges = vec![(0, 9), (11, 12)];
+    let w = editor(EditSession::from_workbook(wb));
+    assert_eq!(w.get_address(), "B2");
+    act(&w, A::SelectSheet, 1);
+    assert_eq!(w.get_address(), "A11");
+    act(&w, A::DeleteRow, 0);
+    assert_eq!(w.get_address(), "A13");
+    act(&w, A::SelectSheet, 0);
+    assert_eq!(w.get_address(), "B2");
+    act(&w, A::DeleteRow, 0);
+    act(&w, A::DeleteCol, 0);
+    assert_eq!(w.get_address(), "C3");
+    input(&w, "visible");
+    assert_eq!(w.get_display_value(), "visible");
+    act(&w, A::Undo, 0);
+    act(&w, A::Undo, 0);
+    assert_eq!(w.get_address(), "D3");
+}
+
+#[test]
+fn undo_cancels_draft_even_above_history_limit_and_reports_barrier() {
+    let mut wb = EditSession::new_blank(false).workbook().clone();
+    let large = Cell {
+        value: CellValue::text("x".repeat(32767)),
+        ..Default::default()
+    };
+    for row in 1000..1513 {
+        wb.sheets[0].set_cell(row, 0, large.clone());
+    }
+    let w = editor(EditSession::from_workbook(wb));
+    input(&w, "original");
+    assert!(!w.get_can_undo() && w.get_history_limited());
+    w.invoke_focus_formula();
+    w.set_draft("pending".into());
+    ctrl(&w, "z");
+    assert_eq!(w.get_draft(), "original");
+    assert!(w.get_message().is_empty());
+    w.set_ui_rtl(false);
+    ctrl(&w, "z");
+    assert!(w.get_message().contains("16 MiB"));
+    w.set_ui_rtl(true);
+    ctrl(&w, "z");
+    assert!(w.get_message().contains("التراجع"));
+    assert_eq!(w.get_display_value(), "original");
+}
+
+#[test]
+fn draft_undo_leaves_prior_history_and_redo_intact() {
+    let w = editor(EditSession::new_blank(false));
+    input(&w, "one");
+    input(&w, "two");
+    act(&w, A::Undo, 0);
+    press(&w, "3");
+    ctrl(&w, "z");
+    assert_eq!(w.get_draft(), "one");
+    assert!(w.get_can_redo() && w.get_can_undo());
+    act(&w, A::Redo, 0);
+    assert_eq!(w.get_draft(), "two");
+}
+
+#[test]
+fn save_lists_only_features_present_across_the_workbook() {
+    let mut wb = EditSession::new_blank(false).workbook().clone();
+    let mut other = Sheet::new("Other");
+    other.charts.push(Default::default());
+    other.images.push(ImagePlaceholder {
+        name: "Image".into(),
+        description: None,
+        target_part: None,
+        anchor: Default::default(),
+    });
+    other.set_cell(
+        2,
+        3,
+        Cell {
+            hyperlink: Some(
+                Hyperlink {
+                    target: "#A1".into(),
+                    display: None,
+                    tooltip: None,
+                    is_external: false,
+                }
+                .into(),
+            ),
+            ..Default::default()
+        },
+    );
+    wb.sheets.push(other);
+    let w = editor(EditSession::from_workbook(wb));
+    w.set_ui_rtl(false);
+    ctrl(&w, "s");
+    for feature in ["hyperlinks", "charts", "image placeholders"] {
+        assert!(w.get_omissions().contains(feature));
+    }
+    press(&w, Key::Escape);
+    w.set_ui_rtl(true);
+    ctrl(&w, "s");
+    assert!(w.get_omissions().contains("المخططات"));
+    press(&w, Key::Escape);
+    act(&w, A::SelectSheet, 1);
+    act(&w, A::DeleteSheet, 0);
+    ctrl(&w, "s");
+    assert!(w.get_omissions().is_empty());
+}
+
+#[test]
+fn destructive_dialogs_cycle_keyboard_focus_and_default_to_cancel() {
+    let w = editor(EditSession::new_blank(false));
+    act(&w, A::AddSheet, 0);
+    let open = |kind: &str| w.invoke_open_dialog(kind.into(), "".into());
+    open("delete");
+    press(&w, Key::Return);
+    assert!(w.get_dialog().is_empty());
+    assert_eq!(w.get_sheets().row_count(), 2);
+    open("delete");
+    press(&w, Key::Tab);
+    press(&w, Key::Backtab);
+    press(&w, " ");
+    assert!(w.get_dialog().is_empty());
+    assert_eq!(w.get_sheets().row_count(), 2);
+    open("delete");
+    press(&w, Key::Backtab);
+    press(&w, Key::Return);
+    assert_eq!(w.get_sheets().row_count(), 1);
+    open("discard");
+    press(&w, Key::Tab);
+    press(&w, Key::Escape);
+    assert!(w.get_dialog().is_empty());
+    let discarded = std::rc::Rc::new(std::cell::Cell::new(false));
+    let flag = discarded.clone();
+    w.on_discard(move || flag.set(true));
+    open("discard");
+    press(&w, Key::Tab);
+    press(&w, " ");
+    assert!(discarded.get());
+}
+
+#[test]
+fn arabic_errors_cover_merges_extensions_limits_and_sheet_operations() {
+    let w = editor(EditSession::new_blank(false));
+    w.set_ui_rtl(true);
+    assert!(!w.invoke_action(A::Merge, 0));
+    assert!(w.get_message().contains("للدمج"));
+    w.set_parameter("file.bad".into());
+    for action in [A::Save, A::Export] {
+        assert!(!w.invoke_action(action, 0));
+        assert!(w.get_message().contains("امتداد"));
+    }
+    assert!(!w.invoke_action(A::DeleteSheet, 0));
+    assert!(w.get_message().contains("الورقة"));
+    w.set_draft("a".repeat(32768).into());
+    assert!(!w.invoke_action(A::Commit, 0));
+    assert!(w.get_message().contains("الأحرف"));
+    act(&w, A::Cancel, 0);
+    assert!(w.invoke_navigate(500, 500, true));
+    assert!(!w.invoke_action(A::Bold, 0));
+    assert!(w.get_message().contains("نطاق التنسيق"));
+}
+
+#[test]
+fn array_activated_unsupported_and_oversized_arrays_flag_stale_exports() {
+    // 1. Array B1:B2 = A1:A2, C1 = IF(B2, FACT(5), 0) cached as 0.
+    // Changing A2 from 0 to 1 activates the unsupported FACT() branch in pass 2.
+    let mut wb = EditSession::new_blank(false).workbook().clone();
+    wb.sheets[0].set_cell(
+        0,
+        0,
+        Cell {
+            value: CellValue::Number(0.),
+            ..Default::default()
+        },
+    );
+    wb.sheets[0].set_cell(
+        1,
+        0,
+        Cell {
+            value: CellValue::Number(0.),
+            ..Default::default()
+        },
+    );
+    wb.sheets[0].set_cell(
+        0,
+        1,
+        Cell {
+            value: CellValue::Number(0.),
+            formula: Some("A1:A2".into()),
+            array_range: Some(MergedRange::clamped(0, 1, 1, 1)),
+            ..Default::default()
+        },
+    );
+    wb.sheets[0].set_cell(
+        0,
+        2,
+        Cell {
+            value: CellValue::Number(0.),
+            formula: Some("IF(B2,FACT(5),0)".into()),
+            ..Default::default()
+        },
+    );
+    let w = editor(EditSession::from_workbook(wb));
+    press(&w, Key::DownArrow);
+    assert_eq!(w.get_address(), "A2");
+    input(&w, "1");
+    assert!(
+        w.get_recalc_incomplete() && w.get_unsupported_formulas(),
+        "second-pass unsupported formula must trigger stale recalculation warning"
+    );
+    let dir = std::env::temp_dir().join(format!("jadawel-stale-arr-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("out.csv");
+    w.set_parameter(target.to_string_lossy().as_ref().into());
+    assert!(
+        !w.invoke_action(A::Export, 0),
+        "CSV export must require confirmation when pass-2 unsupported formula is stale"
+    );
+    assert!(!target.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn oversized_array_skipped_during_recalc_flags_stale_exports() {
+    let mut big_wb = EditSession::new_blank(false).workbook().clone();
+    big_wb.sheets[0].set_cell(
+        0,
+        0,
+        Cell {
+            value: CellValue::Number(1.),
+            ..Default::default()
+        },
+    );
+    big_wb.sheets[0].set_cell(
+        0,
+        1,
+        Cell {
+            value: CellValue::Number(1.),
+            formula: Some("A1:A4097".into()),
+            array_range: Some(MergedRange::clamped(0, 1, 4096, 1)),
+            ..Default::default()
+        },
+    );
+    let w = editor(EditSession::from_workbook(big_wb));
+    input(&w, "2");
+    assert!(
+        w.get_recalc_incomplete() && w.get_unsupported_formulas(),
+        "skipped >4096-cell array must mark recalculation incomplete"
+    );
+}
+
+#[test]
+fn hidden_merged_anchor_click_preserves_merge_identity() {
+    let mut s = EditSession::new_blank(false);
+    s.set_cell_input(0, 0, 0, "keep").unwrap();
+    s.set_cell_input(0, 0, 1, "merged").unwrap();
+    s.merge_cells(0, 0, 1, 0, 3).unwrap();
+    s.set_col_width(0, 1, 0.).unwrap();
+    s.set_col_width(0, 2, 0.).unwrap();
+
+    let layout = jadawel_core::GridLayout::for_editor(&s.workbook().sheets[0]);
+    let x_in_a1 = layout.header_col_width() + 10.;
+    let x_in_d1 = layout.header_col_width() + layout.col_offset(3) as f32 + 10.;
+    let y_in_row1 = layout.header_row_height() + 10.;
+
+    let w = editor(s);
+    assert_eq!(w.get_address(), "A1");
+    assert!(w.invoke_pick(x_in_d1, y_in_row1, false));
+    assert_eq!(
+        w.get_address(),
+        "B1",
+        "clicking visible D1 of B1:D1 with hidden B/C must keep merge anchor B1"
+    );
+    input(&w, "updated-merge");
+    assert_eq!(w.get_display_value(), "updated-merge");
+    // Move left to A1 and confirm A1 was untouched.
+    assert!(w.invoke_pick(x_in_a1, y_in_row1, false));
+    assert_eq!(w.get_address(), "A1");
+    assert_eq!(w.get_display_value(), "keep");
+    // Click visible D1 again and press Enter: must stay in visible column D (D2), not jump to A2.
+    assert!(w.invoke_pick(x_in_d1, y_in_row1, false));
+    assert_eq!(w.get_address(), "B1");
+    press(&w, Key::Return);
+    assert_eq!(
+        w.get_address(),
+        "D2",
+        "Enter from visible D1 of B1:D1 with hidden B/C must land on D2, not A2"
+    );
+}
+
+#[test]
+fn hidden_merged_row_anchor_tab_preserves_visible_row() {
+    let mut s = EditSession::new_blank(false);
+    s.set_cell_input(0, 1, 0, "merged-rows").unwrap();
+    s.merge_cells(0, 1, 0, 3, 0).unwrap();
+    s.set_row_height(0, 1, 0.).unwrap();
+    s.set_row_height(0, 2, 0.).unwrap();
+
+    let layout = jadawel_core::GridLayout::for_editor(&s.workbook().sheets[0]);
+    let x_in_col_a = layout.header_col_width() + 10.;
+    let y_in_a4 = layout.header_row_height() + layout.row_offset(3) as f32 + 10.;
+
+    let w = editor(s);
+    assert!(w.invoke_pick(x_in_col_a, y_in_a4, false));
+    assert_eq!(w.get_address(), "A2");
+    press(&w, Key::Tab);
+    assert_eq!(
+        w.get_address(),
+        "B4",
+        "Tab from visible A4 of A2:A4 with hidden rows 2/3 must land on B4"
+    );
+}
+
+#[test]
+fn pass2_range_limit_marks_recalc_incomplete() {
+    let mut wb = EditSession::new_blank(false).workbook().clone();
+    let sh = &mut wb.sheets[0];
+    sh.set_cell(
+        0,
+        0,
+        Cell {
+            value: CellValue::Number(1.),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        1,
+        0,
+        Cell {
+            value: CellValue::Number(0.),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        0,
+        1,
+        Cell {
+            value: CellValue::Number(1.),
+            formula: Some("A1:A2".into()),
+            array_range: Some(MergedRange::clamped(0, 1, 1, 1)),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        1,
+        1,
+        Cell {
+            value: CellValue::Number(0.),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        0,
+        2,
+        Cell {
+            value: CellValue::Number(0.),
+            formula: Some("IF(B2,SUMPRODUCT(D1:D200001),0)".into()),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        0,
+        3,
+        Cell {
+            value: CellValue::Number(7.),
+            ..Default::default()
+        },
+    );
+    let w = editor(EditSession::from_workbook(wb));
+    assert!(!w.get_recalc_incomplete());
+    assert!(w.invoke_navigate(1, 0, false));
+    assert_eq!(w.get_address(), "A2");
+    input(&w, "1");
+    assert!(
+        w.get_recalc_incomplete() && w.get_unsupported_formulas(),
+        "pass-2 range limit retaining cached C1=0 must require export confirmation"
+    );
+}
+
+#[test]
+fn unparseable_array_with_empty_anchor_marks_recalc_incomplete() {
+    let mut wb = EditSession::new_blank(false).workbook().clone();
+    let sh = &mut wb.sheets[0];
+    sh.set_cell(
+        0,
+        0,
+        Cell {
+            value: CellValue::Number(2.),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        0,
+        1,
+        Cell {
+            value: CellValue::Empty,
+            formula: Some("A1*{1;2}".into()),
+            array_range: Some(MergedRange::clamped(0, 1, 1, 1)),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        1,
+        1,
+        Cell {
+            value: CellValue::Number(4.),
+            ..Default::default()
+        },
+    );
+    let w = editor(EditSession::from_workbook(wb));
+    assert_eq!(w.get_address(), "A1");
+    input(&w, "3");
+    assert!(
+        w.get_recalc_incomplete() && w.get_unsupported_formulas(),
+        "unparseable multi-cell array with empty anchor and cached follower must mark recalc incomplete"
+    );
+}
+
+#[test]
+fn nested_iferror_range_limit_marks_recalc_incomplete() {
+    let mut wb = EditSession::new_blank(false).workbook().clone();
+    let sh = &mut wb.sheets[0];
+    sh.set_cell(
+        0,
+        0,
+        Cell {
+            value: CellValue::Number(1.),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        1,
+        0,
+        Cell {
+            value: CellValue::Number(0.),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        0,
+        1,
+        Cell {
+            value: CellValue::Number(1.),
+            formula: Some("A1:A2".into()),
+            array_range: Some(MergedRange::clamped(0, 1, 1, 1)),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        1,
+        1,
+        Cell {
+            value: CellValue::Number(0.),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        0,
+        2,
+        Cell {
+            value: CellValue::Number(0.),
+            formula: Some("IF(B2,IFERROR(SUMPRODUCT(D1:D200001),0),0)".into()),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        0,
+        3,
+        Cell {
+            value: CellValue::Number(7.),
+            ..Default::default()
+        },
+    );
+    let w = editor(EditSession::from_workbook(wb));
+    assert!(!w.get_recalc_incomplete());
+    assert!(w.invoke_navigate(1, 0, false));
+    assert_eq!(w.get_address(), "A2");
+    input(&w, "1");
+    assert!(
+        w.get_recalc_incomplete() && w.get_unsupported_formulas(),
+        "IFERROR swallowing a nested pass-2 range limit must still mark recalculation incomplete"
+    );
+}
+
+#[test]
+fn literal_limit_error_in_iferror_updates_without_incomplete_flag() {
+    let mut s = EditSession::new_blank(false);
+    s.set_cell_input(0, 0, 0, "5").unwrap();
+    s.set_cell_input(0, 0, 1, "=IFERROR(A1,0)").unwrap();
+    let w = editor(s);
+    assert!(!w.get_recalc_incomplete());
+    assert_eq!(w.get_address(), "A1");
+    input(&w, "#LIMIT!");
+    assert!(
+        !w.get_recalc_incomplete() && !w.get_unsupported_formulas(),
+        "literal #LIMIT! handled by IFERROR must not mark recalculation incomplete"
+    );
+    assert!(w.invoke_navigate(0, 1, false));
+    assert_eq!(w.get_address(), "B1");
+    assert_eq!(w.get_display_value(), "0");
+}
+
+#[test]
+fn genuine_limit_error_preserves_dependent_cached_values() {
+    let mut s = EditSession::new_blank(false);
+    s.set_cell_input(0, 0, 3, "5").unwrap();
+    s.set_cell_input(0, 0, 0, "=D1").unwrap();
+    s.set_cell_input(0, 0, 1, "=A1").unwrap();
+    s.set_cell_input(0, 0, 2, "=IFERROR(A1,0)").unwrap();
+    let w = editor(s);
+    assert_eq!(w.get_address(), "A1");
+    input(&w, "=SUMPRODUCT(D1:D200001)");
+    assert!(w.get_recalc_incomplete() && w.get_unsupported_formulas());
+    // Dependent B1 (=A1) and C1 (=IFERROR(A1,0)) must both preserve their cached 5.
+    assert!(w.invoke_navigate(0, 1, false));
+    assert_eq!(w.get_address(), "B1");
+    assert_eq!(w.get_display_value(), "5");
+    assert!(w.invoke_navigate(0, 1, false));
+    assert_eq!(w.get_address(), "C1");
+    assert_eq!(w.get_display_value(), "5");
+}
+
+#[test]
+fn lookup_and_aggregate_dependents_preserve_cached_values_on_limit() {
+    let mut s = EditSession::new_blank(false);
+    s.set_cell_input(0, 0, 3, "5").unwrap();
+    s.set_cell_input(0, 0, 0, "=D1").unwrap();
+    s.set_cell_input(0, 0, 1, "=INDEX(A1:A1,1)").unwrap();
+    s.set_cell_input(0, 0, 2, "=IFERROR(INDEX(A1:A1,1),0)")
+        .unwrap();
+    // E1 (col 4) is blank; F1 (col 5) uses blank-matching SUMIF against A1:A1.
+    s.set_cell_input(0, 0, 5, r#"=SUMIF(E1:E1,"",A1:A1)"#)
+        .unwrap();
+    let w = editor(s);
+    assert_eq!(w.get_address(), "A1");
+    input(&w, "=SUMPRODUCT(D1:D200001)");
+    assert!(w.get_recalc_incomplete() && w.get_unsupported_formulas());
+    for (col_step, addr) in [(1, "B1"), (1, "C1"), (3, "F1")] {
+        for _ in 0..col_step {
+            assert!(w.invoke_navigate(0, 1, false));
+        }
+        assert_eq!(w.get_address(), addr);
+        assert_eq!(
+            w.get_display_value(),
+            "5",
+            "{addr} must preserve cached 5 when A1 hits range limit"
+        );
+    }
+}
+
+#[test]
+fn array_clearing_limit_triggers_pass2_recalc_for_dependents() {
+    let mut wb = EditSession::new_blank(false).workbook().clone();
+    let sh = &mut wb.sheets[0];
+    sh.set_cell(
+        0,
+        0,
+        Cell {
+            value: CellValue::Number(10.),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        1,
+        0,
+        Cell {
+            value: CellValue::Number(0.),
+            formula: Some("SUMPRODUCT(D1:D200001)".into()),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        0,
+        1,
+        Cell {
+            value: CellValue::Number(10.),
+            formula: Some("A1:A2".into()),
+            array_range: Some(MergedRange::clamped(0, 1, 1, 1)),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        1,
+        1,
+        Cell {
+            value: CellValue::Number(0.),
+            ..Default::default()
+        },
+    );
+    // C1 = B1 + E1 (cached 11 with E1 = 1); changing E1 to 2 must recompute C1 = 12.
+    sh.set_cell(
+        0,
+        2,
+        Cell {
+            value: CellValue::Number(11.),
+            formula: Some("B1+E1".into()),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        0,
+        4,
+        Cell {
+            value: CellValue::Number(1.),
+            ..Default::default()
+        },
+    );
+    let w = editor(EditSession::from_workbook(wb));
+    for _ in 0..4 {
+        assert!(w.invoke_navigate(0, 1, false));
+    }
+    assert_eq!(w.get_address(), "E1");
+    input(&w, "2");
+    assert!(w.invoke_navigate(0, -1, false));
+    assert!(w.invoke_navigate(0, -1, false));
+    assert_eq!(w.get_address(), "C1");
+    assert_eq!(
+        w.get_display_value(),
+        "12",
+        "C1=B1+E1 must recompute to 12 when B1 clears Pass-1 limit during array projection"
+    );
+}
+
+#[test]
+fn unmaterialized_limited_follower_preserves_countblank_and_dependent_cache() {
+    // Omitting B2 (unmaterialized follower) while A2 hits a range limit:
+    // - C1 = COUNTBLANK(B1:B2)+E1 (cached 10) must see unmaterialized limited B2 and keep 10.
+    // - F1 = B2+E1 (cached 1) must not keep Pass-1's provisional 2 once Pass 2 sees B2 limited.
+    let mut wb = EditSession::new_blank(false).workbook().clone();
+    let sh = &mut wb.sheets[0];
+    sh.set_cell(
+        0,
+        0,
+        Cell {
+            value: CellValue::Number(10.),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        1,
+        0,
+        Cell {
+            value: CellValue::Number(0.),
+            formula: Some("SUMPRODUCT(D1:D200001)".into()),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        0,
+        1,
+        Cell {
+            value: CellValue::Number(10.),
+            formula: Some("A1:A2".into()),
+            array_range: Some(MergedRange::clamped(0, 1, 1, 1)),
+            ..Default::default()
+        },
+    );
+    // B2 intentionally omitted (unmaterialized follower).
+    sh.set_cell(
+        0,
+        2,
+        Cell {
+            value: CellValue::Number(10.),
+            formula: Some("COUNTBLANK(B1:B2)+E1".into()),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        0,
+        4,
+        Cell {
+            value: CellValue::Number(1.),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        0,
+        5,
+        Cell {
+            value: CellValue::Number(1.),
+            formula: Some("B2+E1".into()),
+            ..Default::default()
+        },
+    );
+    let w = editor(EditSession::from_workbook(wb));
+    for _ in 0..4 {
+        assert!(w.invoke_navigate(0, 1, false));
+    }
+    assert_eq!(w.get_address(), "E1");
+    input(&w, "2");
+    assert!(w.get_recalc_incomplete());
+    assert!(w.invoke_navigate(0, -1, false));
+    assert!(w.invoke_navigate(0, -1, false));
+    assert_eq!(w.get_address(), "C1");
+    assert_eq!(
+        w.get_display_value(),
+        "10",
+        "COUNTBLANK over unmaterialized limited follower B2 must preserve cached 10"
+    );
+    for _ in 0..3 {
+        assert!(w.invoke_navigate(0, 1, false));
+    }
+    assert_eq!(w.get_address(), "F1");
+    assert_eq!(
+        w.get_display_value(),
+        "1",
+        "F1=B2+E1 must restore original cached 1 instead of provisional Pass-1 value 2"
+    );
+}
+
+#[test]
+fn sumif_updates_when_limited_sum_row_is_excluded_by_criteria() {
+    // A1:A2 = {1, 0}, B1 = 10, B2 hits range limit (excluded by A2 = 0 != 1).
+    // Changing B1 from 10 to 25 must update C1 = SUMIF(A1:A2,1,B1:B2) to 25!
+    let mut wb = EditSession::new_blank(false).workbook().clone();
+    let sh = &mut wb.sheets[0];
+    sh.set_cell(
+        0,
+        0,
+        Cell {
+            value: CellValue::Number(1.),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        1,
+        0,
+        Cell {
+            value: CellValue::Number(0.),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        0,
+        1,
+        Cell {
+            value: CellValue::Number(10.),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        1,
+        1,
+        Cell {
+            value: CellValue::Number(0.),
+            formula: Some("SUMPRODUCT(D1:D200001)".into()),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        0,
+        2,
+        Cell {
+            value: CellValue::Number(10.),
+            formula: Some("SUMIF(A1:A2,1,B1:B2)".into()),
+            ..Default::default()
+        },
+    );
+    let w = editor(EditSession::from_workbook(wb));
+    assert!(w.invoke_navigate(0, 1, false));
+    assert_eq!(w.get_address(), "B1");
+    input(&w, "25");
+    assert!(w.invoke_navigate(0, 1, false));
+    assert_eq!(w.get_address(), "C1");
+    assert_eq!(
+        w.get_display_value(),
+        "25",
+        "excluded limited row B2 must not freeze SUMIF(A1:A2,1,B1:B2)"
+    );
+}
+
+#[test]
+fn dependent_array_anchor_restores_original_cache_on_follower_limit() {
+    // F1:F2 is an array formula `B2+E1` cached at 1; when E1 changes 1->2 and unmaterialized
+    // B2 acquires a limit from A2, F1 must restore original cached 1 rather than Pass-1's 2.
+    let mut wb = EditSession::new_blank(false).workbook().clone();
+    let sh = &mut wb.sheets[0];
+    sh.set_cell(
+        0,
+        0,
+        Cell {
+            value: CellValue::Number(10.),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        1,
+        0,
+        Cell {
+            value: CellValue::Number(0.),
+            formula: Some("SUMPRODUCT(D1:D200001)".into()),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        0,
+        1,
+        Cell {
+            value: CellValue::Number(10.),
+            formula: Some("A1:A2".into()),
+            array_range: Some(MergedRange::clamped(0, 1, 1, 1)),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        0,
+        4,
+        Cell {
+            value: CellValue::Number(1.),
+            ..Default::default()
+        },
+    );
+    sh.set_cell(
+        0,
+        5,
+        Cell {
+            value: CellValue::Number(1.),
+            formula: Some("B2+E1".into()),
+            array_range: Some(MergedRange::clamped(0, 5, 1, 5)),
+            ..Default::default()
+        },
+    );
+    let mut session = EditSession::from_workbook(wb.clone());
+    session.set_cell_input(0, 0, 4, "2").unwrap();
+    assert_eq!(
+        session.workbook().sheets[0]
+            .get_cell(0, 5)
+            .map(|c| &c.value),
+        Some(&CellValue::Number(1.)),
+        "dependent array anchor F1 must restore original cached 1 when B2 becomes limited"
+    );
+    assert!(
+        session.workbook().sheets[0].get_cell(1, 5).is_none(),
+        "originally absent array follower F2 must remain unmaterialized when B2 becomes limited"
+    );
+    let w = editor(EditSession::from_workbook(wb));
+    for _ in 0..4 {
+        assert!(w.invoke_navigate(0, 1, false));
+    }
+    assert_eq!(w.get_address(), "E1");
+    input(&w, "2");
+    assert!(w.invoke_navigate(0, 1, false));
+    assert_eq!(w.get_address(), "F1");
+    assert_eq!(
+        w.get_display_value(),
+        "1",
+        "dependent array anchor F1 must restore original cached 1 when B2 becomes limited"
+    );
+    assert!(w.invoke_navigate(1, 0, false));
+    assert_eq!(w.get_address(), "F2");
+    assert_eq!(
+        w.get_display_value(),
+        "",
+        "originally absent array follower F2 must not retain provisional value 2"
+    );
+}
+
+fn assert_uncached_pass2_wrapped_unsupported_flags_incomplete(is_array: bool) {
+    // Uncached ordinary formula C1 = IF(B2,IFERROR(FACT(5),-1),0) and uncached array
+    // formula C1:C2 = IF(B2,IFERROR(FACT(5),-1),0) must both report unsupported_formulas
+    // when Pass 2 activates FACT(5) after replacing provisional 0 with -1.
+    let mut wb = EditSession::new_blank(false).workbook().clone();
+    wb.sheets[0].set_cell(
+        0,
+        0,
+        Cell {
+            value: CellValue::Number(0.),
+            ..Default::default()
+        },
+    );
+    wb.sheets[0].set_cell(
+        1,
+        0,
+        Cell {
+            value: CellValue::Number(0.),
+            ..Default::default()
+        },
+    );
+    wb.sheets[0].set_cell(
+        0,
+        1,
+        Cell {
+            value: CellValue::Number(0.),
+            formula: Some("A1:A2".into()),
+            array_range: Some(MergedRange::clamped(0, 1, 1, 1)),
+            ..Default::default()
+        },
+    );
+    wb.sheets[0].set_cell(
+        0,
+        2,
+        Cell {
+            value: CellValue::Empty,
+            formula: Some("IF(B2,IFERROR(FACT(5),-1),0)".into()),
+            array_range: is_array.then(|| MergedRange::clamped(0, 2, 1, 2)),
+            ..Default::default()
+        },
+    );
+    let w = editor(EditSession::from_workbook(wb));
+    press(&w, Key::DownArrow);
+    assert_eq!(w.get_address(), "A2");
+    input(&w, "1");
+    assert!(
+        w.get_recalc_incomplete() && w.get_unsupported_formulas(),
+        "uncached Pass-2 wrapped unsupported formula (is_array={is_array}) must flag stale export warning"
+    );
+    assert!(w.invoke_navigate(-1, 2, false));
+    assert_eq!(w.get_address(), "C1");
+    assert_eq!(w.get_display_value(), "-1");
+}
+
+#[test]
+fn uncached_pass2_wrapped_unsupported_formula_flags_incomplete_recalc() {
+    assert_uncached_pass2_wrapped_unsupported_flags_incomplete(false);
+}
+
+#[test]
+fn uncached_pass2_wrapped_unsupported_array_flags_incomplete_recalc() {
+    assert_uncached_pass2_wrapped_unsupported_flags_incomplete(true);
+}

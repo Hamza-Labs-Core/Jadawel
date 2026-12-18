@@ -434,7 +434,10 @@ fn parse_styles(
     for section in root.children().filter(|n| n.is_element()) {
         match section.tag_name().name() {
             "numFmts" => {
-                for nf in section.children().filter(|n| n.tag_name().name() == "numFmt") {
+                for nf in section
+                    .children()
+                    .filter(|n| n.tag_name().name() == "numFmt")
+                {
                     if let (Some(id_s), Some(code)) =
                         (nf.attribute("numFmtId"), nf.attribute("formatCode"))
                     {
@@ -467,7 +470,10 @@ fn parse_styles(
                 }
             }
             "borders" => {
-                for b in section.children().filter(|n| n.tag_name().name() == "border") {
+                for b in section
+                    .children()
+                    .filter(|n| n.tag_name().name() == "border")
+                {
                     borders.push(parse_border_node(b, &wb.theme_colors, &wb.indexed_colors));
                 }
             }
@@ -486,12 +492,8 @@ fn parse_styles(
                                 )?;
                             }
                             "fill" => {
-                                style.fill = parse_fill_node(
-                                    ch,
-                                    &wb.theme_colors,
-                                    &wb.indexed_colors,
-                                    true,
-                                );
+                                style.fill =
+                                    parse_fill_node(ch, &wb.theme_colors, &wb.indexed_colors, true);
                             }
                             "border" => {
                                 style.borders =
@@ -590,7 +592,12 @@ fn parse_font_node(
                     f.size_pt = v.clamp(4.0, 144.0);
                 }
             }
-            "b" => f.bold = ch.attribute("val").map(|v| v != "0" && v != "false").unwrap_or(true),
+            "b" => {
+                f.bold = ch
+                    .attribute("val")
+                    .map(|v| v != "0" && v != "false")
+                    .unwrap_or(true)
+            }
             "i" => {
                 f.italic = ch
                     .attribute("val")
@@ -618,7 +625,10 @@ fn parse_fill_node(
     is_dxf: bool,
 ) -> FillStyle {
     let mut fill = FillStyle::default();
-    if let Some(pf) = node.children().find(|n| n.tag_name().name() == "patternFill") {
+    if let Some(pf) = node
+        .children()
+        .find(|n| n.tag_name().name() == "patternFill")
+    {
         let ptype_attr = pf.attribute("patternType");
         let ptype = ptype_attr.unwrap_or(if is_dxf { "solid" } else { "none" });
         if ptype == "solid" {
@@ -739,7 +749,10 @@ fn parse_color_node(
         }
         return Some(c);
     }
-    if let Some(theme_idx) = node.attribute("theme").and_then(|s| s.parse::<usize>().ok()) {
+    if let Some(theme_idx) = node
+        .attribute("theme")
+        .and_then(|s| s.parse::<usize>().ok())
+    {
         let mut c = *theme_colors.get(theme_idx)?;
         if tint.abs() > f64::EPSILON {
             c = c.with_tint(tint);
@@ -784,17 +797,27 @@ fn parse_worksheet(
     for section in root.children().filter(|n| n.is_element()) {
         match section.tag_name().name() {
             "sheetPr" => {
-                if let Some(tc) = section.children().find(|n| n.tag_name().name() == "tabColor") {
+                if let Some(tc) = section
+                    .children()
+                    .find(|n| n.tag_name().name() == "tabColor")
+                {
                     sheet.tab_color = parse_color_node(tc, theme_colors, indexed_colors);
                 }
             }
             "sheetProtection" => {
-                if section.attribute("sheet").map(|v| v != "0" && v != "false").unwrap_or(true) {
+                if section
+                    .attribute("sheet")
+                    .map(|v| v != "0" && v != "false")
+                    .unwrap_or(true)
+                {
                     sheet.protected = true;
                 }
             }
             "sheetViews" => {
-                if let Some(sv) = section.children().find(|n| n.tag_name().name() == "sheetView") {
+                if let Some(sv) = section
+                    .children()
+                    .find(|n| n.tag_name().name() == "sheetView")
+                {
                     sheet.right_to_left = is_xml_true(sv.attribute("rightToLeft"));
                     if let Some(sg) = sv.attribute("showGridLines") {
                         sheet.show_gridlines = sg != "0" && !sg.eq_ignore_ascii_case("false");
@@ -996,27 +1019,26 @@ fn parse_worksheet(
                         let display = hl.attribute("display");
                         let tooltip = hl.attribute("tooltip");
 
-                        let (target, is_external): (Arc<str>, bool) =
-                            if let Some(id) = rid {
-                                if let Some(rel) = rels.get(id) {
-                                    let arc = if let Some(existing) = rel_target_arcs.get(id) {
-                                        existing.clone()
-                                    } else {
-                                        account_bytes(total_bytes, rel.target.len(), limits)?;
-                                        let a: Arc<str> = Arc::from(rel.target.as_str());
-                                        rel_target_arcs.insert(id.to_string(), a.clone());
-                                        a
-                                    };
-                                    (arc, rel.external)
+                        let (target, is_external): (Arc<str>, bool) = if let Some(id) = rid {
+                            if let Some(rel) = rels.get(id) {
+                                let arc = if let Some(existing) = rel_target_arcs.get(id) {
+                                    existing.clone()
                                 } else {
-                                    continue;
-                                }
-                            } else if let Some(loc) = location {
-                                account_bytes(total_bytes, loc.len(), limits)?;
-                                (Arc::from(loc), false)
+                                    account_bytes(total_bytes, rel.target.len(), limits)?;
+                                    let a: Arc<str> = Arc::from(rel.target.as_str());
+                                    rel_target_arcs.insert(id.to_string(), a.clone());
+                                    a
+                                };
+                                (arc, rel.external)
                             } else {
                                 continue;
-                            };
+                            }
+                        } else if let Some(loc) = location {
+                            account_bytes(total_bytes, loc.len(), limits)?;
+                            (Arc::from(loc), false)
+                        } else {
+                            continue;
+                        };
 
                         let display_arc = if let Some(d) = display {
                             account_bytes(total_bytes, d.len(), limits)?;

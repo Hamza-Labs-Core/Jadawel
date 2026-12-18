@@ -7,14 +7,16 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
 use nosos_text::ttf_parser::{GlyphId, OutlineBuilder};
-use nosos_text::{Font, Line, Limits, Options, Span, Style};
+use nosos_text::{Font, Limits, Line, Options, Span, Style};
 use tiny_skia::{
     Color as SkiaColor, FillRule, FilterQuality, Paint, PathBuilder, Pixmap, PixmapPaint,
     Rect as SkiaRect, Transform,
 };
 
 use jadawel_core::layout::Rect;
-use jadawel_core::model::{Color, HorizontalAlign, RichTextRun, VerticalAlign, MAX_CELL_TEXT_CHARS};
+use jadawel_core::model::{
+    Color, HorizontalAlign, RichTextRun, VerticalAlign, MAX_CELL_TEXT_CHARS,
+};
 use jadawel_core::text::{TextMeasurer, TextMetrics, TextStyleSpec};
 
 const MAX_SHAPED_CACHE_ENTRIES: usize = 2048;
@@ -90,14 +92,12 @@ impl NososShaper {
             return text;
         }
         let mut end = 0usize;
-        let mut count = 0usize;
-        for (idx, ch) in text.char_indices() {
+        for (count, (idx, ch)) in text.char_indices().enumerate() {
             let next_end = idx + ch.len_utf8();
             if count >= cap_chars || next_end > MAX_SHAPE_BYTES {
                 break;
             }
             end = next_end;
-            count += 1;
         }
         &text[..end]
     }
@@ -496,8 +496,10 @@ fn render_lines_direct(
     dy: f32,
     eff_clip: Rect,
 ) {
-    let mut paint = Paint::default();
-    paint.anti_alias = true;
+    let mut paint = Paint {
+        anti_alias: true,
+        ..Default::default()
+    };
 
     for (line, &(ox, baseline_y)) in lines.iter().zip(origins) {
         let mut ul_start: Option<(f32, f32, Color)> = None;
@@ -698,7 +700,11 @@ mod tests {
             // and lie inside the line's horizontal bounds.
             let mut covered_bytes = std::collections::HashSet::new();
             for g in &line.glyphs {
-                assert_ne!(g.id, 0, "found .notdef glyph 0 in '{sample}' at byte {}", g.byte);
+                assert_ne!(
+                    g.id, 0,
+                    "found .notdef glyph 0 in '{sample}' at byte {}",
+                    g.byte
+                );
                 assert!(
                     g.x >= -2.0 && g.x <= line.width + 2.0,
                     "glyph x={} out of bounds [0..{}] in '{sample}'",

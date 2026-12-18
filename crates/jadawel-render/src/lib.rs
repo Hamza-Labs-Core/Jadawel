@@ -298,7 +298,15 @@ impl Renderer {
                 }
                 DisplayCommand::DrawCornerHeader { rect } => {
                     fill_rect(&mut pixmap, *rect, theme.header_bg, scale, None);
-                    stroke_rect(&mut pixmap, *rect, 1.0, theme.header_border, false, scale, None);
+                    stroke_rect(
+                        &mut pixmap,
+                        *rect,
+                        1.0,
+                        theme.header_border,
+                        false,
+                        scale,
+                        None,
+                    );
                 }
                 DisplayCommand::DrawFreezeDivider { x1, y1, x2, y2 } => {
                     stroke_line(
@@ -385,7 +393,16 @@ impl Renderer {
                 }
                 DisplayCommand::DrawChartPlaceholder { rect, chart } => {
                     let mask = clip_mask(cur_clip, full_clip, pw, ph, scale, &mut mask_cache);
-                    self.draw_chart_card(&mut pixmap, *rect, cur_clip, chart, theme, dl.zoom, scale, mask);
+                    self.draw_chart_card(
+                        &mut pixmap,
+                        *rect,
+                        cur_clip,
+                        chart,
+                        theme,
+                        dl.zoom,
+                        scale,
+                        mask,
+                    );
                 }
             }
         }
@@ -438,11 +455,13 @@ impl Renderer {
         fill_rect(pixmap, rect, theme.placeholder_bg, scale, mask);
         stroke_rect(pixmap, rect, 1.5, theme.accent, false, scale, mask);
 
-        let title = chart
-            .title
-            .as_deref()
-            .unwrap_or_else(|| chart.kind.label());
-        let title_rect = Rect::new(rect.x + 8.0, rect.y + 6.0, (rect.w - 16.0).max(1.0), 22.0 * zoom);
+        let title = chart.title.as_deref().unwrap_or_else(|| chart.kind.label());
+        let title_rect = Rect::new(
+            rect.x + 8.0,
+            rect.y + 6.0,
+            (rect.w - 16.0).max(1.0),
+            22.0 * zoom,
+        );
         self.shaper.draw_text(
             pixmap,
             title_rect,
@@ -502,7 +521,18 @@ impl Renderer {
                         let py = plot_y + (plot_h - prev_frac * plot_h);
                         let nx = plot_x + i as f32 * slot_w + slot_w * 0.5;
                         let ny = by;
-                        stroke_line(pixmap, px, py, nx, ny, 2.0, theme.accent, false, scale, mask);
+                        stroke_line(
+                            pixmap,
+                            px,
+                            py,
+                            nx,
+                            ny,
+                            2.0,
+                            theme.accent,
+                            false,
+                            scale,
+                            mask,
+                        );
                     } else {
                         fill_rect(pixmap, Rect::new(bx, by, bw, bh), bar_color, scale, mask);
                     }
@@ -551,14 +581,14 @@ fn intersect_rect(a: Rect, b: Rect) -> Rect {
     Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
 }
 
-fn clip_mask<'a>(
+fn clip_mask(
     cur: Rect,
     full: Rect,
     pw: u32,
     ph: u32,
     scale: f32,
-    cache: &'a mut Option<(Rect, Mask)>,
-) -> Option<&'a Mask> {
+    cache: &mut Option<(Rect, Mask)>,
+) -> Option<&Mask> {
     if (cur.x - full.x).abs() < 0.5
         && (cur.y - full.y).abs() < 0.5
         && (cur.w - full.w).abs() < 0.5
@@ -571,20 +601,17 @@ fn clip_mask<'a>(
         None => true,
     };
     if needs_rebuild {
-        if let Some(mut m) = Mask::new(pw, ph) {
-            if let Some(sr) = SkiaRect::from_xywh(
-                (cur.x * scale).max(0.0),
-                (cur.y * scale).max(0.0),
-                (cur.w * scale).max(0.01),
-                (cur.h * scale).max(0.01),
-            ) {
-                let path = PathBuilder::from_rect(sr);
-                m.fill_path(&path, FillRule::Winding, false, Transform::identity());
-            }
-            *cache = Some((cur, m));
-        } else {
-            return None;
+        let mut m = Mask::new(pw, ph)?;
+        if let Some(sr) = SkiaRect::from_xywh(
+            (cur.x * scale).max(0.0),
+            (cur.y * scale).max(0.0),
+            (cur.w * scale).max(0.01),
+            (cur.h * scale).max(0.01),
+        ) {
+            let path = PathBuilder::from_rect(sr);
+            m.fill_path(&path, FillRule::Winding, false, Transform::identity());
         }
+        *cache = Some((cur, m));
     }
     cache.as_ref().map(|(_, m)| m)
 }

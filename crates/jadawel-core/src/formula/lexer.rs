@@ -72,7 +72,9 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>> {
                 }
             }
             if !closed {
-                return Err(JadawelError::FormulaParse("unterminated string literal".into()));
+                return Err(JadawelError::FormulaParse(
+                    "unterminated string literal".into(),
+                ));
             }
             tokens.push(Token::String(val));
             continue;
@@ -126,7 +128,12 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>> {
             if i < len {
                 i += 1;
             }
-            while i < len && !matches!(chars[i], '+' | '-' | '*' | '/' | '^' | '&' | '=' | '<' | '>' | ',' | ')' | ' ') {
+            while i < len
+                && !matches!(
+                    chars[i],
+                    '+' | '-' | '*' | '/' | '^' | '&' | '=' | '<' | '>' | ',' | ')' | ' '
+                )
+            {
                 i += 1;
             }
             let raw: String = chars[start..i].iter().collect();
@@ -233,9 +240,7 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>> {
         // Identifier, cell ref, function name, or unquoted sheet prefix (`Sheet2!`).
         if ch.is_alphabetic() || ch == '_' || ch == '$' {
             let start = i;
-            while i < len
-                && (chars[i].is_alphanumeric() || matches!(chars[i], '_' | '.' | '$'))
-            {
+            while i < len && (chars[i].is_alphanumeric() || matches!(chars[i], '_' | '.' | '$')) {
                 i += 1;
             }
             let ident: String = chars[start..i].iter().collect();

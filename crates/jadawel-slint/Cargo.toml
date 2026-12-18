@@ -19,5 +19,6 @@ tracing.workspace = true
 slint-build.workspace = true
 
 [dev-dependencies]
-i-slint-backend-testing.workspace = true
+i-slint-backend-testing = { workspace = true, features = ["renderer-software"] }
+tiny-skia.workspace = true
 zip.workspace = true

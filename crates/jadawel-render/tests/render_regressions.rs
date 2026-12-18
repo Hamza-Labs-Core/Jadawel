@@ -56,7 +56,10 @@ fn ink_in(p: &tiny_skia::Pixmap, x0: u32, x1: u32, y0: u32, y1: u32) -> usize {
 
 #[test]
 fn repro_text_overflows_into_empty_neighbour() {
-    let wb = one_cell_wb("This is a long label that should spill into B1 and C1", false);
+    let wb = one_cell_wb(
+        "This is a long label that should spill into B1 and C1",
+        false,
+    );
     let p = render(&wb);
     let sh = &wb.sheets[0];
     let layout = GridLayout::for_sheet(sh);
@@ -64,7 +67,10 @@ fn repro_text_overflows_into_empty_neighbour() {
     let b_x0 = (layout.col_offset(1) as f32 + hdr) as u32 + 20;
     let b_x1 = (layout.col_offset(2) as f32 + hdr) as u32;
     let b_ink = ink_in(&p, b_x0, b_x1, 24, 48);
-    assert!(b_ink > 0, "expected text overflow into empty B1, got {b_ink} dark pixels");
+    assert!(
+        b_ink > 0,
+        "expected text overflow into empty B1, got {b_ink} dark pixels"
+    );
 }
 
 #[test]
@@ -240,6 +246,12 @@ fn repro_arabic_currency_mixed_id_diacritics_and_wrap() {
     // Row 0 is height 54px, starting at y=24; verify ink appears in BOTH top half and bottom half (wrapped!)
     let top_ink = ink_in(&p, 400, 558, 25, 48);
     let bot_ink = ink_in(&p, 400, 558, 50, 76);
-    assert!(top_ink > 20, "expected wrapped Arabic top-line ink, got {top_ink}");
-    assert!(bot_ink > 20, "expected wrapped Arabic second-line ink, got {bot_ink}");
+    assert!(
+        top_ink > 20,
+        "expected wrapped Arabic top-line ink, got {top_ink}"
+    );
+    assert!(
+        bot_ink > 20,
+        "expected wrapped Arabic second-line ink, got {bot_ink}"
+    );
 }

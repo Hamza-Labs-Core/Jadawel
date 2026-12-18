@@ -47,9 +47,16 @@ pub struct RecalcReport {
     pub circular_cells: usize,
     pub steps_used: usize,
     pub timed_out: bool,
-    /// Formula cells that use a function or name this engine does not implement and
-    /// therefore kept the value cached in the file.
+    /// Formula cells that kept a cached value because their syntax, function
+    /// or name is unsupported.
     pub unsupported_cells: usize,
+}
+
+impl RecalcReport {
+    /// Cached formula values may no longer match their inputs.
+    pub fn incomplete(&self) -> bool {
+        self.timed_out || self.unsupported_cells != 0
+    }
 }
 
 /// Evaluates and updates formula cells in `wb` in dependency order.
@@ -62,6 +69,7 @@ pub struct RecalcReport {
 /// - A formula that uses a function or name this engine does not implement keeps the
 ///   value cached in the file, so its dependents are computed from that value. It only
 ///   becomes `#NAME?` when the file carried no cached value for it.
+///
 /// Bounded preflight checking whether materializing array follower cells would exceed
 /// `MAX_EDIT_WORKBOOK_CELLS`. Respects `limits.max_steps` and `limits.max_duration`, deduplicates
 /// overlapping follower coordinates, and exits immediately once the cap is exceeded.
@@ -89,8 +97,14 @@ pub(crate) fn preflight_array_cell_budget(
         if *steps > limits.max_steps || start.elapsed() >= limits.max_duration {
             return Ok(false);
         }
-        let rows = range.end_row.saturating_sub(range.start_row).saturating_add(1) as usize;
-        let cols = range.end_col.saturating_sub(range.start_col).saturating_add(1) as usize;
+        let rows = range
+            .end_row
+            .saturating_sub(range.start_row)
+            .saturating_add(1) as usize;
+        let cols = range
+            .end_col
+            .saturating_sub(range.start_col)
+            .saturating_add(1) as usize;
         if rows.saturating_mul(cols) > 4096 {
             continue;
         }
@@ -118,10 +132,7 @@ pub(crate) fn preflight_array_cell_budget(
             }
         }
     }
-    if start.elapsed() >= limits.max_duration {
-        return Ok(false);
-    }
-    Ok(true)
+    Ok(start.elapsed() < limits.max_duration)
 }
 
 #[tracing::instrument(skip(wb, limits), fields(sheets = wb.sheets.len()))]
@@ -162,14 +173,20 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
             timed_out: true,
             unsupported_cells: 0,
         };
-        warn!(?report, "array preflight exceeded budget; preserving cached values");
+        warn!(
+            ?report,
+            "array preflight exceeded budget; preserving cached values"
+        );
         return Ok(report);
     }
 
+    let mut unsupported_coords: HashSet<CellCoord> = HashSet::new();
     for ((s, r, c), err) in parse_errors {
         if let Some(cell) = wb.sheets.get_mut(s).and_then(|sh| sh.get_cell_mut(r, c)) {
             if cell.value.is_empty() {
                 cell.value = CellValue::Error(err);
+            } else {
+                unsupported_coords.insert((s, r, c));
             }
         }
     }
@@ -187,9 +204,12 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
             circular_cells: 0,
             steps_used: preflight_steps.saturating_add(graph_steps),
             timed_out: true,
-            unsupported_cells: 0,
+            unsupported_cells: unsupported_coords.len(),
         };
-        warn!(?report, "dependency graph exceeded budget; preserving cached values");
+        warn!(
+            ?report,
+            "dependency graph exceeded budget; preserving cached values"
+        );
         return Ok(report);
     }
 
@@ -211,11 +231,56 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
         depth: 0,
         timed_out: false,
         unsupported: false,
+        limit_hit: false,
+        limit_coords: HashSet::new(),
         circular: &circular,
     };
 
+    // Snapshot original cached values of formula and array cells before Pass 1 when arrays
+    // exist so Pass 2 and array projection can restore the true pre-recalc cache if an
+    // array follower later acquires a limit (instead of keeping a provisional Pass-1 overwrite).
+    let original_values: HashMap<CellCoord, CellValue> = if array_anchors.is_empty() {
+        HashMap::new()
+    } else {
+        let mut snap: HashMap<CellCoord, CellValue> = order
+            .iter()
+            .filter_map(|&coord| {
+                let val = wb
+                    .sheets
+                    .get(coord.0)
+                    .and_then(|sh| sh.get_cell(coord.1, coord.2))
+                    .map(|c| c.value.clone())?;
+                (!val.is_empty()).then_some((coord, val))
+            })
+            .collect();
+        for &((s, _, _), range, _) in &array_anchors {
+            let rows = range
+                .end_row
+                .saturating_sub(range.start_row)
+                .saturating_add(1) as usize;
+            let cols = range
+                .end_col
+                .saturating_sub(range.start_col)
+                .saturating_add(1) as usize;
+            if rows.saturating_mul(cols) > 4096 {
+                continue;
+            }
+            if let Some(sh) = wb.sheets.get(s) {
+                for r in range.start_row..=range.end_row {
+                    for c in range.start_col..=range.end_col {
+                        if let Some(cell) = sh.get_cell(r, c) {
+                            if !cell.value.is_empty() {
+                                snap.entry((s, r, c)).or_insert_with(|| cell.value.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        snap
+    };
+
     let mut evaluated = 0usize;
-    let mut unsupported_cells = 0usize;
     for &coord in &order {
         if ctx.is_exhausted() {
             ctx.timed_out = true;
@@ -235,22 +300,30 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
             continue;
         };
         ctx.unsupported = false;
+        ctx.limit_hit = false;
         let val = ctx.eval_expr(wb, coord.0, coord.1, coord.2, expr);
         let used_unsupported = ctx.unsupported;
+        let hit_limit = ctx.limit_hit;
         if let Some(cell) = wb
             .sheets
             .get_mut(coord.0)
             .and_then(|sh| sh.get_cell_mut(coord.1, coord.2))
         {
-            if matches!(val, CellValue::Error(CellError::Limit)) && !cell.value.is_empty() {
-                // Keep valid cached value when evaluation budget runs out.
-                continue;
-            }
-            if used_unsupported && !cell.value.is_empty() {
+            if hit_limit {
+                // Keep valid cached value when evaluation budget or range limit runs out,
+                // and record incompleteness even when IFERROR/ISERROR swallowed `#LIMIT!`.
+                ctx.limit_coords.insert(coord);
+                unsupported_coords.insert(coord);
+                if !cell.value.is_empty() {
+                    continue;
+                }
+            } else if used_unsupported && !cell.value.is_empty() {
                 // The formula needs something this engine cannot compute: whatever the
                 // authoring application cached is the only trustworthy result.
-                unsupported_cells += 1;
+                unsupported_coords.insert(coord);
                 continue;
+            } else {
+                ctx.limit_coords.remove(&coord);
             }
             cell.value = val;
         }
@@ -268,28 +341,40 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
                 .enumerate()
                 .map(|(idx, &coord)| (coord, idx))
                 .collect();
-            array_anchors.sort_by_key(|&(coord, _, _)| {
-                topo_rank.get(&coord).copied().unwrap_or(usize::MAX)
-            });
+            array_anchors
+                .sort_by_key(|&(coord, _, _)| topo_rank.get(&coord).copied().unwrap_or(usize::MAX));
             let anchor_coords: HashSet<CellCoord> =
                 array_anchors.iter().map(|&(coord, _, _)| coord).collect();
-            let parsed_anchors: Vec<(CellCoord, crate::model::MergedRange, Expr)> = array_anchors
-                .into_iter()
-                .filter_map(|(coord, range, formula)| {
-                    let rows =
-                        range.end_row.saturating_sub(range.start_row).saturating_add(1) as usize;
-                    let cols =
-                        range.end_col.saturating_sub(range.start_col).saturating_add(1) as usize;
-                    if rows.saturating_mul(cols) > 4096 {
-                        return None;
-                    }
-                    parse_formula(&formula, limits.max_depth)
-                        .ok()
-                        .map(|expr| (coord, range, expr))
-                })
-                .collect();
+            let mut parsed_anchors: Vec<(CellCoord, crate::model::MergedRange, Expr)> = Vec::new();
+            for (coord, range, formula) in array_anchors {
+                let rows = range
+                    .end_row
+                    .saturating_sub(range.start_row)
+                    .saturating_add(1) as usize;
+                let cols = range
+                    .end_col
+                    .saturating_sub(range.start_col)
+                    .saturating_add(1) as usize;
+                if rows.saturating_mul(cols) > 4096 {
+                    // Skipping an oversized array leaves its cached followers stale.
+                    unsupported_coords.insert(coord);
+                    continue;
+                }
+                if let Ok(expr) = parse_formula(&formula, limits.max_depth) {
+                    parsed_anchors.push((coord, range, expr));
+                } else {
+                    // Skipping an unparseable multi-cell array leaves its follower range
+                    // unevaluated, so cached followers can become stale even when the anchor
+                    // itself had no cached value.
+                    unsupported_coords.insert(coord);
+                }
+            }
 
             if !parsed_anchors.is_empty() {
+                let original_extents: Vec<(u32, u32)> =
+                    wb.sheets.iter().map(|s| (s.max_row, s.max_col)).collect();
+                let mut materialized_followers: HashSet<CellCoord> = HashSet::new();
+                let mut discarded_sheets: HashSet<usize> = HashSet::new();
                 let mut live_total_cells: usize = wb
                     .sheets
                     .iter()
@@ -329,21 +414,70 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
                                     }
                                 }
                                 let elem_expr = project_array_expr(base_expr, dr, dc);
+                                let was_limited = ctx.limit_coords.contains(&(s, r, c));
                                 ctx.unsupported = false;
+                                ctx.limit_hit = false;
                                 let val = ctx.eval_expr(wb, s, r, c, &elem_expr);
-                                let keep_cached = matches!(val, CellValue::Error(CellError::Limit))
-                                    || ctx.unsupported;
+                                let hit_limit = ctx.limit_hit;
+                                let keep_cached = hit_limit || ctx.unsupported;
                                 if let Some(sh) = wb.sheets.get_mut(s) {
-                                    if let Some(existing) = sh.get_cell_mut(r, c) {
-                                        if !keep_cached || existing.value.is_empty() {
-                                            if existing.value != val {
+                                    if hit_limit && materialized_followers.remove(&(s, r, c)) {
+                                        sh.cells.remove(&(r, c));
+                                        live_total_cells = live_total_cells.saturating_sub(1);
+                                        discarded_sheets.insert(s);
+                                        ctx.limit_coords.insert((s, r, c));
+                                        unsupported_coords.insert((s, r, c));
+                                        any_array_changed = true;
+                                    } else if let Some(existing) = sh.get_cell_mut(r, c) {
+                                        if !keep_cached || !original_values.contains_key(&(s, r, c))
+                                        {
+                                            if hit_limit {
+                                                ctx.limit_coords.insert((s, r, c));
+                                                unsupported_coords.insert((s, r, c));
+                                            } else {
+                                                ctx.limit_coords.remove(&(s, r, c));
+                                                if ctx.unsupported {
+                                                    unsupported_coords.insert((s, r, c));
+                                                } else {
+                                                    unsupported_coords.remove(&(s, r, c));
+                                                }
+                                            }
+                                            if existing.value != val || hit_limit != was_limited {
                                                 any_array_changed = true;
                                             }
                                             existing.value = val;
+                                        } else {
+                                            if hit_limit {
+                                                ctx.limit_coords.insert((s, r, c));
+                                            } else {
+                                                ctx.limit_coords.remove(&(s, r, c));
+                                            }
+                                            if let Some(orig) = original_values.get(&(s, r, c)) {
+                                                if existing.value != *orig {
+                                                    existing.value = orig.clone();
+                                                    any_array_changed = true;
+                                                }
+                                            }
+                                            if hit_limit != was_limited {
+                                                any_array_changed = true;
+                                            }
+                                            unsupported_coords.insert((s, r, c));
                                         }
-                                    } else if !matches!(val, CellValue::Error(CellError::Limit))
-                                        && live_total_cells < crate::edit::MAX_EDIT_WORKBOOK_CELLS
+                                    } else if hit_limit {
+                                        ctx.limit_coords.insert((s, r, c));
+                                        unsupported_coords.insert((s, r, c));
+                                        if !was_limited {
+                                            any_array_changed = true;
+                                        }
+                                    } else if live_total_cells
+                                        < crate::edit::MAX_EDIT_WORKBOOK_CELLS
                                     {
+                                        ctx.limit_coords.remove(&(s, r, c));
+                                        if ctx.unsupported {
+                                            unsupported_coords.insert((s, r, c));
+                                        } else {
+                                            unsupported_coords.remove(&(s, r, c));
+                                        }
                                         sh.set_cell(
                                             r,
                                             c,
@@ -352,6 +486,7 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
                                                 ..Default::default()
                                             },
                                         );
+                                        materialized_followers.insert((s, r, c));
                                         live_total_cells = live_total_cells.saturating_add(1);
                                         any_array_changed = true;
                                     }
@@ -385,21 +520,49 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
                         let Some(expr) = parsed.get(&coord) else {
                             continue;
                         };
+                        let was_limited = ctx.limit_coords.contains(&coord);
                         ctx.unsupported = false;
+                        ctx.limit_hit = false;
                         let val = ctx.eval_expr(wb, coord.0, coord.1, coord.2, expr);
                         let used_unsupported = ctx.unsupported;
+                        let hit_limit = ctx.limit_hit;
                         if let Some(cell) = wb
                             .sheets
                             .get_mut(coord.0)
                             .and_then(|sh| sh.get_cell_mut(coord.1, coord.2))
                         {
-                            if matches!(val, CellValue::Error(CellError::Limit))
-                                && !cell.value.is_empty()
-                            {
-                                continue;
-                            }
-                            if used_unsupported && !cell.value.is_empty() {
-                                continue;
+                            if hit_limit {
+                                ctx.limit_coords.insert(coord);
+                                unsupported_coords.insert(coord);
+                                if !was_limited {
+                                    any_ordinary_changed = true;
+                                }
+                                if let Some(orig) = original_values.get(&coord) {
+                                    if cell.value != *orig {
+                                        cell.value = orig.clone();
+                                        any_ordinary_changed = true;
+                                    }
+                                    continue;
+                                }
+                            } else if used_unsupported {
+                                if was_limited {
+                                    ctx.limit_coords.remove(&coord);
+                                    any_ordinary_changed = true;
+                                }
+                                unsupported_coords.insert(coord);
+                                if let Some(orig) = original_values.get(&coord) {
+                                    if cell.value != *orig {
+                                        cell.value = orig.clone();
+                                        any_ordinary_changed = true;
+                                    }
+                                    continue;
+                                }
+                            } else {
+                                if was_limited {
+                                    ctx.limit_coords.remove(&coord);
+                                    any_ordinary_changed = true;
+                                }
+                                unsupported_coords.remove(&coord);
                             }
                             if cell.value != val {
                                 any_ordinary_changed = true;
@@ -417,6 +580,22 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
                         break;
                     }
                 }
+                for s in discarded_sheets {
+                    if let (Some(sh), Some(&(orig_r, orig_c))) =
+                        (wb.sheets.get_mut(s), original_extents.get(s))
+                    {
+                        let mut max_r = orig_r;
+                        let mut max_c = orig_c;
+                        for &(ms, mr, mc) in &materialized_followers {
+                            if ms == s {
+                                max_r = max_r.max(mr);
+                                max_c = max_c.max(mc);
+                            }
+                        }
+                        sh.max_row = max_r;
+                        sh.max_col = max_c;
+                    }
+                }
                 if !converged {
                     ctx.timed_out = true;
                 }
@@ -429,7 +608,7 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
         circular_cells: circular.len(),
         steps_used: ctx.steps,
         timed_out: ctx.timed_out,
-        unsupported_cells,
+        unsupported_cells: unsupported_coords.len(),
     };
     debug!(?report, "recalculated workbook");
     Ok(report)
@@ -458,6 +637,8 @@ pub fn evaluate_formula_str(
         depth: 0,
         timed_out: false,
         unsupported: false,
+        limit_hit: false,
+        limit_coords: HashSet::new(),
         circular: &empty,
     };
     ctx.eval_expr(wb, sheet_idx, row, col, &expr)
@@ -483,19 +664,40 @@ struct EvalCtx<'a> {
     timed_out: bool,
     /// Set when the formula being evaluated used an unknown function or name.
     unsupported: bool,
+    /// Set whenever a range-element, depth, or work limit fired during the current formula,
+    /// even if a wrapper like `IFERROR` later swallowed `CellError::Limit`.
+    limit_hit: bool,
+    /// Coordinates whose current values came from an evaluator-generated limit error
+    /// (as opposed to a user-entered `#LIMIT!` literal), so dependent formulas preserve
+    /// their cached values instead of overwriting them.
+    limit_coords: HashSet<CellCoord>,
     circular: &'a HashSet<CellCoord>,
 }
 
 impl<'a> EvalCtx<'a> {
+    fn hit_limit(&mut self) -> CellError {
+        self.limit_hit = true;
+        CellError::Limit
+    }
+
+    /// Returns `true` if any coordinate in `(s, r1..=r2, c1..=c2)` currently holds an
+    /// evaluator-generated limit error — including unmaterialized array followers that are
+    /// absent from `sheet.cells`.
+    fn range_has_limited(&self, s: usize, r1: u32, c1: u32, r2: u32, c2: u32) -> bool {
+        self.limit_coords
+            .iter()
+            .any(|&(ls, lr, lc)| ls == s && lr >= r1 && lr <= r2 && lc >= c1 && lc <= c2)
+    }
+
     fn tick(&mut self) -> Option<CellError> {
         self.steps += 1;
         if self.steps > self.limits.max_steps {
             self.timed_out = true;
-            return Some(CellError::Limit);
+            return Some(self.hit_limit());
         }
-        if self.steps % 512 == 0 && self.start.elapsed() > self.limits.max_duration {
+        if self.steps.is_multiple_of(512) && self.start.elapsed() > self.limits.max_duration {
             self.timed_out = true;
-            return Some(CellError::Limit);
+            return Some(self.hit_limit());
         }
         None
     }
@@ -504,9 +706,9 @@ impl<'a> EvalCtx<'a> {
     /// step, but the wall-clock deadline is still checked regularly.
     fn tick_skip(&mut self) -> Option<CellError> {
         self.skips = self.skips.wrapping_add(1);
-        if self.skips % 4096 == 0 && self.start.elapsed() > self.limits.max_duration {
+        if self.skips.is_multiple_of(4096) && self.start.elapsed() > self.limits.max_duration {
             self.timed_out = true;
-            return Some(CellError::Limit);
+            return Some(self.hit_limit());
         }
         None
     }
@@ -525,10 +727,9 @@ impl<'a> EvalCtx<'a> {
         self.steps = self
             .steps
             .saturating_add(usize::try_from(whole).unwrap_or(usize::MAX));
-        if self.steps > self.limits.max_steps || self.start.elapsed() > self.limits.max_duration
-        {
+        if self.steps > self.limits.max_steps || self.start.elapsed() > self.limits.max_duration {
             self.timed_out = true;
-            return Some(CellError::Limit);
+            return Some(self.hit_limit());
         }
         None
     }
@@ -543,7 +744,11 @@ impl<'a> EvalCtx<'a> {
     }
 
     /// Tests one value against a criterion, charging the matching work to the budget.
-    fn criteria_matches(&mut self, crit: &Criteria, val: &CellValue) -> std::result::Result<bool, CellError> {
+    fn criteria_matches(
+        &mut self,
+        crit: &Criteria,
+        val: &CellValue,
+    ) -> std::result::Result<bool, CellError> {
         let mut work = 0u64;
         let hit = crit.matches(val, &mut work, self.work_allowance());
         if let Some(err) = self.charge_work(work) {
@@ -553,7 +758,7 @@ impl<'a> EvalCtx<'a> {
             Some(hit) => Ok(hit),
             None => {
                 self.timed_out = true;
-                Err(CellError::Limit)
+                Err(self.hit_limit())
             }
         }
     }
@@ -578,7 +783,7 @@ impl<'a> EvalCtx<'a> {
         self.depth += 1;
         if self.depth > self.limits.max_depth {
             self.depth -= 1;
-            return CellValue::Error(CellError::Limit);
+            return CellValue::Error(self.hit_limit());
         }
         let val = self.eval_expr_inner(wb, sheet_idx, cur_row, cur_col, expr);
         self.depth -= 1;
@@ -623,6 +828,9 @@ impl<'a> EvalCtx<'a> {
                 };
                 if self.circular.contains(&(s_idx, *row, *col)) {
                     return CellValue::Error(CellError::Circular);
+                }
+                if self.limit_coords.contains(&(s_idx, *row, *col)) {
+                    self.limit_hit = true;
                 }
                 wb.sheets
                     .get(s_idx)
@@ -707,14 +915,10 @@ impl<'a> EvalCtx<'a> {
                     .and_then(|def| parse_formula(def, self.limits.max_depth).ok())
                     .filter(|sub| matches!(sub, Expr::RangeRef { .. } | Expr::CellRef { .. }));
                 match target {
-                    Some(sub @ Expr::RangeRef { .. }) => (
-                        self.collect_range_values(wb, 0, &sub, include_empty),
-                        true,
-                    ),
-                    Some(sub) => (
-                        vec![self.eval_expr(wb, 0, cur_row, cur_col, &sub)],
-                        true,
-                    ),
+                    Some(sub @ Expr::RangeRef { .. }) => {
+                        (self.collect_range_values(wb, 0, &sub, include_empty), true)
+                    }
+                    Some(sub) => (vec![self.eval_expr(wb, 0, cur_row, cur_col, &sub)], true),
                     None => (
                         vec![self.eval_expr(wb, sheet_idx, cur_row, cur_col, expr)],
                         false,
@@ -792,6 +996,9 @@ impl<'a> EvalCtx<'a> {
         };
 
         let mut out = Vec::new();
+        if self.range_has_limited(s_idx, *start_row, *start_col, *end_row, *end_col) {
+            self.limit_hit = true;
+        }
         if !include_empty {
             for (&(r, c), cell) in sh.cells.range((*start_row, 0)..=(*end_row, u32::MAX)) {
                 if c < *start_col || c > *end_col {
@@ -804,11 +1011,14 @@ impl<'a> EvalCtx<'a> {
                     return vec![CellValue::Error(err)];
                 }
                 if out.len() >= self.limits.max_range_elements {
-                    return vec![CellValue::Error(CellError::Limit)];
+                    return vec![CellValue::Error(self.hit_limit())];
                 }
                 if self.circular.contains(&(s_idx, r, c)) {
                     out.push(CellValue::Error(CellError::Circular));
                 } else {
+                    if self.limit_coords.contains(&(s_idx, r, c)) {
+                        self.limit_hit = true;
+                    }
                     out.push(cell.value.clone());
                 }
             }
@@ -816,12 +1026,15 @@ impl<'a> EvalCtx<'a> {
             let rows = (end_row.saturating_sub(*start_row)).saturating_add(1) as usize;
             let cols = (end_col.saturating_sub(*start_col)).saturating_add(1) as usize;
             if rows.saturating_mul(cols) > self.limits.max_range_elements {
-                return vec![CellValue::Error(CellError::Limit)];
+                return vec![CellValue::Error(self.hit_limit())];
             }
             for r in *start_row..=*end_row {
                 for c in *start_col..=*end_col {
                     if let Some(err) = self.tick() {
                         return vec![CellValue::Error(err)];
+                    }
+                    if self.limit_coords.contains(&(s_idx, r, c)) {
+                        self.limit_hit = true;
                     }
                     let val = sh
                         .get_cell(r, c)
@@ -944,8 +1157,11 @@ impl<'a> EvalCtx<'a> {
                     * (c2.saturating_sub(c1).saturating_add(1)) as u64;
                 let mut non_empty = 0u64;
                 let mut scanned = 0usize;
+                if self.range_has_limited(s, r1, c1, r2, c2) {
+                    self.limit_hit = true;
+                }
                 if let Some(sh) = wb.sheets.get(s) {
-                    for (&(_, c), cell) in sh.cells.range((r1, 0)..=(r2, u32::MAX)) {
+                    for (&(r, c), cell) in sh.cells.range((r1, 0)..=(r2, u32::MAX)) {
                         if c < c1 || c > c2 {
                             if let Some(err) = self.tick_skip() {
                                 return CellValue::Error(err);
@@ -959,7 +1175,10 @@ impl<'a> EvalCtx<'a> {
                         }
                         scanned += 1;
                         if scanned > self.limits.max_range_elements {
-                            return CellValue::Error(CellError::Limit);
+                            return CellValue::Error(self.hit_limit());
+                        }
+                        if self.limit_coords.contains(&(s, r, c)) {
+                            self.limit_hit = true;
                         }
                         if !cell.value.is_empty() {
                             non_empty += 1;
@@ -998,6 +1217,9 @@ impl<'a> EvalCtx<'a> {
                     let mut stored = 0u64;
                     let mut hits = 0u64;
                     let circular_value = CellValue::Error(CellError::Circular);
+                    if self.range_has_limited(s, r1, c1, r2, c2) {
+                        self.limit_hit = true;
+                    }
                     if let Some(sh) = wb.sheets.get(s) {
                         for (&(r, c), cell) in sh.cells.range((r1, 0)..=(r2, u32::MAX)) {
                             if c < c1 || c > c2 {
@@ -1011,7 +1233,10 @@ impl<'a> EvalCtx<'a> {
                             }
                             stored += 1;
                             if stored > self.limits.max_range_elements as u64 {
-                                return CellValue::Error(CellError::Limit);
+                                return CellValue::Error(self.hit_limit());
+                            }
+                            if self.limit_coords.contains(&(s, r, c)) {
+                                self.limit_hit = true;
                             }
                             let value = if self.circular.contains(&(s, r, c)) {
                                 &circular_value
@@ -1085,7 +1310,37 @@ impl<'a> EvalCtx<'a> {
                 let mut sum = 0.0;
                 let mut count = 0usize;
                 let mut scanned = 0usize;
+                let sum_r2 = sr1.saturating_add(cr2.saturating_sub(cr1));
+                let sum_c2 = sc1.saturating_add(cc2.saturating_sub(cc1));
+                if self.range_has_limited(cs, cr1, cc1, cr2, cc2) {
+                    self.limit_hit = true;
+                }
                 if let (Some(c_sheet), Some(s_sheet)) = (wb.sheets.get(cs), wb.sheets.get(ss)) {
+                    let sum_limits: Vec<(u32, u32)> = self
+                        .limit_coords
+                        .iter()
+                        .filter(|&&(ls, lr, lc)| {
+                            ls == ss && lr >= sr1 && lr <= sum_r2 && lc >= sc1 && lc <= sum_c2
+                        })
+                        .map(|&(_, lr, lc)| (lr, lc))
+                        .collect();
+                    let empty_val = CellValue::Empty;
+                    for (lr, lc) in sum_limits {
+                        let crit_r = cr1.saturating_add(lr - sr1);
+                        let crit_c = cc1.saturating_add(lc - sc1);
+                        let crit_value = c_sheet
+                            .get_cell(crit_r, crit_c)
+                            .map(|x| &x.value)
+                            .unwrap_or(&empty_val);
+                        match self.criteria_matches(&crit, crit_value) {
+                            Ok(true) => {
+                                self.limit_hit = true;
+                                break;
+                            }
+                            Ok(false) => {}
+                            Err(e) => return CellValue::Error(e),
+                        }
+                    }
                     if empty_matches {
                         // The criteria cells that match are then mostly cells that do
                         // not exist, so the walk is over the stored cells of the sum
@@ -1106,7 +1361,7 @@ impl<'a> EvalCtx<'a> {
                             }
                             scanned += 1;
                             if scanned > self.limits.max_range_elements {
-                                return CellValue::Error(CellError::Limit);
+                                return CellValue::Error(self.hit_limit());
                             }
                             let CellValue::Number(n) = cell.value else {
                                 continue;
@@ -1139,7 +1394,10 @@ impl<'a> EvalCtx<'a> {
                             }
                             scanned += 1;
                             if scanned > self.limits.max_range_elements {
-                                return CellValue::Error(CellError::Limit);
+                                return CellValue::Error(self.hit_limit());
+                            }
+                            if self.limit_coords.contains(&(cs, r, c)) {
+                                self.limit_hit = true;
                             }
                             let hit = match self.criteria_matches(&crit, &cell.value) {
                                 Ok(hit) => hit,
@@ -1148,6 +1406,9 @@ impl<'a> EvalCtx<'a> {
                             if hit {
                                 let target_r = sr1.saturating_add(r.saturating_sub(cr1));
                                 let target_c = sc1.saturating_add(c.saturating_sub(cc1));
+                                if self.limit_coords.contains(&(ss, target_r, target_c)) {
+                                    self.limit_hit = true;
+                                }
                                 if let Some(CellValue::Number(n)) =
                                     s_sheet.get_cell(target_r, target_c).map(|x| &x.value)
                                 {
@@ -1356,10 +1617,10 @@ impl<'a> EvalCtx<'a> {
                 }
             }
             "IFS" => {
-                if args.len() < 2 || args.len() % 2 != 0 {
+                if args.len() < 2 || !args.len().is_multiple_of(2) {
                     return CellValue::Error(CellError::Value);
                 }
-                for pair in args.chunks_exact(2) {
+                for pair in args.as_chunks::<2>().0 {
                     let cond = self.eval_expr(wb, sheet_idx, cur_row, cur_col, &pair[0]);
                     if let CellValue::Error(e) = cond {
                         return CellValue::Error(e);
@@ -1522,10 +1783,9 @@ impl<'a> EvalCtx<'a> {
                 }
                 let delim = self.eval_text_arg(wb, sheet_idx, cur_row, cur_col, args, 0);
                 let delim_chars = delim.chars().count();
-                let ignore_empty = coerce_bool(&self.eval_expr(
-                    wb, sheet_idx, cur_row, cur_col, &args[1],
-                ))
-                .unwrap_or(true);
+                let ignore_empty =
+                    coerce_bool(&self.eval_expr(wb, sheet_idx, cur_row, cur_col, &args[1]))
+                        .unwrap_or(true);
                 let mut out = String::new();
                 let mut char_count = 0usize;
                 let mut first = true;
@@ -1677,6 +1937,9 @@ impl<'a> EvalCtx<'a> {
                     if let Some(err) = self.tick() {
                         return CellValue::Error(err);
                     }
+                    if self.limit_coords.contains(&(s, r, c1)) {
+                        self.limit_hit = true;
+                    }
                     let key = sh
                         .get_cell(r, c1)
                         .map(|c| c.value.clone())
@@ -1690,10 +1953,14 @@ impl<'a> EvalCtx<'a> {
                     }
                 }
                 match best_row {
-                    Some(r) => sh
-                        .get_cell(r, target_col)
-                        .map(|c| c.value.clone())
-                        .unwrap_or(CellValue::Empty),
+                    Some(r) => {
+                        if self.limit_coords.contains(&(s, r, target_col)) {
+                            self.limit_hit = true;
+                        }
+                        sh.get_cell(r, target_col)
+                            .map(|c| c.value.clone())
+                            .unwrap_or(CellValue::Empty)
+                    }
                     None => CellValue::Error(CellError::Na),
                 }
             }
@@ -1720,6 +1987,9 @@ impl<'a> EvalCtx<'a> {
                 let tc = c1.saturating_add(c_off as u32 - 1);
                 if tr > r2 || tc > c2 {
                     return CellValue::Error(CellError::Ref);
+                }
+                if self.limit_coords.contains(&(s, tr, tc)) {
+                    self.limit_hit = true;
                 }
                 wb.sheets
                     .get(s)
@@ -1814,8 +2084,9 @@ impl<'a> EvalCtx<'a> {
                 }
             }
             "ROWS" => {
-                if let Some((_, r1, _, r2, _)) =
-                    args.first().and_then(|a| self.resolve_range_bounds(wb, sheet_idx, a))
+                if let Some((_, r1, _, r2, _)) = args
+                    .first()
+                    .and_then(|a| self.resolve_range_bounds(wb, sheet_idx, a))
                 {
                     CellValue::Number((r2.saturating_sub(r1).saturating_add(1)) as f64)
                 } else {
@@ -1823,8 +2094,9 @@ impl<'a> EvalCtx<'a> {
                 }
             }
             "COLUMNS" => {
-                if let Some((_, _, c1, _, c2)) =
-                    args.first().and_then(|a| self.resolve_range_bounds(wb, sheet_idx, a))
+                if let Some((_, _, c1, _, c2)) = args
+                    .first()
+                    .and_then(|a| self.resolve_range_bounds(wb, sheet_idx, a))
                 {
                     CellValue::Number((c2.saturating_sub(c1).saturating_add(1)) as f64)
                 } else {
@@ -1835,7 +2107,10 @@ impl<'a> EvalCtx<'a> {
             // === Information ===
             "ISBLANK" => CellValue::Bool(
                 args.first()
-                    .map(|a| self.eval_expr(wb, sheet_idx, cur_row, cur_col, a).is_empty())
+                    .map(|a| {
+                        self.eval_expr(wb, sheet_idx, cur_row, cur_col, a)
+                            .is_empty()
+                    })
                     .unwrap_or(false),
             ),
             "ISERROR" => CellValue::Bool(
@@ -2040,10 +2315,16 @@ impl<'a> EvalCtx<'a> {
                     let arg2 = self.eval_text_arg(wb, sheet_idx, cur_row, cur_col, args, 1);
                     let lower = arg2.to_ascii_lowercase();
                     if lower == "en" {
-                        return CellValue::Text(Arc::from(hijri::format_long(h, HijriLang::English)));
+                        return CellValue::Text(Arc::from(hijri::format_long(
+                            h,
+                            HijriLang::English,
+                        )));
                     }
                     if lower == "ar" {
-                        return CellValue::Text(Arc::from(hijri::format_long(h, HijriLang::Arabic)));
+                        return CellValue::Text(Arc::from(hijri::format_long(
+                            h,
+                            HijriLang::Arabic,
+                        )));
                     }
                     if lower == "iso" {
                         return CellValue::Text(Arc::from(hijri::format_numeric(h)));
@@ -2110,7 +2391,10 @@ impl<'a> EvalCtx<'a> {
         idx: usize,
     ) -> String {
         args.get(idx)
-            .map(|a| self.eval_expr(wb, sheet_idx, cur_row, cur_col, a).to_plain_string())
+            .map(|a| {
+                self.eval_expr(wb, sheet_idx, cur_row, cur_col, a)
+                    .to_plain_string()
+            })
             .unwrap_or_default()
     }
 }
@@ -2317,7 +2601,9 @@ enum CriteriaTarget {
     /// The two differ on a cell that holds an empty string (typically a formula that
     /// returned `""`): the criterion `""` matches it, while `"="` only matches cells
     /// that hold nothing, so its opposite `"<>"` counts the empty string as not blank.
-    Blank { operator: bool },
+    Blank {
+        operator: bool,
+    },
     Number(f64),
     Bool(bool),
     Text {
@@ -2493,10 +2779,7 @@ impl Criteria {
             // `"5"` matches both the number 5 and the text "5".
             CriteriaTarget::Number(n) => match val {
                 CellValue::Number(x) => numbers_equal(*x, *n),
-                CellValue::Text(s) => s
-                    .trim()
-                    .parse::<f64>()
-                    .is_ok_and(|x| numbers_equal(x, *n)),
+                CellValue::Text(s) => s.trim().parse::<f64>().is_ok_and(|x| numbers_equal(x, *n)),
                 _ => false,
             },
             CriteriaTarget::Bool(b) => matches!(val, CellValue::Bool(x) if x == b),

@@ -4,11 +4,21 @@
 
 [![Made with Slint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-light.svg)](https://slint.dev)
 
-**Jadawel** (*جداول*, Arabic for "tables" or "spreadsheets") is a pure-Rust, Arabic-native spreadsheet engine and viewer designed for untrusted email attachments, mobile screens, and full desktop editing.
+**Jadawel** (*جداول*, Arabic for "tables" or "spreadsheets") is a pure-Rust, Arabic-native spreadsheet engine, viewer, and desktop editor designed for untrusted email attachments, mobile screens, and full desktop editing.
 
 Jadawel is part of an Arabic-native office suite alongside **Nosos** (documents & shared `nosos-text` engine), **Shara2e7** (slides), and **Rosoom** (drawings). Its first consumer is **Bareed**, a Rust + Slint 1.19 mail client.
 
 ---
+
+## Desktop editor
+
+Run `jadawel edit` for a blank Arabic workbook or `jadawel edit report.xlsx --ltr` for English controls. The equivalent `jadawel --edit` form accepts the same file and flags. Use `--dark` to start in dark mode. Opening a file without the edit command still launches the read-only viewer.
+
+- Click a cell and type, double-click, press F2, or use the formula bar. Enter moves down. Tab moves to the next column in sheet order. Escape cancels the draft.
+- Drag or use Shift with the arrow keys to select a range. Delete clears values and formulas while preserving formatting. Use Ctrl+B and Ctrl+I for bold and italic, Ctrl+Z to undo, and Ctrl+Y or Ctrl+Shift+Z to redo.
+- Use **Structure** for row, column and merge operations. **Freeze panes** pins the rows above and the columns before the active cell. At A1 it pins the first row and column. Changing the interface language in the status bar leaves sheet direction unchanged.
+- Ctrl+S opens **Save** with a suggested new XLSX path. Enter a new path for each save. The writer refuses to replace the source or an existing file. **Export** writes the workbook as XLSX or the active sheet’s formatted values as UTF-8 CSV or TSV. Export leaves the saved revision unchanged.
+- A workbook truncated by the loader stays read-only. Keep the original file for features outside the core writer’s model.
 
 ## Screenshots
 
@@ -24,9 +34,10 @@ Jadawel is part of an Arabic-native office suite alongside **Nosos** (documents 
 
 ## Roadmap
 
-1. **Phase 1 — Desktop Viewer (Current):** Pure-Rust `.xlsx`, `.ods`, and `.csv`/`.tsv` viewer embeddable in **Bareed** for inspecting untrusted email attachments with RTL sheets, RTL UI, light/dark themes, freeze panes, formula inspection, OS clipboard TSV copy, incremental find, and Umm al-Qura & Kuwaiti tabular Hijri dates.
-2. **Phase 2 — Mobile Viewer:** Embed `jadawel-core` + `jadawel-render` + `jadawel-slint` (no forced desktop `winit` backend in `jadawel-slint`) in **Bareed Mobile** with touch panning, pinch zoom, and low-memory virtualized tiles.
-3. **Phase 3 — Full Spreadsheet Editor:** Cell editing, undo/redo command log, live incremental recalculation over the dependency graph, `.xlsx`/`.ods`/`.csv` serialization, and full vector chart rendering via **Rosoom**.
+1. **Phase 1 — Desktop Viewer:** Pure-Rust `.xlsx`, `.ods`, and `.csv`/`.tsv` viewer embeddable in **Bareed** for inspecting untrusted email attachments with RTL sheets, RTL UI, light/dark themes, freeze panes, formula inspection, OS clipboard TSV copy, incremental find, and Umm al-Qura & Kuwaiti tabular Hijri dates.
+2. **Phase 2 — Desktop Editor:** The standalone window supports journaled edits, bounded live formula evaluation, formatting, sheet structure, and protected XLSX, CSV and TSV output.
+3. **Mobile Viewer:** Embed `jadawel-core` + `jadawel-render` + `jadawel-slint` (no forced desktop `winit` backend in `jadawel-slint`) in **Bareed Mobile** with touch panning, pinch zoom, and low-memory virtualized tiles.
+4. **Future editing features:** ODS serialization and vector chart rendering via **Rosoom**.
 
 ---
 
@@ -47,7 +58,7 @@ Jadawel/
 │   ├── jadawel-slint/   # Embeddable Slint 1.19 `JadawelViewer` component & `JadawelWindow`
 │   │                    # matching Bareed's WCAG AA light/dark theme, RTL UI, coalescing
 │   │                    # background render worker, OS clipboard, and About dialog.
-│   └── jadawel/         # Standalone CLI viewer binary (interactive window + --render-png).
+│   └── jadawel/         # Desktop viewer, editor, and CLI exports.
 ├── fuzz/                # cargo-fuzz target for untrusted spreadsheet inputs (run in CI).
 ├── deny.toml            # cargo-deny license policy (MPL-2.0 + permissive only).
 └── docs/                # Rendered Arabic RTL and English LTR showcase screenshots.

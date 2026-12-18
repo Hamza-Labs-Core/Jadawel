@@ -105,8 +105,7 @@ impl DependencyGraph {
 
         // Only formula cells participate in topological ordering / cycles, so
         // pre-index formula coordinates per sheet for fast sparse range scans.
-        let mut formula_coords_by_sheet: Vec<Vec<(u32, u32)>> =
-            vec![Vec::new(); wb.sheets.len()];
+        let mut formula_coords_by_sheet: Vec<Vec<(u32, u32)>> = vec![Vec::new(); wb.sheets.len()];
         for &(s, r, c) in parsed.keys() {
             if let Some(list) = formula_coords_by_sheet.get_mut(s) {
                 list.push((r, c));
@@ -118,7 +117,7 @@ impl DependencyGraph {
 
         for (&coord, expr) in parsed {
             steps += 1;
-            if steps > max_steps || (steps % 256 == 0 && start.elapsed() > max_duration) {
+            if steps > max_steps || (steps.is_multiple_of(256) && start.elapsed() > max_duration) {
                 return (graph, steps, true);
             }
 
@@ -216,7 +215,7 @@ fn collect_expr_deps_budgeted(
     name_depth: usize,
 ) -> bool {
     *steps += 1;
-    if *steps > max_steps || (*steps % 512 == 0 && start.elapsed() > max_duration) {
+    if *steps > max_steps || (steps.is_multiple_of(512) && start.elapsed() > max_duration) {
         return true;
     }
 
@@ -256,7 +255,7 @@ fn collect_expr_deps_budgeted(
                     }
                     *steps += 1;
                     if *steps > max_steps
-                        || (*steps % 512 == 0 && start.elapsed() > max_duration)
+                        || (steps.is_multiple_of(512) && start.elapsed() > max_duration)
                     {
                         return true;
                     }

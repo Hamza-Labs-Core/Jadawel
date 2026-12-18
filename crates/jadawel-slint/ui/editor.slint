@@ -1,0 +1,718 @@
+// SPDX-License-Identifier: MPL-2.0
+// Editor-only Maktab chrome. Keep the embedded viewer theme independent.
+export enum EditAction {
+    commit, cancel, undo, redo, save, export, zoom, clear,
+    bold, italic, align, format, ink, fill, font-size,
+    insert-row, delete-row, insert-col, delete-col, merge, unmerge,
+    select-sheet, add-sheet, delete-sheet, rename, direction, freeze,
+}
+
+global Maktab {
+    in-out property <bool> dark;
+    in-out property <bool> rtl: true;
+    out property <color> page: dark ? #141414 : #ffffff;
+    out property <color> subtle: dark ? #1a1a1a : #fafafa;
+    out property <color> stage: dark ? #0d0d0d : #f5f5f5;
+    out property <color> hover: dark ? #222222 : #f5f3f5;
+    out property <color> chip: dark ? #202020 : #f4f4f4;
+    out property <color> ink: dark ? #f2f2f2 : #080808;
+    out property <color> icon: dark ? #e5e5e5 : #111111;
+    out property <color> muted: dark ? #9a9a9a : #777777;
+    out property <color> caption: dark ? #7a7a7a : #888888;
+    out property <color> edge: dark ? #262626 : #e8e8e8;
+    out property <color> line: dark ? #232323 : #eeeeee;
+    out property <color> inner: dark ? #2e2e2e : #dddddd;
+    out property <color> blue: #2686eb;
+    out property <color> cursor: #2f6fe4;
+    out property <color> info: dark ? #17273b : #e7f0fd;
+    out property <color> info-ink: dark ? #6ea8f7 : #2768b6;
+}
+
+component Label inherits Text {
+    color: Maktab.ink;
+    font-size: 12px;
+    vertical-alignment: center;
+    horizontal-alignment: Maktab.rtl ? right : left;
+    overflow: elide;
+}
+
+component DownloadIcon inherits Rectangle {
+    in property <color> ink;
+    width: 14px; height: 14px;
+    Path {
+        width: 100%; height: 100%; viewbox-width: 16; viewbox-height: 16;
+        stroke: root.ink; stroke-width: 1.2px;
+        commands: "M8 1V10 M4 6L8 10L12 6 M2 10V13Q2 14 3 14H13Q14 14 14 13V10";
+    }
+}
+
+component Tool inherits Rectangle {
+    in property <string> label;
+    in property <string> description: label;
+    in property <bool> active;
+    in property <bool> available: true;
+    in property <bool> ghost;
+    in property <bool> primary;
+    in property <bool> segment;
+    in property <bool> rail;
+    in property <bool> list-item;
+    in property <bool> file-icon;
+    in property <length> size: rail ? 18px : 12.5px;
+    in property <int> weight: primary || active ? 600 : 500;
+    callback clicked();
+    accessible-role: button;
+    accessible-label: description;
+    accessible-action-default => { if (root.available) { root.clicked(); } }
+    width: rail ? 34px : 30px;
+    height: rail ? 34px : segment ? 24px : 30px;
+    opacity: available ? 1 : 0.38;
+    border-radius: segment ? 4px : ghost || primary || list-item ? 6px : 8px;
+    border-width: ghost ? 1px : 0px;
+    border-color: Maktab.line;
+    background: rail ? (active || touch.has-hover ? #ffffff29 : transparent)
+        : primary ? (Maktab.dark ? #ffffff : #080808)
+        : segment && active ? Maktab.page : active ? Maktab.chip
+        : touch.has-hover ? Maktab.hover : ghost ? Maktab.subtle : transparent;
+    if root.rail && root.active: Rectangle {
+        x: Maktab.rtl ? parent.width + 4px : -7px;
+        y: 8px; width: 3px; height: 18px; background: Maktab.blue;
+    }
+    Label {
+        x: root.file-icon ? (Maktab.rtl ? 4px : 22px) : root.list-item ? 9px : 2px;
+        width: parent.width - (root.file-icon ? 26px : 2 * self.x); height: 100%;
+        text: root.label;
+        font-size: root.segment ? 11.5px : root.size;
+        font-weight: root.weight;
+        font-italic: root.label == "I";
+        horizontal-alignment: root.list-item ? (Maktab.rtl ? right : left) : center;
+        color: root.rail ? (root.active ? #ffffff : #ffffff9e)
+            : root.primary ? (Maktab.dark ? #080808 : #ffffff)
+            : root.segment || root.list-item ? (root.active ? Maktab.ink : Maktab.muted)
+            : root.active ? Maktab.blue : Maktab.icon;
+    }
+    if root.file-icon && root.primary: DownloadIcon {
+        x: Maktab.rtl ? parent.width - 24px : 10px; y: 8px; ink: Maktab.dark ? #080808 : #ffffff;
+    }
+    if root.file-icon && !root.primary: Path {
+        x: Maktab.rtl ? parent.width - 22px : 8px; y: 8px; width: 14px; height: 14px;
+        viewbox-width: 16; viewbox-height: 16; stroke: Maktab.icon; stroke-width: 1.2px;
+        commands: "M2 2H11L14 5V14H2Z M5 2V6H10V2 M5 14V9H11V14";
+    }
+    touch := TouchArea {
+        enabled: root.available;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component DialogButton inherits Tool {
+    forward-focus: scope;
+    out property <bool> has-focus: scope.has-focus;
+    border-width: scope.has-focus ? 2px : root.ghost ? 1px : 0px;
+    border-color: scope.has-focus ? Maktab.blue : Maktab.line;
+    scope := FocusScope {
+        focus-on-click: false;
+        key-pressed(ev) => {
+            if (ev.text == Key.Return || ev.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+}
+
+component Caption inherits Rectangle {
+    in property <string> ar;
+    in property <string> en;
+    height: 24px;
+    Label { text: root.ar; color: Maktab.caption; horizontal-alignment: right; font-size: 11px; font-weight: 600; width: 100%; height: 14px; y: 0px; }
+    Label { text: root.en; color: Maktab.caption; horizontal-alignment: left; font-size: 11px; font-weight: 600; width: 100%; height: 14px; y: 0px; }
+}
+
+component Swatches inherits Rectangle {
+    in property <int> selected;
+    callback pick(int);
+    height: 28px;
+    for shade[i] in [#00000000, #080808, #2686eb, #3f8f52, #e37435, #e7f0fd, #e8f4e8]: Rectangle {
+        x: Maktab.rtl ? root.width - 28px - i * 30px : i * 30px;
+        y: 0px; width: 28px; height: 28px;
+        border-radius: 14px; border-width: 2px;
+        border-color: root.selected == i ? Maktab.blue : transparent;
+        Rectangle {
+            x: 4px; y: 4px; width: 20px; height: 20px;
+            background: shade;
+            border-radius: 10px; border-width: 1.5px; border-color: Maktab.inner;
+            if i == 0: Label { text: "∅"; horizontal-alignment: center; color: Maktab.muted; }
+        }
+        TouchArea { mouse-cursor: pointer; clicked => { root.pick(i); } }
+    }
+}
+
+component Field inherits TextInput {
+    font-size: 12.5px;
+    color: Maktab.ink;
+    single-line: true;
+    vertical-alignment: center;
+    selection-background-color: Maktab.cursor;
+    selection-foreground-color: white;
+}
+
+export component JadawelEditor inherits Window {
+    title: (root.dirty || root.pending ? "● " : "") + root.workbook-title + " — Jadawel";
+    icon: @image-url("../../../assets/logo.png");
+    preferred-width: 1360px; preferred-height: 840px;
+    min-width: 860px; min-height: 540px;
+    background: Maktab.page;
+    forward-focus: grid-keys;
+
+    in-out property <bool> ui-rtl <=> Maktab.rtl;
+    in-out property <bool> dark-theme <=> Maktab.dark;
+    in-out property <bool> rail-open: true;
+    in-out property <bool> inspector-open: true;
+    in-out property <bool> inline-edit;
+    in-out property <string> draft;
+    in-out property <string> parameter;
+    in-out property <string> dialog;
+    in-out property <string> message;
+    in property <string> original;
+    in property <bool> dirty;
+    in property <bool> read-only;
+    in property <bool> frame-truncated;
+    in property <bool> recalc-incomplete;
+    in property <bool> unsupported-formulas;
+    in property <bool> history-limited;
+    in property <bool> no-visible-cells;
+    in-out property <bool> confirming-stale;
+    out property <string> omissions;
+    private property <bool> file-dialog: root.dialog == "save" || root.dialog == "export";
+    private property <bool> buttons-only: root.dialog == "discard" || root.dialog == "delete" || root.confirming-stale;
+    out property <string> recalc-warning: !root.recalc-incomplete ? ""
+        : root.unsupported-formulas ? (root.ui-rtl ? "صيغ غير مدعومة · قد تكون النتائج المحفوظة قديمة" : "Unsupported formulas · cached results may be stale")
+        : (root.ui-rtl ? "لم تكتمل إعادة الحساب · قد تكون بعض النتائج قديمة" : "Recalculation incomplete · some results may be stale");
+    in property <bool> can-undo;
+    in property <bool> can-redo;
+    in property <bool> sheet-rtl;
+    in property <bool> frozen;
+    in property <bool> merged;
+    in property <bool> bold;
+    in property <bool> italic;
+    in property <int> font-points;
+    in property <string> font-name;
+    in property <int> fill;
+    in property <int> ink;
+    in property <int> alignment;
+    in property <int> format-index;
+    in property <int> active-sheet;
+    in property <int> zoom: 100;
+    in property <[string]> sheets;
+    in property <string> sheet-name;
+    in property <string> workbook-title;
+    in property <string> address;
+    in property <string> count;
+    in property <string> display-value;
+    in property <string> save-path;
+    in property <string> export-path;
+    in property <image> grid-image;
+    in property <length> cell-x;
+    in property <length> cell-y;
+    in property <length> cell-width;
+    in property <length> cell-height;
+    out property <length> grid-width: stage.width;
+    out property <length> grid-height: stage.height;
+    out property <length> grid-x: main.x + stage.x;
+    out property <length> grid-y: stage.y;
+    private property <bool> pending: root.draft != root.original;
+    private property <bool> structure;
+    private property <bool> formats-open;
+    private property <bool> selecting;
+    private property <[string]> formats: root.ui-rtl
+        ? ["عام", "رقم", "ريال سعودي", "دولار أمريكي", "نسبة مئوية", "تاريخ هجري", "تاريخ ميلادي", "مخصص"]
+        : ["General", "Number", "Currency · SAR", "Currency · USD", "Percent", "Hijri date", "Gregorian date", "Custom"];
+    private property <string> warning: root.message != "" ? root.message
+        : root.no-visible-cells ? (root.ui-rtl ? "لا توجد خلايا ظاهرة في هذه الورقة." : "No visible cells on this sheet")
+        : root.read-only ? (root.ui-rtl ? "للقراءة فقط · تجاوز المصنف حدود التحميل" : "Read only · workbook truncated or over budget")
+        : root.recalc-incomplete ? root.recalc-warning
+        : root.history-limited ? (root.ui-rtl ? "التراجع غير متاح · حدّ السجل ١٦ ميبيبايت و١٢٨ خطوة" : "Undo unavailable · history limited to 16 MiB and 128 steps")
+        : root.frame-truncated ? (root.ui-rtl ? "عرض جزئي · كبّر الورقة" : "Incomplete grid · zoom in") : "";
+
+    callback xlsx-omissions(bool) -> string;
+    callback action(EditAction, int) -> bool;
+    callback navigate(int, int, bool) -> bool;
+    callback pick(float, float, bool) -> bool;
+    callback redraw(float, float);
+    callback printable(string) -> bool;
+    callback discard();
+
+    public function focus-grid() { grid-keys.focus(); }
+    public function focus-formula() { formula.focus(); }
+    public function toggle-rail() { root.rail-open = !root.rail-open; }
+    public function toggle-inspector() { root.inspector-open = !root.inspector-open; }
+    function run-action(a: EditAction, arg: int) {
+        root.formats-open = false;
+        if (root.action(a,arg)) { root.focus-grid(); }
+    }
+    function start-inline(value: string) {
+        if (!root.read-only) {
+            root.inline-edit = true;
+            root.draft = value;
+            entry.focus();
+            entry.select-all();
+            entry.clear-selection();
+        }
+    }
+    public function open-dialog(kind: string, value: string) {
+        if (kind == "discard" || root.action(EditAction.commit,0)) {
+            root.confirming-stale = false;
+            root.omissions = kind == "save" || kind == "export" ? root.xlsx-omissions(root.ui-rtl) : "";
+            root.dialog = kind;
+            root.parameter = value;
+            root.formats-open = false;
+            if (kind == "discard" || kind == "delete") {
+                cancel-button.focus();
+            } else {
+                parameter-field.focus();
+                parameter-field.select-all();
+            }
+        }
+    }
+    function cycle-dialog(backwards: bool) {
+        if (cancel-button.has-focus) {
+            if (backwards && !root.buttons-only) { parameter-field.focus(); }
+            else { confirm-button.focus(); }
+        } else if (confirm-button.has-focus) {
+            if (backwards || root.buttons-only) { cancel-button.focus(); }
+            else { parameter-field.focus(); }
+        } else if (backwards) { confirm-button.focus(); }
+        else { cancel-button.focus(); }
+    }
+    function dismiss() {
+        root.confirming-stale = false;
+        root.omissions = "";
+        root.dialog = "";
+        root.message = "";
+        root.focus-grid();
+    }
+    function confirm() {
+        if (root.file-dialog && root.recalc-incomplete && !root.confirming-stale) {
+            root.confirming-stale = true;
+            root.message = "";
+            cancel-button.focus();
+        } else if (root.dialog == "discard") { root.discard(); }
+        else if (root.action(root.dialog == "export" ? EditAction.export :
+                     root.dialog == "save" ? EditAction.save :
+                     root.dialog == "delete" ? EditAction.delete-sheet : EditAction.rename,0)) {
+            root.dismiss();
+        }
+    }
+    function move-cell(dr: int, dc: int, extend: bool) {
+        if (root.navigate(dr,dc,extend)) { root.focus-grid(); }
+    }
+    function choose-format() {
+        root.inspector-open = true;
+        root.formats-open = !root.formats-open;
+        inspector.content-y = 0px;
+    }
+    callback change-extension(string);
+    changed dark-theme => { root.redraw(0,0); }
+    changed grid-width => { root.redraw(0,0); }
+    changed grid-height => { root.redraw(0,0); }
+
+    keys := FocusScope {
+        width: 100%; height: 100%;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        capture-key-pressed(ev) => {
+            if (root.dialog != "") {
+                if (ev.text == Key.Escape) { root.dismiss(); return accept; }
+                if (ev.text == Key.Return && parameter-field.has-focus && !root.buttons-only) { root.confirm(); return accept; }
+                if (ev.text == Key.Tab || ev.text == Key.Backtab) {
+                    root.cycle-dialog(ev.modifiers.shift || ev.text == Key.Backtab);
+                    return accept;
+                }
+                return reject;
+            }
+            if (ev.modifiers.control || ev.modifiers.meta) {
+                if (ev.text == "s" || ev.text == "S") { root.open-dialog("save",root.save-path); return accept; }
+                if (ev.text == "b" || ev.text == "B") { root.run-action(EditAction.bold,0); return accept; }
+                if (ev.text == "i" || ev.text == "I") { root.run-action(EditAction.italic,0); return accept; }
+                if (ev.text == "z" || ev.text == "Z") {
+                    root.run-action(ev.modifiers.shift ? EditAction.redo : EditAction.undo,0); return accept;
+                }
+                if (ev.text == "y" || ev.text == "Y") { root.run-action(EditAction.redo,0); return accept; }
+                return reject;
+            }
+            if (ev.text == Key.Escape) { root.run-action(EditAction.cancel,0); return accept; }
+            if (ev.text == Key.Return) { root.move-cell(ev.modifiers.shift ? -1 : 1,0,false); return accept; }
+            if (ev.text == Key.Tab || ev.text == Key.Backtab) {
+                root.move-cell(0,ev.modifiers.shift || ev.text == Key.Backtab ? -1 : 1,false); return accept;
+            }
+            reject
+        }
+
+        Rectangle {
+            width: 48px; x: root.ui-rtl ? root.width - 48px : 0px; height: 100%; background: #000000;
+            Image { source: @image-url("../../../assets/logo.png"); width: 30px; height: 30px; x: 9px; y: 12px; }
+            Tool { x: 7px; y: 62px; rail: true; active: root.rail-open;
+                Path {
+                    x: 10px; y: 10px; width: 14px; height: 14px; viewbox-width: 16; viewbox-height: 16;
+                    stroke: parent.active ? #ffffff : #ffffff9e; stroke-width: 1.2px;
+                    commands: "M3 1.5H13Q15 1.5 15 3.5V12.5Q15 14.5 13 14.5H3Q1 14.5 1 12.5V3.5Q1 1.5 3 1.5Z M10 2V14";
+                }
+                description: root.ui-rtl ? "الأوراق" : "Sheets"; clicked => { root.toggle-rail(); } }
+            Tool { x: 7px; y: 104px; rail: true; active: !root.rail-open && !root.inspector-open;
+                Path {
+                    x: 10px; y: 10px; width: 14px; height: 14px; viewbox-width: 16; viewbox-height: 16;
+                    stroke: parent.active ? #ffffff : #ffffff9e; stroke-width: 1.2px;
+                    commands: "M3 1.5H13Q15 1.5 15 3.5V12.5Q15 14.5 13 14.5H3Q1 14.5 1 12.5V3.5Q1 1.5 3 1.5Z M6 2V14 M1 6H15";
+                }
+                description: root.ui-rtl ? "تركيز" : "Focus grid";
+                clicked => { root.rail-open = self.active; root.inspector-open = root.rail-open; root.focus-grid(); } }
+            Tool { x: 7px; y: 146px; rail: true; active: root.inspector-open;
+                for pos[i] in [4px,9px,5px]: Rectangle {
+                    x: 10px; y: 12px + 5px * i; width: 14px; height: 1px;
+                    background: root.inspector-open ? #ffffff : #ffffff9e;
+                    Rectangle { x: pos - 2px; y: -1.5px; width: 4px; height: 4px; border-radius: 2px; background: parent.background; }
+                }
+                description: root.ui-rtl ? "تنسيق" : "Inspector"; clicked => { root.toggle-inspector(); } }
+            Rectangle { x: 14px; y: parent.height - 60px; width: 20px; height: 1px; background: #ffffff24; }
+            Tool { x: 7px; y: parent.height - 48px; rail: true; DownloadIcon { ink: #ffffff9e; } description: root.ui-rtl ? "تصدير" : "Export";
+                clicked => { root.open-dialog("export",root.export-path); } }
+        }
+
+        main := Rectangle {
+            x: root.ui-rtl ? 0px : 48px; width: root.width - 48px; height: root.height;
+            Rectangle {
+                height: 46px; width: 100%; y: 0px;
+                Rectangle {
+                    x: root.ui-rtl ? parent.width - 120px : 16px; y: 8px; height: 30px; width: 104px;
+                    background: Maktab.subtle; border-width: 1px; border-color: Maktab.line; border-radius: 6px;
+                    Label { text: "مكتب  Maktab"; font-size: 13px; font-weight: 600; horizontal-alignment: center; width: 100%; height: 100%; }
+                }
+                Label { x: root.ui-rtl ? parent.width - 446px : 138px; y: 0px; width: 308px; height: 100%;
+                    text: root.workbook-title; font-size: 13.5px; font-weight: 600; }
+                Rectangle {
+                    x: root.ui-rtl ? parent.width - 552px : 464px; y: 10px; width: 88px; height: 26px;
+                    Rectangle { x: root.ui-rtl ? 82px : 0px; y: 10px; height: 6px; width: 6px; border-radius: 3px;
+                        background: root.dirty || root.pending ? #e37435 : #6cbf86; }
+                    Label { x: root.ui-rtl ? 0px : 12px; width: 76px; height: 100%; color: Maktab.muted; font-size: 11.5px;
+                        text: root.dirty || root.pending ? (root.ui-rtl ? "غير محفوظ" : "Unsaved") : (root.ui-rtl ? "محفوظ" : "Saved"); }
+                }
+                Tool { x: root.ui-rtl ? 124px : parent.width - 196px; y: 8px; width: 72px; ghost: true;
+                    file-icon: true; label: root.ui-rtl ? "حفظ" : "Save"; available: !root.read-only;
+                    clicked => { root.open-dialog("save",root.save-path); } }
+                Tool { x: root.ui-rtl ? 16px : parent.width - 116px; y: 8px; width: 100px; primary: true;
+                    file-icon: true; label: root.ui-rtl ? "تصدير" : "Export"; available: !root.read-only;
+                    clicked => { root.open-dialog("export",root.export-path); } }
+                Rectangle { y: 45px; height: 1px; width: 100%; background: Maktab.edge; }
+            }
+            tools := Rectangle {
+                y: 46px; height: 44px; width: 100%;
+                pure function start(offset: length, size: length) -> length {
+                    return root.ui-rtl ? self.width - 14px - offset - size : 14px + offset;
+                }
+                for offset in [72px, 210px, 290px, 404px, 570px]: Rectangle {
+                    x: tools.start(offset,1px); y: 12px; width: 1px; height: 20px; background: Maktab.inner;
+                }
+                Tool { x: tools.start(0px,30px); y: 7px; size: 17px; label: root.ui-rtl ? "↷" : "↶";
+                    description: root.ui-rtl ? "تراجع" : "Undo"; available: root.can-undo || root.pending || root.inline-edit;
+                    clicked => { root.run-action(EditAction.undo,0); } }
+                Tool { x: tools.start(34px,30px); y: 7px; size: 17px; label: root.ui-rtl ? "↶" : "↷";
+                    description: root.ui-rtl ? "إعادة" : "Redo"; available: root.can-redo;
+                    clicked => { root.run-action(EditAction.redo,0); } }
+                Tool { x: tools.start(81px,120px); y: 7px; width: 120px; ghost: true;
+                    label: root.formats[root.format-index] + "  ⌄"; clicked => { root.choose-format(); } }
+                Tool { x: tools.start(218px,30px); y: 7px; label: "B"; weight: 700; active: root.bold;
+                    clicked => { root.run-action(EditAction.bold,0); } }
+                Tool { x: tools.start(252px,30px); y: 7px; label: "I"; active: root.italic;
+                    clicked => { root.run-action(EditAction.italic,0); } }
+                for position[i] in [1,2,3]: Tool {
+                    x: tools.start(299px + 34px * i,30px); y: 7px; label: ""; active: root.alignment == position;
+                    description: root.ui-rtl ? ["يسار","وسط","يمين"][i] : ["Left","Center","Right"][i];
+                    clicked => { root.run-action(EditAction.align,position); }
+                    for len[j] in [14px,9px,14px,7px]: Rectangle {
+                        y: 10px + j * 3px; height: 1px; width: len;
+                        x: position == 1 ? 8px : position == 2 ? (30px - len) / 2 : 22px - len;
+                        background: root.alignment == position ? Maktab.blue : Maktab.icon;
+                    }
+                }
+                Tool { x: tools.start(414px,72px); y: 7px; width: 72px; label: root.ui-rtl ? "+ صف" : "+ Row";
+                    clicked => { root.run-action(EditAction.insert-row,0); } }
+                Tool { x: tools.start(490px,72px); y: 7px; width: 72px; label: root.ui-rtl ? "+ عمود" : "+ Column";
+                    clicked => { root.run-action(EditAction.insert-col,0); } }
+                Tool { x: tools.start(580px,90px); y: 7px; width: 90px; active: root.merged;
+                    label: root.merged ? (root.ui-rtl ? "فك الدمج" : "Unmerge") : (root.ui-rtl ? "دمج" : "Merge");
+                    clicked => { root.run-action(root.merged ? EditAction.unmerge : EditAction.merge,0); } }
+                Tool { x: tools.start(674px,74px); y: 7px; width: 74px; label: root.sheet-rtl ? "¶  RTL" : "¶  LTR"; active: root.sheet-rtl;
+                    clicked => { root.run-action(EditAction.direction,0); } }
+                Rectangle { y: 43px; height: 1px; width: 100%; background: Maktab.inner; }
+            }
+
+            Rectangle {
+                y: 90px; height: 36px; width: 100%;
+                Label { x: root.ui-rtl ? parent.width - 92px : 0px; width: 92px; height: 100%; horizontal-alignment: center;
+                    text: root.address; font-weight: 600; }
+                Rectangle { x: root.ui-rtl ? parent.width - 92px : 92px; y: 8px; height: 20px; width: 1px; background: Maktab.inner; }
+                Label { x: root.ui-rtl ? parent.width - 134px : 92px; width: 42px; height: 100%; horizontal-alignment: center;
+                    text: "ƒx"; font-size: 14px; font-italic: true; color: formula.has-focus ? Maktab.blue : Maktab.muted; }
+                Rectangle {
+                    x: root.ui-rtl ? 12px : 134px; width: parent.width - 146px; y: 2px; height: 32px; clip: true;
+                    formula := Field { text <=> root.draft; width: 100%; height: 100%; read-only: root.read-only;
+                        accessible-label: root.ui-rtl ? "شريط الصيغة" : "Formula bar"; }
+                }
+                Rectangle { y: 35px; height: 1px; width: 100%; background: formula.has-focus ? Maktab.cursor : Maktab.edge; }
+            }
+
+            rail := Rectangle {
+                x: root.ui-rtl ? parent.width - self.width : 0px; y: 126px; height: parent.height - 158px;
+                width: root.rail-open ? 224px : 0px; visible: root.rail-open; clip: true;
+                Rectangle { x: root.ui-rtl ? 0px : 223px; width: 1px; height: 100%; background: Maktab.edge; }
+                Rectangle { x: 12px; y: 12px; width: 200px; height: 28px; background: Maktab.chip; border-radius: 6px;
+                    Tool { x: root.ui-rtl ? 100px : 2px; y: 2px; width: 98px; segment: true; active: !root.structure;
+                        label: root.ui-rtl ? "الأوراق" : "Sheets"; clicked => { root.structure = false; } }
+                    Tool { x: root.ui-rtl ? 2px : 100px; y: 2px; width: 98px; segment: true; active: root.structure;
+                        label: root.ui-rtl ? "البنية" : "Structure"; clicked => { root.structure = true; } }
+                }
+                Rectangle { y: 50px; width: 100%; height: 1px; background: Maktab.line; }
+                if !root.structure: Flickable {
+                    x: 10px; y: 61px; width: 204px; height: parent.height - 151px;
+                    content-width: self.width; content-height: max(self.height, root.sheets.length * 36px);
+                    for sheet[i] in root.sheets: Tool {
+                        x: 0px; y: i * 36px; width: 204px; height: 34px; size: 12px;
+                        label: sheet; list-item: true; active: i == root.active-sheet;
+                        clicked => { root.run-action(EditAction.select-sheet,i); }
+                    }
+                }
+                if !root.structure: Rectangle {
+                    y: parent.height - 90px; width: 100%; height: 90px;
+                    Rectangle { height: 1px; width: 100%; y: 0px; background: Maktab.line; }
+                    Tool { x: 10px; y: 10px; width: 204px; ghost: true; label: root.ui-rtl ? "+  إضافة ورقة" : "+  Add sheet";
+                        clicked => { root.run-action(EditAction.add-sheet,0); } }
+                    Tool { x: root.ui-rtl ? 114px : 10px; y: 46px; width: 100px; label: root.ui-rtl ? "إعادة التسمية" : "Rename";
+                        clicked => { root.open-dialog("rename",root.sheet-name); } }
+                    Tool { x: root.ui-rtl ? 10px : 114px; y: 46px; width: 100px; label: root.ui-rtl ? "حذف" : "Delete";
+                        available: root.sheets.length > 1; clicked => { root.open-dialog("delete",root.sheet-name); } }
+                }
+                if root.structure: Flickable {
+                    x: 10px; y: 61px; width: 204px; height: parent.height - 71px;
+                    content-width: self.width; content-height: max(self.height, 270px);
+                    for op[i] in [EditAction.insert-row,EditAction.delete-row,EditAction.insert-col,EditAction.delete-col,EditAction.merge,EditAction.unmerge,EditAction.clear]: Tool {
+                        x: 0px; y: i * 38px; width: 204px; list-item: true; size: 12px;
+                        label: root.ui-rtl ? ["إدراج صف","حذف صف","إدراج عمود","حذف عمود","دمج الخلايا","فك الدمج","مسح المحتوى"][i]
+                            : ["Insert row","Delete row","Insert column","Delete column","Merge cells","Unmerge","Clear contents"][i];
+                        clicked => { root.run-action(op,0); }
+                    }
+                }
+            }
+
+            panel := Rectangle {
+                x: root.ui-rtl ? 0px : parent.width - self.width; y: 126px;
+                width: root.inspector-open ? 244px : 0px; height: parent.height - 158px;
+                visible: root.inspector-open; clip: true;
+                Rectangle { x: root.ui-rtl ? 243px : 0px; width: 1px; height: 100%; background: Maktab.edge; }
+                inspector := Flickable {
+                    width: 100%; height: 100%; content-width: self.width;
+                    content-height: max(self.height,sections.height);
+                    sections := VerticalLayout {
+                        x: 0px; y: 0px; width: 244px; height: 530px + (root.formats-open ? 210px : 0px);
+                        VerticalLayout {
+                            padding: 14px;
+                            Caption { ar: "تنسيق الرقم"; en: "Number format"; }
+                            Tool { width: 216px; ghost: true; label: root.formats[root.format-index] + "   ⌄";
+                                clicked => { root.choose-format(); } }
+                            if root.formats-open: VerticalLayout {
+                                for code[i] in 7: Tool { width: 216px; list-item: true; active: i == root.format-index;
+                                    label: root.formats[i]; clicked => { root.run-action(EditAction.format,i); } }
+                            }
+                        }
+                        Rectangle { height: 1px; background: Maktab.line; }
+                        VerticalLayout {
+                            padding: 14px;
+                            Caption { ar: "الخط والنمط"; en: "Font & style"; }
+                            Rectangle {
+                                height: 30px; background: Maktab.subtle; border-radius: 6px; border-width: 1px; border-color: Maktab.line;
+                                Label { x: 10px; width: parent.width - 20px; height: 100%; text: root.font-name; }
+                            }
+                            Rectangle { height: 8px; }
+                            HorizontalLayout {
+                                spacing: 4px;
+                                Tool { label: "−"; ghost: true; clicked => { root.run-action(EditAction.font-size,root.font-points - 1); } }
+                                Label { text: root.font-points + " pt"; horizontal-alignment: center; }
+                                Tool { label: "+"; ghost: true; clicked => { root.run-action(EditAction.font-size,root.font-points + 1); } }
+                                Tool { label: "B"; width: 40px; weight: 700; ghost: true; active: root.bold; clicked => { root.run-action(EditAction.bold,0); } }
+                                Tool { label: "I"; width: 40px; ghost: true; active: root.italic; clicked => { root.run-action(EditAction.italic,0); } }
+                            }
+                        }
+                        Rectangle { height: 1px; background: Maktab.line; }
+                        VerticalLayout {
+                            padding: 14px;
+                            Caption { ar: "المحاذاة"; en: "Alignment"; }
+                            Rectangle {
+                                height: 28px; background: Maktab.subtle; border-radius: 6px; border-width: 1px; border-color: Maktab.line;
+                                for pos[i] in 4: Tool { x: 2px + i * 53px; y: 2px; width: 53px; segment: true; active: root.alignment == i;
+                                    label: root.ui-rtl ? ["تلقائي","يسار","وسط","يمين"][i] : ["Auto","Left","Center","Right"][i];
+                                    clicked => { root.run-action(EditAction.align,i); } }
+                            }
+                        }
+                        Rectangle { height: 1px; background: Maktab.line; }
+                        VerticalLayout {
+                            padding: 14px;
+                            Caption { ar: "التعبئة"; en: "Fill"; }
+                            Swatches { selected: root.fill; pick(i) => { root.run-action(EditAction.fill,i); } }
+                            Rectangle { height: 12px; }
+                            Caption { ar: "لون النص"; en: "Ink"; }
+                            Swatches { selected: root.ink; pick(i) => { root.run-action(EditAction.ink,i); } }
+                        }
+                        Rectangle { height: 1px; background: Maktab.line; }
+                        VerticalLayout {
+                            padding: 14px;
+                            Caption { ar: "الورقة"; en: "Sheet"; }
+                            Rectangle { height: 28px; background: Maktab.subtle; border-radius: 6px; border-width: 1px; border-color: Maktab.line;
+                                Tool { x: 2px; y: 2px; width: 106px; label: "LTR"; segment: true; active: !root.sheet-rtl;
+                                    clicked => { if (root.sheet-rtl) { root.run-action(EditAction.direction,0); } } }
+                                Tool { x: 108px; y: 2px; width: 106px; label: "RTL"; segment: true; active: root.sheet-rtl;
+                                    clicked => { if (!root.sheet-rtl) { root.run-action(EditAction.direction,0); } } }
+                            }
+                            Rectangle { height: 8px; }
+                            Tool { width: 216px; ghost: true; active: root.frozen;
+                                label: root.frozen ? (root.ui-rtl ? "إلغاء تجميد الأجزاء" : "Unfreeze panes") : (root.ui-rtl ? "تجميد الأجزاء" : "Freeze panes");
+                                clicked => { root.run-action(EditAction.freeze,0); } }
+                        }
+                        Rectangle { height: 1px; background: Maktab.line; }
+                    }
+                }
+            }
+            stage := Rectangle {
+                x: root.ui-rtl ? panel.width : rail.width;
+                y: 126px; width: parent.width - panel.width - rail.width; height: parent.height - 158px;
+                background: Maktab.stage; clip: true;
+                Image { source: root.grid-image; width: 100%; height: 100%; image-fit: ImageFit.fill; }
+                grid-keys := FocusScope {
+                    width: 100%; height: 100%;
+                    key-pressed(ev) => {
+                        if (root.dialog != "" || ev.modifiers.control || ev.modifiers.meta || ev.modifiers.alt) { return reject; }
+                        if (ev.text == Key.LeftArrow || ev.text == Key.RightArrow) {
+                            root.move-cell(0, (ev.text == Key.LeftArrow) == root.sheet-rtl ? 1 : -1,ev.modifiers.shift);
+                            return accept;
+                        }
+                        if (ev.text == Key.UpArrow || ev.text == Key.DownArrow) {
+                            root.move-cell(ev.text == Key.UpArrow ? -1 : 1,0,ev.modifiers.shift);
+                            return accept;
+                        }
+                        if (ev.text == Key.Delete || ev.text == Key.Backspace) {
+                            root.run-action(EditAction.clear,0); return accept;
+                        }
+                        if (ev.text == Key.F2) { root.start-inline(root.draft); return accept; }
+                        if (root.printable(ev.text)) { root.start-inline(ev.text); return accept; }
+                        reject
+                    }
+                }
+                TouchArea {
+                    pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                            root.formats-open = false;
+                            root.selecting = root.pick(self.mouse-x / 1px,self.mouse-y / 1px,ev.modifiers.shift);
+                            if (root.selecting) { root.focus-grid(); }
+                        } else if (ev.kind == PointerEventKind.up) { root.selecting = false; }
+                    }
+                    moved => {
+                        if (self.pressed && root.selecting) { root.pick(self.mouse-x / 1px,self.mouse-y / 1px,true); }
+                    }
+                    double-clicked => { root.start-inline(root.draft); }
+                    scroll-event(ev) => {
+                        if (ev.modifiers.control || ev.modifiers.meta) {
+                            root.run-action(EditAction.zoom,root.zoom + (ev.delta-y > 0px ? 10 : -10));
+                        } else if (!root.inline-edit) {
+                            root.redraw((root.sheet-rtl ? -1 : 1) * (ev.modifiers.shift ? ev.delta-y : ev.delta-x) / 1px,
+                                ev.modifiers.shift ? 0 : ev.delta-y / 1px);
+                        }
+                        accept
+                    }
+                }
+                Rectangle {
+                    visible: root.inline-edit;
+                    x: root.cell-x; y: root.cell-y; width: root.cell-width; height: root.cell-height;
+                    border-color: Maktab.cursor; border-width: 2px; background: Maktab.page; clip: true;
+                    entry := Field {
+                        x: 4px; y: 2px; width: parent.width - 8px; height: parent.height - 4px;
+                        text <=> root.draft; accessible-label: root.address;
+                    }
+                }
+                if root.warning != "" && root.dialog == "": Rectangle {
+                    x: 12px; y: parent.height - 46px; width: parent.width - 24px; height: 36px;
+                    background: Maktab.info; border-radius: 6px;
+                    Label { x: 12px; height: 100%; width: parent.width - 52px; text: root.warning; color: Maktab.info-ink; }
+                    if root.message != "": Tool { label: "×"; x: parent.width - 34px; y: 3px; clicked => { root.message = ""; } }
+                }
+            }
+
+            Rectangle {
+                x: 0px; y: parent.height - 32px; width: 100%; height: 32px;
+                Rectangle { y: 0px; height: 1px; width: 100%; background: Maktab.edge; }
+                Label { x: root.ui-rtl ? parent.width - 190px : 14px; width: 176px; height: 100%; color: Maktab.muted; font-size: 11.5px;
+                    text: root.address + (root.ui-rtl ? "   ·   عدد الخلايا  " : "   ·   Cells  ") + root.count; }
+                Tool { x: root.ui-rtl ? parent.width - 298px : 196px; width: 100px; y: 1px; size: 11.5px; label: root.ui-rtl ? "العربية · RTL" : "English · LTR";
+                    clicked => { root.ui-rtl = !root.ui-rtl; } }
+                Label { x: 304px; width: parent.width - 608px; height: 100%; horizontal-alignment: center;
+                    text: root.display-value; color: Maktab.muted; font-size: 11.5px; }
+                HorizontalLayout {
+                    x: root.ui-rtl ? 14px : parent.width - 204px; y: 1px; width: 190px; height: 30px; spacing: 2px;
+                    Tool { width: 74px; size: 11.5px;
+                        label: root.dark-theme ? (root.ui-rtl ? "فاتح  ☼" : "☼  Light") : (root.ui-rtl ? "داكن  ☾" : "☾  Dark");
+                        clicked => { root.dark-theme = !root.dark-theme; } }
+                    Tool { label: "−"; available: root.zoom > 50; clicked => { root.run-action(EditAction.zoom,root.zoom - 10); } }
+                    Tool { width: 48px; label: root.zoom + "%"; size: 11.5px; clicked => { root.run-action(EditAction.zoom,100); } }
+                    Tool { label: "+"; available: root.zoom < 200; clicked => { root.run-action(EditAction.zoom,root.zoom + 10); } }
+                }
+            }
+        }
+
+        Rectangle {
+            visible: root.dialog != ""; width: 100%; height: 100%; background: #00000055;
+            TouchArea { scroll-event(ev) => { accept } }
+            Rectangle {
+                property <length> loss-height: root.omissions != "" ? 46px : 0px;
+                property <length> stale-height: root.file-dialog && root.recalc-incomplete ? 46px : 0px;
+                width: 480px; height: 218px + self.loss-height + self.stale-height; x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
+                background: Maktab.page; border-color: Maktab.edge; border-width: 1px; border-radius: 12px;
+                Label { x: 20px; y: 16px; width: 440px; height: 24px; font-weight: 600; font-size: 13.5px;
+                    text: root.dialog == "save" ? (root.ui-rtl ? "حفظ نسخة جديدة  ·  XLSX" : "Save a new copy  ·  XLSX")
+                        : root.dialog == "export" ? (root.ui-rtl ? "تصدير المصنف أو الورقة النشطة" : "Export workbook or active sheet")
+                        : root.dialog == "rename" ? (root.ui-rtl ? "تسمية الورقة" : "Rename sheet")
+                        : root.dialog == "delete" ? (root.ui-rtl ? "حذف الورقة؟" : "Delete sheet?")
+                        : (root.ui-rtl ? "تجاهل التغييرات غير المحفوظة؟" : "Discard unsaved changes?"); }
+                Rectangle {
+                    x: 20px; y: 50px; width: 440px; height: 30px;
+                    visible: root.dialog != "delete" && root.dialog != "discard";
+                    border-radius: 6px; background: Maktab.subtle; border-width: 1px; border-color: Maktab.inner; clip: true;
+                    parameter-field := Field { x: 8px; width: 424px; height: 100%; text <=> root.parameter; read-only: root.confirming-stale; }
+                }
+                if root.dialog == "delete": Label { x: 20px; y: 50px; width: 440px; height: 30px; text: root.sheet-name; }
+                if root.dialog == "export": HorizontalLayout {
+                    x: 20px; y: 86px; width: 440px; height: 30px; spacing: 4px;
+                    for ext in ["xlsx","csv","tsv"]: Tool { width: 144px; ghost: true; available: !root.confirming-stale;
+                        label: ext == "xlsx" ? "XLSX" : ext == "csv" ? "CSV" : "TSV";
+                        clicked => { root.change-extension(ext); } }
+                }
+                Label { x: 20px; y: 118px; width: 440px; height: 46px; wrap: word-wrap; color: Maktab.info-ink;
+                    text: root.message != "" ? root.message : root.confirming-stale
+                        ? (root.ui-rtl ? "هل تريد المتابعة باستخدام نتائج قديمة محتملة؟" : "Continue with potentially stale formula results?")
+                        : root.file-dialog
+                        ? (root.ui-rtl ? "أدخل مسار ملف جديد. لن يُستبدل أي ملف موجود." : "Enter a new file path. Existing files are never replaced.") : ""; }
+                Label { x: 20px; y: 164px; width: 440px; height: parent.loss-height; visible: self.height > 0px;
+                    wrap: word-wrap; color: Maktab.info-ink; text: root.omissions; }
+                Label { x: 20px; y: 164px + parent.loss-height; width: 440px; height: parent.stale-height; visible: self.height > 0px;
+                    wrap: word-wrap; color: Maktab.info-ink; text: root.recalc-warning; }
+                cancel-button := DialogButton { x: root.ui-rtl ? 180px : 188px; y: parent.height - 50px; width: 112px; ghost: true; label: root.ui-rtl ? "إلغاء" : "Cancel";
+                    clicked => { root.dismiss(); } }
+                confirm-button := DialogButton { x: root.ui-rtl ? 20px : 308px; y: parent.height - 50px; width: 152px; primary: true;
+                    label: root.confirming-stale ? (root.ui-rtl ? "استخدام النتائج المحفوظة" : "Use cached results")
+                        : root.dialog == "discard" ? (root.ui-rtl ? "تجاهل" : "Discard")
+                        : root.dialog == "delete" ? (root.ui-rtl ? "حذف" : "Delete")
+                        : root.dialog == "export" ? (root.ui-rtl ? "تصدير" : "Export")
+                        : root.dialog == "save" ? (root.ui-rtl ? "حفظ" : "Save") : (root.ui-rtl ? "تطبيق" : "Apply");
+                    clicked => { root.confirm(); } }
+            }
+        }
+    }
+}

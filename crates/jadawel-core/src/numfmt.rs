@@ -84,7 +84,11 @@ pub fn format_general_number(v: f64) -> String {
 }
 
 /// Formats a `CellValue` according to an optional Excel format code string.
-pub fn format_value(value: &CellValue, format_code: Option<&str>, date_1904: bool) -> FormattedCell {
+pub fn format_value(
+    value: &CellValue,
+    format_code: Option<&str>,
+    date_1904: bool,
+) -> FormattedCell {
     let code = format_code.unwrap_or("General").trim();
     match value {
         CellValue::Empty => FormattedCell {
@@ -271,7 +275,13 @@ struct LocaleHints {
 /// Extracts `[Red]`, `[>=1000]`, `[$-...]`, `[$ر.س-401]`, `[~hijri]`, etc.
 fn extract_brackets(
     section: &str,
-) -> (String, Option<Color>, LocaleHints, bool, Option<SectionCond>) {
+) -> (
+    String,
+    Option<Color>,
+    LocaleHints,
+    bool,
+    Option<SectionCond>,
+) {
     let mut out = String::with_capacity(section.len());
     let mut color = None;
     let mut hints = LocaleHints::default();
@@ -448,8 +458,7 @@ fn format_number(value: f64, code: &str, date_1904: bool) -> FormattedCell {
         (0, false)
     };
 
-    let (clean, color, mut hints, is_elapsed_hour, _) =
-        extract_brackets(sections[chosen_idx]);
+    let (clean, color, mut hints, is_elapsed_hour, _) = extract_brackets(sections[chosen_idx]);
 
     // Excel's `B2` prefix selects the Kuwaiti / Islamic tabular Hijri calendar.
     let clean_trimmed = clean.trim();
@@ -471,7 +480,11 @@ fn format_number(value: f64, code: &str, date_1904: bool) -> FormattedCell {
     };
 
     if effective_fmt.eq_ignore_ascii_case("General") || effective_fmt.is_empty() {
-        let mut t = format_general_number(if auto_negative_sign { value } else { value.abs() });
+        let mut t = format_general_number(if auto_negative_sign {
+            value
+        } else {
+            value.abs()
+        });
         if hints.arabic_digits {
             t = hijri::to_arabic_indic_digits(&t);
         }
@@ -656,7 +669,11 @@ fn format_date_time(
         let rest_lower = rest.to_ascii_lowercase();
         if rest_lower.starts_with("am/pm") {
             let suffix = if hints.arabic_lang {
-                if hours_24 < 12 { "ص" } else { "م" }
+                if hours_24 < 12 {
+                    "ص"
+                } else {
+                    "م"
+                }
             } else if hours_24 < 12 {
                 "AM"
             } else {
@@ -685,7 +702,7 @@ fn format_date_time(
                 while k < chars.len() && chars[k] == ':' {
                     k += 1;
                 }
-                k < chars.len() && chars[k].to_ascii_lowercase() == 's'
+                k < chars.len() && chars[k].eq_ignore_ascii_case(&'s')
             };
 
             match lower {
@@ -904,11 +921,7 @@ fn format_numeric_pattern(raw_val: f64, pattern: &str, prepend_minus: bool) -> S
     let trailing_commas = core.chars().rev().take_while(|&c| c == ',').count();
     let core_clean = &core[..core.len() - trailing_commas];
 
-    let scaled = if is_percent {
-        raw_val * 100.0
-    } else {
-        raw_val
-    };
+    let scaled = if is_percent { raw_val * 100.0 } else { raw_val };
     let mag = if trailing_commas > 0 {
         scaled.abs() / 1000f64.powi(trailing_commas as i32)
     } else {
@@ -986,7 +999,9 @@ fn format_numeric_pattern(raw_val: f64, pattern: &str, prepend_minus: bool) -> S
 /// Splits `{:e}` output into its significant digits (no decimal point) and exponent.
 fn scientific_parts(mag: f64, significant: usize) -> (String, i32) {
     let formatted = format!("{mag:.prec$e}", prec = significant.saturating_sub(1));
-    let (mantissa, exp) = formatted.split_once('e').unwrap_or((formatted.as_str(), "0"));
+    let (mantissa, exp) = formatted
+        .split_once('e')
+        .unwrap_or((formatted.as_str(), "0"));
     (
         mantissa.chars().filter(char::is_ascii_digit).collect(),
         exp.parse::<i32>().unwrap_or(0),
@@ -1038,7 +1053,11 @@ fn format_scientific(
     } else {
         ""
     };
-    let exp_digits = format!("{:0width$}", shown_exp.unsigned_abs(), width = exp_min_digits);
+    let exp_digits = format!(
+        "{:0width$}",
+        shown_exp.unsigned_abs(),
+        width = exp_min_digits
+    );
     if frac_str.is_empty() {
         format!("{int_str}E{exp_sign}{exp_digits}")
     } else {
@@ -1080,13 +1099,22 @@ fn format_fraction_pattern(mag: f64, pattern: &str, prepend_minus: bool) -> Opti
         if !den_pat.chars().all(|c| c.is_ascii_digit()) {
             return None;
         }
-        Some(den_pat.parse::<u64>().ok().filter(|d| (1..=99_999).contains(d))?)
+        Some(
+            den_pat
+                .parse::<u64>()
+                .ok()
+                .filter(|d| (1..=99_999).contains(d))?,
+        )
     } else {
         None
     };
 
     // Left of the slash: an optional integer part, a gap, then the numerator.
-    let num_len = left.chars().rev().take_while(|c| is_digit_placeholder(*c)).count();
+    let num_len = left
+        .chars()
+        .rev()
+        .take_while(|c| is_digit_placeholder(*c))
+        .count();
     if num_len == 0 {
         return None;
     }
@@ -1151,7 +1179,7 @@ fn insert_thousands_sep(digits: &str, sep: char) -> String {
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     let len = digits.len();
     for (idx, ch) in digits.chars().enumerate() {
-        if idx > 0 && (len - idx) % 3 == 0 {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
             out.push(sep);
         }
         out.push(ch);

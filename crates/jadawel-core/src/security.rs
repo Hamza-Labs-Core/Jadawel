@@ -49,12 +49,12 @@ pub struct SecurityLimits {
 impl Default for SecurityLimits {
     fn default() -> Self {
         Self {
-            max_input_bytes: 64 * 1024 * 1024,            // 64 MiB
+            max_input_bytes: 64 * 1024 * 1024, // 64 MiB
             max_zip_entries: 4_096,
             max_entry_uncompressed_bytes: 32 * 1024 * 1024, // 32 MiB
             max_total_uncompressed_bytes: 128 * 1024 * 1024, // 128 MiB
             max_compression_ratio: 100.0,
-            min_bytes_for_ratio_check: 64 * 1024,         // 64 KiB
+            min_bytes_for_ratio_check: 64 * 1024, // 64 KiB
             max_xml_depth: 128,
             max_xml_nodes: 2_000_000,
             max_materialized_cells: 500_000,
@@ -115,7 +115,9 @@ pub fn sanitize_zip_path(raw: &str) -> Result<String> {
 pub fn resolve_ooxml_target(base_dir: &str, target: &str) -> Result<String> {
     let target = target.replace('\\', "/");
     if target.contains('\0') {
-        return Err(JadawelError::SecurityLimit("NUL byte in relation target".into()));
+        return Err(JadawelError::SecurityLimit(
+            "NUL byte in relation target".into(),
+        ));
     }
     let mut stack: Vec<&str> = Vec::new();
     if let Some(stripped) = target.strip_prefix('/') {
@@ -178,8 +180,8 @@ impl SafeZip {
         }
 
         let cursor = Cursor::new(bytes.to_vec());
-        let mut archive = ZipArchive::new(cursor)
-            .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
+        let mut archive =
+            ZipArchive::new(cursor).map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
 
         let count = archive.len();
         if count > limits.max_zip_entries {
@@ -328,11 +330,10 @@ impl SafeZip {
         let Some(bytes) = self.read_bytes(path)? else {
             return Ok(None);
         };
-        let text = String::from_utf8(bytes)
-            .map_err(|e| JadawelError::MalformedXml {
-                part: path.to_string(),
-                message: format!("invalid UTF-8: {e}"),
-            })?;
+        let text = String::from_utf8(bytes).map_err(|e| JadawelError::MalformedXml {
+            part: path.to_string(),
+            message: format!("invalid UTF-8: {e}"),
+        })?;
         Ok(Some(text))
     }
 }

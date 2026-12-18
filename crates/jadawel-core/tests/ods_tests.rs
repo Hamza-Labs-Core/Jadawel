@@ -10,7 +10,8 @@ fn build_ods(content_xml: &str, settings_xml: Option<&str>) -> Vec<u8> {
     let mut cursor = std::io::Cursor::new(Vec::new());
     {
         let mut zw = ZipWriter::new(&mut cursor);
-        let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let opts =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
         zw.start_file("mimetype", opts).unwrap();
         zw.write_all(b"application/vnd.oasis.opendocument.spreadsheet")
             .unwrap();

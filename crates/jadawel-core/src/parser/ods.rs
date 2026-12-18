@@ -161,8 +161,12 @@ pub fn parse_ods_from_zip(
                         .and_then(|s| style_map.get(s).copied());
 
                     if width_px.is_some() || hidden || default_style_id.is_some() {
-                        let capped = repeat.min(MAX_EXCEL_COLS.saturating_sub(col_cursor)).min(1024);
-                        if capped < repeat && col_cursor.saturating_add(repeat) <= limits.max_col_index {
+                        let capped = repeat
+                            .min(MAX_EXCEL_COLS.saturating_sub(col_cursor))
+                            .min(1024);
+                        if capped < repeat
+                            && col_cursor.saturating_add(repeat) <= limits.max_col_index
+                        {
                             sheet.truncated = true;
                         }
                         for offset in 0..capped {
@@ -753,14 +757,7 @@ fn parse_ods_cell_value(
                 CellValue::Text(Arc::from(display_text))
             }
         }
-        "" => {
-            if display_text.is_empty() {
-                CellValue::Empty
-            } else {
-                account_bytes(total_bytes, display_text.len(), limits)?;
-                CellValue::Text(Arc::from(display_text))
-            }
-        }
+        "" if display_text.is_empty() => CellValue::Empty,
         _ => {
             account_bytes(total_bytes, display_text.len(), limits)?;
             CellValue::Text(Arc::from(display_text))
@@ -940,8 +937,8 @@ fn collect_ods_styles(
                 let mut fill = FillStyle::default();
                 let mut borders = Borders::default();
                 let mut alignment = Alignment::default();
-                let num_fmt_code = attr_local(node, "data-style-name")
-                    .and_then(|ds| data_styles.get(ds).cloned());
+                let num_fmt_code =
+                    attr_local(node, "data-style-name").and_then(|ds| data_styles.get(ds).cloned());
 
                 for ch in node.children().filter(|n| n.is_element()) {
                     match ch.tag_name().name() {

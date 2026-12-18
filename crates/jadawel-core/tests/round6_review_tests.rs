@@ -48,7 +48,11 @@ fn item01_full_row_bands_are_not_visited_again_and_again() {
 
     let layout = GridLayout::for_sheet(&sheet);
     assert_eq!(MERGE_MAX_SIZE_CLASSES, 64);
-    assert_eq!(layout.merge_index_entries(), 64, "the 64 classes went to the tile index");
+    assert_eq!(
+        layout.merge_index_entries(),
+        64,
+        "the 64 classes went to the tile index"
+    );
     // The premise: the bands fill up without reaching the cap on entries, so that cap
     // does not end the work.
     assert_eq!(layout.merge_band_entries(), MERGE_MAX_PER_BAND * BANDS);
@@ -62,8 +66,14 @@ fn item01_full_row_bands_are_not_visited_again_and_again() {
         layout.merge_band_visits()
     );
     assert!(layout.merge_band_visits() >= layout.merge_band_entries());
-    assert!((TALL as usize) * BANDS > 300 * MERGE_MAX_BAND_WORK, "without it: 49 million");
-    assert!(layout.merges_truncated(), "the ranges left out are reported");
+    assert!(
+        (TALL as usize) * BANDS > 300 * MERGE_MAX_BAND_WORK,
+        "without it: 49 million"
+    );
+    assert!(
+        layout.merges_truncated(),
+        "the ranges left out are reported"
+    );
 
     // What was filed is still found, below the 64 smaller ranges and in the last band.
     for row in [70_000, last_row] {

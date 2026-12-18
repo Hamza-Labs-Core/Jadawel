@@ -10,7 +10,8 @@ fn build_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut cursor = std::io::Cursor::new(Vec::new());
     {
         let mut zw = ZipWriter::new(&mut cursor);
-        let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let opts =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
         for (name, data) in entries {
             zw.start_file(*name, opts).unwrap();
             zw.write_all(data).unwrap();
@@ -187,9 +188,15 @@ fn xlsx_arabic_rtl_rich_text_styles_merged_freeze_hyperlinks_charts_and_recalc()
         ("xl/sharedStrings.xml", shared_strings.as_bytes()),
         ("xl/styles.xml", styles_xml.as_bytes()),
         ("xl/worksheets/sheet1.xml", sheet1_xml.as_bytes()),
-        ("xl/worksheets/_rels/sheet1.xml.rels", sheet1_rels.as_bytes()),
+        (
+            "xl/worksheets/_rels/sheet1.xml.rels",
+            sheet1_rels.as_bytes(),
+        ),
         ("xl/drawings/drawing1.xml", drawing_xml.as_bytes()),
-        ("xl/drawings/_rels/drawing1.xml.rels", drawing_rels.as_bytes()),
+        (
+            "xl/drawings/_rels/drawing1.xml.rels",
+            drawing_rels.as_bytes(),
+        ),
         ("xl/charts/chart1.xml", chart_xml.as_bytes()),
         // Active macro / OLE / ActiveX parts MUST be ignored without failing!
         ("xl/vbaProject.bin", b"FAKE_VBA_MACRO_BYTES"),
@@ -243,10 +250,7 @@ fn xlsx_arabic_rtl_rich_text_styles_merged_freeze_hyperlinks_charts_and_recalc()
     assert_eq!(sheet.images[0].name, "CompanyLogo");
     assert_eq!(sheet.charts.len(), 1);
     assert_eq!(sheet.charts[0].kind, ChartKind::Column);
-    assert_eq!(
-        sheet.charts[0].title.as_deref(),
-        Some("إيرادات الربع الأول")
-    );
+    assert_eq!(sheet.charts[0].title.as_deref(), Some("إيرادات الربع الأول"));
     assert_eq!(sheet.charts[0].series.len(), 1);
     assert_eq!(sheet.charts[0].series[0].cached_values, vec![1250.5, 749.5]);
 

@@ -12,8 +12,8 @@ use tracing::trace;
 
 use crate::model::{
     col_index_to_name, visible_size_px, BorderEdge, BorderLineStyle, CellValue, ChartModel, Color,
-    HorizontalAlign, MergedRange, RichTextRun, Sheet, VerticalAlign, Workbook,
-    MAX_CELL_TEXT_CHARS, MIN_CELL_SIZE_PX,
+    HorizontalAlign, MergedRange, RichTextRun, Sheet, VerticalAlign, Workbook, MAX_CELL_TEXT_CHARS,
+    MIN_CELL_SIZE_PX,
 };
 use crate::text::{is_rtl_text, is_strong_rtl_char, TextMeasurer, TextStyleSpec};
 
@@ -608,8 +608,20 @@ impl GridLayout {
     /// Builds a virtualized layout index for `sheet` in `O(custom_rows + custom_cols)` time.
     #[tracing::instrument(skip(sheet), fields(sheet = %sheet.name, custom_rows = sheet.rows.len(), custom_cols = sheet.columns.len()))]
     pub fn for_sheet(sheet: &Sheet) -> Self {
-        let extent_rows = sheet.extent_rows();
-        let extent_cols = sheet.extent_cols();
+        Self::with_extent(sheet, sheet.extent_rows(), sheet.extent_cols())
+    }
+
+    /// An editable sheet also exposes empty cells beyond its used range.
+    /// Sparse axes keep the cost independent of these bounds.
+    pub fn for_editor(sheet: &Sheet) -> Self {
+        Self::with_extent(
+            sheet,
+            crate::model::MAX_EXCEL_ROWS,
+            crate::model::MAX_EXCEL_COLS,
+        )
+    }
+
+    fn with_extent(sheet: &Sheet, extent_rows: u32, extent_cols: u32) -> Self {
         // Sizes go through `visible_size_px`, exactly like `Sheet::row_height_px` and
         // `Sheet::col_width_px`, so offsets and per-cell sizes can never disagree.
         let rows = SparseAxis::build(
@@ -1021,7 +1033,12 @@ impl GridLayout {
             } else {
                 (hdr_w, vp.width)
             };
-            cmds.push(DisplayCommand::DrawFreezeDivider { x1, y1: y, x2, y2: y });
+            cmds.push(DisplayCommand::DrawFreezeDivider {
+                x1,
+                y1: y,
+                x2,
+                y2: y,
+            });
         }
         if vis_frozen_cols > 0 && fw < grid_view_w {
             let x = if self.right_to_left {
@@ -1253,8 +1270,7 @@ impl GridLayout {
                     if !emitted_merges.insert((m.start_row, m.start_col)) {
                         continue;
                     }
-                    let y0 =
-                        hdr_h + ((self.rows.offset_of(m.start_row) - scroll_y) as f32) * zoom;
+                    let y0 = hdr_h + ((self.rows.offset_of(m.start_row) - scroll_y) as f32) * zoom;
                     let y1 = hdr_h
                         + ((self.rows.offset_of(m.end_row.saturating_add(1)) - scroll_y) as f32)
                             * zoom;
@@ -1296,7 +1312,14 @@ impl GridLayout {
                         rect.right(),
                         rect.bottom(),
                     );
-                    emit_border_edge(cmds, style.borders.top, rect.x, rect.y, rect.right(), rect.y);
+                    emit_border_edge(
+                        cmds,
+                        style.borders.top,
+                        rect.x,
+                        rect.y,
+                        rect.right(),
+                        rect.y,
+                    );
                     emit_border_edge(
                         cmds,
                         style.borders.bottom,
@@ -1510,8 +1533,8 @@ impl GridLayout {
             });
             let gx0 = ((self.cols.offset_of(a.from_col) - scroll_x) as f32) * zoom;
             let w = a.width_px.map(|px| px * zoom).unwrap_or_else(|| {
-                let gx1 = ((self.cols.offset_of(a.to_col.saturating_add(1)) - scroll_x) as f32)
-                    * zoom;
+                let gx1 =
+                    ((self.cols.offset_of(a.to_col.saturating_add(1)) - scroll_x) as f32) * zoom;
                 (gx1 - gx0).max(120.0 * zoom)
             });
             let x = self.map_x(gx0, w, vp);
@@ -1561,7 +1584,10 @@ fn emit_border_edge(
     if edge.style == BorderLineStyle::None {
         return;
     }
-    let dashed = matches!(edge.style, BorderLineStyle::Dashed | BorderLineStyle::Dotted);
+    let dashed = matches!(
+        edge.style,
+        BorderLineStyle::Dashed | BorderLineStyle::Dotted
+    );
     cmds.push(DisplayCommand::StrokeLine {
         x1,
         y1,

@@ -145,7 +145,11 @@ fn slint_navigation_skips_hidden_supports_home_end_page_ctrl_arrow_and_increment
             r,
             0,
             Cell {
-                value: CellValue::Text(if r == 3050 { "NEEDLE".into() } else { "row".into() }),
+                value: CellValue::Text(if r == 3050 {
+                    "NEEDLE".into()
+                } else {
+                    "row".into()
+                }),
                 ..Default::default()
             },
         );
@@ -179,8 +183,18 @@ fn slint_navigation_skips_hidden_supports_home_end_page_ctrl_arrow_and_increment
 
     // PageDown moves down by visible page rows
     win.invoke_key_navigate("page_down".into(), false);
-    let after_pgdn = ctrl.state().lock().unwrap().viewport.selection.unwrap().focus_row;
-    assert!(after_pgdn >= 10, "expected PageDown to jump >= 10 rows, got {after_pgdn}");
+    let after_pgdn = ctrl
+        .state()
+        .lock()
+        .unwrap()
+        .viewport
+        .selection
+        .unwrap()
+        .focus_row;
+    assert!(
+        after_pgdn >= 10,
+        "expected PageDown to jump >= 10 rows, got {after_pgdn}"
+    );
 
     // Ctrl+Home jumps back to A1
     win.invoke_key_navigate("ctrl_home".into(), false);
@@ -205,7 +219,10 @@ fn slint_navigation_skips_hidden_supports_home_end_page_ctrl_arrow_and_increment
     {
         let mut st = ctrl.state().lock().unwrap();
         st.set_find_query("NEEDLE".to_string());
-        assert!(!st.find_complete, "expected incremental find to pause after first batch");
+        assert!(
+            !st.find_complete,
+            "expected incremental find to pause after first batch"
+        );
         while st.continue_find_batch() {}
         assert!(st.find_complete);
         assert_eq!(st.viewport.find_matches, vec![(3050, 0)]);
@@ -239,8 +256,17 @@ fn about_dialog_attribution_is_static_text_without_any_url_opening_code() {
     // The Rust code Slint generated for this crate's UI: no builtin that opens a URL, and
     // nothing left of the `AboutSlint` widget (its link target and its logo images).
     let generated = include_str!(env!("SLINT_INCLUDE_GENERATED"));
-    assert!(generated.len() > 10_000, "generated UI code should be present");
-    for forbidden in ["open_url", "OpenUrl", "open-url", "https://slint.dev", "MadeWithSlint"] {
+    assert!(
+        generated.len() > 10_000,
+        "generated UI code should be present"
+    );
+    for forbidden in [
+        "open_url",
+        "OpenUrl",
+        "open-url",
+        "https://slint.dev",
+        "MadeWithSlint",
+    ] {
         assert!(
             !generated.contains(forbidden),
             "generated UI code must not contain `{forbidden}`"
@@ -279,15 +305,23 @@ fn find_callbacks_return_immediately_and_scan_on_the_worker_thread() {
     // 30,000 cells that all reference one 1 MiB string, well below the first screen.
     let big: Arc<str> = Arc::from("x".repeat(1 << 20));
     let mut sheet = Sheet::new("Big");
-    sheet.set_cell(0, 0, Cell {
-        value: CellValue::Text(Arc::from("top")),
-        ..Default::default()
-    });
-    for r in 1_000..31_000u32 {
-        sheet.set_cell(r, 0, Cell {
-            value: CellValue::Text(Arc::clone(&big)),
+    sheet.set_cell(
+        0,
+        0,
+        Cell {
+            value: CellValue::Text(Arc::from("top")),
             ..Default::default()
-        });
+        },
+    );
+    for r in 1_000..31_000u32 {
+        sheet.set_cell(
+            r,
+            0,
+            Cell {
+                value: CellValue::Text(Arc::clone(&big)),
+                ..Default::default()
+            },
+        );
     }
     let mut wb = Workbook::new("example.test", SourceFormat::Xlsx);
     wb.sheets.push(sheet);
@@ -312,7 +346,11 @@ fn find_callbacks_return_immediately_and_scan_on_the_worker_thread() {
         assert!(!st.find_complete, "the search is queued for the worker");
         assert!(st.viewport.find_matches.is_empty());
     }
-    assert_eq!(ctrl.find_batches_run(), 0, "the callbacks returned before any scan");
+    assert_eq!(
+        ctrl.find_batches_run(),
+        0,
+        "the callbacks returned before any scan"
+    );
     ctrl.set_find_batch_allowance(None);
 
     settle_find(&ctrl, &win);
@@ -337,7 +375,13 @@ fn find_callbacks_return_immediately_and_scan_on_the_worker_thread() {
     win.invoke_find_changed("".into());
     settle_find(&ctrl, &win);
     assert_eq!(win.get_find_status().as_str(), "");
-    assert!(ctrl.state().lock().unwrap().viewport.find_matches.is_empty());
+    assert!(ctrl
+        .state()
+        .lock()
+        .unwrap()
+        .viewport
+        .find_matches
+        .is_empty());
 }
 
 /// Review round 4, item 11: searches started from several threads at once. Whatever the
@@ -348,10 +392,14 @@ fn find_callbacks_return_immediately_and_scan_on_the_worker_thread() {
 fn racing_searches_always_finish_the_newest_one() {
     let mut sheet = Sheet::new("Race");
     for r in 0..6_000u32 {
-        sheet.set_cell(r, 0, Cell {
-            value: CellValue::Text(format!("q{} row", r % 8).into()),
-            ..Default::default()
-        });
+        sheet.set_cell(
+            r,
+            0,
+            Cell {
+                value: CellValue::Text(format!("q{} row", r % 8).into()),
+                ..Default::default()
+            },
+        );
     }
     let mut wb = Workbook::new("example.test", SourceFormat::Xlsx);
     wb.sheets.push(sheet);
@@ -386,7 +434,10 @@ fn racing_searches_always_finish_the_newest_one() {
         let wanted: u32 = st.find_query[1..2].parse().expect("query digit");
         assert_eq!(st.viewport.find_matches.len(), 750, "round {round}");
         assert!(
-            st.viewport.find_matches.iter().all(|&(r, c)| c == 0 && r % 8 == wanted),
+            st.viewport
+                .find_matches
+                .iter()
+                .all(|&(r, c)| c == 0 && r % 8 == wanted),
             "round {round}: matches belong to another query than '{}'",
             st.find_query
         );
@@ -401,18 +452,32 @@ fn racing_searches_always_finish_the_newest_one() {
 fn find_without_a_worker_thread_scans_synchronously_and_completes() {
     let mut sheet = Sheet::new("NoThread");
     for r in 0..5_000u32 {
-        sheet.set_cell(r, 0, Cell {
-            value: CellValue::Text(if r % 1_000 == 999 { "needle".into() } else { "hay".into() }),
-            ..Default::default()
-        });
+        sheet.set_cell(
+            r,
+            0,
+            Cell {
+                value: CellValue::Text(if r % 1_000 == 999 {
+                    "needle".into()
+                } else {
+                    "hay".into()
+                }),
+                ..Default::default()
+            },
+        );
     }
     let mut wb = Workbook::new("example.test", SourceFormat::Xlsx);
     wb.sheets.push(sheet);
     let ctrl = JadawelController::without_find_thread(wb, Arc::new(MemoryClipboard::new()));
 
     ctrl.find("needle", None);
-    assert!(ctrl.wait_for_find(std::time::Duration::from_secs(1)), "nothing is pending");
-    assert!(ctrl.find_scan_thread().is_none(), "there is no worker thread");
+    assert!(
+        ctrl.wait_for_find(std::time::Duration::from_secs(1)),
+        "nothing is pending"
+    );
+    assert!(
+        ctrl.find_scan_thread().is_none(),
+        "there is no worker thread"
+    );
     {
         let st = ctrl.state().lock().unwrap();
         assert!(st.find_complete, "the search must not stay in progress");
@@ -421,7 +486,10 @@ fn find_without_a_worker_thread_scans_synchronously_and_completes() {
             st.viewport.find_matches,
             vec![(999, 0), (1_999, 0), (2_999, 0), (3_999, 0), (4_999, 0)]
         );
-        assert!(st.find_sync_batches >= 3, "5,000 cells take three 2,000-cell batches");
+        assert!(
+            st.find_sync_batches >= 3,
+            "5,000 cells take three 2,000-cell batches"
+        );
     }
 
     // An empty query and a cancelled search both read as complete as well.
@@ -439,14 +507,22 @@ fn viewer_state_find_primitives_without_a_controller() {
     let mut first = Sheet::new("One");
     let mut second = Sheet::new("Two");
     for r in 0..3u32 {
-        first.set_cell(r, 0, Cell {
-            value: CellValue::Text("needle".into()),
-            ..Default::default()
-        });
-        second.set_cell(r, 1, Cell {
-            value: CellValue::Text("needle".into()),
-            ..Default::default()
-        });
+        first.set_cell(
+            r,
+            0,
+            Cell {
+                value: CellValue::Text("needle".into()),
+                ..Default::default()
+            },
+        );
+        second.set_cell(
+            r,
+            1,
+            Cell {
+                value: CellValue::Text("needle".into()),
+                ..Default::default()
+            },
+        );
     }
     let mut wb = Workbook::new("example.test", SourceFormat::Xlsx);
     wb.sheets.push(first);
@@ -501,7 +577,13 @@ fn toolbar_buttons_are_declared_focusable_and_accessible() {
         assert!(tool_btn.contains(needed), "ToolBtn must declare `{needed}`");
     }
     // Symbol-only buttons carry a spoken name.
-    for name in ["Previous match", "Next match", "Zoom out", "Zoom in", "Reset zoom"] {
+    for name in [
+        "Previous match",
+        "Next match",
+        "Zoom out",
+        "Zoom in",
+        "Reset zoom",
+    ] {
         assert!(source.contains(name), "missing accessible name `{name}`");
     }
     // The truncation notice is part of the viewer.
@@ -518,7 +600,10 @@ fn toolbar_buttons_are_declared_focusable_and_accessible() {
         "accessible-role: AccessibleRole.tab;",
         "accessible-item-selected: tab.active;",
     ] {
-        assert!(source.contains(needed), "the sheet bar must declare `{needed}`");
+        assert!(
+            source.contains(needed),
+            "the sheet bar must declare `{needed}`"
+        );
     }
 }
 
@@ -530,17 +615,10 @@ struct RefusingSpawner {
 }
 
 impl jadawel_slint::ThreadSpawner for RefusingSpawner {
-    fn spawn(
-        &self,
-        name: &str,
-        body: Box<dyn FnOnce() + Send + 'static>,
-    ) -> std::io::Result<()> {
+    fn spawn(&self, name: &str, body: Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()> {
         self.asked.lock().unwrap().push(name.to_string());
         if name == self.refused {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "refused by the test",
-            ));
+            return Err(std::io::Error::other("refused by the test"));
         }
         jadawel_slint::OsThreads.spawn(name, body)
     }
@@ -554,16 +632,24 @@ fn a_render_worker_that_cannot_start_falls_back_to_synchronous_frames() {
 
     let mut first = Sheet::new("Rows");
     for r in 0..500u32 {
-        first.set_cell(r, 0, Cell {
-            value: CellValue::Text(format!("row {r}").into()),
-            ..Default::default()
-        });
+        first.set_cell(
+            r,
+            0,
+            Cell {
+                value: CellValue::Text(format!("row {r}").into()),
+                ..Default::default()
+            },
+        );
     }
     let mut second = Sheet::new("Other");
-    second.set_cell(0, 0, Cell {
-        value: CellValue::Text("the other sheet".into()),
-        ..Default::default()
-    });
+    second.set_cell(
+        0,
+        0,
+        Cell {
+            value: CellValue::Text("the other sheet".into()),
+            ..Default::default()
+        },
+    );
     let mut wb = Workbook::new("example.test", SourceFormat::Xlsx);
     wb.sheets.push(first);
     wb.sheets.push(second);
@@ -572,11 +658,8 @@ fn a_render_worker_that_cannot_start_falls_back_to_synchronous_frames() {
         refused: jadawel_slint::RENDER_THREAD_NAME,
         asked: std::sync::Mutex::new(Vec::new()),
     };
-    let ctrl = JadawelController::with_thread_spawner(
-        wb,
-        Arc::new(MemoryClipboard::new()),
-        &spawner,
-    );
+    let ctrl =
+        JadawelController::with_thread_spawner(wb, Arc::new(MemoryClipboard::new()), &spawner);
     assert_eq!(
         *spawner.asked.lock().unwrap(),
         vec![
@@ -597,7 +680,10 @@ fn a_render_worker_that_cannot_start_falls_back_to_synchronous_frames() {
     // After each action a new frame must be on screen, painted by the calling thread.
     let mut expect_new_frame = |what: &str| {
         let now = ctrl.sync_frames_rendered();
-        assert!(now > frames, "{what}: no frame was rendered, the grid is frozen");
+        assert!(
+            now > frames,
+            "{what}: no frame was rendered, the grid is frozen"
+        );
         assert_eq!(
             ctrl.applied_frame_generation(),
             ctrl.latest_frame_generation(),
@@ -648,18 +734,24 @@ fn selection_statistics_follow_a_replaced_workbook() {
     fn column_of(value: f64) -> Workbook {
         let mut sheet = Sheet::new("Numbers");
         for r in 0..10u32 {
-            sheet.set_cell(r, 0, Cell {
-                value: CellValue::Number(value),
-                ..Default::default()
-            });
+            sheet.set_cell(
+                r,
+                0,
+                Cell {
+                    value: CellValue::Number(value),
+                    ..Default::default()
+                },
+            );
         }
         let mut wb = Workbook::new("example.test", SourceFormat::Xlsx);
         wb.sheets.push(sheet);
         wb
     }
 
-    let mut st =
-        jadawel_slint::ViewerState::with_clipboard(column_of(1.0), Arc::new(MemoryClipboard::new()));
+    let mut st = jadawel_slint::ViewerState::with_clipboard(
+        column_of(1.0),
+        Arc::new(MemoryClipboard::new()),
+    );
     st.viewport.selection = Some(jadawel_core::layout::SelectionRange {
         anchor_row: 0,
         anchor_col: 0,
@@ -699,15 +791,23 @@ fn a_synchronous_find_that_stops_early_says_the_scan_is_incomplete() {
     let hay: Arc<str> = Arc::from("hay");
     let mut sheet = Sheet::new("Long");
     for r in 0..520_000u32 {
-        sheet.set_cell(r, 0, Cell {
-            value: CellValue::Text(Arc::clone(&hay)),
-            ..Default::default()
-        });
+        sheet.set_cell(
+            r,
+            0,
+            Cell {
+                value: CellValue::Text(Arc::clone(&hay)),
+                ..Default::default()
+            },
+        );
     }
-    sheet.set_cell(519_999, 0, Cell {
-        value: CellValue::Text("needle".into()),
-        ..Default::default()
-    });
+    sheet.set_cell(
+        519_999,
+        0,
+        Cell {
+            value: CellValue::Text("needle".into()),
+            ..Default::default()
+        },
+    );
     let mut wb = Workbook::new("example.test", SourceFormat::Xlsx);
     wb.sheets.push(sheet);
     let ctrl = JadawelController::without_find_thread(wb, Arc::new(MemoryClipboard::new()));
@@ -720,7 +820,10 @@ fn a_synchronous_find_that_stops_early_says_the_scan_is_incomplete() {
         assert_eq!(st.find_sync_batches, 250, "the fallback is bounded");
         assert!(st.viewport.find_matches.is_empty());
         assert!(st.find_complete, "the search does not stay in progress");
-        assert!(st.find_scan_incomplete, "but it did not reach the end of the sheet");
+        assert!(
+            st.find_scan_incomplete,
+            "but it did not reach the end of the sheet"
+        );
         assert!(!st.find_capped, "the match cap had nothing to do with it");
     }
     assert_eq!(
@@ -729,7 +832,9 @@ fn a_synchronous_find_that_stops_early_says_the_scan_is_incomplete() {
         "an incomplete scan without matches must not read as \"0 / 0\""
     );
     assert!(
-        win.get_status_text().as_str().contains("Search stopped early"),
+        win.get_status_text()
+            .as_str()
+            .contains("Search stopped early"),
         "status was '{}'",
         win.get_status_text()
     );
@@ -741,15 +846,22 @@ fn a_synchronous_find_that_stops_early_says_the_scan_is_incomplete() {
     win.invoke_find_changed("".into());
     assert_eq!(win.get_find_status().as_str(), "");
     assert!(!ctrl.state().lock().unwrap().find_scan_incomplete);
-    assert!(!win.get_status_text().as_str().contains("Search stopped early"));
+    assert!(!win
+        .get_status_text()
+        .as_str()
+        .contains("Search stopped early"));
 
     // A scan that does reach the end of its sheet still says "0 / 0".
     let mut small = Sheet::new("Short");
     for r in 0..5_000u32 {
-        small.set_cell(r, 0, Cell {
-            value: CellValue::Text(Arc::clone(&hay)),
-            ..Default::default()
-        });
+        small.set_cell(
+            r,
+            0,
+            Cell {
+                value: CellValue::Text(Arc::clone(&hay)),
+                ..Default::default()
+            },
+        );
     }
     let mut wb = Workbook::new("example.test", SourceFormat::Xlsx);
     wb.sheets.push(small);

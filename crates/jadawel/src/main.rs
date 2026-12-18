@@ -6,10 +6,12 @@ use tracing::{error, info};
 use jadawel_core::edit::EditSession;
 use jadawel_core::layout::Viewport;
 use jadawel_core::logging::init_file_logging;
-use jadawel_core::write::{save_xlsx_atomic, write_bytes_atomic, write_delimited, CsvExportOptions};
+use jadawel_core::write::{
+    save_xlsx_atomic, write_bytes_atomic, write_delimited, CsvExportOptions,
+};
 use jadawel_core::{parse_file, SecurityLimits};
 use jadawel_render::{RenderTheme, Renderer};
-use jadawel_slint::{demo_workbook, JadawelController, JadawelWindow};
+use jadawel_slint::{bind_editor, demo_workbook, JadawelController, JadawelEditor, JadawelWindow};
 
 fn run_cli_new(args: &[String]) -> Result<(), String> {
     let mut rtl = false;
@@ -31,8 +33,8 @@ fn run_cli_new(args: &[String]) -> Result<(), String> {
             _ => return Err("usage: jadawel new [--rtl|--ltr] [--force] <output.xlsx>".to_string()),
         }
     }
-    let out = out
-        .ok_or_else(|| "usage: jadawel new [--rtl|--ltr] [--force] <output.xlsx>".to_string())?;
+    let out =
+        out.ok_or_else(|| "usage: jadawel new [--rtl|--ltr] [--force] <output.xlsx>".to_string())?;
     let session = EditSession::new_blank(rtl);
     save_xlsx_atomic(session.workbook(), &out, None, force).map_err(|e| e.to_string())
 }
@@ -110,7 +112,10 @@ fn run_cli_export(args: &[String]) -> Result<(), String> {
     match format.to_ascii_lowercase().as_str() {
         "xlsx" => {
             if sheet_idx.is_some() {
-                return Err("--sheet is only valid for csv/tsv export (xlsx exports all sheets)".to_string());
+                return Err(
+                    "--sheet is only valid for csv/tsv export (xlsx exports all sheets)"
+                        .to_string(),
+                );
             }
             if allow_partial {
                 return Err("--allow-partial is only supported for csv/tsv export (xlsx refuses truncated workbooks)".to_string());
@@ -151,12 +156,51 @@ fn run_cli_export(args: &[String]) -> Result<(), String> {
     }
 }
 
+fn run_editor(args: &[String]) -> Result<(), String> {
+    let mut path = None;
+    let mut rtl = true;
+    let mut dark = false;
+    const USAGE: &str = "usage: jadawel edit [FILE] [--rtl|--ltr] [--dark]";
+    for arg in args {
+        match arg.as_str() {
+            "--dark" => dark = true,
+            "--ltr" => rtl = false,
+            "--rtl" => rtl = true,
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            name if !name.starts_with('-') && path.is_none() => path = Some(PathBuf::from(name)),
+            _ => return Err(USAGE.into()),
+        }
+    }
+    let session = match &path {
+        Some(file) => EditSession::from_workbook(
+            parse_file(file, &SecurityLimits::default()).map_err(|e| e.to_string())?,
+        ),
+        None => EditSession::new_blank(rtl),
+    };
+    let win = JadawelEditor::new().map_err(|e| e.to_string())?;
+    win.set_ui_rtl(rtl);
+    win.set_dark_theme(dark);
+    bind_editor(&win, session, path).map_err(|e| e.to_string())?;
+    win.invoke_focus_grid();
+    win.run().map_err(|e| e.to_string())
+}
+
 fn main() {
     let log_dir = std::env::temp_dir().join("jadawel-logs");
     let _log_guard = init_file_logging(&log_dir, "jadawel.log").ok();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(cmd) = args.first().map(String::as_str) {
+        if matches!(cmd, "edit" | "--edit") {
+            if let Err(e) = run_editor(&args[1..]) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+            return;
+        }
         if cmd == "new" {
             if let Err(e) = run_cli_new(&args[1..]) {
                 eprintln!("{e}");
@@ -203,6 +247,7 @@ fn main() {
                 eprintln!(
                     "Jadawel (جداول) — Arabic-native spreadsheet viewer & editor\n\n\
                      USAGE:\n  jadawel [FILE.xlsx|FILE.ods|FILE.csv|FILE.tsv] [--render-png OUT.png] [--sheet N] [--dark]\n\
+                       jadawel edit [FILE] [--rtl|--ltr] [--dark]\n\
                        jadawel new [--rtl|--ltr] [--force] <OUT.xlsx>\n\
                        jadawel export [--format=xlsx|csv|tsv] [--sheet N] [--force] [--allow-partial] <IN> -o <OUT>\n\n\
                      Running with no file opens the built-in bilingual Arabic RTL / English demo workbook."

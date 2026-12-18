@@ -251,9 +251,11 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             let added = 16usize.saturating_add(
                 runs.iter()
                     .map(|rr| {
-                        48usize
-                            .saturating_add(rr.text.len())
-                            .saturating_add(rr.font.as_ref().map_or(0, |f| 32usize.saturating_add(f.family.len())))
+                        48usize.saturating_add(rr.text.len()).saturating_add(
+                            rr.font
+                                .as_ref()
+                                .map_or(0, |f| 32usize.saturating_add(f.family.len())),
+                        )
                     })
                     .fold(0usize, usize::saturating_add),
             );
@@ -330,8 +332,9 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             .as_deref()
             .or_else(|| wb.number_formats.get(&style.num_fmt_id).map(AsRef::as_ref));
         if let Some(code_str) = resolved_code {
-            let id = if let Some(&(existing_id, _)) =
-                custom_fmts.iter().find(|(_, existing_code)| existing_code == code_str)
+            let id = if let Some(&(existing_id, _)) = custom_fmts
+                .iter()
+                .find(|(_, existing_code)| existing_code == code_str)
             {
                 existing_id
             } else if style.num_fmt_id >= 164
@@ -599,9 +602,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             .iter()
             .filter(|&(&r, spec)| {
                 r < MAX_EXCEL_ROWS
-                    && (spec.height_px.is_some()
-                        || spec.hidden
-                        || spec.default_style_id.is_some())
+                    && (spec.height_px.is_some() || spec.hidden || spec.default_style_id.is_some())
             })
             .peekable();
         loop {
@@ -956,11 +957,7 @@ impl Default for CsvExportOptions {
 }
 
 /// Export worksheet `sheet_idx` as RFC 4180 CSV or TSV bytes.
-pub fn write_delimited(
-    wb: &Workbook,
-    sheet_idx: usize,
-    opts: CsvExportOptions,
-) -> Result<Vec<u8>> {
+pub fn write_delimited(wb: &Workbook, sheet_idx: usize, opts: CsvExportOptions) -> Result<Vec<u8>> {
     if !opts.allow_partial
         && (!wb.truncation_warnings.is_empty() || wb.sheets.iter().any(|s| s.truncated))
     {
@@ -968,9 +965,10 @@ pub fn write_delimited(
             "refusing to export truncated workbook to CSV/TSV".to_string(),
         ));
     }
-    let sheet = wb.sheets.get(sheet_idx).ok_or_else(|| {
-        JadawelError::MalformedContent("sheet index out of bounds".to_string())
-    })?;
+    let sheet = wb
+        .sheets
+        .get(sheet_idx)
+        .ok_or_else(|| JadawelError::MalformedContent("sheet index out of bounds".to_string()))?;
     let mut out: Vec<u8> = Vec::new();
     if opts.utf8_bom {
         out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
@@ -1212,8 +1210,8 @@ mod tests {
         s.set_col_width(0, 0, 140.0).unwrap();
 
         let xlsx = write_xlsx(s.workbook()).expect("write_xlsx succeeds");
-        let reopened =
-            parse_bytes(&xlsx, Some("budget.xlsx"), &SecurityLimits::default()).expect("reopen xlsx");
+        let reopened = parse_bytes(&xlsx, Some("budget.xlsx"), &SecurityLimits::default())
+            .expect("reopen xlsx");
         assert_eq!(reopened.sheets.len(), 1);
         let sh = &reopened.sheets[0];
         assert_eq!(sh.name, "الميزانية");
@@ -1227,9 +1225,17 @@ mod tests {
         let total = sh.get_cell(3, 1).unwrap();
         assert_eq!(total.formula.as_deref(), Some("SUM(B2:B3)"));
         assert_eq!(total.value, CellValue::Number(2000.0));
-        assert!(reopened.style(sh.get_cell(0, 0).unwrap().style_id).font.bold);
+        assert!(
+            reopened
+                .style(sh.get_cell(0, 0).unwrap().style_id)
+                .font
+                .bold
+        );
         assert_eq!(
-            reopened.style(sh.get_cell(0, 0).unwrap().style_id).fill.background,
+            reopened
+                .style(sh.get_cell(0, 0).unwrap().style_id)
+                .fill
+                .background,
             Some(Color::rgb(230, 240, 255))
         );
         assert_eq!(sh.merged_cells.len(), 1);
@@ -1308,7 +1314,11 @@ mod tests {
         // Delete row 0 of Sheet1 -> SUM(A1:A3) shrinks to SUM(A1:A2) (50) and Summary!A1 shifts to Sheet1!A1*2 (40)!
         cs.delete_rows(0, 0, 1).unwrap();
         assert_eq!(
-            cs.workbook().sheets[0].get_cell(2, 0).unwrap().formula.as_deref(),
+            cs.workbook().sheets[0]
+                .get_cell(2, 0)
+                .unwrap()
+                .formula
+                .as_deref(),
             Some("SUM(A1:A2)")
         );
         assert_eq!(
@@ -1316,7 +1326,11 @@ mod tests {
             CellValue::Number(50.0)
         );
         assert_eq!(
-            cs.workbook().sheets[1].get_cell(0, 0).unwrap().formula.as_deref(),
+            cs.workbook().sheets[1]
+                .get_cell(0, 0)
+                .unwrap()
+                .formula
+                .as_deref(),
             Some("Sheet1!A1*2")
         );
         assert_eq!(
@@ -1326,7 +1340,11 @@ mod tests {
         // Rename Sheet1 -> Data updates Summary!A1 formula.
         cs.rename_sheet(0, "Data").unwrap();
         assert_eq!(
-            cs.workbook().sheets[1].get_cell(0, 0).unwrap().formula.as_deref(),
+            cs.workbook().sheets[1]
+                .get_cell(0, 0)
+                .unwrap()
+                .formula
+                .as_deref(),
             Some("Data!A1*2")
         );
         // Branching dirty state: save -> undo -> different edit stays dirty.
@@ -1346,17 +1364,24 @@ mod tests {
         // 1. Custom numFmtId == u32::MAX + wb.number_formats resolution never loops infinitely.
         let mut wb = Workbook::new("numfmt", crate::model::SourceFormat::Xlsx);
         wb.sheets.push(crate::model::Sheet::new("Sheet1"));
-        wb.number_formats.insert(164, std::sync::Arc::from("#,##0.00"));
-        let mut st1 = crate::model::CellStyle::default();
-        st1.num_fmt_id = u32::MAX;
-        st1.num_fmt_code = Some(std::sync::Arc::from("0.000"));
+        wb.number_formats
+            .insert(164, std::sync::Arc::from("#,##0.00"));
+        let st1 = crate::model::CellStyle {
+            num_fmt_id: u32::MAX,
+            num_fmt_code: Some(std::sync::Arc::from("0.000")),
+            ..Default::default()
+        };
         wb.styles.push(st1);
-        let mut st2 = crate::model::CellStyle::default();
-        st2.num_fmt_id = u32::MAX; // collides with st1's ID -> must allocate lower free ID!
-        st2.num_fmt_code = Some(std::sync::Arc::from("0.0000"));
+        let st2 = crate::model::CellStyle {
+            num_fmt_id: u32::MAX, // collides with st1's ID -> must allocate lower free ID!
+            num_fmt_code: Some(std::sync::Arc::from("0.0000")),
+            ..Default::default()
+        };
         wb.styles.push(st2);
-        let mut st3 = crate::model::CellStyle::default();
-        st3.num_fmt_id = 164; // resolved via wb.number_formats!
+        let st3 = crate::model::CellStyle {
+            num_fmt_id: 164, // resolved via wb.number_formats!
+            ..Default::default()
+        };
         wb.styles.push(st3);
         let bytes = write_xlsx(&wb).expect("u32::MAX numFmtId must allocate cleanly");
         let parsed = parse_bytes(&bytes, Some("nf.xlsx"), &SecurityLimits::default()).unwrap();
@@ -1365,12 +1390,11 @@ mod tests {
         // 2. Identical RichText cells deduplicate in SST (count=2, uniqueCount=1).
         let mut rwb = Workbook::new("rich", crate::model::SourceFormat::Xlsx);
         let mut sh = crate::model::Sheet::new("Sheet1");
-        let runs: std::sync::Arc<[crate::model::RichTextRun]> = std::sync::Arc::from(vec![
-            crate::model::RichTextRun {
+        let runs: std::sync::Arc<[crate::model::RichTextRun]> =
+            std::sync::Arc::from(vec![crate::model::RichTextRun {
                 text: std::sync::Arc::from("Bold"),
                 font: None,
-            },
-        ]);
+            }]);
         sh.set_cell(
             0,
             0,
@@ -1391,9 +1415,15 @@ mod tests {
         let rbytes = write_xlsx(&rwb).unwrap();
         let mut rz = zip::ZipArchive::new(Cursor::new(&rbytes)).unwrap();
         let mut sst_str = String::new();
-        std::io::Read::read_to_string(&mut rz.by_name("xl/sharedStrings.xml").unwrap(), &mut sst_str)
-            .unwrap();
-        assert!(sst_str.contains("count=\"2\" uniqueCount=\"1\""), "got: {sst_str}");
+        std::io::Read::read_to_string(
+            &mut rz.by_name("xl/sharedStrings.xml").unwrap(),
+            &mut sst_str,
+        )
+        .unwrap();
+        assert!(
+            sst_str.contains("count=\"2\" uniqueCount=\"1\""),
+            "got: {sst_str}"
+        );
 
         // 3. Defined names update on row insert & sheet rename, and spaced ranges `A1 : A3` rewrite!
         let mut ds = EditSession::new_blank(false);
@@ -1409,16 +1439,26 @@ mod tests {
         let mut ds = EditSession::from_workbook(wb_dn);
         ds.insert_rows(0, 0, 1).unwrap();
         assert_eq!(
-            ds.workbook().defined_names.get("MyRate").map(String::as_str),
+            ds.workbook()
+                .defined_names
+                .get("MyRate")
+                .map(String::as_str),
             Some("Sheet1!$A$3")
         );
         assert_eq!(
-            ds.workbook().sheets[0].get_cell(4, 0).unwrap().formula.as_deref(),
+            ds.workbook().sheets[0]
+                .get_cell(4, 0)
+                .unwrap()
+                .formula
+                .as_deref(),
             Some("SUM(Sheet1!A2:A4)")
         );
         ds.rename_sheet(0, "Rates").unwrap();
         assert_eq!(
-            ds.workbook().defined_names.get("MyRate").map(String::as_str),
+            ds.workbook()
+                .defined_names
+                .get("MyRate")
+                .map(String::as_str),
             Some("Rates!$A$3")
         );
 
@@ -1434,9 +1474,11 @@ mod tests {
         //    and empty CSV respects max_output_bytes even with UTF-8 BOM.
         let mut cwb = Workbook::new("csv", crate::model::SourceFormat::Xlsx);
         let mut csh = crate::model::Sheet::new("Sheet1");
-        let mut bad_fmt = crate::model::CellStyle::default();
-        bad_fmt.num_fmt_id = 165;
-        bad_fmt.num_fmt_code = Some(std::sync::Arc::from("\"=CMD|\"0"));
+        let bad_fmt = crate::model::CellStyle {
+            num_fmt_id: 165,
+            num_fmt_code: Some(std::sync::Arc::from("\"=CMD|\"0")),
+            ..Default::default()
+        };
         let sid = cwb.add_style(bad_fmt);
         let mut num_cell = crate::model::Cell {
             value: CellValue::Number(5.0),
@@ -1455,7 +1497,10 @@ mod tests {
         )
         .unwrap();
         let csv_txt = String::from_utf8(csv_out).unwrap();
-        assert!(csv_txt.contains("'=CMD|5"), "formatted numeric formula prefix must be neutralized, got: {csv_txt:?}");
+        assert!(
+            csv_txt.contains("'=CMD|5"),
+            "formatted numeric formula prefix must be neutralized, got: {csv_txt:?}"
+        );
 
         let empty_wb = EditSession::new_blank(false);
         assert!(write_delimited(
@@ -1502,7 +1547,10 @@ mod tests {
         let mut us = EditSession::from_workbook(uwb);
         us.insert_rows(0, 0, 1).unwrap();
         assert_eq!(
-            us.workbook().defined_names.get("LocalRef").map(String::as_str),
+            us.workbook()
+                .defined_names
+                .get("LocalRef")
+                .map(String::as_str),
             Some("$A$3")
         );
         let fmt_bytes = write_xlsx(us.workbook()).unwrap();
@@ -1598,8 +1646,15 @@ mod tests {
             ..Default::default()
         };
         let rep = crate::formula::recalculate_workbook(&mut lim_wb, &tiny_limits).unwrap();
-        assert!(rep.timed_out, "array preflight must respect EvalLimits.max_steps");
-        assert_eq!(lim_wb.sheets[0].cells.len(), 1, "timed-out preflight must not insert followers");
+        assert!(
+            rep.timed_out,
+            "array preflight must respect EvalLimits.max_steps"
+        );
+        assert_eq!(
+            lim_wb.sheets[0].cells.len(),
+            1,
+            "timed-out preflight must not insert followers"
+        );
 
         // 3. Unicode case-insensitive sheet matching in formulas (`'équipe'!A1` -> `Équipe`)
         //    and workbook-scoped unqualified defined names evaluate/rewrite consistently on sheet 1.
@@ -1615,7 +1670,8 @@ mod tests {
             "Unicode case-folded sheet ref must resolve in evaluator"
         );
         let mut d_wb = uni.workbook().clone();
-        d_wb.defined_names.insert("FirstSheetCell".into(), "$A$2".into());
+        d_wb.defined_names
+            .insert("FirstSheetCell".into(), "$A$2".into());
         let mut ds = EditSession::from_workbook(d_wb);
         ds.set_cell_input(1, 1, 0, "=FirstSheetCell").unwrap();
         assert_eq!(
@@ -1626,7 +1682,10 @@ mod tests {
         // Inserting a row on sheet 0 shifts `$A$2` -> `$A$3`, and sheet 1 formula still reads 100!
         ds.insert_rows(0, 0, 1).unwrap();
         assert_eq!(
-            ds.workbook().defined_names.get("FirstSheetCell").map(String::as_str),
+            ds.workbook()
+                .defined_names
+                .get("FirstSheetCell")
+                .map(String::as_str),
             Some("$A$3")
         );
         assert_eq!(
@@ -1720,9 +1779,8 @@ mod tests {
                 .push(crate::model::MergedRange::clamped(i, 1, i, 2));
         }
         mwb.sheets.push(msh);
-        let err = write_xlsx(&mwb).expect_err(
-            "worksheet exceeding 2,000,000 XML nodes via mergeCells must be rejected",
-        );
+        let err = write_xlsx(&mwb)
+            .expect_err("worksheet exceeding 2,000,000 XML nodes via mergeCells must be rejected");
         assert!(
             err.to_string().contains("2,000,000"),
             "expected 2,000,000 XML node limit error, got: {err}"
@@ -1730,7 +1788,8 @@ mod tests {
     }
 
     #[test]
-    fn round6_regressions_insert_projection_populated_history_deadline_identifiers_and_chained_arrays() {
+    fn round6_regressions_insert_projection_populated_history_deadline_identifiers_and_chained_arrays(
+    ) {
         // 1. Small workbook (<= 16 MiB) with POPULATED undo history preserves workbook, revision,
         //    AND populated undo stack on failed recalculation.
         let mut small_wb = Workbook::new("small_atomic", crate::model::SourceFormat::Xlsx);
@@ -1763,7 +1822,10 @@ mod tests {
         small_wb.sheets.push(sm1);
         let mut small_sess = EditSession::from_workbook(small_wb);
         small_sess.set_sheet_rtl(1, true).unwrap();
-        assert!(small_sess.can_undo(), "small workbook must retain populated undo history");
+        assert!(
+            small_sess.can_undo(),
+            "small workbook must retain populated undo history"
+        );
         let rev_before = small_sess.revision();
         assert!(
             small_sess.delete_sheet(1).is_err(),
@@ -1819,7 +1881,10 @@ mod tests {
         assert_eq!(ins_sess.revision(), ins_rev);
         assert_eq!(ins_sess.workbook().sheets[0].cells.len(), 500_000);
         assert_eq!(
-            ins_sess.workbook().sheets[0].get_cell(0, 1).unwrap().array_range,
+            ins_sess.workbook().sheets[0]
+                .get_cell(0, 1)
+                .unwrap()
+                .array_range,
             Some(crate::model::MergedRange::clamped(0, 1, 1, 1)),
             "failed insert_rows must not mutate array_range or shift rows"
         );
@@ -1843,9 +1908,15 @@ mod tests {
             ..Default::default()
         };
         let zrep = crate::formula::recalculate_workbook(&mut zero_wb, &zero_limits).unwrap();
-        assert!(zrep.timed_out, "Duration::ZERO must time out preflight immediately");
+        assert!(
+            zrep.timed_out,
+            "Duration::ZERO must time out preflight immediately"
+        );
         assert_eq!(zero_wb.sheets[0].cells.len(), 1);
-        assert_eq!(zero_wb.sheets[0].get_cell(0, 0).unwrap().value, CellValue::Number(7.0));
+        assert_eq!(
+            zero_wb.sheets[0].get_cell(0, 0).unwrap().value,
+            CellValue::Number(7.0)
+        );
 
         // 4. Deleting sheet 0 invalidates unqualified defined-name refs while preserving qualified
         //    surviving-sheet refs and lexer-valid dotted identifiers containing A1-like prefixes.
@@ -1853,20 +1924,36 @@ mod tests {
         dn_wb.sheets.push(crate::model::Sheet::new("First"));
         dn_wb.sheets.push(crate::model::Sheet::new("Second"));
         dn_wb.defined_names.insert("Unqual".into(), "$A$2".into());
-        dn_wb.defined_names.insert("QualSecond".into(), "Second!$B$3".into());
-        dn_wb.defined_names.insert("Alias".into(), "A1.Total+1".into());
+        dn_wb
+            .defined_names
+            .insert("QualSecond".into(), "Second!$B$3".into());
+        dn_wb
+            .defined_names
+            .insert("Alias".into(), "A1.Total+1".into());
         let mut dn_sess = EditSession::from_workbook(dn_wb);
         dn_sess.delete_sheet(0).unwrap();
         assert_eq!(
-            dn_sess.workbook().defined_names.get("Unqual").map(String::as_str),
+            dn_sess
+                .workbook()
+                .defined_names
+                .get("Unqual")
+                .map(String::as_str),
             Some("#REF!")
         );
         assert_eq!(
-            dn_sess.workbook().defined_names.get("QualSecond").map(String::as_str),
+            dn_sess
+                .workbook()
+                .defined_names
+                .get("QualSecond")
+                .map(String::as_str),
             Some("Second!$B$3")
         );
         assert_eq!(
-            dn_sess.workbook().defined_names.get("Alias").map(String::as_str),
+            dn_sess
+                .workbook()
+                .defined_names
+                .get("Alias")
+                .map(String::as_str),
             Some("A1.Total+1"),
             "dotted identifier A1.Total must not be corrupted into #REF!.Total"
         );
@@ -1875,8 +1962,22 @@ mod tests {
         //    updating A2 from 5 -> 9 converges C2=18, B2=180, D2=181 regardless of column order!
         let mut ch_wb = Workbook::new("chained_arr", crate::model::SourceFormat::Xlsx);
         let mut csh = crate::model::Sheet::new("S1");
-        csh.set_cell(0, 0, crate::model::Cell { value: CellValue::Number(3.0), ..Default::default() });
-        csh.set_cell(1, 0, crate::model::Cell { value: CellValue::Number(5.0), ..Default::default() });
+        csh.set_cell(
+            0,
+            0,
+            crate::model::Cell {
+                value: CellValue::Number(3.0),
+                ..Default::default()
+            },
+        );
+        csh.set_cell(
+            1,
+            0,
+            crate::model::Cell {
+                value: CellValue::Number(5.0),
+                ..Default::default()
+            },
+        );
         // B1:B2 = C1:C2*10 (placed at lower column index than C1:C2!)
         csh.set_cell(
             0,
@@ -1888,7 +1989,14 @@ mod tests {
                 ..Default::default()
             },
         );
-        csh.set_cell(1, 1, crate::model::Cell { value: CellValue::Number(100.0), ..Default::default() });
+        csh.set_cell(
+            1,
+            1,
+            crate::model::Cell {
+                value: CellValue::Number(100.0),
+                ..Default::default()
+            },
+        );
         // C1:C2 = A1:A2*2
         csh.set_cell(
             0,
@@ -1900,7 +2008,14 @@ mod tests {
                 ..Default::default()
             },
         );
-        csh.set_cell(1, 2, crate::model::Cell { value: CellValue::Number(10.0), ..Default::default() });
+        csh.set_cell(
+            1,
+            2,
+            crate::model::Cell {
+                value: CellValue::Number(10.0),
+                ..Default::default()
+            },
+        );
         // D2 = B2+1
         csh.set_cell(
             1,
@@ -1915,16 +2030,39 @@ mod tests {
         let mut ch_sess = EditSession::from_workbook(ch_wb);
         let ch_rep = ch_sess.set_cell_input(0, 1, 0, "9").unwrap();
         assert!(!ch_rep.timed_out, "2-array chain must converge cleanly");
-        assert_eq!(ch_sess.workbook().sheets[0].get_cell(1, 2).unwrap().value, CellValue::Number(18.0));
-        assert_eq!(ch_sess.workbook().sheets[0].get_cell(1, 1).unwrap().value, CellValue::Number(180.0));
-        assert_eq!(ch_sess.workbook().sheets[0].get_cell(1, 3).unwrap().value, CellValue::Number(181.0));
+        assert_eq!(
+            ch_sess.workbook().sheets[0].get_cell(1, 2).unwrap().value,
+            CellValue::Number(18.0)
+        );
+        assert_eq!(
+            ch_sess.workbook().sheets[0].get_cell(1, 1).unwrap().value,
+            CellValue::Number(180.0)
+        );
+        assert_eq!(
+            ch_sess.workbook().sheets[0].get_cell(1, 3).unwrap().value,
+            CellValue::Number(181.0)
+        );
 
         // 6. Deep alternating array-ordinary chain exceeding the pass bound reports timed_out = true
         //    explicitly instead of silently returning incomplete convergence as success.
         let mut deep_wb = Workbook::new("deep_arr", crate::model::SourceFormat::Xlsx);
         let mut dsh = crate::model::Sheet::new("S1");
-        dsh.set_cell(0, 0, crate::model::Cell { value: CellValue::Number(1.0), ..Default::default() });
-        dsh.set_cell(1, 0, crate::model::Cell { value: CellValue::Number(1.0), ..Default::default() });
+        dsh.set_cell(
+            0,
+            0,
+            crate::model::Cell {
+                value: CellValue::Number(1.0),
+                ..Default::default()
+            },
+        );
+        dsh.set_cell(
+            1,
+            0,
+            crate::model::Cell {
+                value: CellValue::Number(1.0),
+                ..Default::default()
+            },
+        );
         // 35 alternating stages: even col = 2-cell array reading previous odd col, odd col = ordinary cell reading prev follower.
         for stage in 0..35u32 {
             let arr_col = stage * 2 + 1;
@@ -1936,12 +2074,21 @@ mod tests {
                 arr_col,
                 crate::model::Cell {
                     value: CellValue::Number(0.0),
-                    formula: Some(std::sync::Arc::from(format!("{src_letters}1:{src_letters}2+1"))),
+                    formula: Some(std::sync::Arc::from(format!(
+                        "{src_letters}1:{src_letters}2+1"
+                    ))),
                     array_range: Some(crate::model::MergedRange::clamped(0, arr_col, 1, arr_col)),
                     ..Default::default()
                 },
             );
-            dsh.set_cell(1, arr_col, crate::model::Cell { value: CellValue::Number(0.0), ..Default::default() });
+            dsh.set_cell(
+                1,
+                arr_col,
+                crate::model::Cell {
+                    value: CellValue::Number(0.0),
+                    ..Default::default()
+                },
+            );
             let arr_letters = col_index_to_letters(arr_col);
             dsh.set_cell(
                 1,
