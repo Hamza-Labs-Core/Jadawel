@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -259,7 +259,7 @@ pub fn recalculate_workbook_at(
         timed_out: false,
         unsupported: false,
         limit_hit: false,
-        limit_coords: HashSet::new(),
+        limit_coords: BTreeSet::new(),
         circular: &circular,
     };
 
@@ -681,7 +681,7 @@ pub fn evaluate_formula_str_at(
         timed_out: false,
         unsupported: false,
         limit_hit: false,
-        limit_coords: HashSet::new(),
+        limit_coords: BTreeSet::new(),
         circular: &empty,
     };
     ctx.eval_expr(wb, sheet_idx, row, col, &expr)
@@ -716,7 +716,7 @@ struct EvalCtx<'a> {
     /// Coordinates whose current values came from an evaluator-generated limit
     /// or missing wall-clock error (as opposed to a user-entered error literal),
     /// so dependent formulas preserve their cached values instead of overwriting them.
-    limit_coords: HashSet<CellCoord>,
+    limit_coords: BTreeSet<CellCoord>,
     circular: &'a HashSet<CellCoord>,
 }
 
@@ -727,12 +727,37 @@ impl<'a> EvalCtx<'a> {
     }
 
     /// Returns `true` if any coordinate in `(s, r1..=r2, c1..=c2)` currently holds an
-    /// evaluator-generated limit error — including unmaterialized array followers that are
-    /// absent from `sheet.cells`.
-    fn range_has_limited(&self, s: usize, r1: u32, c1: u32, r2: u32, c2: u32) -> bool {
-        self.limit_coords
-            .iter()
-            .any(|&(ls, lr, lc)| ls == s && lr >= r1 && lr <= r2 && lc >= c1 && lc <= c2)
+    /// evaluator-generated limit or missing-clock error — including unmaterialized
+    /// array followers that are absent from `sheet.cells`. Uses the ordered index and
+    /// charges scanned entries against the work budget so wide ranges stay bounded.
+    fn range_has_limited(&mut self, s: usize, r1: u32, c1: u32, r2: u32, c2: u32) -> bool {
+        if self.limit_coords.is_empty() || r1 > r2 || c1 > c2 {
+            return false;
+        }
+        let allowance = self.work_allowance();
+        let mut scanned = 0u64;
+        let mut hit = false;
+        let mut exhausted = false;
+        for &(_, _, lc) in self.limit_coords.range((s, r1, c1)..=(s, r2, c2)) {
+            scanned += 1;
+            if lc >= c1 && lc <= c2 {
+                hit = true;
+                break;
+            }
+            if scanned > allowance {
+                exhausted = true;
+                break;
+            }
+        }
+        if scanned > 0 && self.charge_work(scanned).is_some() {
+            return true;
+        }
+        if exhausted {
+            self.timed_out = true;
+            let _ = self.hit_limit();
+            return true;
+        }
+        hit
     }
 
     fn tick(&mut self) -> Option<CellError> {
@@ -1369,16 +1394,37 @@ impl<'a> EvalCtx<'a> {
                     self.limit_hit = true;
                 }
                 if let (Some(c_sheet), Some(s_sheet)) = (wb.sheets.get(cs), wb.sheets.get(ss)) {
-                    let sum_limits: Vec<(u32, u32)> = self
-                        .limit_coords
-                        .iter()
-                        .filter(|&&(ls, lr, lc)| {
-                            ls == ss && lr >= sr1 && lr <= sum_r2 && lc >= sc1 && lc <= sum_c2
-                        })
-                        .map(|&(_, lr, lc)| (lr, lc))
-                        .collect();
+                    let mut sum_limits: Vec<(u32, u32)> = Vec::new();
+                    if !self.limit_coords.is_empty() && sr1 <= sum_r2 && sc1 <= sum_c2 {
+                        let allowance = self.work_allowance();
+                        let mut limit_scanned = 0u64;
+                        let mut limit_exhausted = false;
+                        for &(_, lr, lc) in self
+                            .limit_coords
+                            .range((ss, sr1, sc1)..=(ss, sum_r2, sum_c2))
+                        {
+                            limit_scanned += 1;
+                            if lc >= sc1 && lc <= sum_c2 {
+                                sum_limits.push((lr, lc));
+                            }
+                            if limit_scanned > allowance {
+                                limit_exhausted = true;
+                                break;
+                            }
+                        }
+                        if let Some(e) = self.charge_work(limit_scanned) {
+                            return CellValue::Error(e);
+                        }
+                        if limit_exhausted {
+                            self.timed_out = true;
+                            return CellValue::Error(self.hit_limit());
+                        }
+                    }
                     let empty_val = CellValue::Empty;
                     for (lr, lc) in sum_limits {
+                        if let Some(e) = self.charge_work(1) {
+                            return CellValue::Error(e);
+                        }
                         let crit_r = cr1.saturating_add(lr - sr1);
                         let crit_c = cc1.saturating_add(lc - sc1);
                         let crit_value = c_sheet

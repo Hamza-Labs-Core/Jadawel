@@ -54,14 +54,14 @@ fn injected_clock_drives_dates_and_fractional_time_in_both_epochs() {
 
     // Uncached TODAY() without a clock must still flag incompleteness and prevent
     // dependent IFERROR / range formulas from overwriting their cached results.
-    let mut wb = Workbook::new(SourceFormat::Xlsx);
+    let mut wb = Workbook::new("Clock", SourceFormat::Xlsx);
     let mut sheet = Sheet::new("Clock");
     sheet.set_cell(
         0,
         0,
         Cell {
             value: CellValue::Empty,
-            formula: Some("TODAY()".to_string()),
+            formula: Some("TODAY()".into()),
             ..Cell::default()
         },
     );
@@ -70,7 +70,7 @@ fn injected_clock_drives_dates_and_fractional_time_in_both_epochs() {
         1,
         Cell {
             value: CellValue::Number(45292.0),
-            formula: Some("IFERROR(A1,0)".to_string()),
+            formula: Some("IFERROR(A1,0)".into()),
             ..Cell::default()
         },
     );
@@ -79,7 +79,7 @@ fn injected_clock_drives_dates_and_fractional_time_in_both_epochs() {
         2,
         Cell {
             value: CellValue::Number(90584.0),
-            formula: Some("SUM(A1:B1)".to_string()),
+            formula: Some("SUM(A1:B1)".into()),
             ..Cell::default()
         },
     );
