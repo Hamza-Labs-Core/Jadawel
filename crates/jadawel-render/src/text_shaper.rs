@@ -68,6 +68,13 @@ impl NososShaper {
         }
     }
 
+    /// Clears cached shaped runs (for example, after registering new runtime fonts).
+    pub fn clear_cache(&self) {
+        if let Ok(mut guard) = self.cache.lock() {
+            guard.clear();
+        }
+    }
+
     fn resolve_font(family: &str, bold: bool, italic: bool) -> Font {
         let fam = family.trim();
         let canonical = match fam.to_ascii_lowercase().as_str() {
@@ -119,8 +126,28 @@ impl NososShaper {
             s.range.start.hash(&mut hasher);
             s.range.end.hash(&mut hasher);
             format!("{:?}", s.style.font).hash(&mut hasher);
+            #[cfg(not(feature = "bundled-fonts"))]
+            s.style
+                .font
+                .try_face()
+                .map(|face| face as *const _ as usize)
+                .hash(&mut hasher);
             s.style.size.to_bits().hash(&mut hasher);
             s.style.rtl.hash(&mut hasher);
+        }
+        #[cfg(not(feature = "bundled-fonts"))]
+        for (family, bold) in [
+            ("Noto Naskh Arabic", false),
+            ("Noto Naskh Arabic", true),
+            ("Arial", false),
+            ("Arial", true),
+            ("Noto Sans Symbols 2", false),
+            ("Noto Emoji", false),
+        ] {
+            Font::resolve(family, bold, false)
+                .try_face()
+                .map(|face| face as *const _ as usize)
+                .hash(&mut hasher);
         }
         let key = hasher.finish();
 

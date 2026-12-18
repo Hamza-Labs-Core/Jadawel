@@ -41,15 +41,28 @@ fn render_before_registration_and_retry_on_the_same_shaper() {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(dir) = std::env::var_os("JADAWEL_TEST_FONT_DIR") {
         let registry = jadawel_render::FontRegistry::default();
-        for (family, file) in [
-            ("Carlito", "Carlito-Regular.ttf"),
-            ("Noto Naskh Arabic", "NotoNaskhArabic.ttf"),
-        ] {
-            let bytes = std::fs::read(std::path::Path::new(&dir).join(file)).unwrap();
-            registry.register(family, 400, false, &bytes, 0).unwrap();
-        }
+        // Register Carlito Regular alone first and render mixed Latin+Arabic text
+        // so the shaper caches the fallback result on the same Renderer instance.
+        let carlito =
+            std::fs::read(std::path::Path::new(&dir).join("Carlito-Regular.ttf")).unwrap();
+        registry
+            .register("Carlito", 400, false, &carlito, 0)
+            .unwrap();
+        let latin_only = render();
+        assert_ne!(before, latin_only);
         assert!(measure(None).width > 0.0);
         assert!(measure(Some(80.0)).width > 0.0);
-        assert_ne!(before, render());
+
+        // Registering Noto Naskh Arabic afterwards must invalidate the cached
+        // fallback shape on the same renderer without recreating it.
+        let arabic = std::fs::read(std::path::Path::new(&dir).join("NotoNaskhArabic.ttf")).unwrap();
+        registry
+            .register("Noto Naskh Arabic", 400, false, &arabic, 0)
+            .unwrap();
+        let with_arabic = render();
+        assert_ne!(latin_only, with_arabic);
+
+        renderer.shaper().clear_cache();
+        assert_eq!(with_arabic, render());
     }
 }

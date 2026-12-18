@@ -51,6 +51,54 @@ fn injected_clock_drives_dates_and_fractional_time_in_both_epochs() {
             CellValue::Number(day + 0.5)
         );
     }
+
+    // Uncached TODAY() without a clock must still flag incompleteness and prevent
+    // dependent IFERROR / range formulas from overwriting their cached results.
+    let mut wb = Workbook::new(SourceFormat::Xlsx);
+    let mut sheet = Sheet::new("Clock");
+    sheet.set_cell(
+        0,
+        0,
+        Cell {
+            value: CellValue::Empty,
+            formula: Some("TODAY()".to_string()),
+            ..Cell::default()
+        },
+    );
+    sheet.set_cell(
+        0,
+        1,
+        Cell {
+            value: CellValue::Number(45292.0),
+            formula: Some("IFERROR(A1,0)".to_string()),
+            ..Cell::default()
+        },
+    );
+    sheet.set_cell(
+        0,
+        2,
+        Cell {
+            value: CellValue::Number(90584.0),
+            formula: Some("SUM(A1:B1)".to_string()),
+            ..Cell::default()
+        },
+    );
+    wb.sheets.push(sheet);
+    let report = recalculate_workbook_at(&mut wb, &limits, None).unwrap();
+    assert!(report.incomplete());
+    assert!(report.unsupported_cells >= 2);
+    assert_eq!(
+        wb.sheets[0].get_cell(0, 0).unwrap().value,
+        CellValue::Error(CellError::Na)
+    );
+    assert_eq!(
+        wb.sheets[0].get_cell(0, 1).unwrap().value,
+        CellValue::Number(45292.0)
+    );
+    assert_eq!(
+        wb.sheets[0].get_cell(0, 2).unwrap().value,
+        CellValue::Number(90584.0)
+    );
 }
 
 #[test]

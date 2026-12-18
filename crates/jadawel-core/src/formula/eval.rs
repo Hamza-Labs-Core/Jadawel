@@ -709,12 +709,13 @@ struct EvalCtx<'a> {
     timed_out: bool,
     /// Set when the formula being evaluated used an unknown function or name.
     unsupported: bool,
-    /// Set whenever a range-element, depth, or work limit fired during the current formula,
-    /// even if a wrapper like `IFERROR` later swallowed `CellError::Limit`.
+    /// Set whenever a range-element, depth, work limit, or missing wall-clock
+    /// timestamp fired during the current formula, even if a wrapper like
+    /// `IFERROR` later swallowed the resulting error.
     limit_hit: bool,
-    /// Coordinates whose current values came from an evaluator-generated limit error
-    /// (as opposed to a user-entered `#LIMIT!` literal), so dependent formulas preserve
-    /// their cached values instead of overwriting them.
+    /// Coordinates whose current values came from an evaluator-generated limit
+    /// or missing wall-clock error (as opposed to a user-entered error literal),
+    /// so dependent formulas preserve their cached values instead of overwriting them.
     limit_coords: HashSet<CellCoord>,
     circular: &'a HashSet<CellCoord>,
 }
@@ -2272,6 +2273,7 @@ impl<'a> EvalCtx<'a> {
             "TODAY" | "HIJRI.TODAY" | "HIJRI_TODAY" | "NOW" => {
                 let Some(now) = self.now else {
                     self.unsupported = true;
+                    self.limit_hit = true;
                     return CellValue::Error(CellError::Na);
                 };
                 let mut serial = hijri::gregorian_to_excel_serial(now.date(), wb.date_1904);
