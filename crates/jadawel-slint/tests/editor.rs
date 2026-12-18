@@ -1289,3 +1289,60 @@ fn dependent_array_anchor_restores_original_cache_on_follower_limit() {
         "originally absent array follower F2 must not retain provisional value 2"
     );
 }
+
+#[test]
+fn uncached_pass2_wrapped_unsupported_formula_flags_incomplete_recalc() {
+    // Uncached ordinary formula C1 = IF(B2,IFERROR(FACT(5),-1),0) and uncached array
+    // formula F1:F2 = IF(B2,IFERROR(FACT(5),-1),0) must both report unsupported_formulas
+    // when Pass 2 activates FACT(5) after replacing provisional 0 with -1.
+    for is_array in [false, true] {
+        let mut wb = EditSession::new_blank(false).workbook().clone();
+        wb.sheets[0].set_cell(
+            0,
+            0,
+            Cell {
+                value: CellValue::Number(0.),
+                ..Default::default()
+            },
+        );
+        wb.sheets[0].set_cell(
+            1,
+            0,
+            Cell {
+                value: CellValue::Number(0.),
+                ..Default::default()
+            },
+        );
+        wb.sheets[0].set_cell(
+            0,
+            1,
+            Cell {
+                value: CellValue::Number(0.),
+                formula: Some("A1:A2".into()),
+                array_range: Some(MergedRange::clamped(0, 1, 1, 1)),
+                ..Default::default()
+            },
+        );
+        wb.sheets[0].set_cell(
+            0,
+            2,
+            Cell {
+                value: CellValue::Empty,
+                formula: Some("IF(B2,IFERROR(FACT(5),-1),0)".into()),
+                array_range: is_array.then(|| MergedRange::clamped(0, 2, 1, 2)),
+                ..Default::default()
+            },
+        );
+        let w = editor(EditSession::from_workbook(wb));
+        press(&w, Key::DownArrow);
+        assert_eq!(w.get_address(), "A2");
+        input(&w, "1");
+        assert!(
+            w.get_recalc_incomplete() && w.get_unsupported_formulas(),
+            "uncached Pass-2 wrapped unsupported formula (is_array={is_array}) must flag stale export warning"
+        );
+        assert!(w.invoke_navigate(-1, 2, false));
+        assert_eq!(w.get_address(), "C1");
+        assert_eq!(w.get_display_value(), "-1");
+    }
+}

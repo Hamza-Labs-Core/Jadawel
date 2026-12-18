@@ -436,7 +436,9 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
                                                 unsupported_coords.insert((s, r, c));
                                             } else {
                                                 ctx.limit_coords.remove(&(s, r, c));
-                                                if !ctx.unsupported {
+                                                if ctx.unsupported {
+                                                    unsupported_coords.insert((s, r, c));
+                                                } else {
                                                     unsupported_coords.remove(&(s, r, c));
                                                 }
                                             }
@@ -471,7 +473,9 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
                                         < crate::edit::MAX_EDIT_WORKBOOK_CELLS
                                     {
                                         ctx.limit_coords.remove(&(s, r, c));
-                                        if !ctx.unsupported {
+                                        if ctx.unsupported {
+                                            unsupported_coords.insert((s, r, c));
+                                        } else {
                                             unsupported_coords.remove(&(s, r, c));
                                         }
                                         sh.set_cell(
@@ -545,8 +549,8 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
                                     ctx.limit_coords.remove(&coord);
                                     any_ordinary_changed = true;
                                 }
+                                unsupported_coords.insert(coord);
                                 if let Some(orig) = original_values.get(&coord) {
-                                    unsupported_coords.insert(coord);
                                     if cell.value != *orig {
                                         cell.value = orig.clone();
                                         any_ordinary_changed = true;
