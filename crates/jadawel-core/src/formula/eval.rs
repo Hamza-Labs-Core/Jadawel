@@ -1,13 +1,14 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use chrono::{Local, NaiveDate};
+use chrono::{NaiveDate, NaiveDateTime, Timelike};
 use tracing::{debug, warn};
 
 use crate::error::Result;
 use crate::formula::ast::{BinaryOp, CellCoord, DependencyGraph, Expr, UnaryOp};
 use crate::formula::parser::parse_formula;
+use crate::formula::EvalStart;
 use crate::hijri::{self, HijriDate, HijriLang};
 use crate::model::{Cell, CellError, CellValue, Workbook, MAX_CELL_TEXT_CHARS};
 use crate::numfmt;
@@ -20,6 +21,7 @@ pub struct EvalLimits {
     /// Maximum AST & call recursion depth.
     pub max_depth: usize,
     /// Wall-clock deadline for recalculating a workbook.
+    /// On wasm32 only zero-duration preflights expire. Work is bounded by steps instead.
     pub max_duration: Duration,
     /// Maximum materialized range elements inspected in a single range operation.
     pub max_range_elements: usize,
@@ -59,17 +61,6 @@ impl RecalcReport {
     }
 }
 
-/// Evaluates and updates formula cells in `wb` in dependency order.
-///
-/// - Opt-in (loading stays cache-first).
-/// - Dependency graph construction and evaluation both run under [`EvalLimits`].
-/// - Circular references are marked `#CIRC!`.
-/// - External workbook references are inert and evaluate to `#REF!`.
-/// - Budget exhaustion (`#LIMIT!`) **never overwrites an existing cached value**.
-/// - A formula that uses a function or name this engine does not implement keeps the
-///   value cached in the file, so its dependents are computed from that value. It only
-///   becomes `#NAME?` when the file carried no cached value for it.
-///
 /// Bounded preflight checking whether materializing array follower cells would exceed
 /// `MAX_EDIT_WORKBOOK_CELLS`. Respects `limits.max_steps` and `limits.max_duration`, deduplicates
 /// overlapping follower coordinates, and exits immediately once the cap is exceeded.
@@ -80,7 +71,7 @@ pub(crate) fn preflight_array_cell_budget(
     wb: &Workbook,
     array_anchors: &[(CellCoord, crate::model::MergedRange, Arc<str>)],
     limits: &EvalLimits,
-    start: Instant,
+    start: EvalStart,
     steps: &mut usize,
 ) -> Result<bool> {
     if start.elapsed() >= limits.max_duration {
@@ -135,9 +126,43 @@ pub(crate) fn preflight_array_cell_budget(
     Ok(start.elapsed() < limits.max_duration)
 }
 
-#[tracing::instrument(skip(wb, limits), fields(sheets = wb.sheets.len()))]
+pub(crate) fn local_now() -> Option<NaiveDateTime> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Some(chrono::Local::now().naive_local())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
+}
+
+/// Evaluates and updates formula cells in `wb` in dependency order.
+///
+/// - Opt-in (loading stays cache-first).
+/// - Dependency graph construction and evaluation both run under [`EvalLimits`].
+/// - Circular references are marked `#CIRC!`.
+/// - External workbook references are inert and evaluate to `#REF!`.
+/// - Budget exhaustion (`#LIMIT!`) **never overwrites an existing cached value**.
+/// - A formula that uses a function or name this engine does not implement keeps the
+///   value cached in the file, so its dependents are computed from that value. It only
+///   becomes `#NAME?` when the file carried no cached value for it.
+///
+/// Recalculate using local time on native targets. On wasm32, use
+/// [`recalculate_workbook_at`] to supply the host's time.
 pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<RecalcReport> {
-    let start = Instant::now();
+    recalculate_workbook_at(wb, limits, local_now())
+}
+
+/// Use one timestamp for the entire pass. With no clock, preserve cached
+/// results for clock-dependent formulas and report them as unsupported.
+#[tracing::instrument(skip(wb, limits, now), fields(sheets = wb.sheets.len()))]
+pub fn recalculate_workbook_at(
+    wb: &mut Workbook,
+    limits: &EvalLimits,
+    now: Option<NaiveDateTime>,
+) -> Result<RecalcReport> {
+    let start = EvalStart::now();
     let mut parsed: HashMap<CellCoord, Expr> = HashMap::new();
     let mut parse_errors: Vec<(CellCoord, CellError)> = Vec::new();
     let mut array_anchors: Vec<(CellCoord, crate::model::MergedRange, Arc<str>)> = Vec::new();
@@ -224,15 +249,17 @@ pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<Re
 
     let mut ctx = EvalCtx {
         limits,
+        now,
         start,
         steps: preflight_steps.saturating_add(graph_steps),
+        #[cfg(not(target_arch = "wasm32"))]
         skips: 0,
         work_carry: 0,
         depth: 0,
         timed_out: false,
         unsupported: false,
         limit_hit: false,
-        limit_coords: HashSet::new(),
+        limit_coords: BTreeSet::new(),
         circular: &circular,
     };
 
@@ -623,6 +650,20 @@ pub fn evaluate_formula_str(
     formula: &str,
     limits: &EvalLimits,
 ) -> CellValue {
+    evaluate_formula_str_at(wb, sheet_idx, row, col, formula, limits, local_now())
+}
+
+/// Evaluate with an explicit local timestamp. `None` yields `#N/A` for
+/// TODAY, HIJRI.TODAY and NOW, as on wasm32 without an injected clock.
+pub fn evaluate_formula_str_at(
+    wb: &Workbook,
+    sheet_idx: usize,
+    row: u32,
+    col: u32,
+    formula: &str,
+    limits: &EvalLimits,
+    now: Option<NaiveDateTime>,
+) -> CellValue {
     let expr = match parse_formula(formula, limits.max_depth) {
         Ok(e) => e,
         Err(_) => return CellValue::Error(CellError::Value),
@@ -630,15 +671,17 @@ pub fn evaluate_formula_str(
     let empty = HashSet::new();
     let mut ctx = EvalCtx {
         limits,
-        start: Instant::now(),
+        now,
+        start: EvalStart::now(),
         steps: 0,
+        #[cfg(not(target_arch = "wasm32"))]
         skips: 0,
         work_carry: 0,
         depth: 0,
         timed_out: false,
         unsupported: false,
         limit_hit: false,
-        limit_coords: HashSet::new(),
+        limit_coords: BTreeSet::new(),
         circular: &empty,
     };
     ctx.eval_expr(wb, sheet_idx, row, col, &expr)
@@ -654,9 +697,11 @@ fn bounded_text(s: String) -> CellValue {
 
 struct EvalCtx<'a> {
     limits: &'a EvalLimits,
-    start: Instant,
+    now: Option<NaiveDateTime>,
+    start: EvalStart,
     steps: usize,
     /// Cells walked past without being evaluated (outside a range's columns).
+    #[cfg(not(target_arch = "wasm32"))]
     skips: usize,
     /// Inner-loop iterations (wildcard matching) not yet converted into steps.
     work_carry: u64,
@@ -664,13 +709,14 @@ struct EvalCtx<'a> {
     timed_out: bool,
     /// Set when the formula being evaluated used an unknown function or name.
     unsupported: bool,
-    /// Set whenever a range-element, depth, or work limit fired during the current formula,
-    /// even if a wrapper like `IFERROR` later swallowed `CellError::Limit`.
+    /// Set whenever a range-element, depth, work limit, or missing wall-clock
+    /// timestamp fired during the current formula, even if a wrapper like
+    /// `IFERROR` later swallowed the resulting error.
     limit_hit: bool,
-    /// Coordinates whose current values came from an evaluator-generated limit error
-    /// (as opposed to a user-entered `#LIMIT!` literal), so dependent formulas preserve
-    /// their cached values instead of overwriting them.
-    limit_coords: HashSet<CellCoord>,
+    /// Coordinates whose current values came from an evaluator-generated limit
+    /// or missing wall-clock error (as opposed to a user-entered error literal),
+    /// so dependent formulas preserve their cached values instead of overwriting them.
+    limit_coords: BTreeSet<CellCoord>,
     circular: &'a HashSet<CellCoord>,
 }
 
@@ -681,12 +727,37 @@ impl<'a> EvalCtx<'a> {
     }
 
     /// Returns `true` if any coordinate in `(s, r1..=r2, c1..=c2)` currently holds an
-    /// evaluator-generated limit error — including unmaterialized array followers that are
-    /// absent from `sheet.cells`.
-    fn range_has_limited(&self, s: usize, r1: u32, c1: u32, r2: u32, c2: u32) -> bool {
-        self.limit_coords
-            .iter()
-            .any(|&(ls, lr, lc)| ls == s && lr >= r1 && lr <= r2 && lc >= c1 && lc <= c2)
+    /// evaluator-generated limit or missing-clock error — including unmaterialized
+    /// array followers that are absent from `sheet.cells`. Uses the ordered index and
+    /// charges scanned entries against the work budget so wide ranges stay bounded.
+    fn range_has_limited(&mut self, s: usize, r1: u32, c1: u32, r2: u32, c2: u32) -> bool {
+        if self.limit_coords.is_empty() || r1 > r2 || c1 > c2 {
+            return false;
+        }
+        let allowance = self.work_allowance();
+        let mut scanned = 0u64;
+        let mut hit = false;
+        let mut exhausted = false;
+        for &(_, _, lc) in self.limit_coords.range((s, r1, c1)..=(s, r2, c2)) {
+            scanned += 1;
+            if lc >= c1 && lc <= c2 {
+                hit = true;
+                break;
+            }
+            if scanned > allowance {
+                exhausted = true;
+                break;
+            }
+        }
+        if scanned > 0 && self.charge_work(scanned).is_some() {
+            return true;
+        }
+        if exhausted {
+            self.timed_out = true;
+            let _ = self.hit_limit();
+            return true;
+        }
+        hit
     }
 
     fn tick(&mut self) -> Option<CellError> {
@@ -702,8 +773,15 @@ impl<'a> EvalCtx<'a> {
         None
     }
 
+    // Without a wall clock, charge skipped cells against the inner-loop budget.
+    #[cfg(target_arch = "wasm32")]
+    fn tick_skip(&mut self) -> Option<CellError> {
+        self.charge_work(1)
+    }
+
     /// Cheap bookkeeping for a cell a range scan walks past without using it: it costs no
     /// step, but the wall-clock deadline is still checked regularly.
+    #[cfg(not(target_arch = "wasm32"))]
     fn tick_skip(&mut self) -> Option<CellError> {
         self.skips = self.skips.wrapping_add(1);
         if self.skips.is_multiple_of(4096) && self.start.elapsed() > self.limits.max_duration {
@@ -1316,16 +1394,37 @@ impl<'a> EvalCtx<'a> {
                     self.limit_hit = true;
                 }
                 if let (Some(c_sheet), Some(s_sheet)) = (wb.sheets.get(cs), wb.sheets.get(ss)) {
-                    let sum_limits: Vec<(u32, u32)> = self
-                        .limit_coords
-                        .iter()
-                        .filter(|&&(ls, lr, lc)| {
-                            ls == ss && lr >= sr1 && lr <= sum_r2 && lc >= sc1 && lc <= sum_c2
-                        })
-                        .map(|&(_, lr, lc)| (lr, lc))
-                        .collect();
+                    let mut sum_limits: Vec<(u32, u32)> = Vec::new();
+                    if !self.limit_coords.is_empty() && sr1 <= sum_r2 && sc1 <= sum_c2 {
+                        let allowance = self.work_allowance();
+                        let mut limit_scanned = 0u64;
+                        let mut limit_exhausted = false;
+                        for &(_, lr, lc) in self
+                            .limit_coords
+                            .range((ss, sr1, sc1)..=(ss, sum_r2, sum_c2))
+                        {
+                            limit_scanned += 1;
+                            if lc >= sc1 && lc <= sum_c2 {
+                                sum_limits.push((lr, lc));
+                            }
+                            if limit_scanned > allowance {
+                                limit_exhausted = true;
+                                break;
+                            }
+                        }
+                        if let Some(e) = self.charge_work(limit_scanned) {
+                            return CellValue::Error(e);
+                        }
+                        if limit_exhausted {
+                            self.timed_out = true;
+                            return CellValue::Error(self.hit_limit());
+                        }
+                    }
                     let empty_val = CellValue::Empty;
                     for (lr, lc) in sum_limits {
+                        if let Some(e) = self.charge_work(1) {
+                            return CellValue::Error(e);
+                        }
                         let crit_r = cr1.saturating_add(lr - sr1);
                         let crit_c = cc1.saturating_add(lc - sc1);
                         let crit_value = c_sheet
@@ -2217,9 +2316,19 @@ impl<'a> EvalCtx<'a> {
                 };
                 CellValue::Number(end_s.floor() - start_s.floor())
             }
-            "TODAY" => {
-                let today = Local::now().date_naive();
-                CellValue::Number(hijri::gregorian_to_excel_serial(today, wb.date_1904))
+            "TODAY" | "HIJRI.TODAY" | "HIJRI_TODAY" | "NOW" => {
+                let Some(now) = self.now else {
+                    self.unsupported = true;
+                    self.limit_hit = true;
+                    return CellValue::Error(CellError::Na);
+                };
+                let mut serial = hijri::gregorian_to_excel_serial(now.date(), wb.date_1904);
+                if name == "NOW" {
+                    serial += (now.num_seconds_from_midnight() as f64
+                        + now.nanosecond() as f64 / 1e9)
+                        / 86_400.0;
+                }
+                CellValue::Number(serial)
             }
 
             // === First-class Umm al-Qura Hijri Functions ===
@@ -2339,10 +2448,6 @@ impl<'a> EvalCtx<'a> {
                     );
                 }
                 CellValue::Text(Arc::from(hijri::format_long(h, HijriLang::Arabic)))
-            }
-            "HIJRI.TODAY" | "HIJRI_TODAY" => {
-                let today = Local::now().date_naive();
-                CellValue::Number(hijri::gregorian_to_excel_serial(today, wb.date_1904))
             }
 
             _ => {

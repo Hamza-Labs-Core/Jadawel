@@ -15,6 +15,8 @@ use jadawel_core::layout::{DisplayCommand, DisplayList, GridLayout, Rect, Viewpo
 use jadawel_core::model::{ChartKind, ChartModel, Color, HorizontalAlign, VerticalAlign, Workbook};
 use jadawel_core::text::TextStyleSpec;
 
+/// Register runtime font bytes before rendering when bundled fonts are disabled.
+pub use nosos_text::FontRegistry;
 pub use text_shaper::NososShaper;
 
 /// Light/dark color theme synchronized with Bareed's WCAG AA palette.

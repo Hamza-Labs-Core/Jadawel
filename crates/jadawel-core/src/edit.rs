@@ -4,10 +4,11 @@
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::time::Instant;
+
+use chrono::NaiveDateTime;
 
 use crate::error::{JadawelError, Result};
-use crate::formula::{recalculate_workbook, EvalLimits, RecalcReport};
+use crate::formula::{recalculate_workbook_at, EvalLimits, EvalStart, RecalcReport};
 use crate::model::{
     Cell, CellError, CellStyle, CellValue, Color, FreezePanes, HorizontalAlign, MergedRange, Sheet,
     SourceFormat, VerticalAlign, Workbook, MAX_CELL_TEXT_CHARS, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
@@ -109,6 +110,7 @@ struct UndoEntry {
 pub struct EditSession {
     wb: Workbook,
     eval_limits: EvalLimits,
+    eval_time: Option<NaiveDateTime>,
     recalc: RecalcReport,
     revision: u64,
     next_revision: u64,
@@ -142,6 +144,7 @@ impl EditSession {
         Self {
             wb,
             eval_limits: EvalLimits::default(),
+            eval_time: None,
             recalc: RecalcReport::default(),
             revision: 0,
             next_revision: 1,
@@ -155,6 +158,16 @@ impl EditSession {
     /// Configure formula recalculation budgets for this session.
     pub fn set_eval_limits(&mut self, limits: EvalLimits) {
         self.eval_limits = limits;
+    }
+
+    /// Supply a local timestamp for subsequent edits. Clear it to use the platform clock.
+    pub fn set_eval_time(&mut self, now: Option<NaiveDateTime>) {
+        self.eval_time = now;
+    }
+
+    fn recalculate(&mut self) -> Result<RecalcReport> {
+        let now = self.eval_time.or_else(crate::formula::eval::local_now);
+        recalculate_workbook_at(&mut self.wb, &self.eval_limits, now)
     }
 
     /// Fail closed if the workbook or any sheet was truncated during bounded loading or exceeds
@@ -322,7 +335,7 @@ impl EditSession {
         if cur_bytes <= MAX_HISTORY_BYTES {
             let prev_wb = self.wb.clone();
             mutate(&mut self.wb);
-            match recalculate_workbook(&mut self.wb, &self.eval_limits) {
+            match self.recalculate() {
                 Ok(report) if self.total_cells() <= MAX_EDIT_WORKBOOK_CELLS => {
                     for ev in self.redo_stack.drain(..) {
                         self.history_bytes = self.history_bytes.saturating_sub(ev.approx_bytes);
@@ -356,7 +369,7 @@ impl EditSession {
             // without allocating an out-of-budget workbook clone.
             preflight_projected_array_budget(&self.wb, &self.eval_limits, proj)?;
             mutate(&mut self.wb);
-            let report = recalculate_workbook(&mut self.wb, &self.eval_limits)?;
+            let report = self.recalculate()?;
             self.redo_stack.clear();
             self.undo_stack.clear();
             self.history_bytes = 0;
@@ -639,7 +652,7 @@ impl EditSession {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, at_row, 0)?;
         if count == 0 {
-            self.recalc = recalculate_workbook(&mut self.wb, &self.eval_limits)?;
+            self.recalc = self.recalculate()?;
             return Ok(self.recalc.clone());
         }
         let max_row_used = sheet_max_row_extent(&self.wb.sheets[sheet_idx]);
@@ -712,7 +725,7 @@ impl EditSession {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, at_row, 0)?;
         if count == 0 {
-            self.recalc = recalculate_workbook(&mut self.wb, &self.eval_limits)?;
+            self.recalc = self.recalculate()?;
             return Ok(self.recalc.clone());
         }
         let del_end = at_row.saturating_add(count);
@@ -776,7 +789,7 @@ impl EditSession {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, 0, at_col)?;
         if count == 0 {
-            self.recalc = recalculate_workbook(&mut self.wb, &self.eval_limits)?;
+            self.recalc = self.recalculate()?;
             return Ok(self.recalc.clone());
         }
         let max_col_used = sheet_max_col_extent(&self.wb.sheets[sheet_idx]);
@@ -841,7 +854,7 @@ impl EditSession {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, 0, at_col)?;
         if count == 0 {
-            self.recalc = recalculate_workbook(&mut self.wb, &self.eval_limits)?;
+            self.recalc = self.recalculate()?;
             return Ok(self.recalc.clone());
         }
         let del_end = at_col.saturating_add(count);
@@ -1130,7 +1143,7 @@ fn preflight_projected_array_budget(
     limits: &EvalLimits,
     proj: ArrayBudgetProjection,
 ) -> Result<()> {
-    let start = Instant::now();
+    let start = EvalStart::now();
     if start.elapsed() >= limits.max_duration {
         return Err(JadawelError::SecurityLimit(
             "projected array preflight exceeded evaluation deadline".to_string(),

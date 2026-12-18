@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::formula::parser::parse_formula;
+use crate::formula::EvalStart;
 use crate::model::{CellError, Workbook};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,15 +78,38 @@ pub struct DependencyGraph {
 
 impl DependencyGraph {
     /// Builds a dependency graph across all formula cells in `wb`.
+    ///
+    /// Native targets rely on wall-clock bounding; `wasm32` callers must use
+    /// [`Self::try_build`] or [`Self::build_budgeted`] so step-budget exhaustion
+    /// cannot silently return a partial dependency graph.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn build(wb: &Workbook, parsed: &HashMap<CellCoord, Expr>) -> Self {
         let (g, _, _) = Self::build_budgeted(
             wb,
             parsed,
-            Instant::now(),
+            EvalStart::now(),
             Duration::from_secs(60),
             usize::MAX,
         );
         g
+    }
+
+    /// Builds a dependency graph across all formula cells in `wb`, returning
+    /// `None` if the step or wall-clock budget is exhausted rather than a
+    /// partial graph.
+    pub fn try_build(wb: &Workbook, parsed: &HashMap<CellCoord, Expr>) -> Option<Self> {
+        let (g, _, exhausted) = Self::build_budgeted(
+            wb,
+            parsed,
+            EvalStart::now(),
+            Duration::from_secs(60),
+            if cfg!(target_arch = "wasm32") {
+                crate::formula::EvalLimits::default().max_steps
+            } else {
+                usize::MAX
+            },
+        );
+        (!exhausted).then_some(g)
     }
 
     /// Builds a dependency graph under strict step and wall-clock budgets so
@@ -96,7 +120,7 @@ impl DependencyGraph {
     pub fn build_budgeted(
         wb: &Workbook,
         parsed: &HashMap<CellCoord, Expr>,
-        start: Instant,
+        start: EvalStart,
         max_duration: Duration,
         max_steps: usize,
     ) -> (Self, usize, bool) {
@@ -210,7 +234,7 @@ fn collect_expr_deps_budgeted(
     out: &mut Vec<CellCoord>,
     steps: &mut usize,
     max_steps: usize,
-    start: Instant,
+    start: EvalStart,
     max_duration: Duration,
     name_depth: usize,
 ) -> bool {

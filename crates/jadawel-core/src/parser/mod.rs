@@ -77,6 +77,7 @@ pub fn parse_bytes(
 }
 
 /// Parses a spreadsheet file from disk using [`SecurityLimits`].
+#[cfg(not(target_arch = "wasm32"))]
 pub fn parse_file(path: &Path, limits: &SecurityLimits) -> Result<Workbook> {
     let meta = std::fs::metadata(path)?;
     if meta.len() > limits.max_input_bytes {

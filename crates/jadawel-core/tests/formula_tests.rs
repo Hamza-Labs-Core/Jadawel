@@ -1,5 +1,105 @@
-use jadawel_core::formula::{evaluate_formula_str, recalculate_workbook, EvalLimits};
+use chrono::NaiveDate;
+use jadawel_core::formula::{
+    evaluate_formula_str, evaluate_formula_str_at, recalculate_workbook, recalculate_workbook_at,
+    EvalLimits,
+};
 use jadawel_core::model::{Cell, CellError, CellValue, Sheet, SourceFormat, Workbook};
+use jadawel_core::EditSession;
+
+#[test]
+fn injected_clock_drives_dates_and_fractional_time_in_both_epochs() {
+    let noon = NaiveDate::from_ymd_opt(2024, 1, 1)
+        .unwrap()
+        .and_hms_opt(12, 0, 0)
+        .unwrap();
+    let limits = EvalLimits::default();
+    let mut session = EditSession::new_blank(false);
+    session.set_eval_time(Some(noon));
+    session.set_cell_input(0, 0, 0, "=NOW()").unwrap();
+    let mut wb = session.workbook().clone();
+    assert_eq!(
+        wb.sheets[0].get_cell(0, 0).unwrap().value,
+        CellValue::Number(45292.5)
+    );
+
+    for (date_1904, day) in [(false, 45292.0), (true, 43830.0)] {
+        wb.date_1904 = date_1904;
+        for (formula, serial) in [
+            ("TODAY()", day),
+            ("HIJRI.TODAY()", day),
+            ("NOW()", day + 0.5),
+        ] {
+            assert_eq!(
+                evaluate_formula_str_at(&wb, 0, 0, 1, formula, &limits, Some(noon)),
+                CellValue::Number(serial)
+            );
+            assert_eq!(
+                evaluate_formula_str_at(&wb, 0, 0, 1, formula, &limits, None),
+                CellValue::Error(CellError::Na)
+            );
+            #[cfg(target_arch = "wasm32")]
+            assert_eq!(
+                evaluate_formula_str(&wb, 0, 0, 1, formula, &limits),
+                CellValue::Error(CellError::Na)
+            );
+        }
+        recalculate_workbook_at(&mut wb, &limits, Some(noon)).unwrap();
+        let report = recalculate_workbook_at(&mut wb, &limits, None).unwrap();
+        assert_eq!(report.unsupported_cells, 1);
+        assert_eq!(
+            wb.sheets[0].get_cell(0, 0).unwrap().value,
+            CellValue::Number(day + 0.5)
+        );
+    }
+
+    // Uncached TODAY() without a clock must still flag incompleteness and prevent
+    // dependent IFERROR / range formulas from overwriting their cached results.
+    let mut wb = Workbook::new("Clock", SourceFormat::Xlsx);
+    let mut sheet = Sheet::new("Clock");
+    sheet.set_cell(
+        0,
+        0,
+        Cell {
+            value: CellValue::Empty,
+            formula: Some("TODAY()".into()),
+            ..Cell::default()
+        },
+    );
+    sheet.set_cell(
+        0,
+        1,
+        Cell {
+            value: CellValue::Number(45292.0),
+            formula: Some("IFERROR(A1,0)".into()),
+            ..Cell::default()
+        },
+    );
+    sheet.set_cell(
+        0,
+        2,
+        Cell {
+            value: CellValue::Number(90584.0),
+            formula: Some("SUM(A1:B1)".into()),
+            ..Cell::default()
+        },
+    );
+    wb.sheets.push(sheet);
+    let report = recalculate_workbook_at(&mut wb, &limits, None).unwrap();
+    assert!(report.incomplete());
+    assert!(report.unsupported_cells >= 2);
+    assert_eq!(
+        wb.sheets[0].get_cell(0, 0).unwrap().value,
+        CellValue::Error(CellError::Na)
+    );
+    assert_eq!(
+        wb.sheets[0].get_cell(0, 1).unwrap().value,
+        CellValue::Number(45292.0)
+    );
+    assert_eq!(
+        wb.sheets[0].get_cell(0, 2).unwrap().value,
+        CellValue::Number(90584.0)
+    );
+}
 
 #[test]
 fn formula_engine_functions_dependencies_and_hijri() {

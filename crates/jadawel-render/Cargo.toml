@@ -8,9 +8,13 @@ repository.workspace = true
 publish.workspace = true
 description = "Pure-Rust tiny-skia + nosos-text display-list rasterizer for Jadawel."
 
+[features]
+default = ["bundled-fonts"]
+bundled-fonts = ["nosos-text/bundled-fonts"]
+
 [dependencies]
 jadawel-core.workspace = true
-nosos-text.workspace = true
+nosos-text = { workspace = true, default-features = false }
 tiny-skia.workspace = true
 tracing.workspace = true
 

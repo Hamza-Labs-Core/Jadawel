@@ -2,8 +2,10 @@
 //! Deterministic OOXML `.xlsx` serializer and RFC 4180 `.csv`/`.tsv` exporter.
 
 use std::collections::{HashMap, HashSet};
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs::{self, OpenOptions};
 use std::io::{Cursor, Write};
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
@@ -1041,6 +1043,7 @@ pub fn write_delimited(wb: &Workbook, sheet_idx: usize, opts: CsvExportOptions) 
 
 /// Atomically write raw bytes to `target` using exclusive temporary-file creation (`create_new`),
 /// fsync, rename, and source-file identity protection.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn write_bytes_atomic(
     bytes: &[u8],
     target: &Path,
@@ -1138,6 +1141,7 @@ pub fn write_bytes_atomic(
 /// Atomically save a [`Workbook`] as `.xlsx` to `target`, refusing to silently clobber
 /// `protected_input` when provided and refusing to overwrite an existing file unless
 /// `allow_overwrite` is `true`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn save_xlsx_atomic(
     wb: &Workbook,
     target: &Path,
@@ -1148,6 +1152,7 @@ pub fn save_xlsx_atomic(
     write_bytes_atomic(&bytes, target, protected_input, allow_overwrite)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn same_file_identity(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
@@ -1279,27 +1284,31 @@ mod tests {
         )
         .is_ok());
 
-        // Atomic save protects source input and existing files unless allow_overwrite is true.
-        let dir = std::env::temp_dir().join(format!("jadawel-save-test-{}", std::process::id()));
-        let _ = fs::create_dir_all(&dir);
-        let src = dir.join("orig.xlsx");
-        let dst = dir.join("copy.xlsx");
-        let _ = fs::remove_file(&src);
-        let _ = fs::remove_file(&dst);
-        save_xlsx_atomic(s.workbook(), &src, None, false).unwrap();
-        assert!(save_xlsx_atomic(s.workbook(), &src, None, false).is_err());
-        assert!(save_xlsx_atomic(s.workbook(), &src, Some(&src), true).is_err());
-        save_xlsx_atomic(s.workbook(), &dst, Some(&src), false).unwrap();
-        let disk_wb = parse_bytes(
-            &fs::read(&dst).unwrap(),
-            Some("copy.xlsx"),
-            &SecurityLimits::default(),
-        )
-        .unwrap();
-        assert_eq!(disk_wb.sheets[0].name, "الميزانية");
-        let _ = fs::remove_file(&src);
-        let _ = fs::remove_file(&dst);
-        let _ = fs::remove_dir(&dir);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // Atomic save protects source input and existing files unless allow_overwrite is true.
+            let dir =
+                std::env::temp_dir().join(format!("jadawel-save-test-{}", std::process::id()));
+            let _ = fs::create_dir_all(&dir);
+            let src = dir.join("orig.xlsx");
+            let dst = dir.join("copy.xlsx");
+            let _ = fs::remove_file(&src);
+            let _ = fs::remove_file(&dst);
+            save_xlsx_atomic(s.workbook(), &src, None, false).unwrap();
+            assert!(save_xlsx_atomic(s.workbook(), &src, None, false).is_err());
+            assert!(save_xlsx_atomic(s.workbook(), &src, Some(&src), true).is_err());
+            save_xlsx_atomic(s.workbook(), &dst, Some(&src), false).unwrap();
+            let disk_wb = parse_bytes(
+                &fs::read(&dst).unwrap(),
+                Some("copy.xlsx"),
+                &SecurityLimits::default(),
+            )
+            .unwrap();
+            assert_eq!(disk_wb.sheets[0].name, "الميزانية");
+            let _ = fs::remove_file(&src);
+            let _ = fs::remove_file(&dst);
+            let _ = fs::remove_dir(&dir);
+        }
 
         // Cross-sheet formula shifting, range shrinking, sheet rename, and branching dirty state.
         let mut cs = EditSession::new_blank(false);

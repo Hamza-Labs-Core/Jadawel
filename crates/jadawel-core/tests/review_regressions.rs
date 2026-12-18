@@ -2,7 +2,9 @@
 //! Neutral fixtures (`example.test`) only.
 
 use std::io::Write;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
 
@@ -179,6 +181,7 @@ fn repro_freeze_pane_frame_dos() {
     );
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// #2b: 100,000 overlapping merges must not stall frame layout.
 #[test]
 fn repro_merge_scan_frame_dos() {
@@ -240,6 +243,7 @@ fn repro_xlsx_drawing_anchor_overflow() {
 }
 
 /// #5: ODS row repeats with many empty cells must not re-walk XML nodes and stall CPU.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn repro_ods_row_repeat_cpu() {
     let empties: String = (0..50_000).map(|_| "<table:table-cell/>").collect();
@@ -318,13 +322,17 @@ fn repro_dependency_graph_budget_and_preserve_cached_values() {
         max_duration: Duration::from_millis(200),
         ..Default::default()
     };
+    #[cfg(not(target_arch = "wasm32"))]
     let t = Instant::now();
     let rep = recalculate_workbook(&mut wb, &limits).unwrap();
-    let el = t.elapsed();
-    assert!(
-        el.as_secs_f64() < 1.0,
-        "recalc took {el:?} against 200ms budget"
-    );
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let el = t.elapsed();
+        assert!(
+            el.as_secs_f64() < 1.0,
+            "recalc took {el:?} against 200ms budget"
+        );
+    }
     assert!(rep.timed_out);
     // Good cached values must NOT be overwritten with #LIMIT!
     assert_eq!(
