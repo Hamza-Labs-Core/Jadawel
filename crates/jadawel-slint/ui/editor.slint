@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 // Editor-only Maktab chrome. Keep the embedded viewer theme independent.
+import "../../../assets/fonts/Alexandria-Variable.ttf";
 export enum EditAction {
     commit, cancel, undo, redo, save, export, zoom, clear,
     bold, italic, align, format, ink, fill, font-size,
@@ -164,6 +165,7 @@ export component JadawelEditor inherits Window {
     preferred-width: 1360px; preferred-height: 840px;
     min-width: 860px; min-height: 540px;
     background: Maktab.page;
+    default-font-family: "Alexandria";
     forward-focus: grid-keys;
 
     in-out property <bool> ui-rtl <=> Maktab.rtl;
