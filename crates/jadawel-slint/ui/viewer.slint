@@ -1,4 +1,8 @@
 import { LineEdit } from "std-widgets.slint";
+// Icons and tooltips from the shared Maktab kit. The viewer keeps its own theme
+// (`JadawelTheme`); the host window draws the tooltips with its `TooltipLayer`.
+import { Icon, Tooltip, IconShape, NavIcons, AppIcons, EditIcons, FormatIcons } from "@maktab-kit/kit.slint";
+import { JadawelIcons } from "icons.slint";
 
 export struct SheetTabItem {
     name: string,
@@ -29,6 +33,13 @@ component ToolBtn inherits Rectangle {
     in property <string> label;
     /// Spoken name, for buttons whose visible label is only a symbol.
     in property <string> description;
+    /// Drawn instead of the label: the button is an icon, and its spoken name is
+    /// also its tooltip.
+    in property <IconShape> icon;
+    /// The tooltip: the spoken name of an icon, or of a button whose label is a
+    /// value (the zoom). Empty for a button whose label says it all.
+    out property <string> tooltip: root.icon.path != "" ? (root.description != "" ? root.description : root.label)
+        : root.description != "" && root.description != root.label ? root.description : "";
     in property <bool> active: false;
     in property <bool> accent-style: false;
     out property <bool> has-focus: fs.has-focus;
@@ -73,7 +84,7 @@ component ToolBtn inherits Rectangle {
         padding-left: 8px;
         padding-right: 8px;
         alignment: center;
-        Text {
+        if root.icon.path == "": Text {
             text: root.label;
             font-size: 12px;
             font-weight: root.active || root.accent-style ? 600 : 500;
@@ -81,6 +92,11 @@ component ToolBtn inherits Rectangle {
                 : (root.active ? JadawelTheme.chip-ink : JadawelTheme.ink);
             vertical-alignment: center;
             horizontal-alignment: center;
+        }
+        if root.icon.path != "": Icon {
+            y: (root.height - self.height) / 2;
+            icon: root.icon;
+            color: root.active ? JadawelTheme.chip-ink : JadawelTheme.ink;
         }
     }
 
@@ -97,7 +113,11 @@ component ToolBtn inherits Rectangle {
         }
         key-pressed(ev) => {
             if (ev.text == Key.Return || ev.text == " ") {
+                tip.hide();
                 root.clicked();
+                return accept;
+            }
+            if (ev.text == Key.Escape && tip.dismiss()) {
                 return accept;
             }
             reject
@@ -105,8 +125,18 @@ component ToolBtn inherits Rectangle {
 
         ta := TouchArea {
             mouse-cursor: pointer;
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down) { tip.hide(); }
+            }
             clicked => { root.clicked(); }
         }
+    }
+    tip := Tooltip {
+        width: 100%;
+        height: 100%;
+        text: root.tooltip;
+        hovered: ta.has-hover;
+        focused: fs.has-focus;
     }
 }
 
@@ -648,12 +678,12 @@ export component JadawelViewer inherits Rectangle {
                     }
 
                     find-prev-btn := ToolBtn {
-                        label: root.ui-rtl ? "▶" : "◀";
+                        icon: root.ui-rtl ? { path: NavIcons.previous.mirrored } : NavIcons.previous;
                         description: root.ui-rtl ? "المطابقة السابقة" : "Previous match";
                         clicked => { root.find-prev(); }
                     }
                     find-next-btn := ToolBtn {
-                        label: root.ui-rtl ? "◀" : "▶";
+                        icon: root.ui-rtl ? { path: NavIcons.next.mirrored } : NavIcons.next;
                         description: root.ui-rtl ? "المطابقة التالية" : "Next match";
                         clicked => { root.find-next(); }
                     }
@@ -676,11 +706,12 @@ export component JadawelViewer inherits Rectangle {
 
                 // Copy TSV, Zoom, Theme, RTL UI, About
                     copy-btn := ToolBtn {
-                        label: root.ui-rtl ? "نسخ TSV" : "Copy TSV";
+                        icon: EditIcons.copy;
+                        description: root.ui-rtl ? "نسخ التحديد بصيغة TSV" : "Copy the selection as TSV";
                         clicked => { root.copy-tsv(); }
                     }
                     zoom-out-btn := ToolBtn {
-                        label: "−";
+                        icon: AppIcons.zoom-out;
                         description: root.ui-rtl ? "تصغير" : "Zoom out";
                         clicked => { root.zoom-out(); }
                     }
@@ -690,22 +721,25 @@ export component JadawelViewer inherits Rectangle {
                         clicked => { root.zoom-reset(); }
                     }
                     zoom-in-btn := ToolBtn {
-                        label: "+";
+                        icon: AppIcons.zoom-in;
                         description: root.ui-rtl ? "تكبير" : "Zoom in";
                         clicked => { root.zoom-in(); }
                     }
                     theme-btn := ToolBtn {
-                        label: root.dark-theme ? (root.ui-rtl ? "فاتح" : "Light") : (root.ui-rtl ? "داكن" : "Dark");
+                        icon: root.dark-theme ? AppIcons.sun : AppIcons.moon;
+                        description: root.dark-theme ? (root.ui-rtl ? "المظهر الفاتح" : "Light theme") : (root.ui-rtl ? "المظهر الداكن" : "Dark theme");
                         active: root.dark-theme;
                         clicked => { root.toggle-theme(); }
                     }
                     rtl-btn := ToolBtn {
-                        label: root.ui-rtl ? "LTR" : "RTL";
+                        icon: root.ui-rtl ? FormatIcons.paragraph-ltr : FormatIcons.paragraph-rtl;
+                        description: root.ui-rtl ? "واجهة من اليسار إلى اليمين" : "Right-to-left interface";
                         active: root.ui-rtl;
                         clicked => { root.toggle-ui-rtl(); }
                     }
                     about-btn := ToolBtn {
-                        label: root.ui-rtl ? "حول" : "About";
+                        icon: AppIcons.info;
+                        description: root.ui-rtl ? "حول" : "About";
                         active: root.show-about;
                         clicked => {
                             if (root.show-about) {
@@ -1096,7 +1130,7 @@ export component JadawelViewer inherits Rectangle {
                 x: root.bar-x(sheet-bar.pad, sheet-bar.nav-w);
                 y: (parent.height - self.height) / 2;
                 width: sheet-bar.tabs-overflow ? sheet-bar.nav-w : 0px;
-                label: root.ui-rtl ? "▶" : "◀";
+                icon: root.ui-rtl ? { path: NavIcons.previous.mirrored } : NavIcons.previous;
                 description: root.ui-rtl ? "تمرير تبويبات الأوراق إلى البداية" : "Scroll sheet tabs back";
                 clicked => {
                     root.tab-first = max(0, sheet-bar.first - sheet-bar.visible-count);
@@ -1264,7 +1298,7 @@ export component JadawelViewer inherits Rectangle {
                 x: root.bar-x(sheet-bar.forward-x, sheet-bar.nav-w);
                 y: (parent.height - self.height) / 2;
                 width: sheet-bar.tabs-overflow ? sheet-bar.nav-w : 0px;
-                label: root.ui-rtl ? "◀" : "▶";
+                icon: root.ui-rtl ? { path: NavIcons.next.mirrored } : NavIcons.next;
                 description: root.ui-rtl ? "تمرير تبويبات الأوراق إلى النهاية" : "Scroll sheet tabs forward";
                 clicked => {
                     root.tab-first = min(max(0, root.sheet-count - sheet-bar.visible-count),

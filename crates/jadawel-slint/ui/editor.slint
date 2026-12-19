@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 // Editor-only Maktab chrome, from the shared Maktab kit (which also registers the
 // UI font). Keep the embedded viewer theme independent.
-import { TitleBar, ResizeFrame, Tokens, Accents, PaletteItem } from "@maktab-kit/kit.slint";
-export { Tokens, Accents, PaletteItem }
+import {
+    TitleBar, ResizeFrame, Tokens, Accents, PaletteItem, TooltipLayer, TooltipState,
+    IconButton, StateIcon, StateKind, Icon, Tooltip, FormatIcons, InsertIcons, AppIcons, EditIcons,
+} from "@maktab-kit/kit.slint";
+import { JadawelIcons } from "icons.slint";
+export { Tokens, Accents, PaletteItem, TooltipState }
 
 /// Jadawel's own ink on its accent fill (primary buttons, the selected sheet).
 global AppInk {
@@ -47,6 +51,8 @@ component Tool inherits Rectangle {
     in property <bool> file-icon;
     in property <length> size: rail ? 18px : 12.5px;
     in property <int> weight: primary || active ? 600 : 500;
+    /// A tooltip, for a button whose label is a value (the zoom).
+    in property <string> tip;
     callback clicked();
     accessible-role: button;
     accessible-label: description;
@@ -91,6 +97,7 @@ component Tool inherits Rectangle {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
+    if root.tip != "": Tooltip { width: 100%; height: 100%; text: root.tip; hovered: touch.has-hover; }
 }
 
 component DialogButton inherits Tool {
@@ -123,17 +130,25 @@ component Swatches inherits Rectangle {
     callback pick(int);
     height: 28px;
     for shade[i] in [#00000000, #080808, #2686eb, #3f8f52, #e37435, #e7f0fd, #e8f4e8]: Rectangle {
+        private property <string> colour-name: Tokens.rtl
+            ? ["بلا لون","أسود","أزرق","أخضر","برتقالي","أزرق فاتح","أخضر فاتح"][i]
+            : ["No colour","Black","Blue","Green","Orange","Light blue","Light green"][i];
         x: Tokens.rtl ? root.width - 28px - i * 30px : i * 30px;
         y: 0px; width: 28px; height: 28px;
         border-radius: 14px; border-width: 2px;
         border-color: root.selected == i ? Tokens.accent-ink : transparent;
+        accessible-role: button;
+        accessible-label: self.colour-name;
+        accessible-checked: root.selected == i;
+        accessible-action-default => { root.pick(i); }
         Rectangle {
             x: 4px; y: 4px; width: 20px; height: 20px;
             background: shade;
             border-radius: 10px; border-width: 1.5px; border-color: Tokens.border-control;
-            if i == 0: Label { text: "∅"; horizontal-alignment: center; color: Tokens.ink-body; }
+            if i == 0: Icon { icon: JadawelIcons.no-colour; color: Tokens.ink-body; }
         }
-        TouchArea { mouse-cursor: pointer; clicked => { root.pick(i); } }
+        swatch := TouchArea { mouse-cursor: pointer; clicked => { root.pick(i); } }
+        Tooltip { width: 100%; height: 100%; text: parent.colour-name; hovered: swatch.has-hover; }
     }
 }
 
@@ -291,7 +306,7 @@ export component JadawelEditor inherits Window {
             root.parameter = value;
             root.formats-open = false;
             if (kind == "discard" || kind == "delete") {
-                cancel-button.focus();
+                cancel-button.focus-button();
             } else {
                 parameter-field.focus();
                 parameter-field.select-all();
@@ -303,10 +318,10 @@ export component JadawelEditor inherits Window {
             if (backwards && !root.buttons-only) { parameter-field.focus(); }
             else { confirm-button.focus(); }
         } else if (confirm-button.has-focus) {
-            if (backwards || root.buttons-only) { cancel-button.focus(); }
+            if (backwards || root.buttons-only) { cancel-button.focus-button(); }
             else { parameter-field.focus(); }
         } else if (backwards) { confirm-button.focus(); }
-        else { cancel-button.focus(); }
+        else { cancel-button.focus-button(); }
     }
     function dismiss() {
         root.confirming-stale = false;
@@ -319,7 +334,7 @@ export component JadawelEditor inherits Window {
         if (root.file-dialog && root.recalc-incomplete && !root.confirming-stale) {
             root.confirming-stale = true;
             root.message = "";
-            cancel-button.focus();
+            cancel-button.focus-button();
         } else if (root.dialog == "discard") { root.discard(); }
         else if (root.action(root.dialog == "export" ? EditAction.export :
                      root.dialog == "save" ? EditAction.save :
@@ -475,30 +490,19 @@ export component JadawelEditor inherits Window {
         Rectangle {
             width: 48px; x: root.ui-rtl ? root.width - 48px : 0px; height: 100%; background: Tokens.base;
             Rectangle { x: root.ui-rtl ? 0px : parent.width - 1px; width: 1px; height: 100%; background: Tokens.border-stage; }
-            Tool { x: 7px; y: 10px; rail: true; active: root.rail-open;
-                Path {
-                    x: 10px; y: 10px; width: 14px; height: 14px; viewbox-width: 16; viewbox-height: 16;
-                    stroke: parent.active ? Tokens.accent-ink : Tokens.ink-body; stroke-width: 1.2px;
-                    commands: "M3 1.5H13Q15 1.5 15 3.5V12.5Q15 14.5 13 14.5H3Q1 14.5 1 12.5V3.5Q1 1.5 3 1.5Z M10 2V14";
-                }
-                description: root.ui-rtl ? "الأوراق" : "Sheets"; clicked => { root.toggle-rail(); } }
-            Tool { x: 7px; y: 52px; rail: true; active: !root.rail-open && !root.inspector-open;
-                Path {
-                    x: 10px; y: 10px; width: 14px; height: 14px; viewbox-width: 16; viewbox-height: 16;
-                    stroke: parent.active ? Tokens.accent-ink : Tokens.ink-body; stroke-width: 1.2px;
-                    commands: "M3 1.5H13Q15 1.5 15 3.5V12.5Q15 14.5 13 14.5H3Q1 14.5 1 12.5V3.5Q1 1.5 3 1.5Z M6 2V14 M1 6H15";
-                }
-                description: root.ui-rtl ? "تركيز" : "Focus grid";
-                clicked => { root.rail-open = self.active; root.inspector-open = root.rail-open; root.focus-grid(); } }
-            Tool { x: 7px; y: 94px; rail: true; active: root.inspector-open;
-                for pos[i] in [4px,9px,5px]: Rectangle {
-                    x: 10px; y: 12px + 5px * i; width: 14px; height: 1px;
-                    background: root.inspector-open ? Tokens.accent-ink : Tokens.ink-body;
-                    Rectangle { x: pos - 2px; y: -1.5px; width: 4px; height: 4px; border-radius: 2px; background: parent.background; }
-                }
-                description: root.ui-rtl ? "تنسيق" : "Inspector"; clicked => { root.toggle-inspector(); } }
+            IconButton { x: 8px; y: 11px; size: 32px; checked: root.rail-open;
+                icon: AppIcons.sidebar; directional: true;
+                text: root.ui-rtl ? "الأوراق" : "Sheets"; clicked => { root.toggle-rail(); } }
+            IconButton { x: 8px; y: 53px; size: 32px; checked: !root.rail-open && !root.inspector-open;
+                icon: JadawelIcons.focus-grid;
+                text: root.ui-rtl ? "تركيز" : "Focus grid";
+                clicked => { root.rail-open = self.checked; root.inspector-open = root.rail-open; root.focus-grid(); } }
+            IconButton { x: 8px; y: 95px; size: 32px; checked: root.inspector-open;
+                icon: AppIcons.inspector;
+                text: root.ui-rtl ? "تنسيق" : "Inspector"; clicked => { root.toggle-inspector(); } }
             Rectangle { x: 14px; y: parent.height - 60px; width: 20px; height: 1px; background: Tokens.border-card; }
-            Tool { x: 7px; y: parent.height - 48px; rail: true; DownloadIcon { ink: Tokens.ink-body; } description: root.ui-rtl ? "تصدير" : "Export";
+            IconButton { x: 8px; y: parent.height - 47px; size: 32px; icon: AppIcons.export;
+                text: root.ui-rtl ? "تصدير" : "Export";
                 clicked => { root.open-dialog("export",root.export-path); } }
         }
 
@@ -509,39 +513,46 @@ export component JadawelEditor inherits Window {
                 pure function start(offset: length, size: length) -> length {
                     return root.ui-rtl ? self.width - 14px - offset - size : 14px + offset;
                 }
-                for offset in [72px, 210px, 290px, 404px, 570px]: Rectangle {
+                for offset in [72px, 210px, 290px, 404px, 486px]: Rectangle {
                     x: tools.start(offset,1px); y: 12px; width: 1px; height: 20px; background: Tokens.border-control;
                 }
-                Tool { x: tools.start(0px,30px); y: 7px; size: 17px; label: root.ui-rtl ? "↷" : "↶";
-                    description: root.ui-rtl ? "تراجع" : "Undo"; available: root.can-undo || root.pending || root.inline-edit;
+                IconButton { x: tools.start(1px,28px); y: 8px; icon: EditIcons.undo; directional: true;
+                    text: root.ui-rtl ? "تراجع" : "Undo"; shortcut: "Ctrl+Z"; enabled: root.can-undo || root.pending || root.inline-edit;
                     clicked => { root.run-action(EditAction.undo,0); } }
-                Tool { x: tools.start(34px,30px); y: 7px; size: 17px; label: root.ui-rtl ? "↶" : "↷";
-                    description: root.ui-rtl ? "إعادة" : "Redo"; available: root.can-redo;
+                IconButton { x: tools.start(35px,28px); y: 8px; icon: EditIcons.redo; directional: true;
+                    text: root.ui-rtl ? "إعادة" : "Redo"; shortcut: "Ctrl+Y"; enabled: root.can-redo;
                     clicked => { root.run-action(EditAction.redo,0); } }
                 Tool { x: tools.start(81px,120px); y: 7px; width: 120px; ghost: true;
+                    description: (root.ui-rtl ? "تنسيق الرقم: " : "Number format: ") + root.formats[root.format-index];
+                    tip: root.ui-rtl ? "تنسيق الرقم" : "Number format";
                     label: root.formats[root.format-index] + "  ⌄"; clicked => { root.choose-format(); } }
-                Tool { x: tools.start(218px,30px); y: 7px; label: "B"; weight: 700; active: root.bold;
+                IconButton { x: tools.start(219px,28px); y: 8px; icon: FormatIcons.bold; checked: root.bold;
+                    text: root.ui-rtl ? "غامق" : "Bold"; shortcut: "Ctrl+B";
                     clicked => { root.run-action(EditAction.bold,0); } }
-                Tool { x: tools.start(252px,30px); y: 7px; label: "I"; active: root.italic;
+                IconButton { x: tools.start(253px,28px); y: 8px; icon: FormatIcons.italic; checked: root.italic;
+                    text: root.ui-rtl ? "مائل" : "Italic"; shortcut: "Ctrl+I";
                     clicked => { root.run-action(EditAction.italic,0); } }
-                for position[i] in [1,2,3]: Tool {
-                    x: tools.start(299px + 34px * i,30px); y: 7px; label: ""; active: root.alignment == position;
-                    description: root.ui-rtl ? ["يسار","وسط","يمين"][i] : ["Left","Center","Right"][i];
+                // Left and right are the cell's sides, not the reading direction.
+                for position[i] in [1,2,3]: IconButton {
+                    x: tools.start(300px + 34px * i,28px); y: 8px; checked: root.alignment == position;
+                    icon: [FormatIcons.align-start, FormatIcons.align-center, FormatIcons.align-end][i];
+                    text: root.ui-rtl ? ["محاذاة إلى اليسار","توسيط","محاذاة إلى اليمين"][i] : ["Align left","Align center","Align right"][i];
                     clicked => { root.run-action(EditAction.align,position); }
-                    for len[j] in [14px,9px,14px,7px]: Rectangle {
-                        y: 10px + j * 3px; height: 1px; width: len;
-                        x: position == 1 ? 8px : position == 2 ? (30px - len) / 2 : 22px - len;
-                        background: root.alignment == position ? Tokens.accent-ink : Tokens.ink-secondary;
-                    }
                 }
-                Tool { x: tools.start(414px,72px); y: 7px; width: 72px; label: root.ui-rtl ? "+ صف" : "+ Row";
+                IconButton { x: tools.start(415px,28px); y: 8px; icon: JadawelIcons.insert-row;
+                    text: root.ui-rtl ? "إدراج صف" : "Insert row";
                     clicked => { root.run-action(EditAction.insert-row,0); } }
-                Tool { x: tools.start(490px,72px); y: 7px; width: 72px; label: root.ui-rtl ? "+ عمود" : "+ Column";
+                IconButton { x: tools.start(449px,28px); y: 8px; icon: JadawelIcons.insert-column;
+                    text: root.ui-rtl ? "إدراج عمود" : "Insert column";
                     clicked => { root.run-action(EditAction.insert-col,0); } }
-                Tool { x: tools.start(580px,90px); y: 7px; width: 90px; active: root.merged;
-                    label: root.merged ? (root.ui-rtl ? "فك الدمج" : "Unmerge") : (root.ui-rtl ? "دمج" : "Merge");
+                IconButton { x: tools.start(497px,28px); y: 8px; checked: root.merged;
+                    icon: root.merged ? JadawelIcons.unmerge : JadawelIcons.merge;
+                    text: root.merged ? (root.ui-rtl ? "فك الدمج" : "Unmerge") : (root.ui-rtl ? "دمج الخلايا" : "Merge cells");
                     clicked => { root.run-action(root.merged ? EditAction.unmerge : EditAction.merge,0); } }
-                Tool { x: tools.start(674px,74px); y: 7px; width: 74px; label: root.sheet-rtl ? "¶  RTL" : "¶  LTR"; active: root.sheet-rtl;
+                IconButton { x: tools.start(531px,28px); y: 8px; checked: root.sheet-rtl;
+                    icon: root.sheet-rtl ? FormatIcons.paragraph-rtl : FormatIcons.paragraph-ltr;
+                    text: root.sheet-rtl ? (root.ui-rtl ? "اتجاه الورقة: من اليمين إلى اليسار" : "Sheet direction: right to left")
+                        : (root.ui-rtl ? "اتجاه الورقة: من اليسار إلى اليمين" : "Sheet direction: left to right");
                     clicked => { root.run-action(EditAction.direction,0); } }
                 // Also on the rail and in the command field; shown here when the row has room.
                 Tool { x: root.ui-rtl ? 14px : parent.width - 114px; y: 7px; width: 100px; primary: true; visible: parent.width >= 880px;
@@ -570,10 +581,12 @@ export component JadawelEditor inherits Window {
                 width: root.rail-open ? 224px : 0px; visible: root.rail-open; clip: true;
                 Rectangle { x: root.ui-rtl ? 0px : 223px; width: 1px; height: 100%; background: Tokens.border-stage; }
                 Rectangle { x: 12px; y: 12px; width: 200px; height: 28px; background: Tokens.control; border-radius: 6px;
-                    Tool { x: root.ui-rtl ? 100px : 2px; y: 2px; width: 98px; segment: true; active: !root.structure;
-                        label: root.ui-rtl ? "الأوراق" : "Sheets"; clicked => { root.structure = false; } }
-                    Tool { x: root.ui-rtl ? 2px : 100px; y: 2px; width: 98px; segment: true; active: root.structure;
-                        label: root.ui-rtl ? "البنية" : "Structure"; clicked => { root.structure = true; } }
+                    IconButton { x: root.ui-rtl ? 100px : 2px; y: 2px; width: 98px; height: 24px; checked: !root.structure;
+                        icon: InsertIcons.table;
+                        text: root.ui-rtl ? "الأوراق" : "Sheets"; clicked => { root.structure = false; } }
+                    IconButton { x: root.ui-rtl ? 2px : 100px; y: 2px; width: 98px; height: 24px; checked: root.structure;
+                        icon: JadawelIcons.structure;
+                        text: root.ui-rtl ? "البنية" : "Structure"; clicked => { root.structure = true; } }
                 }
                 Rectangle { y: 50px; width: 100%; height: 1px; background: Tokens.border-card; }
                 if !root.structure: Flickable {
@@ -588,20 +601,30 @@ export component JadawelEditor inherits Window {
                 if !root.structure: Rectangle {
                     y: parent.height - 90px; width: 100%; height: 90px;
                     Rectangle { height: 1px; width: 100%; y: 0px; background: Tokens.border-card; }
+                    // The pane's main action keeps its label.
                     Tool { x: 10px; y: 10px; width: 204px; ghost: true; label: root.ui-rtl ? "+  إضافة ورقة" : "+  Add sheet";
                         clicked => { root.run-action(EditAction.add-sheet,0); } }
-                    Tool { x: root.ui-rtl ? 114px : 10px; y: 46px; width: 100px; label: root.ui-rtl ? "إعادة التسمية" : "Rename";
+                    IconButton { x: root.ui-rtl ? 186px : 10px; y: 48px; icon: EditIcons.edit;
+                        text: root.ui-rtl ? "إعادة تسمية الورقة" : "Rename sheet";
                         clicked => { root.open-dialog("rename",root.sheet-name); } }
-                    Tool { x: root.ui-rtl ? 10px : 114px; y: 46px; width: 100px; label: root.ui-rtl ? "حذف" : "Delete";
-                        available: root.sheets.length > 1; clicked => { root.open-dialog("delete",root.sheet-name); } }
+                    IconButton { x: root.ui-rtl ? 152px : 44px; y: 48px; icon: EditIcons.delete; destructive: true;
+                        text: root.ui-rtl ? "حذف الورقة" : "Delete sheet";
+                        enabled: root.sheets.length > 1; clicked => { root.open-dialog("delete",root.sheet-name); } }
                 }
                 if root.structure: Flickable {
                     x: 10px; y: 61px; width: 204px; height: parent.height - 71px;
                     content-width: self.width; content-height: max(self.height, 270px);
-                    for op[i] in [EditAction.insert-row,EditAction.delete-row,EditAction.insert-col,EditAction.delete-col,EditAction.merge,EditAction.unmerge,EditAction.clear]: Tool {
-                        x: 0px; y: i * 38px; width: 204px; list-item: true; size: 12px;
-                        label: root.ui-rtl ? ["إدراج صف","حذف صف","إدراج عمود","حذف عمود","دمج الخلايا","فك الدمج","مسح المحتوى"][i]
+                    // Rows, columns, then cells, one icon each, from the start edge.
+                    for op[i] in [EditAction.insert-row,EditAction.delete-row,EditAction.insert-col,EditAction.delete-col,EditAction.merge,EditAction.unmerge,EditAction.clear]: IconButton {
+                        private property <int> column: i < 4 ? mod(i, 2) : i - 4;
+                        x: root.ui-rtl ? 204px - 32px - self.column * 38px : self.column * 38px;
+                        y: (i < 2 ? 0 : i < 4 ? 1 : 2) * 40px; size: 32px;
+                        icon: [JadawelIcons.insert-row,JadawelIcons.delete-row,JadawelIcons.insert-column,JadawelIcons.delete-column,
+                            JadawelIcons.merge,JadawelIcons.unmerge,JadawelIcons.clear][i];
+                        destructive: op == EditAction.delete-row || op == EditAction.delete-col;
+                        text: root.ui-rtl ? ["إدراج صف","حذف صف","إدراج عمود","حذف عمود","دمج الخلايا","فك الدمج","مسح المحتوى"][i]
                             : ["Insert row","Delete row","Insert column","Delete column","Merge cells","Unmerge","Clear contents"][i];
+                        shortcut: op == EditAction.clear ? "Delete" : "";
                         clicked => { root.run-action(op,0); }
                     }
                 }
@@ -638,11 +661,19 @@ export component JadawelEditor inherits Window {
                             Rectangle { height: 8px; }
                             HorizontalLayout {
                                 spacing: 4px;
-                                Tool { label: "−"; ghost: true; clicked => { root.run-action(EditAction.font-size,root.font-points - 1); } }
+                                IconButton { icon: JadawelIcons.font-smaller; size: 30px;
+                                    text: root.ui-rtl ? "تصغير الخط" : "Smaller text";
+                                    clicked => { root.run-action(EditAction.font-size,root.font-points - 1); } }
                                 Label { text: root.font-points + " pt"; horizontal-alignment: center; }
-                                Tool { label: "+"; ghost: true; clicked => { root.run-action(EditAction.font-size,root.font-points + 1); } }
-                                Tool { label: "B"; width: 40px; weight: 700; ghost: true; active: root.bold; clicked => { root.run-action(EditAction.bold,0); } }
-                                Tool { label: "I"; width: 40px; ghost: true; active: root.italic; clicked => { root.run-action(EditAction.italic,0); } }
+                                IconButton { icon: JadawelIcons.font-larger; size: 30px;
+                                    text: root.ui-rtl ? "تكبير الخط" : "Larger text";
+                                    clicked => { root.run-action(EditAction.font-size,root.font-points + 1); } }
+                                IconButton { icon: FormatIcons.bold; size: 30px; checked: root.bold;
+                                    text: root.ui-rtl ? "غامق" : "Bold"; shortcut: "Ctrl+B";
+                                    clicked => { root.run-action(EditAction.bold,0); } }
+                                IconButton { icon: FormatIcons.italic; size: 30px; checked: root.italic;
+                                    text: root.ui-rtl ? "مائل" : "Italic"; shortcut: "Ctrl+I";
+                                    clicked => { root.run-action(EditAction.italic,0); } }
                             }
                         }
                         Rectangle { height: 1px; background: Tokens.border-card; }
@@ -651,8 +682,9 @@ export component JadawelEditor inherits Window {
                             Caption { ar: "المحاذاة"; en: "Alignment"; }
                             Rectangle {
                                 height: 28px; background: Tokens.base; border-radius: 6px; border-width: 1px; border-color: Tokens.border-card;
-                                for pos[i] in 4: Tool { x: 2px + i * 53px; y: 2px; width: 53px; segment: true; active: root.alignment == i;
-                                    label: root.ui-rtl ? ["تلقائي","يسار","وسط","يمين"][i] : ["Auto","Left","Center","Right"][i];
+                                for pos[i] in 4: IconButton { x: 2px + i * 53px; y: 2px; width: 53px; height: 24px; checked: root.alignment == i;
+                                    icon: [JadawelIcons.align-auto, FormatIcons.align-start, FormatIcons.align-center, FormatIcons.align-end][i];
+                                    text: root.ui-rtl ? ["محاذاة تلقائية","محاذاة إلى اليسار","توسيط","محاذاة إلى اليمين"][i] : ["Automatic alignment","Align left","Align center","Align right"][i];
                                     clicked => { root.run-action(EditAction.align,i); } }
                             }
                         }
@@ -670,15 +702,20 @@ export component JadawelEditor inherits Window {
                             padding: 14px;
                             Caption { ar: "الورقة"; en: "Sheet"; }
                             Rectangle { height: 28px; background: Tokens.base; border-radius: 6px; border-width: 1px; border-color: Tokens.border-card;
-                                Tool { x: 2px; y: 2px; width: 106px; label: "LTR"; segment: true; active: !root.sheet-rtl;
+                                IconButton { x: 2px; y: 2px; width: 106px; height: 24px; checked: !root.sheet-rtl;
+                                    icon: FormatIcons.paragraph-ltr; text: root.ui-rtl ? "ورقة من اليسار إلى اليمين" : "Sheet left to right";
                                     clicked => { if (root.sheet-rtl) { root.run-action(EditAction.direction,0); } } }
-                                Tool { x: 108px; y: 2px; width: 106px; label: "RTL"; segment: true; active: root.sheet-rtl;
+                                IconButton { x: 108px; y: 2px; width: 106px; height: 24px; checked: root.sheet-rtl;
+                                    icon: FormatIcons.paragraph-rtl; text: root.ui-rtl ? "ورقة من اليمين إلى اليسار" : "Sheet right to left";
                                     clicked => { if (!root.sheet-rtl) { root.run-action(EditAction.direction,0); } } }
                             }
                             Rectangle { height: 8px; }
-                            Tool { width: 216px; ghost: true; active: root.frozen;
-                                label: root.frozen ? (root.ui-rtl ? "إلغاء تجميد الأجزاء" : "Unfreeze panes") : (root.ui-rtl ? "تجميد الأجزاء" : "Freeze panes");
-                                clicked => { root.run-action(EditAction.freeze,0); } }
+                            HorizontalLayout {
+                                alignment: root.ui-rtl ? end : start;
+                                IconButton { icon: JadawelIcons.freeze; size: 30px; checked: root.frozen;
+                                    text: root.frozen ? (root.ui-rtl ? "إلغاء تجميد الأجزاء" : "Unfreeze panes") : (root.ui-rtl ? "تجميد الأجزاء" : "Freeze panes");
+                                    clicked => { root.run-action(EditAction.freeze,0); } }
+                            }
                         }
                         Rectangle { height: 1px; background: Tokens.border-card; }
                     }
@@ -743,8 +780,10 @@ export component JadawelEditor inherits Window {
                 if root.warning != "" && root.dialog == "": Rectangle {
                     x: 12px; y: parent.height - 46px; width: parent.width - 24px; height: 36px;
                     background: Tokens.warn-bg; border-radius: 6px;
-                    Label { x: 12px; height: 100%; width: parent.width - 52px; text: root.warning; color: Tokens.warn-ink; }
-                    if root.message != "": Tool { label: "×"; x: parent.width - 34px; y: 3px; clicked => { root.message = ""; } }
+                    StateIcon { x: root.ui-rtl ? parent.width - 28px : 12px; y: 10px; state: StateKind.warning; text: root.warning; }
+                    Label { x: 36px; height: 100%; width: parent.width - 76px; text: root.warning; color: Tokens.warn-ink; accessible-role: none; }
+                    if root.message != "": IconButton { icon: AppIcons.close; x: root.ui-rtl ? 4px : parent.width - 32px; y: 4px;
+                        text: root.ui-rtl ? "إغلاق الرسالة" : "Dismiss"; clicked => { root.message = ""; } }
                 }
             }
 
@@ -758,9 +797,15 @@ export component JadawelEditor inherits Window {
                     text: root.display-value; color: Tokens.ink-body; font-size: 11.5px; }
                 HorizontalLayout {
                 x: root.ui-rtl ? 14px : parent.width - 130px; y: 1px; width: 116px; height: 30px; spacing: 2px;
-                    Tool { label: "−"; available: root.zoom > 50; clicked => { root.run-action(EditAction.zoom,root.zoom - 10); } }
-                    Tool { width: 48px; label: root.zoom + "%"; size: 11.5px; clicked => { root.run-action(EditAction.zoom,100); } }
-                    Tool { label: "+"; available: root.zoom < 200; clicked => { root.run-action(EditAction.zoom,root.zoom + 10); } }
+                    IconButton { y: 1px; icon: AppIcons.zoom-out; enabled: root.zoom > 50;
+                        text: root.ui-rtl ? "تصغير العرض" : "Zoom out";
+                        clicked => { root.run-action(EditAction.zoom,root.zoom - 10); } }
+                    Tool { width: 48px; label: root.zoom + "%"; size: 11.5px;
+                        description: root.ui-rtl ? "إعادة التكبير إلى 100%" : "Reset zoom to 100%"; tip: self.description;
+                        clicked => { root.run-action(EditAction.zoom,100); } }
+                    IconButton { y: 1px; icon: AppIcons.zoom-in; enabled: root.zoom < 200;
+                        text: root.ui-rtl ? "تكبير العرض" : "Zoom in";
+                        clicked => { root.run-action(EditAction.zoom,root.zoom + 10); } }
                 }
             }
         }
@@ -803,7 +848,9 @@ export component JadawelEditor inherits Window {
                     wrap: word-wrap; color: Tokens.warn-ink; text: root.omissions; }
                 Label { x: 20px; y: 164px + parent.loss-height; width: 440px; height: parent.stale-height; visible: self.height > 0px;
                     wrap: word-wrap; color: Tokens.warn-ink; text: root.recalc-warning; }
-                cancel-button := DialogButton { x: root.ui-rtl ? 180px : 188px; y: parent.height - 50px; width: 112px; ghost: true; label: root.ui-rtl ? "إلغاء" : "Cancel";
+                // Cancel is an icon; the main action keeps its label.
+                cancel-button := IconButton { x: root.ui-rtl ? 180px : 268px; y: parent.height - 49px; size: 32px;
+                    icon: AppIcons.close; text: root.ui-rtl ? "إلغاء" : "Cancel"; shortcut: "Esc";
                     clicked => { root.dismiss(); } }
                 confirm-button := DialogButton { x: root.ui-rtl ? 20px : 308px; y: parent.height - 50px; width: 152px; primary: true;
                     label: root.confirming-stale ? (root.ui-rtl ? "استخدام النتائج المحفوظة" : "Use cached results")
@@ -822,4 +869,6 @@ export component JadawelEditor inherits Window {
         enabled: !root.maximized;
         chrome(action) => { root.chrome(action); }
     }
+    // The window's one tooltip bubble, above everything.
+    TooltipLayer { width: 100%; height: 100%; }
 }

@@ -2,6 +2,8 @@ fn main() {
     println!("cargo:rerun-if-changed=ui/editor.slint");
     println!("cargo:rerun-if-changed=ui/viewer.slint");
     println!("cargo:rerun-if-changed=ui/jadawel.slint");
+    println!("cargo:rerun-if-changed=ui/icons.slint");
+    println!("cargo:rerun-if-changed=tests/embed_host.slint");
     println!("cargo:rerun-if-changed=../../assets/logo.png");
     // The UI tests find elements in the accessibility tree with the testing backend's
     // `ElementHandle`, which only sees elements when the generated code carries Slint's
@@ -27,6 +29,16 @@ fn main() {
             "maktab-kit".to_string(),
             kit.into(),
         )]));
+    // The embedding tests' host window: a `slint!` macro cannot find the kit (its
+    // library path is a Cargo checkout that differs per machine), so it is compiled
+    // here, next to the viewer, and the tests include it from OUT_DIR.
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    slint_build::compile_with_output_path(
+        "tests/embed_host.slint",
+        out.join("embed_host.rs"),
+        config.clone(),
+    )
+    .expect("Unable to compile tests/embed_host.slint");
     slint_build::compile_with_config("ui/jadawel.slint", config)
         .expect("Unable to compile ui/jadawel.slint");
 }

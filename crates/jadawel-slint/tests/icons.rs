@@ -1,0 +1,333 @@
+//! The toolbar, rail, pane, status-bar and dialog buttons of the editor and the
+//! viewer are icons with tooltips: each is named by its tooltip text, in Arabic
+//! and English, and the tooltip shows on hover (after the delay) and at once on
+//! keyboard focus. Pointer events go to the window (never the system cursor),
+//! with the testing backend's mock clock.
+use std::sync::Arc;
+use std::time::Duration;
+
+use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+use jadawel_core::model::{Sheet, SourceFormat, Workbook};
+use jadawel_core::EditSession;
+use jadawel_slint::{
+    bind_editor, JadawelController, JadawelEditor, JadawelWindow, MemoryClipboard, TooltipState,
+};
+use slint::platform::{Key, WindowEvent};
+use slint::{ComponentHandle, LogicalPosition, LogicalSize};
+
+fn wait(ms: u64) {
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(ms));
+}
+
+/// The one visible button named `label`.
+fn button(component: &impl ComponentHandle, label: &str) -> ElementHandle {
+    let found: Vec<_> = ElementHandle::find_by_accessible_label(component, label)
+        .filter(|e| e.accessible_role() == Some(AccessibleRole::Button) && e.size().width > 0.)
+        .collect();
+    assert!(!found.is_empty(), "no button named {label:?}");
+    found.into_iter().next().unwrap()
+}
+
+fn hover(component: &impl ComponentHandle, label: &str) {
+    let e = button(component, label);
+    let (at, size) = (e.absolute_position(), e.size());
+    component
+        .window()
+        .dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(at.x + size.width / 2., at.y + size.height / 2.),
+        });
+}
+
+fn leave(component: &impl ComponentHandle) {
+    component
+        .window()
+        .dispatch_event(WindowEvent::PointerExited);
+    wait(1);
+}
+
+fn tip<C: ComponentHandle>(component: &C) -> Option<String>
+where
+    for<'a> TooltipState<'a>: slint::Global<'a, C>,
+{
+    let state = component.global::<TooltipState>();
+    state.get_visible().then(|| state.get_text().to_string())
+}
+
+fn editor() -> JadawelEditor {
+    i_slint_backend_testing::init_no_event_loop();
+    let w = JadawelEditor::new().unwrap();
+    bind_editor(&w, EditSession::new_blank(true), None).unwrap();
+    w.window().set_size(LogicalSize::new(1360., 840.));
+    w.show().unwrap();
+    w.invoke_focus_grid();
+    w
+}
+
+fn has_debug_info() -> bool {
+    if !jadawel_slint::ui_has_debug_info() {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI must build the tests with SLINT_EMIT_DEBUG_INFO=1"
+        );
+        return false;
+    }
+    true
+}
+
+#[test]
+fn editor_buttons_are_named_by_their_tooltips_in_both_languages() {
+    if !has_debug_info() {
+        return;
+    }
+    let w = editor();
+    let both: [(bool, &[&str]); 2] = [
+        (
+            true,
+            &[
+                "الأوراق",
+                "تركيز",
+                "تنسيق",
+                "تصدير",
+                "تراجع (Ctrl+Z)",
+                "إعادة (Ctrl+Y)",
+                "غامق (Ctrl+B)",
+                "مائل (Ctrl+I)",
+                "محاذاة إلى اليسار",
+                "توسيط",
+                "محاذاة إلى اليمين",
+                "إدراج صف",
+                "إدراج عمود",
+                "دمج الخلايا",
+                "اتجاه الورقة: من اليمين إلى اليسار",
+                "البنية",
+                "إعادة تسمية الورقة",
+                "حذف الورقة",
+                "تصغير الخط",
+                "تكبير الخط",
+                "محاذاة تلقائية",
+                "ورقة من اليسار إلى اليمين",
+                "ورقة من اليمين إلى اليسار",
+                "تجميد الأجزاء",
+                "تصغير العرض",
+                "تكبير العرض",
+                "إعادة التكبير إلى 100%",
+                "بلا لون",
+                "برتقالي",
+            ],
+        ),
+        (
+            false,
+            &[
+                "Sheets",
+                "Focus grid",
+                "Inspector",
+                "Export",
+                "Undo (Ctrl+Z)",
+                "Redo (Ctrl+Y)",
+                "Bold (Ctrl+B)",
+                "Italic (Ctrl+I)",
+                "Align left",
+                "Align center",
+                "Align right",
+                "Insert row",
+                "Insert column",
+                "Merge cells",
+                "Sheet direction: right to left",
+                "Structure",
+                "Rename sheet",
+                "Delete sheet",
+                "Smaller text",
+                "Larger text",
+                "Automatic alignment",
+                "Sheet left to right",
+                "Sheet right to left",
+                "Freeze panes",
+                "Zoom out",
+                "Zoom in",
+                "Reset zoom to 100%",
+                "No colour",
+                "Orange",
+            ],
+        ),
+    ];
+    for (rtl, labels) in both {
+        w.set_ui_rtl(rtl);
+        for label in labels {
+            button(&w, label);
+        }
+    }
+    // The structure list: one icon per command.
+    hover(&w, "Structure");
+    let at = button(&w, "Structure");
+    let (p, s) = (at.absolute_position(), at.size());
+    for event in [
+        WindowEvent::PointerPressed {
+            position: LogicalPosition::new(p.x + s.width / 2., p.y + s.height / 2.),
+            button: slint::platform::PointerEventButton::Left,
+        },
+        WindowEvent::PointerReleased {
+            position: LogicalPosition::new(p.x + s.width / 2., p.y + s.height / 2.),
+            button: slint::platform::PointerEventButton::Left,
+        },
+    ] {
+        w.window().dispatch_event(event);
+    }
+    for label in [
+        "Insert row",
+        "Delete row",
+        "Insert column",
+        "Delete column",
+        "Merge cells",
+        "Unmerge",
+        "Clear contents (Delete)",
+    ] {
+        button(&w, label);
+    }
+    // A dialog: Cancel is an icon, the main action keeps its label.
+    w.invoke_open_dialog("discard".into(), "".into());
+    button(&w, "Cancel (Esc)");
+    button(&w, "Discard");
+}
+
+#[test]
+fn editor_tooltips_show_on_hover_after_the_delay_and_on_focus() {
+    if !has_debug_info() {
+        return;
+    }
+    let w = editor();
+    w.set_ui_rtl(false);
+    let delay = w.global::<TooltipState>().get_delay() as u64;
+
+    hover(&w, "Bold (Ctrl+B)");
+    wait(delay / 2);
+    assert_eq!(tip(&w), None, "no tooltip before the delay");
+    wait(delay);
+    assert_eq!(tip(&w).as_deref(), Some("Bold (Ctrl+B)"));
+    leave(&w);
+    assert_eq!(tip(&w), None, "the tooltip leaves with the pointer");
+
+    // A disabled button still explains itself.
+    hover(&w, "Redo (Ctrl+Y)");
+    wait(delay + 50);
+    assert_eq!(tip(&w).as_deref(), Some("Redo (Ctrl+Y)"));
+    leave(&w);
+
+    // A colour swatch says which colour it is.
+    hover(&w, "Orange");
+    wait(delay + 50);
+    assert_eq!(tip(&w).as_deref(), Some("Orange"));
+    leave(&w);
+
+    // Opening a dialog focuses Cancel: its tooltip shows at once.
+    w.set_ui_rtl(true);
+    w.invoke_open_dialog("discard".into(), "".into());
+    wait(1);
+    assert_eq!(tip(&w).as_deref(), Some("إلغاء (Esc)"));
+    // Esc closes the dialog, and the tooltip with it.
+    w.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Escape.into(),
+    });
+    wait(1);
+    assert_eq!(w.get_dialog(), "");
+    assert_eq!(tip(&w), None);
+}
+
+#[test]
+fn a_click_on_a_rail_icon_runs_its_command() {
+    if !has_debug_info() {
+        return;
+    }
+    let w = editor();
+    w.set_ui_rtl(false);
+    assert!(w.get_inspector_open());
+    let e = button(&w, "Inspector");
+    let (p, s) = (e.absolute_position(), e.size());
+    let position = LogicalPosition::new(p.x + s.width / 2., p.y + s.height / 2.);
+    for event in [
+        WindowEvent::PointerMoved { position },
+        WindowEvent::PointerPressed {
+            position,
+            button: slint::platform::PointerEventButton::Left,
+        },
+        WindowEvent::PointerReleased {
+            position,
+            button: slint::platform::PointerEventButton::Left,
+        },
+    ] {
+        w.window().dispatch_event(event);
+    }
+    assert!(!w.get_inspector_open());
+}
+
+fn viewer() -> (JadawelController, JadawelWindow) {
+    i_slint_backend_testing::init_no_event_loop();
+    let mut wb = Workbook::new("example.test", SourceFormat::Xlsx);
+    wb.sheets.push(Sheet::new("S"));
+    let ctrl = JadawelController::with_clipboard(wb, Arc::new(MemoryClipboard::new()));
+    let win = JadawelWindow::new().unwrap();
+    win.window().set_size(LogicalSize::new(1100., 700.));
+    ctrl.bind_window(&win);
+    win.show().unwrap();
+    (ctrl, win)
+}
+
+#[test]
+fn viewer_buttons_are_icons_with_tooltips() {
+    if !has_debug_info() {
+        return;
+    }
+    let (_ctrl, win) = viewer();
+    for (rtl, labels) in [
+        (
+            true,
+            [
+                "المطابقة السابقة",
+                "المطابقة التالية",
+                "نسخ التحديد بصيغة TSV",
+                "تصغير",
+                "إعادة ضبط التكبير",
+                "تكبير",
+                "المظهر الداكن",
+                "واجهة من اليسار إلى اليمين",
+                "حول",
+            ],
+        ),
+        (
+            false,
+            [
+                "Previous match",
+                "Next match",
+                "Copy the selection as TSV",
+                "Zoom out",
+                "Reset zoom",
+                "Zoom in",
+                "Dark theme",
+                "Right-to-left interface",
+                "About",
+            ],
+        ),
+    ] {
+        win.set_ui_rtl(rtl);
+        for label in labels {
+            button(&win, label);
+        }
+    }
+    let delay = win.global::<TooltipState>().get_delay() as u64;
+    hover(&win, "Zoom in");
+    wait(delay + 50);
+    assert_eq!(tip(&win).as_deref(), Some("Zoom in"));
+    leave(&win);
+    // The zoom button shows a value; its tooltip says what it does.
+    hover(&win, "Reset zoom");
+    wait(delay + 50);
+    assert_eq!(tip(&win).as_deref(), Some("Reset zoom"));
+    leave(&win);
+    // Keyboard focus shows the tooltip at once.
+    win.invoke_focus_about_button();
+    wait(1);
+    assert_eq!(tip(&win).as_deref(), Some("About"));
+    // In Arabic, the theme button names the other theme in Arabic.
+    win.set_ui_rtl(true);
+    win.set_dark_theme(true);
+    button(&win, "المظهر الفاتح");
+}
