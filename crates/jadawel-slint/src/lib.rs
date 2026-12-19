@@ -2,6 +2,7 @@
 
 slint::include_modules!();
 
+pub mod chrome;
 mod editor;
 pub use editor::bind_editor;
 
