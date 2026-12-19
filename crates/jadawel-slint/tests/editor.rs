@@ -214,7 +214,8 @@ fn desktop_shell_and_pointer_input() {
     w.show().unwrap();
     w.invoke_redraw(0., 0.);
     assert_eq!(w.get_grid_width(), 844.);
-    assert_eq!(w.get_grid_height(), 682.);
+    // The 40px title bar replaced the 46px header row.
+    assert_eq!(w.get_grid_height(), 688.);
     let click = |x, y| {
         let position = LogicalPosition::new(x, y);
         let button = PointerEventButton::Left;
@@ -242,7 +243,13 @@ fn desktop_shell_and_pointer_input() {
         let image = w.window().take_snapshot().unwrap();
         let rail_x = if rtl { 1340 } else { 20 };
         let p = image.as_slice()[400 * image.width() as usize + rail_x];
-        assert_eq!((p.r, p.g, p.b), (0, 0, 0));
+        // The rail sits on the Maktab base surface of the current theme.
+        let base = if dark { (26, 29, 35) } else { (245, 247, 250) };
+        assert_eq!((p.r, p.g, p.b), base);
+        // So does the title bar's card surface.
+        let p = image.as_slice()[3 * image.width() as usize + 680];
+        let card = if dark { (27, 30, 36) } else { (255, 255, 255) };
+        assert_eq!((p.r, p.g, p.b), card);
         if let Some(dir) = std::env::var_os("JADAWEL_SNAPSHOT_DIR") {
             let dir = std::path::PathBuf::from(dir);
             std::fs::create_dir_all(&dir).unwrap();
@@ -254,13 +261,13 @@ fn desktop_shell_and_pointer_input() {
     // The English UI puts the app rail on the left, independently of sheet order.
     click(295., 68.);
     assert!(w.get_bold());
-    click(1204., 463.);
+    click(1204., 457.);
     assert_eq!(w.get_fill(), 2);
-    click(24., 79.);
+    click(24., 67.);
     assert!(!w.get_rail_open());
-    click(24., 163.);
+    click(24., 151.);
     assert!(!w.get_inspector_open());
-    click(1310., 23.);
+    click(1296., 62.);
     assert_eq!(w.get_dialog(), "export");
     press(&w, Key::Escape);
     assert!(w.get_dialog().is_empty());
@@ -1352,4 +1359,54 @@ fn uncached_pass2_wrapped_unsupported_formula_flags_incomplete_recalc() {
 #[test]
 fn uncached_pass2_wrapped_unsupported_array_flags_incomplete_recalc() {
     assert_uncached_pass2_wrapped_unsupported_flags_incomplete(true);
+}
+
+/// The title bar lists the editor's own commands and only claims "saved" when
+/// a file on this device holds every change.
+#[test]
+fn title_bar_commands_and_saved_state() {
+    let w = editor(EditSession::new_blank(true));
+    assert!(!w.get_on_disk());
+    assert_eq!(w.get_titlebar_height(), 40.);
+    let all: Vec<_> = (0..33)
+        .map(|id| jadawel_slint::PaletteItem {
+            id,
+            ar: "".into(),
+            en: "".into(),
+            keys: "".into(),
+        })
+        .collect();
+    let items = slint::ModelRc::new(slint::VecModel::from(all));
+    assert_eq!(w.invoke_filter(items.clone(), "".into()).row_count(), 33);
+    let named = slint::ModelRc::new(slint::VecModel::from(vec![
+        jadawel_slint::PaletteItem {
+            id: 14,
+            ar: "دمج الخلايا".into(),
+            en: "Merge cells".into(),
+            keys: "".into(),
+        },
+        jadawel_slint::PaletteItem {
+            id: 4,
+            ar: "غامق".into(),
+            en: "Bold".into(),
+            keys: "Ctrl+B".into(),
+        },
+    ]));
+    let hits = w.invoke_filter(named.clone(), "merge".into());
+    assert_eq!(hits.row_count(), 1);
+    assert_eq!(hits.row_data(0).unwrap().id, 14);
+    assert_eq!(
+        w.invoke_filter(named.clone(), "ctrl+b".into()).row_count(),
+        1
+    );
+    assert_eq!(w.invoke_filter(named, "chart".into()).row_count(), 0);
+    // Ctrl+K and F6 leave the grid's editing state alone.
+    ctrl(&w, "k");
+    press(&w, Key::Escape);
+    press(&w, Key::F6);
+    w.invoke_focus_grid();
+    press(&w, "7");
+    assert_eq!(w.get_draft(), "7");
+    // The suite switcher always knows this app is installed.
+    assert!(w.get_installed().row_data(2).unwrap());
 }

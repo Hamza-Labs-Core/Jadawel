@@ -8,6 +8,10 @@ repository.workspace = true
 publish.workspace = true
 description = "Embeddable Slint 1.19 spreadsheet viewer component for Bareed and Jadawel."
 
+[features]
+# Native window move and edge resize for the frameless editor window.
+winit = ["slint/backend-winit", "slint/unstable-winit-030"]
+
 [dependencies]
 arboard.workspace = true
 jadawel-core.workspace = true

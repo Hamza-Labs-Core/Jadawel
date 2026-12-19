@@ -57,6 +57,8 @@ pub fn bind_editor(win: &Window, session: EditSession, source: Option<PathBuf>) 
     };
     state.normalize_selection();
     win.set_workbook_title(state.session.workbook().title.as_str().into());
+    win.set_on_disk(state.source.is_some());
+    crate::chrome::bind_chrome(win);
     win.set_save_path(state.suggested_path("edited").into());
     win.set_export_path(state.suggested_path("export").into());
     state.sync(win);
@@ -326,6 +328,7 @@ impl Editor {
         }
         if !export {
             self.session.mark_saved();
+            w.set_on_disk(true);
             w.set_workbook_title(
                 path.file_name()
                     .unwrap_or_default()
@@ -930,28 +933,24 @@ fn swatch_index(color: Option<Color>) -> i32 {
 }
 
 fn editor_theme(dark: bool) -> RenderTheme {
+    // Cell paper, ink, gridlines and the accent stay as they were: the accent
+    // also colors chart previews, which belong to the workbook. The row and
+    // column headers are chrome and follow the Maktab surface tokens.
     let gray = |light, night| {
         let v = if dark { night } else { light };
         Color::rgb(v, v, v)
     };
+    let pick = |light: Color, night: Color| if dark { night } else { light };
     let blue = Color::rgb(38, 134, 235);
     RenderTheme {
         paper: gray(255, 20),
-        header_bg: gray(250, 26),
-        header_ink: gray(119, 154),
-        header_border: gray(221, 46),
+        header_bg: pick(Color::rgb(245, 247, 250), Color::rgb(33, 37, 45)),
+        header_ink: pick(Color::rgb(75, 85, 99), Color::rgb(155, 167, 182)),
+        header_border: pick(Color::rgb(220, 226, 234), Color::rgb(51, 57, 67)),
         gridline: gray(232, 38),
         ink: gray(8, 242),
-        header_selected_bg: if dark {
-            Color::rgb(23, 39, 59)
-        } else {
-            Color::rgb(231, 240, 253)
-        },
-        header_selected_ink: if dark {
-            Color::rgb(110, 168, 247)
-        } else {
-            Color::rgb(39, 104, 182)
-        },
+        header_selected_bg: pick(Color::rgb(231, 240, 253), Color::rgb(23, 39, 59)),
+        header_selected_ink: pick(Color::rgb(39, 104, 182), Color::rgb(110, 168, 247)),
         accent: blue,
         hyperlink: blue,
         selection_fill: Color::rgba(38, 134, 235, 28),

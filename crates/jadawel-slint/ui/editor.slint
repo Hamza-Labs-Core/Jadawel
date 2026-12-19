@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 // Editor-only Maktab chrome. Keep the embedded viewer theme independent.
 import "../../../assets/fonts/Alexandria-Variable.ttf";
+import { Tokens } from "tokens.slint";
+import { TitleBar, ResizeFrame, PaletteItem } from "titlebar.slint";
+export { Tokens, PaletteItem }
 export enum EditAction {
     commit, cancel, undo, redo, save, export, zoom, clear,
     bold, italic, align, format, ink, fill, font-size,
@@ -8,32 +11,12 @@ export enum EditAction {
     select-sheet, add-sheet, delete-sheet, rename, direction, freeze,
 }
 
-global Maktab {
-    in-out property <bool> dark;
-    in-out property <bool> rtl: true;
-    out property <color> page: dark ? #141414 : #ffffff;
-    out property <color> subtle: dark ? #1a1a1a : #fafafa;
-    out property <color> stage: dark ? #0d0d0d : #f5f5f5;
-    out property <color> hover: dark ? #222222 : #f5f3f5;
-    out property <color> chip: dark ? #202020 : #f4f4f4;
-    out property <color> ink: dark ? #f2f2f2 : #080808;
-    out property <color> icon: dark ? #e5e5e5 : #111111;
-    out property <color> muted: dark ? #9a9a9a : #777777;
-    out property <color> caption: dark ? #7a7a7a : #888888;
-    out property <color> edge: dark ? #262626 : #e8e8e8;
-    out property <color> line: dark ? #232323 : #eeeeee;
-    out property <color> inner: dark ? #2e2e2e : #dddddd;
-    out property <color> blue: #2686eb;
-    out property <color> cursor: #2f6fe4;
-    out property <color> info: dark ? #17273b : #e7f0fd;
-    out property <color> info-ink: dark ? #6ea8f7 : #2768b6;
-}
 
 component Label inherits Text {
-    color: Maktab.ink;
+    color: Tokens.ink;
     font-size: 12px;
     vertical-alignment: center;
-    horizontal-alignment: Maktab.rtl ? right : left;
+    horizontal-alignment: Tokens.rtl ? right : left;
     overflow: elide;
 }
 
@@ -69,34 +52,34 @@ component Tool inherits Rectangle {
     opacity: available ? 1 : 0.38;
     border-radius: segment ? 4px : ghost || primary || list-item ? 6px : 8px;
     border-width: ghost ? 1px : 0px;
-    border-color: Maktab.line;
-    background: rail ? (active || touch.has-hover ? #ffffff29 : transparent)
-        : primary ? (Maktab.dark ? #ffffff : #080808)
-        : segment && active ? Maktab.page : active ? Maktab.chip
-        : touch.has-hover ? Maktab.hover : ghost ? Maktab.subtle : transparent;
+    border-color: Tokens.border-card;
+    background: rail ? (active ? Tokens.accent-soft : touch.has-hover ? Tokens.surface : transparent)
+        : primary ? (touch.has-hover ? Tokens.accent-hover : Tokens.accent)
+        : segment && active ? Tokens.panel : active ? Tokens.control
+        : touch.has-hover ? Tokens.surface : ghost ? Tokens.base : transparent;
     if root.rail && root.active: Rectangle {
-        x: Maktab.rtl ? parent.width + 4px : -7px;
-        y: 8px; width: 3px; height: 18px; background: Maktab.blue;
+        x: Tokens.rtl ? parent.width + 4px : -7px;
+        y: 8px; width: 3px; height: 18px; background: Tokens.accent-ink;
     }
     Label {
-        x: root.file-icon ? (Maktab.rtl ? 4px : 22px) : root.list-item ? 9px : 2px;
+        x: root.file-icon ? (Tokens.rtl ? 4px : 22px) : root.list-item ? 9px : 2px;
         width: parent.width - (root.file-icon ? 26px : 2 * self.x); height: 100%;
         text: root.label;
         font-size: root.segment ? 11.5px : root.size;
         font-weight: root.weight;
         font-italic: root.label == "I";
-        horizontal-alignment: root.list-item ? (Maktab.rtl ? right : left) : center;
-        color: root.rail ? (root.active ? #ffffff : #ffffff9e)
-            : root.primary ? (Maktab.dark ? #080808 : #ffffff)
-            : root.segment || root.list-item ? (root.active ? Maktab.ink : Maktab.muted)
-            : root.active ? Maktab.blue : Maktab.icon;
+        horizontal-alignment: root.list-item ? (Tokens.rtl ? right : left) : center;
+        color: root.rail ? (root.active ? Tokens.accent-ink : Tokens.ink-body)
+            : root.primary ? Tokens.on-accent
+            : root.segment || root.list-item ? (root.active ? Tokens.ink : Tokens.ink-body)
+            : root.active ? Tokens.accent-ink : Tokens.ink-secondary;
     }
     if root.file-icon && root.primary: DownloadIcon {
-        x: Maktab.rtl ? parent.width - 24px : 10px; y: 8px; ink: Maktab.dark ? #080808 : #ffffff;
+        x: Tokens.rtl ? parent.width - 24px : 10px; y: 8px; ink: Tokens.on-accent;
     }
     if root.file-icon && !root.primary: Path {
-        x: Maktab.rtl ? parent.width - 22px : 8px; y: 8px; width: 14px; height: 14px;
-        viewbox-width: 16; viewbox-height: 16; stroke: Maktab.icon; stroke-width: 1.2px;
+        x: Tokens.rtl ? parent.width - 22px : 8px; y: 8px; width: 14px; height: 14px;
+        viewbox-width: 16; viewbox-height: 16; stroke: Tokens.ink-secondary; stroke-width: 1.2px;
         commands: "M2 2H11L14 5V14H2Z M5 2V6H10V2 M5 14V9H11V14";
     }
     touch := TouchArea {
@@ -110,7 +93,7 @@ component DialogButton inherits Tool {
     forward-focus: scope;
     out property <bool> has-focus: scope.has-focus;
     border-width: scope.has-focus ? 2px : root.ghost ? 1px : 0px;
-    border-color: scope.has-focus ? Maktab.blue : Maktab.line;
+    border-color: scope.has-focus ? Tokens.focus : Tokens.border-card;
     scope := FocusScope {
         focus-on-click: false;
         key-pressed(ev) => {
@@ -127,8 +110,8 @@ component Caption inherits Rectangle {
     in property <string> ar;
     in property <string> en;
     height: 24px;
-    Label { text: root.ar; color: Maktab.caption; horizontal-alignment: right; font-size: 11px; font-weight: 600; width: 100%; height: 14px; y: 0px; }
-    Label { text: root.en; color: Maktab.caption; horizontal-alignment: left; font-size: 11px; font-weight: 600; width: 100%; height: 14px; y: 0px; }
+    Label { text: root.ar; color: Tokens.ink-muted; horizontal-alignment: right; font-size: 11px; font-weight: 600; width: 100%; height: 14px; y: 0px; }
+    Label { text: root.en; color: Tokens.ink-muted; horizontal-alignment: left; font-size: 11px; font-weight: 600; width: 100%; height: 14px; y: 0px; }
 }
 
 component Swatches inherits Rectangle {
@@ -136,15 +119,15 @@ component Swatches inherits Rectangle {
     callback pick(int);
     height: 28px;
     for shade[i] in [#00000000, #080808, #2686eb, #3f8f52, #e37435, #e7f0fd, #e8f4e8]: Rectangle {
-        x: Maktab.rtl ? root.width - 28px - i * 30px : i * 30px;
+        x: Tokens.rtl ? root.width - 28px - i * 30px : i * 30px;
         y: 0px; width: 28px; height: 28px;
         border-radius: 14px; border-width: 2px;
-        border-color: root.selected == i ? Maktab.blue : transparent;
+        border-color: root.selected == i ? Tokens.accent-ink : transparent;
         Rectangle {
             x: 4px; y: 4px; width: 20px; height: 20px;
             background: shade;
-            border-radius: 10px; border-width: 1.5px; border-color: Maktab.inner;
-            if i == 0: Label { text: "∅"; horizontal-alignment: center; color: Maktab.muted; }
+            border-radius: 10px; border-width: 1.5px; border-color: Tokens.border-control;
+            if i == 0: Label { text: "∅"; horizontal-alignment: center; color: Tokens.ink-body; }
         }
         TouchArea { mouse-cursor: pointer; clicked => { root.pick(i); } }
     }
@@ -152,10 +135,10 @@ component Swatches inherits Rectangle {
 
 component Field inherits TextInput {
     font-size: 12.5px;
-    color: Maktab.ink;
+    color: Tokens.ink;
     single-line: true;
     vertical-alignment: center;
-    selection-background-color: Maktab.cursor;
+    selection-background-color: Tokens.focus;
     selection-foreground-color: white;
 }
 
@@ -164,12 +147,28 @@ export component JadawelEditor inherits Window {
     icon: @image-url("../../../assets/logo.png");
     preferred-width: 1360px; preferred-height: 840px;
     min-width: 860px; min-height: 540px;
-    background: Maktab.page;
+    // The Maktab title bar replaces the system frame; `ResizeFrame` restores the edges.
+    no-frame: true;
+    background: Tokens.panel;
     default-font-family: "Alexandria";
     forward-focus: grid-keys;
 
-    in-out property <bool> ui-rtl <=> Maktab.rtl;
-    in-out property <bool> dark-theme <=> Maktab.dark;
+    /// True while the window fills the work area, so the title bar shows Restore.
+    in property <bool> window-maximized;
+    /// True when the workbook on screen came from, or was saved to, a file on this device.
+    in property <bool> on-disk;
+    /// Which Maktab suite apps were found on this device, in switcher order.
+    in property <[bool]> installed: [false, false, true, false, false, false, false];
+    /// Window behavior: `drag`, `minimize`, `maximize`, `close`, `sync`, `resize0`..`resize7`.
+    callback chrome(string);
+    /// Open a suite app by its switcher index.
+    callback launch(int);
+    /// Narrow the command list to the entries that match a query.
+    pure callback filter([PaletteItem], string) -> [PaletteItem];
+    out property <length> titlebar-height: titlebar.height;
+
+    in-out property <bool> ui-rtl <=> Tokens.rtl;
+    in-out property <bool> dark-theme <=> Tokens.dark;
     in-out property <bool> rail-open: true;
     in-out property <bool> inspector-open: true;
     in-out property <bool> inline-edit;
@@ -223,7 +222,7 @@ export component JadawelEditor inherits Window {
     out property <length> grid-width: stage.width;
     out property <length> grid-height: stage.height;
     out property <length> grid-x: main.x + stage.x;
-    out property <length> grid-y: stage.y;
+    out property <length> grid-y: keys.y + stage.y;
     private property <bool> pending: root.draft != root.original;
     private property <bool> structure;
     private property <bool> formats-open;
@@ -247,6 +246,7 @@ export component JadawelEditor inherits Window {
     callback discard();
 
     public function focus-grid() { grid-keys.focus(); }
+    public function open-palette() { titlebar.open-palette(); }
     public function focus-formula() { formula.focus(); }
     public function toggle-rail() { root.rail-open = !root.rail-open; }
     public function toggle-inspector() { root.inspector-open = !root.inspector-open; }
@@ -317,11 +317,101 @@ export component JadawelEditor inherits Window {
     }
     callback change-extension(string);
     changed dark-theme => { root.redraw(0,0); }
+    changed width => { root.chrome("sync"); }
+    changed height => { root.chrome("sync"); }
+    // The editor's existing commands, as the command field lists them.
+    private property <[PaletteItem]> commands: [
+        { id: 0, ar: "حفظ نسخة جديدة", en: "Save a new copy", keys: "Ctrl+S" },
+        { id: 1, ar: "تصدير المصنف أو الورقة النشطة", en: "Export workbook or active sheet", keys: "" },
+        { id: 2, ar: "تراجع", en: "Undo", keys: "Ctrl+Z" },
+        { id: 3, ar: "إعادة", en: "Redo", keys: "Ctrl+Y" },
+        { id: 4, ar: "غامق", en: "Bold", keys: "Ctrl+B" },
+        { id: 5, ar: "مائل", en: "Italic", keys: "Ctrl+I" },
+        { id: 6, ar: "محاذاة إلى اليسار", en: "Align left", keys: "" },
+        { id: 7, ar: "توسيط", en: "Align center", keys: "" },
+        { id: 8, ar: "محاذاة إلى اليمين", en: "Align right", keys: "" },
+        { id: 9, ar: "تنسيق الرقم", en: "Number format", keys: "" },
+        { id: 10, ar: "إدراج صف", en: "Insert row", keys: "" },
+        { id: 11, ar: "حذف صف", en: "Delete row", keys: "" },
+        { id: 12, ar: "إدراج عمود", en: "Insert column", keys: "" },
+        { id: 13, ar: "حذف عمود", en: "Delete column", keys: "" },
+        { id: 14, ar: "دمج الخلايا", en: "Merge cells", keys: "" },
+        { id: 15, ar: "فك الدمج", en: "Unmerge", keys: "" },
+        { id: 16, ar: "مسح المحتوى", en: "Clear contents", keys: "Delete" },
+        { id: 17, ar: "تبديل اتجاه الورقة (RTL ↔ LTR)", en: "Switch sheet direction (RTL ↔ LTR)", keys: "" },
+        { id: 18, ar: "تجميد الأجزاء أو إلغاء تجميدها", en: "Freeze or unfreeze panes", keys: "" },
+        { id: 19, ar: "إضافة ورقة", en: "Add sheet", keys: "" },
+        { id: 20, ar: "إعادة تسمية الورقة", en: "Rename sheet", keys: "" },
+        { id: 21, ar: "حذف الورقة", en: "Delete sheet", keys: "" },
+        { id: 22, ar: "تكبير العرض", en: "Zoom in", keys: "" },
+        { id: 23, ar: "تصغير العرض", en: "Zoom out", keys: "" },
+        { id: 24, ar: "إعادة التكبير إلى 100%", en: "Reset zoom to 100%", keys: "" },
+        { id: 25, ar: "إظهار لوحة الأوراق أو إخفاؤها", en: "Show or hide the sheets pane", keys: "" },
+        { id: 26, ar: "إظهار لوحة التنسيق أو إخفاؤها", en: "Show or hide the format pane", keys: "" },
+        { id: 27, ar: "تركيز الشبكة", en: "Focus grid", keys: "" },
+        { id: 28, ar: "تحرير الخلية", en: "Edit cell", keys: "F2" },
+        { id: 29, ar: "شريط الصيغة", en: "Formula bar", keys: "" },
+        { id: 30, ar: "تبديل الوضع الداكن / الفاتح", en: "Switch dark / light appearance", keys: "" },
+        { id: 31, ar: "التبديل إلى الإنجليزية · English", en: "Switch to Arabic · العربية", keys: "" },
+        { id: 32, ar: "الانتقال إلى شريط العنوان", en: "Move to the title bar", keys: "F6" },
+    ];
+    function run-command(id: int) {
+        if (id == 0) { root.open-dialog("save",root.save-path); }
+        else if (id == 1) { root.open-dialog("export",root.export-path); }
+        else if (id == 2) { root.run-action(EditAction.undo,0); }
+        else if (id == 3) { root.run-action(EditAction.redo,0); }
+        else if (id == 4) { root.run-action(EditAction.bold,0); }
+        else if (id == 5) { root.run-action(EditAction.italic,0); }
+        else if (id >= 6 && id <= 8) { root.run-action(EditAction.align,id - 5); }
+        else if (id == 9) { root.choose-format(); }
+        else if (id == 10) { root.run-action(EditAction.insert-row,0); }
+        else if (id == 11) { root.run-action(EditAction.delete-row,0); }
+        else if (id == 12) { root.run-action(EditAction.insert-col,0); }
+        else if (id == 13) { root.run-action(EditAction.delete-col,0); }
+        else if (id == 14) { root.run-action(EditAction.merge,0); }
+        else if (id == 15) { root.run-action(EditAction.unmerge,0); }
+        else if (id == 16) { root.run-action(EditAction.clear,0); }
+        else if (id == 17) { root.run-action(EditAction.direction,0); }
+        else if (id == 18) { root.run-action(EditAction.freeze,0); }
+        else if (id == 19) { root.run-action(EditAction.add-sheet,0); }
+        else if (id == 20) { root.open-dialog("rename",root.sheet-name); }
+        else if (id == 21) { if (root.sheets.length > 1) { root.open-dialog("delete",root.sheet-name); } else { root.focus-grid(); } }
+        else if (id == 22) { root.run-action(EditAction.zoom,min(200,root.zoom + 10)); }
+        else if (id == 23) { root.run-action(EditAction.zoom,max(50,root.zoom - 10)); }
+        else if (id == 24) { root.run-action(EditAction.zoom,100); }
+        else if (id == 25) { root.toggle-rail(); root.focus-grid(); }
+        else if (id == 26) { root.toggle-inspector(); root.focus-grid(); }
+        else if (id == 28) { root.focus-grid(); root.start-inline(root.draft); }
+        else if (id == 29) { root.focus-formula(); }
+        else if (id == 30) { root.dark-theme = !root.dark-theme; root.focus-grid(); }
+        else if (id == 31) { root.ui-rtl = !root.ui-rtl; root.focus-grid(); }
+        else if (id == 32) { titlebar.focus-start(); }
+        else { root.focus-grid(); }
+    }
+
+    titlebar := TitleBar {
+        x: 0px; y: 0px; width: root.width;
+        document: root.workbook-title;
+        saved: root.on-disk && !root.dirty && !root.pending;
+        unsaved: root.dirty || root.pending;
+        can-save: !root.read-only;
+        maximized: root.window-maximized;
+        installed: root.installed;
+        commands: root.commands;
+        filter(items, query) => { return root.filter(items, query); }
+        chrome(action) => { root.chrome(action); }
+        launch(index) => { root.launch(index); }
+        save => { root.open-dialog("save",root.save-path); }
+        toggle-theme => { root.dark-theme = !root.dark-theme; }
+        toggle-language => { root.ui-rtl = !root.ui-rtl; }
+        command(id) => { root.run-command(id); }
+        dismissed => { root.focus-grid(); }
+    }
     changed grid-width => { root.redraw(0,0); }
     changed grid-height => { root.redraw(0,0); }
 
     keys := FocusScope {
-        width: 100%; height: 100%;
+        y: titlebar.height; width: 100%; height: root.height - titlebar.height;
         focus-on-click: false;
         focus-on-tab-navigation: false;
         capture-key-pressed(ev) => {
@@ -342,7 +432,10 @@ export component JadawelEditor inherits Window {
                     root.run-action(ev.modifiers.shift ? EditAction.redo : EditAction.undo,0); return accept;
                 }
                 if (ev.text == "y" || ev.text == "Y") { root.run-action(EditAction.redo,0); return accept; }
+                if (ev.text == "k" || ev.text == "K") { titlebar.open-palette(); return accept; }
                 return reject;
+            }
+            if (ev.text == Key.F6) { titlebar.focus-start(); return accept;
             }
             if (ev.text == Key.Escape) { root.run-action(EditAction.cancel,0); return accept; }
             if (ev.text == Key.Return) { root.move-cell(ev.modifiers.shift ? -1 : 1,0,false); return accept; }
@@ -353,68 +446,44 @@ export component JadawelEditor inherits Window {
         }
 
         Rectangle {
-            width: 48px; x: root.ui-rtl ? root.width - 48px : 0px; height: 100%; background: #000000;
-            Image { source: @image-url("../../../assets/logo.png"); width: 30px; height: 30px; x: 9px; y: 12px; }
-            Tool { x: 7px; y: 62px; rail: true; active: root.rail-open;
+            width: 48px; x: root.ui-rtl ? root.width - 48px : 0px; height: 100%; background: Tokens.base;
+            Rectangle { x: root.ui-rtl ? 0px : parent.width - 1px; width: 1px; height: 100%; background: Tokens.border-stage; }
+            Tool { x: 7px; y: 10px; rail: true; active: root.rail-open;
                 Path {
                     x: 10px; y: 10px; width: 14px; height: 14px; viewbox-width: 16; viewbox-height: 16;
-                    stroke: parent.active ? #ffffff : #ffffff9e; stroke-width: 1.2px;
+                    stroke: parent.active ? Tokens.accent-ink : Tokens.ink-body; stroke-width: 1.2px;
                     commands: "M3 1.5H13Q15 1.5 15 3.5V12.5Q15 14.5 13 14.5H3Q1 14.5 1 12.5V3.5Q1 1.5 3 1.5Z M10 2V14";
                 }
                 description: root.ui-rtl ? "الأوراق" : "Sheets"; clicked => { root.toggle-rail(); } }
-            Tool { x: 7px; y: 104px; rail: true; active: !root.rail-open && !root.inspector-open;
+            Tool { x: 7px; y: 52px; rail: true; active: !root.rail-open && !root.inspector-open;
                 Path {
                     x: 10px; y: 10px; width: 14px; height: 14px; viewbox-width: 16; viewbox-height: 16;
-                    stroke: parent.active ? #ffffff : #ffffff9e; stroke-width: 1.2px;
+                    stroke: parent.active ? Tokens.accent-ink : Tokens.ink-body; stroke-width: 1.2px;
                     commands: "M3 1.5H13Q15 1.5 15 3.5V12.5Q15 14.5 13 14.5H3Q1 14.5 1 12.5V3.5Q1 1.5 3 1.5Z M6 2V14 M1 6H15";
                 }
                 description: root.ui-rtl ? "تركيز" : "Focus grid";
                 clicked => { root.rail-open = self.active; root.inspector-open = root.rail-open; root.focus-grid(); } }
-            Tool { x: 7px; y: 146px; rail: true; active: root.inspector-open;
+            Tool { x: 7px; y: 94px; rail: true; active: root.inspector-open;
                 for pos[i] in [4px,9px,5px]: Rectangle {
                     x: 10px; y: 12px + 5px * i; width: 14px; height: 1px;
-                    background: root.inspector-open ? #ffffff : #ffffff9e;
+                    background: root.inspector-open ? Tokens.accent-ink : Tokens.ink-body;
                     Rectangle { x: pos - 2px; y: -1.5px; width: 4px; height: 4px; border-radius: 2px; background: parent.background; }
                 }
                 description: root.ui-rtl ? "تنسيق" : "Inspector"; clicked => { root.toggle-inspector(); } }
-            Rectangle { x: 14px; y: parent.height - 60px; width: 20px; height: 1px; background: #ffffff24; }
-            Tool { x: 7px; y: parent.height - 48px; rail: true; DownloadIcon { ink: #ffffff9e; } description: root.ui-rtl ? "تصدير" : "Export";
+            Rectangle { x: 14px; y: parent.height - 60px; width: 20px; height: 1px; background: Tokens.border-card; }
+            Tool { x: 7px; y: parent.height - 48px; rail: true; DownloadIcon { ink: Tokens.ink-body; } description: root.ui-rtl ? "تصدير" : "Export";
                 clicked => { root.open-dialog("export",root.export-path); } }
         }
 
         main := Rectangle {
-            x: root.ui-rtl ? 0px : 48px; width: root.width - 48px; height: root.height;
-            Rectangle {
-                height: 46px; width: 100%; y: 0px;
-                Rectangle {
-                    x: root.ui-rtl ? parent.width - 120px : 16px; y: 8px; height: 30px; width: 104px;
-                    background: Maktab.subtle; border-width: 1px; border-color: Maktab.line; border-radius: 6px;
-                    Label { text: "مكتب  Maktab"; font-size: 13px; font-weight: 600; horizontal-alignment: center; width: 100%; height: 100%; }
-                }
-                Label { x: root.ui-rtl ? parent.width - 446px : 138px; y: 0px; width: 308px; height: 100%;
-                    text: root.workbook-title; font-size: 13.5px; font-weight: 600; }
-                Rectangle {
-                    x: root.ui-rtl ? parent.width - 552px : 464px; y: 10px; width: 88px; height: 26px;
-                    Rectangle { x: root.ui-rtl ? 82px : 0px; y: 10px; height: 6px; width: 6px; border-radius: 3px;
-                        background: root.dirty || root.pending ? #e37435 : #6cbf86; }
-                    Label { x: root.ui-rtl ? 0px : 12px; width: 76px; height: 100%; color: Maktab.muted; font-size: 11.5px;
-                        text: root.dirty || root.pending ? (root.ui-rtl ? "غير محفوظ" : "Unsaved") : (root.ui-rtl ? "محفوظ" : "Saved"); }
-                }
-                Tool { x: root.ui-rtl ? 124px : parent.width - 196px; y: 8px; width: 72px; ghost: true;
-                    file-icon: true; label: root.ui-rtl ? "حفظ" : "Save"; available: !root.read-only;
-                    clicked => { root.open-dialog("save",root.save-path); } }
-                Tool { x: root.ui-rtl ? 16px : parent.width - 116px; y: 8px; width: 100px; primary: true;
-                    file-icon: true; label: root.ui-rtl ? "تصدير" : "Export"; available: !root.read-only;
-                    clicked => { root.open-dialog("export",root.export-path); } }
-                Rectangle { y: 45px; height: 1px; width: 100%; background: Maktab.edge; }
-            }
+            x: root.ui-rtl ? 0px : 48px; width: root.width - 48px; height: parent.height;
             tools := Rectangle {
-                y: 46px; height: 44px; width: 100%;
+                y: 0px; height: 44px; width: 100%; background: Tokens.base;
                 pure function start(offset: length, size: length) -> length {
                     return root.ui-rtl ? self.width - 14px - offset - size : 14px + offset;
                 }
                 for offset in [72px, 210px, 290px, 404px, 570px]: Rectangle {
-                    x: tools.start(offset,1px); y: 12px; width: 1px; height: 20px; background: Maktab.inner;
+                    x: tools.start(offset,1px); y: 12px; width: 1px; height: 20px; background: Tokens.border-control;
                 }
                 Tool { x: tools.start(0px,30px); y: 7px; size: 17px; label: root.ui-rtl ? "↷" : "↶";
                     description: root.ui-rtl ? "تراجع" : "Undo"; available: root.can-undo || root.pending || root.inline-edit;
@@ -435,7 +504,7 @@ export component JadawelEditor inherits Window {
                     for len[j] in [14px,9px,14px,7px]: Rectangle {
                         y: 10px + j * 3px; height: 1px; width: len;
                         x: position == 1 ? 8px : position == 2 ? (30px - len) / 2 : 22px - len;
-                        background: root.alignment == position ? Maktab.blue : Maktab.icon;
+                        background: root.alignment == position ? Tokens.accent-ink : Tokens.ink-secondary;
                     }
                 }
                 Tool { x: tools.start(414px,72px); y: 7px; width: 72px; label: root.ui-rtl ? "+ صف" : "+ Row";
@@ -447,35 +516,39 @@ export component JadawelEditor inherits Window {
                     clicked => { root.run-action(root.merged ? EditAction.unmerge : EditAction.merge,0); } }
                 Tool { x: tools.start(674px,74px); y: 7px; width: 74px; label: root.sheet-rtl ? "¶  RTL" : "¶  LTR"; active: root.sheet-rtl;
                     clicked => { root.run-action(EditAction.direction,0); } }
-                Rectangle { y: 43px; height: 1px; width: 100%; background: Maktab.inner; }
+                // Also on the rail and in the command field; shown here when the row has room.
+                Tool { x: root.ui-rtl ? 14px : parent.width - 114px; y: 7px; width: 100px; primary: true; visible: parent.width >= 880px;
+                    file-icon: true; label: root.ui-rtl ? "تصدير" : "Export"; available: !root.read-only;
+                    clicked => { root.open-dialog("export",root.export-path); } }
+                Rectangle { y: 43px; height: 1px; width: 100%; background: Tokens.border-stage; }
             }
 
             Rectangle {
-                y: 90px; height: 36px; width: 100%;
+                y: 44px; height: 36px; width: 100%;
                 Label { x: root.ui-rtl ? parent.width - 92px : 0px; width: 92px; height: 100%; horizontal-alignment: center;
                     text: root.address; font-weight: 600; }
-                Rectangle { x: root.ui-rtl ? parent.width - 92px : 92px; y: 8px; height: 20px; width: 1px; background: Maktab.inner; }
+                Rectangle { x: root.ui-rtl ? parent.width - 92px : 92px; y: 8px; height: 20px; width: 1px; background: Tokens.border-control; }
                 Label { x: root.ui-rtl ? parent.width - 134px : 92px; width: 42px; height: 100%; horizontal-alignment: center;
-                    text: "ƒx"; font-size: 14px; font-italic: true; color: formula.has-focus ? Maktab.blue : Maktab.muted; }
+                    text: "ƒx"; font-size: 14px; font-italic: true; color: formula.has-focus ? Tokens.accent-ink : Tokens.ink-body; }
                 Rectangle {
                     x: root.ui-rtl ? 12px : 134px; width: parent.width - 146px; y: 2px; height: 32px; clip: true;
                     formula := Field { text <=> root.draft; width: 100%; height: 100%; read-only: root.read-only;
                         accessible-label: root.ui-rtl ? "شريط الصيغة" : "Formula bar"; }
                 }
-                Rectangle { y: 35px; height: 1px; width: 100%; background: formula.has-focus ? Maktab.cursor : Maktab.edge; }
+                Rectangle { y: 35px; height: 1px; width: 100%; background: formula.has-focus ? Tokens.accent : Tokens.border-stage; }
             }
 
             rail := Rectangle {
-                x: root.ui-rtl ? parent.width - self.width : 0px; y: 126px; height: parent.height - 158px;
+                x: root.ui-rtl ? parent.width - self.width : 0px; y: 80px; height: parent.height - 112px; background: Tokens.panel;
                 width: root.rail-open ? 224px : 0px; visible: root.rail-open; clip: true;
-                Rectangle { x: root.ui-rtl ? 0px : 223px; width: 1px; height: 100%; background: Maktab.edge; }
-                Rectangle { x: 12px; y: 12px; width: 200px; height: 28px; background: Maktab.chip; border-radius: 6px;
+                Rectangle { x: root.ui-rtl ? 0px : 223px; width: 1px; height: 100%; background: Tokens.border-stage; }
+                Rectangle { x: 12px; y: 12px; width: 200px; height: 28px; background: Tokens.control; border-radius: 6px;
                     Tool { x: root.ui-rtl ? 100px : 2px; y: 2px; width: 98px; segment: true; active: !root.structure;
                         label: root.ui-rtl ? "الأوراق" : "Sheets"; clicked => { root.structure = false; } }
                     Tool { x: root.ui-rtl ? 2px : 100px; y: 2px; width: 98px; segment: true; active: root.structure;
                         label: root.ui-rtl ? "البنية" : "Structure"; clicked => { root.structure = true; } }
                 }
-                Rectangle { y: 50px; width: 100%; height: 1px; background: Maktab.line; }
+                Rectangle { y: 50px; width: 100%; height: 1px; background: Tokens.border-card; }
                 if !root.structure: Flickable {
                     x: 10px; y: 61px; width: 204px; height: parent.height - 151px;
                     content-width: self.width; content-height: max(self.height, root.sheets.length * 36px);
@@ -487,7 +560,7 @@ export component JadawelEditor inherits Window {
                 }
                 if !root.structure: Rectangle {
                     y: parent.height - 90px; width: 100%; height: 90px;
-                    Rectangle { height: 1px; width: 100%; y: 0px; background: Maktab.line; }
+                    Rectangle { height: 1px; width: 100%; y: 0px; background: Tokens.border-card; }
                     Tool { x: 10px; y: 10px; width: 204px; ghost: true; label: root.ui-rtl ? "+  إضافة ورقة" : "+  Add sheet";
                         clicked => { root.run-action(EditAction.add-sheet,0); } }
                     Tool { x: root.ui-rtl ? 114px : 10px; y: 46px; width: 100px; label: root.ui-rtl ? "إعادة التسمية" : "Rename";
@@ -508,10 +581,10 @@ export component JadawelEditor inherits Window {
             }
 
             panel := Rectangle {
-                x: root.ui-rtl ? 0px : parent.width - self.width; y: 126px;
-                width: root.inspector-open ? 244px : 0px; height: parent.height - 158px;
+                x: root.ui-rtl ? 0px : parent.width - self.width; y: 80px; background: Tokens.panel;
+                width: root.inspector-open ? 244px : 0px; height: parent.height - 112px;
                 visible: root.inspector-open; clip: true;
-                Rectangle { x: root.ui-rtl ? 243px : 0px; width: 1px; height: 100%; background: Maktab.edge; }
+                Rectangle { x: root.ui-rtl ? 243px : 0px; width: 1px; height: 100%; background: Tokens.border-stage; }
                 inspector := Flickable {
                     width: 100%; height: 100%; content-width: self.width;
                     content-height: max(self.height,sections.height);
@@ -527,12 +600,12 @@ export component JadawelEditor inherits Window {
                                     label: root.formats[i]; clicked => { root.run-action(EditAction.format,i); } }
                             }
                         }
-                        Rectangle { height: 1px; background: Maktab.line; }
+                        Rectangle { height: 1px; background: Tokens.border-card; }
                         VerticalLayout {
                             padding: 14px;
                             Caption { ar: "الخط والنمط"; en: "Font & style"; }
                             Rectangle {
-                                height: 30px; background: Maktab.subtle; border-radius: 6px; border-width: 1px; border-color: Maktab.line;
+                                height: 30px; background: Tokens.base; border-radius: 6px; border-width: 1px; border-color: Tokens.border-card;
                                 Label { x: 10px; width: parent.width - 20px; height: 100%; text: root.font-name; }
                             }
                             Rectangle { height: 8px; }
@@ -545,18 +618,18 @@ export component JadawelEditor inherits Window {
                                 Tool { label: "I"; width: 40px; ghost: true; active: root.italic; clicked => { root.run-action(EditAction.italic,0); } }
                             }
                         }
-                        Rectangle { height: 1px; background: Maktab.line; }
+                        Rectangle { height: 1px; background: Tokens.border-card; }
                         VerticalLayout {
                             padding: 14px;
                             Caption { ar: "المحاذاة"; en: "Alignment"; }
                             Rectangle {
-                                height: 28px; background: Maktab.subtle; border-radius: 6px; border-width: 1px; border-color: Maktab.line;
+                                height: 28px; background: Tokens.base; border-radius: 6px; border-width: 1px; border-color: Tokens.border-card;
                                 for pos[i] in 4: Tool { x: 2px + i * 53px; y: 2px; width: 53px; segment: true; active: root.alignment == i;
                                     label: root.ui-rtl ? ["تلقائي","يسار","وسط","يمين"][i] : ["Auto","Left","Center","Right"][i];
                                     clicked => { root.run-action(EditAction.align,i); } }
                             }
                         }
-                        Rectangle { height: 1px; background: Maktab.line; }
+                        Rectangle { height: 1px; background: Tokens.border-card; }
                         VerticalLayout {
                             padding: 14px;
                             Caption { ar: "التعبئة"; en: "Fill"; }
@@ -565,11 +638,11 @@ export component JadawelEditor inherits Window {
                             Caption { ar: "لون النص"; en: "Ink"; }
                             Swatches { selected: root.ink; pick(i) => { root.run-action(EditAction.ink,i); } }
                         }
-                        Rectangle { height: 1px; background: Maktab.line; }
+                        Rectangle { height: 1px; background: Tokens.border-card; }
                         VerticalLayout {
                             padding: 14px;
                             Caption { ar: "الورقة"; en: "Sheet"; }
-                            Rectangle { height: 28px; background: Maktab.subtle; border-radius: 6px; border-width: 1px; border-color: Maktab.line;
+                            Rectangle { height: 28px; background: Tokens.base; border-radius: 6px; border-width: 1px; border-color: Tokens.border-card;
                                 Tool { x: 2px; y: 2px; width: 106px; label: "LTR"; segment: true; active: !root.sheet-rtl;
                                     clicked => { if (root.sheet-rtl) { root.run-action(EditAction.direction,0); } } }
                                 Tool { x: 108px; y: 2px; width: 106px; label: "RTL"; segment: true; active: root.sheet-rtl;
@@ -580,14 +653,14 @@ export component JadawelEditor inherits Window {
                                 label: root.frozen ? (root.ui-rtl ? "إلغاء تجميد الأجزاء" : "Unfreeze panes") : (root.ui-rtl ? "تجميد الأجزاء" : "Freeze panes");
                                 clicked => { root.run-action(EditAction.freeze,0); } }
                         }
-                        Rectangle { height: 1px; background: Maktab.line; }
+                        Rectangle { height: 1px; background: Tokens.border-card; }
                     }
                 }
             }
             stage := Rectangle {
                 x: root.ui-rtl ? panel.width : rail.width;
-                y: 126px; width: parent.width - panel.width - rail.width; height: parent.height - 158px;
-                background: Maktab.stage; clip: true;
+                y: 80px; width: parent.width - panel.width - rail.width; height: parent.height - 112px;
+                background: Tokens.canvas; clip: true;
                 Image { source: root.grid-image; width: 100%; height: 100%; image-fit: ImageFit.fill; }
                 grid-keys := FocusScope {
                     width: 100%; height: 100%;
@@ -634,7 +707,7 @@ export component JadawelEditor inherits Window {
                 Rectangle {
                     visible: root.inline-edit;
                     x: root.cell-x; y: root.cell-y; width: root.cell-width; height: root.cell-height;
-                    border-color: Maktab.cursor; border-width: 2px; background: Maktab.page; clip: true;
+                    border-color: Tokens.focus; border-width: 2px; background: Tokens.panel; clip: true;
                     entry := Field {
                         x: 4px; y: 2px; width: parent.width - 8px; height: parent.height - 4px;
                         text <=> root.draft; accessible-label: root.address;
@@ -642,26 +715,22 @@ export component JadawelEditor inherits Window {
                 }
                 if root.warning != "" && root.dialog == "": Rectangle {
                     x: 12px; y: parent.height - 46px; width: parent.width - 24px; height: 36px;
-                    background: Maktab.info; border-radius: 6px;
-                    Label { x: 12px; height: 100%; width: parent.width - 52px; text: root.warning; color: Maktab.info-ink; }
+                    background: Tokens.warn-bg; border-radius: 6px;
+                    Label { x: 12px; height: 100%; width: parent.width - 52px; text: root.warning; color: Tokens.warn-ink; }
                     if root.message != "": Tool { label: "×"; x: parent.width - 34px; y: 3px; clicked => { root.message = ""; } }
                 }
             }
 
             Rectangle {
-                x: 0px; y: parent.height - 32px; width: 100%; height: 32px;
-                Rectangle { y: 0px; height: 1px; width: 100%; background: Maktab.edge; }
-                Label { x: root.ui-rtl ? parent.width - 190px : 14px; width: 176px; height: 100%; color: Maktab.muted; font-size: 11.5px;
+                x: 0px; y: parent.height - 32px; width: 100%; height: 32px; background: Tokens.base;
+                Rectangle { y: 0px; height: 1px; width: 100%; background: Tokens.border-stage; }
+                Label { x: root.ui-rtl ? parent.width - 190px : 14px; width: 176px; height: 100%; color: Tokens.ink-body; font-size: 11.5px;
                     text: root.address + (root.ui-rtl ? "   ·   عدد الخلايا  " : "   ·   Cells  ") + root.count; }
-                Tool { x: root.ui-rtl ? parent.width - 298px : 196px; width: 100px; y: 1px; size: 11.5px; label: root.ui-rtl ? "العربية · RTL" : "English · LTR";
-                    clicked => { root.ui-rtl = !root.ui-rtl; } }
-                Label { x: 304px; width: parent.width - 608px; height: 100%; horizontal-alignment: center;
-                    text: root.display-value; color: Maktab.muted; font-size: 11.5px; }
+                // Theme and language moved to the title bar.
+                Label { x: 204px; width: parent.width - 408px; height: 100%; horizontal-alignment: center;
+                    text: root.display-value; color: Tokens.ink-body; font-size: 11.5px; }
                 HorizontalLayout {
-                    x: root.ui-rtl ? 14px : parent.width - 204px; y: 1px; width: 190px; height: 30px; spacing: 2px;
-                    Tool { width: 74px; size: 11.5px;
-                        label: root.dark-theme ? (root.ui-rtl ? "فاتح  ☼" : "☼  Light") : (root.ui-rtl ? "داكن  ☾" : "☾  Dark");
-                        clicked => { root.dark-theme = !root.dark-theme; } }
+                x: root.ui-rtl ? 14px : parent.width - 130px; y: 1px; width: 116px; height: 30px; spacing: 2px;
                     Tool { label: "−"; available: root.zoom > 50; clicked => { root.run-action(EditAction.zoom,root.zoom - 10); } }
                     Tool { width: 48px; label: root.zoom + "%"; size: 11.5px; clicked => { root.run-action(EditAction.zoom,100); } }
                     Tool { label: "+"; available: root.zoom < 200; clicked => { root.run-action(EditAction.zoom,root.zoom + 10); } }
@@ -670,13 +739,14 @@ export component JadawelEditor inherits Window {
         }
 
         Rectangle {
-            visible: root.dialog != ""; width: 100%; height: 100%; background: #00000055;
+            visible: root.dialog != ""; width: 100%; height: 100%; background: Tokens.scrim;
             TouchArea { scroll-event(ev) => { accept } }
             Rectangle {
                 property <length> loss-height: root.omissions != "" ? 46px : 0px;
                 property <length> stale-height: root.file-dialog && root.recalc-incomplete ? 46px : 0px;
                 width: 480px; height: 218px + self.loss-height + self.stale-height; x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
-                background: Maktab.page; border-color: Maktab.edge; border-width: 1px; border-radius: 12px;
+                background: Tokens.popover; border-color: Tokens.border-control; border-width: 1px; border-radius: 10px;
+                drop-shadow-blur: 32px; drop-shadow-offset-y: 12px; drop-shadow-color: Tokens.dark ? #00000073 : #1118271f;
                 Label { x: 20px; y: 16px; width: 440px; height: 24px; font-weight: 600; font-size: 13.5px;
                     text: root.dialog == "save" ? (root.ui-rtl ? "حفظ نسخة جديدة  ·  XLSX" : "Save a new copy  ·  XLSX")
                         : root.dialog == "export" ? (root.ui-rtl ? "تصدير المصنف أو الورقة النشطة" : "Export workbook or active sheet")
@@ -686,7 +756,7 @@ export component JadawelEditor inherits Window {
                 Rectangle {
                     x: 20px; y: 50px; width: 440px; height: 30px;
                     visible: root.dialog != "delete" && root.dialog != "discard";
-                    border-radius: 6px; background: Maktab.subtle; border-width: 1px; border-color: Maktab.inner; clip: true;
+                    border-radius: 6px; background: Tokens.base; border-width: 1px; border-color: Tokens.border-control; clip: true;
                     parameter-field := Field { x: 8px; width: 424px; height: 100%; text <=> root.parameter; read-only: root.confirming-stale; }
                 }
                 if root.dialog == "delete": Label { x: 20px; y: 50px; width: 440px; height: 30px; text: root.sheet-name; }
@@ -696,15 +766,16 @@ export component JadawelEditor inherits Window {
                         label: ext == "xlsx" ? "XLSX" : ext == "csv" ? "CSV" : "TSV";
                         clicked => { root.change-extension(ext); } }
                 }
-                Label { x: 20px; y: 118px; width: 440px; height: 46px; wrap: word-wrap; color: Maktab.info-ink;
+                Label { x: 20px; y: 118px; width: 440px; height: 46px; wrap: word-wrap;
+                    color: root.message != "" ? Tokens.err-ink : root.confirming-stale ? Tokens.warn-ink : Tokens.ink-body;
                     text: root.message != "" ? root.message : root.confirming-stale
                         ? (root.ui-rtl ? "هل تريد المتابعة باستخدام نتائج قديمة محتملة؟" : "Continue with potentially stale formula results?")
                         : root.file-dialog
                         ? (root.ui-rtl ? "أدخل مسار ملف جديد. لن يُستبدل أي ملف موجود." : "Enter a new file path. Existing files are never replaced.") : ""; }
                 Label { x: 20px; y: 164px; width: 440px; height: parent.loss-height; visible: self.height > 0px;
-                    wrap: word-wrap; color: Maktab.info-ink; text: root.omissions; }
+                    wrap: word-wrap; color: Tokens.warn-ink; text: root.omissions; }
                 Label { x: 20px; y: 164px + parent.loss-height; width: 440px; height: parent.stale-height; visible: self.height > 0px;
-                    wrap: word-wrap; color: Maktab.info-ink; text: root.recalc-warning; }
+                    wrap: word-wrap; color: Tokens.warn-ink; text: root.recalc-warning; }
                 cancel-button := DialogButton { x: root.ui-rtl ? 180px : 188px; y: parent.height - 50px; width: 112px; ghost: true; label: root.ui-rtl ? "إلغاء" : "Cancel";
                     clicked => { root.dismiss(); } }
                 confirm-button := DialogButton { x: root.ui-rtl ? 20px : 308px; y: parent.height - 50px; width: 152px; primary: true;
@@ -716,5 +787,12 @@ export component JadawelEditor inherits Window {
                     clicked => { root.confirm(); } }
             }
         }
+    }
+
+    // Edges and corners resize the frameless window.
+    ResizeFrame {
+        width: 100%; height: 100%;
+        enabled: !root.window-maximized;
+        chrome(action) => { root.chrome(action); }
     }
 }
