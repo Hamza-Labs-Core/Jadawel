@@ -26,77 +26,8 @@ const PATIENCE: Duration = Duration::from_secs(180);
 /// A host window with a focusable widget of its own next to the viewer, for what only
 /// shows when the viewer is embedded (round 7, items 2 and 5).
 mod embedding {
-    slint::slint! {
-        // The edition build.rs compiles the viewer with.
-        #[edition = "1.19"]
-        #[include_path = "crates/jadawel-slint/tests"]
-        import { JadawelViewer, SheetTabItem } from "../ui/viewer.slint";
-        export { SheetTabItem }
-
-        export component EmbedHost inherits Window {
-            preferred-width: 900px;
-            preferred-height: 600px;
-
-            in-out property <bool> show-about <=> viewer.show-about;
-            in-out property <bool> ui-rtl <=> viewer.ui-rtl;
-            out property <int> focused-control: viewer.focused-control;
-            out property <bool> about-dialog-has-focus: viewer.about-dialog-has-focus;
-            out property <bool> host-has-focus: host-field.has-focus;
-            out property <int> host-keys: 0;
-            in property <[SheetTabItem]> sheet-tabs <=> viewer.sheet-tabs;
-            in property <string> workbook-title <=> viewer.workbook-title;
-            // Whether the host tells the viewer how wide it is. It does so by
-            // assignment (a binding to the window's width would be a loop).
-            in property <bool> pass-width: false;
-            function tell-width() {
-                viewer.available-width = root.pass-width ? root.width : 0px;
-            }
-            init => {
-                root.tell-width();
-            }
-            changed width => {
-                root.tell-width();
-            }
-            changed pass-width => {
-                root.tell-width();
-            }
-            out property <bool> sheet-tabs-overflow: viewer.sheet-tabs-overflow;
-            out property <length> toolbar-title-x: viewer.toolbar-title-x;
-            out property <length> toolbar-title-width: viewer.toolbar-title-width;
-            out property <length> toolbar-height: viewer.toolbar-height;
-            out property <bool> toolbar-controls-in-view: viewer.toolbar-controls-in-view;
-
-            public function focus-host() {
-                host-field.focus();
-            }
-            public function focus-find() {
-                viewer.focus-find();
-            }
-            public function cancel-focus-recovery() {
-                viewer.cancel-focus-recovery();
-            }
-            public function open-about() {
-                viewer.open-about();
-            }
-            public function close-about() {
-                viewer.close-about();
-            }
-
-            VerticalLayout {
-                host-field := FocusScope {
-                    height: 30px;
-                    key-pressed(ev) => {
-                        if (ev.text == "h") {
-                            root.host-keys += 1;
-                            return accept;
-                        }
-                        reject
-                    }
-                }
-                viewer := JadawelViewer { }
-            }
-        }
-    }
+    // tests/embed_host.slint, compiled by build.rs with the kit's library path.
+    include!(concat!(env!("OUT_DIR"), "/embed_host.rs"));
 }
 
 /// Runs everything queued on the event loop (worker results, change callbacks) and

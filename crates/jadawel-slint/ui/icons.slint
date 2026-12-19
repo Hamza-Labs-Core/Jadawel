@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: MPL-2.0
+// Icons Jadawel needs that the Maktab-Kit set does not have yet, drawn like the
+// kit's: a 20×20 grid with a 1.5px round stroke. Directional icons carry
+// `mirrored`, the exact left-right flip, used in Arabic.
+import { IconShape } from "@maktab-kit/kit.slint";
+
+export global JadawelIcons {
+    /// The grid alone, both panes hidden.
+    out property <IconShape> focus-grid: {
+        path: "M5 3.5 H15 A2 2 0 0 1 17 5.5 V14.5 A2 2 0 0 1 15 16.5 H5 A2 2 0 0 1 3 14.5 V5.5 A2 2 0 0 1 5 3.5 Z M7.5 3.5 V16.5 M3 8 H17",
+    };
+    /// The structure of the sheet: a table with a header row and column.
+    out property <IconShape> structure: { path: "M3 4 H17 V16 H3 Z M3 8 H17 M7.5 4 V16" };
+    out property <IconShape> insert-row: { path: "M3 5 H17 M3 9.5 H17 M3 14 H10 M14.5 11.5 V17.5 M11.5 14.5 H17.5" };
+    out property <IconShape> delete-row: { path: "M3 5 H17 M3 9.5 H17 M3 14 H10 M11.5 14.5 H17.5" };
+    out property <IconShape> insert-column: { path: "M4 3 V17 M8.5 3 V17 M13 3 V9 M15 11 V17 M12 14 H18" };
+    out property <IconShape> delete-column: { path: "M4 3 V17 M8.5 3 V17 M13 3 V9 M12 14 H18" };
+    /// Two edges with arrows pointing together.
+    out property <IconShape> merge: { path: "M3 4 V16 M17 4 V16 M5 10 H9 M7 8 L9 10 L7 12 M15 10 H11 M13 8 L11 10 L13 12" };
+    /// A middle edge with arrows pointing apart.
+    out property <IconShape> unmerge: { path: "M10 4 V16 M8.5 10 H4 M6 8 L4 10 L6 12 M11.5 10 H16 M14 8 L16 10 L14 12" };
+    /// An eraser: clear the contents.
+    out property <IconShape> clear: { path: "M8 16.5 H17 M4.5 12.5 L11.5 5.5 L15.5 9.5 L8.5 16.5 H6.5 L4.5 14.5 Z M8 9 L12 13" };
+    out property <IconShape> font-smaller: { path: "M3 15 L6.5 5 L10 15 M4.2 11.5 H8.8 M12 10 H17" };
+    out property <IconShape> font-larger: { path: "M3 15 L6.5 5 L10 15 M4.2 11.5 H8.8 M12 10 H17 M14.5 7.5 V12.5" };
+    /// Automatic alignment: by the value's type.
+    out property <IconShape> align-auto: { path: "M3 15 L6.5 5 L10 15 M4.2 11.5 H8.8 M12.5 6 H17 M12.5 10 H17 M12.5 14 H17" };
+    /// Freeze panes: a snowflake.
+    out property <IconShape> freeze: {
+        path: "M10 2.5 V17.5 M3.5 6.25 L16.5 13.75 M3.5 13.75 L16.5 6.25 M8 3.5 L10 5.5 L12 3.5 M8 16.5 L10 14.5 L12 16.5",
+    };
+    /// No colour, drawn on a colour swatch.
+    out property <IconShape> no-colour: { path: "M5 15 L15 5" };
+}
