@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
-// Editor-only Maktab chrome. Keep the embedded viewer theme independent.
-import "../../../assets/fonts/Alexandria-Variable.ttf";
-import { Tokens } from "tokens.slint";
-import { TitleBar, ResizeFrame, PaletteItem } from "titlebar.slint";
-export { Tokens, PaletteItem }
+// Editor-only Maktab chrome, from the shared Maktab kit (which also registers the
+// UI font). Keep the embedded viewer theme independent.
+import { TitleBar, ResizeFrame, Tokens, Accents, PaletteItem } from "@maktab-kit/kit.slint";
+export { Tokens, Accents, PaletteItem }
+
+/// Jadawel's own ink on its accent fill (primary buttons, the selected sheet).
+global AppInk {
+    out property <color> on-accent: #04241a;
+}
 export enum EditAction {
     commit, cancel, undo, redo, save, export, zoom, clear,
     bold, italic, align, format, ink, fill, font-size,
@@ -70,12 +74,12 @@ component Tool inherits Rectangle {
         font-italic: root.label == "I";
         horizontal-alignment: root.list-item ? (Tokens.rtl ? right : left) : center;
         color: root.rail ? (root.active ? Tokens.accent-ink : Tokens.ink-body)
-            : root.primary ? Tokens.on-accent
+            : root.primary ? AppInk.on-accent
             : root.segment || root.list-item ? (root.active ? Tokens.ink : Tokens.ink-body)
             : root.active ? Tokens.accent-ink : Tokens.ink-secondary;
     }
     if root.file-icon && root.primary: DownloadIcon {
-        x: Tokens.rtl ? parent.width - 24px : 10px; y: 8px; ink: Tokens.on-accent;
+        x: Tokens.rtl ? parent.width - 24px : 10px; y: 8px; ink: AppInk.on-accent;
     }
     if root.file-icon && !root.primary: Path {
         x: Tokens.rtl ? parent.width - 22px : 8px; y: 8px; width: 14px; height: 14px;
@@ -150,17 +154,33 @@ export component JadawelEditor inherits Window {
     // The Maktab title bar replaces the system frame; `ResizeFrame` restores the edges.
     no-frame: true;
     background: Tokens.panel;
-    default-font-family: "Alexandria";
+    default-font-family: Tokens.font;
     forward-focus: grid-keys;
 
-    /// True while the window fills the work area, so the title bar shows Restore.
-    in property <bool> window-maximized;
+    init => {
+        Tokens.accent = Accents.jadawel;
+        // The editor opens light unless the app asks for dark.
+        Tokens.dark = false;
+    }
     /// True when the workbook on screen came from, or was saved to, a file on this device.
     in property <bool> on-disk;
     /// Which Maktab suite apps were found on this device, in switcher order.
     in property <[bool]> installed: [false, false, true, false, false, false, false];
-    /// Window behavior: `drag`, `minimize`, `maximize`, `close`, `sync`, `resize0`..`resize7`.
+    /// Window behavior for `maktab_kit::window::act`: `click`, `drag`, `minimize`,
+    /// `maximize`, `close`, `resize0`..`resize7`.
     callback chrome(string);
+    /// Move the keyboard focus into the title bar (F6): `enter-title-bar` focuses
+    /// the stop just before it, and the host then moves the focus one step on.
+    callback focus-title-bar();
+    public function enter-title-bar() { title-bar-entry.focus(); }
+    out property <bool> title-bar-entry-has-focus: title-bar-entry.has-focus;
+    /// Hover and press of the maximize button, set by the Snap Layouts handler.
+    in-out property <bool> maximize-hovered;
+    in-out property <bool> maximize-pressed;
+    out property <length> maximize-x: titlebar.maximize-x;
+    out property <length> maximize-y: titlebar.maximize-y;
+    out property <length> maximize-width: titlebar.maximize-width;
+    out property <length> maximize-height: titlebar.maximize-height;
     /// Open a suite app by its switcher index.
     callback launch(int);
     /// Narrow the command list to the entries that match a query.
@@ -317,8 +337,6 @@ export component JadawelEditor inherits Window {
     }
     callback change-extension(string);
     changed dark-theme => { root.redraw(0,0); }
-    changed width => { root.chrome("sync"); }
-    changed height => { root.chrome("sync"); }
     // The editor's existing commands, as the command field lists them.
     private property <[PaletteItem]> commands: [
         { id: 0, ar: "حفظ نسخة جديدة", en: "Save a new copy", keys: "Ctrl+S" },
@@ -385,19 +403,30 @@ export component JadawelEditor inherits Window {
         else if (id == 29) { root.focus-formula(); }
         else if (id == 30) { root.dark-theme = !root.dark-theme; root.focus-grid(); }
         else if (id == 31) { root.ui-rtl = !root.ui-rtl; root.focus-grid(); }
-        else if (id == 32) { titlebar.focus-start(); }
+        else if (id == 32) { root.focus-title-bar(); }
         else { root.focus-grid(); }
     }
 
+    // Not a Tab stop: F6 focuses it, and the next stop is the title bar's first button.
+    title-bar-entry := FocusScope {
+        x: 0px; y: 0px; width: 0px; height: 0px;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+    }
     titlebar := TitleBar {
         x: 0px; y: 0px; width: root.width;
+        app: 2;
         document: root.workbook-title;
         saved: root.on-disk && !root.dirty && !root.pending;
         unsaved: root.dirty || root.pending;
-        can-save: !root.read-only;
-        maximized: root.window-maximized;
+        show-save: !root.read-only;
+        show-language: true;
+        can-rename: false;
+        maximized: root.maximized;
         installed: root.installed;
         commands: root.commands;
+        maximize-hovered: root.maximize-hovered;
+        maximize-pressed: root.maximize-pressed;
         filter(items, query) => { return root.filter(items, query); }
         chrome(action) => { root.chrome(action); }
         launch(index) => { root.launch(index); }
@@ -405,7 +434,6 @@ export component JadawelEditor inherits Window {
         toggle-theme => { root.dark-theme = !root.dark-theme; }
         toggle-language => { root.ui-rtl = !root.ui-rtl; }
         command(id) => { root.run-command(id); }
-        dismissed => { root.focus-grid(); }
     }
     changed grid-width => { root.redraw(0,0); }
     changed grid-height => { root.redraw(0,0); }
@@ -435,8 +463,7 @@ export component JadawelEditor inherits Window {
                 if (ev.text == "k" || ev.text == "K") { titlebar.open-palette(); return accept; }
                 return reject;
             }
-            if (ev.text == Key.F6) { titlebar.focus-start(); return accept;
-            }
+            if (ev.text == Key.F6) { root.focus-title-bar(); return accept; }
             if (ev.text == Key.Escape) { root.run-action(EditAction.cancel,0); return accept; }
             if (ev.text == Key.Return) { root.move-cell(ev.modifiers.shift ? -1 : 1,0,false); return accept; }
             if (ev.text == Key.Tab || ev.text == Key.Backtab) {
@@ -792,7 +819,7 @@ export component JadawelEditor inherits Window {
     // Edges and corners resize the frameless window.
     ResizeFrame {
         width: 100%; height: 100%;
-        enabled: !root.window-maximized;
+        enabled: !root.maximized;
         chrome(action) => { root.chrome(action); }
     }
 }
