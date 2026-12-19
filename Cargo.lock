@@ -2267,7 +2267,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jadawel"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "jadawel-core",
  "jadawel-render",
@@ -2278,7 +2278,7 @@ dependencies = [
 
 [[package]]
 name = "jadawel-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chardetng",
  "chrono",
@@ -2293,7 +2293,7 @@ dependencies = [
 
 [[package]]
 name = "jadawel-render"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "jadawel-core",
  "nosos-text",
@@ -2304,12 +2304,13 @@ dependencies = [
 
 [[package]]
 name = "jadawel-slint"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "arboard",
  "i-slint-backend-testing",
  "jadawel-core",
  "jadawel-render",
+ "maktab-kit",
  "slint",
  "slint-build",
  "tiny-skia 0.12.0",
@@ -2584,6 +2585,15 @@ checksum = "5c463f9c428b7fc5ec885dcd39ce4aa61e29111d0e33483f6f98c74e89d8621e"
 dependencies = [
  "lyon_geom",
  "num-traits",
+]
+
+[[package]]
+name = "maktab-kit"
+version = "0.1.0"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?tag=v0.1.0#e2d267b58312e0dd63a044c8730cbf695139edff"
+dependencies = [
+ "slint",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

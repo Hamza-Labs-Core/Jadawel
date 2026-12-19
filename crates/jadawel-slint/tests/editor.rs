@@ -253,9 +253,28 @@ fn desktop_shell_and_pointer_input() {
         if let Some(dir) = std::env::var_os("JADAWEL_SNAPSHOT_DIR") {
             let dir = std::path::PathBuf::from(dir);
             std::fs::create_dir_all(&dir).unwrap();
-            let mut pixmap = tiny_skia::Pixmap::new(image.width(), image.height()).unwrap();
-            pixmap.data_mut().copy_from_slice(image.as_bytes());
-            pixmap.save_png(dir.join(format!("{name}.png"))).unwrap();
+            let save = |image: slint::SharedPixelBuffer<slint::Rgba8Pixel>, file: String| {
+                let mut pixmap = tiny_skia::Pixmap::new(image.width(), image.height()).unwrap();
+                pixmap.data_mut().copy_from_slice(image.as_bytes());
+                pixmap.save_png(dir.join(file)).unwrap();
+            };
+            save(image, format!("{name}.png"));
+            // The review sizes: 1440x900 for each, and a narrow 1000px window.
+            let sizes: &[(f32, f32)] = if name == "light" {
+                &[(1440., 900.), (1000., 700.)]
+            } else {
+                &[(1440., 900.)]
+            };
+            for &(width, height) in sizes {
+                w.window().set_size(LogicalSize::new(width, height));
+                w.invoke_redraw(0., 0.);
+                save(
+                    w.window().take_snapshot().unwrap(),
+                    format!("{name}-{width}.png"),
+                );
+            }
+            w.window().set_size(LogicalSize::new(1360., 840.));
+            w.invoke_redraw(0., 0.);
         }
     }
     // The English UI puts the app rail on the left, independently of sheet order.
@@ -1409,4 +1428,193 @@ fn title_bar_commands_and_saved_state() {
     assert_eq!(w.get_draft(), "7");
     // The suite switcher always knows this app is installed.
     assert!(w.get_installed().row_data(2).unwrap());
+}
+
+/// Click a point of the window as the pointer would, through the window's event API.
+fn click_at(w: &JadawelEditor, x: f32, y: f32) {
+    use slint::{platform::PointerEventButton, LogicalPosition};
+    let position = LogicalPosition::new(x, y);
+    let button = PointerEventButton::Left;
+    w.window()
+        .dispatch_event(WindowEvent::PointerMoved { position });
+    w.window()
+        .dispatch_event(WindowEvent::PointerPressed { position, button });
+    w.window()
+        .dispatch_event(WindowEvent::PointerReleased { position, button });
+}
+
+/// Click the centre of the element that assistive technology reads as `label`.
+fn click_label(w: &JadawelEditor, label: &str) {
+    let element = i_slint_backend_testing::ElementHandle::find_by_accessible_label(w, label)
+        .find(|e| e.size().width > 0.)
+        .unwrap_or_else(|| panic!("no visible element labelled {label:?}"));
+    let (at, size) = (element.absolute_position(), element.size());
+    click_at(w, at.x + size.width / 2., at.y + size.height / 2.);
+}
+
+fn has_label(w: &JadawelEditor, label: &str) -> bool {
+    i_slint_backend_testing::ElementHandle::find_by_accessible_label(w, label)
+        .any(|e| e.size().width > 0.)
+}
+
+/// Every control of the shared Maktab title bar answers a pointer click, in Arabic
+/// and in English: the suite switcher and its apps, quick save, the command field
+/// and a command in it, the theme and language pills, the window buttons and a
+/// double-click on empty bar space.
+#[test]
+fn every_title_bar_control_answers_a_click() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let w = editor(EditSession::new_blank(true));
+    if !jadawel_slint::ui_has_debug_info() {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI must build the tests with SLINT_EMIT_DEBUG_INFO=1"
+        );
+        eprintln!("SKIPPED: this build of the UI has no Slint debug info");
+        return;
+    }
+    // Record the window actions and launches instead of acting on the test window.
+    let chrome = Rc::new(RefCell::new(Vec::<String>::new()));
+    let sink = chrome.clone();
+    w.on_chrome(move |action| sink.borrow_mut().push(action.to_string()));
+    let launched = Rc::new(RefCell::new(Vec::<i32>::new()));
+    let sink = launched.clone();
+    w.on_launch(move |index| sink.borrow_mut().push(index));
+    let nosos_installed = w.get_installed().row_data(1).unwrap_or(false);
+
+    for rtl in [true, false] {
+        w.set_ui_rtl(rtl);
+        chrome.borrow_mut().clear();
+        launched.borrow_mut().clear();
+        let t = |ar: &'static str, en: &'static str| if rtl { ar } else { en };
+
+        // The app icon opens the suite switcher; an app in it is launched.
+        click_label(
+            &w,
+            t(
+                "جداول · التبديل بين تطبيقات مكتب",
+                "Jadawel · Switch Maktab apps",
+            ),
+        );
+        let nosos = match (rtl, nosos_installed) {
+            (true, true) => "نصوص".to_string(),
+            (false, true) => "Nosos".to_string(),
+            (true, false) => "نصوص · غير مثبت، افتح maktab.hamzalabs.dev".to_string(),
+            (false, false) => "Nosos · not installed, open maktab.hamzalabs.dev".to_string(),
+        };
+        // The switcher is its own surface: its elements report positions inside
+        // it. It hangs 38px below the bar, 236px wide, flush with the start
+        // zone's outer edge (10px from the window's start edge).
+        let row = i_slint_backend_testing::ElementHandle::find_by_accessible_label(&w, &nosos)
+            .next()
+            .expect("Nosos row in the switcher");
+        let (at, size) = (row.absolute_position(), row.size());
+        let left = if rtl { 1360. - 10. - 236. } else { 10. };
+        click_at(
+            &w,
+            left + at.x + size.width / 2.,
+            38. + at.y + size.height / 2.,
+        );
+        assert_eq!(*launched.borrow(), [1]);
+
+        // Quick save opens the save dialog.
+        click_label(&w, t("حفظ (Ctrl+S)", "Save (Ctrl+S)"));
+        assert_eq!(w.get_dialog(), "save");
+        w.set_dialog("".into());
+        w.invoke_focus_grid();
+
+        // The command field opens the palette, and a command in it runs.
+        click_label(
+            &w,
+            t(
+                "بحث أو أمر سريع (Ctrl+K)",
+                "Search or run a command (Ctrl+K)",
+            ),
+        );
+        assert!(has_label(&w, t("اكتب أمراً…", "Type a command…")));
+        let rail = w.get_rail_open();
+        // Narrow the list to the command, as a user types it.
+        for c in t("لوحة الأوراق", "sheets pane").chars() {
+            press(&w, c.to_string());
+        }
+        // The palette is its own surface too: 440px wide, centred, 44px down.
+        let row = i_slint_backend_testing::ElementHandle::find_by_accessible_label(
+            &w,
+            t(
+                "إظهار لوحة الأوراق أو إخفاؤها",
+                "Show or hide the sheets pane",
+            ),
+        )
+        .next()
+        .expect("sheets pane command in the palette");
+        let (at, size) = (row.absolute_position(), row.size());
+        click_at(
+            &w,
+            (1360. - 440.) / 2. + at.x + size.width / 2.,
+            44. + at.y + size.height / 2.,
+        );
+        assert_eq!(w.get_rail_open(), !rail);
+        assert!(!has_label(&w, t("اكتب أمراً…", "Type a command…")));
+
+        // The theme pill switches the whole chrome.
+        let dark = w.get_dark_theme();
+        click_label(
+            &w,
+            t(
+                "تبديل المظهر الداكن والفاتح",
+                "Switch dark and light appearance",
+            ),
+        );
+        assert_eq!(w.get_dark_theme(), !dark);
+
+        // The window buttons.
+        click_label(&w, t("تصغير", "Minimize"));
+        click_label(&w, t("تكبير", "Maximize"));
+        click_label(&w, t("إغلاق", "Close"));
+        // Two plain clicks on empty bar space; the kit pairs them into maximize.
+        click_at(&w, 680., 37.);
+        click_at(&w, 680., 37.);
+        assert_eq!(
+            *chrome.borrow(),
+            ["minimize", "maximize", "close", "click", "click"]
+        );
+
+        // The language pill switches the chrome language (last: it changes the labels).
+        click_label(&w, t("Switch to English", "التبديل إلى العربية"));
+        assert_eq!(w.get_ui_rtl(), !rtl);
+    }
+}
+
+/// F6 moves the keyboard focus from the grid to the title bar's first button
+/// (the grid keeps Tab), and Escape from the palette hands the keys back to the grid.
+#[test]
+fn f6_reaches_the_title_bar_and_escape_returns_to_the_grid() {
+    let w = editor(EditSession::new_blank(true));
+    // Escape closes the palette and the keys go back to the grid.
+    ctrl(&w, "k");
+    press(&w, Key::Escape);
+    press(&w, "7");
+    assert_eq!(w.get_draft(), "7");
+    press(&w, Key::Escape);
+    // F6 focuses the suite switcher; Return opens it, and types nothing in the grid.
+    press(&w, Key::F6);
+    slint::platform::update_timers_and_animations();
+    assert!(!w.get_title_bar_entry_has_focus());
+    press(&w, Key::Return);
+    if jadawel_slint::ui_has_debug_info() {
+        assert!(
+            has_label(&w, "حزمة مكتب · التبديل السريع (7 تطبيقات)")
+                || i_slint_backend_testing::ElementHandle::find_by_accessible_label(&w, "مكتب")
+                    .next()
+                    .is_some()
+                || i_slint_backend_testing::ElementHandle::find_by_accessible_label(
+                    &w,
+                    "مكتب · غير مثبت، افتح maktab.hamzalabs.dev"
+                )
+                .next()
+                .is_some()
+        );
+    }
+    assert!(!w.get_inline_edit());
 }

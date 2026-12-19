@@ -1,10 +1,10 @@
-// Alexandria (SIL OFL 1.1) is embedded so the app chrome does not depend on fonts
-// installed on the machine. Glyphs it lacks fall back to the system fonts.
-import "../../../assets/fonts/Alexandria-Variable.ttf";
+// The UI font (Alexandria UI, SIL OFL 1.1) comes with the Maktab kit, which
+// registers it when imported, so the chrome does not depend on fonts installed on
+// the machine. Glyphs it lacks fall back to the system fonts.
 import { JadawelViewer, SheetTabItem, JadawelTheme } from "viewer.slint";
 
-import { JadawelEditor, EditAction, PaletteItem } from "editor.slint";
-export { SheetTabItem, JadawelTheme, JadawelEditor, EditAction, PaletteItem }
+import { JadawelEditor, EditAction, PaletteItem, Tokens, Accents } from "editor.slint";
+export { SheetTabItem, JadawelTheme, JadawelEditor, EditAction, PaletteItem, Tokens, Accents }
 
 /// Standalone window wrapper around [`JadawelViewer`] for desktop use and tests.
 export component JadawelWindow inherits Window {

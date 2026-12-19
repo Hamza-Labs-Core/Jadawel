@@ -1,12 +1,8 @@
 fn main() {
     println!("cargo:rerun-if-changed=ui/editor.slint");
-    println!("cargo:rerun-if-changed=ui/titlebar.slint");
-    println!("cargo:rerun-if-changed=ui/tokens.slint");
-    println!("cargo:rerun-if-changed=../../assets/suite");
     println!("cargo:rerun-if-changed=ui/viewer.slint");
     println!("cargo:rerun-if-changed=ui/jadawel.slint");
     println!("cargo:rerun-if-changed=../../assets/logo.png");
-    println!("cargo:rerun-if-changed=../../assets/fonts/Alexandria-Variable.ttf");
     // The UI tests find elements in the accessibility tree with the testing backend's
     // `ElementHandle`, which only sees elements when the generated code carries Slint's
     // debug info. Debug builds always have it. Release builds have it only when
@@ -21,9 +17,16 @@ fn main() {
         "cargo:rustc-env=JADAWEL_UI_DEBUG_INFO={}",
         if debug_info { "1" } else { "0" }
     );
+    // The shared Maktab chrome (title bar, tokens, UI font), imported in `.slint` as
+    // `@maktab-kit/kit.slint`. The kit's build script publishes its `ui` folder here.
+    let kit = std::env::var_os("DEP_MAKTAB_KIT_UI_DIR").expect("maktab-kit is a dependency");
     let config = slint_build::CompilerConfiguration::new()
         .with_edition((1, 19))
-        .with_debug_info(debug_info);
+        .with_debug_info(debug_info)
+        .with_library_paths(std::collections::HashMap::from([(
+            "maktab-kit".to_string(),
+            kit.into(),
+        )]));
     slint_build::compile_with_config("ui/jadawel.slint", config)
         .expect("Unable to compile ui/jadawel.slint");
 }
