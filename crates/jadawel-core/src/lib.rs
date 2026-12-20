@@ -24,7 +24,7 @@ pub mod text;
 pub mod write;
 
 pub use clock::{CalcClock, CalcContext, CivilDate, ClockError, SystemClock};
-pub use edit::{EditSession, StylePatch};
+pub use edit::{EditSession, FillDirection, StylePatch};
 pub use error::{JadawelError, Result};
 pub use formula::{
     evaluate_formula_str, evaluate_formula_str_at, evaluate_formula_str_with_clock,

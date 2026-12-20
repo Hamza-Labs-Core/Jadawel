@@ -32,6 +32,15 @@ pub const MAX_SHEETS: usize = 256;
 /// Maximum cells modified in a single range operation.
 pub const MAX_RANGE_EDIT_CELLS: usize = 250_000;
 
+/// Direction of a batched range fill operation (`Ctrl+D` / `Ctrl+R`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FillDirection {
+    /// Fill each column down from its top cell (or single selected row from the row above).
+    Down,
+    /// Fill each row right from its left cell (or single selected column from the column left).
+    Right,
+}
+
 /// Partial style update applied to a cell or range via [`EditSession::set_range_style`].
 #[derive(Debug, Clone, Default)]
 pub struct StylePatch {
@@ -234,6 +243,25 @@ impl EditSession {
         res
     }
 
+    /// Recalculate the workbook using an optional journaled [`CivilDate`] without
+    /// pushing an undo checkpoint or clearing the redo stack (e.g. after undo/redo).
+    pub fn recalculate_in_place_with_date(
+        &mut self,
+        date: Option<CivilDate>,
+    ) -> Result<RecalcReport> {
+        let prev_date = self.civil_date;
+        self.civil_date = date;
+        let res = self.recalculate();
+        self.civil_date = prev_date;
+        match res {
+            Ok(report) => {
+                self.recalc = report.clone();
+                Ok(report)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Set a cell's raw input and recalculate using the explicit journaled [`CivilDate`].
     pub fn set_cell_input_on(
         &mut self,
@@ -246,6 +274,26 @@ impl EditSession {
         let prev_date = self.civil_date;
         self.civil_date = Some(date);
         let res = self.set_cell_input(sheet_idx, row, col, raw);
+        self.civil_date = prev_date;
+        res
+    }
+
+    /// Fill a rectangular range down or right using an explicit journaled [`CivilDate`],
+    /// recalculating once and recording a single atomic undo step.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_range_on(
+        &mut self,
+        sheet_idx: usize,
+        r1: u32,
+        c1: u32,
+        r2: u32,
+        c2: u32,
+        direction: FillDirection,
+        date: CivilDate,
+    ) -> Result<RecalcReport> {
+        let prev_date = self.civil_date;
+        self.civil_date = Some(date);
+        let res = self.fill_range(sheet_idx, r1, c1, r2, c2, direction);
         self.civil_date = prev_date;
         res
     }
@@ -401,8 +449,8 @@ impl EditSession {
     }
 
     /// Execute a mutating edit + formula recalculation atomically so any recalculation error
-    /// (such as array-follower cell-budget exhaustion) leaves the workbook, revision, and
-    /// undo/redo history completely unchanged.
+    /// (such as array-follower cell-budget exhaustion or an invalid clock reading) leaves
+    /// the workbook, revision, and undo/redo history completely unchanged.
     fn run_recalc_transaction<F>(
         &mut self,
         proj: ArrayBudgetProjection,
@@ -411,10 +459,35 @@ impl EditSession {
     where
         F: FnOnce(&mut Workbook),
     {
+        self.run_recalc_transaction_with_rollback(
+            proj,
+            |wb, needs_rollback| {
+                let backup = needs_rollback.then(|| wb.clone());
+                mutate(wb);
+                backup
+            },
+            |wb, backup| {
+                if let Some(prev) = backup {
+                    *wb = prev;
+                }
+            },
+        )
+    }
+
+    fn run_recalc_transaction_with_rollback<T, M, R>(
+        &mut self,
+        proj: ArrayBudgetProjection,
+        mutate: M,
+        rollback: R,
+    ) -> Result<RecalcReport>
+    where
+        M: FnOnce(&mut Workbook, bool) -> T,
+        R: FnOnce(&mut Workbook, T),
+    {
         let cur_bytes = approx_workbook_bytes(&self.wb);
         if cur_bytes <= MAX_HISTORY_BYTES {
             let prev_wb = self.wb.clone();
-            mutate(&mut self.wb);
+            let _ = mutate(&mut self.wb, false);
             match self.recalculate() {
                 Ok(report) if self.total_cells() <= MAX_EDIT_WORKBOOK_CELLS => {
                     for ev in self.redo_stack.drain(..) {
@@ -445,22 +518,35 @@ impl EditSession {
             }
         } else {
             // Workbook exceeds the 16 MiB history threshold: validate the exact post-mutation
-            // array cell budget BEFORE mutating `self.wb` or history so rejection is atomic
-            // without allocating an out-of-budget workbook clone.
+            // array cell budget BEFORE mutating `self.wb` or history, and capture a lightweight
+            // rollback token so recalculation failures restore `self.wb` atomically.
             preflight_projected_array_budget(
                 &self.wb,
                 &self.eval_limits,
                 self.clock.as_ref(),
                 proj,
             )?;
-            mutate(&mut self.wb);
-            let report = self.recalculate()?;
-            self.redo_stack.clear();
-            self.undo_stack.clear();
-            self.history_bytes = 0;
-            self.recalc = report.clone();
-            self.revision = self.alloc_revision();
-            Ok(report)
+            let rollback_token = mutate(&mut self.wb, true);
+            match self.recalculate() {
+                Ok(report) if self.total_cells() <= MAX_EDIT_WORKBOOK_CELLS => {
+                    self.redo_stack.clear();
+                    self.undo_stack.clear();
+                    self.history_bytes = 0;
+                    self.recalc = report.clone();
+                    self.revision = self.alloc_revision();
+                    Ok(report)
+                }
+                Ok(_) => {
+                    rollback(&mut self.wb, rollback_token);
+                    Err(JadawelError::SecurityLimit(
+                        "recalculation exceeded session cell budget".to_string(),
+                    ))
+                }
+                Err(e) => {
+                    rollback(&mut self.wb, rollback_token);
+                    Err(e)
+                }
+            }
         }
     }
 
@@ -539,7 +625,7 @@ impl EditSession {
         let removes_cell = raw.is_empty() && already_exists && existing_style == 0;
         let adds_cell = !raw.is_empty() && !already_exists;
 
-        self.run_recalc_transaction(
+        self.run_recalc_transaction_with_rollback(
             ArrayBudgetProjection::SetCell {
                 sheet: sheet_idx,
                 row,
@@ -547,7 +633,16 @@ impl EditSession {
                 removes_cell,
                 adds_cell,
             },
-            |wb| {
+            |wb, needs_rollback| {
+                let backup = needs_rollback.then(|| CellDeltaBackup {
+                    sheet: sheet_idx,
+                    prev_cells: vec![(
+                        (row, col),
+                        wb.sheets[sheet_idx].get_cell(row, col).cloned(),
+                    )],
+                    prev_max_row: wb.sheets[sheet_idx].max_row,
+                    prev_max_col: wb.sheets[sheet_idx].max_col,
+                });
                 if raw.is_empty() {
                     if existing_style == 0 {
                         wb.sheets[sheet_idx].cells.remove(&(row, col));
@@ -562,6 +657,19 @@ impl EditSession {
                             },
                         );
                     }
+                } else if let Some(quoted_text) = raw.strip_prefix('\'') {
+                    // Excel leading-apostrophe text prefix: force literal text and hide
+                    // the leading `'`.
+                    wb.sheets[sheet_idx].set_cell(
+                        row,
+                        col,
+                        Cell {
+                            value: CellValue::text(quoted_text),
+                            formula: None,
+                            style_id: existing_style,
+                            ..Cell::default()
+                        },
+                    );
                 } else if let Some(expr) = raw.strip_prefix('=') {
                     let trimmed = expr.trim();
                     if trimmed.is_empty() {
@@ -599,6 +707,179 @@ impl EditSession {
                         },
                     );
                 }
+                backup
+            },
+            |wb, backup| {
+                if let Some(delta) = backup {
+                    delta.restore(wb);
+                }
+            },
+        )
+    }
+
+    /// Fill an inclusive rectangular range down (`Ctrl+D`) or right (`Ctrl+R`) matching Excel
+    /// semantics:
+    /// - `FillDirection::Down`: fills each column from its own top cell (`r_lo`), or when
+    ///   `r_lo == r_hi` fills row `r_lo` from `r_lo - 1` (no-op on row 0).
+    /// - `FillDirection::Right`: fills each row from its own left cell (`c_lo`), or when
+    ///   `c_lo == c_hi` fills column `c_lo` from `c_lo - 1` (no-op on column 0).
+    ///
+    /// Relative A1 references inside formulas are shifted per destination cell while respecting
+    /// `$` absolute markers. All target cells are applied in one batch, recalculated once,
+    /// recorded as a single undo step, and rolled back atomically on any error.
+    pub fn fill_range(
+        &mut self,
+        sheet_idx: usize,
+        r1: u32,
+        c1: u32,
+        r2: u32,
+        c2: u32,
+        direction: FillDirection,
+    ) -> Result<RecalcReport> {
+        self.ensure_editable()?;
+        self.check_coords(sheet_idx, r1, c1)?;
+        self.check_coords(sheet_idx, r2, c2)?;
+        let (r_lo, r_hi) = (r1.min(r2), r1.max(r2));
+        let (c_lo, c_hi) = (c1.min(c2), c1.max(c2));
+
+        let (t_r_lo, t_r_hi, t_c_lo, t_c_hi, src_axis) = match direction {
+            FillDirection::Down => {
+                if r_lo == r_hi {
+                    if r_lo == 0 {
+                        return Ok(self.recalc.clone());
+                    }
+                    (r_lo, r_lo, c_lo, c_hi, r_lo - 1)
+                } else {
+                    (r_lo + 1, r_hi, c_lo, c_hi, r_lo)
+                }
+            }
+            FillDirection::Right => {
+                if c_lo == c_hi {
+                    if c_lo == 0 {
+                        return Ok(self.recalc.clone());
+                    }
+                    (r_lo, r_hi, c_lo, c_lo, c_lo - 1)
+                } else {
+                    (r_lo, r_hi, c_lo + 1, c_hi, c_lo)
+                }
+            }
+        };
+
+        let target_area =
+            u64::from(t_r_hi - t_r_lo + 1).saturating_mul(u64::from(t_c_hi - t_c_lo + 1));
+        if target_area > MAX_RANGE_EDIT_CELLS as u64 {
+            return Err(JadawelError::SecurityLimit(
+                "fill range exceeds maximum cell count".to_string(),
+            ));
+        }
+
+        self.check_array_edit(
+            sheet_idx,
+            MergedRange::clamped(t_r_lo, t_c_lo, t_r_hi, t_c_hi),
+        )?;
+
+        let sheet = &self.wb.sheets[sheet_idx];
+        let mut planned: Vec<((u32, u32), Option<Cell>)> = Vec::with_capacity(target_area as usize);
+        let mut net_added: isize = 0;
+
+        for r in t_r_lo..=t_r_hi {
+            for c in t_c_lo..=t_c_hi {
+                let (src_r, src_c, dr, dc) = match direction {
+                    FillDirection::Down => (src_axis, c, i64::from(r) - i64::from(src_axis), 0i64),
+                    FillDirection::Right => (r, src_axis, 0i64, i64::from(c) - i64::from(src_axis)),
+                };
+                let next_cell = match sheet.get_cell(src_r, src_c) {
+                    None => None,
+                    Some(src)
+                        if src.formula.is_none()
+                            && src.value.is_empty()
+                            && src.style_id == 0
+                            && src.hyperlink.is_none() =>
+                    {
+                        None
+                    }
+                    Some(src) => {
+                        let shifted_formula = if let Some(ref f) = src.formula {
+                            let shifted = shift_formula_relative(f, dr, dc);
+                            if shifted.chars().count() > MAX_CELL_TEXT_CHARS {
+                                return Err(JadawelError::SecurityLimit(
+                                    "cell text exceeds maximum character limit".to_string(),
+                                ));
+                            }
+                            Some(Arc::<str>::from(shifted))
+                        } else {
+                            None
+                        };
+                        let value = if shifted_formula.is_some() {
+                            CellValue::Empty
+                        } else {
+                            src.value.clone()
+                        };
+                        Some(Cell {
+                            value,
+                            formula: shifted_formula,
+                            style_id: src.style_id,
+                            hyperlink: src.hyperlink.clone(),
+                            array_range: None,
+                        })
+                    }
+                };
+                let had_existing = sheet.get_cell(r, c).is_some();
+                match (had_existing, next_cell.is_some()) {
+                    (false, true) => net_added += 1,
+                    (true, false) => net_added -= 1,
+                    _ => {}
+                }
+                planned.push(((r, c), next_cell));
+            }
+        }
+
+        let projected_total = if net_added >= 0 {
+            self.total_cells().saturating_add(net_added as usize)
+        } else {
+            self.total_cells().saturating_sub((-net_added) as usize)
+        };
+        if projected_total > MAX_EDIT_WORKBOOK_CELLS {
+            return Err(JadawelError::SecurityLimit(
+                "workbook cell budget exceeded".to_string(),
+            ));
+        }
+
+        self.run_recalc_transaction_with_rollback(
+            ArrayBudgetProjection::FillRange {
+                sheet: sheet_idx,
+                r_lo: t_r_lo,
+                r_hi: t_r_hi,
+                c_lo: t_c_lo,
+                c_hi: t_c_hi,
+                net_added,
+            },
+            |wb, needs_rollback| {
+                let sheet = &mut wb.sheets[sheet_idx];
+                let backup = needs_rollback.then(|| CellDeltaBackup {
+                    sheet: sheet_idx,
+                    prev_cells: planned
+                        .iter()
+                        .map(|&((r, c), _)| ((r, c), sheet.get_cell(r, c).cloned()))
+                        .collect(),
+                    prev_max_row: sheet.max_row,
+                    prev_max_col: sheet.max_col,
+                });
+                for ((r, c), next_cell) in planned {
+                    match next_cell {
+                        Some(cell) => sheet.set_cell(r, c, cell),
+                        None => {
+                            sheet.cells.remove(&(r, c));
+                        }
+                    }
+                }
+                recompute_sheet_extents(sheet);
+                backup
+            },
+            |wb, backup| {
+                if let Some(delta) = backup {
+                    delta.restore(wb);
+                }
             },
         )
     }
@@ -619,7 +900,7 @@ impl EditSession {
         let (c_lo, c_hi) = (c1.min(c2), c1.max(c2));
 
         self.check_array_edit(sheet_idx, MergedRange::clamped(r_lo, c_lo, r_hi, c_hi))?;
-        self.run_recalc_transaction(
+        self.run_recalc_transaction_with_rollback(
             ArrayBudgetProjection::ClearRange {
                 sheet: sheet_idx,
                 r_lo,
@@ -627,7 +908,7 @@ impl EditSession {
                 c_lo,
                 c_hi,
             },
-            |wb| {
+            |wb, needs_rollback| {
                 let sheet = &mut wb.sheets[sheet_idx];
                 let keys: Vec<(u32, u32)> = sheet
                     .cells
@@ -636,6 +917,15 @@ impl EditSession {
                         (r >= r_lo && r <= r_hi && c >= c_lo && c <= c_hi).then_some((r, c))
                     })
                     .collect();
+                let backup = needs_rollback.then(|| CellDeltaBackup {
+                    sheet: sheet_idx,
+                    prev_cells: keys
+                        .iter()
+                        .map(|&key| (key, sheet.cells.get(&key).cloned()))
+                        .collect(),
+                    prev_max_row: sheet.max_row,
+                    prev_max_col: sheet.max_col,
+                });
                 for key in keys {
                     if let Some(cell) = sheet.cells.get_mut(&key) {
                         if cell.style_id == 0 {
@@ -648,6 +938,12 @@ impl EditSession {
                     }
                 }
                 recompute_sheet_extents(sheet);
+                backup
+            },
+            |wb, backup| {
+                if let Some(delta) = backup {
+                    delta.restore(wb);
+                }
             },
         )
     }
@@ -1182,6 +1478,32 @@ impl EditSession {
     }
 }
 
+struct CellDeltaBackup {
+    sheet: usize,
+    prev_cells: Vec<((u32, u32), Option<Cell>)>,
+    prev_max_row: u32,
+    prev_max_col: u32,
+}
+
+impl CellDeltaBackup {
+    fn restore(self, wb: &mut Workbook) {
+        if let Some(sheet) = wb.sheets.get_mut(self.sheet) {
+            for (key, orig) in self.prev_cells {
+                match orig {
+                    Some(cell) => {
+                        sheet.cells.insert(key, cell);
+                    }
+                    None => {
+                        sheet.cells.remove(&key);
+                    }
+                }
+            }
+            sheet.max_row = self.prev_max_row;
+            sheet.max_col = self.prev_max_col;
+        }
+    }
+}
+
 enum ArrayBudgetProjection {
     None,
     SetCell {
@@ -1197,6 +1519,14 @@ enum ArrayBudgetProjection {
         r_hi: u32,
         c_lo: u32,
         c_hi: u32,
+    },
+    FillRange {
+        sheet: usize,
+        r_lo: u32,
+        r_hi: u32,
+        c_lo: u32,
+        c_hi: u32,
+        net_added: isize,
     },
     InsertRows {
         sheet: usize,
@@ -1298,6 +1628,18 @@ fn preflight_projected_array_budget(
                 }
                 existing_total = existing_total.saturating_add(count);
             }
+            ArrayBudgetProjection::FillRange {
+                sheet: fs,
+                net_added,
+                ..
+            } if s_idx == fs => {
+                let count = if net_added >= 0 {
+                    sheet.cells.len().saturating_add(net_added as usize)
+                } else {
+                    sheet.cells.len().saturating_sub((-net_added) as usize)
+                };
+                existing_total = existing_total.saturating_add(count);
+            }
             _ => {
                 existing_total = existing_total.saturating_add(sheet.cells.len());
             }
@@ -1337,6 +1679,14 @@ fn preflight_projected_array_budget(
                     c_lo,
                     c_hi,
                 } if s_idx == cs && r >= r_lo && r <= r_hi && c >= c_lo && c <= c_hi => continue,
+                ArrayBudgetProjection::FillRange {
+                    sheet: fs,
+                    r_lo,
+                    r_hi,
+                    c_lo,
+                    c_hi,
+                    ..
+                } if s_idx == fs && r >= r_lo && r <= r_hi && c >= c_lo && c <= c_hi => continue,
                 ArrayBudgetProjection::InsertRows {
                     sheet: is,
                     at,
@@ -2169,6 +2519,111 @@ fn shift_formula_refs_scoped(
                 if let Some((ref_len, (a, b_opt))) = parse_a1_cell_or_range(&formula[i..]) {
                     match shift_a1_or_range(a, b_opt, at, delta, is_row) {
                         Some(shifted) => out.push_str(&shifted),
+                        None => out.push_str("#REF!"),
+                    }
+                    i += ref_len;
+                    continue;
+                }
+            }
+        }
+
+        let ch = formula[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn shift_a1_relative(a: ParsedA1, d_row: i64, d_col: i64) -> Option<ParsedA1> {
+    let row = if a.abs_row {
+        a.row
+    } else {
+        let nr = i64::from(a.row) + d_row;
+        if nr < 0 || nr >= i64::from(MAX_EXCEL_ROWS) {
+            return None;
+        }
+        nr as u32
+    };
+    let col = if a.abs_col {
+        a.col
+    } else {
+        let nc = i64::from(a.col) + d_col;
+        if nc < 0 || nc >= i64::from(MAX_EXCEL_COLS) {
+            return None;
+        }
+        nc as u32
+    };
+    Some(ParsedA1 {
+        abs_col: a.abs_col,
+        col,
+        abs_row: a.abs_row,
+        row,
+    })
+}
+
+fn shift_formula_relative(formula: &str, d_row: i64, d_col: i64) -> String {
+    if d_row == 0 && d_col == 0 {
+        return formula.to_string();
+    }
+    let bytes = formula.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n + 8);
+    let mut i = 0usize;
+
+    while i < n {
+        if bytes[i] == b'"' {
+            let start = i;
+            i += 1;
+            while i < n {
+                if bytes[i] == b'"' {
+                    i += 1;
+                    if i < n && bytes[i] == b'"' {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&formula[start..i]);
+            continue;
+        }
+
+        let prev_ok = match formula[..i].chars().next_back() {
+            None => true,
+            Some(prev) => !(prev.is_alphanumeric() || matches!(prev, '_' | '!' | '.' | '$')),
+        };
+        if prev_ok {
+            if let Some((prefix_len, _)) = parse_sheet_prefix(&formula[i..]) {
+                let rest = &formula[i + prefix_len..];
+                if let Some((ref_len, (a, b_opt))) = parse_a1_cell_or_range(rest) {
+                    let shifted = match b_opt {
+                        Some(b) => shift_a1_relative(a, d_row, d_col)
+                            .zip(shift_a1_relative(b, d_row, d_col))
+                            .map(|(na, nb)| format!("{}:{}", na.format(), nb.format())),
+                        None => shift_a1_relative(a, d_row, d_col).map(ParsedA1::format),
+                    };
+                    match shifted {
+                        Some(s) => {
+                            out.push_str(&formula[i..i + prefix_len]);
+                            out.push_str(&s);
+                        }
+                        None => out.push_str("#REF!"),
+                    }
+                    i += prefix_len + ref_len;
+                    continue;
+                }
+            }
+            if bytes[i] == b'$' || bytes[i].is_ascii_alphabetic() {
+                if let Some((ref_len, (a, b_opt))) = parse_a1_cell_or_range(&formula[i..]) {
+                    let shifted = match b_opt {
+                        Some(b) => shift_a1_relative(a, d_row, d_col)
+                            .zip(shift_a1_relative(b, d_row, d_col))
+                            .map(|(na, nb)| format!("{}:{}", na.format(), nb.format())),
+                        None => shift_a1_relative(a, d_row, d_col).map(ParsedA1::format),
+                    };
+                    match shifted {
+                        Some(s) => out.push_str(&s),
                         None => out.push_str("#REF!"),
                     }
                     i += ref_len;

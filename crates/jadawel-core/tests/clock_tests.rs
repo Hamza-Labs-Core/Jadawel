@@ -7,8 +7,8 @@ use jadawel_core::formula::{
     evaluate_formula_str_with_clock, recalculate_workbook_with_clock,
     recalculate_workbook_with_date_and_clock, EvalLimits,
 };
-use jadawel_core::model::{Cell, CellError, CellValue, Sheet, SourceFormat, Workbook};
-use jadawel_core::{EditSession, JadawelError};
+use jadawel_core::model::{Cell, CellError, CellValue, MergedRange, Sheet, SourceFormat, Workbook};
+use jadawel_core::{EditSession, FillDirection, JadawelError};
 
 struct ScriptedClock {
     readings: Vec<Result<f64, ClockError>>,
@@ -319,5 +319,316 @@ fn backwards_wall_clock_jump_does_not_affect_monotonic_deadline_or_journaled_dat
             .as_f64()
             .unwrap(),
         v_day1
+    );
+}
+
+#[test]
+fn batched_fill_down_and_right_match_excel_with_single_undo_and_atomic_rollback() {
+    let day = CivilDate::new(2026, 6, 15).unwrap();
+    let mut session = EditSession::new_blank(false);
+    // Row 0: A1=10, B1=A1*2 (20), C1=$A$1+A1 (20)
+    // Rows 1..=4: A2=20, A3=30, A4=40, A5=50
+    session.set_cell_input_on(0, 0, 0, "10", day).unwrap();
+    session.set_cell_input_on(0, 1, 0, "20", day).unwrap();
+    session.set_cell_input_on(0, 2, 0, "30", day).unwrap();
+    session.set_cell_input_on(0, 3, 0, "40", day).unwrap();
+    session.set_cell_input_on(0, 4, 0, "50", day).unwrap();
+    session.set_cell_input_on(0, 0, 1, "=A1*2", day).unwrap();
+    session.set_cell_input_on(0, 0, 2, "=$A$1+A1", day).unwrap();
+
+    // Multi-column Fill Down B1:C5: each column fills from its own top cell!
+    session
+        .fill_range_on(0, 0, 1, 4, 2, FillDirection::Down, day)
+        .unwrap();
+    let sheet = &session.workbook().sheets[0];
+    // Column B: A2*2=40 .. A5*2=100
+    assert_eq!(
+        sheet.get_cell(1, 1).unwrap().formula.as_deref(),
+        Some("A2*2")
+    );
+    assert_eq!(sheet.get_cell(1, 1).unwrap().value, CellValue::Number(40.0));
+    assert_eq!(
+        sheet.get_cell(4, 1).unwrap().formula.as_deref(),
+        Some("A5*2")
+    );
+    assert_eq!(
+        sheet.get_cell(4, 1).unwrap().value,
+        CellValue::Number(100.0)
+    );
+    // Column C: $A$1+A2=30 .. $A$1+A5=60 (NOT overwritten by B1!)
+    assert_eq!(
+        sheet.get_cell(1, 2).unwrap().formula.as_deref(),
+        Some("$A$1+A2")
+    );
+    assert_eq!(sheet.get_cell(1, 2).unwrap().value, CellValue::Number(30.0));
+    assert_eq!(
+        sheet.get_cell(4, 2).unwrap().formula.as_deref(),
+        Some("$A$1+A5")
+    );
+    assert_eq!(sheet.get_cell(4, 2).unwrap().value, CellValue::Number(60.0));
+
+    // A single undo reverts ALL 8 filled cells at once.
+    assert!(session.undo());
+    assert!(session.workbook().sheets[0].get_cell(1, 1).is_none());
+    assert!(session.workbook().sheets[0].get_cell(4, 2).is_none());
+    assert!(session.redo());
+    assert_eq!(
+        session.workbook().sheets[0].get_cell(4, 2).unwrap().value,
+        CellValue::Number(60.0)
+    );
+
+    // Single-row Fill Down on row 5 (B6:C6) fills from row 4 above it.
+    session.set_cell_input_on(0, 5, 0, "60", day).unwrap();
+    session
+        .fill_range_on(0, 5, 1, 5, 2, FillDirection::Down, day)
+        .unwrap();
+    assert_eq!(
+        session.workbook().sheets[0].get_cell(5, 1).unwrap().value,
+        CellValue::Number(120.0)
+    );
+    assert_eq!(
+        session.workbook().sheets[0].get_cell(5, 2).unwrap().value,
+        CellValue::Number(70.0)
+    );
+
+    // Row 0 single-row Fill Down is a no-op.
+    let rev_before = session.revision();
+    session
+        .fill_range_on(0, 0, 1, 0, 2, FillDirection::Down, day)
+        .unwrap();
+    assert_eq!(session.revision(), rev_before);
+
+    // Multi-row Fill Right C1:E2: each row fills from its own left cell.
+    session.set_cell_input_on(0, 0, 2, "100", day).unwrap();
+    session.set_cell_input_on(0, 1, 2, "200", day).unwrap();
+    session
+        .fill_range_on(0, 0, 2, 1, 4, FillDirection::Right, day)
+        .unwrap();
+    assert_eq!(
+        session.workbook().sheets[0].get_cell(0, 4).unwrap().value,
+        CellValue::Number(100.0)
+    );
+    assert_eq!(
+        session.workbook().sheets[0].get_cell(1, 4).unwrap().value,
+        CellValue::Number(200.0)
+    );
+
+    // Single-column Fill Right on col 5 fills from col 4.
+    session
+        .fill_range_on(0, 0, 5, 1, 5, FillDirection::Right, day)
+        .unwrap();
+    assert_eq!(
+        session.workbook().sheets[0].get_cell(0, 5).unwrap().value,
+        CellValue::Number(100.0)
+    );
+    assert_eq!(
+        session.workbook().sheets[0].get_cell(1, 5).unwrap().value,
+        CellValue::Number(200.0)
+    );
+
+    // Atomic rollback on clock failure during batched fill leaves no half-filled cells.
+    let bad_clock = Arc::new(ScriptedClock::new(
+        vec![Err(ClockError::InvalidMonotonic)],
+        Ok(day),
+    ));
+    session.set_clock(bad_clock);
+    let err = session
+        .fill_range_on(0, 0, 0, 9, 0, FillDirection::Down, day)
+        .unwrap_err();
+    assert!(matches!(err, JadawelError::InvalidClock(_)));
+    assert!(session.workbook().sheets[0].get_cell(9, 0).is_none());
+
+    // 10,000-cell batched fill completes in a single recalculation and single undo step.
+    let mut big = EditSession::new_blank(false);
+    big.set_cell_input_on(0, 0, 0, "42", day).unwrap();
+    big.fill_range_on(0, 0, 0, 9_999, 0, FillDirection::Down, day)
+        .unwrap();
+    assert_eq!(
+        big.workbook().sheets[0].get_cell(9_999, 0).unwrap().value,
+        CellValue::Number(42.0)
+    );
+    assert!(big.undo());
+    assert!(big.workbook().sheets[0].get_cell(9_999, 0).is_none());
+}
+
+#[test]
+fn clock_error_mid_array_spill_restores_all_spilled_cells_and_extents() {
+    let mut wb = Workbook::new("SpillRollback", SourceFormat::Xlsx);
+    let mut sheet = Sheet::new("S");
+    sheet.set_cell(
+        0,
+        0,
+        Cell {
+            value: CellValue::Number(10.0),
+            ..Default::default()
+        },
+    );
+    // Pre-existing cell inside the spill target range (row 1, col 1) with cached value 777.
+    sheet.set_cell(
+        1,
+        1,
+        Cell {
+            value: CellValue::Number(777.0),
+            ..Default::default()
+        },
+    );
+    // Anchor at (0, 1) spilling across B1:B300 (rows 0..=299) so the monotonic deadline
+    // check fires mid-spill after some follower cells have been materialized!
+    sheet.set_cell(
+        0,
+        1,
+        Cell {
+            value: CellValue::Number(555.0),
+            formula: Some("A1+1".into()),
+            array_range: Some(MergedRange::clamped(0, 1, 299, 1)),
+            ..Default::default()
+        },
+    );
+    let orig_max_row = sheet.max_row;
+    let orig_max_col = sheet.max_col;
+    wb.sheets.push(sheet);
+
+    // Allow initial start + graph build + ordinary pass, then regress mid array-spill.
+    let clock = ScriptedClock::new(
+        vec![
+            Ok(10.0),
+            Ok(11.0),
+            Ok(12.0),
+            Ok(13.0),
+            Ok(14.0),
+            Ok(5.0), // regression mid-spill!
+        ],
+        CivilDate::new(2026, 6, 15),
+    );
+    let err = recalculate_workbook_with_clock(&mut wb, &EvalLimits::default(), &clock).unwrap_err();
+    assert!(matches!(
+        err,
+        JadawelError::InvalidClock(ClockError::MonotonicRegressed)
+    ));
+    // Anchor and pre-existing spill target keep their cached values, newly materialized
+    // followers are removed, and sheet extents are restored.
+    assert_eq!(
+        wb.sheets[0].get_cell(0, 1).unwrap().value,
+        CellValue::Number(555.0)
+    );
+    assert_eq!(
+        wb.sheets[0].get_cell(1, 1).unwrap().value,
+        CellValue::Number(777.0)
+    );
+    assert!(wb.sheets[0].get_cell(2, 1).is_none());
+    assert!(wb.sheets[0].get_cell(200, 1).is_none());
+    assert_eq!(wb.sheets[0].max_row, orig_max_row);
+    assert_eq!(wb.sheets[0].max_col, orig_max_col);
+}
+
+#[test]
+fn large_workbook_over_16_mib_rolls_back_mutation_when_recalc_fails() {
+    // Build a workbook whose estimated memory exceeds MAX_HISTORY_BYTES (16 MiB)
+    // using a single large string cell so we exercise the no-history path quickly.
+    let mut wb = Workbook::new("Large", SourceFormat::Xlsx);
+    let mut sheet = Sheet::new("Big");
+    let big_text: Arc<str> = Arc::from("x".repeat(17 * 1024 * 1024));
+    sheet.set_cell(
+        0,
+        0,
+        Cell {
+            value: CellValue::Text(big_text),
+            ..Default::default()
+        },
+    );
+    sheet.set_cell(
+        1,
+        0,
+        Cell {
+            value: CellValue::Number(123.0),
+            ..Default::default()
+        },
+    );
+    wb.sheets.push(sheet);
+
+    let day = CivilDate::new(2026, 6, 15).unwrap();
+    let mut session = EditSession::from_workbook(wb);
+    // Preflight reads monotonic clock twice (`start` + `check_expired` at end);
+    // then `recalculate()` reads `start` and fails with NonFiniteMonotonic!
+    let clock = Arc::new(ScriptedClock::new(
+        vec![Ok(1.0), Ok(2.0), Err(ClockError::InvalidMonotonic)],
+        Ok(day),
+    ));
+    session.set_clock(clock);
+
+    let err = session.set_cell_input_on(0, 1, 0, "999", day).unwrap_err();
+    assert!(matches!(err, JadawelError::InvalidClock(_)));
+    // Mutation MUST have been rolled back on the >16 MiB path!
+    assert_eq!(
+        session.workbook().sheets[0].get_cell(1, 0).unwrap().value,
+        CellValue::Number(123.0)
+    );
+    // Also test a newly inserted cell is removed on rollback.
+    let clock2 = Arc::new(ScriptedClock::new(
+        vec![Ok(1.0), Ok(2.0), Err(ClockError::InvalidMonotonic)],
+        Ok(day),
+    ));
+    session.set_clock(clock2);
+    assert!(session.set_cell_input_on(0, 5, 5, "hello", day).is_err());
+    assert!(session.workbook().sheets[0].get_cell(5, 5).is_none());
+    assert_eq!(session.workbook().sheets[0].max_row, 1);
+    assert_eq!(session.workbook().sheets[0].max_col, 0);
+}
+
+#[test]
+fn leading_apostrophe_stores_literal_text_with_hidden_prefix() {
+    let day = CivilDate::new(2026, 6, 15).unwrap();
+    let mut session = EditSession::new_blank(false);
+    session
+        .set_cell_input_on(0, 0, 0, "'=HYPERLINK(\"https://evil.example\")", day)
+        .unwrap();
+    session.set_cell_input_on(0, 1, 0, "'123", day).unwrap();
+    session.set_cell_input_on(0, 2, 0, "''quoted", day).unwrap();
+
+    let sheet = &session.workbook().sheets[0];
+    let c0 = sheet.get_cell(0, 0).unwrap();
+    assert!(c0.formula.is_none());
+    assert_eq!(
+        c0.value,
+        CellValue::text("=HYPERLINK(\"https://evil.example\")")
+    );
+    assert_eq!(
+        sheet.formatted_cell_text(0, 0, session.workbook()),
+        "=HYPERLINK(\"https://evil.example\")"
+    );
+
+    let c1 = sheet.get_cell(1, 0).unwrap();
+    assert!(c1.formula.is_none());
+    assert_eq!(c1.value, CellValue::text("123"));
+
+    let c2 = sheet.get_cell(2, 0).unwrap();
+    assert!(c2.formula.is_none());
+    assert_eq!(c2.value, CellValue::text("'quoted"));
+}
+
+#[test]
+fn recalculate_in_place_with_date_preserves_undo_and_redo_stacks() {
+    let day = CivilDate::new(2026, 6, 15).unwrap();
+    let mut session = EditSession::new_blank(false);
+    session.set_cell_input_on(0, 0, 0, "1", day).unwrap();
+    session.set_cell_input_on(0, 0, 1, "2", day).unwrap();
+    session.set_cell_input_on(0, 0, 2, "3", day).unwrap();
+
+    assert!(session.undo());
+    session.recalculate_in_place_with_date(Some(day)).unwrap();
+    assert!(session.undo());
+    session.recalculate_in_place_with_date(Some(day)).unwrap();
+
+    // Redo must work repeatedly, not just once!
+    assert!(session.can_redo());
+    assert!(session.redo());
+    session.recalculate_in_place_with_date(Some(day)).unwrap();
+    assert!(session.can_redo());
+    assert!(session.redo());
+    session.recalculate_in_place_with_date(Some(day)).unwrap();
+    assert!(!session.can_redo());
+    assert_eq!(
+        session.workbook().sheets[0].get_cell(0, 2).unwrap().value,
+        CellValue::Number(3.0)
     );
 }

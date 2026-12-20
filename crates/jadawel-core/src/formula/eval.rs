@@ -297,28 +297,26 @@ fn recalculate_workbook_inner(
         return Ok(report);
     }
 
-    // Snapshot formula cells before any mutation so an invalid/regressing monotonic
-    // reading mid-pass leaves cached workbook values untouched.
-    let mut pre_pass_snapshot: HashMap<CellCoord, CellValue> = HashMap::new();
+    // Snapshot formula cells and sheet extents before any mutation so an invalid/regressing
+    // monotonic reading mid-pass (including during array spill) leaves workbook state untouched.
+    let initial_extents: Vec<(u32, u32)> =
+        wb.sheets.iter().map(|s| (s.max_row, s.max_col)).collect();
+    let mut pre_pass_snapshot: HashMap<CellCoord, Option<Cell>> = HashMap::new();
     for &coord in parsed.keys() {
-        if let Some(cell) = wb
+        let cell = wb
             .sheets
             .get(coord.0)
             .and_then(|sh| sh.get_cell(coord.1, coord.2))
-        {
-            pre_pass_snapshot.insert(coord, cell.value.clone());
-        }
+            .cloned();
+        pre_pass_snapshot.insert(coord, cell);
     }
     for &(coord, _) in &parse_errors {
-        if let Some(cell) = wb
-            .sheets
-            .get(coord.0)
-            .and_then(|sh| sh.get_cell(coord.1, coord.2))
-        {
-            pre_pass_snapshot
-                .entry(coord)
-                .or_insert_with(|| cell.value.clone());
-        }
+        pre_pass_snapshot.entry(coord).or_insert_with(|| {
+            wb.sheets
+                .get(coord.0)
+                .and_then(|sh| sh.get_cell(coord.1, coord.2))
+                .cloned()
+        });
     }
 
     let mut unsupported_coords: BTreeSet<CellCoord> = BTreeSet::new();
@@ -461,11 +459,7 @@ fn recalculate_workbook_inner(
     }
 
     if let Some(clock_err) = ctx.deadline.clock_error() {
-        for ((s, r, c), orig) in pre_pass_snapshot {
-            if let Some(cell) = wb.sheets.get_mut(s).and_then(|sh| sh.get_cell_mut(r, c)) {
-                cell.value = orig;
-            }
-        }
+        restore_pre_pass_snapshot(wb, pre_pass_snapshot, &initial_extents);
         return Err(clock_err.into());
     }
 
@@ -510,6 +504,15 @@ fn recalculate_workbook_inner(
             }
 
             if !parsed_anchors.is_empty() {
+                for &((s, _, _), range, _) in &parsed_anchors {
+                    for r in range.start_row..=range.end_row {
+                        for c in range.start_col..=range.end_col {
+                            pre_pass_snapshot.entry((s, r, c)).or_insert_with(|| {
+                                wb.sheets.get(s).and_then(|sh| sh.get_cell(r, c)).cloned()
+                            });
+                        }
+                    }
+                }
                 let original_extents: Vec<(u32, u32)> =
                     wb.sheets.iter().map(|s| (s.max_row, s.max_col)).collect();
                 let mut materialized_followers: HashSet<CellCoord> = HashSet::new();
@@ -557,6 +560,9 @@ fn recalculate_workbook_inner(
                                 ctx.unsupported = false;
                                 ctx.limit_hit = false;
                                 let val = ctx.eval_expr(wb, s, r, c, &elem_expr);
+                                if ctx.deadline.clock_error().is_some() {
+                                    break;
+                                }
                                 let hit_limit = ctx.limit_hit;
                                 let keep_cached = hit_limit || ctx.unsupported;
                                 if let Some(sh) = wb.sheets.get_mut(s) {
@@ -663,6 +669,9 @@ fn recalculate_workbook_inner(
                         ctx.unsupported = false;
                         ctx.limit_hit = false;
                         let val = ctx.eval_expr(wb, coord.0, coord.1, coord.2, expr);
+                        if ctx.deadline.clock_error().is_some() {
+                            break;
+                        }
                         let used_unsupported = ctx.unsupported;
                         let hit_limit = ctx.limit_hit;
                         if let Some(cell) = wb
@@ -743,11 +752,7 @@ fn recalculate_workbook_inner(
     }
 
     if let Some(clock_err) = ctx.deadline.clock_error() {
-        for ((s, r, c), orig) in pre_pass_snapshot {
-            if let Some(cell) = wb.sheets.get_mut(s).and_then(|sh| sh.get_cell_mut(r, c)) {
-                cell.value = orig;
-            }
-        }
+        restore_pre_pass_snapshot(wb, pre_pass_snapshot, &initial_extents);
         return Err(clock_err.into());
     }
 
@@ -764,6 +769,29 @@ fn recalculate_workbook_inner(
     };
     debug!(?report, "recalculated workbook");
     Ok(report)
+}
+
+fn restore_pre_pass_snapshot(
+    wb: &mut Workbook,
+    snapshot: HashMap<CellCoord, Option<Cell>>,
+    initial_extents: &[(u32, u32)],
+) {
+    for ((s, r, c), orig) in snapshot {
+        if let Some(sh) = wb.sheets.get_mut(s) {
+            match orig {
+                Some(cell) => {
+                    sh.cells.insert((r, c), cell);
+                }
+                None => {
+                    sh.cells.remove(&(r, c));
+                }
+            }
+        }
+    }
+    for (sh, &(max_r, max_c)) in wb.sheets.iter_mut().zip(initial_extents.iter()) {
+        sh.max_row = max_r;
+        sh.max_col = max_c;
+    }
 }
 
 /// Evaluates a single ad-hoc formula string against a read-only [`Workbook`].
