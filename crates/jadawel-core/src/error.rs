@@ -26,6 +26,9 @@ pub enum JadawelError {
 
     #[error("formula evaluation error: {0}")]
     FormulaEval(String),
+
+    #[error("invalid calculation clock: {0}")]
+    InvalidClock(#[from] crate::clock::ClockError),
 }
 
 pub type Result<T> = std::result::Result<T, JadawelError>;

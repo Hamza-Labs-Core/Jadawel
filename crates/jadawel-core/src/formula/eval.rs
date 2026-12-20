@@ -5,10 +5,10 @@ use std::time::Duration;
 use chrono::{NaiveDate, NaiveDateTime, Timelike};
 use tracing::{debug, warn};
 
+use crate::clock::{CalcClock, CivilDate, ClockError, MonotonicDeadline, SystemClock};
 use crate::error::Result;
 use crate::formula::ast::{BinaryOp, CellCoord, DependencyGraph, Expr, UnaryOp};
 use crate::formula::parser::parse_formula;
-use crate::formula::EvalStart;
 use crate::hijri::{self, HijriDate, HijriLang};
 use crate::model::{Cell, CellError, CellValue, Workbook, MAX_CELL_TEXT_CHARS};
 use crate::numfmt;
@@ -52,6 +52,14 @@ pub struct RecalcReport {
     /// Formula cells that kept a cached value because their syntax, function
     /// or name is unsupported.
     pub unsupported_cells: usize,
+    /// Formula cells evaluated to a fresh result in this pass.
+    pub evaluated_coords: BTreeSet<CellCoord>,
+    /// Formula cells participating in a circular reference cycle.
+    pub circular_coords: BTreeSet<CellCoord>,
+    /// Formula cells that kept a cached value due to unsupported syntax/functions/clock/limits.
+    pub unsupported_coords: BTreeSet<CellCoord>,
+    /// Formula cells skipped or aborted after step or monotonic-deadline exhaustion.
+    pub timed_out_coords: BTreeSet<CellCoord>,
 }
 
 impl RecalcReport {
@@ -71,10 +79,10 @@ pub(crate) fn preflight_array_cell_budget(
     wb: &Workbook,
     array_anchors: &[(CellCoord, crate::model::MergedRange, Arc<str>)],
     limits: &EvalLimits,
-    start: EvalStart,
+    deadline: &mut MonotonicDeadline<'_>,
     steps: &mut usize,
 ) -> Result<bool> {
-    if start.elapsed() >= limits.max_duration {
+    if deadline.check_expired()? {
         return Ok(false);
     }
     let existing_total: usize = wb
@@ -85,7 +93,7 @@ pub(crate) fn preflight_array_cell_budget(
     let mut new_coords: HashSet<CellCoord> = HashSet::new();
     for &((s, ar_r, ar_c), range, _) in array_anchors {
         *steps = steps.saturating_add(1);
-        if *steps > limits.max_steps || start.elapsed() >= limits.max_duration {
+        if *steps > limits.max_steps || deadline.check_expired()? {
             return Ok(false);
         }
         let rows = range
@@ -104,7 +112,7 @@ pub(crate) fn preflight_array_cell_budget(
                 for c in range.start_col..=range.end_col {
                     *steps = steps.saturating_add(1);
                     if *steps > limits.max_steps
-                        || (*steps & 0xFF == 0 && start.elapsed() >= limits.max_duration)
+                        || (*steps & 0xFF == 0 && deadline.check_expired()?)
                     {
                         return Ok(false);
                     }
@@ -123,18 +131,11 @@ pub(crate) fn preflight_array_cell_budget(
             }
         }
     }
-    Ok(start.elapsed() < limits.max_duration)
+    Ok(!deadline.check_expired()?)
 }
 
 pub(crate) fn local_now() -> Option<NaiveDateTime> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        Some(chrono::Local::now().naive_local())
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        None
-    }
+    SystemClock.local_datetime().ok()
 }
 
 /// Evaluates and updates formula cells in `wb` in dependency order.
@@ -149,20 +150,64 @@ pub(crate) fn local_now() -> Option<NaiveDateTime> {
 ///   becomes `#NAME?` when the file carried no cached value for it.
 ///
 /// Recalculate using local time on native targets. On wasm32, use
-/// [`recalculate_workbook_at`] to supply the host's time.
+/// [`recalculate_workbook_with_clock`] or [`recalculate_workbook_with_date_and_clock`].
 pub fn recalculate_workbook(wb: &mut Workbook, limits: &EvalLimits) -> Result<RecalcReport> {
-    recalculate_workbook_at(wb, limits, local_now())
+    recalculate_workbook_with_clock(wb, limits, &SystemClock)
 }
 
-/// Use one timestamp for the entire pass. With no clock, preserve cached
-/// results for clock-dependent formulas and report them as unsupported.
-#[tracing::instrument(skip(wb, limits, now), fields(sheets = wb.sheets.len()))]
+/// Use one timestamp for the entire pass with the default platform monotonic clock.
+/// With no clock, preserve cached results for clock-dependent formulas and report them
+/// as unsupported.
 pub fn recalculate_workbook_at(
     wb: &mut Workbook,
     limits: &EvalLimits,
     now: Option<NaiveDateTime>,
 ) -> Result<RecalcReport> {
-    let start = EvalStart::now();
+    recalculate_workbook_inner(wb, limits, now, &SystemClock)
+}
+
+/// Recalculate using an injected monotonic and civil-date [`CalcClock`].
+///
+/// Samples `clock.local_datetime()` once for the entire pass and enforces
+/// `limits.max_duration` across preflight, dependency graph construction, and evaluation.
+pub fn recalculate_workbook_with_clock(
+    wb: &mut Workbook,
+    limits: &EvalLimits,
+    clock: &dyn CalcClock,
+) -> Result<RecalcReport> {
+    let now = match clock.local_datetime() {
+        Ok(dt) => Some(dt),
+        Err(ClockError::Unavailable) => None,
+        Err(err) => return Err(err.into()),
+    };
+    recalculate_workbook_inner(wb, limits, now, clock)
+}
+
+/// Recalculate with an explicit journaled [`CivilDate`] and an injected monotonic [`CalcClock`].
+///
+/// Replaying a journaled edit across midnight passes the original [`CivilDate`] here while
+/// enforcing fresh monotonic deadlines from `clock`.
+pub fn recalculate_workbook_with_date_and_clock(
+    wb: &mut Workbook,
+    limits: &EvalLimits,
+    date: Option<CivilDate>,
+    clock: &dyn CalcClock,
+) -> Result<RecalcReport> {
+    let now = match date {
+        Some(d) => Some(d.to_naive_datetime().ok_or(ClockError::InvalidDate)?),
+        None => None,
+    };
+    recalculate_workbook_inner(wb, limits, now, clock)
+}
+
+#[tracing::instrument(skip(wb, limits, now, clock), fields(sheets = wb.sheets.len()))]
+fn recalculate_workbook_inner(
+    wb: &mut Workbook,
+    limits: &EvalLimits,
+    now: Option<NaiveDateTime>,
+    clock: &dyn CalcClock,
+) -> Result<RecalcReport> {
+    let mut deadline = MonotonicDeadline::start(clock, limits.max_duration)?;
     let mut parsed: HashMap<CellCoord, Expr> = HashMap::new();
     let mut parse_errors: Vec<(CellCoord, CellError)> = Vec::new();
     let mut array_anchors: Vec<(CellCoord, crate::model::MergedRange, Arc<str>)> = Vec::new();
@@ -191,13 +236,23 @@ pub fn recalculate_workbook_at(
 
     // Run bounded array-follower preflight BEFORE mutating any cell in `wb`.
     let mut preflight_steps = 0usize;
-    if !preflight_array_cell_budget(wb, &array_anchors, limits, start, &mut preflight_steps)? {
+    if !preflight_array_cell_budget(
+        wb,
+        &array_anchors,
+        limits,
+        &mut deadline,
+        &mut preflight_steps,
+    )? {
         let report = RecalcReport {
             evaluated_cells: 0,
             circular_cells: 0,
             steps_used: preflight_steps,
             timed_out: true,
             unsupported_cells: 0,
+            evaluated_coords: BTreeSet::new(),
+            circular_coords: BTreeSet::new(),
+            unsupported_coords: BTreeSet::new(),
+            timed_out_coords: parsed.keys().copied().collect(),
         };
         warn!(
             ?report,
@@ -206,7 +261,67 @@ pub fn recalculate_workbook_at(
         return Ok(report);
     }
 
-    let mut unsupported_coords: HashSet<CellCoord> = HashSet::new();
+    let (graph, graph_steps, graph_timed_out) = DependencyGraph::build_with_deadline(
+        wb,
+        &parsed,
+        &mut deadline,
+        limits.max_steps.saturating_sub(preflight_steps),
+    )?;
+    if graph_timed_out {
+        let mut unsupported_coords: BTreeSet<CellCoord> = BTreeSet::new();
+        for ((s, r, c), _) in &parse_errors {
+            if wb
+                .sheets
+                .get(*s)
+                .and_then(|sh| sh.get_cell(*r, *c))
+                .is_some_and(|cell| !cell.value.is_empty())
+            {
+                unsupported_coords.insert((*s, *r, *c));
+            }
+        }
+        let report = RecalcReport {
+            evaluated_cells: 0,
+            circular_cells: 0,
+            steps_used: preflight_steps.saturating_add(graph_steps),
+            timed_out: true,
+            unsupported_cells: unsupported_coords.len(),
+            evaluated_coords: BTreeSet::new(),
+            circular_coords: BTreeSet::new(),
+            unsupported_coords,
+            timed_out_coords: parsed.keys().copied().collect(),
+        };
+        warn!(
+            ?report,
+            "dependency graph exceeded budget; preserving cached values"
+        );
+        return Ok(report);
+    }
+
+    // Snapshot formula cells before any mutation so an invalid/regressing monotonic
+    // reading mid-pass leaves cached workbook values untouched.
+    let mut pre_pass_snapshot: HashMap<CellCoord, CellValue> = HashMap::new();
+    for &coord in parsed.keys() {
+        if let Some(cell) = wb
+            .sheets
+            .get(coord.0)
+            .and_then(|sh| sh.get_cell(coord.1, coord.2))
+        {
+            pre_pass_snapshot.insert(coord, cell.value.clone());
+        }
+    }
+    for &(coord, _) in &parse_errors {
+        if let Some(cell) = wb
+            .sheets
+            .get(coord.0)
+            .and_then(|sh| sh.get_cell(coord.1, coord.2))
+        {
+            pre_pass_snapshot
+                .entry(coord)
+                .or_insert_with(|| cell.value.clone());
+        }
+    }
+
+    let mut unsupported_coords: BTreeSet<CellCoord> = BTreeSet::new();
     for ((s, r, c), err) in parse_errors {
         if let Some(cell) = wb.sheets.get_mut(s).and_then(|sh| sh.get_cell_mut(r, c)) {
             if cell.value.is_empty() {
@@ -215,28 +330,6 @@ pub fn recalculate_workbook_at(
                 unsupported_coords.insert((s, r, c));
             }
         }
-    }
-
-    let (graph, graph_steps, graph_timed_out) = DependencyGraph::build_budgeted(
-        wb,
-        &parsed,
-        start,
-        limits.max_duration,
-        limits.max_steps.saturating_sub(preflight_steps),
-    );
-    if graph_timed_out {
-        let report = RecalcReport {
-            evaluated_cells: 0,
-            circular_cells: 0,
-            steps_used: preflight_steps.saturating_add(graph_steps),
-            timed_out: true,
-            unsupported_cells: unsupported_coords.len(),
-        };
-        warn!(
-            ?report,
-            "dependency graph exceeded budget; preserving cached values"
-        );
-        return Ok(report);
     }
 
     let nodes: Vec<CellCoord> = parsed.keys().copied().collect();
@@ -251,9 +344,8 @@ pub fn recalculate_workbook_at(
     let mut ctx = EvalCtx {
         limits,
         now,
-        start,
+        deadline: &mut deadline,
         steps: preflight_steps.saturating_add(graph_steps),
-        #[cfg(not(target_arch = "wasm32"))]
         skips: 0,
         work_carry: 0,
         depth: 0,
@@ -309,9 +401,12 @@ pub fn recalculate_workbook_at(
     };
 
     let mut evaluated = 0usize;
+    let mut evaluated_coords: BTreeSet<CellCoord> = BTreeSet::new();
+    let mut timed_out_coords: BTreeSet<CellCoord> = BTreeSet::new();
     for &coord in &order {
         if ctx.is_exhausted() {
             ctx.timed_out = true;
+            timed_out_coords.insert(coord);
             // Never overwrite an existing cached value with `#LIMIT!`.
             if let Some(cell) = wb
                 .sheets
@@ -330,6 +425,9 @@ pub fn recalculate_workbook_at(
         ctx.unsupported = false;
         ctx.limit_hit = false;
         let val = ctx.eval_expr(wb, coord.0, coord.1, coord.2, expr);
+        if ctx.deadline.clock_error().is_some() {
+            break;
+        }
         let used_unsupported = ctx.unsupported;
         let hit_limit = ctx.limit_hit;
         if let Some(cell) = wb
@@ -342,6 +440,9 @@ pub fn recalculate_workbook_at(
                 // and record incompleteness even when IFERROR/ISERROR swallowed `#LIMIT!`.
                 ctx.limit_coords.insert(coord);
                 unsupported_coords.insert(coord);
+                if ctx.timed_out {
+                    timed_out_coords.insert(coord);
+                }
                 if !cell.value.is_empty() {
                     continue;
                 }
@@ -352,10 +453,20 @@ pub fn recalculate_workbook_at(
                 continue;
             } else {
                 ctx.limit_coords.remove(&coord);
+                evaluated_coords.insert(coord);
             }
             cell.value = val;
         }
         evaluated += 1;
+    }
+
+    if let Some(clock_err) = ctx.deadline.clock_error() {
+        for ((s, r, c), orig) in pre_pass_snapshot {
+            if let Some(cell) = wb.sheets.get_mut(s).and_then(|sh| sh.get_cell_mut(r, c)) {
+                cell.value = orig;
+            }
+        }
+        return Err(clock_err.into());
     }
 
     // Evaluate CSE / dynamic array follower cells and converge array-to-array and
@@ -631,12 +742,25 @@ pub fn recalculate_workbook_at(
         }
     }
 
+    if let Some(clock_err) = ctx.deadline.clock_error() {
+        for ((s, r, c), orig) in pre_pass_snapshot {
+            if let Some(cell) = wb.sheets.get_mut(s).and_then(|sh| sh.get_cell_mut(r, c)) {
+                cell.value = orig;
+            }
+        }
+        return Err(clock_err.into());
+    }
+
     let report = RecalcReport {
         evaluated_cells: evaluated,
         circular_cells: circular.len(),
         steps_used: ctx.steps,
         timed_out: ctx.timed_out,
         unsupported_cells: unsupported_coords.len(),
+        evaluated_coords,
+        circular_coords: circular.into_iter().collect(),
+        unsupported_coords,
+        timed_out_coords,
     };
     debug!(?report, "recalculated workbook");
     Ok(report)
@@ -669,13 +793,15 @@ pub fn evaluate_formula_str_at(
         Ok(e) => e,
         Err(_) => return CellValue::Error(CellError::Value),
     };
+    let Ok(mut deadline) = MonotonicDeadline::start(&SystemClock, limits.max_duration) else {
+        return CellValue::Error(CellError::Limit);
+    };
     let empty = HashSet::new();
     let mut ctx = EvalCtx {
         limits,
         now,
-        start: EvalStart::now(),
+        deadline: &mut deadline,
         steps: 0,
-        #[cfg(not(target_arch = "wasm32"))]
         skips: 0,
         work_carry: 0,
         depth: 0,
@@ -688,6 +814,54 @@ pub fn evaluate_formula_str_at(
     ctx.eval_expr(wb, sheet_idx, row, col, &expr)
 }
 
+/// Evaluate a single ad-hoc formula string with an explicit optional [`CivilDate`]
+/// and an injected monotonic [`CalcClock`].
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_formula_str_with_clock(
+    wb: &Workbook,
+    sheet_idx: usize,
+    row: u32,
+    col: u32,
+    formula: &str,
+    limits: &EvalLimits,
+    date: Option<CivilDate>,
+    clock: &dyn CalcClock,
+) -> Result<CellValue> {
+    let now = match date {
+        Some(d) => Some(d.to_naive_datetime().ok_or(ClockError::InvalidDate)?),
+        None => match clock.local_datetime() {
+            Ok(dt) => Some(dt),
+            Err(ClockError::Unavailable) => None,
+            Err(err) => return Err(err.into()),
+        },
+    };
+    let mut deadline = MonotonicDeadline::start(clock, limits.max_duration)?;
+    let expr = match parse_formula(formula, limits.max_depth) {
+        Ok(e) => e,
+        Err(_) => return Ok(CellValue::Error(CellError::Value)),
+    };
+    let empty = HashSet::new();
+    let mut ctx = EvalCtx {
+        limits,
+        now,
+        deadline: &mut deadline,
+        steps: 0,
+        skips: 0,
+        work_carry: 0,
+        depth: 0,
+        timed_out: false,
+        unsupported: false,
+        limit_hit: false,
+        limit_coords: BTreeSet::new(),
+        circular: &empty,
+    };
+    let value = ctx.eval_expr(wb, sheet_idx, row, col, &expr);
+    if let Some(err) = ctx.deadline.clock_error() {
+        return Err(err.into());
+    }
+    Ok(value)
+}
+
 fn bounded_text(s: String) -> CellValue {
     if s.chars().count() > MAX_CELL_TEXT_CHARS {
         CellValue::Error(CellError::Value)
@@ -696,13 +870,12 @@ fn bounded_text(s: String) -> CellValue {
     }
 }
 
-struct EvalCtx<'a> {
+struct EvalCtx<'a, 'c> {
     limits: &'a EvalLimits,
     now: Option<NaiveDateTime>,
-    start: EvalStart,
+    deadline: &'a mut MonotonicDeadline<'c>,
     steps: usize,
     /// Cells walked past without being evaluated (outside a range's columns).
-    #[cfg(not(target_arch = "wasm32"))]
     skips: usize,
     /// Inner-loop iterations (wildcard matching) not yet converted into steps.
     work_carry: u64,
@@ -721,7 +894,11 @@ struct EvalCtx<'a> {
     circular: &'a HashSet<CellCoord>,
 }
 
-impl<'a> EvalCtx<'a> {
+impl<'a, 'c> EvalCtx<'a, 'c> {
+    fn check_deadline(&mut self) -> bool {
+        self.deadline.check_expired().unwrap_or(true)
+    }
+
     fn hit_limit(&mut self) -> CellError {
         self.limit_hit = true;
         CellError::Limit
@@ -767,25 +944,25 @@ impl<'a> EvalCtx<'a> {
             self.timed_out = true;
             return Some(self.hit_limit());
         }
-        if self.steps.is_multiple_of(512) && self.start.elapsed() > self.limits.max_duration {
+        if self.steps.is_multiple_of(256) && self.check_deadline() {
             self.timed_out = true;
             return Some(self.hit_limit());
         }
         None
     }
 
-    // Without a wall clock, charge skipped cells against the inner-loop budget.
-    #[cfg(target_arch = "wasm32")]
+    /// Cheap bookkeeping for a cell a range scan walks past without using it: on wasm32
+    /// it also charges against the inner-loop work budget, and everywhere it checks the
+    /// monotonic deadline regularly.
     fn tick_skip(&mut self) -> Option<CellError> {
-        self.charge_work(1)
-    }
-
-    /// Cheap bookkeeping for a cell a range scan walks past without using it: it costs no
-    /// step, but the wall-clock deadline is still checked regularly.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn tick_skip(&mut self) -> Option<CellError> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let Some(err) = self.charge_work(1) {
+                return Some(err);
+            }
+        }
         self.skips = self.skips.wrapping_add(1);
-        if self.skips.is_multiple_of(4096) && self.start.elapsed() > self.limits.max_duration {
+        if self.skips.is_multiple_of(4096) && self.check_deadline() {
             self.timed_out = true;
             return Some(self.hit_limit());
         }
@@ -806,7 +983,7 @@ impl<'a> EvalCtx<'a> {
         self.steps = self
             .steps
             .saturating_add(usize::try_from(whole).unwrap_or(usize::MAX));
-        if self.steps > self.limits.max_steps || self.start.elapsed() > self.limits.max_duration {
+        if self.steps > self.limits.max_steps || self.check_deadline() {
             self.timed_out = true;
             return Some(self.hit_limit());
         }
@@ -842,10 +1019,8 @@ impl<'a> EvalCtx<'a> {
         }
     }
 
-    fn is_exhausted(&self) -> bool {
-        self.timed_out
-            || self.steps > self.limits.max_steps
-            || self.start.elapsed() > self.limits.max_duration
+    fn is_exhausted(&mut self) -> bool {
+        self.timed_out || self.steps > self.limits.max_steps || self.check_deadline()
     }
 
     fn eval_expr(

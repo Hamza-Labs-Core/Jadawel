@@ -7,8 +7,12 @@ use std::sync::Arc;
 
 use chrono::NaiveDateTime;
 
+use crate::clock::{CalcClock, CivilDate, MonotonicDeadline, SystemClock};
 use crate::error::{JadawelError, Result};
-use crate::formula::{recalculate_workbook_at, EvalLimits, EvalStart, RecalcReport};
+use crate::formula::{
+    recalculate_workbook_with_clock, recalculate_workbook_with_date_and_clock, EvalLimits,
+    RecalcReport,
+};
 use crate::model::{
     Cell, CellError, CellStyle, CellValue, Color, FreezePanes, HorizontalAlign, MergedRange, Sheet,
     SourceFormat, VerticalAlign, Workbook, MAX_CELL_TEXT_CHARS, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
@@ -106,11 +110,12 @@ struct UndoEntry {
 
 /// Interactive spreadsheet editing session wrapping a [`Workbook`] with live recalculation
 /// and bounded undo/redo history.
-#[derive(Debug)]
 pub struct EditSession {
     wb: Workbook,
     eval_limits: EvalLimits,
     eval_time: Option<NaiveDateTime>,
+    civil_date: Option<CivilDate>,
+    clock: Arc<dyn CalcClock>,
     recalc: RecalcReport,
     revision: u64,
     next_revision: u64,
@@ -118,6 +123,22 @@ pub struct EditSession {
     undo_stack: VecDeque<UndoEntry>,
     redo_stack: VecDeque<UndoEntry>,
     history_bytes: usize,
+}
+
+impl std::fmt::Debug for EditSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EditSession")
+            .field("wb", &self.wb)
+            .field("eval_limits", &self.eval_limits)
+            .field("eval_time", &self.eval_time)
+            .field("civil_date", &self.civil_date)
+            .field("recalc", &self.recalc)
+            .field("revision", &self.revision)
+            .field("saved_revision", &self.saved_revision)
+            .field("undo_len", &self.undo_stack.len())
+            .field("redo_len", &self.redo_stack.len())
+            .finish()
+    }
 }
 
 impl EditSession {
@@ -145,6 +166,8 @@ impl EditSession {
             wb,
             eval_limits: EvalLimits::default(),
             eval_time: None,
+            civil_date: None,
+            clock: Arc::new(SystemClock),
             recalc: RecalcReport::default(),
             revision: 0,
             next_revision: 1,
@@ -160,14 +183,71 @@ impl EditSession {
         self.eval_limits = limits;
     }
 
+    /// Inject a monotonic and civil-date clock used by every recalculation in this session.
+    pub fn set_clock(&mut self, clock: Arc<dyn CalcClock>) {
+        self.clock = clock;
+    }
+
+    /// Supply a validated civil date for subsequent edits. Clear it to sample the injected clock.
+    pub fn set_civil_date(&mut self, date: Option<CivilDate>) {
+        self.civil_date = date;
+    }
+
     /// Supply a local timestamp for subsequent edits. Clear it to use the platform clock.
     pub fn set_eval_time(&mut self, now: Option<NaiveDateTime>) {
         self.eval_time = now;
     }
 
     fn recalculate(&mut self) -> Result<RecalcReport> {
-        let now = self.eval_time.or_else(crate::formula::eval::local_now);
-        recalculate_workbook_at(&mut self.wb, &self.eval_limits, now)
+        if let Some(date) = self.civil_date {
+            recalculate_workbook_with_date_and_clock(
+                &mut self.wb,
+                &self.eval_limits,
+                Some(date),
+                self.clock.as_ref(),
+            )
+        } else if let Some(now) = self.eval_time {
+            let date = CivilDate::from_naive_date(now.date());
+            // Preserve sub-day precision when an explicit NaiveDateTime was configured.
+            if now == date.to_naive_datetime().unwrap_or(now) {
+                recalculate_workbook_with_date_and_clock(
+                    &mut self.wb,
+                    &self.eval_limits,
+                    Some(date),
+                    self.clock.as_ref(),
+                )
+            } else {
+                crate::formula::recalculate_workbook_at(&mut self.wb, &self.eval_limits, Some(now))
+            }
+        } else {
+            recalculate_workbook_with_clock(&mut self.wb, &self.eval_limits, self.clock.as_ref())
+        }
+    }
+
+    /// Explicitly recalculate the workbook using an optional journaled [`CivilDate`],
+    /// recording an undo checkpoint atomically.
+    pub fn recalculate_with_date(&mut self, date: Option<CivilDate>) -> Result<RecalcReport> {
+        let prev_date = self.civil_date;
+        self.civil_date = date;
+        let res = self.run_recalc_transaction(ArrayBudgetProjection::None, |_| {});
+        self.civil_date = prev_date;
+        res
+    }
+
+    /// Set a cell's raw input and recalculate using the explicit journaled [`CivilDate`].
+    pub fn set_cell_input_on(
+        &mut self,
+        sheet_idx: usize,
+        row: u32,
+        col: u32,
+        raw: &str,
+        date: CivilDate,
+    ) -> Result<RecalcReport> {
+        let prev_date = self.civil_date;
+        self.civil_date = Some(date);
+        let res = self.set_cell_input(sheet_idx, row, col, raw);
+        self.civil_date = prev_date;
+        res
     }
 
     /// Fail closed if the workbook or any sheet was truncated during bounded loading or exceeds
@@ -367,7 +447,12 @@ impl EditSession {
             // Workbook exceeds the 16 MiB history threshold: validate the exact post-mutation
             // array cell budget BEFORE mutating `self.wb` or history so rejection is atomic
             // without allocating an out-of-budget workbook clone.
-            preflight_projected_array_budget(&self.wb, &self.eval_limits, proj)?;
+            preflight_projected_array_budget(
+                &self.wb,
+                &self.eval_limits,
+                self.clock.as_ref(),
+                proj,
+            )?;
             mutate(&mut self.wb);
             let report = self.recalculate()?;
             self.redo_stack.clear();
@@ -1141,10 +1226,11 @@ enum ArrayBudgetProjection {
 fn preflight_projected_array_budget(
     wb: &Workbook,
     limits: &EvalLimits,
+    clock: &dyn CalcClock,
     proj: ArrayBudgetProjection,
 ) -> Result<()> {
-    let start = EvalStart::now();
-    if start.elapsed() >= limits.max_duration {
+    let mut deadline = MonotonicDeadline::start(clock, limits.max_duration)?;
+    if deadline.check_expired()? {
         return Err(JadawelError::SecurityLimit(
             "projected array preflight exceeded evaluation deadline".to_string(),
         ));
@@ -1232,7 +1318,7 @@ fn preflight_projected_array_budget(
                 continue;
             };
             steps = steps.saturating_add(1);
-            if steps > limits.max_steps || start.elapsed() >= limits.max_duration {
+            if steps > limits.max_steps || deadline.check_expired()? {
                 return Err(JadawelError::SecurityLimit(
                     "projected array preflight exceeded evaluation budget".to_string(),
                 ));
@@ -1335,7 +1421,7 @@ fn preflight_projected_array_budget(
                 for fc in range.start_col..=range.end_col {
                     steps = steps.saturating_add(1);
                     if steps > limits.max_steps
-                        || (steps & 0xFF == 0 && start.elapsed() >= limits.max_duration)
+                        || (steps & 0xFF == 0 && deadline.check_expired()?)
                     {
                         return Err(JadawelError::SecurityLimit(
                             "projected array preflight exceeded evaluation budget".to_string(),
@@ -1428,7 +1514,7 @@ fn preflight_projected_array_budget(
             }
         }
     }
-    if start.elapsed() >= limits.max_duration {
+    if deadline.check_expired()? {
         return Err(JadawelError::SecurityLimit(
             "projected array preflight exceeded evaluation deadline".to_string(),
         ));

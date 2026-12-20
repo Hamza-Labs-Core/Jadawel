@@ -8,6 +8,7 @@
 //!   and first-class Hijri functions
 //! - Virtualized grid layout emitting renderer-agnostic display lists
 
+pub mod clock;
 pub mod edit;
 pub mod error;
 pub mod formula;
@@ -22,11 +23,13 @@ pub mod security;
 pub mod text;
 pub mod write;
 
+pub use clock::{CalcClock, CalcContext, CivilDate, ClockError, SystemClock};
 pub use edit::{EditSession, StylePatch};
 pub use error::{JadawelError, Result};
 pub use formula::{
-    evaluate_formula_str, evaluate_formula_str_at, recalculate_workbook, recalculate_workbook_at,
-    EvalLimits, RecalcReport,
+    evaluate_formula_str, evaluate_formula_str_at, evaluate_formula_str_with_clock,
+    recalculate_workbook, recalculate_workbook_at, recalculate_workbook_with_clock,
+    recalculate_workbook_with_date_and_clock, EvalLimits, RecalcReport,
 };
 pub use layout::{DisplayCommand, DisplayList, GridLayout, Rect, SelectionRange, Viewport};
 pub use model::{Cell, CellError, CellStyle, CellValue, Sheet, SourceFormat, Workbook};
