@@ -632,3 +632,415 @@ fn recalculate_in_place_with_date_preserves_undo_and_redo_stacks() {
         CellValue::Number(3.0)
     );
 }
+
+#[test]
+fn quote_prefix_round_trips_through_xlsx_and_clears_on_unquoted_edit() {
+    let day = CivilDate::new(2026, 6, 15).unwrap();
+    let mut session = EditSession::new_blank(false);
+    session.set_cell_input_on(0, 0, 0, "'00123", day).unwrap();
+    session
+        .set_cell_input_on(0, 1, 0, "'=SUM(A1)", day)
+        .unwrap();
+    session.set_cell_input_on(0, 2, 0, "42", day).unwrap();
+
+    let s0 = session.workbook().sheets[0]
+        .get_cell(0, 0)
+        .unwrap()
+        .style_id;
+    assert!(session.workbook().style(s0).quote_prefix);
+    let s2 = session.workbook().sheets[0]
+        .get_cell(2, 0)
+        .unwrap()
+        .style_id;
+    assert!(!session.workbook().style(s2).quote_prefix);
+
+    let bytes = jadawel_core::write_xlsx(session.workbook()).unwrap();
+    let parsed = jadawel_core::parse_bytes(
+        &bytes,
+        Some("quoted.xlsx"),
+        &jadawel_core::SecurityLimits::default(),
+    )
+    .unwrap();
+    let p0 = parsed.sheets[0].get_cell(0, 0).unwrap();
+    assert_eq!(p0.value, CellValue::text("00123"));
+    assert!(parsed.style(p0.style_id).quote_prefix);
+    let p1 = parsed.sheets[0].get_cell(1, 0).unwrap();
+    assert!(p1.formula.is_none());
+    assert_eq!(p1.value, CellValue::text("=SUM(A1)"));
+    assert!(parsed.style(p1.style_id).quote_prefix);
+    let p2 = parsed.sheets[0].get_cell(2, 0).unwrap();
+    assert!(!parsed.style(p2.style_id).quote_prefix);
+
+    // Re-editing without `'` clears quote_prefix.
+    let mut session2 = EditSession::from_workbook(parsed);
+    session2.set_cell_input_on(0, 0, 0, "123", day).unwrap();
+    let updated = session2.workbook().sheets[0].get_cell(0, 0).unwrap();
+    assert_eq!(updated.value, CellValue::Number(123.0));
+    assert!(!session2.workbook().style(updated.style_id).quote_prefix);
+}
+
+#[test]
+fn fill_preserves_sheet_prefix_on_off_edge_ref_and_shifts_whole_axis_ranges() {
+    let day = CivilDate::new(2026, 6, 15).unwrap();
+    let mut session = EditSession::new_blank(false);
+    // 1. Off-edge sheet-qualified ref becomes `Sheet2!#REF!` and `'My Sheet'!#REF!`.
+    session
+        .set_cell_input_on(0, 0, 0, "=Sheet2!XFD1+'My Sheet'!A1048576", day)
+        .unwrap();
+    // Fill right 1 col: XFD1 goes off right edge -> Sheet2!#REF!, A1048576 -> B1048576.
+    session
+        .fill_range_on(0, 0, 0, 0, 1, FillDirection::Right, day)
+        .unwrap();
+    assert_eq!(
+        session.workbook().sheets[0]
+            .get_cell(0, 1)
+            .unwrap()
+            .formula
+            .as_deref(),
+        Some("Sheet2!#REF!+'My Sheet'!B1048576")
+    );
+    // Fill down 1 row: XFD1 -> XFD2, A1048576 goes off bottom edge -> 'My Sheet'!#REF!.
+    session
+        .fill_range_on(0, 0, 0, 1, 0, FillDirection::Down, day)
+        .unwrap();
+    assert_eq!(
+        session.workbook().sheets[0]
+            .get_cell(1, 0)
+            .unwrap()
+            .formula
+            .as_deref(),
+        Some("Sheet2!XFD2+'My Sheet'!#REF!")
+    );
+
+    // 2. Whole-column (`A:A`, `$A:B`, `Sheet2!A:B`) and whole-row (`1:1`, `$1:2`, `Sheet2!1:2`) refs.
+    session
+        .set_cell_input_on(0, 2, 0, "=SUM(A:A)+SUM($A:B)+SUM(Sheet2!A:B)", day)
+        .unwrap();
+    session
+        .fill_range_on(0, 2, 0, 2, 1, FillDirection::Right, day)
+        .unwrap();
+    assert_eq!(
+        session.workbook().sheets[0]
+            .get_cell(2, 1)
+            .unwrap()
+            .formula
+            .as_deref(),
+        Some("SUM(B:B)+SUM($A:C)+SUM(Sheet2!B:C)")
+    );
+    session
+        .set_cell_input_on(0, 3, 0, "=SUM(1:1)+SUM($1:2)+SUM(Sheet2!1:2)", day)
+        .unwrap();
+    session
+        .fill_range_on(0, 3, 0, 5, 0, FillDirection::Down, day)
+        .unwrap();
+    assert_eq!(
+        session.workbook().sheets[0]
+            .get_cell(5, 0)
+            .unwrap()
+            .formula
+            .as_deref(),
+        Some("SUM(3:3)+SUM($1:4)+SUM(Sheet2!3:4)")
+    );
+}
+
+#[test]
+fn fill_range_over_partial_merge_refuses_and_congruent_merges_skip_hidden_cells() {
+    let day = CivilDate::new(2026, 6, 15).unwrap();
+    let mut wb = Workbook::new("Merges", SourceFormat::Xlsx);
+    let mut sh = Sheet::new("S");
+    sh.merged_cells.push(MergedRange::clamped(1, 0, 3, 0)); // A2:A4
+    sh.set_cell(
+        0,
+        0,
+        Cell {
+            value: CellValue::Number(10.0),
+            ..Default::default()
+        },
+    );
+    wb.sheets.push(sh);
+
+    let mut session = EditSession::from_workbook(wb);
+    // Filling A1:A3 overlaps part of merge A2:A4 -> must refuse and write nothing into hidden cells.
+    let err = session
+        .fill_range_on(0, 0, 0, 2, 0, FillDirection::Down, day)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("merged cells"),
+        "expected Excel merge-size error, got: {err}"
+    );
+    assert!(session.workbook().sheets[0].get_cell(1, 0).is_none());
+    assert!(session.workbook().sheets[0].get_cell(2, 0).is_none());
+
+    // Congruent equal-size merges (A1:B1 filled down into A2:B2) succeed and only write the anchor A2.
+    let mut wb2 = Workbook::new("Congruent", SourceFormat::Xlsx);
+    let mut sh2 = Sheet::new("S");
+    sh2.merged_cells.push(MergedRange::clamped(0, 0, 0, 1)); // A1:B1
+    sh2.merged_cells.push(MergedRange::clamped(1, 0, 1, 1)); // A2:B2
+    sh2.set_cell(
+        0,
+        0,
+        Cell {
+            value: CellValue::Number(99.0),
+            ..Default::default()
+        },
+    );
+    wb2.sheets.push(sh2);
+    let mut session2 = EditSession::from_workbook(wb2);
+    session2
+        .fill_range_on(0, 0, 0, 1, 1, FillDirection::Down, day)
+        .unwrap();
+    assert_eq!(
+        session2.workbook().sheets[0].get_cell(1, 0).unwrap().value,
+        CellValue::Number(99.0)
+    );
+    assert!(
+        session2.workbook().sheets[0].get_cell(1, 1).is_none(),
+        "hidden follower B2 must remain empty"
+    );
+}
+
+/// Expected results below were read back from Excel 16 (`Range.FillDown` / `FillRight`).
+fn fill_merged(
+    merges: &[&str],
+    cells: &[(&str, &str)],
+    range: &str,
+    direction: FillDirection,
+) -> (EditSession, Result<(), String>) {
+    let day = CivilDate::new(2026, 6, 15).unwrap();
+    let mut sh = Sheet::new("S");
+    sh.merged_cells = merges.iter().map(|m| a1_range(m)).collect();
+    let mut wb = Workbook::new("Merges", SourceFormat::Xlsx);
+    wb.sheets.push(sh);
+    let mut session = EditSession::from_workbook(wb);
+    for (at, input) in cells {
+        let at = a1_range(at);
+        session
+            .set_cell_input_on(0, at.start_row, at.start_col, input, day)
+            .unwrap();
+    }
+    let r = a1_range(range);
+    let done = session
+        .fill_range_on(
+            0,
+            r.start_row,
+            r.start_col,
+            r.end_row,
+            r.end_col,
+            direction,
+            day,
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string());
+    (session, done)
+}
+
+fn a1_range(text: &str) -> MergedRange {
+    let cell = |t: &str| {
+        let b = t.as_bytes();
+        (t[1..].parse::<u32>().unwrap() - 1, u32::from(b[0] - b'A'))
+    };
+    let (a, b) = text.split_once(':').unwrap_or((text, text));
+    let ((r1, c1), (r2, c2)) = (cell(a), cell(b));
+    MergedRange::clamped(r1, c1, r2, c2)
+}
+
+/// Merges, then cells, as sorted text: `[A1:A2] A1==H1 B2=b`.
+fn describe(session: &EditSession) -> String {
+    let sheet = &session.workbook().sheets[0];
+    let name = |r: u32, c: u32| format!("{}{}", char::from(b'A' + c as u8), r + 1);
+    let mut out: Vec<String> = sheet
+        .merged_cells
+        .iter()
+        .map(|m| {
+            format!(
+                "[{}:{}]",
+                name(m.start_row, m.start_col),
+                name(m.end_row, m.end_col)
+            )
+        })
+        .collect();
+    out.sort();
+    for (&(r, c), cell) in &sheet.cells {
+        match &cell.formula {
+            Some(f) => out.push(format!("{}=={f}", name(r, c))),
+            None if cell.value.is_empty() => {}
+            None => out.push(format!("{}={}", name(r, c), cell.value.to_plain_string())),
+        }
+    }
+    out.join(" ")
+}
+
+#[test]
+fn fill_over_merged_cells_matches_excel() {
+    use FillDirection::{Down, Right};
+    let h = ("A1", "=H1");
+    let down8 = ("A1", "=A8");
+    #[allow(clippy::type_complexity)]
+    let cases: &[(&[&str], &[(&str, &str)], &str, FillDirection, &str)] = &[
+        // Same-size vertical merges.
+        (
+            &["A1:A2", "A3:A4"],
+            &[h, ("A3", "old")],
+            "A1:A4",
+            Down,
+            "[A1:A2] [A3:A4] A1==H1 A3==H3",
+        ),
+        // A merged source over plain cells merges each repetition.
+        (
+            &["A1:B1"],
+            &[h, ("A2", "x"), ("B2", "y")],
+            "A1:B3",
+            Down,
+            "[A1:B1] [A2:B2] [A3:B3] A1==H1 A2==H2 A3==H3",
+        ),
+        (
+            &["A1:A2"],
+            &[h, ("A3", "x"), ("A4", "y")],
+            "A1:A6",
+            Down,
+            "[A1:A2] [A3:A4] [A5:A6] A1==H1 A3==H3 A5==H5",
+        ),
+        (
+            &["A1:B2"],
+            &[h],
+            "A1:B4",
+            Down,
+            "[A1:B2] [A3:B4] A1==H1 A3==H3",
+        ),
+        // Merged and plain columns repeat as one block.
+        (
+            &["A1:A2"],
+            &[h, ("B1", "=H1"), ("B2", "b")],
+            "A1:B4",
+            Down,
+            "[A1:A2] [A3:A4] A1==H1 B1==H1 B2=b A3==H3 B3==H3 B4=b",
+        ),
+        (
+            &["A1:A2", "B2:B3"],
+            &[h, ("B1", "p"), ("B2", "q")],
+            "A1:B6",
+            Down,
+            "[A1:A2] [A4:A5] [B2:B3] [B5:B6] A1==H1 B1=p B2=q A4==H4 B4=p B5=q",
+        ),
+        // A plain source unmerges what it fills.
+        (
+            &["A2:A4"],
+            &[h],
+            "A1:A4",
+            Down,
+            "A1==H1 A2==H2 A3==H3 A4==H4",
+        ),
+        (
+            &["A2:A3", "A4:A5"],
+            &[h],
+            "A1:A5",
+            Down,
+            "A1==H1 A2==H2 A3==H3 A4==H4 A5==H5",
+        ),
+        // One big merge that the source fits into evenly.
+        (
+            &["A1:A2", "A3:A6"],
+            &[h],
+            "A1:A6",
+            Down,
+            "[A1:A2] [A3:A4] [A5:A6] A1==H1 A3==H3 A5==H5",
+        ),
+        // One selected row fills from the row above, clipping a wider merge.
+        (
+            &["A1:B1", "A2:B2"],
+            &[h],
+            "A2:B2",
+            Down,
+            "[A1:B1] [A2:B2] A1==H1 A2==H2",
+        ),
+        (
+            &["A2:B2"],
+            &[h, ("B1", "b")],
+            "A2:B2",
+            Down,
+            "A1==H1 B1=b A2==H2 B2=b",
+        ),
+        (
+            &["A1:C1"],
+            &[h],
+            "A2:B2",
+            Down,
+            "[A1:C1] [A2:B2] A1==H1 A2==H2",
+        ),
+        (&["A1:B1"], &[h], "A2", Down, "[A1:B1] A1==H1 A2==H2"),
+        (&["A1:B1"], &[h], "B2", Down, "[A1:B1] A1==H1 B2==I2"),
+        // One merged cell selected: nothing to fill.
+        (
+            &["A2:A3"],
+            &[h, ("A2", "x")],
+            "A2:A3",
+            Down,
+            "[A2:A3] A1==H1 A2=x",
+        ),
+        (
+            &["A1:B1", "C1:D1"],
+            &[down8],
+            "A1:D1",
+            Right,
+            "[A1:B1] [C1:D1] A1==A8 C1==C8",
+        ),
+        (
+            &["A1:A2"],
+            &[down8],
+            "A1:C2",
+            Right,
+            "[A1:A2] [B1:B2] [C1:C2] A1==A8 B1==B8 C1==C8",
+        ),
+        (
+            &["B1:D1"],
+            &[down8],
+            "A1:D1",
+            Right,
+            "A1==A8 B1==B8 C1==C8 D1==D8",
+        ),
+    ];
+    for (merges, cells, range, direction, expected) in cases {
+        let (mut session, done) = fill_merged(merges, cells, range, *direction);
+        assert_eq!(done, Ok(()), "{merges:?} {range}");
+        assert_eq!(describe(&session), *expected, "{merges:?} {range}");
+        // Undo restores values and merges together, and redo repeats the fill.
+        let (before, _) = fill_merged(merges, cells, "A1:A1", Down);
+        if describe(&before) != *expected {
+            assert!(session.undo());
+            assert_eq!(describe(&session), describe(&before), "undo {merges:?}");
+            assert!(session.redo());
+            assert_eq!(describe(&session), *expected, "redo {merges:?}");
+        }
+    }
+}
+
+#[test]
+fn fill_over_uneven_merged_cells_is_refused_like_excel() {
+    use FillDirection::{Down, Right};
+    let cases: &[(&[&str], &str, FillDirection)] = &[
+        (&["A1:A2", "A3:A5"], "A1:A5", Down),
+        (&["A1:A2"], "A1:A5", Down),
+        (&["A1:A2", "A3:A4"], "A1:A6", Down),
+        (&["A1:A2", "A4:A5"], "A1:A6", Down),
+        (&["A2:A3", "A4:A6"], "A1:A6", Down),
+        (&["A1:B1", "A2:B2"], "A1:C2", Down),
+        (&["A1:B1", "C1:E1", "A2:B2", "C2:E2"], "A1:E2", Down),
+        (&["A3:C3"], "A1:B3", Down),
+        (&["A1:C1"], "A1:B3", Down),
+        (&["A1:A2"], "A3", Down),
+        (&["A2:A3"], "A2", Down),
+        (&["A2:B3"], "A2:B2", Down),
+        (&["A1:B1", "C1:E1"], "A1:E1", Right),
+    ];
+    for (merges, range, direction) in cases {
+        let cells = [("A1", "=H1")];
+        let (session, done) = fill_merged(merges, &cells, range, *direction);
+        let err = done.expect_err(&format!("{merges:?} {range} must be refused"));
+        assert!(
+            err.contains("merged cells need to be the same size"),
+            "{err}"
+        );
+        let (before, _) = fill_merged(merges, &cells, "A1:A1", Down);
+        assert_eq!(describe(&session), describe(&before), "{merges:?} {range}");
+    }
+}

@@ -444,6 +444,8 @@ pub struct CellStyle {
     pub alignment: Alignment,
     pub num_fmt_id: u32,
     pub num_fmt_code: Option<Arc<str>>,
+    /// Excel OOXML `xf/@quotePrefix`: leading apostrophe text marker (prefix hidden in grid).
+    pub quote_prefix: bool,
 }
 
 /// A styled segment inside a rich-text cell.

@@ -21,6 +21,9 @@ use crate::model::{
 use crate::parser::parse_bytes;
 use crate::security::SecurityLimits;
 
+/// Shown when merged cells make a fill impossible. Same wording as Excel.
+pub const MERGE_SIZE_MESSAGE: &str = "To do this, all the merged cells need to be the same size.";
+
 /// Maximum undo/redo snapshots retained per session.
 pub const MAX_UNDO_STEPS: usize = 128;
 /// Maximum cumulative memory retained across undo + redo history (16 MiB).
@@ -622,7 +625,16 @@ impl EditSession {
             .get_cell(row, col)
             .map(|c| c.style_id)
             .unwrap_or(0);
-        let removes_cell = raw.is_empty() && already_exists && existing_style == 0;
+        let want_quote_prefix = raw.starts_with('\'');
+        let clear_qp_style_is_default =
+            if !want_quote_prefix && self.wb.style(existing_style).quote_prefix {
+                let mut stripped = self.wb.style(existing_style).clone();
+                stripped.quote_prefix = false;
+                stripped == *self.wb.style(0)
+            } else {
+                existing_style == 0
+            };
+        let removes_cell = raw.is_empty() && already_exists && clear_qp_style_is_default;
         let adds_cell = !raw.is_empty() && !already_exists;
 
         self.run_recalc_transaction_with_rollback(
@@ -643,8 +655,15 @@ impl EditSession {
                     prev_max_row: wb.sheets[sheet_idx].max_row,
                     prev_max_col: wb.sheets[sheet_idx].max_col,
                 });
+                let target_style = if wb.style(existing_style).quote_prefix != want_quote_prefix {
+                    let mut next = wb.style(existing_style).clone();
+                    next.quote_prefix = want_quote_prefix;
+                    intern_style_in(wb, next)
+                } else {
+                    existing_style
+                };
                 if raw.is_empty() {
-                    if existing_style == 0 {
+                    if target_style == 0 {
                         wb.sheets[sheet_idx].cells.remove(&(row, col));
                         recompute_sheet_extents(&mut wb.sheets[sheet_idx]);
                     } else {
@@ -652,21 +671,21 @@ impl EditSession {
                             row,
                             col,
                             Cell {
-                                style_id: existing_style,
+                                style_id: target_style,
                                 ..Cell::default()
                             },
                         );
                     }
                 } else if let Some(quoted_text) = raw.strip_prefix('\'') {
-                    // Excel leading-apostrophe text prefix: force literal text and hide
-                    // the leading `'`.
+                    // Excel leading-apostrophe text prefix: force literal text, set OOXML
+                    // `quotePrefix="1"` on the cell style, and hide the leading `'` in display.
                     wb.sheets[sheet_idx].set_cell(
                         row,
                         col,
                         Cell {
                             value: CellValue::text(quoted_text),
                             formula: None,
-                            style_id: existing_style,
+                            style_id: target_style,
                             ..Cell::default()
                         },
                     );
@@ -678,7 +697,7 @@ impl EditSession {
                             col,
                             Cell {
                                 value: CellValue::text(raw),
-                                style_id: existing_style,
+                                style_id: target_style,
                                 ..Cell::default()
                             },
                         );
@@ -689,7 +708,7 @@ impl EditSession {
                             Cell {
                                 value: CellValue::Empty,
                                 formula: Some(Arc::from(trimmed)),
-                                style_id: existing_style,
+                                style_id: target_style,
                                 ..Cell::default()
                             },
                         );
@@ -702,7 +721,7 @@ impl EditSession {
                         Cell {
                             value: val,
                             formula: None,
-                            style_id: existing_style,
+                            style_id: target_style,
                             ..Cell::default()
                         },
                     );
@@ -727,6 +746,11 @@ impl EditSession {
     /// Relative A1 references inside formulas are shifted per destination cell while respecting
     /// `$` absolute markers. All target cells are applied in one batch, recalculated once,
     /// recorded as a single undo step, and rolled back atomically on any error.
+    ///
+    /// Merged cells follow Excel: the source is repeated together with its merges, replacing
+    /// any merges it lands on. The fill is refused, changing nothing, when the source does not
+    /// repeat a whole number of times, when a merge is only partly selected, or when merged
+    /// targets have different sizes or sit beside unmerged ones.
     pub fn fill_range(
         &mut self,
         sheet_idx: usize,
@@ -779,17 +803,36 @@ impl EditSession {
         )?;
 
         let sheet = &self.wb.sheets[sheet_idx];
+        let single_line = match direction {
+            FillDirection::Down => r_lo == r_hi,
+            FillDirection::Right => c_lo == c_hi,
+        };
+        let target = MergedRange::clamped(t_r_lo, t_c_lo, t_r_hi, t_c_hi);
+        let Some(merges) = plan_fill_merges(sheet, direction, src_axis, target, single_line)?
+        else {
+            // The selection is one merged source with nothing after it to fill.
+            return Ok(self.recalc.clone());
+        };
         let mut planned: Vec<((u32, u32), Option<Cell>)> = Vec::with_capacity(target_area as usize);
         let mut net_added: isize = 0;
 
         for r in t_r_lo..=t_r_hi {
             for c in t_c_lo..=t_c_hi {
-                let (src_r, src_c, dr, dc) = match direction {
-                    FillDirection::Down => (src_axis, c, i64::from(r) - i64::from(src_axis), 0i64),
-                    FillDirection::Right => (r, src_axis, 0i64, i64::from(c) - i64::from(src_axis)),
-                };
+                if !merges.writes(r, c) {
+                    continue;
+                }
+                let (src_r, src_c, hidden) = merges.source_of(r, c);
+                let (dr, dc) = (
+                    i64::from(r) - i64::from(src_r),
+                    i64::from(c) - i64::from(src_c),
+                );
                 let next_cell = match sheet.get_cell(src_r, src_c) {
                     None => None,
+                    // Cells covered by a merge carry formatting only.
+                    Some(src) if hidden => (src.style_id != 0).then(|| Cell {
+                        style_id: src.style_id,
+                        ..Cell::default()
+                    }),
                     Some(src)
                         if src.formula.is_none()
                             && src.value.is_empty()
@@ -856,15 +899,19 @@ impl EditSession {
             },
             |wb, needs_rollback| {
                 let sheet = &mut wb.sheets[sheet_idx];
-                let backup = needs_rollback.then(|| CellDeltaBackup {
-                    sheet: sheet_idx,
-                    prev_cells: planned
-                        .iter()
-                        .map(|&((r, c), _)| ((r, c), sheet.get_cell(r, c).cloned()))
-                        .collect(),
-                    prev_max_row: sheet.max_row,
-                    prev_max_col: sheet.max_col,
+                let backup = needs_rollback.then(|| {
+                    let cells = CellDeltaBackup {
+                        sheet: sheet_idx,
+                        prev_cells: planned
+                            .iter()
+                            .map(|&((r, c), _)| ((r, c), sheet.get_cell(r, c).cloned()))
+                            .collect(),
+                        prev_max_row: sheet.max_row,
+                        prev_max_col: sheet.max_col,
+                    };
+                    (cells, sheet.merged_cells.clone())
                 });
+                merges.apply(&mut sheet.merged_cells);
                 for ((r, c), next_cell) in planned {
                     match next_cell {
                         Some(cell) => sheet.set_cell(r, c, cell),
@@ -877,8 +924,9 @@ impl EditSession {
                 backup
             },
             |wb, backup| {
-                if let Some(delta) = backup {
+                if let Some((delta, merged_cells)) = backup {
                     delta.restore(wb);
+                    wb.sheets[sheet_idx].merged_cells = merged_cells;
                 }
             },
         )
@@ -1936,6 +1984,16 @@ fn parse_literal_input(raw: &str) -> CellValue {
     CellValue::text(raw)
 }
 
+/// Whether `text` must be shown with a leading `'` while editing, because typing it back
+/// without one would store a formula, number, boolean or error instead of this text.
+pub fn text_needs_quote_prefix(text: &str) -> bool {
+    text.starts_with(['=', '\''])
+        || !matches!(
+            parse_literal_input(text),
+            CellValue::Text(_) | CellValue::RichText(_)
+        )
+}
+
 fn approx_workbook_bytes(wb: &Workbook) -> usize {
     let mut total = 1024usize.saturating_add(wb.title.len());
     for st in &wb.styles {
@@ -2603,11 +2661,20 @@ fn shift_formula_relative(formula: &str, d_row: i64, d_col: i64) -> String {
                             .map(|(na, nb)| format!("{}:{}", na.format(), nb.format())),
                         None => shift_a1_relative(a, d_row, d_col).map(ParsedA1::format),
                     };
+                    out.push_str(&formula[i..i + prefix_len]);
                     match shifted {
-                        Some(s) => {
-                            out.push_str(&formula[i..i + prefix_len]);
-                            out.push_str(&s);
-                        }
+                        Some(s) => out.push_str(&s),
+                        None => out.push_str("#REF!"),
+                    }
+                    i += prefix_len + ref_len;
+                    continue;
+                }
+                if let Some((ref_len, shifted)) =
+                    parse_and_shift_whole_axis_range(rest, d_row, d_col)
+                {
+                    out.push_str(&formula[i..i + prefix_len]);
+                    match shifted {
+                        Some(s) => out.push_str(&s),
                         None => out.push_str("#REF!"),
                     }
                     i += prefix_len + ref_len;
@@ -2622,6 +2689,18 @@ fn shift_formula_relative(formula: &str, d_row: i64, d_col: i64) -> String {
                             .map(|(na, nb)| format!("{}:{}", na.format(), nb.format())),
                         None => shift_a1_relative(a, d_row, d_col).map(ParsedA1::format),
                     };
+                    match shifted {
+                        Some(s) => out.push_str(&s),
+                        None => out.push_str("#REF!"),
+                    }
+                    i += ref_len;
+                    continue;
+                }
+            }
+            if bytes[i] == b'$' || bytes[i].is_ascii_alphabetic() || bytes[i].is_ascii_digit() {
+                if let Some((ref_len, shifted)) =
+                    parse_and_shift_whole_axis_range(&formula[i..], d_row, d_col)
+                {
                     match shifted {
                         Some(s) => out.push_str(&s),
                         None => out.push_str("#REF!"),
@@ -2650,6 +2729,380 @@ fn parse_col_letters(s: &str) -> Option<u32> {
     }
     let idx = val.checked_sub(1)?;
     (idx < MAX_EXCEL_COLS).then_some(idx)
+}
+
+fn intern_style_in(wb: &mut Workbook, style: CellStyle) -> usize {
+    if let Some(pos) = wb.styles.iter().position(|s| s == &style) {
+        pos
+    } else {
+        wb.add_style(style)
+    }
+}
+
+fn ranges_intersect(a: MergedRange, b: MergedRange) -> bool {
+    a.start_row <= b.end_row
+        && a.end_row >= b.start_row
+        && a.start_col <= b.end_col
+        && a.end_col >= b.start_col
+}
+
+fn merge_size_error() -> JadawelError {
+    JadawelError::MalformedContent(MERGE_SIZE_MESSAGE.to_string())
+}
+
+/// How a fill repeats its source block, including the block's merged cells.
+struct FillMergePlan {
+    /// Rows or columns, along the fill axis, of one repetition.
+    period: u32,
+    direction: FillDirection,
+    /// First source line along the fill axis.
+    src_axis: u32,
+    /// Cells to fill. Starts right after the source block.
+    target: MergedRange,
+    /// Source merges, clipped to the filled span, with each merge's real top-left cell.
+    source: Vec<(MergedRange, (u32, u32))>,
+    /// Source merge index for every source cell inside a merge.
+    covered: BTreeMap<(u32, u32), usize>,
+}
+
+impl FillMergePlan {
+    fn writes(&self, row: u32, col: u32) -> bool {
+        self.target.contains(row, col)
+    }
+
+    /// Source cell for a target, and whether a merge will hide that target.
+    fn source_of(&self, row: u32, col: u32) -> (u32, u32, bool) {
+        let (r, c) = match self.direction {
+            FillDirection::Down => (
+                self.src_axis + (row - self.target.start_row) % self.period,
+                col,
+            ),
+            FillDirection::Right => (
+                row,
+                self.src_axis + (col - self.target.start_col) % self.period,
+            ),
+        };
+        match self.covered.get(&(r, c)).map(|&i| self.source[i]) {
+            Some((clipped, (ar, ac))) if clipped.is_anchor(r, c) => (ar, ac, false),
+            Some(_) => (r, c, true),
+            None => (r, c, false),
+        }
+    }
+
+    /// Replace the merges inside the target with repetitions of the source merges.
+    fn apply(&self, merged_cells: &mut Vec<MergedRange>) {
+        merged_cells.retain(|&m| !ranges_intersect(m, self.target));
+        let (start, end) = match self.direction {
+            FillDirection::Down => (self.target.start_row, self.target.end_row),
+            FillDirection::Right => (self.target.start_col, self.target.end_col),
+        };
+        for line in (start..=end).step_by(self.period as usize) {
+            let shift = line - self.src_axis;
+            merged_cells.extend(
+                self.source
+                    .iter()
+                    .filter(|(m, _)| m.start_row != m.end_row || m.start_col != m.end_col)
+                    .map(|(m, _)| match self.direction {
+                        FillDirection::Down => MergedRange::clamped(
+                            m.start_row + shift,
+                            m.start_col,
+                            m.end_row + shift,
+                            m.end_col,
+                        ),
+                        FillDirection::Right => MergedRange::clamped(
+                            m.start_row,
+                            m.start_col + shift,
+                            m.end_row,
+                            m.end_col + shift,
+                        ),
+                    }),
+            );
+        }
+    }
+}
+
+/// Plan a fill over merged cells, or refuse it with Excel's error. `None` means the source
+/// block takes up the whole selection. `single_line` fills from the line before the selection,
+/// where Excel clips a wider source merge to the selected span.
+fn plan_fill_merges(
+    sheet: &Sheet,
+    direction: FillDirection,
+    src_axis: u32,
+    target: MergedRange,
+    single_line: bool,
+) -> Result<Option<FillMergePlan>> {
+    let down = matches!(direction, FillDirection::Down);
+    // First and last line of a range along the fill axis.
+    let lines = |m: &MergedRange| {
+        if down {
+            (m.start_row, m.end_row)
+        } else {
+            (m.start_col, m.end_col)
+        }
+    };
+    let region = if down {
+        MergedRange {
+            start_row: src_axis,
+            ..target
+        }
+    } else {
+        MergedRange {
+            start_col: src_axis,
+            ..target
+        }
+    };
+    let mut hits: Vec<MergedRange> = sheet
+        .merged_cells
+        .iter()
+        .copied()
+        .filter(|&m| ranges_intersect(m, region))
+        .collect();
+    let inside = |m: &MergedRange, outer: &MergedRange| {
+        outer.contains(m.start_row, m.start_col) && outer.contains(m.end_row, m.end_col)
+    };
+
+    // Grow the source block until no merge crosses its far edge.
+    hits.sort_unstable_by_key(|m| lines(m).0);
+    let mut src_end = src_axis;
+    for m in &hits {
+        let (first, last) = lines(m);
+        if first <= src_end {
+            src_end = src_end.max(last);
+        }
+    }
+    if hits.iter().any(|m| {
+        if single_line && lines(m) == (src_axis, src_axis) {
+            return false;
+        }
+        !inside(m, &region)
+    }) || (single_line && src_end != src_axis)
+    {
+        return Err(merge_size_error());
+    }
+
+    let period = src_end - src_axis + 1;
+    let (_, target_end) = lines(&target);
+    if src_end == target_end {
+        return Ok(None);
+    }
+    let target = if down {
+        MergedRange {
+            start_row: src_end + 1,
+            ..target
+        }
+    } else {
+        MergedRange {
+            start_col: src_end + 1,
+            ..target
+        }
+    };
+    if !(target_end - src_end).is_multiple_of(period) {
+        return Err(merge_size_error());
+    }
+
+    // Merges already in the target must be one size and leave no gaps.
+    let size = |m: &MergedRange| (m.end_row - m.start_row + 1, m.end_col - m.start_col + 1);
+    let area = |(rows, cols): (u32, u32)| u64::from(rows) * u64::from(cols);
+    let mut in_target = hits.iter().filter(|m| lines(m).0 > src_end);
+    if let Some(first) = in_target.next() {
+        let mut filled = area(size(first));
+        for m in in_target {
+            if size(m) != size(first) {
+                return Err(merge_size_error());
+            }
+            filled += area(size(m));
+        }
+        if filled != area(size(&target)) {
+            return Err(merge_size_error());
+        }
+    }
+
+    let mut source = Vec::new();
+    let mut covered = BTreeMap::new();
+    for m in hits.iter().filter(|m| lines(m).0 <= src_end) {
+        let clipped = MergedRange {
+            start_row: m.start_row.max(region.start_row),
+            start_col: m.start_col.max(region.start_col),
+            end_row: m.end_row.min(region.end_row),
+            end_col: m.end_col.min(region.end_col),
+        };
+        for r in clipped.start_row..=clipped.end_row {
+            for c in clipped.start_col..=clipped.end_col {
+                covered.insert((r, c), source.len());
+            }
+        }
+        source.push((clipped, (m.start_row, m.start_col)));
+    }
+    Ok(Some(FillMergePlan {
+        period,
+        direction,
+        src_axis,
+        target,
+        source,
+        covered,
+    }))
+}
+
+#[derive(Clone, Copy)]
+struct AxisEndpoint {
+    abs: bool,
+    index: u32,
+}
+
+/// Parse and shift whole-column (`A:A`, `$A:B`) or whole-row (`1:1`, `$1:5`) range references.
+/// Returns `Some((consumed_len, Some(shifted)))` on valid shift, `Some((consumed_len, None))`
+/// when shifted out of Excel bounds (`#REF!`), or `None` if `slice` does not start with one.
+fn parse_and_shift_whole_axis_range(
+    slice: &str,
+    d_row: i64,
+    d_col: i64,
+) -> Option<(usize, Option<String>)> {
+    if let Some((len, c1, c2)) = parse_whole_col_range(slice) {
+        let shift_col = |ep: AxisEndpoint| -> Option<String> {
+            let nc = if ep.abs {
+                ep.index
+            } else {
+                let s = i64::from(ep.index) + d_col;
+                if s < 0 || s >= i64::from(MAX_EXCEL_COLS) {
+                    return None;
+                }
+                s as u32
+            };
+            let mut out = String::new();
+            if ep.abs {
+                out.push('$');
+            }
+            out.push_str(&crate::write::col_index_to_letters(nc));
+            Some(out)
+        };
+        let shifted = shift_col(c1)
+            .zip(shift_col(c2))
+            .map(|(a, b)| format!("{a}:{b}"));
+        return Some((len, shifted));
+    }
+    if let Some((len, r1, r2)) = parse_whole_row_range(slice) {
+        let shift_row = |ep: AxisEndpoint| -> Option<String> {
+            let nr = if ep.abs {
+                ep.index
+            } else {
+                let s = i64::from(ep.index) + d_row;
+                if s < 0 || s >= i64::from(MAX_EXCEL_ROWS) {
+                    return None;
+                }
+                s as u32
+            };
+            let mut out = String::new();
+            if ep.abs {
+                out.push('$');
+            }
+            out.push_str(&(nr + 1).to_string());
+            Some(out)
+        };
+        let shifted = shift_row(r1)
+            .zip(shift_row(r2))
+            .map(|(a, b)| format!("{a}:{b}"));
+        return Some((len, shifted));
+    }
+    None
+}
+
+fn parse_col_endpoint(slice: &str) -> Option<(usize, AxisEndpoint)> {
+    let bytes = slice.as_bytes();
+    let mut i = 0usize;
+    let abs = if bytes.get(i) == Some(&b'$') {
+        i += 1;
+        true
+    } else {
+        false
+    };
+    let start = i;
+    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+        i += 1;
+    }
+    let len = i - start;
+    if len == 0 || len > 3 {
+        return None;
+    }
+    let index = parse_col_letters(&slice[start..i])?;
+    Some((i, AxisEndpoint { abs, index }))
+}
+
+fn parse_whole_col_range(slice: &str) -> Option<(usize, AxisEndpoint, AxisEndpoint)> {
+    let (len1, c1) = parse_col_endpoint(slice)?;
+    let bytes = slice.as_bytes();
+    let mut p = len1;
+    while bytes.get(p).is_some_and(u8::is_ascii_whitespace) {
+        p += 1;
+    }
+    if bytes.get(p) != Some(&b':') {
+        return None;
+    }
+    p += 1;
+    while bytes.get(p).is_some_and(u8::is_ascii_whitespace) {
+        p += 1;
+    }
+    let (len2, c2) = parse_col_endpoint(&slice[p..])?;
+    let end = p + len2;
+    if let Some(next) = slice[end..].chars().next() {
+        if next == '(' || next == '!' || next.is_alphanumeric() || matches!(next, '_' | '.' | '$') {
+            return None;
+        }
+    }
+    Some((end, c1, c2))
+}
+
+fn parse_row_endpoint(slice: &str) -> Option<(usize, AxisEndpoint)> {
+    let bytes = slice.as_bytes();
+    let mut i = 0usize;
+    let abs = if bytes.get(i) == Some(&b'$') {
+        i += 1;
+        true
+    } else {
+        false
+    };
+    let start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let len = i - start;
+    if len == 0 || len > 7 {
+        return None;
+    }
+    let row_one: u32 = slice[start..i].parse().ok()?;
+    if row_one == 0 || row_one > MAX_EXCEL_ROWS {
+        return None;
+    }
+    Some((
+        i,
+        AxisEndpoint {
+            abs,
+            index: row_one - 1,
+        },
+    ))
+}
+
+fn parse_whole_row_range(slice: &str) -> Option<(usize, AxisEndpoint, AxisEndpoint)> {
+    let (len1, r1) = parse_row_endpoint(slice)?;
+    let bytes = slice.as_bytes();
+    let mut p = len1;
+    while bytes.get(p).is_some_and(u8::is_ascii_whitespace) {
+        p += 1;
+    }
+    if bytes.get(p) != Some(&b':') {
+        return None;
+    }
+    p += 1;
+    while bytes.get(p).is_some_and(u8::is_ascii_whitespace) {
+        p += 1;
+    }
+    let (len2, r2) = parse_row_endpoint(&slice[p..])?;
+    let end = p + len2;
+    if let Some(next) = slice[end..].chars().next() {
+        if next == '(' || next == '!' || next.is_alphanumeric() || matches!(next, '_' | '.' | '$') {
+            return None;
+        }
+    }
+    Some((end, r1, r2))
 }
 
 #[cfg(test)]

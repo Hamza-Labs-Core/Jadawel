@@ -1618,3 +1618,43 @@ fn f6_reaches_the_title_bar_and_escape_returns_to_the_grid() {
     }
     assert!(!w.get_inline_edit());
 }
+
+#[test]
+fn editing_quoted_text_keeps_the_leading_apostrophe() {
+    let w = editor(EditSession::new_blank(false));
+    for (typed, shown, edited, after) in [
+        ("'=SUM(A1)", "=SUM(A1)", "'=SUM(A12)", "=SUM(A12)"),
+        ("'123", "123", "'1234", "1234"),
+        ("'plain", "plain", "'plainer", "plainer"),
+    ] {
+        input(&w, typed);
+        assert_eq!(w.get_draft(), typed);
+        assert_eq!(w.get_display_value(), shown);
+        press(&w, Key::F2);
+        assert_eq!(w.get_draft(), typed);
+        input(&w, edited);
+        assert_eq!(w.get_draft(), edited);
+        assert_eq!(w.get_display_value(), after);
+    }
+    // Deleting the apostrophe is still how text becomes a formula.
+    input(&w, "=1+1");
+    assert_eq!(w.get_draft(), "=1+1");
+    assert_eq!(w.get_display_value(), "2");
+}
+
+#[test]
+fn text_that_looks_like_a_formula_is_edited_as_text() {
+    let mut sheet = Sheet::new("S");
+    sheet.set_cell(
+        0,
+        0,
+        Cell {
+            value: CellValue::text("=SUM(A1)"),
+            ..Default::default()
+        },
+    );
+    let mut book = Workbook::new("T", jadawel_core::SourceFormat::Xlsx);
+    book.sheets.push(sheet);
+    let w = editor(EditSession::from_workbook(book));
+    assert_eq!(w.get_draft(), "'=SUM(A1)");
+}

@@ -474,9 +474,14 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         for (idx, st) in wb.styles.iter().enumerate() {
             let nf = style_num_fmt_ids[idx];
             let fill_id = fill_ids[idx];
+            let qp = if st.quote_prefix {
+                " quotePrefix=\"1\""
+            } else {
+                ""
+            };
             w.push_str(&format!(
                 "<xf numFmtId=\"{nf}\" fontId=\"{idx}\" fillId=\"{fill_id}\" borderId=\"{idx}\" \
-                 applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyNumberFormat=\"1\" applyAlignment=\"1\">"
+                 applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyNumberFormat=\"1\" applyAlignment=\"1\"{qp}>"
             ))?;
             let h_str = match st.alignment.horizontal {
                 HorizontalAlign::General => "general",

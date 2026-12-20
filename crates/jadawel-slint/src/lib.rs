@@ -2057,6 +2057,7 @@ pub fn demo_workbook() -> Workbook {
         },
         num_fmt_id: 0,
         num_fmt_code: None,
+        ..Default::default()
     });
     let s_hdr = wb.add_style(CellStyle {
         font: FontStyle {
@@ -2075,6 +2076,7 @@ pub fn demo_workbook() -> Workbook {
         },
         num_fmt_id: 0,
         num_fmt_code: None,
+        ..Default::default()
     });
     let s_sar = wb.add_style(CellStyle {
         borders: thin(Color::rgb(210, 206, 220)),
@@ -2134,6 +2136,7 @@ pub fn demo_workbook() -> Workbook {
         },
         num_fmt_id: 164,
         num_fmt_code: Some("#,##0.00 \"ر.س\"".into()),
+        ..Default::default()
     });
 
     // Sheet 1: Arabic RTL
