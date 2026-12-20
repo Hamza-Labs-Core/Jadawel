@@ -66,13 +66,19 @@ pub fn parse_bytes(
             ));
         }
         Some("tsv" | "tab") => {
-            debug!(title_len = title.chars().count(), "parsing as TSV based on extension");
+            debug!(
+                title_len = title.chars().count(),
+                "parsing as TSV based on extension"
+            );
             return csv::parse_delimited(bytes, &title, Some(b'\t'), SourceFormat::Tsv, limits);
         }
         _ => {}
     }
 
-    debug!(title_len = title.chars().count(), "parsing as CSV/TSV with auto-detected delimiter");
+    debug!(
+        title_len = title.chars().count(),
+        "parsing as CSV/TSV with auto-detected delimiter"
+    );
     csv::parse_delimited(bytes, &title, None, SourceFormat::Csv, limits)
 }
 
