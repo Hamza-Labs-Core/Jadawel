@@ -2272,6 +2272,7 @@ dependencies = [
  "jadawel-core",
  "jadawel-render",
  "jadawel-slint",
+ "maktab-kit",
  "slint",
  "tracing",
 ]
@@ -2589,8 +2590,8 @@ dependencies = [
 
 [[package]]
 name = "maktab-kit"
-version = "0.3.0"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?tag=v0.3.0#efc7a91e69b1c82fedcae53f0a4e0c00b3c00d36"
+version = "0.7.0"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?tag=v0.7.0#0737608bbfa745208cb1bed687e51f0e0165992c"
 dependencies = [
  "slint",
  "windows-sys 0.61.2",
