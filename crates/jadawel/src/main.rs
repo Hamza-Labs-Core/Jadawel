@@ -193,6 +193,8 @@ fn run_editor(args: &[String]) -> Result<(), String> {
     win.set_dark_theme(dark);
     bind_editor(&win, session, path).map_err(|e| e.to_string())?;
     win.invoke_focus_grid();
+    // The window outlives the terminal the app was started from.
+    console::detach();
     win.run().map_err(|e| e.to_string())
 }
 
@@ -339,6 +341,8 @@ fn main() {
         }
     };
     controller.bind_window(&window);
+    // The window outlives the terminal the app was started from.
+    console::detach();
     if let Err(e) = window.run() {
         error!(error = %e, "window event loop exited with error");
         console::fail(APP, &format!("The window closed with an error: {e}"));
