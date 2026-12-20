@@ -555,6 +555,8 @@ fn parse_styles(
                 .map(parse_alignment_node)
                 .unwrap_or_default();
 
+            let quote_prefix = matches!(xf.attribute("quotePrefix"), Some("1") | Some("true"));
+
             // FontStyle::clone and Arc<str>::clone are O(1) refcount bumps (zero amplification).
             let style = CellStyle {
                 font: fonts.get(font_id).cloned().unwrap_or_default(),
@@ -563,6 +565,7 @@ fn parse_styles(
                 alignment,
                 num_fmt_id,
                 num_fmt_code: wb.number_formats.get(&num_fmt_id).cloned(),
+                quote_prefix,
             };
             parsed_styles.push(style);
         }

@@ -632,3 +632,169 @@ fn recalculate_in_place_with_date_preserves_undo_and_redo_stacks() {
         CellValue::Number(3.0)
     );
 }
+
+#[test]
+fn quote_prefix_round_trips_through_xlsx_and_clears_on_unquoted_edit() {
+    let day = CivilDate::new(2026, 6, 15).unwrap();
+    let mut session = EditSession::new_blank(false);
+    session.set_cell_input_on(0, 0, 0, "'00123", day).unwrap();
+    session
+        .set_cell_input_on(0, 1, 0, "'=SUM(A1)", day)
+        .unwrap();
+    session.set_cell_input_on(0, 2, 0, "42", day).unwrap();
+
+    let s0 = session.workbook().sheets[0]
+        .get_cell(0, 0)
+        .unwrap()
+        .style_id;
+    assert!(session.workbook().style(s0).quote_prefix);
+    let s2 = session.workbook().sheets[0]
+        .get_cell(2, 0)
+        .unwrap()
+        .style_id;
+    assert!(!session.workbook().style(s2).quote_prefix);
+
+    let bytes = jadawel_core::write_xlsx(session.workbook()).unwrap();
+    let parsed = jadawel_core::parse_bytes(
+        &bytes,
+        Some("quoted.xlsx"),
+        &jadawel_core::SecurityLimits::default(),
+    )
+    .unwrap();
+    let p0 = parsed.sheets[0].get_cell(0, 0).unwrap();
+    assert_eq!(p0.value, CellValue::text("00123"));
+    assert!(parsed.style(p0.style_id).quote_prefix);
+    let p1 = parsed.sheets[0].get_cell(1, 0).unwrap();
+    assert!(p1.formula.is_none());
+    assert_eq!(p1.value, CellValue::text("=SUM(A1)"));
+    assert!(parsed.style(p1.style_id).quote_prefix);
+    let p2 = parsed.sheets[0].get_cell(2, 0).unwrap();
+    assert!(!parsed.style(p2.style_id).quote_prefix);
+
+    // Re-editing without `'` clears quote_prefix.
+    let mut session2 = EditSession::from_workbook(parsed);
+    session2.set_cell_input_on(0, 0, 0, "123", day).unwrap();
+    let updated = session2.workbook().sheets[0].get_cell(0, 0).unwrap();
+    assert_eq!(updated.value, CellValue::Number(123.0));
+    assert!(!session2.workbook().style(updated.style_id).quote_prefix);
+}
+
+#[test]
+fn fill_preserves_sheet_prefix_on_off_edge_ref_and_shifts_whole_axis_ranges() {
+    let day = CivilDate::new(2026, 6, 15).unwrap();
+    let mut session = EditSession::new_blank(false);
+    // 1. Off-edge sheet-qualified ref becomes `Sheet2!#REF!` and `'My Sheet'!#REF!`.
+    session
+        .set_cell_input_on(0, 0, 0, "=Sheet2!XFD1+'My Sheet'!A1048576", day)
+        .unwrap();
+    // Fill right 1 col: XFD1 goes off right edge -> Sheet2!#REF!, A1048576 -> B1048576.
+    session
+        .fill_range_on(0, 0, 0, 0, 1, FillDirection::Right, day)
+        .unwrap();
+    assert_eq!(
+        session.workbook().sheets[0]
+            .get_cell(0, 1)
+            .unwrap()
+            .formula
+            .as_deref(),
+        Some("Sheet2!#REF!+'My Sheet'!B1048576")
+    );
+    // Fill down 1 row: XFD1 -> XFD2, A1048576 goes off bottom edge -> 'My Sheet'!#REF!.
+    session
+        .fill_range_on(0, 0, 0, 1, 0, FillDirection::Down, day)
+        .unwrap();
+    assert_eq!(
+        session.workbook().sheets[0]
+            .get_cell(1, 0)
+            .unwrap()
+            .formula
+            .as_deref(),
+        Some("Sheet2!XFD2+'My Sheet'!#REF!")
+    );
+
+    // 2. Whole-column (`A:A`, `$A:B`, `Sheet2!A:B`) and whole-row (`1:1`, `$1:2`, `Sheet2!1:2`) refs.
+    session
+        .set_cell_input_on(0, 2, 0, "=SUM(A:A)+SUM($A:B)+SUM(Sheet2!A:B)", day)
+        .unwrap();
+    session
+        .fill_range_on(0, 2, 0, 2, 1, FillDirection::Right, day)
+        .unwrap();
+    assert_eq!(
+        session.workbook().sheets[0]
+            .get_cell(2, 1)
+            .unwrap()
+            .formula
+            .as_deref(),
+        Some("SUM(B:B)+SUM($A:C)+SUM(Sheet2!B:C)")
+    );
+    session
+        .set_cell_input_on(0, 3, 0, "=SUM(1:1)+SUM($1:2)+SUM(Sheet2!1:2)", day)
+        .unwrap();
+    session
+        .fill_range_on(0, 3, 0, 5, 0, FillDirection::Down, day)
+        .unwrap();
+    assert_eq!(
+        session.workbook().sheets[0]
+            .get_cell(5, 0)
+            .unwrap()
+            .formula
+            .as_deref(),
+        Some("SUM(3:3)+SUM($1:4)+SUM(Sheet2!3:4)")
+    );
+}
+
+#[test]
+fn fill_range_over_partial_merge_refuses_and_congruent_merges_skip_hidden_cells() {
+    let day = CivilDate::new(2026, 6, 15).unwrap();
+    let mut wb = Workbook::new("Merges", SourceFormat::Xlsx);
+    let mut sh = Sheet::new("S");
+    sh.merged_cells.push(MergedRange::clamped(1, 0, 3, 0)); // A2:A4
+    sh.set_cell(
+        0,
+        0,
+        Cell {
+            value: CellValue::Number(10.0),
+            ..Default::default()
+        },
+    );
+    wb.sheets.push(sh);
+
+    let mut session = EditSession::from_workbook(wb);
+    // Filling A1:A3 overlaps part of merge A2:A4 -> must refuse and write nothing into hidden cells.
+    let err = session
+        .fill_range_on(0, 0, 0, 2, 0, FillDirection::Down, day)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("merged cells"),
+        "expected Excel merge-size error, got: {err}"
+    );
+    assert!(session.workbook().sheets[0].get_cell(1, 0).is_none());
+    assert!(session.workbook().sheets[0].get_cell(2, 0).is_none());
+
+    // Congruent equal-size merges (A1:B1 filled down into A2:B2) succeed and only write the anchor A2.
+    let mut wb2 = Workbook::new("Congruent", SourceFormat::Xlsx);
+    let mut sh2 = Sheet::new("S");
+    sh2.merged_cells.push(MergedRange::clamped(0, 0, 0, 1)); // A1:B1
+    sh2.merged_cells.push(MergedRange::clamped(1, 0, 1, 1)); // A2:B2
+    sh2.set_cell(
+        0,
+        0,
+        Cell {
+            value: CellValue::Number(99.0),
+            ..Default::default()
+        },
+    );
+    wb2.sheets.push(sh2);
+    let mut session2 = EditSession::from_workbook(wb2);
+    session2
+        .fill_range_on(0, 0, 0, 1, 1, FillDirection::Down, day)
+        .unwrap();
+    assert_eq!(
+        session2.workbook().sheets[0].get_cell(1, 0).unwrap().value,
+        CellValue::Number(99.0)
+    );
+    assert!(
+        session2.workbook().sheets[0].get_cell(1, 1).is_none(),
+        "hidden follower B2 must remain empty"
+    );
+}

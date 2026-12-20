@@ -50,6 +50,7 @@ pub fn build_arabic_rtl_workbook() -> Workbook {
         },
         num_fmt_id: 0,
         num_fmt_code: None,
+        ..Default::default()
     });
 
     // Style 2: Column headers
@@ -73,6 +74,7 @@ pub fn build_arabic_rtl_workbook() -> Workbook {
         },
         num_fmt_id: 0,
         num_fmt_code: None,
+        ..Default::default()
     });
 
     // Style 3: Currency SAR
@@ -86,6 +88,7 @@ pub fn build_arabic_rtl_workbook() -> Workbook {
         },
         num_fmt_id: 164,
         num_fmt_code: Some("#,##0.00 \"ر.س\"".into()),
+        ..Default::default()
     });
 
     // Style 4: Hijri Date
@@ -101,6 +104,7 @@ pub fn build_arabic_rtl_workbook() -> Workbook {
         },
         num_fmt_id: 165,
         num_fmt_code: Some("[$-170401]d mmmm yyyy".into()),
+        ..Default::default()
     });
 
     // Style 5: Total row
@@ -137,6 +141,7 @@ pub fn build_arabic_rtl_workbook() -> Workbook {
         },
         num_fmt_id: 164,
         num_fmt_code: Some("#,##0.00 \"ر.س\"".into()),
+        ..Default::default()
     });
 
     // Style 6: Text cell
@@ -457,6 +462,7 @@ pub fn build_english_ltr_workbook() -> Workbook {
         },
         num_fmt_id: 0,
         num_fmt_code: None,
+        ..Default::default()
     });
 
     let s_hdr = wb.add_style(CellStyle {
@@ -476,6 +482,7 @@ pub fn build_english_ltr_workbook() -> Workbook {
         },
         num_fmt_id: 0,
         num_fmt_code: None,
+        ..Default::default()
     });
 
     let s_usd = wb.add_style(CellStyle {
@@ -545,6 +552,7 @@ pub fn build_english_ltr_workbook() -> Workbook {
         },
         num_fmt_id: 8,
         num_fmt_code: Some("$#,##0.00;[Red]($#,##0.00)".into()),
+        ..Default::default()
     });
 
     let s_text = wb.add_style(CellStyle {
