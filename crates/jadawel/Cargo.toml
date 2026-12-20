@@ -12,5 +12,6 @@ description = "Standalone desktop spreadsheet viewer binary for Jadawel."
 jadawel-core.workspace = true
 jadawel-render.workspace = true
 jadawel-slint = { workspace = true, features = ["winit"] }
+maktab-kit = { workspace = true, features = ["console"] }
 slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-2", "accessibility"] }
 tracing.workspace = true

@@ -1,9 +1,10 @@
 // A GUI program on Windows: starting it from the Start menu opens no console
 // window. `console` keeps the command line and the errors working.
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
-mod console;
 
 use std::path::PathBuf;
+
+use maktab_kit::console;
 
 use slint::ComponentHandle;
 use tracing::{error, info};
