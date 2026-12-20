@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use jadawel_core::edit::text_needs_quote_prefix;
 use jadawel_core::model::{
     format_cell_ref, Color, HorizontalAlign, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
 };
@@ -810,7 +811,18 @@ impl Editor {
                 } else if let CellValue::Number(n) = &cell.value {
                     n.to_string()
                 } else {
-                    cell.value.to_plain_string()
+                    let text = cell.value.to_plain_string();
+                    let is_text = matches!(cell.value, CellValue::Text(_) | CellValue::RichText(_));
+                    // Keep the leading `'`, or editing the text would turn it into a
+                    // formula or a number.
+                    if is_text
+                        && (book.style(cell.style_id).quote_prefix
+                            || text_needs_quote_prefix(&text))
+                    {
+                        format!("'{text}")
+                    } else {
+                        text
+                    }
                 }
             })
             .unwrap_or_default();

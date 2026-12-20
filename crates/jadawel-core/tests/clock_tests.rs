@@ -798,3 +798,249 @@ fn fill_range_over_partial_merge_refuses_and_congruent_merges_skip_hidden_cells(
         "hidden follower B2 must remain empty"
     );
 }
+
+/// Expected results below were read back from Excel 16 (`Range.FillDown` / `FillRight`).
+fn fill_merged(
+    merges: &[&str],
+    cells: &[(&str, &str)],
+    range: &str,
+    direction: FillDirection,
+) -> (EditSession, Result<(), String>) {
+    let day = CivilDate::new(2026, 6, 15).unwrap();
+    let mut sh = Sheet::new("S");
+    sh.merged_cells = merges.iter().map(|m| a1_range(m)).collect();
+    let mut wb = Workbook::new("Merges", SourceFormat::Xlsx);
+    wb.sheets.push(sh);
+    let mut session = EditSession::from_workbook(wb);
+    for (at, input) in cells {
+        let at = a1_range(at);
+        session
+            .set_cell_input_on(0, at.start_row, at.start_col, input, day)
+            .unwrap();
+    }
+    let r = a1_range(range);
+    let done = session
+        .fill_range_on(
+            0,
+            r.start_row,
+            r.start_col,
+            r.end_row,
+            r.end_col,
+            direction,
+            day,
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string());
+    (session, done)
+}
+
+fn a1_range(text: &str) -> MergedRange {
+    let cell = |t: &str| {
+        let b = t.as_bytes();
+        (t[1..].parse::<u32>().unwrap() - 1, u32::from(b[0] - b'A'))
+    };
+    let (a, b) = text.split_once(':').unwrap_or((text, text));
+    let ((r1, c1), (r2, c2)) = (cell(a), cell(b));
+    MergedRange::clamped(r1, c1, r2, c2)
+}
+
+/// Merges, then cells, as sorted text: `[A1:A2] A1==H1 B2=b`.
+fn describe(session: &EditSession) -> String {
+    let sheet = &session.workbook().sheets[0];
+    let name = |r: u32, c: u32| format!("{}{}", char::from(b'A' + c as u8), r + 1);
+    let mut out: Vec<String> = sheet
+        .merged_cells
+        .iter()
+        .map(|m| {
+            format!(
+                "[{}:{}]",
+                name(m.start_row, m.start_col),
+                name(m.end_row, m.end_col)
+            )
+        })
+        .collect();
+    out.sort();
+    for (&(r, c), cell) in &sheet.cells {
+        match &cell.formula {
+            Some(f) => out.push(format!("{}=={f}", name(r, c))),
+            None if cell.value.is_empty() => {}
+            None => out.push(format!("{}={}", name(r, c), cell.value.to_plain_string())),
+        }
+    }
+    out.join(" ")
+}
+
+#[test]
+fn fill_over_merged_cells_matches_excel() {
+    use FillDirection::{Down, Right};
+    let h = ("A1", "=H1");
+    let down8 = ("A1", "=A8");
+    #[allow(clippy::type_complexity)]
+    let cases: &[(&[&str], &[(&str, &str)], &str, FillDirection, &str)] = &[
+        // Same-size vertical merges.
+        (
+            &["A1:A2", "A3:A4"],
+            &[h, ("A3", "old")],
+            "A1:A4",
+            Down,
+            "[A1:A2] [A3:A4] A1==H1 A3==H3",
+        ),
+        // A merged source over plain cells merges each repetition.
+        (
+            &["A1:B1"],
+            &[h, ("A2", "x"), ("B2", "y")],
+            "A1:B3",
+            Down,
+            "[A1:B1] [A2:B2] [A3:B3] A1==H1 A2==H2 A3==H3",
+        ),
+        (
+            &["A1:A2"],
+            &[h, ("A3", "x"), ("A4", "y")],
+            "A1:A6",
+            Down,
+            "[A1:A2] [A3:A4] [A5:A6] A1==H1 A3==H3 A5==H5",
+        ),
+        (
+            &["A1:B2"],
+            &[h],
+            "A1:B4",
+            Down,
+            "[A1:B2] [A3:B4] A1==H1 A3==H3",
+        ),
+        // Merged and plain columns repeat as one block.
+        (
+            &["A1:A2"],
+            &[h, ("B1", "=H1"), ("B2", "b")],
+            "A1:B4",
+            Down,
+            "[A1:A2] [A3:A4] A1==H1 B1==H1 B2=b A3==H3 B3==H3 B4=b",
+        ),
+        (
+            &["A1:A2", "B2:B3"],
+            &[h, ("B1", "p"), ("B2", "q")],
+            "A1:B6",
+            Down,
+            "[A1:A2] [A4:A5] [B2:B3] [B5:B6] A1==H1 B1=p B2=q A4==H4 B4=p B5=q",
+        ),
+        // A plain source unmerges what it fills.
+        (
+            &["A2:A4"],
+            &[h],
+            "A1:A4",
+            Down,
+            "A1==H1 A2==H2 A3==H3 A4==H4",
+        ),
+        (
+            &["A2:A3", "A4:A5"],
+            &[h],
+            "A1:A5",
+            Down,
+            "A1==H1 A2==H2 A3==H3 A4==H4 A5==H5",
+        ),
+        // One big merge that the source fits into evenly.
+        (
+            &["A1:A2", "A3:A6"],
+            &[h],
+            "A1:A6",
+            Down,
+            "[A1:A2] [A3:A4] [A5:A6] A1==H1 A3==H3 A5==H5",
+        ),
+        // One selected row fills from the row above, clipping a wider merge.
+        (
+            &["A1:B1", "A2:B2"],
+            &[h],
+            "A2:B2",
+            Down,
+            "[A1:B1] [A2:B2] A1==H1 A2==H2",
+        ),
+        (
+            &["A2:B2"],
+            &[h, ("B1", "b")],
+            "A2:B2",
+            Down,
+            "A1==H1 B1=b A2==H2 B2=b",
+        ),
+        (
+            &["A1:C1"],
+            &[h],
+            "A2:B2",
+            Down,
+            "[A1:C1] [A2:B2] A1==H1 A2==H2",
+        ),
+        (&["A1:B1"], &[h], "A2", Down, "[A1:B1] A1==H1 A2==H2"),
+        (&["A1:B1"], &[h], "B2", Down, "[A1:B1] A1==H1 B2==I2"),
+        // One merged cell selected: nothing to fill.
+        (
+            &["A2:A3"],
+            &[h, ("A2", "x")],
+            "A2:A3",
+            Down,
+            "[A2:A3] A1==H1 A2=x",
+        ),
+        (
+            &["A1:B1", "C1:D1"],
+            &[down8],
+            "A1:D1",
+            Right,
+            "[A1:B1] [C1:D1] A1==A8 C1==C8",
+        ),
+        (
+            &["A1:A2"],
+            &[down8],
+            "A1:C2",
+            Right,
+            "[A1:A2] [B1:B2] [C1:C2] A1==A8 B1==B8 C1==C8",
+        ),
+        (
+            &["B1:D1"],
+            &[down8],
+            "A1:D1",
+            Right,
+            "A1==A8 B1==B8 C1==C8 D1==D8",
+        ),
+    ];
+    for (merges, cells, range, direction, expected) in cases {
+        let (mut session, done) = fill_merged(merges, cells, range, *direction);
+        assert_eq!(done, Ok(()), "{merges:?} {range}");
+        assert_eq!(describe(&session), *expected, "{merges:?} {range}");
+        // Undo restores values and merges together, and redo repeats the fill.
+        let (before, _) = fill_merged(merges, cells, "A1:A1", Down);
+        if describe(&before) != *expected {
+            assert!(session.undo());
+            assert_eq!(describe(&session), describe(&before), "undo {merges:?}");
+            assert!(session.redo());
+            assert_eq!(describe(&session), *expected, "redo {merges:?}");
+        }
+    }
+}
+
+#[test]
+fn fill_over_uneven_merged_cells_is_refused_like_excel() {
+    use FillDirection::{Down, Right};
+    let cases: &[(&[&str], &str, FillDirection)] = &[
+        (&["A1:A2", "A3:A5"], "A1:A5", Down),
+        (&["A1:A2"], "A1:A5", Down),
+        (&["A1:A2", "A3:A4"], "A1:A6", Down),
+        (&["A1:A2", "A4:A5"], "A1:A6", Down),
+        (&["A2:A3", "A4:A6"], "A1:A6", Down),
+        (&["A1:B1", "A2:B2"], "A1:C2", Down),
+        (&["A1:B1", "C1:E1", "A2:B2", "C2:E2"], "A1:E2", Down),
+        (&["A3:C3"], "A1:B3", Down),
+        (&["A1:C1"], "A1:B3", Down),
+        (&["A1:A2"], "A3", Down),
+        (&["A2:A3"], "A2", Down),
+        (&["A2:B3"], "A2:B2", Down),
+        (&["A1:B1", "C1:E1"], "A1:E1", Right),
+    ];
+    for (merges, range, direction) in cases {
+        let cells = [("A1", "=H1")];
+        let (session, done) = fill_merged(merges, &cells, range, *direction);
+        let err = done.expect_err(&format!("{merges:?} {range} must be refused"));
+        assert!(
+            err.contains("merged cells need to be the same size"),
+            "{err}"
+        );
+        let (before, _) = fill_merged(merges, &cells, "A1:A1", Down);
+        assert_eq!(describe(&session), describe(&before), "{merges:?} {range}");
+    }
+}

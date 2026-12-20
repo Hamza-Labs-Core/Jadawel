@@ -21,6 +21,9 @@ use crate::model::{
 use crate::parser::parse_bytes;
 use crate::security::SecurityLimits;
 
+/// Shown when merged cells make a fill impossible. Same wording as Excel.
+pub const MERGE_SIZE_MESSAGE: &str = "To do this, all the merged cells need to be the same size.";
+
 /// Maximum undo/redo snapshots retained per session.
 pub const MAX_UNDO_STEPS: usize = 128;
 /// Maximum cumulative memory retained across undo + redo history (16 MiB).
@@ -743,6 +746,11 @@ impl EditSession {
     /// Relative A1 references inside formulas are shifted per destination cell while respecting
     /// `$` absolute markers. All target cells are applied in one batch, recalculated once,
     /// recorded as a single undo step, and rolled back atomically on any error.
+    ///
+    /// Merged cells follow Excel: the source is repeated together with its merges, replacing
+    /// any merges it lands on. The fill is refused, changing nothing, when the source does not
+    /// repeat a whole number of times, when a merge is only partly selected, or when merged
+    /// targets have different sizes or sit beside unmerged ones.
     pub fn fill_range(
         &mut self,
         sheet_idx: usize,
@@ -795,24 +803,36 @@ impl EditSession {
         )?;
 
         let sheet = &self.wb.sheets[sheet_idx];
-        check_fill_merges(sheet, direction, src_axis, t_r_lo, t_r_hi, t_c_lo, t_c_hi)?;
+        let single_line = match direction {
+            FillDirection::Down => r_lo == r_hi,
+            FillDirection::Right => c_lo == c_hi,
+        };
+        let target = MergedRange::clamped(t_r_lo, t_c_lo, t_r_hi, t_c_hi);
+        let Some(merges) = plan_fill_merges(sheet, direction, src_axis, target, single_line)?
+        else {
+            // The selection is one merged source with nothing after it to fill.
+            return Ok(self.recalc.clone());
+        };
         let mut planned: Vec<((u32, u32), Option<Cell>)> = Vec::with_capacity(target_area as usize);
         let mut net_added: isize = 0;
 
         for r in t_r_lo..=t_r_hi {
             for c in t_c_lo..=t_c_hi {
-                // Congruent merges: only write merge anchors, never hidden follower cells.
-                if let Some(dst_m) = merge_at_cell(sheet, r, c) {
-                    if !dst_m.is_anchor(r, c) {
-                        continue;
-                    }
+                if !merges.writes(r, c) {
+                    continue;
                 }
-                let (src_r, src_c, dr, dc) = match direction {
-                    FillDirection::Down => (src_axis, c, i64::from(r) - i64::from(src_axis), 0i64),
-                    FillDirection::Right => (r, src_axis, 0i64, i64::from(c) - i64::from(src_axis)),
-                };
+                let (src_r, src_c, hidden) = merges.source_of(r, c);
+                let (dr, dc) = (
+                    i64::from(r) - i64::from(src_r),
+                    i64::from(c) - i64::from(src_c),
+                );
                 let next_cell = match sheet.get_cell(src_r, src_c) {
                     None => None,
+                    // Cells covered by a merge carry formatting only.
+                    Some(src) if hidden => (src.style_id != 0).then(|| Cell {
+                        style_id: src.style_id,
+                        ..Cell::default()
+                    }),
                     Some(src)
                         if src.formula.is_none()
                             && src.value.is_empty()
@@ -879,15 +899,19 @@ impl EditSession {
             },
             |wb, needs_rollback| {
                 let sheet = &mut wb.sheets[sheet_idx];
-                let backup = needs_rollback.then(|| CellDeltaBackup {
-                    sheet: sheet_idx,
-                    prev_cells: planned
-                        .iter()
-                        .map(|&((r, c), _)| ((r, c), sheet.get_cell(r, c).cloned()))
-                        .collect(),
-                    prev_max_row: sheet.max_row,
-                    prev_max_col: sheet.max_col,
+                let backup = needs_rollback.then(|| {
+                    let cells = CellDeltaBackup {
+                        sheet: sheet_idx,
+                        prev_cells: planned
+                            .iter()
+                            .map(|&((r, c), _)| ((r, c), sheet.get_cell(r, c).cloned()))
+                            .collect(),
+                        prev_max_row: sheet.max_row,
+                        prev_max_col: sheet.max_col,
+                    };
+                    (cells, sheet.merged_cells.clone())
                 });
+                merges.apply(&mut sheet.merged_cells);
                 for ((r, c), next_cell) in planned {
                     match next_cell {
                         Some(cell) => sheet.set_cell(r, c, cell),
@@ -900,8 +924,9 @@ impl EditSession {
                 backup
             },
             |wb, backup| {
-                if let Some(delta) = backup {
+                if let Some((delta, merged_cells)) = backup {
                     delta.restore(wb);
+                    wb.sheets[sheet_idx].merged_cells = merged_cells;
                 }
             },
         )
@@ -1959,6 +1984,16 @@ fn parse_literal_input(raw: &str) -> CellValue {
     CellValue::text(raw)
 }
 
+/// Whether `text` must be shown with a leading `'` while editing, because typing it back
+/// without one would store a formula, number, boolean or error instead of this text.
+pub fn text_needs_quote_prefix(text: &str) -> bool {
+    text.starts_with(['=', '\''])
+        || !matches!(
+            parse_literal_input(text),
+            CellValue::Text(_) | CellValue::RichText(_)
+        )
+}
+
 fn approx_workbook_bytes(wb: &Workbook) -> usize {
     let mut total = 1024usize.saturating_add(wb.title.len());
     for st in &wb.styles {
@@ -2704,14 +2739,6 @@ fn intern_style_in(wb: &mut Workbook, style: CellStyle) -> usize {
     }
 }
 
-fn merge_at_cell(sheet: &Sheet, row: u32, col: u32) -> Option<MergedRange> {
-    sheet
-        .merged_cells
-        .iter()
-        .copied()
-        .find(|m| m.contains(row, col))
-}
-
 fn ranges_intersect(a: MergedRange, b: MergedRange) -> bool {
     a.start_row <= b.end_row
         && a.end_row >= b.start_row
@@ -2719,74 +2746,201 @@ fn ranges_intersect(a: MergedRange, b: MergedRange) -> bool {
         && a.end_col >= b.start_col
 }
 
-/// Validate Excel's merge-size rule for `fill_range`: any merged cell intersecting the source
-/// or target range must be contained within the fill region and have identical dimensions and
-/// alignment between source and every destination cell (otherwise refuse with Excel's error).
-fn check_fill_merges(
+fn merge_size_error() -> JadawelError {
+    JadawelError::MalformedContent(MERGE_SIZE_MESSAGE.to_string())
+}
+
+/// How a fill repeats its source block, including the block's merged cells.
+struct FillMergePlan {
+    /// Rows or columns, along the fill axis, of one repetition.
+    period: u32,
+    direction: FillDirection,
+    /// First source line along the fill axis.
+    src_axis: u32,
+    /// Cells to fill. Starts right after the source block.
+    target: MergedRange,
+    /// Source merges, clipped to the filled span, with each merge's real top-left cell.
+    source: Vec<(MergedRange, (u32, u32))>,
+    /// Source merge index for every source cell inside a merge.
+    covered: BTreeMap<(u32, u32), usize>,
+}
+
+impl FillMergePlan {
+    fn writes(&self, row: u32, col: u32) -> bool {
+        self.target.contains(row, col)
+    }
+
+    /// Source cell for a target, and whether a merge will hide that target.
+    fn source_of(&self, row: u32, col: u32) -> (u32, u32, bool) {
+        let (r, c) = match self.direction {
+            FillDirection::Down => (
+                self.src_axis + (row - self.target.start_row) % self.period,
+                col,
+            ),
+            FillDirection::Right => (
+                row,
+                self.src_axis + (col - self.target.start_col) % self.period,
+            ),
+        };
+        match self.covered.get(&(r, c)).map(|&i| self.source[i]) {
+            Some((clipped, (ar, ac))) if clipped.is_anchor(r, c) => (ar, ac, false),
+            Some(_) => (r, c, true),
+            None => (r, c, false),
+        }
+    }
+
+    /// Replace the merges inside the target with repetitions of the source merges.
+    fn apply(&self, merged_cells: &mut Vec<MergedRange>) {
+        merged_cells.retain(|&m| !ranges_intersect(m, self.target));
+        let (start, end) = match self.direction {
+            FillDirection::Down => (self.target.start_row, self.target.end_row),
+            FillDirection::Right => (self.target.start_col, self.target.end_col),
+        };
+        for line in (start..=end).step_by(self.period as usize) {
+            let shift = line - self.src_axis;
+            merged_cells.extend(
+                self.source
+                    .iter()
+                    .filter(|(m, _)| m.start_row != m.end_row || m.start_col != m.end_col)
+                    .map(|(m, _)| match self.direction {
+                        FillDirection::Down => MergedRange::clamped(
+                            m.start_row + shift,
+                            m.start_col,
+                            m.end_row + shift,
+                            m.end_col,
+                        ),
+                        FillDirection::Right => MergedRange::clamped(
+                            m.start_row,
+                            m.start_col + shift,
+                            m.end_row,
+                            m.end_col + shift,
+                        ),
+                    }),
+            );
+        }
+    }
+}
+
+/// Plan a fill over merged cells, or refuse it with Excel's error. `None` means the source
+/// block takes up the whole selection. `single_line` fills from the line before the selection,
+/// where Excel clips a wider source merge to the selected span.
+fn plan_fill_merges(
     sheet: &Sheet,
     direction: FillDirection,
     src_axis: u32,
-    t_r_lo: u32,
-    t_r_hi: u32,
-    t_c_lo: u32,
-    t_c_hi: u32,
-) -> Result<()> {
-    if sheet.merged_cells.is_empty() {
-        return Ok(());
-    }
-    let full = match direction {
-        FillDirection::Down => MergedRange::clamped(src_axis.min(t_r_lo), t_c_lo, t_r_hi, t_c_hi),
-        FillDirection::Right => MergedRange::clamped(t_r_lo, src_axis.min(t_c_lo), t_r_hi, t_c_hi),
+    target: MergedRange,
+    single_line: bool,
+) -> Result<Option<FillMergePlan>> {
+    let down = matches!(direction, FillDirection::Down);
+    // First and last line of a range along the fill axis.
+    let lines = |m: &MergedRange| {
+        if down {
+            (m.start_row, m.end_row)
+        } else {
+            (m.start_col, m.end_col)
+        }
     };
-    let mut any_hit = false;
-    for &m in &sheet.merged_cells {
-        if !ranges_intersect(m, full) {
-            continue;
+    let region = if down {
+        MergedRange {
+            start_row: src_axis,
+            ..target
         }
-        any_hit = true;
-        if m.start_row < full.start_row
-            || m.end_row > full.end_row
-            || m.start_col < full.start_col
-            || m.end_col > full.end_col
-        {
-            return Err(JadawelError::MalformedContent(
-                "To do this, all the merged cells need to be the same size.".to_string(),
-            ));
+    } else {
+        MergedRange {
+            start_col: src_axis,
+            ..target
+        }
+    };
+    let mut hits: Vec<MergedRange> = sheet
+        .merged_cells
+        .iter()
+        .copied()
+        .filter(|&m| ranges_intersect(m, region))
+        .collect();
+    let inside = |m: &MergedRange, outer: &MergedRange| {
+        outer.contains(m.start_row, m.start_col) && outer.contains(m.end_row, m.end_col)
+    };
+
+    // Grow the source block until no merge crosses its far edge.
+    hits.sort_unstable_by_key(|m| lines(m).0);
+    let mut src_end = src_axis;
+    for m in &hits {
+        let (first, last) = lines(m);
+        if first <= src_end {
+            src_end = src_end.max(last);
         }
     }
-    if !any_hit {
-        return Ok(());
+    if hits.iter().any(|m| {
+        if single_line && lines(m) == (src_axis, src_axis) {
+            return false;
+        }
+        !inside(m, &region)
+    }) || (single_line && src_end != src_axis)
+    {
+        return Err(merge_size_error());
     }
-    for r in t_r_lo..=t_r_hi {
-        for c in t_c_lo..=t_c_hi {
-            let (src_r, src_c) = match direction {
-                FillDirection::Down => (src_axis, c),
-                FillDirection::Right => (r, src_axis),
-            };
-            let sm = merge_at_cell(sheet, src_r, src_c);
-            let dm = merge_at_cell(sheet, r, c);
-            let ok = match (sm, dm) {
-                (None, None) => true,
-                (Some(s), Some(d)) if s != d => {
-                    let s_rows = s.end_row - s.start_row;
-                    let s_cols = s.end_col - s.start_col;
-                    let d_rows = d.end_row - d.start_row;
-                    let d_cols = d.end_col - d.start_col;
-                    s_rows == d_rows
-                        && s_cols == d_cols
-                        && (r - d.start_row) == (src_r - s.start_row)
-                        && (c - d.start_col) == (src_c - s.start_col)
-                }
-                _ => false,
-            };
-            if !ok {
-                return Err(JadawelError::MalformedContent(
-                    "To do this, all the merged cells need to be the same size.".to_string(),
-                ));
+
+    let period = src_end - src_axis + 1;
+    let (_, target_end) = lines(&target);
+    if src_end == target_end {
+        return Ok(None);
+    }
+    let target = if down {
+        MergedRange {
+            start_row: src_end + 1,
+            ..target
+        }
+    } else {
+        MergedRange {
+            start_col: src_end + 1,
+            ..target
+        }
+    };
+    if !(target_end - src_end).is_multiple_of(period) {
+        return Err(merge_size_error());
+    }
+
+    // Merges already in the target must be one size and leave no gaps.
+    let size = |m: &MergedRange| (m.end_row - m.start_row + 1, m.end_col - m.start_col + 1);
+    let area = |(rows, cols): (u32, u32)| u64::from(rows) * u64::from(cols);
+    let mut in_target = hits.iter().filter(|m| lines(m).0 > src_end);
+    if let Some(first) = in_target.next() {
+        let mut filled = area(size(first));
+        for m in in_target {
+            if size(m) != size(first) {
+                return Err(merge_size_error());
+            }
+            filled += area(size(m));
+        }
+        if filled != area(size(&target)) {
+            return Err(merge_size_error());
+        }
+    }
+
+    let mut source = Vec::new();
+    let mut covered = BTreeMap::new();
+    for m in hits.iter().filter(|m| lines(m).0 <= src_end) {
+        let clipped = MergedRange {
+            start_row: m.start_row.max(region.start_row),
+            start_col: m.start_col.max(region.start_col),
+            end_row: m.end_row.min(region.end_row),
+            end_col: m.end_col.min(region.end_col),
+        };
+        for r in clipped.start_row..=clipped.end_row {
+            for c in clipped.start_col..=clipped.end_col {
+                covered.insert((r, c), source.len());
             }
         }
+        source.push((clipped, (m.start_row, m.start_col)));
     }
-    Ok(())
+    Ok(Some(FillMergePlan {
+        period,
+        direction,
+        src_axis,
+        target,
+        source,
+        covered,
+    }))
 }
 
 #[derive(Clone, Copy)]
