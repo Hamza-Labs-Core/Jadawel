@@ -13,7 +13,7 @@ pub mod error;
 pub mod formula;
 pub mod hijri;
 pub mod layout;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "logging", not(target_arch = "wasm32")))]
 pub mod logging;
 pub mod model;
 pub mod numfmt;

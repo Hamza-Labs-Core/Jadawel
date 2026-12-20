@@ -17,7 +17,7 @@ repository = "https://github.com/Hamza-Labs-Core/Jadawel"
 publish = false
 
 [workspace.dependencies]
-jadawel-core = { path = "crates/jadawel-core" }
+jadawel-core = { path = "crates/jadawel-core", default-features = false }
 jadawel-render = { path = "crates/jadawel-render" }
 jadawel-slint = { path = "crates/jadawel-slint" }
 

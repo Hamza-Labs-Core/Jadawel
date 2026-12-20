@@ -39,6 +39,16 @@ jobs:
             exit 1
           fi
 
+      - name: An embedding app can leave the log file out
+        shell: bash
+        run: |
+          cargo tree --locked -p jadawel-core -p jadawel-render --no-default-features -e normal --prefix none > "$RUNNER_TEMP/embed-tree"
+          grep '^jadawel-core ' "$RUNNER_TEMP/embed-tree"
+          if grep -E '^(tracing-appender|tracing-subscriber) ' "$RUNNER_TEMP/embed-tree"; then
+            exit 1
+          fi
+          cargo tree --locked -p jadawel-core -e normal --prefix none | grep '^tracing-appender '
+
       - name: Run native tests with runtime fonts from the locked Nosos checkout
         shell: bash
         run: |
