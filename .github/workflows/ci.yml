@@ -48,6 +48,7 @@ jobs:
             exit 1
           fi
           cargo tree --locked -p jadawel-core -e normal --prefix none | grep '^tracing-appender '
+          cargo tree --locked -p jadawel-core -e normal --prefix none | grep '^tracing-subscriber '
 
       - name: Run native tests with runtime fonts from the locked Nosos checkout
         shell: bash

@@ -179,8 +179,9 @@ pub fn recalculate_workbook_at(
                     Ok(expr) => {
                         parsed.insert((s_idx, r, c), expr);
                     }
-                    Err(e) => {
-                        warn!(sheet = s_idx, row = r, col = c, error = %e, "formula parse error");
+                    Err(_) => {
+                        // The error text can quote the formula, so only its position is logged.
+                        warn!(sheet = s_idx, row = r, col = c, "formula parse error");
                         parse_errors.push(((s_idx, r, c), CellError::Value));
                     }
                 }

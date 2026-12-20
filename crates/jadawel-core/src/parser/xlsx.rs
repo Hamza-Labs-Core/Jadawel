@@ -142,7 +142,7 @@ pub fn parse_xlsx_from_zip(
                 let rid = attr_any_ns(node, "id").unwrap_or("");
                 let target = if let Some(rel) = wb_rels.get(rid) {
                     if rel.external {
-                        warn!(sheet = %name, "skipping external worksheet target");
+                        warn!(sheet_name_len = name.chars().count(), "skipping external worksheet target");
                         continue;
                     }
                     resolve_ooxml_target("xl", &rel.target)?
