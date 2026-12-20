@@ -1,3 +1,8 @@
+// A GUI program on Windows: starting it from the Start menu opens no console
+// window. `console` keeps the command line and the errors working.
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+mod console;
+
 use std::path::PathBuf;
 
 use slint::ComponentHandle;
@@ -12,6 +17,9 @@ use jadawel_core::write::{
 use jadawel_core::{parse_file, SecurityLimits};
 use jadawel_render::{RenderTheme, Renderer};
 use jadawel_slint::{bind_editor, demo_workbook, JadawelController, JadawelEditor, JadawelWindow};
+
+/// The name of the app, for the title of a message box.
+const APP: &str = "Jadawel · جداول";
 
 fn run_cli_new(args: &[String]) -> Result<(), String> {
     let mut rtl = false;
@@ -189,6 +197,7 @@ fn run_editor(args: &[String]) -> Result<(), String> {
 }
 
 fn main() {
+    console::attach();
     let log_dir = std::env::temp_dir().join("jadawel-logs");
     let _log_guard = init_file_logging(&log_dir, "jadawel.log").ok();
 
@@ -196,7 +205,8 @@ fn main() {
     if let Some(cmd) = args.first().map(String::as_str) {
         if matches!(cmd, "edit" | "--edit") {
             if let Err(e) = run_editor(&args[1..]) {
-                eprintln!("{e}");
+                error!(error = %e, "failed to open the editor");
+                console::fail(APP, &e);
                 std::process::exit(1);
             }
             return;
@@ -268,7 +278,13 @@ fn main() {
                 Ok(wb) => wb,
                 Err(e) => {
                     error!(error = %e, "failed to open spreadsheet");
-                    eprintln!("Error opening {}: {e}", path.display());
+                    let message = format!("Error opening {}: {e}", path.display());
+                    if render_out.is_some() {
+                        // A command of the terminal: no window, no message box.
+                        eprintln!("{message}");
+                    } else {
+                        console::fail(APP, &message);
+                    }
                     std::process::exit(1);
                 }
             }
@@ -314,10 +330,18 @@ fn main() {
             st.dark_theme = true;
         }
     }
-    let window = JadawelWindow::new().expect("failed to initialize Slint window");
+    let window = match JadawelWindow::new() {
+        Ok(window) => window,
+        Err(e) => {
+            error!(error = %e, "failed to initialize Slint window");
+            console::fail(APP, &format!("Failed to open the window: {e}"));
+            std::process::exit(1);
+        }
+    };
     controller.bind_window(&window);
     if let Err(e) = window.run() {
         error!(error = %e, "window event loop exited with error");
+        console::fail(APP, &format!("The window closed with an error: {e}"));
         std::process::exit(1);
     }
 }
