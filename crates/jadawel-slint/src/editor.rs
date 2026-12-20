@@ -262,6 +262,7 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
         MalformedArchive(_) | MalformedXml { .. } => "تعذّرت معالجة بنية ملف المصنف.",
         FormulaParse(_) => "تعذّر تحليل الصيغة.",
         FormulaEval(_) => "تعذّر حساب نتيجة الصيغة.",
+        InvalidClock(_) => "ساعة الحساب غير صالحة.",
     }
     .into()
 }

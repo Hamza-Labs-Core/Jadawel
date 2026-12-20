@@ -5,8 +5,9 @@ pub mod parser;
 
 pub use ast::{CellCoord, DependencyGraph, Expr};
 pub use eval::{
-    evaluate_formula_str, evaluate_formula_str_at, recalculate_workbook, recalculate_workbook_at,
-    EvalLimits, RecalcReport,
+    evaluate_formula_str, evaluate_formula_str_at, evaluate_formula_str_with_clock,
+    recalculate_workbook, recalculate_workbook_at, recalculate_workbook_with_clock,
+    recalculate_workbook_with_date_and_clock, EvalLimits, RecalcReport,
 };
 pub use parser::parse_formula;
 
