@@ -11,7 +11,7 @@ use crate::security::{SafeZip, SecurityLimits};
 
 /// Parses a spreadsheet from raw bytes with automatic format detection
 /// (`.xlsx`, `.ods`, `.csv`, `.tsv`).
-#[tracing::instrument(skip(bytes, limits), fields(bytes_len = bytes.len(), filename = ?filename_hint))]
+#[tracing::instrument(skip(bytes, limits), fields(bytes_len = bytes.len()))]
 pub fn parse_bytes(
     bytes: &[u8],
     filename_hint: Option<&str>,
@@ -36,11 +36,11 @@ pub fn parse_bytes(
     {
         let mut zip = SafeZip::open(bytes, limits.clone())?;
         if zip.contains("xl/workbook.xml") {
-            info!(title = %title, "detected XLSX workbook");
+            info!(title_len = title.chars().count(), "detected XLSX workbook");
             return xlsx::parse_xlsx_from_zip(&mut zip, &title, limits);
         }
         if zip.contains("content.xml") {
-            info!(title = %title, "detected ODS workbook");
+            info!(title_len = title.chars().count(), "detected ODS workbook");
             return ods::parse_ods_from_zip(&mut zip, &title, limits);
         }
         return Err(JadawelError::MalformedArchive(
@@ -66,13 +66,19 @@ pub fn parse_bytes(
             ));
         }
         Some("tsv" | "tab") => {
-            debug!(title = %title, "parsing as TSV based on extension");
+            debug!(
+                title_len = title.chars().count(),
+                "parsing as TSV based on extension"
+            );
             return csv::parse_delimited(bytes, &title, Some(b'\t'), SourceFormat::Tsv, limits);
         }
         _ => {}
     }
 
-    debug!(title = %title, "parsing as CSV/TSV with auto-detected delimiter");
+    debug!(
+        title_len = title.chars().count(),
+        "parsing as CSV/TSV with auto-detected delimiter"
+    );
     csv::parse_delimited(bytes, &title, None, SourceFormat::Csv, limits)
 }
 

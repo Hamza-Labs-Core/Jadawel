@@ -8,6 +8,13 @@ repository.workspace = true
 publish.workspace = true
 description = "Spreadsheet parsing, workbook model, formula engine, Hijri dates, and virtualized grid layout for Jadawel."
 
+[features]
+default = ["logging"]
+# Writes a rotating log file (`logging::init_file_logging`). An app that embeds
+# the engine and keeps its own log turns this off, and the two log crates are
+# then not built at all.
+logging = ["dep:tracing-appender", "dep:tracing-subscriber"]
+
 [dependencies]
 chrono.workspace = true
 chardetng.workspace = true
@@ -19,5 +26,5 @@ zip.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 chrono = { workspace = true, features = ["clock"] }
-tracing-appender.workspace = true
-tracing-subscriber.workspace = true
+tracing-appender = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, optional = true }

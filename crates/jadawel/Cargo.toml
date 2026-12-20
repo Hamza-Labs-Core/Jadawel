@@ -9,7 +9,7 @@ publish.workspace = true
 description = "Standalone desktop spreadsheet viewer binary for Jadawel."
 
 [dependencies]
-jadawel-core.workspace = true
+jadawel-core = { workspace = true, features = ["logging"] }
 jadawel-render.workspace = true
 jadawel-slint = { workspace = true, features = ["winit"] }
 maktab-kit = { workspace = true, features = ["console"] }
