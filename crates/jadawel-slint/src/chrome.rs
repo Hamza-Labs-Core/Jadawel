@@ -9,7 +9,7 @@ use maktab_kit::{commands, snap, suite, window, App};
 use slint::platform::{Key, WindowEvent};
 use slint::{ComponentHandle, SharedString, Timer};
 
-use crate::{JadawelEditor, PaletteItem};
+use crate::{JadawelEditor, JadawelWindow, PaletteItem, UpdatePhase};
 
 /// This app in the suite switcher.
 pub const APP: App = App::Jadawel;
@@ -34,6 +34,12 @@ pub fn bind_chrome(win: &JadawelEditor) {
     win.on_focus_title_bar(move || {
         if let Some(w) = weak.upgrade() {
             focus_title_bar(&w);
+        }
+    });
+    let weak = win.as_weak();
+    win.on_focus_update_banner(move || {
+        if let Some(w) = weak.upgrade() {
+            focus_update_banner(&w);
         }
     });
     snap::install(
@@ -77,4 +83,23 @@ pub fn focus_title_bar(ui: &JadawelEditor) {
                 .dispatch_event(WindowEvent::KeyReleased { text: tab });
         }
     });
+}
+
+/// Put the keyboard focus directly on the update banner's actionable control
+/// without stealing spreadsheet Tab navigation or depending on modifier release.
+pub fn focus_update_banner(ui: &JadawelEditor) {
+    if ui.get_update_phase() == UpdatePhase::Idle {
+        return;
+    }
+    ui.invoke_enter_update_banner();
+}
+
+/// Put the keyboard focus directly on the viewer window's update banner without
+/// stealing spreadsheet Tab navigation or depending on modifier release.
+pub fn focus_update_banner_window(ui: &JadawelWindow) {
+    if ui.get_update_phase() == UpdatePhase::Idle {
+        return;
+    }
+    ui.invoke_cancel_focus_recovery();
+    ui.invoke_enter_update_banner();
 }

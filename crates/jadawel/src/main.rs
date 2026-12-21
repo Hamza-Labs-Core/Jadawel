@@ -274,10 +274,10 @@ fn main() {
         i += 1;
     }
 
-    let workbook = match input_path {
+    let workbook = match &input_path {
         Some(path) => {
             info!(path = %path.display(), "opening spreadsheet file");
-            match parse_file(&path, &SecurityLimits::default()) {
+            match parse_file(path, &SecurityLimits::default()) {
                 Ok(wb) => wb,
                 Err(e) => {
                     error!(error = %e, "failed to open spreadsheet");
@@ -341,6 +341,9 @@ fn main() {
             std::process::exit(1);
         }
     };
+    if let Some(path) = &input_path {
+        window.set_workbook_path(path.to_string_lossy().as_ref().into());
+    }
     controller.bind_window(&window);
     // The window outlives the terminal the app was started from.
     console::detach();
