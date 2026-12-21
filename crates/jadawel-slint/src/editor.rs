@@ -471,12 +471,16 @@ impl Editor {
         if !export {
             self.session.mark_saved();
             w.set_on_disk(true);
-            w.set_workbook_path(
-                crate::update::resolve_path_for_containment(path)
-                    .to_string_lossy()
-                    .as_ref()
-                    .into(),
-            );
+            let saved_path = std::fs::canonicalize(path).unwrap_or_else(|_| {
+                if path.is_relative() {
+                    std::env::current_dir()
+                        .map(|cwd| cwd.join(path))
+                        .unwrap_or_else(|_| path.to_path_buf())
+                } else {
+                    path.to_path_buf()
+                }
+            });
+            w.set_workbook_path(saved_path.to_string_lossy().as_ref().into());
             w.set_workbook_title(
                 path.file_name()
                     .unwrap_or_default()

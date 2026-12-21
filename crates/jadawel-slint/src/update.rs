@@ -12,15 +12,15 @@
 
 use crate::{JadawelEditor, JadawelWindow, UpdatePhase};
 use maktab_kit::update::{
-    awake, clock, decode_hex, random_sample, recover_interrupted_install, verifying_key_from_bytes,
-    AuthenticodePolicy, Gate, Lang, Recheck, StagedUpdate, StatusState, TransferCause,
-    TransferError, UpdateConfig, UpdateError, Updater, INSTALL_MARKER, RECHECK_JITTER,
-    RECHECK_TICK,
+    awake, clock, decode_hex, path_is_inside_dir, random_sample, recover_interrupted_install,
+    scan_install_dir_safety, verifying_key_from_bytes, AuthenticodePolicy, Gate, InstallDirSafety,
+    Lang, Recheck, StagedUpdate, StatusState, TransferCause, TransferError, UpdateConfig,
+    UpdateError, Updater, INSTALL_MARKER, RECHECK_JITTER, RECHECK_TICK,
 };
 use slint::ComponentHandle;
 use std::{
     cell::RefCell,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -175,19 +175,19 @@ impl UpdateBackend for ProductionUpdateBackend {
         let installed = current_exe_is_installed(&config.install_dir);
         let protected_dirs = protected_install_dirs(&config.install_dir, installed);
         match scan_protected_install_dirs(&protected_dirs) {
-            InstallDirScan::Clean => {}
-            InstallDirScan::ContainsWorkbooks(paths) => {
+            InstallDirSafety::Clean => {}
+            InstallDirSafety::ContainsUserFiles(paths) => {
                 tracing::warn!(
                     count = paths.len(),
                     first = ?paths.first(),
-                    "aborting update handoff before replacement: spreadsheet files found inside managed installation directory"
+                    "aborting update handoff before replacement: user files found inside managed installation directory"
                 );
                 return Err(install_dir_blocked_error(format!(
-                    "{} workbook(s) found inside managed installation directory",
+                    "{} user file(s) found inside managed installation directory",
                     paths.len()
                 )));
             }
-            InstallDirScan::Incomplete(reason) => {
+            InstallDirSafety::Incomplete(reason) => {
                 tracing::warn!(
                     %reason,
                     "aborting update handoff before replacement: fail-closed installation directory scan incomplete"
@@ -240,12 +240,9 @@ pub fn build_update_config(
 }
 
 const INSTALL_DIR_BLOCKED_ERR_PREFIX: &str = "install_dir_blocked:";
-const INSTALL_DIR_SCAN_MAX_DEPTH: usize = 32;
-const INSTALL_DIR_SCAN_MAX_ENTRIES: usize = 10_000;
-const MAX_SYMLINK_DEPTH: usize = 40;
 
 /// Constructs the structured `UpdateError` returned when pre-replacement
-/// verification detects user workbooks (or an incomplete scan) in a managed
+/// verification detects user files (or an incomplete scan) in a managed
 /// installation directory.
 pub fn install_dir_blocked_error(detail: impl Into<String>) -> UpdateError {
     UpdateError::UnsafePath(format!(
@@ -256,7 +253,7 @@ pub fn install_dir_blocked_error(detail: impl Into<String>) -> UpdateError {
 
 /// Returns whether `error` signals that handoff aborted at the replacement
 /// boundary because a managed installation directory could not be certified
-/// free of user workbooks.
+/// free of user files.
 pub fn is_install_dir_blocked_error(error: &UpdateError) -> bool {
     matches!(
         error,
@@ -264,346 +261,37 @@ pub fn is_install_dir_blocked_error(error: &UpdateError) -> bool {
     )
 }
 
-/// Outcome of scanning managed installation directories for user spreadsheet
-/// files prior to destructive update replacement.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum InstallDirScan {
-    /// Every scanned directory was traversed completely with no user workbooks found.
-    Clean,
-    /// One or more user spreadsheet files exist inside a managed installation directory.
-    ContainsWorkbooks(Vec<PathBuf>),
-    /// The scan could not prove the directory is clean (I/O error, depth cap, or
-    /// entry cap) and must fail closed.
-    Incomplete(String),
+/// Recursively scans `dir` fail-closed via
+/// [`maktab_kit::update::scan_install_dir_safety`], rejecting user documents,
+/// root and nested symlinks/junctions, I/O errors, and depth/entry overflows.
+pub fn scan_install_dir_for_workbooks(dir: &Path) -> InstallDirSafety {
+    scan_install_dir_safety(dir)
 }
 
-impl InstallDirScan {
-    /// Returns `true` only when the scan completed cleanly with zero workbooks found.
-    pub fn is_clean(&self) -> bool {
-        matches!(self, Self::Clean)
-    }
-}
-
-fn is_workbook_file_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "xlsx" | "xls" | "xlsm" | "xlsb" | "csv" | "tsv" | "ods"
-            )
-        })
-}
-
-/// Recursively scans `dir` for user spreadsheet files (`.xlsx`, `.xls`, `.xlsm`,
-/// `.xlsb`, `.csv`, `.tsv`, `.ods`, case-insensitive), failing closed with
-/// [`InstallDirScan::Incomplete`] on any filesystem error, depth cap, or entry cap.
-pub fn scan_install_dir_for_workbooks(dir: &Path) -> InstallDirScan {
-    scan_install_dir_for_workbooks_with_limits(
-        dir,
-        INSTALL_DIR_SCAN_MAX_DEPTH,
-        INSTALL_DIR_SCAN_MAX_ENTRIES,
-    )
-}
-
-/// Like [`scan_install_dir_for_workbooks`] with explicit depth and entry caps.
-pub fn scan_install_dir_for_workbooks_with_limits(
-    dir: &Path,
-    max_depth: usize,
-    max_entries: usize,
-) -> InstallDirScan {
-    let root_meta = match std::fs::symlink_metadata(dir) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return InstallDirScan::Clean,
-        Err(err) => {
-            return InstallDirScan::Incomplete(format!(
-                "cannot inspect installation directory {}: {err}",
-                dir.display()
-            ));
-        }
-    };
-
-    if root_meta.file_type().is_symlink() {
-        match std::fs::metadata(dir) {
-            Ok(target_meta) if target_meta.is_dir() => {}
-            Ok(_) => {
-                return InstallDirScan::Incomplete(format!(
-                    "installation path {} is not a directory",
-                    dir.display()
-                ));
-            }
-            Err(err) => {
-                return InstallDirScan::Incomplete(format!(
-                    "cannot resolve installation directory symlink {}: {err}",
-                    dir.display()
-                ));
-            }
-        }
-    } else if !root_meta.is_dir() {
-        if is_workbook_file_path(dir) {
-            return InstallDirScan::ContainsWorkbooks(vec![dir.to_path_buf()]);
-        }
-        return InstallDirScan::Incomplete(format!(
-            "installation path {} is not a directory",
-            dir.display()
-        ));
-    }
-
-    let mut stack = vec![(dir.to_path_buf(), 0usize)];
-    let mut entries_seen = 0usize;
-    let mut found = Vec::new();
-
-    while let Some((current, depth)) = stack.pop() {
-        let entries = match std::fs::read_dir(&current) {
-            Ok(rd) => rd,
-            Err(err) => {
-                return InstallDirScan::Incomplete(format!(
-                    "failed to read directory {}: {err}",
-                    current.display()
-                ));
-            }
-        };
-
-        for entry_res in entries {
-            let entry = match entry_res {
-                Ok(entry) => entry,
-                Err(err) => {
-                    return InstallDirScan::Incomplete(format!(
-                        "failed to read entry in {}: {err}",
-                        current.display()
-                    ));
-                }
-            };
-            entries_seen += 1;
-            if entries_seen > max_entries {
-                return InstallDirScan::Incomplete(format!(
-                    "installation directory scan exceeded {max_entries} entries at {}",
-                    current.display()
-                ));
-            }
-
-            let path = entry.path();
-            let file_type = match entry.file_type() {
-                Ok(ft) => ft,
-                Err(err) => {
-                    return InstallDirScan::Incomplete(format!(
-                        "failed to read file type for {}: {err}",
-                        path.display()
-                    ));
-                }
-            };
-
-            if file_type.is_symlink() {
-                if is_workbook_file_path(&path) {
-                    found.push(path);
-                }
-            } else if file_type.is_dir() {
-                let next_depth = depth + 1;
-                if next_depth > max_depth {
-                    return InstallDirScan::Incomplete(format!(
-                        "installation directory scan exceeded max depth {max_depth} at {}",
-                        path.display()
-                    ));
-                }
-                stack.push((path, next_depth));
-            } else if is_workbook_file_path(&path) {
-                found.push(path);
-            }
-        }
-    }
-
-    if found.is_empty() {
-        InstallDirScan::Clean
-    } else {
-        found.sort();
-        InstallDirScan::ContainsWorkbooks(found)
-    }
-}
-
-/// Scans every directory in `install_dirs` fail-closed.
-pub fn scan_protected_install_dirs(install_dirs: &[PathBuf]) -> InstallDirScan {
-    scan_protected_install_dirs_with_limits(
-        install_dirs,
-        INSTALL_DIR_SCAN_MAX_DEPTH,
-        INSTALL_DIR_SCAN_MAX_ENTRIES,
-    )
-}
-
-/// Scans every directory in `install_dirs` fail-closed with explicit limits.
-pub fn scan_protected_install_dirs_with_limits(
-    install_dirs: &[PathBuf],
-    max_depth: usize,
-    max_entries: usize,
-) -> InstallDirScan {
+/// Scans every directory in `install_dirs` fail-closed via
+/// [`maktab_kit::update::scan_install_dir_safety`].
+pub fn scan_protected_install_dirs(install_dirs: &[PathBuf]) -> InstallDirSafety {
     let mut found = Vec::new();
     for dir in install_dirs {
-        match scan_install_dir_for_workbooks_with_limits(dir, max_depth, max_entries) {
-            InstallDirScan::Clean => {}
-            InstallDirScan::ContainsWorkbooks(mut paths) => found.append(&mut paths),
-            InstallDirScan::Incomplete(reason) => return InstallDirScan::Incomplete(reason),
+        match scan_install_dir_safety(dir) {
+            InstallDirSafety::Clean => {}
+            InstallDirSafety::ContainsUserFiles(mut paths) => found.append(&mut paths),
+            InstallDirSafety::Incomplete(reason) => return InstallDirSafety::Incomplete(reason),
         }
     }
     if found.is_empty() {
-        InstallDirScan::Clean
+        InstallDirSafety::Clean
     } else {
         found.sort();
         found.dedup();
-        InstallDirScan::ContainsWorkbooks(found)
+        InstallDirSafety::ContainsUserFiles(found)
     }
 }
 
-#[cfg(windows)]
-fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
-    let s = path.to_string_lossy();
-    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{rest}"))
-    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
-        PathBuf::from(rest)
-    } else {
-        path
-    }
-}
-
-#[cfg(not(windows))]
-fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
-    path
-}
-
-fn absolutize_path(path: &Path) -> PathBuf {
-    if path.is_relative() {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(path))
-            .unwrap_or_else(|_| path.to_path_buf())
-    } else {
-        path.to_path_buf()
-    }
-}
-
-fn resolve_components_following_symlinks(path: &Path, depth: usize) -> PathBuf {
-    let abs = absolutize_path(path);
-    let mut resolved = PathBuf::new();
-    let mut existing_prefix = true;
-
-    for comp in abs.components() {
-        match comp {
-            Component::Prefix(prefix) => {
-                resolved.push(prefix.as_os_str());
-            }
-            Component::RootDir => {
-                resolved.push(comp.as_os_str());
-            }
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if existing_prefix {
-                    let candidate = resolved.join("..");
-                    if let Ok(canon) = std::fs::canonicalize(&candidate) {
-                        resolved = strip_verbatim_prefix(canon);
-                        continue;
-                    }
-                }
-                if matches!(
-                    resolved.components().next_back(),
-                    Some(Component::Normal(_))
-                ) {
-                    resolved.pop();
-                    existing_prefix = resolved.exists();
-                } else if !resolved.has_root() {
-                    resolved.push(comp.as_os_str());
-                }
-            }
-            Component::Normal(part) => {
-                resolved.push(part);
-                if existing_prefix {
-                    if let Ok(canon) = std::fs::canonicalize(&resolved) {
-                        resolved = strip_verbatim_prefix(canon);
-                    } else if depth < MAX_SYMLINK_DEPTH {
-                        // Also follow dangling symlinks / reparse points whose target
-                        // does not yet exist on disk.
-                        if let Ok(target) = std::fs::read_link(&resolved) {
-                            let joined = if target.is_absolute() {
-                                target
-                            } else {
-                                resolved.parent().map(|p| p.join(&target)).unwrap_or(target)
-                            };
-                            resolved = resolve_components_following_symlinks(&joined, depth + 1);
-                            existing_prefix = resolved.exists();
-                        } else {
-                            existing_prefix = false;
-                        }
-                    } else {
-                        existing_prefix = false;
-                    }
-                }
-            }
-        }
-    }
-
-    strip_verbatim_prefix(resolved)
-}
-
-/// Resolves `path` component-by-component into an absolute path without
-/// lexically collapsing `..` before symlinks are resolved, canonicalizing every
-/// existing prefix (and following dangling symlinks) before appending
-/// nonexistent tail components.
-pub fn resolve_path_for_containment(path: &Path) -> PathBuf {
-    resolve_components_following_symlinks(path, 0)
-}
-
-fn resolved_path_starts_with_dir(path: &Path, dir: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        let path_s = path
-            .to_string_lossy()
-            .replace('/', "\\")
-            .to_ascii_lowercase();
-        let dir_s = dir
-            .to_string_lossy()
-            .replace('/', "\\")
-            .to_ascii_lowercase();
-        let dir_trimmed = dir_s.trim_end_matches('\\');
-        if dir_trimmed.is_empty() {
-            return false;
-        }
-        if path_s == dir_trimmed {
-            return true;
-        }
-        path_s
-            .strip_prefix(dir_trimmed)
-            .is_some_and(|rest| rest.starts_with('\\'))
-    }
-    #[cfg(not(windows))]
-    {
-        path.starts_with(dir)
-    }
-}
-
-/// Returns whether `path` resides inside `dir` (case-insensitive on Windows,
-/// symlink-aware without lexical `..` stripping before symlink resolution).
-///
-/// Checks BOTH:
-/// 1. The actual canonicalized parent directory (plus leaf filename without
-///    following a leaf symlink), catching symlinks inside `dir` pointing out;
-/// 2. The canonicalized target path itself (including dangling symlinks),
-///    catching symlinks outside `dir` pointing inside.
+/// Returns whether `path` resides inside `dir`, delegating directly to
+/// [`maktab_kit::update::path_is_inside_dir`].
 pub fn is_path_inside_dir(path: &Path, dir: &Path) -> bool {
-    let dir_resolved = resolve_path_for_containment(dir);
-    let abs = absolutize_path(path);
-
-    // (a) Check canonicalized parent directory + final normal component without
-    // following a symlink on the final component itself.
-    if let (Some(Component::Normal(name)), Some(parent)) =
-        (abs.components().next_back(), abs.parent())
-    {
-        let parent_resolved = resolve_path_for_containment(parent);
-        let via_parent = parent_resolved.join(name);
-        if resolved_path_starts_with_dir(&via_parent, &dir_resolved) {
-            return true;
-        }
-    }
-
-    // (b) Check the fully resolved target path itself (following leaf symlinks).
-    let target_resolved = resolve_path_for_containment(&abs);
-    resolved_path_starts_with_dir(&target_resolved, &dir_resolved)
+    path_is_inside_dir(path, dir)
 }
 
 /// Returns whether `exe` resides inside `install_dir` (case-insensitive on Windows).
@@ -1482,15 +1170,15 @@ impl<W: UpdateHost> UpdateRuntime<W> {
                 .is_some_and(|p| is_path_in_protected_install_dirs(p, &protected_dirs));
             let install_dir_scan = scan_protected_install_dirs(&protected_dirs);
             match &install_dir_scan {
-                InstallDirScan::Clean => {}
-                InstallDirScan::ContainsWorkbooks(paths) => {
+                InstallDirSafety::Clean => {}
+                InstallDirSafety::ContainsUserFiles(paths) => {
                     tracing::warn!(
                         count = paths.len(),
                         first = ?paths.first(),
-                        "update install handoff blocked: spreadsheet files exist inside managed installation directory"
+                        "update install handoff blocked: user files exist inside managed installation directory"
                     );
                 }
-                InstallDirScan::Incomplete(reason) => {
+                InstallDirSafety::Incomplete(reason) => {
                     tracing::warn!(
                         %reason,
                         "update install handoff blocked: fail-closed installation directory scan incomplete"
@@ -1498,7 +1186,7 @@ impl<W: UpdateHost> UpdateRuntime<W> {
                 }
             }
             let workbook_in_install_dir =
-                workbook_path_in_install_dir || !install_dir_scan.is_clean();
+                workbook_path_in_install_dir || install_dir_scan != InstallDirSafety::Clean;
             state.model.set_lang(lang);
             let decision =
                 state
@@ -1587,7 +1275,8 @@ impl<W: UpdateHost> UpdateRuntime<W> {
                             .workbook_path()
                             .as_deref()
                             .is_some_and(|p| is_path_in_protected_install_dirs(p, &protected_dirs))
-                            || !scan_protected_install_dirs(&protected_dirs).is_clean();
+                            || scan_protected_install_dirs(&protected_dirs)
+                                != InstallDirSafety::Clean;
                         if workbook_in_install_dir {
                             tracing::warn!(
                                 version = %staged.version,
@@ -2286,6 +1975,54 @@ mod tests {
         assert_eq!(model2.in_flight(), Some(CheckKind::Background));
     }
 
+    fn make_dir_link(link: &Path, target: &Path) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link)
+        }
+        #[cfg(windows)]
+        {
+            let output = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &link.to_string_lossy(),
+                    &target.to_string_lossy(),
+                ])
+                .output()?;
+            if output.status.success() {
+                Ok(())
+            } else {
+                Err(std::io::Error::other(
+                    String::from_utf8_lossy(&output.stderr).into_owned(),
+                ))
+            }
+        }
+    }
+
+    fn remove_dir_link(link: &Path) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(link)
+        }
+        #[cfg(windows)]
+        {
+            std::fs::remove_dir(link)
+        }
+    }
+
+    fn make_file_symlink(link: &Path, target: &Path) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link)
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, link)
+        }
+    }
+
     #[test]
     fn install_dir_scan_detects_nested_workbooks_and_fails_closed() {
         let base = std::env::temp_dir().join(format!("jadawel-scan-test-{}", std::process::id()));
@@ -2293,17 +2030,17 @@ mod tests {
         let missing = base.join("does-not-exist");
         assert_eq!(
             scan_install_dir_for_workbooks(&missing),
-            InstallDirScan::Clean
+            InstallDirSafety::Clean
         );
 
         let install = base.join("Install");
         std::fs::create_dir_all(&install).unwrap();
         std::fs::write(install.join("jadawel.exe"), b"bin").unwrap();
         std::fs::write(install.join(".maktab-install"), b"marker").unwrap();
-        std::fs::write(install.join("README.txt"), b"docs").unwrap();
+        std::fs::write(install.join("helper.dll"), b"dll").unwrap();
         assert_eq!(
             scan_install_dir_for_workbooks(&install),
-            InstallDirScan::Clean
+            InstallDirSafety::Clean
         );
 
         // Nested spreadsheet files across all supported extensions (case-insensitive).
@@ -2315,42 +2052,39 @@ mod tests {
             let p = nested.join(name);
             std::fs::write(&p, b"sheet").unwrap();
             match scan_install_dir_for_workbooks(&install) {
-                InstallDirScan::ContainsWorkbooks(paths) => {
+                InstallDirSafety::ContainsUserFiles(paths) => {
                     assert!(
                         paths.iter().any(|found| found == &p),
                         "expected {p:?} in {paths:?}"
                     );
                 }
-                other => panic!("expected ContainsWorkbooks for {name}, got {other:?}"),
+                other => panic!("expected ContainsUserFiles for {name}, got {other:?}"),
             }
             std::fs::remove_file(&p).unwrap();
         }
         assert_eq!(
             scan_install_dir_for_workbooks(&install),
-            InstallDirScan::Clean
+            InstallDirSafety::Clean
         );
 
-        // Depth cap MUST fail closed with Incomplete (never Clean!).
-        let too_deep = install.join("d1").join("d2").join("d3");
+        // Depth cap (MAX_INSTALL_SCAN_DEPTH = 16) MUST fail closed with Incomplete (never Clean!).
+        let mut too_deep = install.join("depth_root");
+        for i in 0..=maktab_kit::update::MAX_INSTALL_SCAN_DEPTH {
+            too_deep = too_deep.join(format!("d{i}"));
+        }
         std::fs::create_dir_all(&too_deep).unwrap();
         assert!(matches!(
-            scan_install_dir_for_workbooks_with_limits(&install, 2, 1000),
-            InstallDirScan::Incomplete(_)
+            scan_install_dir_for_workbooks(&install),
+            InstallDirSafety::Incomplete(_)
         ));
-        std::fs::remove_dir_all(install.join("d1")).unwrap();
-
-        // Entry cap MUST fail closed with Incomplete (never Clean!).
-        assert!(matches!(
-            scan_install_dir_for_workbooks_with_limits(&install, 32, 2),
-            InstallDirScan::Incomplete(_)
-        ));
+        std::fs::remove_dir_all(install.join("depth_root")).unwrap();
 
         // Non-directory install path MUST fail closed with Incomplete (never Clean!).
         let file_as_dir = base.join("not-a-dir.bin");
         std::fs::write(&file_as_dir, b"binary").unwrap();
         assert!(matches!(
             scan_install_dir_for_workbooks(&file_as_dir),
-            InstallDirScan::Incomplete(_)
+            InstallDirSafety::Incomplete(_)
         ));
 
         // On Unix (when non-root), unreadable subdir MUST fail closed with Incomplete.
@@ -2364,10 +2098,124 @@ mod tests {
             let scan = scan_install_dir_for_workbooks(&install);
             let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
             if unreadable {
-                assert!(matches!(scan, InstallDirScan::Incomplete(_)));
+                assert!(matches!(scan, InstallDirSafety::Incomplete(_)));
             }
         }
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn install_dir_scan_rejects_root_and_nested_non_workbook_symlinks() {
+        let base =
+            std::env::temp_dir().join(format!("jadawel-scan-symlink-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let install = base.join("Install");
+        let outside = base.join("Outside");
+        let staging = base.join("Staging");
+        std::fs::create_dir_all(install.join("nested")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(install.join("jadawel.exe"), b"bin").unwrap();
+        std::fs::write(outside.join("helper.bin"), b"non-workbook").unwrap();
+
+        // 1. Root symlink / junction (bare, trailing separator, and trailing `.`) MUST fail closed
+        //    with Incomplete — even when the target directory is clean.
+        let root_link = base.join("InstallLink");
+        make_dir_link(&root_link, &install).expect("create root dir link");
+        assert!(
+            matches!(
+                scan_install_dir_for_workbooks(&root_link),
+                InstallDirSafety::Incomplete(_)
+            ),
+            "root symlink/junction must return Incomplete"
+        );
+        let with_trailing_sep = PathBuf::from(format!(
+            "{}{}",
+            root_link.display(),
+            std::path::MAIN_SEPARATOR
+        ));
+        assert!(
+            matches!(
+                scan_install_dir_for_workbooks(&with_trailing_sep),
+                InstallDirSafety::Incomplete(_)
+            ),
+            "root symlink/junction with trailing separator must return Incomplete"
+        );
+        let with_trailing_dot = root_link.join(".");
+        assert!(
+            matches!(
+                scan_install_dir_for_workbooks(&with_trailing_dot),
+                InstallDirSafety::Incomplete(_)
+            ),
+            "root symlink/junction with trailing /. must return Incomplete"
+        );
+
+        let key = parse_release_public_key(RELEASE_PUB_HEX).unwrap();
+        let staged = sample_staged("0.2.0");
+        let root_link_cfg = UpdateConfig::with_dirs(
+            "Jadawel",
+            "جداول",
+            "0.1.7",
+            "https://github.com/Hamza-Labs-Core/Jadawel/releases/latest/download/release.json",
+            key,
+            with_trailing_dot,
+            staging.clone(),
+        );
+        let root_err = ProductionUpdateBackend
+            .handoff(&root_link_cfg, &staged, Lang::En, &[])
+            .expect_err("handoff must fail closed when install_dir is a symlink/junction");
+        assert!(is_install_dir_blocked_error(&root_err));
+
+        // 2. Nested non-workbook directory symlink / junction inside a clean install_dir MUST
+        //    fail closed with Incomplete.
+        let nested_dir_link = install.join("nested").join("helper_dir");
+        make_dir_link(&nested_dir_link, &outside).expect("create nested non-workbook dir link");
+        assert!(
+            matches!(
+                scan_install_dir_for_workbooks(&install),
+                InstallDirSafety::Incomplete(_)
+            ),
+            "nested non-workbook directory symlink/junction must return Incomplete"
+        );
+        let nested_cfg = UpdateConfig::with_dirs(
+            "Jadawel",
+            "جداول",
+            "0.1.7",
+            "https://github.com/Hamza-Labs-Core/Jadawel/releases/latest/download/release.json",
+            key,
+            install.clone(),
+            staging,
+        );
+        let nested_err = ProductionUpdateBackend
+            .handoff(&nested_cfg, &staged, Lang::En, &[])
+            .expect_err("handoff must fail closed on nested non-workbook symlink/junction");
+        assert!(is_install_dir_blocked_error(&nested_err));
+        remove_dir_link(&nested_dir_link).expect("remove nested dir link");
+        assert_eq!(
+            scan_install_dir_for_workbooks(&install),
+            InstallDirSafety::Clean
+        );
+
+        // 3. Nested non-workbook file symlink (always runs on Unix; runs on Windows when
+        //    symlink privileges / Developer Mode allow).
+        let nested_file_link = install.join("nested").join("helper.bin");
+        if make_file_symlink(&nested_file_link, &outside.join("helper.bin")).is_ok() {
+            assert!(
+                matches!(
+                    scan_install_dir_for_workbooks(&install),
+                    InstallDirSafety::Incomplete(_)
+                ),
+                "nested non-workbook file symlink must return Incomplete"
+            );
+            std::fs::remove_file(&nested_file_link).unwrap();
+            assert_eq!(
+                scan_install_dir_for_workbooks(&install),
+                InstallDirSafety::Clean
+            );
+        }
+
+        let _ = remove_dir_link(&root_link);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -2456,39 +2304,10 @@ mod tests {
         std::fs::write(&outside_real, b"outside").unwrap();
         std::fs::write(&install_real, b"inside").unwrap();
 
-        // Directory link helpers: Unix symlinks on Unix; directory junctions on Windows
-        // (junctions work without Administrator / Developer Mode).
-        fn make_dir_link(link: &Path, target: &Path) -> std::io::Result<()> {
-            #[cfg(unix)]
-            {
-                std::os::unix::fs::symlink(target, link)
-            }
-            #[cfg(windows)]
-            {
-                let status = std::process::Command::new("cmd")
-                    .args([
-                        "/C",
-                        "mklink",
-                        "/J",
-                        &link.to_string_lossy(),
-                        &target.to_string_lossy(),
-                    ])
-                    .output()?;
-                if status.status.success() {
-                    Ok(())
-                } else {
-                    Err(std::io::Error::other(
-                        String::from_utf8_lossy(&status.stderr).into_owned(),
-                    ))
-                }
-            }
-        }
-
         // 1. Directory link OUTSIDE install_dir pointing INSIDE install_dir/sub:
         //    - direct child is inside install_dir (rejected)
-        //    - `outside/dir_in/../escape.xlsx` resolves through `dir_in` -> `install_dir/sub/..`
-        //      = `install_dir/escape.xlsx` (MUST be rejected — proves `..` is NOT lexically
-        //      stripped before symlink/junction resolution!)
+        //    - `outside/dir_in/../escape_in.xlsx` resolves through `dir_in` -> `install_dir/sub/..`
+        //      = `install_dir/escape_in.xlsx` (MUST be rejected!)
         let outside_dir_in = outside.join("dir_in");
         make_dir_link(&outside_dir_in, &install_sub).expect("create outside->inside dir link");
         assert!(is_path_inside_dir(&outside_dir_in, &install));
@@ -2503,34 +2322,31 @@ mod tests {
 
         // 2. Directory link INSIDE install_dir pointing OUTSIDE to outside/sub:
         //    - the link path itself lives inside install_dir (rejected by parent check!)
-        //    - `install/dir_out/../sibling.xlsx` resolves through `dir_out` -> `outside/sub/..`
-        //      = `outside/sibling.xlsx` (matches OS resolution, NOT lexical `install/sibling.xlsx`)
+        //    - On Windows, Win32 APIs collapse `..` lexically before traversing junctions/symlinks,
+        //      so `Install\dir_out\..\sibling.xlsx` resolves to `Install\sibling.xlsx` (true).
+        //    - On Unix, POSIX traverses `dir_out` -> `outside/sub` before `..` ->
+        //      `outside/sibling.xlsx` (false).
         let install_dir_out = install.join("dir_out");
         make_dir_link(&install_dir_out, &outside_sub).expect("create inside->outside dir link");
         assert!(
             is_path_inside_dir(&install_dir_out, &install),
             "link inside install_dir pointing outside must be rejected"
         );
+        #[cfg(windows)]
+        assert!(
+            is_path_inside_dir(&install_dir_out.join("..").join("sibling.xlsx"), &install),
+            "on Windows, Win32 lexical ..-collapse maps Install\\dir_out\\..\\sibling.xlsx inside install_dir"
+        );
+        #[cfg(not(windows))]
         assert!(
             !is_path_inside_dir(&install_dir_out.join("..").join("sibling.xlsx"), &install),
-            "install/dir_out/../sibling.xlsx resolves through dir_out to outside/sibling.xlsx"
+            "on Unix, install/dir_out/../sibling.xlsx resolves through dir_out to outside/sibling.xlsx"
         );
 
         // 3. File symlinks (always run on Unix; run on Windows when privilege/DevMode allows).
         let file_link_inside_to_outside = install.join("link_out.xlsx");
         let file_link_outside_to_inside = outside.join("link_in.xlsx");
         let dangling_outside_to_inside = outside.join("dangling_in.xlsx");
-
-        let make_file_symlink = |link: &Path, target: &Path| -> std::io::Result<()> {
-            #[cfg(unix)]
-            {
-                std::os::unix::fs::symlink(target, link)
-            }
-            #[cfg(windows)]
-            {
-                std::os::windows::fs::symlink_file(target, link)
-            }
-        };
 
         if make_file_symlink(&file_link_inside_to_outside, &outside_real).is_ok() {
             assert!(
@@ -2552,8 +2368,8 @@ mod tests {
         }
 
         // Remove directory links before recursive cleanup.
-        let _ = std::fs::remove_dir(&outside_dir_in);
-        let _ = std::fs::remove_dir(&install_dir_out);
+        let _ = remove_dir_link(&outside_dir_in);
+        let _ = remove_dir_link(&install_dir_out);
         let _ = std::fs::remove_dir_all(&base);
     }
 }
