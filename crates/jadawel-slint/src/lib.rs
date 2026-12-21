@@ -4,13 +4,16 @@ slint::include_modules!();
 
 pub mod chrome;
 mod editor;
+pub mod update;
 pub use editor::bind_editor;
 
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 
-use slint::{Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
+use slint::{
+    ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel,
+};
 use tracing::{debug, trace, warn};
 
 use jadawel_core::formula::{recalculate_workbook, EvalLimits};
@@ -1898,6 +1901,13 @@ impl JadawelController {
     /// Wires all UI callbacks on `win` to this controller.
     pub fn bind_window(&self, win: &JadawelWindow) {
         self.sync_to_window(win);
+        let updater = crate::update::attach_viewer(win);
+        win.window().on_close_requested(move || {
+            if let Some(updater) = &updater {
+                updater.shutdown();
+            }
+            slint::CloseRequestResponse::HideWindow
+        });
 
         macro_rules! wire_async {
             ($cb:ident, |$st:ident, $w:ident $(, $arg:ident)*| $body:block) => {{

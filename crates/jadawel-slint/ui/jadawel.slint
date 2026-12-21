@@ -3,9 +3,9 @@
 // the machine. Glyphs it lacks fall back to the system fonts.
 import { JadawelViewer, SheetTabItem, JadawelTheme } from "viewer.slint";
 
-import { JadawelEditor, EditAction, PaletteItem, Tokens, Accents, TooltipState } from "editor.slint";
-import { TooltipLayer } from "@maktab-kit/kit.slint";
-export { SheetTabItem, JadawelTheme, JadawelEditor, EditAction, PaletteItem, Tokens, Accents, TooltipState }
+import { JadawelEditor, EditAction, PaletteItem, Tokens, Accents, KitText, TooltipState, UpdatePhase } from "editor.slint";
+import { TooltipLayer, UpdateBanner } from "@maktab-kit/kit.slint";
+export { SheetTabItem, JadawelTheme, JadawelEditor, EditAction, PaletteItem, Tokens, Accents, KitText, TooltipState, UpdatePhase }
 
 /// Standalone window wrapper around [`JadawelViewer`] for desktop use and tests.
 export component JadawelWindow inherits Window {
@@ -18,6 +18,11 @@ export component JadawelWindow inherits Window {
 
     in-out property <bool> dark-theme <=> viewer.dark-theme;
     in-out property <bool> ui-rtl <=> viewer.ui-rtl;
+    in property <UpdatePhase> update-phase: UpdatePhase.idle;
+    in property <string> update-message;
+    in property <string> update-version;
+    in property <bool> update-busy;
+    out property <length> update-banner-height: update-banner.height;
     in property <bool> sheet-rtl <=> viewer.sheet-rtl;
     in-out property <bool> show-about <=> viewer.show-about;
     in property <string> workbook-title <=> viewer.workbook-title;
@@ -114,25 +119,47 @@ export component JadawelWindow inherits Window {
     callback find-next <=> viewer.find-next;
     callback find-prev <=> viewer.find-prev;
     callback key-navigate <=> viewer.key-navigate;
+    callback check-updates();
+    callback install-update();
+    callback dismiss-update();
+    callback ui-rtl-changed(bool);
 
     // The viewer is told the width of the window by assignment, not by a binding: the
     // size the window asks for depends on the viewer's toolbar, which depends on this
     // value, so a binding to `width` would be a loop for the compiler.
     init => {
         viewer.available-width = self.width;
+        Tokens.accent = Accents.jadawel;
         Tokens.rtl = root.ui-rtl;
         Tokens.dark = root.dark-theme;
     }
-    // The tooltip bubble follows the viewer's language and theme.
-    changed ui-rtl => { Tokens.rtl = root.ui-rtl; }
+    // The tooltip bubble and update banner follow the viewer's language and theme.
+    changed ui-rtl => {
+        Tokens.rtl = root.ui-rtl;
+        root.ui-rtl-changed(root.ui-rtl);
+    }
     changed dark-theme => { Tokens.dark = root.dark-theme; }
     changed width => {
         viewer.available-width = self.width;
     }
 
+    update-banner := UpdateBanner {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        phase: root.update-phase;
+        message: root.update-message;
+        available-version: root.update-version;
+        busy: root.update-busy;
+        check-updates => { root.check-updates(); }
+        install-update => { root.install-update(); }
+        dismiss => { root.dismiss-update(); }
+    }
     viewer := JadawelViewer {
-        width: 100%;
-        height: 100%;
+        x: 0px;
+        y: update-banner.height;
+        width: root.width;
+        height: root.height - update-banner.height;
     }
     // The window's one tooltip bubble, above everything.
     TooltipLayer { width: 100%; height: 100%; }

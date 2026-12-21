@@ -2,11 +2,12 @@
 // Editor-only Maktab chrome, from the shared Maktab kit (which also registers the
 // UI font). Keep the embedded viewer theme independent.
 import {
-    TitleBar, ResizeFrame, Tokens, Accents, PaletteItem, TooltipLayer, TooltipState,
+    TitleBar, ResizeFrame, Tokens, Accents, KitText, PaletteItem, TooltipLayer, TooltipState,
     IconButton, StateIcon, StateKind, Icon, Tooltip, FormatIcons, InsertIcons, AppIcons, EditIcons,
+    UpdateBanner, UpdatePhase,
 } from "@maktab-kit/kit.slint";
 import { JadawelIcons } from "icons.slint";
-export { Tokens, Accents, PaletteItem, TooltipState }
+export { Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase }
 
 /// Jadawel's own ink on its accent fill (primary buttons, the selected sheet).
 global AppInk {
@@ -201,6 +202,16 @@ export component JadawelEditor inherits Window {
     /// Narrow the command list to the entries that match a query.
     pure callback filter([PaletteItem], string) -> [PaletteItem];
     out property <length> titlebar-height: titlebar.height;
+    /// Signed in-app self-update banner state and callbacks.
+    in property <UpdatePhase> update-phase: UpdatePhase.idle;
+    in property <string> update-message;
+    in property <string> update-version;
+    in property <bool> update-busy;
+    out property <length> update-banner-height: update-banner.height;
+    callback check-updates();
+    callback install-update();
+    callback dismiss-update();
+    callback ui-rtl-changed(bool);
 
     in-out property <bool> ui-rtl <=> Tokens.rtl;
     in-out property <bool> dark-theme <=> Tokens.dark;
@@ -258,6 +269,10 @@ export component JadawelEditor inherits Window {
     out property <length> grid-height: stage.height;
     out property <length> grid-x: main.x + stage.x;
     out property <length> grid-y: keys.y + stage.y;
+    out property <bool> pending-edit: root.pending;
+    out property <bool> formula-has-focus: formula.has-focus;
+    out property <bool> entry-has-focus: entry.has-focus;
+    out property <bool> editing-active: root.inline-edit || root.pending || formula.has-focus || entry.has-focus;
     private property <bool> pending: root.draft != root.original;
     private property <bool> structure;
     private property <bool> formats-open;
@@ -352,6 +367,7 @@ export component JadawelEditor inherits Window {
     }
     callback change-extension(string);
     changed dark-theme => { root.redraw(0,0); }
+    changed ui-rtl => { root.ui-rtl-changed(root.ui-rtl); }
     // The editor's existing commands, as the command field lists them.
     private property <[PaletteItem]> commands: [
         { id: 0, ar: "حفظ نسخة جديدة", en: "Save a new copy", keys: "Ctrl+S" },
@@ -387,6 +403,7 @@ export component JadawelEditor inherits Window {
         { id: 30, ar: "تبديل الوضع الداكن / الفاتح", en: "Switch dark / light appearance", keys: "" },
         { id: 31, ar: "التبديل إلى الإنجليزية · English", en: "Switch to Arabic · العربية", keys: "" },
         { id: 32, ar: "الانتقال إلى شريط العنوان", en: "Move to the title bar", keys: "F6" },
+        { id: 33, ar: Tokens.rtl ? KitText.check-for-updates : "التحقق من وجود تحديثات", en: Tokens.rtl ? "Check for updates" : KitText.check-for-updates, keys: "" },
     ];
     function run-command(id: int) {
         if (id == 0) { root.open-dialog("save",root.save-path); }
@@ -419,6 +436,7 @@ export component JadawelEditor inherits Window {
         else if (id == 30) { root.dark-theme = !root.dark-theme; root.focus-grid(); }
         else if (id == 31) { root.ui-rtl = !root.ui-rtl; root.focus-grid(); }
         else if (id == 32) { root.focus-title-bar(); }
+        else if (id == 33) { root.check-updates(); root.focus-grid(); }
         else { root.focus-grid(); }
     }
 
@@ -450,11 +468,25 @@ export component JadawelEditor inherits Window {
         toggle-language => { root.ui-rtl = !root.ui-rtl; }
         command(id) => { root.run-command(id); }
     }
+    update-banner := UpdateBanner {
+        x: 0px;
+        y: titlebar.height;
+        width: root.width;
+        phase: root.update-phase;
+        message: root.update-message;
+        available-version: root.update-version;
+        busy: root.update-busy;
+        check-updates => { root.check-updates(); }
+        install-update => { root.install-update(); }
+        dismiss => { root.dismiss-update(); }
+    }
     changed grid-width => { root.redraw(0,0); }
     changed grid-height => { root.redraw(0,0); }
 
     keys := FocusScope {
-        y: titlebar.height; width: 100%; height: root.height - titlebar.height;
+        y: titlebar.height + update-banner.height;
+        width: 100%;
+        height: root.height - titlebar.height - update-banner.height;
         focus-on-click: false;
         focus-on-tab-navigation: false;
         capture-key-pressed(ev) => {

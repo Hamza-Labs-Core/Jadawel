@@ -60,6 +60,7 @@ pub fn bind_editor(win: &Window, session: EditSession, source: Option<PathBuf>) 
     win.set_workbook_title(state.session.workbook().title.as_str().into());
     win.set_on_disk(state.source.is_some());
     crate::chrome::bind_chrome(win);
+    let updater = crate::update::attach_editor(win);
     win.set_save_path(state.suggested_path("edited").into());
     win.set_export_path(state.suggested_path("export").into());
     state.sync(win);
@@ -136,6 +137,7 @@ pub fn bind_editor(win: &Window, session: EditSession, source: Option<PathBuf>) 
                 .all(|c| !c.is_control() && !('\u{e000}'..='\u{f8ff}').contains(&c))
     });
     let weak = win.as_weak();
+    let updater_close = updater.clone();
     win.window().on_close_requested(move || {
         if let Some(w) = weak.upgrade() {
             if w.get_dirty() || w.get_draft() != w.get_original() {
@@ -143,10 +145,16 @@ pub fn bind_editor(win: &Window, session: EditSession, source: Option<PathBuf>) 
                 return CloseRequestResponse::KeepWindowShown;
             }
         }
+        if let Some(updater) = &updater_close {
+            updater.shutdown();
+        }
         CloseRequestResponse::HideWindow
     });
     let weak = win.as_weak();
     win.on_discard(move || {
+        if let Some(updater) = &updater {
+            updater.shutdown();
+        }
         if let Some(w) = weak.upgrade() {
             let _ = w.hide();
         }
