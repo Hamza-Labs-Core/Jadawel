@@ -2674,6 +2674,8 @@ mod tests {
         );
         assert!(unix_relaunch_err.dismiss(Duration::from_secs(35)));
         assert_eq!(unix_relaunch_err.banner_view().phase, UpdatePhase::Idle);
+        // Still off once the notice is dismissed and the status is idle again.
+        assert!(!unix_relaunch_err.request_background_check(far_future, far_future));
         assert_eq!(
             unix_relaunch_err.request_manual_check(Duration::from_secs(40)),
             ManualCheckAction::RejectedInstalling
