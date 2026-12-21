@@ -206,16 +206,25 @@ export component JadawelEditor inherits Window {
     pure callback filter([PaletteItem], string) -> [PaletteItem];
     out property <length> titlebar-height: titlebar.height;
     /// Signed in-app self-update banner state and callbacks.
+    in-out property <string> workbook-path;
     in property <UpdatePhase> update-phase: UpdatePhase.idle;
     in property <string> update-message;
     in property <string> update-version;
     in property <bool> update-busy;
     /// True while update installation handoff is in progress; freezes all workbook edits.
     in property <bool> update-installing: false;
+    private property <bool> can-cancel-update-check: (root.update-phase == UpdatePhase.checking || root.update-phase == UpdatePhase.downloading) && !root.update-installing;
     out property <length> update-banner-height: update-banner.height;
-    out property <bool> update-banner-entry-has-focus: update-banner-entry.has-focus;
+    out property <bool> update-banner-has-focus: banner-scope.has-focus || cancel-check-btn.has-focus;
     callback focus-update-banner();
-    public function enter-update-banner() { update-banner-entry.focus(); }
+    public function enter-update-banner() {
+        if (root.update-phase == UpdatePhase.idle) { return; }
+        if (root.can-cancel-update-check) {
+            cancel-check-btn.focus-button();
+        } else {
+            banner-scope.focus();
+        }
+    }
     callback check-updates();
     callback install-update();
     callback dismiss-update();
@@ -386,6 +395,7 @@ export component JadawelEditor inherits Window {
         if (root.update-installing) {
             root.inline-edit = false;
             root.formats-open = false;
+            root.dialog = "";
             root.focus-grid();
         }
     }
@@ -494,13 +504,8 @@ export component JadawelEditor inherits Window {
         toggle-language => { root.ui-rtl = !root.ui-rtl; }
         command(id) => { root.run-command(id); }
     }
-    // Not a Tab stop: Shift+F6 / Ctrl+Shift+U focuses it, and the next stop is
-    // the update banner's first actionable button.
-    update-banner-entry := FocusScope {
-        x: 0px; y: 0px; width: 0px; height: 0px;
-        focus-on-click: false;
-        focus-on-tab-navigation: false;
-    }
+    // Not a Tab stop: Shift+F6 / Ctrl+Shift+U focuses the banner directly
+    // without synthetic Tab traversal or modifier-release timing hazards.
     banner-scope := FocusScope {
         x: 0px;
         y: titlebar.height;
@@ -508,10 +513,33 @@ export component JadawelEditor inherits Window {
         height: update-banner.height;
         focus-on-click: false;
         focus-on-tab-navigation: false;
+        accessible-role: groupbox;
+        accessible-label: update-banner.display-message;
         capture-key-pressed(ev) => {
             if (ev.text == Key.Escape) {
+                if (root.can-cancel-update-check) {
+                    root.dismiss-update();
+                }
                 root.focus-grid();
                 return accept;
+            }
+            reject
+        }
+        key-pressed(ev) => {
+            if (ev.text == Key.Return || ev.text == " ") {
+                if (root.update-phase == UpdatePhase.available || root.update-phase == UpdatePhase.blocked) {
+                    root.install-update();
+                    return accept;
+                }
+                if (root.update-phase == UpdatePhase.failed || root.update-phase == UpdatePhase.paused || root.update-phase == UpdatePhase.relaunch-failed) {
+                    root.check-updates();
+                    return accept;
+                }
+                if (root.update-phase == UpdatePhase.latest || root.can-cancel-update-check) {
+                    root.dismiss-update();
+                    root.focus-grid();
+                    return accept;
+                }
             }
             reject
         }
@@ -535,6 +563,33 @@ export component JadawelEditor inherits Window {
                 root.dismiss-update();
                 root.focus-grid();
             }
+        }
+        Rectangle {
+            visible: root.can-cancel-update-check;
+            x: Tokens.rtl ? 1px : parent.width - 45px;
+            y: 1px;
+            width: root.can-cancel-update-check ? 44px : 0px;
+            height: max(0px, parent.height - 2px);
+            background: Tokens.surface;
+            clip: true;
+            cancel-check-btn := IconButton {
+                x: Tokens.rtl ? 11px : 5px;
+                y: (parent.height - self.height) / 2;
+                icon: AppIcons.close;
+                text: Tokens.rtl ? "إلغاء التحقق من التحديثات" : "Cancel update check";
+                enabled: root.can-cancel-update-check;
+                clicked => {
+                    root.dismiss-update();
+                    root.focus-grid();
+                }
+            }
+        }
+        if banner-scope.has-focus && update-banner.shown: Rectangle {
+            width: 100%;
+            height: 100%;
+            border-width: 2px;
+            border-color: Tokens.focus;
+            background: transparent;
         }
     }
     changed grid-width => { root.redraw(0,0); }
@@ -905,13 +960,13 @@ export component JadawelEditor inherits Window {
                     text: root.display-value; color: Tokens.ink-body; font-size: 11.5px; }
                 HorizontalLayout {
                 x: root.ui-rtl ? 14px : parent.width - 130px; y: 1px; width: 116px; height: 30px; spacing: 2px;
-                    IconButton { y: 1px; icon: AppIcons.zoom-out; enabled: root.zoom > 50;
+                    IconButton { y: 1px; icon: AppIcons.zoom-out; enabled: !root.update-installing && root.zoom > 50;
                         text: root.ui-rtl ? "تصغير العرض" : "Zoom out";
                         clicked => { root.run-action(EditAction.zoom,root.zoom - 10); } }
-                    Tool { width: 48px; label: root.zoom + "%"; size: 11.5px;
+                    Tool { width: 48px; label: root.zoom + "%"; size: 11.5px; available: !root.update-installing;
                         description: root.ui-rtl ? "إعادة التكبير إلى 100%" : "Reset zoom to 100%"; tip: self.description;
                         clicked => { root.run-action(EditAction.zoom,100); } }
-                    IconButton { y: 1px; icon: AppIcons.zoom-in; enabled: root.zoom < 200;
+                    IconButton { y: 1px; icon: AppIcons.zoom-in; enabled: !root.update-installing && root.zoom < 200;
                         text: root.ui-rtl ? "تكبير العرض" : "Zoom in";
                         clicked => { root.run-action(EditAction.zoom,root.zoom + 10); } }
                 }

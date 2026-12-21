@@ -14,12 +14,12 @@ use crate::{JadawelEditor, JadawelWindow, UpdatePhase};
 use maktab_kit::update::{
     awake, clock, decode_hex, random_sample, recover_interrupted_install, verifying_key_from_bytes,
     AuthenticodePolicy, Gate, Lang, Recheck, StagedUpdate, StatusState, TransferCause,
-    TransferError, UpdateConfig, UpdateError, Updater, RECHECK_TICK,
+    TransferError, UpdateConfig, UpdateError, Updater, INSTALL_MARKER, RECHECK_TICK,
 };
 use slint::ComponentHandle;
 use std::{
     cell::RefCell,
-    path::Path,
+    path::{Component, Path, PathBuf},
     rc::Rc,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -69,6 +69,9 @@ pub enum HandoffDecision {
     BlockedDirty,
     /// A cell, formula-bar, or dialog edit is currently active; handoff is refused safely.
     BlockedEditing,
+    /// The active workbook path resides inside the managed installation directory
+    /// and would be deleted during an update; handoff is refused safely.
+    BlockedInstallDir,
     /// A check or install handoff is already in progress.
     Busy,
     /// No verified staged update is currently available.
@@ -107,12 +110,15 @@ impl BannerView {
 /// exercise the real production controller without network or process launch.
 pub trait UpdateBackend: Send + Sync + 'static {
     /// Checks the signed feed and downloads/verifies any newer release,
-    /// honoring `asked` (manual promotion) and `cancelled` (cooperative cancel).
+    /// honoring `asked` (manual promotion) and `cancelled` (cooperative cancel),
+    /// and invoking `on_downloading` when transitioning from feed verification
+    /// to payload download.
     fn check_and_stage(
         &self,
         config: &UpdateConfig,
         asked: &AtomicBool,
         cancelled: &AtomicBool,
+        on_downloading: &(dyn Fn() + Send + Sync),
     ) -> Result<Option<StagedUpdate>, TransferError>;
 
     /// Executes the platform installer handoff for a verified staged update.
@@ -133,9 +139,29 @@ impl UpdateBackend for ProductionUpdateBackend {
         config: &UpdateConfig,
         asked: &AtomicBool,
         cancelled: &AtomicBool,
+        on_downloading: &(dyn Fn() + Send + Sync),
     ) -> Result<Option<StagedUpdate>, TransferError> {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(TransferError {
+                error: UpdateError::Cancelled,
+                cause: TransferCause::Stalled,
+            });
+        }
         let updater = Updater::new(config.clone());
-        updater.check_and_stage_with_cancel(asked, cancelled)
+        updater.cleanup_stale();
+        let Some(update) = updater.check_for_update()? else {
+            return Ok(None);
+        };
+        if cancelled.load(Ordering::Acquire) {
+            return Err(TransferError {
+                error: UpdateError::Cancelled,
+                cause: TransferCause::Stalled,
+            });
+        }
+        on_downloading();
+        updater
+            .download_update_with_cancel(&update, asked, cancelled)
+            .map(Some)
     }
 
     fn handoff(
@@ -189,27 +215,173 @@ pub fn build_update_config(
     Ok(config)
 }
 
-/// Returns whether `exe` resides inside `install_dir` (case-insensitive on Windows).
-pub fn is_installed_executable(exe: &Path, install_dir: &Path) -> bool {
-    let exe = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
-    let install_dir =
-        std::fs::canonicalize(install_dir).unwrap_or_else(|_| install_dir.to_path_buf());
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path
+    }
+}
+
+#[cfg(not(windows))]
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    path
+}
+
+/// Resolves `path` (even when the target file or leaf subdirectories do not yet
+/// exist) to an absolute, lexically normalized path whose deepest existing
+/// ancestor has been canonicalized (resolving symlinks and Windows short names).
+pub fn resolve_path_for_containment(path: &Path) -> PathBuf {
+    let abs = if path.is_relative() {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    let normalized = normalize_lexical(&abs);
+    let mut existing = normalized.as_path();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            return strip_verbatim_prefix(normalized);
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            return strip_verbatim_prefix(normalized);
+        };
+        existing = parent;
+    }
+    let mut resolved = std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    strip_verbatim_prefix(resolved)
+}
+
+/// Returns whether `path` resolves to `dir` or any descendant inside `dir`
+/// (case-insensitive on Windows, symlink-aware on existing ancestors, safe for
+/// not-yet-created target filenames).
+pub fn is_path_inside_dir(path: &Path, dir: &Path) -> bool {
+    let path = resolve_path_for_containment(path);
+    let dir = resolve_path_for_containment(dir);
     #[cfg(windows)]
     {
-        let exe_s = exe.to_string_lossy().to_ascii_lowercase();
-        let dir_s = install_dir.to_string_lossy().to_ascii_lowercase();
-        let dir_trimmed = dir_s.trim_end_matches(['\\', '/']);
-        if exe_s == dir_trimmed {
+        let path_s = path
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        let dir_s = dir
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        let dir_trimmed = dir_s.trim_end_matches('\\');
+        if dir_trimmed.is_empty() {
+            return false;
+        }
+        if path_s == dir_trimmed {
             return true;
         }
-        exe_s
+        path_s
             .strip_prefix(dir_trimmed)
-            .is_some_and(|rest| rest.starts_with('\\') || rest.starts_with('/'))
+            .is_some_and(|rest| rest.starts_with('\\'))
     }
     #[cfg(not(windows))]
     {
-        exe.starts_with(&install_dir)
+        path.starts_with(&dir)
     }
+}
+
+/// Returns whether `exe` resides inside `install_dir` (case-insensitive on Windows).
+pub fn is_installed_executable(exe: &Path, install_dir: &Path) -> bool {
+    is_path_inside_dir(exe, install_dir)
+}
+
+/// Collects the managed installation directories whose contents will be replaced
+/// during an in-app self-update.
+pub fn protected_install_dirs(install_dir: &Path, installed: bool) -> Vec<PathBuf> {
+    let mut dirs = vec![install_dir.to_path_buf()];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            let exe_is_managed = installed || exe_dir.join(INSTALL_MARKER).exists();
+            if exe_is_managed && !dirs.iter().any(|d| is_path_inside_dir(exe_dir, d)) {
+                dirs.push(exe_dir.to_path_buf());
+            }
+        }
+    }
+    dirs
+}
+
+/// Returns whether `path` resolves inside any managed installation directory.
+pub fn is_path_in_protected_install_dirs(path: &Path, install_dirs: &[PathBuf]) -> bool {
+    install_dirs.iter().any(|dir| is_path_inside_dir(path, dir))
+}
+
+/// Returns a safe absolute user directory (Documents, falling back to home or
+/// temp) guaranteed never to resolve inside `protected_dirs`.
+pub fn default_documents_dir(protected_dirs: &[PathBuf]) -> PathBuf {
+    let candidates = user_document_candidates();
+    for candidate in candidates {
+        if candidate.is_absolute()
+            && candidate.is_dir()
+            && !is_path_in_protected_install_dirs(&candidate, protected_dirs)
+        {
+            return candidate;
+        }
+    }
+    std::env::temp_dir()
+}
+
+fn user_document_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    #[cfg(windows)]
+    {
+        if let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+            out.push(profile.join("Documents"));
+            out.push(profile);
+        }
+        if let (Some(drive), Some(path)) =
+            (std::env::var_os("HOMEDRIVE"), std::env::var_os("HOMEPATH"))
+        {
+            let mut home = PathBuf::from(drive);
+            home.push(path);
+            out.push(home.join("Documents"));
+            out.push(home);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg_docs) = std::env::var_os("XDG_DOCUMENTS_DIR").map(PathBuf::from) {
+            out.push(xdg_docs);
+        }
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            out.push(home.join("Documents"));
+            out.push(home);
+        }
+    }
+    out
 }
 
 fn current_exe_is_installed(install_dir: &Path) -> bool {
@@ -247,6 +419,7 @@ pub struct UpdateModel {
     in_flight: Option<CheckKind>,
     downloading: bool,
     installing: bool,
+    blocked_install_dir: bool,
     dismissed: bool,
     dismissed_version: Option<String>,
     installed: bool,
@@ -266,6 +439,7 @@ impl UpdateModel {
             in_flight: None,
             downloading: false,
             installing: false,
+            blocked_install_dir: false,
             dismissed: false,
             dismissed_version: None,
             installed,
@@ -337,9 +511,17 @@ impl UpdateModel {
                     | StatusState::Waiting(_)
                     | StatusState::Closing
             );
+        let message = if self.status == StatusState::Blocked && self.blocked_install_dir {
+            match self.lang {
+                Lang::Ar => "هذا المصنف موجود داخل مجلد التثبيت وسيُحذف عند التحديث. احفظ نسخة في مكان آخر قبل التحديث.".to_owned(),
+                Lang::En => "This workbook is inside the installation folder and would be deleted by updating. Save a copy elsewhere before updating.".to_owned(),
+            }
+        } else {
+            self.config.format_status(&self.status, self.lang)
+        };
         BannerView {
             phase: status_to_phase(&self.status),
-            message: self.config.format_status(&self.status, self.lang),
+            message,
             version,
             busy,
             installing: self.installing,
@@ -363,6 +545,7 @@ impl UpdateModel {
 
         self.dismissed = false;
         self.dismissed_version = None;
+        self.blocked_install_dir = false;
         self.startup_check_pending = false;
         self.recheck.record_manual(now);
 
@@ -463,6 +646,7 @@ impl UpdateModel {
     ) {
         let kind = self.in_flight.take().unwrap_or(CheckKind::Manual);
         self.downloading = false;
+        self.blocked_install_dir = false;
         self.startup_check_pending = false;
 
         match result {
@@ -496,7 +680,10 @@ impl UpdateModel {
                 if transfer_err.error == UpdateError::Cancelled {
                     tracing::info!(?kind, "update check cancelled cooperatively");
                     self.last_error = None;
-                    if matches!(self.status, StatusState::Checking | StatusState::Downloading) {
+                    if matches!(
+                        self.status,
+                        StatusState::Checking | StatusState::Downloading
+                    ) {
                         self.status = StatusState::Idle;
                     }
                     return;
@@ -526,29 +713,45 @@ impl UpdateModel {
     }
 
     /// Attempts to begin install handoff for the staged update, refusing safely
-    /// if the active workbook has unsaved edits OR an active cell/formula-bar/dialog edit.
-    pub fn begin_handoff(&mut self, dirty: bool, editing_active: bool) -> HandoffDecision {
+    /// if the active workbook resides inside the managed installation directory,
+    /// has unsaved edits, OR has an active cell/formula-bar/dialog edit.
+    pub fn begin_handoff(
+        &mut self,
+        dirty: bool,
+        editing_active: bool,
+        workbook_in_install_dir: bool,
+    ) -> HandoffDecision {
         if self.in_flight.is_some() || self.installing || self.status == StatusState::Closing {
             return HandoffDecision::Busy;
         }
         let Some(staged) = self.staged.clone() else {
             return HandoffDecision::NoStagedUpdate;
         };
+        if workbook_in_install_dir {
+            self.dismissed = false;
+            self.last_error = None;
+            self.blocked_install_dir = true;
+            self.status = StatusState::Blocked;
+            return HandoffDecision::BlockedInstallDir;
+        }
         if dirty {
             self.dismissed = false;
             self.last_error = None;
+            self.blocked_install_dir = false;
             self.status = StatusState::Blocked;
             return HandoffDecision::BlockedDirty;
         }
         if editing_active {
             self.dismissed = false;
             self.last_error = None;
+            self.blocked_install_dir = false;
             self.status = StatusState::Blocked;
             return HandoffDecision::BlockedEditing;
         }
         self.installing = true;
         self.dismissed = false;
         self.last_error = None;
+        self.blocked_install_dir = false;
         self.status = StatusState::Closing;
         HandoffDecision::Proceed(staged)
     }
@@ -559,6 +762,17 @@ impl UpdateModel {
         self.installing = false;
         self.dismissed = false;
         self.last_error = None;
+        self.blocked_install_dir = false;
+        self.status = StatusState::Blocked;
+    }
+
+    /// Aborts exit if UI-thread revalidation detects that the active workbook
+    /// resides inside the managed installation directory.
+    pub fn abort_handoff_install_dir(&mut self) {
+        self.installing = false;
+        self.dismissed = false;
+        self.last_error = None;
+        self.blocked_install_dir = true;
         self.status = StatusState::Blocked;
     }
 
@@ -567,6 +781,7 @@ impl UpdateModel {
     pub fn handoff_failed(&mut self, error: UpdateError) {
         self.installing = false;
         self.dismissed = false;
+        self.blocked_install_dir = false;
         match error {
             UpdateError::LaunchFailed(_) => {
                 self.last_error = None;
@@ -589,6 +804,7 @@ impl UpdateModel {
         }
         self.in_flight = None;
         self.downloading = false;
+        self.blocked_install_dir = false;
         self.dismissed = true;
         match &self.status {
             StatusState::Available(v) => {
@@ -614,6 +830,7 @@ trait UpdateHost: ComponentHandle + 'static {
     fn is_rtl(&self) -> bool;
     fn is_dirty(&self) -> bool;
     fn is_editing_active(&self) -> bool;
+    fn workbook_path(&self) -> Option<PathBuf>;
     fn relaunch_args(&self, lang: Lang) -> Vec<&'static str>;
     fn apply_update_banner(&self, view: &BannerView);
     fn on_check_updates_action(&self, f: impl FnMut() + 'static);
@@ -631,6 +848,11 @@ impl UpdateHost for JadawelWindow {
     }
     fn is_editing_active(&self) -> bool {
         false
+    }
+    fn workbook_path(&self) -> Option<PathBuf> {
+        let raw = self.get_workbook_path();
+        let trimmed = raw.as_str().trim();
+        (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
     }
     fn relaunch_args(&self, _lang: Lang) -> Vec<&'static str> {
         Vec::new()
@@ -671,6 +893,11 @@ impl UpdateHost for JadawelEditor {
             || self.get_entry_has_focus()
             || !self.get_dialog().is_empty()
     }
+    fn workbook_path(&self) -> Option<PathBuf> {
+        let raw = self.get_workbook_path();
+        let trimmed = raw.as_str().trim();
+        (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+    }
     fn relaunch_args(&self, lang: Lang) -> Vec<&'static str> {
         vec!["edit", if lang.is_rtl() { "--rtl" } else { "--ltr" }]
     }
@@ -710,6 +937,9 @@ impl UpdateState {
     }
 
     fn cancel_active_check(&mut self) {
+        // Invalidate the current generation so any completion already queued on
+        // the Slint event loop right before dismiss/cancel is rejected cleanly.
+        self.check_generation = self.check_generation.wrapping_add(1);
         if let Some(cancel) = self.active_cancel.take() {
             cancel.store(true, Ordering::SeqCst);
         }
@@ -790,10 +1020,37 @@ impl<W: UpdateHost> UpdateRuntime<W> {
                 return;
             }
             tracing::info!("checking signed release feed and staging updates");
-            let result = backend.check_and_stage(&config, &asked, &check_cancel);
+            let weak_win_dl = weak_win.clone();
+            let weak_state_dl = weak_state.clone();
+            let cancel_dl = check_cancel.clone();
+            let shutdown_dl = shutdown.clone();
+            let on_downloading = move || {
+                if shutdown_dl.load(Ordering::Acquire) || cancel_dl.load(Ordering::Acquire) {
+                    return;
+                }
+                let weak_state_inner = weak_state_dl.clone();
+                let cancel_inner = cancel_dl.clone();
+                let _ = weak_win_dl.upgrade_in_event_loop(move |ui| {
+                    let Some(state_arc) = weak_state_inner.upgrade() else {
+                        return;
+                    };
+                    let Ok(mut state) = state_arc.lock() else {
+                        return;
+                    };
+                    if state.shutdown.load(Ordering::Acquire)
+                        || state.check_generation != check_id
+                        || cancel_inner.load(Ordering::Acquire)
+                    {
+                        return;
+                    }
+                    state.model.mark_downloading();
+                    state.sync_ui(&ui);
+                });
+            };
+            let result = backend.check_and_stage(&config, &asked, &check_cancel, &on_downloading);
 
-            if shutdown.load(Ordering::Acquire) {
-                tracing::debug!("update check discarded after shutdown");
+            if shutdown.load(Ordering::Acquire) || check_cancel.load(Ordering::Acquire) {
+                tracing::debug!("update check discarded after shutdown or cancellation");
                 return;
             }
 
@@ -806,8 +1063,14 @@ impl<W: UpdateHost> UpdateRuntime<W> {
                 let Ok(mut state) = state_arc.lock() else {
                     return;
                 };
-                if state.shutdown.load(Ordering::Acquire) || state.check_generation != check_id {
-                    tracing::debug!(check_id, "ignoring stale update check completion");
+                if state.shutdown.load(Ordering::Acquire)
+                    || state.check_generation != check_id
+                    || check_cancel.load(Ordering::Acquire)
+                {
+                    tracing::debug!(
+                        check_id,
+                        "ignoring stale or cancelled update check completion"
+                    );
                     return;
                 }
                 state.active_asked = None;
@@ -890,22 +1153,37 @@ impl<W: UpdateHost> UpdateRuntime<W> {
         };
         let dirty = ui.is_dirty();
         let editing_active = ui.is_editing_active();
+        let workbook_path = ui.workbook_path();
         let lang = Lang::from_rtl(ui.is_rtl());
         let relaunch_args = ui.relaunch_args(lang);
-        let decision = {
+        let (decision, protected_dirs) = {
             let Ok(mut state) = self.state.lock() else {
                 return;
             };
             if state.shutdown.load(Ordering::Acquire) {
                 return;
             }
+            let protected_dirs =
+                protected_install_dirs(&state.model.config().install_dir, state.model.installed);
+            let workbook_in_install_dir = workbook_path
+                .as_deref()
+                .is_some_and(|p| is_path_in_protected_install_dirs(p, &protected_dirs));
             state.model.set_lang(lang);
-            let decision = state.model.begin_handoff(dirty, editing_active);
+            let decision =
+                state
+                    .model
+                    .begin_handoff(dirty, editing_active, workbook_in_install_dir);
             match &decision {
                 HandoffDecision::Proceed(staged) => {
                     tracing::info!(
                         version = %staged.version,
                         "freezing workbook edits and starting update installation handoff"
+                    );
+                }
+                HandoffDecision::BlockedInstallDir => {
+                    tracing::warn!(
+                        workbook = ?workbook_path,
+                        "update install handoff blocked: open workbook resides inside managed installation directory"
                     );
                 }
                 HandoffDecision::BlockedDirty => {
@@ -927,7 +1205,7 @@ impl<W: UpdateHost> UpdateRuntime<W> {
             }
             // Applies `update-installing = true` synchronously before spawning worker.
             state.sync_ui(&ui);
-            decision
+            (decision, protected_dirs)
         };
 
         let HandoffDecision::Proceed(staged) = decision else {
@@ -972,8 +1250,23 @@ impl<W: UpdateHost> UpdateRuntime<W> {
                         if already_shutdown {
                             return;
                         }
-                        // Defense-in-depth: revalidate clean state on UI thread right
-                        // before closing so unsaved edits can never be lost.
+                        // Defense-in-depth: revalidate workbook path and clean state on
+                        // UI thread right before closing so user files can never be lost.
+                        let workbook_in_install_dir = ui
+                            .workbook_path()
+                            .as_deref()
+                            .is_some_and(|p| is_path_in_protected_install_dirs(p, &protected_dirs));
+                        if workbook_in_install_dir {
+                            tracing::warn!(
+                                version = %staged.version,
+                                "workbook moved inside installation directory before exit; aborting update exit"
+                            );
+                            if let Ok(mut state) = state_arc.lock() {
+                                state.model.abort_handoff_install_dir();
+                                state.sync_ui(&ui);
+                            }
+                            return;
+                        }
                         if ui.is_dirty() || ui.is_editing_active() {
                             tracing::warn!(
                                 version = %staged.version,
@@ -1180,24 +1473,53 @@ pub(crate) fn attach_viewer(ui: &JadawelWindow) -> Option<Rc<UpdateHandle>> {
     attach_host(ui)
 }
 
-/// Attaches the signed in-app updater to a [`JadawelEditor`].
-pub(crate) fn attach_editor(ui: &JadawelEditor) -> Option<Rc<UpdateHandle>> {
-    attach_host(ui)
+/// Attaches the signed in-app updater to a [`JadawelEditor`], returning both
+/// the handle and the protected installation directories for save/export guards.
+pub(crate) fn attach_editor(ui: &JadawelEditor) -> (Option<Rc<UpdateHandle>>, Vec<PathBuf>) {
+    let _span = tracing::info_span!("jadawel_update_attach").entered();
+    let config = match default_update_config() {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not initialize in-app updater config");
+            return (None, Vec::new());
+        }
+    };
+    if let Err(err) = recover_interrupted_install(&config.install_dir, &config.app_name) {
+        tracing::warn!(error = %err, "failed to recover interrupted install backup");
+    }
+    let installed = current_exe_is_installed(&config.install_dir);
+    let protected = protected_install_dirs(&config.install_dir, installed);
+    let backend: Arc<dyn UpdateBackend> = Arc::new(ProductionUpdateBackend);
+    let on_exit: ExitHook<JadawelEditor> = Arc::new(|ui: &JadawelEditor| {
+        let _ = ui.hide();
+        let _ = slint::quit_event_loop();
+    });
+    let handle = attach_host_with_backend(ui, config, installed, backend, on_exit);
+    (Some(handle), protected)
 }
 
 /// Attaches the real production update controller to a [`JadawelEditor`] with
-/// an injectable [`UpdateBackend`] and exit hook (for integration tests).
-pub fn attach_editor_with_backend(
+/// an injectable [`UpdateBackend`] and exit hook (for single-lifecycle tests).
+pub(crate) fn attach_editor_with_backend(
     ui: &JadawelEditor,
     config: UpdateConfig,
     installed: bool,
     backend: Arc<dyn UpdateBackend>,
-    on_exit: Arc<dyn Fn() + Send + Sync + 'static>,
+    on_exit: ExitHook<JadawelEditor>,
 ) -> Rc<UpdateHandle> {
-    let exit_hook: ExitHook<JadawelEditor> = Arc::new(move |_ui| {
-        on_exit();
-    });
-    attach_host_with_backend(ui, config, installed, backend, exit_hook)
+    attach_host_with_backend(ui, config, installed, backend, on_exit)
+}
+
+/// Attaches the real production update controller to a [`JadawelWindow`] with
+/// an injectable [`UpdateBackend`] and exit hook (for single-lifecycle tests).
+pub(crate) fn attach_viewer_with_backend(
+    ui: &JadawelWindow,
+    config: UpdateConfig,
+    installed: bool,
+    backend: Arc<dyn UpdateBackend>,
+    on_exit: ExitHook<JadawelWindow>,
+) -> Rc<UpdateHandle> {
+    attach_host_with_backend(ui, config, installed, backend, on_exit)
 }
 
 #[cfg(test)]
@@ -1258,7 +1580,10 @@ mod tests {
             cfg.feed_url,
             "https://github.com/Hamza-Labs-Core/Jadawel/releases/latest/download/release.json"
         );
-        assert!(cfg.log_file.as_ref().is_some_and(|p| p.ends_with("update.log")));
+        assert!(cfg
+            .log_file
+            .as_ref()
+            .is_some_and(|p| p.ends_with("update.log")));
     }
 
     #[test]
@@ -1373,7 +1698,7 @@ mod tests {
 
         // Dirty workbook refuses handoff safely and does not freeze.
         assert_eq!(
-            model.begin_handoff(true, false),
+            model.begin_handoff(true, false, false),
             HandoffDecision::BlockedDirty
         );
         assert!(model.is_blocked_with_staged());
@@ -1383,6 +1708,21 @@ mod tests {
         assert_eq!(blocked.message, "Finish saving before updating.");
         assert!(!blocked.busy);
         assert!(!blocked.installing);
+
+        // Workbook residing inside installation directory refuses handoff with bilingual warning.
+        assert_eq!(
+            model.begin_handoff(false, false, true),
+            HandoffDecision::BlockedInstallDir
+        );
+        assert!(model.is_blocked_with_staged());
+        assert!(!model.is_installing());
+        assert!(model
+            .banner_view()
+            .message
+            .contains("inside the installation folder"));
+        model.set_lang(Lang::Ar);
+        assert!(model.banner_view().message.contains("داخل مجلد التثبيت"));
+        model.set_lang(Lang::En);
 
         // Manual check after Blocked restores Available without auto-installing!
         assert_eq!(
@@ -1394,7 +1734,7 @@ mod tests {
 
         // Active edit blocks handoff safely.
         assert_eq!(
-            model.begin_handoff(false, true),
+            model.begin_handoff(false, true, false),
             HandoffDecision::BlockedEditing
         );
         assert!(model.is_blocked_with_staged());
@@ -1404,7 +1744,7 @@ mod tests {
 
         // Clean state proceeds and sets installing=true.
         assert_eq!(
-            model.begin_handoff(false, false),
+            model.begin_handoff(false, false, false),
             HandoffDecision::Proceed(staged)
         );
         assert!(model.is_installing());
@@ -1426,7 +1766,10 @@ mod tests {
             Duration::from_secs(10) + RECHECK_FLOOR + Duration::from_secs(60)
         ));
         assert!(!model.dismiss());
-        assert_eq!(model.begin_handoff(false, false), HandoffDecision::Busy);
+        assert_eq!(
+            model.begin_handoff(false, false, false),
+            HandoffDecision::Busy
+        );
 
         // If handoff fails, installing clears (unfreezing edits) and staged is preserved.
         model.handoff_failed(UpdateError::LaunchFailed("spawn failed".into()));
@@ -1446,7 +1789,7 @@ mod tests {
         );
         model.finish_check(Duration::from_secs(6), 0, Ok(Some(sample_staged("0.2.0"))));
         assert!(matches!(
-            model.begin_handoff(false, false),
+            model.begin_handoff(false, false, false),
             HandoffDecision::Proceed(_)
         ));
         assert!(model.is_installing());
@@ -1456,6 +1799,48 @@ mod tests {
         assert_eq!(model.banner_view().phase, UpdatePhase::Blocked);
         assert!(!model.banner_view().installing);
         assert!(model.staged().is_some());
+
+        assert!(matches!(
+            model.begin_handoff(false, false, false),
+            HandoffDecision::Proceed(_)
+        ));
+        model.abort_handoff_install_dir();
+        assert!(!model.is_installing());
+        assert_eq!(model.banner_view().phase, UpdatePhase::Blocked);
+        assert!(model
+            .banner_view()
+            .message
+            .contains("inside the installation folder"));
+    }
+
+    #[test]
+    fn path_containment_handles_nested_nonexistent_and_traversal_paths() {
+        let base = std::env::temp_dir().join(format!("jadawel-containment-{}", std::process::id()));
+        let install = base.join("Jadawel");
+        let sibling = base.join("JadawelOther");
+        let _ = std::fs::create_dir_all(&install);
+        let _ = std::fs::create_dir_all(&sibling);
+
+        assert!(is_path_inside_dir(&install.join("book.xlsx"), &install));
+        assert!(is_path_inside_dir(
+            &install.join("sub").join("deep").join("book.xlsx"),
+            &install
+        ));
+        assert!(is_path_inside_dir(
+            &sibling.join("..").join("Jadawel").join("book.xlsx"),
+            &install
+        ));
+        assert!(!is_path_inside_dir(&sibling.join("book.xlsx"), &install));
+        assert!(!is_path_inside_dir(
+            &install.join("..").join("JadawelOther").join("book.xlsx"),
+            &install
+        ));
+
+        let docs = default_documents_dir(std::slice::from_ref(&install));
+        assert!(docs.is_absolute());
+        assert!(!is_path_inside_dir(&docs, &install));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -20,7 +20,9 @@ use slint::{
     SharedString, VecModel,
 };
 
+use crate::update::{UpdateBackend, UpdateHandle};
 use crate::{EditAction as Action, JadawelEditor as Window};
+use maktab_kit::update::UpdateConfig;
 
 const FORMATS: [&str; 7] = [
     "General",
@@ -38,9 +40,52 @@ const ALIGN: [HorizontalAlign; 4] = [
     HorizontalAlign::Right,
 ];
 
+struct UpdateInjection {
+    config: UpdateConfig,
+    installed: bool,
+    backend: Arc<dyn UpdateBackend>,
+    on_exit: Arc<dyn Fn(&Window) + Send + Sync + 'static>,
+}
+
 /// Connect a standalone editor to its journal. The original input path stays
 /// protected for the entire session, including after saving a copy.
 pub fn bind_editor(win: &Window, session: EditSession, source: Option<PathBuf>) -> Result<()> {
+    let _ = bind_editor_inner(win, session, source, None)?;
+    Ok(())
+}
+
+/// Connect a standalone editor to its journal using an injected [`UpdateBackend`]
+/// and exit hook in the single production lifecycle (so window close, discard,
+/// save-path guards, and update handoff all share one updater instance).
+pub fn bind_editor_with_update_backend(
+    win: &Window,
+    session: EditSession,
+    source: Option<PathBuf>,
+    config: UpdateConfig,
+    installed: bool,
+    backend: Arc<dyn UpdateBackend>,
+    on_exit: Arc<dyn Fn(&Window) + Send + Sync + 'static>,
+) -> Result<Rc<UpdateHandle>> {
+    let handle = bind_editor_inner(
+        win,
+        session,
+        source,
+        Some(UpdateInjection {
+            config,
+            installed,
+            backend,
+            on_exit,
+        }),
+    )?;
+    Ok(handle.expect("injected updater always returns a handle"))
+}
+
+fn bind_editor_inner(
+    win: &Window,
+    session: EditSession,
+    source: Option<PathBuf>,
+    injected: Option<UpdateInjection>,
+) -> Result<Option<Rc<UpdateHandle>>> {
     let sheet = session.workbook().sheets.first().ok_or_else(|| {
         invalid(if win.get_ui_rtl() {
             "لا توجد أوراق في المصنف."
@@ -48,10 +93,26 @@ pub fn bind_editor(win: &Window, session: EditSession, source: Option<PathBuf>) 
             "workbook has no sheets"
         })
     })?;
+    let (updater, protected_install_dirs) = match injected {
+        Some(inj) => {
+            let dirs =
+                crate::update::protected_install_dirs(&inj.config.install_dir, inj.installed);
+            let handle = crate::update::attach_editor_with_backend(
+                win,
+                inj.config,
+                inj.installed,
+                inj.backend,
+                inj.on_exit,
+            );
+            (Some(handle), dirs)
+        }
+        None => crate::update::attach_editor(win),
+    };
     let mut state = Editor {
         layout: GridLayout::for_editor(sheet),
         session,
         source,
+        protected_install_dirs,
         sheet: 0,
         viewport: Viewport::default(),
         renderer: Renderer::new(),
@@ -59,8 +120,15 @@ pub fn bind_editor(win: &Window, session: EditSession, source: Option<PathBuf>) 
     state.normalize_selection();
     win.set_workbook_title(state.session.workbook().title.as_str().into());
     win.set_on_disk(state.source.is_some());
+    win.set_workbook_path(
+        state
+            .source
+            .as_deref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
+            .into(),
+    );
     crate::chrome::bind_chrome(win);
-    let updater = crate::update::attach_editor(win);
     win.set_save_path(state.suggested_path("edited").into());
     win.set_export_path(state.suggested_path("export").into());
     state.sync(win);
@@ -155,6 +223,12 @@ pub fn bind_editor(win: &Window, session: EditSession, source: Option<PathBuf>) 
     let updater_close = updater.clone();
     win.window().on_close_requested(move || {
         if let Some(w) = weak.upgrade() {
+            if w.get_update_installing() {
+                tracing::warn!(
+                    "ignoring editor window close while update installation is in progress"
+                );
+                return CloseRequestResponse::KeepWindowShown;
+            }
             if w.get_dirty() || w.get_draft() != w.get_original() {
                 w.invoke_open_dialog("discard".into(), "".into());
                 return CloseRequestResponse::KeepWindowShown;
@@ -166,19 +240,20 @@ pub fn bind_editor(win: &Window, session: EditSession, source: Option<PathBuf>) 
         CloseRequestResponse::HideWindow
     });
     let weak = win.as_weak();
+    let updater_discard = updater.clone();
     win.on_discard(move || {
         if let Some(w) = weak.upgrade() {
             if w.get_update_installing() {
                 tracing::warn!("ignoring discard while update installation is in progress");
                 return;
             }
-            if let Some(updater) = &updater {
+            if let Some(updater) = &updater_discard {
                 updater.shutdown();
             }
             let _ = w.hide();
         }
     });
-    Ok(())
+    Ok(updater)
 }
 
 fn invalid(message: &str) -> JadawelError {
@@ -219,6 +294,14 @@ fn xlsx_omissions(sheets: &[Sheet], arabic: bool) -> String {
 fn editor_error(err: &JadawelError, arabic: bool) -> String {
     use JadawelError::*;
     if let SecurityLimit(reason) = err {
+        if reason.starts_with("refusing to save inside installation directory") {
+            return if arabic {
+                "لا يمكن الحفظ داخل مجلد تثبيت التطبيق. اختر مجلدًا آخر (مثل المستندات)."
+            } else {
+                "Cannot save inside the application installation folder. Choose another folder (such as Documents)."
+            }
+            .into();
+        }
         if reason.starts_with("destination file already exists")
             || reason.starts_with("refusing to overwrite protected input")
         {
@@ -298,6 +381,7 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
 struct Editor {
     session: EditSession,
     source: Option<PathBuf>,
+    protected_install_dirs: Vec<PathBuf>,
     sheet: usize,
     layout: GridLayout,
     viewport: Viewport,
@@ -306,9 +390,28 @@ struct Editor {
 
 impl Editor {
     fn suggested_path(&self, suffix: &str) -> String {
-        let path = self.source.as_deref().unwrap_or(Path::new("Jadawel.xlsx"));
-        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-        path.with_file_name(format!("{stem}-{suffix}.xlsx"))
+        let stem = self
+            .source
+            .as_deref()
+            .and_then(|p| p.file_stem())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Jadawel".to_owned());
+        let filename = format!("{stem}-{suffix}.xlsx");
+        if let Some(src) = self.source.as_deref() {
+            if !crate::update::is_path_in_protected_install_dirs(src, &self.protected_install_dirs)
+            {
+                let candidate = src.with_file_name(&filename);
+                if !crate::update::is_path_in_protected_install_dirs(
+                    &candidate,
+                    &self.protected_install_dirs,
+                ) {
+                    return candidate.to_string_lossy().into_owned();
+                }
+            }
+        }
+        crate::update::default_documents_dir(&self.protected_install_dirs)
+            .join(filename)
             .to_string_lossy()
             .into_owned()
     }
@@ -317,6 +420,16 @@ impl Editor {
         self.session.ensure_editable()?;
         let name = w.get_parameter();
         let path = Path::new(name.as_str());
+        if crate::update::is_path_in_protected_install_dirs(path, &self.protected_install_dirs) {
+            tracing::warn!(
+                path = %path.display(),
+                export,
+                "refusing to save/export workbook inside managed installation directory"
+            );
+            return Err(JadawelError::SecurityLimit(
+                "refusing to save inside installation directory".into(),
+            ));
+        }
         let ext = path
             .extension()
             .and_then(|s| s.to_str())
@@ -358,6 +471,12 @@ impl Editor {
         if !export {
             self.session.mark_saved();
             w.set_on_disk(true);
+            w.set_workbook_path(
+                crate::update::resolve_path_for_containment(path)
+                    .to_string_lossy()
+                    .as_ref()
+                    .into(),
+            );
             w.set_workbook_title(
                 path.file_name()
                     .unwrap_or_default()

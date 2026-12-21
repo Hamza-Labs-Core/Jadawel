@@ -263,7 +263,7 @@ fn editor_handoff_guard_blocks_inline_cell_edit_formula_bar_and_dirty_workbook()
     assert!(ui.get_editing_active());
     assert!(!ui.get_dirty());
     assert_eq!(
-        model.begin_handoff(ui.get_dirty(), ui.get_editing_active()),
+        model.begin_handoff(ui.get_dirty(), ui.get_editing_active(), false),
         HandoffDecision::BlockedEditing
     );
     assert_eq!(model.banner_view().phase, UpdatePhase::Blocked);
@@ -279,7 +279,7 @@ fn editor_handoff_guard_blocks_inline_cell_edit_formula_bar_and_dirty_workbook()
     assert!(ui.get_editing_active());
     assert!(!ui.get_dirty());
     assert_eq!(
-        model.begin_handoff(ui.get_dirty(), ui.get_editing_active()),
+        model.begin_handoff(ui.get_dirty(), ui.get_editing_active(), false),
         HandoffDecision::BlockedEditing
     );
 
@@ -289,7 +289,7 @@ fn editor_handoff_guard_blocks_inline_cell_edit_formula_bar_and_dirty_workbook()
     assert!(ui.get_dirty());
     assert!(!ui.get_editing_active());
     assert_eq!(
-        model.begin_handoff(ui.get_dirty(), ui.get_editing_active()),
+        model.begin_handoff(ui.get_dirty(), ui.get_editing_active(), false),
         HandoffDecision::BlockedDirty
     );
     assert_eq!(model.banner_view().phase, UpdatePhase::Blocked);
@@ -299,7 +299,7 @@ fn editor_handoff_guard_blocks_inline_cell_edit_formula_bar_and_dirty_workbook()
     assert!(!ui.get_dirty());
     assert!(!ui.get_editing_active());
     assert!(matches!(
-        model.begin_handoff(ui.get_dirty(), ui.get_editing_active()),
+        model.begin_handoff(ui.get_dirty(), ui.get_editing_active(), false),
         HandoffDecision::Proceed(_)
     ));
 }
@@ -358,4 +358,23 @@ fn viewer_window_wires_update_banner_in_ltr_and_rtl() {
     let before_c = checks.get();
     click_label(&ui, &t.get_update_retry());
     assert_eq!(checks.get(), before_c + 1);
+
+    // About dialog exposes a reachable bilingual "Check for updates" button in JadawelWindow.
+    for (rtl, label) in [(false, "Check for updates"), (true, "التحقق من التحديثات")]
+    {
+        ui.set_ui_rtl(rtl);
+        ui.invoke_open_about();
+        assert!(ui.get_show_about());
+        let before = checks.get();
+        click_label(&ui, label);
+        assert_eq!(
+            checks.get(),
+            before + 1,
+            "About dialog manual check should trigger check-updates (rtl={rtl})"
+        );
+        assert!(
+            !ui.get_show_about(),
+            "clicking Check for updates should close the About dialog"
+        );
+    }
 }

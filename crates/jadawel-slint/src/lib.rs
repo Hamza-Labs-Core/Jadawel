@@ -5,7 +5,7 @@ slint::include_modules!();
 pub mod chrome;
 mod editor;
 pub mod update;
-pub use editor::bind_editor;
+pub use editor::{bind_editor, bind_editor_with_update_backend};
 
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1900,16 +1900,60 @@ impl JadawelController {
 
     /// Wires all UI callbacks on `win` to this controller.
     pub fn bind_window(&self, win: &JadawelWindow) {
+        let _ = self.bind_window_inner(win, None);
+    }
+
+    /// Wires all UI callbacks on `win` to this controller using an injected
+    /// [`crate::update::UpdateBackend`] and exit hook in the single production
+    /// lifecycle (for integration tests).
+    pub fn bind_window_with_update_backend(
+        &self,
+        win: &JadawelWindow,
+        config: maktab_kit::update::UpdateConfig,
+        installed: bool,
+        backend: Arc<dyn crate::update::UpdateBackend>,
+        on_exit: Arc<dyn Fn(&JadawelWindow) + Send + Sync + 'static>,
+    ) -> Rc<crate::update::UpdateHandle> {
+        self.bind_window_inner(win, Some((config, installed, backend, on_exit)))
+            .expect("injected updater always returns a handle")
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn bind_window_inner(
+        &self,
+        win: &JadawelWindow,
+        injected: Option<(
+            maktab_kit::update::UpdateConfig,
+            bool,
+            Arc<dyn crate::update::UpdateBackend>,
+            Arc<dyn Fn(&JadawelWindow) + Send + Sync + 'static>,
+        )>,
+    ) -> Option<Rc<crate::update::UpdateHandle>> {
         self.sync_to_window(win);
-        let updater = crate::update::attach_viewer(win);
+        let updater = match injected {
+            Some((config, installed, backend, on_exit)) => Some(
+                crate::update::attach_viewer_with_backend(win, config, installed, backend, on_exit),
+            ),
+            None => crate::update::attach_viewer(win),
+        };
         let weak_banner = win.as_weak();
         win.on_focus_update_banner(move || {
             if let Some(w) = weak_banner.upgrade() {
                 crate::chrome::focus_update_banner_window(&w);
             }
         });
+        let weak_close = win.as_weak();
+        let updater_close = updater.clone();
         win.window().on_close_requested(move || {
-            if let Some(updater) = &updater {
+            if let Some(w) = weak_close.upgrade() {
+                if w.get_update_installing() {
+                    tracing::warn!(
+                        "ignoring viewer window close while update installation is in progress"
+                    );
+                    return slint::CloseRequestResponse::KeepWindowShown;
+                }
+            }
+            if let Some(updater) = &updater_close {
                 updater.shutdown();
             }
             slint::CloseRequestResponse::HideWindow
@@ -2032,6 +2076,7 @@ impl JadawelController {
         wire_async!(on_key_navigate, |st, _w, dir, shift| {
             st.key_navigate(dir.as_str(), shift);
         });
+        updater
     }
 }
 

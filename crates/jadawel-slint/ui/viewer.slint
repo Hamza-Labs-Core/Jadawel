@@ -178,6 +178,10 @@ export component JadawelViewer inherits Rectangle {
     ///   the hide; hosts that share the window should call `cancel-focus-recovery()`
     ///   from their focus-in handlers.
     in-out property <bool> show-about: false;
+    /// Standalone desktop window shows "Check for updates" inside the About dialog;
+    /// embedded hosts (e.g. Bareed) leave this false.
+    in property <bool> show-update-check: false;
+    in property <bool> update-installing: false;
     in property <string> workbook-title: "Jadawel";
     /// The width the host gives the viewer (for a window: the width of the window).
     /// Below 700 px the title in the toolbar is limited to 140 px instead of 320 px.
@@ -213,8 +217,9 @@ export component JadawelViewer inherits Rectangle {
     out property <bool> find-has-focus: find-input.has-focus;
     out property <bool> grid-has-focus: grid-keys.has-focus;
     out property <bool> about-button-has-focus: about-btn.has-focus;
-    /// `true` while keyboard focus is on the About dialog's Close button.
-    out property <bool> about-dialog-has-focus: about-close.has-focus;
+    /// `true` while keyboard focus is inside the About dialog.
+    out property <bool> about-dialog-has-focus: root.about-has-focus;
+    private property <bool> about-has-focus: about-close.has-focus || about-update.has-focus;
     /// Which of the viewer's controls has the keyboard focus: 1 Find, 2 the grid,
     /// 3 previous match, 4 next match, 5 copy, 6 zoom out, 7 reset zoom, 8 zoom in,
     /// 9 theme, 10 direction, 11 About, 12 the sheet tabs, 13 and 14 the buttons that
@@ -386,6 +391,7 @@ export component JadawelViewer inherits Rectangle {
     property <int> back-drops-cancelled: 0;
     property <int> forward-drops-cancelled: 0;
     property <int> close-drops-cancelled: 0;
+    property <int> update-drops-cancelled: 0;
 
     /// Tells the viewer that the host has just given the keyboard focus to a widget
     /// of its own. The viewer then does not put the focus back on one of its controls
@@ -395,6 +401,7 @@ export component JadawelViewer inherits Rectangle {
         root.back-drops-cancelled = sheet-back-btn.hidden-drops;
         root.forward-drops-cancelled = sheet-forward-btn.hidden-drops;
         root.close-drops-cancelled = about-close.hidden-drops;
+        root.update-drops-cancelled = about-update.hidden-drops;
     }
 
     // Each of these is the host choosing where the focus goes, so a recovery that
@@ -430,7 +437,7 @@ export component JadawelViewer inherits Rectangle {
     // by an `if`), so taking the focus never depends on a frame having been rendered
     // since `show-about` changed.
     function take-about-focus() {
-        if (root.show-about && !about-close.has-focus) {
+        if (root.show-about && !root.about-has-focus) {
             if (!root.about-return-captured) {
                 // The opening itself: the dialog takes the focus from wherever it is.
                 root.about-return-focus = root.focused-control;
@@ -454,7 +461,7 @@ export component JadawelViewer inherits Rectangle {
             // A new opening records its own return control - unless the dialog still
             // has the focus, because the host hid it a moment ago: that is the same
             // opening going on.
-            root.about-return-captured = about-close.has-focus;
+            root.about-return-captured = root.about-has-focus;
         }
         root.about-open-calls += 1;
         root.show-about = true;
@@ -499,7 +506,7 @@ export component JadawelViewer inherits Rectangle {
     /// the focus in the meantime, it keeps it.
     public function close-about() {
         root.show-about = false;
-        if (about-close.has-focus) {
+        if (root.about-has-focus) {
             root.focus-control(root.about-return-focus);
         }
         root.about-return-captured = false;
@@ -512,7 +519,7 @@ export component JadawelViewer inherits Rectangle {
     // it, so the dialog still has it here when nobody took it.)
     function settle-about-closed() {
         if (!root.show-about && root.about-return-captured) {
-            if (about-close.has-focus) {
+            if (root.about-has-focus) {
                 root.focus-control(root.about-return-focus);
             }
             root.about-return-captured = false;
@@ -550,7 +557,7 @@ export component JadawelViewer inherits Rectangle {
     // then neither `show-about` alone nor the focus alone reads differently from the
     // turn before. The focus goes to the control recorded when the dialog opened
     // (the grid if there was none), whatever else has been cleared since.
-    property <bool> about-closed-with-focus: !root.show-about && about-close.has-focus;
+    property <bool> about-closed-with-focus: !root.show-about && root.about-has-focus;
     changed about-closed-with-focus => {
         if (root.about-closed-with-focus) {
             root.focus-control(root.about-return-focus);
@@ -582,6 +589,7 @@ export component JadawelViewer inherits Rectangle {
     callback find-next();
     callback find-prev();
     callback key-navigate(string, bool);
+    callback check-updates();
 
     property <FlexboxLayoutDirection> row-dir: ui-rtl ? FlexboxLayoutDirection.row-reverse : FlexboxLayoutDirection.row;
     property <TextHorizontalAlignment> text-start: ui-rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
@@ -1363,7 +1371,7 @@ export component JadawelViewer inherits Rectangle {
         // and nothing can be clicked, and the window does not drop the focus. The
         // focus is then returned by the handlers above, never from inside a focus
         // notification.
-        visible: root.show-about || about-close.has-focus || about-close.holds-inactive-focus;
+        visible: root.show-about || about-close.has-focus || about-close.holds-inactive-focus || about-update.has-focus || about-update.holds-inactive-focus;
         width: root.show-about ? root.width : 0px;
         height: root.show-about ? root.height : 0px;
         clip: true;
@@ -1374,7 +1382,7 @@ export component JadawelViewer inherits Rectangle {
         }
 
         about-keys := FocusScope {
-            width: 360px;
+            width: 380px;
             height: 290px;
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
@@ -1387,7 +1395,13 @@ export component JadawelViewer inherits Rectangle {
                     return accept;
                 }
                 if (ev.text == Key.Tab || ev.text == Key.Backtab) {
-                    // Close is the only control: focus stays on it.
+                    if (root.show-update-check) {
+                        if (about-close.has-focus) {
+                            about-update.focus();
+                        } else {
+                            about-close.focus();
+                        }
+                    }
                     return accept;
                 }
                 reject
@@ -1446,6 +1460,35 @@ export component JadawelViewer inherits Rectangle {
                 }
                 HorizontalLayout {
                     alignment: center;
+                    spacing: root.show-update-check ? 8px : 0px;
+                    Rectangle {
+                        visible: root.show-update-check || about-update.has-focus || about-update.holds-inactive-focus;
+                        width: root.show-update-check ? about-update.min-width : 0px;
+                        height: 28px;
+                        clip: true;
+                        about-update := ToolBtn {
+                            x: 0px;
+                            y: 0px;
+                            label: root.ui-rtl ? "التحقق من التحديثات" : "Check for updates";
+                            clicked => {
+                                if (!root.update-installing) {
+                                    root.close-about();
+                                    root.check-updates();
+                                }
+                            }
+                            concealed: !root.show-about || !root.show-update-check;
+                            changed hidden-drops => {
+                                if (self.hidden-drops != root.update-drops-cancelled && root.focused-control == 0) {
+                                    if (!root.show-about) {
+                                        root.focus-control(root.about-return-focus);
+                                        root.about-return-captured = false;
+                                    } else {
+                                        about-close.focus();
+                                    }
+                                }
+                            }
+                        }
+                    }
                     about-close := ToolBtn {
                         label: root.ui-rtl ? "إغلاق" : "Close";
                         accent-style: true;

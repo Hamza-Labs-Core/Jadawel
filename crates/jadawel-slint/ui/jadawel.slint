@@ -4,7 +4,7 @@
 import { JadawelViewer, SheetTabItem, JadawelTheme } from "viewer.slint";
 
 import { JadawelEditor, EditAction, PaletteItem, Tokens, Accents, KitText, TooltipState, UpdatePhase } from "editor.slint";
-import { TooltipLayer, UpdateBanner } from "@maktab-kit/kit.slint";
+import { TooltipLayer, UpdateBanner, IconButton, AppIcons } from "@maktab-kit/kit.slint";
 export { SheetTabItem, JadawelTheme, JadawelEditor, EditAction, PaletteItem, Tokens, Accents, KitText, TooltipState, UpdatePhase }
 
 /// Standalone window wrapper around [`JadawelViewer`] for desktop use and tests.
@@ -18,15 +18,24 @@ export component JadawelWindow inherits Window {
 
     in-out property <bool> dark-theme <=> viewer.dark-theme;
     in-out property <bool> ui-rtl <=> viewer.ui-rtl;
+    in-out property <string> workbook-path;
     in property <UpdatePhase> update-phase: UpdatePhase.idle;
     in property <string> update-message;
     in property <string> update-version;
     in property <bool> update-busy;
     in property <bool> update-installing: false;
+    private property <bool> can-cancel-update-check: (root.update-phase == UpdatePhase.checking || root.update-phase == UpdatePhase.downloading) && !root.update-installing;
     out property <length> update-banner-height: update-banner.height;
-    out property <bool> update-banner-entry-has-focus: update-banner-entry.has-focus;
+    out property <bool> update-banner-has-focus: banner-scope.has-focus || cancel-check-btn.has-focus;
     callback focus-update-banner();
-    public function enter-update-banner() { update-banner-entry.focus(); }
+    public function enter-update-banner() {
+        if (root.update-phase == UpdatePhase.idle) { return; }
+        if (root.can-cancel-update-check) {
+            cancel-check-btn.focus-button();
+        } else {
+            banner-scope.focus();
+        }
+    }
     in property <bool> sheet-rtl <=> viewer.sheet-rtl;
     in-out property <bool> show-about <=> viewer.show-about;
     in property <string> workbook-title <=> viewer.workbook-title;
@@ -153,7 +162,7 @@ export component JadawelWindow inherits Window {
         focus-on-click: false;
         focus-on-tab-navigation: false;
         capture-key-pressed(ev) => {
-            if (update-banner.shown && ((ev.text == Key.F6 && ev.modifiers.shift)
+            if (!root.show-about && update-banner.shown && ((ev.text == Key.F6 && ev.modifiers.shift)
                 || ((ev.modifiers.control || ev.modifiers.meta) && ev.modifiers.shift && (ev.text == "u" || ev.text == "U")))) {
                 root.focus-update-banner();
                 return accept;
@@ -161,13 +170,8 @@ export component JadawelWindow inherits Window {
             reject
         }
 
-        // Not a Tab stop: Shift+F6 / Ctrl+Shift+U focuses it, and the next stop is
-        // the update banner's first actionable button.
-        update-banner-entry := FocusScope {
-            x: 0px; y: 0px; width: 0px; height: 0px;
-            focus-on-click: false;
-            focus-on-tab-navigation: false;
-        }
+        // Not a Tab stop: Shift+F6 / Ctrl+Shift+U focuses the banner directly
+        // without synthetic Tab traversal or modifier-release timing hazards.
         banner-scope := FocusScope {
             x: 0px;
             y: 0px;
@@ -175,10 +179,33 @@ export component JadawelWindow inherits Window {
             height: update-banner.height;
             focus-on-click: false;
             focus-on-tab-navigation: false;
+            accessible-role: groupbox;
+            accessible-label: update-banner.display-message;
             capture-key-pressed(ev) => {
                 if (ev.text == Key.Escape) {
+                    if (root.can-cancel-update-check) {
+                        root.dismiss-update();
+                    }
                     root.focus-grid();
                     return accept;
+                }
+                reject
+            }
+            key-pressed(ev) => {
+                if (ev.text == Key.Return || ev.text == " ") {
+                    if (root.update-phase == UpdatePhase.available || root.update-phase == UpdatePhase.blocked) {
+                        root.install-update();
+                        return accept;
+                    }
+                    if (root.update-phase == UpdatePhase.failed || root.update-phase == UpdatePhase.paused || root.update-phase == UpdatePhase.relaunch-failed) {
+                        root.check-updates();
+                        return accept;
+                    }
+                    if (root.update-phase == UpdatePhase.latest || root.can-cancel-update-check) {
+                        root.dismiss-update();
+                        root.focus-grid();
+                        return accept;
+                    }
                 }
                 reject
             }
@@ -203,12 +230,42 @@ export component JadawelWindow inherits Window {
                     root.focus-grid();
                 }
             }
+            Rectangle {
+                visible: root.can-cancel-update-check;
+                x: Tokens.rtl ? 1px : parent.width - 45px;
+                y: 1px;
+                width: root.can-cancel-update-check ? 44px : 0px;
+                height: max(0px, parent.height - 2px);
+                background: Tokens.surface;
+                clip: true;
+                cancel-check-btn := IconButton {
+                    x: Tokens.rtl ? 11px : 5px;
+                    y: (parent.height - self.height) / 2;
+                    icon: AppIcons.close;
+                    text: Tokens.rtl ? "إلغاء التحقق من التحديثات" : "Cancel update check";
+                    enabled: root.can-cancel-update-check;
+                    clicked => {
+                        root.dismiss-update();
+                        root.focus-grid();
+                    }
+                }
+            }
+            if banner-scope.has-focus && update-banner.shown: Rectangle {
+                width: 100%;
+                height: 100%;
+                border-width: 2px;
+                border-color: Tokens.focus;
+                background: transparent;
+            }
         }
         viewer := JadawelViewer {
             x: 0px;
             y: update-banner.height;
             width: root.width;
             height: root.height - update-banner.height;
+            show-update-check: true;
+            update-installing: root.update-installing;
+            check-updates => { root.check-updates(); }
         }
     }
     // The window's one tooltip bubble, above everything.
