@@ -14,7 +14,8 @@ use crate::{JadawelEditor, JadawelWindow, UpdatePhase};
 use maktab_kit::update::{
     awake, clock, decode_hex, random_sample, recover_interrupted_install, verifying_key_from_bytes,
     AuthenticodePolicy, Gate, Lang, Recheck, StagedUpdate, StatusState, TransferCause,
-    TransferError, UpdateConfig, UpdateError, Updater, INSTALL_MARKER, RECHECK_TICK,
+    TransferError, UpdateConfig, UpdateError, Updater, INSTALL_MARKER, RECHECK_JITTER,
+    RECHECK_TICK,
 };
 use slint::ComponentHandle;
 use std::{
@@ -171,6 +172,29 @@ impl UpdateBackend for ProductionUpdateBackend {
         lang: Lang,
         relaunch_args: &[&str],
     ) -> Result<(), UpdateError> {
+        let installed = current_exe_is_installed(&config.install_dir);
+        let protected_dirs = protected_install_dirs(&config.install_dir, installed);
+        match scan_protected_install_dirs(&protected_dirs) {
+            InstallDirScan::Clean => {}
+            InstallDirScan::ContainsWorkbooks(paths) => {
+                tracing::warn!(
+                    count = paths.len(),
+                    first = ?paths.first(),
+                    "aborting update handoff before replacement: spreadsheet files found inside managed installation directory"
+                );
+                return Err(install_dir_blocked_error(format!(
+                    "{} workbook(s) found inside managed installation directory",
+                    paths.len()
+                )));
+            }
+            InstallDirScan::Incomplete(reason) => {
+                tracing::warn!(
+                    %reason,
+                    "aborting update handoff before replacement: fail-closed installation directory scan incomplete"
+                );
+                return Err(install_dir_blocked_error(reason));
+            }
+        }
         let updater = Updater::new(config.clone());
         #[cfg(windows)]
         {
@@ -215,22 +239,217 @@ pub fn build_update_config(
     Ok(config)
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
-                    out.pop();
-                } else if !out.has_root() {
-                    out.push(comp);
-                }
+const INSTALL_DIR_BLOCKED_ERR_PREFIX: &str = "install_dir_blocked:";
+const INSTALL_DIR_SCAN_MAX_DEPTH: usize = 32;
+const INSTALL_DIR_SCAN_MAX_ENTRIES: usize = 10_000;
+const MAX_SYMLINK_DEPTH: usize = 40;
+
+/// Constructs the structured `UpdateError` returned when pre-replacement
+/// verification detects user workbooks (or an incomplete scan) in a managed
+/// installation directory.
+pub fn install_dir_blocked_error(detail: impl Into<String>) -> UpdateError {
+    UpdateError::UnsafePath(format!(
+        "{INSTALL_DIR_BLOCKED_ERR_PREFIX} {}",
+        detail.into()
+    ))
+}
+
+/// Returns whether `error` signals that handoff aborted at the replacement
+/// boundary because a managed installation directory could not be certified
+/// free of user workbooks.
+pub fn is_install_dir_blocked_error(error: &UpdateError) -> bool {
+    matches!(
+        error,
+        UpdateError::UnsafePath(msg) if msg.starts_with(INSTALL_DIR_BLOCKED_ERR_PREFIX)
+    )
+}
+
+/// Outcome of scanning managed installation directories for user spreadsheet
+/// files prior to destructive update replacement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstallDirScan {
+    /// Every scanned directory was traversed completely with no user workbooks found.
+    Clean,
+    /// One or more user spreadsheet files exist inside a managed installation directory.
+    ContainsWorkbooks(Vec<PathBuf>),
+    /// The scan could not prove the directory is clean (I/O error, depth cap, or
+    /// entry cap) and must fail closed.
+    Incomplete(String),
+}
+
+impl InstallDirScan {
+    /// Returns `true` only when the scan completed cleanly with zero workbooks found.
+    pub fn is_clean(&self) -> bool {
+        matches!(self, Self::Clean)
+    }
+}
+
+fn is_workbook_file_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "xlsx" | "xls" | "xlsm" | "xlsb" | "csv" | "tsv" | "ods"
+            )
+        })
+}
+
+/// Recursively scans `dir` for user spreadsheet files (`.xlsx`, `.xls`, `.xlsm`,
+/// `.xlsb`, `.csv`, `.tsv`, `.ods`, case-insensitive), failing closed with
+/// [`InstallDirScan::Incomplete`] on any filesystem error, depth cap, or entry cap.
+pub fn scan_install_dir_for_workbooks(dir: &Path) -> InstallDirScan {
+    scan_install_dir_for_workbooks_with_limits(
+        dir,
+        INSTALL_DIR_SCAN_MAX_DEPTH,
+        INSTALL_DIR_SCAN_MAX_ENTRIES,
+    )
+}
+
+/// Like [`scan_install_dir_for_workbooks`] with explicit depth and entry caps.
+pub fn scan_install_dir_for_workbooks_with_limits(
+    dir: &Path,
+    max_depth: usize,
+    max_entries: usize,
+) -> InstallDirScan {
+    let root_meta = match std::fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return InstallDirScan::Clean,
+        Err(err) => {
+            return InstallDirScan::Incomplete(format!(
+                "cannot inspect installation directory {}: {err}",
+                dir.display()
+            ));
+        }
+    };
+
+    if root_meta.file_type().is_symlink() {
+        match std::fs::metadata(dir) {
+            Ok(target_meta) if target_meta.is_dir() => {}
+            Ok(_) => {
+                return InstallDirScan::Incomplete(format!(
+                    "installation path {} is not a directory",
+                    dir.display()
+                ));
             }
-            other => out.push(other),
+            Err(err) => {
+                return InstallDirScan::Incomplete(format!(
+                    "cannot resolve installation directory symlink {}: {err}",
+                    dir.display()
+                ));
+            }
+        }
+    } else if !root_meta.is_dir() {
+        if is_workbook_file_path(dir) {
+            return InstallDirScan::ContainsWorkbooks(vec![dir.to_path_buf()]);
+        }
+        return InstallDirScan::Incomplete(format!(
+            "installation path {} is not a directory",
+            dir.display()
+        ));
+    }
+
+    let mut stack = vec![(dir.to_path_buf(), 0usize)];
+    let mut entries_seen = 0usize;
+    let mut found = Vec::new();
+
+    while let Some((current, depth)) = stack.pop() {
+        let entries = match std::fs::read_dir(&current) {
+            Ok(rd) => rd,
+            Err(err) => {
+                return InstallDirScan::Incomplete(format!(
+                    "failed to read directory {}: {err}",
+                    current.display()
+                ));
+            }
+        };
+
+        for entry_res in entries {
+            let entry = match entry_res {
+                Ok(entry) => entry,
+                Err(err) => {
+                    return InstallDirScan::Incomplete(format!(
+                        "failed to read entry in {}: {err}",
+                        current.display()
+                    ));
+                }
+            };
+            entries_seen += 1;
+            if entries_seen > max_entries {
+                return InstallDirScan::Incomplete(format!(
+                    "installation directory scan exceeded {max_entries} entries at {}",
+                    current.display()
+                ));
+            }
+
+            let path = entry.path();
+            let file_type = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(err) => {
+                    return InstallDirScan::Incomplete(format!(
+                        "failed to read file type for {}: {err}",
+                        path.display()
+                    ));
+                }
+            };
+
+            if file_type.is_symlink() {
+                if is_workbook_file_path(&path) {
+                    found.push(path);
+                }
+            } else if file_type.is_dir() {
+                let next_depth = depth + 1;
+                if next_depth > max_depth {
+                    return InstallDirScan::Incomplete(format!(
+                        "installation directory scan exceeded max depth {max_depth} at {}",
+                        path.display()
+                    ));
+                }
+                stack.push((path, next_depth));
+            } else if is_workbook_file_path(&path) {
+                found.push(path);
+            }
         }
     }
-    out
+
+    if found.is_empty() {
+        InstallDirScan::Clean
+    } else {
+        found.sort();
+        InstallDirScan::ContainsWorkbooks(found)
+    }
+}
+
+/// Scans every directory in `install_dirs` fail-closed.
+pub fn scan_protected_install_dirs(install_dirs: &[PathBuf]) -> InstallDirScan {
+    scan_protected_install_dirs_with_limits(
+        install_dirs,
+        INSTALL_DIR_SCAN_MAX_DEPTH,
+        INSTALL_DIR_SCAN_MAX_ENTRIES,
+    )
+}
+
+/// Scans every directory in `install_dirs` fail-closed with explicit limits.
+pub fn scan_protected_install_dirs_with_limits(
+    install_dirs: &[PathBuf],
+    max_depth: usize,
+    max_entries: usize,
+) -> InstallDirScan {
+    let mut found = Vec::new();
+    for dir in install_dirs {
+        match scan_install_dir_for_workbooks_with_limits(dir, max_depth, max_entries) {
+            InstallDirScan::Clean => {}
+            InstallDirScan::ContainsWorkbooks(mut paths) => found.append(&mut paths),
+            InstallDirScan::Incomplete(reason) => return InstallDirScan::Incomplete(reason),
+        }
+    }
+    if found.is_empty() {
+        InstallDirScan::Clean
+    } else {
+        found.sort();
+        found.dedup();
+        InstallDirScan::ContainsWorkbooks(found)
+    }
 }
 
 #[cfg(windows)]
@@ -250,43 +469,87 @@ fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
     path
 }
 
-/// Resolves `path` (even when the target file or leaf subdirectories do not yet
-/// exist) to an absolute, lexically normalized path whose deepest existing
-/// ancestor has been canonicalized (resolving symlinks and Windows short names).
-pub fn resolve_path_for_containment(path: &Path) -> PathBuf {
-    let abs = if path.is_relative() {
+fn absolutize_path(path: &Path) -> PathBuf {
+    if path.is_relative() {
         std::env::current_dir()
             .map(|cwd| cwd.join(path))
             .unwrap_or_else(|_| path.to_path_buf())
     } else {
         path.to_path_buf()
-    };
-    let normalized = normalize_lexical(&abs);
-    let mut existing = normalized.as_path();
-    let mut tail = Vec::new();
-    while !existing.exists() {
-        let Some(name) = existing.file_name() else {
-            return strip_verbatim_prefix(normalized);
-        };
-        tail.push(name.to_os_string());
-        let Some(parent) = existing.parent() else {
-            return strip_verbatim_prefix(normalized);
-        };
-        existing = parent;
     }
-    let mut resolved = std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
-    for part in tail.into_iter().rev() {
-        resolved.push(part);
+}
+
+fn resolve_components_following_symlinks(path: &Path, depth: usize) -> PathBuf {
+    let abs = absolutize_path(path);
+    let mut resolved = PathBuf::new();
+    let mut existing_prefix = true;
+
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(prefix) => {
+                resolved.push(prefix.as_os_str());
+            }
+            Component::RootDir => {
+                resolved.push(comp.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if existing_prefix {
+                    let candidate = resolved.join("..");
+                    if let Ok(canon) = std::fs::canonicalize(&candidate) {
+                        resolved = strip_verbatim_prefix(canon);
+                        continue;
+                    }
+                }
+                if matches!(
+                    resolved.components().next_back(),
+                    Some(Component::Normal(_))
+                ) {
+                    resolved.pop();
+                    existing_prefix = resolved.exists();
+                } else if !resolved.has_root() {
+                    resolved.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(part) => {
+                resolved.push(part);
+                if existing_prefix {
+                    if let Ok(canon) = std::fs::canonicalize(&resolved) {
+                        resolved = strip_verbatim_prefix(canon);
+                    } else if depth < MAX_SYMLINK_DEPTH {
+                        // Also follow dangling symlinks / reparse points whose target
+                        // does not yet exist on disk.
+                        if let Ok(target) = std::fs::read_link(&resolved) {
+                            let joined = if target.is_absolute() {
+                                target
+                            } else {
+                                resolved.parent().map(|p| p.join(&target)).unwrap_or(target)
+                            };
+                            resolved = resolve_components_following_symlinks(&joined, depth + 1);
+                            existing_prefix = resolved.exists();
+                        } else {
+                            existing_prefix = false;
+                        }
+                    } else {
+                        existing_prefix = false;
+                    }
+                }
+            }
+        }
     }
+
     strip_verbatim_prefix(resolved)
 }
 
-/// Returns whether `path` resolves to `dir` or any descendant inside `dir`
-/// (case-insensitive on Windows, symlink-aware on existing ancestors, safe for
-/// not-yet-created target filenames).
-pub fn is_path_inside_dir(path: &Path, dir: &Path) -> bool {
-    let path = resolve_path_for_containment(path);
-    let dir = resolve_path_for_containment(dir);
+/// Resolves `path` component-by-component into an absolute path without
+/// lexically collapsing `..` before symlinks are resolved, canonicalizing every
+/// existing prefix (and following dangling symlinks) before appending
+/// nonexistent tail components.
+pub fn resolve_path_for_containment(path: &Path) -> PathBuf {
+    resolve_components_following_symlinks(path, 0)
+}
+
+fn resolved_path_starts_with_dir(path: &Path, dir: &Path) -> bool {
     #[cfg(windows)]
     {
         let path_s = path
@@ -310,8 +573,37 @@ pub fn is_path_inside_dir(path: &Path, dir: &Path) -> bool {
     }
     #[cfg(not(windows))]
     {
-        path.starts_with(&dir)
+        path.starts_with(dir)
     }
+}
+
+/// Returns whether `path` resides inside `dir` (case-insensitive on Windows,
+/// symlink-aware without lexical `..` stripping before symlink resolution).
+///
+/// Checks BOTH:
+/// 1. The actual canonicalized parent directory (plus leaf filename without
+///    following a leaf symlink), catching symlinks inside `dir` pointing out;
+/// 2. The canonicalized target path itself (including dangling symlinks),
+///    catching symlinks outside `dir` pointing inside.
+pub fn is_path_inside_dir(path: &Path, dir: &Path) -> bool {
+    let dir_resolved = resolve_path_for_containment(dir);
+    let abs = absolutize_path(path);
+
+    // (a) Check canonicalized parent directory + final normal component without
+    // following a symlink on the final component itself.
+    if let (Some(Component::Normal(name)), Some(parent)) =
+        (abs.components().next_back(), abs.parent())
+    {
+        let parent_resolved = resolve_path_for_containment(parent);
+        let via_parent = parent_resolved.join(name);
+        if resolved_path_starts_with_dir(&via_parent, &dir_resolved) {
+            return true;
+        }
+    }
+
+    // (b) Check the fully resolved target path itself (following leaf symlinks).
+    let target_resolved = resolve_path_for_containment(&abs);
+    resolved_path_starts_with_dir(&target_resolved, &dir_resolved)
 }
 
 /// Returns whether `exe` resides inside `install_dir` (case-insensitive on Windows).
@@ -474,6 +766,11 @@ impl UpdateModel {
         self.installing
     }
 
+    /// Returns the planned timestamp of the next scheduled background check, if any.
+    pub fn next_check_at(&self) -> Option<Duration> {
+        self.recheck.next_check()
+    }
+
     /// Returns whether the banner is blocked on unsaved/active edits with a staged update ready.
     pub fn is_blocked_with_staged(&self) -> bool {
         self.status == StatusState::Blocked && self.staged.is_some()
@@ -513,8 +810,8 @@ impl UpdateModel {
             );
         let message = if self.status == StatusState::Blocked && self.blocked_install_dir {
             match self.lang {
-                Lang::Ar => "هذا المصنف موجود داخل مجلد التثبيت وسيُحذف عند التحديث. احفظ نسخة في مكان آخر قبل التحديث.".to_owned(),
-                Lang::En => "This workbook is inside the installation folder and would be deleted by updating. Save a copy elsewhere before updating.".to_owned(),
+                Lang::Ar => "توجد مصنفات داخل مجلد التثبيت أو تعذّر التحقق من خلوّه، وستُحذف عند التحديث. انقلها خارج مجلد التثبيت قبل التحديث.".to_owned(),
+                Lang::En => "Spreadsheet files are inside the installation folder (or could not be verified) and would be deleted by updating. Move them out before updating.".to_owned(),
             }
         } else {
             self.config.format_status(&self.status, self.lang)
@@ -679,6 +976,10 @@ impl UpdateModel {
             Err(transfer_err) => {
                 if transfer_err.error == UpdateError::Cancelled {
                     tracing::info!(?kind, "update check cancelled cooperatively");
+                    if self.installed {
+                        self.recheck
+                            .plan(now, TransferCause::Settled, RECHECK_JITTER.as_secs());
+                    }
                     self.last_error = None;
                     if matches!(
                         self.status,
@@ -779,6 +1080,10 @@ impl UpdateModel {
     /// Records a handoff failure, unfreezing editing without losing user state
     /// or the staged update so the user can retry.
     pub fn handoff_failed(&mut self, error: UpdateError) {
+        if is_install_dir_blocked_error(&error) {
+            self.abort_handoff_install_dir();
+            return;
+        }
         self.installing = false;
         self.dismissed = false;
         self.blocked_install_dir = false;
@@ -795,17 +1100,24 @@ impl UpdateModel {
     }
 
     /// Hides the banner cleanly and cancels any active check when dismissed.
+    /// When cancelling an active check for an installed copy, schedules a normal
+    /// future background recheck so automatic checks remain active for the rest
+    /// of the session.
     /// Returns `true` if dismissal succeeded (and any active worker should be
     /// signalled to cancel), or `false` if blocked by an in-progress install.
-    pub fn dismiss(&mut self) -> bool {
+    pub fn dismiss(&mut self, now: Duration) -> bool {
         if self.installing || matches!(self.status, StatusState::Closing | StatusState::Waiting(_))
         {
             return false;
         }
-        self.in_flight = None;
+        let was_in_flight = self.in_flight.take().is_some();
         self.downloading = false;
         self.blocked_install_dir = false;
         self.dismissed = true;
+        if was_in_flight && self.installed {
+            self.recheck
+                .plan(now, TransferCause::Settled, RECHECK_JITTER.as_secs());
+        }
         match &self.status {
             StatusState::Available(v) => {
                 self.dismissed_version = Some(v.clone());
@@ -1165,9 +1477,28 @@ impl<W: UpdateHost> UpdateRuntime<W> {
             }
             let protected_dirs =
                 protected_install_dirs(&state.model.config().install_dir, state.model.installed);
-            let workbook_in_install_dir = workbook_path
+            let workbook_path_in_install_dir = workbook_path
                 .as_deref()
                 .is_some_and(|p| is_path_in_protected_install_dirs(p, &protected_dirs));
+            let install_dir_scan = scan_protected_install_dirs(&protected_dirs);
+            match &install_dir_scan {
+                InstallDirScan::Clean => {}
+                InstallDirScan::ContainsWorkbooks(paths) => {
+                    tracing::warn!(
+                        count = paths.len(),
+                        first = ?paths.first(),
+                        "update install handoff blocked: spreadsheet files exist inside managed installation directory"
+                    );
+                }
+                InstallDirScan::Incomplete(reason) => {
+                    tracing::warn!(
+                        %reason,
+                        "update install handoff blocked: fail-closed installation directory scan incomplete"
+                    );
+                }
+            }
+            let workbook_in_install_dir =
+                workbook_path_in_install_dir || !install_dir_scan.is_clean();
             state.model.set_lang(lang);
             let decision =
                 state
@@ -1250,12 +1581,13 @@ impl<W: UpdateHost> UpdateRuntime<W> {
                         if already_shutdown {
                             return;
                         }
-                        // Defense-in-depth: revalidate workbook path and clean state on
-                        // UI thread right before closing so user files can never be lost.
+                        // Defense-in-depth: revalidate workbook path, install-dir scan, and clean
+                        // state on UI thread right before closing so user files can never be lost.
                         let workbook_in_install_dir = ui
                             .workbook_path()
                             .as_deref()
-                            .is_some_and(|p| is_path_in_protected_install_dirs(p, &protected_dirs));
+                            .is_some_and(|p| is_path_in_protected_install_dirs(p, &protected_dirs))
+                            || !scan_protected_install_dirs(&protected_dirs).is_clean();
                         if workbook_in_install_dir {
                             tracing::warn!(
                                 version = %staged.version,
@@ -1312,7 +1644,7 @@ impl<W: UpdateHost> UpdateRuntime<W> {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        if !state.model.dismiss() {
+        if !state.model.dismiss(clock()) {
             tracing::debug!("ignoring dismiss while installation handoff is in progress");
             return;
         }
@@ -1525,7 +1857,7 @@ pub(crate) fn attach_viewer_with_backend(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use maktab_kit::update::{ReleaseAsset, RECHECK_FLOOR};
+    use maktab_kit::update::{ReleaseAsset, RECHECK_FLOOR, RECHECK_INTERVAL};
     use std::path::PathBuf;
 
     fn sample_staged(version: &str) -> StagedUpdate {
@@ -1765,7 +2097,7 @@ mod tests {
             Duration::from_secs(10) + RECHECK_FLOOR + Duration::from_secs(60),
             Duration::from_secs(10) + RECHECK_FLOOR + Duration::from_secs(60)
         ));
-        assert!(!model.dismiss());
+        assert!(!model.dismiss(Duration::from_secs(11)));
         assert_eq!(
             model.begin_handoff(false, false, false),
             HandoffDecision::Busy
@@ -1868,7 +2200,7 @@ mod tests {
             model.request_manual_check(Duration::from_secs(12)),
             ManualCheckAction::StartWorker
         );
-        assert!(model.dismiss());
+        assert!(model.dismiss(Duration::from_secs(13)));
         assert_eq!(model.in_flight(), None);
         assert_eq!(model.banner_view().phase, UpdatePhase::Idle);
     }
@@ -1894,7 +2226,7 @@ mod tests {
 
         model.finish_check(Duration::from_secs(70), 0, Ok(Some(sample_staged("0.2.0"))));
         assert_eq!(model.banner_view().phase, UpdatePhase::Available);
-        assert!(model.dismiss());
+        assert!(model.dismiss(Duration::from_secs(75)));
         assert_eq!(model.banner_view().phase, UpdatePhase::Idle);
         assert!(model.banner_view().message.is_empty());
 
@@ -1907,5 +2239,321 @@ mod tests {
         let mut model = UpdateModel::new(test_config(), false, Lang::En);
         assert!(!model.request_background_check(Duration::from_secs(120), Duration::from_secs(120)));
         assert_eq!(model.in_flight(), None);
+    }
+
+    #[test]
+    fn cancelling_first_check_preserves_scheduled_background_rechecks() {
+        // 1. Installed app starts initial background startup check, then cancels via dismiss.
+        let mut model = UpdateModel::new(test_config(), true, Lang::En);
+        assert!(model.request_background_check(Duration::from_secs(60), Duration::from_secs(60)));
+        assert_eq!(model.in_flight(), Some(CheckKind::Background));
+
+        let cancelled_at = Duration::from_secs(65);
+        assert!(model.dismiss(cancelled_at));
+        assert_eq!(model.in_flight(), None);
+        assert_eq!(model.next_check_at(), Some(cancelled_at + RECHECK_INTERVAL));
+
+        // Before RECHECK_INTERVAL elapses, background check stays quiet.
+        let before = cancelled_at + RECHECK_INTERVAL - Duration::from_secs(1);
+        assert!(!model.request_background_check(before, before));
+
+        // Once the clock advances past RECHECK_INTERVAL, background check fires again!
+        let after = cancelled_at + RECHECK_INTERVAL + Duration::from_secs(1);
+        assert!(model.request_background_check(after, after));
+        assert_eq!(model.in_flight(), Some(CheckKind::Background));
+
+        // 2. Installed app starts a manual check first, then cancels via finish_check(Cancelled).
+        let mut model2 = UpdateModel::new(test_config(), true, Lang::En);
+        assert_eq!(
+            model2.request_manual_check(Duration::from_secs(10)),
+            ManualCheckAction::StartWorker
+        );
+        let cancel_finish = Duration::from_secs(15);
+        model2.finish_check(
+            cancel_finish,
+            0,
+            Err(TransferError {
+                error: UpdateError::Cancelled,
+                cause: TransferCause::Stalled,
+            }),
+        );
+        assert_eq!(
+            model2.next_check_at(),
+            Some(cancel_finish + RECHECK_INTERVAL)
+        );
+        let after2 = cancel_finish + RECHECK_INTERVAL + Duration::from_secs(1);
+        assert!(model2.request_background_check(after2, after2));
+        assert_eq!(model2.in_flight(), Some(CheckKind::Background));
+    }
+
+    #[test]
+    fn install_dir_scan_detects_nested_workbooks_and_fails_closed() {
+        let base = std::env::temp_dir().join(format!("jadawel-scan-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let missing = base.join("does-not-exist");
+        assert_eq!(
+            scan_install_dir_for_workbooks(&missing),
+            InstallDirScan::Clean
+        );
+
+        let install = base.join("Install");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::write(install.join("jadawel.exe"), b"bin").unwrap();
+        std::fs::write(install.join(".maktab-install"), b"marker").unwrap();
+        std::fs::write(install.join("README.txt"), b"docs").unwrap();
+        assert_eq!(
+            scan_install_dir_for_workbooks(&install),
+            InstallDirScan::Clean
+        );
+
+        // Nested spreadsheet files across all supported extensions (case-insensitive).
+        let nested = install.join("sub").join("deep");
+        std::fs::create_dir_all(&nested).unwrap();
+        for name in [
+            "a.xlsx", "b.XLS", "c.XlSm", "d.xlsb", "e.CSV", "f.tsv", "g.OdS",
+        ] {
+            let p = nested.join(name);
+            std::fs::write(&p, b"sheet").unwrap();
+            match scan_install_dir_for_workbooks(&install) {
+                InstallDirScan::ContainsWorkbooks(paths) => {
+                    assert!(
+                        paths.iter().any(|found| found == &p),
+                        "expected {p:?} in {paths:?}"
+                    );
+                }
+                other => panic!("expected ContainsWorkbooks for {name}, got {other:?}"),
+            }
+            std::fs::remove_file(&p).unwrap();
+        }
+        assert_eq!(
+            scan_install_dir_for_workbooks(&install),
+            InstallDirScan::Clean
+        );
+
+        // Depth cap MUST fail closed with Incomplete (never Clean!).
+        let too_deep = install.join("d1").join("d2").join("d3");
+        std::fs::create_dir_all(&too_deep).unwrap();
+        assert!(matches!(
+            scan_install_dir_for_workbooks_with_limits(&install, 2, 1000),
+            InstallDirScan::Incomplete(_)
+        ));
+        std::fs::remove_dir_all(install.join("d1")).unwrap();
+
+        // Entry cap MUST fail closed with Incomplete (never Clean!).
+        assert!(matches!(
+            scan_install_dir_for_workbooks_with_limits(&install, 32, 2),
+            InstallDirScan::Incomplete(_)
+        ));
+
+        // Non-directory install path MUST fail closed with Incomplete (never Clean!).
+        let file_as_dir = base.join("not-a-dir.bin");
+        std::fs::write(&file_as_dir, b"binary").unwrap();
+        assert!(matches!(
+            scan_install_dir_for_workbooks(&file_as_dir),
+            InstallDirScan::Incomplete(_)
+        ));
+
+        // On Unix (when non-root), unreadable subdir MUST fail closed with Incomplete.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = install.join("locked");
+            std::fs::create_dir_all(&locked).unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let unreadable = std::fs::read_dir(&locked).is_err();
+            let scan = scan_install_dir_for_workbooks(&install);
+            let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
+            if unreadable {
+                assert!(matches!(scan, InstallDirScan::Incomplete(_)));
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn production_backend_handoff_aborts_before_replacement_and_unfreezes_to_blocked() {
+        let base =
+            std::env::temp_dir().join(format!("jadawel-prod-handoff-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let install = base.join("Install");
+        let staging = base.join("Staging");
+        std::fs::create_dir_all(install.join("nested")).unwrap();
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(install.join("nested").join("budget.XLSX"), b"sheet").unwrap();
+
+        let key = parse_release_public_key(RELEASE_PUB_HEX).unwrap();
+        let cfg = UpdateConfig::with_dirs(
+            "Jadawel",
+            "جداول",
+            "0.1.7",
+            "https://github.com/Hamza-Labs-Core/Jadawel/releases/latest/download/release.json",
+            key,
+            install.clone(),
+            staging,
+        );
+        let staged = sample_staged("0.2.0");
+
+        let err = ProductionUpdateBackend
+            .handoff(&cfg, &staged, Lang::En, &[])
+            .expect_err("handoff must abort before destructive replacement when workbooks exist");
+        assert!(
+            is_install_dir_blocked_error(&err),
+            "expected install_dir_blocked error, got {err:?}"
+        );
+
+        // Feeding the replacement-boundary abort into UpdateModel unfreezes cleanly to Blocked.
+        let mut model = UpdateModel::new(cfg.clone(), false, Lang::En);
+        assert_eq!(
+            model.request_manual_check(Duration::from_secs(5)),
+            ManualCheckAction::StartWorker
+        );
+        model.finish_check(Duration::from_secs(6), 0, Ok(Some(staged.clone())));
+        assert!(matches!(
+            model.begin_handoff(false, false, false),
+            HandoffDecision::Proceed(_)
+        ));
+        assert!(model.is_installing());
+
+        model.handoff_failed(err);
+        assert!(!model.is_installing());
+        assert_eq!(model.banner_view().phase, UpdatePhase::Blocked);
+        assert!(model
+            .banner_view()
+            .message
+            .contains("inside the installation folder"));
+        assert!(model.staged().is_some());
+
+        // Also fail closed when install_dir cannot be scanned (non-directory file).
+        let file_install = base.join("not-a-dir");
+        std::fs::write(&file_install, b"x").unwrap();
+        let mut bad_cfg = cfg;
+        bad_cfg.install_dir = file_install;
+        let err2 = ProductionUpdateBackend
+            .handoff(&bad_cfg, &staged, Lang::En, &[])
+            .expect_err("handoff must fail closed on Incomplete install-dir scan");
+        assert!(is_install_dir_blocked_error(&err2));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn path_containment_rejects_symlinks_in_and_out_and_preserves_os_dotdot_order() {
+        let base = std::env::temp_dir().join(format!(
+            "jadawel-symlink-containment-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let install = base.join("Install");
+        let install_sub = install.join("sub");
+        let outside = base.join("Outside");
+        let outside_sub = outside.join("sub");
+        std::fs::create_dir_all(&install_sub).unwrap();
+        std::fs::create_dir_all(&outside_sub).unwrap();
+
+        let outside_real = outside.join("real.xlsx");
+        let install_real = install.join("real.xlsx");
+        std::fs::write(&outside_real, b"outside").unwrap();
+        std::fs::write(&install_real, b"inside").unwrap();
+
+        // Directory link helpers: Unix symlinks on Unix; directory junctions on Windows
+        // (junctions work without Administrator / Developer Mode).
+        fn make_dir_link(link: &Path, target: &Path) -> std::io::Result<()> {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(target, link)
+            }
+            #[cfg(windows)]
+            {
+                let status = std::process::Command::new("cmd")
+                    .args([
+                        "/C",
+                        "mklink",
+                        "/J",
+                        &link.to_string_lossy(),
+                        &target.to_string_lossy(),
+                    ])
+                    .output()?;
+                if status.status.success() {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::other(
+                        String::from_utf8_lossy(&status.stderr).into_owned(),
+                    ))
+                }
+            }
+        }
+
+        // 1. Directory link OUTSIDE install_dir pointing INSIDE install_dir/sub:
+        //    - direct child is inside install_dir (rejected)
+        //    - `outside/dir_in/../escape.xlsx` resolves through `dir_in` -> `install_dir/sub/..`
+        //      = `install_dir/escape.xlsx` (MUST be rejected — proves `..` is NOT lexically
+        //      stripped before symlink/junction resolution!)
+        let outside_dir_in = outside.join("dir_in");
+        make_dir_link(&outside_dir_in, &install_sub).expect("create outside->inside dir link");
+        assert!(is_path_inside_dir(&outside_dir_in, &install));
+        assert!(is_path_inside_dir(
+            &outside_dir_in.join("book.xlsx"),
+            &install
+        ));
+        assert!(
+            is_path_inside_dir(&outside_dir_in.join("..").join("escape_in.xlsx"), &install),
+            "outside/dir_in/../escape_in.xlsx resolves inside install_dir and must be rejected"
+        );
+
+        // 2. Directory link INSIDE install_dir pointing OUTSIDE to outside/sub:
+        //    - the link path itself lives inside install_dir (rejected by parent check!)
+        //    - `install/dir_out/../sibling.xlsx` resolves through `dir_out` -> `outside/sub/..`
+        //      = `outside/sibling.xlsx` (matches OS resolution, NOT lexical `install/sibling.xlsx`)
+        let install_dir_out = install.join("dir_out");
+        make_dir_link(&install_dir_out, &outside_sub).expect("create inside->outside dir link");
+        assert!(
+            is_path_inside_dir(&install_dir_out, &install),
+            "link inside install_dir pointing outside must be rejected"
+        );
+        assert!(
+            !is_path_inside_dir(&install_dir_out.join("..").join("sibling.xlsx"), &install),
+            "install/dir_out/../sibling.xlsx resolves through dir_out to outside/sibling.xlsx"
+        );
+
+        // 3. File symlinks (always run on Unix; run on Windows when privilege/DevMode allows).
+        let file_link_inside_to_outside = install.join("link_out.xlsx");
+        let file_link_outside_to_inside = outside.join("link_in.xlsx");
+        let dangling_outside_to_inside = outside.join("dangling_in.xlsx");
+
+        let make_file_symlink = |link: &Path, target: &Path| -> std::io::Result<()> {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(target, link)
+            }
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_file(target, link)
+            }
+        };
+
+        if make_file_symlink(&file_link_inside_to_outside, &outside_real).is_ok() {
+            assert!(
+                is_path_inside_dir(&file_link_inside_to_outside, &install),
+                "file symlink inside install_dir pointing outside must be rejected"
+            );
+            make_file_symlink(&file_link_outside_to_inside, &install_real)
+                .expect("create outside->inside file symlink");
+            assert!(
+                is_path_inside_dir(&file_link_outside_to_inside, &install),
+                "file symlink outside install_dir pointing inside must be rejected"
+            );
+            make_file_symlink(&dangling_outside_to_inside, &install.join("future.xlsx"))
+                .expect("create dangling outside->inside file symlink");
+            assert!(
+                is_path_inside_dir(&dangling_outside_to_inside, &install),
+                "dangling file symlink outside install_dir pointing inside must be rejected"
+            );
+        }
+
+        // Remove directory links before recursive cleanup.
+        let _ = std::fs::remove_dir(&outside_dir_in);
+        let _ = std::fs::remove_dir(&install_dir_out);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
