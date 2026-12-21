@@ -9,7 +9,7 @@ use maktab_kit::{commands, snap, suite, window, App};
 use slint::platform::{Key, WindowEvent};
 use slint::{ComponentHandle, SharedString, Timer};
 
-use crate::{JadawelEditor, PaletteItem};
+use crate::{JadawelEditor, JadawelWindow, PaletteItem, UpdatePhase};
 
 /// This app in the suite switcher.
 pub const APP: App = App::Jadawel;
@@ -34,6 +34,12 @@ pub fn bind_chrome(win: &JadawelEditor) {
     win.on_focus_title_bar(move || {
         if let Some(w) = weak.upgrade() {
             focus_title_bar(&w);
+        }
+    });
+    let weak = win.as_weak();
+    win.on_focus_update_banner(move || {
+        if let Some(w) = weak.upgrade() {
+            focus_update_banner(&w);
         }
     });
     snap::install(
@@ -61,6 +67,11 @@ pub fn bind_chrome(win: &JadawelEditor) {
 /// in. The kit's title bar has no call for this, so the editor focuses the
 /// stop just before it and, once the key handler has returned, moves the focus
 /// one step on, as Tab would.
+/// Put the keyboard focus on the title bar's first button (the suite
+/// switcher). The grid keeps Tab for moving between cells, so F6 is the way
+/// in. The kit's title bar has no call for this, so the editor focuses the
+/// stop just before it and, once the key handler has returned, moves the focus
+/// one step on, as Tab would.
 pub fn focus_title_bar(ui: &JadawelEditor) {
     ui.invoke_enter_title_bar();
     let weak = ui.as_weak();
@@ -70,6 +81,51 @@ pub fn focus_title_bar(ui: &JadawelEditor) {
         };
         // Only if nothing took the focus in the meantime.
         if ui.get_title_bar_entry_has_focus() {
+            let tab: SharedString = Key::Tab.into();
+            ui.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: tab.clone() });
+            ui.window()
+                .dispatch_event(WindowEvent::KeyReleased { text: tab });
+        }
+    });
+}
+
+/// Put the keyboard focus on the update banner's first actionable button
+/// without stealing spreadsheet Tab navigation.
+pub fn focus_update_banner(ui: &JadawelEditor) {
+    if ui.get_update_phase() == UpdatePhase::Idle {
+        return;
+    }
+    ui.invoke_enter_update_banner();
+    let weak = ui.as_weak();
+    Timer::single_shot(Duration::ZERO, move || {
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        if ui.get_update_banner_entry_has_focus() {
+            let tab: SharedString = Key::Tab.into();
+            ui.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: tab.clone() });
+            ui.window()
+                .dispatch_event(WindowEvent::KeyReleased { text: tab });
+        }
+    });
+}
+
+/// Put the keyboard focus on the viewer window's update banner without
+/// stealing spreadsheet Tab navigation.
+pub fn focus_update_banner_window(ui: &JadawelWindow) {
+    if ui.get_update_phase() == UpdatePhase::Idle {
+        return;
+    }
+    ui.invoke_cancel_focus_recovery();
+    ui.invoke_enter_update_banner();
+    let weak = ui.as_weak();
+    Timer::single_shot(Duration::ZERO, move || {
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        if ui.get_update_banner_entry_has_focus() {
             let tab: SharedString = Key::Tab.into();
             ui.window()
                 .dispatch_event(WindowEvent::KeyPressed { text: tab.clone() });

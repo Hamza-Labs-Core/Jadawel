@@ -72,6 +72,13 @@ pub fn bind_editor(win: &Window, session: EditSession, source: Option<PathBuf>) 
         let Some(w) = weak.upgrade() else {
             return false;
         };
+        if w.get_update_installing() {
+            tracing::warn!(
+                ?action,
+                "ignoring editor action while update installation is in progress"
+            );
+            return false;
+        }
         let mut e = model.borrow_mut();
         let result = e.execute(&w, action, arg);
         e.finish(&w, result)
@@ -82,6 +89,10 @@ pub fn bind_editor(win: &Window, session: EditSession, source: Option<PathBuf>) 
         let Some(w) = weak.upgrade() else {
             return false;
         };
+        if w.get_update_installing() {
+            tracing::debug!("ignoring editor navigation while update installation is in progress");
+            return false;
+        }
         let mut e = model.borrow_mut();
         let result = e.commit(&w).map(|()| e.step(dr, dc, extend));
         e.finish(&w, result)
@@ -92,6 +103,10 @@ pub fn bind_editor(win: &Window, session: EditSession, source: Option<PathBuf>) 
         let Some(w) = weak.upgrade() else {
             return false;
         };
+        if w.get_update_installing() {
+            tracing::debug!("ignoring editor pick while update installation is in progress");
+            return false;
+        }
         let mut e = model.borrow_mut();
         let Some((row, col)) = e.layout.hit_test(x, y, &e.viewport) else {
             return false;
@@ -152,10 +167,14 @@ pub fn bind_editor(win: &Window, session: EditSession, source: Option<PathBuf>) 
     });
     let weak = win.as_weak();
     win.on_discard(move || {
-        if let Some(updater) = &updater {
-            updater.shutdown();
-        }
         if let Some(w) = weak.upgrade() {
+            if w.get_update_installing() {
+                tracing::warn!("ignoring discard while update installation is in progress");
+                return;
+            }
+            if let Some(updater) = &updater {
+                updater.shutdown();
+            }
             let _ = w.hide();
         }
     });
@@ -377,6 +396,9 @@ impl Editor {
     }
 
     fn commit(&mut self, w: &Window) -> Result<()> {
+        if w.get_update_installing() {
+            return Err(invalid("Update installation in progress"));
+        }
         let draft = w.get_draft();
         if draft != w.get_original() {
             let s = self.selection();
@@ -408,6 +430,9 @@ impl Editor {
 
     fn execute(&mut self, w: &Window, action: Action, arg: i32) -> Result<()> {
         use Action::*;
+        if w.get_update_installing() {
+            return Err(invalid("Update installation in progress"));
+        }
         if action == Cancel
             || (action == Undo && (w.get_inline_edit() || w.get_draft() != w.get_original()))
         {

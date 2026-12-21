@@ -20,7 +20,7 @@ use jadawel_slint::{
 };
 use maktab_kit::update::{AuthenticodePolicy, Lang, ReleaseAsset, StagedUpdate, UpdateConfig};
 use slint::platform::{Key, PointerEventButton, WindowEvent};
-use slint::{ComponentHandle, LogicalPosition, LogicalSize, SharedString};
+use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model, SharedString};
 
 fn tap(window: &slint::Window, x: f32, y: f32) {
     let position = LogicalPosition::new(x, y);
@@ -188,11 +188,58 @@ fn editor_palette_and_update_banner_wire_check_install_and_dismiss() {
     click_label(&ui, &t.get_update_retry());
     assert_eq!(checks.get(), before + 1);
 
+    // Blocked state routes banner Retry to install-update (distinct from palette check-updates).
+    ui.set_update_phase(UpdatePhase::Blocked);
+    ui.set_update_message("Finish saving before updating.".into());
+    let before_installs = installs.get();
+    let before_checks = checks.get();
+    click_label(&ui, &t.get_update_retry());
+    assert_eq!(installs.get(), before_installs + 1);
+    assert_eq!(checks.get(), before_checks);
+
     // Returning to idle restores exact grid layout.
     ui.set_update_phase(UpdatePhase::Idle);
     assert_eq!(ui.get_update_banner_height(), 0.0);
     assert_eq!(ui.get_grid_y(), baseline_grid_y);
     assert_eq!(ui.get_grid_height(), baseline_grid_h);
+}
+
+#[test]
+fn editor_update_installing_freezes_mutations_and_unfreezes_cleanly() {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = JadawelEditor::new().unwrap();
+    bind_editor(&ui, EditSession::new_blank(false), None).unwrap();
+    ui.window().set_size(LogicalSize::new(1360., 840.));
+    ui.show().unwrap();
+    ui.invoke_focus_grid();
+
+    // Freeze workbook edits while installation handoff is in progress.
+    ui.set_update_installing(true);
+    assert!(!ui.get_dirty());
+    assert!(!ui.get_bold());
+    assert_eq!(ui.get_sheets().row_count(), 1);
+
+    // Typing, F2 inline edit, formula focus, direct actions, navigation, and pick are all blocked.
+    press_key(ui.window(), "9");
+    press_key(ui.window(), Key::F2);
+    assert!(!ui.get_inline_edit());
+    ui.invoke_focus_formula();
+    assert!(!ui.get_formula_has_focus());
+    assert!(!ui.invoke_action(EditAction::Bold, 0));
+    assert!(!ui.invoke_action(EditAction::AddSheet, 0));
+    assert!(!ui.invoke_action(EditAction::InsertRow, 0));
+    assert!(!ui.invoke_navigate(0, 1, false));
+    assert!(!ui.invoke_pick(120., 60., false));
+    assert!(!ui.get_dirty());
+    assert!(!ui.get_bold());
+    assert_eq!(ui.get_sheets().row_count(), 1);
+    assert_eq!(ui.get_address(), "A1");
+
+    // Unfreezing restores normal editing cleanly.
+    ui.set_update_installing(false);
+    assert!(ui.invoke_action(EditAction::Bold, 0));
+    assert!(ui.get_bold());
+    assert!(ui.get_dirty());
 }
 
 #[test]

@@ -1902,6 +1902,12 @@ impl JadawelController {
     pub fn bind_window(&self, win: &JadawelWindow) {
         self.sync_to_window(win);
         let updater = crate::update::attach_viewer(win);
+        let weak_banner = win.as_weak();
+        win.on_focus_update_banner(move || {
+            if let Some(w) = weak_banner.upgrade() {
+                crate::chrome::focus_update_banner_window(&w);
+            }
+        });
         win.window().on_close_requested(move || {
             if let Some(updater) = &updater {
                 updater.shutdown();
