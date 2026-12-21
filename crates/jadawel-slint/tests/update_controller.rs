@@ -172,6 +172,7 @@ struct GateState {
 struct MockBackend {
     check_calls: AtomicUsize,
     handoff_calls: AtomicUsize,
+    replaces_in_place: bool,
     check_mode: Mutex<CheckMode>,
     check_started: AtomicBool,
     check_finished: AtomicBool,
@@ -181,9 +182,14 @@ struct MockBackend {
 
 impl MockBackend {
     fn new(mode: CheckMode) -> Arc<Self> {
+        Self::with_replaces_in_place(mode, false)
+    }
+
+    fn with_replaces_in_place(mode: CheckMode, replaces_in_place: bool) -> Arc<Self> {
         Arc::new(Self {
             check_calls: AtomicUsize::new(0),
             handoff_calls: AtomicUsize::new(0),
+            replaces_in_place,
             check_mode: Mutex::new(mode),
             check_started: AtomicBool::new(false),
             check_finished: AtomicBool::new(false),
@@ -301,6 +307,10 @@ impl UpdateBackend for MockBackend {
             g = guard;
         }
         g.outcome.clone()
+    }
+
+    fn handoff_replaces_in_place(&self) -> bool {
+        self.replaces_in_place
     }
 }
 
@@ -1086,6 +1096,87 @@ fn update_banner_keyboard_shortcuts_survive_held_modifiers_in_editor_and_viewer(
     assert!(viewer.get_grid_has_focus());
 }
 
+fn unix_in_place_replacement_supersedes_process_and_hides_dead_retry() {
+    // 1. Unix post-replacement LaunchFailed -> dismiss-only Latest notice in EN & AR,
+    //    superseded process rejects further checks and installs.
+    let backend = MockBackend::with_replaces_in_place(
+        CheckMode::Immediate(Ok(Some(sample_staged("0.2.0")))),
+        true,
+    );
+    let (ui, exits) = new_editor_with_backend(backend.clone());
+
+    ui.invoke_check_updates();
+    pump_until("Unix Available banner", || {
+        ui.get_update_phase() == UpdatePhase::Available
+    });
+
+    ui.invoke_install_update();
+    backend.wait_for_handoff_entered();
+    backend.release_handoff(Err(UpdateError::LaunchFailed("exec failed".into())));
+    pump_until("Unix post-replacement dismiss-only notice", || {
+        ui.get_update_phase() == UpdatePhase::Latest
+    });
+    assert_eq!(exits.load(Ordering::SeqCst), 0);
+    assert!(!ui.get_update_installing());
+    assert!(!ui.get_update_busy());
+    assert!(ui
+        .get_update_message()
+        .as_str()
+        .contains("Close and reopen Jadawel"));
+
+    // Language switch keeps the localized close-and-reopen notice in Arabic.
+    ui.set_ui_rtl(true);
+    ui.invoke_ui_rtl_changed(true);
+    pump();
+    assert_eq!(ui.get_update_phase(), UpdatePhase::Latest);
+    assert!(ui
+        .get_update_message()
+        .as_str()
+        .contains("أغلق جداول وأعد فتحه"));
+
+    // Superseded process refuses further checks and installs.
+    ui.invoke_check_updates();
+    ui.invoke_install_update();
+    pump();
+    assert_eq!(backend.check_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.handoff_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(ui.get_update_phase(), UpdatePhase::Latest);
+
+    // Dismiss hides the notice cleanly while keeping checks disabled.
+    ui.invoke_dismiss_update();
+    pump();
+    assert_eq!(ui.get_update_phase(), UpdatePhase::Idle);
+    ui.invoke_check_updates();
+    pump();
+    assert_eq!(backend.check_calls.load(Ordering::SeqCst), 1);
+
+    // 2. Unix successful in-place replacement when workbook becomes dirty before exit:
+    //    keeps window open without restoring Blocked or allowing retries/checks.
+    let backend2 = MockBackend::with_replaces_in_place(
+        CheckMode::Immediate(Ok(Some(sample_staged("0.2.0")))),
+        true,
+    );
+    let (ui2, exits2) = new_editor_with_backend(backend2.clone());
+    ui2.invoke_check_updates();
+    pump_until("Unix dirty-post-replace Available", || {
+        ui2.get_update_phase() == UpdatePhase::Available
+    });
+    ui2.invoke_install_update();
+    backend2.wait_for_handoff_entered();
+    ui2.set_dirty(true);
+    backend2.release_handoff(Ok(()));
+    pump_until("Unix dirty-post-replace unfrozen to Idle", || {
+        !ui2.get_update_installing() && ui2.get_update_phase() == UpdatePhase::Idle
+    });
+    assert_eq!(exits2.load(Ordering::SeqCst), 0);
+    assert!(ui2.window().is_visible());
+    ui2.invoke_check_updates();
+    ui2.invoke_install_update();
+    pump();
+    assert_eq!(backend2.check_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(backend2.handoff_calls.load(Ordering::SeqCst), 1);
+}
+
 #[test]
 fn production_update_controller_hardening_guarantees() {
     i_slint_backend_testing::init_integration_test_with_system_time();
@@ -1098,4 +1189,5 @@ fn production_update_controller_hardening_guarantees() {
     post_handoff_revalidation_aborts_exit_if_workbook_mutated();
     cooperative_cancellation_queued_completion_race_and_close_shutdown();
     update_banner_keyboard_shortcuts_survive_held_modifiers_in_editor_and_viewer();
+    unix_in_place_replacement_supersedes_process_and_hides_dead_retry();
 }
