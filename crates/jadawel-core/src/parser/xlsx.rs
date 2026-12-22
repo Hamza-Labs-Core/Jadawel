@@ -634,6 +634,7 @@ fn parse_styles(
                                 dxf_style.underline = dxf_font.underline;
                                 dxf_style.strikethrough = dxf_font.strikethrough;
                                 dxf_style.text_color = dxf_font.text_color;
+                                dxf_style.theme_text = dxf_font.theme_text;
                             }
                             "fill" => {
                                 style.fill =
@@ -874,6 +875,8 @@ fn parse_dxf_font_node(
             "color" => {
                 let col = parse_color_node(ch, theme_colors, indexed_colors);
                 f.color = col;
+                f.theme_text = is_theme_text(ch);
+                d.theme_text = f.theme_text;
                 if col.is_some() {
                     d.text_color = col;
                 }
@@ -977,7 +980,10 @@ fn parse_font_node(
                     .map(|v| v != "0" && v != "false")
                     .unwrap_or(true)
             }
-            "color" => f.color = parse_color_node(ch, theme_colors, indexed_colors),
+            "color" => {
+                f.color = parse_color_node(ch, theme_colors, indexed_colors);
+                f.theme_text = is_theme_text(ch);
+            }
             _ => {}
         }
     }
@@ -1096,6 +1102,16 @@ fn parse_alignment_node(node: Node<'_, '_>) -> Alignment {
         reading_order,
         indent,
     }
+}
+
+fn is_theme_text(node: Node<'_, '_>) -> bool {
+    node.attribute("rgb").is_none()
+        && node.attribute("theme") == Some("1")
+        && node
+            .attribute("tint")
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0)
+            == 0.0
 }
 
 fn parse_color_node(
