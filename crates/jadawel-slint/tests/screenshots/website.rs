@@ -146,11 +146,14 @@ fn sales(rtl: bool, width: f32, height: f32, night: bool) -> Workbook {
         sheet.columns.entry(col).or_default().width_px =
             Some(if col == 0 { unit * 1.25 } else { unit });
     }
-    let body = ((height - 24. - 76. - 2. * 42.) / 12.).floor();
+    // Short windows give the spare height to the data rows, so Arabic
+    // letters keep the dots below the line.
+    let (heading, region) = if height < 640. { (50., 30.) } else { (76., 42.) };
+    let body = ((height - 24. - heading - 2. * region) / 12.).floor();
     for row in 0..15 {
         sheet.rows.entry(row).or_default().height_px = Some(match row {
-            0 => 76.,
-            2 | 8 => 42.,
+            0 => heading,
+            2 | 8 => region,
             _ => body,
         });
     }
