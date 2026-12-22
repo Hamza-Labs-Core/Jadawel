@@ -131,7 +131,15 @@ fn screenshots() {
         editor.set_ui_rtl(rtl);
         editor.set_dark_theme(dark);
         save(&editor, &folder.join(format!("editor-{name}.png")));
-        if !dark {
+        if dark {
+            let shot = editor.window().take_snapshot().unwrap();
+            let paper = shot
+                .as_bytes()
+                .chunks_exact(4)
+                .filter(|pixel| pixel[..3] == [57, 58, 60])
+                .count();
+            assert!(paper > 100_000, "expected a Graphite canvas");
+        } else {
             let tokens = editor.global::<jadawel_slint::Tokens>();
             let actual = editor.window().take_snapshot().unwrap();
             assert_eq!((actual.width(), actual.height()), (1440, 900));
