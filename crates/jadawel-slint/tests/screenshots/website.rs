@@ -11,25 +11,41 @@ use jadawel_core::{
 use jadawel_slint::{bind_editor, JadawelEditor};
 use slint::{ComponentHandle, LogicalSize};
 
-// Harbour. Each workbook owns its colors, independent of the app theme.
-const HEAD: [&str; 6] = ["164B61", "00746C", "36669D", "684C90", "A94928", "DDB04F"];
-const BANDS: [[&str; 6]; 2] = [
-    ["ECF1F2", "EBF4F3", "EFF3F7", "F3F1F6", "F8F0EE", "FCF9F1"],
-    ["D5DFE3", "D1E6E5", "DBE3ED", "E4DFEB", "F0DED8", "F9F1DF"],
-];
+/// One green family. Only the quarter total stands out from the other columns.
+/// Each workbook owns its colors, independent of the app theme.
+struct Palette {
+    title: &'static str,
+    header: &'static str,
+    region: &'static str,
+    branch: &'static str,
+    bands: [&'static str; 2],
+    quarter: [&'static str; 2],
+    total: &'static str,
+}
 
-const NIGHT: [[&str; 6]; 2] = [
-    ["182933", "163333", "1B3045", "30293F", "392921", "382F1E"],
-    ["243E4B", "1B4241", "233C54", "403652", "493329", "493E29"],
-];
+const DAY: Palette = Palette {
+    title: "FFFFFF",
+    header: "1F6F5C",
+    region: "D3E5DF",
+    branch: "E6F0EC",
+    bands: ["F8FBFA", "F0F6F4"],
+    quarter: ["E3F0EB", "DAEBE5"],
+    total: "174F42",
+};
+
+const NIGHT: Palette = Palette {
+    title: "151D1B",
+    header: "1E5D4E",
+    region: "20332E",
+    branch: "1B2A26",
+    bands: ["17211F", "1A2624"],
+    quarter: ["1B3029", "1E362F"],
+    total: "17443A",
+};
 
 fn cell_style(night: bool, fill: &str, size: f32, numeric: bool, bold: bool) -> CellStyle {
     let white = Color::rgb(255, 255, 255);
-    let dark = if night {
-        fill != HEAD[5]
-    } else {
-        HEAD[..5].contains(&fill) || fill == "203648"
-    };
+    let dark = night || fill == DAY.header || fill == DAY.total;
     let edge = BorderEdge {
         style: BorderLineStyle::Medium,
         color: Some(if night { Color::rgb(16, 24, 32) } else { white }),
@@ -67,7 +83,7 @@ fn cell_style(night: bool, fill: &str, size: f32, numeric: bool, bold: bool) -> 
 }
 
 fn sales(rtl: bool, width: f32, height: f32, night: bool) -> Workbook {
-    let bands = if night { NIGHT } else { BANDS };
+    let palette = if night { NIGHT } else { DAY };
     let style = |fill: &str, size, numeric, bold| cell_style(night, fill, size, numeric, bold);
     let (file, tab, title, headers, regions, branches, total) = if rtl {
         (
@@ -141,9 +157,9 @@ fn sales(rtl: bool, width: f32, height: f32, night: bool) -> Workbook {
     for (row, label) in [(0, title), (2, regions[0]), (8, regions[1])] {
         let mut c = super::cell(label);
         c.style_id = wb.add_style(if row == 0 {
-            style(bands[0][0], 19., false, true)
+            style(palette.title, 19., false, true)
         } else {
-            style(bands[1][0], 13., false, true)
+            style(palette.region, 13., false, true)
         });
         sheet.merged_cells.push(MergedRange {
             start_row: row,
@@ -155,7 +171,7 @@ fn sales(rtl: bool, width: f32, height: f32, night: bool) -> Workbook {
     }
     for (col, label) in headers.iter().enumerate() {
         let mut c = super::cell(label);
-        c.style_id = wb.add_style(style(HEAD[col], 14., false, true));
+        c.style_id = wb.add_style(style(palette.header, 14., false, true));
         sheet.set_cell(1, col as u32, c);
     }
     let sales = [
@@ -174,28 +190,34 @@ fn sales(rtl: bool, width: f32, height: f32, night: bool) -> Workbook {
     for (i, [jan, feb, mar, target]) in sales.into_iter().enumerate() {
         let row = 3 + i as u32 + u32::from(i >= 5);
         let mut label = super::cell(branches[i]);
-        label.style_id = wb.add_style(style(HEAD[1 + i % 5], 13., false, true));
+        label.style_id = wb.add_style(style(palette.branch, 13., false, true));
         sheet.set_cell(row, 0, label);
+        let band = i % 5 % 2;
         for (j, value) in [jan, feb, mar, jan + feb + mar, target]
             .into_iter()
             .enumerate()
         {
             sums[j] += value;
             let line = row + 1;
+            let fill = if j == 3 {
+                palette.quarter
+            } else {
+                palette.bands
+            }[band];
             sheet.set_cell(
                 row,
                 j as u32 + 1,
                 Cell {
                     value: CellValue::Number(f64::from(value)),
                     formula: (j == 3).then(|| format!("SUM(B{line}:D{line})").into()),
-                    style_id: wb.add_style(style(bands[i % 5 % 2][j + 1], 14., true, false)),
+                    style_id: wb.add_style(style(fill, 14., true, j == 3)),
                     ..Default::default()
                 },
             );
         }
     }
     let mut label = super::cell(total);
-    label.style_id = wb.add_style(style("203648", 14., false, true));
+    label.style_id = wb.add_style(style(palette.total, 14., false, true));
     sheet.set_cell(14, 0, label);
     for (j, sum) in sums.into_iter().enumerate() {
         let col = char::from(b'B' + j as u8);
@@ -205,7 +227,7 @@ fn sales(rtl: bool, width: f32, height: f32, night: bool) -> Workbook {
             Cell {
                 value: CellValue::Number(f64::from(sum)),
                 formula: Some(format!("SUM({col}4:{col}14)").into()),
-                style_id: wb.add_style(style("203648", 14., true, true)),
+                style_id: wb.add_style(style(palette.total, 14., true, true)),
                 ..Default::default()
             },
         );
