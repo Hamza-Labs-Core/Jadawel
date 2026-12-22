@@ -4,6 +4,9 @@
 //! `JADAWEL_SHOTS=<folder> cargo test -p jadawel-slint --test screenshots -- --ignored`
 //!
 //! Arabic and English, dark and light, and a tooltip on a toolbar button.
+#[path = "screenshots/website.rs"]
+mod website;
+
 use std::{path::Path, sync::Arc, time::Duration};
 
 use i_slint_backend_testing::{ElementHandle, ElementQuery};
@@ -18,7 +21,7 @@ use slint::{ComponentHandle, LogicalPosition, LogicalSize};
 const WIDTH: f32 = 1440.;
 const HEIGHT: f32 = 900.;
 
-fn save(component: &impl ComponentHandle, path: &Path) {
+fn save(component: &impl ComponentHandle, path: &Path) -> tiny_skia::Pixmap {
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1));
     let shot = component.window().take_snapshot().expect("snapshot");
     let bytes: Vec<u8> = shot
@@ -30,6 +33,7 @@ fn save(component: &impl ComponentHandle, path: &Path) {
     let pixmap = tiny_skia::Pixmap::from_vec(bytes, size).unwrap();
     pixmap.save_png(path).expect("write screenshot");
     println!("{}", path.display());
+    pixmap
 }
 
 /// Rest the pointer on the first visible element with one of these
@@ -130,7 +134,7 @@ fn screenshots() {
     ] {
         editor.set_ui_rtl(rtl);
         editor.set_dark_theme(dark);
-        save(&editor, &folder.join(format!("editor-{name}.png")));
+        save(&editor, &folder.join(format!("library-{name}.png")));
         if dark {
             let shot = editor.window().take_snapshot().unwrap();
             let paper = shot
@@ -194,4 +198,5 @@ fn screenshots() {
     hover(&viewer, &["Zoom in"]);
     save(&viewer, &folder.join("viewer-en-light-tooltip.png"));
     viewer.hide().unwrap();
+    website::capture(folder);
 }
