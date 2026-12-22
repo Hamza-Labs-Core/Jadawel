@@ -360,8 +360,10 @@ fn viewer_window_wires_update_banner_in_ltr_and_rtl() {
     assert_eq!(checks.get(), before_c + 1);
 
     // About dialog exposes a reachable bilingual "Check for updates" button in JadawelWindow.
-    for (rtl, label) in [(false, "Check for updates"), (true, "التحقق من التحديثات")]
-    {
+    for (rtl, label) in [
+        (false, "Check for updates"),
+        (true, "التحقق من وجود تحديثات"),
+    ] {
         ui.set_ui_rtl(rtl);
         ui.invoke_open_about();
         assert!(ui.get_show_about());

@@ -285,7 +285,10 @@ fn xlsx_omissions(sheets: &[Sheet], arabic: bool) -> String {
     if features.is_empty() {
         String::new()
     } else if arabic {
-        format!("ستُحذف من نسخة XLSX {}", features.join("، "))
+        format!(
+            "لن تتضمن نسخة XLSX العناصر التالية: {}.",
+            features.join("، ")
+        )
     } else {
         format!("The XLSX copy will omit {}.", features.join(", "))
     }
@@ -343,10 +346,10 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             "Nothing to undo" => "لا يوجد إجراء للتراجع عنه.",
             "Nothing to redo" => "لا يوجد إجراء لإعادته.",
             r if r.starts_with("Undo unavailable") => {
-                "التراجع غير متاح. حدّ السجل ١٦ ميبيبايت و١٢٨ خطوة."
+                "التراجع غير متاح. حدّ السجل 128 خطوة أو 16 MiB، أيهما أسبق."
             }
             r if r.starts_with("sheet name") || r.contains("worksheet name") => {
-                "اختر اسمًا فريدًا وصالحًا للورقة من ١ إلى ٣١ حرفًا."
+                "اختر اسمًا فريدًا وصالحًا للورقة من 1 إلى 31 حرفًا."
             }
             _ => "تعذّر إكمال العملية. تحقّق من بيانات المصنف.",
         },
@@ -1129,5 +1132,39 @@ fn editor_theme(dark: bool) -> RenderTheme {
         } else {
             RenderTheme::light()
         }
+    }
+}
+
+#[cfg(test)]
+mod arabic_text_tests {
+    use super::*;
+
+    #[test]
+    fn xlsx_omissions_and_errors_keep_ascii_digits_and_parity() {
+        let demo = crate::demo_workbook();
+        let en = xlsx_omissions(&demo.sheets, false);
+        let ar = xlsx_omissions(&demo.sheets, true);
+        assert!(
+            en.contains("XLSX") && en.contains("charts") && en.contains("hyperlinks"),
+            "en={en}"
+        );
+        assert!(
+            ar.contains("XLSX") && ar.contains("المخططات") && ar.contains("الارتباطات التشعبية"),
+            "ar={ar}"
+        );
+
+        let undo_err = JadawelError::MalformedContent("Undo unavailable".into());
+        let ar_undo = editor_error(&undo_err, true);
+        assert!(
+            ar_undo.contains("128") && ar_undo.contains("16 MiB"),
+            "ar={ar_undo}"
+        );
+
+        let name_err = JadawelError::MalformedContent("sheet name invalid".into());
+        let ar_name = editor_error(&name_err, true);
+        assert!(
+            ar_name.contains("1") && ar_name.contains("31"),
+            "ar={ar_name}"
+        );
     }
 }

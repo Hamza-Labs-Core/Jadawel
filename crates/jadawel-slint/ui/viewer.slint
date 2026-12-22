@@ -663,7 +663,7 @@ export component JadawelViewer inherits Rectangle {
                         horizontal-stretch: 0;
                         height: 28px;
                         text <=> root.find-query;
-                        placeholder-text: root.ui-rtl ? "بحث في الورقة..." : "Find in sheet...";
+                        placeholder-text: root.ui-rtl ? "بحث في الورقة…" : "Find in sheet…";
                         accessible-label: root.ui-rtl ? "بحث في الورقة" : "Find in sheet";
                         edited(val) => { root.find-changed(val); }
                         // Enter goes to the next match, Shift+Enter to the previous one.
@@ -1433,8 +1433,8 @@ export component JadawelViewer inherits Rectangle {
                 }
                 Text {
                     text: root.ui-rtl
-                        ? "عارض الجداول العربية الأصيل — رخصة MPL-2.0"
-                        : "Arabic-native spreadsheet viewer — MPL-2.0";
+                        ? "عارض الجداول بالعربية والإنجليزية — رخصة MPL-2.0"
+                        : "Arabic and English spreadsheet viewer — MPL-2.0";
                     font-size: 12px;
                     color: JadawelTheme.muted;
                     horizontal-alignment: center;
@@ -1469,7 +1469,7 @@ export component JadawelViewer inherits Rectangle {
                         about-update := ToolBtn {
                             x: 0px;
                             y: 0px;
-                            label: root.ui-rtl ? "التحقق من التحديثات" : "Check for updates";
+                            label: root.ui-rtl ? "التحقق من وجود تحديثات" : "Check for updates";
                             clicked => {
                                 if (!root.update-installing) {
                                     root.close-about();

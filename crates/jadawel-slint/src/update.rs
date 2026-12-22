@@ -414,7 +414,7 @@ pub fn status_to_phase(status: &StatusState) -> UpdatePhase {
 fn format_manual_reopen_after_update(lang: Lang) -> String {
     match lang {
         Lang::Ar => {
-            "تم تثبيت التحديث، لكن تعذّر إعادة فتح جداول تلقائيًا. أغلق جداول وأعد فتحه لاستخدام الإصدار الجديد."
+            "ثُبّت التحديث، لكن تعذّرت إعادة فتح التطبيق تلقائيًا. أغلقه وأعد فتحه لاستخدام الإصدار الجديد."
                 .to_owned()
         }
         Lang::En => {
@@ -2653,7 +2653,7 @@ mod tests {
         let ar_view = unix_relaunch_err.banner_view();
         assert_eq!(ar_view.phase, UpdatePhase::Latest);
         assert!(
-            ar_view.message.contains("أغلق جداول وأعد فتحه"),
+            ar_view.message.contains("أغلقه وأعد فتحه"),
             "expected AR manual-reopen notice, got: {}",
             ar_view.message
         );
