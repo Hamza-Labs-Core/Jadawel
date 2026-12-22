@@ -186,7 +186,7 @@ fn editor_buttons_are_named_by_their_tooltips_in_both_languages() {
     // A dialog: Cancel is an icon, the main action keeps its label.
     w.invoke_open_dialog("discard".into(), "".into());
     button(&w, "Cancel (Esc)");
-    button(&w, "Discard");
+    button(&w, "Discard changes");
 }
 
 #[test]

@@ -549,7 +549,7 @@ fn viewer_close_freeze_manual_check_and_keyboard_navigation() {
         ),
         (
             true,
-            "التحقق من التحديثات",
+            "التحقق من وجود تحديثات",
             CheckMode::Immediate(Ok(Some(sample_staged("0.2.0")))),
             UpdatePhase::Available,
         ),
@@ -1129,10 +1129,7 @@ fn unix_in_place_replacement_supersedes_process_and_hides_dead_retry() {
     ui.invoke_ui_rtl_changed(true);
     pump();
     assert_eq!(ui.get_update_phase(), UpdatePhase::Latest);
-    assert!(ui
-        .get_update_message()
-        .as_str()
-        .contains("أغلق جداول وأعد فتحه"));
+    assert!(ui.get_update_message().as_str().contains("أغلقه وأعد فتحه"));
 
     // Superseded process refuses further checks and installs.
     ui.invoke_check_updates();
