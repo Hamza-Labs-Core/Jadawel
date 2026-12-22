@@ -178,7 +178,7 @@ export component JadawelEditor inherits Window {
     forward-focus: grid-keys;
 
     init => {
-        Tokens.accent = Accents.jadawel;
+        Tokens.document-chrome = true; Tokens.accent = Accents.jadawel;
         // The editor opens light unless the app asks for dark.
         Tokens.dark = false;
     }
@@ -303,7 +303,7 @@ export component JadawelEditor inherits Window {
         : root.no-visible-cells ? (root.ui-rtl ? "لا توجد خلايا ظاهرة في هذه الورقة." : "No visible cells on this sheet")
         : root.read-only ? (root.ui-rtl ? "للقراءة فقط · تجاوز المصنف حدود التحميل" : "Read only · workbook truncated or over budget")
         : root.recalc-incomplete ? root.recalc-warning
-        : root.history-limited ? (root.ui-rtl ? "التراجع غير متاح · حدّ السجل ١٦ ميبيبايت و١٢٨ خطوة" : "Undo unavailable · history limited to 16 MiB and 128 steps")
+        : root.history-limited ? (root.ui-rtl ? "التراجع غير متاح · حدّ السجل 128 خطوة أو 16 MiB، أيهما أسبق" : "Undo unavailable · History is limited to 128 steps or 16 MiB, whichever comes first.")
         : root.frame-truncated ? (root.ui-rtl ? "عرض جزئي · كبّر الورقة" : "Incomplete grid · zoom in") : "";
 
     callback xlsx-omissions(bool) -> string;
@@ -958,7 +958,7 @@ export component JadawelEditor inherits Window {
                 x: 0px; y: parent.height - 32px; width: 100%; height: 32px; background: Tokens.base;
                 Rectangle { y: 0px; height: 1px; width: 100%; background: Tokens.border-stage; }
                 Label { x: root.ui-rtl ? parent.width - 190px : 14px; width: 176px; height: 100%; color: Tokens.ink-body; font-size: 11.5px;
-                    text: root.address + (root.ui-rtl ? "   ·   عدد الخلايا  " : "   ·   Cells  ") + root.count; }
+                    text: root.address + (root.ui-rtl ? " · الخلايا: " : " · Cells: ") + root.count; }
                 // Theme and language moved to the title bar.
                 Label { x: 204px; width: parent.width - 408px; height: 100%; horizontal-alignment: center;
                     text: root.display-value; color: Tokens.ink-body; font-size: 11.5px; }
@@ -1008,7 +1008,7 @@ export component JadawelEditor inherits Window {
                 Label { x: 20px; y: 118px; width: 440px; height: 46px; wrap: word-wrap;
                     color: root.message != "" ? Tokens.err-ink : root.confirming-stale ? Tokens.warn-ink : Tokens.ink-body;
                     text: root.message != "" ? root.message : root.confirming-stale
-                        ? (root.ui-rtl ? "هل تريد المتابعة باستخدام نتائج قديمة محتملة؟" : "Continue with potentially stale formula results?")
+                        ? (root.ui-rtl ? "قد تكون نتائج الصيغ المحفوظة قديمة. هل تريد استخدامها؟" : "Continue with potentially stale formula results?")
                         : root.file-dialog
                         ? (root.ui-rtl ? "أدخل مسار ملف جديد. لن يُستبدل أي ملف موجود." : "Enter a new file path. Existing files are never replaced.") : ""; }
                 Label { x: 20px; y: 164px; width: 440px; height: parent.loss-height; visible: self.height > 0px;
@@ -1021,8 +1021,8 @@ export component JadawelEditor inherits Window {
                     clicked => { root.dismiss(); } }
                 confirm-button := DialogButton { x: root.ui-rtl ? 20px : 308px; y: parent.height - 50px; width: 152px; primary: true;
                     label: root.confirming-stale ? (root.ui-rtl ? "استخدام النتائج المحفوظة" : "Use cached results")
-                        : root.dialog == "discard" ? (root.ui-rtl ? "تجاهل" : "Discard")
-                        : root.dialog == "delete" ? (root.ui-rtl ? "حذف" : "Delete")
+                        : root.dialog == "discard" ? (root.ui-rtl ? "تجاهل التغييرات" : "Discard changes")
+                        : root.dialog == "delete" ? (root.ui-rtl ? "حذف الورقة" : "Delete sheet")
                         : root.dialog == "export" ? (root.ui-rtl ? "تصدير" : "Export")
                         : root.dialog == "save" ? (root.ui-rtl ? "حفظ" : "Save") : (root.ui-rtl ? "تطبيق" : "Apply");
                     clicked => { root.confirm(); } }

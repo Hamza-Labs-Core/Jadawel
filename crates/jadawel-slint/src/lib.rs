@@ -2274,7 +2274,7 @@ pub fn demo_workbook() -> Workbook {
         0,
         0,
         Cell {
-            value: CellValue::Text("ملخص مبيعات الفروع — رمضان ١٤٤٧ هـ".into()),
+            value: CellValue::Text("ملخص مبيعات الفروع — رمضان 1447 هـ".into()),
             style_id: s_banner,
             ..Default::default()
         },
