@@ -149,7 +149,8 @@ export component TitleBar inherits Rectangle {
     private property <int> chosen;
     private property <[PaletteItem]> results: root.filter(root.commands, root.query);
     private property <bool> show-field: root.width >= 900px;
-    private property <length> center-width: root.show-field ? clamp(min(root.width * 0.34, root.width - 682px), 220px, 540px) : 0px;
+    // Preserve space for the workbook name before expanding search.
+    private property <length> center-width: root.show-field ? clamp(min(root.width * 0.34, root.width - 816px), 192px, 540px) : 0px;
     private property <length> zone-width: (root.width - 20px - root.center-width - (root.show-field ? 24px : 12px)) / 2;
     private property <SuiteApp> me: Suite.apps[root.app];
     private property <bool> editing;

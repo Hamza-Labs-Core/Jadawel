@@ -241,6 +241,22 @@ fn desktop_shell_and_pointer_input() {
         w.set_dark_theme(dark);
         w.invoke_redraw(0., 0.);
         let image = w.window().take_snapshot().unwrap();
+        // The grid is independent of the toolbar and rail. Check the
+        // selection outline and both tinted headers in each editor theme.
+        let contains = |x: usize, y: usize, width: usize, height: usize, rgb| {
+            image
+                .as_slice()
+                .chunks_exact(image.width() as usize)
+                .skip(y)
+                .take(height)
+                .any(|row| row[x..x + width].iter().any(|p| (p.r, p.g, p.b) == rgb))
+        };
+        let x = w.get_grid_x() as usize;
+        let y = w.get_grid_y() as usize;
+        let header = if dark { (23, 57, 49) } else { (214, 246, 235) };
+        assert!(contains(x, y, 844, 24, header));
+        assert!(contains(x + 770, y + 24, 74, 100, header));
+        assert!(contains(x, y + 24, 768, 100, (16, 185, 129)));
         let rail_x = if rtl { 1340 } else { 20 };
         let p = image.as_slice()[400 * image.width() as usize + rail_x];
         // The rail sits on the Maktab base surface of the current theme.

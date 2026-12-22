@@ -95,6 +95,7 @@ impl RenderTheme {
 /// Stateful rasterizer holding the `NososShaper` text engine.
 pub struct Renderer {
     shaper: NososShaper,
+    selection_outline: Option<Color>,
 }
 
 impl Default for Renderer {
@@ -107,7 +108,14 @@ impl Renderer {
     pub fn new() -> Self {
         Self {
             shaper: NososShaper::new(),
+            selection_outline: None,
         }
+    }
+
+    /// Give editor selections a distinct outline without changing chart colors.
+    pub fn with_selection_outline(mut self, color: Color) -> Self {
+        self.selection_outline = Some(color);
+        self
     }
 
     pub fn shaper(&self) -> &NososShaper {
@@ -354,11 +362,17 @@ impl Renderer {
                 }
                 DisplayCommand::DrawSelectionBorder { rect, is_active } => {
                     let mask = clip_mask(cur_clip, full_clip, pw, ph, scale, &mut mask_cache);
+                    if *is_active && self.selection_outline.is_some() && rect.w > 6. && rect.h > 6.
+                    {
+                        // Contrast against cells filled with the accent itself.
+                        let inner = Rect::new(rect.x + 2., rect.y + 2., rect.w - 4., rect.h - 4.);
+                        stroke_rect(&mut pixmap, inner, 1., theme.paper, false, scale, mask);
+                    }
                     stroke_rect(
                         &mut pixmap,
                         *rect,
                         if *is_active { 2.0 } else { 1.0 },
-                        theme.accent,
+                        self.selection_outline.unwrap_or(theme.accent),
                         false,
                         scale,
                         mask,

@@ -24,6 +24,8 @@ use crate::update::{UpdateBackend, UpdateHandle};
 use crate::{EditAction as Action, JadawelEditor as Window};
 use maktab_kit::update::UpdateConfig;
 
+// Accents.jadawel in the shared kit.
+const SELECTION: Color = Color::rgb(16, 185, 129);
 const FAMILIES: [&str; 6] = [
     "Alexandria",
     "Noto Naskh Arabic",
@@ -124,7 +126,7 @@ fn bind_editor_inner(
         protected_install_dirs,
         sheet: 0,
         viewport: Viewport::default(),
-        renderer: Renderer::new(),
+        renderer: Renderer::new().with_selection_outline(SELECTION),
     };
     state.normalize_selection();
     win.set_families(ModelRc::from(Rc::new(VecModel::from(
@@ -1180,11 +1182,11 @@ fn editor_theme(dark: bool) -> RenderTheme {
         header_border: pick(Color::rgb(220, 226, 234), Color::rgb(51, 57, 67)),
         gridline: pick(Color::rgb(232, 232, 232), graphite.gridline),
         ink: pick(Color::rgb(8, 8, 8), graphite.ink),
-        header_selected_bg: pick(Color::rgb(231, 240, 253), Color::rgb(23, 39, 59)),
-        header_selected_ink: pick(Color::rgb(39, 104, 182), Color::rgb(110, 168, 247)),
+        header_selected_bg: pick(Color::rgb(214, 246, 235), Color::rgb(23, 57, 49)),
+        header_selected_ink: pick(Color::rgb(0, 99, 70), Color::rgb(121, 236, 194)),
         accent: blue,
         hyperlink: pick(blue, graphite.hyperlink),
-        selection_fill: Color::rgba(38, 134, 235, 28),
+        selection_fill: Color::rgba(SELECTION.r, SELECTION.g, SELECTION.b, 31),
         freeze_divider: gray(136, 158),
         ..if dark {
             RenderTheme::dark()
