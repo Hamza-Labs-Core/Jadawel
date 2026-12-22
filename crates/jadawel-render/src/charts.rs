@@ -79,7 +79,13 @@ impl Plot<'_> {
             .get(index)
             .copied()
             .flatten()
-            .unwrap_or_else(|| series_color(index, pie))
+            .unwrap_or_else(|| {
+                if pie {
+                    jadawel_core::chart::pie_screen_color(index, self.theme.dark)
+                } else {
+                    series_color(index, false)
+                }
+            })
     }
     fn path(&mut self, path: Option<tiny_skia::Path>, color: Color, width: f32) {
         let Some(path) = path else { return };

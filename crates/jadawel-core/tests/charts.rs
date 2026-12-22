@@ -222,27 +222,60 @@ fn table_rename_and_removal_follow_structured_chart_references() {
     );
 }
 
+fn linear_rgb(color: jadawel_core::model::Color) -> [f64; 3] {
+    [color.r, color.g, color.b].map(|byte| {
+        let v = f64::from(byte) / 255.;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    })
+}
+
+fn oklab(color: jadawel_core::model::Color) -> [f64; 3] {
+    let [r, g, b] = linear_rgb(color);
+    let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).cbrt();
+    let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).cbrt();
+    let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).cbrt();
+    [
+        0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s,
+        1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s,
+        0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s,
+    ]
+}
+
 #[test]
-fn first_twelve_pie_slices_are_unique_with_contrasting_neighbours() {
-    let colors: Vec<_> = (0..12)
-        .map(|i| jadawel_core::chart::series_color(i, true))
-        .collect();
-    let luminance = |color: jadawel_core::model::Color| {
-        let channel = |byte: u8| {
-            let v = f64::from(byte) / 255.;
-            if v <= 0.04045 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b)
+fn pie_slices_have_perceptual_separation_and_contrasting_neighbours() {
+    let luminance = |color| {
+        let [r, g, b] = linear_rgb(color);
+        0.2126 * r + 0.7152 * g + 0.0722 * b
     };
-    for (i, &color) in colors.iter().enumerate() {
-        assert!(!colors[..i].contains(&color));
-        let l = luminance(color);
-        assert!(1.05 / (l + 0.05) >= 3.);
-        let adjacent = luminance(colors[(i + 1) % colors.len()]);
-        assert!((l.max(adjacent) + 0.05) / (l.min(adjacent) + 0.05) >= 2.);
+    let contrast = |a: f64, b: f64| (a.max(b) + 0.05) / (a.min(b) + 0.05);
+    for dark in [true, false] {
+        let colors: Vec<_> = (0..12)
+            .map(|i| jadawel_core::chart::pie_screen_color(i, dark))
+            .collect();
+        let background = if dark {
+            luminance(jadawel_core::model::Color::rgb(33, 31, 40))
+        } else {
+            1.
+        };
+        for (i, &color) in colors.iter().enumerate() {
+            assert!(contrast(luminance(color), background) >= 3.);
+            assert!(contrast(luminance(color), luminance(colors[(i + 1) % colors.len()])) >= 2.);
+            for &other in &colors[..i] {
+                let distance = oklab(color)
+                    .into_iter()
+                    .zip(oklab(other))
+                    .map(|(a, b)| (a - b).powi(2))
+                    .sum::<f64>()
+                    .sqrt();
+                assert!(
+                    distance >= 0.08,
+                    "{color:?} and {other:?} too similar: {distance}"
+                );
+            }
+        }
     }
 }

@@ -199,8 +199,8 @@ pub fn series_color(i: usize, pie: bool) -> Color {
     ];
     // Alternate lightness. Adjacent slices remain distinct in greyscale.
     const SLICES: [u32; 12] = [
-        0x115A55, 0x489F97, 0x274A76, 0x6B9E57, 0x604777, 0xBF8A43, 0x265863, 0x7296BF, 0x3B5F35,
-        0xB37B94, 0x764238, 0x6F999F,
+        0x115A55, 0x489F97, 0x164B85, 0x6B9E57, 0x654181, 0xBF8A43, 0x842B50, 0x7296BF, 0x44601C,
+        0xB37B94, 0x854024, 0x9F84CD,
     ];
     let palette = if pie { &SLICES[..] } else { &SERIES[..] };
     let c = palette[i % palette.len()];
@@ -250,4 +250,17 @@ impl ChartModel {
         };
         (first * step, step, (last - first) as usize)
     }
+}
+
+/// Derived screen colours only. Chart XML always uses the workbook palette.
+pub fn pie_screen_color(index: usize, dark: bool) -> Color {
+    if !dark {
+        return series_color(index, true);
+    }
+    const DARK: [u32; 12] = [
+        0x23847A, 0x68CDBC, 0x327CC5, 0xA2CC74, 0x925DB3, 0xEAB15F, 0xB14A78, 0x90BFF4, 0x5E8326,
+        0xE89FB8, 0xAE592C, 0xC0A7FA,
+    ];
+    let c = DARK[index % DARK.len()];
+    Color::rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
 }
