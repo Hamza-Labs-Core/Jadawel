@@ -987,7 +987,7 @@ export component JadawelEditor inherits Window {
                 background: Tokens.popover; border-color: Tokens.border-control; border-width: 1px; border-radius: 10px;
                 drop-shadow-blur: 32px; drop-shadow-offset-y: 12px; drop-shadow-color: Tokens.dark ? #00000073 : #1118271f;
                 Label { x: 20px; y: 16px; width: 440px; height: 24px; font-weight: 600; font-size: 13.5px;
-                    text: root.dialog == "save" ? (root.ui-rtl ? "حفظ نسخة جديدة  ·  XLSX" : "Save a new copy  ·  XLSX")
+                    text: root.dialog == "save" ? (root.ui-rtl ? "حفظ باسم جديد بصيغة ⁦XLSX⁩" : "Save as a new XLSX file")
                         : root.dialog == "export" ? (root.ui-rtl ? "تصدير المصنف أو الورقة النشطة" : "Export workbook or active sheet")
                         : root.dialog == "rename" ? (root.ui-rtl ? "تسمية الورقة" : "Rename sheet")
                         : root.dialog == "delete" ? (root.ui-rtl ? "حذف الورقة؟" : "Delete sheet?")
@@ -1040,12 +1040,14 @@ export component JadawelEditor inherits Window {
     TooltipLayer { width: 100%; height: 100%; }
 
     in property <bool> can-replace;
+    in-out property <bool> copy-only;
     in-out property <string> save-warning;
     callback save-current(bool);
     public function quick-save(confirmed: bool) {
         if root.update-installing { return; }
         if !root.can-replace { root.open-dialog("save",root.save-path); return; }
         root.save-warning = "";
+        root.copy-only = false;
         root.save-current(confirmed);
         if root.save-warning != "" { copy-choice.focus(); }
         else { root.focus-grid(); }
@@ -1057,6 +1059,10 @@ export component JadawelEditor inherits Window {
         capture-key-pressed(e) => {
             if e.text == Key.Escape { root.end-warning(); return accept; }
             if e.text == Key.Tab || e.text == Key.Backtab {
+                if root.copy-only {
+                    if copy-choice.has-focus { cancel-choice.focus(); } else { copy-choice.focus(); }
+                    return accept;
+                }
                 if e.modifiers.shift || e.text == Key.Backtab {
                     if copy-choice.has-focus { cancel-choice.focus(); }
                     else if cancel-choice.has-focus { replace-choice.focus(); }
@@ -1069,7 +1075,7 @@ export component JadawelEditor inherits Window {
                 return accept;
             }
             if e.text == Key.Return {
-                if replace-choice.has-focus { root.quick-save(true); }
+                if !root.copy-only && replace-choice.has-focus { root.quick-save(true); }
                 else if cancel-choice.has-focus { root.end-warning(); }
                 else { root.end-warning(); root.open-dialog("save",root.save-path); }
                 return accept;
@@ -1078,26 +1084,27 @@ export component JadawelEditor inherits Window {
         }
         Rectangle { background: #0006; TouchArea {} }
         Rectangle {
-            width: min(480px, parent.width); height: 212px;
+            width: min(600px, parent.width); height: 296px;
             x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
             background: Tokens.popover; border-radius: 10px;
-            Text { x: 18px; y: 12px; width: parent.width - 36px; height: 130px;
+            Text { x: 18px; y: 12px; width: parent.width - 36px; height: 214px;
                 text: root.save-warning; wrap: word-wrap; color: Tokens.ink-body;
                 horizontal-alignment: root.ui-rtl ? right : left; accessible-role: text; accessible-label: self.text;
             }
             copy-choice := SaveChoice {
-                x: root.ui-rtl ? parent.width - self.width - 12px : 12px; y: 154px; width: (parent.width - 48px)/3; height: 42px;
+                x: root.ui-rtl ? parent.width - self.width - 12px : 12px; y: 238px; width: (parent.width - 48px)/3; height: 42px;
                 text: root.ui-rtl ? "حفظ نسخة" : "Save a copy";
                 accessible-description: root.save-warning;
                 clicked => { root.end-warning(); root.open-dialog("save",root.save-path); }
             }
             replace-choice := SaveChoice {
-                x: (parent.width - self.width)/2; y: 154px; width: copy-choice.width; height: 42px;
-                text: root.ui-rtl ? "استبدال الملف" : "Replace";
+                visible: !root.copy-only; enabled: !root.copy-only;
+                x: (parent.width - self.width)/2; y: 238px; width: copy-choice.width; height: 42px;
+                text: root.ui-rtl ? "الاستبدال على أي حال" : "Replace anyway";
                 clicked => { root.quick-save(true); }
             }
             cancel-choice := SaveChoice {
-                x: root.ui-rtl ? 12px : parent.width - self.width - 12px; y: 154px; width: copy-choice.width; height: 42px;
+                x: root.ui-rtl ? 12px : parent.width - self.width - 12px; y: 238px; width: copy-choice.width; height: 42px;
                 text: root.ui-rtl ? "إلغاء" : "Cancel";
                 clicked => { root.end-warning(); }
             }

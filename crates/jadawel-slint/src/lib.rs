@@ -4,7 +4,7 @@ slint::include_modules!();
 
 pub mod chrome;
 mod editor;
-mod store;
+use maktab_kit::store;
 pub mod update;
 pub use editor::{bind_editor, bind_editor_with_update_backend, open_editor_file};
 

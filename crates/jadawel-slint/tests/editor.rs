@@ -202,6 +202,7 @@ fn protected_save_roundtrip_and_exports() {
         Some(target.clone()),
     )
     .unwrap();
+    assert!(!copy.get_can_replace());
     input(&copy, "11");
     copy.set_parameter(target.to_string_lossy().as_ref().into());
     assert!(!copy.invoke_action(A::Save, 0));
@@ -1566,7 +1567,7 @@ fn every_title_bar_control_answers_a_click() {
                 "Search or run a command (Ctrl+K)",
             ),
         );
-        assert!(has_label(&w, t("اكتب أمراً…", "Type a command…")));
+        assert!(has_label(&w, t("اكتب أمرًا…", "Type a command…")));
         let rail = w.get_rail_open();
         // Narrow the list to the command, as a user types it.
         for c in t("لوحة الأوراق", "sheets pane").chars() {
@@ -1589,7 +1590,7 @@ fn every_title_bar_control_answers_a_click() {
             44. + at.y + size.height / 2.,
         );
         assert_eq!(w.get_rail_open(), !rail);
-        assert!(!has_label(&w, t("اكتب أمراً…", "Type a command…")));
+        assert!(!has_label(&w, t("اكتب أمرًا…", "Type a command…")));
 
         // The theme pill switches the whole chrome.
         let dark = w.get_dark_theme();
@@ -1638,7 +1639,7 @@ fn f6_reaches_the_title_bar_and_escape_returns_to_the_grid() {
     press(&w, Key::Return);
     if jadawel_slint::ui_has_debug_info() {
         assert!(
-            has_label(&w, "حزمة مكتب · التبديل السريع (7 تطبيقات)")
+            has_label(&w, "التبديل بين تطبيقات مكتب")
                 || i_slint_backend_testing::ElementHandle::find_by_accessible_label(&w, "مكتب")
                     .next()
                     .is_some()
@@ -1691,4 +1692,107 @@ fn text_that_looks_like_a_formula_is_edited_as_text() {
     book.sheets.push(sheet);
     let w = editor(EditSession::from_workbook(book));
     assert_eq!(w.get_draft(), "'=SUM(A1)");
+}
+
+/// The optional directory adds external samples without redistributing them.
+#[test]
+fn save_corpus_round_trip_or_warning() {
+    i_slint_backend_testing::init_no_event_loop();
+    let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs")];
+    if let Some(dir) = std::env::var_os("MAKTAB_SAVE_SAMPLES") {
+        dirs.push(dir.into());
+    }
+    for dir in dirs {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let src = entry.path();
+            let name = src.file_name().unwrap().to_str().unwrap();
+            if name.starts_with("out-") || !name.ends_with(".xlsx") {
+                continue;
+            }
+            let folder = tempfile::tempdir().unwrap();
+            let path = folder.path().join(name);
+            let bytes = std::fs::read(&src).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            let ui = JadawelEditor::new().unwrap();
+            if jadawel_slint::open_editor_file(&ui, path.clone()).is_err() {
+                println!("refused {name}");
+                continue;
+            }
+            ui.set_ui_rtl(false);
+            ui.invoke_quick_save(false);
+            let warning = ui.get_save_warning();
+            let output = std::fs::read(&path).unwrap();
+            if warning.is_empty() {
+                assert!(ui.get_message().is_empty(), "{name}: {}", ui.get_message());
+                assert!(
+                    maktab_kit::ooxml::Loss::inspect(&bytes, Some(&output))
+                        .warning(false)
+                        .is_empty(),
+                    "{name}"
+                );
+                println!("retained {name}");
+            } else {
+                assert_eq!(output, bytes, "{name}");
+                println!("warned {name}: {warning}");
+                if name.to_ascii_lowercase().contains("comment") {
+                    assert!(warning.contains("comments"));
+                }
+                if name.to_ascii_lowercase().contains("pivot") {
+                    assert!(warning.contains("pivot"));
+                }
+                if name == "WithConditionalFormatting.xlsx" {
+                    assert!(warning.contains("conditional formatting"));
+                }
+                ui.invoke_quick_save(true);
+                assert!(ui.get_message().is_empty(), "{name}: {}", ui.get_message());
+                assert!(ui.get_save_warning().is_empty(), "{name}");
+                ui.invoke_quick_save(false);
+                assert!(ui.get_save_warning().is_empty(), "{name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn csv_save_asks_for_a_new_workbook() {
+    i_slint_backend_testing::init_no_event_loop();
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("data.csv");
+    std::fs::write(&path, b"a,b\r\n1,2\r\n").unwrap();
+    let ui = JadawelEditor::new().unwrap();
+    jadawel_slint::open_editor_file(&ui, path.clone()).unwrap();
+    ui.invoke_quick_save(false);
+    assert_eq!(ui.get_dialog(), "save");
+    assert!(ui.get_parameter().ends_with(".xlsx"));
+    assert_eq!(std::fs::read(path).unwrap(), b"a,b\r\n1,2\r\n");
+}
+
+#[test]
+fn unknown_part_prompts_again_only_after_reopening() {
+    use std::io::{Cursor, Write};
+    i_slint_backend_testing::init_no_event_loop();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("book.xlsx");
+    let bytes = jadawel_core::write_xlsx(EditSession::new_blank(false).workbook()).unwrap();
+    let mut zip = zip::ZipWriter::new_append(Cursor::new(bytes)).unwrap();
+    zip.start_file(
+        "xl/threadedComments/threadedComment1.xml",
+        zip::write::SimpleFileOptions::default(),
+    )
+    .unwrap();
+    zip.write_all(b"<threadedComments/>").unwrap();
+    let input = zip.finish().unwrap().into_inner();
+    for _ in 0..2 {
+        std::fs::write(&path, &input).unwrap();
+        let ui = JadawelEditor::new().unwrap();
+        jadawel_slint::open_editor_file(&ui, path.clone()).unwrap();
+        ui.set_ui_rtl(false);
+        ui.invoke_quick_save(false);
+        assert!(ui.get_save_warning().contains("comments"));
+        assert_eq!(std::fs::read(&path).unwrap(), input);
+        ui.invoke_quick_save(true);
+        assert!(!ui.get_dirty());
+        ui.invoke_quick_save(false);
+        assert!(ui.get_save_warning().is_empty());
+    }
 }

@@ -47,9 +47,10 @@ struct UpdateInjection {
     on_exit: Arc<dyn Fn(&Window) + Send + Sync + 'static>,
 }
 
-/// Connect a standalone editor to its journal and current file.
+/// Bind a pre-parsed session. Without its parser bytes, Save asks for a new path.
+/// Use open_editor_file for in-place saving.
 pub fn bind_editor(win: &Window, session: EditSession, source: Option<PathBuf>) -> Result<()> {
-    let document = crate::store::Document::opened(source.as_deref());
+    let document = crate::store::Document::default();
     let _ = bind_editor_inner(win, session, source, document, None)?;
     Ok(())
 }
@@ -81,7 +82,7 @@ pub fn bind_editor_with_update_backend(
     backend: Arc<dyn UpdateBackend>,
     on_exit: Arc<dyn Fn(&Window) + Send + Sync + 'static>,
 ) -> Result<Rc<UpdateHandle>> {
-    let document = crate::store::Document::opened(source.as_deref());
+    let document = crate::store::Document::default();
     let handle = bind_editor_inner(
         win,
         session,
@@ -126,7 +127,20 @@ fn bind_editor_inner(
         }
         None => crate::update::attach_editor(win),
     };
+    // A legacy session without parser bytes never authorizes an unchecked overwrite.
+    let inventory = document
+        .input()
+        .map(|input| {
+            maktab_kit::ooxml::Loss::inspect(
+                input,
+                jadawel_core::write::write_xlsx(session.workbook())
+                    .ok()
+                    .as_deref(),
+            )
+        })
+        .unwrap_or_default();
     let mut state = Editor {
+        inventory,
         layout: GridLayout::for_editor(sheet),
         document,
         session,
@@ -140,11 +154,12 @@ fn bind_editor_inner(
     win.set_workbook_title(state.session.workbook().title.as_str().into());
     win.set_on_disk(state.source.is_some());
     win.set_can_replace(
-        state
-            .source
-            .as_ref()
-            .and_then(|p| p.extension())
-            .is_some_and(|e| e.eq_ignore_ascii_case("xlsx")),
+        state.document.input().is_some()
+            && state
+                .source
+                .as_ref()
+                .and_then(|p| p.extension())
+                .is_some_and(|e| e.eq_ignore_ascii_case("xlsx")),
     );
     win.set_workbook_path(
         state
@@ -319,9 +334,9 @@ fn xlsx_omissions(sheets: &[Sheet], arabic: bool) -> String {
     if features.is_empty() {
         String::new()
     } else if arabic {
-        format!("ستُحذف من نسخة XLSX {}", features.join("، "))
+        format!("سيحذف الحفظ {}.", features.join("، "))
     } else {
-        format!("The XLSX copy will omit {}.", features.join(", "))
+        format!("Saving will remove {}.", features.join(", "))
     }
 }
 
@@ -414,6 +429,7 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
 }
 
 struct Editor {
+    inventory: maktab_kit::ooxml::Loss,
     document: crate::store::Document,
     session: EditSession,
     source: Option<PathBuf>,
@@ -467,7 +483,7 @@ impl Editor {
         let rtl = w.get_ui_rtl();
         let book = self.session.workbook();
         let mut warning = if self.document.imported() {
-            xlsx_omissions(&book.sheets, rtl)
+            self.inventory.warning(rtl) + &xlsx_omissions(&book.sheets, rtl)
         } else {
             String::new()
         };
@@ -492,6 +508,10 @@ impl Editor {
                 EditSession::open(data, Some("book.xlsx"), &Default::default()).is_ok()
             }) {
             Ok(()) => self.session.mark_saved(),
+            Err(crate::store::Stop::Copy(message)) => {
+                w.set_copy_only(true);
+                w.set_save_warning(message.into());
+            }
             Err(crate::store::Stop::Ask(message)) => w.set_save_warning(message.into()),
             Err(crate::store::Stop::Failed) => return Err(invalid(crate::store::failure(rtl))),
         }
