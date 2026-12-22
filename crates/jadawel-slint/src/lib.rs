@@ -2,6 +2,12 @@
 
 slint::include_modules!();
 
+/// Use the kit's existing variable font for documents that request Alexandria.
+fn register_document_font() {
+    jadawel_render::register_alexandria(ALEXANDRIA)
+        .expect("the kit must provide the Alexandria variable font");
+}
+
 pub mod chrome;
 mod editor;
 pub mod update;
@@ -232,6 +238,7 @@ impl ViewerState {
         if workbook.sheets.is_empty() {
             workbook.sheets.push(Sheet::new("Sheet1"));
         }
+        register_document_font();
         let first_rtl = workbook
             .sheets
             .first()

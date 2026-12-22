@@ -24,6 +24,16 @@ use crate::update::{UpdateBackend, UpdateHandle};
 use crate::{EditAction as Action, JadawelEditor as Window};
 use maktab_kit::update::UpdateConfig;
 
+// Accents.jadawel in the shared kit.
+const SELECTION: Color = Color::rgb(16, 185, 129);
+const FAMILIES: [&str; 6] = [
+    "Alexandria",
+    "Noto Naskh Arabic",
+    "Carlito",
+    "Caladea",
+    "Liberation Sans",
+    "Liberation Mono",
+];
 const FORMATS: [&str; 7] = [
     "General",
     "#,##0.00",
@@ -86,6 +96,7 @@ fn bind_editor_inner(
     source: Option<PathBuf>,
     injected: Option<UpdateInjection>,
 ) -> Result<Option<Rc<UpdateHandle>>> {
+    crate::register_document_font();
     let (first, sheet) = session
         .workbook()
         .sheets
@@ -121,9 +132,15 @@ fn bind_editor_inner(
         protected_install_dirs,
         sheet: first,
         viewport: Viewport::default(),
-        renderer: Renderer::new(),
+        renderer: Renderer::new().with_selection_outline(SELECTION),
     };
     state.normalize_selection();
+    win.set_families(ModelRc::from(Rc::new(VecModel::from(
+        FAMILIES
+            .iter()
+            .map(|name| SharedString::from(*name))
+            .collect::<Vec<_>>(),
+    ))));
     win.set_workbook_title(state.session.workbook().title.as_str().into());
     win.set_on_disk(state.source.is_some());
     win.set_workbook_path(
@@ -270,6 +287,39 @@ fn bind_editor_inner(
         }
     });
     Ok(updater)
+}
+
+// Walk populated cells only. A selection can span the entire worksheet.
+fn statistics(sheet: &Sheet, selection: Option<SelectionRange>) -> (SharedString, SharedString) {
+    let Some(selection) = selection else {
+        return Default::default();
+    };
+    let (top, left, bottom, right) = selection.normalized();
+    let mut count = 0_u32;
+    let mut sum = 0.;
+    for (&(_, column), cell) in sheet.cells.range((top, left)..=(bottom, right)) {
+        if !(left..=right).contains(&column) {
+            continue;
+        }
+        if let CellValue::Number(value) = cell.value {
+            sum += value;
+            count += 1;
+        }
+    }
+    if count == 0 || !sum.is_finite() {
+        return Default::default();
+    }
+    let display = |value: f64| {
+        let code = if value.fract() == 0. {
+            "#,##0"
+        } else {
+            "#,##0.00"
+        };
+        jadawel_core::numfmt::format_value(&CellValue::Number(value), Some(code), false)
+            .text
+            .into()
+    };
+    (display(sum), display(sum / f64::from(count)))
 }
 
 fn invalid(message: &str) -> JadawelError {
@@ -698,12 +748,19 @@ impl Editor {
                 }
                 self.sheet = index;
             }
-            Bold | Italic | Align | Format | Fill | Ink | FontSize => {
+            Bold | Italic | Align | Format | Fill | Ink | FontSize | FontFamily => {
                 let mut patch = StylePatch::default();
                 let style = self.style();
                 match action {
                     Bold => patch.bold = Some(!style.font.bold),
                     Italic => patch.italic = Some(!style.font.italic),
+                    FontFamily => {
+                        patch.font_family = Some(Arc::from(
+                            *FAMILIES
+                                .get(arg as usize)
+                                .ok_or_else(|| invalid("Invalid font family"))?,
+                        ))
+                    }
                     FontSize => patch.font_size_pt = Some(arg as f32),
                     Align => {
                         patch.horizontal_align = Some(
@@ -1015,6 +1072,9 @@ impl Editor {
             "".into()
         });
         let (r1, c1, r2, c2) = s.normalized();
+        let (sum, average) = statistics(sheet, self.viewport.selection);
+        w.set_selection_sum(sum);
+        w.set_selection_average(average);
         w.set_count(
             (u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1))
                 .to_string()
@@ -1137,9 +1197,11 @@ impl Editor {
         });
         w.set_cell_y(y);
         let dl = l.build_display_list(book, sheet, v, self.renderer.shaper());
-        let pixmap = self
-            .renderer
-            .render(&dl, &editor_theme(w.get_dark_theme()), 1.);
+        let pixmap = self.renderer.render(
+            &dl,
+            &editor_theme(w.get_dark_theme()),
+            w.window().scale_factor(),
+        );
         let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(pixmap.width(), pixmap.height());
         buffer.make_mut_bytes().copy_from_slice(pixmap.data());
         w.set_grid_image(Image::from_rgba8_premultiplied(buffer));
@@ -1180,11 +1242,11 @@ fn editor_theme(dark: bool) -> RenderTheme {
         header_border: pick(Color::rgb(220, 226, 234), Color::rgb(51, 57, 67)),
         gridline: pick(Color::rgb(232, 232, 232), graphite.gridline),
         ink: pick(Color::rgb(8, 8, 8), graphite.ink),
-        header_selected_bg: pick(Color::rgb(231, 240, 253), Color::rgb(23, 39, 59)),
-        header_selected_ink: pick(Color::rgb(39, 104, 182), Color::rgb(110, 168, 247)),
+        header_selected_bg: pick(Color::rgb(214, 246, 235), Color::rgb(23, 57, 49)),
+        header_selected_ink: pick(Color::rgb(0, 99, 70), Color::rgb(121, 236, 194)),
         accent: blue,
         hyperlink: pick(blue, graphite.hyperlink),
-        selection_fill: Color::rgba(38, 134, 235, 28),
+        selection_fill: Color::rgba(SELECTION.r, SELECTION.g, SELECTION.b, 31),
         freeze_divider: gray(136, 158),
         ..if dark {
             RenderTheme::dark()

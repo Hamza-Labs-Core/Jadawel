@@ -1443,7 +1443,7 @@ impl EditSession {
         Ok(idx)
     }
 
-    /// Delete sheet `sheet_idx` (refusing to delete the last remaining sheet).
+    /// Reveal an ordinarily hidden sheet. Very hidden sheets remain private.
     pub fn show_sheet(&mut self, index: usize) -> Result<()> {
         self.ensure_editable()?;
         if !self.wb.sheets.get(index).is_some_and(|s| s.can_unhide()) {
@@ -1455,6 +1455,7 @@ impl EditSession {
         Ok(())
     }
 
+    /// Delete a sheet while keeping at least one visible sheet.
     pub fn delete_sheet(&mut self, sheet_idx: usize) -> Result<()> {
         self.ensure_editable()?;
         if sheet_idx >= self.wb.sheets.len() {
