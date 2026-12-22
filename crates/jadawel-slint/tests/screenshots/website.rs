@@ -243,12 +243,174 @@ fn sales(rtl: bool, width: f32, height: f32, night: bool) -> Workbook {
     wb
 }
 
+fn invoices(rtl: bool, width: f32, height: f32, night: bool) -> Workbook {
+    let palette = if night { NIGHT } else { DAY };
+    let (file, tab, title, headers, items, paid, pending, total) = if rtl {
+        (
+            "استحقاق الفواتير.xlsx",
+            "الفواتير",
+            "استحقاق الفواتير  ·  رمضان 1447  ·  بالريال السعودي",
+            [
+                "البند",
+                "المبلغ",
+                "الاستحقاق (هجري)",
+                "الاستحقاق (ميلادي)",
+                "الحالة",
+            ],
+            [
+                "إيجار المكتب",
+                "الإنترنت",
+                "الكهرباء",
+                "صيانة الأجهزة",
+                "القرطاسية",
+                "الشحن",
+                "التأمين",
+                "التنظيف",
+            ],
+            "مدفوعة",
+            "قيد الانتظار",
+            "الإجمالي",
+        )
+    } else {
+        (
+            "Invoice schedule.xlsx",
+            "Invoices",
+            "Invoice schedule  ·  Ramadan 1447  ·  SAR",
+            [
+                "Item",
+                "Amount",
+                "Due date (Hijri)",
+                "Due date (Gregorian)",
+                "Status",
+            ],
+            [
+                "Office rent",
+                "Internet",
+                "Electricity",
+                "Equipment service",
+                "Stationery",
+                "Shipping",
+                "Insurance",
+                "Cleaning",
+            ],
+            "Paid",
+            "Pending",
+            "Total",
+        )
+    };
+    let mut wb = Workbook::new(file, SourceFormat::Xlsx);
+    let mut sheet = Sheet::new(tab);
+    sheet.right_to_left = rtl;
+    for (col, fraction) in [0.24, 0.15, 0.21, 0.23, 0.17].into_iter().enumerate() {
+        sheet.columns.entry(col as u32).or_default().width_px = Some((width - 75.5) * fraction);
+    }
+    let body = ((height - 24. - 76.) / 10.).floor();
+    for row in 0..11 {
+        sheet.rows.entry(row).or_default().height_px = Some(if row == 0 { 76. } else { body });
+    }
+    let mut label = |text: &str, fill: &str, size, bold| {
+        let mut cell = super::cell(text);
+        cell.style_id = wb.add_style(cell_style(night, fill, size, false, bold));
+        cell
+    };
+    sheet.merged_cells.push(MergedRange {
+        start_row: 0,
+        end_row: 0,
+        start_col: 0,
+        end_col: 4,
+    });
+    sheet.set_cell(0, 0, label(title, palette.title, 19., true));
+    for (col, text) in headers.into_iter().enumerate() {
+        sheet.set_cell(1, col as u32, label(text, palette.header, 14., true));
+    }
+    for (i, text) in items.into_iter().enumerate() {
+        let row = i as u32 + 2;
+        sheet.set_cell(row, 0, label(text, palette.branch, 14., true));
+        sheet.set_cell(
+            row,
+            4,
+            label(
+                if i < 3 { paid } else { pending },
+                palette.bands[i % 2],
+                14.,
+                false,
+            ),
+        );
+    }
+    sheet.set_cell(10, 0, label(total, palette.total, 14., true));
+    sheet.merged_cells.push(MergedRange {
+        start_row: 10,
+        end_row: 10,
+        start_col: 2,
+        end_col: 4,
+    });
+    sheet.set_cell(
+        10,
+        2,
+        label(
+            if rtl {
+                "3 مدفوعة  ·  5 قيد الانتظار"
+            } else {
+                "3 paid  ·  5 pending"
+            },
+            palette.total,
+            14.,
+            true,
+        ),
+    );
+    let amounts = [12500, 450, 1320, 2400, 680, 950, 3600, 1100];
+    for (i, amount) in amounts.into_iter().enumerate() {
+        let row = i as u32 + 2;
+        let fill = palette.bands[i % 2];
+        sheet.set_cell(
+            row,
+            1,
+            Cell {
+                value: CellValue::Number(f64::from(amount)),
+                style_id: wb.add_style(cell_style(night, fill, 14., true, false)),
+                ..Default::default()
+            },
+        );
+        // Both cells store the same Excel day. Only their number formats differ.
+        let serial = 46071. + i as f64 * 3.;
+        for (col, code, color) in [
+            (2, "[$-1170000]yyyy-mm-dd", palette.quarter[i % 2]),
+            (3, "yyyy-mm-dd", fill),
+        ] {
+            let mut date = cell_style(night, color, 14., false, col == 2);
+            date.num_fmt_code = Some(code.into());
+            sheet.set_cell(
+                row,
+                col,
+                Cell {
+                    value: CellValue::Number(serial),
+                    style_id: wb.add_style(date),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    sheet.set_cell(
+        10,
+        1,
+        Cell {
+            value: CellValue::Number(f64::from(amounts.iter().sum::<i32>())),
+            formula: Some("SUM(B3:B10)".into()),
+            style_id: wb.add_style(cell_style(night, palette.total, 14., true, true)),
+            ..Default::default()
+        },
+    );
+    wb.sheets.push(sheet);
+    wb
+}
+
 pub(super) fn capture(folder: &Path) {
     for (lang, rtl) in [("ar", true), ("en", false)] {
         for (theme, dark) in [("dark", true), ("light", false)] {
             for (key, width, height, scale_factor) in [
                 ("editor", super::WIDTH, super::HEIGHT, 1.),
                 ("retina", super::WIDTH, super::HEIGHT, 2.),
+                ("retina-hijri", super::WIDTH, super::HEIGHT, 2.),
                 ("compact", 1024., 700., 2.),
             ] {
                 let editor = JadawelEditor::new().unwrap();
@@ -268,9 +430,13 @@ pub(super) fn capture(folder: &Path) {
                 editor.set_inspector_open(false);
                 editor.set_ui_rtl(rtl);
                 editor.show().unwrap();
-                let book = sales(rtl, editor.get_grid_width(), editor.get_grid_height(), dark);
+                let hijri = key == "retina-hijri";
+                let sample = if hijri { invoices } else { sales };
+                let book = sample(rtl, editor.get_grid_width(), editor.get_grid_height(), dark);
                 let bytes = write_xlsx(&book).unwrap();
-                let source = folder.join(if key != "compact" {
+                let source = folder.join(if hijri {
+                    format!("invoices-{lang}-{theme}.xlsx")
+                } else if key != "compact" {
                     format!("sales-{lang}-{theme}.xlsx")
                 } else {
                     format!("compact-{lang}-{theme}.xlsx")
@@ -278,11 +444,43 @@ pub(super) fn capture(folder: &Path) {
                 std::fs::write(&source, &bytes).unwrap();
                 let reopened =
                     parse_bytes(&bytes, Some(&book.title), &SecurityLimits::default()).unwrap();
+                let detail = hijri.then(|| {
+                    let sheet = &reopened.sheets[0];
+                    assert_eq!(sheet.formatted_cell_text(2, 2, &reopened), "1447-09-01");
+                    assert_eq!(sheet.formatted_cell_text(2, 3, &reopened), "2026-02-18");
+                    // Crop exactly A1:E11 at the reopened workbook's actual cell boundaries.
+                    let layout = jadawel_core::GridLayout::for_editor(sheet);
+                    let width = layout.col_offset(5) as f32;
+                    let height = layout.row_offset(11) as f32;
+                    let left = if rtl {
+                        editor.get_grid_width() - layout.header_col_width() - width
+                    } else {
+                        layout.header_col_width()
+                    };
+                    let x = editor.get_grid_x() + left;
+                    let y = editor.get_grid_y() + layout.header_row_height();
+                    tiny_skia::IntRect::from_xywh(
+                        (x * scale_factor).round() as i32,
+                        (y * scale_factor).round() as i32,
+                        (width * scale_factor).round() as u32,
+                        (height * scale_factor).round() as u32,
+                    )
+                    .unwrap()
+                });
                 bind_editor(&editor, EditSession::from_workbook(reopened), Some(source)).unwrap();
                 editor.set_ui_rtl(rtl);
                 editor.invoke_focus_grid();
-                assert!(editor.invoke_navigate(14, 0, false));
-                assert!(editor.invoke_navigate(0, 4, false));
+                if hijri {
+                    assert!(editor.invoke_navigate(2, 0, false));
+                    assert!(editor.invoke_navigate(0, 2, false));
+                    assert_eq!(editor.get_address(), "C3");
+                    assert_eq!(editor.get_format_index(), 5);
+                    assert_eq!(editor.get_draft(), "2026-02-18");
+                    assert!(editor.get_selection_sum().is_empty());
+                } else {
+                    assert!(editor.invoke_navigate(14, 0, false));
+                    assert!(editor.invoke_navigate(0, 4, false));
+                }
 
                 editor.set_dark_theme(dark);
                 let shot = super::save(&editor, &folder.join(format!("{key}-{lang}-{theme}.png")));
@@ -293,7 +491,12 @@ pub(super) fn capture(folder: &Path) {
                         (height * scale_factor) as u32
                     )
                 );
-                if key == "retina" {
+                if let Some(grid) = detail {
+                    shot.clone_rect(grid)
+                        .unwrap()
+                        .save_png(folder.join(format!("detail-hijri-{lang}-{theme}.png")))
+                        .unwrap();
+                } else if key == "retina" {
                     // Keep the title and formula bars above the first district.
                     let top = tiny_skia::IntRect::from_xywh(0, 0, shot.width(), 1088).unwrap();
                     shot.clone_rect(top)
