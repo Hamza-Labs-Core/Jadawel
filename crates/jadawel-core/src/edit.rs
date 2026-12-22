@@ -25,8 +25,8 @@ use crate::table::{
     TableColumn, TableCreateOptions, TableOptionsPatch,
 };
 use crate::table_xml::{
-    remap_autofilter_xml, rewrite_structured_refs_in_formula, shift_autofilter_nested_sort,
-    shift_sort_state_xml, FilterColOp, ShiftAxis, StructuredRefRewrite,
+    remap_autofilter_xml, shift_autofilter_nested_sort, shift_sort_state_xml, FilterColOp,
+    ShiftAxis, StructuredRefRewrite,
 };
 
 /// Shown when merged cells make a fill impossible. Same wording as Excel.
@@ -41,7 +41,7 @@ pub const MERGE_IN_TABLE_MESSAGE: &str = "Cannot merge cells inside a table.";
 pub const OPAQUE_TABLE_COLLISION_PREFIX: &str =
     "Cannot modify this sheet because it contains an unreadable or overlapping table";
 /// Maximum tables permitted per sheet during editing.
-pub const MAX_TABLES_PER_SHEET: usize = 512;
+pub const MAX_TABLES_PER_SHEET: usize = 4_096;
 /// Maximum columns permitted in a single table during editing.
 pub const MAX_TABLE_COLUMNS: usize = 4_096;
 
@@ -2435,15 +2435,12 @@ impl EditSession {
                 tbl.name = new_tname.clone();
                 tbl.display_name = new_tname.clone();
                 tbl.dirty = true;
-                // Strip xr:uid/xr3:uid, part path, rel id, and rels so cloned tables never reuse
-                // the source table's UIDs, part names, or relationship IDs.
+                // Give the copy its own identity. Relationships inside the table are
+                // scoped to its part and still point at the shared metadata.
                 if let Some(mut rp) = tbl.raw_part.take() {
                     rp.part_path = None;
                     rp.rel_id = None;
                     rp.rel_target = None;
-                    rp.rels_xml = None;
-                    rp.related_parts.clear();
-                    rp.related_content_types.clear();
                     if let Some(patched) = crate::table_xml::patch_table_xml(
                         &rp.xml,
                         tbl,
@@ -2460,6 +2457,17 @@ impl EditSession {
                 }
                 renames.push((old_disp, old_internal, new_tname));
             }
+            let shadowed: HashSet<_> = wb
+                .defined_names
+                .keys()
+                .chain(dup.local_names.keys())
+                .map(|k| k.to_lowercase())
+                .collect();
+            let rewrite_copy = |expr: &str, act: &StructuredRefRewrite<'_>| {
+                crate::table_xml::rewrite_references(expr, Some(act), |id| {
+                    !shadowed.contains(&id.to_lowercase())
+                })
+            };
             // Rewrite formulas on the copied sheet to target the copied tables' new names.
             for (old_disp, old_internal, new_tname) in &renames {
                 let act1 = StructuredRefRewrite::RenameTable {
@@ -2468,9 +2476,9 @@ impl EditSession {
                 };
                 for cell in dup.cells.values_mut() {
                     if let Some(ref f) = cell.formula {
-                        let mut updated = rewrite_structured_refs_in_formula(f, &act1);
+                        let mut updated = rewrite_copy(f, &act1);
                         if !old_internal.eq_ignore_ascii_case(old_disp) {
-                            updated = rewrite_structured_refs_in_formula(
+                            updated = rewrite_copy(
                                 &updated,
                                 &StructuredRefRewrite::RenameTable {
                                     old_table: old_internal,
@@ -2484,9 +2492,9 @@ impl EditSession {
                     }
                 }
                 for expr in dup.local_names.values_mut() {
-                    let mut updated = rewrite_structured_refs_in_formula(expr, &act1);
+                    let mut updated = rewrite_copy(expr, &act1);
                     if !old_internal.eq_ignore_ascii_case(old_disp) {
-                        updated = rewrite_structured_refs_in_formula(
+                        updated = rewrite_copy(
                             &updated,
                             &StructuredRefRewrite::RenameTable {
                                 old_table: old_internal,
@@ -2501,9 +2509,9 @@ impl EditSession {
                 for tbl in &mut dup.tables {
                     for col in &mut tbl.columns {
                         if let Some(ref f) = col.calculated_column_formula {
-                            let mut updated = rewrite_structured_refs_in_formula(f, &act1);
+                            let mut updated = rewrite_copy(f, &act1);
                             if !old_internal.eq_ignore_ascii_case(old_disp) {
-                                updated = rewrite_structured_refs_in_formula(
+                                updated = rewrite_copy(
                                     &updated,
                                     &StructuredRefRewrite::RenameTable {
                                         old_table: old_internal,
@@ -2516,9 +2524,9 @@ impl EditSession {
                             }
                         }
                         if let Some(ref f) = col.totals_row_formula {
-                            let mut updated = rewrite_structured_refs_in_formula(f, &act1);
+                            let mut updated = rewrite_copy(f, &act1);
                             if !old_internal.eq_ignore_ascii_case(old_disp) {
-                                updated = rewrite_structured_refs_in_formula(
+                                updated = rewrite_copy(
                                     &updated,
                                     &StructuredRefRewrite::RenameTable {
                                         old_table: old_internal,
@@ -2536,9 +2544,9 @@ impl EditSession {
                     for series in &mut chart.series {
                         for slot in [&mut series.categories_formula, &mut series.values_formula] {
                             if let Some(ref f) = slot {
-                                let mut updated = rewrite_structured_refs_in_formula(f, &act1);
+                                let mut updated = rewrite_copy(f, &act1);
                                 if !old_internal.eq_ignore_ascii_case(old_disp) {
-                                    updated = rewrite_structured_refs_in_formula(
+                                    updated = rewrite_copy(
                                         &updated,
                                         &StructuredRefRewrite::RenameTable {
                                             old_table: old_internal,
@@ -3111,16 +3119,35 @@ fn rewrite_workbook_structured_refs(
         other => other.clone(),
     };
 
+    let shadowed = match action {
+        StructuredRefRewrite::RenameTable { old_table, .. } => Some(old_table.to_lowercase()),
+        StructuredRefRewrite::DeleteTable { deleted_table } => Some(deleted_table.to_lowercase()),
+        _ => None,
+    };
+    let global_shadow = shadowed
+        .as_ref()
+        .is_some_and(|name| wb.defined_names.keys().any(|k| k.to_lowercase() == *name));
+    let rewrite = |expr: &str, act: &StructuredRefRewrite<'_>| {
+        crate::table_xml::rewrite_references(expr, Some(act), |_| !global_shadow)
+    };
     for expr in wb.defined_names.values_mut() {
-        let updated = rewrite_structured_refs_in_formula(expr, &qualified_only);
+        let updated = rewrite(expr, &qualified_only);
         if updated != *expr {
             *expr = updated;
         }
     }
 
     for (s_idx, sheet) in wb.sheets.iter_mut().enumerate() {
+        let local_shadow = shadowed
+            .as_ref()
+            .is_some_and(|name| sheet.local_names.keys().any(|k| k.to_lowercase() == *name));
+        let rewrite = |expr: &str, act: &StructuredRefRewrite<'_>| {
+            crate::table_xml::rewrite_references(expr, Some(act), |_| {
+                !global_shadow && !local_shadow
+            })
+        };
         for expr in sheet.local_names.values_mut() {
-            let updated = rewrite_structured_refs_in_formula(expr, &qualified_only);
+            let updated = rewrite(expr, &qualified_only);
             if updated != *expr {
                 *expr = updated;
             }
@@ -3130,7 +3157,7 @@ fn rewrite_workbook_structured_refs(
                 let in_owner =
                     owning_table.is_some_and(|(os, rng)| os == s_idx && rng.contains(r, c));
                 let eff = if in_owner { action } else { &qualified_only };
-                let updated = rewrite_structured_refs_in_formula(f, eff);
+                let updated = rewrite(f, eff);
                 if updated != f.as_ref() {
                     cell.formula = Some(Arc::from(updated));
                 }
@@ -3141,14 +3168,14 @@ fn rewrite_workbook_structured_refs(
             let eff = if is_owner { action } else { &qualified_only };
             for col in &mut tbl.columns {
                 if let Some(ref f) = col.calculated_column_formula {
-                    let updated = rewrite_structured_refs_in_formula(f, eff);
+                    let updated = rewrite(f, eff);
                     if updated != *f {
                         col.calculated_column_formula = Some(updated);
                         tbl.dirty = true;
                     }
                 }
                 if let Some(ref f) = col.totals_row_formula {
-                    let updated = rewrite_structured_refs_in_formula(f, eff);
+                    let updated = rewrite(f, eff);
                     if updated != *f {
                         col.totals_row_formula = Some(updated);
                         tbl.dirty = true;
@@ -3160,7 +3187,7 @@ fn rewrite_workbook_structured_refs(
             for series in &mut chart.series {
                 for slot in [&mut series.categories_formula, &mut series.values_formula] {
                     if let Some(ref f) = slot {
-                        let updated = rewrite_structured_refs_in_formula(f, &qualified_only);
+                        let updated = rewrite(f, &qualified_only);
                         if updated != *f {
                             *slot = Some(updated);
                         }

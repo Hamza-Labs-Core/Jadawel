@@ -259,6 +259,19 @@ pub fn rewrite_structured_refs_in_formula(
     formula: &str,
     action: &StructuredRefRewrite<'_>,
 ) -> String {
+    rewrite_references(formula, Some(action), |_| true)
+}
+
+/// Excel displays a bare table name, but stores an empty column selector in OOXML.
+pub(crate) fn encode_table_references(formula: &str, is_table: impl Fn(&str) -> bool) -> String {
+    rewrite_references(formula, None, is_table)
+}
+
+pub(crate) fn rewrite_references(
+    formula: &str,
+    action: Option<&StructuredRefRewrite<'_>>,
+    is_table: impl Fn(&str) -> bool,
+) -> String {
     let bytes = formula.as_bytes();
     let mut out = String::with_capacity(formula.len());
     let mut i = 0usize;
@@ -328,8 +341,11 @@ pub fn rewrite_structured_refs_in_formula(
             if bytes.get(j) == Some(&b'[') {
                 if let Some(end) = scan_balanced_brackets(formula, j) {
                     let bracket_part = &formula[j..end];
-                    let rewritten = rewrite_one_sref(Some(ident), bracket_part, action);
-                    out.push_str(&rewritten);
+                    if let Some(action) = action {
+                        out.push_str(&rewrite_one_sref(Some(ident), bracket_part, action));
+                    } else {
+                        out.push_str(&formula[i..end]);
+                    }
                     i = end;
                     continue;
                 }
@@ -338,7 +354,13 @@ pub fn rewrite_structured_refs_in_formula(
                 // never touching function calls (`ident(`) or sheet prefixes (`ident!`).
                 let next_ch = formula[j..].chars().next();
                 let is_bare_ref = !matches!(next_ch, Some('(' | '!' | '.'));
-                if is_bare_ref {
+                if is_bare_ref && action.is_none() && is_table(ident) {
+                    out.push_str(ident);
+                    out.push_str("[]");
+                    i = j;
+                    continue;
+                }
+                if let Some(action) = action.filter(|_| is_bare_ref && is_table(ident)) {
                     match action {
                         StructuredRefRewrite::RenameTable {
                             old_table,
@@ -370,8 +392,11 @@ pub fn rewrite_structured_refs_in_formula(
                 let is_external_wb = is_external_workbook_ref(formula, end);
                 if !is_external_wb {
                     let bracket_part = &formula[i..end];
-                    let rewritten = rewrite_one_sref(None, bracket_part, action);
-                    out.push_str(&rewritten);
+                    if let Some(action) = action {
+                        out.push_str(&rewrite_one_sref(None, bracket_part, action));
+                    } else {
+                        out.push_str(&formula[i..end]);
+                    }
                     i = end;
                     continue;
                 }
@@ -1492,22 +1517,23 @@ pub fn patch_table_xml(
     } else if root.attribute("headerRowCount").is_some() {
         root_open = patch_opening_tag_attr(&root_open, "headerRowCount", Some("1"));
     }
-    if tbl.total_row {
-        root_open = patch_opening_tag_attr(&root_open, "totalsRowCount", Some("1"));
-        if root.attribute("totalsRowShown").is_some() {
-            root_open = patch_opening_tag_attr(
-                &root_open,
-                "totalsRowShown",
-                Some(if tbl.totals_row_shown { "1" } else { "0" }),
-            );
-        }
-    } else {
-        root_open = patch_opening_tag_attr(&root_open, "totalsRowCount", None);
-        if !tbl.totals_row_shown {
-            root_open = patch_opening_tag_attr(&root_open, "totalsRowShown", Some("0"));
-        } else if root.attribute("totalsRowShown").is_some() {
-            root_open = patch_opening_tag_attr(&root_open, "totalsRowShown", Some("1"));
-        }
+    let original_totals = root
+        .attribute("totalsRowCount")
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(0);
+    if (original_totals > 0) != tbl.total_row {
+        root_open =
+            patch_opening_tag_attr(&root_open, "totalsRowCount", tbl.total_row.then_some("1"));
+    }
+    let original_shown = root
+        .attribute("totalsRowShown")
+        .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("false"));
+    if original_shown != tbl.totals_row_shown {
+        root_open = patch_opening_tag_attr(
+            &root_open,
+            "totalsRowShown",
+            Some(if tbl.totals_row_shown { "1" } else { "0" }),
+        );
     }
     for (attr, val) in [
         ("headerRowDxfId", tbl.header_row_dxf_id),

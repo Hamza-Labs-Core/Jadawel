@@ -1756,6 +1756,7 @@ fn rereview_3_scoped_namespace_on_table_columns_preserves_all_uids() {
     // Move `xmlns:xr3` from `<table>` down onto `<tableColumns>` (exact `scoped.xlsx` repro!).
     let t1 = std::str::from_utf8(&parts["xl/tables/table1.xml"])
         .unwrap()
+        .replace("totalsRowCount=\"1\"", "totalsRowCount=\"1\" totalsRowShown=\"true\"")
         .replace(" showFirstColumn=\"0\"", "")
         .replace("showRowStripes=\"1\"", "showRowStripes=\"true\"")
         .replace(
@@ -1786,6 +1787,7 @@ fn rereview_3_scoped_namespace_on_table_columns_preserves_all_uids() {
     let out_xml = std::str::from_utf8(&read_zip_parts(&saved)["xl/tables/table1.xml"])
         .unwrap()
         .to_string();
+    assert!(out_xml.contains("totalsRowShown=\"true\""));
     assert!(!out_xml.contains("showFirstColumn="));
     assert!(out_xml.contains("showRowStripes=\"true\""));
     assert!(
@@ -1894,4 +1896,128 @@ fn rereview_5_nonstandard_table_part_path_and_rel_id_preserved() {
         "{sh1_rels2}"
     );
     assert_valid_ooxml_table_package(&saved_edited);
+}
+
+#[test]
+fn copied_tables_keep_scoped_relationships_and_share_metadata() {
+    let orig = build_rich_excel_table_xlsx();
+    let parts = read_zip_parts(&orig);
+    let mut session = EditSession::from_workbook(
+        parse_bytes(&orig, Some("input.xlsx"), &SecurityLimits::default()).unwrap(),
+    );
+    let mut source = 0;
+    for count in 2..=3 {
+        source = session
+            .copy_sheet(source, Some(&format!("Copy{count}")))
+            .unwrap();
+        let saved = write_xlsx(session.workbook()).unwrap();
+        let out = read_zip_parts(&saved);
+        for i in 1..=count {
+            assert_eq!(
+                out[&format!("xl/tables/_rels/table{i}.xml.rels")],
+                parts["xl/tables/_rels/table1.xml.rels"]
+            );
+            assert!(out.contains_key(&format!("xl/tables/table{i}.xml")));
+        }
+        assert_eq!(out["xl/tables/meta.xml"], parts["xl/tables/meta.xml"]);
+        assert!(std::str::from_utf8(&out["[Content_Types].xml"])
+            .unwrap()
+            .contains("application/vnd.example.table-meta+xml"));
+    }
+}
+
+#[test]
+fn large_table_counts_round_trip_without_losing_cells_or_table_parts() {
+    let limits = SecurityLimits::default();
+    let mut wb = parse_bytes(&build_rich_excel_table_xlsx(), Some("input.xlsx"), &limits).unwrap();
+    let mut template = wb.sheets[0].tables[0].clone();
+    template.raw_part = None;
+    template.autofilter = None;
+    template.sort_state_xml = None;
+    for count in [513, 2500] {
+        for i in wb.sheets[0].tables.len()..count {
+            let mut t = template.clone();
+            t.id = i as u32 + 1;
+            t.name = format!("Sales_{i}");
+            t.display_name = t.name.clone();
+            t.range.start_row += i as u32 * 5;
+            t.range.end_row += i as u32 * 5;
+            wb.sheets[0].tables.push(t);
+        }
+        let bytes = write_xlsx(&wb).unwrap();
+        let parsed = parse_bytes(&bytes, Some("many.xlsx"), &limits).unwrap();
+        assert_eq!(parsed.sheets[0].tables.len(), count);
+        assert!(parsed.sheets[0].get_cell(1, 1).is_some());
+        let out = read_zip_parts(&write_xlsx(&parsed).unwrap());
+        for (k, data) in read_zip_parts(&bytes) {
+            if k.starts_with("xl/tables/") {
+                assert_eq!(data, out[&k], "{k}");
+            }
+        }
+    }
+}
+
+#[test]
+fn store_empty_selector_only_for_unshadowed_bare_table_names() {
+    let mut wb = parse_bytes(
+        &build_rich_excel_table_xlsx(),
+        Some("input.xlsx"),
+        &SecurityLimits::default(),
+    )
+    .unwrap();
+    wb.defined_names.insert("SalesTax".into(), "42".into());
+    let mut session = EditSession::from_workbook(wb);
+    session
+        .set_cell_input(
+            1,
+            3,
+            0,
+            "=SUM(Sales)+SalesTax+Sales!A1+'Sales'!A1+\"Sales\"",
+        )
+        .unwrap();
+    for name in ["Sales", "Orders"] {
+        if name == "Orders" {
+            session.rename_table(0, 1, name).unwrap();
+        }
+        let parts = read_zip_parts(&write_xlsx(session.workbook()).unwrap());
+        let xml = std::str::from_utf8(&parts["xl/worksheets/sheet2.xml"]).unwrap();
+        let doc = roxmltree::Document::parse(xml).unwrap();
+        let expected = format!("SUM({name}[])+SalesTax+Sales!A1+'Sales'!A1+\"Sales\"");
+        assert!(
+            doc.descendants()
+                .any(|n| n.has_tag_name("f") && n.text() == Some(expected.as_str())),
+            "{xml}"
+        );
+    }
+}
+
+#[test]
+fn a_local_name_shadows_only_the_bare_table_reference() {
+    let mut parts = read_zip_parts(&build_rich_excel_table_xlsx());
+    let workbook = std::str::from_utf8(&parts["xl/workbook.xml"])
+        .unwrap()
+        .replace(
+            "</definedNames>",
+            r#"<definedName name="Sales" localSheetId="1">42</definedName></definedNames>"#,
+        );
+    parts.insert("xl/workbook.xml".into(), workbook.into_bytes());
+    let entries: Vec<_> = parts
+        .iter()
+        .map(|(n, b)| (n.as_str(), b.as_slice()))
+        .collect();
+    let wb = parse_bytes(
+        &build_zip(&entries),
+        Some("local.xlsx"),
+        &SecurityLimits::default(),
+    )
+    .unwrap();
+    let mut session = EditSession::from_workbook(wb);
+    session
+        .set_cell_input(1, 3, 0, "=SUM(Sales)+SUM(Sales[Qty])")
+        .unwrap();
+    session.rename_table(0, 1, "Orders").unwrap();
+    let out = read_zip_parts(&write_xlsx(session.workbook()).unwrap());
+    assert!(std::str::from_utf8(&out["xl/worksheets/sheet2.xml"])
+        .unwrap()
+        .contains("SUM(Sales)+SUM(Orders[Qty])"));
 }

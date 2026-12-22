@@ -1300,13 +1300,16 @@ impl GridLayout {
         // Per-column O(1) lookup table for the active row's overlapping tables, rebuilt
         // only when the active table set changes between rows.
         let mut row_tables: Vec<usize> = Vec::with_capacity(visible_tables.len());
-        let mut prev_row_tables: Vec<usize> = Vec::with_capacity(visible_tables.len());
+        // Sweep table starts in row order. Hidden rows may skip multiple events.
+        let mut starts: Vec<usize> = (0..visible_tables.len()).collect();
+        starts.sort_unstable_by_key(|&i| (visible_tables[i].table.range.start_row, i));
+        let mut starts = starts.into_iter().peekable();
         let mut col_table_map: Vec<Option<usize>> = if visible_tables.is_empty() {
             Vec::new()
         } else {
             vec![None; vis_cols]
         };
-        let mut col_table_map_valid = false;
+        let mut next_end = u32::MAX;
 
         'rows: for r in r_start..=r_end {
             let row_h = sheet.row_height_px(r) * zoom;
@@ -1314,29 +1317,35 @@ impl GridLayout {
                 continue;
             }
             let cell_y = hdr_h + ((self.rows.offset_of(r) - scroll_y) as f32) * zoom;
-            if !visible_tables.is_empty() {
-                row_tables.clear();
-                for (idx, tc) in visible_tables.iter().enumerate() {
-                    if r >= tc.table.range.start_row && r <= tc.table.range.end_row {
-                        row_tables.push(idx);
+            if r > next_end
+                || starts
+                    .peek()
+                    .is_some_and(|&i| visible_tables[i].table.range.start_row <= r)
+            {
+                row_tables.retain(|&i| visible_tables[i].table.range.end_row >= r);
+                while let Some(i) =
+                    starts.next_if(|&i| visible_tables[i].table.range.start_row <= r)
+                {
+                    if visible_tables[i].table.range.end_row >= r {
+                        row_tables.push(i);
                     }
                 }
-                if !col_table_map_valid || row_tables != prev_row_tables {
-                    col_table_map.fill(None);
-                    for &idx in &row_tables {
-                        let rng = visible_tables[idx].table.range;
-                        let lo = rng.start_col.max(c_start);
-                        let hi = rng.end_col.min(c_end);
-                        for col_i in lo..=hi {
-                            let slot = &mut col_table_map[(col_i - c_start) as usize];
-                            if slot.is_none() {
-                                *slot = Some(idx);
-                            }
+                next_end = row_tables
+                    .iter()
+                    .map(|&i| visible_tables[i].table.range.end_row)
+                    .min()
+                    .unwrap_or(u32::MAX);
+                col_table_map.fill(None);
+                for &idx in &row_tables {
+                    let rng = visible_tables[idx].table.range;
+                    let lo = rng.start_col.max(c_start);
+                    let hi = rng.end_col.min(c_end);
+                    for col_i in lo..=hi {
+                        let slot = &mut col_table_map[(col_i - c_start) as usize];
+                        if slot.is_none() {
+                            *slot = Some(idx);
                         }
                     }
-                    prev_row_tables.clear();
-                    prev_row_tables.extend_from_slice(&row_tables);
-                    col_table_map_valid = true;
                 }
             }
 

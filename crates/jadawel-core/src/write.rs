@@ -284,6 +284,13 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
     let mut reserved_table_paths: HashSet<String> = HashSet::new();
     for s in &wb.sheets {
         for tbl in &s.tables {
+            if let Some(raw) = &tbl.raw_part {
+                reserved_table_paths.extend(
+                    raw.related_parts
+                        .iter()
+                        .map(|(path, _)| path.trim_start_matches('/').to_ascii_lowercase()),
+                );
+            }
             if let Some(p) = tbl.raw_part.as_ref().and_then(|rp| rp.part_path.as_ref()) {
                 let norm = p.trim_start_matches('/');
                 if is_valid_preserved_table_path(norm) {
@@ -322,13 +329,8 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         Vec::with_capacity(wb.sheets.len());
     let mut sheet_table_renames: Vec<Vec<(String, String)>> = Vec::with_capacity(wb.sheets.len());
     let mut used_table_ids: HashSet<u32> = HashSet::new();
-    let mut used_table_names: HashSet<String> =
-        wb.defined_names.keys().map(|k| k.to_lowercase()).collect();
-    for s in &wb.sheets {
-        for k in s.local_names.keys() {
-            used_table_names.insert(k.to_lowercase());
-        }
-    }
+    // A sheet-local defined name may shadow a table without renaming the table.
+    let mut used_table_names: HashSet<String> = HashSet::new();
     let mut next_table_id: u32 = 1;
     let mut next_table_name_num: u32 = 1;
 
@@ -1221,6 +1223,34 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         !claimed_table_paths.contains(&lower) && !all_table_rels_paths.contains(&lower)
     };
 
+    let mut table_names: HashSet<_> = prepared_tables_by_sheet
+        .iter()
+        .flatten()
+        .flat_map(|t| [t.name.to_lowercase(), t.display_name.to_lowercase()])
+        .collect();
+    for key in wb.defined_names.keys() {
+        table_names.remove(&key.to_lowercase());
+    }
+    fn encode_formula<'a>(
+        formula: &'a str,
+        table_names: &HashSet<String>,
+        sheet: Option<&crate::model::Sheet>,
+    ) -> std::borrow::Cow<'a, str> {
+        let repaired = excel_format::formula(formula);
+        if table_names.is_empty() {
+            return repaired;
+        }
+        std::borrow::Cow::Owned(crate::table_xml::encode_table_references(
+            &repaired,
+            |ident| {
+                let name = ident.to_lowercase();
+                table_names.contains(&name)
+                    && !sheet
+                        .is_some_and(|s| s.local_names.keys().any(|k| k.to_lowercase() == name))
+            },
+        ))
+    }
+
     // 5. Stream each worksheet directly into ZIP with O(1) extra memory (no secondary row index or String).
     for (idx, sheet) in wb.sheets.iter().enumerate() {
         let sheet_tables = &prepared_tables_by_sheet[idx];
@@ -1430,7 +1460,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                     };
                     w.push_str(&format!("<c r=\"{aref}\"{style_attr}{t_attr}><f{f_attrs}>"))?;
                     if sheet_renames.is_empty() {
-                        w.write_escaped_text(&excel_format::formula(formula))?;
+                        w.write_escaped_text(&encode_formula(formula, &table_names, Some(sheet)))?;
                     } else {
                         let mut rewritten = formula.to_string();
                         for (old_t, new_t) in sheet_renames {
@@ -1442,7 +1472,11 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                                 },
                             );
                         }
-                        w.write_escaped_text(&excel_format::formula(&rewritten))?;
+                        w.write_escaped_text(&encode_formula(
+                            &rewritten,
+                            &table_names,
+                            Some(sheet),
+                        ))?;
                     }
                     w.push_str("</f>")?;
                     match &cell.value {
@@ -1777,37 +1811,35 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                 }
 
                 // Preserve table-part relationships and related parts (e.g. `xl/tables/meta.xml`).
-                if !tbl.strip_uids {
-                    if let Some(ref rp) = tbl.raw_part {
-                        if let Some(ref rels_xml) = rp.rels_xml {
-                            let rels_path = table_rels_path_for(&tbl.part_path);
-                            zip.start_file(rels_path, opts)
+                if let Some(ref rp) = tbl.raw_part {
+                    if let Some(ref rels_xml) = rp.rels_xml {
+                        let rels_path = table_rels_path_for(&tbl.part_path);
+                        zip.start_file(rels_path, opts)
+                            .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
+                        BudgetZipWriter::new(&mut zip, &mut total_uncompressed)
+                            .write_bytes(rels_xml.as_bytes())?;
+                    }
+                    for (rel_path, bytes) in &rp.related_parts {
+                        let clean = rel_path.trim_start_matches('/');
+                        if is_safe_extra_part(clean)
+                            && written_extra_parts.insert(clean.to_string())
+                        {
+                            zip.start_file(clean, opts)
                                 .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
                             BudgetZipWriter::new(&mut zip, &mut total_uncompressed)
-                                .write_bytes(rels_xml.as_bytes())?;
+                                .write_bytes(bytes)?;
                         }
-                        for (rel_path, bytes) in &rp.related_parts {
-                            let clean = rel_path.trim_start_matches('/');
-                            if is_safe_extra_part(clean)
-                                && written_extra_parts.insert(clean.to_string())
-                            {
-                                zip.start_file(clean, opts)
-                                    .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
-                                BudgetZipWriter::new(&mut zip, &mut total_uncompressed)
-                                    .write_bytes(bytes)?;
-                            }
-                        }
-                        for (part_name, ct) in &rp.related_content_types {
-                            let norm = if part_name.starts_with('/') {
-                                part_name.clone()
-                            } else {
-                                format!("/{part_name}")
-                            };
-                            if is_safe_extra_part(&norm) {
-                                extra_content_types
-                                    .entry(norm)
-                                    .or_insert_with(|| ct.clone());
-                            }
+                    }
+                    for (part_name, ct) in &rp.related_content_types {
+                        let norm = if part_name.starts_with('/') {
+                            part_name.clone()
+                        } else {
+                            format!("/{part_name}")
+                        };
+                        if is_safe_extra_part(&norm) {
+                            extra_content_types
+                                .entry(norm)
+                                .or_insert_with(|| ct.clone());
                         }
                     }
                 }
@@ -1966,7 +1998,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                 w.push_str("<definedName name=\"")?;
                 w.write_escaped_attr(name)?;
                 w.push_str("\">")?;
-                w.write_escaped_text(&excel_format::formula(expr))?;
+                w.write_escaped_text(&encode_formula(expr, &table_names, None))?;
                 w.push_str("</definedName>")?;
             }
             for (index, sheet) in wb.sheets.iter().enumerate() {
@@ -1977,7 +2009,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                     w.write_escaped_attr(name)?;
                     w.push_str("\">")?;
                     if renames.is_empty() {
-                        w.write_escaped_text(&excel_format::formula(expr))?;
+                        w.write_escaped_text(&encode_formula(expr, &table_names, Some(sheet)))?;
                     } else {
                         let mut rewritten = expr.clone();
                         for (old_t, new_t) in renames {
@@ -1989,7 +2021,11 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                                 },
                             );
                         }
-                        w.write_escaped_text(&excel_format::formula(&rewritten))?;
+                        w.write_escaped_text(&encode_formula(
+                            &rewritten,
+                            &table_names,
+                            Some(sheet),
+                        ))?;
                     }
                     w.push_str("</definedName>")?;
                 }

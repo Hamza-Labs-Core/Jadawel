@@ -292,13 +292,8 @@ pub fn parse_xlsx_from_zip(
 fn normalize_parsed_tables(wb: &mut Workbook) {
     let dxf_count = wb.dxf_styles.len();
     let mut used_ids: HashSet<u32> = HashSet::new();
-    let mut used_names: HashSet<String> =
-        wb.defined_names.keys().map(|k| k.to_lowercase()).collect();
-    for sheet in &wb.sheets {
-        for k in sheet.local_names.keys() {
-            used_names.insert(k.to_lowercase());
-        }
-    }
+    // A defined name can shadow a bare reference without making Table[Column] ambiguous.
+    let mut used_names: HashSet<String> = HashSet::new();
     let mut next_id: u32 = 1;
     let mut next_name_idx: u32 = 1;
 

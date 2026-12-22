@@ -73,7 +73,7 @@ impl Default for SecurityLimits {
             max_row_index: 1_048_575,
             max_col_index: 16_383,
             max_shared_strings: 1_000_000,
-            max_tables_per_sheet: 512,
+            max_tables_per_sheet: crate::edit::MAX_TABLES_PER_SHEET,
             max_table_columns: 4_096,
             max_custom_table_styles: 512,
             max_dxf_records: 10_000,
