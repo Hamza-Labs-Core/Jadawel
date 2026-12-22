@@ -161,7 +161,7 @@ fn editor_palette_and_update_banner_wire_check_install_and_dismiss() {
         ui.set_update_phase(UpdatePhase::Available);
         ui.set_update_version("0.2.0".into());
         ui.set_update_message(if rtl {
-            "الإصدار 0.2.0 من جداول متاح الآن.".into()
+            "الإصدار 0.2.0 من «جداول» متاح الآن.".into()
         } else {
             "Jadawel 0.2.0 is available.".into()
         });
@@ -360,8 +360,10 @@ fn viewer_window_wires_update_banner_in_ltr_and_rtl() {
     assert_eq!(checks.get(), before_c + 1);
 
     // About dialog exposes a reachable bilingual "Check for updates" button in JadawelWindow.
-    for (rtl, label) in [(false, "Check for updates"), (true, "التحقق من التحديثات")]
-    {
+    for (rtl, label) in [
+        (false, "Check for updates"),
+        (true, "التحقق من وجود تحديثات"),
+    ] {
         ui.set_ui_rtl(rtl);
         ui.invoke_open_about();
         assert!(ui.get_show_about());

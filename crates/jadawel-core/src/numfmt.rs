@@ -585,7 +585,7 @@ const EN_DAYS_FULL: [&str; 7] = [
     "Sunday",
 ];
 const AR_DAYS_FULL: [&str; 7] = [
-    "الإثنين",
+    "الاثنين",
     "الثلاثاء",
     "الأربعاء",
     "الخميس",
