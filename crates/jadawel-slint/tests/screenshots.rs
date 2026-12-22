@@ -10,7 +10,7 @@ use i_slint_backend_testing::{ElementHandle, ElementQuery};
 use jadawel_core::model::{Cell, CellValue, Sheet, SourceFormat, Workbook};
 use jadawel_core::EditSession;
 use jadawel_slint::{
-    bind_editor, EditAction, JadawelController, JadawelEditor, JadawelWindow, MemoryClipboard,
+    bind_editor, JadawelController, JadawelEditor, JadawelWindow, MemoryClipboard,
 };
 use slint::platform::WindowEvent;
 use slint::{ComponentHandle, LogicalPosition, LogicalSize};
@@ -79,16 +79,49 @@ fn screenshots() {
     )))
     .unwrap();
 
+    let mut sheet = Sheet::new("المكتبة • Library");
+    sheet.default_col_width_px = 124.;
+    sheet.default_row_height_px = 30.;
+    sheet.columns.entry(0).or_default().width_px = Some(185.);
+    for (row, values) in [
+        [
+            "الفرع / Branch",
+            "يناير / Jan",
+            "فبراير / Feb",
+            "مارس / Mar",
+        ],
+        ["النخيل / Palm", "1240", "1350", "1460"],
+        ["الواحة / Oasis", "980", "1090", "1170"],
+        ["المرفأ / Port", "760", "815", "940"],
+        ["التلال / Hills", "610", "720", "860"],
+        ["الوادي / Valley", "540", "690", "735"],
+        ["الحديقة / Park", "890", "940", "1010"],
+        ["السوق / Market", "1120", "1260", "1380"],
+        ["البحيرة / Lake", "430", "540", "680"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (column, value) in values.into_iter().enumerate() {
+            let mut c = cell(value);
+            if row == 0 {
+                c.style_id = 1;
+            } else if column > 0 {
+                c.value = CellValue::Number(value.parse().unwrap());
+            }
+            sheet.set_cell(row as u32, column as u32, c);
+        }
+    }
+    let mut wb = Workbook::new("Library visits.xlsx", SourceFormat::Xlsx);
+    let mut header = wb.styles[0].clone();
+    header.font.bold = true;
+    wb.styles.push(header);
+    wb.sheets.push(sheet);
     let editor = JadawelEditor::new().unwrap();
-    bind_editor(&editor, EditSession::new_blank(true), None).unwrap();
+    bind_editor(&editor, EditSession::from_workbook(wb.clone()), None).unwrap();
     editor.window().set_size(LogicalSize::new(WIDTH, HEIGHT));
     editor.show().unwrap();
     editor.invoke_focus_grid();
-    for value in ["المنطقة", "الرياض", "جدة", "1250", "980"] {
-        editor.set_draft(value.into());
-        editor.invoke_action(EditAction::Commit, 0);
-        editor.invoke_navigate(1, 0, false);
-    }
     for (name, rtl, dark) in [
         ("ar-dark", true, true),
         ("ar-light", true, false),
@@ -98,6 +131,31 @@ fn screenshots() {
         editor.set_ui_rtl(rtl);
         editor.set_dark_theme(dark);
         save(&editor, &folder.join(format!("editor-{name}.png")));
+        if !dark {
+            let tokens = editor.global::<jadawel_slint::Tokens>();
+            let actual = editor.window().take_snapshot().unwrap();
+            assert_eq!((actual.width(), actual.height()), (1440, 900));
+            tokens.set_document_chrome(false);
+            let baseline = editor.window().take_snapshot().unwrap();
+            assert!(actual.as_bytes() == baseline.as_bytes());
+            tokens.set_document_chrome(true);
+        }
+    }
+    // Use the actual editor export callbacks on the same open document.
+    for extension in ["xlsx", "csv"] {
+        let mut outputs = Vec::new();
+        for dark in [true, false] {
+            editor.set_dark_theme(dark);
+            let path = folder.join(format!("proof-{}-{dark}.{extension}", std::process::id()));
+            editor.set_parameter(path.to_string_lossy().as_ref().into());
+            assert!(editor.invoke_action(jadawel_slint::EditAction::Export, 0));
+            outputs.push(std::fs::read(&path).unwrap());
+            std::fs::remove_file(path).unwrap();
+        }
+        assert!(
+            outputs[0] == outputs[1],
+            "{extension} changed with the theme"
+        );
     }
     hover(&editor, &["Bold (Ctrl+B)", "B"]);
     save(&editor, &folder.join("editor-en-light-tooltip.png"));
@@ -108,12 +166,6 @@ fn screenshots() {
     editor.window().dispatch_event(WindowEvent::PointerExited);
     editor.hide().unwrap();
 
-    let mut sheet = Sheet::new("المبيعات");
-    for (r, text) in ["المنطقة", "الرياض", "جدة"].iter().enumerate() {
-        sheet.set_cell(r as u32, 0, cell(text));
-    }
-    let mut wb = Workbook::new("مبيعات.xlsx", SourceFormat::Xlsx);
-    wb.sheets.push(sheet);
     let ctrl = JadawelController::with_clipboard(wb, Arc::new(MemoryClipboard::new()));
     let viewer = JadawelWindow::new().unwrap();
     ctrl.bind_window(&viewer);

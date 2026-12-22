@@ -101,6 +101,20 @@ jobs:
         env:
           SLINT_EMIT_DEBUG_INFO: "1"
         run: cargo test --release --locked -j 4
+      - name: Render website samples at 1440x900
+        if: runner.os == 'Linux'
+        env:
+          SLINT_EMIT_DEBUG_INFO: "1"
+          JADAWEL_SHOTS: ${{ runner.temp }}/website
+        run: cargo test --release --locked -j 2 -p jadawel-slint --test screenshots -- --ignored
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: runner.os == 'Linux'
+        with:
+          name: jadawel-website
+          path: |
+            ${{ runner.temp }}/website/editor-??-dark.png
+            ${{ runner.temp }}/website/editor-??-light.png
+          if-no-files-found: error
 
   debug-tests:
     name: debug-tests (linux-x64)

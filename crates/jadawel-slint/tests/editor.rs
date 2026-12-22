@@ -1532,7 +1532,7 @@ fn every_title_bar_control_answers_a_click() {
                 "Search or run a command (Ctrl+K)",
             ),
         );
-        assert!(has_label(&w, t("اكتب أمراً…", "Type a command…")));
+        assert!(has_label(&w, t("اكتب أمرًا…", "Type a command…")));
         let rail = w.get_rail_open();
         // Narrow the list to the command, as a user types it.
         for c in t("لوحة الأوراق", "sheets pane").chars() {
@@ -1555,7 +1555,7 @@ fn every_title_bar_control_answers_a_click() {
             44. + at.y + size.height / 2.,
         );
         assert_eq!(w.get_rail_open(), !rail);
-        assert!(!has_label(&w, t("اكتب أمراً…", "Type a command…")));
+        assert!(!has_label(&w, t("اكتب أمرًا…", "Type a command…")));
 
         // The theme pill switches the whole chrome.
         let dark = w.get_dark_theme();
@@ -1604,7 +1604,7 @@ fn f6_reaches_the_title_bar_and_escape_returns_to_the_grid() {
     press(&w, Key::Return);
     if jadawel_slint::ui_has_debug_info() {
         assert!(
-            has_label(&w, "حزمة مكتب · التبديل السريع (7 تطبيقات)")
+            has_label(&w, "التبديل بين تطبيقات مكتب")
                 || i_slint_backend_testing::ElementHandle::find_by_accessible_label(&w, "مكتب")
                     .next()
                     .is_some()

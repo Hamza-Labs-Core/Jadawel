@@ -177,7 +177,7 @@ export component JadawelEditor inherits Window {
     forward-focus: grid-keys;
 
     init => {
-        Tokens.accent = Accents.jadawel;
+        Tokens.document-chrome = true; Tokens.accent = Accents.jadawel;
         // The editor opens light unless the app asks for dark.
         Tokens.dark = false;
     }
