@@ -5,6 +5,53 @@ slint::include_modules!();
 pub mod chrome;
 mod editor;
 pub mod update;
+
+type GridPlace = (usize, f32, f64, f64, Option<[u32; 4]>, bool, bool);
+fn grid_place(
+    mode: &str,
+    sheet: usize,
+    v: &Viewport,
+    dark: bool,
+    rtl: bool,
+) -> slint::SharedString {
+    let selection = v
+        .selection
+        .map(|s| [s.anchor_row, s.anchor_col, s.focus_row, s.focus_col]);
+    let data =
+        serde_json::to_string(&(sheet, v.zoom, v.scroll_x, v.scroll_y, selection, dark, rtl))
+            .unwrap_or_default();
+    format!("{mode} {data}").into()
+}
+fn resume_grid(data: &str, count: usize, v: &mut Viewport) -> Option<(usize, bool, bool)> {
+    let (_, json) = data.split_once(' ')?;
+    let (sheet, z, x, y, sel, dark, rtl): GridPlace = serde_json::from_str(json).ok()?;
+    if sheet >= count {
+        return None;
+    }
+    v.zoom = z.clamp(0.25, 4.);
+    v.scroll_x = x.clamp(0., 1e9);
+    v.scroll_y = y.clamp(0., 1e9);
+    v.selection = sel.map(|[a, b, c, d]| SelectionRange {
+        anchor_row: a.min(1048575),
+        anchor_col: b.min(16383),
+        focus_row: c.min(1048575),
+        focus_col: d.min(16383),
+    });
+    Some((sheet, dark, rtl))
+}
+
+impl ViewerState {
+    pub fn resume_view(&mut self, view: &str) {
+        let mut v = Viewport::default();
+        if let Some((sheet, dark, rtl)) = resume_grid(view, self.workbook.sheets.len(), &mut v) {
+            self.select_sheet(sheet);
+            self.viewport = v;
+            self.dark_theme = dark;
+            self.ui_rtl = rtl;
+        }
+    }
+}
+
 pub use editor::{bind_editor, bind_editor_with_update_backend};
 
 use std::rc::Rc;
@@ -1778,6 +1825,13 @@ impl JadawelController {
     /// Updates lightweight UI properties synchronously on the UI thread (no rasterization).
     pub fn sync_properties_to_window(&self, win: &JadawelWindow) {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        win.set_restart_view(grid_place(
+            "viewer",
+            st.active_sheet,
+            &st.viewport,
+            st.dark_theme,
+            st.ui_rtl,
+        ));
         win.set_workbook_title(SharedString::from(st.workbook.title.as_str()));
         win.set_dark_theme(st.dark_theme);
         win.set_ui_rtl(st.ui_rtl);
@@ -2598,4 +2652,43 @@ pub fn demo_workbook() -> Workbook {
     wb.sheets.push(en);
     let _ = recalculate_workbook(&mut wb, &EvalLimits::default());
     wb
+}
+
+#[test]
+fn reopen_after_update() {
+    use maktab_kit::update::{reopen, UpdateConfig};
+    let dir = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("grid-restart-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("جدول جديد.xlsx");
+    let book = demo_workbook();
+    jadawel_core::write::save_xlsx_atomic(&book, &path, None, true).unwrap();
+    let cfg = UpdateConfig::with_dirs(
+        "Jadawel",
+        "Jadawel",
+        "2",
+        "https://example.org",
+        [0; 32],
+        dir.join("bin"),
+        dir.clone(),
+    );
+    let v = Viewport {
+        zoom: 1.5,
+        selection: Some(SelectionRange::single(2, 3)),
+        ..Default::default()
+    };
+    let data = grid_place("viewer", 0, &v, true, false);
+    reopen::handoff(&cfg, "2", Some((path.clone(), data.to_string())), || Ok(()))
+        .unwrap()
+        .accepted();
+    let (file, view) = reopen::startup(&cfg, false).unwrap();
+    assert_eq!(file, path);
+    let mut state = ViewerState::new(jadawel_core::parse_file(&file, &Default::default()).unwrap());
+    state.resume_view(&view);
+    assert_eq!(state.viewport.zoom, 1.5);
+    assert_eq!(state.viewport.selection.unwrap().focus_col, 3);
+    assert!(state.dark_theme);
+    std::fs::remove_file(path).unwrap();
 }

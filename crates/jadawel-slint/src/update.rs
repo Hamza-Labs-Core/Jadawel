@@ -930,6 +930,7 @@ trait UpdateHost: ComponentHandle + 'static {
     fn is_rtl(&self) -> bool;
     fn is_dirty(&self) -> bool;
     fn is_editing_active(&self) -> bool;
+    fn restart_view(&self) -> String;
     fn workbook_path(&self) -> Option<PathBuf>;
     fn relaunch_args(&self, lang: Lang) -> Vec<&'static str>;
     fn apply_update_banner(&self, view: &BannerView);
@@ -940,6 +941,9 @@ trait UpdateHost: ComponentHandle + 'static {
 }
 
 impl UpdateHost for JadawelWindow {
+    fn restart_view(&self) -> String {
+        self.get_restart_view().to_string()
+    }
     fn is_rtl(&self) -> bool {
         self.get_ui_rtl()
     }
@@ -979,6 +983,9 @@ impl UpdateHost for JadawelWindow {
 }
 
 impl UpdateHost for JadawelEditor {
+    fn restart_view(&self) -> String {
+        self.get_restart_view().to_string()
+    }
     fn is_rtl(&self) -> bool {
         self.get_ui_rtl()
     }
@@ -1343,6 +1350,7 @@ impl<W: UpdateHost> UpdateRuntime<W> {
             )
         };
         let backend = self.backend.clone();
+        let window = ui.workbook_path().map(|p| (p, ui.restart_view()));
         let on_exit = self.on_exit.clone();
 
         std::thread::spawn(move || {
@@ -1356,13 +1364,16 @@ impl<W: UpdateHost> UpdateRuntime<W> {
                 return;
             }
             let replaces_in_place = backend.handoff_replaces_in_place();
-            let outcome = backend.handoff(&config, &staged, lang, &relaunch_args);
+            let outcome =
+                maktab_kit::update::reopen::handoff(&config, &staged.version, window, || {
+                    backend.handoff(&config, &staged, lang, &relaunch_args)
+                });
             let _ = weak_win.upgrade_in_event_loop(move |ui| {
                 let Some(state_arc) = weak_state.upgrade() else {
                     return;
                 };
                 match outcome {
-                    Ok(()) => {
+                    Ok(pending) => {
                         let already_shutdown = state_arc
                             .lock()
                             .ok()
@@ -1390,7 +1401,8 @@ impl<W: UpdateHost> UpdateRuntime<W> {
                                 );
                                 state.mark_shutdown();
                             }
-                            on_exit(&ui);
+                            pending.accepted();
+                        on_exit(&ui);
                             return;
                         }
                         // Defense-in-depth (Windows `--wait-pid` / pre-exit handoff):
@@ -1433,6 +1445,7 @@ impl<W: UpdateHost> UpdateRuntime<W> {
                         if let Ok(mut state) = state_arc.lock() {
                             state.mark_shutdown();
                         }
+                        pending.accepted();
                         on_exit(&ui);
                     }
                     Err(err) => {

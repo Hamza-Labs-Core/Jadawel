@@ -165,7 +165,7 @@ fn run_cli_export(args: &[String]) -> Result<(), String> {
     }
 }
 
-fn run_editor(args: &[String]) -> Result<(), String> {
+fn run_editor(args: &[String], resume: Option<(PathBuf, String)>) -> Result<(), String> {
     let mut path = None;
     let mut rtl = true;
     let mut dark = false;
@@ -183,6 +183,9 @@ fn run_editor(args: &[String]) -> Result<(), String> {
             _ => return Err(USAGE.into()),
         }
     }
+    if let Some((file, _)) = &resume {
+        path = Some(file.clone())
+    }
     let session = match &path {
         Some(file) => EditSession::from_workbook(
             parse_file(file, &SecurityLimits::default()).map_err(|e| e.to_string())?,
@@ -192,6 +195,9 @@ fn run_editor(args: &[String]) -> Result<(), String> {
     let win = JadawelEditor::new().map_err(|e| e.to_string())?;
     win.set_ui_rtl(rtl);
     win.set_dark_theme(dark);
+    if let Some((_, view)) = resume {
+        win.set_restart_view(view.into())
+    }
     bind_editor(&win, session, path).map_err(|e| e.to_string())?;
     win.invoke_focus_grid();
     // The window outlives the terminal the app was started from.
@@ -205,9 +211,27 @@ fn main() {
     let _log_guard = init_file_logging(&log_dir, "jadawel.log").ok();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let edit = matches!(args.first().map(String::as_str), Some("edit" | "--edit"));
+    let explicit = args
+        .iter()
+        .skip(usize::from(edit))
+        .any(|a| !a.starts_with('-'));
+    let mut resume = jadawel_slint::update::default_update_config()
+        .ok()
+        .and_then(|cfg| maktab_kit::update::reopen::startup(&cfg, explicit));
+    let mut failed = false;
+    if resume
+        .as_ref()
+        .is_some_and(|(_, v)| v.starts_with("editor "))
+    {
+        if run_editor(&[], resume.take()).is_ok() {
+            return;
+        }
+        failed = true;
+    }
     if let Some(cmd) = args.first().map(String::as_str) {
-        if matches!(cmd, "edit" | "--edit") {
-            if let Err(e) = run_editor(&args[1..]) {
+        if edit && !failed && resume.is_none() {
+            if let Err(e) = run_editor(&args[1..], None) {
                 error!(error = %e, "failed to open the editor");
                 console::fail(APP, &e);
                 std::process::exit(1);
@@ -234,7 +258,7 @@ fn main() {
     let mut sheet_idx: usize = 0;
     let mut dark = false;
 
-    let mut i = 0usize;
+    let mut i = if edit { args.len() } else { 0 };
     while i < args.len() {
         match args[i].as_str() {
             "--render-png" => {
@@ -274,11 +298,18 @@ fn main() {
         i += 1;
     }
 
+    if let Some((path, _)) = &resume {
+        input_path = Some(path.clone())
+    }
     let workbook = match &input_path {
         Some(path) => {
-            info!(path = %path.display(), "opening spreadsheet file");
             match parse_file(path, &SecurityLimits::default()) {
                 Ok(wb) => wb,
+                Err(_) if resume.is_some() => {
+                    failed = true;
+                    input_path = None;
+                    demo_workbook()
+                }
                 Err(e) => {
                     error!(error = %e, "failed to open spreadsheet");
                     let message = format!("Error opening {}: {e}", path.display());
@@ -343,6 +374,13 @@ fn main() {
     };
     if let Some(path) = &input_path {
         window.set_workbook_path(path.to_string_lossy().as_ref().into());
+    }
+    if let Ok(mut state) = controller.state().lock() {
+        if failed {
+            state.copy_notice = Some("Could not reopen the workbook after the update.".into())
+        } else if let Some((_, view)) = resume {
+            state.resume_view(&view)
+        }
     }
     controller.bind_window(&window);
     // The window outlives the terminal the app was started from.

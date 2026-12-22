@@ -13,6 +13,7 @@ description = "Embeddable Slint 1.19 spreadsheet viewer component for Bareed and
 winit = ["slint/backend-winit", "slint/unstable-winit-030", "maktab-kit/winit"]
 
 [dependencies]
+serde_json = "1"
 arboard.workspace = true
 jadawel-core.workspace = true
 jadawel-render.workspace = true

@@ -207,6 +207,7 @@ export component JadawelEditor inherits Window {
     pure callback filter([PaletteItem], string) -> [PaletteItem];
     out property <length> titlebar-height: titlebar.height;
     /// Signed in-app self-update banner state and callbacks.
+    in-out property <string> restart-view;
     in-out property <string> workbook-path;
     in property <UpdatePhase> update-phase: UpdatePhase.idle;
     in property <string> update-message;

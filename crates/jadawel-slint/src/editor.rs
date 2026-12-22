@@ -117,6 +117,16 @@ fn bind_editor_inner(
         viewport: Viewport::default(),
         renderer: Renderer::new(),
     };
+    if let Some((sheet, dark, rtl)) = crate::resume_grid(
+        win.get_restart_view().as_str(),
+        state.session.workbook().sheets.len(),
+        &mut state.viewport,
+    ) {
+        state.sheet = sheet;
+        state.layout = GridLayout::for_editor(state.current());
+        win.set_dark_theme(dark);
+        win.set_ui_rtl(rtl);
+    }
     state.normalize_selection();
     win.set_workbook_title(state.session.workbook().title.as_str().into());
     win.set_on_disk(state.source.is_some());
@@ -919,6 +929,13 @@ impl Editor {
     }
 
     fn sync(&mut self, w: &Window) {
+        w.set_restart_view(crate::grid_place(
+            "editor",
+            self.sheet,
+            &self.viewport,
+            w.get_dark_theme(),
+            w.get_ui_rtl(),
+        ));
         let sheet = self.current();
         let book = self.session.workbook();
         self.sync_revision(w);
