@@ -58,9 +58,9 @@ impl AutoFilter {
             FilterRule::Preserved(_) => unreachable!(),
         })
     }
-    pub(crate) fn read(node: roxmltree::Node<'_, '_>, xml: &str) -> Option<Self> {
+    pub(crate) fn read(node: roxmltree::Node<'_, '_>) -> Option<Self> {
         let range = crate::model::parse_range_ref(node.attribute("ref")?)?;
-        Self::read_columns(range, node, xml)
+        Self::read_columns(range, node, node.document().input_text())
     }
 
     fn read_columns(range: MergedRange, node: roxmltree::Node<'_, '_>, xml: &str) -> Option<Self> {
