@@ -1266,7 +1266,9 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         let sheet_renames = &sheet_table_renames[idx];
         let total_sheet_table_parts = sheet_tables.len() + sheet_opaque.len();
         let mut drawing_id = String::from("rDrawing");
-        while sheet_tables.iter().any(|t| t.rel_id == drawing_id) || sheet_opaque.iter().any(|t| t.rel_id == drawing_id) {
+        while sheet_tables.iter().any(|t| t.rel_id == drawing_id)
+            || sheet_opaque.iter().any(|t| t.rel_id == drawing_id)
+        {
             drawing_id.push('_');
         }
         // Collect header cell text overrides so Excel always sees header cells matching `<tableColumn name="..."/>`.
@@ -1294,7 +1296,10 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         w.push_str(&format!(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="{SS_NS}""#
         ))?;
-        if total_sheet_table_parts > 0 || !sheet.charts.is_empty() || sheet.filter_parts.headers.contains_key("xmlns:r") {
+        if total_sheet_table_parts > 0
+            || !sheet.charts.is_empty()
+            || sheet.filter_parts.headers.contains_key("xmlns:r")
+        {
             w.push_str(&format!(r#" xmlns:r="{R_NS}""#))?;
         }
         for (name, value) in &sheet.filter_parts.headers {

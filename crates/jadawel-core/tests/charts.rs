@@ -279,3 +279,42 @@ fn pie_slices_have_perceptual_separation_and_contrasting_neighbours() {
         }
     }
 }
+
+#[test]
+fn escaped_table_headers_resolve_in_charts_after_save_and_rename() {
+    for (header, token) in [("#Data", "'#Data"), ("A[B]", "A'[B']")] {
+        let mut s = seed();
+        s.set_cell_input(0, 0, 1, header).unwrap();
+        let id = s
+            .create_table(
+                0,
+                0,
+                0,
+                3,
+                1,
+                jadawel_core::TableCreateOptions {
+                    name: Some("Sales".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        s.insert_chart(0, MergedRange::clamped(0, 0, 3, 1), ChartKind::Column)
+            .unwrap();
+        let mut wb = s.workbook().clone();
+        let series = &mut wb.sheets[0].charts[0].series[0];
+        series.values_formula = Some(format!("Sales[{token}]"));
+        series.cached_values.clear();
+        let mut s = reload(&EditSession::from_workbook(wb));
+        s.rename_table(0, id, "BranchSales").unwrap();
+        s.set_cell_input(0, 1, 1, "77").unwrap();
+        let saved = reload(&s);
+        let wb = saved.workbook();
+        let sheet = &wb.sheets[0];
+        let chart = sheet.charts[0].resolved(wb, sheet);
+        assert_eq!(
+            chart.series[0].values_formula,
+            Some(format!("BranchSales[{token}]"))
+        );
+        assert_eq!(chart.series[0].cached_values[0], 77.);
+    }
+}

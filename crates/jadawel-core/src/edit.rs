@@ -2636,8 +2636,16 @@ impl EditSession {
                 }
                 crate::chart_parts::rewrite(&mut dup, |f| {
                     let updated = rewrite_copy(f, &act1);
-                    if old_internal.eq_ignore_ascii_case(old_disp) { updated } else {
-                        rewrite_copy(&updated, &StructuredRefRewrite::RenameTable { old_table: old_internal, new_table: new_tname })
+                    if old_internal.eq_ignore_ascii_case(old_disp) {
+                        updated
+                    } else {
+                        rewrite_copy(
+                            &updated,
+                            &StructuredRefRewrite::RenameTable {
+                                old_table: old_internal,
+                                new_table: new_tname,
+                            },
+                        )
                     }
                 });
             }
@@ -2882,7 +2890,14 @@ impl EditSession {
         self.push_undo_checkpoint();
         let old = self.wb.sheets[sheet_idx].tables.remove(pos);
         for sheet in &mut self.wb.sheets {
-            crate::chart_parts::rewrite(sheet, |f| crate::table_xml::rewrite_structured_refs_in_formula(f, &crate::table_xml::StructuredRefRewrite::DeleteTable { deleted_table: &old.name }));
+            crate::chart_parts::rewrite(sheet, |f| {
+                crate::table_xml::rewrite_structured_refs_in_formula(
+                    f,
+                    &crate::table_xml::StructuredRefRewrite::DeleteTable {
+                        deleted_table: &old.name,
+                    },
+                )
+            });
         }
         Ok(())
     }

@@ -15,7 +15,11 @@ fn source<'a>(
         let items = parse_sref_items(tail)?;
         let column = match items.as_slice() {
             [SrefItem::Column(column)] => column,
-            [SrefItem::Special(selector), SrefItem::Column(column)] if selector.eq_ignore_ascii_case("#Data") => column,
+            [SrefItem::Special(selector), SrefItem::Column(column)]
+                if selector.eq_ignore_ascii_case("#Data") =>
+            {
+                column
+            }
             _ => return None,
         };
         for sheet in &book.sheets {
@@ -25,7 +29,11 @@ fn source<'a>(
                 .find(|t| t.name.to_lowercase() == name.to_lowercase())
             {
                 let col = table.range.start_col
-                    + table.columns.iter().position(|c| c.name.eq_ignore_ascii_case(column))? as u32;
+                    + table
+                        .columns
+                        .iter()
+                        .position(|c| c.name.eq_ignore_ascii_case(column))?
+                        as u32;
                 let (start, end) = table.data_row_bounds()?;
                 return (end - start < MAX_POINTS)
                     .then_some((sheet, MergedRange::clamped(start, col, end, col)));
