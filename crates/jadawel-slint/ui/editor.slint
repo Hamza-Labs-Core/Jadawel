@@ -118,12 +118,13 @@ component DialogButton inherits Tool {
     }
 }
 
-component Caption inherits Rectangle {
-    in property <string> ar;
-    in property <string> en;
+component Caption inherits Text {
     height: 24px;
-    Label { text: root.ar; color: Tokens.ink-muted; horizontal-alignment: right; font-size: 11px; font-weight: 600; width: 100%; height: 14px; y: 0px; }
-    Label { text: root.en; color: Tokens.ink-muted; horizontal-alignment: left; font-size: 11px; font-weight: 600; width: 100%; height: 14px; y: 0px; }
+    color: Tokens.ink-muted;
+    font-size: 11px;
+    font-weight: 600;
+    horizontal-alignment: Tokens.rtl ? right : left;
+    vertical-alignment: top;
 }
 
 component Swatches inherits Rectangle {
@@ -800,7 +801,7 @@ export component JadawelEditor inherits Window {
                         x: 0px; y: 0px; width: 244px; height: 530px + (root.formats-open ? 210px : 0px);
                         VerticalLayout {
                             padding: 14px;
-                            Caption { ar: "تنسيق الرقم"; en: "Number format"; }
+                            Caption { text: root.ui-rtl ? "تنسيق الرقم" : "Number format"; }
                             Tool { width: 216px; ghost: true; available: !root.update-installing; label: root.formats[root.format-index] + "   ⌄";
                                 clicked => { root.choose-format(); } }
                             if root.formats-open: VerticalLayout {
@@ -811,7 +812,7 @@ export component JadawelEditor inherits Window {
                         Rectangle { height: 1px; background: Tokens.border-card; }
                         VerticalLayout {
                             padding: 14px;
-                            Caption { ar: "الخط والنمط"; en: "Font & style"; }
+                            Caption { text: root.ui-rtl ? "الخط والنمط" : "Font & style"; }
                             Rectangle {
                                 height: 30px; background: Tokens.base; border-radius: 6px; border-width: 1px; border-color: Tokens.border-card;
                                 Label { x: 10px; width: parent.width - 20px; height: 100%; text: root.font-name; }
@@ -837,7 +838,7 @@ export component JadawelEditor inherits Window {
                         Rectangle { height: 1px; background: Tokens.border-card; }
                         VerticalLayout {
                             padding: 14px;
-                            Caption { ar: "المحاذاة"; en: "Alignment"; }
+                            Caption { text: root.ui-rtl ? "المحاذاة" : "Alignment"; }
                             Rectangle {
                                 height: 28px; background: Tokens.base; border-radius: 6px; border-width: 1px; border-color: Tokens.border-card;
                                 for pos[i] in 4: IconButton { x: 2px + i * 53px; y: 2px; width: 53px; height: 24px; checked: root.alignment == i; enabled: !root.update-installing;
@@ -849,16 +850,16 @@ export component JadawelEditor inherits Window {
                         Rectangle { height: 1px; background: Tokens.border-card; }
                         VerticalLayout {
                             padding: 14px;
-                            Caption { ar: "التعبئة"; en: "Fill"; }
+                            Caption { text: root.ui-rtl ? "التعبئة" : "Fill"; }
                             Swatches { selected: root.fill; enabled: !root.update-installing; pick(i) => { root.run-action(EditAction.fill,i); } }
                             Rectangle { height: 12px; }
-                            Caption { ar: "لون النص"; en: "Ink"; }
+                            Caption { text: root.ui-rtl ? "لون النص" : "Ink"; }
                             Swatches { selected: root.ink; enabled: !root.update-installing; pick(i) => { root.run-action(EditAction.ink,i); } }
                         }
                         Rectangle { height: 1px; background: Tokens.border-card; }
                         VerticalLayout {
                             padding: 14px;
-                            Caption { ar: "الورقة"; en: "Sheet"; }
+                            Caption { text: root.ui-rtl ? "الورقة" : "Sheet"; }
                             Rectangle { height: 28px; background: Tokens.base; border-radius: 6px; border-width: 1px; border-color: Tokens.border-card;
                                 IconButton { x: 2px; y: 2px; width: 106px; height: 24px; checked: !root.sheet-rtl; enabled: !root.update-installing;
                                     icon: FormatIcons.paragraph-ltr; text: root.ui-rtl ? "ورقة من اليسار إلى اليمين" : "Sheet left to right";
