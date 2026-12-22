@@ -376,17 +376,35 @@ impl NososShaper {
             return;
         }
 
-        let origin_y = match v_align {
-            VerticalAlign::Top => rect.y * scale + pad_y,
-            VerticalAlign::Center => rect.y * scale + (rect.h * scale - content_h) * 0.5,
-            VerticalAlign::Bottom => rect.y * scale + rect.h * scale - pad_y - content_h,
+        // Position lines by baseline from nominal font-size metrics rather than each cell's
+        // shaped line box, so cells with the same font size and vertical alignment share one
+        // baseline across Latin, Arabic fallback, mixed text, numbers, and bold.
+        let ref_px = spans.iter().map(|s| s.style.size).fold(font_px, f32::max);
+        let ref_ascent = ref_px * 0.95;
+        let ref_descent = ref_px * 0.37;
+        let baseline_span: f32 = if line_heights.len() > 1 {
+            line_heights[..line_heights.len() - 1].iter().sum()
+        } else {
+            0.0
+        };
+        let first_baseline_y = match v_align {
+            VerticalAlign::Top => rect.y * scale + pad_y + ref_ascent,
+            VerticalAlign::Center => {
+                let block_h = ref_ascent + baseline_span + ref_descent;
+                rect.y * scale + (rect.h * scale - block_h) * 0.5 + ref_ascent
+            }
+            VerticalAlign::Bottom => {
+                rect.y * scale + rect.h * scale - pad_y - ref_descent - baseline_span
+            }
         };
 
         // Check whether all lines fit cleanly inside `eff_clip` without per-pixel clipping.
         let mut min_x = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
         let mut line_origins: Vec<(f32, f32)> = Vec::with_capacity(lines.len());
-        let mut cur_y = origin_y;
+        let mut baseline_y = first_baseline_y;
         for (line, &lh) in lines.iter().zip(&line_heights) {
             let ox = match h_align {
                 HorizontalAlign::Center => rect.x * scale + pad_x + (inner_w - line.width) * 0.5,
@@ -395,15 +413,16 @@ impl NososShaper {
             };
             min_x = min_x.min(ox - 2.0);
             max_x = max_x.max(ox + line.width + 2.0);
-            let baseline_y = cur_y + line.metrics.ascent.max(font_px * 0.8);
+            min_y = min_y.min(baseline_y - line.metrics.ascent);
+            max_y = max_y.max(baseline_y + line.metrics.descent);
             line_origins.push((ox, baseline_y));
-            cur_y += lh;
+            baseline_y += lh;
         }
 
         let needs_clip = min_x < eff_clip.x
             || max_x > eff_clip.right()
-            || origin_y < eff_clip.y
-            || (origin_y + content_h) > eff_clip.bottom();
+            || min_y < eff_clip.y
+            || max_y > eff_clip.bottom();
 
         if !needs_clip {
             render_lines_direct(

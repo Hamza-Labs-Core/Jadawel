@@ -331,3 +331,53 @@ fn viewer_buttons_are_icons_with_tooltips() {
     win.set_dark_theme(true);
     button(&win, "المظهر الفاتح");
 }
+
+#[test]
+fn editor_inspector_captions_show_only_the_active_language() {
+    if !has_debug_info() {
+        return;
+    }
+    let w = editor();
+    let ar = [
+        "تنسيق الرقم",
+        "الخط والنمط",
+        "المحاذاة",
+        "التعبئة",
+        "لون النص",
+        "الورقة",
+    ];
+    let en = [
+        "Number format",
+        "Font & style",
+        "Alignment",
+        "Fill",
+        "Ink",
+        "Sheet",
+    ];
+    let has_text = |label: &str| {
+        ElementHandle::find_by_accessible_label(&w, label)
+            .any(|e| e.accessible_role() == Some(AccessibleRole::Text) && e.size().width > 0.)
+    };
+
+    w.set_ui_rtl(true);
+    for label in ar {
+        assert!(has_text(label), "expected Arabic caption {label:?}");
+    }
+    for label in en {
+        assert!(
+            !has_text(label),
+            "unexpected English caption {label:?} in Arabic UI"
+        );
+    }
+
+    w.set_ui_rtl(false);
+    for label in en {
+        assert!(has_text(label), "expected English caption {label:?}");
+    }
+    for label in ar {
+        assert!(
+            !has_text(label),
+            "unexpected Arabic caption {label:?} in English UI"
+        );
+    }
+}

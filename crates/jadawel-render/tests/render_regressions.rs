@@ -259,3 +259,200 @@ fn repro_arabic_currency_mixed_id_diacritics_and_wrap() {
         "expected wrapped Arabic second-line ink, got {bot_ink}"
     );
 }
+
+fn ink_y_bounds(p: &tiny_skia::Pixmap, x0: u32, x1: u32, y0: u32, y1: u32) -> Option<(u32, u32)> {
+    let mut min_y = u32::MAX;
+    let mut max_y = 0u32;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if let Some(px) = p.pixel(x, y) {
+                if px.red() < 120 && px.green() < 120 && px.blue() < 120 {
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+    }
+    (min_y <= max_y).then_some((min_y, max_y))
+}
+
+#[test]
+fn row_cells_share_one_baseline_across_latin_arabic_mixed_numbers_and_bold_in_ltr_and_rtl() {
+    use jadawel_core::model::VerticalAlign;
+
+    for rtl in [false, true] {
+        for v_align in [
+            VerticalAlign::Bottom,
+            VerticalAlign::Center,
+            VerticalAlign::Top,
+        ] {
+            let mut wb = Workbook::new("baseline.test", SourceFormat::Xlsx);
+            let mut regular = CellStyle::default();
+            regular.alignment.vertical = v_align;
+            let s_reg = wb.add_style(regular);
+
+            let mut bold = CellStyle::default();
+            bold.font.bold = true;
+            bold.alignment.vertical = v_align;
+            let s_bold = wb.add_style(bold);
+
+            let mut sh = Sheet::new("S");
+            sh.right_to_left = rtl;
+            sh.default_row_height_px = 30.0;
+            sh.default_col_width_px = 130.0;
+
+            // Columns 0..=7 have no descenders so their lowest ink pixel sits directly on the baseline.
+            // Columns 8..=9 include Arabic descenders ("النخيل") as in the screenshot row 2.
+            let entries: [(CellValue, &str, usize, bool, &str); 10] = [
+                (
+                    CellValue::Text("Palm".into()),
+                    "Palm",
+                    s_reg,
+                    false,
+                    "latin-reg",
+                ),
+                (
+                    CellValue::Number(1240.0),
+                    "1240",
+                    s_reg,
+                    false,
+                    "number-reg",
+                ),
+                (
+                    CellValue::Text("داتا".into()),
+                    "داتا",
+                    s_reg,
+                    false,
+                    "arabic-reg",
+                ),
+                (
+                    CellValue::Text("داتا / Palm".into()),
+                    "داتا / Palm",
+                    s_reg,
+                    false,
+                    "mixed-reg",
+                ),
+                (
+                    CellValue::Text("Palm".into()),
+                    "Palm",
+                    s_bold,
+                    true,
+                    "latin-bold",
+                ),
+                (
+                    CellValue::Number(1240.0),
+                    "1240",
+                    s_bold,
+                    true,
+                    "number-bold",
+                ),
+                (
+                    CellValue::Text("داتا".into()),
+                    "داتا",
+                    s_bold,
+                    true,
+                    "arabic-bold",
+                ),
+                (
+                    CellValue::Text("داتا / Palm".into()),
+                    "داتا / Palm",
+                    s_bold,
+                    true,
+                    "mixed-bold",
+                ),
+                (
+                    CellValue::Text("النخيل".into()),
+                    "النخيل",
+                    s_reg,
+                    false,
+                    "arabic-desc",
+                ),
+                (
+                    CellValue::Text("النخيل / Palm".into()),
+                    "النخيل / Palm",
+                    s_reg,
+                    false,
+                    "mixed-desc",
+                ),
+            ];
+            for (col, (val, _, sid, _, _)) in entries.iter().enumerate() {
+                sh.set_cell(
+                    0,
+                    col as u32,
+                    Cell {
+                        value: val.clone(),
+                        style_id: *sid,
+                        ..Default::default()
+                    },
+                );
+            }
+            wb.sheets.push(sh);
+
+            let r = Renderer::new();
+            let sh = &wb.sheets[0];
+            let layout = GridLayout::for_sheet(sh);
+            let vp = Viewport {
+                width: 1400.0,
+                height: 100.0,
+                selection: None,
+                ..Default::default()
+            };
+            let dl = layout.build_display_list(&wb, sh, &vp, r.shaper());
+            let pm = r.render(&dl, &RenderTheme::light(), 1.0);
+
+            let mut bounds = Vec::with_capacity(entries.len());
+            for (_, expected_text, _, is_bold, name) in &entries {
+                let rect = dl
+                    .commands
+                    .iter()
+                    .find_map(|cmd| match cmd {
+                        jadawel_core::layout::DisplayCommand::DrawText {
+                            rect,
+                            text,
+                            style,
+                            ..
+                        } if text == expected_text && style.bold == *is_bold => Some(*rect),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing DrawText for {name}"));
+                let x0 = (rect.x + 2.0).ceil() as u32;
+                let x1 = (rect.right() - 2.0).floor() as u32;
+                let y0 = (rect.y + 1.0).ceil() as u32;
+                let y1 = (rect.bottom() - 1.0).floor() as u32;
+                let b = ink_y_bounds(&pm, x0, x1, y0, y1)
+                    .unwrap_or_else(|| panic!("no ink in {name} (rtl={rtl}, v={v_align:?})"));
+                bounds.push((*name, b));
+            }
+
+            let num_bot = bounds[1].1 .1;
+            for (name, (min_y, max_y)) in &bounds[..8] {
+                let diff = (*max_y as i32 - num_bot as i32).abs();
+                assert!(
+                    diff <= 1,
+                    "baseline mismatch for {name} vs number-reg (rtl={rtl}, v={v_align:?}): \
+                     {name}=({min_y}..={max_y}), number-reg={:?}, all={bounds:?}",
+                    bounds[1].1
+                );
+            }
+
+            // "النخيل" and "النخيل / Palm" share the same top-of-alef as "داتا" and the same descender bottom as each other.
+            let ar_top = bounds[2].1 .0;
+            for &(idx, label) in &[(8usize, "arabic-desc"), (9usize, "mixed-desc")] {
+                let (min_y, max_y) = bounds[idx].1;
+                let top_diff = (min_y as i32 - ar_top as i32).abs();
+                assert!(
+                    top_diff <= 1,
+                    "Arabic top mismatch for {label} vs arabic-reg (rtl={rtl}, v={v_align:?}): \
+                     {label}=({min_y}..={max_y}), arabic-reg={:?}, all={bounds:?}",
+                    bounds[2].1
+                );
+            }
+            let desc_bot_diff = (bounds[8].1 .1 as i32 - bounds[9].1 .1 as i32).abs();
+            assert!(
+                desc_bot_diff <= 1,
+                "descender bottom mismatch between arabic-desc and mixed-desc (rtl={rtl}, v={v_align:?}): \
+                 all={bounds:?}"
+            );
+        }
+    }
+}
