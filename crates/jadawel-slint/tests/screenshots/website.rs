@@ -148,7 +148,11 @@ fn sales(rtl: bool, width: f32, height: f32, night: bool) -> Workbook {
     }
     // Short windows give the spare height to the data rows, so Arabic
     // letters keep the dots below the line.
-    let (heading, region) = if height < 640. { (50., 30.) } else { (76., 42.) };
+    let (heading, region) = if height < 640. {
+        (50., 30.)
+    } else {
+        (76., 42.)
+    };
     let body = ((height - 24. - heading - 2. * region) / 12.).floor();
     for row in 0..15 {
         sheet.rows.entry(row).or_default().height_px = Some(match row {
