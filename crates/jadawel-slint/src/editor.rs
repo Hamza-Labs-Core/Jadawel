@@ -116,13 +116,19 @@ fn bind_editor_inner(
     injected: Option<UpdateInjection>,
 ) -> Result<Option<Rc<UpdateHandle>>> {
     crate::register_document_font();
-    let sheet = session.workbook().sheets.first().ok_or_else(|| {
-        invalid(if win.get_ui_rtl() {
-            "لا توجد أوراق في المصنف."
-        } else {
-            "workbook has no sheets"
-        })
-    })?;
+    let (first, sheet) = session
+        .workbook()
+        .sheets
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s.is_visible())
+        .ok_or_else(|| {
+            invalid(if win.get_ui_rtl() {
+                "لا توجد أوراق في المصنف."
+            } else {
+                "workbook has no sheets"
+            })
+        })?;
     let (updater, protected_install_dirs) = match injected {
         Some(inj) => {
             let dirs =
@@ -158,7 +164,7 @@ fn bind_editor_inner(
         session,
         source,
         protected_install_dirs,
-        sheet: 0,
+        sheet: first,
         viewport: Viewport::default(),
         renderer: Renderer::new().with_selection_outline(SELECTION),
     };
@@ -191,6 +197,16 @@ fn bind_editor_inner(
     win.set_save_path(state.suggested_path("edited").into());
     win.set_export_path(state.suggested_path("export").into());
     state.sync(win);
+    if state.session.workbook().omitted_names {
+        win.set_message(
+            if win.get_ui_rtl() {
+                "تجاهلنا بعض الأسماء لأن أرقام أوراقها غير صحيحة."
+            } else {
+                "Some defined names were skipped because their sheet numbers are invalid."
+            }
+            .into(),
+        );
+    }
     let editor = Rc::new(RefCell::new(state));
 
     let weak = win.as_weak();
@@ -440,6 +456,9 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             }
             r if r.contains("part of an array formula") => {
                 "لا يمكن تغيير جزء من صيغة صفيف. حدّد الصفيف بأكمله."
+            }
+            "Keep at least one sheet visible. Show another sheet before deleting this one." => {
+                "يجب أن تبقى ورقة واحدة ظاهرة على الأقل. أظهر ورقة أخرى قبل حذف هذه الورقة."
             }
             "cannot delete the only remaining sheet" => "لا يمكن حذف الورقة الوحيدة المتبقية.",
             "Invalid sheet" | "sheet index out of bounds" => "الورقة المحددة غير موجودة.",
@@ -767,6 +786,7 @@ impl Editor {
                     | Rename
                     | DeleteSheet
                     | AddSheet
+                    | ShowSheet
                     | SelectSheet
             )
         {
@@ -850,11 +870,22 @@ impl Editor {
                 };
                 self.sheet = self.session.add_sheet(&name, rtl)?;
             }
-            SelectSheet => {
-                if arg as usize >= self.session.workbook().sheets.len() {
-                    return Err(invalid("Invalid sheet"));
+            SelectSheet | ShowSheet => {
+                let show = action == ShowSheet;
+                let index = self
+                    .session
+                    .workbook()
+                    .sheets
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| if show { s.can_unhide() } else { s.is_visible() })
+                    .nth(arg as usize)
+                    .map(|(i, _)| i)
+                    .ok_or_else(|| invalid("Invalid sheet"))?;
+                if show {
+                    self.session.show_sheet(index)?;
                 }
-                self.sheet = arg as usize;
+                self.sheet = index;
             }
             Bold | Italic | Align | Format | Fill | Ink | FontSize | FontFamily => {
                 let mut patch = StylePatch::default();
@@ -900,6 +931,15 @@ impl Editor {
             }
         }
         self.sheet = self.sheet.min(self.session.workbook().sheets.len() - 1);
+        if !self.current().is_visible() {
+            self.sheet = self
+                .session
+                .workbook()
+                .sheets
+                .iter()
+                .position(|s| s.is_visible())
+                .ok_or_else(|| invalid("Invalid sheet"))?;
+        }
         if self.sheet != sheet || action == DeleteSheet {
             self.viewport.selection = Some(SelectionRange::single(0, 0));
             self.viewport.scroll_x = 0.;
@@ -917,6 +957,7 @@ impl Editor {
                 | Freeze
                 | Direction
                 | SelectSheet
+                | ShowSheet
                 | AddSheet
                 | DeleteSheet
         ) {
@@ -1124,20 +1165,39 @@ impl Editor {
         );
         w.set_sheet_rtl(sheet.right_to_left);
         w.set_frozen(self.frozen());
-        w.set_active_sheet(self.sheet as i32);
+        w.set_active_sheet(
+            book.sheets[..self.sheet]
+                .iter()
+                .filter(|s| s.is_visible())
+                .count() as i32,
+        );
+        w.set_very_hidden(
+            book.sheets
+                .iter()
+                .any(|s| !s.is_visible() && !s.can_unhide()),
+        );
+        w.set_hidden_sheets(ModelRc::from(Rc::new(VecModel::from(
+            book.sheets
+                .iter()
+                .filter(|s| s.can_unhide())
+                .map(|s| SharedString::from(s.name.as_str()))
+                .collect::<Vec<_>>(),
+        ))));
         w.set_sheet_name(sheet.name.as_str().into());
         // Preserve the existing sheet list and its scroll position on cell edits.
         let names = w.get_sheets();
-        if names.row_count() != book.sheets.len()
+        if names.row_count() != book.sheets.iter().filter(|s| s.is_visible()).count()
             || book
                 .sheets
                 .iter()
+                .filter(|s| s.is_visible())
                 .enumerate()
                 .any(|(i, sheet)| names.row_data(i).as_deref() != Some(sheet.name.as_str()))
         {
             w.set_sheets(ModelRc::from(Rc::new(VecModel::from(
                 book.sheets
                     .iter()
+                    .filter(|s| s.is_visible())
                     .map(|s| SharedString::from(s.name.as_str()))
                     .collect::<Vec<_>>(),
             ))));

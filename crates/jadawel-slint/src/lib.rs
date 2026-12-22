@@ -232,7 +232,13 @@ impl ViewerState {
         Self::with_clipboard(workbook, Arc::new(SystemClipboard))
     }
 
-    pub fn with_clipboard(workbook: Workbook, clipboard: Arc<dyn ClipboardProvider>) -> Self {
+    pub fn with_clipboard(mut workbook: Workbook, clipboard: Arc<dyn ClipboardProvider>) -> Self {
+        // This is a read-only display snapshot. Never expose hidden sheets to
+        // viewer navigation, search or clipboard actions.
+        workbook.sheets.retain(Sheet::is_visible);
+        if workbook.sheets.is_empty() {
+            workbook.sheets.push(Sheet::new("Sheet1"));
+        }
         register_document_font();
         let first_rtl = workbook
             .sheets
@@ -994,6 +1000,13 @@ impl ViewerState {
         }
         if self.find_scan_incomplete && !self.find_query.is_empty() {
             base.push_str(" • Search stopped early");
+        }
+        if self.workbook.omitted_names {
+            base.push_str(if self.ui_rtl {
+                " • تجاهلنا بعض الأسماء لأن أرقام أوراقها غير صحيحة."
+            } else {
+                " • Some defined names were skipped because their sheet numbers are invalid."
+            });
         }
         if let Some(notice) = &self.copy_notice {
             base.push_str(" • ");
