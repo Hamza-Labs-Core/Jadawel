@@ -2539,6 +2539,7 @@ dependencies = [
  "maktab-kit",
  "slint",
  "slint-build",
+ "tempfile",
  "tiny-skia 0.12.0",
  "tracing",
  "zip",

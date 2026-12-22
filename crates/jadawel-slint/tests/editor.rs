@@ -161,6 +161,40 @@ fn protected_save_roundtrip_and_exports() {
     input(&w, "10");
     assert!(!w.invoke_action(A::Save, 0));
     assert!(w.get_dirty());
+    press(&w, Key::Escape);
+    press(&w, Key::F12);
+    assert_eq!(w.get_dialog(), "save");
+    press(&w, Key::Escape);
+    let shift: SharedString = Key::Shift.into();
+    w.window().dispatch_event(WindowEvent::KeyPressed {
+        text: shift.clone(),
+    });
+    ctrl(&w, "S");
+    w.window()
+        .dispatch_event(WindowEvent::KeyReleased { text: shift });
+    assert_eq!(w.get_dialog(), "save");
+    press(&w, Key::Escape);
+    ctrl(&w, "s");
+    assert!(!w.get_dirty(), "{}", w.get_message());
+    act(&w, A::Undo, 0);
+    assert!(w.get_dirty());
+    act(&w, A::Redo, 0);
+    assert!(!w.get_dirty());
+    std::fs::write(&target, b"external").unwrap();
+    w.invoke_quick_save(false);
+    assert!(!w.get_save_warning().is_empty());
+    assert_eq!(std::fs::read(&target).unwrap(), b"external");
+    press(&w, Key::Return);
+    assert_eq!(w.get_dialog(), "save");
+    press(&w, Key::Escape);
+    ctrl(&w, "s");
+    press(&w, Key::Escape);
+    assert!(w.get_save_warning().is_empty());
+    assert_eq!(std::fs::read(&target).unwrap(), b"external");
+    ctrl(&w, "s");
+    press(&w, Key::Tab);
+    press(&w, Key::Return);
+    parse_file(&target, &SecurityLimits::default()).unwrap();
     let copy = JadawelEditor::new().unwrap();
     bind_editor(
         &copy,

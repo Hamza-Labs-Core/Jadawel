@@ -183,16 +183,14 @@ fn run_editor(args: &[String]) -> Result<(), String> {
             _ => return Err(USAGE.into()),
         }
     }
-    let session = match &path {
-        Some(file) => EditSession::from_workbook(
-            parse_file(file, &SecurityLimits::default()).map_err(|e| e.to_string())?,
-        ),
-        None => EditSession::new_blank(rtl),
-    };
     let win = JadawelEditor::new().map_err(|e| e.to_string())?;
     win.set_ui_rtl(rtl);
     win.set_dark_theme(dark);
-    bind_editor(&win, session, path).map_err(|e| e.to_string())?;
+    match path {
+        Some(file) => jadawel_slint::open_editor_file(&win, file),
+        None => bind_editor(&win, EditSession::new_blank(rtl), None),
+    }
+    .map_err(|e| e.to_string())?;
     win.invoke_focus_grid();
     // The window outlives the terminal the app was started from.
     console::detach();

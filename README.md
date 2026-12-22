@@ -17,7 +17,7 @@ Run `jadawel edit` for a blank Arabic workbook or `jadawel edit report.xlsx --lt
 - Click a cell and type, double-click, press F2, or use the formula bar. Enter moves down. Tab moves to the next column in sheet order. Escape cancels the draft.
 - Drag or use Shift with the arrow keys to select a range. Delete clears values and formulas while preserving formatting. Use Ctrl+B and Ctrl+I for bold and italic, Ctrl+Z to undo, and Ctrl+Y or Ctrl+Shift+Z to redo.
 - Use **Structure** for row, column and merge operations. **Freeze panes** pins the rows above and the columns before the active cell. At A1 it pins the first row and column. Changing the interface language in the status bar leaves sheet direction unchanged.
-- Ctrl+S opens **Save** with a suggested new XLSX path. Enter a new path for each save. The writer refuses to replace the source or an existing file. **Export** writes the workbook as XLSX or the active sheet’s formatted values as UTF-8 CSV or TSV. Export leaves the saved revision unchanged.
+- Ctrl+S saves the open XLSX file. Ctrl+Shift+S or F12 opens **Save as** for a new path. New workbooks and other formats also use Save as. If another program changed the file or saving would omit charts, pictures or links, choose Save a copy, Replace or Cancel. **Export** writes the workbook as XLSX or the active sheet’s formatted values as UTF-8 CSV or TSV. Export leaves the saved revision unchanged.
 - A workbook truncated by the loader stays read-only. Keep the original file for features outside the core writer’s model.
 
 ## Screenshots

@@ -4,8 +4,9 @@ slint::include_modules!();
 
 pub mod chrome;
 mod editor;
+mod store;
 pub mod update;
-pub use editor::{bind_editor, bind_editor_with_update_backend};
+pub use editor::{bind_editor, bind_editor_with_update_backend, open_editor_file};
 
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

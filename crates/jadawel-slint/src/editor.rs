@@ -47,10 +47,25 @@ struct UpdateInjection {
     on_exit: Arc<dyn Fn(&Window) + Send + Sync + 'static>,
 }
 
-/// Connect a standalone editor to its journal. The original input path stays
-/// protected for the entire session, including after saving a copy.
+/// Connect a standalone editor to its journal and current file.
 pub fn bind_editor(win: &Window, session: EditSession, source: Option<PathBuf>) -> Result<()> {
-    let _ = bind_editor_inner(win, session, source, None)?;
+    let document = crate::store::Document::opened(source.as_deref());
+    let _ = bind_editor_inner(win, session, source, document, None)?;
+    Ok(())
+}
+
+/// Bind the exact input bytes used by the parser, even if the file changes
+/// while a large workbook is opening.
+pub fn open_editor_file(win: &Window, path: PathBuf) -> Result<()> {
+    use std::io::Read;
+    let limits = jadawel_core::SecurityLimits::default();
+    let mut bytes = Vec::new();
+    std::fs::File::open(&path)?
+        .take(limits.max_input_bytes + 1)
+        .read_to_end(&mut bytes)?;
+    let session = EditSession::open(&bytes, path.file_name().and_then(|n| n.to_str()), &limits)?;
+    let document = crate::store::Document::from_input(&path, bytes);
+    bind_editor_inner(win, session, Some(path), document, None)?;
     Ok(())
 }
 
@@ -66,10 +81,12 @@ pub fn bind_editor_with_update_backend(
     backend: Arc<dyn UpdateBackend>,
     on_exit: Arc<dyn Fn(&Window) + Send + Sync + 'static>,
 ) -> Result<Rc<UpdateHandle>> {
+    let document = crate::store::Document::opened(source.as_deref());
     let handle = bind_editor_inner(
         win,
         session,
         source,
+        document,
         Some(UpdateInjection {
             config,
             installed,
@@ -84,6 +101,7 @@ fn bind_editor_inner(
     win: &Window,
     session: EditSession,
     source: Option<PathBuf>,
+    document: crate::store::Document,
     injected: Option<UpdateInjection>,
 ) -> Result<Option<Rc<UpdateHandle>>> {
     let sheet = session.workbook().sheets.first().ok_or_else(|| {
@@ -110,6 +128,7 @@ fn bind_editor_inner(
     };
     let mut state = Editor {
         layout: GridLayout::for_editor(sheet),
+        document,
         session,
         source,
         protected_install_dirs,
@@ -120,6 +139,13 @@ fn bind_editor_inner(
     state.normalize_selection();
     win.set_workbook_title(state.session.workbook().title.as_str().into());
     win.set_on_disk(state.source.is_some());
+    win.set_can_replace(
+        state
+            .source
+            .as_ref()
+            .and_then(|p| p.extension())
+            .is_some_and(|e| e.eq_ignore_ascii_case("xlsx")),
+    );
     win.set_workbook_path(
         state
             .source
@@ -134,6 +160,14 @@ fn bind_editor_inner(
     state.sync(win);
     let editor = Rc::new(RefCell::new(state));
 
+    let weak = win.as_weak();
+    let model = editor.clone();
+    win.on_save_current(move |confirmed| {
+        let Some(w) = weak.upgrade() else { return };
+        let mut e = model.borrow_mut();
+        let result = e.commit(&w).and_then(|_| e.overwrite(&w, confirmed));
+        e.finish(&w, result);
+    });
     let weak = win.as_weak();
     let model = editor.clone();
     win.on_action(move |action, arg| {
@@ -322,6 +356,7 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
     match err {
         MalformedContent(reason) => match reason.as_str() {
             "Expected .xlsx, .csv or .tsv" => "اختر امتداد ‎.xlsx أو ‎.csv أو ‎.tsv للتصدير.",
+            r if r == crate::store::failure(true) => crate::store::failure(true),
             "Save requires .xlsx" => "يتطلب الحفظ امتداد ‎.xlsx.",
             "Confirm use of potentially stale formula results" => {
                 "أكّد استخدام نتائج الصيغ التي قد تكون قديمة."
@@ -379,6 +414,7 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
 }
 
 struct Editor {
+    document: crate::store::Document,
     session: EditSession,
     source: Option<PathBuf>,
     protected_install_dirs: Vec<PathBuf>,
@@ -416,6 +452,52 @@ impl Editor {
             .into_owned()
     }
 
+    fn overwrite(&mut self, w: &Window, confirmed: bool) -> Result<()> {
+        self.session.ensure_editable()?;
+        let path = self
+            .source
+            .as_deref()
+            .filter(|_| w.get_can_replace())
+            .ok_or_else(|| invalid("Save requires .xlsx"))?;
+        if crate::update::is_path_in_protected_install_dirs(path, &self.protected_install_dirs) {
+            return Err(JadawelError::SecurityLimit(
+                "refusing to save inside installation directory".into(),
+            ));
+        }
+        let rtl = w.get_ui_rtl();
+        let book = self.session.workbook();
+        let mut warning = if self.document.imported() {
+            xlsx_omissions(&book.sheets, rtl)
+        } else {
+            String::new()
+        };
+        if self.document.imported() && !book.external_references.is_empty() {
+            warning.push_str(if rtl {
+                " ستُحذف الروابط إلى المصنفات الأخرى."
+            } else {
+                " Links to other workbooks will be removed."
+            });
+        }
+        if self.session.recalc_report().incomplete() {
+            warning.push_str(if rtl {
+                " قد تكون نتائج الصيغ قديمة."
+            } else {
+                " Formula results may be out of date."
+            });
+        }
+        let bytes = jadawel_core::write::write_xlsx(book)?;
+        match self
+            .document
+            .save(path, bytes, &warning, rtl, confirmed, |data| {
+                EditSession::open(data, Some("book.xlsx"), &Default::default()).is_ok()
+            }) {
+            Ok(()) => self.session.mark_saved(),
+            Err(crate::store::Stop::Ask(message)) => w.set_save_warning(message.into()),
+            Err(crate::store::Stop::Failed) => return Err(invalid(crate::store::failure(rtl))),
+        }
+        Ok(())
+    }
+
     fn save(&mut self, w: &Window, export: bool) -> Result<()> {
         self.session.ensure_editable()?;
         let name = w.get_parameter();
@@ -447,6 +529,14 @@ impl Editor {
         let source = self.source.as_deref();
         let book = self.session.workbook();
         match ext.as_str() {
+            "xlsx" if !export => {
+                let bytes = jadawel_core::write::write_xlsx(book)?;
+                EditSession::open(&bytes, Some("book.xlsx"), &Default::default())?;
+                write_bytes_atomic(&bytes, path, source, false)?;
+                self.document.saved(path.to_owned(), bytes);
+                self.source = Some(path.to_owned());
+                w.set_can_replace(true);
+            }
             "xlsx" => save_xlsx_atomic(book, path, source, false)?,
             "csv" | "tsv" if export => {
                 let bytes = write_delimited(
@@ -488,7 +578,7 @@ impl Editor {
                     .as_ref()
                     .into(),
             );
-            // The writer never overwrites. Suggest a fresh revision for the next save.
+            // Suggest a fresh revision for Save as.
             let stem = path.file_stem().unwrap_or_default().to_string_lossy();
             w.set_save_path(
                 path.with_file_name(format!("{stem}-{}.xlsx", self.session.revision()))

@@ -1,3 +1,4 @@
+import { Button as SaveChoice } from "std-widgets.slint";
 // SPDX-License-Identifier: MPL-2.0
 // Editor-only Maktab chrome, from the shared Maktab kit (which also registers the
 // UI font). Keep the embedded viewer theme independent.
@@ -290,7 +291,7 @@ export component JadawelEditor inherits Window {
     out property <bool> grid-has-focus: grid-keys.has-focus;
     out property <bool> formula-has-focus: formula.has-focus;
     out property <bool> entry-has-focus: entry.has-focus;
-    out property <bool> editing-active: root.inline-edit || root.pending || formula.has-focus || entry.has-focus || root.dialog != "";
+    out property <bool> editing-active: root.inline-edit || root.pending || formula.has-focus || entry.has-focus || root.dialog != "" || root.save-warning != "";
     private property <bool> pending: root.draft != root.original;
     private property <bool> structure;
     private property <bool> formats-open;
@@ -401,7 +402,8 @@ export component JadawelEditor inherits Window {
     }
     // The editor's existing commands, as the command field lists them.
     private property <[PaletteItem]> commands: [
-        { id: 0, ar: "حفظ نسخة جديدة", en: "Save a new copy", keys: "Ctrl+S" },
+        { id: 0, ar: "حفظ", en: "Save", keys: "Ctrl+S" },
+        { id: 101, ar: "حفظ باسم", en: "Save as", keys: "Ctrl+Shift+S" },
         { id: 1, ar: "تصدير المصنف أو الورقة النشطة", en: "Export workbook or active sheet", keys: "" },
         { id: 2, ar: "تراجع", en: "Undo", keys: "Ctrl+Z" },
         { id: 3, ar: "إعادة", en: "Redo", keys: "Ctrl+Y" },
@@ -443,7 +445,8 @@ export component JadawelEditor inherits Window {
             return;
         }
         if (root.update-installing) { return; }
-        if (id == 0) { root.open-dialog("save",root.save-path); }
+        if (id == 0) { root.quick-save(false); }
+        else if id == 101 { root.open-dialog("save",root.save-path); }
         else if (id == 1) { root.open-dialog("export",root.export-path); }
         else if (id == 2) { root.run-action(EditAction.undo,0); }
         else if (id == 3) { root.run-action(EditAction.redo,0); }
@@ -499,7 +502,7 @@ export component JadawelEditor inherits Window {
         filter(items, query) => { return root.filter(items, query); }
         chrome(action) => { root.chrome(action); }
         launch(index) => { root.launch(index); }
-        save => { if (!root.update-installing) { root.open-dialog("save",root.save-path); } }
+        save => { if (!root.update-installing) { root.quick-save(false); } }
         toggle-theme => { root.dark-theme = !root.dark-theme; }
         toggle-language => { root.ui-rtl = !root.ui-rtl; }
         command(id) => { root.run-command(id); }
@@ -614,11 +617,12 @@ export component JadawelEditor inherits Window {
                 }
                 return reject;
             }
+            if ev.text == Key.F12 { root.open-dialog("save",root.save-path); return accept; }
             if (ev.modifiers.control || ev.modifiers.meta) {
                 if (ev.modifiers.shift && (ev.text == "u" || ev.text == "U")) {
                     if (update-banner.shown) { root.focus-update-banner(); return accept; }
                 }
-                if (ev.text == "s" || ev.text == "S") { root.open-dialog("save",root.save-path); return accept; }
+                if (ev.text == "s" || ev.text == "S") { if ev.modifiers.shift { root.open-dialog("save",root.save-path); } else { root.quick-save(false); } return accept; }
                 if (ev.text == "b" || ev.text == "B") { root.run-action(EditAction.bold,0); return accept; }
                 if (ev.text == "i" || ev.text == "I") { root.run-action(EditAction.italic,0); return accept; }
                 if (ev.text == "z" || ev.text == "Z") {
@@ -1034,4 +1038,69 @@ export component JadawelEditor inherits Window {
     }
     // The window's one tooltip bubble, above everything.
     TooltipLayer { width: 100%; height: 100%; }
+
+    in property <bool> can-replace;
+    in-out property <string> save-warning;
+    callback save-current(bool);
+    public function quick-save(confirmed: bool) {
+        if root.update-installing { return; }
+        if !root.can-replace { root.open-dialog("save",root.save-path); return; }
+        root.save-warning = "";
+        root.save-current(confirmed);
+        if root.save-warning != "" { copy-choice.focus(); }
+        else { root.focus-grid(); }
+    }
+    function end-warning() { root.save-warning = ""; root.focus-grid(); }
+    FocusScope {
+        visible: root.save-warning != "";
+        width: 100%; height: 100%;
+        capture-key-pressed(e) => {
+            if e.text == Key.Escape { root.end-warning(); return accept; }
+            if e.text == Key.Tab || e.text == Key.Backtab {
+                if e.modifiers.shift || e.text == Key.Backtab {
+                    if copy-choice.has-focus { cancel-choice.focus(); }
+                    else if cancel-choice.has-focus { replace-choice.focus(); }
+                    else { copy-choice.focus(); }
+                } else {
+                    if copy-choice.has-focus { replace-choice.focus(); }
+                    else if replace-choice.has-focus { cancel-choice.focus(); }
+                    else { copy-choice.focus(); }
+                }
+                return accept;
+            }
+            if e.text == Key.Return {
+                if replace-choice.has-focus { root.quick-save(true); }
+                else if cancel-choice.has-focus { root.end-warning(); }
+                else { root.end-warning(); root.open-dialog("save",root.save-path); }
+                return accept;
+            }
+            return reject;
+        }
+        Rectangle { background: #0006; TouchArea {} }
+        Rectangle {
+            width: min(480px, parent.width); height: 212px;
+            x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
+            background: Tokens.popover; border-radius: 10px;
+            Text { x: 18px; y: 12px; width: parent.width - 36px; height: 130px;
+                text: root.save-warning; wrap: word-wrap; color: Tokens.ink-body;
+                horizontal-alignment: root.ui-rtl ? right : left; accessible-role: text; accessible-label: self.text;
+            }
+            copy-choice := SaveChoice {
+                x: root.ui-rtl ? parent.width - self.width - 12px : 12px; y: 154px; width: (parent.width - 48px)/3; height: 42px;
+                text: root.ui-rtl ? "حفظ نسخة" : "Save a copy";
+                accessible-description: root.save-warning;
+                clicked => { root.end-warning(); root.open-dialog("save",root.save-path); }
+            }
+            replace-choice := SaveChoice {
+                x: (parent.width - self.width)/2; y: 154px; width: copy-choice.width; height: 42px;
+                text: root.ui-rtl ? "استبدال الملف" : "Replace";
+                clicked => { root.quick-save(true); }
+            }
+            cancel-choice := SaveChoice {
+                x: root.ui-rtl ? 12px : parent.width - self.width - 12px; y: 154px; width: copy-choice.width; height: 42px;
+                text: root.ui-rtl ? "إلغاء" : "Cancel";
+                clicked => { root.end-warning(); }
+            }
+        }
+    }
 }
