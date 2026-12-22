@@ -1579,13 +1579,13 @@ fn every_title_bar_control_answers_a_click() {
                 "Export workbook or active sheet"
             )
         ));
-        // The second file-menu row is Export, below the File button.
+        // The third file-menu row is Export, below the File button.
         let file =
             i_slint_backend_testing::ElementHandle::find_by_accessible_label(&w, t("ملف", "File"))
                 .next()
                 .unwrap();
         let pos = file.absolute_position();
-        click_at(&w, pos.x + 20., pos.y + 30. + 4. + 54.);
+        click_at(&w, pos.x + 20., pos.y + 30. + 4. + 90.);
         assert_eq!(w.get_dialog(), "export");
         w.set_dialog("".into());
         w.invoke_focus_grid();
