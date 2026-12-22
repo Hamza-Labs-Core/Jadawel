@@ -212,13 +212,10 @@ fn main() {
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let edit = matches!(args.first().map(String::as_str), Some("edit" | "--edit"));
-    let explicit = args
-        .iter()
-        .skip(usize::from(edit))
-        .any(|a| !a.starts_with('-'));
-    let mut resume = jadawel_slint::update::default_update_config()
-        .ok()
-        .and_then(|cfg| maktab_kit::update::reopen::startup(&cfg, explicit));
+    let mut resume = maktab_kit::update::reopen::plain_start(
+        &args,
+        jadawel_slint::update::default_update_config,
+    );
     let mut failed = false;
     if resume
         .as_ref()
