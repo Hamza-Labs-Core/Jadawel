@@ -1749,6 +1749,30 @@ fn save_corpus_round_trip_or_warning() {
                 ui.invoke_quick_save(false);
                 assert!(ui.get_save_warning().is_empty(), "{name}");
             }
+            // Reopen the writer's output as a new document and make a real edit.
+            let second = JadawelEditor::new().unwrap();
+            jadawel_slint::open_editor_file(&second, path.clone()).unwrap();
+            // A structural change may need the full writer even after a
+            // lossless save. Only expect silence for native packages.
+            let rebuild =
+                jadawel_core::write_xlsx(parse_file(&path, &Default::default()).as_ref().unwrap())
+                    .unwrap();
+            let native =
+                maktab_kit::ooxml::Loss::inspect(&std::fs::read(&path).unwrap(), Some(&rebuild))
+                    .warning(false)
+                    .is_empty();
+            act(&second, A::AddSheet, 0);
+            assert!(second.get_dirty(), "{name}");
+            second.invoke_quick_save(false);
+            if !native && !second.get_save_warning().is_empty() {
+                second.invoke_quick_save(true);
+            }
+            assert!(
+                second.get_save_warning().is_empty(),
+                "{name}: {}",
+                second.get_save_warning()
+            );
+            assert!(!second.get_dirty(), "{name}");
         }
     }
 }
@@ -1787,6 +1811,10 @@ fn unknown_part_prompts_again_only_after_reopening() {
         let ui = JadawelEditor::new().unwrap();
         jadawel_slint::open_editor_file(&ui, path.clone()).unwrap();
         ui.set_ui_rtl(false);
+        ui.invoke_quick_save(false);
+        assert!(ui.get_save_warning().is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), input);
+        act(&ui, A::AddSheet, 0);
         ui.invoke_quick_save(false);
         assert!(ui.get_save_warning().contains("comments"));
         assert_eq!(std::fs::read(&path).unwrap(), input);

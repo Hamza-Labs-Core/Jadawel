@@ -39,3 +39,5 @@ pub use parser::parse_file;
 pub use security::SecurityLimits;
 pub use text::{MetricTextMeasurer, TextMeasurer, TextMetrics, TextStyleSpec};
 pub use write::{col_index_to_letters, write_delimited, write_xlsx, CsvExportOptions};
+
+pub mod preserve;

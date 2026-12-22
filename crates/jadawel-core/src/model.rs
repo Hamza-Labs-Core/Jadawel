@@ -736,7 +736,7 @@ pub struct TsvExport {
 ///
 /// Cells are stored sparsely in a `BTreeMap<(row, col), Cell>` so a sheet with
 /// cells at row 1,000,000 uses O(populated cells) memory.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Sheet {
     pub name: String,
     pub right_to_left: bool,
@@ -1044,7 +1044,7 @@ impl Sheet {
 }
 
 /// Complete in-memory spreadsheet workbook.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Workbook {
     pub title: String,
     pub source_format: SourceFormat,

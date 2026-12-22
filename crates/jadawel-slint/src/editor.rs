@@ -128,6 +128,7 @@ fn bind_editor_inner(
         None => crate::update::attach_editor(win),
     };
     // A legacy session without parser bytes never authorizes an unchecked overwrite.
+    let recovery = document.recovery_notice(win.get_ui_rtl());
     let inventory = document
         .input()
         .map(|input| {
@@ -302,6 +303,10 @@ fn bind_editor_inner(
             let _ = w.hide();
         }
     });
+    if let Some(message) = recovery {
+        win.set_copy_only(true);
+        win.set_save_warning(message.into());
+    }
     Ok(updater)
 }
 
@@ -485,12 +490,17 @@ impl Editor {
         }
         let rtl = w.get_ui_rtl();
         let book = self.session.workbook();
-        let mut warning = if self.document.imported() {
+        let package = self
+            .document
+            .input()
+            .and_then(|input| jadawel_core::preserve::edited_package(input, book));
+        let retained = package.is_some();
+        let mut warning = if !retained && self.document.imported() {
             self.inventory.warning(rtl) + &xlsx_omissions(&book.sheets, rtl)
         } else {
             String::new()
         };
-        if self.document.imported() && !book.external_references.is_empty() {
+        if !retained && self.document.imported() && !book.external_references.is_empty() {
             warning.push_str(if rtl {
                 " ستُحذف الروابط إلى المصنفات الأخرى."
             } else {
@@ -504,13 +514,21 @@ impl Editor {
                 " Formula results may be out of date."
             });
         }
-        let bytes = jadawel_core::write::write_xlsx(book)?;
+        let bytes = match package {
+            Some(bytes) => bytes,
+            None => jadawel_core::write::write_xlsx(book)?,
+        };
         match self
             .document
             .save(path, bytes, &warning, rtl, confirmed, |data| {
                 EditSession::open(data, Some("book.xlsx"), &Default::default()).is_ok()
             }) {
-            Ok(()) => self.session.mark_saved(),
+            Ok(()) => {
+                if retained {
+                    self.document.keep_source();
+                }
+                self.session.mark_saved();
+            }
             Err(crate::store::Stop::Copy(message)) => {
                 w.set_copy_only(true);
                 w.set_save_warning(message.into());
@@ -553,10 +571,21 @@ impl Editor {
         let book = self.session.workbook();
         match ext.as_str() {
             "xlsx" if !export => {
-                let bytes = jadawel_core::write::write_xlsx(book)?;
+                let package = self
+                    .document
+                    .input()
+                    .and_then(|input| jadawel_core::preserve::edited_package(input, book));
+                let retained = package.is_some();
+                let bytes = match package {
+                    Some(bytes) => bytes,
+                    None => jadawel_core::write::write_xlsx(book)?,
+                };
                 EditSession::open(&bytes, Some("book.xlsx"), &Default::default())?;
                 write_bytes_atomic(&bytes, path, source, false)?;
                 self.document.saved(path.to_owned(), bytes);
+                if retained {
+                    self.document.keep_source();
+                }
                 self.source = Some(path.to_owned());
                 w.set_can_replace(true);
             }
