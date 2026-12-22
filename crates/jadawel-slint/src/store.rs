@@ -203,7 +203,11 @@ mod tests {
     #[test]
     fn long_arabic_path_and_permissions() {
         let dir = tempfile::tempdir().unwrap();
-        let folder = dir.path().join("مجلد".repeat(40)).join("بيانات".repeat(22));
+        let folder = dir
+            .path()
+            .join("مجلد".repeat(22))
+            .join("بيانات".repeat(16))
+            .join("تجربة".repeat(18));
         fs::create_dir_all(&folder).unwrap();
         let path = folder.join("اختبار");
         fs::write(&path, b"one").unwrap();
