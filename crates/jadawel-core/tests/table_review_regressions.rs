@@ -7,14 +7,15 @@ use std::io::{Cursor, Read, Write};
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
-use jadawel_core::edit::EditSession;
-use jadawel_core::model::{CellValue, MergedRange};
+use jadawel_core::edit::{EditSession, OPAQUE_TABLE_COLLISION_PREFIX};
+use jadawel_core::model::{CellValue, ChartKind, ChartModel, ChartSeries, MergedRange};
 use jadawel_core::table::{
     effective_cell_style, resolve_builtin_excel_table_style, validate_table_name,
     TableCreateOptions, TableOptionsPatch, TableStyleCache,
 };
 use jadawel_core::table_xml::{
-    rewrite_structured_refs_in_formula, unescape_sref_item, StructuredRefRewrite,
+    escape_sref_item, parse_sref_items, rewrite_structured_refs_in_formula, unescape_sref_item,
+    SrefItem, StructuredRefRewrite,
 };
 use jadawel_core::write::write_xlsx;
 use jadawel_core::{parse_bytes, SecurityLimits};
@@ -521,46 +522,17 @@ fn assert_valid_ooxml_table_package(xlsx_bytes: &[u8]) {
                     owner_cols
                 };
                 if let Some(valid_cols) = cols_set {
-                    let inner = &formula[i + 1..j.saturating_sub(1)];
-                    // Extract column tokens from `[...]`
-                    if inner.contains('[') {
-                        let mut p = 0usize;
-                        while p < inner.len() {
-                            if inner.as_bytes()[p] == b'[' {
-                                let mut q = p + 1;
-                                while q < inner.len() {
-                                    if inner.as_bytes()[q] == b'\'' && q + 1 < inner.len() {
-                                        let nc = inner[q + 1..].chars().next().unwrap();
-                                        q += 1 + nc.len_utf8();
-                                        continue;
-                                    }
-                                    if inner.as_bytes()[q] == b']' {
-                                        break;
-                                    }
-                                    let ch = inner[q..].chars().next().unwrap();
-                                    q += ch.len_utf8();
-                                }
-                                let tok = unescape_sref_item(&inner[p + 1..q]);
-                                if !tok.starts_with('#') && !tok.is_empty() {
+                    let bracket_part = &formula[i..j];
+                    if let Some(items) = parse_sref_items(bracket_part) {
+                        for item in items {
+                            if let SrefItem::Column(tok) = item {
+                                if !tok.is_empty() {
                                     assert!(
-                                            valid_cols.contains(&tok.to_lowercase()),
-                                            "{context}: unresolved column {tok:?} in {formula:?} (valid={valid_cols:?})"
-                                        );
+                                        valid_cols.contains(&tok.to_lowercase()),
+                                        "{context}: unresolved column {tok:?} in {formula:?} (valid={valid_cols:?})"
+                                    );
                                 }
-                                p = (q + 1).min(inner.len());
-                            } else {
-                                let ch = inner[p..].chars().next().unwrap();
-                                p += ch.len_utf8();
                             }
-                        }
-                    } else {
-                        let raw_tok = inner.strip_prefix('@').unwrap_or(inner);
-                        let tok = unescape_sref_item(raw_tok);
-                        if !tok.starts_with('#') && !tok.is_empty() {
-                            assert!(
-                                    valid_cols.contains(&tok.to_lowercase()),
-                                    "{context}: unresolved column {tok:?} in {formula:?} (valid={valid_cols:?})"
-                                );
                         }
                     }
                 }
@@ -1042,11 +1014,37 @@ fn finding_7_unreadable_and_overlapping_tables_preserved_verbatim_and_warn_on_co
         overlapping_t2.as_bytes()
     );
 
-    // Editing in a way that collides with the opaque table records a loss warning in `table_loss_warnings`!
+    // Colliding structural edits REFUSE before mutating anything, naming the opaque table,
+    // so nothing is ever silently dropped!
     let mut s = EditSession::from_workbook(wb);
-    s.delete_rows(0, 0, 1).unwrap();
-    assert!(s.workbook().sheets[0].opaque_tables.is_empty());
-    assert!(!s.workbook().table_loss_warnings.is_empty());
+    let err = s
+        .delete_rows(0, 0, 1)
+        .expect_err("colliding delete_rows must refuse");
+    let msg = err.to_string();
+    assert!(
+        msg.contains(OPAQUE_TABLE_COLLISION_PREFIX) && msg.contains("Orders2"),
+        "expected refusal naming Orders2, got: {msg}"
+    );
+    assert_eq!(s.workbook().sheets[0].opaque_tables.len(), 1);
+    // Inserting a row through the opaque table is also refused cleanly.
+    let err_ins = s
+        .insert_rows(0, 1, 1)
+        .expect_err("colliding insert_rows must refuse");
+    assert!(err_ins.to_string().contains("Orders2"));
+    // Deleting the sheet containing the opaque table is also refused cleanly.
+    let err_del_sheet = s
+        .delete_sheet(0)
+        .expect_err("deleting sheet with opaque table must refuse");
+    assert!(err_del_sheet.to_string().contains("Orders2"));
+    // Non-colliding cell edits still succeed and keep the opaque table verbatim!
+    s.set_cell_input(0, 5, 5, "ok").unwrap();
+    assert_eq!(s.workbook().sheets[0].opaque_tables.len(), 1);
+    let saved_after_cell = write_xlsx(s.workbook()).unwrap();
+    let parts_after_cell = read_zip_parts(&saved_after_cell);
+    assert_eq!(
+        parts_after_cell["xl/tables/table2.xml"],
+        overlapping_t2.as_bytes()
+    );
     // Must remain editable (did not pollute `truncation_warnings`).
     assert!(s.workbook().truncation_warnings.is_empty());
 }
@@ -1357,4 +1355,516 @@ fn random_edit_property_test_300_seeds() {
             .unwrap_or_else(|e| panic!("seed {seed}: write_xlsx failed: {e}"));
         assert_valid_ooxml_table_package(&saved);
     }
+}
+
+#[test]
+fn rereview_1_hash_named_column_never_confused_with_special_selector() {
+    let orig = build_rich_excel_table_xlsx();
+    let wb = parse_bytes(&orig, Some("rich.xlsx"), &SecurityLimits::default()).unwrap();
+
+    // 1. Typing `#Data` as a header, then renaming to `Price`, must rewrite BOTH
+    //    escaped `'#Data` references AND keep real `#Data` / `#This Row` / `#Totals` intact!
+    let mut s = EditSession::from_workbook(wb.clone());
+    s.set_cell_input(1, 2, 0, "=SUM(Sales[[#Data],[ Cost ]])")
+        .unwrap();
+    s.set_cell_input(1, 2, 1, "=SUM(Sales[[#Totals],[Total]])")
+        .unwrap();
+    let before = write_xlsx(s.workbook()).unwrap();
+
+    s.set_cell_input(0, 1, 3, "#Data").unwrap();
+    assert_eq!(s.workbook().sheets[0].tables[0].columns[2].name, "#Data");
+    assert_eq!(
+        s.workbook().sheets[1]
+            .get_cell(0, 1)
+            .unwrap()
+            .formula
+            .as_deref(),
+        Some("SUM(Sales[['#Data]])")
+    );
+    assert_eq!(
+        s.workbook().sheets[1]
+            .get_cell(2, 0)
+            .unwrap()
+            .formula
+            .as_deref(),
+        Some("SUM(Sales[[#Data],['#Data]])")
+    );
+    let saved_hash = write_xlsx(s.workbook()).unwrap();
+    assert_valid_ooxml_table_package(&saved_hash);
+
+    // Rename `#Data` -> `Price`: real `#Data` selector MUST remain `#Data`, while `'#Data` -> `Price`!
+    s.set_cell_input(0, 1, 3, "Price").unwrap();
+    assert_eq!(
+        s.workbook().sheets[1]
+            .get_cell(0, 1)
+            .unwrap()
+            .formula
+            .as_deref(),
+        Some("SUM(Sales[Price])")
+    );
+    assert_eq!(
+        s.workbook().sheets[1]
+            .get_cell(2, 0)
+            .unwrap()
+            .formula
+            .as_deref(),
+        Some("SUM(Sales[[#Data],[Price]])")
+    );
+    assert_eq!(
+        s.workbook().sheets[1]
+            .get_cell(2, 1)
+            .unwrap()
+            .formula
+            .as_deref(),
+        Some("SUM(Sales[[#Totals],[Total]])")
+    );
+    assert_eq!(
+        s.workbook().sheets[0].tables[0].columns[3]
+            .calculated_column_formula
+            .as_deref(),
+        Some("Sales[[#This Row],[Qty]]*Sales[[#This Row],[Price]]")
+    );
+    let saved_price = write_xlsx(s.workbook()).unwrap();
+    assert_valid_ooxml_table_package(&saved_price);
+
+    // Undo twice restores exact bytes.
+    assert!(s.undo());
+    assert!(s.undo());
+    assert_eq!(write_xlsx(s.workbook()).unwrap(), before);
+    assert!(s.redo());
+    assert!(s.redo());
+    assert_eq!(write_xlsx(s.workbook()).unwrap(), saved_price);
+
+    // 2. Typing `#Data` as a header, then deleting that column -> `#REF!`, while `#Totals` stays!
+    let mut s_del = EditSession::from_workbook(wb.clone());
+    s_del
+        .set_cell_input(1, 2, 0, "=SUM(Sales[[#Data],[Qty]])")
+        .unwrap();
+    s_del.set_cell_input(0, 1, 3, "#Data").unwrap();
+    s_del.delete_cols(0, 3, 1).unwrap();
+    assert_eq!(
+        s_del.workbook().sheets[1]
+            .get_cell(0, 1)
+            .unwrap()
+            .formula
+            .as_deref(),
+        Some("SUM(#REF!)")
+    );
+    // Formula using real `#Data` selector on surviving `Qty` column MUST NOT become `#REF!`!
+    assert_eq!(
+        s_del.workbook().sheets[1]
+            .get_cell(2, 0)
+            .unwrap()
+            .formula
+            .as_deref(),
+        Some("SUM(Sales[[#Data],[Qty]])")
+    );
+    assert_valid_ooxml_table_package(&write_xlsx(s_del.workbook()).unwrap());
+
+    // 3. Native Excel single-bracket form `SUM(Sales['#Data])` parsed directly from file!
+    let mut parts = read_zip_parts(&orig);
+    let t1 = std::str::from_utf8(&parts["xl/tables/table1.xml"])
+        .unwrap()
+        .replace("name=\" Cost \"", "name=\"#Data\"")
+        .replace("[ Cost ]", "['#Data]");
+    let sh1 = std::str::from_utf8(&parts["xl/worksheets/sheet1.xml"])
+        .unwrap()
+        .replace("<t> Cost </t>", "<t>#Data</t>")
+        .replace("[@[ Cost ]]", "[@'#Data]");
+    let sh2 = std::str::from_utf8(&parts["xl/worksheets/sheet2.xml"])
+        .unwrap()
+        .replace("SUM(Sales[[ Cost ]])", "SUM(Sales['#Data])");
+    parts.insert("xl/tables/table1.xml".into(), t1.into_bytes());
+    parts.insert("xl/worksheets/sheet1.xml".into(), sh1.into_bytes());
+    parts.insert("xl/worksheets/sheet2.xml".into(), sh2.into_bytes());
+    let entries: Vec<(&str, &[u8])> = parts
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
+    let native_hash_wb = parse_bytes(
+        &build_zip(&entries),
+        Some("nativehash.xlsx"),
+        &SecurityLimits::default(),
+    )
+    .unwrap();
+    let mut s_nh = EditSession::from_workbook(native_hash_wb);
+    s_nh.set_cell_input(0, 1, 3, "Price").unwrap();
+    assert_eq!(
+        s_nh.workbook().sheets[1]
+            .get_cell(0, 1)
+            .unwrap()
+            .formula
+            .as_deref(),
+        Some("SUM(Sales[Price])")
+    );
+    assert_eq!(
+        s_nh.workbook().sheets[0]
+            .get_cell(2, 4)
+            .unwrap()
+            .formula
+            .as_deref(),
+        Some("[@Qty]*[@Price]")
+    );
+    assert_valid_ooxml_table_package(&write_xlsx(s_nh.workbook()).unwrap());
+}
+
+#[test]
+fn rereview_2_escaped_brackets_bare_table_refs_and_chart_formulas() {
+    let orig = build_rich_excel_table_xlsx();
+    // 1. Native Excel `SUM(Sales[A'[B']])` (single-bracket escaped form) renamed -> `Price`!
+    let mut parts = read_zip_parts(&orig);
+    let t1 = std::str::from_utf8(&parts["xl/tables/table1.xml"])
+        .unwrap()
+        .replace("name=\" Cost \"", "name=\"A[B]\"")
+        .replace("[ Cost ]", "[A'[B']]");
+    let sh1 = std::str::from_utf8(&parts["xl/worksheets/sheet1.xml"])
+        .unwrap()
+        .replace("<t> Cost </t>", "<t>A[B]</t>")
+        .replace("[@[ Cost ]]", "[@A'[B']]");
+    let sh2 = std::str::from_utf8(&parts["xl/worksheets/sheet2.xml"])
+        .unwrap()
+        .replace("SUM(Sales[[ Cost ]])", "SUM(Sales[A'[B']])");
+    parts.insert("xl/tables/table1.xml".into(), t1.into_bytes());
+    parts.insert("xl/worksheets/sheet1.xml".into(), sh1.into_bytes());
+    parts.insert("xl/worksheets/sheet2.xml".into(), sh2.into_bytes());
+    let entries: Vec<(&str, &[u8])> = parts
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
+    let native_brk_wb = parse_bytes(
+        &build_zip(&entries),
+        Some("nativebracket.xlsx"),
+        &SecurityLimits::default(),
+    )
+    .unwrap();
+    let mut s = EditSession::from_workbook(native_brk_wb);
+    s.set_cell_input(0, 1, 3, "Price").unwrap();
+    assert_eq!(
+        s.workbook().sheets[1]
+            .get_cell(0, 1)
+            .unwrap()
+            .formula
+            .as_deref(),
+        Some("SUM(Sales[Price])")
+    );
+    assert_eq!(
+        s.workbook().sheets[0]
+            .get_cell(2, 4)
+            .unwrap()
+            .formula
+            .as_deref(),
+        Some("[@Qty]*[@Price]")
+    );
+    assert_valid_ooxml_table_package(&write_xlsx(s.workbook()).unwrap());
+
+    // 2. Bare table reference `=SUM(Sales)`, quoted string literals untouched, and chart series!
+    let mut wb = parse_bytes(&orig, Some("rich.xlsx"), &SecurityLimits::default()).unwrap();
+    wb.sheets[0].charts.push(ChartModel {
+        title: Some("Sales Chart".into()),
+        kind: ChartKind::Column,
+        series: vec![ChartSeries {
+            name: Some("Total".into()),
+            categories_formula: Some("Sales[Item]".into()),
+            values_formula: Some("Sales[Total]".into()),
+        }],
+        anchor: None,
+    });
+    let mut s2 = EditSession::from_workbook(wb);
+    s2.set_cell_input(1, 3, 0, "=SUM(Sales)").unwrap();
+    s2.set_cell_input(1, 3, 1, "=IF(A1=\"Sales[Qty]\",Sales[Qty],0)")
+        .unwrap();
+    let tid = s2.workbook().sheets[0].tables[0].id;
+    s2.rename_table(0, tid, "Orders").unwrap();
+    assert_eq!(
+        s2.workbook().sheets[1]
+            .get_cell(3, 0)
+            .unwrap()
+            .formula
+            .as_deref(),
+        Some("SUM(Orders)")
+    );
+    assert_eq!(
+        s2.workbook().sheets[1]
+            .get_cell(3, 1)
+            .unwrap()
+            .formula
+            .as_deref(),
+        Some("IF(A1=\"Sales[Qty]\",Orders[Qty],0)")
+    );
+    assert_eq!(
+        s2.workbook().sheets[0].charts[0].series[0]
+            .categories_formula
+            .as_deref(),
+        Some("Orders[Item]")
+    );
+    assert_eq!(
+        s2.workbook().sheets[0].charts[0].series[0]
+            .values_formula
+            .as_deref(),
+        Some("Orders[Total]")
+    );
+
+    // Column rename also updates chart series formulas!
+    s2.set_cell_input(0, 1, 4, "Net").unwrap();
+    assert_eq!(
+        s2.workbook().sheets[0].charts[0].series[0]
+            .values_formula
+            .as_deref(),
+        Some("Orders[Net]")
+    );
+
+    // `copy_sheet` rewrites copied chart series formulas to `Orders2`!
+    let copy_idx = s2.copy_sheet(0, Some("DataCopy")).unwrap();
+    assert_eq!(
+        s2.workbook().sheets[copy_idx].charts[0].series[0]
+            .values_formula
+            .as_deref(),
+        Some("Orders2[Net]")
+    );
+
+    // Deleting sheet 0 turns bare `SUM(Orders)` -> `SUM(#REF!)`!
+    s2.delete_sheet(0).unwrap();
+    assert_eq!(
+        s2.workbook().sheets[0]
+            .get_cell(3, 0)
+            .unwrap()
+            .formula
+            .as_deref(),
+        Some("SUM(#REF!)")
+    );
+    assert_valid_ooxml_table_package(&write_xlsx(s2.workbook()).unwrap());
+}
+
+#[test]
+fn rereview_2_sref_tokenizer_property_test() {
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn usize(&mut self, bound: usize) -> usize {
+            (self.next() as usize) % bound
+        }
+    }
+
+    let alphabet: &[char] = &[
+        '[', ']', '#', '\'', '@', ' ', ',', '"', 'A', 'b', '1', 'س', 'ع', 'ر', 'ج', 'د',
+    ];
+    let specials = ["#Data", "#All", "#Headers", "#Totals", "#This Row"];
+    let mut rng = Rng(0xC0DE_5353_1234_5678);
+
+    for case in 0..320usize {
+        let name = if case < specials.len() {
+            specials[case].to_string()
+        } else {
+            let len = 1 + rng.usize(12);
+            let mut s = String::new();
+            for _ in 0..len {
+                s.push(alphabet[rng.usize(alphabet.len())]);
+            }
+            if s.trim().is_empty() {
+                s.push('X');
+            }
+            s
+        };
+
+        let esc = escape_sref_item(&name);
+        assert_eq!(unescape_sref_item(&esc), name, "case {case}: unescape");
+
+        // 1. Escape then parse gives the exact same column name back in ALL 4 Excel forms!
+        let single = format!("[{esc}]");
+        assert_eq!(
+            parse_sref_items(&single),
+            Some(vec![SrefItem::Column(name.clone())]),
+            "case {case}: single form {single:?}"
+        );
+        let nested = format!("[[{esc}]]");
+        assert_eq!(
+            parse_sref_items(&nested),
+            Some(vec![SrefItem::Column(name.clone())]),
+            "case {case}: nested form {nested:?}"
+        );
+        let at_nested = format!("[@[{esc}]]");
+        assert_eq!(
+            parse_sref_items(&at_nested),
+            Some(vec![SrefItem::Column(name.clone())]),
+            "case {case}: @nested form {at_nested:?}"
+        );
+        let compound = format!("[[#This Row],[{esc}]]");
+        assert_eq!(
+            parse_sref_items(&compound),
+            Some(vec![
+                SrefItem::Special("#This Row".into()),
+                SrefItem::Column(name.clone())
+            ]),
+            "case {case}: compound form {compound:?}"
+        );
+
+        // 2. Rename changes ONLY this column's references — sibling column, real selectors,
+        //    other table, and quoted strings remain untouched!
+        let new_name = format!("Renamed_{case}");
+        let formula = format!(
+            "SUM(Sales[{esc}])+SUM(Sales[[#Data],[{esc}]])+SUM(Sales[[#Data],[Sibling]])+SUM(Other[{esc}])+LEN(\"Sales[{esc}]\")"
+        );
+        let rewritten = rewrite_structured_refs_in_formula(
+            &formula,
+            &StructuredRefRewrite::RenameColumn {
+                table_name: "Sales",
+                old_col: &name,
+                new_col: &new_name,
+                rewrite_unqualified: false,
+            },
+        );
+        let expected = format!(
+            "SUM(Sales[{new_name}])+SUM(Sales[[#Data],[{new_name}]])+SUM(Sales[[#Data],[Sibling]])+SUM(Other[{esc}])+LEN(\"Sales[{esc}]\")"
+        );
+        assert_eq!(
+            rewritten, expected,
+            "case {case} name={name:?} formula={formula:?}"
+        );
+
+        // 3. Column range `[[#Data],[Sibling]:[esc]]` renames only `esc`, leaves `Sibling`!
+        let range_f = format!("SUM(Sales[[#Data],[Sibling]:[{esc}]])");
+        let range_rw = rewrite_structured_refs_in_formula(
+            &range_f,
+            &StructuredRefRewrite::RenameColumn {
+                table_name: "Sales",
+                old_col: &name,
+                new_col: &new_name,
+                rewrite_unqualified: false,
+            },
+        );
+        assert_eq!(
+            range_rw,
+            format!("SUM(Sales[[#Data],[Sibling]:[{new_name}]])"),
+            "case {case}: column range"
+        );
+    }
+}
+
+#[test]
+fn rereview_3_scoped_namespace_on_table_columns_preserves_all_uids() {
+    let orig = build_rich_excel_table_xlsx();
+    let mut parts = read_zip_parts(&orig);
+    // Move `xmlns:xr3` from `<table>` down onto `<tableColumns>` (exact `scoped.xlsx` repro!).
+    let t1 = std::str::from_utf8(&parts["xl/tables/table1.xml"])
+        .unwrap()
+        .replace(
+            "\n       xmlns:xr3=\"http://schemas.microsoft.com/office/spreadsheetml/2016/revision3\"",
+            "",
+        )
+        .replace(
+            "<tableColumns count=\"4\">",
+            "<tableColumns count=\"4\" xmlns:xr3=\"http://schemas.microsoft.com/office/spreadsheetml/2016/revision3\">",
+        );
+    parts.insert("xl/tables/table1.xml".into(), t1.into_bytes());
+    let entries: Vec<(&str, &[u8])> = parts
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
+    let scoped_bytes = build_zip(&entries);
+    let wb = parse_bytes(&scoped_bytes, Some("scoped.xlsx"), &SecurityLimits::default()).unwrap();
+
+    // 1. Renaming one header must keep `xmlns:xr3` on `<tableColumns>` AND ALL 4 `xr3:uid`s!
+    let mut s = EditSession::from_workbook(wb.clone());
+    s.set_cell_input(0, 1, 3, "Price").unwrap();
+    let saved = write_xlsx(s.workbook()).unwrap();
+    let out_xml = std::str::from_utf8(&read_zip_parts(&saved)["xl/tables/table1.xml"])
+        .unwrap()
+        .to_string();
+    assert!(
+        out_xml.contains("xmlns:xr3=\"http://schemas.microsoft.com/office/spreadsheetml/2016/revision3\""),
+        "scoped xmlns:xr3 must survive: {out_xml}"
+    );
+    for uid in [
+        "{00000001-0000-0000-0000-000000000001}",
+        "{00000002-0000-0000-0000-000000000002}",
+        "{00000003-0000-0000-0000-000000000003}",
+        "{00000004-0000-0000-0000-000000000004}",
+    ] {
+        assert!(out_xml.contains(uid), "missing xr3:uid {uid} in:\n{out_xml}");
+    }
+    assert_valid_ooxml_table_package(&saved);
+
+    // 2. Inserting a column inside the table ALSO preserves `xmlns:xr3` and all 4 existing `xr3:uid`s!
+    let mut s_ins = EditSession::from_workbook(wb);
+    s_ins.insert_cols(0, 2, 1).unwrap();
+    let saved_ins = write_xlsx(s_ins.workbook()).unwrap();
+    let ins_xml = std::str::from_utf8(&read_zip_parts(&saved_ins)["xl/tables/table1.xml"])
+        .unwrap()
+        .to_string();
+    assert!(ins_xml.contains("xmlns:xr3="), "{ins_xml}");
+    assert!(
+        ins_xml.contains("{00000004-0000-0000-0000-000000000004}"),
+        "{ins_xml}"
+    );
+    assert_valid_ooxml_table_package(&saved_ins);
+}
+
+#[test]
+fn rereview_5_nonstandard_table_part_path_and_rel_id_preserved() {
+    let orig = build_rich_excel_table_xlsx();
+    let mut parts = read_zip_parts(&orig);
+    // Rename `table1.xml` -> `table77.xml`, `table1.xml.rels` -> `table77.xml.rels`, `rId1` -> `rId98`!
+    let t1 = parts.remove("xl/tables/table1.xml").unwrap();
+    let t1_rels = parts.remove("xl/tables/_rels/table1.xml.rels").unwrap();
+    parts.insert("xl/tables/table77.xml".into(), t1);
+    parts.insert("xl/tables/_rels/table77.xml.rels".into(), t1_rels);
+    for key in [
+        "[Content_Types].xml",
+        "xl/worksheets/sheet1.xml",
+        "xl/worksheets/_rels/sheet1.xml.rels",
+    ] {
+        let txt = std::str::from_utf8(&parts[key])
+            .unwrap()
+            .replace("table1.xml", "table77.xml")
+            .replace("rId1\"", "rId98\"");
+        parts.insert(key.into(), txt.into_bytes());
+    }
+    let entries: Vec<(&str, &[u8])> = parts
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
+    let nonstd_bytes = build_zip(&entries);
+    let wb = parse_bytes(&nonstd_bytes, Some("nonstd.xlsx"), &SecurityLimits::default()).unwrap();
+
+    // 1. Unchanged save keeps `xl/tables/table77.xml`, `table77.xml.rels`, `meta.xml`, and `rId98`!
+    let saved_unchanged = write_xlsx(&wb).unwrap();
+    let p1 = read_zip_parts(&saved_unchanged);
+    assert!(p1.contains_key("xl/tables/table77.xml"));
+    assert!(!p1.contains_key("xl/tables/table1.xml"));
+    assert!(p1.contains_key("xl/tables/_rels/table77.xml.rels"));
+    assert!(p1.contains_key("xl/tables/meta.xml"));
+    let sh1_rels = std::str::from_utf8(&p1["xl/worksheets/_rels/sheet1.xml.rels"]).unwrap();
+    assert!(
+        sh1_rels.contains("Id=\"rId98\"") && sh1_rels.contains("Target=\"../tables/table77.xml\""),
+        "sheet1 rels must preserve rId98 & table77.xml: {sh1_rels}"
+    );
+    let sh1_xml = std::str::from_utf8(&p1["xl/worksheets/sheet1.xml"]).unwrap();
+    assert!(sh1_xml.contains("<tablePart r:id=\"rId98\"/>"), "{sh1_xml}");
+    assert_valid_ooxml_table_package(&saved_unchanged);
+
+    // 2. Editing a header AND creating a second table keeps `table77.xml`/`rId98` and allocates
+    //    `table1.xml`/`rId1` for the new table without collisions!
+    let mut s = EditSession::from_workbook(wb);
+    s.set_cell_input(0, 1, 3, "Price").unwrap();
+    s.set_cell_input(0, 10, 1, "K").unwrap();
+    s.set_cell_input(0, 11, 1, "1").unwrap();
+    s.create_table(0, 10, 1, 11, 1, TableCreateOptions::default())
+        .unwrap();
+    let saved_edited = write_xlsx(s.workbook()).unwrap();
+    let p2 = read_zip_parts(&saved_edited);
+    assert!(p2.contains_key("xl/tables/table77.xml"));
+    assert!(p2.contains_key("xl/tables/table1.xml"));
+    assert!(p2.contains_key("xl/tables/_rels/table77.xml.rels"));
+    let sh1_rels2 = std::str::from_utf8(&p2["xl/worksheets/_rels/sheet1.xml.rels"]).unwrap();
+    assert!(sh1_rels2.contains("Id=\"rId98\""), "{sh1_rels2}");
+    assert!(sh1_rels2.contains("Target=\"../tables/table77.xml\""), "{sh1_rels2}");
+    assert!(sh1_rels2.contains("Target=\"../tables/table1.xml\""), "{sh1_rels2}");
+    assert_valid_ooxml_table_package(&saved_edited);
 }

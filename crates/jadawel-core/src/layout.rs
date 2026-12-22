@@ -1243,37 +1243,62 @@ impl GridLayout {
 
         // 2. Collect cell fills/borders first, then text (so overflowing text paints
         //    cleanly on top of empty neighboring cells' gridlines!).
-        let visible_tables: Vec<crate::table::TableStyleCache<'_>> = if sheet.tables.is_empty() {
-            Vec::new()
-        } else {
-            let mut style_defs: Vec<(&str, Option<crate::table::TableStyleDef>)> = Vec::new();
-            sheet
-                .tables
-                .iter()
-                .filter(|t| {
-                    t.range.start_row <= r_end
-                        && t.range.end_row >= r_start
-                        && t.range.start_col <= c_end
-                        && t.range.end_col >= c_start
-                })
-                .map(|t| {
-                    let def = t.style_id.as_deref().and_then(|id| {
-                        if let Some((_, existing)) = style_defs.iter().find(|(k, _)| *k == id) {
-                            existing.clone()
-                        } else {
-                            let resolved = wb.resolve_table_style(id);
-                            style_defs.push((id, resolved.clone()));
-                            resolved
-                        }
-                    });
-                    crate::table::TableStyleCache::with_style_def(wb, t, def)
-                })
-                .collect()
-        };
+        // Resolve each unique table style_id once per frame and borrow `&TableStyleDef`
+        // without cloning across tables sharing a style.
+        let mut style_defs: Vec<(&str, Option<crate::table::TableStyleDef>)> = Vec::new();
+        let visible_table_refs: Vec<(&crate::table::Table, Option<usize>)> =
+            if sheet.tables.is_empty() {
+                Vec::new()
+            } else {
+                sheet
+                    .tables
+                    .iter()
+                    .filter(|t| {
+                        t.range.start_row <= r_end
+                            && t.range.end_row >= r_start
+                            && t.range.start_col <= c_end
+                            && t.range.end_col >= c_start
+                    })
+                    .map(|t| {
+                        let def_idx = t.style_id.as_deref().map(|id| {
+                            if let Some(pos) = style_defs.iter().position(|(k, _)| *k == id) {
+                                pos
+                            } else {
+                                let resolved = wb.resolve_table_style(id);
+                                let pos = style_defs.len();
+                                style_defs.push((id, resolved));
+                                pos
+                            }
+                        });
+                        (t, def_idx)
+                    })
+                    .collect()
+            };
+        let visible_tables: Vec<crate::table::TableStyleCache<'_>> = visible_table_refs
+            .into_iter()
+            .map(|(t, def_idx)| {
+                let def = def_idx.and_then(|i| style_defs[i].1.as_ref());
+                crate::table::TableStyleCache::with_style_def(wb, t, def, Some((r_start, r_end)))
+            })
+            .collect();
+        let vis_cols = c_end.saturating_sub(c_start).saturating_add(1) as usize;
+        if !visible_tables.is_empty() {
+            let vis_rows = (r_end.saturating_sub(r_start).saturating_add(1) as usize).min(256);
+            cmds.reserve(vis_rows.saturating_mul(vis_cols.min(64)).saturating_mul(3));
+        }
         let mut emitted_merges: HashSet<(u32, u32)> = HashSet::new();
         let mut text_cmds: Vec<DisplayCommand> = Vec::new();
         let mut overlay_cmds: Vec<DisplayCommand> = Vec::new();
+        // Per-column O(1) lookup table for the active row's overlapping tables, rebuilt
+        // only when the active table set changes between rows.
         let mut row_tables: Vec<usize> = Vec::with_capacity(visible_tables.len());
+        let mut prev_row_tables: Vec<usize> = Vec::with_capacity(visible_tables.len());
+        let mut col_table_map: Vec<Option<usize>> = if visible_tables.is_empty() {
+            Vec::new()
+        } else {
+            vec![None; vis_cols]
+        };
+        let mut col_table_map_valid = false;
 
         'rows: for r in r_start..=r_end {
             let row_h = sheet.row_height_px(r) * zoom;
@@ -1281,10 +1306,29 @@ impl GridLayout {
                 continue;
             }
             let cell_y = hdr_h + ((self.rows.offset_of(r) - scroll_y) as f32) * zoom;
-            row_tables.clear();
-            for (idx, tc) in visible_tables.iter().enumerate() {
-                if r >= tc.table.range.start_row && r <= tc.table.range.end_row {
-                    row_tables.push(idx);
+            if !visible_tables.is_empty() {
+                row_tables.clear();
+                for (idx, tc) in visible_tables.iter().enumerate() {
+                    if r >= tc.table.range.start_row && r <= tc.table.range.end_row {
+                        row_tables.push(idx);
+                    }
+                }
+                if !col_table_map_valid || row_tables != prev_row_tables {
+                    col_table_map.fill(None);
+                    for &idx in &row_tables {
+                        let rng = visible_tables[idx].table.range;
+                        let lo = rng.start_col.max(c_start);
+                        let hi = rng.end_col.min(c_end);
+                        for col_i in lo..=hi {
+                            let slot = &mut col_table_map[(col_i - c_start) as usize];
+                            if slot.is_none() {
+                                *slot = Some(idx);
+                            }
+                        }
+                    }
+                    prev_row_tables.clear();
+                    prev_row_tables.extend_from_slice(&row_tables);
+                    col_table_map_valid = true;
                 }
             }
 
@@ -1328,14 +1372,8 @@ impl GridLayout {
                 let cell_opt = sheet.get_cell(anchor_r, anchor_c);
                 let table_hit = if row_tables.is_empty() {
                     None
-                } else if anchor_r == r {
-                    row_tables
-                        .iter()
-                        .map(|&idx| &visible_tables[idx])
-                        .find(|tc| {
-                            anchor_c >= tc.table.range.start_col
-                                && anchor_c <= tc.table.range.end_col
-                        })
+                } else if anchor_r == r && anchor_c == c {
+                    col_table_map[(c - c_start) as usize].map(|idx| &visible_tables[idx])
                 } else {
                     visible_tables
                         .iter()

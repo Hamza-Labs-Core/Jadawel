@@ -91,49 +91,129 @@ pub fn column_name_needs_brackets(name: &str) -> bool {
     if name.is_empty() {
         return true;
     }
-    if name.starts_with(char::is_whitespace) || name.ends_with(char::is_whitespace) {
-        return true;
-    }
     name.chars().any(|ch| {
-        matches!(
-            ch,
-            '[' | ']'
-                | '#'
-                | '@'
-                | '\''
-                | ','
-                | ':'
-                | ';'
-                | '+'
-                | '-'
-                | '*'
-                | '/'
-                | '^'
-                | '&'
-                | '='
-                | '<'
-                | '>'
-                | '('
-                | ')'
-                | '{'
-                | '}'
-                | '!'
-                | '"'
-                | '%'
-                | '~'
-                | '\t'
-                | '\n'
-                | '\r'
-        )
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                '[' | ']'
+                    | '#'
+                    | '@'
+                    | '\''
+                    | ','
+                    | ':'
+                    | ';'
+                    | '+'
+                    | '-'
+                    | '*'
+                    | '/'
+                    | '^'
+                    | '&'
+                    | '='
+                    | '<'
+                    | '>'
+                    | '('
+                    | ')'
+                    | '{'
+                    | '}'
+                    | '!'
+                    | '"'
+                    | '%'
+                    | '~'
+            )
     })
 }
 
-fn is_special_item(name: &str) -> bool {
-    name.eq_ignore_ascii_case("#All")
-        || name.eq_ignore_ascii_case("#Data")
-        || name.eq_ignore_ascii_case("#Headers")
-        || name.eq_ignore_ascii_case("#Totals")
-        || name.eq_ignore_ascii_case("#This Row")
+/// A parsed item inside an Excel structured-reference bracket expression (`[...]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SrefItem {
+    /// An unescaped Excel special selector (`#All`, `#Data`, `#Headers`, `#Totals`, `#This Row`).
+    Special(String),
+    /// A literal column name (with Excel `'` escapes decoded).
+    Column(String),
+}
+
+/// Returns `true` ONLY when `raw` (BEFORE unescaping `'`) is an unescaped Excel special
+/// selector (`#All`, `#Data`, `#Headers`, `#Totals`, `#This Row`).
+///
+/// Crucially, an escaped column literally named `#Data` appears in Excel formulas as
+/// `'#Data`, which starts with `'` rather than `#` and MUST NOT be treated as a selector.
+fn is_raw_special_item(raw: &str) -> bool {
+    raw.eq_ignore_ascii_case("#All")
+        || raw.eq_ignore_ascii_case("#Data")
+        || raw.eq_ignore_ascii_case("#Headers")
+        || raw.eq_ignore_ascii_case("#Totals")
+        || raw.eq_ignore_ascii_case("#This Row")
+}
+
+/// Returns `true` if `s` contains at least one UNESCAPED `[` (ignoring `'[`).
+fn has_unescaped_open_bracket(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                i += 1;
+                if let Some(ch) = s[i..].chars().next() {
+                    i += ch.len_utf8();
+                }
+            }
+            b'[' => return true,
+            _ => {
+                let Some(ch) = s[i..].chars().next() else {
+                    break;
+                };
+                i += ch.len_utf8();
+            }
+        }
+    }
+    false
+}
+
+/// Parse an Excel structured-reference bracket expression (`[Cost]`, `['#Data]`,
+/// `[A'[B']]`, `[@[ Cost ]]`, `[[#This Row],['#Data]]`, `[[Qty]:[Cost]]`, etc.) into
+/// its constituent [`SrefItem`] tokens using Excel's `'` escape rules.
+pub fn parse_sref_items(bracket_part: &str) -> Option<Vec<SrefItem>> {
+    let inner = bracket_part.strip_prefix('[')?.strip_suffix(']')?;
+    if inner.is_empty() {
+        return Some(Vec::new());
+    }
+    if !has_unescaped_open_bracket(inner) {
+        // Simple form: `[Col]`, `[@Col]`, `['#Data]`, `[A'[B']]`, `[#Data]`, `[@'#Data]`.
+        let raw_item = inner.strip_prefix('@').unwrap_or(inner);
+        if is_raw_special_item(raw_item) {
+            return Some(vec![SrefItem::Special(raw_item.to_string())]);
+        }
+        return Some(vec![SrefItem::Column(unescape_sref_item(raw_item))]);
+    }
+    // Compound / nested form: `[[#This Row],['#Data]]`, `[@[ Cost ]]`, `[[Qty]:[Cost]]`, etc.
+    let bytes = inner.as_bytes();
+    let mut items = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                i += 1;
+                if let Some(ch) = inner[i..].chars().next() {
+                    i += ch.len_utf8();
+                }
+            }
+            b'[' => {
+                let end = scan_balanced_brackets(inner, i)?;
+                let sub_raw = &inner[i + 1..end - 1];
+                if is_raw_special_item(sub_raw) {
+                    items.push(SrefItem::Special(sub_raw.to_string()));
+                } else {
+                    items.push(SrefItem::Column(unescape_sref_item(sub_raw)));
+                }
+                i = end;
+            }
+            _ => {
+                let ch = inner[i..].chars().next()?;
+                i += ch.len_utf8();
+            }
+        }
+    }
+    Some(items)
 }
 
 /// Scan a balanced `[...]` starting at `bytes[start] == b'['`, honoring Excel's `'` escape.
@@ -226,11 +306,12 @@ pub fn rewrite_structured_refs_in_formula(
             continue;
         }
 
-        // 3. Qualified structured reference: `<TableName>[...]`
+        // 3. Qualified structured reference `<TableName>[...]` OR bare table reference `SUM(Sales)`.
         let ch = formula[i..].chars().next().unwrap();
-        let prev_ok = match formula[..i].chars().next_back() {
+        let prev_char = formula[..i].chars().next_back();
+        let prev_ok = match prev_char {
             None => true,
-            Some(p) => !is_ident_char(p) && p != '!' && p != ']',
+            Some(p) => !is_ident_char(p) && p != '!' && p != ']' && p != '.',
         };
         if prev_ok && is_ident_start(ch) {
             let ident_start = i;
@@ -243,18 +324,42 @@ pub fn rewrite_structured_refs_in_formula(
                     break;
                 }
             }
+            let ident = &formula[ident_start..j];
             if bytes.get(j) == Some(&b'[') {
                 if let Some(end) = scan_balanced_brackets(formula, j) {
-                    // Make sure this isn't an external workbook reference like `[Book]Sheet!A1`.
-                    let table_ident = &formula[ident_start..j];
                     let bracket_part = &formula[j..end];
-                    let rewritten = rewrite_one_sref(Some(table_ident), bracket_part, action);
+                    let rewritten = rewrite_one_sref(Some(ident), bracket_part, action);
                     out.push_str(&rewritten);
                     i = end;
                     continue;
                 }
+            } else {
+                // Bare table name reference (e.g. `=SUM(Sales)` or `=INDEX(Sales,1,1)`),
+                // never touching function calls (`ident(`) or sheet prefixes (`ident!`).
+                let next_ch = formula[j..].chars().next();
+                let is_bare_ref = !matches!(next_ch, Some('(' | '!' | '.'));
+                if is_bare_ref {
+                    match action {
+                        StructuredRefRewrite::RenameTable {
+                            old_table,
+                            new_table,
+                        } if eq_case_insensitive(ident, old_table) => {
+                            out.push_str(new_table);
+                            i = j;
+                            continue;
+                        }
+                        StructuredRefRewrite::DeleteTable { deleted_table }
+                            if eq_case_insensitive(ident, deleted_table) =>
+                        {
+                            out.push_str("#REF!");
+                            i = j;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
             }
-            out.push_str(&formula[ident_start..j]);
+            out.push_str(ident);
             i = j;
             continue;
         }
@@ -389,52 +494,22 @@ fn rewrite_one_sref(
     }
 }
 
-/// Checks whether a structured-reference bracket expression (`[Cost]`, `[@Cost]`,
-/// `[[#This Row],[Cost]]`, `[[ Cost ]]`, `[[#Data],[Qty]:[Cost]]`, etc.) references `col_name`.
+/// Checks whether a structured-reference bracket expression (`[Cost]`, `['#Data]`,
+/// `[A'[B']]`, `[@Cost]`, `[[#This Row],['#Data]]`, `[[ Cost ]]`, `[[#Data],[Qty]:[Cost]]`,
+/// etc.) references a literal column named `col_name`.
 fn bracket_references_column(bracket_part: &str, col_name: &str) -> bool {
-    let Some(inner) = bracket_part
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-    else {
+    let Some(items) = parse_sref_items(bracket_part) else {
         return false;
     };
-    if inner.is_empty() {
-        return false;
-    }
-
-    // Form 1: Simple shorthand `[Col]` or `[@Col]` (no nested `[` inside)
-    if !inner.contains('[') {
-        let item_raw = inner.strip_prefix('@').unwrap_or(inner);
-        let item = unescape_sref_item(item_raw);
-        if is_special_item(&item) {
-            return false;
-        }
-        return eq_case_insensitive(&item, col_name);
-    }
-
-    // Form 2: Nested items, e.g. `[@[ Cost ]]`, `[[ Cost ]]`, `[[#This Row],[Cost]]`,
-    // `[[#Data],[Qty]:[Cost]]`, `[@[Qty]:[Cost]]`.
-    let bytes = inner.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'[' {
-            if let Some(end) = scan_balanced_brackets(inner, i) {
-                let sub = &inner[i + 1..end - 1];
-                let unescaped = unescape_sref_item(sub);
-                if !is_special_item(&unescaped) && eq_case_insensitive(&unescaped, col_name) {
-                    return true;
-                }
-                i = end;
-                continue;
-            }
-        }
-        let ch = inner[i..].chars().next().unwrap();
-        i += ch.len_utf8();
-    }
-    false
+    items.iter().any(|item| match item {
+        SrefItem::Column(c) => eq_case_insensitive(c, col_name),
+        SrefItem::Special(_) => false,
+    })
 }
 
-/// Rewrites occurrences of `old_col` -> `new_col` inside `bracket_part`.
+/// Rewrites occurrences of column `old_col` -> `new_col` inside `bracket_part` using the
+/// escape-aware tokenizer so escaped column names (`'#Data`, `A'[B']`, `Joe''s`) are never
+/// confused with special selectors (`#Data`, `#This Row`) or nested bracket delimiters.
 /// Returns `Some(new_bracket_part)` if anything changed, or `None` if untouched.
 fn rewrite_bracket_column(
     bracket_part: &str,
@@ -448,14 +523,18 @@ fn rewrite_bracket_column(
         return None;
     }
 
-    // Form 1: Simple shorthand `[Cost]` or `[@Cost]` (no nested brackets).
-    if !inner.contains('[') {
+    // Form 1: Simple single-item form (no UNESCAPED `[` inside `inner`):
+    // covers `[Cost]`, `[@Cost]`, `['#Data]`, `[@'#Data]`, `[A'[B']]`, `[@A'[B']]`, `[#Data]`.
+    if !has_unescaped_open_bracket(inner) {
         let (has_at, item_raw) = match inner.strip_prefix('@') {
             Some(rest) => (true, rest),
             None => (false, inner),
         };
+        if is_raw_special_item(item_raw) {
+            return None;
+        }
         let item = unescape_sref_item(item_raw);
-        if is_special_item(&item) || !eq_case_insensitive(&item, old_col) {
+        if !eq_case_insensitive(&item, old_col) {
             return None;
         }
         let escaped = escape_sref_item(new_col);
@@ -468,23 +547,31 @@ fn rewrite_bracket_column(
         });
     }
 
-    // Form 2: Nested brackets, e.g. `[[#This Row],[Cost]]`, `[[ Cost ]]`, `[@[ Cost ]]`, `[[Qty]:[Cost]]`.
+    // Form 2: Compound / nested form (has at least one UNESCAPED `[`), e.g.
+    // `[[#This Row],[Cost]]`, `[[#This Row],['#Data]]`, `[[ Cost ]]`, `[@[ Cost ]]`, `[[Qty]:[Cost]]`.
     let bytes = inner.as_bytes();
     let mut out = String::with_capacity(inner.len() + 8);
     let mut changed = false;
     let mut i = 0usize;
     let mut nested_items = 0usize;
-    let mut has_at_prefix = false;
-    if bytes.first() == Some(&b'@') {
-        has_at_prefix = true;
-    }
+    let has_at_prefix = bytes.first() == Some(&b'@');
     while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            out.push('\'');
+            i += 1;
+            if let Some(ch) = inner[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            continue;
+        }
         if bytes[i] == b'[' {
             if let Some(end) = scan_balanced_brackets(inner, i) {
                 nested_items += 1;
-                let sub = &inner[i + 1..end - 1];
-                let unescaped = unescape_sref_item(sub);
-                if !is_special_item(&unescaped) && eq_case_insensitive(&unescaped, old_col) {
+                let sub_raw = &inner[i + 1..end - 1];
+                if !is_raw_special_item(sub_raw)
+                    && eq_case_insensitive(&unescape_sref_item(sub_raw), old_col)
+                {
                     changed = true;
                     out.push('[');
                     out.push_str(&escape_sref_item(new_col));
@@ -1506,38 +1593,93 @@ pub fn patch_table_xml(
         (None, None) => {}
     }
 
-    // 4. Patch `<tableColumns>` (match existing `<tableColumn>` elements by `id` to preserve
-    //    `xr3:uid` and any unknown attributes/children on surviving columns!).
+    // 4. Patch `<tableColumns>` in place: NEVER rebuild the `<tableColumns ...>` container
+    //    opening tag (so scoped namespace declarations like `xmlns:xr3` on `<tableColumns>`
+    //    survive!), and pass `cols_node.namespaces()` (which merges root + `<tableColumns>`
+    //    namespaces) when patching individual `<tableColumn>` elements.
     let cols_node = root
         .children()
         .find(|n| n.is_element() && n.tag_name().name() == "tableColumns")?;
-    let mut orig_col_by_id: std::collections::HashMap<u32, &str> = std::collections::HashMap::new();
-    for ch in cols_node
+    let cols_ns: Vec<(String, String)> = cols_node
+        .namespaces()
+        .filter_map(|ns| Some((ns.name()?.to_string(), ns.uri().to_string())))
+        .collect();
+    let cols_start = cols_node.range().start;
+    let cols_end = cols_node.range().end;
+    let cols_open_end = opening_tag_end(xml, cols_start)?;
+    let orig_cols_open = &xml[cols_start..cols_open_end];
+    let orig_col_nodes: Vec<roxmltree::Node<'_, '_>> = cols_node
         .children()
         .filter(|n| n.is_element() && n.tag_name().name() == "tableColumn")
-    {
-        if let Some(cid) = ch.attribute("id").and_then(|v| v.parse::<u32>().ok()) {
-            orig_col_by_id.insert(cid, &xml[ch.range()]);
+        .collect();
+
+    let same_col_sequence = orig_col_nodes.len() == cols.len()
+        && orig_col_nodes.iter().zip(cols.iter()).all(|(n, c)| {
+            n.attribute("id")
+                .and_then(|v| v.parse::<u32>().ok())
+                == Some(c.id)
+        });
+
+    if same_col_sequence && !orig_cols_open.ends_with("/>") {
+        // Patch ONLY the `count` attribute (if wrong) and each modified `<tableColumn>` in place!
+        let count_str = cols.len().to_string();
+        let patched_cols_open = patch_opening_tag_attr(orig_cols_open, "count", Some(&count_str));
+        if patched_cols_open != orig_cols_open {
+            edits.push((cols_start, cols_open_end, patched_cols_open));
         }
-    }
-    let mut new_cols_xml = format!("<{elem_prefix}tableColumns count=\"{}\">", cols.len());
-    for col in cols {
-        if let Some(&orig_col_xml) = orig_col_by_id.get(&col.id) {
-            new_cols_xml.push_str(&patch_existing_table_column(
+        for (orig_node, col) in orig_col_nodes.iter().zip(cols.iter()) {
+            let orig_col_xml = &xml[orig_node.range()];
+            let patched_col = patch_existing_table_column(
                 orig_col_xml,
-                &inherited_ns,
+                &cols_ns,
                 col,
                 valid_dxf_count,
                 strip_uids,
                 &elem_prefix,
-            ));
-        } else {
-            new_cols_xml.push_str(&render_table_column_xml(col, valid_dxf_count, &elem_prefix));
+            );
+            if patched_col != orig_col_xml {
+                edits.push((orig_node.range().start, orig_node.range().end, patched_col));
+            }
         }
-    }
-    new_cols_xml.push_str(&format!("</{elem_prefix}tableColumns>"));
-    if new_cols_xml != xml[cols_node.range()] {
-        edits.push((cols_node.range().start, cols_node.range().end, new_cols_xml));
+    } else {
+        // Column list grew, shrank, or reordered: preserve `<tableColumns ...>` opening tag
+        // (and all its attributes/namespaces such as `xmlns:xr3`) and its closing tag.
+        let mut orig_col_by_id: std::collections::HashMap<u32, &str> =
+            std::collections::HashMap::new();
+        for ch in &orig_col_nodes {
+            if let Some(cid) = ch.attribute("id").and_then(|v| v.parse::<u32>().ok()) {
+                orig_col_by_id.insert(cid, &xml[ch.range()]);
+            }
+        }
+        let count_str = cols.len().to_string();
+        let mut cols_open = patch_opening_tag_attr(orig_cols_open, "count", Some(&count_str));
+        if let Some(stripped) = cols_open.strip_suffix("/>") {
+            cols_open = format!("{stripped}>");
+        }
+        let cols_close = xml[cols_start..cols_end]
+            .rfind("</")
+            .map(|rel| &xml[cols_start + rel..cols_end])
+            .unwrap_or("</tableColumns>");
+        let mut new_cols_xml = String::with_capacity(xml[cols_node.range()].len() + 64);
+        new_cols_xml.push_str(&cols_open);
+        for col in cols {
+            if let Some(&orig_col_xml) = orig_col_by_id.get(&col.id) {
+                new_cols_xml.push_str(&patch_existing_table_column(
+                    orig_col_xml,
+                    &cols_ns,
+                    col,
+                    valid_dxf_count,
+                    strip_uids,
+                    &elem_prefix,
+                ));
+            } else {
+                new_cols_xml.push_str(&render_table_column_xml(col, valid_dxf_count, &elem_prefix));
+            }
+        }
+        new_cols_xml.push_str(cols_close);
+        if new_cols_xml != xml[cols_node.range()] {
+            edits.push((cols_start, cols_end, new_cols_xml));
+        }
     }
 
     // 5. Patch `<tableStyleInfo>`

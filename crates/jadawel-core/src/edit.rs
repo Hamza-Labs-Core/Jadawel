@@ -37,6 +37,9 @@ pub const TABLE_OVERLAP_MESSAGE: &str = "Table range cannot overlap an existing 
 pub const TABLE_MERGE_MESSAGE: &str = "Tables cannot contain merged cells.";
 /// Shown when attempting to merge cells inside a table.
 pub const MERGE_IN_TABLE_MESSAGE: &str = "Cannot merge cells inside a table.";
+/// Prefix shown when a structural edit would collide with a preserved unreadable or overlapping table.
+pub const OPAQUE_TABLE_COLLISION_PREFIX: &str =
+    "Cannot modify this sheet because it contains an unreadable or overlapping table";
 /// Maximum tables permitted per sheet during editing.
 pub const MAX_TABLES_PER_SHEET: usize = 512;
 /// Maximum columns permitted in a single table during editing.
@@ -1536,6 +1539,9 @@ impl EditSession {
                 "inserting rows would exceed Excel row limit".to_string(),
             ));
         }
+        check_opaque_table_collision(&self.wb.sheets[sheet_idx], |op| {
+            op.range_hint.is_none_or(|r| at_row <= r.end_row)
+        })?;
         self.run_recalc_transaction(
             ArrayBudgetProjection::InsertRows {
                 sheet: sheet_idx,
@@ -1637,9 +1643,6 @@ impl EditSession {
                         }
                     }
                 }
-                drop_colliding_opaque_tables(wb, sheet_idx, "row insertion", |op| {
-                    op.range_hint.is_none_or(|r| at_row <= r.end_row)
-                });
                 rewrite_all_sheet_formulas(wb, &target_sheet_name, at_row, count as i64, true);
             },
         )
@@ -1659,6 +1662,9 @@ impl EditSession {
             return Ok(self.recalc.clone());
         }
         let del_end = at_row.saturating_add(count);
+        check_opaque_table_collision(&self.wb.sheets[sheet_idx], |op| {
+            op.range_hint.is_none_or(|r| at_row <= r.end_row)
+        })?;
         self.run_recalc_transaction(
             ArrayBudgetProjection::DeleteRows {
                 sheet: sheet_idx,
@@ -1786,9 +1792,6 @@ impl EditSession {
                         );
                     }
                 }
-                drop_colliding_opaque_tables(wb, sheet_idx, "row deletion", |op| {
-                    op.range_hint.is_none_or(|r| at_row <= r.end_row)
-                });
                 rewrite_all_sheet_formulas(wb, &target_sheet_name, at_row, -(count as i64), true);
             },
         )
@@ -1831,6 +1834,9 @@ impl EditSession {
                 "workbook cell budget exceeded".to_string(),
             ));
         }
+        check_opaque_table_collision(&self.wb.sheets[sheet_idx], |op| {
+            op.range_hint.is_none_or(|r| at_col <= r.end_col)
+        })?;
         self.run_recalc_transaction(
             ArrayBudgetProjection::InsertCols {
                 sheet: sheet_idx,
@@ -1960,9 +1966,6 @@ impl EditSession {
                         );
                     }
                 }
-                drop_colliding_opaque_tables(wb, sheet_idx, "column insertion", |op| {
-                    op.range_hint.is_none_or(|r| at_col <= r.end_col)
-                });
                 rewrite_all_sheet_formulas(wb, &target_sheet_name, at_col, count as i64, false);
             },
         )
@@ -1982,6 +1985,9 @@ impl EditSession {
             return Ok(self.recalc.clone());
         }
         let del_end = at_col.saturating_add(count);
+        check_opaque_table_collision(&self.wb.sheets[sheet_idx], |op| {
+            op.range_hint.is_none_or(|r| at_col <= r.end_col)
+        })?;
         self.run_recalc_transaction(
             ArrayBudgetProjection::DeleteCols {
                 sheet: sheet_idx,
@@ -2134,9 +2140,6 @@ impl EditSession {
                         );
                     }
                 }
-                drop_colliding_opaque_tables(wb, sheet_idx, "column deletion", |op| {
-                    op.range_hint.is_none_or(|r| at_col <= r.end_col)
-                });
                 rewrite_all_sheet_formulas(wb, &target_sheet_name, at_col, -(count as i64), false);
             },
         )
@@ -2201,6 +2204,9 @@ impl EditSession {
         if mr.start_row == mr.end_row && mr.start_col == mr.end_col {
             return Ok(());
         }
+        check_opaque_table_collision(&self.wb.sheets[sheet_idx], |op| {
+            op.range_hint.is_none_or(|r| ranges_intersect(r, mr))
+        })?;
         let overlaps = self.wb.sheets[sheet_idx]
             .merged_cells
             .iter()
@@ -2304,6 +2310,7 @@ impl EditSession {
                     .into(),
             ));
         }
+        check_opaque_table_collision(&self.wb.sheets[sheet_idx], |_| true)?;
         self.run_recalc_transaction(ArrayBudgetProjection::DeleteSheet(sheet_idx), |wb| {
             let removed = wb.sheets.remove(sheet_idx);
             let removed_name = removed.name;
@@ -2312,12 +2319,6 @@ impl EditSession {
                 .iter()
                 .map(|t| (t.display_name.clone(), t.name.clone()))
                 .collect();
-            if !removed.opaque_tables.is_empty() {
-                wb.table_loss_warnings.push(format!(
-                    "Deleted sheet '{removed_name}' contained {} preserved unreadable table part(s).",
-                    removed.opaque_tables.len()
-                ));
-            }
             if sheet_idx == 0 {
                 // Invalidate unqualified references in workbook-scoped defined names that targeted sheet 0.
                 for expr in wb.defined_names.values_mut() {
@@ -2424,8 +2425,12 @@ impl EditSession {
                 tbl.name = new_tname.clone();
                 tbl.display_name = new_tname.clone();
                 tbl.dirty = true;
-                // Strip xr:uid/xr3:uid and rels so cloned tables never reuse the source table's UIDs.
+                // Strip xr:uid/xr3:uid, part path, rel id, and rels so cloned tables never reuse
+                // the source table's UIDs, part names, or relationship IDs.
                 if let Some(mut rp) = tbl.raw_part.take() {
+                    rp.part_path = None;
+                    rp.rel_id = None;
+                    rp.rel_target = None;
                     rp.rels_xml = None;
                     rp.related_parts.clear();
                     rp.related_content_types.clear();
@@ -2513,6 +2518,27 @@ impl EditSession {
                             }
                             if updated != *f {
                                 col.totals_row_formula = Some(updated);
+                            }
+                        }
+                    }
+                }
+                for chart in &mut dup.charts {
+                    for series in &mut chart.series {
+                        for slot in [&mut series.categories_formula, &mut series.values_formula] {
+                            if let Some(ref f) = slot {
+                                let mut updated = rewrite_structured_refs_in_formula(f, &act1);
+                                if !old_internal.eq_ignore_ascii_case(old_disp) {
+                                    updated = rewrite_structured_refs_in_formula(
+                                        &updated,
+                                        &StructuredRefRewrite::RenameTable {
+                                            old_table: old_internal,
+                                            new_table: new_tname,
+                                        },
+                                    );
+                                }
+                                if updated != *f {
+                                    *slot = Some(updated);
+                                }
                             }
                         }
                     }
@@ -2616,6 +2642,9 @@ impl EditSession {
                 TABLE_OVERLAP_MESSAGE.to_string(),
             ));
         }
+        check_opaque_table_collision(&self.wb.sheets[sheet_idx], |op| {
+            op.range_hint.is_none_or(|r| ranges_intersect(r, range))
+        })?;
         if self.wb.sheets[sheet_idx]
             .merged_cells
             .iter()
@@ -3029,31 +3058,21 @@ fn allocate_excel_table_copy_name(base: &str, used_lower: &HashSet<String>) -> S
     }
 }
 
-fn drop_colliding_opaque_tables(
-    wb: &mut Workbook,
-    sheet_idx: usize,
-    op_label: &str,
+fn check_opaque_table_collision(
+    sheet: &Sheet,
     collides: impl Fn(&OpaqueTablePart) -> bool,
-) {
-    let sheet = &mut wb.sheets[sheet_idx];
-    if sheet.opaque_tables.is_empty() {
-        return;
+) -> Result<()> {
+    if let Some(op) = sheet.opaque_tables.iter().find(|op| collides(op)) {
+        let label = op
+            .name_hint
+            .as_deref()
+            .or_else(|| op.part_path.as_deref().and_then(|p| p.rsplit('/').next()))
+            .unwrap_or("table");
+        return Err(JadawelError::MalformedContent(format!(
+            "{OPAQUE_TABLE_COLLISION_PREFIX} ({label}) that cannot be safely updated."
+        )));
     }
-    let sheet_name = sheet.name.clone();
-    let mut dropped = 0usize;
-    sheet.opaque_tables.retain(|op| {
-        if collides(op) {
-            dropped += 1;
-            false
-        } else {
-            true
-        }
-    });
-    if dropped > 0 {
-        wb.table_loss_warnings.push(format!(
-            "Dropped {dropped} unreadable or overlapping table part(s) on '{sheet_name}' due to {op_label}."
-        ));
-    }
+    Ok(())
 }
 
 fn rewrite_workbook_structured_refs(
@@ -3126,6 +3145,18 @@ fn rewrite_workbook_structured_refs(
                     if updated != *f {
                         col.totals_row_formula = Some(updated);
                         tbl.dirty = true;
+                    }
+                }
+            }
+        }
+        for chart in &mut sheet.charts {
+            for series in &mut chart.series {
+                for slot in [&mut series.categories_formula, &mut series.values_formula] {
+                    if let Some(ref f) = slot {
+                        let updated = rewrite_structured_refs_in_formula(f, &qualified_only);
+                        if updated != *f {
+                            *slot = Some(updated);
+                        }
                     }
                 }
             }

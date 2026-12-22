@@ -166,6 +166,12 @@ impl TableStyleDef {
 pub struct TableRawPart {
     /// Original UTF-8 XML of `xl/tables/table*.xml`.
     pub xml: String,
+    /// Original normalized ZIP path (e.g. `"xl/tables/table77.xml"`).
+    pub part_path: Option<String>,
+    /// Original worksheet relationship ID (e.g. `"rId98"`).
+    pub rel_id: Option<String>,
+    /// Original worksheet relationship `Target` attribute (e.g. `"../tables/table77.xml"`).
+    pub rel_target: Option<String>,
     /// Original `xl/tables/_rels/table*.xml.rels` XML, if present.
     pub rels_xml: Option<String>,
     /// Extra internal parts referenced by `rels_xml` (normalized archive path -> raw bytes).
@@ -179,6 +185,14 @@ pub struct TableRawPart {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpaqueTablePart {
     pub raw_bytes: Vec<u8>,
+    /// Original normalized ZIP path (e.g. `"xl/tables/table77.xml"`).
+    pub part_path: Option<String>,
+    /// Original worksheet relationship ID (e.g. `"rId98"`).
+    pub rel_id: Option<String>,
+    /// Original worksheet relationship `Target` attribute (e.g. `"../tables/table77.xml"`).
+    pub rel_target: Option<String>,
+    /// Best-effort display label (table `displayName`/`name` or archive part filename).
+    pub name_hint: Option<String>,
     pub rels_xml: Option<String>,
     pub related_parts: Vec<(String, Vec<u8>)>,
     pub related_content_types: Vec<(String, String)>,
@@ -1286,7 +1300,7 @@ fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
 /// linear element scans.
 pub struct TableStyleCache<'a> {
     pub table: &'a Table,
-    style_def: Option<TableStyleDef>,
+    style_def: Option<Cow<'a, TableStyleDef>>,
     has_per_col_dxf: bool,
     has_per_col_header_dxf: bool,
     has_table_data_dxf: bool,
@@ -1308,14 +1322,25 @@ impl<'a> TableStyleCache<'a> {
         let style_def = table
             .style_id
             .as_deref()
-            .and_then(|id| wb.resolve_table_style(id));
-        Self::with_style_def(wb, table, style_def)
+            .and_then(|id| wb.resolve_table_style(id))
+            .map(Cow::Owned);
+        Self::build(wb, table, style_def, None)
     }
 
     pub fn with_style_def(
         wb: &Workbook,
         table: &'a Table,
-        style_def: Option<TableStyleDef>,
+        style_def: Option<&'a TableStyleDef>,
+        visible_rows: Option<(u32, u32)>,
+    ) -> Self {
+        Self::build(wb, table, style_def.map(Cow::Borrowed), visible_rows)
+    }
+
+    fn build(
+        wb: &Workbook,
+        table: &'a Table,
+        style_def: Option<Cow<'a, TableStyleDef>>,
+        visible_rows: Option<(u32, u32)>,
     ) -> Self {
         let has_per_col_dxf = table.columns.iter().any(|c| c.data_dxf_id.is_some());
         let has_per_col_header_dxf = table.columns.iter().any(|c| c.header_row_dxf_id.is_some());
@@ -1324,19 +1349,19 @@ impl<'a> TableStyleCache<'a> {
             || table.header_row_border_dxf_id.is_some()
             || table.table_border_dxf_id.is_some();
         let row_s1 = style_def
-            .as_ref()
+            .as_deref()
             .and_then(|d| d.element(TableStyleElementType::FirstRowStripe))
             .map_or(1, |e| e.size.max(1));
         let row_s2 = style_def
-            .as_ref()
+            .as_deref()
             .and_then(|d| d.element(TableStyleElementType::SecondRowStripe))
             .map_or(1, |e| e.size.max(1));
         let col_s1 = style_def
-            .as_ref()
+            .as_deref()
             .and_then(|d| d.element(TableStyleElementType::FirstColumnStripe))
             .map_or(1, |e| e.size.max(1));
         let col_s2 = style_def
-            .as_ref()
+            .as_deref()
             .and_then(|d| d.element(TableStyleElementType::SecondColumnStripe))
             .map_or(1, |e| e.size.max(1));
 
@@ -1356,28 +1381,25 @@ impl<'a> TableStyleCache<'a> {
         let start_c = table.range.start_col;
         let last_c = table.range.end_col;
         let has_interior_col = last_c.saturating_sub(start_c) >= 2;
+        let style_ref = cache.style_def.as_deref();
 
-        if table.header_row && !has_per_col_header_dxf && !has_table_header_dxf && last_c > start_c
+        let header_visible = visible_rows
+            .is_none_or(|(r0, r1)| table.range.start_row >= r0 && table.range.start_row <= r1);
+        if table.header_row
+            && header_visible
+            && !has_per_col_header_dxf
+            && !has_table_header_dxf
+            && last_c > start_c
         {
             let hr = table.range.start_row;
-            cache.header_row_styles[0] = Some(effective_header_layer_only(
-                table,
-                cache.style_def.as_ref(),
-                base,
-                hr,
-                start_c,
-            ));
-            cache.header_row_styles[2] = Some(effective_header_layer_only(
-                table,
-                cache.style_def.as_ref(),
-                base,
-                hr,
-                last_c,
-            ));
+            cache.header_row_styles[0] =
+                Some(effective_header_layer_only(table, style_ref, base, hr, start_c));
+            cache.header_row_styles[2] =
+                Some(effective_header_layer_only(table, style_ref, base, hr, last_c));
             if has_interior_col {
                 cache.header_row_styles[1] = Some(effective_header_layer_only(
                     table,
-                    cache.style_def.as_ref(),
+                    style_ref,
                     base,
                     hr,
                     start_c + 1,
@@ -1394,14 +1416,10 @@ impl<'a> TableStyleCache<'a> {
         {
             if let Some((dr0, dr1)) = table.data_row_bounds() {
                 let c_bands = if table.banded_columns { 2 } else { 1 };
-                if dr1 > dr0 && last_c > start_c {
+                let dr0_visible = visible_rows.is_none_or(|(r0, r1)| dr0 >= r0 && dr0 <= r1);
+                if dr0_visible && dr1 > dr0 && last_c > start_c {
                     cache.first_data_row[0][0] = Some(effective_table_layer_only(
-                        wb,
-                        table,
-                        cache.style_def.as_ref(),
-                        base,
-                        dr0,
-                        start_c,
+                        wb, table, style_ref, base, dr0, start_c,
                     ));
                     let end_cb = if table.banded_columns {
                         usize::from((last_c - start_c) % 2 == 1)
@@ -1409,12 +1427,7 @@ impl<'a> TableStyleCache<'a> {
                         0
                     };
                     cache.first_data_row[2][end_cb] = Some(effective_table_layer_only(
-                        wb,
-                        table,
-                        cache.style_def.as_ref(),
-                        base,
-                        dr0,
-                        last_c,
+                        wb, table, style_ref, base, dr0, last_c,
                     ));
                     if has_interior_col {
                         for cb in 0..c_bands {
@@ -1422,18 +1435,14 @@ impl<'a> TableStyleCache<'a> {
                                 usize::from((c - start_c) % 2 == 1) == cb || !table.banded_columns
                             }) {
                                 cache.first_data_row[1][cb] = Some(effective_table_layer_only(
-                                    wb,
-                                    table,
-                                    cache.style_def.as_ref(),
-                                    base,
-                                    dr0,
-                                    sc,
+                                    wb, table, style_ref, base, dr0, sc,
                                 ));
                             }
                         }
                     }
                 }
-                if dr1.saturating_sub(dr0) >= 2 && last_c > start_c {
+                let interior_visible = visible_rows.is_none_or(|(r0, r1)| dr0 + 1 <= r1 && dr1 > r0);
+                if interior_visible && dr1.saturating_sub(dr0) >= 2 && last_c > start_c {
                     let r_sample = [
                         (dr0 + 1..dr1).find(|&r| (r - dr0) % 2 == 0),
                         (dr0 + 1..dr1).find(|&r| (r - dr0) % 2 == 1),
@@ -1444,30 +1453,17 @@ impl<'a> TableStyleCache<'a> {
                         let Some(sr) = sr_opt else {
                             continue;
                         };
-                        // col_pos 0: start_col (col_band is always 0 since rel_c == 0)
                         cache.interior_data[0][rb][0] = Some(effective_table_layer_only(
-                            wb,
-                            table,
-                            cache.style_def.as_ref(),
-                            base,
-                            sr,
-                            start_c,
+                            wb, table, style_ref, base, sr, start_c,
                         ));
-                        // col_pos 2: end_col
                         let end_cb = if table.banded_columns {
                             usize::from((last_c - start_c) % 2 == 1)
                         } else {
                             0
                         };
                         cache.interior_data[2][rb][end_cb] = Some(effective_table_layer_only(
-                            wb,
-                            table,
-                            cache.style_def.as_ref(),
-                            base,
-                            sr,
-                            last_c,
+                            wb, table, style_ref, base, sr, last_c,
                         ));
-                        // col_pos 1: interior columns
                         if has_interior_col {
                             for cb in 0..c_bands {
                                 if let Some(sc) = (start_c + 1..last_c).find(|&c| {
@@ -1476,12 +1472,7 @@ impl<'a> TableStyleCache<'a> {
                                 }) {
                                     cache.interior_data[1][rb][cb] =
                                         Some(effective_table_layer_only(
-                                            wb,
-                                            table,
-                                            cache.style_def.as_ref(),
-                                            base,
-                                            sr,
-                                            sc,
+                                            wb, table, style_ref, base, sr, sc,
                                         ));
                                 }
                             }
@@ -1550,7 +1541,7 @@ impl<'a> TableStyleCache<'a> {
             wb,
             sheet,
             t,
-            self.style_def.as_ref(),
+            self.style_def.as_deref(),
             row,
             col,
         ))

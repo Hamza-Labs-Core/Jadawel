@@ -1113,9 +1113,6 @@ pub struct Workbook {
     pub external_references: Vec<ExternalReference>,
     pub ignored_active_parts: Vec<String>,
     pub truncation_warnings: Vec<String>,
-    /// Loss warnings recorded when an edit collides with an unreadable/opaque table part
-    /// and forces dropping it on save.
-    pub table_loss_warnings: Vec<String>,
     pub omitted_names: bool,
 }
 
@@ -1148,7 +1145,6 @@ impl Workbook {
             external_references: Vec::new(),
             ignored_active_parts: Vec::new(),
             truncation_warnings: Vec::new(),
-            table_loss_warnings: Vec::new(),
             omitted_names: false,
         }
     }

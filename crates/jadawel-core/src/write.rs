@@ -198,10 +198,54 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
     }
 
     // Prepare normalized table definitions across all sheets so table IDs, names,
-    // display names, column IDs/names, and header cell strings satisfy Excel's invariants.
+    // display names, column IDs/names, and header cell strings satisfy Excel's invariants,
+    // while preserving existing table part paths (`xl/tables/table77.xml`) and worksheet
+    // relationship IDs (`rId98`) whenever they do not collide.
+    let is_valid_preserved_table_path = |raw: &str| -> bool {
+        let p = raw.trim_start_matches('/');
+        if p.is_empty()
+            || p.contains("..")
+            || p.contains('\\')
+            || !p.to_ascii_lowercase().starts_with("xl/tables/")
+            || !p.to_ascii_lowercase().ends_with(".xml")
+        {
+            return false;
+        }
+        let rest = &p["xl/tables/".len()..];
+        !rest.is_empty() && !rest.contains('/')
+    };
+    let is_valid_preserved_rel_id = |rid: &str| -> bool {
+        !rid.is_empty()
+            && rid.len() <= 64
+            && rid
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && rid
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    };
+    let table_rels_path_for = |part_path: &str| -> String {
+        let (dir, file) = part_path.rsplit_once('/').unwrap_or(("", part_path));
+        if dir.is_empty() {
+            format!("_rels/{file}.rels")
+        } else {
+            format!("{dir}/_rels/{file}.rels")
+        }
+    };
+    let default_rel_target_for = |part_path: &str| -> String {
+        if let Some(rest) = part_path.strip_prefix("xl/") {
+            format!("../{rest}")
+        } else {
+            format!("/{part_path}")
+        }
+    };
+
     struct PreparedTable {
         source_idx: usize,
-        part_num: usize,
+        part_path: String,
+        rel_id: String,
+        rel_target: String,
         id: u32,
         name: String,
         display_name: String,
@@ -228,9 +272,49 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         exact_unmodified: bool,
     }
     struct PreparedOpaqueTable {
-        part_num: usize,
+        part_path: String,
+        rel_id: String,
+        rel_target: String,
         part: OpaqueTablePart,
     }
+
+    // Reserve existing valid table paths across all sheets so newly created or cloned tables
+    // never collide with an untouched table's preserved part name (e.g. `xl/tables/table77.xml`).
+    let mut reserved_table_paths: HashSet<String> = HashSet::new();
+    for s in &wb.sheets {
+        for tbl in &s.tables {
+            if let Some(ref p) = tbl.raw_part.as_ref().and_then(|rp| rp.part_path.as_ref()) {
+                let norm = p.trim_start_matches('/');
+                if is_valid_preserved_table_path(norm) {
+                    reserved_table_paths.insert(norm.to_ascii_lowercase());
+                }
+            }
+        }
+        for op in &s.opaque_tables {
+            if let Some(ref p) = op.part_path {
+                let norm = p.trim_start_matches('/');
+                if is_valid_preserved_table_path(norm) {
+                    reserved_table_paths.insert(norm.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    let mut claimed_table_paths: HashSet<String> = HashSet::new();
+    let mut all_table_part_paths: Vec<String> = Vec::new();
+    let mut all_table_rels_paths: HashSet<String> = HashSet::new();
+    let mut next_part_num: usize = 1;
+    let mut alloc_fresh_table_path =
+        |claimed: &mut HashSet<String>, reserved: &HashSet<String>| -> String {
+            loop {
+                let cand = format!("xl/tables/table{next_part_num}.xml");
+                next_part_num = next_part_num.saturating_add(1);
+                let lower = cand.to_ascii_lowercase();
+                if !claimed.contains(&lower) && !reserved.contains(&lower) {
+                    claimed.insert(lower);
+                    return cand;
+                }
+            }
+        };
 
     let mut prepared_tables_by_sheet: Vec<Vec<PreparedTable>> = Vec::with_capacity(wb.sheets.len());
     let mut prepared_opaque_by_sheet: Vec<Vec<PreparedOpaqueTable>> =
@@ -246,9 +330,46 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
     }
     let mut next_table_id: u32 = 1;
     let mut next_table_name_num: u32 = 1;
-    let mut next_part_num: usize = 1;
 
     for sheet in &wb.sheets {
+        let mut reserved_sheet_rids: HashSet<String> = HashSet::new();
+        for tbl in &sheet.tables {
+            if let Some(ref rid) = tbl.raw_part.as_ref().and_then(|rp| rp.rel_id.as_ref()) {
+                if is_valid_preserved_rel_id(rid) {
+                    reserved_sheet_rids.insert(rid.to_ascii_lowercase());
+                }
+            }
+        }
+        for op in &sheet.opaque_tables {
+            if let Some(ref rid) = op.rel_id {
+                if is_valid_preserved_rel_id(rid) {
+                    reserved_sheet_rids.insert(rid.to_ascii_lowercase());
+                }
+            }
+        }
+        let mut claimed_sheet_rids: HashSet<String> = HashSet::new();
+        let mut next_sheet_rid: usize = 1;
+        let mut alloc_rel_id = |preferred: Option<&str>, allow_reuse: bool| -> String {
+            if allow_reuse {
+                if let Some(rid) = preferred {
+                    if is_valid_preserved_rel_id(rid)
+                        && claimed_sheet_rids.insert(rid.to_ascii_lowercase())
+                    {
+                        return rid.to_string();
+                    }
+                }
+            }
+            loop {
+                let cand = format!("rId{next_sheet_rid}");
+                next_sheet_rid = next_sheet_rid.saturating_add(1);
+                let lower = cand.to_ascii_lowercase();
+                if !claimed_sheet_rids.contains(&lower) && !reserved_sheet_rids.contains(&lower) {
+                    claimed_sheet_rids.insert(lower);
+                    return cand;
+                }
+            }
+        };
+
         let mut sheet_tables = Vec::with_capacity(sheet.tables.len());
         let mut renames_for_sheet: Vec<(String, String)> = Vec::new();
         for (source_idx, tbl) in sheet.tables.iter().enumerate() {
@@ -394,11 +515,56 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                 && eff_total_row == tbl.total_row
                 && cols == tbl.columns;
 
-            let part_num = next_part_num;
-            next_part_num = next_part_num.saturating_add(1);
+            let preferred_path = tbl
+                .raw_part
+                .as_ref()
+                .and_then(|rp| rp.part_path.as_deref())
+                .map(|p| p.trim_start_matches('/'));
+            let (part_path, kept_orig_path) = if !strip_uids {
+                if let Some(p) = preferred_path {
+                    if is_valid_preserved_table_path(p)
+                        && claimed_table_paths.insert(p.to_ascii_lowercase())
+                    {
+                        (p.to_string(), true)
+                    } else {
+                        (
+                            alloc_fresh_table_path(&mut claimed_table_paths, &reserved_table_paths),
+                            false,
+                        )
+                    }
+                } else {
+                    (
+                        alloc_fresh_table_path(&mut claimed_table_paths, &reserved_table_paths),
+                        false,
+                    )
+                }
+            } else {
+                (
+                    alloc_fresh_table_path(&mut claimed_table_paths, &reserved_table_paths),
+                    false,
+                )
+            };
+            let rel_id = alloc_rel_id(
+                tbl.raw_part.as_ref().and_then(|rp| rp.rel_id.as_deref()),
+                !strip_uids,
+            );
+            let rel_target = if kept_orig_path {
+                tbl.raw_part
+                    .as_ref()
+                    .and_then(|rp| rp.rel_target.clone())
+                    .filter(|t| !t.is_empty() && !t.contains('\\'))
+                    .unwrap_or_else(|| default_rel_target_for(&part_path))
+            } else {
+                default_rel_target_for(&part_path)
+            };
+            all_table_part_paths.push(part_path.clone());
+            all_table_rels_paths.insert(table_rels_path_for(&part_path).to_ascii_lowercase());
+
             sheet_tables.push(PreparedTable {
                 source_idx,
-                part_num,
+                part_path,
+                rel_id,
+                rel_target,
                 id,
                 name,
                 display_name,
@@ -455,10 +621,39 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         }
         let mut sheet_opaque = Vec::with_capacity(sheet.opaque_tables.len());
         for op in &sheet.opaque_tables {
-            let part_num = next_part_num;
-            next_part_num = next_part_num.saturating_add(1);
+            let preferred_path = op.part_path.as_deref().map(|p| p.trim_start_matches('/'));
+            let (part_path, kept_orig_path) = if let Some(p) = preferred_path {
+                if is_valid_preserved_table_path(p)
+                    && claimed_table_paths.insert(p.to_ascii_lowercase())
+                {
+                    (p.to_string(), true)
+                } else {
+                    (
+                        alloc_fresh_table_path(&mut claimed_table_paths, &reserved_table_paths),
+                        false,
+                    )
+                }
+            } else {
+                (
+                    alloc_fresh_table_path(&mut claimed_table_paths, &reserved_table_paths),
+                    false,
+                )
+            };
+            let rel_id = alloc_rel_id(op.rel_id.as_deref(), true);
+            let rel_target = if kept_orig_path {
+                op.rel_target
+                    .clone()
+                    .filter(|t| !t.is_empty() && !t.contains('\\'))
+                    .unwrap_or_else(|| default_rel_target_for(&part_path))
+            } else {
+                default_rel_target_for(&part_path)
+            };
+            all_table_part_paths.push(part_path.clone());
+            all_table_rels_paths.insert(table_rels_path_for(&part_path).to_ascii_lowercase());
             sheet_opaque.push(PreparedOpaqueTable {
-                part_num,
+                part_path,
+                rel_id,
+                rel_target,
                 part: op.clone(),
             });
         }
@@ -466,7 +661,6 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         prepared_opaque_by_sheet.push(sheet_opaque);
         sheet_table_renames.push(renames_for_sheet);
     }
-    let total_tables = next_part_num - 1;
 
     // 2. Borrowed, deduplicated Shared Strings Table (supports plain strings and shared Arc rich text).
     enum SstEntry<'a> {
@@ -1021,23 +1215,10 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         {
             return false;
         }
-        // Do not clobber generated `xl/tables/tableN.xml` or `xl/tables/_rels/tableN.xml.rels`.
+        // Do not clobber any emitted table part or table-rels part.
         let lower = p.to_ascii_lowercase();
-        if let Some(stem) = lower
-            .strip_prefix("xl/tables/table")
-            .and_then(|rest| rest.strip_suffix(".xml"))
-        {
-            if stem.chars().all(|c| c.is_ascii_digit()) {
-                return false;
-            }
-        }
-        if let Some(stem) = lower
-            .strip_prefix("xl/tables/_rels/table")
-            .and_then(|rest| rest.strip_suffix(".xml.rels"))
-        {
-            if stem.chars().all(|c| c.is_ascii_digit()) {
-                return false;
-            }
+        if claimed_table_paths.contains(&lower) || all_table_rels_paths.contains(&lower) {
+            return false;
         }
         true
     };
@@ -1369,9 +1550,17 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         if total_sheet_table_parts > 0 {
             w.charge_nodes(1)?;
             w.push_str(&format!("<tableParts count=\"{total_sheet_table_parts}\">"))?;
-            for ti in 0..total_sheet_table_parts {
+            for tbl in sheet_tables {
                 w.charge_nodes(1)?;
-                w.push_str(&format!("<tablePart r:id=\"rId{}\"/>", ti + 1))?;
+                w.push_str("<tablePart r:id=\"")?;
+                w.write_escaped_attr(&tbl.rel_id)?;
+                w.push_str("\"/>")?;
+            }
+            for op in sheet_opaque {
+                w.charge_nodes(1)?;
+                w.push_str("<tablePart r:id=\"")?;
+                w.write_escaped_attr(&op.rel_id)?;
+                w.push_str("\"/>")?;
             }
             w.push_str("</tableParts>")?;
         }
@@ -1388,26 +1577,24 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                 "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
                  <Relationships xmlns=\"{REL_NS}\">"
             ))?;
-            let mut rid_counter = 1usize;
             for tbl in sheet_tables {
-                rw.push_str(&format!(
-                    "<Relationship Id=\"rId{rid_counter}\" Type=\"{TABLE_REL_TYPE}\" Target=\"../tables/table{}.xml\"/>",
-                    tbl.part_num
-                ))?;
-                rid_counter += 1;
+                rw.push_str("<Relationship Id=\"")?;
+                rw.write_escaped_attr(&tbl.rel_id)?;
+                rw.push_str(&format!("\" Type=\"{TABLE_REL_TYPE}\" Target=\""))?;
+                rw.write_escaped_attr(&tbl.rel_target)?;
+                rw.push_str("\"/>")?;
             }
             for op in sheet_opaque {
-                rw.push_str(&format!(
-                    "<Relationship Id=\"rId{rid_counter}\" Type=\"{TABLE_REL_TYPE}\" Target=\"../tables/table{}.xml\"/>",
-                    op.part_num
-                ))?;
-                rid_counter += 1;
+                rw.push_str("<Relationship Id=\"")?;
+                rw.write_escaped_attr(&op.rel_id)?;
+                rw.push_str(&format!("\" Type=\"{TABLE_REL_TYPE}\" Target=\""))?;
+                rw.write_escaped_attr(&op.rel_target)?;
+                rw.push_str("\"/>")?;
             }
             rw.push_str("</Relationships>")?;
 
             for tbl in sheet_tables {
-                let tbl_path = format!("xl/tables/table{}.xml", tbl.part_num);
-                zip.start_file(tbl_path, opts)
+                zip.start_file(&tbl.part_path, opts)
                     .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
                 let mut tw = BudgetZipWriter::new(&mut zip, &mut total_uncompressed);
 
@@ -1595,8 +1782,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                 if !tbl.strip_uids {
                     if let Some(ref rp) = tbl.raw_part {
                         if let Some(ref rels_xml) = rp.rels_xml {
-                            let rels_path =
-                                format!("xl/tables/_rels/table{}.xml.rels", tbl.part_num);
+                            let rels_path = table_rels_path_for(&tbl.part_path);
                             zip.start_file(rels_path, opts)
                                 .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
                             BudgetZipWriter::new(&mut zip, &mut total_uncompressed)
@@ -1631,13 +1817,12 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
 
             // Emit unreadable / out-of-bounds / overlapping table parts verbatim so nothing is lost.
             for op in sheet_opaque {
-                let tbl_path = format!("xl/tables/table{}.xml", op.part_num);
-                zip.start_file(tbl_path, opts)
+                zip.start_file(&op.part_path, opts)
                     .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
                 BudgetZipWriter::new(&mut zip, &mut total_uncompressed)
                     .write_bytes(&op.part.raw_bytes)?;
                 if let Some(ref rels_xml) = op.part.rels_xml {
-                    let rels_path = format!("xl/tables/_rels/table{}.xml.rels", op.part_num);
+                    let rels_path = table_rels_path_for(&op.part_path);
                     zip.start_file(rels_path, opts)
                         .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
                     BudgetZipWriter::new(&mut zip, &mut total_uncompressed)
@@ -1842,7 +2027,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         w.charge_nodes(
             7usize
                 .saturating_add(wb.sheets.len())
-                .saturating_add(total_tables)
+                .saturating_add(all_table_part_paths.len())
                 .saturating_add(extra_content_types.len()),
         )?;
         w.push_str(&format!(
@@ -1860,10 +2045,10 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                 "<Override PartName=\"/xl/worksheets/sheet{sid}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
             ))?;
         }
-        for tid in 1..=total_tables {
-            w.push_str(&format!(
-                "<Override PartName=\"/xl/tables/table{tid}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml\"/>"
-            ))?;
+        for part_path in &all_table_part_paths {
+            w.push_str("<Override PartName=\"/")?;
+            w.write_escaped_attr(part_path)?;
+            w.push_str("\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml\"/>")?;
         }
         for (part_name, ct) in &extra_content_types {
             w.push_str("<Override PartName=\"")?;

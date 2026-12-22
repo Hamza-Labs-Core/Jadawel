@@ -1584,10 +1584,19 @@ fn parse_worksheet(
             total_bytes,
             limits,
         )?;
+        let part_basename = table_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&table_path)
+            .to_string();
         let Ok(table_xml) = std::str::from_utf8(&raw_bytes) else {
             warn!(part = %table_path, "non-UTF-8 table part; preserving as opaque");
             sheet.opaque_tables.push(OpaqueTablePart {
                 raw_bytes,
+                part_path: Some(table_path),
+                rel_id: Some(rid),
+                rel_target: Some(rel.target.clone()),
+                name_hint: Some(part_basename),
                 rels_xml,
                 related_parts,
                 related_content_types,
@@ -1598,6 +1607,9 @@ fn parse_worksheet(
         };
         let raw_part = TableRawPart {
             xml: table_xml.to_string(),
+            part_path: Some(table_path.clone()),
+            rel_id: Some(rid.clone()),
+            rel_target: Some(rel.target.clone()),
             rels_xml: rels_xml.clone(),
             related_parts: related_parts.clone(),
             related_content_types: related_content_types.clone(),
@@ -1612,8 +1624,19 @@ fn parse_worksheet(
                 });
                 if overlaps_existing {
                     warn!(part = %table_path, "preserving overlapping table definition as opaque");
+                    let hint = if !table.display_name.trim().is_empty() {
+                        table.display_name.clone()
+                    } else if !table.name.trim().is_empty() {
+                        table.name.clone()
+                    } else {
+                        part_basename
+                    };
                     sheet.opaque_tables.push(OpaqueTablePart {
                         raw_bytes,
+                        part_path: Some(table_path),
+                        rel_id: Some(rid),
+                        rel_target: Some(rel.target.clone()),
+                        name_hint: Some(hint),
                         rels_xml,
                         related_parts,
                         related_content_types,
@@ -1626,8 +1649,13 @@ fn parse_worksheet(
             }
             Ok(None) => {
                 warn!(part = %table_path, "preserving out-of-bounds or incomplete table part as opaque");
+                let hint = extract_table_name_hint(table_xml).unwrap_or(part_basename);
                 sheet.opaque_tables.push(OpaqueTablePart {
                     raw_bytes,
+                    part_path: Some(table_path),
+                    rel_id: Some(rid),
+                    rel_target: Some(rel.target.clone()),
+                    name_hint: Some(hint),
                     rels_xml,
                     related_parts,
                     related_content_types,
@@ -1639,8 +1667,13 @@ fn parse_worksheet(
             Err(e @ JadawelError::SecurityLimit(_)) => return Err(e),
             Err(e) => {
                 warn!(part = %table_path, err = %e, "preserving malformed table XML part as opaque");
+                let hint = extract_table_name_hint(table_xml).unwrap_or(part_basename);
                 sheet.opaque_tables.push(OpaqueTablePart {
                     raw_bytes,
+                    part_path: Some(table_path),
+                    rel_id: Some(rid),
+                    rel_target: Some(rel.target.clone()),
+                    name_hint: Some(hint),
                     rels_xml,
                     related_parts,
                     related_content_types,
@@ -2265,6 +2298,21 @@ fn load_table_raw_extras(
     Ok((Some(rels_xml), related_parts, related_content_types))
 }
 
+fn extract_table_name_hint(xml: &str) -> Option<String> {
+    for attr in ["displayName=\"", "name=\""] {
+        if let Some(pos) = xml.find(attr) {
+            let rest = &xml[pos + attr.len()..];
+            if let Some(end) = rest.find('"') {
+                let val = rest[..end].trim();
+                if !val.is_empty() && val.chars().count() <= 128 {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 fn parse_table_xml(
     part_path: &str,
     xml: &str,
@@ -2401,11 +2449,19 @@ fn parse_table_xml(
                 } else {
                     None
                 };
+                let af_ns: Vec<(String, String)> = child
+                    .namespaces()
+                    .filter_map(|ns| Some((ns.name()?.to_string(), ns.uri().to_string())))
+                    .collect();
                 autofilter = Some(TableAutoFilter {
                     range: af_range,
                     raw_inner_xml,
                     raw_element_xml,
-                    inherited_namespaces: inherited_namespaces.clone(),
+                    inherited_namespaces: if af_ns.is_empty() {
+                        inherited_namespaces.clone()
+                    } else {
+                        af_ns
+                    },
                 });
             }
             "sortState" => {
