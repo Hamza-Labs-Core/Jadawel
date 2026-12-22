@@ -44,6 +44,14 @@ pub struct SecurityLimits {
     pub max_col_index: u32,
     /// Maximum number of shared strings in `sharedStrings.xml`.
     pub max_shared_strings: usize,
+    /// Maximum number of tables per worksheet (`xl/tables/*.xml` / ODS database ranges).
+    pub max_tables_per_sheet: usize,
+    /// Maximum number of columns in a single worksheet table.
+    pub max_table_columns: usize,
+    /// Maximum number of custom `<tableStyle>` definitions in `xl/styles.xml`.
+    pub max_custom_table_styles: usize,
+    /// Maximum number of `<dxf>` differential style records in `xl/styles.xml`.
+    pub max_dxf_records: usize,
 }
 
 impl Default for SecurityLimits {
@@ -65,6 +73,10 @@ impl Default for SecurityLimits {
             max_row_index: 1_048_575,
             max_col_index: 16_383,
             max_shared_strings: 1_000_000,
+            max_tables_per_sheet: 512,
+            max_table_columns: 4_096,
+            max_custom_table_styles: 512,
+            max_dxf_records: 10_000,
         }
     }
 }

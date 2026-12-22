@@ -1243,6 +1243,24 @@ impl GridLayout {
 
         // 2. Collect cell fills/borders first, then text (so overflowing text paints
         //    cleanly on top of empty neighboring cells' gridlines!).
+        let visible_tables: Vec<(&crate::table::Table, Option<crate::table::TableStyleDef>)> =
+            sheet
+                .tables
+                .iter()
+                .filter(|t| {
+                    t.range.start_row <= r_end
+                        && t.range.end_row >= r_start
+                        && t.range.start_col <= c_end
+                        && t.range.end_col >= c_start
+                })
+                .map(|t| {
+                    let def = t
+                        .style_id
+                        .as_deref()
+                        .and_then(|id| wb.resolve_table_style(id));
+                    (t, def)
+                })
+                .collect();
         let mut emitted_merges: HashSet<(u32, u32)> = HashSet::new();
         let mut text_cmds: Vec<DisplayCommand> = Vec::new();
         let mut overlay_cmds: Vec<DisplayCommand> = Vec::new();
@@ -1291,8 +1309,30 @@ impl GridLayout {
                     (r, c, Rect::new(x, cell_y, col_w, row_h))
                 };
 
-                if let Some(cell) = sheet.get_cell(anchor_r, anchor_c) {
-                    let style = wb.style(cell.style_id);
+                let cell_opt = sheet.get_cell(anchor_r, anchor_c);
+                let table_hit = if visible_tables.is_empty() {
+                    None
+                } else {
+                    visible_tables
+                        .iter()
+                        .find(|(t, _)| t.range.contains(anchor_r, anchor_c))
+                };
+
+                if cell_opt.is_some() || table_hit.is_some() {
+                    let resolved_style;
+                    let style = if let Some((tbl, def)) = table_hit {
+                        resolved_style = crate::table::effective_cell_style_for_table(
+                            wb,
+                            sheet,
+                            tbl,
+                            def.as_ref(),
+                            anchor_r,
+                            anchor_c,
+                        );
+                        &resolved_style
+                    } else {
+                        wb.style(cell_opt.unwrap().style_id)
+                    };
 
                     if let Some(bg) = style.fill.background {
                         cmds.push(DisplayCommand::FillRect { rect, color: bg });
@@ -1329,66 +1369,68 @@ impl GridLayout {
                         rect.bottom(),
                     );
 
-                    let formatted = wb.format_cell_styled(&cell.value, cell.style_id);
-                    if !formatted.text.is_empty() {
-                        // Cap text length to Excel's 32,767 char limit before display list emission.
-                        let text = truncate_chars(formatted.text, MAX_CELL_TEXT_CHARS);
-                        let text_is_rtl =
-                            resolve_base_rtl(&cell.value, &text, style.alignment.reading_order);
-                        let h_align = resolve_h_align(
-                            style.alignment.horizontal,
-                            &cell.value,
-                            self.right_to_left,
-                            style.alignment.reading_order,
-                            text_is_rtl,
-                        );
-                        let text_color = formatted.color.or(style.font.color);
-                        let runs = match &cell.value {
-                            CellValue::RichText(r_arc) => Some(r_arc.clone()),
-                            _ => None,
-                        };
+                    if let Some(cell) = cell_opt {
+                        let formatted = wb.format_cell_styled(&cell.value, cell.style_id);
+                        if !formatted.text.is_empty() {
+                            // Cap text length to Excel's 32,767 char limit before display list emission.
+                            let text = truncate_chars(formatted.text, MAX_CELL_TEXT_CHARS);
+                            let text_is_rtl =
+                                resolve_base_rtl(&cell.value, &text, style.alignment.reading_order);
+                            let h_align = resolve_h_align(
+                                style.alignment.horizontal,
+                                &cell.value,
+                                self.right_to_left,
+                                style.alignment.reading_order,
+                                text_is_rtl,
+                            );
+                            let text_color = formatted.color.or(style.font.color);
+                            let runs = match &cell.value {
+                                CellValue::RichText(r_arc) => Some(r_arc.clone()),
+                                _ => None,
+                            };
 
-                        // Compute overflow clip rect into empty neighboring cells when
-                        // unwrapped, unrotated, and non-merged.
-                        let clip_rect = if !style.alignment.wrap_text
-                            && style.alignment.text_rotation == 0
-                            && merge.is_none()
-                        {
-                            self.compute_overflow_clip_rect(
-                                sheet,
-                                anchor_r,
-                                anchor_c,
+                            // Compute overflow clip rect into empty neighboring cells when
+                            // unwrapped, unrotated, and non-merged.
+                            let clip_rect = if !style.alignment.wrap_text
+                                && style.alignment.text_rotation == 0
+                                && merge.is_none()
+                            {
+                                self.compute_overflow_clip_rect(
+                                    sheet,
+                                    anchor_r,
+                                    anchor_c,
+                                    rect,
+                                    h_align,
+                                    pane_col_min,
+                                    pane_col_max,
+                                    zoom,
+                                )
+                            } else {
+                                rect
+                            };
+
+                            text_cmds.push(DisplayCommand::DrawText {
                                 rect,
+                                clip_rect,
+                                text,
+                                runs,
+                                style: TextStyleSpec {
+                                    font_family: style.font.family.to_string(),
+                                    font_size_pt: style.font.size_pt * zoom,
+                                    bold: style.font.bold,
+                                    italic: style.font.italic,
+                                    rtl: text_is_rtl,
+                                },
+                                color: text_color,
                                 h_align,
-                                pane_col_min,
-                                pane_col_max,
-                                zoom,
-                            )
-                        } else {
-                            rect
-                        };
-
-                        text_cmds.push(DisplayCommand::DrawText {
-                            rect,
-                            clip_rect,
-                            text,
-                            runs,
-                            style: TextStyleSpec {
-                                font_family: style.font.family.to_string(),
-                                font_size_pt: style.font.size_pt * zoom,
-                                bold: style.font.bold,
-                                italic: style.font.italic,
-                                rtl: text_is_rtl,
-                            },
-                            color: text_color,
-                            h_align,
-                            v_align: style.alignment.vertical,
-                            wrap: style.alignment.wrap_text,
-                            underline: style.font.underline || cell.hyperlink.is_some(),
-                            strikethrough: style.font.strikethrough,
-                            rotation_deg: style.alignment.text_rotation,
-                            is_hyperlink: cell.hyperlink.is_some(),
-                        });
+                                v_align: style.alignment.vertical,
+                                wrap: style.alignment.wrap_text,
+                                underline: style.font.underline || cell.hyperlink.is_some(),
+                                strikethrough: style.font.strikethrough,
+                                rotation_deg: style.alignment.text_rotation,
+                                is_hyperlink: cell.hyperlink.is_some(),
+                            });
+                        }
                     }
                 }
 

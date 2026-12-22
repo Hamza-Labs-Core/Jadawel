@@ -1,0 +1,1641 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Worksheet tables (`xl/tables/*.xml`), custom and built-in Excel table styles,
+//! WCAG contrast helpers, and effective cell style resolution.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use crate::error::{JadawelError, Result};
+use crate::model::{
+    default_theme_colors, parse_cell_ref, BorderEdge, BorderLineStyle, CellStyle, Color,
+    MergedRange, Sheet, Workbook,
+};
+
+/// Maximum length of an Excel table name (in characters).
+pub const MAX_TABLE_NAME_CHARS: usize = 255;
+
+/// Maximum raw inner XML bytes retained for a table's `<autoFilter>` element.
+pub const MAX_TABLE_AUTOFILTER_XML_BYTES: usize = 64 * 1024;
+
+/// Maximum `<tableStyleElement>` entries parsed for a single custom `<tableStyle>`.
+pub const MAX_TABLE_STYLE_ELEMENTS: usize = 64;
+
+/// Differential border specification for table styles, including inside grid borders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TableBorders {
+    pub left: Option<BorderEdge>,
+    pub right: Option<BorderEdge>,
+    pub top: Option<BorderEdge>,
+    pub bottom: Option<BorderEdge>,
+    pub inside_h: Option<BorderEdge>,
+    pub inside_v: Option<BorderEdge>,
+}
+
+impl TableBorders {
+    pub fn is_empty(&self) -> bool {
+        self.left.is_none()
+            && self.right.is_none()
+            && self.top.is_none()
+            && self.bottom.is_none()
+            && self.inside_h.is_none()
+            && self.inside_v.is_none()
+    }
+}
+
+/// Differential formatting record (`<dxf>` in `xl/styles.xml`) with explicit
+/// presence tracking so unspecified attributes never override lower layers.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DxfStyle {
+    pub font_family: Option<Arc<str>>,
+    pub font_size_pt: Option<f32>,
+    pub bold: Option<bool>,
+    pub italic: Option<bool>,
+    pub underline: Option<bool>,
+    pub strikethrough: Option<bool>,
+    pub text_color: Option<Color>,
+    pub fill_color: Option<Color>,
+    pub borders: TableBorders,
+    pub num_fmt_id: Option<u32>,
+    pub num_fmt_code: Option<Arc<str>>,
+}
+
+impl DxfStyle {
+    pub fn is_empty(&self) -> bool {
+        self.font_family.is_none()
+            && self.font_size_pt.is_none()
+            && self.bold.is_none()
+            && self.italic.is_none()
+            && self.underline.is_none()
+            && self.strikethrough.is_none()
+            && self.text_color.is_none()
+            && self.fill_color.is_none()
+            && self.borders.is_empty()
+            && self.num_fmt_id.is_none()
+            && self.num_fmt_code.is_none()
+    }
+}
+
+/// OOXML `ST_TableStyleType` region selector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TableStyleElementType {
+    WholeTable,
+    HeaderRow,
+    TotalRow,
+    FirstColumn,
+    LastColumn,
+    FirstRowStripe,
+    SecondRowStripe,
+    FirstColumnStripe,
+    SecondColumnStripe,
+    FirstHeaderCell,
+    LastHeaderCell,
+    FirstTotalCell,
+    LastTotalCell,
+}
+
+impl TableStyleElementType {
+    pub fn from_ooxml(s: &str) -> Option<Self> {
+        match s {
+            "wholeTable" => Some(Self::WholeTable),
+            "headerRow" => Some(Self::HeaderRow),
+            "totalRow" => Some(Self::TotalRow),
+            "firstColumn" => Some(Self::FirstColumn),
+            "lastColumn" => Some(Self::LastColumn),
+            "firstRowStripe" => Some(Self::FirstRowStripe),
+            "secondRowStripe" => Some(Self::SecondRowStripe),
+            "firstColumnStripe" => Some(Self::FirstColumnStripe),
+            "secondColumnStripe" => Some(Self::SecondColumnStripe),
+            "firstHeaderCell" => Some(Self::FirstHeaderCell),
+            "lastHeaderCell" => Some(Self::LastHeaderCell),
+            "firstTotalCell" => Some(Self::FirstTotalCell),
+            "lastTotalCell" => Some(Self::LastTotalCell),
+            _ => None,
+        }
+    }
+
+    pub fn as_ooxml(self) -> &'static str {
+        match self {
+            Self::WholeTable => "wholeTable",
+            Self::HeaderRow => "headerRow",
+            Self::TotalRow => "totalRow",
+            Self::FirstColumn => "firstColumn",
+            Self::LastColumn => "lastColumn",
+            Self::FirstRowStripe => "firstRowStripe",
+            Self::SecondRowStripe => "secondRowStripe",
+            Self::FirstColumnStripe => "firstColumnStripe",
+            Self::SecondColumnStripe => "secondColumnStripe",
+            Self::FirstHeaderCell => "firstHeaderCell",
+            Self::LastHeaderCell => "lastHeaderCell",
+            Self::FirstTotalCell => "firstTotalCell",
+            Self::LastTotalCell => "lastTotalCell",
+        }
+    }
+}
+
+/// A single region rule inside a [`TableStyleDef`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableStyleElement {
+    pub element_type: TableStyleElementType,
+    /// Stripe thickness for row/column stripe elements (default `1`).
+    pub size: u32,
+    /// Differential formatting applied to matching cells.
+    pub style: DxfStyle,
+    /// Optional `<dxfs>` index from `xl/styles.xml`.
+    pub dxf_id: Option<usize>,
+}
+
+/// Custom or resolved table style definition (`<tableStyle>` in `xl/styles.xml`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableStyleDef {
+    pub name: String,
+    pub pivot: bool,
+    pub table: bool,
+    pub elements: Vec<TableStyleElement>,
+}
+
+impl TableStyleDef {
+    pub fn element(&self, kind: TableStyleElementType) -> Option<&TableStyleElement> {
+        self.elements.iter().find(|el| el.element_type == kind)
+    }
+}
+
+/// Preserved `<autoFilter>` attached to a worksheet [`Table`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableAutoFilter {
+    pub range: MergedRange,
+    /// Preserved inner XML children (e.g. `<filterColumn>...</filterColumn>`),
+    /// kept verbatim across round-trips when present.
+    pub raw_inner_xml: Option<String>,
+}
+
+/// A single column in a worksheet [`Table`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableColumn {
+    pub id: u32,
+    pub name: String,
+    pub totals_row_label: Option<String>,
+    pub totals_row_function: Option<String>,
+    pub calculated_column_formula: Option<String>,
+    pub totals_row_formula: Option<String>,
+    pub header_row_dxf_id: Option<usize>,
+    pub data_dxf_id: Option<usize>,
+    pub totals_row_dxf_id: Option<usize>,
+}
+
+impl TableColumn {
+    pub fn new(id: u32, name: impl Into<String>) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            totals_row_label: None,
+            totals_row_function: None,
+            calculated_column_formula: None,
+            totals_row_formula: None,
+            header_row_dxf_id: None,
+            data_dxf_id: None,
+            totals_row_dxf_id: None,
+        }
+    }
+}
+
+/// A structured spreadsheet table (`xl/tables/table*.xml` or ODS `<table:database-range>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Table {
+    /// Workbook-unique positive table id (`>= 1`).
+    pub id: u32,
+    /// Internal table name (unique case-insensitively across the workbook).
+    pub name: String,
+    /// Display name used in structured references (unique case-insensitively across the workbook).
+    pub display_name: String,
+    /// Inclusive 0-based rectangular cell range covering header, data, and total rows.
+    pub range: MergedRange,
+    /// Whether the top row of `range` is a header row (`headerRowCount >= 1`).
+    pub header_row: bool,
+    /// Whether the bottom row of `range` is a total row (`totalsRowCount >= 1`).
+    pub total_row: bool,
+    /// OOXML `totalsRowShown` flag (defaults to `true` when omitted in XML).
+    pub totals_row_shown: bool,
+    /// Alternating row stripes (`showRowStripes`).
+    pub banded_rows: bool,
+    /// Alternating column stripes (`showColumnStripes`).
+    pub banded_columns: bool,
+    /// Emphasize first logical column (`showFirstColumn`; rightmost on RTL sheets).
+    pub first_column: bool,
+    /// Emphasize last logical column (`showLastColumn`; leftmost on RTL sheets).
+    pub last_column: bool,
+    /// Style identifier (e.g. `"TableStyleMedium2"` or a custom `TableStyleDef::name`).
+    pub style_id: Option<String>,
+    /// Column definitions; length matches `range.end_col - range.start_col + 1`.
+    pub columns: Vec<TableColumn>,
+    /// Preserved `<autoFilter>` element, if present.
+    pub autofilter: Option<TableAutoFilter>,
+    pub header_row_dxf_id: Option<usize>,
+    pub data_dxf_id: Option<usize>,
+    pub totals_row_dxf_id: Option<usize>,
+    pub table_border_dxf_id: Option<usize>,
+    pub header_row_border_dxf_id: Option<usize>,
+    pub totals_row_border_dxf_id: Option<usize>,
+}
+
+impl Table {
+    /// Number of columns spanned by the table range.
+    pub fn col_count(&self) -> u32 {
+        self.range
+            .end_col
+            .saturating_sub(self.range.start_col)
+            .saturating_add(1)
+    }
+
+    /// Inclusive `(start_row, end_row)` of data rows, or `None` if the table has no data rows.
+    pub fn data_row_bounds(&self) -> Option<(u32, u32)> {
+        let start = if self.header_row {
+            self.range.start_row.checked_add(1)?
+        } else {
+            self.range.start_row
+        };
+        let end = if self.total_row {
+            self.range.end_row.checked_sub(1)?
+        } else {
+            self.range.end_row
+        };
+        (start <= end).then_some((start, end))
+    }
+
+    pub fn is_header_row(&self, row: u32) -> bool {
+        self.header_row && row == self.range.start_row
+    }
+
+    pub fn is_total_row(&self, row: u32) -> bool {
+        self.total_row && row == self.range.end_row && !self.is_header_row(row)
+    }
+
+    pub fn is_data_row(&self, row: u32) -> bool {
+        self.range.start_row <= row
+            && row <= self.range.end_row
+            && !self.is_header_row(row)
+            && !self.is_total_row(row)
+    }
+
+    pub fn column_index_for_col(&self, col: u32) -> Option<usize> {
+        if col >= self.range.start_col && col <= self.range.end_col {
+            Some((col - self.range.start_col) as usize)
+        } else {
+            None
+        }
+    }
+
+    /// Allocates the next positive column id not already used in this table.
+    pub fn next_column_id(&self) -> u32 {
+        self.columns
+            .iter()
+            .map(|c| c.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+            .max(1)
+    }
+
+    /// Returns a unique non-empty column name within this table (case-insensitive),
+    /// optionally ignoring `skip_idx` when renaming an existing column.
+    pub fn unique_column_name(&self, preferred: Option<&str>, skip_idx: Option<usize>) -> String {
+        let used: HashSet<String> = self
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| skip_idx != Some(i))
+            .map(|(_, c)| c.name.to_lowercase())
+            .collect();
+        unique_column_name_against(preferred, &used)
+    }
+}
+
+/// Allocates a unique non-empty column name given a set of already-used lowercase names.
+pub fn unique_column_name_against(preferred: Option<&str>, used_lower: &HashSet<String>) -> String {
+    let base = preferred.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(raw) = base {
+        if !used_lower.contains(&raw.to_lowercase()) {
+            return raw.to_string();
+        }
+        let mut suffix = 2u32;
+        loop {
+            let candidate = format!("{raw}{suffix}");
+            if !used_lower.contains(&candidate.to_lowercase()) {
+                return candidate;
+            }
+            suffix = suffix.saturating_add(1);
+        }
+    }
+    let mut n = 1u32;
+    loop {
+        let candidate = format!("Column{n}");
+        if !used_lower.contains(&candidate.to_lowercase()) {
+            return candidate;
+        }
+        n = n.saturating_add(1);
+    }
+}
+
+/// Options used when creating a new worksheet table via [`crate::EditSession::create_table`].
+#[derive(Debug, Clone)]
+pub struct TableCreateOptions {
+    pub name: Option<String>,
+    pub header_row: bool,
+    pub total_row: bool,
+    pub banded_rows: bool,
+    pub banded_columns: bool,
+    pub first_column: bool,
+    pub last_column: bool,
+    pub style_id: Option<String>,
+}
+
+impl Default for TableCreateOptions {
+    fn default() -> Self {
+        Self {
+            name: None,
+            header_row: true,
+            total_row: false,
+            banded_rows: true,
+            banded_columns: false,
+            first_column: false,
+            last_column: false,
+            style_id: Some("TableStyleMedium2".to_string()),
+        }
+    }
+}
+
+/// Partial update for table flags and style via [`crate::EditSession::update_table_options`].
+#[derive(Debug, Clone, Default)]
+pub struct TableOptionsPatch {
+    pub header_row: Option<bool>,
+    pub total_row: Option<bool>,
+    pub banded_rows: Option<bool>,
+    pub banded_columns: Option<bool>,
+    pub first_column: Option<bool>,
+    pub last_column: Option<bool>,
+    pub style_id: Option<Option<String>>,
+}
+
+/// Validates an Excel table `name` / `displayName` according to ECMA-376 §18.5.1.2.
+pub fn validate_table_name(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let count = trimmed.chars().count();
+    if count == 0 || count > MAX_TABLE_NAME_CHARS {
+        return Err(JadawelError::MalformedContent(
+            "Table name must be 1 to 255 characters.".to_string(),
+        ));
+    }
+    let mut chars = trimmed.chars();
+    let first = chars.next().unwrap();
+    if !(first.is_alphabetic() || first == '_' || first == '\\') {
+        return Err(JadawelError::MalformedContent(
+            "Table name must start with a letter, underscore, or backslash.".to_string(),
+        ));
+    }
+    if chars.any(|c| !(c.is_alphanumeric() || matches!(c, '_' | '.' | '\\')) || c.is_control()) {
+        return Err(JadawelError::MalformedContent(
+            "Table name contains invalid characters or spaces.".to_string(),
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "c" || lower == "r" {
+        return Err(JadawelError::MalformedContent(
+            "Table name cannot be 'C' or 'R'.".to_string(),
+        ));
+    }
+    if parse_cell_ref(trimmed).is_some() || looks_like_r1c1(trimmed) {
+        return Err(JadawelError::MalformedContent(
+            "Table name cannot match a cell reference.".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn looks_like_r1c1(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 2 {
+        return false;
+    }
+    let mut i = 0;
+    let mut has_r = false;
+    let mut has_c = false;
+    if matches!(b[i], b'r' | b'R') {
+        has_r = true;
+        i += 1;
+        let start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start && i == b.len() {
+            return true;
+        }
+    }
+    if i < b.len() && matches!(b[i], b'c' | b'C') {
+        has_c = true;
+        i += 1;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    (has_r || has_c) && i == b.len()
+}
+
+/// Computes the WCAG 2.1 contrast ratio between two opaque colors (`1.0..=21.0`).
+pub fn wcag_contrast_ratio(a: Color, b: Color) -> f64 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn relative_luminance(c: Color) -> f64 {
+    fn channel(v: u8) -> f64 {
+        let s = f64::from(v) / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b)
+}
+
+/// Picks the higher-contrast text ink (`lt1` or `dk1`, falling back to pure white/black if
+/// custom theme `lt1`/`dk1` fail 4.5:1) against background `bg`.
+fn contrasting_ink(bg: Color, lt1: Color, dk1: Color) -> Color {
+    let c_lt = wcag_contrast_ratio(bg, lt1);
+    let c_dk = wcag_contrast_ratio(bg, dk1);
+    let (best, best_ratio) = if c_lt >= c_dk {
+        (lt1, c_lt)
+    } else {
+        (dk1, c_dk)
+    };
+    if best_ratio >= 4.5 {
+        return best;
+    }
+    let white = Color::rgb(255, 255, 255);
+    let black = Color::rgb(0, 0, 0);
+    if wcag_contrast_ratio(bg, white) >= wcag_contrast_ratio(bg, black) {
+        white
+    } else {
+        black
+    }
+}
+
+/// Resolves an Excel built-in table style name (`TableStyleLight1`..`21`,
+/// `TableStyleMedium1`..`28`, `TableStyleDark1`..`11`) against `theme_colors`.
+pub fn resolve_builtin_excel_table_style(
+    style_name: &str,
+    theme_colors: &[Color],
+) -> Option<TableStyleDef> {
+    let trimmed = style_name.trim();
+    let (family, num_str) = if let Some(rest) = strip_prefix_ascii_ci(trimmed, "TableStyleLight") {
+        ("Light", rest)
+    } else if let Some(rest) = strip_prefix_ascii_ci(trimmed, "TableStyleMedium") {
+        ("Medium", rest)
+    } else {
+        let rest = strip_prefix_ascii_ci(trimmed, "TableStyleDark")?;
+        ("Dark", rest)
+    };
+    let idx: u32 = num_str.parse().ok()?;
+    let defaults = default_theme_colors();
+    let theme = |i: usize| -> Color { theme_colors.get(i).copied().unwrap_or(defaults[i]) };
+    let lt1 = theme(0);
+    let dk1 = theme(1);
+    let accent_slot = |slot: u32| -> Color {
+        match slot {
+            0 => dk1,
+            1 => theme(4), // accent1
+            2 => theme(5), // accent2
+            3 => theme(6), // accent3
+            4 => theme(7), // accent4
+            5 => theme(8), // accent5
+            6 => theme(9), // accent6
+            _ => theme(4),
+        }
+    };
+
+    let mut elements: Vec<TableStyleElement> = Vec::new();
+    let edge = |style: BorderLineStyle, color: Color| {
+        Some(BorderEdge {
+            style,
+            color: Some(color),
+        })
+    };
+    let mut push_el = |kind: TableStyleElementType, style: DxfStyle| {
+        elements.push(TableStyleElement {
+            element_type: kind,
+            size: 1,
+            style,
+            dxf_id: None,
+        });
+    };
+
+    match family {
+        "Light" if (1..=21).contains(&idx) => {
+            let band = (idx - 1) / 7; // 0: 1..7, 1: 8..14, 2: 15..21
+            let slot = (idx - 1) % 7;
+            let base = accent_slot(slot);
+            let stripe_bg = if slot == 0 {
+                lt1.with_tint(-0.10)
+            } else {
+                base.with_tint(0.80)
+            };
+            let border_soft = if slot == 0 {
+                lt1.with_tint(-0.25)
+            } else {
+                base.with_tint(0.40)
+            };
+            let header_ink_on_paper = contrasting_ink(lt1, lt1, dk1);
+            let stripe_ink = contrasting_ink(stripe_bg, lt1, dk1);
+
+            match band {
+                0 => {
+                    // Light 1..7: minimal horizontal accents, unshaded header, light row stripes.
+                    push_el(
+                        TableStyleElementType::WholeTable,
+                        DxfStyle {
+                            text_color: Some(header_ink_on_paper),
+                            borders: TableBorders {
+                                top: edge(BorderLineStyle::Thin, base),
+                                bottom: edge(BorderLineStyle::Thin, base),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    );
+                    push_el(
+                        TableStyleElementType::HeaderRow,
+                        DxfStyle {
+                            bold: Some(true),
+                            text_color: Some(header_ink_on_paper),
+                            borders: TableBorders {
+                                top: edge(BorderLineStyle::Thin, base),
+                                bottom: edge(BorderLineStyle::Thin, base),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    );
+                    push_el(
+                        TableStyleElementType::FirstRowStripe,
+                        DxfStyle {
+                            fill_color: Some(stripe_bg),
+                            text_color: Some(stripe_ink),
+                            ..Default::default()
+                        },
+                    );
+                    push_el(
+                        TableStyleElementType::FirstColumnStripe,
+                        DxfStyle {
+                            fill_color: Some(stripe_bg),
+                            text_color: Some(stripe_ink),
+                            ..Default::default()
+                        },
+                    );
+                }
+                1 => {
+                    // Light 8..14: solid colored header, tinted row stripes with subtle horizontal rules.
+                    let header_bg = base;
+                    let header_ink = contrasting_ink(header_bg, lt1, dk1);
+                    push_el(
+                        TableStyleElementType::WholeTable,
+                        DxfStyle {
+                            text_color: Some(header_ink_on_paper),
+                            borders: TableBorders {
+                                top: edge(BorderLineStyle::Thin, base),
+                                bottom: edge(BorderLineStyle::Thin, base),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    );
+                    push_el(
+                        TableStyleElementType::HeaderRow,
+                        DxfStyle {
+                            bold: Some(true),
+                            fill_color: Some(header_bg),
+                            text_color: Some(header_ink),
+                            borders: TableBorders {
+                                top: edge(BorderLineStyle::Thin, base),
+                                bottom: edge(BorderLineStyle::Thin, base),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    );
+                    push_el(
+                        TableStyleElementType::FirstRowStripe,
+                        DxfStyle {
+                            fill_color: Some(stripe_bg),
+                            text_color: Some(stripe_ink),
+                            borders: TableBorders {
+                                top: edge(BorderLineStyle::Thin, border_soft),
+                                bottom: edge(BorderLineStyle::Thin, border_soft),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    );
+                    push_el(
+                        TableStyleElementType::FirstColumnStripe,
+                        DxfStyle {
+                            fill_color: Some(stripe_bg),
+                            text_color: Some(stripe_ink),
+                            ..Default::default()
+                        },
+                    );
+                }
+                _ => {
+                    // Light 15..21: full grid borders, clean header with medium divider.
+                    push_el(
+                        TableStyleElementType::WholeTable,
+                        DxfStyle {
+                            text_color: Some(header_ink_on_paper),
+                            borders: TableBorders {
+                                left: edge(BorderLineStyle::Thin, border_soft),
+                                right: edge(BorderLineStyle::Thin, border_soft),
+                                top: edge(BorderLineStyle::Thin, border_soft),
+                                bottom: edge(BorderLineStyle::Thin, border_soft),
+                                inside_h: edge(BorderLineStyle::Thin, border_soft),
+                                inside_v: edge(BorderLineStyle::Thin, border_soft),
+                            },
+                            ..Default::default()
+                        },
+                    );
+                    push_el(
+                        TableStyleElementType::HeaderRow,
+                        DxfStyle {
+                            bold: Some(true),
+                            fill_color: Some(lt1),
+                            text_color: Some(header_ink_on_paper),
+                            borders: TableBorders {
+                                left: edge(BorderLineStyle::Thin, base),
+                                right: edge(BorderLineStyle::Thin, base),
+                                top: edge(BorderLineStyle::Thin, base),
+                                bottom: edge(BorderLineStyle::Medium, base),
+                                inside_v: edge(BorderLineStyle::Thin, border_soft),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    );
+                    push_el(
+                        TableStyleElementType::FirstRowStripe,
+                        DxfStyle {
+                            fill_color: Some(stripe_bg),
+                            text_color: Some(stripe_ink),
+                            ..Default::default()
+                        },
+                    );
+                    push_el(
+                        TableStyleElementType::FirstColumnStripe,
+                        DxfStyle {
+                            fill_color: Some(stripe_bg),
+                            text_color: Some(stripe_ink),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            push_el(
+                TableStyleElementType::FirstColumn,
+                DxfStyle {
+                    bold: Some(true),
+                    ..Default::default()
+                },
+            );
+            push_el(
+                TableStyleElementType::LastColumn,
+                DxfStyle {
+                    bold: Some(true),
+                    ..Default::default()
+                },
+            );
+            push_el(
+                TableStyleElementType::TotalRow,
+                DxfStyle {
+                    bold: Some(true),
+                    text_color: Some(header_ink_on_paper),
+                    borders: TableBorders {
+                        top: edge(BorderLineStyle::Thin, base),
+                        bottom: edge(BorderLineStyle::Double, base),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+        }
+        "Medium" if (1..=28).contains(&idx) => {
+            let band = (idx - 1) / 7; // 0: 1..7, 1: 8..14, 2: 15..21, 3: 22..28
+            let slot = (idx - 1) % 7;
+            let base = accent_slot(slot);
+            let light_tint = if slot == 0 {
+                lt1.with_tint(-0.12)
+            } else {
+                base.with_tint(0.80)
+            };
+            let mid_tint = if slot == 0 {
+                lt1.with_tint(-0.24)
+            } else {
+                base.with_tint(0.60)
+            };
+            let border_soft = if slot == 0 {
+                lt1.with_tint(-0.30)
+            } else {
+                base.with_tint(0.40)
+            };
+            let paper_ink = contrasting_ink(lt1, lt1, dk1);
+            let light_ink = contrasting_ink(light_tint, lt1, dk1);
+            let mid_ink = contrasting_ink(mid_tint, lt1, dk1);
+
+            match band {
+                0 => {
+                    // Medium 1..7 (Medium2 is Excel's default table style).
+                    let header_ink = contrasting_ink(base, lt1, dk1);
+                    push_el(
+                        TableStyleElementType::WholeTable,
+                        DxfStyle {
+                            text_color: Some(paper_ink),
+                            borders: TableBorders {
+                                top: edge(BorderLineStyle::Thin, border_soft),
+                                bottom: edge(BorderLineStyle::Thin, border_soft),
+                                inside_h: edge(BorderLineStyle::Thin, border_soft),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    );
+                    push_el(
+                        TableStyleElementType::HeaderRow,
+                        DxfStyle {
+                            bold: Some(true),
+                            fill_color: Some(base),
+                            text_color: Some(header_ink),
+                            borders: TableBorders {
+                                top: edge(BorderLineStyle::Thin, base),
+                                bottom: edge(BorderLineStyle::Thin, base),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    );
+                    push_el(
+                        TableStyleElementType::FirstRowStripe,
+                        DxfStyle {
+                            fill_color: Some(light_tint),
+                            text_color: Some(light_ink),
+                            ..Default::default()
+                        },
+                    );
+                    push_el(
+                        TableStyleElementType::FirstColumnStripe,
+                        DxfStyle {
+                            fill_color: Some(light_tint),
+                            text_color: Some(light_ink),
+                            ..Default::default()
+                        },
+                    );
+                    push_el(
+                        TableStyleElementType::FirstColumn,
+                        DxfStyle {
+                            bold: Some(true),
+                            ..Default::default()
+                        },
+                    );
+                    push_el(
+                        TableStyleElementType::LastColumn,
+                        DxfStyle {
+                            bold: Some(true),
+                            ..Default::default()
+                        },
+                    );
+                    push_el(
+                        TableStyleElementType::TotalRow,
+                        DxfStyle {
+                            bold: Some(true),
+                            text_color: Some(paper_ink),
+                            borders: TableBorders {
+                                top: edge(BorderLineStyle::Thin, base),
+                                bottom: edge(BorderLineStyle::Double, base),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    );
+                }
+                1 => {
+                    // Medium 8..14: vivid two-tone stripes, strong header and emphasized columns.
+                    let header_bg = if slot == 0 { dk1 } else { base };
+                    let header_ink = contrasting_ink(header_bg, lt1, dk1);
+                    push_el(
+                        TableStyleElementType::WholeTable,
+                        DxfStyle {
+                            text_color: Some(paper_ink),
+                            borders: TableBorders {
+                                left: edge(BorderLineStyle::Thin, border_soft),
+                                right: edge(BorderLineStyle::Thin, border_soft),
+                                top: edge(BorderLineStyle::Thin, border_soft),
+                                bottom: edge(BorderLineStyle::Thin, border_soft),
+                                inside_h: edge(BorderLineStyle::Thin, border_soft),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    );
+                    push_el(
+                        TableStyleElementType::HeaderRow,
+                        DxfStyle {
+                            bold: Some(true),
+                            fill_color: Some(header_bg),
+                            text_color: Some(header_ink),
+                            ..Default::default()
+                        },
+                    );
+                    push_el(
+                        TableStyleElementType::FirstRowStripe,
+                        DxfStyle {
+                            fill_color: Some(mid_tint),
+                            text_color: Some(mid_ink),
+                            ..Default::default()
+                        },
+                    );
+                    push_el(
+                        TableStyleElementType::SecondRowStripe,
+                        DxfStyle {
+                            fill_color: Some(light_tint),
+                            text_color: Some(light_ink),
+                            ..Default::default()
+                        },
+                    );
+                    push_el(
+                        TableStyleElementType::FirstColumnStripe,
+                        DxfStyle {
+                            fill_color: Some(mid_tint),
+                            text_color: Some(mid_ink),
+                            ..Default::default()
+                        },
+                    );
+                    push_el(
+                        TableStyleElementType::FirstColumn,
+                        DxfStyle {
+                            bold: Some(true),
+                            fill_color: Some(mid_tint),
+                            text_color: Some(mid_ink),
+                            ..Default::default()
+                        },
+                    );
+                    push_el(
+                        TableStyleElementType::LastColumn,
+                        DxfStyle {
+                            bold: Some(true),
+                            fill_color: Some(mid_tint),
+                            text_color: Some(mid_ink),
+                            ..Default::default()
+                        },
+                    );
+                    push_el(
+                        TableStyleElementType::TotalRow,
+                        DxfStyle {
+                            bold: Some(true),
+                            fill_color: Some(light_tint),
+                            text_color: Some(light_ink),
+                            borders: TableBorders {
+                                top: edge(BorderLineStyle::Thin, header_bg),
+                                bottom: edge(BorderLineStyle::Double, header_bg),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    );
+                }
+                2 => {
+                    // Medium 15..21: full grid + solid header + tinted total row.
+                    let header_ink = contrasting_ink(base, lt1, dk1);
+                    push_el(
+                        TableStyleElementType::WholeTable,
+                        DxfStyle {
+                            text_color: Some(paper_ink),
+                            borders: TableBorders {
+                                left: edge(BorderLineStyle::Thin, base),
+                                right: edge(BorderLineStyle::Thin, base),
+                                top: edge(BorderLineStyle::Thin, base),
+                                bottom: edge(BorderLineStyle::Thin, base),
+                                inside_h: edge(BorderLineStyle::Thin, border_soft),
+                                inside_v: edge(BorderLineStyle::Thin, border_soft),
+                            },
+                            ..Default::default()
+                        },
+                    );
+                    push_el(
+                        TableStyleElementType::HeaderRow,
+                        DxfStyle {
+                            bold: Some(true),
+                            fill_color: Some(base),
+                            text_color: Some(header_ink),
+                            ..Default::default()
+                        },
+                    );
+                    push_el(
+                        TableStyleElementType::FirstRowStripe,
+                        DxfStyle {
+                            fill_color: Some(light_tint),
+                            text_color: Some(light_ink),
+                            ..Default::default()
+                        },
+                    );
+                    push_el(
+                        TableStyleElementType::FirstColumnStripe,
+                        DxfStyle {
+                            fill_color: Some(light_tint),
+                            text_color: Some(light_ink),
+                            ..Default::default()
+                        },
+                    );
+                    push_el(
+                        TableStyleElementType::FirstColumn,
+                        DxfStyle {
+                            bold: Some(true),
+                            fill_color: Some(light_tint),
+                            text_color: Some(light_ink),
+                            ..Default::default()
+                        },
+                    );
+                    push_el(
+                        TableStyleElementType::LastColumn,
+                        DxfStyle {
+                            bold: Some(true),
+                            fill_color: Some(light_tint),
+                            text_color: Some(light_ink),
+                            ..Default::default()
+                        },
+                    );
+                    push_el(
+                        TableStyleElementType::TotalRow,
+                        DxfStyle {
+                            bold: Some(true),
+                            fill_color: Some(light_tint),
+                            text_color: Some(light_ink),
+                            borders: TableBorders {
+                                top: edge(BorderLineStyle::Thin, base),
+                                bottom: edge(BorderLineStyle::Double, base),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    );
+                }
+                _ => {
+                    // Medium 22..28: softly tinted header, subtle horizontal dividers.
+                    push_el(
+                        TableStyleElementType::WholeTable,
+                        DxfStyle {
+                            text_color: Some(paper_ink),
+                            borders: TableBorders {
+                                left: edge(BorderLineStyle::Thin, border_soft),
+                                right: edge(BorderLineStyle::Thin, border_soft),
+                                top: edge(BorderLineStyle::Thin, border_soft),
+                                bottom: edge(BorderLineStyle::Thin, border_soft),
+                                inside_h: edge(BorderLineStyle::Thin, border_soft),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    );
+                    push_el(
+                        TableStyleElementType::HeaderRow,
+                        DxfStyle {
+                            bold: Some(true),
+                            fill_color: Some(mid_tint),
+                            text_color: Some(mid_ink),
+                            borders: TableBorders {
+                                bottom: edge(BorderLineStyle::Medium, base),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    );
+                    push_el(
+                        TableStyleElementType::FirstRowStripe,
+                        DxfStyle {
+                            fill_color: Some(light_tint),
+                            text_color: Some(light_ink),
+                            ..Default::default()
+                        },
+                    );
+                    push_el(
+                        TableStyleElementType::FirstColumnStripe,
+                        DxfStyle {
+                            fill_color: Some(light_tint),
+                            text_color: Some(light_ink),
+                            ..Default::default()
+                        },
+                    );
+                    push_el(
+                        TableStyleElementType::FirstColumn,
+                        DxfStyle {
+                            bold: Some(true),
+                            ..Default::default()
+                        },
+                    );
+                    push_el(
+                        TableStyleElementType::LastColumn,
+                        DxfStyle {
+                            bold: Some(true),
+                            ..Default::default()
+                        },
+                    );
+                    push_el(
+                        TableStyleElementType::TotalRow,
+                        DxfStyle {
+                            bold: Some(true),
+                            fill_color: Some(light_tint),
+                            text_color: Some(light_ink),
+                            borders: TableBorders {
+                                top: edge(BorderLineStyle::Thin, base),
+                                bottom: edge(BorderLineStyle::Double, base),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+        }
+        "Dark" if (1..=11).contains(&idx) => {
+            let (primary, secondary) = match idx {
+                1 => (dk1, dk1),
+                2..=7 => {
+                    let c = accent_slot(idx - 1);
+                    (c.with_tint(-0.45), c)
+                }
+                8 => (dk1, theme(4)),
+                9 => (theme(4).with_tint(-0.35), theme(5)),
+                10 => (theme(6).with_tint(-0.35), theme(7)),
+                11 => (theme(8).with_tint(-0.35), theme(9)),
+                _ => unreachable!(),
+            };
+            let body_bg = if idx == 1 {
+                lt1.with_tint(-0.15)
+            } else {
+                secondary.with_tint(0.80)
+            };
+            let stripe_bg = if idx == 1 {
+                lt1.with_tint(-0.28)
+            } else {
+                secondary.with_tint(0.60)
+            };
+            let col_bg = if idx == 1 {
+                lt1.with_tint(-0.28)
+            } else {
+                secondary.with_tint(0.40)
+            };
+            let total_bg = if idx == 1 {
+                dk1.with_tint(0.20)
+            } else {
+                primary.with_tint(0.15)
+            };
+
+            let header_ink = contrasting_ink(primary, lt1, dk1);
+            let body_ink = contrasting_ink(body_bg, lt1, dk1);
+            let stripe_ink = contrasting_ink(stripe_bg, lt1, dk1);
+            let col_ink = contrasting_ink(col_bg, lt1, dk1);
+            let total_ink = contrasting_ink(total_bg, lt1, dk1);
+
+            push_el(
+                TableStyleElementType::WholeTable,
+                DxfStyle {
+                    fill_color: Some(body_bg),
+                    text_color: Some(body_ink),
+                    borders: TableBorders {
+                        left: edge(BorderLineStyle::Thin, primary),
+                        right: edge(BorderLineStyle::Thin, primary),
+                        top: edge(BorderLineStyle::Thin, primary),
+                        bottom: edge(BorderLineStyle::Thin, primary),
+                        inside_h: edge(BorderLineStyle::Thin, lt1),
+                        inside_v: edge(BorderLineStyle::Thin, lt1),
+                    },
+                    ..Default::default()
+                },
+            );
+            push_el(
+                TableStyleElementType::HeaderRow,
+                DxfStyle {
+                    bold: Some(true),
+                    fill_color: Some(primary),
+                    text_color: Some(header_ink),
+                    borders: TableBorders {
+                        bottom: edge(BorderLineStyle::Medium, lt1),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+            push_el(
+                TableStyleElementType::FirstRowStripe,
+                DxfStyle {
+                    fill_color: Some(stripe_bg),
+                    text_color: Some(stripe_ink),
+                    ..Default::default()
+                },
+            );
+            push_el(
+                TableStyleElementType::FirstColumnStripe,
+                DxfStyle {
+                    fill_color: Some(stripe_bg),
+                    text_color: Some(stripe_ink),
+                    ..Default::default()
+                },
+            );
+            push_el(
+                TableStyleElementType::FirstColumn,
+                DxfStyle {
+                    bold: Some(true),
+                    fill_color: Some(col_bg),
+                    text_color: Some(col_ink),
+                    ..Default::default()
+                },
+            );
+            push_el(
+                TableStyleElementType::LastColumn,
+                DxfStyle {
+                    bold: Some(true),
+                    fill_color: Some(col_bg),
+                    text_color: Some(col_ink),
+                    ..Default::default()
+                },
+            );
+            push_el(
+                TableStyleElementType::TotalRow,
+                DxfStyle {
+                    bold: Some(true),
+                    fill_color: Some(total_bg),
+                    text_color: Some(total_ink),
+                    borders: TableBorders {
+                        top: edge(BorderLineStyle::Double, lt1),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+        }
+        _ => return None,
+    }
+
+    Some(TableStyleDef {
+        name: format!("TableStyle{family}{idx}"),
+        pivot: false,
+        table: true,
+        elements,
+    })
+}
+
+fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+/// Computes the final resolved [`CellStyle`] for `(row, col)` on `sheet`:
+/// table styles are layered in OOXML precedence order, and direct cell
+/// formatting always wins over table style.
+pub fn effective_cell_style(wb: &Workbook, sheet: &Sheet, row: u32, col: u32) -> CellStyle {
+    let cell_style_id = sheet.get_cell(row, col).map_or(0, |c| c.style_id);
+    let direct = wb.style(cell_style_id);
+    let Some(table) = sheet.table_at(row, col) else {
+        return direct.clone();
+    };
+    let style_def = table
+        .style_id
+        .as_deref()
+        .and_then(|id| wb.resolve_table_style(id));
+    effective_cell_style_for_table(wb, sheet, table, style_def.as_ref(), row, col)
+}
+
+/// Like [`effective_cell_style`], but reuses an already-located [`Table`] and
+/// pre-resolved [`TableStyleDef`] to avoid repeated lookups/allocations across
+/// a visible grid frame.
+pub fn effective_cell_style_for_table(
+    wb: &Workbook,
+    sheet: &Sheet,
+    table: &Table,
+    style_def: Option<&TableStyleDef>,
+    row: u32,
+    col: u32,
+) -> CellStyle {
+    let cell_style_id = sheet.get_cell(row, col).map_or(0, |c| c.style_id);
+    let direct = wb.style(cell_style_id);
+    let base = wb.style(0);
+    let mut resolved = base.clone();
+
+    let is_header = table.is_header_row(row);
+    let is_total = table.is_total_row(row);
+    let is_data = !is_header && !is_total;
+    let is_first_col = col == table.range.start_col;
+    let is_last_col = col == table.range.end_col;
+    let data_bounds = table.data_row_bounds();
+
+    if let Some(style_def) = style_def {
+        // 1. WholeTable
+        if let Some(el) = style_def.element(TableStyleElementType::WholeTable) {
+            apply_dxf_for_region(&mut resolved, &el.style, row, col, table.range);
+        }
+
+        // 2. Column stripes (apply to data rows when banded_columns is enabled)
+        if table.banded_columns && is_data {
+            if let Some((dr0, dr1)) = data_bounds {
+                let s1 = style_def
+                    .element(TableStyleElementType::FirstColumnStripe)
+                    .map_or(1, |e| e.size.max(1));
+                let s2 = style_def
+                    .element(TableStyleElementType::SecondColumnStripe)
+                    .map_or(1, |e| e.size.max(1));
+                let period = s1.saturating_add(s2);
+                let rel_c = col.saturating_sub(table.range.start_col);
+                let pos = rel_c % period;
+                let (kind, band_start_c, band_len) = if pos < s1 {
+                    (TableStyleElementType::FirstColumnStripe, col - pos, s1)
+                } else {
+                    (
+                        TableStyleElementType::SecondColumnStripe,
+                        col - (pos - s1),
+                        s2,
+                    )
+                };
+                if let Some(el) = style_def.element(kind) {
+                    let region = MergedRange {
+                        start_row: dr0,
+                        end_row: dr1,
+                        start_col: band_start_c.max(table.range.start_col),
+                        end_col: band_start_c
+                            .saturating_add(band_len.saturating_sub(1))
+                            .min(table.range.end_col),
+                    };
+                    apply_dxf_for_region(&mut resolved, &el.style, row, col, region);
+                }
+            }
+        }
+
+        // 3. Row stripes (apply to data rows when banded_rows is enabled)
+        if table.banded_rows && is_data {
+            if let Some((dr0, _)) = data_bounds {
+                let s1 = style_def
+                    .element(TableStyleElementType::FirstRowStripe)
+                    .map_or(1, |e| e.size.max(1));
+                let s2 = style_def
+                    .element(TableStyleElementType::SecondRowStripe)
+                    .map_or(1, |e| e.size.max(1));
+                let period = s1.saturating_add(s2);
+                let rel_r = row.saturating_sub(dr0);
+                let pos = rel_r % period;
+                let (kind, band_start_r, band_len) = if pos < s1 {
+                    (TableStyleElementType::FirstRowStripe, row - pos, s1)
+                } else {
+                    (TableStyleElementType::SecondRowStripe, row - (pos - s1), s2)
+                };
+                if let Some(el) = style_def.element(kind) {
+                    let region = MergedRange {
+                        start_row: band_start_r.max(dr0),
+                        end_row: band_start_r
+                            .saturating_add(band_len.saturating_sub(1))
+                            .min(data_bounds.map_or(table.range.end_row, |(_, e)| e)),
+                        start_col: table.range.start_col,
+                        end_col: table.range.end_col,
+                    };
+                    apply_dxf_for_region(&mut resolved, &el.style, row, col, region);
+                }
+            }
+        }
+
+        // 4. LastColumn (logical trailing column; visually leftmost in RTL)
+        if table.last_column && is_last_col && is_data {
+            if let (Some((dr0, dr1)), Some(el)) = (
+                data_bounds,
+                style_def.element(TableStyleElementType::LastColumn),
+            ) {
+                let region = MergedRange {
+                    start_row: dr0,
+                    end_row: dr1,
+                    start_col: col,
+                    end_col: col,
+                };
+                apply_dxf_for_region(&mut resolved, &el.style, row, col, region);
+            }
+        }
+
+        // 5. FirstColumn (logical leading column; visually rightmost in RTL)
+        if table.first_column && is_first_col && is_data {
+            if let (Some((dr0, dr1)), Some(el)) = (
+                data_bounds,
+                style_def.element(TableStyleElementType::FirstColumn),
+            ) {
+                let region = MergedRange {
+                    start_row: dr0,
+                    end_row: dr1,
+                    start_col: col,
+                    end_col: col,
+                };
+                apply_dxf_for_region(&mut resolved, &el.style, row, col, region);
+            }
+        }
+
+        // 6. HeaderRow
+        if is_header {
+            if let Some(el) = style_def.element(TableStyleElementType::HeaderRow) {
+                let region = MergedRange {
+                    start_row: row,
+                    end_row: row,
+                    start_col: table.range.start_col,
+                    end_col: table.range.end_col,
+                };
+                apply_dxf_for_region(&mut resolved, &el.style, row, col, region);
+            }
+        }
+
+        // 7. TotalRow
+        if is_total {
+            if let Some(el) = style_def.element(TableStyleElementType::TotalRow) {
+                let region = MergedRange {
+                    start_row: row,
+                    end_row: row,
+                    start_col: table.range.start_col,
+                    end_col: table.range.end_col,
+                };
+                apply_dxf_for_region(&mut resolved, &el.style, row, col, region);
+            }
+        }
+
+        // 8-11. Corner cells
+        let cell_region = MergedRange {
+            start_row: row,
+            end_row: row,
+            start_col: col,
+            end_col: col,
+        };
+        if is_header && is_first_col {
+            if let Some(el) = style_def.element(TableStyleElementType::FirstHeaderCell) {
+                apply_dxf_for_region(&mut resolved, &el.style, row, col, cell_region);
+            }
+        }
+        if is_header && is_last_col {
+            if let Some(el) = style_def.element(TableStyleElementType::LastHeaderCell) {
+                apply_dxf_for_region(&mut resolved, &el.style, row, col, cell_region);
+            }
+        }
+        if is_total && is_first_col {
+            if let Some(el) = style_def.element(TableStyleElementType::FirstTotalCell) {
+                apply_dxf_for_region(&mut resolved, &el.style, row, col, cell_region);
+            }
+        }
+        if is_total && is_last_col {
+            if let Some(el) = style_def.element(TableStyleElementType::LastTotalCell) {
+                apply_dxf_for_region(&mut resolved, &el.style, row, col, cell_region);
+            }
+        }
+    }
+
+    // 12. Table-level and column-level differential overrides from xl/tables/*.xml.
+    if let Some(dxf) = table
+        .table_border_dxf_id
+        .and_then(|id| wb.dxf_styles.get(id))
+    {
+        apply_dxf_for_region(&mut resolved, dxf, row, col, table.range);
+    }
+    let col_meta = table
+        .column_index_for_col(col)
+        .and_then(|i| table.columns.get(i));
+    if is_header {
+        let h_region = MergedRange {
+            start_row: row,
+            end_row: row,
+            start_col: table.range.start_col,
+            end_col: table.range.end_col,
+        };
+        if let Some(dxf) = table
+            .header_row_border_dxf_id
+            .and_then(|id| wb.dxf_styles.get(id))
+        {
+            apply_dxf_for_region(&mut resolved, dxf, row, col, h_region);
+        }
+        if let Some(dxf) = table.header_row_dxf_id.and_then(|id| wb.dxf_styles.get(id)) {
+            apply_dxf_for_region(&mut resolved, dxf, row, col, h_region);
+        }
+        if let Some(dxf) = col_meta
+            .and_then(|c| c.header_row_dxf_id)
+            .and_then(|id| wb.dxf_styles.get(id))
+        {
+            apply_dxf_for_region(
+                &mut resolved,
+                dxf,
+                row,
+                col,
+                MergedRange::clamped(row, col, row, col),
+            );
+        }
+    } else if is_total {
+        let t_region = MergedRange {
+            start_row: row,
+            end_row: row,
+            start_col: table.range.start_col,
+            end_col: table.range.end_col,
+        };
+        if let Some(dxf) = table
+            .totals_row_border_dxf_id
+            .and_then(|id| wb.dxf_styles.get(id))
+        {
+            apply_dxf_for_region(&mut resolved, dxf, row, col, t_region);
+        }
+        if let Some(dxf) = table.totals_row_dxf_id.and_then(|id| wb.dxf_styles.get(id)) {
+            apply_dxf_for_region(&mut resolved, dxf, row, col, t_region);
+        }
+        if let Some(dxf) = col_meta
+            .and_then(|c| c.totals_row_dxf_id)
+            .and_then(|id| wb.dxf_styles.get(id))
+        {
+            apply_dxf_for_region(
+                &mut resolved,
+                dxf,
+                row,
+                col,
+                MergedRange::clamped(row, col, row, col),
+            );
+        }
+    } else if let Some((dr0, dr1)) = data_bounds {
+        let d_region = MergedRange {
+            start_row: dr0,
+            end_row: dr1,
+            start_col: table.range.start_col,
+            end_col: table.range.end_col,
+        };
+        if let Some(dxf) = table.data_dxf_id.and_then(|id| wb.dxf_styles.get(id)) {
+            apply_dxf_for_region(&mut resolved, dxf, row, col, d_region);
+        }
+        if let Some(dxf) = col_meta
+            .and_then(|c| c.data_dxf_id)
+            .and_then(|id| wb.dxf_styles.get(id))
+        {
+            let col_region = MergedRange {
+                start_row: dr0,
+                end_row: dr1,
+                start_col: col,
+                end_col: col,
+            };
+            apply_dxf_for_region(&mut resolved, dxf, row, col, col_region);
+        }
+    }
+
+    // 13. Direct cell formatting always wins over table style.
+    if cell_style_id != 0 {
+        overlay_direct_cell_style(&mut resolved, direct, base);
+    }
+
+    resolved
+}
+
+fn apply_dxf_for_region(
+    out: &mut CellStyle,
+    dxf: &DxfStyle,
+    row: u32,
+    col: u32,
+    region: MergedRange,
+) {
+    if let Some(ref fam) = dxf.font_family {
+        out.font.family = Arc::clone(fam);
+    }
+    if let Some(sz) = dxf.font_size_pt {
+        if sz.is_finite() {
+            out.font.size_pt = sz.clamp(4.0, 144.0);
+        }
+    }
+    if let Some(b) = dxf.bold {
+        out.font.bold = b;
+    }
+    if let Some(i) = dxf.italic {
+        out.font.italic = i;
+    }
+    if let Some(u) = dxf.underline {
+        out.font.underline = u;
+    }
+    if let Some(s) = dxf.strikethrough {
+        out.font.strikethrough = s;
+    }
+    if let Some(c) = dxf.text_color {
+        out.font.color = Some(c);
+    }
+    if let Some(bg) = dxf.fill_color {
+        out.fill.background = Some(bg);
+    }
+
+    // Apply region edge & interior borders (logical left/right; RTL mirroring happens in layout).
+    if row == region.start_row {
+        if let Some(top) = dxf.borders.top {
+            out.borders.top = top;
+        }
+    } else if let Some(ih) = dxf.borders.inside_h {
+        out.borders.top = ih;
+    }
+    if row == region.end_row {
+        if let Some(bottom) = dxf.borders.bottom {
+            out.borders.bottom = bottom;
+        }
+    } else if let Some(ih) = dxf.borders.inside_h {
+        out.borders.bottom = ih;
+    }
+    if col == region.start_col {
+        if let Some(left) = dxf.borders.left {
+            out.borders.left = left;
+        }
+    } else if let Some(iv) = dxf.borders.inside_v {
+        out.borders.left = iv;
+    }
+    if col == region.end_col {
+        if let Some(right) = dxf.borders.right {
+            out.borders.right = right;
+        }
+    } else if let Some(iv) = dxf.borders.inside_v {
+        out.borders.right = iv;
+    }
+
+    if let Some(id) = dxf.num_fmt_id {
+        out.num_fmt_id = id;
+    }
+    if let Some(ref code) = dxf.num_fmt_code {
+        out.num_fmt_code = Some(Arc::clone(code));
+    }
+}
+
+fn overlay_direct_cell_style(out: &mut CellStyle, direct: &CellStyle, base: &CellStyle) {
+    if direct.font.family != base.font.family {
+        out.font.family = Arc::clone(&direct.font.family);
+    }
+    if (direct.font.size_pt - base.font.size_pt).abs() > 1e-4 {
+        out.font.size_pt = direct.font.size_pt;
+    }
+    if direct.font.bold != base.font.bold {
+        out.font.bold = direct.font.bold;
+    }
+    if direct.font.italic != base.font.italic {
+        out.font.italic = direct.font.italic;
+    }
+    if direct.font.underline != base.font.underline {
+        out.font.underline = direct.font.underline;
+    }
+    if direct.font.strikethrough != base.font.strikethrough {
+        out.font.strikethrough = direct.font.strikethrough;
+    }
+    if direct.font.color.is_some() && direct.font.color != base.font.color {
+        out.font.color = direct.font.color;
+    }
+    if direct.fill.background.is_some() && direct.fill.background != base.fill.background {
+        out.fill.background = direct.fill.background;
+    }
+    if direct.borders.left.style != BorderLineStyle::None
+        && direct.borders.left != base.borders.left
+    {
+        out.borders.left = direct.borders.left;
+    }
+    if direct.borders.right.style != BorderLineStyle::None
+        && direct.borders.right != base.borders.right
+    {
+        out.borders.right = direct.borders.right;
+    }
+    if direct.borders.top.style != BorderLineStyle::None && direct.borders.top != base.borders.top {
+        out.borders.top = direct.borders.top;
+    }
+    if direct.borders.bottom.style != BorderLineStyle::None
+        && direct.borders.bottom != base.borders.bottom
+    {
+        out.borders.bottom = direct.borders.bottom;
+    }
+    if direct.alignment != base.alignment {
+        out.alignment = direct.alignment;
+    }
+    if direct.num_fmt_id != base.num_fmt_id || direct.num_fmt_code != base.num_fmt_code {
+        out.num_fmt_id = direct.num_fmt_id;
+        out.num_fmt_code = direct.num_fmt_code.clone();
+    }
+    out.quote_prefix = direct.quote_prefix;
+}
+
+/// Returns `true` if any sheet in `wb` defines at least one [`Table`].
+pub fn workbook_has_tables(wb: &Workbook) -> bool {
+    wb.sheets.iter().any(|s| !s.tables.is_empty())
+}
+
+/// Loss warning text when exporting a workbook with tables to ODS.
+///
+/// OpenDocument Spreadsheet (`content.xml`) only carries `<table:database-range>`
+/// metadata and direct cell styles; it has no native equivalent for Excel table
+/// style definitions (`xl/tables/*.xml`, `<tableStyles>`) or structured references.
+/// Returns an empty string when the workbook contains no tables.
+pub fn ods_table_loss_warning(wb: &Workbook, arabic: bool) -> String {
+    if !workbook_has_tables(wb) {
+        return String::new();
+    }
+    if arabic {
+        "سيؤدي التصدير بصيغة \u{2066}ODS\u{2069} إلى فقدان أنماط الجداول ومراجعها المنظّمة (لا يدعم \u{2066}ODS\u{2069} سوى نطاقات قواعد البيانات وأنماط الخلايا المباشرة).".to_string()
+    } else {
+        "Exporting as ODS will lose table styles and structured table metadata (ODS only supports database ranges and direct cell styles).".to_string()
+    }
+}

@@ -50,6 +50,8 @@ pub enum Expr {
     },
     Name(String),
     ExternalInert(String),
+    /// Structured table reference (e.g. `Table1[Amount]`, `[@Price]`, `[[#Data],[Col]]`).
+    StructuredRef(String),
     Unary {
         op: UnaryOp,
         expr: Box<Expr>,

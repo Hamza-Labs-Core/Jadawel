@@ -20,9 +20,23 @@ use crate::model::{
 };
 use crate::parser::parse_bytes;
 use crate::security::SecurityLimits;
+use crate::table::{
+    unique_column_name_against, validate_table_name, Table, TableAutoFilter, TableColumn,
+    TableCreateOptions, TableOptionsPatch,
+};
 
 /// Shown when merged cells make a fill impossible. Same wording as Excel.
 pub const MERGE_SIZE_MESSAGE: &str = "To do this, all the merged cells need to be the same size.";
+/// Shown when a table range would overlap an existing table.
+pub const TABLE_OVERLAP_MESSAGE: &str = "Table range cannot overlap an existing table.";
+/// Shown when a table range would contain merged cells.
+pub const TABLE_MERGE_MESSAGE: &str = "Tables cannot contain merged cells.";
+/// Shown when attempting to merge cells inside a table.
+pub const MERGE_IN_TABLE_MESSAGE: &str = "Cannot merge cells inside a table.";
+/// Maximum tables permitted per sheet during editing.
+pub const MAX_TABLES_PER_SHEET: usize = 512;
+/// Maximum columns permitted in a single table during editing.
+pub const MAX_TABLE_COLUMNS: usize = 4_096;
 
 /// Maximum undo/redo snapshots retained per session.
 pub const MAX_UNDO_STEPS: usize = 128;
@@ -616,7 +630,12 @@ impl EditSession {
             ));
         }
         let already_exists = self.wb.sheets[sheet_idx].get_cell(row, col).is_some();
-        if !raw.is_empty() && !already_exists && self.total_cells() >= MAX_EDIT_WORKBOOK_CELLS {
+        let header_table_idx = self.wb.sheets[sheet_idx]
+            .tables
+            .iter()
+            .position(|t| t.is_header_row(row) && t.column_index_for_col(col).is_some());
+        let will_materialize = !raw.is_empty() || header_table_idx.is_some();
+        if will_materialize && !already_exists && self.total_cells() >= MAX_EDIT_WORKBOOK_CELLS {
             return Err(JadawelError::SecurityLimit(
                 "workbook cell budget exceeded".to_string(),
             ));
@@ -625,7 +644,7 @@ impl EditSession {
             .get_cell(row, col)
             .map(|c| c.style_id)
             .unwrap_or(0);
-        let want_quote_prefix = raw.starts_with('\'');
+        let want_quote_prefix = header_table_idx.is_none() && raw.starts_with('\'');
         let clear_qp_style_is_default =
             if !want_quote_prefix && self.wb.style(existing_style).quote_prefix {
                 let mut stripped = self.wb.style(existing_style).clone();
@@ -634,8 +653,11 @@ impl EditSession {
             } else {
                 existing_style == 0
             };
-        let removes_cell = raw.is_empty() && already_exists && clear_qp_style_is_default;
-        let adds_cell = !raw.is_empty() && !already_exists;
+        let removes_cell = header_table_idx.is_none()
+            && raw.is_empty()
+            && already_exists
+            && clear_qp_style_is_default;
+        let adds_cell = will_materialize && !already_exists;
 
         self.run_recalc_transaction_with_rollback(
             ArrayBudgetProjection::SetCell {
@@ -652,6 +674,7 @@ impl EditSession {
                         (row, col),
                         wb.sheets[sheet_idx].get_cell(row, col).cloned(),
                     )],
+                    prev_tables: wb.sheets[sheet_idx].tables.clone(),
                     prev_max_row: wb.sheets[sheet_idx].max_row,
                     prev_max_col: wb.sheets[sheet_idx].max_col,
                 });
@@ -662,7 +685,30 @@ impl EditSession {
                 } else {
                     existing_style
                 };
-                if raw.is_empty() {
+                if let Some(t_idx) = header_table_idx {
+                    // Editing a table header cell renames the table column and keeps the
+                    // header cell as a matching unique non-empty text value (Excel invariant).
+                    let raw_text = raw.strip_prefix('\'').unwrap_or(raw);
+                    let col_idx = wb.sheets[sheet_idx].tables[t_idx]
+                        .column_index_for_col(col)
+                        .expect("header_table_idx checked column bounds");
+                    let preferred = (!raw_text.trim().is_empty()).then_some(raw_text);
+                    let unique_name = wb.sheets[sheet_idx].tables[t_idx]
+                        .unique_column_name(preferred, Some(col_idx));
+                    if let Some(tc) = wb.sheets[sheet_idx].tables[t_idx].columns.get_mut(col_idx) {
+                        tc.name = unique_name.clone();
+                    }
+                    wb.sheets[sheet_idx].set_cell(
+                        row,
+                        col,
+                        Cell {
+                            value: CellValue::text(unique_name),
+                            formula: None,
+                            style_id: target_style,
+                            ..Cell::default()
+                        },
+                    );
+                } else if raw.is_empty() {
                     if target_style == 0 {
                         wb.sheets[sheet_idx].cells.remove(&(row, col));
                         recompute_sheet_extents(&mut wb.sheets[sheet_idx]);
@@ -725,6 +771,11 @@ impl EditSession {
                             ..Cell::default()
                         },
                     );
+                }
+                // Typing directly under a table (without a total row) extends the table
+                // and its autofilter, unless the new row would overlap another table or a merge.
+                if header_table_idx.is_none() && !raw.is_empty() {
+                    maybe_extend_table_for_cell(&mut wb.sheets[sheet_idx], row, col);
                 }
                 backup
             },
@@ -813,6 +864,20 @@ impl EditSession {
             // The selection is one merged source with nothing after it to fill.
             return Ok(self.recalc.clone());
         };
+        if !sheet.tables.is_empty()
+            && merges
+                .source
+                .iter()
+                .any(|(m, _)| m.start_row != m.end_row || m.start_col != m.end_col)
+            && sheet
+                .tables
+                .iter()
+                .any(|t| ranges_intersect(t.range, merges.target))
+        {
+            return Err(JadawelError::MalformedContent(
+                MERGE_IN_TABLE_MESSAGE.to_string(),
+            ));
+        }
         let mut planned: Vec<((u32, u32), Option<Cell>)> = Vec::with_capacity(target_area as usize);
         let mut net_added: isize = 0;
 
@@ -906,6 +971,7 @@ impl EditSession {
                             .iter()
                             .map(|&((r, c), _)| ((r, c), sheet.get_cell(r, c).cloned()))
                             .collect(),
+                        prev_tables: sheet.tables.clone(),
                         prev_max_row: sheet.max_row,
                         prev_max_col: sheet.max_col,
                     };
@@ -918,6 +984,47 @@ impl EditSession {
                         None => {
                             sheet.cells.remove(&(r, c));
                         }
+                    }
+                }
+                if !sheet.tables.is_empty() {
+                    let mut header_updates: Vec<(u32, u32, String)> = Vec::new();
+                    for tbl in &mut sheet.tables {
+                        if !tbl.header_row {
+                            continue;
+                        }
+                        let hr = tbl.range.start_row;
+                        if hr < merges.target.start_row || hr > merges.target.end_row {
+                            continue;
+                        }
+                        let c0 = tbl.range.start_col.max(merges.target.start_col);
+                        let c1 = tbl.range.end_col.min(merges.target.end_col);
+                        for c in c0..=c1 {
+                            let col_idx = (c - tbl.range.start_col) as usize;
+                            let raw_txt = sheet
+                                .cells
+                                .get(&(hr, c))
+                                .map(|cell| cell.value.to_plain_string())
+                                .unwrap_or_default();
+                            let pref = (!raw_txt.trim().is_empty()).then_some(raw_txt.as_str());
+                            let unique = tbl.unique_column_name(pref, Some(col_idx));
+                            if let Some(tc) = tbl.columns.get_mut(col_idx) {
+                                tc.name = unique.clone();
+                            }
+                            header_updates.push((hr, c, unique));
+                        }
+                    }
+                    for (hr, hc, name) in header_updates {
+                        let sid = sheet.get_cell(hr, hc).map_or(0, |c| c.style_id);
+                        sheet.set_cell(
+                            hr,
+                            hc,
+                            Cell {
+                                value: CellValue::text(name),
+                                formula: None,
+                                style_id: sid,
+                                ..Cell::default()
+                            },
+                        );
                     }
                 }
                 recompute_sheet_extents(sheet);
@@ -971,10 +1078,27 @@ impl EditSession {
                         .iter()
                         .map(|&key| (key, sheet.cells.get(&key).cloned()))
                         .collect(),
+                    prev_tables: sheet.tables.clone(),
                     prev_max_row: sheet.max_row,
                     prev_max_col: sheet.max_col,
                 });
                 for key in keys {
+                    if let Some(t_idx) = sheet.tables.iter().position(|t| {
+                        t.is_header_row(key.0) && t.column_index_for_col(key.1).is_some()
+                    }) {
+                        let col_idx = sheet.tables[t_idx].column_index_for_col(key.1).unwrap();
+                        let unique_name =
+                            sheet.tables[t_idx].unique_column_name(None, Some(col_idx));
+                        if let Some(tc) = sheet.tables[t_idx].columns.get_mut(col_idx) {
+                            tc.name = unique_name.clone();
+                        }
+                        if let Some(cell) = sheet.cells.get_mut(&key) {
+                            cell.value = CellValue::text(unique_name);
+                            cell.formula = None;
+                            cell.array_range = None;
+                        }
+                        continue;
+                    }
                     if let Some(cell) = sheet.cells.get_mut(&key) {
                         if cell.style_id == 0 {
                             sheet.cells.remove(&key);
@@ -1138,6 +1262,26 @@ impl EditSession {
                             m.end_row += count;
                         }
                     }
+                    for tbl in &mut sheet.tables {
+                        if at_row <= tbl.range.start_row {
+                            tbl.range.start_row += count;
+                            tbl.range.end_row += count;
+                            if let Some(ref mut af) = tbl.autofilter {
+                                af.range.start_row += count;
+                                af.range.end_row += count;
+                            }
+                        } else if at_row <= tbl.range.end_row {
+                            tbl.range.end_row += count;
+                            if let Some(ref mut af) = tbl.autofilter {
+                                if tbl.total_row {
+                                    af.range.end_row =
+                                        tbl.range.end_row.saturating_sub(1).max(af.range.start_row);
+                                } else if at_row <= af.range.end_row {
+                                    af.range.end_row += count;
+                                }
+                            }
+                        }
+                    }
                 }
                 rewrite_all_sheet_formulas(wb, &target_sheet_name, at_row, count as i64, true);
             },
@@ -1202,6 +1346,44 @@ impl EditSession {
                         true
                     });
                     shrink_merges(&mut sheet.merged_cells, at_row, del_end, count, true);
+                    sheet.tables.retain_mut(|tbl| {
+                        let header_deleted = tbl.header_row
+                            && tbl.range.start_row >= at_row
+                            && tbl.range.start_row < del_end;
+                        let total_deleted = tbl.total_row
+                            && tbl.range.end_row >= at_row
+                            && tbl.range.end_row < del_end;
+                        let Some(new_range) =
+                            shift_merged_range_delete(tbl.range, at_row, del_end, count, true)
+                        else {
+                            return false;
+                        };
+                        tbl.range = new_range;
+                        if header_deleted {
+                            tbl.header_row = false;
+                            tbl.autofilter = None;
+                        }
+                        if total_deleted {
+                            tbl.total_row = false;
+                            tbl.totals_row_shown = false;
+                        }
+                        if tbl.header_row
+                            && tbl.total_row
+                            && tbl.range.start_row == tbl.range.end_row
+                        {
+                            tbl.total_row = false;
+                            tbl.totals_row_shown = false;
+                        }
+                        if let Some(af) = tbl.autofilter.take() {
+                            tbl.autofilter =
+                                shift_merged_range_delete(af.range, at_row, del_end, count, true)
+                                    .map(|range| TableAutoFilter {
+                                        range,
+                                        raw_inner_xml: af.raw_inner_xml,
+                                    });
+                        }
+                        true
+                    });
                 }
                 rewrite_all_sheet_formulas(wb, &target_sheet_name, at_row, -(count as i64), true);
             },
@@ -1225,6 +1407,24 @@ impl EditSession {
         if max_col_used.saturating_add(count) >= MAX_EXCEL_COLS {
             return Err(JadawelError::SecurityLimit(
                 "inserting columns would exceed Excel column limit".to_string(),
+            ));
+        }
+        let mut new_table_header_cells = 0usize;
+        for tbl in &self.wb.sheets[sheet_idx].tables {
+            if at_col > tbl.range.start_col && at_col <= tbl.range.end_col {
+                if tbl.columns.len().saturating_add(count as usize) > MAX_TABLE_COLUMNS {
+                    return Err(JadawelError::SecurityLimit(
+                        "inserting columns would exceed table column limit".to_string(),
+                    ));
+                }
+                if tbl.header_row {
+                    new_table_header_cells = new_table_header_cells.saturating_add(count as usize);
+                }
+            }
+        }
+        if self.total_cells().saturating_add(new_table_header_cells) > MAX_EDIT_WORKBOOK_CELLS {
+            return Err(JadawelError::SecurityLimit(
+                "workbook cell budget exceeded".to_string(),
             ));
         }
         self.run_recalc_transaction(
@@ -1266,6 +1466,45 @@ impl EditSession {
                         if m.end_col >= at_col {
                             m.end_col += count;
                         }
+                    }
+                    let mut new_headers: Vec<(u32, u32, String)> = Vec::new();
+                    for tbl in &mut sheet.tables {
+                        if at_col <= tbl.range.start_col {
+                            tbl.range.start_col += count;
+                            tbl.range.end_col += count;
+                            if let Some(ref mut af) = tbl.autofilter {
+                                af.range.start_col += count;
+                                af.range.end_col += count;
+                            }
+                        } else if at_col <= tbl.range.end_col {
+                            let insert_idx = (at_col - tbl.range.start_col) as usize;
+                            tbl.range.end_col += count;
+                            for k in 0..count {
+                                let cid = tbl.next_column_id();
+                                let cname = tbl.unique_column_name(None, None);
+                                let pos = (insert_idx + k as usize).min(tbl.columns.len());
+                                tbl.columns
+                                    .insert(pos, TableColumn::new(cid, cname.clone()));
+                                if tbl.header_row {
+                                    new_headers.push((tbl.range.start_row, at_col + k, cname));
+                                }
+                            }
+                            if let Some(ref mut af) = tbl.autofilter {
+                                if at_col <= af.range.end_col {
+                                    af.range.end_col += count;
+                                }
+                            }
+                        }
+                    }
+                    for (hr, hc, name) in new_headers {
+                        sheet.set_cell(
+                            hr,
+                            hc,
+                            Cell {
+                                value: CellValue::text(name),
+                                ..Cell::default()
+                            },
+                        );
                     }
                 }
                 rewrite_all_sheet_formulas(wb, &target_sheet_name, at_col, count as i64, false);
@@ -1321,6 +1560,32 @@ impl EditSession {
                         sheet.columns.insert(nc, spec);
                     }
                     shrink_merges(&mut sheet.merged_cells, at_col, del_end, count, false);
+                    sheet.tables.retain_mut(|tbl| {
+                        let old_start_col = tbl.range.start_col;
+                        let Some(new_range) =
+                            shift_merged_range_delete(tbl.range, at_col, del_end, count, false)
+                        else {
+                            return false;
+                        };
+                        if del_end > old_start_col && at_col <= tbl.range.end_col {
+                            let mut idx = 0u32;
+                            tbl.columns.retain(|_| {
+                                let c = old_start_col.saturating_add(idx);
+                                idx = idx.saturating_add(1);
+                                !(c >= at_col && c < del_end)
+                            });
+                        }
+                        tbl.range = new_range;
+                        if let Some(af) = tbl.autofilter.take() {
+                            tbl.autofilter =
+                                shift_merged_range_delete(af.range, at_col, del_end, count, false)
+                                    .map(|range| TableAutoFilter {
+                                        range,
+                                        raw_inner_xml: af.raw_inner_xml,
+                                    });
+                        }
+                        !tbl.columns.is_empty()
+                    });
                 }
                 rewrite_all_sheet_formulas(wb, &target_sheet_name, at_col, -(count as i64), false);
             },
@@ -1398,6 +1663,15 @@ impl EditSession {
         if overlaps {
             return Err(JadawelError::MalformedContent(
                 "merged range overlaps an existing merge".to_string(),
+            ));
+        }
+        let touches_table = self.wb.sheets[sheet_idx]
+            .tables
+            .iter()
+            .any(|t| ranges_intersect(t.range, mr));
+        if touches_table {
+            return Err(JadawelError::MalformedContent(
+                MERGE_IN_TABLE_MESSAGE.to_string(),
             ));
         }
         self.push_undo_checkpoint();
@@ -1524,11 +1798,457 @@ impl EditSession {
         };
         Ok(())
     }
+
+    /// Format an inclusive rectangular range as a worksheet [`Table`], returning its
+    /// workbook-unique positive table ID.
+    ///
+    /// Refuses ranges that overlap an existing table or any merged cell.
+    pub fn create_table(
+        &mut self,
+        sheet_idx: usize,
+        r1: u32,
+        c1: u32,
+        r2: u32,
+        c2: u32,
+        opts: TableCreateOptions,
+    ) -> Result<u32> {
+        self.ensure_editable()?;
+        self.check_coords(sheet_idx, r1, c1)?;
+        self.check_coords(sheet_idx, r2, c2)?;
+        let range = MergedRange::clamped(r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2));
+        if opts.header_row && opts.total_row && range.start_row == range.end_row {
+            return Err(JadawelError::MalformedContent(
+                "A table with both a header row and a total row needs at least two rows."
+                    .to_string(),
+            ));
+        }
+        let width = range
+            .end_col
+            .saturating_sub(range.start_col)
+            .saturating_add(1) as usize;
+        if width > MAX_TABLE_COLUMNS {
+            return Err(JadawelError::SecurityLimit(format!(
+                "table column count {width} exceeds limit {MAX_TABLE_COLUMNS}"
+            )));
+        }
+        if self.wb.sheets[sheet_idx].tables.len() >= MAX_TABLES_PER_SHEET {
+            return Err(JadawelError::SecurityLimit(format!(
+                "worksheet table count exceeds limit {MAX_TABLES_PER_SHEET}"
+            )));
+        }
+        if self.wb.sheets[sheet_idx]
+            .tables
+            .iter()
+            .any(|t| ranges_intersect(t.range, range))
+        {
+            return Err(JadawelError::MalformedContent(
+                TABLE_OVERLAP_MESSAGE.to_string(),
+            ));
+        }
+        if self.wb.sheets[sheet_idx]
+            .merged_cells
+            .iter()
+            .any(|&m| ranges_intersect(m, range))
+        {
+            return Err(JadawelError::MalformedContent(
+                TABLE_MERGE_MESSAGE.to_string(),
+            ));
+        }
+        if opts.header_row {
+            self.check_array_edit(
+                sheet_idx,
+                MergedRange::clamped(
+                    range.start_row,
+                    range.start_col,
+                    range.start_row,
+                    range.end_col,
+                ),
+            )?;
+            let missing_headers = (range.start_col..=range.end_col)
+                .filter(|&c| {
+                    self.wb.sheets[sheet_idx]
+                        .get_cell(range.start_row, c)
+                        .is_none()
+                })
+                .count();
+            if self.total_cells().saturating_add(missing_headers) > MAX_EDIT_WORKBOOK_CELLS {
+                return Err(JadawelError::SecurityLimit(
+                    "workbook cell budget exceeded".to_string(),
+                ));
+            }
+        }
+
+        let table_name = match opts.name.as_deref() {
+            Some(raw) => {
+                let valid = validate_table_name(raw)?;
+                if self.wb.table_name_in_use(&valid, None) {
+                    return Err(JadawelError::MalformedContent(
+                        "Table name already exists.".to_string(),
+                    ));
+                }
+                valid
+            }
+            None => self.wb.next_table_name(),
+        };
+        let table_id = self.wb.next_table_id();
+
+        let mut columns = Vec::with_capacity(width);
+        let mut used_col_names = HashSet::new();
+        for (i, c) in (range.start_col..=range.end_col).enumerate() {
+            let preferred = if opts.header_row {
+                let txt =
+                    self.wb.sheets[sheet_idx].formatted_cell_text(range.start_row, c, &self.wb);
+                (!txt.trim().is_empty()).then_some(txt)
+            } else {
+                None
+            };
+            let cname = unique_column_name_against(preferred.as_deref(), &used_col_names);
+            used_col_names.insert(cname.to_lowercase());
+            columns.push(TableColumn::new((i as u32) + 1, cname));
+        }
+
+        let autofilter = opts.header_row.then(|| {
+            let af_end_row = if opts.total_row {
+                range.end_row.saturating_sub(1).max(range.start_row)
+            } else {
+                range.end_row
+            };
+            TableAutoFilter {
+                range: MergedRange {
+                    end_row: af_end_row,
+                    ..range
+                },
+                raw_inner_xml: None,
+            }
+        });
+
+        let table = Table {
+            id: table_id,
+            name: table_name.clone(),
+            display_name: table_name,
+            range,
+            header_row: opts.header_row,
+            total_row: opts.total_row,
+            totals_row_shown: opts.total_row,
+            banded_rows: opts.banded_rows,
+            banded_columns: opts.banded_columns,
+            first_column: opts.first_column,
+            last_column: opts.last_column,
+            style_id: opts.style_id,
+            columns,
+            autofilter,
+            header_row_dxf_id: None,
+            data_dxf_id: None,
+            totals_row_dxf_id: None,
+            table_border_dxf_id: None,
+            header_row_border_dxf_id: None,
+            totals_row_border_dxf_id: None,
+        };
+
+        self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
+            if table.header_row {
+                for (i, col) in table.columns.iter().enumerate() {
+                    let c = table.range.start_col.saturating_add(i as u32);
+                    let existing_style = wb.sheets[sheet_idx]
+                        .get_cell(table.range.start_row, c)
+                        .map_or(0, |cell| cell.style_id);
+                    wb.sheets[sheet_idx].set_cell(
+                        table.range.start_row,
+                        c,
+                        Cell {
+                            value: CellValue::text(col.name.as_str()),
+                            formula: None,
+                            style_id: existing_style,
+                            ..Cell::default()
+                        },
+                    );
+                }
+            }
+            wb.sheets[sheet_idx].tables.push(table);
+        })?;
+        Ok(table_id)
+    }
+
+    /// Remove a worksheet table ("Convert to Range") while keeping all cell values intact.
+    pub fn remove_table(&mut self, sheet_idx: usize, table_id: u32) -> Result<()> {
+        self.ensure_editable()?;
+        if sheet_idx >= self.wb.sheets.len() {
+            return Err(JadawelError::MalformedContent(
+                "sheet index out of bounds".to_string(),
+            ));
+        }
+        let pos = self.wb.sheets[sheet_idx]
+            .tables
+            .iter()
+            .position(|t| t.id == table_id)
+            .ok_or_else(|| JadawelError::MalformedContent("Table not found.".to_string()))?;
+        self.push_undo_checkpoint();
+        self.wb.sheets[sheet_idx].tables.remove(pos);
+        Ok(())
+    }
+
+    /// Change a table's style identifier (built-in Excel name or custom style name).
+    pub fn set_table_style(
+        &mut self,
+        sheet_idx: usize,
+        table_id: u32,
+        style_id: Option<String>,
+    ) -> Result<()> {
+        self.update_table_options(
+            sheet_idx,
+            table_id,
+            &TableOptionsPatch {
+                style_id: Some(style_id),
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Update table display options (header/total row, banding, first/last column, style).
+    pub fn update_table_options(
+        &mut self,
+        sheet_idx: usize,
+        table_id: u32,
+        patch: &TableOptionsPatch,
+    ) -> Result<()> {
+        self.ensure_editable()?;
+        if sheet_idx >= self.wb.sheets.len() {
+            return Err(JadawelError::MalformedContent(
+                "sheet index out of bounds".to_string(),
+            ));
+        }
+        let pos = self.wb.sheets[sheet_idx]
+            .tables
+            .iter()
+            .position(|t| t.id == table_id)
+            .ok_or_else(|| JadawelError::MalformedContent("Table not found.".to_string()))?;
+
+        let mut next = self.wb.sheets[sheet_idx].tables[pos].clone();
+        if let Some(b) = patch.banded_rows {
+            next.banded_rows = b;
+        }
+        if let Some(b) = patch.banded_columns {
+            next.banded_columns = b;
+        }
+        if let Some(b) = patch.first_column {
+            next.first_column = b;
+        }
+        if let Some(b) = patch.last_column {
+            next.last_column = b;
+        }
+        if let Some(ref sid) = patch.style_id {
+            next.style_id = sid.clone();
+        }
+
+        if let Some(want_total) = patch.total_row {
+            if want_total && !next.total_row {
+                let new_end_row = next.range.end_row.checked_add(1).ok_or_else(|| {
+                    JadawelError::SecurityLimit("table cannot extend past Excel row limit".into())
+                })?;
+                if new_end_row >= MAX_EXCEL_ROWS {
+                    return Err(JadawelError::SecurityLimit(
+                        "table cannot extend past Excel row limit".to_string(),
+                    ));
+                }
+                let added_row = MergedRange::clamped(
+                    new_end_row,
+                    next.range.start_col,
+                    new_end_row,
+                    next.range.end_col,
+                );
+                if self.wb.sheets[sheet_idx]
+                    .tables
+                    .iter()
+                    .enumerate()
+                    .any(|(i, t)| i != pos && ranges_intersect(t.range, added_row))
+                {
+                    return Err(JadawelError::MalformedContent(
+                        TABLE_OVERLAP_MESSAGE.to_string(),
+                    ));
+                }
+                if self.wb.sheets[sheet_idx]
+                    .merged_cells
+                    .iter()
+                    .any(|&m| ranges_intersect(m, added_row))
+                {
+                    return Err(JadawelError::MalformedContent(
+                        TABLE_MERGE_MESSAGE.to_string(),
+                    ));
+                }
+                next.range.end_row = new_end_row;
+                next.total_row = true;
+                next.totals_row_shown = true;
+            } else if !want_total && next.total_row {
+                if next.range.end_row > next.range.start_row {
+                    next.range.end_row -= 1;
+                }
+                next.total_row = false;
+                next.totals_row_shown = false;
+            }
+        }
+
+        let sync_headers = if let Some(want_header) = patch.header_row {
+            if want_header && !next.header_row {
+                if next.total_row && next.range.start_row == next.range.end_row {
+                    return Err(JadawelError::MalformedContent(
+                        "A table with both a header row and a total row needs at least two rows."
+                            .to_string(),
+                    ));
+                }
+                next.header_row = true;
+                if next.autofilter.is_none() {
+                    let af_end = if next.total_row {
+                        next.range
+                            .end_row
+                            .saturating_sub(1)
+                            .max(next.range.start_row)
+                    } else {
+                        next.range.end_row
+                    };
+                    next.autofilter = Some(TableAutoFilter {
+                        range: MergedRange {
+                            end_row: af_end,
+                            ..next.range
+                        },
+                        raw_inner_xml: None,
+                    });
+                }
+                true
+            } else if !want_header && next.header_row {
+                next.header_row = false;
+                next.autofilter = None;
+                false
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if sync_headers {
+            self.check_array_edit(
+                sheet_idx,
+                MergedRange::clamped(
+                    next.range.start_row,
+                    next.range.start_col,
+                    next.range.start_row,
+                    next.range.end_col,
+                ),
+            )?;
+            let missing_headers = (next.range.start_col..=next.range.end_col)
+                .filter(|&c| {
+                    self.wb.sheets[sheet_idx]
+                        .get_cell(next.range.start_row, c)
+                        .is_none()
+                })
+                .count();
+            if self.total_cells().saturating_add(missing_headers) > MAX_EDIT_WORKBOOK_CELLS {
+                return Err(JadawelError::SecurityLimit(
+                    "workbook cell budget exceeded".to_string(),
+                ));
+            }
+            self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
+                let mut used = HashSet::new();
+                for (i, col) in next.columns.iter_mut().enumerate() {
+                    let c = next.range.start_col.saturating_add(i as u32);
+                    let txt = wb.sheets[sheet_idx].formatted_cell_text(next.range.start_row, c, wb);
+                    let pref = (!txt.trim().is_empty())
+                        .then_some(txt.as_str())
+                        .or_else(|| (!col.name.trim().is_empty()).then_some(col.name.as_str()));
+                    let cname = unique_column_name_against(pref, &used);
+                    used.insert(cname.to_lowercase());
+                    col.name = cname.clone();
+                    let style_id = wb.sheets[sheet_idx]
+                        .get_cell(next.range.start_row, c)
+                        .map_or(0, |cell| cell.style_id);
+                    wb.sheets[sheet_idx].set_cell(
+                        next.range.start_row,
+                        c,
+                        Cell {
+                            value: CellValue::text(cname),
+                            formula: None,
+                            style_id,
+                            ..Cell::default()
+                        },
+                    );
+                }
+                wb.sheets[sheet_idx].tables[pos] = next;
+            })?;
+        } else {
+            self.push_undo_checkpoint();
+            self.wb.sheets[sheet_idx].tables[pos] = next;
+        }
+        Ok(())
+    }
+
+    /// Rename a worksheet table with Excel name validation and workbook-wide uniqueness check.
+    pub fn rename_table(&mut self, sheet_idx: usize, table_id: u32, new_name: &str) -> Result<()> {
+        self.ensure_editable()?;
+        if sheet_idx >= self.wb.sheets.len() {
+            return Err(JadawelError::MalformedContent(
+                "sheet index out of bounds".to_string(),
+            ));
+        }
+        let pos = self.wb.sheets[sheet_idx]
+            .tables
+            .iter()
+            .position(|t| t.id == table_id)
+            .ok_or_else(|| JadawelError::MalformedContent("Table not found.".to_string()))?;
+        let valid = validate_table_name(new_name)?;
+        if self.wb.table_name_in_use(&valid, Some(table_id)) {
+            return Err(JadawelError::MalformedContent(
+                "Table name already exists.".to_string(),
+            ));
+        }
+        self.push_undo_checkpoint();
+        let tbl = &mut self.wb.sheets[sheet_idx].tables[pos];
+        tbl.name = valid.clone();
+        tbl.display_name = valid;
+        Ok(())
+    }
+}
+
+fn maybe_extend_table_for_cell(sheet: &mut Sheet, row: u32, col: u32) {
+    let Some(t_idx) = sheet.tables.iter().position(|t| {
+        !t.total_row
+            && t.range.end_row.checked_add(1) == Some(row)
+            && col >= t.range.start_col
+            && col <= t.range.end_col
+    }) else {
+        return;
+    };
+    let candidate = MergedRange::clamped(
+        row,
+        sheet.tables[t_idx].range.start_col,
+        row,
+        sheet.tables[t_idx].range.end_col,
+    );
+    let overlaps_other_table = sheet
+        .tables
+        .iter()
+        .enumerate()
+        .any(|(i, other)| i != t_idx && ranges_intersect(other.range, candidate));
+    let overlaps_merge = sheet
+        .merged_cells
+        .iter()
+        .any(|&m| ranges_intersect(m, candidate));
+    if overlaps_other_table || overlaps_merge {
+        return;
+    }
+    let tbl = &mut sheet.tables[t_idx];
+    let old_end = tbl.range.end_row;
+    tbl.range.end_row = row;
+    if let Some(ref mut af) = tbl.autofilter {
+        if af.range.end_row == old_end {
+            af.range.end_row = row;
+        }
+    }
 }
 
 struct CellDeltaBackup {
     sheet: usize,
     prev_cells: Vec<((u32, u32), Option<Cell>)>,
+    prev_tables: Vec<Table>,
     prev_max_row: u32,
     prev_max_col: u32,
 }
@@ -1546,6 +2266,7 @@ impl CellDeltaBackup {
                     }
                 }
             }
+            sheet.tables = self.prev_tables;
             sheet.max_row = self.prev_max_row;
             sheet.max_col = self.prev_max_col;
         }
@@ -2008,6 +2729,18 @@ fn approx_workbook_bytes(wb: &Workbook) -> usize {
             .saturating_add(st.font.family.len())
             .saturating_add(st.num_fmt_code.as_ref().map_or(0, |s| s.len()));
     }
+    for d in &wb.dxf_styles {
+        total = total
+            .saturating_add(128)
+            .saturating_add(d.font_family.as_ref().map_or(0, |s| s.len()))
+            .saturating_add(d.num_fmt_code.as_ref().map_or(0, |s| s.len()));
+    }
+    for ts in &wb.custom_table_styles {
+        total = total
+            .saturating_add(64)
+            .saturating_add(ts.name.len())
+            .saturating_add(ts.elements.len().saturating_mul(144));
+    }
     for v in wb.number_formats.values() {
         total = total.saturating_add(32).saturating_add(v.len());
     }
@@ -2063,6 +2796,32 @@ fn approx_workbook_bytes(wb: &Workbook) -> usize {
                 }
             }
         }
+        for tbl in &s.tables {
+            total = total
+                .saturating_add(160)
+                .saturating_add(tbl.name.len())
+                .saturating_add(tbl.display_name.len())
+                .saturating_add(tbl.style_id.as_ref().map_or(0, String::len))
+                .saturating_add(
+                    tbl.autofilter
+                        .as_ref()
+                        .and_then(|a| a.raw_inner_xml.as_ref())
+                        .map_or(0, String::len),
+                );
+            for col in &tbl.columns {
+                total = total
+                    .saturating_add(64)
+                    .saturating_add(col.name.len())
+                    .saturating_add(col.totals_row_label.as_ref().map_or(0, String::len))
+                    .saturating_add(col.totals_row_function.as_ref().map_or(0, String::len))
+                    .saturating_add(
+                        col.calculated_column_formula
+                            .as_ref()
+                            .map_or(0, String::len),
+                    )
+                    .saturating_add(col.totals_row_formula.as_ref().map_or(0, String::len));
+            }
+        }
         for cell in s.cells.values() {
             total = total.saturating_add(128);
             if let Some(ref f) = cell.formula {
@@ -2101,6 +2860,9 @@ fn sheet_max_row_extent(sheet: &Sheet) -> u32 {
     for mr in &sheet.merged_cells {
         m = m.max(mr.end_row);
     }
+    for tbl in &sheet.tables {
+        m = m.max(tbl.range.end_row);
+    }
     for cell in sheet.cells.values() {
         if let Some(ar) = cell.array_range {
             m = m.max(ar.end_row);
@@ -2116,6 +2878,9 @@ fn sheet_max_col_extent(sheet: &Sheet) -> u32 {
     }
     for mr in &sheet.merged_cells {
         m = m.max(mr.end_col);
+    }
+    for tbl in &sheet.tables {
+        m = m.max(tbl.range.end_col);
     }
     for cell in sheet.cells.values() {
         if let Some(ar) = cell.array_range {
@@ -2278,6 +3043,53 @@ fn parse_sheet_prefix(slice: &str) -> Option<(usize, String)> {
     }
 }
 
+/// If `bytes[start]` is `[` and begins a structured table reference (not an external
+/// workbook prefix like `[1]Sheet1!A1`), returns the byte index right after the matching `]`.
+fn skip_structured_ref_brackets(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'[') {
+        return None;
+    }
+    let n = bytes.len();
+    let mut j = start + 1;
+    let mut depth = 1usize;
+    while j < n && depth > 0 {
+        if bytes[j] == b'\'' && j + 1 < n {
+            j += 2;
+            continue;
+        }
+        if bytes[j] == b'[' {
+            depth += 1;
+        } else if bytes[j] == b']' {
+            depth -= 1;
+        }
+        j += 1;
+    }
+    let mut k = j;
+    while k < n
+        && !matches!(
+            bytes[k],
+            b'+' | b'-'
+                | b'*'
+                | b'/'
+                | b'^'
+                | b'&'
+                | b'='
+                | b'<'
+                | b'>'
+                | b','
+                | b';'
+                | b')'
+                | b' '
+        )
+    {
+        if bytes[k] == b'!' {
+            return None;
+        }
+        k += 1;
+    }
+    Some(j)
+}
+
 fn replace_sheet_refs_in_formula(formula: &str, old_name: &str, new_name: Option<&str>) -> String {
     let bytes = formula.as_bytes();
     let n = bytes.len();
@@ -2299,6 +3111,11 @@ fn replace_sheet_refs_in_formula(formula: &str, old_name: &str, new_name: Option
                 i += 1;
             }
             out.push_str(&formula[start..i]);
+            continue;
+        }
+        if let Some(end) = skip_structured_ref_brackets(bytes, i) {
+            out.push_str(&formula[i..end]);
+            i = end;
             continue;
         }
         let prev_ok = match formula[..i].chars().next_back() {
@@ -2385,7 +3202,12 @@ fn parse_single_a1(slice: &str) -> Option<(usize, ParsedA1)> {
         return None;
     }
     if let Some(next) = slice[i..].chars().next() {
-        if next == '(' || next == '!' || next.is_alphanumeric() || matches!(next, '_' | '.' | '$') {
+        if next == '('
+            || next == '!'
+            || next == '['
+            || next.is_alphanumeric()
+            || matches!(next, '_' | '.' | '$')
+        {
             return None;
         }
     }
@@ -2547,6 +3369,11 @@ fn shift_formula_refs_scoped(
             out.push_str(&formula[start..i]);
             continue;
         }
+        if let Some(end) = skip_structured_ref_brackets(bytes, i) {
+            out.push_str(&formula[i..end]);
+            i = end;
+            continue;
+        }
 
         let prev_ok = match formula[..i].chars().next_back() {
             None => true,
@@ -2644,6 +3471,11 @@ fn shift_formula_relative(formula: &str, d_row: i64, d_col: i64) -> String {
                 i += 1;
             }
             out.push_str(&formula[start..i]);
+            continue;
+        }
+        if let Some(end) = skip_structured_ref_brackets(bytes, i) {
+            out.push_str(&formula[i..end]);
+            i = end;
             continue;
         }
 
