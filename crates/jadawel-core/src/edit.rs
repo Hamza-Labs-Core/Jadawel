@@ -1444,6 +1444,17 @@ impl EditSession {
     }
 
     /// Delete sheet `sheet_idx` (refusing to delete the last remaining sheet).
+    pub fn show_sheet(&mut self, index: usize) -> Result<()> {
+        self.ensure_editable()?;
+        if !self.wb.sheets.get(index).is_some_and(|s| s.can_unhide()) {
+            return Err(JadawelError::MalformedContent("Invalid sheet".into()));
+        }
+        self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
+            wb.sheets[index].visibility = None;
+        })?;
+        Ok(())
+    }
+
     pub fn delete_sheet(&mut self, sheet_idx: usize) -> Result<()> {
         self.ensure_editable()?;
         if sheet_idx >= self.wb.sheets.len() {
@@ -1454,6 +1465,18 @@ impl EditSession {
         if self.wb.sheets.len() <= 1 {
             return Err(JadawelError::MalformedContent(
                 "cannot delete the only remaining sheet".to_string(),
+            ));
+        }
+        if !self
+            .wb
+            .sheets
+            .iter()
+            .enumerate()
+            .any(|(i, s)| i != sheet_idx && s.is_visible())
+        {
+            return Err(JadawelError::MalformedContent(
+                "Keep at least one sheet visible. Show another sheet before deleting this one."
+                    .into(),
             ));
         }
         self.run_recalc_transaction(ArrayBudgetProjection::DeleteSheet(sheet_idx), |wb| {
