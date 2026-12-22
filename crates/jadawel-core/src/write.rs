@@ -154,6 +154,14 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             }
             Ok(())
         }
+        fn write_namespaces(&mut self, raw: &crate::filter::PreservedRule) -> Result<()> {
+            for (prefix, uri) in raw.namespaces.iter() {
+                self.push_str(&format!(" xmlns:{prefix}=\""))?;
+                self.write_escaped_attr(uri)?;
+                self.push_str("\"")?;
+            }
+            Ok(())
+        }
         fn write_escaped_attr(&mut self, text: &str) -> Result<()> {
             let mut buf = String::with_capacity(text.len().min(4096));
             for ch in text.chars() {
@@ -1564,6 +1572,48 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         } else if sheet.protected {
             w.charge_nodes(1)?;
             w.push_str("<sheetProtection sheet=\"1\"/>")?;
+        }
+        if let Some(filter) = &sheet.auto_filter {
+            use crate::filter::FilterRule;
+            let range = filter.range;
+            let a = cell_ref_a1(range.start_row, range.start_col);
+            let b = cell_ref_a1(range.end_row, range.end_col);
+            w.charge_nodes(1)?;
+            w.push_str(&format!("<autoFilter ref=\"{a}:{b}\""))?;
+            if let Some(raw) = filter.columns.values().find_map(|r| {
+                if let FilterRule::Preserved(raw) = r {
+                    Some(raw)
+                } else {
+                    None
+                }
+            }) {
+                w.write_namespaces(raw)?;
+            }
+            w.push_str(">")?;
+            for (id, rule) in &filter.columns {
+                match rule {
+                    FilterRule::Preserved(raw) => {
+                        w.charge_nodes(raw.nodes)?;
+                        w.push_str(raw.as_str())?;
+                    }
+                    FilterRule::Values(values) => {
+                        w.charge_nodes(2)?;
+                        w.push_str(&format!("<filterColumn colId=\"{id}\"><filters"))?;
+                        if values.contains("") {
+                            w.push_str(" blank=\"1\"")?;
+                        }
+                        w.push_str(">")?;
+                        for value in values.iter().filter(|v| !v.is_empty()) {
+                            w.charge_nodes(1)?;
+                            w.push_str("<filter val=\"")?;
+                            w.write_escaped_attr(value)?;
+                            w.push_str("\"/>")?;
+                        }
+                        w.push_str("</filters></filterColumn>")?;
+                    }
+                }
+            }
+            w.push_str("</autoFilter>")?;
         }
         if !sheet.merged_cells.is_empty() {
             w.charge_nodes(1)?;

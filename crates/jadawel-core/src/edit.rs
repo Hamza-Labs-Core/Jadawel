@@ -2,6 +2,8 @@
 //! Reversible spreadsheet editing session (`EditSession`), live formula recalculation,
 //! structural row/column shifting with A1 reference rewriting, and bounded undo/redo.
 
+mod sort_filter;
+
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -1540,6 +1542,16 @@ impl EditSession {
     ) -> Result<RecalcReport> {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, at_row, 0)?;
+        if count > 0
+            && self.wb.sheets[sheet_idx]
+                .auto_filter
+                .as_ref()
+                .is_some_and(|filter| at_row <= filter.range.end_row)
+        {
+            return Err(JadawelError::MalformedContent(
+                "Clear the filter before shifting its rows.".into(),
+            ));
+        }
         if count == 0 {
             self.recalc = self.recalculate()?;
             return Ok(self.recalc.clone());
@@ -1668,6 +1680,16 @@ impl EditSession {
     ) -> Result<RecalcReport> {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, at_row, 0)?;
+        if count > 0
+            && self.wb.sheets[sheet_idx]
+                .auto_filter
+                .as_ref()
+                .is_some_and(|filter| at_row <= filter.range.end_row)
+        {
+            return Err(JadawelError::MalformedContent(
+                "Clear the filter before shifting its rows.".into(),
+            ));
+        }
         if count == 0 {
             self.recalc = self.recalculate()?;
             return Ok(self.recalc.clone());
@@ -1817,6 +1839,16 @@ impl EditSession {
     ) -> Result<RecalcReport> {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, 0, at_col)?;
+        if count > 0
+            && self.wb.sheets[sheet_idx]
+                .auto_filter
+                .as_ref()
+                .is_some_and(|filter| at_col <= filter.range.end_col)
+        {
+            return Err(JadawelError::MalformedContent(
+                "Clear the filter before shifting its columns.".into(),
+            ));
+        }
         if count == 0 {
             self.recalc = self.recalculate()?;
             return Ok(self.recalc.clone());
@@ -1991,6 +2023,16 @@ impl EditSession {
     ) -> Result<RecalcReport> {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, 0, at_col)?;
+        if count > 0
+            && self.wb.sheets[sheet_idx]
+                .auto_filter
+                .as_ref()
+                .is_some_and(|filter| at_col <= filter.range.end_col)
+        {
+            return Err(JadawelError::MalformedContent(
+                "Clear the filter before shifting its columns.".into(),
+            ));
+        }
         if count == 0 {
             self.recalc = self.recalculate()?;
             return Ok(self.recalc.clone());
@@ -3766,6 +3808,8 @@ fn approx_workbook_bytes(wb: &Workbook) -> usize {
             .saturating_add(512)
             .saturating_add(s.name.len())
             .saturating_add(s.rows.len().saturating_mul(32))
+            .saturating_add(s.filter_hidden_rows.len().saturating_mul(32))
+            .saturating_add(s.auto_filter.as_ref().map_or(0, |f| f.approx_bytes()))
             .saturating_add(s.columns.len().saturating_mul(32))
             .saturating_add(s.merged_cells.len().saturating_mul(24))
             .saturating_add(s.hidden_row_ranges.len().saturating_mul(8));

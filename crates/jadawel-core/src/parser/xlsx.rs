@@ -261,6 +261,29 @@ pub fn parse_xlsx_from_zip(
             &mut total_bytes,
             limits,
         )?;
+        // Never recompute a file's saved visibility on open. Track which
+        // hidden rows Clear should restore, without hiding additional rows.
+        if let Some(filter) = &sheet.auto_filter {
+            let preserved = filter.is_preserved();
+            let mut remaining = crate::edit::MAX_RANGE_EDIT_CELLS;
+            let range = filter.range;
+            if range.start_row < range.end_row {
+                sheet.filter_hidden_rows = sheet
+                    .rows
+                    .range(range.start_row + 1..=range.end_row)
+                    .filter_map(|(&row, spec)| {
+                        if !spec.hidden {
+                            return None;
+                        }
+                        if preserved {
+                            return Some(row);
+                        }
+                        remaining = remaining.checked_sub(filter.columns.len())?;
+                        (!filter.matches(&wb, &sheet, row)).then_some(row)
+                    })
+                    .collect();
+            }
+        }
         sheet.visibility = visibility;
         sheet.local_names = names;
         if sheet.truncated {
@@ -1383,6 +1406,10 @@ fn parse_worksheet(
                         }
                     }
                 }
+            }
+            "autoFilter" => {
+                account_bytes(total_bytes, section.range().len(), limits)?;
+                sheet.auto_filter = crate::filter::AutoFilter::read(section, xml);
             }
             "mergeCells" => {
                 let mut seen: HashSet<MergedRange> = HashSet::new();

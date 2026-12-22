@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Shared worksheet and table filter criteria. Column IDs are offsets from
+//! the left of the logical range, independent of display direction.
+use crate::{model::MergedRange, Sheet, Workbook};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Only the validated XLSX reader can construct a raw XML fragment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreservedRule {
+    xml: String,
+    pub(crate) nodes: usize,
+    pub(crate) namespaces: std::sync::Arc<BTreeMap<String, String>>,
+}
+impl PreservedRule {
+    pub fn as_str(&self) -> &str {
+        &self.xml
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilterRule {
+    /// The empty string represents blanks.
+    Values(BTreeSet<String>),
+    /// Never evaluate a filter whose semantics we cannot reproduce.
+    Preserved(PreservedRule),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoFilter {
+    pub range: MergedRange,
+    pub columns: BTreeMap<u32, FilterRule>,
+}
+impl AutoFilter {
+    pub fn new(range: MergedRange) -> Self {
+        Self {
+            range,
+            columns: BTreeMap::new(),
+        }
+    }
+    pub fn is_preserved(&self) -> bool {
+        self.columns
+            .values()
+            .any(|r| matches!(r, FilterRule::Preserved(_)))
+    }
+    pub fn matches(&self, book: &Workbook, sheet: &Sheet, row: u32) -> bool {
+        if row <= self.range.start_row || row > self.range.end_row {
+            return true;
+        }
+        if self.is_preserved() {
+            return !sheet.is_row_hidden(row);
+        }
+        self.columns.iter().all(|(&offset, rule)| match rule {
+            FilterRule::Values(choices) => choices.contains(&sheet.formatted_cell_text(
+                row,
+                self.range.start_col.saturating_add(offset),
+                book,
+            )),
+            FilterRule::Preserved(_) => unreachable!(),
+        })
+    }
+    pub(crate) fn read(node: roxmltree::Node<'_, '_>, xml: &str) -> Option<Self> {
+        let range = crate::model::parse_range_ref(node.attribute("ref")?)?;
+        Self::read_columns(range, node, xml)
+    }
+
+    fn read_columns(range: MergedRange, node: roxmltree::Node<'_, '_>, xml: &str) -> Option<Self> {
+        let mut filter = Self::new(range);
+        let namespaces = std::sync::Arc::new(
+            node.namespaces()
+                .filter_map(|ns| ns.name().map(|name| (name.to_owned(), ns.uri().to_owned())))
+                .collect::<BTreeMap<_, _>>(),
+        );
+        for column in node.children().filter(|n| n.has_tag_name("filterColumn")) {
+            let id = column.attribute("colId")?.parse::<u32>().ok()?;
+            if id > range.end_col - range.start_col {
+                return None;
+            }
+            let mut children = column.children().filter(|n| n.is_element());
+            let values = children.next().filter(|n| {
+                n.has_tag_name("filters")
+                    && n.attributes().all(|a| a.name() == "blank")
+                    && n.children().filter(|n| n.is_element()).all(|v| {
+                        v.has_tag_name("filter")
+                            && v.attribute("val").is_some()
+                            && v.attributes().len() == 1
+                            && !v.children().any(|n| n.is_element())
+                    })
+            });
+            let rule = if let Some(list) = values.filter(|_| {
+                children.next().is_none() && column.attributes().all(|a| a.name() == "colId")
+            }) {
+                let mut values: BTreeSet<_> = list
+                    .children()
+                    .filter_map(|n| n.attribute("val").map(str::to_owned))
+                    .collect();
+                if matches!(list.attribute("blank"), Some("1" | "true")) {
+                    values.insert(String::new());
+                }
+                FilterRule::Values(values)
+            } else {
+                FilterRule::Preserved(PreservedRule {
+                    xml: xml[column.range()].to_owned(),
+                    nodes: column.descendants().count(),
+                    namespaces: namespaces.clone(),
+                })
+            };
+            filter.columns.insert(id, rule);
+        }
+        Some(filter)
+    }
+
+    pub(crate) fn approx_bytes(&self) -> usize {
+        self.columns
+            .values()
+            .map(|rule| {
+                64 + match rule {
+                    FilterRule::Values(values) => {
+                        values.iter().map(|v| v.len() + 32).sum::<usize>()
+                    }
+                    FilterRule::Preserved(raw) => raw.xml.len(),
+                }
+            })
+            .sum()
+    }
+}
+
+impl crate::table::TableAutoFilter {
+    /// Interpret the table's lossless payload with the same rules as a sheet.
+    /// A payload that cannot be interpreted must be kept intact and left inactive for editing.
+    pub fn criteria(&self) -> Option<AutoFilter> {
+        let Some(raw) = self.raw_inner_xml.as_deref() else {
+            return Some(AutoFilter::new(self.range));
+        };
+        if raw.len() > crate::table::MAX_TABLE_AUTOFILTER_XML_BYTES {
+            return None;
+        }
+        let xml = format!("<autoFilter>{raw}</autoFilter>");
+        let doc = roxmltree::Document::parse(&xml).ok()?;
+        AutoFilter::read_columns(self.range, doc.root_element(), &xml)
+    }
+}
