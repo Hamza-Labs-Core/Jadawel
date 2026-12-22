@@ -515,6 +515,12 @@ fn format_number(value: f64, code: &str, date_1904: bool) -> FormattedCell {
     FormattedCell { text, color }
 }
 
+/// Calendar dates, excluding time-only and elapsed-time formats.
+pub fn is_calendar_date(code: &str) -> bool {
+    let (clean, ..) = extract_brackets(code.split(';').next().unwrap_or_default());
+    is_date_time_format(&clean) && clean.contains(['y', 'Y', 'd', 'D'])
+}
+
 /// Checks if a format pattern contains date/time tokens outside quoted literals.
 pub fn is_date_time_format(pattern: &str) -> bool {
     let mut in_quotes = false;

@@ -714,7 +714,17 @@ impl EditSession {
                         );
                     }
                 } else {
-                    let val = parse_literal_input(raw);
+                    let val = if raw.contains('-')
+                        && wb
+                            .format_code_for(target_style)
+                            .is_some_and(crate::numfmt::is_calendar_date)
+                    {
+                        crate::hijri::parse_iso_datetime_to_serial(raw, wb.date_1904)
+                            .map(CellValue::Number)
+                            .unwrap_or_else(|| parse_literal_input(raw))
+                    } else {
+                        parse_literal_input(raw)
+                    };
                     wb.sheets[sheet_idx].set_cell(
                         row,
                         col,
