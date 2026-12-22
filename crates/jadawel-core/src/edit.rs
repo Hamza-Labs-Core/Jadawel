@@ -108,6 +108,7 @@ impl StylePatch {
         }
         if let Some(c) = self.text_color {
             style.font.color = c;
+            style.font.theme_text = false;
         }
         if let Some(bg) = self.fill_color {
             style.fill.background = bg;

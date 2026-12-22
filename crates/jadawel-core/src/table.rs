@@ -54,6 +54,7 @@ pub struct DxfStyle {
     pub underline: Option<bool>,
     pub strikethrough: Option<bool>,
     pub text_color: Option<Color>,
+    pub theme_text: bool,
     pub fill_color: Option<Color>,
     pub borders: TableBorders,
     pub num_fmt_id: Option<u32>,
@@ -616,7 +617,8 @@ pub fn resolve_builtin_excel_table_style(
             color: Some(color),
         })
     };
-    let mut push_el = |kind: TableStyleElementType, style: DxfStyle| {
+    let mut push_el = |kind: TableStyleElementType, mut style: DxfStyle| {
+        style.theme_text = style.text_color == Some(dk1);
         elements.push(TableStyleElement {
             element_type: kind,
             size: 1,
@@ -2042,6 +2044,7 @@ fn apply_dxf_for_region(
     }
     if let Some(c) = dxf.text_color {
         out.font.color = Some(c);
+        out.font.theme_text = dxf.theme_text;
     }
     if let Some(bg) = dxf.fill_color {
         out.fill.background = Some(bg);
@@ -2103,6 +2106,7 @@ fn overlay_direct_cell_style(out: &mut CellStyle, direct: &CellStyle, base: &Cel
     }
     if direct.font.color.is_some() && direct.font.color != base.font.color {
         out.font.color = direct.font.color;
+        out.font.theme_text = direct.font.theme_text;
     }
     if direct.fill.background.is_some() && direct.fill.background != base.fill.background {
         out.fill.background = direct.fill.background;

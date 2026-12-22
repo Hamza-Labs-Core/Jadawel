@@ -21,6 +21,9 @@ pub use text_shaper::NososShaper;
 
 pub use nosos_text::register_alexandria;
 
+mod cell_ink;
+use cell_ink::CellInk;
+
 /// Light/dark color theme synchronized with Bareed's WCAG AA palette.
 #[derive(Debug, Clone)]
 pub struct RenderTheme {
@@ -226,13 +229,20 @@ impl Renderer {
                     strikethrough,
                     rotation_deg,
                     is_hyperlink,
+                    theme_text,
+                    background,
                 } => {
-                    let eff_color = if *is_hyperlink && color.is_none() {
-                        theme.hyperlink
-                    } else {
-                        color.unwrap_or(theme.ink)
+                    let ink = CellInk {
+                        theme,
+                        fill: *background,
+                        hyperlink: *is_hyperlink,
                     };
-                    self.shaper.draw_text(
+                    let eff_color = ink.resolve(*color, *theme_text);
+                    self.shaper.draw_cell_text(
+                        |font| match font.color {
+                            Some(c) => ink.resolve(Some(c), font.theme_text),
+                            None => eff_color,
+                        },
                         &mut pixmap,
                         *rect,
                         *clip_rect,

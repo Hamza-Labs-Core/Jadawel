@@ -100,6 +100,7 @@ jobs:
         # none; the test build is made with it.
         env:
           SLINT_EMIT_DEBUG_INFO: "1"
+          JADAWEL_CELL_SHOTS: ${{ runner.temp }}/website
         run: cargo test --release --locked -j 4
       - name: Render website samples at 1440x900
         if: runner.os == 'Linux'
@@ -112,6 +113,7 @@ jobs:
         with:
           name: jadawel-website
           path: |
+            ${{ runner.temp }}/website/cell-text-*-2x.png
             ${{ runner.temp }}/website/editor-??-dark.png
             ${{ runner.temp }}/website/editor-??-light.png
             ${{ runner.temp }}/website/sales-??-*.xlsx

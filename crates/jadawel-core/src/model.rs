@@ -340,6 +340,8 @@ pub struct FontStyle {
     pub italic: bool,
     pub underline: bool,
     pub strikethrough: bool,
+    /// Untinted Excel Text 1. Keep the resolved color for file output and light mode.
+    pub theme_text: bool,
     pub color: Option<Color>,
 }
 
@@ -352,6 +354,7 @@ impl Default for FontStyle {
             italic: false,
             underline: false,
             strikethrough: false,
+            theme_text: false,
             color: None,
         }
     }
