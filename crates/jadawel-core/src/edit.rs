@@ -2020,6 +2020,9 @@ fn approx_workbook_bytes(wb: &Workbook) -> usize {
             .saturating_add(er.kind.len())
             .saturating_add(er.target.len());
     }
+    for (_, props) in &wb.properties {
+        total = total.saturating_add(props.len());
+    }
     for (k, v) in &wb.defined_names {
         total = total
             .saturating_add(48)
@@ -2040,6 +2043,18 @@ fn approx_workbook_bytes(wb: &Workbook) -> usize {
             .saturating_add(s.columns.len().saturating_mul(32))
             .saturating_add(s.merged_cells.len().saturating_mul(24))
             .saturating_add(s.hidden_row_ranges.len().saturating_mul(8));
+        for (key, value) in &s.local_names {
+            total = total
+                .saturating_add(64)
+                .saturating_add(key.len())
+                .saturating_add(value.len());
+        }
+        for (key, value) in s.protection.iter().flatten() {
+            total = total
+                .saturating_add(48)
+                .saturating_add(key.len())
+                .saturating_add(value.len());
+        }
         for img in &s.images {
             total = total
                 .saturating_add(96)
@@ -2188,6 +2203,11 @@ fn rewrite_all_sheet_formulas(
             }
         }
     }
+    for sheet in &mut wb.sheets {
+        for expr in sheet.local_names.values_mut() {
+            *expr = shift_formula_refs_scoped(expr, &sheet.name, target_sheet, at, delta, is_row);
+        }
+    }
     let default_sheet = wb
         .sheets
         .first()
@@ -2222,6 +2242,11 @@ fn rewrite_sheet_name_in_formulas(wb: &mut Workbook, old_name: &str, new_name: O
                     cell.formula = Some(Arc::from(updated));
                 }
             }
+        }
+    }
+    for sheet in &mut wb.sheets {
+        for expr in sheet.local_names.values_mut() {
+            *expr = replace_sheet_refs_in_formula(expr, old_name, new_name);
         }
     }
     for expr in wb.defined_names.values_mut() {
