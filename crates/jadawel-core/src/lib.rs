@@ -20,6 +20,8 @@ pub mod model;
 pub mod numfmt;
 pub mod parser;
 pub mod security;
+pub mod table;
+pub mod table_xml;
 pub mod text;
 pub mod write;
 
@@ -37,5 +39,11 @@ pub use parser::parse_bytes;
 #[cfg(not(target_arch = "wasm32"))]
 pub use parser::parse_file;
 pub use security::SecurityLimits;
+pub use table::{
+    effective_cell_style, ods_table_loss_warning, resolve_builtin_excel_table_style,
+    validate_table_name, wcag_contrast_ratio, workbook_has_tables, DxfStyle, OpaqueTablePart,
+    Table, TableAutoFilter, TableBorders, TableColumn, TableCreateOptions, TableOptionsPatch,
+    TableRawPart, TableStyleDef, TableStyleElement, TableStyleElementType,
+};
 pub use text::{MetricTextMeasurer, TextMeasurer, TextMetrics, TextStyleSpec};
 pub use write::{col_index_to_letters, write_delimited, write_xlsx, CsvExportOptions};

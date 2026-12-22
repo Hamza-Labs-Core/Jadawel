@@ -1243,9 +1243,73 @@ impl GridLayout {
 
         // 2. Collect cell fills/borders first, then text (so overflowing text paints
         //    cleanly on top of empty neighboring cells' gridlines!).
+        // Resolve each unique table style_id once per frame and borrow `&TableStyleDef`
+        // without cloning across tables sharing a style.
+        let mut style_defs: Vec<(&str, Option<crate::table::TableStyleDef>)> = Vec::new();
+        let visible_table_refs: Vec<(&crate::table::Table, Option<usize>)> =
+            if sheet.tables.is_empty() {
+                Vec::new()
+            } else {
+                sheet
+                    .tables
+                    .iter()
+                    .filter(|t| {
+                        t.range.start_row <= r_end
+                            && t.range.end_row >= r_start
+                            && t.range.start_col <= c_end
+                            && t.range.end_col >= c_start
+                    })
+                    .map(|t| {
+                        let def_idx = t.style_id.as_deref().map(|id| {
+                            if let Some(pos) = style_defs.iter().position(|(k, _)| *k == id) {
+                                pos
+                            } else {
+                                let resolved = wb.resolve_table_style(id);
+                                let pos = style_defs.len();
+                                style_defs.push((id, resolved));
+                                pos
+                            }
+                        });
+                        (t, def_idx)
+                    })
+                    .collect()
+            };
+        let visible_tables: Vec<crate::table::TableStyleCache<'_>> = visible_table_refs
+            .into_iter()
+            .map(|(t, def_idx)| {
+                let def = def_idx.and_then(|i| style_defs[i].1.as_ref());
+                crate::table::TableStyleCache::with_style_def(wb, t, def, Some((r_start, r_end)))
+            })
+            .collect();
+        let vis_cols = c_end.saturating_sub(c_start).saturating_add(1) as usize;
+        // A dense table needs space for fills, borders and text. Bound the estimate
+        // for extreme zoom levels and reuse one row of cell references per pane.
+        let mut row_cells = Vec::new();
+        let mut text_cmds = Vec::new();
+        if !visible_tables.is_empty() {
+            let vis_rows = (r_end.saturating_sub(r_start).saturating_add(1) as usize).min(128);
+            let estimate = vis_rows * vis_cols.min(32);
+            cmds.reserve(estimate * 4);
+            text_cmds.reserve(estimate);
+            if vis_cols <= 256 && c_start <= c_end {
+                row_cells.resize(vis_cols, None);
+            }
+        }
         let mut emitted_merges: HashSet<(u32, u32)> = HashSet::new();
-        let mut text_cmds: Vec<DisplayCommand> = Vec::new();
         let mut overlay_cmds: Vec<DisplayCommand> = Vec::new();
+        // Per-column O(1) lookup table for the active row's overlapping tables, rebuilt
+        // only when the active table set changes between rows.
+        let mut row_tables: Vec<usize> = Vec::with_capacity(visible_tables.len());
+        // Sweep table starts in row order. Hidden rows may skip multiple events.
+        let mut starts: Vec<usize> = (0..visible_tables.len()).collect();
+        starts.sort_unstable_by_key(|&i| (visible_tables[i].table.range.start_row, i));
+        let mut starts = starts.into_iter().peekable();
+        let mut col_table_map: Vec<Option<usize>> = if visible_tables.is_empty() {
+            Vec::new()
+        } else {
+            vec![None; vis_cols]
+        };
+        let mut next_end = u32::MAX;
 
         'rows: for r in r_start..=r_end {
             let row_h = sheet.row_height_px(r) * zoom;
@@ -1253,6 +1317,52 @@ impl GridLayout {
                 continue;
             }
             let cell_y = hdr_h + ((self.rows.offset_of(r) - scroll_y) as f32) * zoom;
+            if r > next_end
+                || starts
+                    .peek()
+                    .is_some_and(|&i| visible_tables[i].table.range.start_row <= r)
+            {
+                row_tables.retain(|&i| visible_tables[i].table.range.end_row >= r);
+                while let Some(i) =
+                    starts.next_if(|&i| visible_tables[i].table.range.start_row <= r)
+                {
+                    if visible_tables[i].table.range.end_row >= r {
+                        row_tables.push(i);
+                    }
+                }
+                next_end = row_tables
+                    .iter()
+                    .map(|&i| visible_tables[i].table.range.end_row)
+                    .min()
+                    .unwrap_or(u32::MAX);
+                col_table_map.fill(None);
+                for &idx in &row_tables {
+                    let rng = visible_tables[idx].table.range;
+                    let lo = rng.start_col.max(c_start);
+                    let hi = rng.end_col.min(c_end);
+                    for col_i in lo..=hi {
+                        let slot = &mut col_table_map[(col_i - c_start) as usize];
+                        if slot.is_none() {
+                            *slot = Some(idx);
+                        }
+                    }
+                }
+            }
+
+            // Walk the ordered cells once for this row. Text overflow also probes
+            // neighbors, including cells outside the pane, so keep a sparse fallback.
+            if !row_cells.is_empty() {
+                row_cells.fill(None);
+                for (&(_, col), cell) in sheet.cells.range((r, c_start)..=(r, c_end)) {
+                    row_cells[(col - c_start) as usize] = Some(cell);
+                }
+            }
+            let cell_at = |col: u32| {
+                row_cells
+                    .get(col.wrapping_sub(c_start) as usize)
+                    .copied()
+                    .unwrap_or_else(|| sheet.get_cell(r, col))
+            };
 
             for c in c_start..=c_end {
                 let col_w = sheet.col_width_px(c) * zoom;
@@ -1291,8 +1401,30 @@ impl GridLayout {
                     (r, c, Rect::new(x, cell_y, col_w, row_h))
                 };
 
-                if let Some(cell) = sheet.get_cell(anchor_r, anchor_c) {
-                    let style = wb.style(cell.style_id);
+                let cell_opt = if anchor_r == r {
+                    cell_at(anchor_c)
+                } else {
+                    sheet.get_cell(anchor_r, anchor_c)
+                };
+                let table_hit = if row_tables.is_empty() {
+                    None
+                } else if anchor_r == r && anchor_c == c {
+                    col_table_map[(c - c_start) as usize].map(|idx| &visible_tables[idx])
+                } else {
+                    visible_tables
+                        .iter()
+                        .find(|tc| tc.table.range.contains(anchor_r, anchor_c))
+                };
+
+                if cell_opt.is_some() || table_hit.is_some() {
+                    let style_cow: std::borrow::Cow<'_, crate::model::CellStyle> =
+                        if let Some(tc) = table_hit {
+                            let sid = cell_opt.map_or(0, |cell| cell.style_id);
+                            tc.resolve_cell(wb, sheet, anchor_r, anchor_c, sid)
+                        } else {
+                            std::borrow::Cow::Borrowed(wb.style(cell_opt.unwrap().style_id))
+                        };
+                    let style: &crate::model::CellStyle = style_cow.as_ref();
 
                     if let Some(bg) = style.fill.background {
                         cmds.push(DisplayCommand::FillRect { rect, color: bg });
@@ -1329,66 +1461,69 @@ impl GridLayout {
                         rect.bottom(),
                     );
 
-                    let formatted = wb.format_cell_styled(&cell.value, cell.style_id);
-                    if !formatted.text.is_empty() {
-                        // Cap text length to Excel's 32,767 char limit before display list emission.
-                        let text = truncate_chars(formatted.text, MAX_CELL_TEXT_CHARS);
-                        let text_is_rtl =
-                            resolve_base_rtl(&cell.value, &text, style.alignment.reading_order);
-                        let h_align = resolve_h_align(
-                            style.alignment.horizontal,
-                            &cell.value,
-                            self.right_to_left,
-                            style.alignment.reading_order,
-                            text_is_rtl,
-                        );
-                        let text_color = formatted.color.or(style.font.color);
-                        let runs = match &cell.value {
-                            CellValue::RichText(r_arc) => Some(r_arc.clone()),
-                            _ => None,
-                        };
+                    if let Some(cell) = cell_opt {
+                        let formatted = wb.format_cell_styled(&cell.value, cell.style_id);
+                        if !formatted.text.is_empty() {
+                            // Cap text length to Excel's 32,767 char limit before display list emission.
+                            let text = truncate_chars(formatted.text, MAX_CELL_TEXT_CHARS);
+                            let text_is_rtl =
+                                resolve_base_rtl(&cell.value, &text, style.alignment.reading_order);
+                            let h_align = resolve_h_align(
+                                style.alignment.horizontal,
+                                &cell.value,
+                                self.right_to_left,
+                                style.alignment.reading_order,
+                                text_is_rtl,
+                            );
+                            let text_color = formatted.color.or(style.font.color);
+                            let runs = match &cell.value {
+                                CellValue::RichText(r_arc) => Some(r_arc.clone()),
+                                _ => None,
+                            };
 
-                        // Compute overflow clip rect into empty neighboring cells when
-                        // unwrapped, unrotated, and non-merged.
-                        let clip_rect = if !style.alignment.wrap_text
-                            && style.alignment.text_rotation == 0
-                            && merge.is_none()
-                        {
-                            self.compute_overflow_clip_rect(
-                                sheet,
-                                anchor_r,
-                                anchor_c,
+                            // Compute overflow clip rect into empty neighboring cells when
+                            // unwrapped, unrotated, and non-merged.
+                            let clip_rect = if !style.alignment.wrap_text
+                                && style.alignment.text_rotation == 0
+                                && merge.is_none()
+                            {
+                                self.compute_overflow_clip_rect(
+                                    sheet,
+                                    cell_at,
+                                    anchor_r,
+                                    anchor_c,
+                                    rect,
+                                    h_align,
+                                    pane_col_min,
+                                    pane_col_max,
+                                    zoom,
+                                )
+                            } else {
+                                rect
+                            };
+
+                            text_cmds.push(DisplayCommand::DrawText {
                                 rect,
+                                clip_rect,
+                                text,
+                                runs,
+                                style: TextStyleSpec {
+                                    font_family: style.font.family.to_string(),
+                                    font_size_pt: style.font.size_pt * zoom,
+                                    bold: style.font.bold,
+                                    italic: style.font.italic,
+                                    rtl: text_is_rtl,
+                                },
+                                color: text_color,
                                 h_align,
-                                pane_col_min,
-                                pane_col_max,
-                                zoom,
-                            )
-                        } else {
-                            rect
-                        };
-
-                        text_cmds.push(DisplayCommand::DrawText {
-                            rect,
-                            clip_rect,
-                            text,
-                            runs,
-                            style: TextStyleSpec {
-                                font_family: style.font.family.to_string(),
-                                font_size_pt: style.font.size_pt * zoom,
-                                bold: style.font.bold,
-                                italic: style.font.italic,
-                                rtl: text_is_rtl,
-                            },
-                            color: text_color,
-                            h_align,
-                            v_align: style.alignment.vertical,
-                            wrap: style.alignment.wrap_text,
-                            underline: style.font.underline || cell.hyperlink.is_some(),
-                            strikethrough: style.font.strikethrough,
-                            rotation_deg: style.alignment.text_rotation,
-                            is_hyperlink: cell.hyperlink.is_some(),
-                        });
+                                v_align: style.alignment.vertical,
+                                wrap: style.alignment.wrap_text,
+                                underline: style.font.underline || cell.hyperlink.is_some(),
+                                strikethrough: style.font.strikethrough,
+                                rotation_deg: style.alignment.text_rotation,
+                                is_hyperlink: cell.hyperlink.is_some(),
+                            });
+                        }
                     }
                 }
 
@@ -1418,9 +1553,10 @@ impl GridLayout {
     /// Expands a cell's horizontal text clip rect into adjacent empty, unmerged
     /// cells (up to 16 columns) within the same freeze-pane strip.
     #[allow(clippy::too_many_arguments)]
-    fn compute_overflow_clip_rect(
+    fn compute_overflow_clip_rect<'a>(
         &self,
         sheet: &Sheet,
+        cell_at: impl Fn(u32) -> Option<&'a crate::model::Cell>,
         row: u32,
         col: u32,
         cell_rect: Rect,
@@ -1433,10 +1569,7 @@ impl GridLayout {
             if self.merges.get(row, c).is_some() {
                 return false;
             }
-            sheet
-                .get_cell(row, c)
-                .map(|cell| cell.value.is_empty())
-                .unwrap_or(true)
+            cell_at(c).map(|cell| cell.value.is_empty()).unwrap_or(true)
         };
 
         // Visual direction helpers:

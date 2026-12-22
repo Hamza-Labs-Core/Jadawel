@@ -10,6 +10,7 @@ pub enum Token {
     Ident(String),
     SheetPrefix(String),
     ExternalRef(String),
+    StructuredRef(String),
     Plus,
     Minus,
     Star,
@@ -132,25 +133,48 @@ pub(crate) fn tokenize_with_strings(
             ));
         }
 
-        // Unquoted external workbook reference `[1]Sheet1!A1`
+        // Unquoted external workbook reference `[1]Sheet1!A1` OR structured table
+        // reference `[Amount]`, `[@Price]`, `[[#Data],[Col1]:[Col2]]`.
         if ch == '[' {
             let start = i;
-            while i < len && chars[i] != ']' {
+            i += 1;
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if chars[i] == '\'' && i + 1 < len {
+                    // Excel structured-ref escape (`'[`, `']`, `'#`, `'@`, `''`).
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == '[' {
+                    depth += 1;
+                } else if chars[i] == ']' {
+                    depth -= 1;
+                }
                 i += 1;
             }
-            if i < len {
-                i += 1;
-            }
-            while i < len
+            // Check whether a sheet qualifier `Sheet1!` follows the closing bracket.
+            let after_bracket = i;
+            let mut k = after_bracket;
+            let mut saw_bang = false;
+            while k < len
                 && !matches!(
-                    chars[i],
-                    '+' | '-' | '*' | '/' | '^' | '&' | '=' | '<' | '>' | ',' | ')' | ' '
+                    chars[k],
+                    '+' | '-' | '*' | '/' | '^' | '&' | '=' | '<' | '>' | ',' | ';' | ')' | ' '
                 )
             {
-                i += 1;
+                if chars[k] == '!' {
+                    saw_bang = true;
+                }
+                k += 1;
             }
-            let raw: String = chars[start..i].iter().collect();
-            tokens.push(Token::ExternalRef(raw));
+            if saw_bang {
+                i = k;
+                let raw: String = chars[start..i].iter().collect();
+                tokens.push(Token::ExternalRef(raw));
+            } else {
+                let raw: String = chars[start..after_bracket].iter().collect();
+                tokens.push(Token::StructuredRef(raw));
+            }
             continue;
         }
 

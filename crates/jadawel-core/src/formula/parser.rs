@@ -203,6 +203,7 @@ impl Parser {
                 }
                 Ok(Expr::ExternalInert(raw))
             }
+            Token::StructuredRef(raw) => Ok(Expr::StructuredRef(raw)),
             Token::LParen => {
                 let inner = self.parse_comparison()?;
                 if !matches!(self.advance(), Token::RParen) {
@@ -240,6 +241,11 @@ impl Parser {
                         name: clean_name,
                         args,
                     })
+                } else if matches!(self.peek(), Token::StructuredRef(_)) {
+                    let Token::StructuredRef(spec) = self.advance() else {
+                        unreachable!();
+                    };
+                    Ok(Expr::StructuredRef(format!("{ident}{spec}")))
                 } else if let Some((r1, c1)) = parse_cell_ref(&ident) {
                     if matches!(self.peek(), Token::Colon) {
                         self.advance();

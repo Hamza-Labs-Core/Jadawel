@@ -7,12 +7,15 @@ use tracing::{debug, warn};
 use crate::error::{JadawelError, Result};
 use crate::hijri;
 use crate::model::{
-    Alignment, BorderEdge, BorderLineStyle, Borders, Cell, CellError, CellStyle, CellValue,
-    ChartKind, ChartModel, Color, ColumnSpec, DrawingAnchor, FillStyle, FontStyle, FreezePanes,
-    HorizontalAlign, Hyperlink, ImagePlaceholder, MergedRange, RowSpec, Sheet, SourceFormat,
-    VerticalAlign, Workbook, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
+    parse_cell_ref, Alignment, BorderEdge, BorderLineStyle, Borders, Cell, CellError, CellStyle,
+    CellValue, ChartKind, ChartModel, Color, ColumnSpec, DrawingAnchor, FillStyle, FontStyle,
+    FreezePanes, HorizontalAlign, Hyperlink, ImagePlaceholder, MergedRange, RowSpec, Sheet,
+    SourceFormat, VerticalAlign, Workbook, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
 };
 use crate::security::{parse_xml_safe, SafeZip, SecurityLimits};
+use crate::table::{
+    unique_column_name_against, validate_table_name, Table, TableAutoFilter, TableColumn,
+};
 
 #[derive(Debug, Default, Clone)]
 struct OdsColStyle {
@@ -251,7 +254,182 @@ pub fn parse_ods_from_zip(
         ));
     }
 
+    parse_ods_database_ranges(
+        content_doc.root_element(),
+        &mut wb,
+        &mut total_bytes,
+        limits,
+    )?;
+
     Ok(wb)
+}
+
+/// Parses ODF `<table:database-ranges><table:database-range .../>` metadata into
+/// `Sheet::tables` so ODS tables keep their range, name, header, and filter flags.
+fn parse_ods_database_ranges(
+    root: Node<'_, '_>,
+    wb: &mut Workbook,
+    total_bytes: &mut usize,
+    limits: &SecurityLimits,
+) -> Result<()> {
+    for db_node in root
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "database-range")
+    {
+        let Some(addr) = attr_local(db_node, "target-range-address") else {
+            continue;
+        };
+        let Some((sheet_name, range)) = parse_ods_range_address(addr) else {
+            continue;
+        };
+        if range.end_row > limits.max_row_index || range.end_col > limits.max_col_index {
+            continue;
+        }
+        let Some(sheet_idx) = wb.sheet_index_by_name(&sheet_name) else {
+            continue;
+        };
+        if wb.sheets[sheet_idx].tables.len() >= limits.max_tables_per_sheet {
+            return Err(JadawelError::SecurityLimit(format!(
+                "ODS database-range count exceeds limit {}",
+                limits.max_tables_per_sheet
+            )));
+        }
+        let width = range
+            .end_col
+            .saturating_sub(range.start_col)
+            .saturating_add(1) as usize;
+        if width > limits.max_table_columns {
+            return Err(JadawelError::SecurityLimit(format!(
+                "ODS database-range column count {width} exceeds limit {}",
+                limits.max_table_columns
+            )));
+        }
+        let overlaps = wb.sheets[sheet_idx].tables.iter().any(|existing| {
+            existing.range.start_row <= range.end_row
+                && existing.range.end_row >= range.start_row
+                && existing.range.start_col <= range.end_col
+                && existing.range.end_col >= range.start_col
+        });
+        if overlaps {
+            continue;
+        }
+
+        let header_row = attr_local(db_node, "contains-header")
+            .map(|v| !v.eq_ignore_ascii_case("false") && v != "0")
+            .unwrap_or(true);
+        let has_filter = attr_local(db_node, "display-filter-buttons")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
+        let raw_name = attr_local(db_node, "name").unwrap_or("").trim();
+        let name = if let Ok(valid) = validate_table_name(raw_name) {
+            if !wb.table_name_in_use(&valid, None) {
+                valid
+            } else {
+                wb.next_table_name()
+            }
+        } else {
+            wb.next_table_name()
+        };
+        account_bytes(total_bytes, name.len(), limits)?;
+
+        let id = wb.next_table_id();
+        let mut columns = Vec::with_capacity(width);
+        let mut used_col_names = HashSet::new();
+        for (i, c) in (range.start_col..=range.end_col).enumerate() {
+            let header_text = if header_row {
+                let t = wb.sheets[sheet_idx].formatted_cell_text(range.start_row, c, wb);
+                (!t.trim().is_empty()).then_some(t)
+            } else {
+                None
+            };
+            let col_name = unique_column_name_against(header_text.as_deref(), &used_col_names);
+            account_bytes(total_bytes, col_name.len(), limits)?;
+            used_col_names.insert(col_name.to_lowercase());
+            columns.push(TableColumn::new((i as u32) + 1, col_name));
+        }
+
+        wb.sheets[sheet_idx].tables.push(Table {
+            id,
+            name: name.clone(),
+            display_name: name,
+            range,
+            header_row,
+            total_row: false,
+            totals_row_shown: false,
+            banded_rows: false,
+            banded_columns: false,
+            first_column: false,
+            last_column: false,
+            style_id: None,
+            columns,
+            autofilter: has_filter.then(|| TableAutoFilter::simple(range)),
+            sort_state_xml: None,
+            header_row_dxf_id: None,
+            data_dxf_id: None,
+            totals_row_dxf_id: None,
+            table_border_dxf_id: None,
+            header_row_border_dxf_id: None,
+            totals_row_border_dxf_id: None,
+            raw_part: None,
+            dirty: false,
+        });
+    }
+    Ok(())
+}
+
+/// Parses an ODF cell range address like `Sheet1.A1:Sheet1.C5`, `$Sheet1.$A$1:$C$5`,
+/// or `'My Sheet'.A1:'My Sheet'.C5`.
+fn parse_ods_range_address(raw: &str) -> Option<(String, MergedRange)> {
+    let trimmed = raw.trim();
+    let (left, right_opt) = match trimmed.split_once(':') {
+        Some((a, b)) => (a.trim(), Some(b.trim())),
+        None => (trimmed, None),
+    };
+    let (sheet1, (r1, c1)) = parse_ods_cell_address(left)?;
+    let (r2, c2) = if let Some(right) = right_opt {
+        if let Some((sheet2, coord2)) = parse_ods_cell_address(right) {
+            if !sheet2.is_empty() && sheet2.to_lowercase() != sheet1.to_lowercase() {
+                return None;
+            }
+            coord2
+        } else {
+            parse_cell_ref(right.trim_start_matches('.'))?
+        }
+    } else {
+        (r1, c1)
+    };
+    Some((
+        sheet1,
+        MergedRange::clamped(r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2)),
+    ))
+}
+
+fn parse_ods_cell_address(raw: &str) -> Option<(String, (u32, u32))> {
+    let s = raw.trim().trim_start_matches('$');
+    let (sheet, cell_part) = if let Some(rest) = s.strip_prefix('\'') {
+        let mut sheet = String::new();
+        let mut chars = rest.char_indices().peekable();
+        let mut end_idx = None;
+        while let Some((idx, ch)) = chars.next() {
+            if ch == '\'' {
+                if chars.peek().is_some_and(|&(_, next)| next == '\'') {
+                    sheet.push('\'');
+                    chars.next();
+                } else {
+                    end_idx = Some(idx + 1);
+                    break;
+                }
+            } else {
+                sheet.push(ch);
+            }
+        }
+        let after = rest.get(end_idx?..)?.strip_prefix('.')?;
+        (sheet, after)
+    } else {
+        let (sh, cell) = s.split_once('.')?;
+        (sh.trim_start_matches('$').to_string(), cell)
+    };
+    let coord = parse_cell_ref(cell_part)?;
+    Some((sheet, coord))
 }
 
 fn account_bytes(total_bytes: &mut usize, add: usize, limits: &SecurityLimits) -> Result<()> {

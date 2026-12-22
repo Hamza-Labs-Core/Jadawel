@@ -1086,6 +1086,10 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             Expr::Bool(b) => CellValue::Bool(*b),
             Expr::Error(e) => CellValue::Error(*e),
             Expr::ExternalInert(_) => CellValue::Error(CellError::Ref),
+            Expr::StructuredRef(_) => {
+                self.unsupported = true;
+                CellValue::Error(CellError::Name)
+            }
             Expr::Name(name) => {
                 if let Some((scope, def)) = wb.resolve_name(sheet_idx, name) {
                     match parse_formula(def, self.limits.max_depth) {

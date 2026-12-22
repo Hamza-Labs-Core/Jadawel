@@ -412,6 +412,22 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             "merged range overlaps an existing merge" => {
                 "يتداخل النطاق مع خلايا مدمجة. ألغِ الدمج أولًا."
             }
+            "Table range cannot overlap an existing table." => {
+                "لا يمكن أن يتداخل نطاق الجدول مع جدول موجود."
+            }
+            "Tables cannot contain merged cells." => "لا يمكن أن تحتوي الجداول على خلايا مدمجة.",
+            "Cannot merge cells inside a table." => "لا يمكن دمج الخلايا داخل جدول.",
+            r if r.starts_with(jadawel_core::edit::OPAQUE_TABLE_COLLISION_PREFIX) => {
+                if let Some(start) = r.find('(') {
+                    if let Some(end) = r[start + 1..].find(')') {
+                        let name = &r[start + 1..start + 1 + end];
+                        return format!(
+                            "لا يمكن تنفيذ هذا التعديل لأن الورقة تحتوي على جدول غير قابل للقراءة أو متداخل ({name}) ولا يمكن تحديثه بأمان."
+                        );
+                    }
+                }
+                "لا يمكن تنفيذ هذا التعديل لأن الورقة تحتوي على جدول غير قابل للقراءة أو متداخل ولا يمكن تحديثه بأمان."
+            }
             r if r.contains("part of an array formula") => {
                 "لا يمكن تغيير جزء من صيغة صفيف. حدّد الصفيف بأكمله."
             }
@@ -1324,6 +1340,18 @@ mod arabic_text_tests {
         assert!(
             ar_name.contains("1") && ar_name.contains("31"),
             "ar={ar_name}"
+        );
+
+        let opaque_err = JadawelError::MalformedContent(format!(
+            "{} (Sales_2) that cannot be updated safely.",
+            jadawel_core::edit::OPAQUE_TABLE_COLLISION_PREFIX
+        ));
+        let en_opaque = editor_error(&opaque_err, false);
+        let ar_opaque = editor_error(&opaque_err, true);
+        assert!(en_opaque.contains("Sales_2"), "en={en_opaque}");
+        assert!(
+            ar_opaque.contains("Sales_2") && ar_opaque.contains("جدول"),
+            "ar={ar_opaque}"
         );
     }
 }
