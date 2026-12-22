@@ -40,7 +40,7 @@ const FORMATS: [&str; 7] = [
     "#,##0.00 \"SAR\"",
     "\"$\"#,##0.00",
     "0%",
-    "[~hijri]yyyy-mm-dd",
+    "[$-1170000]yyyy-mm-dd",
     "yyyy-mm-dd",
 ];
 const ALIGN: [HorizontalAlign; 4] = [
@@ -290,11 +290,18 @@ fn bind_editor_inner(
 }
 
 // Walk populated cells only. A selection can span the entire worksheet.
-fn statistics(sheet: &Sheet, selection: Option<SelectionRange>) -> (SharedString, SharedString) {
+fn statistics(
+    book: &jadawel_core::Workbook,
+    sheet: &Sheet,
+    selection: Option<SelectionRange>,
+) -> (SharedString, SharedString) {
     let Some(selection) = selection else {
         return Default::default();
     };
     let (top, left, bottom, right) = selection.normalized();
+    if top == bottom && left == right {
+        return Default::default();
+    }
     let mut count = 0_u32;
     let mut sum = 0.;
     for (&(_, column), cell) in sheet.cells.range((top, left)..=(bottom, right)) {
@@ -302,6 +309,12 @@ fn statistics(sheet: &Sheet, selection: Option<SelectionRange>) -> (SharedString
             continue;
         }
         if let CellValue::Number(value) = cell.value {
+            if book
+                .format_code_for(cell.style_id)
+                .is_some_and(jadawel_core::numfmt::is_calendar_date)
+            {
+                continue;
+            }
             sum += value;
             count += 1;
         }
@@ -1088,7 +1101,7 @@ impl Editor {
             "".into()
         });
         let (r1, c1, r2, c2) = s.normalized();
-        let (sum, average) = statistics(sheet, self.viewport.selection);
+        let (sum, average) = statistics(book, sheet, self.viewport.selection);
         w.set_selection_sum(sum);
         w.set_selection_average(average);
         w.set_count(
@@ -1104,7 +1117,17 @@ impl Editor {
                 if let Some(formula) = &cell.formula {
                     format!("={formula}")
                 } else if let CellValue::Number(n) = &cell.value {
-                    n.to_string()
+                    if n.fract() == 0.
+                        && book
+                            .format_code_for(cell.style_id)
+                            .is_some_and(jadawel_core::numfmt::is_calendar_date)
+                    {
+                        jadawel_core::hijri::excel_serial_to_date_parts(*n, book.date_1904)
+                            .map(|(year, month, day)| format!("{year:04}-{month:02}-{day:02}"))
+                            .unwrap_or_else(|| n.to_string())
+                    } else {
+                        n.to_string()
+                    }
                 } else {
                     let text = cell.value.to_plain_string();
                     let is_text = matches!(cell.value, CellValue::Text(_) | CellValue::RichText(_));
@@ -1275,6 +1298,21 @@ fn editor_theme(dark: bool) -> RenderTheme {
 #[cfg(test)]
 mod arabic_text_tests {
     use super::*;
+
+    #[test]
+    fn editor_format_brackets_are_excel_compatible() {
+        let demo = crate::demo_workbook();
+        let custom = demo
+            .styles
+            .iter()
+            .filter_map(|style| style.num_fmt_code.as_deref());
+        for code in FORMATS.into_iter().chain(custom) {
+            for token in code.split('[').skip(1) {
+                let (name, _) = token.split_once(']').expect("closed format token");
+                assert!(matches!(name, "$-1170000" | "$-1170401" | "Red"), "{code}");
+            }
+        }
+    }
 
     #[test]
     fn xlsx_omissions_and_errors_keep_ascii_digits_and_parity() {

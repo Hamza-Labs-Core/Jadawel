@@ -33,6 +33,14 @@ pub enum Token {
 
 /// Tokenizes an Excel-style formula (with or without a leading `=`).
 pub fn tokenize(input: &str) -> Result<Vec<Token>> {
+    tokenize_with_strings(input, |_| {})
+}
+
+/// Report string literal character spans in the original formula.
+pub(crate) fn tokenize_with_strings(
+    input: &str,
+    mut record: impl FnMut(std::ops::Range<usize>),
+) -> Result<Vec<Token>> {
     let s = input.trim().strip_prefix('=').unwrap_or(input.trim());
     if s.len() > 65_536 {
         return Err(JadawelError::FormulaParse(
@@ -40,6 +48,9 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>> {
         ));
     }
 
+    let offset =
+        input.len() - input.trim_start().len() + usize::from(input.trim_start().starts_with('='));
+    let offset = input[..offset].chars().count();
     let chars: Vec<char> = s.chars().collect();
     let len = chars.len();
     let mut i = 0usize;
@@ -54,6 +65,7 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>> {
 
         // String literal `"..."` with `""` escapes.
         if ch == '"' {
+            let start = i;
             i += 1;
             let mut val = String::new();
             let mut closed = false;
@@ -77,6 +89,7 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>> {
                     "unterminated string literal".into(),
                 ));
             }
+            record(start + offset..i + offset);
             tokens.push(Token::String(val));
             continue;
         }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Deterministic OOXML `.xlsx` serializer and RFC 4180 `.csv`/`.tsv` exporter.
 
+mod excel_format;
 use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::fs::{self, OpenOptions};
@@ -900,7 +901,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             for (id, code) in &custom_fmts {
                 w.charge_nodes(1)?;
                 w.push_str(&format!("<numFmt numFmtId=\"{id}\" formatCode=\""))?;
-                w.write_escaped_attr(code)?;
+                w.write_escaped_attr(&excel_format::code(code))?;
                 w.push_str("\"/>")?;
             }
             w.push_str("</numFmts>")?;
@@ -1106,7 +1107,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                 if let Some(ref code) = dxf.num_fmt_code {
                     let nf_id = dxf.num_fmt_id.unwrap_or(164);
                     w.push_str(&format!("<numFmt numFmtId=\"{nf_id}\" formatCode=\""))?;
-                    w.write_escaped_attr(code)?;
+                    w.write_escaped_attr(&excel_format::code(code))?;
                     w.push_str("\"/>")?;
                 } else if let Some(nf_id) = dxf.num_fmt_id {
                     w.push_str(&format!(
@@ -1432,7 +1433,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                     };
                     w.push_str(&format!("<c r=\"{aref}\"{style_attr}{t_attr}><f{f_attrs}>"))?;
                     if sheet_renames.is_empty() {
-                        w.write_escaped_text(formula)?;
+                        w.write_escaped_text(&excel_format::formula(formula))?;
                     } else {
                         let mut rewritten = formula.to_string();
                         for (old_t, new_t) in sheet_renames {
@@ -1444,7 +1445,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                                 },
                             );
                         }
-                        w.write_escaped_text(&rewritten)?;
+                        w.write_escaped_text(&excel_format::formula(&rewritten))?;
                     }
                     w.push_str("</f>")?;
                     match &cell.value {
@@ -1968,7 +1969,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                 w.push_str("<definedName name=\"")?;
                 w.write_escaped_attr(name)?;
                 w.push_str("\">")?;
-                w.write_escaped_text(expr)?;
+                w.write_escaped_text(&excel_format::formula(expr))?;
                 w.push_str("</definedName>")?;
             }
             for (index, sheet) in wb.sheets.iter().enumerate() {
@@ -1979,7 +1980,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                     w.write_escaped_attr(name)?;
                     w.push_str("\">")?;
                     if renames.is_empty() {
-                        w.write_escaped_text(expr)?;
+                        w.write_escaped_text(&excel_format::formula(expr))?;
                     } else {
                         let mut rewritten = expr.clone();
                         for (old_t, new_t) in renames {
@@ -1991,7 +1992,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                                 },
                             );
                         }
-                        w.write_escaped_text(&rewritten)?;
+                        w.write_escaped_text(&excel_format::formula(&rewritten))?;
                     }
                     w.push_str("</definedName>")?;
                 }

@@ -1160,7 +1160,7 @@ impl Workbook {
     }
 
     /// Excel number format code that applies to `style_id`, if any.
-    fn format_code_for(&self, style_id: usize) -> Option<&str> {
+    pub fn format_code_for(&self, style_id: usize) -> Option<&str> {
         let style = self.style(style_id);
         style
             .num_fmt_code

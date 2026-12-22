@@ -2188,7 +2188,7 @@ pub fn demo_workbook() -> Workbook {
             ..Default::default()
         },
         num_fmt_id: 165,
-        num_fmt_code: Some("[$-170401]d mmmm yyyy".into()),
+        num_fmt_code: Some("[$-1170401]d mmmm yyyy".into()),
         ..Default::default()
     });
     let s_usd = wb.add_style(CellStyle {
