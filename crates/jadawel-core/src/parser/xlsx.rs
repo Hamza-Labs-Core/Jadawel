@@ -40,6 +40,24 @@ struct SharedFormulaDef {
     formula: String,
 }
 
+pub(crate) const PROPERTY_PARTS: [(&str, &str, &str); 3] = [
+    (
+        "docProps/core.xml",
+        "application/vnd.openxmlformats-package.core-properties+xml",
+        "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties",
+    ),
+    (
+        "docProps/app.xml",
+        "application/vnd.openxmlformats-officedocument.extended-properties+xml",
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties",
+    ),
+    (
+        "docProps/custom.xml",
+        "application/vnd.openxmlformats-officedocument.custom-properties+xml",
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties",
+    ),
+];
+
 /// Parses an `.xlsx` workbook from an already-validated [`SafeZip`].
 #[tracing::instrument(skip(zip, limits), fields(title))]
 pub fn parse_xlsx_from_zip(
@@ -50,6 +68,13 @@ pub fn parse_xlsx_from_zip(
     let mut wb = Workbook::new(title, SourceFormat::Xlsx);
     wb.ignored_active_parts = zip.ignored_active_parts.clone();
     let mut total_bytes: usize = 0;
+
+    for (path, _, _) in PROPERTY_PARTS {
+        if let Some(xml) = zip.read_utf8(path)? {
+            parse_xml_safe(path, &xml, limits)?;
+            wb.properties.push((path, xml));
+        }
+    }
 
     // 1. Optional theme colors (`xl/theme/theme1.xml`).
     if let Some(theme_xml) = zip.read_utf8("xl/theme/theme1.xml")? {
@@ -111,7 +136,9 @@ pub fn parse_xlsx_from_zip(
         .ok_or_else(|| JadawelError::MalformedArchive("missing xl/workbook.xml".into()))?;
     let wb_doc = parse_xml_safe("xl/workbook.xml", &wb_xml, limits)?;
 
-    let mut sheet_entries: Vec<(String, String)> = Vec::new();
+    let mut sheet_entries = Vec::new();
+    let mut local_names = HashMap::<usize, std::collections::BTreeMap<String, String>>::new();
+    let mut sheet_index = 0;
     for node in wb_doc.descendants() {
         match node.tag_name().name() {
             "workbookPr" => {
@@ -122,6 +149,16 @@ pub fn parse_xlsx_from_zip(
             "definedName" => {
                 if let Some(name) = node.attribute("name") {
                     if let Some(text) = node.text() {
+                        if let Some(scope) = node.attribute("localSheetId") {
+                            let index = scope.parse::<usize>().map_err(|_| {
+                                JadawelError::MalformedContent("invalid localSheetId".into())
+                            })?;
+                            local_names
+                                .entry(index)
+                                .or_default()
+                                .insert(name.to_owned(), text.to_owned());
+                            continue;
+                        }
                         wb.defined_names
                             .insert(name.to_string(), text.trim().to_string());
                     }
@@ -138,6 +175,8 @@ pub fn parse_xlsx_from_zip(
                 }
             }
             "sheet" => {
+                let index = sheet_index;
+                sheet_index += 1;
                 let name = node.attribute("name").unwrap_or("Sheet").to_string();
                 let rid = attr_any_ns(node, "id").unwrap_or("");
                 let target = if let Some(rel) = wb_rels.get(rid) {
@@ -152,7 +191,12 @@ pub fn parse_xlsx_from_zip(
                 } else {
                     format!("xl/worksheets/sheet{}.xml", sheet_entries.len() + 1)
                 };
-                sheet_entries.push((name, target));
+                sheet_entries.push((
+                    name,
+                    target,
+                    index,
+                    node.attribute("state").map(str::to_owned),
+                ));
                 if sheet_entries.len() > limits.max_sheets {
                     return Err(JadawelError::SecurityLimit(format!(
                         "worksheet count exceeds limit {}",
@@ -177,15 +221,19 @@ pub fn parse_xlsx_from_zip(
     let theme_colors = wb.theme_colors.clone();
     let indexed_colors = wb.indexed_colors.clone();
 
-    for (sheet_name, sheet_path) in sheet_entries {
+    for (sheet_name, sheet_path, index, visibility) in sheet_entries {
+        let names = local_names.remove(&index).unwrap_or_default();
         let Some(sheet_xml) = zip.read_utf8(&sheet_path)? else {
             warn!(part = %sheet_path, "worksheet XML missing, creating empty sheet");
-            wb.sheets.push(Sheet::new(sheet_name));
+            let mut sheet = Sheet::new(sheet_name);
+            sheet.visibility = visibility;
+            sheet.local_names = names;
+            wb.sheets.push(sheet);
             continue;
         };
 
         let sheet_rels = load_part_rels(zip, &sheet_path, limits)?;
-        let sheet = parse_worksheet(
+        let mut sheet = parse_worksheet(
             zip,
             &sheet_name,
             &sheet_path,
@@ -200,6 +248,8 @@ pub fn parse_xlsx_from_zip(
             &mut total_bytes,
             limits,
         )?;
+        sheet.visibility = visibility;
+        sheet.local_names = names;
         if sheet.truncated {
             wb.truncation_warnings.push(format!(
                 "worksheet '{}' reached a safety cap and was truncated",
@@ -811,6 +861,21 @@ fn parse_worksheet(
                 }
             }
             "sheetProtection" => {
+                let mut attrs = Vec::new();
+                for (i, a) in section.attributes().enumerate() {
+                    let key = if let Some(ns) = a.namespace() {
+                        if ns == "http://www.w3.org/XML/1998/namespace" {
+                            format!("xml:{}", a.name())
+                        } else {
+                            attrs.push((format!("xmlns:p{i}"), ns.to_owned()));
+                            format!("p{i}:{}", a.name())
+                        }
+                    } else {
+                        a.name().to_owned()
+                    };
+                    attrs.push((key, a.value().to_owned()));
+                }
+                sheet.protection = Some(attrs);
                 if section
                     .attribute("sheet")
                     .map(|v| v != "0" && v != "false")

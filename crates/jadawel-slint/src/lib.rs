@@ -1076,6 +1076,16 @@ struct RasterFrame {
     cells_truncated: bool,
 }
 
+fn graphite_theme() -> RenderTheme {
+    RenderTheme {
+        paper: Color::rgb(57, 58, 60),
+        ink: Color::rgb(233, 230, 223),
+        gridline: Color::rgb(84, 86, 90),
+        hyperlink: Color::rgb(166, 212, 244),
+        ..RenderTheme::dark()
+    }
+}
+
 fn rasterize_snapshot(
     renderer: &Renderer,
     workbook: &Workbook,
@@ -1087,7 +1097,7 @@ fn rasterize_snapshot(
     let sheet = &workbook.sheets[active_sheet];
     let dl = layout.build_display_list(workbook, sheet, viewport, renderer.shaper());
     let theme = if dark_theme {
-        RenderTheme::dark()
+        graphite_theme()
     } else {
         RenderTheme::light()
     };

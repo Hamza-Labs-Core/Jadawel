@@ -1215,9 +1215,8 @@ fn swatch_index(color: Option<Color>) -> i32 {
 }
 
 fn editor_theme(dark: bool) -> RenderTheme {
-    // Cell paper, ink, gridlines and the accent stay as they were: the accent
-    // also colors chart previews, which belong to the workbook. The row and
-    // column headers are chrome and follow the Maktab surface tokens.
+    // Share Graphite with the reader. Keep the chart accent independent.
+    let graphite = super::graphite_theme();
     let gray = |light, night| {
         let v = if dark { night } else { light };
         Color::rgb(v, v, v)
@@ -1225,18 +1224,18 @@ fn editor_theme(dark: bool) -> RenderTheme {
     let pick = |light: Color, night: Color| if dark { night } else { light };
     let blue = Color::rgb(38, 134, 235);
     RenderTheme {
-        paper: gray(255, 20),
+        paper: pick(Color::rgb(255, 255, 255), graphite.paper),
         header_bg: pick(Color::rgb(245, 247, 250), Color::rgb(33, 37, 45)),
         header_ink: pick(Color::rgb(75, 85, 99), Color::rgb(155, 167, 182)),
         header_border: pick(Color::rgb(220, 226, 234), Color::rgb(51, 57, 67)),
-        gridline: gray(232, 38),
-        ink: gray(8, 242),
+        gridline: pick(Color::rgb(232, 232, 232), graphite.gridline),
+        ink: pick(Color::rgb(8, 8, 8), graphite.ink),
         header_selected_bg: pick(Color::rgb(231, 240, 253), Color::rgb(23, 39, 59)),
         header_selected_ink: pick(Color::rgb(39, 104, 182), Color::rgb(110, 168, 247)),
         accent: blue,
-        hyperlink: blue,
+        hyperlink: pick(blue, graphite.hyperlink),
         selection_fill: Color::rgba(38, 134, 235, 28),
-        freeze_divider: gray(136, 122),
+        freeze_divider: gray(136, 158),
         ..if dark {
             RenderTheme::dark()
         } else {

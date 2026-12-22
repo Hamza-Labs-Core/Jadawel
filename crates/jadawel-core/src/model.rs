@@ -742,6 +742,9 @@ pub struct Sheet {
     pub right_to_left: bool,
     pub show_gridlines: bool,
     pub protected: bool,
+    pub(crate) visibility: Option<String>,
+    pub(crate) protection: Option<Vec<(String, String)>>,
+    pub(crate) local_names: BTreeMap<String, String>,
     /// Data was left out while loading (a cell, row, column or range cap was reached).
     /// Viewers show a warning for this.
     pub truncated: bool,
@@ -777,6 +780,9 @@ impl Sheet {
             right_to_left: false,
             show_gridlines: true,
             protected: false,
+            visibility: None,
+            protection: None,
+            local_names: BTreeMap::new(),
             truncated: false,
             formatting_truncated: false,
             tab_color: None,
@@ -1051,12 +1057,22 @@ pub struct Workbook {
     pub theme_colors: Vec<Color>,
     pub indexed_colors: Vec<Color>,
     pub defined_names: HashMap<String, String>,
+    pub(crate) properties: Vec<(&'static str, String)>,
     pub external_references: Vec<ExternalReference>,
     pub ignored_active_parts: Vec<String>,
     pub truncation_warnings: Vec<String>,
 }
 
 impl Workbook {
+    // Unqualified references in a local name resolve on its owning sheet.
+    pub(crate) fn resolve_name(&self, sheet: usize, name: &str) -> Option<(usize, &str)> {
+        self.sheets
+            .get(sheet)
+            .and_then(|s| s.local_names.get(name))
+            .map(|s| (sheet, s.as_str()))
+            .or_else(|| self.defined_names.get(name).map(|s| (0, s.as_str())))
+    }
+
     pub fn new(title: impl Into<String>, source_format: SourceFormat) -> Self {
         Self {
             title: title.into(),
@@ -1069,6 +1085,7 @@ impl Workbook {
             theme_colors: default_theme_colors(),
             indexed_colors: default_indexed_colors(),
             defined_names: HashMap::new(),
+            properties: Vec::new(),
             external_references: Vec::new(),
             ignored_active_parts: Vec::new(),
             truncation_warnings: Vec::new(),
