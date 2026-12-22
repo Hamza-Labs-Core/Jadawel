@@ -310,6 +310,25 @@ fn desktop_shell_and_pointer_input() {
 }
 
 #[test]
+fn date_edits_remain_numeric_and_date_selections_only_count() {
+    let w = editor(EditSession::new_blank(false));
+    input(&w, "46071");
+    act(&w, A::Format, 5);
+    input(&w, "2026-02-19");
+    assert_eq!(w.get_display_value(), "1447-09-02");
+    assert_eq!(w.get_draft(), "2026-02-19");
+    assert!(w.invoke_navigate(1, 0, false));
+    input(&w, "=A1+1");
+    act(&w, A::Format, 6);
+    assert_eq!(w.get_display_value(), "2026-02-20");
+    assert_eq!(w.get_draft(), "=A1+1");
+    assert!(w.invoke_navigate(-1, 0, true));
+    assert_eq!(w.get_count(), "2");
+    assert_eq!(w.get_selection_sum(), "");
+    assert_eq!(w.get_selection_average(), "");
+}
+
+#[test]
 fn number_presets_preserve_raw_input_and_recalculate_after_shifts() {
     let w = editor(EditSession::new_blank(false));
     input(&w, "46071");
@@ -323,7 +342,15 @@ fn number_presets_preserve_raw_input_and_recalculate_after_shifts() {
     ] {
         act(&w, A::Format, preset);
         assert_eq!(w.get_display_value(), expected);
-        assert_eq!(w.get_draft(), "46071");
+        assert_eq!(
+            w.get_draft(),
+            if matches!(preset, 5 | 6) {
+                "2026-02-18"
+            } else {
+                "46071"
+            }
+        );
+        assert_eq!(w.get_selection_sum(), "");
     }
     press(&w, Key::Tab);
     input(&w, "=A1+1");

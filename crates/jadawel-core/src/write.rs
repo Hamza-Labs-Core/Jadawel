@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Deterministic OOXML `.xlsx` serializer and RFC 4180 `.csv`/`.tsv` exporter.
 
+mod excel_format;
 use std::collections::{HashMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::fs::{self, OpenOptions};
@@ -395,7 +396,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             for (id, code) in &custom_fmts {
                 w.charge_nodes(1)?;
                 w.push_str(&format!("<numFmt numFmtId=\"{id}\" formatCode=\""))?;
-                w.write_escaped_attr(code)?;
+                w.write_escaped_attr(&excel_format::code(code))?;
                 w.push_str("\"/>")?;
             }
             w.push_str("</numFmts>")?;
@@ -686,7 +687,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                         String::new()
                     };
                     w.push_str(&format!("<c r=\"{aref}\"{style_attr}{t_attr}><f{f_attrs}>"))?;
-                    w.write_escaped_text(formula)?;
+                    w.write_escaped_text(&excel_format::formula(formula))?;
                     w.push_str("</f>")?;
                     match &cell.value {
                         CellValue::Number(n) if n.is_finite() => {
@@ -906,7 +907,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                 w.push_str("<definedName name=\"")?;
                 w.write_escaped_attr(name)?;
                 w.push_str("\">")?;
-                w.write_escaped_text(expr)?;
+                w.write_escaped_text(&excel_format::formula(expr))?;
                 w.push_str("</definedName>")?;
             }
             for (index, sheet) in wb.sheets.iter().enumerate() {
@@ -915,7 +916,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                     w.push_str(&format!("<definedName localSheetId=\"{index}\" name=\""))?;
                     w.write_escaped_attr(name)?;
                     w.push_str("\">")?;
-                    w.write_escaped_text(expr)?;
+                    w.write_escaped_text(&excel_format::formula(expr))?;
                     w.push_str("</definedName>")?;
                 }
             }
