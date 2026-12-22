@@ -1,6 +1,7 @@
 // The UI font (Alexandria UI, SIL OFL 1.1) comes with the Maktab kit, which
 // registers it when imported, so the chrome does not depend on fonts installed on
 // the machine. Glyphs it lacks fall back to the system fonts.
+import { Palette as WidgetPalette } from "std-widgets.slint";
 import { JadawelViewer, SheetTabItem, JadawelTheme } from "viewer.slint";
 
 import { JadawelEditor, EditAction, PaletteItem, Tokens, Accents, KitText, TooltipState, UpdatePhase } from "editor.slint";
@@ -142,7 +143,7 @@ export component JadawelWindow inherits Window {
     // value, so a binding to `width` would be a loop for the compiler.
     init => {
         viewer.available-width = self.width;
-        Tokens.accent = Accents.jadawel;
+        Tokens.document-chrome = true; Tokens.accent = Accents.jadawel;
         Tokens.rtl = root.ui-rtl;
         Tokens.dark = root.dark-theme;
     }
@@ -151,7 +152,10 @@ export component JadawelWindow inherits Window {
         Tokens.rtl = root.ui-rtl;
         root.ui-rtl-changed(root.ui-rtl);
     }
-    changed dark-theme => { Tokens.dark = root.dark-theme; }
+    changed dark-theme => {
+        Tokens.dark = root.dark-theme;
+        WidgetPalette.color-scheme = root.dark-theme ? ColorScheme.dark : ColorScheme.light;
+    }
     changed width => {
         viewer.available-width = self.width;
     }
