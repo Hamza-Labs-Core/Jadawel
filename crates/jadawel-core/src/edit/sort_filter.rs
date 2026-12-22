@@ -59,6 +59,7 @@ impl EditSession {
         self.push_undo_checkpoint();
         let sheet = &mut self.wb.sheets[index];
         restore_rows(sheet);
+        sheet.filter_parts.filter = None;
         sheet.auto_filter = Some(filter);
         for row in hidden {
             if !sheet.is_row_hidden(row) {
@@ -76,6 +77,7 @@ impl EditSession {
             self.push_undo_checkpoint();
             let sheet = &mut self.wb.sheets[index];
             restore_rows(sheet);
+            sheet.filter_parts.filter = None;
             sheet.auto_filter = None;
         }
         Ok(())
@@ -213,6 +215,112 @@ fn restore_rows(sheet: &mut Sheet) {
             spec.hidden = false;
             if *spec == Default::default() {
                 sheet.rows.remove(&row);
+            }
+        }
+    }
+}
+
+/// Map sheet coordinates and only rewrite the affected XML attribute values.
+/// roxmltree ranges always refer to UTF-8 boundaries in the parsed document.
+pub(super) fn shift_filter(sheet: &mut Sheet, at: u32, count: u32, rows: bool, delete: bool) {
+    let end = at.saturating_add(count);
+    let shifted = |value: u32| -> Option<u32> {
+        if value < at {
+            Some(value)
+        } else if !delete {
+            Some(value.saturating_add(count))
+        } else if value < end {
+            None
+        } else {
+            Some(value - count)
+        }
+    };
+    let range = |mut r: MergedRange| {
+        if delete {
+            return shift_merged_range_delete(r, at, end, count, rows);
+        }
+        let (first, last) = if rows {
+            (&mut r.start_row, &mut r.end_row)
+        } else {
+            (&mut r.start_col, &mut r.end_col)
+        };
+        *first = shifted(*first)?;
+        *last = shifted(*last)?;
+        Some(r)
+    };
+    let old = sheet.auto_filter.as_ref().map(|f| f.range);
+    let new = old.and_then(range);
+    let column = |id: u32| {
+        if rows {
+            return Some(id);
+        }
+        shifted(old?.start_col.checked_add(id)?)?.checked_sub(new?.start_col)
+    };
+    if old.is_some() && new.is_none() {
+        restore_rows(sheet);
+    }
+    if rows {
+        sheet.filter_hidden_rows = std::mem::take(&mut sheet.filter_hidden_rows)
+            .into_iter()
+            .filter_map(shifted)
+            .collect();
+    }
+    if let Some(mut filter) = sheet.auto_filter.take() {
+        if let Some(r) = new {
+            filter.range = r;
+            filter.columns = filter
+                .columns
+                .into_iter()
+                .filter_map(|(k, v)| Some((column(k)?, v)))
+                .collect();
+            sheet.auto_filter = Some(filter);
+        }
+    }
+    use crate::table_xml::{self, FilterColOp, ShiftAxis};
+    let axis = if rows { ShiftAxis::Row } else { ShiftAxis::Col };
+    let delta = i64::from(count) * if delete { -1 } else { 1 };
+    let parts = &mut sheet.filter_parts;
+    if parts.filter.is_none() && parts.sort.is_none() { return; }
+    let bindings: Vec<_> = parts.headers.iter().filter_map(|(name, uri)| {
+        Some((name.strip_prefix("xmlns:")?.to_owned(), uri.clone()))
+    }).collect();
+    if let Some(sort) = parts.sort.take() {
+        parts.sort = table_xml::shift_sort_state_xml(&sort, &bindings, axis, at, delta);
+    }
+    if let Some(previous) = old {
+        let Some(current) = new else {
+            parts.filter = None;
+            return;
+        };
+        let op = if rows || at > previous.end_col {
+            None
+        } else if delete && end > previous.start_col {
+            Some(FilterColOp::Delete {
+                rel_start: at.saturating_sub(previous.start_col),
+                rel_end: (end - 1).min(previous.end_col) - previous.start_col,
+            })
+        } else if !delete && at > previous.start_col {
+            Some(FilterColOp::Insert { rel_col: at - previous.start_col, count })
+        } else { None };
+        let mut af = crate::table::TableAutoFilter::simple(current);
+        af.raw_element_xml = parts.filter.take();
+        af.inherited_namespaces = bindings;
+        table_xml::remap_autofilter_xml(&mut af, op, rows.then_some((at, delta)));
+        if !rows {
+            table_xml::shift_autofilter_nested_sort(&mut af, axis, at, delta);
+        }
+        parts.filter = af.raw_element_xml;
+    }
+    let prefix = sheet.filter_parts.wrapper();
+    if let Some(fragment) = sheet.filter_parts.filter.as_deref() {
+        let input = format!("{prefix}{fragment}</worksheet>");
+        if let Ok(doc) = roxmltree::Document::parse(&input) {
+            if let Some(f) = doc
+                .root_element()
+                .first_element_child()
+                .and_then(AutoFilter::read)
+            {
+                sheet.auto_filter = Some(f);
             }
         }
     }

@@ -1542,16 +1542,6 @@ impl EditSession {
     ) -> Result<RecalcReport> {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, at_row, 0)?;
-        if count > 0
-            && self.wb.sheets[sheet_idx]
-                .auto_filter
-                .as_ref()
-                .is_some_and(|filter| at_row <= filter.range.end_row)
-        {
-            return Err(JadawelError::MalformedContent(
-                "Clear the filter before shifting its rows.".into(),
-            ));
-        }
         if count == 0 {
             self.recalc = self.recalculate()?;
             return Ok(self.recalc.clone());
@@ -1575,6 +1565,7 @@ impl EditSession {
                 let target_sheet_name = wb.sheets[sheet_idx].name.clone();
                 {
                     let sheet = &mut wb.sheets[sheet_idx];
+                    sort_filter::shift_filter(sheet, at_row, count, true, false);
                     let old_cells = std::mem::take(&mut sheet.cells);
                     let mut new_max_row = 0u32;
                     for ((r, c), mut cell) in old_cells {
@@ -1680,16 +1671,6 @@ impl EditSession {
     ) -> Result<RecalcReport> {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, at_row, 0)?;
-        if count > 0
-            && self.wb.sheets[sheet_idx]
-                .auto_filter
-                .as_ref()
-                .is_some_and(|filter| at_row <= filter.range.end_row)
-        {
-            return Err(JadawelError::MalformedContent(
-                "Clear the filter before shifting its rows.".into(),
-            ));
-        }
         if count == 0 {
             self.recalc = self.recalculate()?;
             return Ok(self.recalc.clone());
@@ -1709,6 +1690,7 @@ impl EditSession {
                 let target_sheet_name = wb.sheets[sheet_idx].name.clone();
                 let deleted_tables = {
                     let sheet = &mut wb.sheets[sheet_idx];
+                    sort_filter::shift_filter(sheet, at_row, count, true, true);
                     let old_cells = std::mem::take(&mut sheet.cells);
                     for ((r, c), mut cell) in old_cells {
                         if r >= at_row && r < del_end {
@@ -1839,16 +1821,6 @@ impl EditSession {
     ) -> Result<RecalcReport> {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, 0, at_col)?;
-        if count > 0
-            && self.wb.sheets[sheet_idx]
-                .auto_filter
-                .as_ref()
-                .is_some_and(|filter| at_col <= filter.range.end_col)
-        {
-            return Err(JadawelError::MalformedContent(
-                "Clear the filter before shifting its columns.".into(),
-            ));
-        }
         if count == 0 {
             self.recalc = self.recalculate()?;
             return Ok(self.recalc.clone());
@@ -1890,6 +1862,7 @@ impl EditSession {
                 let target_sheet_name = wb.sheets[sheet_idx].name.clone();
                 {
                     let sheet = &mut wb.sheets[sheet_idx];
+                    sort_filter::shift_filter(sheet, at_col, count, false, false);
                     let old_cells = std::mem::take(&mut sheet.cells);
                     let mut new_max_col = 0u32;
                     for ((r, c), mut cell) in old_cells {
@@ -2023,16 +1996,6 @@ impl EditSession {
     ) -> Result<RecalcReport> {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, 0, at_col)?;
-        if count > 0
-            && self.wb.sheets[sheet_idx]
-                .auto_filter
-                .as_ref()
-                .is_some_and(|filter| at_col <= filter.range.end_col)
-        {
-            return Err(JadawelError::MalformedContent(
-                "Clear the filter before shifting its columns.".into(),
-            ));
-        }
         if count == 0 {
             self.recalc = self.recalculate()?;
             return Ok(self.recalc.clone());
@@ -2052,6 +2015,7 @@ impl EditSession {
                 let target_sheet_name = wb.sheets[sheet_idx].name.clone();
                 let (deleted_tables, deleted_cols) = {
                     let sheet = &mut wb.sheets[sheet_idx];
+                    sort_filter::shift_filter(sheet, at_col, count, false, true);
                     let old_cells = std::mem::take(&mut sheet.cells);
                     for ((r, c), mut cell) in old_cells {
                         if c >= at_col && c < del_end {
@@ -3808,6 +3772,7 @@ fn approx_workbook_bytes(wb: &Workbook) -> usize {
             .saturating_add(512)
             .saturating_add(s.name.len())
             .saturating_add(s.rows.len().saturating_mul(32))
+            .saturating_add(s.filter_parts.size())
             .saturating_add(s.filter_hidden_rows.len().saturating_mul(32))
             .saturating_add(s.auto_filter.as_ref().map_or(0, |f| f.approx_bytes()))
             .saturating_add(s.columns.len().saturating_mul(32))

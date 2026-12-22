@@ -767,6 +767,7 @@ pub struct Sheet {
     /// Compact inclusive `(start_row, end_row)` hidden empty-row runs (e.g. from ODS repeats).
     pub hidden_row_ranges: Vec<(u32, u32)>,
     pub auto_filter: Option<crate::filter::AutoFilter>,
+    pub(crate) filter_parts: crate::filter::FilterParts,
     /// Rows hidden by the worksheet filter, excluding manually hidden rows.
     pub filter_hidden_rows: std::collections::BTreeSet<u32>,
     pub default_col_width_px: f32,
@@ -814,6 +815,7 @@ impl Sheet {
             rows: BTreeMap::new(),
             hidden_row_ranges: Vec::new(),
             auto_filter: None,
+            filter_parts: Default::default(),
             filter_hidden_rows: Default::default(),
             default_col_width_px: DEFAULT_COL_WIDTH_PX,
             default_row_height_px: DEFAULT_ROW_HEIGHT_PX,

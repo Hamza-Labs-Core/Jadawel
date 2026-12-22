@@ -134,8 +134,78 @@ impl crate::table::TableAutoFilter {
         if raw.len() > crate::table::MAX_TABLE_AUTOFILTER_XML_BYTES {
             return None;
         }
-        let xml = format!("<autoFilter>{raw}</autoFilter>");
+        let mut xml = String::from("<root");
+        for (prefix, uri) in &self.inherited_namespaces {
+            if !prefix.is_empty() {
+                xml.push_str(&format!(r#" xmlns:{prefix}="{}""#, crate::table_xml::escape_xml_attr(uri)));
+            }
+        }
+        xml.push('>');
+        if let Some(element) = &self.raw_element_xml {
+            xml.push_str(element);
+        } else {
+            xml.push_str(&format!("<autoFilter>{raw}</autoFilter>"));
+        }
+        xml.push_str("</root>");
         let doc = roxmltree::Document::parse(&xml).ok()?;
-        AutoFilter::read_columns(self.range, doc.root_element(), &xml)
+        AutoFilter::read_columns(self.range, doc.root_element().first_element_child()?, &xml)
+    }
+}
+
+/// Worksheet elements and their inherited bindings. Keep independent fragments
+/// so sortState and extLst remain in their original schema positions.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct FilterParts {
+    pub headers: BTreeMap<String, String>,
+    pub filter: Option<String>,
+    pub sort: Option<String>,
+    pub extensions: Option<String>,
+}
+impl FilterParts {
+    pub fn capture(&mut self, node: roxmltree::Node<'_, '_>) {
+        let parent = node.parent_element().expect("worksheet");
+        for ns in parent.namespaces() {
+            if let Some(prefix) = ns.name() {
+                self.headers
+                    .insert(format!("xmlns:{prefix}"), ns.uri().into());
+            }
+        }
+        for attr in parent.attributes().filter(|a| a.name() == "Ignorable") {
+            if let Some(prefix) = attr.namespace().and_then(|uri| parent.lookup_prefix(uri)) {
+                self.headers
+                    .insert(format!("{prefix}:Ignorable"), attr.value().into());
+            }
+        }
+        let raw = Some(node.document().input_text()[node.range()].to_owned());
+        match node.tag_name().name() {
+            "autoFilter" => self.filter = raw,
+            "sortState" => self.sort = raw,
+            "extLst" => self.extensions = raw,
+            _ => {}
+        }
+    }
+    pub fn size(&self) -> usize {
+        self.headers
+            .iter()
+            .map(|(k, v)| k.len() + v.len())
+            .sum::<usize>()
+            + [&self.filter, &self.sort, &self.extensions]
+                .into_iter()
+                .flatten()
+                .map(String::len)
+                .sum::<usize>()
+    }
+    pub fn wrapper(&self) -> String {
+        let mut out = String::from("<worksheet");
+        for (key, val) in &self.headers {
+            out.push_str(&format!(
+                " {key}=\"{}\"",
+                val.replace('&', "&amp;")
+                    .replace('"', "&quot;")
+                    .replace('<', "&lt;")
+            ));
+        }
+        out.push('>');
+        out
     }
 }

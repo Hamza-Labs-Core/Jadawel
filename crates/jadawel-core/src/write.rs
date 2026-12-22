@@ -1287,17 +1287,21 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         zip.start_file(name, opts)
             .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
         let mut w = BudgetZipWriter::new(&mut zip, &mut total_uncompressed);
-        if total_sheet_table_parts == 0 {
-            w.push_str(&format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-                 <worksheet xmlns=\"{SS_NS}\">"
-            ))?;
-        } else {
-            w.push_str(&format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-                 <worksheet xmlns=\"{SS_NS}\" xmlns:r=\"{R_NS}\">"
-            ))?;
+        w.push_str(&format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="{SS_NS}""#
+        ))?;
+        if total_sheet_table_parts > 0 || sheet.filter_parts.headers.contains_key("xmlns:r") {
+            w.push_str(&format!(r#" xmlns:r="{R_NS}""#))?;
         }
+        for (name, value) in &sheet.filter_parts.headers {
+            if name == "xmlns:r" {
+                continue;
+            }
+            w.push_str(&format!(" {name}=\""))?;
+            w.write_escaped_attr(value)?;
+            w.push_str("\"")?;
+        }
+        w.push_str(">")?;
         w.push_str("<sheetViews><sheetView workbookViewId=\"0\"")?;
         if sheet.right_to_left {
             w.push_str(" rightToLeft=\"1\"")?;
@@ -1573,7 +1577,10 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             w.charge_nodes(1)?;
             w.push_str("<sheetProtection sheet=\"1\"/>")?;
         }
-        if let Some(filter) = &sheet.auto_filter {
+        if let Some(raw) = &sheet.filter_parts.filter {
+            w.charge_nodes(raw.matches('<').count())?;
+            w.push_str(raw)?;
+        } else if let Some(filter) = &sheet.auto_filter {
             use crate::filter::FilterRule;
             let range = filter.range;
             let a = cell_ref_a1(range.start_row, range.start_col);
@@ -1615,6 +1622,10 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             }
             w.push_str("</autoFilter>")?;
         }
+        if let Some(raw) = &sheet.filter_parts.sort {
+            w.charge_nodes(raw.matches('<').count())?;
+            w.push_str(raw)?;
+        }
         if !sheet.merged_cells.is_empty() {
             w.charge_nodes(1)?;
             w.push_str(&format!(
@@ -1645,6 +1656,10 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                 w.push_str("\"/>")?;
             }
             w.push_str("</tableParts>")?;
+        }
+        if let Some(raw) = &sheet.filter_parts.extensions {
+            w.charge_nodes(raw.matches('<').count())?;
+            w.push_str(raw)?;
         }
         w.push_str("</worksheet>")?;
 

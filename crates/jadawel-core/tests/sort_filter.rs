@@ -22,8 +22,6 @@ fn unsupported_filter_columns_keep_the_original_xml_and_row_visibility() {
             .filter_values(0, original.range, 0, BTreeSet::from(["5".into()]))
             .is_err());
         assert!(session.sort_rows(0, 1, 2, 0, false).is_err());
-        assert!(session.insert_rows(0, 1, 1).is_err());
-        assert!(session.delete_cols(0, 0, 1).is_err());
         assert!(!session.is_dirty());
         let bytes = write_xlsx(session.workbook()).unwrap();
         let book = parse_bytes(&bytes, Some("copy.xlsx"), &SecurityLimits::default()).unwrap();
@@ -197,6 +195,8 @@ fn table_and_sheet_criteria_share_the_same_rules() {
     let table = jadawel_core::TableAutoFilter {
         range: MergedRange::clamped(2, 3, 8, 4),
         raw_inner_xml: Some(raw.to_string()),
+        raw_element_xml: Some(format!("<x:autoFilter>{}</x:autoFilter>",raw.replace("filterColumn", "x:filterColumn"))),
+        inherited_namespaces: vec![("x".into(), "http://schemas.openxmlformats.org/spreadsheetml/2006/main".into())],
     };
     let criteria = table.criteria().unwrap();
     assert_eq!(criteria.range, table.range);
@@ -206,4 +206,54 @@ fn table_and_sheet_criteria_share_the_same_rules() {
     );
     assert!(criteria.is_preserved());
     assert_eq!(table.raw_inner_xml.as_deref(), Some(raw));
+}
+
+fn worksheet(bytes: &[u8]) -> String {
+    use std::io::{Cursor, Read};
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+    let mut xml = String::new();
+    zip.by_name("xl/worksheets/sheet1.xml")
+        .unwrap()
+        .read_to_string(&mut xml)
+        .unwrap();
+    xml
+}
+#[test]
+fn inherited_filter_namespaces_sort_and_extensions_follow_structural_edits() {
+    let data = include_bytes!("filters/prefixed.xlsx");
+    let mut session =
+        EditSession::open(data, Some("prefixed.xlsx"), &SecurityLimits::default()).unwrap();
+    let export = |session: &EditSession, name: &str| {
+        let bytes = write_xlsx(session.workbook()).unwrap();
+        if let Some(dir) = std::env::var_os("JADAWEL_FILTER_SAMPLES") {
+            std::fs::write(std::path::Path::new(&dir).join(name), &bytes).unwrap();
+        }
+        let xml = worksheet(&bytes);
+        roxmltree::Document::parse(&xml).unwrap();
+        xml
+    };
+    let source = worksheet(data);
+    let saved = export(&session, "saved.xlsx");
+    assert!(saved.contains(
+        &source[source.find("<x:autoFilter").unwrap()..source.find("</worksheet>").unwrap()]
+    ));
+    assert!(saved.contains("mc:Ignorable="));
+    assert!(session.workbook().sheets[0]
+        .auto_filter
+        .as_ref()
+        .unwrap()
+        .is_preserved());
+    session.insert_cols(0, 1, 1).unwrap();
+    session.insert_rows(0, 0, 1).unwrap();
+    let shifted = export(&session, "shifted.xlsx");
+    assert!(shifted.contains(r#"<x:filterColumn colId="2">"#));
+    assert!(shifted.contains(r#"<x:sortState ref="A3:D4"><x:sortCondition ref="C3:C4"/>"#));
+    assert!(session.workbook().sheets[0].is_row_hidden(2));
+    session.delete_rows(0, 0, 1).unwrap();
+    session.delete_cols(0, 1, 1).unwrap();
+    let back = export(&session, "restored.xlsx");
+    assert!(back.contains(r#"<x:filterColumn colId="1">"#));
+    assert!(back.contains(r#"<x:sortCondition ref="B2:B3"/>"#));
+    session.clear_filter(0).unwrap();
+    assert!(!session.workbook().sheets[0].is_row_hidden(1));
 }

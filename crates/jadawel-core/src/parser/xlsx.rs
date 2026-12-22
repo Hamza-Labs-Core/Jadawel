@@ -1410,6 +1410,15 @@ fn parse_worksheet(
             "autoFilter" => {
                 account_bytes(total_bytes, section.range().len(), limits)?;
                 sheet.auto_filter = crate::filter::AutoFilter::read(section);
+                sheet.filter_parts.capture(section);
+            }
+            "sortState" => {
+                account_bytes(total_bytes, section.range().len(), limits)?;
+                sheet.filter_parts.capture(section);
+            }
+            "extLst" if sheet.auto_filter.is_some() => {
+                account_bytes(total_bytes, section.range().len(), limits)?;
+                sheet.filter_parts.capture(section);
             }
             "mergeCells" => {
                 let mut seen: HashSet<MergedRange> = HashSet::new();
