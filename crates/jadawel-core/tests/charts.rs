@@ -105,3 +105,144 @@ fn imported_chart_style_and_sources_survive_export() {
     let resolved = sheet.charts[0].resolved(saved.workbook(), sheet);
     assert_eq!(resolved.series[0].cached_values, [23., 37., 28.]);
 }
+
+#[test]
+fn round_steps_have_headroom_and_cross_zero() {
+    let mut session = seed();
+    session.set_cell_input(0, 1, 1, "34").unwrap();
+    session.set_cell_input(0, 3, 1, "19").unwrap();
+    session
+        .insert_chart(0, MergedRange::clamped(0, 0, 3, 1), ChartKind::Column)
+        .unwrap();
+    let mut chart = session.workbook().sheets[0].charts[0].clone();
+    assert_eq!(chart.axis(), (0., 10., 4));
+    chart.series[0].cached_values = vec![-11., 22., 30.];
+    let (min, step, n) = chart.axis();
+    assert!(min < -11. && min + step * n as f64 > 30.);
+    assert_eq!((min / step).fract(), 0.);
+    chart.series[0].cached_values.fill(0.);
+    assert_eq!(chart.axis(), (0., 1., 4));
+}
+
+fn raw_chart(bytes: &[u8], part: &str) -> Vec<u8> {
+    use std::io::{Cursor, Read};
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+    let mut xml = Vec::new();
+    archive
+        .by_name(part)
+        .unwrap()
+        .read_to_end(&mut xml)
+        .unwrap();
+    xml
+}
+
+#[test]
+fn unchanged_import_preserves_chart_bytes_even_with_missing_caches() {
+    let input = include_bytes!("fixtures/existing-chart.xlsx");
+    let mut s = EditSession::open(input, Some("source.xlsx"), &SecurityLimits::default()).unwrap();
+    s.set_cell_input(0, 99, 4, "خارج النطاق").unwrap();
+    let output = write_xlsx(s.workbook()).unwrap();
+    assert_eq!(
+        raw_chart(input, "xl/charts/chart1.xml"),
+        raw_chart(&output, "xl/charts/chart1_1.xml")
+    );
+    s.rename_sheet(0, "فرع النخيل").unwrap();
+    s.insert_rows(0, 1, 1).unwrap();
+    s.insert_cols(0, 1, 1).unwrap();
+    let xml = String::from_utf8(raw_chart(
+        &write_xlsx(s.workbook()).unwrap(),
+        "xl/charts/chart1_1.xml",
+    ))
+    .unwrap();
+    assert!(xml.contains("'فرع النخيل'!$C$3:$C$5"), "{xml}");
+    assert!(xml.contains("'فرع النخيل'!C1"));
+    s.delete_rows(0, 1, 1).unwrap();
+    s.delete_cols(0, 1, 1).unwrap();
+    let back = reload(&s);
+    assert_eq!(
+        back.workbook().sheets[0].charts[0].series[0]
+            .values_formula
+            .as_deref(),
+        Some("'فرع النخيل'!$B$2:$B$4")
+    );
+}
+
+#[test]
+fn deleting_a_referenced_sheet_invalidates_its_chart_series() {
+    let mut s = seed();
+    s.insert_chart(0, MergedRange::clamped(0, 0, 3, 1), ChartKind::Column)
+        .unwrap();
+    s.add_sheet("Summary", false).unwrap();
+    let mut book = s.workbook().clone();
+    let chart = book.sheets[0].charts.remove(0);
+    book.sheets[1].charts.push(chart);
+    let mut s = reload(&EditSession::from_workbook(book));
+    s.delete_sheet(0).unwrap();
+    let saved = reload(&s);
+    let series = &saved.workbook().sheets[0].charts[0].series[0];
+    assert_eq!(series.values_formula.as_deref(), Some("#REF!"));
+    assert_eq!(series.categories_formula.as_deref(), Some("#REF!"));
+}
+
+#[test]
+fn table_rename_and_removal_follow_structured_chart_references() {
+    let mut s = seed();
+    let id = s
+        .create_table(
+            0,
+            0,
+            0,
+            3,
+            1,
+            jadawel_core::TableCreateOptions {
+                name: Some("Sales".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    s.insert_chart(0, MergedRange::clamped(0, 0, 3, 1), ChartKind::Column)
+        .unwrap();
+    let mut wb = s.workbook().clone();
+    wb.sheets[0].charts[0].series[0].values_formula = Some("Sales[المبيعات]".into());
+    let mut s = EditSession::from_workbook(wb);
+    s.rename_table(0, id, "BranchSales").unwrap();
+    let saved = reload(&s);
+    assert_eq!(
+        saved.workbook().sheets[0].charts[0].series[0]
+            .values_formula
+            .as_deref(),
+        Some("BranchSales[المبيعات]")
+    );
+    s.remove_table(0, id).unwrap();
+    assert_eq!(
+        reload(&s).workbook().sheets[0].charts[0].series[0]
+            .values_formula
+            .as_deref(),
+        Some("#REF!")
+    );
+}
+
+#[test]
+fn first_twelve_pie_slices_are_unique_with_contrasting_neighbours() {
+    let colors: Vec<_> = (0..12)
+        .map(|i| jadawel_core::chart::series_color(i, true))
+        .collect();
+    let luminance = |color: jadawel_core::model::Color| {
+        let channel = |byte: u8| {
+            let v = f64::from(byte) / 255.;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b)
+    };
+    for (i, &color) in colors.iter().enumerate() {
+        assert!(!colors[..i].contains(&color));
+        let l = luminance(color);
+        assert!(1.05 / (l + 0.05) >= 3.);
+        let adjacent = luminance(colors[(i + 1) % colors.len()]);
+        assert!((l.max(adjacent) + 0.05) / (l.min(adjacent) + 0.05) >= 2.);
+    }
+}

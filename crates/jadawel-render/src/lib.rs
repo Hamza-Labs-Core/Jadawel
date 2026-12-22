@@ -4,6 +4,7 @@
 //! attachment thumbnails, and the virtualized Slint viewport.
 
 mod charts;
+pub use charts::{category_hints, CategoryHint};
 pub mod text_shaper;
 
 use tiny_skia::{
@@ -433,7 +434,13 @@ impl Renderer {
                         scale,
                     );
                 }
-                DisplayCommand::DrawChartPlaceholder { rect, chart, rtl } => {
+                DisplayCommand::DrawChartPlaceholder {
+                    rect,
+                    chart,
+                    rtl,
+                    number_format,
+                    colors,
+                } => {
                     let mask = clip_mask(cur_clip, full_clip, pw, ph, scale, &mut mask_cache);
                     self.draw_chart_card(
                         &mut pixmap,
@@ -441,6 +448,8 @@ impl Renderer {
                         cur_clip,
                         chart,
                         *rtl,
+                        number_format.as_deref(),
+                        colors,
                         theme,
                         dl.zoom,
                         scale,
@@ -491,25 +500,37 @@ impl Renderer {
         clip: Rect,
         chart: &ChartModel,
         rtl: bool,
+        number_format: Option<&str>,
+        colors: &[Option<Color>],
         theme: &RenderTheme,
         zoom: f32,
         scale: f32,
         mask: Option<&Mask>,
     ) {
-        fill_rect(pixmap, rect, theme.placeholder_bg, scale, mask);
         // Full plots need room for category labels and a numeric scale.
         let full_plot = matches!(
             chart.kind,
             ChartKind::Pie | ChartKind::Area | ChartKind::Line
         ) || (chart.kind == ChartKind::Column
             && (rect.h >= 180. * zoom || chart.series.len() > 1));
-        let border = if full_plot {
-            theme.placeholder_border
-        } else {
-            theme.accent
-        };
-        stroke_rect(pixmap, rect, 1.5, border, false, scale, mask);
-
+        if full_plot {
+            self.plot(
+                pixmap,
+                rect,
+                clip,
+                chart,
+                rtl,
+                number_format,
+                colors,
+                theme,
+                zoom,
+                scale,
+                mask,
+            );
+            return;
+        }
+        fill_rect(pixmap, rect, theme.placeholder_bg, scale, mask);
+        stroke_rect(pixmap, rect, 1.5, theme.accent, false, scale, mask);
         let title = chart.title.as_deref().unwrap_or_else(|| chart.kind.label());
         let title_rect = Rect::new(
             rect.x + 8.0,
@@ -541,10 +562,6 @@ impl Renderer {
             scale,
         );
 
-        if full_plot {
-            self.plot(pixmap, rect, clip, chart, rtl, theme, zoom, scale, mask);
-            return;
-        }
         // Compact preview for small columns and less common imported kinds.
         let plot_y = rect.y + 32.0 * zoom;
         let plot_h = (rect.h - 44.0 * zoom).max(12.0);

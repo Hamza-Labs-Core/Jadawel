@@ -2634,27 +2634,12 @@ impl EditSession {
                         }
                     }
                 }
-                for chart in &mut dup.charts {
-                    for series in &mut chart.series {
-                        for slot in [&mut series.categories_formula, &mut series.values_formula] {
-                            if let Some(ref f) = slot {
-                                let mut updated = rewrite_copy(f, &act1);
-                                if !old_internal.eq_ignore_ascii_case(old_disp) {
-                                    updated = rewrite_copy(
-                                        &updated,
-                                        &StructuredRefRewrite::RenameTable {
-                                            old_table: old_internal,
-                                            new_table: new_tname,
-                                        },
-                                    );
-                                }
-                                if updated != *f {
-                                    *slot = Some(updated);
-                                }
-                            }
-                        }
+                crate::chart_parts::rewrite(&mut dup, |f| {
+                    let updated = rewrite_copy(f, &act1);
+                    if old_internal.eq_ignore_ascii_case(old_disp) { updated } else {
+                        rewrite_copy(&updated, &StructuredRefRewrite::RenameTable { old_table: old_internal, new_table: new_tname })
                     }
-                }
+                });
             }
             new_idx = wb.sheets.len();
             wb.sheets.push(dup);
@@ -2895,7 +2880,10 @@ impl EditSession {
             .position(|t| t.id == table_id)
             .ok_or_else(|| JadawelError::MalformedContent("Table not found.".to_string()))?;
         self.push_undo_checkpoint();
-        self.wb.sheets[sheet_idx].tables.remove(pos);
+        let old = self.wb.sheets[sheet_idx].tables.remove(pos);
+        for sheet in &mut self.wb.sheets {
+            crate::chart_parts::rewrite(sheet, |f| crate::table_xml::rewrite_structured_refs_in_formula(f, &crate::table_xml::StructuredRefRewrite::DeleteTable { deleted_table: &old.name }));
+        }
         Ok(())
     }
 
@@ -3277,18 +3265,7 @@ fn rewrite_workbook_structured_refs(
                 }
             }
         }
-        for chart in &mut sheet.charts {
-            for series in &mut chart.series {
-                for slot in [&mut series.categories_formula, &mut series.values_formula] {
-                    if let Some(ref f) = slot {
-                        let updated = rewrite(f, &qualified_only);
-                        if updated != *f {
-                            *slot = Some(updated);
-                        }
-                    }
-                }
-            }
-        }
+        crate::chart_parts::rewrite(sheet, |f| rewrite(f, &qualified_only));
     }
 }
 
@@ -3887,7 +3864,11 @@ fn approx_workbook_bytes(wb: &Workbook) -> usize {
         for part in &s.chart_parts {
             total = total.saturating_add(part.len());
         }
-        for chart in &s.charts {
+        for chart in s
+            .charts
+            .iter()
+            .chain(s.chart_baselines.iter().filter_map(Option::as_deref))
+        {
             total = total
                 .saturating_add(128)
                 .saturating_add(chart.title.as_ref().map_or(0, String::len));
@@ -4050,14 +4031,9 @@ fn rewrite_all_sheet_formulas(
 ) {
     for sheet in wb.sheets.iter_mut() {
         let current_name = sheet.name.clone();
-        for series in sheet.charts.iter_mut().flat_map(|c| &mut c.series) {
-            for f in [&mut series.categories_formula, &mut series.values_formula]
-                .into_iter()
-                .flatten()
-            {
-                *f = shift_formula_refs_scoped(f, &current_name, target_sheet, at, delta, is_row);
-            }
-        }
+        crate::chart_parts::rewrite(sheet, |f| {
+            shift_formula_refs_scoped(f, &current_name, target_sheet, at, delta, is_row)
+        });
         for cell in sheet.cells.values_mut() {
             if let Some(ref f) = cell.formula {
                 let updated =
@@ -4100,14 +4076,9 @@ fn format_sheet_qualifier(name: &str) -> String {
 
 fn rewrite_sheet_name_in_formulas(wb: &mut Workbook, old_name: &str, new_name: Option<&str>) {
     for sheet in wb.sheets.iter_mut() {
-        for series in sheet.charts.iter_mut().flat_map(|c| &mut c.series) {
-            for f in [&mut series.categories_formula, &mut series.values_formula]
-                .into_iter()
-                .flatten()
-            {
-                *f = replace_sheet_refs_in_formula(f, old_name, new_name);
-            }
-        }
+        crate::chart_parts::rewrite(sheet, |f| {
+            replace_sheet_refs_in_formula(f, old_name, new_name)
+        });
         for cell in sheet.cells.values_mut() {
             if let Some(ref f) = cell.formula {
                 let updated = replace_sheet_refs_in_formula(f, old_name, new_name);

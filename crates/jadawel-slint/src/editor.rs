@@ -133,6 +133,7 @@ fn bind_editor_inner(
         sheet: first,
         viewport: Viewport::default(),
         renderer: Renderer::new().with_selection_outline(SELECTION),
+        category_hints: Vec::new(),
     };
     state.normalize_selection();
     win.set_families(ModelRc::from(Rc::new(VecModel::from(
@@ -249,6 +250,17 @@ fn bind_editor_inner(
         }
     });
     let weak = win.as_weak();
+    let hover = editor.clone();
+    win.on_chart_tip(move |x, y| {
+        hover
+            .borrow()
+            .category_hints
+            .iter()
+            .rev()
+            .find(|hint| hint.contains(x, y))
+            .map(|hint| SharedString::from(hint.text.as_str()))
+            .unwrap_or_default()
+    });
     win.on_xlsx_omissions(move |arabic| {
         let e = editor.borrow();
         xlsx_omissions(&e.session.workbook().sheets, arabic).into()
@@ -535,6 +547,7 @@ struct Editor {
     layout: GridLayout,
     viewport: Viewport,
     renderer: Renderer,
+    category_hints: Vec<jadawel_render::CategoryHint>,
 }
 
 impl Editor {
@@ -1452,6 +1465,8 @@ impl Editor {
         });
         w.set_cell_y(y);
         let dl = l.build_display_list(book, sheet, v, self.renderer.shaper());
+        self.category_hints = jadawel_render::category_hints(&dl);
+        w.set_chart_hover("".into());
         let pixmap = self.renderer.render(
             &dl,
             &editor_theme(w.get_dark_theme()),

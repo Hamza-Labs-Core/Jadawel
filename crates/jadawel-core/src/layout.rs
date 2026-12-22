@@ -229,6 +229,8 @@ pub enum DisplayCommand {
     DrawChartPlaceholder {
         rect: Rect,
         chart: ChartModel,
+        colors: Vec<Option<Color>>,
+        number_format: Option<String>,
         rtl: bool,
     },
     DrawFreezeDivider {
@@ -1691,12 +1693,14 @@ impl GridLayout {
                 });
             }
         }
-        for ch in &sheet.charts {
+        for (ordinal, ch) in sheet.charts.iter().enumerate() {
             let rect = anchor_to_rect(&ch.anchor);
             if rect.intersects(clip) {
                 cmds.push(DisplayCommand::DrawChartPlaceholder {
                     rect,
                     chart: ch.resolved(wb, sheet),
+                    colors: sheet.chart_colors.get(ordinal).cloned().unwrap_or_default(),
+                    number_format: ch.number_format(wb, sheet).map(str::to_owned),
                     rtl: sheet.right_to_left,
                 });
             }

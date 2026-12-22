@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Chart rendering has its own test binary so repeated large plots don't run
+//! alongside the single-frame latency regression tests.
+#![cfg(feature = "bundled-fonts")]
+use jadawel_core::layout::{GridLayout, Viewport};
+use jadawel_render::{RenderTheme, Renderer};
+
+#[test]
+fn chart_plots_change_with_their_sources_in_both_directions() {
+    use jadawel_core::{
+        model::{ChartKind, MergedRange},
+        EditSession,
+    };
+    let renderer = Renderer::new();
+    for rtl in [true, false] {
+        let mut pictures = Vec::new();
+        for kind in [
+            ChartKind::Column,
+            ChartKind::Line,
+            ChartKind::Area,
+            ChartKind::Pie,
+        ] {
+            let mut session = EditSession::new_blank(rtl);
+            for (r, name, value) in [
+                (0, "الشهر", "المبيعات"),
+                (1, "يناير", "34"),
+                (2, "فبراير", "12"),
+                (3, "مارس", "19"),
+            ] {
+                let label = if rtl {
+                    name
+                } else {
+                    ["Month", "January", "February", "March"][r as usize]
+                };
+                let value = if !rtl && r == 0 { "Sales" } else { value };
+                session.set_cell_input(0, r, 0, label).unwrap();
+                session.set_cell_input(0, r, 1, value).unwrap();
+            }
+            session
+                .insert_chart(0, MergedRange::clamped(0, 0, 3, 1), kind)
+                .unwrap();
+            let plot = |session: &EditSession| {
+                let wb = session.workbook();
+                let sheet = &wb.sheets[0];
+                let dl = GridLayout::for_sheet(sheet).build_display_list(
+                    wb,
+                    sheet,
+                    &Viewport {
+                        width: 720.,
+                        height: 540.,
+                        selection: None,
+                        ..Default::default()
+                    },
+                    renderer.shaper(),
+                );
+                renderer.render(&dl, &RenderTheme::light(), 1.)
+            };
+            let before = plot(&session);
+            if let Some(dir) = std::env::var_os("JADAWEL_CHART_SAMPLES") {
+                before
+                    .save_png(std::path::Path::new(&dir).join(format!("{kind:?}-{rtl}.png")))
+                    .unwrap();
+            }
+            session.set_cell_input(0, 2, 1, "51").unwrap();
+            let after = plot(&session);
+            // Compare only the plot, excluding the edited worksheet cells.
+            let pixels = |pix: &tiny_skia::Pixmap| pix.data()[720 * 190 * 4..].to_vec();
+            let original = pixels(&before);
+            assert!(original != pixels(&after));
+            assert!(!pictures.contains(&original));
+            pictures.push(original);
+        }
+    }
+}
+
+#[test]
+fn branch_sales_samples() {
+    use jadawel_core::{
+        model::{ChartKind, MergedRange},
+        write_xlsx, EditSession, StylePatch,
+    };
+    let Some(dir) = std::env::var_os("JADAWEL_CHART_SAMPLES") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let renderer = Renderer::new();
+    let sales = [
+        [
+            48500, 51600, 54200, 49100, 53800, 60500, 57800, 63200, 68700, 65400, 72400, 78600,
+        ],
+        [
+            39200, 42500, 41700, 44900, 50100, 48200, 52000, 54600, 57400, 61900, 60800, 68200,
+        ],
+        [
+            30900, 33700, 38600, 35400, 42100, 46700, 43500, 48800, 53300, 51200, 57900, 62700,
+        ],
+    ];
+    for rtl in [true, false] {
+        let language = if rtl { "ar" } else { "en" };
+        let labels = if rtl {
+            [
+                "يناير",
+                "فبراير",
+                "مارس",
+                "أبريل",
+                "مايو",
+                "يونيو",
+                "يوليو",
+                "أغسطس",
+                "سبتمبر",
+                "أكتوبر",
+                "نوفمبر",
+                "ديسمبر",
+            ]
+        } else {
+            [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ]
+        };
+        let headings = if rtl {
+            ["الشهر", "العليا", "الروضة", "النخيل"]
+        } else {
+            ["Month", "Market Square", "Harbour Walk", "North Gate"]
+        };
+        let mut data = EditSession::new_blank(rtl);
+        for (c, h) in headings.iter().enumerate() {
+            data.set_cell_input(0, 0, c as u32, h).unwrap();
+        }
+        for (row, name) in labels.iter().enumerate() {
+            data.set_cell_input(0, row as u32 + 1, 0, name).unwrap();
+            for (i, series) in sales.iter().enumerate() {
+                data.set_cell_input(0, row as u32 + 1, i as u32 + 1, &series[row].to_string())
+                    .unwrap();
+            }
+        }
+        data.set_range_style(
+            0,
+            1,
+            1,
+            12,
+            3,
+            &StylePatch {
+                num_fmt_code: Some(Some("#,##0".into())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for (kind, dozen) in [
+            (ChartKind::Column, false),
+            (ChartKind::Line, false),
+            (ChartKind::Area, false),
+            (ChartKind::Pie, false),
+            (ChartKind::Pie, true),
+        ] {
+            let mut s = EditSession::from_workbook(data.workbook().clone());
+            let pie = kind == ChartKind::Pie && !dozen;
+            if pie {
+                s = EditSession::new_blank(rtl);
+                let names = if rtl {
+                    ["الفرع", "العليا", "الروضة", "النخيل", "الصفا", "النسيم"]
+                } else {
+                    [
+                        "Branch",
+                        "Market Square",
+                        "Harbour Walk",
+                        "North Gate",
+                        "Palm Court",
+                        "West End",
+                    ]
+                };
+                for (row, name) in names.iter().enumerate() {
+                    s.set_cell_input(0, row as u32, 0, name).unwrap();
+                    let value = if row == 0 && rtl {
+                        "المبيعات"
+                    } else {
+                        ["Sales", "154300", "146500", "104100", "122600", "102000"][row]
+                    };
+                    s.set_cell_input(0, row as u32, 1, value).unwrap();
+                }
+            }
+            s.insert_chart(
+                0,
+                MergedRange::clamped(
+                    0,
+                    0,
+                    if pie { 5 } else { 12 },
+                    if kind == ChartKind::Pie { 1 } else { 3 },
+                ),
+                kind,
+            )
+            .unwrap();
+            let mut wb = s.workbook().clone();
+            let chart = &mut wb.sheets[0].charts[0];
+            if pie {
+                chart.anchor.to_col = 10;
+                chart.anchor.to_row = chart.anchor.from_row + 17;
+            }
+            chart.title = Some(
+                match (rtl, kind == ChartKind::Pie) {
+                    (true, true) => "حصة الفروع من مبيعات الربع الأول",
+                    (false, true) => "Share of first-quarter sales by branch",
+                    (true, false) => "مبيعات الفروع بالريال السعودي",
+                    (false, false) => "Branch sales in SAR",
+                }
+                .into(),
+            );
+            let stem = if dozen {
+                chart.title = Some(
+                    if rtl {
+                        "المبيعات الشهرية"
+                    } else {
+                        "Monthly sales"
+                    }
+                    .into(),
+                );
+                format!("Pie12-{language}")
+            } else {
+                format!("{kind:?}-{language}")
+            };
+            std::fs::write(dir.join(format!("{stem}.xlsx")), write_xlsx(&wb).unwrap()).unwrap();
+            let sheet = &wb.sheets[0];
+            let layout = GridLayout::for_sheet(sheet);
+            let vp = Viewport {
+                width: 704.,
+                height: 432.,
+                scroll_y: layout.row_offset(if pie { 7 } else { 14 }),
+                show_headers: false,
+                selection: None,
+                ..Default::default()
+            };
+            let dl = layout.build_display_list(&wb, sheet, &vp, renderer.shaper());
+            for (name, theme) in [
+                ("light", RenderTheme::light()),
+                ("dark", RenderTheme::dark()),
+            ] {
+                for scale in [1, 2] {
+                    let image = renderer.render(&dl, &theme, scale as f32);
+                    assert_eq!(image.width(), 704 * scale);
+                    image
+                        .save_png(dir.join(format!("{stem}-{name}-{scale}x.png")))
+                        .unwrap();
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn long_categories_negative_values_and_zero_series() {
+    use jadawel_core::{
+        model::{ChartKind, MergedRange},
+        EditSession,
+    };
+    let renderer = Renderer::new();
+    for rtl in [false, true] {
+        let mut s = EditSession::new_blank(rtl);
+        for (i, name) in [
+            "Branch",
+            "Total revenue for the northern sales district",
+            "Central district",
+            "Harbour district",
+        ]
+        .iter()
+        .enumerate()
+        {
+            s.set_cell_input(0, 0, i as u32, name).unwrap();
+        }
+        for row in 1..=30 {
+            s.set_cell_input(
+                0,
+                row,
+                0,
+                &format!("{row} • Long branch name by the harbour"),
+            )
+            .unwrap();
+            for col in 1..=3 {
+                let v = if rtl {
+                    0
+                } else {
+                    (row as i32 - 15) * (col as i32)
+                };
+                s.set_cell_input(0, row, col, &v.to_string()).unwrap();
+            }
+        }
+        s.insert_chart(0, MergedRange::clamped(0, 0, 30, 3), ChartKind::Column)
+            .unwrap();
+        let wb = s.workbook();
+        let sheet = &wb.sheets[0];
+        let layout = GridLayout::for_sheet(sheet);
+        let vp = Viewport {
+            width: 704.,
+            height: 432.,
+            scroll_y: layout.row_offset(32),
+            show_headers: false,
+            selection: None,
+            ..Default::default()
+        };
+        let list = layout.build_display_list(wb, sheet, &vp, renderer.shaper());
+        let hints = jadawel_render::category_hints(&list);
+        assert_eq!(hints.len(), 30);
+        assert!(hints[0].text.ends_with("by the harbour"));
+        let image = renderer.render(&list, &RenderTheme::light(), 1.);
+        assert!(image.pixels().iter().filter(|p| p.red() < 140).count() > 300);
+        if let Some(dir) = std::env::var_os("JADAWEL_CHART_SAMPLES") {
+            let name = if rtl { "zero" } else { "negative" };
+            image
+                .save_png(std::path::Path::new(&dir).join(format!("dense-{name}.png")))
+                .unwrap();
+        }
+    }
+}

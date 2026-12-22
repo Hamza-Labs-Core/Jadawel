@@ -355,6 +355,8 @@ export component JadawelEditor inherits Window {
     callback navigate(int, int, bool) -> bool;
     callback pick(float, float, bool) -> bool;
     callback redraw(float, float);
+    callback chart-tip(float,float) -> string;
+    in-out property <string> chart-hover;
     callback printable(string) -> bool;
     callback discard();
 
@@ -1041,7 +1043,7 @@ export component JadawelEditor inherits Window {
                         reject
                     }
                 }
-                TouchArea {
+                grid-pointer := TouchArea {
                     pointer-event(ev) => {
                         if (root.update-installing) { return; }
                         if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
@@ -1051,6 +1053,7 @@ export component JadawelEditor inherits Window {
                         } else if (ev.kind == PointerEventKind.up) { root.selecting = false; }
                     }
                     moved => {
+                        root.chart-hover = self.pressed ? "" : root.chart-tip(self.mouse-x / 1px, self.mouse-y / 1px);
                         if (!root.update-installing && self.pressed && root.selecting) { root.pick(self.mouse-x / 1px,self.mouse-y / 1px,true); }
                     }
                     double-clicked => { if (!root.update-installing) { root.start-inline(root.draft); } }
@@ -1065,6 +1068,7 @@ export component JadawelEditor inherits Window {
                         accept
                     }
                 }
+                Tooltip { width: 100%; height: 100%; hovered: grid-pointer.has-hover && root.chart-hover != "" && root.dialog == ""; text: root.chart-hover; }
                 Rectangle {
                     visible: root.inline-edit;
                     x: root.cell-x; y: root.cell-y; width: root.cell-width; height: root.cell-height;

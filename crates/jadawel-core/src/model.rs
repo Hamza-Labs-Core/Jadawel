@@ -779,6 +779,10 @@ pub struct Sheet {
     pub charts: Vec<ChartModel>,
     /// Original chart parts, indexed by imported chart ordinal.
     pub(crate) chart_parts: Vec<Arc<str>>,
+    pub(crate) chart_colors: Vec<Vec<Option<Color>>>,
+    /// If Excel saved a stale or missing cache, compare edits to the source
+    /// values present on open, keeping an untouched chart byte-identical.
+    pub(crate) chart_baselines: Vec<Option<Arc<ChartModel>>>,
     /// Structured tables (`xl/tables/*.xml` / ODS database ranges) on this sheet.
     pub tables: Vec<Table>,
     /// Unreadable, overlapping, or out-of-bounds table parts preserved verbatim so
@@ -829,6 +833,8 @@ impl Sheet {
             images: Vec::new(),
             charts: Vec::new(),
             chart_parts: Vec::new(),
+            chart_colors: Vec::new(),
+            chart_baselines: Vec::new(),
             tables: Vec::new(),
             opaque_tables: Vec::new(),
             max_row: 0,
