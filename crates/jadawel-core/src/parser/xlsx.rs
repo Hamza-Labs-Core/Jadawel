@@ -155,9 +155,10 @@ pub fn parse_xlsx_from_zip(
                 if let Some(name) = node.attribute("name") {
                     if let Some(text) = node.text() {
                         if let Some(scope) = node.attribute("localSheetId") {
-                            let index = scope.parse::<usize>().map_err(|_| {
-                                JadawelError::MalformedContent("invalid localSheetId".into())
-                            })?;
+                            let Ok(index) = scope.parse::<usize>() else {
+                                wb.omitted_names = true;
+                                continue;
+                            };
                             local_names
                                 .entry(index)
                                 .or_default()
@@ -217,6 +218,13 @@ pub fn parse_xlsx_from_zip(
         return Err(JadawelError::MalformedContent(
             "workbook contains no worksheets".into(),
         ));
+    }
+
+    if local_names.keys().any(|&index| index >= sheet_index) {
+        wb.omitted_names = true;
+    }
+    if wb.omitted_names {
+        warn!("skipped a defined name with an invalid sheet scope");
     }
 
     // 6. Parse each worksheet.

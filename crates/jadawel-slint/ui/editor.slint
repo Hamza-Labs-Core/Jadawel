@@ -18,7 +18,7 @@ export enum EditAction {
     commit, cancel, undo, redo, save, export, zoom, clear,
     bold, italic, align, format, ink, fill, font-size, font-family,
     insert-row, delete-row, insert-col, delete-col, merge, unmerge,
-    select-sheet, add-sheet, delete-sheet, rename, direction, freeze,
+    select-sheet, show-sheet, add-sheet, delete-sheet, rename, direction, freeze,
 }
 
 
@@ -273,6 +273,17 @@ export component JadawelEditor inherits Window {
     in property <string> selection-sum;
     in property <string> selection-average;
     in property <int> format-index;
+    function request-sheet-deletion() {
+        if (root.sheets.length > 1) {
+            root.open-dialog("delete", root.sheet-name);
+        } else {
+            root.message = root.ui-rtl ? "يجب أن تبقى ورقة واحدة ظاهرة على الأقل." : "Keep at least one sheet visible.";
+            root.focus-grid();
+        }
+    }
+    in property <[string]> hidden-sheets;
+    in property <bool> very-hidden;
+    private property <bool> showing-hidden;
     in property <int> active-sheet;
     in property <int> zoom: 100;
     in property <[string]> sheets;
@@ -468,7 +479,7 @@ export component JadawelEditor inherits Window {
         else if (id == 18) { root.run-action(EditAction.freeze,0); }
         else if (id == 19) { root.run-action(EditAction.add-sheet,0); }
         else if (id == 20) { root.open-dialog("rename",root.sheet-name); }
-        else if (id == 21) { if (root.sheets.length > 1) { root.open-dialog("delete",root.sheet-name); } else { root.focus-grid(); } }
+        else if (id == 21) { root.request-sheet-deletion(); }
         else if (id == 22) { root.run-action(EditAction.zoom,min(200,root.zoom + 10)); }
         else if (id == 23) { root.run-action(EditAction.zoom,max(50,root.zoom - 10)); }
         else if (id == 24) { root.run-action(EditAction.zoom,100); }
@@ -774,7 +785,27 @@ export component JadawelEditor inherits Window {
                 Rectangle { y: 50px; width: 100%; height: 1px; background: Tokens.border-card; }
                 if !root.structure: Flickable {
                     x: 10px; y: 61px; width: 204px; height: parent.height - 151px;
-                    content-width: self.width; content-height: max(self.height, root.sheets.length * 36px);
+                    private property <length> below: root.sheets.length * 36px;
+                    private property <length> extra: root.hidden-sheets.length > 0 ? (1 + (root.showing-hidden ? root.hidden-sheets.length : 0)) * 36px : 0px;
+                    content-width: self.width; content-height: max(self.height, self.below + self.extra + (root.very-hidden ? 54px : 0px));
+                    if root.hidden-sheets.length > 0: Tool {
+                        y: parent.below; width: 204px; height: 34px; list-item: true;
+                        label: root.ui-rtl ? "إظهار الأوراق المخفية…" : "Show hidden sheets…";
+                        clicked => { root.showing-hidden = !root.showing-hidden; }
+                    }
+                    if root.showing-hidden: Rectangle {
+                        y: parent.below + 36px; width: 204px; height: root.hidden-sheets.length * 36px;
+                        for name[idx] in root.hidden-sheets: Tool {
+                            y: idx * 36px; width: 204px; height: 34px; list-item: true;
+                            label: name; available: !root.update-installing;
+                            clicked => { root.run-action(EditAction.show-sheet,idx); root.showing-hidden = false; }
+                        }
+                    }
+                    if root.very-hidden: Text {
+                        y: parent.below + parent.extra; width: 204px; height: 54px; wrap: word-wrap;
+                        text: root.ui-rtl ? "في المصنف أوراق مخفية لا يمكن إظهارها هنا." : "Very hidden sheets can’t be shown here.";
+                        horizontal-alignment: root.ui-rtl ? right : left;
+                    }
                     for sheet[i] in root.sheets: Tool {
                         x: 0px; y: i * 36px; width: 204px; height: 34px; size: 12px;
                         label: sheet; list-item: true; active: i == root.active-sheet; available: !root.update-installing;
@@ -792,7 +823,7 @@ export component JadawelEditor inherits Window {
                         clicked => { root.open-dialog("rename",root.sheet-name); } }
                     IconButton { x: root.ui-rtl ? 152px : 44px; y: 48px; icon: EditIcons.delete; destructive: true;
                         text: root.ui-rtl ? "حذف الورقة" : "Delete sheet";
-                        enabled: !root.update-installing && root.sheets.length > 1; clicked => { root.open-dialog("delete",root.sheet-name); } }
+                        enabled: !root.update-installing; clicked => { root.request-sheet-deletion(); } }
                 }
                 if root.structure: Flickable {
                     x: 10px; y: 61px; width: 204px; height: parent.height - 71px;

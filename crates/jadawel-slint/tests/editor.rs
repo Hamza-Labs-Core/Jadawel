@@ -1697,6 +1697,51 @@ fn text_that_looks_like_a_formula_is_edited_as_text() {
 }
 
 #[test]
+fn hidden_sheet_navigation_and_exports() {
+    use std::io::{Cursor, Read, Write};
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default();
+    zip.start_file("xl/workbook.xml", opts).unwrap();
+    zip.write_all(br#"<workbook><sheets><sheet name="Deep" state="veryHidden"/><sheet name="Private" state="hidden"/><sheet name="Public"/></sheets><definedNames><definedName name="Bad" localSheetId="x">A1</definedName><definedName name="Outside" localSheetId="9">B2</definedName><definedName name="Good" localSheetId="2">C3</definedName></definedNames></workbook>"#).unwrap();
+    for i in 1..=3 {
+        zip.start_file(format!("xl/worksheets/sheet{i}.xml"), opts)
+            .unwrap();
+        zip.write_all(b"<worksheet><sheetData/></worksheet>")
+            .unwrap();
+    }
+    let data = zip.finish().unwrap().into_inner();
+    let mut session = EditSession::open(&data, Some("sheets.xlsx"), &Default::default()).unwrap();
+    assert!(session.workbook().omitted_names);
+    assert!(session.show_sheet(0).is_err());
+    assert!(session.delete_sheet(2).is_err());
+    assert!(
+        jadawel_core::write::write_delimited(session.workbook(), 1, Default::default()).is_err()
+    );
+    let saved = jadawel_core::write_xlsx(session.workbook()).unwrap();
+    let mut archive = zip::ZipArchive::new(Cursor::new(saved)).unwrap();
+    let mut xml = String::new();
+    archive
+        .by_name("xl/workbook.xml")
+        .unwrap()
+        .read_to_string(&mut xml)
+        .unwrap();
+    assert!(xml.contains("Good") && !xml.contains("Bad") && !xml.contains("Outside"));
+    assert!(xml.contains(r#"activeTab="2""#));
+    let w = editor(session);
+    assert_eq!(w.get_sheet_name(), "Public");
+    assert_eq!(w.get_sheets().row_count(), 1);
+    assert_eq!(w.get_hidden_sheets().row_count(), 1);
+    assert_eq!(w.get_hidden_sheets().row_data(0).unwrap(), "Private");
+    assert!(w.get_very_hidden());
+    assert!(!w.invoke_action(A::DeleteSheet, 0));
+    act(&w, A::ShowSheet, 0);
+    assert_eq!(w.get_sheet_name(), "Private");
+    act(&w, A::Undo, 0);
+    assert_eq!(w.get_sheet_name(), "Public");
+    assert_eq!(w.get_active_sheet(), 0);
+}
+
+#[test]
 fn toolbar_preserves_quick_commands() {
     let w = editor(EditSession::new_blank(true));
     let expected = [

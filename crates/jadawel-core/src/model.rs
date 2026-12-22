@@ -777,6 +777,13 @@ pub struct Sheet {
 pub type FindBatch = (Vec<(u32, u32)>, Option<(u32, u32)>);
 
 impl Sheet {
+    pub fn is_visible(&self) -> bool {
+        matches!(self.visibility.as_deref(), None | Some("visible"))
+    }
+    pub fn can_unhide(&self) -> bool {
+        self.visibility.as_deref() == Some("hidden")
+    }
+
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -1095,6 +1102,7 @@ pub struct Workbook {
     pub external_references: Vec<ExternalReference>,
     pub ignored_active_parts: Vec<String>,
     pub truncation_warnings: Vec<String>,
+    pub omitted_names: bool,
 }
 
 impl Workbook {
@@ -1126,6 +1134,7 @@ impl Workbook {
             external_references: Vec::new(),
             ignored_active_parts: Vec::new(),
             truncation_warnings: Vec::new(),
+            omitted_names: false,
         }
     }
 

@@ -1437,6 +1437,17 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         if wb.date_1904 {
             w.push_str("<workbookPr date1904=\"1\"/>")?;
         }
+        let active = wb
+            .sheets
+            .iter()
+            .position(|s| s.is_visible())
+            .ok_or_else(|| {
+                JadawelError::MalformedContent("A workbook needs a visible sheet.".into())
+            })?;
+        if active != 0 {
+            w.charge_nodes(2)?;
+            w.push_str(&format!(r#"<bookViews><workbookView activeTab="{active}" firstSheet="{active}"/></bookViews>"#))?;
+        }
         w.push_str("<sheets>")?;
         for (idx, sheet) in wb.sheets.iter().enumerate() {
             w.charge_nodes(1)?;
@@ -1592,6 +1603,11 @@ pub fn write_delimited(wb: &Workbook, sheet_idx: usize, opts: CsvExportOptions) 
         .sheets
         .get(sheet_idx)
         .ok_or_else(|| JadawelError::MalformedContent("sheet index out of bounds".to_string()))?;
+    if !sheet.is_visible() {
+        return Err(JadawelError::MalformedContent(
+            "Show the sheet before exporting it.".into(),
+        ));
+    }
     let mut out: Vec<u8> = Vec::new();
     if opts.utf8_bom {
         out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
