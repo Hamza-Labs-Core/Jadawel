@@ -1079,7 +1079,7 @@ fn graphite_theme() -> RenderTheme {
     RenderTheme {
         paper: Color::rgb(57, 58, 60),
         ink: Color::rgb(233, 230, 223),
-        gridline: Color::rgb(148, 150, 155),
+        gridline: Color::rgb(84, 86, 90),
         hyperlink: Color::rgb(166, 212, 244),
         ..RenderTheme::dark()
     }
