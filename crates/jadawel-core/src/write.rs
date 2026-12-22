@@ -1265,6 +1265,10 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         let sheet_opaque = &prepared_opaque_by_sheet[idx];
         let sheet_renames = &sheet_table_renames[idx];
         let total_sheet_table_parts = sheet_tables.len() + sheet_opaque.len();
+        let mut drawing_id = String::from("rDrawing");
+        while sheet_tables.iter().any(|t| t.rel_id == drawing_id) || sheet_opaque.iter().any(|t| t.rel_id == drawing_id) {
+            drawing_id.push('_');
+        }
         // Collect header cell text overrides so Excel always sees header cells matching `<tableColumn name="..."/>`.
         let mut header_overrides: BTreeMap<(u32, u32), &str> = BTreeMap::new();
         for tbl in sheet_tables {
@@ -1290,7 +1294,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         w.push_str(&format!(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="{SS_NS}""#
         ))?;
-        if total_sheet_table_parts > 0 || sheet.filter_parts.headers.contains_key("xmlns:r") {
+        if total_sheet_table_parts > 0 || !sheet.charts.is_empty() || sheet.filter_parts.headers.contains_key("xmlns:r") {
             w.push_str(&format!(r#" xmlns:r="{R_NS}""#))?;
         }
         for (name, value) in &sheet.filter_parts.headers {
@@ -1640,6 +1644,10 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             }
             w.push_str("</mergeCells>")?;
         }
+        if !sheet.charts.is_empty() {
+            w.charge_nodes(1)?;
+            w.push_str(&format!(r#"<drawing r:id="{drawing_id}"/>"#))?;
+        }
         if total_sheet_table_parts > 0 {
             w.charge_nodes(1)?;
             w.push_str(&format!("<tableParts count=\"{total_sheet_table_parts}\">"))?;
@@ -1663,8 +1671,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         }
         w.push_str("</worksheet>")?;
 
-        // Emit worksheet rels and table parts when this sheet has tables or opaque table parts.
-        if total_sheet_table_parts > 0 {
+        if total_sheet_table_parts > 0 || !sheet.charts.is_empty() {
             let rels_name = format!("xl/worksheets/_rels/sheet{}.xml.rels", idx + 1);
             zip.start_file(rels_name, opts)
                 .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
@@ -1688,7 +1695,30 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                 rw.write_escaped_attr(&op.rel_target)?;
                 rw.push_str("\"/>")?;
             }
+            if !sheet.charts.is_empty() {
+                rw.charge_nodes(1)?;
+                rw.push_str(&format!(r#"<Relationship Id="{drawing_id}" Type="{R_NS}/drawing" Target="../drawings/drawing{}.xml"/>"#,idx+1))?;
+            }
             rw.push_str("</Relationships>")?;
+            if !sheet.charts.is_empty() {
+                let sid = idx + 1;
+                let (drawing, rels) = crate::chart_parts::drawing(sheet, sid);
+                let mut emit = |path: String, xml: String| -> Result<()> {
+                    zip.start_file(path, opts)
+                        .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
+                    let mut out = BudgetZipWriter::new(&mut zip, &mut total_uncompressed);
+                    out.charge_nodes(xml.matches('<').count())?;
+                    out.push_str(&xml)
+                };
+                emit(format!("xl/drawings/drawing{sid}.xml"), drawing)?;
+                emit(format!("xl/drawings/_rels/drawing{sid}.xml.rels"), rels)?;
+                for i in 0..sheet.charts.len() {
+                    emit(
+                        format!("xl/charts/chart{sid}_{}.xml", i + 1),
+                        crate::chart_parts::part(wb, sheet, i)?,
+                    )?;
+                }
+            }
 
             for tbl in sheet_tables {
                 zip.start_file(&tbl.part_path, opts)
@@ -2143,6 +2173,19 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             w.push_str(&format!(
                 "<Override PartName=\"/xl/worksheets/sheet{sid}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
             ))?;
+        }
+        for (idx, sheet) in wb
+            .sheets
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.charts.is_empty())
+        {
+            let sid = idx + 1;
+            w.charge_nodes(1 + sheet.charts.len())?;
+            w.push_str(&format!(r#"<Override PartName="/xl/drawings/drawing{sid}.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>"#))?;
+            for id in 1..=sheet.charts.len() {
+                w.push_str(&format!(r#"<Override PartName="/xl/charts/chart{sid}_{id}.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>"#))?;
+            }
         }
         for part_path in &all_table_part_paths {
             w.push_str("<Override PartName=\"/")?;

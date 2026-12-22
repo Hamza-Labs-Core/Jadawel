@@ -777,6 +777,8 @@ pub struct Sheet {
     pub freeze_panes: FreezePanes,
     pub images: Vec<ImagePlaceholder>,
     pub charts: Vec<ChartModel>,
+    /// Original chart parts, indexed by imported chart ordinal.
+    pub(crate) chart_parts: Vec<Arc<str>>,
     /// Structured tables (`xl/tables/*.xml` / ODS database ranges) on this sheet.
     pub tables: Vec<Table>,
     /// Unreadable, overlapping, or out-of-bounds table parts preserved verbatim so
@@ -826,6 +828,7 @@ impl Sheet {
             freeze_panes: FreezePanes::default(),
             images: Vec::new(),
             charts: Vec::new(),
+            chart_parts: Vec::new(),
             tables: Vec::new(),
             opaque_tables: Vec::new(),
             max_row: 0,

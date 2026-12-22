@@ -347,6 +347,11 @@ impl EditSession {
         Ok(())
     }
 
+    pub(crate) fn append_chart(&mut self, index: usize, chart: crate::model::ChartModel) {
+        self.push_undo_checkpoint();
+        self.wb.sheets[index].charts.push(chart);
+    }
+
     pub fn workbook(&self) -> &Workbook {
         &self.wb
     }
@@ -3879,6 +3884,9 @@ fn approx_workbook_bytes(wb: &Workbook) -> usize {
                 .saturating_add(img.description.as_ref().map_or(0, String::len))
                 .saturating_add(img.target_part.as_ref().map_or(0, String::len));
         }
+        for part in &s.chart_parts {
+            total = total.saturating_add(part.len());
+        }
         for chart in &s.charts {
             total = total
                 .saturating_add(128)
@@ -4042,6 +4050,14 @@ fn rewrite_all_sheet_formulas(
 ) {
     for sheet in wb.sheets.iter_mut() {
         let current_name = sheet.name.clone();
+        for series in sheet.charts.iter_mut().flat_map(|c| &mut c.series) {
+            for f in [&mut series.categories_formula, &mut series.values_formula]
+                .into_iter()
+                .flatten()
+            {
+                *f = shift_formula_refs_scoped(f, &current_name, target_sheet, at, delta, is_row);
+            }
+        }
         for cell in sheet.cells.values_mut() {
             if let Some(ref f) = cell.formula {
                 let updated =
@@ -4084,6 +4100,14 @@ fn format_sheet_qualifier(name: &str) -> String {
 
 fn rewrite_sheet_name_in_formulas(wb: &mut Workbook, old_name: &str, new_name: Option<&str>) {
     for sheet in wb.sheets.iter_mut() {
+        for series in sheet.charts.iter_mut().flat_map(|c| &mut c.series) {
+            for f in [&mut series.categories_formula, &mut series.values_formula]
+                .into_iter()
+                .flatten()
+            {
+                *f = replace_sheet_refs_in_formula(f, old_name, new_name);
+            }
+        }
         for cell in sheet.cells.values_mut() {
             if let Some(ref f) = cell.formula {
                 let updated = replace_sheet_refs_in_formula(f, old_name, new_name);

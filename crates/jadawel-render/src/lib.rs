@@ -3,6 +3,7 @@
 //! Produces deterministic RGBA pixel buffers and PNGs for golden tests,
 //! attachment thumbnails, and the virtualized Slint viewport.
 
+mod charts;
 pub mod text_shaper;
 
 use tiny_skia::{
@@ -432,13 +433,14 @@ impl Renderer {
                         scale,
                     );
                 }
-                DisplayCommand::DrawChartPlaceholder { rect, chart } => {
+                DisplayCommand::DrawChartPlaceholder { rect, chart, rtl } => {
                     let mask = clip_mask(cur_clip, full_clip, pw, ph, scale, &mut mask_cache);
                     self.draw_chart_card(
                         &mut pixmap,
                         *rect,
                         cur_clip,
                         chart,
+                        *rtl,
                         theme,
                         dl.zoom,
                         scale,
@@ -488,13 +490,25 @@ impl Renderer {
         rect: Rect,
         clip: Rect,
         chart: &ChartModel,
+        rtl: bool,
         theme: &RenderTheme,
         zoom: f32,
         scale: f32,
         mask: Option<&Mask>,
     ) {
         fill_rect(pixmap, rect, theme.placeholder_bg, scale, mask);
-        stroke_rect(pixmap, rect, 1.5, theme.accent, false, scale, mask);
+        // Full plots need room for category labels and a numeric scale.
+        let full_plot = matches!(
+            chart.kind,
+            ChartKind::Pie | ChartKind::Area | ChartKind::Line
+        ) || (chart.kind == ChartKind::Column
+            && (rect.h >= 180. * zoom || chart.series.len() > 1));
+        let border = if full_plot {
+            theme.placeholder_border
+        } else {
+            theme.accent
+        };
+        stroke_rect(pixmap, rect, 1.5, border, false, scale, mask);
 
         let title = chart.title.as_deref().unwrap_or_else(|| chart.kind.label());
         let title_rect = Rect::new(
@@ -527,7 +541,11 @@ impl Renderer {
             scale,
         );
 
-        // Draw a clean mini preview of cached series data (until Rosoom renders full vector charts).
+        if full_plot {
+            self.plot(pixmap, rect, clip, chart, rtl, theme, zoom, scale, mask);
+            return;
+        }
+        // Compact preview for small columns and less common imported kinds.
         let plot_y = rect.y + 32.0 * zoom;
         let plot_h = (rect.h - 44.0 * zoom).max(12.0);
         let plot_x = rect.x + 14.0;
@@ -556,27 +574,7 @@ impl Renderer {
                     let bw = (slot_w * 0.68).max(3.0);
                     let by = plot_y + (plot_h - bh);
                     let bar_color = palette[i % palette.len()];
-                    if matches!(chart.kind, ChartKind::Line | ChartKind::Area) && i > 0 {
-                        let prev_frac = (vals[i - 1].abs() / max_v) as f32;
-                        let px = plot_x + (i - 1) as f32 * slot_w + slot_w * 0.5;
-                        let py = plot_y + (plot_h - prev_frac * plot_h);
-                        let nx = plot_x + i as f32 * slot_w + slot_w * 0.5;
-                        let ny = by;
-                        stroke_line(
-                            pixmap,
-                            px,
-                            py,
-                            nx,
-                            ny,
-                            2.0,
-                            theme.accent,
-                            false,
-                            scale,
-                            mask,
-                        );
-                    } else {
-                        fill_rect(pixmap, Rect::new(bx, by, bw, bh), bar_color, scale, mask);
-                    }
+                    fill_rect(pixmap, Rect::new(bx, by, bw, bh), bar_color, scale, mask);
                 }
                 return;
             }

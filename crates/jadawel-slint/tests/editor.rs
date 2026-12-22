@@ -597,13 +597,13 @@ fn save_lists_only_features_present_across_the_workbook() {
     let w = editor(EditSession::from_workbook(wb));
     w.set_ui_rtl(false);
     ctrl(&w, "s");
-    for feature in ["hyperlinks", "charts", "image placeholders"] {
+    for feature in ["hyperlinks", "image placeholders"] {
         assert!(w.get_omissions().contains(feature));
     }
     press(&w, Key::Escape);
     w.set_ui_rtl(true);
     ctrl(&w, "s");
-    assert!(w.get_omissions().contains("المخططات"));
+    assert!(!w.get_omissions().contains("المخططات"));
     press(&w, Key::Escape);
     act(&w, A::SelectSheet, 1);
     act(&w, A::DeleteSheet, 0);
@@ -1807,6 +1807,7 @@ fn toolbar_preserves_quick_commands() {
         (32, "Move to the title bar"),
         (33, "Check for updates"),
         (34, "Sort and filter"),
+        (35, "Insert chart"),
     ];
     for rtl in [false, true] {
         w.set_ui_rtl(rtl);
@@ -1974,4 +1975,44 @@ fn filtered_selection_totals_only_visible_rows() {
     assert!(w.invoke_navigate(2, 0, true));
     assert_eq!(w.get_selection_sum(), "40");
     assert_eq!(w.get_selection_average(), "20");
+}
+
+#[test]
+fn insert_chart_from_keyboard_in_both_languages() {
+    let mut session = EditSession::new_blank(true);
+    for (row, label, n) in [(0, "Month", "Sales"), (1, "Jan", "15"), (2, "Feb", "18")] {
+        session.set_cell_input(0, row, 0, label).unwrap();
+        session.set_cell_input(0, row, 1, n).unwrap();
+    }
+    let w = editor(session);
+    for rtl in [true, false] {
+        w.set_ui_rtl(rtl);
+        assert!(w.invoke_navigate(2, 1, true));
+        w.window().dispatch_event(WindowEvent::KeyPressed {
+            text: Key::Alt.into(),
+        });
+        press(&w, Key::F1);
+        w.window().dispatch_event(WindowEvent::KeyReleased {
+            text: Key::Alt.into(),
+        });
+        assert_eq!(w.get_dialog(), "chart");
+        press(&w, Key::Return);
+        assert_eq!(w.get_dialog(), "", "{}", w.get_message());
+        assert!(w.get_chart_summary().contains("Sales"));
+        let path =
+            std::env::temp_dir().join(format!("jadawel-chart-{}-{rtl}.xlsx", std::process::id()));
+        w.set_parameter(path.to_string_lossy().as_ref().into());
+        act(&w, A::Export, 0);
+        assert_eq!(
+            parse_file(&path, &SecurityLimits::default())
+                .unwrap()
+                .sheets[0]
+                .charts
+                .len(),
+            1
+        );
+        std::fs::remove_file(path).unwrap();
+        act(&w, A::Undo, 0);
+        assert!(w.invoke_navigate(-100, -100, false));
+    }
 }

@@ -1602,6 +1602,7 @@ fn parse_worksheet(
                     &drawing_xml,
                     &drawing_rels,
                     &mut sheet,
+                    total_bytes,
                     limits,
                 )?;
             }
@@ -2029,6 +2030,7 @@ fn parse_drawing(
     xml: &str,
     rels: &HashMap<String, RelEntry>,
     sheet: &mut Sheet,
+    total_bytes: &mut usize,
     limits: &SecurityLimits,
 ) -> Result<()> {
     let doc = parse_xml_safe(drawing_path, xml, limits)?;
@@ -2087,6 +2089,8 @@ fn parse_drawing(
                                             anchor.clone(),
                                             limits,
                                         )?;
+                                        account_bytes(total_bytes, chart_xml.len(), limits)?;
+                                        sheet.chart_parts.push(chart_xml.into());
                                         sheet.charts.push(model);
                                     }
                                 }

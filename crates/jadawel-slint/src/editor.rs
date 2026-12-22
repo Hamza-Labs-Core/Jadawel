@@ -379,9 +379,6 @@ fn xlsx_omissions(sheets: &[Sheet], arabic: bool) -> String {
             "hyperlinks"
         });
     }
-    if sheets.iter().any(|s| !s.charts.is_empty()) {
-        features.push(if arabic { "المخططات" } else { "charts" });
-    }
     if sheets.iter().any(|s| !s.images.is_empty()) {
         features.push(if arabic {
             "العناصر النائبة للصور"
@@ -485,6 +482,9 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             }
             "Cannot sort merged cells, array formulas or hidden row runs." => {
                 "لا يمكن فرز خلايا مدمجة أو صيغ صفيف أو نطاق صفوف مخفية."
+            }
+            "Select headings, labels and numeric values for the chart." => {
+                "حدّد العناوين والتسميات والقيم الرقمية للمخطط."
             }
             "Invalid alignment" => "المحاذاة المحددة غير صالحة.",
             "Invalid number format" => "تنسيق الأرقام غير صالح.",
@@ -823,6 +823,24 @@ impl Editor {
         let rtl = self.current().right_to_left;
         match action {
             Commit | Cancel => return Ok(()),
+            InsertChart => {
+                use jadawel_core::model::{ChartKind, MergedRange};
+                let kind = [
+                    ChartKind::Column,
+                    ChartKind::Line,
+                    ChartKind::Pie,
+                    ChartKind::Area,
+                ]
+                .get(arg as usize)
+                .copied()
+                .ok_or_else(|| invalid("Invalid chart type"))?;
+                self.session
+                    .insert_chart(sheet, MergedRange::clamped(r, c, r2, c2), kind)?;
+                if let Some(anchor) = self.current().charts.last().map(|ch| ch.anchor.clone()) {
+                    self.viewport.selection =
+                        Some(SelectionRange::single(anchor.to_row, anchor.from_col));
+                }
+            }
             PrepareFilter => return self.prepare_filter(w, arg),
             ClearFilter => self.session.clear_filter(sheet)?,
             ApplyFilter | SortRows => {
@@ -1003,6 +1021,7 @@ impl Editor {
         if matches!(
             action,
             Undo | Redo
+                | InsertChart
                 | ApplyFilter
                 | ClearFilter
                 | SortRows
@@ -1248,6 +1267,29 @@ impl Editor {
                 .collect::<Vec<_>>(),
         ))));
         w.set_sheet_name(sheet.name.as_str().into());
+        let summary = sheet
+            .charts
+            .iter()
+            .take(16)
+            .map(|ch| {
+                let kind = if w.get_ui_rtl() {
+                    use jadawel_core::model::ChartKind;
+                    match ch.kind {
+                        ChartKind::Line => "مخطط خطي",
+                        ChartKind::Pie => "مخطط دائري",
+                        ChartKind::Column => "مخطط أعمدة",
+                        ChartKind::Area => "مخطط مساحي",
+                        _ => "مخطط",
+                    }
+                } else {
+                    ch.kind.label()
+                };
+                let anchor = format_cell_ref(ch.anchor.from_row, ch.anchor.from_col);
+                format!("{kind} {} ({anchor})", ch.title.as_deref().unwrap_or(""))
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
+        w.set_chart_summary(summary.into());
         // Preserve the existing sheet list and its scroll position on cell edits.
         let names = w.get_sheets();
         if names.row_count() != book.sheets.iter().filter(|s| s.is_visible()).count()
@@ -1494,11 +1536,11 @@ mod arabic_text_tests {
         let en = xlsx_omissions(&demo.sheets, false);
         let ar = xlsx_omissions(&demo.sheets, true);
         assert!(
-            en.contains("XLSX") && en.contains("charts") && en.contains("hyperlinks"),
+            en.contains("XLSX") && !en.contains("charts") && en.contains("hyperlinks"),
             "en={en}"
         );
         assert!(
-            ar.contains("XLSX") && ar.contains("المخططات") && ar.contains("الارتباطات التشعبية"),
+            ar.contains("XLSX") && !ar.contains("المخططات") && ar.contains("الارتباطات التشعبية"),
             "ar={ar}"
         );
 

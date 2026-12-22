@@ -229,6 +229,7 @@ pub enum DisplayCommand {
     DrawChartPlaceholder {
         rect: Rect,
         chart: ChartModel,
+        rtl: bool,
     },
     DrawFreezeDivider {
         x1: f32,
@@ -1023,7 +1024,7 @@ impl GridLayout {
                 (vp.height - hdr_h).max(0.0),
             );
             cmds.push(DisplayCommand::PushClip(full_grid_clip));
-            self.emit_drawings(sheet, vp, scroll_x, scroll_y, full_grid_clip, &mut cmds);
+            self.emit_drawings(wb, sheet, vp, scroll_x, scroll_y, full_grid_clip, &mut cmds);
             cmds.push(DisplayCommand::PopClip);
         }
 
@@ -1645,8 +1646,10 @@ impl GridLayout {
         Rect::new(x0, cell_rect.y, (x1 - x0).max(cell_rect.w), cell_rect.h)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_drawings(
         &self,
+        wb: &Workbook,
         sheet: &Sheet,
         vp: &Viewport,
         scroll_x: f64,
@@ -1693,7 +1696,8 @@ impl GridLayout {
             if rect.intersects(clip) {
                 cmds.push(DisplayCommand::DrawChartPlaceholder {
                     rect,
-                    chart: ch.clone(),
+                    chart: ch.resolved(wb, sheet),
+                    rtl: sheet.right_to_left,
                 });
             }
         }

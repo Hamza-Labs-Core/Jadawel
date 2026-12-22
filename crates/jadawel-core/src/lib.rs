@@ -8,6 +8,8 @@
 //!   and first-class Hijri functions
 //! - Virtualized grid layout emitting renderer-agnostic display lists
 
+pub mod chart;
+mod chart_parts;
 pub mod clock;
 pub mod edit;
 pub mod error;
