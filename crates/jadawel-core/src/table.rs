@@ -1392,10 +1392,12 @@ impl<'a> TableStyleCache<'a> {
             && last_c > start_c
         {
             let hr = table.range.start_row;
-            cache.header_row_styles[0] =
-                Some(effective_header_layer_only(table, style_ref, base, hr, start_c));
-            cache.header_row_styles[2] =
-                Some(effective_header_layer_only(table, style_ref, base, hr, last_c));
+            cache.header_row_styles[0] = Some(effective_header_layer_only(
+                table, style_ref, base, hr, start_c,
+            ));
+            cache.header_row_styles[2] = Some(effective_header_layer_only(
+                table, style_ref, base, hr, last_c,
+            ));
             if has_interior_col {
                 cache.header_row_styles[1] = Some(effective_header_layer_only(
                     table,
@@ -1430,18 +1432,20 @@ impl<'a> TableStyleCache<'a> {
                         wb, table, style_ref, base, dr0, last_c,
                     ));
                     if has_interior_col {
-                        for cb in 0..c_bands {
+                        for (cb, slot) in
+                            cache.first_data_row[1].iter_mut().enumerate().take(c_bands)
+                        {
                             if let Some(sc) = (start_c + 1..last_c).find(|&c| {
                                 usize::from((c - start_c) % 2 == 1) == cb || !table.banded_columns
                             }) {
-                                cache.first_data_row[1][cb] = Some(effective_table_layer_only(
+                                *slot = Some(effective_table_layer_only(
                                     wb, table, style_ref, base, dr0, sc,
                                 ));
                             }
                         }
                     }
                 }
-                let interior_visible = visible_rows.is_none_or(|(r0, r1)| dr0 + 1 <= r1 && dr1 > r0);
+                let interior_visible = visible_rows.is_none_or(|(r0, r1)| dr0 < r1 && dr1 > r0);
                 if interior_visible && dr1.saturating_sub(dr0) >= 2 && last_c > start_c {
                     let r_sample = [
                         (dr0 + 1..dr1).find(|&r| (r - dr0) % 2 == 0),
@@ -1465,15 +1469,18 @@ impl<'a> TableStyleCache<'a> {
                             wb, table, style_ref, base, sr, last_c,
                         ));
                         if has_interior_col {
-                            for cb in 0..c_bands {
+                            for (cb, slot) in cache.interior_data[1][rb]
+                                .iter_mut()
+                                .enumerate()
+                                .take(c_bands)
+                            {
                                 if let Some(sc) = (start_c + 1..last_c).find(|&c| {
                                     usize::from((c - start_c) % 2 == 1) == cb
                                         || !table.banded_columns
                                 }) {
-                                    cache.interior_data[1][rb][cb] =
-                                        Some(effective_table_layer_only(
-                                            wb, table, style_ref, base, sr, sc,
-                                        ));
+                                    *slot = Some(effective_table_layer_only(
+                                        wb, table, style_ref, base, sr, sc,
+                                    ));
                                 }
                             }
                         }

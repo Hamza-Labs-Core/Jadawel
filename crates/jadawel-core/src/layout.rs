@@ -1282,12 +1282,20 @@ impl GridLayout {
             })
             .collect();
         let vis_cols = c_end.saturating_sub(c_start).saturating_add(1) as usize;
+        // A dense table needs space for fills, borders and text. Bound the estimate
+        // for extreme zoom levels and reuse one row of cell references per pane.
+        let mut row_cells = Vec::new();
+        let mut text_cmds = Vec::new();
         if !visible_tables.is_empty() {
-            let vis_rows = (r_end.saturating_sub(r_start).saturating_add(1) as usize).min(256);
-            cmds.reserve(vis_rows.saturating_mul(vis_cols.min(64)).saturating_mul(3));
+            let vis_rows = (r_end.saturating_sub(r_start).saturating_add(1) as usize).min(128);
+            let estimate = vis_rows * vis_cols.min(32);
+            cmds.reserve(estimate * 4);
+            text_cmds.reserve(estimate);
+            if vis_cols <= 256 && c_start <= c_end {
+                row_cells.resize(vis_cols, None);
+            }
         }
         let mut emitted_merges: HashSet<(u32, u32)> = HashSet::new();
-        let mut text_cmds: Vec<DisplayCommand> = Vec::new();
         let mut overlay_cmds: Vec<DisplayCommand> = Vec::new();
         // Per-column O(1) lookup table for the active row's overlapping tables, rebuilt
         // only when the active table set changes between rows.
@@ -1332,6 +1340,21 @@ impl GridLayout {
                 }
             }
 
+            // Walk the ordered cells once for this row. Text overflow also probes
+            // neighbors, including cells outside the pane, so keep a sparse fallback.
+            if !row_cells.is_empty() {
+                row_cells.fill(None);
+                for (&(_, col), cell) in sheet.cells.range((r, c_start)..=(r, c_end)) {
+                    row_cells[(col - c_start) as usize] = Some(cell);
+                }
+            }
+            let cell_at = |col: u32| {
+                row_cells
+                    .get(col.wrapping_sub(c_start) as usize)
+                    .copied()
+                    .unwrap_or_else(|| sheet.get_cell(r, col))
+            };
+
             for c in c_start..=c_end {
                 let col_w = sheet.col_width_px(c) * zoom;
                 if col_w <= 0.0 {
@@ -1369,7 +1392,11 @@ impl GridLayout {
                     (r, c, Rect::new(x, cell_y, col_w, row_h))
                 };
 
-                let cell_opt = sheet.get_cell(anchor_r, anchor_c);
+                let cell_opt = if anchor_r == r {
+                    cell_at(anchor_c)
+                } else {
+                    sheet.get_cell(anchor_r, anchor_c)
+                };
                 let table_hit = if row_tables.is_empty() {
                     None
                 } else if anchor_r == r && anchor_c == c {
@@ -1453,6 +1480,7 @@ impl GridLayout {
                             {
                                 self.compute_overflow_clip_rect(
                                     sheet,
+                                    cell_at,
                                     anchor_r,
                                     anchor_c,
                                     rect,
@@ -1516,9 +1544,10 @@ impl GridLayout {
     /// Expands a cell's horizontal text clip rect into adjacent empty, unmerged
     /// cells (up to 16 columns) within the same freeze-pane strip.
     #[allow(clippy::too_many_arguments)]
-    fn compute_overflow_clip_rect(
+    fn compute_overflow_clip_rect<'a>(
         &self,
         sheet: &Sheet,
+        cell_at: impl Fn(u32) -> Option<&'a crate::model::Cell>,
         row: u32,
         col: u32,
         cell_rect: Rect,
@@ -1531,10 +1560,7 @@ impl GridLayout {
             if self.merges.get(row, c).is_some() {
                 return false;
             }
-            sheet
-                .get_cell(row, c)
-                .map(|cell| cell.value.is_empty())
-                .unwrap_or(true)
+            cell_at(c).map(|cell| cell.value.is_empty()).unwrap_or(true)
         };
 
         // Visual direction helpers:

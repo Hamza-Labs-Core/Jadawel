@@ -1467,10 +1467,6 @@ pub fn patch_table_xml(
     }
 
     let elem_prefix = extract_tag_prefix(orig_root_open);
-    let inherited_ns: Vec<(String, String)> = root
-        .namespaces()
-        .filter_map(|ns| Some((ns.name()?.to_string(), ns.uri().to_string())))
-        .collect();
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
 
     // 1. Patch root `<table>` attributes (preserving namespaces, xr:uid unless strip_uids, etc.).
@@ -1614,11 +1610,10 @@ pub fn patch_table_xml(
         .collect();
 
     let same_col_sequence = orig_col_nodes.len() == cols.len()
-        && orig_col_nodes.iter().zip(cols.iter()).all(|(n, c)| {
-            n.attribute("id")
-                .and_then(|v| v.parse::<u32>().ok())
-                == Some(c.id)
-        });
+        && orig_col_nodes
+            .iter()
+            .zip(cols.iter())
+            .all(|(n, c)| n.attribute("id").and_then(|v| v.parse::<u32>().ok()) == Some(c.id));
 
     if same_col_sequence && !orig_cols_open.ends_with("/>") {
         // Patch ONLY the `count` attribute (if wrong) and each modified `<tableColumn>` in place!
@@ -1689,34 +1684,29 @@ pub fn patch_table_xml(
     let empty_style_tag = format!("<{elem_prefix}tableStyleInfo/>");
     let build_style_tag = |orig_tag: Option<&str>| -> String {
         let mut tag = orig_tag.unwrap_or(empty_style_tag.as_str()).to_string();
-        tag = patch_opening_tag_attr(&tag, "name", tbl.style_id.as_deref());
-        tag = patch_opening_tag_attr(
-            &tag,
-            "showFirstColumn",
-            Some(if tbl.first_column { "1" } else { "0" }),
-        );
-        tag = patch_opening_tag_attr(
-            &tag,
-            "showLastColumn",
-            Some(if tbl.last_column { "1" } else { "0" }),
-        );
-        tag = patch_opening_tag_attr(
-            &tag,
-            "showRowStripes",
-            Some(if tbl.banded_rows { "1" } else { "0" }),
-        );
-        tag = patch_opening_tag_attr(
-            &tag,
-            "showColumnStripes",
-            Some(if tbl.banded_columns { "1" } else { "0" }),
-        );
+        if style_node.and_then(|node| node.attribute("name")) != tbl.style_id.as_deref() {
+            tag = patch_opening_tag_attr(&tag, "name", tbl.style_id.as_deref());
+        }
+        for (attr, enabled) in [
+            ("showFirstColumn", tbl.first_column),
+            ("showLastColumn", tbl.last_column),
+            ("showRowStripes", tbl.banded_rows),
+            ("showColumnStripes", tbl.banded_columns),
+        ] {
+            let original = style_node
+                .and_then(|node| node.attribute(attr))
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            if original != enabled {
+                tag = patch_opening_tag_attr(&tag, attr, Some(if enabled { "1" } else { "0" }));
+            }
+        }
         tag
     };
     if let Some(node) = style_node {
-        let orig = &xml[node.range()];
+        let orig = &xml[node.range().start..opening_tag_end(xml, node.range().start)?];
         let patched = build_style_tag(Some(orig));
         if patched != orig {
-            edits.push((node.range().start, node.range().end, patched));
+            edits.push((node.range().start, node.range().start + orig.len(), patched));
         }
     } else if tbl.style_id.is_some()
         || tbl.first_column

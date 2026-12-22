@@ -1031,7 +1031,8 @@ fn finding_7_unreadable_and_overlapping_tables_preserved_verbatim_and_warn_on_co
         .insert_rows(0, 1, 1)
         .expect_err("colliding insert_rows must refuse");
     assert!(err_ins.to_string().contains("Orders2"));
-    // Deleting the sheet containing the opaque table is also refused cleanly.
+    // Leave a visible sheet so the last-sheet guard cannot mask the table refusal.
+    s.add_sheet("Spare", false).unwrap();
     let err_del_sheet = s
         .delete_sheet(0)
         .expect_err("deleting sheet with opaque table must refuse");
@@ -1566,8 +1567,9 @@ fn rereview_2_escaped_brackets_bare_table_refs_and_chart_formulas() {
             name: Some("Total".into()),
             categories_formula: Some("Sales[Item]".into()),
             values_formula: Some("Sales[Total]".into()),
+            ..ChartSeries::default()
         }],
-        anchor: None,
+        ..ChartModel::default()
     });
     let mut s2 = EditSession::from_workbook(wb);
     s2.set_cell_input(1, 3, 0, "=SUM(Sales)").unwrap();
@@ -1754,6 +1756,8 @@ fn rereview_3_scoped_namespace_on_table_columns_preserves_all_uids() {
     // Move `xmlns:xr3` from `<table>` down onto `<tableColumns>` (exact `scoped.xlsx` repro!).
     let t1 = std::str::from_utf8(&parts["xl/tables/table1.xml"])
         .unwrap()
+        .replace(" showFirstColumn=\"0\"", "")
+        .replace("showRowStripes=\"1\"", "showRowStripes=\"true\"")
         .replace(
             "\n       xmlns:xr3=\"http://schemas.microsoft.com/office/spreadsheetml/2016/revision3\"",
             "",
@@ -1768,7 +1772,12 @@ fn rereview_3_scoped_namespace_on_table_columns_preserves_all_uids() {
         .map(|(k, v)| (k.as_str(), v.as_slice()))
         .collect();
     let scoped_bytes = build_zip(&entries);
-    let wb = parse_bytes(&scoped_bytes, Some("scoped.xlsx"), &SecurityLimits::default()).unwrap();
+    let wb = parse_bytes(
+        &scoped_bytes,
+        Some("scoped.xlsx"),
+        &SecurityLimits::default(),
+    )
+    .unwrap();
 
     // 1. Renaming one header must keep `xmlns:xr3` on `<tableColumns>` AND ALL 4 `xr3:uid`s!
     let mut s = EditSession::from_workbook(wb.clone());
@@ -1777,8 +1786,12 @@ fn rereview_3_scoped_namespace_on_table_columns_preserves_all_uids() {
     let out_xml = std::str::from_utf8(&read_zip_parts(&saved)["xl/tables/table1.xml"])
         .unwrap()
         .to_string();
+    assert!(!out_xml.contains("showFirstColumn="));
+    assert!(out_xml.contains("showRowStripes=\"true\""));
     assert!(
-        out_xml.contains("xmlns:xr3=\"http://schemas.microsoft.com/office/spreadsheetml/2016/revision3\""),
+        out_xml.contains(
+            "xmlns:xr3=\"http://schemas.microsoft.com/office/spreadsheetml/2016/revision3\""
+        ),
         "scoped xmlns:xr3 must survive: {out_xml}"
     );
     for uid in [
@@ -1787,7 +1800,10 @@ fn rereview_3_scoped_namespace_on_table_columns_preserves_all_uids() {
         "{00000003-0000-0000-0000-000000000003}",
         "{00000004-0000-0000-0000-000000000004}",
     ] {
-        assert!(out_xml.contains(uid), "missing xr3:uid {uid} in:\n{out_xml}");
+        assert!(
+            out_xml.contains(uid),
+            "missing xr3:uid {uid} in:\n{out_xml}"
+        );
     }
     assert_valid_ooxml_table_package(&saved);
 
@@ -1831,7 +1847,12 @@ fn rereview_5_nonstandard_table_part_path_and_rel_id_preserved() {
         .map(|(k, v)| (k.as_str(), v.as_slice()))
         .collect();
     let nonstd_bytes = build_zip(&entries);
-    let wb = parse_bytes(&nonstd_bytes, Some("nonstd.xlsx"), &SecurityLimits::default()).unwrap();
+    let wb = parse_bytes(
+        &nonstd_bytes,
+        Some("nonstd.xlsx"),
+        &SecurityLimits::default(),
+    )
+    .unwrap();
 
     // 1. Unchanged save keeps `xl/tables/table77.xml`, `table77.xml.rels`, `meta.xml`, and `rId98`!
     let saved_unchanged = write_xlsx(&wb).unwrap();
@@ -1864,7 +1885,13 @@ fn rereview_5_nonstandard_table_part_path_and_rel_id_preserved() {
     assert!(p2.contains_key("xl/tables/_rels/table77.xml.rels"));
     let sh1_rels2 = std::str::from_utf8(&p2["xl/worksheets/_rels/sheet1.xml.rels"]).unwrap();
     assert!(sh1_rels2.contains("Id=\"rId98\""), "{sh1_rels2}");
-    assert!(sh1_rels2.contains("Target=\"../tables/table77.xml\""), "{sh1_rels2}");
-    assert!(sh1_rels2.contains("Target=\"../tables/table1.xml\""), "{sh1_rels2}");
+    assert!(
+        sh1_rels2.contains("Target=\"../tables/table77.xml\""),
+        "{sh1_rels2}"
+    );
+    assert!(
+        sh1_rels2.contains("Target=\"../tables/table1.xml\""),
+        "{sh1_rels2}"
+    );
     assert_valid_ooxml_table_package(&saved_edited);
 }

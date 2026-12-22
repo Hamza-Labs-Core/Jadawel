@@ -2756,9 +2756,6 @@ impl EditSession {
         };
 
         self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
-            drop_colliding_opaque_tables(wb, sheet_idx, "creating a new table", |op| {
-                op.range_hint.is_none_or(|r| ranges_intersect(r, range))
-            });
             if table.header_row {
                 for (i, col) in table.columns.iter().enumerate() {
                     let c = table.range.start_col.saturating_add(i as u32);

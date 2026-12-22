@@ -284,7 +284,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
     let mut reserved_table_paths: HashSet<String> = HashSet::new();
     for s in &wb.sheets {
         for tbl in &s.tables {
-            if let Some(ref p) = tbl.raw_part.as_ref().and_then(|rp| rp.part_path.as_ref()) {
+            if let Some(p) = tbl.raw_part.as_ref().and_then(|rp| rp.part_path.as_ref()) {
                 let norm = p.trim_start_matches('/');
                 if is_valid_preserved_table_path(norm) {
                     reserved_table_paths.insert(norm.to_ascii_lowercase());
@@ -335,7 +335,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
     for sheet in &wb.sheets {
         let mut reserved_sheet_rids: HashSet<String> = HashSet::new();
         for tbl in &sheet.tables {
-            if let Some(ref rid) = tbl.raw_part.as_ref().and_then(|rp| rp.rel_id.as_ref()) {
+            if let Some(rid) = tbl.raw_part.as_ref().and_then(|rp| rp.rel_id.as_ref()) {
                 if is_valid_preserved_rel_id(rid) {
                     reserved_sheet_rids.insert(rid.to_ascii_lowercase());
                 }
@@ -1218,10 +1218,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         }
         // Do not clobber any emitted table part or table-rels part.
         let lower = p.to_ascii_lowercase();
-        if claimed_table_paths.contains(&lower) || all_table_rels_paths.contains(&lower) {
-            return false;
-        }
-        true
+        !claimed_table_paths.contains(&lower) && !all_table_rels_paths.contains(&lower)
     };
 
     // 5. Stream each worksheet directly into ZIP with O(1) extra memory (no secondary row index or String).
