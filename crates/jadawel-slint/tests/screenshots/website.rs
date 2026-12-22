@@ -242,7 +242,7 @@ pub(super) fn capture(folder: &Path) {
             for (key, width, height, scale_factor) in [
                 ("editor", super::WIDTH, super::HEIGHT, 1.),
                 ("retina", super::WIDTH, super::HEIGHT, 2.),
-                ("compact", 1024., 700., 1.),
+                ("compact", 1024., 700., 2.),
             ] {
                 let editor = JadawelEditor::new().unwrap();
                 editor
@@ -286,9 +286,9 @@ pub(super) fn capture(folder: &Path) {
                         (height * scale_factor) as u32
                     )
                 );
-                if key == "editor" {
+                if key == "retina" {
                     // Keep the title and formula bars above the first district.
-                    let top = tiny_skia::IntRect::from_xywh(0, 0, shot.width(), 544).unwrap();
+                    let top = tiny_skia::IntRect::from_xywh(0, 0, shot.width(), 1088).unwrap();
                     shot.clone_rect(top)
                         .unwrap()
                         .save_png(folder.join(format!("detail-{lang}-{theme}.png")))
