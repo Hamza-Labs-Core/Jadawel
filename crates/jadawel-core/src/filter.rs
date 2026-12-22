@@ -137,7 +137,10 @@ impl crate::table::TableAutoFilter {
         let mut xml = String::from("<root");
         for (prefix, uri) in &self.inherited_namespaces {
             if !prefix.is_empty() {
-                xml.push_str(&format!(r#" xmlns:{prefix}="{}""#, crate::table_xml::escape_xml_attr(uri)));
+                xml.push_str(&format!(
+                    r#" xmlns:{prefix}="{}""#,
+                    crate::table_xml::escape_xml_attr(uri)
+                ));
             }
         }
         xml.push('>');
@@ -207,5 +210,72 @@ impl FilterParts {
         }
         out.push('>');
         out
+    }
+}
+
+impl FilterParts {
+    /// Change just the selected value list. Leave sibling criteria, sort state,
+    /// extensions, namespace bindings and the filter's identity untouched.
+    pub fn with_values(&self, id: u32, values: &BTreeSet<String>) -> Option<String> {
+        let raw = self.filter.as_deref()?;
+        let wrapper = self.wrapper();
+        let xml = format!("{wrapper}{raw}</worksheet>");
+        let doc = roxmltree::Document::parse(&xml).ok()?;
+        let root = doc.root_element().first_element_child()?;
+        let mut column = format!(
+            r#"<filterColumn xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" colId="{id}"><filters"#
+        );
+        if values.contains("") {
+            column.push_str(r#" blank="1""#);
+        }
+        column.push('>');
+        for value in values.iter().filter(|v| !v.is_empty()) {
+            column.push_str(&format!(
+                r#"<filter val="{}"/>"#,
+                crate::table_xml::escape_xml_attr(value)
+            ));
+        }
+        column.push_str("</filters></filterColumn>");
+        let mut out = raw.to_owned();
+        for child in root.children().filter(|n| n.is_element()) {
+            let span = child.range();
+            let start = span.start - wrapper.len();
+            if !child.has_tag_name("filterColumn") {
+                out.insert_str(start, &column);
+                return Some(out);
+            }
+            if child.attribute("colId")?.parse::<u32>().ok()? == id {
+                out.replace_range(start..span.end - wrapper.len(), &column);
+                return Some(out);
+            }
+        }
+        if let Some(open) = raw.strip_suffix("/>") {
+            let tag = open.strip_prefix('<')?.split_whitespace().next()?;
+            return Some(format!("{open}>{column}</{tag}>"));
+        }
+        out.insert_str(raw.rfind("</")?, &column);
+        Some(out)
+    }
+}
+
+#[test]
+fn value_changes_retain_filter_metadata_and_nested_sort() {
+    for raw in [
+        r#"<x:autoFilter xmlns:x="urn:test" ref="A1:B4" uid="ب"/>"#,
+        r#"<x:autoFilter xmlns:x="urn:test" ref="A1:B4" uid="ب"><x:sortState ref="A2:B4"/></x:autoFilter>"#,
+    ] {
+        let mut parts = FilterParts {
+            filter: Some(raw.into()),
+            ..Default::default()
+        };
+        for value in ["old", "new & updated"] {
+            parts.filter = parts.with_values(0, &BTreeSet::from([value.into()]));
+        }
+        let xml = parts.filter.unwrap();
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        assert_eq!(doc.root_element().attribute("uid"), Some("ب"));
+        assert_eq!(xml.contains("sortState"), raw.contains("sortState"));
+        assert_eq!(xml.matches("<filterColumn").count(), 1);
+        assert!(xml.contains("new &amp; updated"));
     }
 }

@@ -117,12 +117,18 @@ fn arabic_and_date_sort_move_whole_rows_with_formulas_and_formats() {
         },
     )
     .unwrap();
+    s.set_cell_input(0, 2, 13, "=B3+SUM(Sales[A'[B']])+SUM(Sales['#Data])")
+        .unwrap();
     s.sort_rows(0, 1, 3, 0, false).unwrap();
     let wb = s.workbook();
     let sheet = &wb.sheets[0];
     assert_eq!(sheet.get_cell(1, 0).unwrap().value.to_plain_string(), "أمل");
     let moved = sheet.get_cell(1, 12).unwrap();
     assert_eq!(moved.formula.as_deref(), Some("B2+$B$1"));
+    assert_eq!(
+        sheet.get_cell(1, 13).unwrap().formula.as_deref(),
+        Some("B2+SUM(Sales[A'[B']])+SUM(Sales['#Data])")
+    );
     assert!(wb.style(moved.style_id).font.bold);
     s.sort_rows(0, 1, 3, 1, false).unwrap();
     assert_eq!(
@@ -195,8 +201,14 @@ fn table_and_sheet_criteria_share_the_same_rules() {
     let table = jadawel_core::TableAutoFilter {
         range: MergedRange::clamped(2, 3, 8, 4),
         raw_inner_xml: Some(raw.to_string()),
-        raw_element_xml: Some(format!("<x:autoFilter>{}</x:autoFilter>",raw.replace("filterColumn", "x:filterColumn"))),
-        inherited_namespaces: vec![("x".into(), "http://schemas.openxmlformats.org/spreadsheetml/2006/main".into())],
+        raw_element_xml: Some(format!(
+            "<x:autoFilter>{}</x:autoFilter>",
+            raw.replace("filterColumn", "x:filterColumn")
+        )),
+        inherited_namespaces: vec![(
+            "x".into(),
+            "http://schemas.openxmlformats.org/spreadsheetml/2006/main".into(),
+        )],
     };
     let criteria = table.criteria().unwrap();
     assert_eq!(criteria.range, table.range);

@@ -4072,25 +4072,10 @@ fn parse_sheet_prefix(slice: &str) -> Option<(usize, String)> {
 
 /// If `bytes[start]` is `[` and begins a structured table reference (not an external
 /// workbook prefix like `[1]Sheet1!A1`), returns the byte index right after the matching `]`.
-fn skip_structured_ref_brackets(bytes: &[u8], start: usize) -> Option<usize> {
-    if bytes.get(start) != Some(&b'[') {
-        return None;
-    }
+fn skip_structured_ref_brackets(formula: &str, start: usize) -> Option<usize> {
+    let bytes = formula.as_bytes();
     let n = bytes.len();
-    let mut j = start + 1;
-    let mut depth = 1usize;
-    while j < n && depth > 0 {
-        if bytes[j] == b'\'' && j + 1 < n {
-            j += 2;
-            continue;
-        }
-        if bytes[j] == b'[' {
-            depth += 1;
-        } else if bytes[j] == b']' {
-            depth -= 1;
-        }
-        j += 1;
-    }
+    let j = crate::table_xml::scan_balanced_brackets(formula, start)?;
     let mut k = j;
     while k < n
         && !matches!(
@@ -4140,7 +4125,7 @@ fn replace_sheet_refs_in_formula(formula: &str, old_name: &str, new_name: Option
             out.push_str(&formula[start..i]);
             continue;
         }
-        if let Some(end) = skip_structured_ref_brackets(bytes, i) {
+        if let Some(end) = skip_structured_ref_brackets(formula, i) {
             out.push_str(&formula[i..end]);
             i = end;
             continue;
@@ -4396,7 +4381,7 @@ fn shift_formula_refs_scoped(
             out.push_str(&formula[start..i]);
             continue;
         }
-        if let Some(end) = skip_structured_ref_brackets(bytes, i) {
+        if let Some(end) = skip_structured_ref_brackets(formula, i) {
             out.push_str(&formula[i..end]);
             i = end;
             continue;
@@ -4500,7 +4485,7 @@ fn shift_formula_relative(formula: &str, d_row: i64, d_col: i64) -> String {
             out.push_str(&formula[start..i]);
             continue;
         }
-        if let Some(end) = skip_structured_ref_brackets(bytes, i) {
+        if let Some(end) = skip_structured_ref_brackets(formula, i) {
             out.push_str(&formula[i..end]);
             i = end;
             continue;

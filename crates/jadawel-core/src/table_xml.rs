@@ -218,7 +218,7 @@ pub fn parse_sref_items(bracket_part: &str) -> Option<Vec<SrefItem>> {
 
 /// Scan a balanced `[...]` starting at `bytes[start] == b'['`, honoring Excel's `'` escape.
 /// Returns byte index immediately after the matching `]`, or `None` if unbalanced.
-fn scan_balanced_brackets(s: &str, start: usize) -> Option<usize> {
+pub(crate) fn scan_balanced_brackets(s: &str, start: usize) -> Option<usize> {
     let bytes = s.as_bytes();
     if bytes.get(start) != Some(&b'[') {
         return None;

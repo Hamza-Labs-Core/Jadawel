@@ -44,9 +44,19 @@ impl EditSession {
         if filter.is_preserved() || filter.range != range {
             return Err(invalid("Clear the current filter first."));
         }
-        filter
-            .columns
-            .insert(column - range.start_col, FilterRule::Values(values));
+        let offset = column - range.start_col;
+        let updated = sheet
+            .filter_parts
+            .filter
+            .as_ref()
+            .map(|_| {
+                sheet
+                    .filter_parts
+                    .with_values(offset, &values)
+                    .ok_or_else(|| invalid("Cannot safely update this filter."))
+            })
+            .transpose()?;
+        filter.columns.insert(offset, FilterRule::Values(values));
         if (range.end_row - range.start_row) as usize > MAX_RANGE_EDIT_CELLS / filter.columns.len()
         {
             return Err(JadawelError::SecurityLimit(
@@ -59,7 +69,7 @@ impl EditSession {
         self.push_undo_checkpoint();
         let sheet = &mut self.wb.sheets[index];
         restore_rows(sheet);
-        sheet.filter_parts.filter = None;
+        sheet.filter_parts.filter = updated;
         sheet.auto_filter = Some(filter);
         for row in hidden {
             if !sheet.is_row_hidden(row) {
@@ -280,10 +290,14 @@ pub(super) fn shift_filter(sheet: &mut Sheet, at: u32, count: u32, rows: bool, d
     let axis = if rows { ShiftAxis::Row } else { ShiftAxis::Col };
     let delta = i64::from(count) * if delete { -1 } else { 1 };
     let parts = &mut sheet.filter_parts;
-    if parts.filter.is_none() && parts.sort.is_none() { return; }
-    let bindings: Vec<_> = parts.headers.iter().filter_map(|(name, uri)| {
-        Some((name.strip_prefix("xmlns:")?.to_owned(), uri.clone()))
-    }).collect();
+    if parts.filter.is_none() && parts.sort.is_none() {
+        return;
+    }
+    let bindings: Vec<_> = parts
+        .headers
+        .iter()
+        .filter_map(|(name, uri)| Some((name.strip_prefix("xmlns:")?.to_owned(), uri.clone())))
+        .collect();
     if let Some(sort) = parts.sort.take() {
         parts.sort = table_xml::shift_sort_state_xml(&sort, &bindings, axis, at, delta);
     }
@@ -300,8 +314,13 @@ pub(super) fn shift_filter(sheet: &mut Sheet, at: u32, count: u32, rows: bool, d
                 rel_end: (end - 1).min(previous.end_col) - previous.start_col,
             })
         } else if !delete && at > previous.start_col {
-            Some(FilterColOp::Insert { rel_col: at - previous.start_col, count })
-        } else { None };
+            Some(FilterColOp::Insert {
+                rel_col: at - previous.start_col,
+                count,
+            })
+        } else {
+            None
+        };
         let mut af = crate::table::TableAutoFilter::simple(current);
         af.raw_element_xml = parts.filter.take();
         af.inherited_namespaces = bindings;
