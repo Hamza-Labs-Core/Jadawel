@@ -19,6 +19,8 @@ use jadawel_core::text::TextStyleSpec;
 pub use nosos_text::FontRegistry;
 pub use text_shaper::NososShaper;
 
+pub use nosos_text::register_alexandria;
+
 /// Light/dark color theme synchronized with Bareed's WCAG AA palette.
 #[derive(Debug, Clone)]
 pub struct RenderTheme {
@@ -140,7 +142,20 @@ impl Renderer {
                 }
                 DisplayCommand::FillRect { rect, color } => {
                     let mask = clip_mask(cur_clip, full_clip, pw, ph, scale, &mut mask_cache);
-                    fill_rect(&mut pixmap, *rect, *color, scale, mask);
+                    // Cell borders snap to rounded device coordinates. Snap both
+                    // ends of the fill to the same edges, including half-pixel
+                    // RTL origins, so no fill survives outside its own border.
+                    let x = (rect.x * scale).round();
+                    let y = (rect.y * scale).round();
+                    let right = (rect.right() * scale).round();
+                    let bottom = (rect.bottom() * scale).round();
+                    fill_rect(
+                        &mut pixmap,
+                        Rect::new(x, y, right - x, bottom - y),
+                        *color,
+                        1.,
+                        mask,
+                    );
                 }
                 DisplayCommand::DrawGridLine { x1, y1, x2, y2 } => {
                     let mask = clip_mask(cur_clip, full_clip, pw, ph, scale, &mut mask_cache);

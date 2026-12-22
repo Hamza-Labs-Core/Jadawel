@@ -278,7 +278,7 @@ fn desktop_shell_and_pointer_input() {
         }
     }
     // The English UI puts the app rail on the left, independently of sheet order.
-    click(295., 68.);
+    click(251., 68.);
     assert!(w.get_bold());
     click(1204., 457.);
     assert_eq!(w.get_fill(), 2);
@@ -286,7 +286,8 @@ fn desktop_shell_and_pointer_input() {
     assert!(!w.get_rail_open());
     click(24., 151.);
     assert!(!w.get_inspector_open());
-    click(1296., 62.);
+    // Export stays on the rail beside the sheet.
+    click(24., 809.);
     assert_eq!(w.get_dialog(), "export");
     press(&w, Key::Escape);
     assert!(w.get_dialog().is_empty());
@@ -1518,6 +1519,26 @@ fn every_title_bar_control_answers_a_click() {
         );
         assert_eq!(*launched.borrow(), [1]);
 
+        click_label(&w, t("ملف", "File"));
+        assert!(has_label(&w, t("حفظ نسخة جديدة", "Save a new copy")));
+        assert!(has_label(
+            &w,
+            t(
+                "تصدير المصنف أو الورقة النشطة",
+                "Export workbook or active sheet"
+            )
+        ));
+        // The second file-menu row is Export, below the File button.
+        let file =
+            i_slint_backend_testing::ElementHandle::find_by_accessible_label(&w, t("ملف", "File"))
+                .next()
+                .unwrap();
+        let pos = file.absolute_position();
+        click_at(&w, pos.x + 20., pos.y + 30. + 4. + 54.);
+        assert_eq!(w.get_dialog(), "export");
+        w.set_dialog("".into());
+        w.invoke_focus_grid();
+
         // Quick save opens the save dialog.
         click_label(&w, t("حفظ (Ctrl+S)", "Save (Ctrl+S)"));
         assert_eq!(w.get_dialog(), "save");
@@ -1657,4 +1678,129 @@ fn text_that_looks_like_a_formula_is_edited_as_text() {
     book.sheets.push(sheet);
     let w = editor(EditSession::from_workbook(book));
     assert_eq!(w.get_draft(), "'=SUM(A1)");
+}
+
+#[test]
+fn toolbar_preserves_quick_commands() {
+    let w = editor(EditSession::new_blank(true));
+    let expected = [
+        (0, "Save a new copy"),
+        (1, "Export workbook or active sheet"),
+        (2, "Undo"),
+        (3, "Redo"),
+        (4, "Bold"),
+        (5, "Italic"),
+        (6, "Align left"),
+        (7, "Align center"),
+        (8, "Align right"),
+        (9, "Number format"),
+        (10, "Insert row"),
+        (11, "Delete row"),
+        (12, "Insert column"),
+        (13, "Delete column"),
+        (14, "Merge cells"),
+        (15, "Unmerge"),
+        (16, "Clear contents"),
+        (17, "Switch sheet direction (RTL ↔ LTR)"),
+        (18, "Freeze or unfreeze panes"),
+        (19, "Add sheet"),
+        (20, "Rename sheet"),
+        (21, "Delete sheet"),
+        (22, "Zoom in"),
+        (23, "Zoom out"),
+        (24, "Reset zoom to 100%"),
+        (25, "Show or hide the sheets pane"),
+        (26, "Show or hide the format pane"),
+        (27, "Focus grid"),
+        (28, "Edit cell"),
+        (29, "Formula bar"),
+        (30, "Switch dark / light appearance"),
+        (31, "Switch to Arabic · العربية"),
+        (32, "Move to the title bar"),
+        (33, "Check for updates"),
+    ];
+    for rtl in [false, true] {
+        w.set_ui_rtl(rtl);
+        for width in [1024., 1440.] {
+            w.window().set_size(LogicalSize::new(width, 700.));
+            let commands = w.get_commands();
+            assert_eq!(commands.row_count(), expected.len());
+            for (id, name) in expected {
+                let command = commands.row_data(id).unwrap();
+                assert_eq!(command.id, id as i32);
+                assert_eq!(command.en.as_str(), name);
+                assert!(!command.ar.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn selection_statistics_follow_edits_and_ignore_text_and_empty_cells() {
+    let w = editor(EditSession::new_blank(false));
+    input(&w, "1000");
+    assert!(w.invoke_navigate(0, 1, false));
+    input(&w, "label");
+    assert_eq!(w.get_selection_sum(), "");
+    assert!(w.invoke_navigate(1, 0, false));
+    input(&w, "=A1+1");
+    assert!(w.invoke_navigate(-1, -1, true));
+    assert_eq!(w.get_selection_sum(), "2,001");
+    assert_eq!(w.get_selection_average(), "1,000.50");
+}
+
+#[test]
+fn toolbar_shortcuts_act_on_the_selection_at_compact_width() {
+    if !jadawel_slint::ui_has_debug_info() {
+        return;
+    }
+    let w = editor(EditSession::new_blank(false));
+    w.window().set_size(LogicalSize::new(1024., 700.));
+    input(&w, "45500");
+    for rtl in [false, true] {
+        w.set_ui_rtl(rtl);
+        w.set_inspector_open(false);
+        click_label(&w, if rtl { "صيغة" } else { "Formula" });
+        assert!(w.get_editing_active());
+        w.invoke_focus_grid();
+        click_label(
+            &w,
+            if rtl {
+                "تاريخ هجري"
+            } else {
+                "Hijri date"
+            },
+        );
+        assert_eq!(w.get_format_index(), 5);
+        click_label(&w, if rtl { "ر.س" } else { "SAR" });
+        assert_eq!(w.get_format_index(), 2);
+        click_label(
+            &w,
+            if rtl {
+                "تنسيق الرقم"
+            } else {
+                "Number format"
+            },
+        );
+        assert!(w.get_inspector_open());
+    }
+}
+
+#[test]
+fn alexandria_selection_survives_export_and_undo() {
+    let w = editor(EditSession::new_blank(true));
+    input(&w, "المبيعات");
+    let previous = w.get_font_name();
+    assert_eq!(w.get_families().row_data(0).unwrap(), "Alexandria");
+    act(&w, A::FontFamily, 0);
+    assert_eq!(w.get_font_name(), "Alexandria");
+    let file = std::env::temp_dir().join(format!("jadawel-font-{}.xlsx", std::process::id()));
+    w.set_parameter(file.to_string_lossy().as_ref().into());
+    act(&w, A::Export, 0);
+    let book = parse_file(&file, &SecurityLimits::default()).unwrap();
+    std::fs::remove_file(file).unwrap();
+    let cell = book.sheets[0].get_cell(0, 0).unwrap();
+    assert_eq!(book.style(cell.style_id).font.family.as_ref(), "Alexandria");
+    act(&w, A::Undo, 0);
+    assert_eq!(w.get_font_name(), previous);
 }

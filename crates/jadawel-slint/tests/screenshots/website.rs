@@ -36,6 +36,7 @@ fn cell_style(night: bool, fill: &str, size: f32, numeric: bool, bold: bool) -> 
     };
     CellStyle {
         font: FontStyle {
+            family: "Alexandria".into(),
             size_pt: size,
             bold,
             color: Some(if dark { white } else { Color::rgb(16, 32, 48) }),
@@ -216,35 +217,63 @@ fn sales(rtl: bool, width: f32, height: f32, night: bool) -> Workbook {
 pub(super) fn capture(folder: &Path) {
     for (lang, rtl) in [("ar", true), ("en", false)] {
         for (theme, dark) in [("dark", true), ("light", false)] {
-            let editor = JadawelEditor::new().unwrap();
-            editor
-                .window()
-                .set_size(LogicalSize::new(super::WIDTH, super::HEIGHT));
-            editor.set_rail_open(false);
-            editor.set_inspector_open(false);
-            editor.set_ui_rtl(rtl);
-            editor.show().unwrap();
-            let book = sales(rtl, editor.get_grid_width(), editor.get_grid_height(), dark);
-            let bytes = write_xlsx(&book).unwrap();
-            let source = folder.join(format!("sales-{lang}-{theme}.xlsx"));
-            std::fs::write(&source, &bytes).unwrap();
-            let reopened =
-                parse_bytes(&bytes, Some(&book.title), &SecurityLimits::default()).unwrap();
-            bind_editor(&editor, EditSession::from_workbook(reopened), Some(source)).unwrap();
-            editor.set_ui_rtl(rtl);
-            editor.invoke_focus_grid();
-            assert!(editor.invoke_navigate(14, 0, false));
-            assert!(editor.invoke_navigate(0, 4, false));
+            for (key, width, height, scale_factor) in [
+                ("editor", super::WIDTH, super::HEIGHT, 1.),
+                ("retina", super::WIDTH, super::HEIGHT, 2.),
+                ("compact", 1024., 700., 1.),
+            ] {
+                let editor = JadawelEditor::new().unwrap();
+                editor
+                    .window()
+                    .dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged {
+                        scale_factor,
+                    });
+                // The test adapter stores its size at 1x. Supply the physical
+                // buffer and the logical resize separately on high-DPI screens.
+                let size = LogicalSize::new(width, height);
+                editor.window().set_size(size.to_physical(scale_factor));
+                editor
+                    .window()
+                    .dispatch_event(slint::platform::WindowEvent::Resized { size });
+                editor.set_rail_open(false);
+                editor.set_inspector_open(false);
+                editor.set_ui_rtl(rtl);
+                editor.show().unwrap();
+                let book = sales(rtl, editor.get_grid_width(), editor.get_grid_height(), dark);
+                let bytes = write_xlsx(&book).unwrap();
+                let source = folder.join(if key != "compact" {
+                    format!("sales-{lang}-{theme}.xlsx")
+                } else {
+                    format!("compact-{lang}-{theme}.xlsx")
+                });
+                std::fs::write(&source, &bytes).unwrap();
+                let reopened =
+                    parse_bytes(&bytes, Some(&book.title), &SecurityLimits::default()).unwrap();
+                bind_editor(&editor, EditSession::from_workbook(reopened), Some(source)).unwrap();
+                editor.set_ui_rtl(rtl);
+                editor.invoke_focus_grid();
+                assert!(editor.invoke_navigate(14, 0, false));
+                assert!(editor.invoke_navigate(0, 4, false));
 
-            editor.set_dark_theme(dark);
-            let shot = super::save(&editor, &folder.join(format!("editor-{lang}-{theme}.png")));
-            // Keep the title and formula bars above the first district.
-            let top = tiny_skia::IntRect::from_xywh(0, 0, shot.width(), 544).unwrap();
-            shot.clone_rect(top)
-                .unwrap()
-                .save_png(folder.join(format!("detail-{lang}-{theme}.png")))
-                .unwrap();
-            editor.hide().unwrap();
+                editor.set_dark_theme(dark);
+                let shot = super::save(&editor, &folder.join(format!("{key}-{lang}-{theme}.png")));
+                assert_eq!(
+                    (shot.width(), shot.height()),
+                    (
+                        (width * scale_factor) as u32,
+                        (height * scale_factor) as u32
+                    )
+                );
+                if key == "editor" {
+                    // Keep the title and formula bars above the first district.
+                    let top = tiny_skia::IntRect::from_xywh(0, 0, shot.width(), 544).unwrap();
+                    shot.clone_rect(top)
+                        .unwrap()
+                        .save_png(folder.join(format!("detail-{lang}-{theme}.png")))
+                        .unwrap();
+                }
+                editor.hide().unwrap();
+            }
         }
     }
 }
