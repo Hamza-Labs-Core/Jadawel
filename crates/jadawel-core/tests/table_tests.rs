@@ -766,6 +766,8 @@ fn xlsx_table_round_trip_is_byte_exact_and_detects_unmodeled_xml() {
             "<filterColumn colId=\"0\"><filters><filter val=\"Dates\"/></filters></filterColumn>"
                 .to_string(),
         ),
+        raw_element_xml: None,
+        inherited_namespaces: Vec::new(),
     });
     wb_mod.sheets[0].tables[0].columns[0].totals_row_label = Some("Total".into());
     wb_mod.sheets[0].tables[0].columns[1].totals_row_function = Some("sum".into());
@@ -834,7 +836,7 @@ fn xlsx_table_round_trip_is_byte_exact_and_detects_unmodeled_xml() {
     );
 
     // If an external file contains an unmodeled element (e.g. `<extLst>` inside table1.xml),
-    // the projection differs from the input so PR #39's Loss::inspect WILL warn!
+    // untouched tables are written back byte-for-byte so nothing is lost on save!
     let mut extra_parts = first_parts.clone();
     let orig_t1 = std::str::from_utf8(&extra_parts["xl/tables/table1.xml"]).unwrap();
     let with_ext = orig_t1.replace("</table>", "<extLst><ext uri=\"{0000}\"/></extLst></table>");
@@ -848,9 +850,9 @@ fn xlsx_table_round_trip_is_byte_exact_and_detects_unmodeled_xml() {
         parse_bytes(&ext_bytes, Some("ext.xlsx"), &SecurityLimits::default()).unwrap();
     let ext_written = write_xlsx(&ext_reopened).unwrap();
     let ext_written_parts = read_zip_parts(&ext_written);
-    assert_ne!(
+    assert_eq!(
         extra_parts["xl/tables/table1.xml"], ext_written_parts["xl/tables/table1.xml"],
-        "unmodeled <extLst> must cause byte mismatch so PR #39 warns instead of silently dropping it"
+        "untouched table with <extLst> must round-trip byte-for-byte without loss"
     );
 }
 
@@ -945,6 +947,7 @@ fn damaged_table_xml_and_security_limits_are_handled_safely() {
     )
     .unwrap();
     assert_eq!(wb.sheets[0].tables.len(), 0);
+    assert_eq!(wb.sheets[0].opaque_tables.len(), 1);
     assert_eq!(
         wb.sheets[0].get_cell(0, 0).unwrap().value,
         CellValue::text("Header")
@@ -1241,6 +1244,9 @@ fn programmatic_table_syncs_missing_and_numeric_header_cells_on_save() {
         table_border_dxf_id: None,
         header_row_border_dxf_id: None,
         totals_row_border_dxf_id: None,
+        sort_state_xml: None,
+        raw_part: None,
+        dirty: false,
     });
     wb.sheets.push(sheet);
 

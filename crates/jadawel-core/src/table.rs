@@ -2,6 +2,7 @@
 //! Worksheet tables (`xl/tables/*.xml`), custom and built-in Excel table styles,
 //! WCAG contrast helpers, and effective cell style resolution.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -159,6 +160,34 @@ impl TableStyleDef {
     }
 }
 
+/// Original OOXML table part, relationships, and related subparts (e.g. `<extLst>` targets)
+/// preserved verbatim when a table is untouched and patched in-place when edited.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableRawPart {
+    /// Original UTF-8 XML of `xl/tables/table*.xml`.
+    pub xml: String,
+    /// Original `xl/tables/_rels/table*.xml.rels` XML, if present.
+    pub rels_xml: Option<String>,
+    /// Extra internal parts referenced by `rels_xml` (normalized archive path -> raw bytes).
+    pub related_parts: Vec<(String, Vec<u8>)>,
+    /// Content-type overrides for `related_parts` (`/path` -> `ContentType`).
+    pub related_content_types: Vec<(String, String)>,
+}
+
+/// An unreadable, overlapping, or out-of-bounds table part preserved verbatim
+/// so untouched saves never silently lose it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpaqueTablePart {
+    pub raw_bytes: Vec<u8>,
+    pub rels_xml: Option<String>,
+    pub related_parts: Vec<(String, Vec<u8>)>,
+    pub related_content_types: Vec<(String, String)>,
+    /// Best-effort bounding range if `ref` parsed in bounds (for edit collision checks).
+    pub range_hint: Option<MergedRange>,
+    /// Human-readable reason the table was preserved as opaque.
+    pub reason: String,
+}
+
 /// Preserved `<autoFilter>` attached to a worksheet [`Table`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableAutoFilter {
@@ -166,6 +195,23 @@ pub struct TableAutoFilter {
     /// Preserved inner XML children (e.g. `<filterColumn>...</filterColumn>`),
     /// kept verbatim across round-trips when present.
     pub raw_inner_xml: Option<String>,
+    /// Complete original `<autoFilter ...>...</autoFilter>` element XML (preserving
+    /// attributes such as `xr:uid`, prefixes, and any nested `<sortState>`).
+    pub raw_element_xml: Option<String>,
+    /// Namespace prefix bindings (`(prefix, uri)`) inherited from the enclosing `<table>`
+    /// element so prefixed filter children (e.g. `x:filterColumn`) stay valid.
+    pub inherited_namespaces: Vec<(String, String)>,
+}
+
+impl TableAutoFilter {
+    pub fn simple(range: MergedRange) -> Self {
+        Self {
+            range,
+            raw_inner_xml: None,
+            raw_element_xml: None,
+            inherited_namespaces: Vec::new(),
+        }
+    }
 }
 
 /// A single column in a worksheet [`Table`].
@@ -229,12 +275,19 @@ pub struct Table {
     pub columns: Vec<TableColumn>,
     /// Preserved `<autoFilter>` element, if present.
     pub autofilter: Option<TableAutoFilter>,
+    /// Preserved sibling `<sortState ...>...</sortState>` element XML, if present.
+    pub sort_state_xml: Option<String>,
     pub header_row_dxf_id: Option<usize>,
     pub data_dxf_id: Option<usize>,
     pub totals_row_dxf_id: Option<usize>,
     pub table_border_dxf_id: Option<usize>,
     pub header_row_border_dxf_id: Option<usize>,
     pub totals_row_border_dxf_id: Option<usize>,
+    /// Original `xl/tables/table*.xml` part and relationships for lossless round-trip
+    /// and surgical in-place patching when edited.
+    pub raw_part: Option<TableRawPart>,
+    /// `false` when parsed untouched from disk; set to `true` only by edits touching this table.
+    pub dirty: bool,
 }
 
 impl Table {
@@ -307,11 +360,39 @@ impl Table {
             .collect();
         unique_column_name_against(preferred, &used)
     }
+
+    /// Drops any `*DxfId` fields referencing indices `>= dxf_count`.
+    /// Returns `true` if any invalid DXF reference was dropped.
+    pub fn strip_invalid_dxf_ids(&mut self, dxf_count: usize) -> bool {
+        let mut dropped = false;
+        let mut check = |slot: &mut Option<usize>| {
+            if let Some(id) = *slot {
+                if id >= dxf_count {
+                    *slot = None;
+                    dropped = true;
+                }
+            }
+        };
+        check(&mut self.header_row_dxf_id);
+        check(&mut self.data_dxf_id);
+        check(&mut self.totals_row_dxf_id);
+        check(&mut self.table_border_dxf_id);
+        check(&mut self.header_row_border_dxf_id);
+        check(&mut self.totals_row_border_dxf_id);
+        for col in &mut self.columns {
+            check(&mut col.header_row_dxf_id);
+            check(&mut col.data_dxf_id);
+            check(&mut col.totals_row_dxf_id);
+        }
+        dropped
+    }
 }
 
 /// Allocates a unique non-empty column name given a set of already-used lowercase names.
+/// Preserves leading/trailing spaces verbatim (as Excel requires so header cells and
+/// structured references like `Sales[[ Cost ]]` always agree).
 pub fn unique_column_name_against(preferred: Option<&str>, used_lower: &HashSet<String>) -> String {
-    let base = preferred.map(str::trim).filter(|s| !s.is_empty());
+    let base = preferred.filter(|s| !s.trim().is_empty());
     if let Some(raw) = base {
         if !used_lower.contains(&raw.to_lowercase()) {
             return raw.to_string();
@@ -1190,11 +1271,452 @@ pub fn resolve_builtin_excel_table_style(
 }
 
 fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
+    let pb = prefix.as_bytes();
+    let head = s.as_bytes().get(..pb.len())?;
+    if head.eq_ignore_ascii_case(pb) {
+        Some(&s[pb.len()..])
     } else {
         None
     }
+}
+
+/// Pre-indexed per-table style cache used by [`crate::layout::GridLayout`] so
+/// header, first-data, and interior data cells across 1-column, 2-column, and
+/// N-column tables borrow a precomputed [`CellStyle`] with zero cloning or
+/// linear element scans.
+pub struct TableStyleCache<'a> {
+    pub table: &'a Table,
+    style_def: Option<TableStyleDef>,
+    has_per_col_dxf: bool,
+    has_per_col_header_dxf: bool,
+    has_table_data_dxf: bool,
+    has_table_header_dxf: bool,
+    /// Precomputed header-row styles indexed by `col_pos (0=start, 1=interior, 2=end)`
+    /// when `cell_style_id == 0` and no per-column/table header DXFs exist.
+    header_row_styles: [Option<CellStyle>; 3],
+    /// Precomputed first-data-row (`row == dr0`, `dr0 < dr1`) styles indexed by
+    /// `[col_pos (0=start, 1=interior, 2=end)][col_band (0..2)]`.
+    first_data_row: [[Option<CellStyle>; 2]; 3],
+    /// Precomputed interior data-row styles indexed by
+    /// `[col_pos (0=start, 1=interior, 2=end)][row_band (0..2)][col_band (0..2)]`
+    /// when `cell_style_id == 0`, `dr0 < row < dr1`, and no per-column/table data DXFs.
+    interior_data: [[[Option<CellStyle>; 2]; 2]; 3],
+}
+
+impl<'a> TableStyleCache<'a> {
+    pub fn new(wb: &Workbook, table: &'a Table) -> Self {
+        let style_def = table
+            .style_id
+            .as_deref()
+            .and_then(|id| wb.resolve_table_style(id));
+        Self::with_style_def(wb, table, style_def)
+    }
+
+    pub fn with_style_def(
+        wb: &Workbook,
+        table: &'a Table,
+        style_def: Option<TableStyleDef>,
+    ) -> Self {
+        let has_per_col_dxf = table.columns.iter().any(|c| c.data_dxf_id.is_some());
+        let has_per_col_header_dxf = table.columns.iter().any(|c| c.header_row_dxf_id.is_some());
+        let has_table_data_dxf = table.data_dxf_id.is_some() || table.table_border_dxf_id.is_some();
+        let has_table_header_dxf = table.header_row_dxf_id.is_some()
+            || table.header_row_border_dxf_id.is_some()
+            || table.table_border_dxf_id.is_some();
+        let row_s1 = style_def
+            .as_ref()
+            .and_then(|d| d.element(TableStyleElementType::FirstRowStripe))
+            .map_or(1, |e| e.size.max(1));
+        let row_s2 = style_def
+            .as_ref()
+            .and_then(|d| d.element(TableStyleElementType::SecondRowStripe))
+            .map_or(1, |e| e.size.max(1));
+        let col_s1 = style_def
+            .as_ref()
+            .and_then(|d| d.element(TableStyleElementType::FirstColumnStripe))
+            .map_or(1, |e| e.size.max(1));
+        let col_s2 = style_def
+            .as_ref()
+            .and_then(|d| d.element(TableStyleElementType::SecondColumnStripe))
+            .map_or(1, |e| e.size.max(1));
+
+        let mut cache = Self {
+            table,
+            style_def,
+            has_per_col_dxf,
+            has_per_col_header_dxf,
+            has_table_data_dxf,
+            has_table_header_dxf,
+            header_row_styles: Default::default(),
+            first_data_row: Default::default(),
+            interior_data: Default::default(),
+        };
+
+        let base = wb.style(0);
+        let start_c = table.range.start_col;
+        let last_c = table.range.end_col;
+        let has_interior_col = last_c.saturating_sub(start_c) >= 2;
+
+        if table.header_row && !has_per_col_header_dxf && !has_table_header_dxf && last_c > start_c
+        {
+            let hr = table.range.start_row;
+            cache.header_row_styles[0] = Some(effective_header_layer_only(
+                table,
+                cache.style_def.as_ref(),
+                base,
+                hr,
+                start_c,
+            ));
+            cache.header_row_styles[2] = Some(effective_header_layer_only(
+                table,
+                cache.style_def.as_ref(),
+                base,
+                hr,
+                last_c,
+            ));
+            if has_interior_col {
+                cache.header_row_styles[1] = Some(effective_header_layer_only(
+                    table,
+                    cache.style_def.as_ref(),
+                    base,
+                    hr,
+                    start_c + 1,
+                ));
+            }
+        }
+
+        if !has_per_col_dxf
+            && !has_table_data_dxf
+            && row_s1 == 1
+            && row_s2 == 1
+            && col_s1 == 1
+            && col_s2 == 1
+        {
+            if let Some((dr0, dr1)) = table.data_row_bounds() {
+                let c_bands = if table.banded_columns { 2 } else { 1 };
+                if dr1 > dr0 && last_c > start_c {
+                    cache.first_data_row[0][0] = Some(effective_table_layer_only(
+                        wb,
+                        table,
+                        cache.style_def.as_ref(),
+                        base,
+                        dr0,
+                        start_c,
+                    ));
+                    let end_cb = if table.banded_columns {
+                        usize::from((last_c - start_c) % 2 == 1)
+                    } else {
+                        0
+                    };
+                    cache.first_data_row[2][end_cb] = Some(effective_table_layer_only(
+                        wb,
+                        table,
+                        cache.style_def.as_ref(),
+                        base,
+                        dr0,
+                        last_c,
+                    ));
+                    if has_interior_col {
+                        for cb in 0..c_bands {
+                            if let Some(sc) = (start_c + 1..last_c).find(|&c| {
+                                usize::from((c - start_c) % 2 == 1) == cb || !table.banded_columns
+                            }) {
+                                cache.first_data_row[1][cb] = Some(effective_table_layer_only(
+                                    wb,
+                                    table,
+                                    cache.style_def.as_ref(),
+                                    base,
+                                    dr0,
+                                    sc,
+                                ));
+                            }
+                        }
+                    }
+                }
+                if dr1.saturating_sub(dr0) >= 2 && last_c > start_c {
+                    let r_sample = [
+                        (dr0 + 1..dr1).find(|&r| (r - dr0) % 2 == 0),
+                        (dr0 + 1..dr1).find(|&r| (r - dr0) % 2 == 1),
+                    ];
+                    let r_bands = if table.banded_rows { 2 } else { 1 };
+
+                    for (rb, &sr_opt) in r_sample.iter().enumerate().take(r_bands) {
+                        let Some(sr) = sr_opt else {
+                            continue;
+                        };
+                        // col_pos 0: start_col (col_band is always 0 since rel_c == 0)
+                        cache.interior_data[0][rb][0] = Some(effective_table_layer_only(
+                            wb,
+                            table,
+                            cache.style_def.as_ref(),
+                            base,
+                            sr,
+                            start_c,
+                        ));
+                        // col_pos 2: end_col
+                        let end_cb = if table.banded_columns {
+                            usize::from((last_c - start_c) % 2 == 1)
+                        } else {
+                            0
+                        };
+                        cache.interior_data[2][rb][end_cb] = Some(effective_table_layer_only(
+                            wb,
+                            table,
+                            cache.style_def.as_ref(),
+                            base,
+                            sr,
+                            last_c,
+                        ));
+                        // col_pos 1: interior columns
+                        if has_interior_col {
+                            for cb in 0..c_bands {
+                                if let Some(sc) = (start_c + 1..last_c).find(|&c| {
+                                    usize::from((c - start_c) % 2 == 1) == cb
+                                        || !table.banded_columns
+                                }) {
+                                    cache.interior_data[1][rb][cb] =
+                                        Some(effective_table_layer_only(
+                                            wb,
+                                            table,
+                                            cache.style_def.as_ref(),
+                                            base,
+                                            sr,
+                                            sc,
+                                        ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cache
+    }
+
+    /// Resolve the effective style for `(row, col)` inside `self.table`, borrowing a
+    /// cached [`CellStyle`] on the common header/first-data/interior-data fast paths.
+    #[inline]
+    pub fn resolve_cell<'b>(
+        &'b self,
+        wb: &'b Workbook,
+        sheet: &Sheet,
+        row: u32,
+        col: u32,
+        cell_style_id: usize,
+    ) -> Cow<'b, CellStyle> {
+        let t = self.table;
+        if cell_style_id == 0 && t.range.end_col > t.range.start_col {
+            let col_pos = if col == t.range.start_col {
+                0
+            } else if col == t.range.end_col {
+                2
+            } else {
+                1
+            };
+            if t.header_row
+                && row == t.range.start_row
+                && !self.has_per_col_header_dxf
+                && !self.has_table_header_dxf
+            {
+                if let Some(ref cached) = self.header_row_styles[col_pos] {
+                    return Cow::Borrowed(cached);
+                }
+            }
+            if !self.has_per_col_dxf && !self.has_table_data_dxf {
+                if let Some((dr0, dr1)) = t.data_row_bounds() {
+                    let c_band = if t.banded_columns {
+                        usize::from((col - t.range.start_col) % 2 == 1)
+                    } else {
+                        0
+                    };
+                    if row == dr0 && dr1 > dr0 {
+                        if let Some(ref cached) = self.first_data_row[col_pos][c_band] {
+                            return Cow::Borrowed(cached);
+                        }
+                    } else if row > dr0 && row < dr1 {
+                        let r_band = if t.banded_rows {
+                            usize::from((row - dr0) % 2 == 1)
+                        } else {
+                            0
+                        };
+                        if let Some(ref cached) = self.interior_data[col_pos][r_band][c_band] {
+                            return Cow::Borrowed(cached);
+                        }
+                    }
+                }
+            }
+        }
+        Cow::Owned(effective_cell_style_for_table(
+            wb,
+            sheet,
+            t,
+            self.style_def.as_ref(),
+            row,
+            col,
+        ))
+    }
+}
+
+fn effective_header_layer_only(
+    table: &Table,
+    style_def: Option<&TableStyleDef>,
+    base: &CellStyle,
+    row: u32,
+    col: u32,
+) -> CellStyle {
+    let mut resolved = base.clone();
+    if let Some(style_def) = style_def {
+        if let Some(el) = style_def.element(TableStyleElementType::WholeTable) {
+            apply_dxf_for_region(&mut resolved, &el.style, row, col, table.range);
+        }
+        if let Some(el) = style_def.element(TableStyleElementType::HeaderRow) {
+            let region = MergedRange {
+                start_row: row,
+                end_row: row,
+                start_col: table.range.start_col,
+                end_col: table.range.end_col,
+            };
+            apply_dxf_for_region(&mut resolved, &el.style, row, col, region);
+        }
+        if col == table.range.start_col {
+            if let Some(el) = style_def.element(TableStyleElementType::FirstHeaderCell) {
+                let region = MergedRange {
+                    start_row: row,
+                    end_row: row,
+                    start_col: col,
+                    end_col: col,
+                };
+                apply_dxf_for_region(&mut resolved, &el.style, row, col, region);
+            }
+        }
+        if col == table.range.end_col {
+            if let Some(el) = style_def.element(TableStyleElementType::LastHeaderCell) {
+                let region = MergedRange {
+                    start_row: row,
+                    end_row: row,
+                    start_col: col,
+                    end_col: col,
+                };
+                apply_dxf_for_region(&mut resolved, &el.style, row, col, region);
+            }
+        }
+    }
+    resolved
+}
+
+fn effective_table_layer_only(
+    wb: &Workbook,
+    table: &Table,
+    style_def: Option<&TableStyleDef>,
+    base: &CellStyle,
+    row: u32,
+    col: u32,
+) -> CellStyle {
+    let mut resolved = base.clone();
+    let is_header = table.is_header_row(row);
+    let is_total = table.is_total_row(row);
+    let is_data = !is_header && !is_total;
+    let is_first_col = col == table.range.start_col;
+    let is_last_col = col == table.range.end_col;
+    let data_bounds = table.data_row_bounds();
+
+    if let Some(style_def) = style_def {
+        if let Some(el) = style_def.element(TableStyleElementType::WholeTable) {
+            apply_dxf_for_region(&mut resolved, &el.style, row, col, table.range);
+        }
+        if table.banded_columns && is_data {
+            if let Some((dr0, dr1)) = data_bounds {
+                let s1 = style_def
+                    .element(TableStyleElementType::FirstColumnStripe)
+                    .map_or(1, |e| e.size.max(1));
+                let s2 = style_def
+                    .element(TableStyleElementType::SecondColumnStripe)
+                    .map_or(1, |e| e.size.max(1));
+                let period = s1.saturating_add(s2);
+                let rel_c = col.saturating_sub(table.range.start_col);
+                let pos = rel_c % period;
+                let (kind, band_start_c, band_len) = if pos < s1 {
+                    (TableStyleElementType::FirstColumnStripe, col - pos, s1)
+                } else {
+                    (
+                        TableStyleElementType::SecondColumnStripe,
+                        col - (pos - s1),
+                        s2,
+                    )
+                };
+                if let Some(el) = style_def.element(kind) {
+                    let region = MergedRange {
+                        start_row: dr0,
+                        end_row: dr1,
+                        start_col: band_start_c.max(table.range.start_col),
+                        end_col: band_start_c
+                            .saturating_add(band_len.saturating_sub(1))
+                            .min(table.range.end_col),
+                    };
+                    apply_dxf_for_region(&mut resolved, &el.style, row, col, region);
+                }
+            }
+        }
+        if table.banded_rows && is_data {
+            if let Some((dr0, _)) = data_bounds {
+                let s1 = style_def
+                    .element(TableStyleElementType::FirstRowStripe)
+                    .map_or(1, |e| e.size.max(1));
+                let s2 = style_def
+                    .element(TableStyleElementType::SecondRowStripe)
+                    .map_or(1, |e| e.size.max(1));
+                let period = s1.saturating_add(s2);
+                let rel_r = row.saturating_sub(dr0);
+                let pos = rel_r % period;
+                let (kind, band_start_r, band_len) = if pos < s1 {
+                    (TableStyleElementType::FirstRowStripe, row - pos, s1)
+                } else {
+                    (TableStyleElementType::SecondRowStripe, row - (pos - s1), s2)
+                };
+                if let Some(el) = style_def.element(kind) {
+                    let region = MergedRange {
+                        start_row: band_start_r.max(dr0),
+                        end_row: band_start_r
+                            .saturating_add(band_len.saturating_sub(1))
+                            .min(data_bounds.map_or(table.range.end_row, |(_, e)| e)),
+                        start_col: table.range.start_col,
+                        end_col: table.range.end_col,
+                    };
+                    apply_dxf_for_region(&mut resolved, &el.style, row, col, region);
+                }
+            }
+        }
+        if table.last_column && is_last_col && is_data {
+            if let (Some((dr0, dr1)), Some(el)) = (
+                data_bounds,
+                style_def.element(TableStyleElementType::LastColumn),
+            ) {
+                let region = MergedRange {
+                    start_row: dr0,
+                    end_row: dr1,
+                    start_col: col,
+                    end_col: col,
+                };
+                apply_dxf_for_region(&mut resolved, &el.style, row, col, region);
+            }
+        }
+        if table.first_column && is_first_col && is_data {
+            if let (Some((dr0, dr1)), Some(el)) = (
+                data_bounds,
+                style_def.element(TableStyleElementType::FirstColumn),
+            ) {
+                let region = MergedRange {
+                    start_row: dr0,
+                    end_row: dr1,
+                    start_col: col,
+                    end_col: col,
+                };
+                apply_dxf_for_region(&mut resolved, &el.style, row, col, region);
+            }
+        }
+        let _ = wb;
+    }
+    resolved
 }
 
 /// Computes the final resolved [`CellStyle`] for `(row, col)` on `sheet`:
@@ -1557,12 +2079,9 @@ fn apply_dxf_for_region(
         out.borders.right = iv;
     }
 
-    if let Some(id) = dxf.num_fmt_id {
-        out.num_fmt_id = id;
-    }
-    if let Some(ref code) = dxf.num_fmt_code {
-        out.num_fmt_code = Some(Arc::clone(code));
-    }
+    // Note: Excel displays each cell's own number format rather than overriding display
+    // formatting with a table/column DXF's `numFmt`, so `dxf.num_fmt_id` / `num_fmt_code`
+    // are preserved in `DxfStyle` for round-trip serialization without altering display.
 }
 
 fn overlay_direct_cell_style(out: &mut CellStyle, direct: &CellStyle, base: &CellStyle) {

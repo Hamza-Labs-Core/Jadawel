@@ -361,16 +361,16 @@ fn parse_ods_database_ranges(
             last_column: false,
             style_id: None,
             columns,
-            autofilter: has_filter.then_some(TableAutoFilter {
-                range,
-                raw_inner_xml: None,
-            }),
+            autofilter: has_filter.then(|| TableAutoFilter::simple(range)),
+            sort_state_xml: None,
             header_row_dxf_id: None,
             data_dxf_id: None,
             totals_row_dxf_id: None,
             table_border_dxf_id: None,
             header_row_border_dxf_id: None,
             totals_row_border_dxf_id: None,
+            raw_part: None,
+            dirty: false,
         });
     }
     Ok(())

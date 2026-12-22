@@ -16,9 +16,9 @@ use crate::model::{
 };
 use crate::security::{parse_xml_safe, resolve_ooxml_target, SafeZip, SecurityLimits};
 use crate::table::{
-    unique_column_name_against, DxfStyle, Table, TableAutoFilter, TableBorders, TableColumn,
-    TableStyleDef, TableStyleElement, TableStyleElementType, MAX_TABLE_AUTOFILTER_XML_BYTES,
-    MAX_TABLE_NAME_CHARS, MAX_TABLE_STYLE_ELEMENTS,
+    unique_column_name_against, DxfStyle, OpaqueTablePart, Table, TableAutoFilter, TableBorders,
+    TableColumn, TableRawPart, TableStyleDef, TableStyleElement, TableStyleElementType,
+    MAX_TABLE_AUTOFILTER_XML_BYTES, MAX_TABLE_NAME_CHARS, MAX_TABLE_STYLE_ELEMENTS,
 };
 
 /// Most cells a single `<hyperlink ref="A1:Z99">` range is applied to.
@@ -290,14 +290,23 @@ pub fn parse_xlsx_from_zip(
 /// Repairs duplicate/zero table IDs or duplicate/empty table names across sheets
 /// in damaged workbooks while leaving valid tables untouched.
 fn normalize_parsed_tables(wb: &mut Workbook) {
+    let dxf_count = wb.dxf_styles.len();
     let mut used_ids: HashSet<u32> = HashSet::new();
     let mut used_names: HashSet<String> =
         wb.defined_names.keys().map(|k| k.to_lowercase()).collect();
+    for sheet in &wb.sheets {
+        for k in sheet.local_names.keys() {
+            used_names.insert(k.to_lowercase());
+        }
+    }
     let mut next_id: u32 = 1;
     let mut next_name_idx: u32 = 1;
 
     for sheet in &mut wb.sheets {
         for table in &mut sheet.tables {
+            if table.strip_invalid_dxf_ids(dxf_count) {
+                table.dirty = true;
+            }
             if table.id == 0 || !used_ids.insert(table.id) {
                 while used_ids.contains(&next_id) {
                     next_id = next_id.saturating_add(1);
@@ -305,6 +314,7 @@ fn normalize_parsed_tables(wb: &mut Workbook) {
                 table.id = next_id;
                 used_ids.insert(next_id);
                 next_id = next_id.saturating_add(1);
+                table.dirty = true;
             }
             let primary = if !table.display_name.trim().is_empty() {
                 table.display_name.trim().to_string()
@@ -319,9 +329,11 @@ fn normalize_parsed_tables(wb: &mut Workbook) {
                 used_names.insert(lower);
                 if table.name.trim().is_empty() {
                     table.name = primary.clone();
+                    table.dirty = true;
                 }
                 if table.display_name.trim().is_empty() {
                     table.display_name = primary;
+                    table.dirty = true;
                 }
             } else {
                 let candidate = loop {
@@ -334,6 +346,7 @@ fn normalize_parsed_tables(wb: &mut Workbook) {
                 used_names.insert(candidate.to_lowercase());
                 table.name = candidate.clone();
                 table.display_name = candidate;
+                table.dirty = true;
             }
         }
     }
@@ -1538,7 +1551,9 @@ fn parse_worksheet(
         }
     }
 
-    // Parse tables (`xl/tables/table*.xml`).
+    // Parse tables (`xl/tables/table*.xml`), preserving raw XML, table relationships,
+    // related extension subparts, and unreadable/overlapping/out-of-bounds table parts.
+    let mut content_types_cache: Option<HashMap<String, String>> = None;
     for rid in table_part_rids {
         let Some(rel) = rels.get(&rid) else {
             warn!(rid = %rid, "tablePart relationship missing; skipping");
@@ -1549,19 +1564,45 @@ fn parse_worksheet(
             continue;
         }
         let table_path = resolve_ooxml_target(base_dir, &rel.target)?;
-        let table_xml = match zip.read_utf8(&table_path) {
-            Ok(Some(xml)) => xml,
+        let raw_bytes = match zip.read_bytes(&table_path) {
+            Ok(Some(b)) => b,
             Ok(None) => {
                 warn!(part = %table_path, "referenced table XML part missing; skipping");
                 continue;
             }
             Err(e @ JadawelError::SecurityLimit(_)) => return Err(e),
             Err(e) => {
-                warn!(part = %table_path, err = %e, "damaged table XML part; skipping");
+                warn!(part = %table_path, err = %e, "damaged table ZIP entry; skipping");
                 continue;
             }
         };
-        match parse_table_xml(&table_path, &table_xml, total_bytes, limits) {
+        account_bytes(total_bytes, raw_bytes.len(), limits)?;
+        let (rels_xml, related_parts, related_content_types) = load_table_raw_extras(
+            zip,
+            &table_path,
+            &mut content_types_cache,
+            total_bytes,
+            limits,
+        )?;
+        let Ok(table_xml) = std::str::from_utf8(&raw_bytes) else {
+            warn!(part = %table_path, "non-UTF-8 table part; preserving as opaque");
+            sheet.opaque_tables.push(OpaqueTablePart {
+                raw_bytes,
+                rels_xml,
+                related_parts,
+                related_content_types,
+                range_hint: None,
+                reason: "table part is not valid UTF-8".to_string(),
+            });
+            continue;
+        };
+        let raw_part = TableRawPart {
+            xml: table_xml.to_string(),
+            rels_xml: rels_xml.clone(),
+            related_parts: related_parts.clone(),
+            related_content_types: related_content_types.clone(),
+        };
+        match parse_table_xml(&table_path, table_xml, raw_part, total_bytes, limits) {
             Ok(Some(table)) => {
                 let overlaps_existing = sheet.tables.iter().any(|existing| {
                     existing.range.start_row <= table.range.end_row
@@ -1570,15 +1611,42 @@ fn parse_worksheet(
                         && existing.range.end_col >= table.range.start_col
                 });
                 if overlaps_existing {
-                    warn!(part = %table_path, "skipping overlapping table definition");
+                    warn!(part = %table_path, "preserving overlapping table definition as opaque");
+                    sheet.opaque_tables.push(OpaqueTablePart {
+                        raw_bytes,
+                        rels_xml,
+                        related_parts,
+                        related_content_types,
+                        range_hint: Some(table.range),
+                        reason: "table overlaps another table on the same sheet".to_string(),
+                    });
                     continue;
                 }
                 sheet.tables.push(table);
             }
-            Ok(None) => {}
+            Ok(None) => {
+                warn!(part = %table_path, "preserving out-of-bounds or incomplete table part as opaque");
+                sheet.opaque_tables.push(OpaqueTablePart {
+                    raw_bytes,
+                    rels_xml,
+                    related_parts,
+                    related_content_types,
+                    range_hint: None,
+                    reason: "table definition is out of bounds or missing required attributes"
+                        .to_string(),
+                });
+            }
             Err(e @ JadawelError::SecurityLimit(_)) => return Err(e),
             Err(e) => {
-                warn!(part = %table_path, err = %e, "damaged table XML; skipping");
+                warn!(part = %table_path, err = %e, "preserving malformed table XML part as opaque");
+                sheet.opaque_tables.push(OpaqueTablePart {
+                    raw_bytes,
+                    rels_xml,
+                    related_parts,
+                    related_content_types,
+                    range_hint: None,
+                    reason: format!("malformed table XML: {e}"),
+                });
             }
         }
     }
@@ -2120,9 +2188,87 @@ fn is_xml_true(val: Option<&str>) -> bool {
     matches!(val, Some("1") | Some("true") | Some("TRUE"))
 }
 
+type TableRawExtras = (
+    Option<String>,
+    Vec<(String, Vec<u8>)>,
+    Vec<(String, String)>,
+);
+
+fn load_table_raw_extras(
+    zip: &mut SafeZip,
+    table_path: &str,
+    content_types_cache: &mut Option<HashMap<String, String>>,
+    total_bytes: &mut usize,
+    limits: &SecurityLimits,
+) -> Result<TableRawExtras> {
+    let (dir, file) = match table_path.rsplit_once('/') {
+        Some((d, f)) => (d, f),
+        None => ("", table_path),
+    };
+    let rels_path = if dir.is_empty() {
+        format!("_rels/{file}.rels")
+    } else {
+        format!("{dir}/_rels/{file}.rels")
+    };
+    let Some(rels_xml) = zip.read_utf8(&rels_path)? else {
+        return Ok((None, Vec::new(), Vec::new()));
+    };
+    account_bytes(total_bytes, rels_xml.len(), limits)?;
+
+    if content_types_cache.is_none() {
+        let mut map = HashMap::new();
+        if let Ok(Some(ct_xml)) = zip.read_utf8("[Content_Types].xml") {
+            if let Ok(ct_doc) = parse_xml_safe("[Content_Types].xml", &ct_xml, limits) {
+                for n in ct_doc
+                    .root_element()
+                    .children()
+                    .filter(|n| n.is_element() && n.tag_name().name() == "Override")
+                {
+                    if let (Some(pn), Some(ct)) =
+                        (n.attribute("PartName"), n.attribute("ContentType"))
+                    {
+                        map.insert(pn.to_string(), ct.to_string());
+                    }
+                }
+            }
+        }
+        *content_types_cache = Some(map);
+    }
+
+    let mut related_parts = Vec::new();
+    let mut related_content_types = Vec::new();
+    if let Ok(doc) = parse_xml_safe(&rels_path, &rels_xml, limits) {
+        let ct_map = content_types_cache.as_ref();
+        for n in doc
+            .root_element()
+            .children()
+            .filter(|n| n.is_element() && n.tag_name().name() == "Relationship")
+        {
+            if n.attribute("TargetMode")
+                .is_some_and(|m| m.eq_ignore_ascii_case("external"))
+            {
+                continue;
+            }
+            let Some(target) = n.attribute("Target") else {
+                continue;
+            };
+            let resolved = resolve_ooxml_target(dir, target)?;
+            if let Some(bytes) = zip.read_bytes(&resolved)? {
+                account_bytes(total_bytes, bytes.len(), limits)?;
+                if let Some(ct) = ct_map.and_then(|m| m.get(&format!("/{resolved}"))) {
+                    related_content_types.push((format!("/{resolved}"), ct.clone()));
+                }
+                related_parts.push((resolved, bytes));
+            }
+        }
+    }
+    Ok((Some(rels_xml), related_parts, related_content_types))
+}
+
 fn parse_table_xml(
     part_path: &str,
     xml: &str,
+    raw_part: TableRawPart,
     total_bytes: &mut usize,
     limits: &SecurityLimits,
 ) -> Result<Option<Table>> {
@@ -2158,6 +2304,11 @@ fn parse_table_xml(
         )));
     }
 
+    let inherited_namespaces: Vec<(String, String)> = root
+        .namespaces()
+        .filter_map(|ns| Some((ns.name()?.to_string(), ns.uri().to_string())))
+        .collect();
+
     let id = root
         .attribute("id")
         .and_then(|s| s.parse::<u32>().ok())
@@ -2192,6 +2343,7 @@ fn parse_table_xml(
     let totals_row_border_dxf_id = parse_opt_usize("totalsRowBorderDxfId");
 
     let mut autofilter: Option<TableAutoFilter> = None;
+    let mut sort_state_xml: Option<String> = None;
     let mut columns: Vec<TableColumn> = Vec::new();
     let mut style_id: Option<String> = None;
     let mut banded_rows = false;
@@ -2219,6 +2371,17 @@ fn parse_table_xml(
                             ..range
                         }
                     });
+                let raw_element_xml = if let Some(slice) = xml.get(child.range()) {
+                    if slice.len() > MAX_TABLE_AUTOFILTER_XML_BYTES {
+                        return Err(JadawelError::SecurityLimit(format!(
+                            "table autoFilter XML exceeds {MAX_TABLE_AUTOFILTER_XML_BYTES} bytes"
+                        )));
+                    }
+                    account_bytes(total_bytes, slice.len(), limits)?;
+                    Some(slice.to_string())
+                } else {
+                    None
+                };
                 let first_el = child.children().find(|n| n.is_element());
                 let last_el = child.children().rfind(|n| n.is_element());
                 let raw_inner_xml = if let (Some(f), Some(l)) = (first_el, last_el) {
@@ -2241,7 +2404,20 @@ fn parse_table_xml(
                 autofilter = Some(TableAutoFilter {
                     range: af_range,
                     raw_inner_xml,
+                    raw_element_xml,
+                    inherited_namespaces: inherited_namespaces.clone(),
                 });
+            }
+            "sortState" => {
+                if let Some(slice) = xml.get(child.range()) {
+                    if slice.len() > MAX_TABLE_AUTOFILTER_XML_BYTES {
+                        return Err(JadawelError::SecurityLimit(format!(
+                            "table sortState XML exceeds {MAX_TABLE_AUTOFILTER_XML_BYTES} bytes"
+                        )));
+                    }
+                    account_bytes(total_bytes, slice.len(), limits)?;
+                    sort_state_xml = Some(slice.to_string());
+                }
             }
             "tableColumns" => {
                 for tc in child
@@ -2332,6 +2508,8 @@ fn parse_table_xml(
     }
 
     // Reconcile column count and ensure unique positive IDs and non-empty unique names.
+    // Track whether any repair was required so untouched valid tables stay `dirty = false`.
+    let mut dirty = columns.len() != width;
     columns.truncate(width);
     let mut used_col_ids: HashSet<u32> = HashSet::new();
     let mut used_col_names: HashSet<String> = HashSet::new();
@@ -2344,13 +2522,17 @@ fn parse_table_xml(
             col.id = next_col_id;
             used_col_ids.insert(next_col_id);
             next_col_id = next_col_id.saturating_add(1);
+            dirty = true;
         }
         let unique = unique_column_name_against(
             (!col.name.trim().is_empty()).then_some(col.name.as_str()),
             &used_col_names,
         );
         used_col_names.insert(unique.to_lowercase());
-        col.name = unique;
+        if col.name != unique {
+            col.name = unique;
+            dirty = true;
+        }
     }
     while columns.len() < width {
         while used_col_ids.contains(&next_col_id) {
@@ -2361,6 +2543,7 @@ fn parse_table_xml(
         used_col_names.insert(unique.to_lowercase());
         columns.push(TableColumn::new(next_col_id, unique));
         next_col_id = next_col_id.saturating_add(1);
+        dirty = true;
     }
 
     Ok(Some(Table {
@@ -2378,11 +2561,14 @@ fn parse_table_xml(
         style_id,
         columns,
         autofilter,
+        sort_state_xml,
         header_row_dxf_id,
         data_dxf_id,
         totals_row_dxf_id,
         table_border_dxf_id,
         header_row_border_dxf_id,
         totals_row_border_dxf_id,
+        raw_part: Some(raw_part),
+        dirty,
     }))
 }

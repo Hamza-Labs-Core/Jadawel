@@ -1243,7 +1243,10 @@ impl GridLayout {
 
         // 2. Collect cell fills/borders first, then text (so overflowing text paints
         //    cleanly on top of empty neighboring cells' gridlines!).
-        let visible_tables: Vec<(&crate::table::Table, Option<crate::table::TableStyleDef>)> =
+        let visible_tables: Vec<crate::table::TableStyleCache<'_>> = if sheet.tables.is_empty() {
+            Vec::new()
+        } else {
+            let mut style_defs: Vec<(&str, Option<crate::table::TableStyleDef>)> = Vec::new();
             sheet
                 .tables
                 .iter()
@@ -1254,16 +1257,23 @@ impl GridLayout {
                         && t.range.end_col >= c_start
                 })
                 .map(|t| {
-                    let def = t
-                        .style_id
-                        .as_deref()
-                        .and_then(|id| wb.resolve_table_style(id));
-                    (t, def)
+                    let def = t.style_id.as_deref().and_then(|id| {
+                        if let Some((_, existing)) = style_defs.iter().find(|(k, _)| *k == id) {
+                            existing.clone()
+                        } else {
+                            let resolved = wb.resolve_table_style(id);
+                            style_defs.push((id, resolved.clone()));
+                            resolved
+                        }
+                    });
+                    crate::table::TableStyleCache::with_style_def(wb, t, def)
                 })
-                .collect();
+                .collect()
+        };
         let mut emitted_merges: HashSet<(u32, u32)> = HashSet::new();
         let mut text_cmds: Vec<DisplayCommand> = Vec::new();
         let mut overlay_cmds: Vec<DisplayCommand> = Vec::new();
+        let mut row_tables: Vec<usize> = Vec::with_capacity(visible_tables.len());
 
         'rows: for r in r_start..=r_end {
             let row_h = sheet.row_height_px(r) * zoom;
@@ -1271,6 +1281,12 @@ impl GridLayout {
                 continue;
             }
             let cell_y = hdr_h + ((self.rows.offset_of(r) - scroll_y) as f32) * zoom;
+            row_tables.clear();
+            for (idx, tc) in visible_tables.iter().enumerate() {
+                if r >= tc.table.range.start_row && r <= tc.table.range.end_row {
+                    row_tables.push(idx);
+                }
+            }
 
             for c in c_start..=c_end {
                 let col_w = sheet.col_width_px(c) * zoom;
@@ -1310,29 +1326,31 @@ impl GridLayout {
                 };
 
                 let cell_opt = sheet.get_cell(anchor_r, anchor_c);
-                let table_hit = if visible_tables.is_empty() {
+                let table_hit = if row_tables.is_empty() {
                     None
+                } else if anchor_r == r {
+                    row_tables
+                        .iter()
+                        .map(|&idx| &visible_tables[idx])
+                        .find(|tc| {
+                            anchor_c >= tc.table.range.start_col
+                                && anchor_c <= tc.table.range.end_col
+                        })
                 } else {
                     visible_tables
                         .iter()
-                        .find(|(t, _)| t.range.contains(anchor_r, anchor_c))
+                        .find(|tc| tc.table.range.contains(anchor_r, anchor_c))
                 };
 
                 if cell_opt.is_some() || table_hit.is_some() {
-                    let resolved_style;
-                    let style = if let Some((tbl, def)) = table_hit {
-                        resolved_style = crate::table::effective_cell_style_for_table(
-                            wb,
-                            sheet,
-                            tbl,
-                            def.as_ref(),
-                            anchor_r,
-                            anchor_c,
-                        );
-                        &resolved_style
-                    } else {
-                        wb.style(cell_opt.unwrap().style_id)
-                    };
+                    let style_cow: std::borrow::Cow<'_, crate::model::CellStyle> =
+                        if let Some(tc) = table_hit {
+                            let sid = cell_opt.map_or(0, |cell| cell.style_id);
+                            tc.resolve_cell(wb, sheet, anchor_r, anchor_c, sid)
+                        } else {
+                            std::borrow::Cow::Borrowed(wb.style(cell_opt.unwrap().style_id))
+                        };
+                    let style: &crate::model::CellStyle = style_cow.as_ref();
 
                     if let Some(bg) = style.fill.background {
                         cmds.push(DisplayCommand::FillRect { rect, color: bg });

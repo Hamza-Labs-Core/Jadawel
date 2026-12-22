@@ -21,8 +21,12 @@ use crate::model::{
 use crate::parser::parse_bytes;
 use crate::security::SecurityLimits;
 use crate::table::{
-    unique_column_name_against, validate_table_name, Table, TableAutoFilter, TableColumn,
-    TableCreateOptions, TableOptionsPatch,
+    unique_column_name_against, validate_table_name, OpaqueTablePart, Table, TableAutoFilter,
+    TableColumn, TableCreateOptions, TableOptionsPatch,
+};
+use crate::table_xml::{
+    remap_autofilter_xml, rewrite_structured_refs_in_formula, shift_autofilter_nested_sort,
+    shift_sort_state_xml, FilterColOp, ShiftAxis, StructuredRefRewrite,
 };
 
 /// Shown when merged cells make a fill impossible. Same wording as Excel.
@@ -659,6 +663,86 @@ impl EditSession {
             && clear_qp_style_is_default;
         let adds_cell = will_materialize && !already_exists;
 
+        if let Some(t_idx) = header_table_idx {
+            // Editing a table header cell renames the table column, keeps the header cell
+            // as a matching unique non-empty text value (preserving spaces verbatim), and
+            // rewrites all structured references across the entire workbook in one undo step.
+            return self.run_recalc_transaction(
+                ArrayBudgetProjection::SetCell {
+                    sheet: sheet_idx,
+                    row,
+                    col,
+                    removes_cell,
+                    adds_cell,
+                },
+                |wb| {
+                    let target_style = if wb.style(existing_style).quote_prefix != want_quote_prefix
+                    {
+                        let mut next = wb.style(existing_style).clone();
+                        next.quote_prefix = want_quote_prefix;
+                        intern_style_in(wb, next)
+                    } else {
+                        existing_style
+                    };
+                    let raw_text = raw.strip_prefix('\'').unwrap_or(raw);
+                    let tbl = &mut wb.sheets[sheet_idx].tables[t_idx];
+                    let col_idx = tbl
+                        .column_index_for_col(col)
+                        .expect("header_table_idx checked column bounds");
+                    let old_col_name = tbl
+                        .columns
+                        .get(col_idx)
+                        .map(|c| c.name.clone())
+                        .unwrap_or_default();
+                    let tbl_display_name = tbl.display_name.clone();
+                    let tbl_internal_name = tbl.name.clone();
+                    let tbl_range = tbl.range;
+                    let preferred = (!raw_text.trim().is_empty()).then_some(raw_text);
+                    let unique_name = tbl.unique_column_name(preferred, Some(col_idx));
+                    if let Some(tc) = tbl.columns.get_mut(col_idx) {
+                        if tc.name != unique_name {
+                            tc.name = unique_name.clone();
+                            tbl.dirty = true;
+                        }
+                    }
+                    wb.sheets[sheet_idx].set_cell(
+                        row,
+                        col,
+                        Cell {
+                            value: CellValue::text(unique_name.as_str()),
+                            formula: None,
+                            style_id: target_style,
+                            ..Cell::default()
+                        },
+                    );
+                    if !old_col_name.is_empty() && old_col_name != unique_name {
+                        rewrite_workbook_structured_refs(
+                            wb,
+                            Some((sheet_idx, tbl_range)),
+                            &StructuredRefRewrite::RenameColumn {
+                                table_name: &tbl_display_name,
+                                old_col: &old_col_name,
+                                new_col: &unique_name,
+                                rewrite_unqualified: true,
+                            },
+                        );
+                        if !tbl_internal_name.eq_ignore_ascii_case(&tbl_display_name) {
+                            rewrite_workbook_structured_refs(
+                                wb,
+                                None,
+                                &StructuredRefRewrite::RenameColumn {
+                                    table_name: &tbl_internal_name,
+                                    old_col: &old_col_name,
+                                    new_col: &unique_name,
+                                    rewrite_unqualified: false,
+                                },
+                            );
+                        }
+                    }
+                },
+            );
+        }
+
         self.run_recalc_transaction_with_rollback(
             ArrayBudgetProjection::SetCell {
                 sheet: sheet_idx,
@@ -685,30 +769,7 @@ impl EditSession {
                 } else {
                     existing_style
                 };
-                if let Some(t_idx) = header_table_idx {
-                    // Editing a table header cell renames the table column and keeps the
-                    // header cell as a matching unique non-empty text value (Excel invariant).
-                    let raw_text = raw.strip_prefix('\'').unwrap_or(raw);
-                    let col_idx = wb.sheets[sheet_idx].tables[t_idx]
-                        .column_index_for_col(col)
-                        .expect("header_table_idx checked column bounds");
-                    let preferred = (!raw_text.trim().is_empty()).then_some(raw_text);
-                    let unique_name = wb.sheets[sheet_idx].tables[t_idx]
-                        .unique_column_name(preferred, Some(col_idx));
-                    if let Some(tc) = wb.sheets[sheet_idx].tables[t_idx].columns.get_mut(col_idx) {
-                        tc.name = unique_name.clone();
-                    }
-                    wb.sheets[sheet_idx].set_cell(
-                        row,
-                        col,
-                        Cell {
-                            value: CellValue::text(unique_name),
-                            formula: None,
-                            style_id: target_style,
-                            ..Cell::default()
-                        },
-                    );
-                } else if raw.is_empty() {
+                if raw.is_empty() {
                     if target_style == 0 {
                         wb.sheets[sheet_idx].cells.remove(&(row, col));
                         recompute_sheet_extents(&mut wb.sheets[sheet_idx]);
@@ -953,15 +1014,114 @@ impl EditSession {
             ));
         }
 
+        let touches_table_header = self.wb.sheets[sheet_idx].tables.iter().any(|t| {
+            t.header_row
+                && t.range.start_row >= merges.target.start_row
+                && t.range.start_row <= merges.target.end_row
+                && t.range.start_col <= merges.target.end_col
+                && t.range.end_col >= merges.target.start_col
+        });
+        let proj = ArrayBudgetProjection::FillRange {
+            sheet: sheet_idx,
+            r_lo: t_r_lo,
+            r_hi: t_r_hi,
+            c_lo: t_c_lo,
+            c_hi: t_c_hi,
+            net_added,
+        };
+        if touches_table_header {
+            return self.run_recalc_transaction(proj, move |wb| {
+                let sheet = &mut wb.sheets[sheet_idx];
+                merges.apply(&mut sheet.merged_cells);
+                for ((r, c), next_cell) in planned {
+                    match next_cell {
+                        Some(cell) => sheet.set_cell(r, c, cell),
+                        None => {
+                            sheet.cells.remove(&(r, c));
+                        }
+                    }
+                }
+                let mut renamed_cols: Vec<(String, String, MergedRange, String, String)> =
+                    Vec::new();
+                let mut header_updates: Vec<(u32, u32, String)> = Vec::new();
+                for tbl in &mut sheet.tables {
+                    if !tbl.header_row {
+                        continue;
+                    }
+                    let hr = tbl.range.start_row;
+                    if hr < merges.target.start_row || hr > merges.target.end_row {
+                        continue;
+                    }
+                    let c0 = tbl.range.start_col.max(merges.target.start_col);
+                    let c1 = tbl.range.end_col.min(merges.target.end_col);
+                    for c in c0..=c1 {
+                        let col_idx = (c - tbl.range.start_col) as usize;
+                        let raw_txt = sheet
+                            .cells
+                            .get(&(hr, c))
+                            .map(|cell| cell.value.to_plain_string())
+                            .unwrap_or_default();
+                        let pref = (!raw_txt.trim().is_empty()).then_some(raw_txt.as_str());
+                        let unique = tbl.unique_column_name(pref, Some(col_idx));
+                        if let Some(tc) = tbl.columns.get_mut(col_idx) {
+                            if tc.name != unique {
+                                renamed_cols.push((
+                                    tbl.display_name.clone(),
+                                    tbl.name.clone(),
+                                    tbl.range,
+                                    tc.name.clone(),
+                                    unique.clone(),
+                                ));
+                                tc.name = unique.clone();
+                                tbl.dirty = true;
+                            }
+                        }
+                        header_updates.push((hr, c, unique));
+                    }
+                }
+                for (hr, hc, name) in header_updates {
+                    let sid = sheet.get_cell(hr, hc).map_or(0, |c| c.style_id);
+                    sheet.set_cell(
+                        hr,
+                        hc,
+                        Cell {
+                            value: CellValue::text(name),
+                            formula: None,
+                            style_id: sid,
+                            ..Cell::default()
+                        },
+                    );
+                }
+                recompute_sheet_extents(sheet);
+                for (disp, internal, rng, old_c, new_c) in renamed_cols {
+                    rewrite_workbook_structured_refs(
+                        wb,
+                        Some((sheet_idx, rng)),
+                        &StructuredRefRewrite::RenameColumn {
+                            table_name: &disp,
+                            old_col: &old_c,
+                            new_col: &new_c,
+                            rewrite_unqualified: true,
+                        },
+                    );
+                    if !internal.eq_ignore_ascii_case(&disp) {
+                        rewrite_workbook_structured_refs(
+                            wb,
+                            None,
+                            &StructuredRefRewrite::RenameColumn {
+                                table_name: &internal,
+                                old_col: &old_c,
+                                new_col: &new_c,
+                                rewrite_unqualified: false,
+                            },
+                        );
+                    }
+                }
+            });
+        }
+
         self.run_recalc_transaction_with_rollback(
-            ArrayBudgetProjection::FillRange {
-                sheet: sheet_idx,
-                r_lo: t_r_lo,
-                r_hi: t_r_hi,
-                c_lo: t_c_lo,
-                c_hi: t_c_hi,
-                net_added,
-            },
+            proj,
             |wb, needs_rollback| {
                 let sheet = &mut wb.sheets[sheet_idx];
                 let backup = needs_rollback.then(|| {
@@ -986,6 +1146,8 @@ impl EditSession {
                         }
                     }
                 }
+                let mut renamed_cols: Vec<(String, String, MergedRange, String, String)> =
+                    Vec::new();
                 if !sheet.tables.is_empty() {
                     let mut header_updates: Vec<(u32, u32, String)> = Vec::new();
                     for tbl in &mut sheet.tables {
@@ -1008,7 +1170,17 @@ impl EditSession {
                             let pref = (!raw_txt.trim().is_empty()).then_some(raw_txt.as_str());
                             let unique = tbl.unique_column_name(pref, Some(col_idx));
                             if let Some(tc) = tbl.columns.get_mut(col_idx) {
-                                tc.name = unique.clone();
+                                if tc.name != unique {
+                                    renamed_cols.push((
+                                        tbl.display_name.clone(),
+                                        tbl.name.clone(),
+                                        tbl.range,
+                                        tc.name.clone(),
+                                        unique.clone(),
+                                    ));
+                                    tc.name = unique.clone();
+                                    tbl.dirty = true;
+                                }
                             }
                             header_updates.push((hr, c, unique));
                         }
@@ -1028,6 +1200,30 @@ impl EditSession {
                     }
                 }
                 recompute_sheet_extents(sheet);
+                for (disp, internal, rng, old_c, new_c) in renamed_cols {
+                    rewrite_workbook_structured_refs(
+                        wb,
+                        Some((sheet_idx, rng)),
+                        &StructuredRefRewrite::RenameColumn {
+                            table_name: &disp,
+                            old_col: &old_c,
+                            new_col: &new_c,
+                            rewrite_unqualified: true,
+                        },
+                    );
+                    if !internal.eq_ignore_ascii_case(&disp) {
+                        rewrite_workbook_structured_refs(
+                            wb,
+                            None,
+                            &StructuredRefRewrite::RenameColumn {
+                                table_name: &internal,
+                                old_col: &old_c,
+                                new_col: &new_c,
+                                rewrite_unqualified: false,
+                            },
+                        );
+                    }
+                }
                 backup
             },
             |wb, backup| {
@@ -1055,15 +1251,22 @@ impl EditSession {
         let (c_lo, c_hi) = (c1.min(c2), c1.max(c2));
 
         self.check_array_edit(sheet_idx, MergedRange::clamped(r_lo, c_lo, r_hi, c_hi))?;
-        self.run_recalc_transaction_with_rollback(
-            ArrayBudgetProjection::ClearRange {
-                sheet: sheet_idx,
-                r_lo,
-                r_hi,
-                c_lo,
-                c_hi,
-            },
-            |wb, needs_rollback| {
+        let touches_table_header = self.wb.sheets[sheet_idx].tables.iter().any(|t| {
+            t.header_row
+                && t.range.start_row >= r_lo
+                && t.range.start_row <= r_hi
+                && t.range.start_col <= c_hi
+                && t.range.end_col >= c_lo
+        });
+        let proj = ArrayBudgetProjection::ClearRange {
+            sheet: sheet_idx,
+            r_lo,
+            r_hi,
+            c_lo,
+            c_hi,
+        };
+        if touches_table_header {
+            return self.run_recalc_transaction(proj, |wb| {
                 let sheet = &mut wb.sheets[sheet_idx];
                 let keys: Vec<(u32, u32)> = sheet
                     .cells
@@ -1072,16 +1275,8 @@ impl EditSession {
                         (r >= r_lo && r <= r_hi && c >= c_lo && c <= c_hi).then_some((r, c))
                     })
                     .collect();
-                let backup = needs_rollback.then(|| CellDeltaBackup {
-                    sheet: sheet_idx,
-                    prev_cells: keys
-                        .iter()
-                        .map(|&key| (key, sheet.cells.get(&key).cloned()))
-                        .collect(),
-                    prev_tables: sheet.tables.clone(),
-                    prev_max_row: sheet.max_row,
-                    prev_max_col: sheet.max_col,
-                });
+                let mut renamed_cols: Vec<(String, String, MergedRange, String, String)> =
+                    Vec::new();
                 for key in keys {
                     if let Some(t_idx) = sheet.tables.iter().position(|t| {
                         t.is_header_row(key.0) && t.column_index_for_col(key.1).is_some()
@@ -1089,8 +1284,21 @@ impl EditSession {
                         let col_idx = sheet.tables[t_idx].column_index_for_col(key.1).unwrap();
                         let unique_name =
                             sheet.tables[t_idx].unique_column_name(None, Some(col_idx));
+                        let disp = sheet.tables[t_idx].display_name.clone();
+                        let internal = sheet.tables[t_idx].name.clone();
+                        let rng = sheet.tables[t_idx].range;
                         if let Some(tc) = sheet.tables[t_idx].columns.get_mut(col_idx) {
-                            tc.name = unique_name.clone();
+                            if tc.name != unique_name {
+                                renamed_cols.push((
+                                    disp,
+                                    internal,
+                                    rng,
+                                    tc.name.clone(),
+                                    unique_name.clone(),
+                                ));
+                                tc.name = unique_name.clone();
+                                sheet.tables[t_idx].dirty = true;
+                            }
                         }
                         if let Some(cell) = sheet.cells.get_mut(&key) {
                             cell.value = CellValue::text(unique_name);
@@ -1110,6 +1318,120 @@ impl EditSession {
                     }
                 }
                 recompute_sheet_extents(sheet);
+                for (disp, internal, rng, old_c, new_c) in renamed_cols {
+                    rewrite_workbook_structured_refs(
+                        wb,
+                        Some((sheet_idx, rng)),
+                        &StructuredRefRewrite::RenameColumn {
+                            table_name: &disp,
+                            old_col: &old_c,
+                            new_col: &new_c,
+                            rewrite_unqualified: true,
+                        },
+                    );
+                    if !internal.eq_ignore_ascii_case(&disp) {
+                        rewrite_workbook_structured_refs(
+                            wb,
+                            None,
+                            &StructuredRefRewrite::RenameColumn {
+                                table_name: &internal,
+                                old_col: &old_c,
+                                new_col: &new_c,
+                                rewrite_unqualified: false,
+                            },
+                        );
+                    }
+                }
+            });
+        }
+        self.run_recalc_transaction_with_rollback(
+            proj,
+            |wb, needs_rollback| {
+                let sheet = &mut wb.sheets[sheet_idx];
+                let keys: Vec<(u32, u32)> = sheet
+                    .cells
+                    .range((r_lo, c_lo)..=(r_hi, c_hi))
+                    .filter_map(|(&(r, c), _)| {
+                        (r >= r_lo && r <= r_hi && c >= c_lo && c <= c_hi).then_some((r, c))
+                    })
+                    .collect();
+                let backup = needs_rollback.then(|| CellDeltaBackup {
+                    sheet: sheet_idx,
+                    prev_cells: keys
+                        .iter()
+                        .map(|&key| (key, sheet.cells.get(&key).cloned()))
+                        .collect(),
+                    prev_tables: sheet.tables.clone(),
+                    prev_max_row: sheet.max_row,
+                    prev_max_col: sheet.max_col,
+                });
+                let mut renamed_cols: Vec<(String, String, MergedRange, String, String)> =
+                    Vec::new();
+                for key in keys {
+                    if let Some(t_idx) = sheet.tables.iter().position(|t| {
+                        t.is_header_row(key.0) && t.column_index_for_col(key.1).is_some()
+                    }) {
+                        let col_idx = sheet.tables[t_idx].column_index_for_col(key.1).unwrap();
+                        let unique_name =
+                            sheet.tables[t_idx].unique_column_name(None, Some(col_idx));
+                        let disp = sheet.tables[t_idx].display_name.clone();
+                        let internal = sheet.tables[t_idx].name.clone();
+                        let rng = sheet.tables[t_idx].range;
+                        if let Some(tc) = sheet.tables[t_idx].columns.get_mut(col_idx) {
+                            if tc.name != unique_name {
+                                renamed_cols.push((
+                                    disp,
+                                    internal,
+                                    rng,
+                                    tc.name.clone(),
+                                    unique_name.clone(),
+                                ));
+                                tc.name = unique_name.clone();
+                                sheet.tables[t_idx].dirty = true;
+                            }
+                        }
+                        if let Some(cell) = sheet.cells.get_mut(&key) {
+                            cell.value = CellValue::text(unique_name);
+                            cell.formula = None;
+                            cell.array_range = None;
+                        }
+                        continue;
+                    }
+                    if let Some(cell) = sheet.cells.get_mut(&key) {
+                        if cell.style_id == 0 {
+                            sheet.cells.remove(&key);
+                        } else {
+                            cell.value = CellValue::Empty;
+                            cell.formula = None;
+                            cell.array_range = None;
+                        }
+                    }
+                }
+                recompute_sheet_extents(sheet);
+                for (disp, internal, rng, old_c, new_c) in renamed_cols {
+                    rewrite_workbook_structured_refs(
+                        wb,
+                        Some((sheet_idx, rng)),
+                        &StructuredRefRewrite::RenameColumn {
+                            table_name: &disp,
+                            old_col: &old_c,
+                            new_col: &new_c,
+                            rewrite_unqualified: true,
+                        },
+                    );
+                    if !internal.eq_ignore_ascii_case(&disp) {
+                        rewrite_workbook_structured_refs(
+                            wb,
+                            None,
+                            &StructuredRefRewrite::RenameColumn {
+                                table_name: &internal,
+                                old_col: &old_c,
+                                new_col: &new_c,
+                                rewrite_unqualified: false,
+                            },
+                        );
+                    }
+                }
                 backup
             },
             |wb, backup| {
@@ -1266,12 +1588,34 @@ impl EditSession {
                         if at_row <= tbl.range.start_row {
                             tbl.range.start_row += count;
                             tbl.range.end_row += count;
+                            tbl.dirty = true;
+                            let ns = tbl
+                                .autofilter
+                                .as_ref()
+                                .map(|a| a.inherited_namespaces.clone())
+                                .unwrap_or_default();
                             if let Some(ref mut af) = tbl.autofilter {
                                 af.range.start_row += count;
                                 af.range.end_row += count;
+                                remap_autofilter_xml(af, None, Some((at_row, count as i64)));
+                            }
+                            if let Some(sort_xml) = tbl.sort_state_xml.take() {
+                                tbl.sort_state_xml = shift_sort_state_xml(
+                                    &sort_xml,
+                                    &ns,
+                                    ShiftAxis::Row,
+                                    at_row,
+                                    count as i64,
+                                );
                             }
                         } else if at_row <= tbl.range.end_row {
                             tbl.range.end_row += count;
+                            tbl.dirty = true;
+                            let ns = tbl
+                                .autofilter
+                                .as_ref()
+                                .map(|a| a.inherited_namespaces.clone())
+                                .unwrap_or_default();
                             if let Some(ref mut af) = tbl.autofilter {
                                 if tbl.total_row {
                                     af.range.end_row =
@@ -1279,10 +1623,23 @@ impl EditSession {
                                 } else if at_row <= af.range.end_row {
                                     af.range.end_row += count;
                                 }
+                                remap_autofilter_xml(af, None, Some((at_row, count as i64)));
+                            }
+                            if let Some(sort_xml) = tbl.sort_state_xml.take() {
+                                tbl.sort_state_xml = shift_sort_state_xml(
+                                    &sort_xml,
+                                    &ns,
+                                    ShiftAxis::Row,
+                                    at_row,
+                                    count as i64,
+                                );
                             }
                         }
                     }
                 }
+                drop_colliding_opaque_tables(wb, sheet_idx, "row insertion", |op| {
+                    op.range_hint.is_none_or(|r| at_row <= r.end_row)
+                });
                 rewrite_all_sheet_formulas(wb, &target_sheet_name, at_row, count as i64, true);
             },
         )
@@ -1311,7 +1668,7 @@ impl EditSession {
             },
             |wb| {
                 let target_sheet_name = wb.sheets[sheet_idx].name.clone();
-                {
+                let deleted_tables = {
                     let sheet = &mut wb.sheets[sheet_idx];
                     let old_cells = std::mem::take(&mut sheet.cells);
                     for ((r, c), mut cell) in old_cells {
@@ -1346,7 +1703,11 @@ impl EditSession {
                         true
                     });
                     shrink_merges(&mut sheet.merged_cells, at_row, del_end, count, true);
+                    let mut deleted_tables: Vec<(String, String)> = Vec::new();
                     sheet.tables.retain_mut(|tbl| {
+                        if at_row > tbl.range.end_row {
+                            return true;
+                        }
                         let header_deleted = tbl.header_row
                             && tbl.range.start_row >= at_row
                             && tbl.range.start_row < del_end;
@@ -1356,9 +1717,16 @@ impl EditSession {
                         let Some(new_range) =
                             shift_merged_range_delete(tbl.range, at_row, del_end, count, true)
                         else {
+                            deleted_tables.push((tbl.display_name.clone(), tbl.name.clone()));
                             return false;
                         };
                         tbl.range = new_range;
+                        tbl.dirty = true;
+                        let ns = tbl
+                            .autofilter
+                            .as_ref()
+                            .map(|a| a.inherited_namespaces.clone())
+                            .unwrap_or_default();
                         if header_deleted {
                             tbl.header_row = false;
                             tbl.autofilter = None;
@@ -1374,17 +1742,53 @@ impl EditSession {
                             tbl.total_row = false;
                             tbl.totals_row_shown = false;
                         }
-                        if let Some(af) = tbl.autofilter.take() {
+                        if let Some(mut af) = tbl.autofilter.take() {
                             tbl.autofilter =
                                 shift_merged_range_delete(af.range, at_row, del_end, count, true)
-                                    .map(|range| TableAutoFilter {
-                                        range,
-                                        raw_inner_xml: af.raw_inner_xml,
+                                    .map(|range| {
+                                        af.range = range;
+                                        remap_autofilter_xml(
+                                            &mut af,
+                                            None,
+                                            Some((at_row, -(count as i64))),
+                                        );
+                                        af
                                     });
+                        }
+                        if let Some(sort_xml) = tbl.sort_state_xml.take() {
+                            tbl.sort_state_xml = shift_sort_state_xml(
+                                &sort_xml,
+                                &ns,
+                                ShiftAxis::Row,
+                                at_row,
+                                -(count as i64),
+                            );
                         }
                         true
                     });
+                    deleted_tables
+                };
+                for (disp, internal) in deleted_tables {
+                    rewrite_workbook_structured_refs(
+                        wb,
+                        None,
+                        &StructuredRefRewrite::DeleteTable {
+                            deleted_table: &disp,
+                        },
+                    );
+                    if !internal.eq_ignore_ascii_case(&disp) {
+                        rewrite_workbook_structured_refs(
+                            wb,
+                            None,
+                            &StructuredRefRewrite::DeleteTable {
+                                deleted_table: &internal,
+                            },
+                        );
+                    }
                 }
+                drop_colliding_opaque_tables(wb, sheet_idx, "row deletion", |op| {
+                    op.range_hint.is_none_or(|r| at_row <= r.end_row)
+                });
                 rewrite_all_sheet_formulas(wb, &target_sheet_name, at_row, -(count as i64), true);
             },
         )
@@ -1472,13 +1876,37 @@ impl EditSession {
                         if at_col <= tbl.range.start_col {
                             tbl.range.start_col += count;
                             tbl.range.end_col += count;
+                            tbl.dirty = true;
+                            let ns = tbl
+                                .autofilter
+                                .as_ref()
+                                .map(|a| a.inherited_namespaces.clone())
+                                .unwrap_or_default();
                             if let Some(ref mut af) = tbl.autofilter {
                                 af.range.start_col += count;
                                 af.range.end_col += count;
+                                remap_autofilter_xml(af, None, None);
+                                shift_autofilter_nested_sort(
+                                    af,
+                                    ShiftAxis::Col,
+                                    at_col,
+                                    count as i64,
+                                );
+                            }
+                            if let Some(sort_xml) = tbl.sort_state_xml.take() {
+                                tbl.sort_state_xml = shift_sort_state_xml(
+                                    &sort_xml,
+                                    &ns,
+                                    ShiftAxis::Col,
+                                    at_col,
+                                    count as i64,
+                                );
                             }
                         } else if at_col <= tbl.range.end_col {
                             let insert_idx = (at_col - tbl.range.start_col) as usize;
+                            let rel_col = at_col - tbl.range.start_col;
                             tbl.range.end_col += count;
+                            tbl.dirty = true;
                             for k in 0..count {
                                 let cid = tbl.next_column_id();
                                 let cname = tbl.unique_column_name(None, None);
@@ -1489,10 +1917,35 @@ impl EditSession {
                                     new_headers.push((tbl.range.start_row, at_col + k, cname));
                                 }
                             }
+                            let ns = tbl
+                                .autofilter
+                                .as_ref()
+                                .map(|a| a.inherited_namespaces.clone())
+                                .unwrap_or_default();
                             if let Some(ref mut af) = tbl.autofilter {
                                 if at_col <= af.range.end_col {
                                     af.range.end_col += count;
                                 }
+                                remap_autofilter_xml(
+                                    af,
+                                    Some(FilterColOp::Insert { rel_col, count }),
+                                    None,
+                                );
+                                shift_autofilter_nested_sort(
+                                    af,
+                                    ShiftAxis::Col,
+                                    at_col,
+                                    count as i64,
+                                );
+                            }
+                            if let Some(sort_xml) = tbl.sort_state_xml.take() {
+                                tbl.sort_state_xml = shift_sort_state_xml(
+                                    &sort_xml,
+                                    &ns,
+                                    ShiftAxis::Col,
+                                    at_col,
+                                    count as i64,
+                                );
                             }
                         }
                     }
@@ -1507,6 +1960,9 @@ impl EditSession {
                         );
                     }
                 }
+                drop_colliding_opaque_tables(wb, sheet_idx, "column insertion", |op| {
+                    op.range_hint.is_none_or(|r| at_col <= r.end_col)
+                });
                 rewrite_all_sheet_formulas(wb, &target_sheet_name, at_col, count as i64, false);
             },
         )
@@ -1535,7 +1991,7 @@ impl EditSession {
             },
             |wb| {
                 let target_sheet_name = wb.sheets[sheet_idx].name.clone();
-                {
+                let (deleted_tables, deleted_cols) = {
                     let sheet = &mut wb.sheets[sheet_idx];
                     let old_cells = std::mem::take(&mut sheet.cells);
                     for ((r, c), mut cell) in old_cells {
@@ -1560,33 +2016,127 @@ impl EditSession {
                         sheet.columns.insert(nc, spec);
                     }
                     shrink_merges(&mut sheet.merged_cells, at_col, del_end, count, false);
+                    let mut deleted_tables: Vec<(String, String)> = Vec::new();
+                    let mut deleted_cols: Vec<(String, String, MergedRange, String)> = Vec::new();
                     sheet.tables.retain_mut(|tbl| {
+                        if at_col > tbl.range.end_col {
+                            return true;
+                        }
                         let old_start_col = tbl.range.start_col;
+                        let old_end_col = tbl.range.end_col;
                         let Some(new_range) =
                             shift_merged_range_delete(tbl.range, at_col, del_end, count, false)
                         else {
+                            deleted_tables.push((tbl.display_name.clone(), tbl.name.clone()));
                             return false;
                         };
-                        if del_end > old_start_col && at_col <= tbl.range.end_col {
+                        let mut col_op = None;
+                        if del_end > old_start_col && at_col <= old_end_col {
+                            let rel_start = at_col.saturating_sub(old_start_col);
+                            let rel_end = (del_end - 1).min(old_end_col) - old_start_col;
+                            col_op = Some(FilterColOp::Delete { rel_start, rel_end });
+                            let disp = tbl.display_name.clone();
+                            let internal = tbl.name.clone();
                             let mut idx = 0u32;
-                            tbl.columns.retain(|_| {
+                            tbl.columns.retain(|tc| {
                                 let c = old_start_col.saturating_add(idx);
                                 idx = idx.saturating_add(1);
-                                !(c >= at_col && c < del_end)
+                                if c >= at_col && c < del_end {
+                                    deleted_cols.push((
+                                        disp.clone(),
+                                        internal.clone(),
+                                        new_range,
+                                        tc.name.clone(),
+                                    ));
+                                    false
+                                } else {
+                                    true
+                                }
                             });
                         }
                         tbl.range = new_range;
-                        if let Some(af) = tbl.autofilter.take() {
+                        tbl.dirty = true;
+                        let ns = tbl
+                            .autofilter
+                            .as_ref()
+                            .map(|a| a.inherited_namespaces.clone())
+                            .unwrap_or_default();
+                        if let Some(mut af) = tbl.autofilter.take() {
                             tbl.autofilter =
                                 shift_merged_range_delete(af.range, at_col, del_end, count, false)
-                                    .map(|range| TableAutoFilter {
-                                        range,
-                                        raw_inner_xml: af.raw_inner_xml,
+                                    .map(|range| {
+                                        af.range = range;
+                                        remap_autofilter_xml(&mut af, col_op, None);
+                                        shift_autofilter_nested_sort(
+                                            &mut af,
+                                            ShiftAxis::Col,
+                                            at_col,
+                                            -(count as i64),
+                                        );
+                                        af
                                     });
                         }
-                        !tbl.columns.is_empty()
+                        if let Some(sort_xml) = tbl.sort_state_xml.take() {
+                            tbl.sort_state_xml = shift_sort_state_xml(
+                                &sort_xml,
+                                &ns,
+                                ShiftAxis::Col,
+                                at_col,
+                                -(count as i64),
+                            );
+                        }
+                        if tbl.columns.is_empty() {
+                            deleted_tables.push((tbl.display_name.clone(), tbl.name.clone()));
+                            false
+                        } else {
+                            true
+                        }
                     });
+                    (deleted_tables, deleted_cols)
+                };
+                for (disp, internal) in deleted_tables {
+                    rewrite_workbook_structured_refs(
+                        wb,
+                        None,
+                        &StructuredRefRewrite::DeleteTable {
+                            deleted_table: &disp,
+                        },
+                    );
+                    if !internal.eq_ignore_ascii_case(&disp) {
+                        rewrite_workbook_structured_refs(
+                            wb,
+                            None,
+                            &StructuredRefRewrite::DeleteTable {
+                                deleted_table: &internal,
+                            },
+                        );
+                    }
                 }
+                for (disp, internal, rng, col_name) in deleted_cols {
+                    rewrite_workbook_structured_refs(
+                        wb,
+                        Some((sheet_idx, rng)),
+                        &StructuredRefRewrite::DeleteColumn {
+                            table_name: &disp,
+                            deleted_col: &col_name,
+                            rewrite_unqualified: true,
+                        },
+                    );
+                    if !internal.eq_ignore_ascii_case(&disp) {
+                        rewrite_workbook_structured_refs(
+                            wb,
+                            None,
+                            &StructuredRefRewrite::DeleteColumn {
+                                table_name: &internal,
+                                deleted_col: &col_name,
+                                rewrite_unqualified: false,
+                            },
+                        );
+                    }
+                }
+                drop_colliding_opaque_tables(wb, sheet_idx, "column deletion", |op| {
+                    op.range_hint.is_none_or(|r| at_col <= r.end_col)
+                });
                 rewrite_all_sheet_formulas(wb, &target_sheet_name, at_col, -(count as i64), false);
             },
         )
@@ -1755,7 +2305,19 @@ impl EditSession {
             ));
         }
         self.run_recalc_transaction(ArrayBudgetProjection::DeleteSheet(sheet_idx), |wb| {
-            let removed_name = wb.sheets.remove(sheet_idx).name;
+            let removed = wb.sheets.remove(sheet_idx);
+            let removed_name = removed.name;
+            let removed_tables: Vec<(String, String)> = removed
+                .tables
+                .iter()
+                .map(|t| (t.display_name.clone(), t.name.clone()))
+                .collect();
+            if !removed.opaque_tables.is_empty() {
+                wb.table_loss_warnings.push(format!(
+                    "Deleted sheet '{removed_name}' contained {} preserved unreadable table part(s).",
+                    removed.opaque_tables.len()
+                ));
+            }
             if sheet_idx == 0 {
                 // Invalidate unqualified references in workbook-scoped defined names that targeted sheet 0.
                 for expr in wb.defined_names.values_mut() {
@@ -1773,8 +2335,193 @@ impl EditSession {
                 }
             }
             rewrite_sheet_name_in_formulas(wb, &removed_name, None);
+            for (disp, internal) in removed_tables {
+                rewrite_workbook_structured_refs(
+                    wb,
+                    None,
+                    &StructuredRefRewrite::DeleteTable {
+                        deleted_table: &disp,
+                    },
+                );
+                if !internal.eq_ignore_ascii_case(&disp) {
+                    rewrite_workbook_structured_refs(
+                        wb,
+                        None,
+                        &StructuredRefRewrite::DeleteTable {
+                            deleted_table: &internal,
+                        },
+                    );
+                }
+            }
         })?;
         Ok(())
+    }
+
+    /// Copy `sheet_idx` to a new sheet (assigning unique table IDs and names and rewriting
+    /// formulas on the copied sheet to target the copied tables' new names), undoably.
+    pub fn copy_sheet(&mut self, sheet_idx: usize, new_name: Option<&str>) -> Result<usize> {
+        self.ensure_editable()?;
+        if sheet_idx >= self.wb.sheets.len() {
+            return Err(JadawelError::MalformedContent(
+                "sheet index out of bounds".to_string(),
+            ));
+        }
+        if self.wb.sheets.len() >= MAX_SHEETS {
+            return Err(JadawelError::SecurityLimit(
+                "workbook sheet limit exceeded".to_string(),
+            ));
+        }
+        let added_cells = self.wb.sheets[sheet_idx].cells.len();
+        if self.total_cells().saturating_add(added_cells) > MAX_EDIT_WORKBOOK_CELLS {
+            return Err(JadawelError::SecurityLimit(
+                "workbook cell budget exceeded".to_string(),
+            ));
+        }
+        let target_name = match new_name {
+            Some(raw) => validate_sheet_name(raw, &self.wb.sheets, None)?,
+            None => {
+                let base = &self.wb.sheets[sheet_idx].name;
+                let mut n = 2u32;
+                loop {
+                    let suffix = format!(" ({n})");
+                    let max_base_chars = 31usize.saturating_sub(suffix.chars().count());
+                    let stem: String = base.chars().take(max_base_chars).collect();
+                    let cand = format!("{stem}{suffix}");
+                    if validate_sheet_name(&cand, &self.wb.sheets, None).is_ok() {
+                        break cand;
+                    }
+                    n = n.saturating_add(1);
+                }
+            }
+        };
+
+        let mut new_idx = 0usize;
+        self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
+            let mut dup = wb.sheets[sheet_idx].clone();
+            dup.name = target_name.clone();
+            dup.opaque_tables.clear();
+
+            let mut next_id = wb.next_table_id();
+            let mut used_names: HashSet<String> =
+                wb.defined_names.keys().map(|k| k.to_lowercase()).collect();
+            for s in &wb.sheets {
+                for k in s.local_names.keys() {
+                    used_names.insert(k.to_lowercase());
+                }
+                for t in &s.tables {
+                    used_names.insert(t.name.to_lowercase());
+                    used_names.insert(t.display_name.to_lowercase());
+                }
+            }
+            let mut renames: Vec<(String, String, String)> = Vec::new();
+            for tbl in &mut dup.tables {
+                let old_disp = tbl.display_name.clone();
+                let old_internal = tbl.name.clone();
+                tbl.id = next_id;
+                next_id = next_id.saturating_add(1);
+                let new_tname = allocate_excel_table_copy_name(&old_disp, &used_names);
+                used_names.insert(new_tname.to_lowercase());
+                tbl.name = new_tname.clone();
+                tbl.display_name = new_tname.clone();
+                tbl.dirty = true;
+                // Strip xr:uid/xr3:uid and rels so cloned tables never reuse the source table's UIDs.
+                if let Some(mut rp) = tbl.raw_part.take() {
+                    rp.rels_xml = None;
+                    rp.related_parts.clear();
+                    rp.related_content_types.clear();
+                    if let Some(patched) = crate::table_xml::patch_table_xml(
+                        &rp.xml,
+                        tbl,
+                        tbl.id,
+                        &tbl.name,
+                        &tbl.display_name,
+                        &tbl.columns,
+                        usize::MAX,
+                        true,
+                    ) {
+                        rp.xml = patched;
+                        tbl.raw_part = Some(rp);
+                    }
+                }
+                renames.push((old_disp, old_internal, new_tname));
+            }
+            // Rewrite formulas on the copied sheet to target the copied tables' new names.
+            for (old_disp, old_internal, new_tname) in &renames {
+                let act1 = StructuredRefRewrite::RenameTable {
+                    old_table: old_disp,
+                    new_table: new_tname,
+                };
+                for cell in dup.cells.values_mut() {
+                    if let Some(ref f) = cell.formula {
+                        let mut updated = rewrite_structured_refs_in_formula(f, &act1);
+                        if !old_internal.eq_ignore_ascii_case(old_disp) {
+                            updated = rewrite_structured_refs_in_formula(
+                                &updated,
+                                &StructuredRefRewrite::RenameTable {
+                                    old_table: old_internal,
+                                    new_table: new_tname,
+                                },
+                            );
+                        }
+                        if updated != f.as_ref() {
+                            cell.formula = Some(Arc::from(updated));
+                        }
+                    }
+                }
+                for expr in dup.local_names.values_mut() {
+                    let mut updated = rewrite_structured_refs_in_formula(expr, &act1);
+                    if !old_internal.eq_ignore_ascii_case(old_disp) {
+                        updated = rewrite_structured_refs_in_formula(
+                            &updated,
+                            &StructuredRefRewrite::RenameTable {
+                                old_table: old_internal,
+                                new_table: new_tname,
+                            },
+                        );
+                    }
+                    if updated != *expr {
+                        *expr = updated;
+                    }
+                }
+                for tbl in &mut dup.tables {
+                    for col in &mut tbl.columns {
+                        if let Some(ref f) = col.calculated_column_formula {
+                            let mut updated = rewrite_structured_refs_in_formula(f, &act1);
+                            if !old_internal.eq_ignore_ascii_case(old_disp) {
+                                updated = rewrite_structured_refs_in_formula(
+                                    &updated,
+                                    &StructuredRefRewrite::RenameTable {
+                                        old_table: old_internal,
+                                        new_table: new_tname,
+                                    },
+                                );
+                            }
+                            if updated != *f {
+                                col.calculated_column_formula = Some(updated);
+                            }
+                        }
+                        if let Some(ref f) = col.totals_row_formula {
+                            let mut updated = rewrite_structured_refs_in_formula(f, &act1);
+                            if !old_internal.eq_ignore_ascii_case(old_disp) {
+                                updated = rewrite_structured_refs_in_formula(
+                                    &updated,
+                                    &StructuredRefRewrite::RenameTable {
+                                        old_table: old_internal,
+                                        new_table: new_tname,
+                                    },
+                                );
+                            }
+                            if updated != *f {
+                                col.totals_row_formula = Some(updated);
+                            }
+                        }
+                    }
+                }
+            }
+            new_idx = wb.sheets.len();
+            wb.sheets.push(dup);
+        })?;
+        Ok(new_idx)
     }
 
     /// Rename sheet `sheet_idx`, updating cross-sheet formula references and recalculating caches.
@@ -1937,13 +2684,10 @@ impl EditSession {
             } else {
                 range.end_row
             };
-            TableAutoFilter {
-                range: MergedRange {
-                    end_row: af_end_row,
-                    ..range
-                },
-                raw_inner_xml: None,
-            }
+            TableAutoFilter::simple(MergedRange {
+                end_row: af_end_row,
+                ..range
+            })
         });
 
         let table = Table {
@@ -1961,15 +2705,21 @@ impl EditSession {
             style_id: opts.style_id,
             columns,
             autofilter,
+            sort_state_xml: None,
             header_row_dxf_id: None,
             data_dxf_id: None,
             totals_row_dxf_id: None,
             table_border_dxf_id: None,
             header_row_border_dxf_id: None,
             totals_row_border_dxf_id: None,
+            raw_part: None,
+            dirty: true,
         };
 
         self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
+            drop_colliding_opaque_tables(wb, sheet_idx, "creating a new table", |op| {
+                op.range_hint.is_none_or(|r| ranges_intersect(r, range))
+            });
             if table.header_row {
                 for (i, col) in table.columns.iter().enumerate() {
                     let c = table.range.start_col.saturating_add(i as u32);
@@ -2129,13 +2879,10 @@ impl EditSession {
                     } else {
                         next.range.end_row
                     };
-                    next.autofilter = Some(TableAutoFilter {
-                        range: MergedRange {
-                            end_row: af_end,
-                            ..next.range
-                        },
-                        raw_inner_xml: None,
-                    });
+                    next.autofilter = Some(TableAutoFilter::simple(MergedRange {
+                        end_row: af_end,
+                        ..next.range
+                    }));
                 }
                 true
             } else if !want_header && next.header_row {
@@ -2148,6 +2895,21 @@ impl EditSession {
         } else {
             false
         };
+        next.dirty = true;
+        if let Some(ref mut af) = next.autofilter {
+            let af_end = if next.total_row {
+                next.range
+                    .end_row
+                    .saturating_sub(1)
+                    .max(next.range.start_row)
+            } else {
+                next.range.end_row
+            };
+            if af.range.end_row != af_end {
+                af.range.end_row = af_end;
+                remap_autofilter_xml(af, None, None);
+            }
+        }
 
         if sync_headers {
             self.check_array_edit(
@@ -2205,7 +2967,9 @@ impl EditSession {
         Ok(())
     }
 
-    /// Rename a worksheet table with Excel name validation and workbook-wide uniqueness check.
+    /// Rename a worksheet table with Excel name validation and workbook-wide uniqueness check,
+    /// rewriting all structured references across all sheets, tables, and defined names in the
+    /// same undo step.
     pub fn rename_table(&mut self, sheet_idx: usize, table_id: u32, new_name: &str) -> Result<()> {
         self.ensure_editable()?;
         if sheet_idx >= self.wb.sheets.len() {
@@ -2224,11 +2988,148 @@ impl EditSession {
                 "Table name already exists.".to_string(),
             ));
         }
-        self.push_undo_checkpoint();
-        let tbl = &mut self.wb.sheets[sheet_idx].tables[pos];
-        tbl.name = valid.clone();
-        tbl.display_name = valid;
+        self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
+            let tbl = &mut wb.sheets[sheet_idx].tables[pos];
+            let old_disp = tbl.display_name.clone();
+            let old_internal = tbl.name.clone();
+            tbl.name = valid.clone();
+            tbl.display_name = valid.clone();
+            tbl.dirty = true;
+            rewrite_workbook_structured_refs(
+                wb,
+                None,
+                &StructuredRefRewrite::RenameTable {
+                    old_table: &old_disp,
+                    new_table: &valid,
+                },
+            );
+            if !old_internal.eq_ignore_ascii_case(&old_disp) {
+                rewrite_workbook_structured_refs(
+                    wb,
+                    None,
+                    &StructuredRefRewrite::RenameTable {
+                        old_table: &old_internal,
+                        new_table: &valid,
+                    },
+                );
+            }
+        })?;
         Ok(())
+    }
+}
+
+fn allocate_excel_table_copy_name(base: &str, used_lower: &HashSet<String>) -> String {
+    let mut n = 2u32;
+    loop {
+        let cand = format!("{base}{n}");
+        if !used_lower.contains(&cand.to_lowercase()) && validate_table_name(&cand).is_ok() {
+            return cand;
+        }
+        n = n.saturating_add(1);
+    }
+}
+
+fn drop_colliding_opaque_tables(
+    wb: &mut Workbook,
+    sheet_idx: usize,
+    op_label: &str,
+    collides: impl Fn(&OpaqueTablePart) -> bool,
+) {
+    let sheet = &mut wb.sheets[sheet_idx];
+    if sheet.opaque_tables.is_empty() {
+        return;
+    }
+    let sheet_name = sheet.name.clone();
+    let mut dropped = 0usize;
+    sheet.opaque_tables.retain(|op| {
+        if collides(op) {
+            dropped += 1;
+            false
+        } else {
+            true
+        }
+    });
+    if dropped > 0 {
+        wb.table_loss_warnings.push(format!(
+            "Dropped {dropped} unreadable or overlapping table part(s) on '{sheet_name}' due to {op_label}."
+        ));
+    }
+}
+
+fn rewrite_workbook_structured_refs(
+    wb: &mut Workbook,
+    owning_table: Option<(usize, MergedRange)>,
+    action: &StructuredRefRewrite<'_>,
+) {
+    let qualified_only = match action {
+        StructuredRefRewrite::RenameColumn {
+            table_name,
+            old_col,
+            new_col,
+            ..
+        } => StructuredRefRewrite::RenameColumn {
+            table_name,
+            old_col,
+            new_col,
+            rewrite_unqualified: false,
+        },
+        StructuredRefRewrite::DeleteColumn {
+            table_name,
+            deleted_col,
+            ..
+        } => StructuredRefRewrite::DeleteColumn {
+            table_name,
+            deleted_col,
+            rewrite_unqualified: false,
+        },
+        other => other.clone(),
+    };
+
+    for expr in wb.defined_names.values_mut() {
+        let updated = rewrite_structured_refs_in_formula(expr, &qualified_only);
+        if updated != *expr {
+            *expr = updated;
+        }
+    }
+
+    for (s_idx, sheet) in wb.sheets.iter_mut().enumerate() {
+        for expr in sheet.local_names.values_mut() {
+            let updated = rewrite_structured_refs_in_formula(expr, &qualified_only);
+            if updated != *expr {
+                *expr = updated;
+            }
+        }
+        for (&(r, c), cell) in sheet.cells.iter_mut() {
+            if let Some(ref f) = cell.formula {
+                let in_owner =
+                    owning_table.is_some_and(|(os, rng)| os == s_idx && rng.contains(r, c));
+                let eff = if in_owner { action } else { &qualified_only };
+                let updated = rewrite_structured_refs_in_formula(f, eff);
+                if updated != f.as_ref() {
+                    cell.formula = Some(Arc::from(updated));
+                }
+            }
+        }
+        for tbl in &mut sheet.tables {
+            let is_owner = owning_table.is_some_and(|(os, rng)| os == s_idx && tbl.range == rng);
+            let eff = if is_owner { action } else { &qualified_only };
+            for col in &mut tbl.columns {
+                if let Some(ref f) = col.calculated_column_formula {
+                    let updated = rewrite_structured_refs_in_formula(f, eff);
+                    if updated != *f {
+                        col.calculated_column_formula = Some(updated);
+                        tbl.dirty = true;
+                    }
+                }
+                if let Some(ref f) = col.totals_row_formula {
+                    let updated = rewrite_structured_refs_in_formula(f, eff);
+                    if updated != *f {
+                        col.totals_row_formula = Some(updated);
+                        tbl.dirty = true;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2262,9 +3163,11 @@ fn maybe_extend_table_for_cell(sheet: &mut Sheet, row: u32, col: u32) {
     let tbl = &mut sheet.tables[t_idx];
     let old_end = tbl.range.end_row;
     tbl.range.end_row = row;
+    tbl.dirty = true;
     if let Some(ref mut af) = tbl.autofilter {
         if af.range.end_row == old_end {
             af.range.end_row = row;
+            remap_autofilter_xml(af, None, None);
         }
     }
 }

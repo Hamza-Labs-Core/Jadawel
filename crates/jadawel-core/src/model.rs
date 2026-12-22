@@ -3,7 +3,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::numfmt;
-use crate::table::{self, DxfStyle, Table, TableStyleDef};
+use crate::table::{self, DxfStyle, OpaqueTablePart, Table, TableStyleDef};
 
 /// Default Excel column width in logical pixels (MDW=7, 8.43 chars -> 64px).
 pub const DEFAULT_COL_WIDTH_PX: f32 = 64.0;
@@ -193,6 +193,9 @@ impl Color {
     /// Parses `#RRGGBB`, `RRGGBB`, or `AARRGGBB` (Excel OOXML ARGB format).
     pub fn from_hex(hex: &str) -> Option<Self> {
         let s = hex.trim().trim_start_matches('#');
+        if !s.is_ascii() {
+            return None;
+        }
         match s.len() {
             6 => {
                 let r = u8::from_str_radix(&s[0..2], 16).ok()?;
@@ -767,6 +770,9 @@ pub struct Sheet {
     pub charts: Vec<ChartModel>,
     /// Structured tables (`xl/tables/*.xml` / ODS database ranges) on this sheet.
     pub tables: Vec<Table>,
+    /// Unreadable, overlapping, or out-of-bounds table parts preserved verbatim so
+    /// untouched saves never silently drop them.
+    pub opaque_tables: Vec<OpaqueTablePart>,
     /// Highest populated row index (0-based), used to size scroll extents.
     pub max_row: u32,
     /// Highest populated column index (0-based), used to size scroll extents.
@@ -807,6 +813,7 @@ impl Sheet {
             images: Vec::new(),
             charts: Vec::new(),
             tables: Vec::new(),
+            opaque_tables: Vec::new(),
             max_row: 0,
             max_col: 0,
         }
@@ -831,6 +838,10 @@ impl Sheet {
 
     pub fn get_cell_mut(&mut self, row: u32, col: u32) -> Option<&mut Cell> {
         self.cells.get_mut(&(row, col))
+    }
+
+    pub fn local_names(&self) -> &BTreeMap<String, String> {
+        &self.local_names
     }
 
     /// Effective column width in logical pixels (0 if hidden, never below
@@ -1102,6 +1113,9 @@ pub struct Workbook {
     pub external_references: Vec<ExternalReference>,
     pub ignored_active_parts: Vec<String>,
     pub truncation_warnings: Vec<String>,
+    /// Loss warnings recorded when an edit collides with an unreadable/opaque table part
+    /// and forces dropping it on save.
+    pub table_loss_warnings: Vec<String>,
     pub omitted_names: bool,
 }
 
@@ -1134,6 +1148,7 @@ impl Workbook {
             external_references: Vec::new(),
             ignored_active_parts: Vec::new(),
             truncation_warnings: Vec::new(),
+            table_loss_warnings: Vec::new(),
             omitted_names: false,
         }
     }
@@ -1244,10 +1259,12 @@ impl Workbook {
             return true;
         }
         self.sheets.iter().any(|s| {
-            s.tables.iter().any(|t| {
-                skip_table_id != Some(t.id)
-                    && (t.name.to_lowercase() == lower || t.display_name.to_lowercase() == lower)
-            })
+            s.local_names.keys().any(|k| k.to_lowercase() == lower)
+                || s.tables.iter().any(|t| {
+                    skip_table_id != Some(t.id)
+                        && (t.name.to_lowercase() == lower
+                            || t.display_name.to_lowercase() == lower)
+                })
         })
     }
 }
