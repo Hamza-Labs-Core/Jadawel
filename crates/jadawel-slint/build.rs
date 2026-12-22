@@ -1,5 +1,6 @@
 fn main() {
     println!("cargo:rerun-if-changed=ui/editor.slint");
+    println!("cargo:rerun-if-changed=ui/editor-caption.slint");
     println!("cargo:rerun-if-changed=ui/viewer.slint");
     println!("cargo:rerun-if-changed=ui/jadawel.slint");
     println!("cargo:rerun-if-changed=ui/icons.slint");
@@ -41,4 +42,18 @@ fn main() {
     .expect("Unable to compile tests/embed_host.slint");
     slint_build::compile_with_config("ui/jadawel.slint", config)
         .expect("Unable to compile ui/jadawel.slint");
+
+    // Like Nosos, expose Slint's embedded variable font to the document
+    // renderer without a second include_bytes! in a separate codegen unit.
+    let file = out.join("jadawel.rs");
+    let source = std::fs::read_to_string(&file).unwrap();
+    let resource = source
+        .lines()
+        .find(|line| line.contains("include_bytes") && line.contains("Alexandria-UI.ttf"))
+        .expect("Slint must embed the kit's Alexandria font");
+    let (declaration, bytes) = resource.split_once('=').expect("Slint font static");
+    assert!(declaration.contains("static SLINT_EMBEDDED_RESOURCE_"));
+    let mut source = source.replacen(resource, &format!("{declaration}= crate::ALEXANDRIA;"), 1);
+    source.push_str(&format!("\nstatic ALEXANDRIA: &[u8] = {bytes}\n"));
+    std::fs::write(file, source).unwrap();
 }

@@ -421,7 +421,7 @@ fn collect_expr_deps_budgeted(
             if name_depth >= MAX_NAME_DEPTH {
                 return false;
             }
-            let Some(def) = wb.defined_names.get(name) else {
+            let Some((scope, def)) = wb.resolve_name(current_sheet, name) else {
                 return false;
             };
             let Ok(sub) = parse_formula(def, NAME_PARSE_DEPTH) else {
@@ -430,7 +430,7 @@ fn collect_expr_deps_budgeted(
             collect_expr_deps_budgeted(
                 wb,
                 formula_coords_by_sheet,
-                0,
+                scope,
                 &sub,
                 out,
                 steps,
@@ -565,7 +565,7 @@ fn collect_expr_deps_with_deadline(
             if name_depth >= MAX_NAME_DEPTH {
                 return Ok(false);
             }
-            let Some(def) = wb.defined_names.get(name) else {
+            let Some((scope, def)) = wb.resolve_name(current_sheet, name) else {
                 return Ok(false);
             };
             let Ok(sub) = parse_formula(def, NAME_PARSE_DEPTH) else {
@@ -574,7 +574,7 @@ fn collect_expr_deps_with_deadline(
             collect_expr_deps_with_deadline(
                 wb,
                 formula_coords_by_sheet,
-                0,
+                scope,
                 &sub,
                 out,
                 steps,

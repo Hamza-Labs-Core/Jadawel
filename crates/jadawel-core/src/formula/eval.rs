@@ -1091,9 +1091,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 CellValue::Error(CellError::Name)
             }
             Expr::Name(name) => {
-                if let Some(def) = wb.defined_names.get(name) {
+                if let Some((scope, def)) = wb.resolve_name(sheet_idx, name) {
                     match parse_formula(def, self.limits.max_depth) {
-                        Ok(sub) => self.eval_expr(wb, 0, cur_row, cur_col, &sub),
+                        Ok(sub) => self.eval_expr(wb, scope, cur_row, cur_col, &sub),
                         Err(_) => {
                             self.unsupported = true;
                             CellValue::Error(CellError::Name)
@@ -1195,16 +1195,20 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 true,
             ),
             Expr::Name(name) => {
-                let target = wb
-                    .defined_names
-                    .get(name)
+                let (scope, def) = wb.resolve_name(sheet_idx, name).unzip();
+                let scope = scope.unwrap_or(0);
+                let target = def
                     .and_then(|def| parse_formula(def, self.limits.max_depth).ok())
                     .filter(|sub| matches!(sub, Expr::RangeRef { .. } | Expr::CellRef { .. }));
                 match target {
-                    Some(sub @ Expr::RangeRef { .. }) => {
-                        (self.collect_range_values(wb, 0, &sub, include_empty), true)
-                    }
-                    Some(sub) => (vec![self.eval_expr(wb, 0, cur_row, cur_col, &sub)], true),
+                    Some(sub @ Expr::RangeRef { .. }) => (
+                        self.collect_range_values(wb, scope, &sub, include_empty),
+                        true,
+                    ),
+                    Some(sub) => (
+                        vec![self.eval_expr(wb, scope, cur_row, cur_col, &sub)],
+                        true,
+                    ),
                     None => (
                         vec![self.eval_expr(wb, sheet_idx, cur_row, cur_col, expr)],
                         false,

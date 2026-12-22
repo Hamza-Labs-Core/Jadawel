@@ -539,6 +539,23 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
     let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     let mut zip = ZipWriter::new(Cursor::new(Vec::with_capacity(8192)));
     let mut total_uncompressed = 0usize;
+    let mut property_rels = String::new();
+    let mut property_types = String::new();
+    for (index, (path, content_type, rel)) in
+        crate::parser::xlsx::PROPERTY_PARTS.into_iter().enumerate()
+    {
+        if let Some((_, xml)) = wb.properties.iter().find(|(p, _)| *p == path) {
+            zip.start_file(path, opts)
+                .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
+            BudgetZipWriter::new(&mut zip, &mut total_uncompressed).push_str(xml)?;
+            property_rels.push_str(&format!(
+                r#"<Relationship Id="props{index}" Type="{rel}" Target="{path}"/>"#
+            ));
+            property_types.push_str(&format!(
+                r#"<Override PartName="/{path}" ContentType="{content_type}"/>"#
+            ));
+        }
+    }
 
     // 4. Stream `xl/styles.xml` directly into ZIP under byte budget.
     {
@@ -1159,7 +1176,16 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         }
         w.push_str("</sheetData>")?;
 
-        if sheet.protected {
+        if let Some(attrs) = &sheet.protection {
+            w.charge_nodes(1)?;
+            w.push_str("<sheetProtection")?;
+            for (key, value) in attrs {
+                w.push_str(&format!(" {key}=\""))?;
+                w.write_escaped_attr(value)?;
+                w.push_str("\"")?;
+            }
+            w.push_str("/>")?;
+        } else if sheet.protected {
             w.charge_nodes(1)?;
             w.push_str("<sheetProtection sheet=\"1\"/>")?;
         }
@@ -1418,10 +1444,14 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             let rid = idx + 3;
             w.push_str("<sheet name=\"")?;
             w.write_escaped_attr(&sheet.name)?;
+            if let Some(state) = &sheet.visibility {
+                w.push_str("\" state=\"")?;
+                w.write_escaped_attr(state)?;
+            }
             w.push_str(&format!("\" sheetId=\"{sid}\" r:id=\"rId{rid}\"/>"))?;
         }
         w.push_str("</sheets>")?;
-        if !wb.defined_names.is_empty() {
+        if !wb.defined_names.is_empty() || wb.sheets.iter().any(|s| !s.local_names.is_empty()) {
             w.charge_nodes(1)?;
             w.push_str("<definedNames>")?;
             let mut sorted: Vec<(&String, &String)> = wb.defined_names.iter().collect();
@@ -1433,6 +1463,16 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                 w.push_str("\">")?;
                 w.write_escaped_text(expr)?;
                 w.push_str("</definedName>")?;
+            }
+            for (index, sheet) in wb.sheets.iter().enumerate() {
+                for (name, expr) in &sheet.local_names {
+                    w.charge_nodes(2)?;
+                    w.push_str(&format!("<definedName localSheetId=\"{index}\" name=\""))?;
+                    w.write_escaped_attr(name)?;
+                    w.push_str("\">")?;
+                    w.write_escaped_text(expr)?;
+                    w.push_str("</definedName>")?;
+                }
             }
             w.push_str("</definedNames>")?;
         }
@@ -1487,6 +1527,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                 "<Override PartName=\"/xl/tables/table{tid}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml\"/>"
             ))?;
         }
+        w.push_str(&property_types)?;
         w.push_str("</Types>")?;
     }
     {
@@ -1498,7 +1539,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
              <Relationships xmlns=\"{REL_NS}\">\
              <Relationship Id=\"rId1\" Type=\"{WORKBOOK_REL_TYPE}\" Target=\"xl/workbook.xml\"/>\
-             </Relationships>"
+             {property_rels}</Relationships>"
         ))?;
     }
     let cursor = zip
