@@ -597,6 +597,40 @@ fn macros_and_signatures_are_left_out_of_an_xlsx_file() {
     assert_eq!(saved.text(ARABIC), package.text(ARABIC));
 }
 
+/// A workbook whose third sheet has macros of the kind that Excel had before Visual Basic.
+fn with_macro_sheet() -> Package {
+    Package::new()
+        .part(
+            MACRO_SHEET,
+            "application/vnd.ms-excel.macrosheet+xml",
+            format!(r#"<xm:macrosheet xmlns="{MAIN}" xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><sheetData><row r="1"><c r="A1"><v>7</v></c></row></sheetData></xm:macrosheet>"#),
+        )
+        .link(
+            BOOK,
+            "rId21",
+            "http://schemas.microsoft.com/office/2006/relationships/xlMacrosheet",
+            "macrosheets/sheet1.xml",
+        )
+        .before(BOOK, "</sheets>", r#"<sheet name="ماكرو" sheetId="3" r:id="rId21"/>"#)
+}
+
+const MACRO_SHEET: &str = "xl/macrosheets/sheet1.xml";
+
+#[test]
+fn a_sheet_of_old_macros_is_an_ordinary_one_in_an_xlsx_file() {
+    let package = with_macro_sheet();
+    let session = open(&package);
+    assert_eq!(session.workbook().sheets.len(), 3);
+    assert_eq!(losses(&session), [(K::Macros, vec![2])]);
+    let saved = save("macro-sheet", &package, &session);
+    let has_macros = saved.parts.iter().any(|(path, data)| {
+        let text = String::from_utf8_lossy(data).to_lowercase();
+        path.to_lowercase().contains("macro") || text.contains("macrosheet")
+    });
+    assert!(!has_macros, "{:?}", saved.parts.keys());
+    assert_eq!(saved.text(ARABIC), package.text(ARABIC));
+}
+
 /// A pivot table of `Sales` with a slicer on the Arabic sheet. `drawing` adds its frame,
 /// next to a shape.
 fn sliced(drawing: bool) -> Package {
