@@ -331,9 +331,19 @@ fn desktop_shell_and_pointer_input() {
             w.invoke_redraw(0., 0.);
         }
     }
+    if jadawel_slint::ui_has_debug_info() {
+        // Bold answers a click where it is drawn, in both languages.
+        for (rtl, bold) in [(true, "غامق"), (false, "Bold")] {
+            w.set_ui_rtl(rtl);
+            for on in [true, false] {
+                click_label(&w, bold);
+                assert_eq!(w.get_bold(), on, "{bold}");
+            }
+        }
+    } else {
+        assert!(std::env::var_os("CI").is_none());
+    }
     // The English UI puts the app rail on the left, independently of sheet order.
-    click(251., 68.);
-    assert!(w.get_bold());
     click(1204., 457.);
     assert_eq!(w.get_fill(), 2);
     click(24., 67.);
@@ -686,6 +696,44 @@ fn save_warns_about_pictures_that_could_not_be_read() {
         .contains("• Pictures, charts or shapes that cannot be kept: \u{2068}"));
 }
 
+/// A workbook with macros and a signature, one of whose sheets has a new name.
+fn macro_book() -> EditSession {
+    let package = package::Package::new()
+        .part("_xmlsignatures/sig1.xml", "application/xml", "<x/>")
+        .part(
+            "xl/vbaProject.bin",
+            "application/vnd.ms-office.vbaProject",
+            vec![1],
+        )
+        .link(
+            "xl/workbook.xml",
+            "rId9",
+            "http://schemas.microsoft.com/office/2006/relationships/vbaProject",
+            "vbaProject.bin",
+        );
+    let name = Some("macros.xlsm");
+    let mut session = EditSession::open(&package.bytes(), name, &Default::default()).unwrap();
+    session.rename_sheet(0, "Income").unwrap();
+    session
+}
+
+#[test]
+fn a_file_with_macros_can_keep_them() {
+    let w = editor(macro_book());
+    let text = |rtl, name: &str| {
+        w.set_ui_rtl(rtl);
+        w.invoke_open_dialog("save".into(), name.into());
+        let text = w.get_omissions().to_string();
+        press(&w, Key::Escape);
+        text
+    };
+    assert!(text(false, "a.xlsx").contains("• Macros"));
+    let kept = text(false, "a.XLSM");
+    assert!(!kept.contains("• Macros") && kept.contains("• The digital signature"));
+    assert!(kept.contains("The macros stay") && kept.contains("Sales"));
+    assert!(text(true, "a.xlsm").contains("تبقى وحدات الماكرو"));
+}
+
 /// Sheets in both languages that lose much more than the dialog can show at once.
 fn losing_book() -> EditSession {
     let everything = r#"<protectedRanges/><scenarios/><conditionalFormatting/><dataValidations/><pageMargins/><headerFooter><oddHeader/></headerFooter><rowBreaks><brk id="1"/></rowBreaks><ignoredErrors/><oleObjects/><controls/>"#;
@@ -768,6 +816,24 @@ fn a_long_list_of_losses_scrolls_by_keyboard_and_leaves_the_buttons_in_reach() {
         assert_eq!(w.get_dialog(), "save");
         press(&w, Key::Escape);
         assert!(w.get_dialog().is_empty() && w.get_omissions().is_empty());
+    }
+
+    // The same dialog for a file that can have macros.
+    if let Some(dir) = std::env::var_os("JADAWEL_SNAPSHOT_DIR") {
+        bind_editor(&w, macro_book(), None).unwrap();
+        resize((1360., 840.), 2.);
+        for (name, rtl, dark) in [("ar-dark", true, true), ("en-light", false, false)] {
+            w.set_ui_rtl(rtl);
+            w.set_dark_theme(dark);
+            w.invoke_open_dialog("save".into(), "macros-1.xlsm".into());
+            w.invoke_redraw(0., 0.);
+            let image = w.window().take_snapshot().unwrap();
+            let mut pixmap = tiny_skia::Pixmap::new(image.width(), image.height()).unwrap();
+            pixmap.data_mut().copy_from_slice(image.as_bytes());
+            let path = std::path::Path::new(&dir).join(format!("macros-{name}-2x.png"));
+            pixmap.save_png(path).unwrap();
+            press(&w, Key::Escape);
+        }
     }
 }
 
@@ -1675,7 +1741,7 @@ fn has_label(w: &JadawelEditor, label: &str) -> bool {
 
 /// Every control of the shared Maktab title bar answers a pointer click, in Arabic
 /// and in English: the suite switcher and its apps, quick save, the command field
-/// and a command in it, the theme and language pills, the window buttons and a
+/// and a command in it, the appearance and language buttons, the window buttons and a
 /// double-click on empty bar space.
 #[test]
 fn every_title_bar_control_answers_a_click() {
@@ -1778,7 +1844,7 @@ fn every_title_bar_control_answers_a_click() {
         w.set_message("".into());
 
         // Quick save opens the save dialog.
-        click_label(&w, t("حفظ (Ctrl+S)", "Save (Ctrl+S)"));
+        click_label(&w, t("حفظ", "Save"));
         assert_eq!(w.get_dialog(), "save");
         w.set_dialog("".into());
         w.invoke_focus_grid();
@@ -1816,15 +1882,9 @@ fn every_title_bar_control_answers_a_click() {
         assert_eq!(w.get_rail_open(), !rail);
         assert!(!has_label(&w, t("اكتب أمرًا…", "Type a command…")));
 
-        // The theme pill switches the whole chrome.
+        // The appearance button switches the whole chrome.
         let dark = w.get_dark_theme();
-        click_label(
-            &w,
-            t(
-                "تبديل المظهر الداكن والفاتح",
-                "Switch dark and light appearance",
-            ),
-        );
+        click_label(&w, t("المظهر", "Appearance"));
         assert_eq!(w.get_dark_theme(), !dark);
 
         // The window buttons.
@@ -1839,8 +1899,8 @@ fn every_title_bar_control_answers_a_click() {
             ["minimize", "maximize", "close", "click", "click"]
         );
 
-        // The language pill switches the chrome language (last: it changes the labels).
-        click_label(&w, t("Switch to English", "التبديل إلى العربية"));
+        // The language button switches the chrome language (last: it changes the labels).
+        click_label(&w, t("اللغة", "Language"));
         assert_eq!(w.get_ui_rtl(), !rtl);
     }
 }
@@ -2061,6 +2121,7 @@ fn toolbar_preserves_quick_commands() {
         (28, "Edit cell"),
         (29, "Formula bar"),
         (30, "Switch dark / light appearance"),
+        (48, "White page"),
         (31, "Switch to Arabic · العربية"),
         (32, "Move to the title bar"),
         (33, "Check for updates"),
@@ -2242,7 +2303,14 @@ fn toolbar_shortcuts_act_on_the_selection_at_compact_width() {
             },
         );
         assert_eq!(w.get_format_index(), 5);
-        click_label(&w, if rtl { "ر.س" } else { "SAR" });
+        click_label(
+            &w,
+            if rtl {
+                "ريال سعودي"
+            } else {
+                "Saudi riyal"
+            },
+        );
         assert_eq!(w.get_format_index(), 2);
         click_label(
             &w,
@@ -2299,6 +2367,66 @@ fn filter_keyboard_and_sort_actions_keep_full_rows_in_both_directions() {
         assert!(w.invoke_navigate(1, 0, false));
         assert_eq!(w.get_draft(), "East");
         assert!(w.invoke_navigate(-1, 0, false));
+    }
+}
+
+/// The page is dark in the dark appearance until the user makes it white, with
+/// the button or the keys. Exports are the same either way.
+#[test]
+fn the_page_can_be_white_in_the_dark_appearance() {
+    let w = editor(EditSession::new_blank(false));
+    w.set_ui_rtl(false);
+    // How many pixels of the grid are white, and how many dark.
+    let page = || {
+        w.invoke_redraw(0., 0.);
+        let image = w.get_grid_image().to_rgba8_premultiplied().unwrap();
+        let count = |rgb| {
+            image
+                .as_slice()
+                .iter()
+                .filter(|p| (p.r, p.g, p.b) == rgb)
+                .count()
+        };
+        (count((255, 255, 255)), count((57, 58, 60)))
+    };
+    let export = |name: &str| {
+        let file =
+            std::env::temp_dir().join(format!("jadawel-page-{name}-{}.xlsx", std::process::id()));
+        w.set_parameter(file.to_string_lossy().as_ref().into());
+        act(&w, A::Export, 0);
+        let bytes = std::fs::read(&file).unwrap();
+        std::fs::remove_file(file).unwrap();
+        bytes
+    };
+    let keys = || {
+        let text: SharedString = Key::Shift.into();
+        w.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        ctrl(&w, "9");
+        w.window().dispatch_event(WindowEvent::KeyReleased { text });
+    };
+    let (white, night) = page();
+    assert!(white > 100_000 && night < 1000, "{white} {night}");
+    // In the light appearance there is nothing to switch.
+    keys();
+    assert!(!w.get_white_page());
+
+    w.set_dark_theme(true);
+    let (white, night) = page();
+    assert!(night > 100_000 && white < 1000, "{white} {night}");
+    let dark = export("dark");
+    keys();
+    assert!(w.get_white_page());
+    let (white, night) = page();
+    assert!(white > 100_000 && night < 1000, "{white} {night}");
+    assert!(export("white") == dark);
+    if jadawel_slint::ui_has_debug_info() {
+        click_label(&w, "Dark page");
+        assert!(w.get_page_dark());
+        click_label(&w, "White page");
+        assert!(!w.get_page_dark());
+        w.set_dark_theme(false);
+        assert!(!has_label(&w, "White page") && !has_label(&w, "Dark page"));
     }
 }
 

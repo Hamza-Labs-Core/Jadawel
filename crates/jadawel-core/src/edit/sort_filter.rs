@@ -221,7 +221,16 @@ impl EditSession {
         }
         permute(sheet, first, &order);
         sheet.moved |= !order.is_empty();
+        let name = sheet.name.clone();
         apply(sheet);
+        change.steps = self.wb.steps.clone();
+        if !order.is_empty() {
+            self.wb.record(crate::keep::Step::Sort {
+                sheet: name,
+                first,
+                order: order.clone(),
+            });
+        }
         if order.is_empty() {
             refresh_visibility(&mut self.wb, index);
         }
@@ -264,6 +273,7 @@ pub(super) struct RowChange {
     parts: crate::filter::FilterParts,
     hidden: Vec<u32>,
     moved: bool,
+    steps: Vec<std::sync::Arc<crate::keep::Step>>,
 }
 impl RowChange {
     fn capture(sh: &Sheet, index: usize, first: u32, order: &[u32]) -> Self {
@@ -288,6 +298,7 @@ impl RowChange {
             parts: sh.filter_parts.clone(),
             hidden: sh.filter_hidden_rows.iter().copied().collect(),
             moved: sh.moved,
+            steps: Vec::new(),
         }
     }
     pub(super) fn size(&self) -> usize {
@@ -303,7 +314,7 @@ impl RowChange {
     }
     pub(super) fn swap(&mut self, wb: &mut Workbook) {
         let sh = &mut wb.sheets[self.index];
-        let inverse = Self::capture(sh, self.index, self.first, &self.order);
+        let mut inverse = Self::capture(sh, self.index, self.first, &self.order);
         permute(sh, self.first, &self.order);
         for (k, f) in self.formulas.drain(..) {
             if let Some(c) = sh.cells.get_mut(&k) {
@@ -318,6 +329,7 @@ impl RowChange {
         sh.auto_filter = self.filter.take();
         sh.filter_parts = std::mem::take(&mut self.parts);
         sh.moved = self.moved;
+        inverse.steps = std::mem::replace(&mut wb.steps, std::mem::take(&mut self.steps));
         *self = inverse;
     }
 }

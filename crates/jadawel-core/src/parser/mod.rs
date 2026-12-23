@@ -62,7 +62,7 @@ pub fn parse_bytes(
         .map(|s| s.to_ascii_lowercase());
 
     match ext_lower.as_deref() {
-        Some("xlsx" | "xlsm" | "xltx") => {
+        Some("xlsx" | "xlsm" | "xltx" | "xltm") => {
             return Err(JadawelError::MalformedArchive(
                 "file has .xlsx extension but is not a valid ZIP archive".into(),
             ));

@@ -465,7 +465,7 @@ fn delayed_handoff_freezes_edits_ime_clipboard_dialogs_and_window_close() {
     assert!(!ui.invoke_navigate(0, 1, false));
     assert!(!ui.invoke_pick(120., 60., false));
     if jadawel_slint::ui_has_debug_info() {
-        for label in ["Bold (Ctrl+B)", "Italic (Ctrl+I)", "Insert row"] {
+        for label in ["Bold", "Italic", "Insert row"] {
             if let Some(btn) = ElementHandle::find_by_accessible_label(&ui, label).next() {
                 btn.invoke_accessible_default_action();
             }
@@ -865,13 +865,13 @@ fn save_writes_the_open_file_and_updates() {
 }
 
 fn save_names_what_the_open_file_would_lose_before_the_update() {
-    const RULE: &str = r#"<conditionalFormatting sqref="A1:A3"><cfRule type="expression" priority="1"><formula>A1&gt;1</formula></cfRule></conditionalFormatting>"#;
+    const RULE: &str = r#"<conditionalFormatting sqref="A2:A3"><cfRule type="expression" priority="1"><formula>$A$1&gt;1</formula></cfRule></conditionalFormatting>"#;
     let file = test_root().join("rule.xlsx");
     let before = Package::new().after(SALES, "</sheetData>", RULE).bytes();
     std::fs::write(&file, &before).unwrap();
-    // With a new row, the rule no longer knows its cells.
+    // The rule is lost with the cell that it uses.
     let (ui, exits, backend) =
-        asked_about(&file, default_test_config(), false, EditAction::InsertRow);
+        asked_about(&file, default_test_config(), false, EditAction::DeleteRow);
     press_key(ui.window(), Key::Return);
     let lost = ui.get_save_warning();
     assert!(lost.contains("conditional formatting"), "{lost}");

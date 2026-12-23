@@ -1236,6 +1236,11 @@ pub struct Workbook {
     pub(crate) unkept: crate::losses::Unkept,
     /// The opened file, which a save starts from.
     pub(crate) source: Option<Arc<crate::keep::Source>>,
+    /// Functions of its macros that must not be taken for those of Excel.
+    pub(crate) own_functions: crate::formula::excel_names::OwnFunctions,
+    /// Where cells and sheets went since the file was opened, so that a save can bring
+    /// along what the model does not hold.
+    pub(crate) steps: Vec<Arc<crate::keep::Step>>,
     /// Set while an edit rewrites drawings, for the check that they still fit.
     pub(crate) drawing_change: DrawingChange,
     /// Which state the references to cells and sheets are in, and those to tables.
@@ -1251,6 +1256,20 @@ pub(crate) fn new_reference_state() -> u64 {
 }
 
 impl Workbook {
+    /// Read a formula of this workbook.
+    pub(crate) fn parse_formula(
+        &self,
+        formula: &str,
+        max_depth: usize,
+    ) -> crate::error::Result<crate::formula::Expr> {
+        crate::formula::parse_formula(&self.own_functions.marked(formula), max_depth)
+    }
+
+    /// A formula of this workbook as people read and type it.
+    pub fn shown_formula<'a>(&self, formula: &'a str) -> std::borrow::Cow<'a, str> {
+        crate::formula::excel_names::shown(formula, &self.own_functions)
+    }
+
     // Unqualified references in a local name resolve on its owning sheet.
     pub(crate) fn resolve_name(&self, sheet: usize, name: &str) -> Option<(usize, &str)> {
         self.sheets
@@ -1282,8 +1301,19 @@ impl Workbook {
             omitted_names: false,
             unkept: Default::default(),
             source: None,
+            own_functions: Default::default(),
+            steps: Vec::new(),
             drawing_change: DrawingChange::None,
             references: (0, 0),
+        }
+    }
+
+    pub(crate) fn record(&mut self, step: crate::keep::Step) {
+        if self.source.is_some() {
+            match self.steps.last().and_then(|last| last.merged(&step)) {
+                Some(both) => *self.steps.last_mut().expect("there is one") = Arc::new(both),
+                None => self.steps.push(Arc::new(step)),
+            }
         }
     }
 
@@ -1291,6 +1321,7 @@ impl Workbook {
     #[doc(hidden)]
     pub fn forget_source(&mut self) {
         self.source = None;
+        self.steps.clear();
     }
 
     pub fn style(&self, style_id: usize) -> &CellStyle {
