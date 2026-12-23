@@ -332,3 +332,21 @@ fn a_cell_for_text_keeps_the_digits_that_it_gets() {
         .unwrap();
     assert_eq!(value(&s), CellValue::text("008"));
 }
+
+/// A file has `_xlfn.` before newer functions, which nobody sees or looks for.
+#[test]
+fn formulas_are_searched_as_they_are_shown() {
+    let mut s = session(&[&["1", "one", "=XLOOKUP(1,A1:A2,B1:B2)"], &["2", "two", ""]]);
+    let bytes = write_xlsx(s.workbook()).unwrap();
+    let book = parse_bytes(&bytes, Some("a.xlsx"), &SecurityLimits::default()).unwrap();
+    s = EditSession::from_workbook(book);
+    assert_eq!(typed(&s, 0, 0, 2), "=XLOOKUP(1,A1:A2,B1:B2)");
+    assert_eq!(swap(&mut s, "_xlfn", "", FORMULAS, SHEET), report(0, 0));
+    let found = swap(&mut s, "=xlookup(1", "=XLOOKUP(2", FORMULAS, SHEET);
+    assert_eq!(found, report(1, 0));
+    assert_eq!(shown(&s, 0, 2), "two");
+    let bytes = write_xlsx(s.workbook()).unwrap();
+    let book = parse_bytes(&bytes, Some("a.xlsx"), &SecurityLimits::default()).unwrap();
+    let formula = book.sheets[0].get_cell(0, 2).unwrap().formula.clone();
+    assert_eq!(formula.as_deref(), Some("_xlfn.XLOOKUP(2,A1:A2,B1:B2)"));
+}

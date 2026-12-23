@@ -137,6 +137,8 @@ fn lines(expr: &Expr) -> Option<(u32, u32)> {
 
 fn definition(wb: &Workbook, sheet: usize, name: &str) -> Option<(usize, Expr)> {
     let (scope, def) = wb.resolve_name(sheet, name)?;
-    let def = parse_formula(def, EvalLimits::default().max_depth).ok()?;
+    let def = wb
+        .parse_formula(def, EvalLimits::default().max_depth)
+        .ok()?;
     Some((scope, def))
 }

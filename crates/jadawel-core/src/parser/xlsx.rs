@@ -266,6 +266,11 @@ pub fn parse_xlsx_from_zip(
             sheet.visibility = visibility;
             sheet.local_names = names;
             sheet.unkept.missing(&sheet_path);
+            let mut unread = zip.ignored_active_parts.iter();
+            if unread.any(|part| part.eq_ignore_ascii_case(&sheet_path)) {
+                // Nobody opens macros, but a save can copy them.
+                sheet.kept = Some(Arc::new(crate::keep::Kept::unread(&sheet_path, index)));
+            }
             wb.sheets.push(sheet);
             continue;
         };
@@ -386,6 +391,7 @@ fn note_unkept_parts(
     names.extend(zip.ignored_active_parts.iter().cloned());
     names.retain(|name| !held.contains(&name.to_ascii_lowercase()));
     crate::losses::parts(wb, names.iter().map(String::as_str));
+    wb.own_functions = crate::keep::own_functions(wb, &names);
 }
 
 /// Repairs duplicate/zero table IDs or duplicate/empty table names across sheets

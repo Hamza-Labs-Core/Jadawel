@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Replace what a search finds: in one cell, a sheet or the whole workbook.
 use super::*;
-use crate::formula::parse_formula;
 use crate::model::{FindMatcher, FindOptions, RichTextRun};
 use std::ops::Range;
 
@@ -351,7 +350,8 @@ impl EditSession {
         new: &str,
         with: &str,
     ) -> Option<Cell> {
-        let valid = |formula: &str| parse_formula(formula, self.eval_limits.max_depth).is_ok();
+        let depth = self.eval_limits.max_depth;
+        let valid = |formula: &str| self.wb.parse_formula(formula, depth).is_ok();
         let formula = |text: &str| {
             let formula = text.strip_prefix('=')?.trim();
             (!formula.is_empty()).then(|| Arc::<str>::from(formula))

@@ -276,10 +276,11 @@ impl FindMatcher {
             let key = (formula.as_ptr() as usize, formula.len(), usize::MAX);
             let typed = self.look_in == LookIn::Formulas;
             let hit = self.memoized(key, |needle| {
+                let formula = wb.shown_formula(formula);
                 if typed {
                     needle.matches(&format!("={formula}"))
                 } else {
-                    needle.matches(formula)
+                    needle.matches(&formula)
                 }
             });
             if hit || typed {
@@ -321,7 +322,7 @@ impl Workbook {
     /// the plain value.
     pub fn input_text(&self, cell: &Cell) -> String {
         if let Some(formula) = &cell.formula {
-            return format!("={formula}");
+            return format!("={}", self.shown_formula(formula));
         }
         let CellValue::Number(n) = &cell.value else {
             return cell.value.to_plain_string();
