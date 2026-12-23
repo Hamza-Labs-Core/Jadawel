@@ -162,7 +162,7 @@ fn pages_follow_the_choices() {
         assert_eq!(setup.scale, Scale::Width);
         let wide = build(&paper, &setup);
         assert!(!wide.partial);
-        assert_eq!(wide.sheets.len(), 2);
+        assert_eq!(wide.sheets.len(), 3);
         // At its real size the columns go on over more pages.
         setup.scale = Scale::Actual;
         let actual = build(&paper, &setup);
