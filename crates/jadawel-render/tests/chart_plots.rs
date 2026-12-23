@@ -422,3 +422,63 @@ fn dates_in_pie_tooltips_and_axis_labels_use_the_workbook_epoch() {
     }
     assert!(images[0].data() != images[1].data());
 }
+
+#[test]
+fn mixed_scale_pie_hints_keep_the_source_precision() {
+    use jadawel_core::{
+        model::{ChartKind, MergedRange},
+        EditSession, StylePatch,
+    };
+    let renderer = Renderer::new();
+    for (numbers, expected) in [
+        (
+            ["1E-13", "2E-13", "3E-13"],
+            ["1.00E-13", "2.00E-13", "3.00E-13"],
+        ),
+        (
+            ["1E+80", "2E+80", "3E+80"],
+            ["1.00E+80", "2.00E+80", "3.00E+80"],
+        ),
+        (
+            ["1E-13", "0.3", "3E+80"],
+            ["1.00E-13", "3.00E-01", "3.00E+80"],
+        ),
+    ] {
+        let mut s = EditSession::new_blank(true);
+        s.set_cell_input(0, 0, 1, "Scale").unwrap();
+        for (i, value) in numbers.into_iter().enumerate() {
+            s.set_cell_input(0, i as u32 + 1, 1, value).unwrap();
+        }
+        s.set_range_style(
+            0,
+            1,
+            1,
+            3,
+            1,
+            &StylePatch {
+                num_fmt_code: Some(Some("0.00E+00".into())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        s.insert_chart(0, MergedRange::clamped(0, 0, 3, 1), ChartKind::Pie)
+            .unwrap();
+        let wb = s.workbook();
+        let sh = &wb.sheets[0];
+        let list = GridLayout::for_sheet(sh).build_display_list(
+            wb,
+            sh,
+            &Viewport {
+                width: 800.,
+                height: 540.,
+                ..Default::default()
+            },
+            renderer.shaper(),
+        );
+        let hints = jadawel_render::category_hints(&list);
+        assert_eq!(hints.len(), 3);
+        for (hint, expected) in hints.iter().zip(expected) {
+            assert!(hint.text.ends_with(expected), "{}", hint.text);
+        }
+    }
+}

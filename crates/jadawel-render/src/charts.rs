@@ -46,9 +46,22 @@ fn percentages(values: &[f64]) -> Vec<usize> {
     labels
 }
 
+// Only generated ticks can acquire cancellation noise. The data labels
+// and hints must preserve even a tiny value on a very large scale.
+fn axis_tick(low: f64, step: f64, index: usize) -> f64 {
+    let raw = low + step * index as f64;
+    if (raw / step).abs() <= 16. * f64::EPSILON {
+        return 0.;
+    }
+    // Steps are decimal multiples of 1, 2, 2.5 or 5. Round the tick to
+    // Excel's 15 significant digits without scaling tiny values to zero.
+    format!("{raw:.14e}").parse().unwrap_or(raw)
+}
+
 fn formatted(value: f64, code: Option<&str>, date_1904: bool) -> String {
-    let value = if value.abs() < 1e-12 { 0. } else { value };
-    let fallback = if value.fract().abs() < 1e-9 {
+    let fallback = if value != 0. && !(1e-6..1e12).contains(&value.abs()) {
+        "0.######E+00"
+    } else if value.fract() == 0. {
         "#,##0"
     } else {
         "#,##0.######"
@@ -319,7 +332,7 @@ impl Plot<'_> {
         let (low, step, intervals) = chart.axis();
         let high = low + step * intervals as f64;
         let labels: Vec<_> = (0..=intervals)
-            .map(|i| formatted(low + i as f64 * step, fmt, date_1904))
+            .map(|i| formatted(axis_tick(low, step, i), fmt, date_1904))
             .collect();
         let max_chars = labels.iter().map(|s| s.chars().count()).max().unwrap_or(1);
         let gutter = ((max_chars as f32 * 8. + 16.) * z).min(rect.w * 0.35);
@@ -428,12 +441,12 @@ impl Plot<'_> {
             }
         }
         for (i, label) in labels.iter().enumerate() {
-            let value = low + step * i as f64;
+            let value = axis_tick(low, step, i);
             let row = level(value);
             if h / (intervals as f32) < 19. * z && i % 2 != 0 {
                 continue;
             }
-            if value.abs() > step * 1e-8 {
+            if value != 0. {
                 stroke_line(
                     self.target,
                     left,
@@ -745,9 +758,13 @@ pub fn category_hints(dl: &DisplayList) -> Vec<CategoryHint> {
         let (low, step, intervals) = chart.axis();
         let max_chars = (0..=intervals)
             .map(|i| {
-                formatted(low + i as f64 * step, number_format.as_deref(), *date_1904)
-                    .chars()
-                    .count()
+                formatted(
+                    axis_tick(low, step, i),
+                    number_format.as_deref(),
+                    *date_1904,
+                )
+                .chars()
+                .count()
             })
             .max()
             .unwrap_or(1);
@@ -776,4 +793,28 @@ fn pie_layout(rect: Rect, z: f32, rtl: bool) -> (f32, f32, f32, f32) {
     let cy = rect.y + rect.h / 2.;
     let lx = if rtl { x } else { x + 2. * radius + gap };
     (cx, cy, radius, lx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scientific_values_survive_any_axis_scale() {
+        for (value, expected) in [
+            (1e-13, "1.00E-13"),
+            (2e-13, "2.00E-13"),
+            (3e-13, "3.00E-13"),
+            (8e120, "8.00E+120"),
+            (-1e-75, "-1.00E-75"),
+        ] {
+            assert_eq!(formatted(value, Some("0.00E+00"), false), expected);
+            assert_ne!(formatted(value, None, false), "0");
+        }
+        assert_eq!(axis_tick(0., 0.1, 3), 0.3);
+        assert_eq!(axis_tick(-0.3, 0.1, 3), 0.);
+        assert_eq!(axis_tick(0., 1e-13, 3), 3e-13);
+        assert_eq!(axis_tick(-3e120, 1e120, 3), 0.);
+        assert_eq!(axis_tick(-3e120, 1e120, 4), 1e120);
+    }
 }
