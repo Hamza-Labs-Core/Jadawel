@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: MPL-2.0
+// How the cell with the focus looks, and what the format pane asks for.
+import { Tokens } from "@maktab-kit/kit.slint";
+
+/// A colour that was typed as #RRGGBB.
+export struct TypedColour { valid: bool, colour: color }
+/// The current value in a number format.
+export struct FormatSample { valid: bool, text: string }
+
+export global CellFormat {
+    in property <bool> underline;
+    in property <bool> strikethrough;
+    /// As it is typed, such as 10.5.
+    in property <string> size;
+    /// 0 top, 1 middle, 2 bottom.
+    in property <int> vertical;
+    in property <int> indent;
+    in property <color> fill;
+    in property <color> ink;
+    in property <bool> has-fill;
+    in property <bool> has-ink;
+    /// The code of the number format.
+    in property <string> code;
+    /// The current value in each format of `names`.
+    in property <[string]> samples;
+    /// The codes in the dialog for number formats.
+    in property <[string]> codes;
+    /// Changes with the cell, so that samples are made again.
+    in property <int> revision;
+
+    /// The line that a border button draws: thin, medium, thick, hair, dotted, dashed, double.
+    in-out property <int> line;
+    in-out property <color> line-colour: #404040;
+
+    /// A field of the pane has the keyboard.
+    in-out property <bool> typing;
+
+    /// Do `kind` with `value` to the selection. `false` when it did not work.
+    callback apply(string, string) -> bool;
+    pure callback hex(color) -> string;
+    pure callback typed(string) -> TypedColour;
+    /// The current value in a format, or an example when the cell has no number.
+    pure callback sample(string, int) -> FormatSample;
+
+    out property <[string]> names: Tokens.rtl
+        ? ["عام", "رقم", "ريال سعودي", "دولار أمريكي", "نسبة مئوية", "تاريخ هجري", "تاريخ ميلادي",
+            "هجري مفصّل", "ميلادي مفصّل", "وقت", "أسّي", "نص", "مخصص"]
+        : ["General", "Number", "Currency · SAR", "Currency · USD", "Percent", "Hijri date", "Gregorian date",
+            "Long Hijri date", "Long date", "Time", "Scientific", "Text", "Custom"];
+}

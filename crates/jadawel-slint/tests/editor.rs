@@ -344,8 +344,11 @@ fn desktop_shell_and_pointer_input() {
         assert!(std::env::var_os("CI").is_none());
     }
     // The English UI puts the app rail on the left, independently of sheet order.
-    click(1204., 457.);
-    assert_eq!(w.get_fill(), 2);
+    if jadawel_slint::ui_has_debug_info() {
+        // The first row of colours is the fill.
+        click_label(&w, "Blue");
+        assert_eq!(w.get_fill(), 2);
+    }
     click(24., 67.);
     assert!(!w.get_rail_open());
     click(24., 151.);
@@ -2156,7 +2159,7 @@ fn toolbar_preserves_quick_commands() {
         (33, "Check for updates"),
         (34, "Sort and filter"),
         (35, "Insert chart"),
-        (50, "Open a file"),
+        (200, "Open a file"),
         (40, "Find in sheet"),
         (47, "Cut selected cells"),
         (41, "Copy selected cells"),
@@ -2165,6 +2168,21 @@ fn toolbar_preserves_quick_commands() {
         (45, "Fill down"),
         (46, "Fill left"),
         (42, "About Jadawel"),
+        (50, "Underline"),
+        (51, "Strikethrough"),
+        (52, "Custom number format"),
+        (53, "Fill color"),
+        (54, "Text color"),
+        (55, "Align top"),
+        (56, "Align middle"),
+        (57, "Align bottom"),
+        (58, "Increase indent"),
+        (59, "Decrease indent"),
+        (60, "All borders"),
+        (61, "Outside borders"),
+        (62, "Inside borders"),
+        (63, "No borders"),
+        (64, "Go to the format pane"),
     ];
     for rtl in [false, true] {
         w.set_ui_rtl(rtl);
@@ -2177,6 +2195,21 @@ fn toolbar_preserves_quick_commands() {
                 assert_eq!(command.en.as_str(), name);
                 assert!(!command.ar.is_empty());
             }
+        }
+    }
+}
+
+/// Two commands with one id would run the same thing. The files opened last
+/// take the ids from `first-command` on.
+#[test]
+fn every_command_has_an_id_of_its_own() {
+    let w = editor(EditSession::new_blank(false));
+    let files = w.global::<jadawel_slint::RecentFiles>().get_first_command();
+    let mut names = std::collections::BTreeMap::new();
+    for command in w.get_commands().iter() {
+        assert!((0..files).contains(&command.id), "{}", command.en);
+        if let Some(other) = names.insert(command.id, command.en.clone()) {
+            panic!("{} is both {other} and {}", command.id, command.en);
         }
     }
 }

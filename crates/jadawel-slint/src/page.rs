@@ -37,7 +37,7 @@ fn remember_in(win: &JadawelEditor, file: PathBuf) {
             let _ = std::fs::create_dir_all(dir);
         }
         if let Err(error) = std::fs::write(&file, if white { "-1" } else { "1" }) {
-            tracing::warn!(kind = ?error.kind(), "could not remember the page colour");
+            tracing::warn!(kind = ?error.kind(), "could not remember the page color");
         }
     });
 }

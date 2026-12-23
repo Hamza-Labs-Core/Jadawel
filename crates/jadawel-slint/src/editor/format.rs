@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: MPL-2.0
+//! What the format pane and its dialogs do to the selection, and what they show of it.
+use super::*;
+use crate::{CellFormat, FormatSample, TypedColour};
+use jadawel_core::edit::{font_size, number_format_is_valid, NUMBER_FORMAT_MESSAGE};
+use jadawel_core::model::{BorderEdge, BorderLineStyle, MergedRange, VerticalAlign, MAX_INDENT};
+use jadawel_core::numfmt::{format_value, is_date_time_format};
+use jadawel_core::BorderPatch;
+
+pub(super) const SIZE_MESSAGE: &str = "Type a font size between 1 and 409.";
+pub(super) const FONT_MESSAGE: &str = "Type a font name of 1 to 31 characters.";
+pub(super) const COLOUR_MESSAGE: &str = "Type a color such as #1D4ED8.";
+
+/// The codes that the dialog offers, besides those in the pane.
+const CODES: [&str; 12] = [
+    "0",
+    "0.00",
+    "#,##0",
+    "#,##0.00;[Red]-#,##0.00",
+    "0.0%",
+    "# ?/?",
+    "dd/mm/yyyy",
+    "dddd d mmmm yyyy",
+    "[$-1170000]dd/mm/yyyy",
+    "[h]:mm",
+    "#,##0.0,\"K\"",
+    "#,##0.00 \"ر.س\"",
+];
+/// The lines, in the order of the buttons.
+const LINES: [BorderLineStyle; 7] = [
+    BorderLineStyle::Thin,
+    BorderLineStyle::Medium,
+    BorderLineStyle::Thick,
+    BorderLineStyle::Hair,
+    BorderLineStyle::Dotted,
+    BorderLineStyle::Dashed,
+    BorderLineStyle::Double,
+];
+const VERTICAL: [VerticalAlign; 3] = [
+    VerticalAlign::Top,
+    VerticalAlign::Center,
+    VerticalAlign::Bottom,
+];
+
+fn hex(color: slint::Color) -> String {
+    format!(
+        "#{:02X}{:02X}{:02X}",
+        color.red(),
+        color.green(),
+        color.blue()
+    )
+}
+
+/// `#1D4ED8`, `1d4ed8` or `#14d`.
+fn parse_colour(text: &str) -> Option<Color> {
+    let digits = text.trim();
+    let digits = digits.strip_prefix('#').unwrap_or(digits);
+    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    match digits.len() {
+        6 => Color::from_hex(digits),
+        3 => Color::from_hex(&digits.chars().flat_map(|c| [c, c]).collect::<String>()),
+        _ => None,
+    }
+}
+
+fn shown(color: Color) -> slint::Color {
+    slint::Color::from_rgb_u8(color.r, color.g, color.b)
+}
+
+/// A number typed with the digits of either language.
+fn number(text: &str) -> Option<f32> {
+    let latin: String = text
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '٠'..='٩' => char::from(b'0' + (c as u32 - '٠' as u32) as u8),
+            '٫' | ',' => '.',
+            c => c,
+        })
+        .collect();
+    latin.parse().ok()
+}
+
+fn sample(value: &CellValue, code: &str, date_1904: bool) -> String {
+    let example = CellValue::Number(if is_date_time_format(code) {
+        46_071.562_5
+    } else {
+        1_234.5
+    });
+    let value = match value {
+        CellValue::Number(_) => value,
+        CellValue::Text(_) | CellValue::RichText(_) if code == "@" => value,
+        _ => &example,
+    };
+    let mut text = format_value(value, Some(code), date_1904).text;
+    if let Some((end, _)) = text.char_indices().nth(120) {
+        text.truncate(end);
+    }
+    text
+}
+
+pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
+    let format = win.global::<CellFormat>();
+    format.set_codes(ModelRc::from(Rc::new(VecModel::from(
+        CODES.map(SharedString::from).to_vec(),
+    ))));
+    let weak = win.as_weak();
+    let model = editor.clone();
+    format.on_apply(move |kind, value| {
+        let Some(w) = weak.upgrade() else {
+            return false;
+        };
+        if w.get_update_installing() {
+            return false;
+        }
+        let mut e = model.borrow_mut();
+        let result = e.format_cells(&w, &kind, &value);
+        e.finish(&w, result)
+    });
+    format.on_hex(|color| hex(color).into());
+    format.on_typed(|text| {
+        let color = parse_colour(&text);
+        TypedColour {
+            valid: color.is_some(),
+            colour: color.map(shown).unwrap_or_default(),
+        }
+    });
+    let model = Rc::downgrade(editor);
+    format.on_sample(move |code, _| {
+        let valid = number_format_is_valid(&code);
+        let text = model
+            .upgrade()
+            .filter(|_| valid)
+            .and_then(|e| {
+                let e = e.try_borrow().ok()?;
+                let date_1904 = e.session.workbook().date_1904;
+                Some(sample(&e.value(), &code, date_1904))
+            })
+            .unwrap_or_default();
+        FormatSample {
+            valid,
+            text: text.into(),
+        }
+    });
+}
+
+impl Editor {
+    fn value(&self) -> CellValue {
+        let s = self.selection();
+        self.current()
+            .get_cell(s.focus_row, s.focus_col)
+            .map_or(CellValue::Empty, |cell| cell.value.clone())
+    }
+
+    pub(super) fn format_code(&self) -> &str {
+        let style = self.style();
+        style
+            .num_fmt_code
+            .as_deref()
+            .or_else(|| {
+                let formats = &self.session.workbook().number_formats;
+                formats.get(&style.num_fmt_id).map(AsRef::as_ref)
+            })
+            .or_else(|| jadawel_core::numfmt::builtin_format_code(style.num_fmt_id))
+            .unwrap_or("General")
+    }
+
+    pub(super) fn sync_format(&self, w: &Window) {
+        let format = w.global::<CellFormat>();
+        let style = self.style();
+        format.set_underline(style.font.underline);
+        format.set_strikethrough(style.font.strikethrough);
+        format.set_size(style.font.size_pt.to_string().into());
+        let vertical = VERTICAL.iter().position(|v| *v == style.alignment.vertical);
+        format.set_vertical(vertical.map_or(-1, |i| i as i32));
+        format.set_indent(style.alignment.indent.into());
+        format.set_has_fill(style.fill.background.is_some());
+        format.set_has_ink(style.font.color.is_some());
+        format.set_fill(style.fill.background.map(shown).unwrap_or_default());
+        format.set_ink(style.font.color.map(shown).unwrap_or_default());
+        format.set_code(self.format_code().into());
+        let (value, date_1904) = (self.value(), self.session.workbook().date_1904);
+        let samples = FORMATS.map(|code| sample(&value, code, date_1904).into());
+        format.set_samples(ModelRc::from(Rc::new(VecModel::from(samples.to_vec()))));
+        format.set_revision(format.get_revision().wrapping_add(1));
+    }
+
+    fn format_cells(&mut self, w: &Window, kind: &str, value: &str) -> Result<()> {
+        let index = || value.parse::<i32>().unwrap_or(-1);
+        match kind {
+            "bold" => return self.execute(w, Action::Bold, 0),
+            "italic" => return self.execute(w, Action::Italic, 0),
+            "align" => return self.execute(w, Action::Align, index()),
+            "format" => return self.execute(w, Action::Format, index()),
+            "fill-swatch" => return self.execute(w, Action::Fill, index()),
+            "ink-swatch" => return self.execute(w, Action::Ink, index()),
+            _ => {}
+        }
+        self.commit(w)?;
+        if self.viewport.selection.is_none() {
+            return Err(invalid("No visible cells"));
+        }
+        let colour = || parse_colour(value).ok_or_else(|| invalid(COLOUR_MESSAGE));
+        let format = w.global::<CellFormat>();
+        let (r1, c1, r2, c2) = self.selection().normalized();
+        let mut patch = StylePatch::default();
+        match kind {
+            "line" => {
+                format.set_line_colour(shown(colour()?));
+                return Ok(());
+            }
+            "borders" => {
+                let edge = BorderEdge {
+                    style: LINES
+                        .get(format.get_line() as usize)
+                        .copied()
+                        .unwrap_or(BorderLineStyle::Thin),
+                    color: parse_colour(&hex(format.get_line_colour())),
+                };
+                let one = Some(edge);
+                let borders = match value {
+                    "none" => BorderPatch::none(),
+                    "all" => BorderPatch::all(edge),
+                    "outside" => BorderPatch::outside(edge),
+                    "inside" => BorderPatch::inside(edge),
+                    side => {
+                        let mut borders = BorderPatch::default();
+                        match side {
+                            "left" => borders.left = one,
+                            "right" => borders.right = one,
+                            "top" => borders.top = one,
+                            _ => borders.bottom = one,
+                        }
+                        borders
+                    }
+                };
+                let range = MergedRange::clamped(r1, c1, r2, c2);
+                return self.session.set_range_borders(self.sheet, range, &borders);
+            }
+            "underline" => patch.underline = Some(!self.style().font.underline),
+            "strikethrough" => patch.strikethrough = Some(!self.style().font.strikethrough),
+            "size" => {
+                let size = number(value).and_then(font_size);
+                patch.font_size_pt = Some(size.ok_or_else(|| invalid(SIZE_MESSAGE))?);
+            }
+            "font" => {
+                // Excel takes names of up to 31 characters.
+                let name = value.trim();
+                let fits = (1..=31).contains(&name.encode_utf16().count());
+                if !fits || name.chars().any(char::is_control) {
+                    return Err(invalid(FONT_MESSAGE));
+                }
+                patch.font_family = Some(Arc::from(name));
+            }
+            "vertical" => {
+                let vertical = VERTICAL.get(index() as usize).copied();
+                patch.vertical_align = Some(vertical.ok_or_else(|| invalid("Invalid alignment"))?);
+            }
+            "indent" => {
+                let indent = index().clamp(0, MAX_INDENT.into()) as u8;
+                patch.indent = Some(indent);
+                // Only text that is aligned to a side can be indented.
+                let side = self.style().alignment.horizontal;
+                if indent > 0 && !matches!(side, HorizontalAlign::Left | HorizontalAlign::Right) {
+                    patch.horizontal_align = Some(if self.current().right_to_left {
+                        HorizontalAlign::Right
+                    } else {
+                        HorizontalAlign::Left
+                    });
+                }
+            }
+            "fill" => patch.fill_color = Some(Some(colour()?)),
+            "ink" => patch.text_color = Some(Some(colour()?)),
+            "number-format" => {
+                if !number_format_is_valid(value) {
+                    return Err(invalid(NUMBER_FORMAT_MESSAGE));
+                }
+                patch.num_fmt_id = Some(0);
+                patch.num_fmt_code = Some((value != "General").then(|| Arc::from(value)));
+            }
+            _ => return Err(invalid("Invalid alignment")),
+        }
+        self.session
+            .set_range_style(self.sheet, r1, c1, r2, c2, &patch)?;
+        if patch.font_size_pt.is_some() {
+            // Rows grow with their text.
+            self.layout = GridLayout::for_editor(self.current());
+            self.reveal();
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colours_and_sizes_are_read_as_people_type_them() {
+        let blue = Some(Color::rgb(0x1d, 0x4e, 0xd8));
+        for text in ["#1D4ED8", "1d4ed8", "  #1d4ED8 "] {
+            assert_eq!(parse_colour(text), blue, "{text}");
+        }
+        assert_eq!(parse_colour("#14d"), Some(Color::rgb(0x11, 0x44, 0xdd)));
+        for text in ["", "#", "#12345", "blue", "#1d4ed8ff", "٠٠٠٠٠٠"] {
+            assert_eq!(parse_colour(text), None, "{text}");
+        }
+        assert_eq!(number("10.5"), Some(10.5));
+        assert_eq!(number(" ١٠٫٥ "), Some(10.5));
+        assert_eq!(number("ten"), None);
+    }
+
+    #[test]
+    fn every_offered_format_is_one_that_excel_opens() {
+        for code in FORMATS.into_iter().chain(CODES) {
+            assert!(number_format_is_valid(code), "{code}");
+            let text = sample(&CellValue::Empty, code, false);
+            assert!(!text.is_empty() && !text.contains('#'), "{code}: {text}");
+        }
+        assert_eq!(
+            sample(&CellValue::Number(46_071.0), FORMATS[5], false),
+            "1447-09-01"
+        );
+        assert_eq!(sample(&CellValue::text("007"), "@", false), "007");
+    }
+}

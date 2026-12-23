@@ -1,5 +1,7 @@
 //! Window-owned editor state. Only the journal owns a workbook. Grid layout and
 //! the on-screen raster are derived from its current revision.
+mod format;
+
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -41,15 +43,23 @@ const COPY_CELLS: usize = 250_000;
 const COPY_BYTES: usize = 16 * 1024 * 1024;
 /// Most cells that are also copied as a table with formats, for other apps.
 const COPY_TABLE_CELLS: u64 = 50_000;
-const FAMILIES: [&str; 6] = [
+const FAMILIES: [&str; 13] = [
     "Alexandria",
     "Noto Naskh Arabic",
     "Carlito",
     "Caladea",
     "Liberation Sans",
     "Liberation Mono",
+    "Calibri",
+    "Cambria",
+    "Arial",
+    "Times New Roman",
+    "Courier New",
+    "Tahoma",
+    "Simplified Arabic",
 ];
-const FORMATS: [&str; 7] = [
+// The names are in `ui/cell-format.slint`.
+const FORMATS: [&str; 12] = [
     "General",
     "#,##0.00",
     "#,##0.00 \"SAR\"",
@@ -57,6 +67,11 @@ const FORMATS: [&str; 7] = [
     "0%",
     "[$-1170000]yyyy-mm-dd",
     "yyyy-mm-dd",
+    "[$-1170401]d mmmm yyyy",
+    "d mmmm yyyy",
+    "h:mm AM/PM",
+    "0.00E+00",
+    "@",
 ];
 const ALIGN: [HorizontalAlign; 4] = [
     HorizontalAlign::General,
@@ -264,6 +279,7 @@ pub(crate) fn bind_editor_inner(
     let offer = (state.recovered.as_ref()).map(|found| found.message(win.get_ui_rtl()));
     let editor = Rc::new(RefCell::new(state));
     editor.borrow_mut().this = Rc::downgrade(&editor);
+    format::bind(win, &editor);
 
     let weak = win.as_weak();
     let model = editor.clone();
@@ -779,6 +795,10 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             "Invalid alignment" => "المحاذاة المحددة غير صالحة.",
             "Invalid number format" => "تنسيق الأرقام غير صالح.",
             "Invalid swatch" => "اللون المحدد غير صالح.",
+            jadawel_core::edit::NUMBER_FORMAT_MESSAGE => "تنسيق الأرقام غير صالح.",
+            format::SIZE_MESSAGE => "اكتب حجم خط بين 1 و409.",
+            format::FONT_MESSAGE => "اكتب اسم خط من 1 إلى 31 حرفًا.",
+            format::COLOUR_MESSAGE => "اكتب لونًا مثل ‎#1D4ED8‎.",
             "Nothing to undo" => "لا يوجد إجراء للتراجع عنه.",
             "Nothing to redo" => "لا يوجد إجراء لإعادته.",
             r if r.starts_with("Undo unavailable") => {
@@ -1571,6 +1591,7 @@ impl Editor {
         if matches!(
             action,
             Undo | Redo
+                | FontSize
                 | InsertChart
                 | ApplyFilter
                 | ClearFilter
@@ -2501,22 +2522,14 @@ impl Editor {
                 .position(|a| *a == style.alignment.horizontal)
                 .unwrap_or(0) as i32,
         );
-        let code = style
-            .num_fmt_code
-            .as_deref()
-            .or_else(|| {
-                book.number_formats
-                    .get(&style.num_fmt_id)
-                    .map(AsRef::as_ref)
-            })
-            .or_else(|| jadawel_core::numfmt::builtin_format_code(style.num_fmt_id))
-            .unwrap_or("General");
+        let code = self.format_code();
         w.set_format_index(
             FORMATS
                 .iter()
                 .position(|f| *f == code)
                 .unwrap_or(FORMATS.len()) as i32,
         );
+        self.sync_format(w);
         self.paint(w);
     }
 

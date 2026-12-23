@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use roxmltree::Node;
 
 use crate::excel_kind::ExcelKind;
-use crate::model::{SourceFormat, Workbook};
+use crate::model::{SourceFormat, Workbook, MAX_FONT_SIZE_PT, MIN_FONT_SIZE_PT};
 
 macro_rules! kinds {
     ($($(#[$doc:meta])* $name:ident,)*) => {
@@ -913,7 +913,7 @@ fn font(node: Node<'_, '_>) -> KindSet {
             // The range `parse_font_node` accepts.
             "sz" => value
                 .and_then(|v| v.parse::<f32>().ok())
-                .is_some_and(|v| !(4.0..=144.0).contains(&v)),
+                .is_some_and(|v| !(MIN_FONT_SIZE_PT..=MAX_FONT_SIZE_PT).contains(&v)),
             _ => false,
         };
         if lost {
