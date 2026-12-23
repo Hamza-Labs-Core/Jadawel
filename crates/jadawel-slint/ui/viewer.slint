@@ -191,7 +191,8 @@ export component JadawelViewer inherits Rectangle {
     /// not bind this to anything the viewer's own layout produces, and that includes
     /// the width of a window the viewer is laid out in (the window's size is
     /// constrained by its content). Assign it instead, from a `changed width` handler
-    /// of the host as `JadawelWindow` does, or from the host's code when it resizes.
+    /// of the host as `ViewerWindow` in
+    /// `tests/embed_host.slint` does, or from the host's code when it resizes.
     /// Left at 0, the wide limit applies.
     in property <length> available-width: 0px;
     in property <image> grid-image;
