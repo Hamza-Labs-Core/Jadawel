@@ -573,11 +573,13 @@ fn corners(area: jadawel_core::model::MergedRange) -> (u32, u32, u32, u32) {
 }
 
 // Walk populated cells only. A selection can span the entire worksheet.
+/// Count, sum and average for the status bar. The count is that of the filled cells, and
+/// rows that a filter hides are left out.
 fn statistics(
     book: &jadawel_core::Workbook,
     sheet: &Sheet,
     selection: Option<SelectionRange>,
-) -> (SharedString, SharedString) {
+) -> (SharedString, SharedString, SharedString) {
     let Some(selection) = selection else {
         return Default::default();
     };
@@ -585,11 +587,15 @@ fn statistics(
     if top == bottom && left == right {
         return Default::default();
     }
+    let mut filled = 0_u32;
     let mut count = 0_u32;
     let mut sum = 0.;
     for (&(row, column), cell) in sheet.cells.range((top, left)..=(bottom, right)) {
         if sheet.filtered_out(row) || !(left..=right).contains(&column) {
             continue;
+        }
+        if !cell.value.is_empty() || cell.formula.is_some() {
+            filled += 1;
         }
         if let CellValue::Number(value) = cell.value {
             if book
@@ -602,8 +608,13 @@ fn statistics(
             count += 1;
         }
     }
+    let filled = if filled == 0 {
+        SharedString::default()
+    } else {
+        slint::format!("{filled}")
+    };
     if count == 0 || !sum.is_finite() {
-        return Default::default();
+        return (filled, Default::default(), Default::default());
     }
     let display = |value: f64| {
         let code = if value.fract() == 0. {
@@ -615,7 +626,7 @@ fn statistics(
             .text
             .into()
     };
-    (display(sum), display(sum / f64::from(count)))
+    (filled, display(sum), display(sum / f64::from(count)))
 }
 
 /// A name for one copy that no other window uses.
@@ -2480,15 +2491,10 @@ impl Editor {
         } else {
             "".into()
         });
-        let (r1, c1, r2, c2) = self.selected_cells();
-        let (sum, average) = statistics(book, sheet, self.viewport.selection);
+        let (count, sum, average) = statistics(book, sheet, self.viewport.selection);
         w.set_selection_sum(sum);
         w.set_selection_average(average);
-        w.set_count(
-            (u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1))
-                .to_string()
-                .into(),
-        );
+        w.set_count(count);
         let raw = self
             .viewport
             .selection

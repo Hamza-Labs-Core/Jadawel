@@ -16,7 +16,7 @@ A blank workbook starts in Arabic. When you open a file, the window follows the 
 - **Side rail.** **Sheets** shows or hides the sheets pane. **Inspector** shows or hides the format pane. **Focus grid** closes both panes, or opens both again. **Export** opens the export dialog.
 - **Sheets pane.** The list of sheets, and the **Sheets** and **Structure** tabs.
 - **Inspector.** **Number format**, **Font & style**, **Alignment**, **Fill** and **Ink** for the selected cells, and **Sheet** for the whole sheet.
-- **Status bar.** The sheet name, the **Count** of selected cells when more than one is selected, their **Sum** and **Average**, **Saved on this device** or **Not saved**, and the zoom buttons.
+- **Status bar.** The sheet name, the **Count** of filled cells when more than one cell is selected, their **Sum** and **Average**, **Saved on this device** or **Not saved**, and the zoom buttons.
 
 The window opens in the light appearance. See [Appearance and language](08-settings-and-themes.md).
 
