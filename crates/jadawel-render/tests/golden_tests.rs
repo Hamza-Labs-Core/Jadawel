@@ -409,6 +409,7 @@ pub fn build_arabic_rtl_workbook() -> Workbook {
             values_formula: Some("C3:C6".into()),
             cached_categories: vec!["الرياض".into(), "جدة".into(), "الدمام".into(), "مكة".into()],
             cached_values: vec![148_500.0, 119_200.0, 94_750.0, 132_400.0],
+            ..Default::default()
         }],
         show_legend: true,
         anchor: DrawingAnchor {
@@ -810,6 +811,7 @@ pub fn build_english_ltr_workbook() -> Workbook {
             values_formula: Some("C3:C6".into()),
             cached_categories: vec!["NA".into(), "MENA".into(), "EU".into(), "APAC".into()],
             cached_values: vec![245_000.0, 198_500.0, 164_200.0, 52_000.0],
+            ..Default::default()
         }],
         show_legend: true,
         anchor: DrawingAnchor {

@@ -309,3 +309,65 @@ fn long_categories_negative_values_and_zero_series() {
         }
     }
 }
+
+#[test]
+fn hijri_labels_and_blank_modes_in_dark_rtl() {
+    use jadawel_core::{
+        model::{ChartBlanks, ChartKind, MergedRange},
+        EditSession, StylePatch,
+    };
+    let mut s = EditSession::new_blank(true);
+    for (r, label, value) in [
+        (0, "التاريخ", "المبيعات"),
+        (1, "46071", "10"),
+        (2, "46072", ""),
+        (3, "46073", "30"),
+    ] {
+        s.set_cell_input(0, r, 0, label).unwrap();
+        s.set_cell_input(0, r, 1, value).unwrap();
+    }
+    s.set_range_style(
+        0,
+        1,
+        0,
+        3,
+        0,
+        &StylePatch {
+            num_fmt_code: Some(Some("[$-170401]d mmmm yyyy".into())),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    s.insert_chart(0, MergedRange::clamped(0, 0, 3, 1), ChartKind::Line)
+        .unwrap();
+    let mut b = s.workbook().clone();
+    let r = Renderer::new();
+    let mut images = Vec::new();
+    for mode in [ChartBlanks::Gap, ChartBlanks::Zero, ChartBlanks::Span] {
+        b.sheets[0].charts[0].series[0].blanks = mode;
+        let sh = &b.sheets[0];
+        assert_eq!(
+            sh.charts[0].resolved(&b, sh).series[0].cached_categories[0],
+            "1 رمضان 1447"
+        );
+        let dl = GridLayout::for_sheet(sh).build_display_list(
+            &b,
+            sh,
+            &Viewport {
+                width: 720.,
+                height: 540.,
+                selection: None,
+                ..Default::default()
+            },
+            r.shaper(),
+        );
+        let image = r.render(&dl, &RenderTheme::dark(), 1.);
+        if let Some(dir) = std::env::var_os("JADAWEL_CHART_SAMPLES") {
+            image
+                .save_png(std::path::Path::new(&dir).join(format!("hijri-{mode:?}.png")))
+                .unwrap();
+        }
+        assert!(!images.contains(&image.data().to_vec()));
+        images.push(image.data().to_vec());
+    }
+}

@@ -343,6 +343,9 @@ impl Plot<'_> {
                     .iter()
                     .enumerate()
                     .filter_map(|(j, s)| {
+                        if s.missing.contains(&i) || s.missing.contains(&(i - 1)) {
+                            return None;
+                        }
                         let v = &s.cached_values;
                         Some((j, *v.get(i - 1)?, *v.get(i)?))
                     })
@@ -527,6 +530,9 @@ impl Plot<'_> {
             if chart.kind == ChartKind::Column {
                 let bar = slot * 0.60 / count as f32;
                 for (i, &value) in values.iter().enumerate() {
+                    if s.missing.contains(&i) {
+                        continue;
+                    }
                     let y = level(value);
                     let x = pos(i) - slot * 0.30 + bar * j as f32;
                     let r = Rect::new(x, y.min(zero), bar * 0.97, (zero - y).abs());
@@ -546,13 +552,27 @@ impl Plot<'_> {
                 continue;
             }
             let mut line = PathBuilder::new();
-            line.move_to(pos(0), level(values[0]));
-            for (i, &v) in values.iter().enumerate().skip(1) {
-                line.line_to(pos(i), level(v));
+            let mut connected = false;
+            for (i, &v) in values.iter().enumerate() {
+                if s.missing.contains(&i) {
+                    if s.blanks != jadawel_core::model::ChartBlanks::Span {
+                        connected = false;
+                    }
+                    continue;
+                }
+                if connected {
+                    line.line_to(pos(i), level(v));
+                } else {
+                    line.move_to(pos(i), level(v));
+                }
+                connected = true;
             }
             self.path(line.finish(), color, 2.3);
             if slot >= 16. * z {
                 for (i, &value) in values.iter().enumerate() {
+                    if s.missing.contains(&i) {
+                        continue;
+                    }
                     self.dot(pos(i), level(value), 4.1, self.theme.paper);
                     self.dot(pos(i), level(value), 3., color);
                 }
@@ -619,7 +639,19 @@ impl Renderer {
         if body.w < 40. * z || body.h < 40. * z {
             return;
         }
-        if chart.kind == ChartKind::Pie {
+        if chart.series.iter().any(|s| s.too_large) {
+            p.text(
+                body,
+                if p.rtl {
+                    "المخطط كبير جدًا للعرض"
+                } else {
+                    "Chart too large to display"
+                },
+                10.,
+                true,
+                HorizontalAlign::Center,
+            );
+        } else if chart.kind == ChartKind::Pie {
             p.pie(body, chart);
         } else {
             p.cartesian(body, chart, fmt);

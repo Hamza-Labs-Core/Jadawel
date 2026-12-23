@@ -2503,6 +2503,11 @@ impl EditSession {
         let mut new_idx = 0usize;
         self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
             let mut dup = wb.sheets[sheet_idx].clone();
+            crate::chart_parts::copy_targets(&mut dup, wb.sheets.len() + 1);
+            let source_name = dup.name.clone();
+            crate::chart_parts::rewrite(&mut dup, |f| {
+                replace_sheet_refs_in_formula(f, &source_name, Some(&target_name))
+            });
             dup.name = target_name.clone();
             dup.opaque_tables.clear();
 
@@ -3876,6 +3881,14 @@ fn approx_workbook_bytes(wb: &Workbook) -> usize {
                 .saturating_add(img.description.as_ref().map_or(0, String::len))
                 .saturating_add(img.target_part.as_ref().map_or(0, String::len));
         }
+        if let Some(drawing) = &s.drawing_parts {
+            total = total
+                .saturating_add(drawing.xml.len())
+                .saturating_add(drawing.rels.len());
+            for bytes in drawing.files.values() {
+                total = total.saturating_add(bytes.len());
+            }
+        }
         for part in &s.chart_parts {
             total = total.saturating_add(part.len());
         }
@@ -3891,6 +3904,8 @@ fn approx_workbook_bytes(wb: &Workbook) -> usize {
                 total = total
                     .saturating_add(96)
                     .saturating_add(ser.name.as_ref().map_or(0, String::len))
+                    .saturating_add(ser.name_formula.as_ref().map_or(0, String::len))
+                    .saturating_add(ser.missing.len().saturating_mul(24))
                     .saturating_add(ser.categories_formula.as_ref().map_or(0, String::len))
                     .saturating_add(ser.values_formula.as_ref().map_or(0, String::len))
                     .saturating_add(ser.cached_values.len().saturating_mul(8));

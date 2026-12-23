@@ -8,11 +8,11 @@ use crate::error::{JadawelError, Result};
 use crate::hijri;
 use crate::model::{
     col_index_to_name, col_name_to_index, parse_cell_ref, parse_range_ref, Alignment, BorderEdge,
-    BorderLineStyle, Borders, Cell, CellError, CellStyle, CellValue, ChartKind, ChartModel,
-    ChartSeries, Color, ColumnSpec, DrawingAnchor, ExternalReference, FillStyle, FontStyle,
-    FreezePanes, HorizontalAlign, Hyperlink, ImagePlaceholder, MergedRange, RichTextRun, RowSpec,
-    Sheet, SourceFormat, VerticalAlign, Workbook, DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PX,
-    MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
+    BorderLineStyle, Borders, Cell, CellError, CellStyle, CellValue, ChartBlanks, ChartKind,
+    ChartModel, ChartSeries, Color, ColumnSpec, DrawingAnchor, ExternalReference, FillStyle,
+    FontStyle, FreezePanes, HorizontalAlign, Hyperlink, ImagePlaceholder, MergedRange, RichTextRun,
+    RowSpec, Sheet, SourceFormat, VerticalAlign, Workbook, DEFAULT_COL_WIDTH_PX,
+    DEFAULT_ROW_HEIGHT_PX, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
 };
 use crate::security::{parse_xml_safe, resolve_ooxml_target, SafeZip, SecurityLimits};
 use crate::table::{
@@ -315,7 +315,7 @@ pub fn parse_xlsx_from_zip(
         for ordinal in 0..wb.sheets[index].charts.len() {
             let sheet = &wb.sheets[index];
             let stored = &sheet.charts[ordinal];
-            let resolved = stored.resolved(&wb, sheet);
+            let resolved = stored.workbook_cache(&wb, sheet);
             let baseline = if &resolved == stored {
                 None
             } else {
@@ -1630,6 +1630,14 @@ fn parse_worksheet(
                     total_bytes,
                     limits,
                 )?;
+                sheet.drawing_parts = Some(Arc::new(capture_drawing(
+                    zip,
+                    &drawing_path,
+                    drawing_xml,
+                    &sheet.chart_paths,
+                    total_bytes,
+                    limits,
+                )?));
             }
         }
     }
@@ -2122,6 +2130,7 @@ fn parse_drawing(
                                             limits,
                                         )?;
                                         sheet.chart_colors.push(colors);
+                                        sheet.chart_paths.push(chart_path);
                                         sheet.chart_parts.push(chart_xml.into());
                                         sheet.charts.push(model);
                                     }
@@ -2268,6 +2277,19 @@ fn parse_chart_xml(
             _ => {}
         }
     }
+    let setting = |tag: &str| {
+        doc.descendants()
+            .find(|n| n.has_tag_name(tag))
+            .and_then(|n| n.attribute("val"))
+    };
+    for series in &mut model.series {
+        series.plot_hidden = matches!(setting("plotVisOnly"), Some("0" | "false"));
+        series.blanks = match setting("dispBlanksAs") {
+            Some("zero") => ChartBlanks::Zero,
+            Some("span") => ChartBlanks::Span,
+            _ => ChartBlanks::Gap,
+        };
+    }
     trace!(part = %part_path, kind = ?model.kind, series = model.series.len(), "parsed chart model");
     Ok(model)
 }
@@ -2278,6 +2300,11 @@ fn parse_chart_series(chart_el: Node<'_, '_>, out: &mut Vec<ChartSeries>) {
         for ch in ser.children().filter(|n| n.is_element()) {
             match ch.tag_name().name() {
                 "tx" => {
+                    s.name_formula = ch
+                        .descendants()
+                        .find(|n| n.has_tag_name("f"))
+                        .and_then(|n| n.text())
+                        .map(String::from);
                     if let Some(v) = ch
                         .descendants()
                         .find(|n| n.tag_name().name() == "v")
@@ -2755,4 +2782,86 @@ fn parse_table_xml(
         raw_part: Some(raw_part),
         dirty,
     }))
+}
+
+fn capture_drawing(
+    zip: &mut SafeZip,
+    root: &str,
+    xml: String,
+    charts: &[String],
+    total: &mut usize,
+    limits: &SecurityLimits,
+) -> Result<crate::model::DrawingParts> {
+    use std::collections::HashSet;
+    account_bytes(total, xml.len(), limits)?;
+    let mut parts = crate::model::DrawingParts {
+        xml: xml.into(),
+        ..Default::default()
+    };
+    let mut queue = vec![root.to_owned()];
+    let mut visited = HashSet::new();
+    let mut types = HashMap::new();
+    if let Some(ct) = zip.read_utf8("[Content_Types].xml")? {
+        let doc = parse_xml_safe("[Content_Types].xml", &ct, limits)?;
+        for node in doc.root_element().children().filter(|n| n.is_element()) {
+            if let (Some(key), Some(value)) = (
+                node.attribute("PartName")
+                    .or_else(|| node.attribute("Extension")),
+                node.attribute("ContentType"),
+            ) {
+                types.insert(key.to_owned(), value.to_owned());
+            }
+        }
+    }
+    while let Some(path) = queue.pop() {
+        if !visited.insert(path.clone()) {
+            continue;
+        }
+        let Some((dir, file)) = path.rsplit_once('/') else {
+            continue;
+        };
+        let rel_path = format!("{dir}/_rels/{file}.rels");
+        let Some(rels) = zip.read_utf8(&rel_path)? else {
+            continue;
+        };
+        account_bytes(total, rels.len(), limits)?;
+        let doc = parse_xml_safe(&rel_path, &rels, limits)?;
+        for node in doc.root_element().children().filter(|n| n.is_element()) {
+            if node
+                .attribute("TargetMode")
+                .is_some_and(|m| m.eq_ignore_ascii_case("external"))
+            {
+                continue;
+            }
+            let Some(target) = node.attribute("Target") else {
+                continue;
+            };
+            let name = resolve_ooxml_target(dir, target)?;
+            if visited.contains(&name) || parts.files.contains_key(&name) {
+                continue;
+            }
+            if charts.contains(&name) {
+                queue.push(name);
+                continue;
+            }
+            if let Some(bytes) = zip.read_bytes(&name)? {
+                account_bytes(total, bytes.len(), limits)?;
+                let key = format!("/{name}");
+                if let Some(ty) = types
+                    .get(&key)
+                    .or_else(|| types.get(name.rsplit('.').next()?))
+                {
+                    parts.types.insert(key, ty.clone());
+                }
+                queue.push(name.clone());
+                parts.files.insert(name, bytes.into());
+            }
+        }
+        if path == root {
+            parts.rels = rels.into();
+        } else {
+            parts.files.insert(rel_path, rels.into_bytes().into());
+        }
+    }
+    Ok(parts)
 }

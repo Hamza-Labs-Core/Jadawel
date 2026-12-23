@@ -1984,7 +1984,18 @@ fn insert_chart_from_keyboard_in_both_languages() {
         session.set_cell_input(0, row, 0, label).unwrap();
         session.set_cell_input(0, row, 1, n).unwrap();
     }
-    let w = editor(session);
+    use i_slint_backend_testing::{TestingBackend, TestingBackendOptions};
+    slint::platform::set_platform(Box::new(TestingBackend::new(TestingBackendOptions {
+        mock_time: true,
+        threading: false,
+        renderer_name: Some("software".into()),
+    })))
+    .unwrap();
+    let w = JadawelEditor::new().unwrap();
+    bind_editor(&w, session, None).unwrap();
+    w.window().set_size(LogicalSize::new(1360., 840.));
+    w.show().unwrap();
+    w.invoke_focus_grid();
     for rtl in [true, false] {
         w.set_ui_rtl(rtl);
         assert!(w.invoke_navigate(2, 1, true));
@@ -1996,6 +2007,19 @@ fn insert_chart_from_keyboard_in_both_languages() {
             text: Key::Alt.into(),
         });
         assert_eq!(w.get_dialog(), "chart");
+        w.set_dark_theme(rtl);
+        w.invoke_redraw(0., 0.);
+        let dialog = w.window().take_snapshot().unwrap();
+        press(&w, Key::Tab);
+        let focused = w.window().take_snapshot().unwrap();
+        assert!(dialog.as_bytes() != focused.as_bytes());
+        if let Some(dir) = std::env::var_os("JADAWEL_CHART_SAMPLES") {
+            let mut pixmap = tiny_skia::Pixmap::new(focused.width(), focused.height()).unwrap();
+            pixmap.data_mut().copy_from_slice(focused.as_bytes());
+            pixmap
+                .save_png(std::path::Path::new(&dir).join(format!("keyboard-{rtl}.png")))
+                .unwrap();
+        }
         press(&w, Key::Return);
         assert_eq!(w.get_dialog(), "", "{}", w.get_message());
         assert!(w.get_chart_summary().contains("Sales"));

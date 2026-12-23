@@ -17,25 +17,67 @@ fn escape(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
-pub(crate) fn drawing(sheet: &Sheet, sid: usize) -> (String, String) {
-    let mut xml =
-        format!(r#"<xdr:wsDr xmlns:xdr="{X}" xmlns:a="{A}" xmlns:r="{R}" xmlns:c="{C}">"#);
-    let mut rels = String::from(
-        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
-    );
-    for (i, chart) in sheet.charts.iter().enumerate() {
-        let id = i + 1;
+pub(crate) fn path(sheet: &Sheet, sid: usize, i: usize) -> String {
+    sheet
+        .chart_paths
+        .get(i)
+        .cloned()
+        .unwrap_or_else(|| format!("xl/charts/chart{sid}_{}.xml", i + 1))
+}
+
+pub(crate) fn drawing(sheet: &Sheet, sid: usize) -> Result<(String, String)> {
+    let raw = sheet.drawing_parts.as_deref();
+    let mut xml = raw
+        .map(|p| p.xml.to_string())
+        .unwrap_or_else(|| format!(r#"<xdr:wsDr xmlns:xdr="{X}"></xdr:wsDr>"#));
+    let mut rels=raw.filter(|p|!p.rels.is_empty()).map(|p|p.rels.to_string()).unwrap_or_else(||r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#.into());
+    if sheet.charts.len() == sheet.chart_paths.len() {
+        return Ok((xml, rels));
+    }
+    let invalid = || {
+        JadawelError::MalformedContent(
+            "Cannot append to this drawing without losing existing objects".into(),
+        )
+    };
+    let mut id = roxmltree::Document::parse(&xml)
+        .map_err(|_| invalid())?
+        .descendants()
+        .filter(|n| n.has_tag_name("cNvPr"))
+        .filter_map(|n| n.attribute("id")?.parse::<u32>().ok())
+        .max()
+        .unwrap_or(0);
+    let xml_tail = xml.split_off(xml.rfind("</").ok_or_else(invalid)?);
+    let rel_tail = rels.split_off(rels.rfind("</").ok_or_else(invalid)?);
+    for (i, chart) in sheet
+        .charts
+        .iter()
+        .enumerate()
+        .skip(sheet.chart_paths.len())
+    {
+        id = id.checked_add(1).ok_or_else(invalid)?;
+        while rels.contains(&format!("rId{id}")) {
+            id = id.checked_add(1).ok_or_else(invalid)?;
+        }
         let a = chart.anchor.clone().clamped();
-        xml.push_str("<xdr:twoCellAnchor>");
+        write!(
+            xml,
+            r#"<xdr:twoCellAnchor xmlns:xdr="{X}" xmlns:a="{A}" xmlns:r="{R}" xmlns:c="{C}">"#
+        )
+        .unwrap();
         for (tag, row, col) in [("from", a.from_row, a.from_col), ("to", a.to_row, a.to_col)] {
             write!(xml,"<xdr:{tag}><xdr:col>{col}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{row}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:{tag}>").unwrap();
         }
         write!(xml,r#"<xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="{id}" name="Chart {id}"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="{C}"><c:chart r:id="rId{id}"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor>"#).unwrap();
-        write!(rels,r#"<Relationship Id="rId{id}" Type="{R}/chart" Target="../charts/chart{sid}_{id}.xml"/>"#).unwrap();
+        write!(
+            rels,
+            r#"<Relationship Id="rId{id}" Type="{R}/chart" Target="../charts/chart{sid}_{}.xml"/>"#,
+            i + 1
+        )
+        .unwrap();
     }
-    xml.push_str("</xdr:wsDr>");
-    rels.push_str("</Relationships>");
-    (xml, rels)
+    xml.push_str(&xml_tail);
+    rels.push_str(&rel_tail);
+    Ok((xml, rels))
 }
 
 fn points(series: &ChartSeries, numeric: bool, format: &str) -> String {
@@ -50,6 +92,9 @@ fn points(series: &ChartSeries, numeric: bool, format: &str) -> String {
     };
     write!(body, r#"<c:ptCount val="{n}"/>"#).unwrap();
     for i in 0..n {
+        if numeric && series.missing.contains(&i) {
+            continue;
+        }
         let value = if numeric {
             series.cached_values[i].to_string()
         } else {
@@ -78,11 +123,38 @@ fn original(xml: &str, chart: &ChartModel, stored: &ChartModel) -> Result<String
     let doc = roxmltree::Document::parse(xml)
         .map_err(|e| JadawelError::MalformedContent(e.to_string()))?;
     let mut edits = Vec::new();
+    if chart.title != stored.title {
+        if let Some(text) = doc
+            .descendants()
+            .find(|n| n.has_tag_name((C, "title")))
+            .and_then(|n| n.descendants().find(|t| t.has_tag_name((A, "t"))))
+            .and_then(|t| t.first_child())
+        {
+            edits.push((
+                text.range(),
+                escape(chart.title.as_deref().unwrap_or_default()),
+            ));
+        }
+    }
     for (node, (series, prev)) in doc
         .descendants()
         .filter(|n| n.has_tag_name("ser"))
         .zip(chart.series.iter().zip(&stored.series))
     {
+        if series.name != prev.name {
+            if let Some(tx) = node.children().find(|c| c.has_tag_name("tx")) {
+                if let Some(v) = tx
+                    .descendants()
+                    .find(|n| n.has_tag_name("v"))
+                    .and_then(|n| n.first_child())
+                {
+                    edits.push((
+                        v.range(),
+                        escape(series.name.as_deref().unwrap_or_default()),
+                    ));
+                }
+            }
+        }
         for (numeric, formula) in [
             (true, &series.values_formula),
             (false, &series.categories_formula),
@@ -107,7 +179,7 @@ fn original(xml: &str, chart: &ChartModel, stored: &ChartModel) -> Result<String
                 }
             }
             let changed = if numeric {
-                series.cached_values != prev.cached_values
+                series.cached_values != prev.cached_values || series.missing != prev.missing
             } else {
                 series.cached_categories != prev.cached_categories
             };
@@ -150,7 +222,7 @@ fn original(xml: &str, chart: &ChartModel, stored: &ChartModel) -> Result<String
 
 pub(crate) fn part(book: &Workbook, sheet: &Sheet, i: usize) -> Result<String> {
     let stored = &sheet.charts[i];
-    let chart = stored.resolved(book, sheet);
+    let chart = stored.workbook_cache(book, sheet);
     if let Some(raw) = sheet.chart_parts.get(i) {
         let original_chart = sheet
             .chart_baselines
@@ -181,7 +253,11 @@ pub(crate) fn part(book: &Workbook, sheet: &Sheet, i: usize) -> Result<String> {
     for (id, s) in chart.series.iter().enumerate() {
         write!(xml, r#"<c:ser><c:idx val="{id}"/><c:order val="{id}"/>"#).unwrap();
         if let Some(name) = &s.name {
-            write!(xml, "<c:tx><c:v>{}</c:v></c:tx>", escape(name)).unwrap();
+            if let Some(f) = &s.name_formula {
+                write!(xml,r#"<c:tx><c:strRef><c:f>{}</c:f><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>{}</c:v></c:pt></c:strCache></c:strRef></c:tx>"#,escape(f),escape(name)).unwrap();
+            } else {
+                write!(xml, "<c:tx><c:v>{}</c:v></c:tx>", escape(name)).unwrap();
+            }
         }
         let rgb = |i, pie| {
             let c = crate::chart::series_color(i, pie);
@@ -238,6 +314,19 @@ pub(crate) fn part(book: &Workbook, sheet: &Sheet, i: usize) -> Result<String> {
     if chart.show_legend {
         xml.push_str(r#"<c:legend><c:legendPos val="b"/></c:legend>"#);
     }
+    if let Some(s) = chart.series.first() {
+        let blanks = match s.blanks {
+            ChartBlanks::Gap => "gap",
+            ChartBlanks::Span => "span",
+            ChartBlanks::Zero => "zero",
+        };
+        write!(
+            xml,
+            r#"<c:plotVisOnly val="{}"/><c:dispBlanksAs val="{blanks}"/>"#,
+            u8::from(!s.plot_hidden)
+        )
+        .unwrap();
+    }
     xml.push_str("</c:chart></c:chartSpace>");
     Ok(xml)
 }
@@ -246,9 +335,13 @@ pub(crate) fn part(book: &Workbook, sheet: &Sheet, i: usize) -> Result<String> {
 /// from imported chart parts that the native preview does not interpret.
 pub(crate) fn rewrite(sheet: &mut Sheet, transform: impl Fn(&str) -> String) {
     for series in sheet.charts.iter_mut().flat_map(|c| &mut c.series) {
-        for f in [&mut series.categories_formula, &mut series.values_formula]
-            .into_iter()
-            .flatten()
+        for f in [
+            &mut series.categories_formula,
+            &mut series.values_formula,
+            &mut series.name_formula,
+        ]
+        .into_iter()
+        .flatten()
         {
             *f = transform(f);
         }
@@ -278,4 +371,43 @@ pub(crate) fn rewrite(sheet: &mut Sheet, transform: impl Fn(&str) -> String) {
             *raw = copy.into();
         }
     }
+}
+
+/// A copied worksheet needs independent chart parts. Keep all other drawing
+/// targets and the original anchor XML, including image and shape IDs.
+pub(crate) fn copy_targets(sheet: &mut Sheet, sid: usize) {
+    let Some(raw) = sheet.drawing_parts.as_mut() else {
+        return;
+    };
+    let drawing = std::sync::Arc::make_mut(raw);
+    let Ok(doc) = roxmltree::Document::parse(&drawing.rels) else {
+        return;
+    };
+    let mut rels = drawing.rels.to_string();
+    let mut edits = Vec::new();
+    for node in doc.root_element().children().filter(|n| n.is_element()) {
+        let Some(target) = node.attribute_node("Target") else {
+            continue;
+        };
+        let Ok(path) = crate::security::resolve_ooxml_target("xl/drawings", target.value()) else {
+            continue;
+        };
+        let Some(i) = sheet.chart_paths.iter().position(|p| p == &path) else {
+            continue;
+        };
+        let file = format!("copy{sid}_{}.xml", i + 1);
+        if let Some(old) = path.rsplit('/').next() {
+            if let Some(bytes) = drawing.files.remove(&format!("xl/charts/_rels/{old}.rels")) {
+                drawing
+                    .files
+                    .insert(format!("xl/charts/_rels/{file}.rels"), bytes);
+            }
+        }
+        sheet.chart_paths[i] = format!("xl/charts/{file}");
+        edits.push((target.range_value(), format!("../charts/{file}")));
+    }
+    for (range, value) in edits.into_iter().rev() {
+        rels.replace_range(range, &value);
+    }
+    drawing.rels = rels.into();
 }

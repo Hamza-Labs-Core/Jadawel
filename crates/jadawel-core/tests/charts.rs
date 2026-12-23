@@ -93,7 +93,7 @@ fn imported_chart_style_and_sources_survive_export() {
     let bytes = write_xlsx(s.workbook()).unwrap();
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
     let mut xml = String::new();
-    zip.by_name("xl/charts/chart1_1.xml")
+    zip.by_name("xl/charts/chart1.xml")
         .unwrap()
         .read_to_string(&mut xml)
         .unwrap();
@@ -144,14 +144,14 @@ fn unchanged_import_preserves_chart_bytes_even_with_missing_caches() {
     let output = write_xlsx(s.workbook()).unwrap();
     assert_eq!(
         raw_chart(input, "xl/charts/chart1.xml"),
-        raw_chart(&output, "xl/charts/chart1_1.xml")
+        raw_chart(&output, "xl/charts/chart1.xml")
     );
     s.rename_sheet(0, "فرع النخيل").unwrap();
     s.insert_rows(0, 1, 1).unwrap();
     s.insert_cols(0, 1, 1).unwrap();
     let xml = String::from_utf8(raw_chart(
         &write_xlsx(s.workbook()).unwrap(),
-        "xl/charts/chart1_1.xml",
+        "xl/charts/chart1.xml",
     ))
     .unwrap();
     assert!(xml.contains("'فرع النخيل'!$C$3:$C$5"), "{xml}");

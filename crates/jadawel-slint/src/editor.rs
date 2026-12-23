@@ -1298,7 +1298,10 @@ impl Editor {
                     ch.kind.label()
                 };
                 let anchor = format_cell_ref(ch.anchor.from_row, ch.anchor.from_col);
-                format!("{kind} {} ({anchor})", ch.title.as_deref().unwrap_or(""))
+                format!(
+                    "{kind} {} ({anchor})",
+                    ch.display_title(book, sheet).unwrap_or_default()
+                )
             })
             .collect::<Vec<_>>()
             .join(" · ");

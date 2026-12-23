@@ -35,8 +35,7 @@ fn source<'a>(
                         .position(|c| c.name.eq_ignore_ascii_case(column))?
                         as u32;
                 let (start, end) = table.data_row_bounds()?;
-                return (end - start < MAX_POINTS)
-                    .then_some((sheet, MergedRange::clamped(start, col, end, col)));
+                return Some((sheet, MergedRange::clamped(start, col, end, col)));
             }
         }
         return None;
@@ -57,48 +56,127 @@ fn source<'a>(
         (sheet, formula)
     };
     let range = parse_range_ref(address)?;
-    (range.start_col == range.end_col && range.end_row - range.start_row < MAX_POINTS)
-        .then_some((source, range))
+    (range.start_col == range.end_col).then_some((source, range))
 }
 
 impl ChartModel {
     /// Resolve local ranges for display and export. Unsupported sources retain Excel's cache.
+    pub fn display_title(&self, book: &Workbook, sheet: &Sheet) -> Option<String> {
+        if let Some(first) = self.series.first() {
+            if self.title == first.name {
+                if let Some(f) = &first.name_formula {
+                    return source(book, sheet, f)
+                        .map(|(src, r)| src.formatted_cell_text(r.start_row, r.start_col, book));
+                }
+            }
+        }
+        self.title.clone()
+    }
+
     pub fn resolved(&self, book: &Workbook, sheet: &Sheet) -> Self {
+        self.resolve_sources(book, sheet, false)
+    }
+
+    /// Excel cache indices refer to the original range, including rows hidden
+    /// from the plot. Filtering is a display operation only.
+    pub(crate) fn workbook_cache(&self, book: &Workbook, sheet: &Sheet) -> Self {
+        self.resolve_sources(book, sheet, true)
+    }
+
+    fn resolve_sources(&self, book: &Workbook, sheet: &Sheet, include_hidden: bool) -> Self {
         let mut result = self.clone();
-        let mut remaining = 1024 * 1024usize;
-        for series in result.series.iter_mut().take(32) {
-            if let Some((src, range)) = series
+        // The insertion limit does not apply to imported or expanded ranges.
+        // Bound total work across the whole chart, never use stale cached points.
+        let mut points_left = 262_144usize;
+        let mut bytes_left = 8 * 1024 * 1024usize;
+        for series in &mut result.series {
+            series.too_large = false;
+            if let Some(f) = &series.name_formula {
+                series.name = source(book, sheet, f)
+                    .map(|(src, r)| src.formatted_cell_text(r.start_row, r.start_col, book));
+            }
+            if series
                 .values_formula
                 .as_deref()
-                .and_then(|f| source(book, sheet, f))
+                .is_some_and(|f| f.contains("#REF!"))
             {
-                let mut numbers = Vec::new();
-
-                for r in range.start_row..=range.end_row {
-                    let value = src
-                        .get_cell(r, range.start_col)
-                        .and_then(|c| c.value.as_f64());
-
-                    numbers.push(value.unwrap_or(0.));
-                }
-                series.cached_values = numbers;
+                series.cached_values.clear();
+                series.cached_categories.clear();
+                series.missing.clear();
+                continue;
             }
-            if let Some((src, range)) = series
+            let values = series
+                .values_formula
+                .as_deref()
+                .and_then(|f| source(book, sheet, f));
+            let labels = series
                 .categories_formula
                 .as_deref()
-                .and_then(|f| source(book, sheet, f))
+                .and_then(|f| source(book, sheet, f));
+            if series
+                .categories_formula
+                .as_deref()
+                .is_some_and(|f| f.contains("#REF!"))
             {
-                let labels = (range.start_row..=range.end_row)
-                    .map(|r| {
-                        let label = src.formatted_cell_text(r, range.start_col, book);
-                        remaining = remaining.checked_sub(label.len() + 24)?;
-                        Some(label)
-                    })
-                    .collect::<Option<Vec<_>>>();
-                if let Some(labels) = labels {
-                    series.cached_categories = labels;
+                series.cached_categories.clear();
+            }
+            if let Some((src, range)) = values.or(labels) {
+                let count = (range.end_row - range.start_row + 1) as usize;
+                if values.is_some() {
+                    series.cached_values.clear();
+                    series.missing.clear();
+                }
+                if labels.is_some() {
+                    series.cached_categories.clear();
+                }
+                let Some(left) = points_left.checked_sub(count) else {
+                    series.too_large = true;
+                    break;
+                };
+                points_left = left;
+                if !include_hidden && !series.plot_hidden && src.is_col_hidden(range.start_col) {
+                    continue;
+                }
+                for row in range.start_row..=range.end_row {
+                    if !include_hidden && !series.plot_hidden && src.is_row_hidden(row) {
+                        continue;
+                    }
+                    if values.is_some() {
+                        let cell = src.get_cell(row, range.start_col).map(|c| &c.value);
+                        let number = cell.and_then(|v| v.as_f64()).filter(|v| v.is_finite());
+                        if number.is_none()
+                            && (series.blanks != ChartBlanks::Zero
+                                || matches!(cell, Some(CellValue::Error(_))))
+                        {
+                            series.missing.insert(series.cached_values.len());
+                        }
+                        series.cached_values.push(number.unwrap_or_default());
+                    }
+                    if let Some((ls, r)) = labels {
+                        let index = r.start_row + (row - range.start_row);
+                        let label = if index <= r.end_row {
+                            ls.formatted_cell_text(index, r.start_col, book)
+                        } else {
+                            String::new()
+                        };
+                        let Some(left) = bytes_left.checked_sub(label.len() + 24) else {
+                            series.too_large = true;
+                            break;
+                        };
+                        bytes_left = left;
+                        series.cached_categories.push(label);
+                    }
                 }
             }
+        }
+        if result.series.iter().any(|s| s.too_large) {
+            for s in &mut result.series {
+                s.cached_values.clear();
+                s.cached_categories.clear();
+            }
+        }
+        if self.title.is_some() && self.title == self.series.first().and_then(|s| s.name.clone()) {
+            result.title = result.series.first().and_then(|s| s.name.clone());
         }
         result
     }
@@ -159,6 +237,12 @@ impl EditSession {
             }
             series.push(ChartSeries {
                 name: Some(sheet.formatted_cell_text(range.start_row, col, book)),
+                name_formula: Some(format!(
+                    "'{}'!${}${}",
+                    sheet.name.replace("'", "''"),
+                    col_index_to_name(col),
+                    range.start_row + 1
+                )),
                 categories_formula: Some(formula(range.start_col)),
                 values_formula: Some(formula(col)),
                 ..Default::default()
