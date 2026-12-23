@@ -10,6 +10,7 @@ use crate::decimal::{self, Rounding};
 use crate::error::Result;
 use crate::formula::ast::{BinaryOp, CellCoord, DependencyGraph, Expr, UnaryOp};
 use crate::formula::cells::RangeKey;
+use crate::formula::tables;
 use crate::hijri::{self, HijriDate, HijriLang};
 use crate::model::{
     Cell, CellError, CellValue, Workbook, MAX_CELL_TEXT_CHARS, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
@@ -232,6 +233,7 @@ fn recalculate_workbook_inner(
                 }
                 match wb.parse_formula(formula, limits.max_depth) {
                     Ok(mut expr) => {
+                        tables::resolve(wb, (s_idx, r, c), &mut expr);
                         settle_lines(wb, (s_idx, r, c), &mut expr, array_cells(cell));
                         parsed.insert((s_idx, r, c), expr);
                     }
@@ -511,6 +513,7 @@ fn recalculate_workbook_inner(
                     continue;
                 }
                 if let Ok(mut expr) = wb.parse_formula(&formula, limits.max_depth) {
+                    tables::resolve(wb, coord, &mut expr);
                     settle_lines(wb, coord, &mut expr, Some(rows as u64 * cols as u64));
                     parsed_anchors.push((coord, range, expr));
                 } else {
@@ -840,6 +843,7 @@ pub fn evaluate_formula_str_at(
         Ok(e) => e,
         Err(_) => return CellValue::Error(CellError::Value),
     };
+    tables::resolve(wb, (sheet_idx, row, col), &mut expr);
     settle_lines(wb, (sheet_idx, row, col), &mut expr, None);
     let Ok(mut deadline) = MonotonicDeadline::start(&SystemClock, limits.max_duration) else {
         return CellValue::Error(CellError::Limit);
@@ -889,6 +893,7 @@ pub fn evaluate_formula_str_with_clock(
         Ok(e) => e,
         Err(_) => return Ok(CellValue::Error(CellError::Value)),
     };
+    tables::resolve(wb, (sheet_idx, row, col), &mut expr);
     settle_lines(wb, (sheet_idx, row, col), &mut expr, None);
     let empty = HashSet::new();
     let mut ctx = EvalCtx {
@@ -1138,7 +1143,10 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             Expr::Name(name) => {
                 if let Some((scope, def)) = wb.resolve_name(sheet_idx, name) {
                     match wb.parse_formula(def, self.limits.max_depth) {
-                        Ok(sub) => self.eval_expr(wb, scope, cur_row, cur_col, &sub),
+                        Ok(mut sub) => {
+                            tables::resolve(wb, (scope, cur_row, cur_col), &mut sub);
+                            self.eval_expr(wb, scope, cur_row, cur_col, &sub)
+                        }
                         Err(_) => {
                             self.unsupported = true;
                             CellValue::Error(CellError::Name)
@@ -1254,6 +1262,10 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 let scope = scope.unwrap_or(0);
                 let target = def
                     .and_then(|def| wb.parse_formula(def, self.limits.max_depth).ok())
+                    .map(|mut sub| {
+                        tables::resolve(wb, (scope, cur_row, cur_col), &mut sub);
+                        sub
+                    })
                     .filter(|sub| matches!(sub, Expr::RangeRef { .. } | Expr::CellRef { .. }));
                 match target {
                     Some(sub @ Expr::RangeRef { .. }) => (
@@ -1464,7 +1476,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             }
             Expr::Name(name) => {
                 let (scope, def) = wb.resolve_name(sheet_idx, name)?;
-                match wb.parse_formula(def, self.limits.max_depth).ok()? {
+                let mut def = wb.parse_formula(def, self.limits.max_depth).ok()?;
+                tables::resolve(wb, (scope, u32::MAX, u32::MAX), &mut def);
+                match def {
                     def @ (Expr::RangeRef { .. } | Expr::CellRef { .. }) => {
                         self.resolve_range_bounds(wb, scope, &def)
                     }
@@ -1473,68 +1487,6 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             }
             _ => None,
         }
-    }
-
-    fn subtotal_table_bounds(
-        wb: &Workbook,
-        index: usize,
-        row: u32,
-        col: u32,
-        raw: &str,
-    ) -> Option<(usize, u32, u32, u32, u32)> {
-        use crate::table_xml::{parse_sref_items, SrefItem};
-        let (name, spec) = raw.split_at(raw.find('[')?);
-        let items = parse_sref_items(spec)?;
-        let (si, table) = wb.sheets.iter().enumerate().find_map(|(si, sh)| {
-            sh.tables
-                .iter()
-                .find(|t| {
-                    if name.is_empty() {
-                        si == index && t.range.contains(row, col)
-                    } else {
-                        t.name.eq_ignore_ascii_case(name)
-                    }
-                })
-                .map(|t| (si, t))
-        })?;
-        let mut bounds = table.data_row_bounds();
-        let mut columns = Vec::new();
-        for item in items {
-            match item {
-                SrefItem::Column(name) => columns.push({
-                    let text = crate::table::column_text(&name);
-                    table.range.start_col
-                        + table.columns.iter().position(|c| {
-                            crate::table::column_text(&c.name).eq_ignore_ascii_case(&text)
-                        })? as u32
-                }),
-                SrefItem::Special(s) => {
-                    bounds = match s.to_ascii_lowercase().as_str() {
-                        "#data" => table.data_row_bounds(),
-                        "#all" => Some((table.range.start_row, table.range.end_row)),
-                        "#headers" if table.header_row => {
-                            Some((table.range.start_row, table.range.start_row))
-                        }
-                        "#totals" if table.total_row => {
-                            Some((table.range.end_row, table.range.end_row))
-                        }
-                        "#this row" if table.is_data_row(row) => Some((row, row)),
-                        _ => return None,
-                    }
-                }
-            }
-        }
-        if spec.starts_with("[@") {
-            bounds = table.is_data_row(row).then_some((row, row))
-        }
-        let (first, last) = bounds?;
-        let (left, right) = match columns.as_slice() {
-            [] => (table.range.start_col, table.range.end_col),
-            [c] => (*c, *c),
-            [a, b] => (*a, *b),
-            _ => return None,
-        };
-        Some((si, first, left, last, right))
     }
 
     fn subtotal(
@@ -1564,9 +1516,13 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
         for arg in refs {
             let bounds = match arg {
-                Expr::StructuredRef(raw) => Self::subtotal_table_bounds(wb, index, row, col, raw),
                 Expr::CellRef { .. } | Expr::RangeRef { .. } => {
                     self.resolve_range_bounds(wb, index, arg)
+                }
+                // Keep Excel's cached value for an unresolved structured source.
+                Expr::StructuredRef(_) => {
+                    self.unsupported = true;
+                    return CellValue::Error(CellError::Ref);
                 }
                 _ => {
                     self.unsupported = true;
@@ -1574,10 +1530,6 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 }
             };
             let Some((si, r1, c1, r2, c2)) = bounds else {
-                // Keep Excel's cached value for an unresolved structured source.
-                if matches!(arg, Expr::StructuredRef(_)) {
-                    self.unsupported = true;
-                }
                 return CellValue::Error(CellError::Ref);
             };
             let sh = &wb.sheets[si];

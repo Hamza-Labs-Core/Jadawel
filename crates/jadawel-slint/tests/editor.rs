@@ -2168,6 +2168,8 @@ fn toolbar_preserves_quick_commands() {
         (75, "Select row"),
         (76, "Select all"),
         (77, "Find and replace"),
+        (78, "Format as table"),
+        (79, "Convert table to range"),
     ];
     for rtl in [false, true] {
         w.set_ui_rtl(rtl);

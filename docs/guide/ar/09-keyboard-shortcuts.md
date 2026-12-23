@@ -14,6 +14,7 @@
 | <kbd>Ctrl+H</kbd> | بحث واستبدال |
 | <kbd>Ctrl+Shift+L</kbd> | فرز وتصفية |
 | <kbd>Alt+F1</kbd> | إدراج مخطط |
+| <kbd>Ctrl+T</kbd> أو <kbd>Ctrl+L</kbd> | تنسيق كجدول، أو تغيير الجدول |
 | <kbd>Ctrl+B</kbd> | غامق |
 | <kbd>Ctrl+I</kbd> | مائل |
 | <kbd>Ctrl+U</kbd> | تسطير |

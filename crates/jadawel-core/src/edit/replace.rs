@@ -206,7 +206,9 @@ impl EditSession {
             let mut headers = Vec::new();
             for ((sheet, row, col), change) in plan {
                 match change {
-                    Change::Cell(cell) => wb.sheets[sheet].set_cell(row, col, cell),
+                    Change::Cell(cell) => {
+                        wb.sheets[sheet].set_cell(row, col, cell);
+                    }
                     Change::Header(table, text) => headers.push((sheet, table, row, col, text)),
                 }
             }

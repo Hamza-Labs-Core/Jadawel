@@ -330,9 +330,20 @@ impl EditSession {
             rename_table_headers(wb, sheet_idx, &written);
             let sheet = &mut wb.sheets[sheet_idx];
             if let Some(last) = last_content {
+                let ends = |sheet: &Sheet| -> Vec<u32> {
+                    sheet.tables.iter().map(|t| t.range.end_row).collect()
+                };
+                let before = ends(sheet);
                 extend_tables(sheet, &rows, last, target);
+                let grown: Vec<_> = before.into_iter().zip(ends(sheet)).collect();
+                if !formatted {
+                    for row in grown.into_iter().flat_map(|(old, new)| old + 1..=new) {
+                        tables::dress_row(wb, sheet_idx, row);
+                    }
+                }
             }
-            recompute_sheet_extents(sheet);
+            tables::repaint(wb, sheet_idx);
+            recompute_sheet_extents(&mut wb.sheets[sheet_idx]);
         })?;
         self.refit_rows(sheet_idx, target.start_row..=target.end_row);
         let last_row = (rows.len() as u32 - 1) / clip.rows * clip.rows + filled_rows - 1;

@@ -35,6 +35,7 @@ mod search;
 pub mod security;
 mod shown;
 pub mod table;
+pub mod table_looks;
 pub mod table_xml;
 pub mod text;
 pub mod write;

@@ -3,6 +3,7 @@
 mod format;
 mod replace;
 mod size;
+mod table;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -286,6 +287,7 @@ pub(crate) fn bind_editor_inner(
     format::bind(win, &editor);
     size::bind(win, &editor);
     replace::bind(win, &editor);
+    table::bind(win, &editor);
 
     let weak = win.as_weak();
     let model = editor.clone();
@@ -814,6 +816,19 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             format::SIZE_MESSAGE => "اكتب حجم خط بين 1 و409.",
             format::FONT_MESSAGE => "اكتب اسم خط من 1 إلى 31 حرفًا.",
             format::COLOUR_MESSAGE => "اكتب لونًا مثل ‎#1D4ED8‎.",
+            jadawel_core::edit::TABLE_ROWS_MESSAGE => "يحتاج الجدول إلى صف تحت صف العناوين.",
+            table::NO_TABLE_MESSAGE => "حدّد خلية داخل جدول.",
+            "Table name already exists." => "يوجد جدول أو اسم آخر بهذا الاسم.",
+            "Table name must be 1 to 255 characters." => "اكتب اسمًا للجدول من 1 إلى 255 حرفًا.",
+            "Table name must start with a letter, underscore, or backslash." => {
+                "ابدأ اسم الجدول بحرف أو شرطة سفلية."
+            }
+            "Table name contains invalid characters or spaces." => {
+                "اكتب اسم الجدول بلا مسافات أو رموز."
+            }
+            "Table name cannot be 'C' or 'R'." | "Table name cannot match a cell reference." => {
+                "اختر للجدول اسمًا لا يشبه عنوان خلية."
+            }
             "This operation is too large to undo." => "هذه العملية أكبر من أن يمكن التراجع عنها.",
             "Nothing to undo" => "لا يوجد إجراء للتراجع عنه.",
             "Nothing to redo" => "لا يوجد إجراء لإعادته.",
@@ -2593,6 +2608,7 @@ impl Editor {
         );
         self.sync_format(w);
         self.sync_sizes(w);
+        self.sync_table(w);
         self.paint(w);
     }
 

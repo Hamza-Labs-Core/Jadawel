@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The formats of the file, with new ones added.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use roxmltree::{Document, Node};
 
@@ -242,7 +242,20 @@ pub(super) fn extend(
     let new_dxfs = List::new(new_root, "dxfs", "dxf");
     let missing = new_dxfs.items.iter().skip(dxfs.items.len());
     dxfs.new = missing.map(|n| raw(*n).to_owned()).collect();
-    if wb.styles.len() <= source.formats && dxfs.new.is_empty() {
+    // Looks for tables, which use the formats above.
+    let mut looks = List::new(root, "tableStyles", "tableStyle");
+    let known: HashSet<&str> = looks
+        .items
+        .iter()
+        .filter_map(|n| n.attribute("name"))
+        .collect();
+    let new_looks = List::new(new_root, "tableStyles", "tableStyle").items;
+    let missing = new_looks.iter().filter(|n| {
+        let name = n.attribute("name");
+        name.is_some_and(|name| !known.contains(name))
+    });
+    looks.new = missing.map(|n| raw(*n).to_owned()).collect();
+    if wb.styles.len() <= source.formats && dxfs.new.is_empty() && looks.new.is_empty() {
         return Some(None);
     }
 
@@ -386,6 +399,7 @@ pub(super) fn extend(
         ("borders", &borders),
         ("cellXfs", &formats),
         ("dxfs", &dxfs),
+        ("tableStyles", &looks),
     ] {
         list.finish(name, root, &mut edits);
     }

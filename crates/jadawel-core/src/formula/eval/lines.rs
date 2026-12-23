@@ -166,8 +166,8 @@ fn own_cell(expr: &Expr, row: u32, col: u32) -> Option<Expr> {
 
 fn definition(wb: &Workbook, sheet: usize, name: &str) -> Option<(usize, Expr)> {
     let (scope, def) = wb.resolve_name(sheet, name)?;
-    let def = wb
-        .parse_formula(def, EvalLimits::default().max_depth)
-        .ok()?;
+    let depth = EvalLimits::default().max_depth;
+    let mut def = wb.parse_formula(def, depth).ok()?;
+    tables::resolve(wb, (scope, u32::MAX, u32::MAX), &mut def);
     Some((scope, def))
 }
