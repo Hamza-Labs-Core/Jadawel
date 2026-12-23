@@ -142,6 +142,71 @@ fn numbers_and_dates_keep_their_format() {
     assert_eq!(number.value, CellValue::Number(7.0));
 }
 
+/// The search is in what is shown. What is typed can be far from that.
+#[test]
+fn a_replaced_number_shows_what_was_asked_for() {
+    for (code, value, query, with, wanted) in [
+        ("0%", "0.05", "5", "15", "15%"),
+        ("0%", "0.15", "15", "5", "5%"),
+        // Shown as 5%, but there is more in it.
+        ("0%", "0.0512", "5", "15", "5%"),
+        // 2025-08-12, Hijri 1447-02-18.
+        ("[$-1170000]yyyy-mm-dd", "45881", "02", "03", "1447-02-18"),
+        ("h:mm", "0.6666666666666666", "6", "7", "16:00"),
+        ("#,##0.00", "1234.5", "5", "6", "1,234.60"),
+        ("yyyy-mm-dd", "45881", "2025", "2026", "2026-08-12"),
+        ("0.0", "2.26", "2", "3", "2.3"),
+    ] {
+        let mut s = session(&[&[value]]);
+        let patch = StylePatch {
+            num_fmt_id: Some(0),
+            num_fmt_code: Some(Some(code.into())),
+            ..StylePatch::default()
+        };
+        s.set_range_style(0, 0, 0, 0, 0, &patch).unwrap();
+        let before = shown(&s, 0, 0);
+        assert!(before.contains(query), "{before}");
+        let found = swap(&mut s, query, with, VALUES, SHEET);
+        assert_eq!(shown(&s, 0, 0), wanted, "{code}: {before}");
+        let changes = usize::from(before != wanted);
+        assert_eq!(found, report(changes, 1 - changes), "{code}: {before}");
+    }
+}
+
+#[test]
+fn an_undo_step_of_a_large_workbook_has_all_that_was_replaced() {
+    let mut s = session(&[&["1"]]);
+    let text = format!("old {}", "x".repeat(30_000));
+    for row in 1..700 {
+        s.set_cell_input(0, row, 0, &text).unwrap();
+    }
+    s.set_cell_input(0, 700, 0, "old").unwrap();
+    s.set_cell_input(0, 701, 0, "a word").unwrap();
+    s.set_cell_input(0, 0, 0, "=LEN(A702)&A701").unwrap();
+    assert!(!s.can_undo(), "too large to be kept as a whole");
+    let revision = s.revision();
+    assert_eq!(swap(&mut s, "word", "text", VALUES, SHEET), report(1, 0));
+    assert_eq!(typed(&s, 0, 701, 0), "a text");
+    assert_eq!(swap(&mut s, "a text", "none", VALUES, SHEET), report(1, 0));
+    assert_eq!(shown(&s, 0, 0), "4old");
+    assert!(s.undo());
+    assert_eq!(shown(&s, 0, 0), "6old");
+    assert!(s.undo());
+    assert_eq!(
+        (typed(&s, 0, 701, 0), s.revision()),
+        ("a word".into(), revision)
+    );
+    assert!(s.redo() && s.undo() && !s.undo());
+
+    // Too much to be undone is not done.
+    assert!(s.replace("old", "new", VALUES, SHEET).is_err());
+    assert_eq!(
+        (typed(&s, 0, 700, 0), s.revision()),
+        ("old".into(), revision)
+    );
+    assert!(s.can_redo());
+}
+
 #[test]
 fn whole_cells_and_empty_ones() {
     let mut s = session(&[&["0", "10", "a"], &["a b", "A", ""]]);
@@ -232,6 +297,11 @@ fn a_text_that_would_be_too_long_changes_nothing() {
     let mut s = session(&[&["ab", "aaaa"]]);
     let long = "x".repeat(MAX_CELL_TEXT_CHARS / 2);
     assert!(s.replace("a", &long, VALUES, SHEET).is_err());
+    // This would be a gigabyte.
+    let full = "a".repeat(MAX_CELL_TEXT_CHARS);
+    s.set_cell_input(0, 1, 0, &full).unwrap();
+    assert!(s.replace("a", &full, VALUES, SHEET).is_err());
+    assert!(s.undo());
     assert_eq!(typed(&s, 0, 0, 0), "ab");
     assert!(s.undo(), "the step before is that of the typing");
 }
@@ -261,4 +331,22 @@ fn a_cell_for_text_keeps_the_digits_that_it_gets() {
     s.replace("7", "8", Default::default(), ReplaceIn::Sheet(0))
         .unwrap();
     assert_eq!(value(&s), CellValue::text("008"));
+}
+
+/// A file has `_xlfn.` before newer functions, which nobody sees or looks for.
+#[test]
+fn formulas_are_searched_as_they_are_shown() {
+    let mut s = session(&[&["1", "one", "=XLOOKUP(1,A1:A2,B1:B2)"], &["2", "two", ""]]);
+    let bytes = write_xlsx(s.workbook()).unwrap();
+    let book = parse_bytes(&bytes, Some("a.xlsx"), &SecurityLimits::default()).unwrap();
+    s = EditSession::from_workbook(book);
+    assert_eq!(typed(&s, 0, 0, 2), "=XLOOKUP(1,A1:A2,B1:B2)");
+    assert_eq!(swap(&mut s, "_xlfn", "", FORMULAS, SHEET), report(0, 0));
+    let found = swap(&mut s, "=xlookup(1", "=XLOOKUP(2", FORMULAS, SHEET);
+    assert_eq!(found, report(1, 0));
+    assert_eq!(shown(&s, 0, 2), "two");
+    let bytes = write_xlsx(s.workbook()).unwrap();
+    let book = parse_bytes(&bytes, Some("a.xlsx"), &SecurityLimits::default()).unwrap();
+    let formula = book.sheets[0].get_cell(0, 2).unwrap().formula.clone();
+    assert_eq!(formula.as_deref(), Some("_xlfn.XLOOKUP(2,A1:A2,B1:B2)"));
 }

@@ -479,3 +479,112 @@ fn pasted_cells_fit_their_column_and_row() {
     assert!(s.undo());
     assert_eq!(sheet(&s).row_height_px(3), usual);
 }
+
+fn bold() -> StylePatch {
+    StylePatch {
+        bold: Some(true),
+        ..StylePatch::default()
+    }
+}
+
+/// A selection cannot start in a hidden row, so all of the sheet comes without it.
+#[test]
+fn all_of_a_sheet_with_hidden_edges_is_formatted_as_a_whole() {
+    let mut s = session();
+    s.set_cell_input(0, 1, 1, "a").unwrap();
+    s.hide_rows(0, 0..=1).unwrap();
+    s.hide_rows(0, LAST_ROW - 5_000..=LAST_ROW).unwrap();
+    s.show_rows(0, 1..=1).unwrap();
+    s.hide_cols(0, 0..=0).unwrap();
+    s.set_range_style(0, 1, 1, LAST_ROW - 5_001, LAST_COL, &bold())
+        .unwrap();
+    assert!(sheet(&s).rows.len() < 5, "{} rows", sheet(&s).rows.len());
+    let at = |s: &EditSession, row, col| {
+        let style = sheet(s).empty_style(row, col).unwrap_or(0);
+        s.workbook().style(style).font.bold
+    };
+    assert!(at(&s, 0, 0) && at(&s, 900_000, 7_000));
+    s.set_cell_input(0, 1, 1, "b").unwrap();
+    assert!(s.can_undo());
+    save(s.workbook());
+
+    // One whole column, and one whole row.
+    let mut s = session();
+    s.hide_rows(0, 0..=0).unwrap();
+    s.set_range_style(0, 1, 2, LAST_ROW, 2, &bold()).unwrap();
+    assert!(at(&s, 500, 2) && !at(&s, 500, 3));
+    s.hide_cols(0, 0..=0).unwrap();
+    s.set_range_style(0, 5, 1, 5, LAST_COL, &bold()).unwrap();
+    assert!(at(&s, 5, 9_000) && !at(&s, 6, 9_000));
+    assert_eq!(sheet(&s).cells.len(), 1, "only where the two cross");
+    // The height of all the rows.
+    s.set_row_heights(0, 1..=LAST_ROW, 30.0).unwrap();
+    assert_eq!(sheet(&s).row_height_px(700_000), 30.0);
+
+    // A selection that ends sooner is no whole column, and too long for rows of its own.
+    let mut s = session();
+    s.hide_rows(0, 0..=0).unwrap();
+    let most = s.set_range_style(0, 1, 0, LAST_ROW - 1, LAST_COL, &bold());
+    assert!(most.is_err());
+    assert!(sheet(&s).rows.len() < 5);
+}
+
+/// Pixels of a width in a file, as ECMA-376 part 1, 18.3.1.13 has it.
+fn excel_pixels(width: f64) -> f64 {
+    let digit = 7.0_f64;
+    ((256.0 * width + (128.0 / digit).trunc()) / 256.0 * digit).trunc()
+}
+
+fn widths_in_file(bytes: &[u8]) -> Vec<f64> {
+    let xml = part(bytes, "xl/worksheets/sheet1.xml");
+    let columns = xml.split("<col ").skip(1);
+    columns
+        .map(|col| col.split("width=\"").nth(1).unwrap())
+        .map(|rest| rest.split('"').next().unwrap().parse().unwrap())
+        .collect()
+}
+
+#[test]
+fn columns_are_as_wide_in_excel_and_numbers_fit_there() {
+    let mut s = session();
+    let sizes = [3.0_f32, 11.0, 12.0, 64.0, 145.0, 333.0, MAX_COL_WIDTH_PX];
+    for (col, px) in (0..).zip(sizes) {
+        s.set_col_widths(0, col..=col, px).unwrap();
+    }
+    let bytes = save(s.workbook());
+    let found: Vec<f64> = widths_in_file(&bytes);
+    let pixels: Vec<f32> = found.iter().map(|&w| excel_pixels(w) as f32).collect();
+    assert_eq!(pixels, sizes);
+    let xml = part(&bytes, "xl/worksheets/sheet1.xml");
+    assert!(xml.contains("defaultColWidth=\"9.140625\""), "{xml}");
+    let book = open(&bytes);
+    for (col, px) in (0..).zip(sizes) {
+        assert_eq!(book.sheets[0].col_width_px(col), px);
+    }
+
+    // Excel shows #### when a number is wider than its column without the padding.
+    let mut s = session();
+    for (col, digits) in (0..).zip([1_usize, 5, 11]) {
+        s.set_cell_input(0, 0, col, &"8".repeat(digits)).unwrap();
+        s.fit_cols(0, col..=col).unwrap();
+        let width = widths_in_file(&save(s.workbook()))[col as usize];
+        let room = excel_pixels(width) - 5.0;
+        assert!(room >= 7.0 * digits as f64, "{digits} digits in {room} px");
+    }
+}
+
+#[test]
+fn undo_steps_share_the_columns_that_they_have_in_common() {
+    let mut s = session();
+    s.set_col_widths(0, 0..=LAST_COL, 90.0).unwrap();
+    // Each step held half a megabyte of widths, of 16 in all.
+    for i in 0..100 {
+        s.set_cell_input(0, i, 0, "1").unwrap();
+    }
+    for _ in 0..100 {
+        assert!(s.undo());
+    }
+    assert_eq!(sheet(&s).col_width_px(5), 90.0);
+    assert!(s.undo());
+    assert_eq!(sheet(&s).col_width_px(5), 64.0);
+}

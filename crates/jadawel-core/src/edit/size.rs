@@ -29,6 +29,43 @@ pub(super) fn is_all_cols(cols: &RangeInclusive<u32>) -> bool {
     *cols.start() == 0 && *cols.end() >= MAX_EXCEL_COLS - 1
 }
 
+/// Whether nothing is visible from `at` up to `end`, which is not part of it.
+fn all_hidden(sheet: &Sheet, mut at: u32, end: u32) -> bool {
+    while at < end {
+        let mut runs = sheet.hidden_row_ranges.iter();
+        if let Some(&(_, last)) = runs.find(|&&(first, last)| (first..=last).contains(&at)) {
+            at = last.saturating_add(1);
+        } else if sheet.is_row_hidden(at) {
+            at += 1;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// A selection starts and ends at visible cells. When only hidden rows are left out of a
+/// whole column, or hidden columns out of a whole row, it is still a whole one.
+pub(super) fn over_hidden_edges(sheet: &Sheet, mut range: MergedRange) -> MergedRange {
+    let rows = all_hidden(sheet, 0, range.start_row)
+        && all_hidden(sheet, range.end_row + 1, MAX_EXCEL_ROWS);
+    let hidden = |mut cols: std::ops::Range<u32>| cols.all(|col| sheet.is_col_hidden(col));
+    let cols = hidden(0..range.start_col) && hidden(range.end_col + 1..MAX_EXCEL_COLS);
+    if rows {
+        (range.start_row, range.end_row) = (0, MAX_EXCEL_ROWS - 1);
+    }
+    if cols {
+        (range.start_col, range.end_col) = (0, MAX_EXCEL_COLS - 1);
+    }
+    range
+}
+
+fn whole_rows(sheet: &Sheet, rows: RangeInclusive<u32>) -> RangeInclusive<u32> {
+    let range = MergedRange::clamped(*rows.start(), 0, *rows.end(), 0);
+    let range = over_hidden_edges(sheet, range);
+    range.start_row..=range.end_row
+}
+
 fn too_many_rows() -> JadawelError {
     JadawelError::SecurityLimit("styled range has too many rows".to_string())
 }
@@ -286,6 +323,7 @@ impl EditSession {
         }
         let height = height_px.clamp(MIN_CELL_SIZE_PX, MAX_ROW_HEIGHT_PX);
         let sheet = &self.wb.sheets[sheet_idx];
+        let rows = whole_rows(sheet, rows);
         let every = is_all_rows(&rows);
         if !every && rows.end() - rows.start() >= MAX_RANGE_EDIT_CELLS as u32 {
             return Err(too_many_rows());
@@ -465,6 +503,7 @@ impl EditSession {
     /// Give rows the height of their content again, which then follows it.
     pub fn fit_rows(&mut self, sheet_idx: usize, rows: RangeInclusive<u32>) -> Result<()> {
         self.check_rows(sheet_idx, &rows)?;
+        let rows = whole_rows(&self.wb.sheets[sheet_idx], rows);
         let heights = self.fitted_heights(sheet_idx, &rows, true);
         self.push_undo_checkpoint();
         if is_all_rows(&rows) {

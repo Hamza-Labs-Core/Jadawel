@@ -18,9 +18,9 @@ use jadawel_core::model::{
 };
 use jadawel_core::write::{save_xlsx_atomic, write_bytes_atomic};
 use jadawel_core::{
-    write_delimited, AcceptedLosses, CellStyle, CellValue, Clip, CsvExportOptions, EditSession,
-    FillDirection, GridLayout, JadawelError, PasteMode, Result, SelectionRange, Sheet, StylePatch,
-    Viewport,
+    write_delimited, write_excel, AcceptedLosses, CellStyle, CellValue, Clip, CsvExportOptions,
+    EditSession, ExcelKind, FillDirection, GridLayout, JadawelError, PasteMode, Result,
+    SelectionRange, Sheet, StylePatch, Viewport,
 };
 use jadawel_render::{RenderTheme, Renderer};
 use slint::{
@@ -28,7 +28,8 @@ use slint::{
     SharedString, VecModel,
 };
 
-use crate::update::{UpdateBackend, UpdateHandle};
+use crate::reopen::View;
+use crate::update::{UpdateBackend, UpdateHandle, UpdateInjection};
 use crate::{
     ClipboardProvider, EditAction as Action, JadawelEditor as Window, SystemClipboard,
     MAX_FIND_MATCHES,
@@ -82,13 +83,6 @@ const ALIGN: [HorizontalAlign; 4] = [
     HorizontalAlign::Right,
 ];
 
-struct UpdateInjection {
-    config: UpdateConfig,
-    installed: bool,
-    backend: Arc<dyn UpdateBackend>,
-    on_exit: Arc<dyn Fn(&Window) + Send + Sync + 'static>,
-}
-
 /// Bind a session without the bytes it came from: Save asks for a new path.
 /// Use [`bind_opened`] to save in place.
 pub fn bind_editor(win: &Window, session: EditSession, source: Option<PathBuf>) -> Result<()> {
@@ -110,9 +104,9 @@ pub fn bind_editor_with_clipboard(
 /// A file with the exact bytes the parser saw, even if the file changes while
 /// a large workbook is opening. Saving compares the file on disk with them.
 pub struct OpenedFile {
-    path: PathBuf,
-    session: EditSession,
-    document: crate::store::Document,
+    pub(crate) path: PathBuf,
+    pub(crate) session: EditSession,
+    pub(crate) document: crate::store::Document,
 }
 
 impl OpenedFile {
@@ -185,7 +179,7 @@ pub fn bind_editor_with_update_backend(
     Ok(handle.expect("injected updater always returns a handle"))
 }
 
-fn bind_editor_inner(
+pub(crate) fn bind_editor_inner(
     win: &Window,
     session: EditSession,
     source: Option<PathBuf>,
@@ -220,14 +214,7 @@ fn bind_editor_inner(
         Some(inj) => {
             let dirs =
                 crate::update::protected_install_dirs(&inj.config.install_dir, inj.installed);
-            let handle = crate::update::attach_editor_with_backend(
-                win,
-                inj.config,
-                inj.installed,
-                inj.backend,
-                inj.on_exit,
-            );
-            (Some(handle), dirs)
+            (Some(crate::update::attach_editor_with(win, inj)), dirs)
         }
         None => crate::update::attach_editor(win),
     };
@@ -269,11 +256,9 @@ fn bind_editor_inner(
         .as_deref()
         .filter(|_| state.document.imported());
     let other = opened.is_some_and(|path| state.other_format(path).is_some());
-    let xlsx = opened
-        .and_then(Path::extension)
-        .is_some_and(|e| e.eq_ignore_ascii_case("xlsx"));
+    let excel = opened.and_then(ExcelKind::of).is_some();
     win.set_other_format(other);
-    win.set_can_replace(xlsx && !other);
+    win.set_can_replace(excel && !other);
     win.set_workbook_path(
         state
             .source
@@ -468,7 +453,6 @@ fn bind_editor_inner(
             e.paint(&w);
         }
     });
-    let weak = win.as_weak();
     let hover = editor.clone();
     win.on_chart_tip(move |x, y| {
         hover
@@ -480,9 +464,29 @@ fn bind_editor_inner(
             .map(|hint| SharedString::from(hint.text.as_str()))
             .unwrap_or_default()
     });
-    win.on_xlsx_omissions(move |arabic| {
+    let weak = win.as_weak();
+    let model = editor.clone();
+    win.on_view_state(move || {
+        weak.upgrade()
+            .map(|w| model.borrow().view_state(&w).into())
+            .unwrap_or_default()
+    });
+    let weak = win.as_weak();
+    let model = editor.clone();
+    win.on_restore_view(move |view| {
+        if let (Some(w), Some(view)) = (weak.upgrade(), View::parse(&view)) {
+            model.borrow_mut().restore_view(&w, &view);
+        }
+    });
+    let weak = win.as_weak();
+    win.on_file_omissions(move |name, arabic| {
         let e = editor.borrow();
-        crate::loss_text::for_copy(e.session.workbook(), arabic).into()
+        let kind = ExcelKind::of(Path::new(name.as_str())).unwrap_or_default();
+        crate::loss_text::for_copy(e.session.workbook(), kind, arabic).into()
+    });
+    win.on_excel_kind(|name| {
+        let kind = ExcelKind::of(Path::new(name.as_str())).unwrap_or_default();
+        kind.extension().to_uppercase().into()
     });
     win.on_change_extension(move |ext| {
         if let Some(w) = weak.upgrade() {
@@ -644,9 +648,7 @@ fn invalid(message: &str) -> JadawelError {
     JadawelError::MalformedContent(message.into())
 }
 
-/// Formats that Jadawel opens and cannot write. Ctrl+S offers a copy for them. Take a
-/// format out once it can be saved as itself, and let `overwrite` write that kind.
-const NOT_WRITTEN: [&str; 4] = ["xlsm", "xltx", "xltm", "ods"];
+const EXCEL_ONLY: &str = "Save requires .xlsx, .xlsm, .xltx or .xltm";
 
 /// When formulas could not stay formulas, in English and Arabic.
 const FORMULAS_AS_RESULTS: (&str, &str) = (
@@ -676,6 +678,14 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             .into();
         }
     }
+    if matches!(err, MalformedContent(reason) if reason.contains("could not be kept whole")) {
+        return if arabic {
+            "تعذّر حفظ كل ما في هذا المصنف، لذلك لم يُحفظ شيء، ولم يتغيّر أي ملف."
+        } else {
+            "Jadawel could not keep everything in this workbook, so nothing was saved and no file was changed."
+        }
+        .into();
+    }
     if matches!(err, SecurityLimit(reason) if reason.contains("too large to open again")) {
         return if arabic {
             "هذا المصنف كبير جدًا، ولن يستطيع جداول فتحه بعد حفظه. لذلك لم يُحفظ شيء، ولم يتغيّر أي ملف."
@@ -694,7 +704,9 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
         MalformedContent(reason) => match reason.as_str() {
             "Expected .xlsx, .csv or .tsv" => "اختر امتداد ‎.xlsx أو ‎.csv أو ‎.tsv للتصدير.",
             r if r == crate::store::failure(true) => crate::store::failure(true),
-            "Save requires .xlsx" => "يتطلب الحفظ امتداد ‎.xlsx.",
+            EXCEL_ONLY => {
+                "يتطلب الحفظ امتداد ‎.xlsx أو ‎.xlsm أو ‎.xltx أو ‎.xltm."
+            }
             "Confirm use of potentially stale formula results" => {
                 "أكّد استخدام نتائج الصيغ التي قد تكون قديمة."
             }
@@ -817,6 +829,7 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             "Table name cannot be 'C' or 'R'." | "Table name cannot match a cell reference." => {
                 "اختر للجدول اسمًا لا يشبه عنوان خلية."
             }
+            "This operation is too large to undo." => "هذه العملية أكبر من أن يمكن التراجع عنها.",
             "Nothing to undo" => "لا يوجد إجراء للتراجع عنه.",
             "Nothing to redo" => "لا يوجد إجراء لإعادته.",
             r if r.starts_with("Undo unavailable") => {
@@ -947,7 +960,10 @@ impl Editor {
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Jadawel".to_owned());
-        let filename = format!("{stem}-{suffix}.xlsx");
+        // A workbook with macros stays one, and a template too.
+        let kind = self.source.as_deref().and_then(ExcelKind::of);
+        let extension = kind.unwrap_or_default().extension();
+        let filename = format!("{stem}-{suffix}.{extension}");
         if let Some(src) = self.source.as_deref() {
             if !crate::update::is_path_in_protected_install_dirs(src, &self.protected_install_dirs)
             {
@@ -966,20 +982,17 @@ impl Editor {
             .into_owned()
     }
 
-    /// The extension of an opened workbook that must never become an `.xlsx` file inside.
+    /// The extension of an opened workbook that must never become an Excel file inside.
     fn other_format(&self, path: &Path) -> Option<String> {
         let ods = self.session.workbook().source_format == jadawel_core::SourceFormat::Ods;
         let format = path.extension()?.to_str()?.to_ascii_lowercase();
-        match format.as_str() {
-            other if NOT_WRITTEN.contains(&other) => Some(format),
-            _ if ods && self.document.imported() => Some("ods".into()),
-            _ => None,
-        }
+        (format == "ods" || ods && self.document.imported()).then(|| "ods".into())
     }
 
     /// The file is saved, so what it lost is no news to the user any more.
     fn accept_losses(&mut self) {
-        self.accepted = AcceptedLosses::of(self.session.workbook());
+        let kind = self.source.as_deref().and_then(ExcelKind::of);
+        self.accepted = AcceptedLosses::of(self.session.workbook(), kind.unwrap_or_default());
         self.accepted_stale = self.session.recalc_report().incomplete();
     }
 
@@ -998,7 +1011,8 @@ impl Editor {
             .source
             .as_deref()
             .filter(|_| w.get_can_replace())
-            .ok_or_else(|| invalid("Save requires .xlsx"))?;
+            .ok_or_else(|| invalid(EXCEL_ONLY))?;
+        let kind = ExcelKind::of(path).ok_or_else(|| invalid(EXCEL_ONLY))?;
         if crate::update::is_path_in_protected_install_dirs(path, &self.protected_install_dirs) {
             return Err(JadawelError::SecurityLimit(
                 "refusing to save inside installation directory".into(),
@@ -1007,8 +1021,8 @@ impl Editor {
         let rtl = w.get_ui_rtl();
         let book = self.session.workbook();
         let mut warning = String::new();
-        if !self.accepted.cover(book) {
-            warning = crate::save_text::replacing(&crate::loss_text::list(book, rtl), rtl);
+        if !self.accepted.cover(book, kind) {
+            warning = crate::loss_text::for_replacing(book, kind, rtl);
         }
         let stale = self.session.recalc_report().incomplete();
         if stale && !self.accepted_stale {
@@ -1017,7 +1031,7 @@ impl Editor {
             }
             warning.push_str(crate::save_text::stale(rtl));
         }
-        let bytes = jadawel_core::write_xlsx(book)?;
+        let bytes = write_excel(book, kind)?;
         let sheets = book.sheets.len();
         let reads_back = |data: &[u8]| {
             EditSession::open(data, Some("book.xlsx"), &Default::default())
@@ -1070,19 +1084,20 @@ impl Editor {
         }
         let source = self.source.as_deref();
         let book = self.session.workbook();
+        let kind = ExcelKind::of(path);
         match ext.as_str() {
-            "xlsx" if !export => {
-                let bytes = jadawel_core::write_xlsx(book)?;
+            _ if kind.is_some() && !export => {
+                let bytes = write_excel(book, kind.unwrap_or_default())?;
                 EditSession::open(&bytes, Some("book.xlsx"), &Default::default())?;
                 write_bytes_atomic(&bytes, path, source, false)?;
                 self.document.saved(path.to_owned(), bytes);
+                self.source = Some(path.to_owned());
                 // The dialog has named them.
                 self.accept_losses();
-                self.source = Some(path.to_owned());
                 w.set_can_replace(true);
                 w.set_other_format(false);
             }
-            "xlsx" => save_xlsx_atomic(book, path, source, false)?,
+            _ if kind.is_some() => save_xlsx_atomic(book, path, source, false)?,
             "csv" | "tsv" if export => {
                 let bytes = write_delimited(
                     book,
@@ -1099,7 +1114,7 @@ impl Editor {
                 return Err(invalid(if export {
                     "Expected .xlsx, .csv or .tsv"
                 } else {
-                    "Save requires .xlsx"
+                    EXCEL_ONLY
                 }))
             }
         }
@@ -1126,7 +1141,7 @@ impl Editor {
             // Suggest a fresh revision for Save as.
             let stem = path.file_stem().unwrap_or_default().to_string_lossy();
             w.set_save_path(
-                path.with_file_name(format!("{stem}-{}.xlsx", self.session.revision()))
+                path.with_file_name(format!("{stem}-{}.{ext}", self.session.revision()))
                     .to_string_lossy()
                     .as_ref()
                     .into(),
@@ -1166,6 +1181,46 @@ impl Editor {
             .or_else(|| sheet.empty_style(row, col))
             .unwrap_or(0);
         self.session.workbook().style(id)
+    }
+
+    /// The view of the window, for the window that opens in its place.
+    fn view_state(&self, w: &Window) -> String {
+        let s = self.selection();
+        View {
+            sheet: self.sheet,
+            zoom: self.viewport.zoom,
+            scroll: [self.viewport.scroll_x, self.viewport.scroll_y],
+            selection: [s.anchor_row, s.anchor_col, s.focus_row, s.focus_col],
+            rtl: w.get_ui_rtl(),
+            dark: w.get_dark_theme(),
+            rail: w.get_rail_open(),
+            inspector: w.get_inspector_open(),
+        }
+        .to_string()
+    }
+
+    /// The workbook may have changed since: a sheet that is not there any more
+    /// gives the first one, and a place outside the sheet the nearest one.
+    fn restore_view(&mut self, w: &Window, view: &View) {
+        view.restore_look(w);
+        let sheets = &self.session.workbook().sheets;
+        if sheets.get(view.sheet).is_some_and(Sheet::is_visible) {
+            self.sheet = view.sheet;
+            self.layout = GridLayout::for_editor(self.current());
+            let [scroll_x, scroll_y] = view.scroll.map(|at| at.max(0.));
+            let [anchor_row, anchor_col, focus_row, focus_col] = view.selection;
+            self.viewport.scroll_x = scroll_x;
+            self.viewport.scroll_y = scroll_y;
+            self.viewport.selection = Some(SelectionRange {
+                anchor_row: anchor_row.min(MAX_EXCEL_ROWS - 1),
+                anchor_col: anchor_col.min(MAX_EXCEL_COLS - 1),
+                focus_row: focus_row.min(MAX_EXCEL_ROWS - 1),
+                focus_col: focus_col.min(MAX_EXCEL_COLS - 1),
+            });
+            self.normalize_selection();
+        }
+        self.viewport.zoom = view.zoom.clamp(0.5, 2.);
+        self.sync(w);
     }
 
     fn commit(&mut self, w: &Window) -> Result<()> {
@@ -2501,7 +2556,7 @@ impl Editor {
             .and_then(|_| sheet.get_cell(r, c))
             .map(|cell| {
                 if let Some(formula) = &cell.formula {
-                    format!("={}", jadawel_core::formula::shown_formula(formula))
+                    format!("={}", book.shown_formula(formula))
                 } else if let CellValue::Number(n) = &cell.value {
                     if n.fract() == 0.
                         && book
@@ -2717,8 +2772,8 @@ mod arabic_text_tests {
     #[test]
     fn omissions_and_errors_keep_ascii_digits_and_parity() {
         let demo = crate::demo_workbook();
-        let en = crate::loss_text::for_copy(&demo, false);
-        let ar = crate::loss_text::for_copy(&demo, true);
+        let en = crate::loss_text::for_copy(&demo, ExcelKind::Xlsx, false);
+        let ar = crate::loss_text::for_copy(&demo, ExcelKind::Xlsx, true);
         assert!(
             en.contains("XLSX") && en.contains("Pictures") && en.contains("Links in cells"),
             "en={en}"

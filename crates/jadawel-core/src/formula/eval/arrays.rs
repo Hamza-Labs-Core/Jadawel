@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Formulas that give a block of values: `FILTER`, `SORT`, `UNIQUE`, `SEQUENCE`, `LET`,
 //! `XLOOKUP` and what is worked out with their results, one value at a time.
+use super::lookup::Attempt;
 use super::*;
 use crate::formula::ast::Grid;
+use icu_collator::options::{CollatorOptions, Strength};
+use icu_collator::Collator;
+use icu_locale_core::locale;
 
 /// Functions whose result can be more than one cell. The second half is not worked out
 /// here, but is saved so that Excel spills it.
@@ -58,25 +62,131 @@ const OLDER: &[&str] = &[
     "TREND",
 ];
 
+/// Functions that take one value and are called for each one of a block. Those with ranges
+/// among their other arguments are in here too.
+const EACH: &[&str] = &[
+    "ABS",
+    "AVERAGEIF",
+    "CEILING",
+    "CHOOSE",
+    "CONCATENATE",
+    "COUNTIF",
+    "DATE",
+    "DAY",
+    "DAYS",
+    "EXACT",
+    "EXP",
+    "FIND",
+    "FLOOR",
+    "IF",
+    "IFERROR",
+    "IFNA",
+    "IFS",
+    "INT",
+    "ISBLANK",
+    "ISERROR",
+    "ISNA",
+    "ISNUMBER",
+    "ISTEXT",
+    "LEFT",
+    "LEN",
+    "LN",
+    "LOG",
+    "LOG10",
+    "LOWER",
+    "MATCH",
+    "MID",
+    "MOD",
+    "MONTH",
+    "NOT",
+    "POWER",
+    "REPT",
+    "RIGHT",
+    "ROUND",
+    "ROUNDDOWN",
+    "ROUNDUP",
+    "SEARCH",
+    "SIGN",
+    "SQRT",
+    "SUBSTITUTE",
+    "SUMIF",
+    "SWITCH",
+    "TEXT",
+    "TRIM",
+    "TRUNC",
+    "UPPER",
+    "VALUE",
+    "VLOOKUP",
+    "YEAR",
+];
+
+/// Those among them for which `SUMPRODUCT` needs no Ctrl+Shift+Enter in older versions.
+/// `IF` and what is like it do.
+const NOT_IN_PRODUCTS: &[&str] = &[
+    "AVERAGEIF",
+    "CHOOSE",
+    "IF",
+    "IFERROR",
+    "IFNA",
+    "IFS",
+    "REPT",
+    "SWITCH",
+    "VLOOKUP",
+];
+
+/// Functions that can have an argument with nothing in it, as in `INDEX(A1:C9,,2)`, and what
+/// that means is known.
+const WITH_GAPS: &[&str] = &[
+    "CHOOSE",
+    "FILTER",
+    "IF",
+    "IFERROR",
+    "IFNA",
+    "INDEX",
+    "MATCH",
+    "RANDARRAY",
+    "ROUND",
+    "ROUNDDOWN",
+    "ROUNDUP",
+    "SEQUENCE",
+    "SORT",
+    "SORTBY",
+    "SUBSTITUTE",
+    "SUM",
+    "UNIQUE",
+    "VLOOKUP",
+    "XLOOKUP",
+    "XMATCH",
+];
+
+/// The name of a formula, or a part of one, that works with blocks throughout, as one with
+/// Ctrl+Shift+Enter does. Nobody can type it.
+pub(super) const BLOCK: &str = "{}";
+
 /// Whether a formula has something that only came with formulas that fill the cells they
 /// need.
-pub(crate) fn is_newer(formula: &str) -> bool {
+pub(crate) fn is_newer(wb: &Workbook, formula: &str) -> bool {
     fn newer(expr: &Expr) -> bool {
         match expr {
             Expr::Spilled(_) => true,
             Expr::Unary { expr, .. } => newer(expr),
             Expr::Binary { left, right, .. } => newer(left) || newer(right),
             Expr::Call { name, args } => {
-                (SPILLING.contains(&&**name) && !OLDER.contains(&&**name)) || args.iter().any(newer)
+                (is_spilling(name) && !OLDER.contains(&&**name)) || args.iter().any(newer)
             }
             _ => false,
         }
     }
-    parse_formula(formula, EvalLimits::default().max_depth).is_ok_and(|expr| newer(&expr))
+    wb.parse_formula(formula, EvalLimits::default().max_depth)
+        .is_ok_and(|expr| newer(&expr))
+}
+
+pub(super) fn is_spilling(name: &str) -> bool {
+    SPILLING.contains(&name)
 }
 
 /// Whether a function takes this argument as a whole, not one cell of it at a time.
-fn takes_whole(name: &str, index: usize) -> bool {
+pub(super) fn takes_whole(name: &str, index: usize) -> bool {
     match name {
         "SUM" | "AVERAGE" | "MIN" | "MAX" | "MEDIAN" | "COUNT" | "COUNTA" | "COUNTBLANK"
         | "PRODUCT" | "SUMPRODUCT" | "AND" | "OR" | "XOR" | "CONCAT" | "TEXTJOIN" | "ROWS"
@@ -89,7 +199,26 @@ fn takes_whole(name: &str, index: usize) -> bool {
     }
 }
 
-fn is_reference(expr: &Expr) -> bool {
+/// Whether a function reads cells where they are, and no block that was worked out.
+fn needs_cells(name: &str) -> bool {
+    matches!(
+        name,
+        "COUNTBLANK" | "SUBTOTAL" | "COUNTIF" | "SUMIF" | "AVERAGEIF"
+    )
+}
+
+/// Whether `SUMPRODUCT` in a formula without Ctrl+Shift+Enter calls a function for each
+/// value of a block.
+pub(super) fn is_each_in_product(name: &str) -> bool {
+    EACH.contains(&name) && !NOT_IN_PRODUCTS.contains(&name)
+}
+
+/// Whether an argument that is left out is known to mean what it means here.
+pub(super) fn known_gaps(name: &str, args: &[Expr]) -> bool {
+    name == BLOCK || WITH_GAPS.contains(&name) || !args.contains(&Expr::Missing)
+}
+
+pub(super) fn is_reference(expr: &Expr) -> bool {
     matches!(
         expr,
         Expr::CellRef { .. } | Expr::RangeRef { .. } | Expr::Spilled(_)
@@ -101,9 +230,12 @@ fn names_cells(wb: &Workbook, at: CellCoord, expr: &Expr) -> bool {
     let Expr::Name(name) = expr else {
         return false;
     };
-    wb.resolve_name(at.0, name)
-        .and_then(|(_, def)| parse_formula(def, EvalLimits::default().max_depth).ok())
-        .is_some_and(|def| is_reference(&def))
+    lines::definition(wb, at.0, name).is_some_and(|(_, def)| is_reference(&def))
+}
+
+/// A row or column of `INDEX` that means all of them.
+pub(super) fn is_all(arg: &Expr) -> bool {
+    matches!(arg, Expr::Missing) || *arg == Expr::Number(0.)
 }
 
 /// Whether an argument has to be worked out as a block even where one value is expected.
@@ -113,8 +245,11 @@ pub(super) fn has_blocks(expr: &Expr) -> bool {
         Expr::Unary { expr, .. } => has_blocks(expr),
         Expr::Binary { left, right, .. } => has_blocks(left) || has_blocks(right),
         Expr::Call { name, args } => {
-            matches!(name.as_str(), "LET" | "XLOOKUP" | "XMATCH")
-                || SPILLING.contains(&name.as_str())
+            matches!(
+                name.as_str(),
+                BLOCK | "LET" | "XLOOKUP" | "XMATCH" | "SUMPRODUCT"
+            ) || is_spilling(name)
+                || (name == "INDEX" && args.iter().skip(1).any(is_all))
                 || args.iter().any(has_blocks)
         }
         _ => false,
@@ -124,19 +259,22 @@ pub(super) fn has_blocks(expr: &Expr) -> bool {
 /// Whether a formula that somebody types fills more than its own cell, or has to work
 /// with blocks on its way. Whole columns alone stay one value, that of the same row.
 pub(crate) fn gives_block(wb: &Workbook, at: CellCoord, formula: &str) -> bool {
-    let Ok(mut expr) = parse_formula(formula, EvalLimits::default().max_depth) else {
+    let Ok(mut expr) = wb.parse_formula(formula, EvalLimits::default().max_depth) else {
         return false;
     };
     tables::resolve(wb, at, &mut expr);
-    block(wb, at, &expr, &mut Vec::new(), 0)
+    block(wb, at, &expr, &mut Vec::new(), 0, false)
+        || !lines::is_known(wb, at, &mut expr.clone(), lines::Asked::Result)
 }
 
+/// `inside` a function whole columns are blocks as well.
 fn block(
     wb: &Workbook,
     at: CellCoord,
     expr: &Expr,
     names: &mut Vec<(String, bool)>,
     depth: usize,
+    inside: bool,
 ) -> bool {
     match expr {
         Expr::Array(grid) => grid.cells.len() > 1,
@@ -148,27 +286,24 @@ fn block(
             end_col,
             ..
         } => {
-            (start_row, start_col) != (end_row, end_col)
-                && (*start_row, *end_row) != (0, MAX_EXCEL_ROWS - 1)
-                && (*start_col, *end_col) != (0, MAX_EXCEL_COLS - 1)
+            let whole = (*start_row, *end_row) == (0, MAX_EXCEL_ROWS - 1)
+                || (*start_col, *end_col) == (0, MAX_EXCEL_COLS - 1);
+            (start_row, start_col) != (end_row, end_col) && (inside || !whole)
         }
         Expr::Name(name) => {
             if let Some((_, block)) = names.iter().rev().find(|(n, _)| same_name(n, name)) {
                 return *block;
             }
-            let Some((scope, def)) = wb.resolve_name(at.0, name).filter(|_| depth < 8) else {
-                return false;
-            };
-            let Ok(mut def) = parse_formula(def, EvalLimits::default().max_depth) else {
-                return false;
-            };
-            let at = (scope, at.1, at.2);
-            tables::resolve(wb, at, &mut def);
-            block(wb, at, &def, &mut Vec::new(), depth + 1)
+            lines::definition(wb, at.0, name)
+                .filter(|_| depth < 8)
+                .is_some_and(|(scope, def)| {
+                    let at = (scope, at.1, at.2);
+                    block(wb, at, &def, &mut Vec::new(), depth + 1, inside)
+                })
         }
-        Expr::Unary { expr, .. } => block(wb, at, expr, names, depth),
+        Expr::Unary { expr, .. } => block(wb, at, expr, names, depth, inside),
         Expr::Binary { left, right, .. } => {
-            block(wb, at, left, names, depth) || block(wb, at, right, names, depth)
+            block(wb, at, left, names, depth, inside) || block(wb, at, right, names, depth, inside)
         }
         Expr::Call { name, args } => match name.as_str() {
             "LET" => {
@@ -178,7 +313,7 @@ fn block(
                     if i % 2 == 0 && i + 1 < args.len() {
                         continue;
                     }
-                    let is_block = block(wb, at, arg, names, depth);
+                    let is_block = block(wb, at, arg, names, depth, true);
                     match args.get(i.wrapping_sub(1)) {
                         Some(Expr::Name(name)) if i % 2 == 1 => {
                             names.push((name.clone(), is_block));
@@ -198,28 +333,64 @@ fn block(
                 args.iter().any(has_spilling_call)
                     || args
                         .first()
-                        .is_some_and(|arg| block(wb, at, arg, names, depth))
+                        .is_some_and(|arg| block(wb, at, arg, names, depth, true))
                     || args.get(2).is_some_and(wide)
             }
             "XMATCH" => {
                 args.iter().any(has_spilling_call)
                     || args
                         .first()
-                        .is_some_and(|arg| block(wb, at, arg, names, depth))
+                        .is_some_and(|arg| block(wb, at, arg, names, depth, true))
             }
             // These two work with blocks in every version of Excel.
             "SUMPRODUCT" | "SINGLE" => args.iter().any(has_spilling_call),
-            "INDEX" if args.iter().skip(1).any(|arg| *arg == Expr::Number(0.)) => true,
-            _ if SPILLING.contains(&name.as_str()) => true,
+            "INDEX" if args.iter().skip(1).any(is_all) => true,
+            name if is_spilling(name) => true,
             _ => args.iter().enumerate().any(|(i, arg)| {
                 // `SUM(A1:A3)` is one value and no work for this, `SUM(A1:A3*2)` is.
                 let plain = is_reference(arg) || matches!(arg, Expr::Name(_) | Expr::Array(_));
                 !(plain && takes_whole(name, i) && !matches!(arg, Expr::Spilled(_)))
-                    && block(wb, at, arg, names, depth)
+                    && !is_one_number(name, arg)
+                    && block(wb, at, arg, names, depth, true)
             }),
         },
         _ => false,
     }
+}
+
+/// Whether a function is asked for the number of only one row or column, as in
+/// `COLUMN(B:B)`.
+fn is_one_number(name: &str, arg: &Expr) -> bool {
+    match arg {
+        Expr::RangeRef {
+            start_row, end_row, ..
+        } if name == "ROW" => start_row == end_row,
+        Expr::RangeRef {
+            start_col, end_col, ..
+        } if name == "COLUMN" => start_col == end_col,
+        _ => false,
+    }
+}
+
+/// Whether a value that was worked out came from a block, where text and TRUE do not count.
+fn from_block(expr: &Expr) -> bool {
+    match expr {
+        Expr::Array(_) | Expr::Spilled(_) => true,
+        Expr::Unary { expr, .. } => from_block(expr),
+        Expr::Binary { left, right, .. } => from_block(left) || from_block(right),
+        Expr::Call { name, args } if !is_total(name) => {
+            has_blocks(expr)
+                && (matches!(name.as_str(), "LET" | "XLOOKUP" | "XMATCH" | "INDEX")
+                    || is_spilling(name)
+                    || args.iter().any(from_block))
+        }
+        _ => false,
+    }
+}
+
+/// Functions that make one value out of all that they are given.
+fn is_total(name: &str) -> bool {
+    takes_whole(name, 0) && !matches!(name, "INDEX" | "COUNTIF" | "SUMIF" | "AVERAGEIF" | "SINGLE")
 }
 
 fn has_spilling_call(expr: &Expr) -> bool {
@@ -227,14 +398,12 @@ fn has_spilling_call(expr: &Expr) -> bool {
         Expr::Spilled(_) => true,
         Expr::Unary { expr, .. } => has_spilling_call(expr),
         Expr::Binary { left, right, .. } => has_spilling_call(left) || has_spilling_call(right),
-        Expr::Call { name, args } => {
-            SPILLING.contains(&name.as_str()) || args.iter().any(has_spilling_call)
-        }
+        Expr::Call { name, args } => is_spilling(name) || args.iter().any(has_spilling_call),
         _ => false,
     }
 }
 
-fn same_name(a: &str, b: &str) -> bool {
+pub(super) fn same_name(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b) || (!a.is_ascii() && a.to_lowercase() == b.to_lowercase())
 }
 
@@ -251,8 +420,33 @@ pub(super) fn literal(value: &CellValue) -> Expr {
     }
 }
 
+/// Cells as a part of a formula.
+fn reference(wb: &Workbook, (sheet, r1, c1, r2, c2): RangeKey) -> Expr {
+    let sheet = wb.sheets.get(sheet).map(|sheet| sheet.name.clone());
+    if (r1, c1) == (r2, c2) {
+        return Expr::CellRef {
+            sheet,
+            row: r1,
+            col: c1,
+        };
+    }
+    Expr::RangeRef {
+        sheet,
+        start_row: r1,
+        start_col: c1,
+        end_row: r2,
+        end_col: c2,
+    }
+}
+
+/// The number that `ROW(A:A)` has in all the rows after the data, a different one in each.
+/// Only what does not depend on it is known.
+pub(super) fn unknown(value: &CellValue) -> bool {
+    matches!(value, CellValue::Number(n) if n.is_nan())
+}
+
 /// Put `value` where a formula uses `name`, and count the parts that were looked at.
-fn substitute(expr: &mut Expr, name: &str, value: &Expr, work: &mut u64) {
+pub(super) fn substitute(expr: &mut Expr, name: &str, value: &Expr, work: &mut u64) {
     *work += 1;
     match expr {
         Expr::Name(n) if same_name(n, name) => *expr = value.clone(),
@@ -299,7 +493,7 @@ impl SortKey {
             CellValue::Number(n) => Self::Number(*n),
             CellValue::Bool(b) => Self::Bool(*b),
             CellValue::Error(_) => Self::Error,
-            text => Self::Text(text.to_plain_string().to_lowercase()),
+            text => Self::Text(text.to_plain_string()),
         }
     }
 
@@ -313,12 +507,17 @@ impl SortKey {
         }
     }
 
-    fn order(&self, other: &Self, down: bool) -> std::cmp::Ordering {
+    fn order(
+        &self,
+        other: &Self,
+        down: bool,
+        texts: impl Fn(&str, &str) -> std::cmp::Ordering,
+    ) -> std::cmp::Ordering {
         use std::cmp::Ordering::Equal;
         let order = match (self, other) {
             (Self::Number(a), Self::Number(b)) if a == b => Equal,
             (Self::Number(a), Self::Number(b)) => a.total_cmp(b),
-            (Self::Text(a), Self::Text(b)) => a.cmp(b),
+            (Self::Text(a), Self::Text(b)) => texts(a, b),
             (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
             _ => self.rank().cmp(&other.rank()),
         };
@@ -332,10 +531,18 @@ impl SortKey {
 
 /// The rows of a block in the order of their keys, the first key first.
 fn sorted(rows: usize, keys: &[(Vec<SortKey>, bool)]) -> Vec<usize> {
+    // As the sort button does, but upper and lower case are the same.
+    let mut options = CollatorOptions::default();
+    options.strength = Some(Strength::Secondary);
+    let collator = Collator::try_new(locale!("ar").into(), options).ok();
+    let texts = |a: &str, b: &str| match &collator {
+        Some(collator) => collator.compare(a, b),
+        None => a.to_lowercase().cmp(&b.to_lowercase()),
+    };
     let mut order: Vec<usize> = (0..rows).collect();
     order.sort_by(|&a, &b| {
         keys.iter()
-            .map(|(key, down)| key[a].order(&key[b], *down))
+            .map(|(key, down)| key[a].order(&key[b], *down, texts))
             .find(|order| order.is_ne())
             .unwrap_or(std::cmp::Ordering::Equal)
     });
@@ -362,21 +569,19 @@ fn row_key(row: &[CellValue]) -> String {
 }
 
 /// A block, or the cells that hold it. Large ranges are only read where they are needed.
-enum Source {
+pub(super) enum Source {
     Cells(RangeKey),
     Block(Grid),
 }
 
 impl Source {
-    fn size(&self) -> (usize, usize) {
+    pub(super) fn size(&self) -> (usize, usize) {
         match self {
             Self::Cells((_, r1, c1, r2, c2)) => ((r2 - r1) as usize + 1, (c2 - c1) as usize + 1),
-            Self::Block(grid) => (grid.rows, grid.cols),
+            Self::Block(grid) => grid.size(),
         }
     }
 }
-
-type Attempt<T> = std::result::Result<T, CellError>;
 
 impl EvalCtx<'_, '_> {
     /// Everything that a formula gives, where [`Self::eval_expr`] gives one value.
@@ -394,36 +599,31 @@ impl EvalCtx<'_, '_> {
         grid
     }
 
-    fn grid_inner(&mut self, wb: &Workbook, at: CellCoord, expr: &Expr) -> Grid {
+    pub(super) fn grid_inner(&mut self, wb: &Workbook, at: CellCoord, expr: &Expr) -> Grid {
         match expr {
             Expr::Array(grid) => (**grid).clone(),
+            Expr::CellRef { .. } => Grid {
+                place: self.resolve_range_bounds(wb, at.0, expr),
+                ..Grid::one(self.eval_expr(wb, at.0, at.1, at.2, expr))
+            },
             Expr::RangeRef { .. } | Expr::Spilled(_) => {
                 match self.resolve_range_bounds(wb, at.0, expr) {
                     Some(range) => self.cells(wb, range),
                     None => Grid::error(CellError::Ref),
                 }
             }
-            Expr::Name(name) => {
-                let named = wb.resolve_name(at.0, name).and_then(|(scope, def)| {
-                    let mut def = parse_formula(def, self.limits.max_depth).ok()?;
-                    let at = (scope, at.1, at.2);
-                    tables::resolve(wb, at, &mut def);
-                    Some((at, def))
-                });
-                match named {
-                    Some((at, def)) => self.grid(wb, at, &def),
-                    None => Grid::one(self.eval_expr(wb, at.0, at.1, at.2, expr)),
-                }
-            }
+            Expr::Name(name) => match lines::definition(wb, at.0, name) {
+                Some((scope, def)) => self.grid(wb, (scope, at.1, at.2), &def),
+                None => Grid::one(self.eval_expr(wb, at.0, at.1, at.2, expr)),
+            },
             Expr::Unary { op, expr } => {
-                let mut grid = self.grid(wb, at, expr);
-                for value in &mut grid.cells {
-                    if let Some(error) = self.tick() {
-                        return Grid::error(error);
+                let grid = self.grid(wb, at, expr);
+                self.each(&[&grid], |_, values| {
+                    if unknown(&values[0]) {
+                        return values[0].clone();
                     }
-                    *value = eval_unary(*op, value);
-                }
-                grid
+                    eval_unary(*op, &values[0])
+                })
             }
             Expr::Binary { op, left, right } => {
                 let left = self.grid(wb, at, left);
@@ -431,7 +631,18 @@ impl EvalCtx<'_, '_> {
                 self.each(&[&left, &right], |_, values| {
                     match (&values[0], &values[1]) {
                         (CellValue::Error(e), _) | (_, CellValue::Error(e)) => CellValue::Error(*e),
-                        _ => eval_binary(*op, values[0].clone(), values[1].clone()),
+                        (a, b) if unknown(a) || unknown(b) => {
+                            // Nothing times any number is nothing.
+                            let nothing = |v: &CellValue| coerce_number(v) == Ok(0.);
+                            CellValue::Number(
+                                if *op == BinaryOp::Mul && (nothing(a) || nothing(b)) {
+                                    0.
+                                } else {
+                                    f64::NAN
+                                },
+                            )
+                        }
+                        (a, b) => eval_binary(*op, a.clone(), b.clone()),
                     }
                 })
             }
@@ -440,26 +651,33 @@ impl EvalCtx<'_, '_> {
         }
     }
 
-    /// The values of a range. One that reaches the edge of the sheet ends with the data.
+    /// The values of a range. After the data, a whole column has only one blank cell for
+    /// all the others.
     fn cells(&mut self, wb: &Workbook, range: RangeKey) -> Grid {
         let (sheet, r1, c1, r2, c2) = range;
-        let (r2, c2) = used_end(wb, r2, c2);
-        if r2 < r1 || c2 < c1 {
-            return Grid::one(CellValue::Empty);
-        }
+        let (end_row, end_col) = used_end(wb, r2, c2);
+        let (end_row, end_col) = (end_row.max(r1), end_col.max(c1));
         let expr = Expr::RangeRef {
             sheet: None,
             start_row: r1,
             start_col: c1,
-            end_row: r2,
-            end_col: c2,
+            end_row,
+            end_col,
         };
-        let cells = self.collect_range_values(wb, sheet, &expr, true);
-        let (rows, cols) = ((r2 - r1) as usize + 1, (c2 - c1) as usize + 1);
-        if cells.len() == rows * cols {
-            Grid { rows, cols, cells }
+        let cells = if (r1, c1) == (end_row, end_col) {
+            vec![self.cell(wb, sheet, (r1, c1))]
         } else {
-            Grid::one(cells.into_iter().next().unwrap_or_default())
+            self.collect_range_values(wb, sheet, &expr, true)
+        };
+        let (rows, cols) = ((end_row - r1) as usize + 1, (end_col - c1) as usize + 1);
+        if cells.len() != rows * cols {
+            return Grid::one(cells.into_iter().next().unwrap_or_default());
+        }
+        Grid {
+            more_rows: (r2 - end_row) as usize,
+            more_cols: (c2 - end_col) as usize,
+            place: Some(range),
+            ..Grid::new(rows, cols, cells)
         }
     }
 
@@ -469,8 +687,12 @@ impl EvalCtx<'_, '_> {
         grids: &[&Grid],
         mut value: impl FnMut(&mut Self, &[CellValue]) -> CellValue,
     ) -> Grid {
-        let rows = grids.iter().map(|g| g.rows).max().unwrap_or(1);
-        let cols = grids.iter().map(|g| g.cols).max().unwrap_or(1);
+        let rows = common(grids.iter().map(|g| (g.rows, g.more_rows)));
+        let cols = common(grids.iter().map(|g| (g.cols, g.more_cols)));
+        let (Some((rows, more_rows)), Some((cols, more_cols))) = (rows, cols) else {
+            self.unsupported = true;
+            return Grid::error(CellError::Na);
+        };
         if rows.saturating_mul(cols) > self.limits.max_range_elements {
             return Grid::error(self.hit_limit());
         }
@@ -486,22 +708,28 @@ impl EvalCtx<'_, '_> {
                 cells.push(value(self, &values));
             }
         }
-        Grid { rows, cols, cells }
+        Grid {
+            more_rows,
+            more_cols,
+            ..Grid::new(rows, cols, cells)
+        }
     }
 
-    /// The value of a function that gives a block, where one value is expected.
-    pub(super) fn first_of_call(
-        &mut self,
-        wb: &Workbook,
-        at: CellCoord,
-        name: &str,
-        args: &[Expr],
-    ) -> CellValue {
-        self.call(wb, at, name, args).first()
+    /// The value of a part that works with blocks, where one value is expected.
+    pub(super) fn one_of(&mut self, wb: &Workbook, at: CellCoord, expr: &Expr) -> CellValue {
+        let grid = self.grid_inner(wb, at, expr);
+        // Cells give the one in the row of the formula there, and other blocks the first.
+        self.unsupported |= grid.place.is_some() && !grid.is_one() && !is_block_formula(expr);
+        grid.first()
     }
 
     fn call(&mut self, wb: &Workbook, at: CellCoord, name: &str, args: &[Expr]) -> Grid {
+        self.unsupported |= !known_gaps(name, args);
         let result = match name {
+            BLOCK => match args {
+                [expr] => return self.grid(wb, at, expr),
+                _ => Err(CellError::Value),
+            },
             "FILTER" => self.filter(wb, at, args),
             "SORT" => self.sort(wb, at, args),
             "SORTBY" => self.sort_by(wb, at, args),
@@ -518,49 +746,246 @@ impl EvalCtx<'_, '_> {
             },
             "XLOOKUP" => self.xlookup(wb, at, args),
             "XMATCH" => self.xmatch(wb, at, args),
+            "SUMPRODUCT" => self.sum_product(wb, at, args).map(Grid::one),
             "INDEX" if (2..=3).contains(&args.len()) => self.index(wb, at, args),
             "IF" if (2..=3).contains(&args.len()) => {
                 let test = self.grid(wb, at, &args[0]);
-                if test.cells.len() > 1 {
+                if !test.is_one() {
                     return self.one_by_one(wb, at, name, args);
                 }
-                let test = test.first();
-                match coerce_bool(&test) {
-                    Ok(true) => Ok(self.grid(wb, at, &args[1])),
+                match coerce_bool(&test.first()) {
+                    Ok(true) => Ok(self.chosen(wb, at, &args[1])),
                     Ok(false) => Ok(match args.get(2) {
-                        Some(arg) => self.grid(wb, at, arg),
+                        Some(arg) => self.chosen(wb, at, arg),
                         None => Grid::one(CellValue::Bool(false)),
                     }),
                     Err(error) => Err(error),
                 }
             }
-            "ROW" | "COLUMN" => match args {
-                [arg] => match self.resolve_range_bounds(wb, at.0, arg) {
-                    Some((_, r1, c1, r2, c2)) => {
-                        let (r2, c2) = used_end(wb, r2, c2);
-                        let (from, to) = if name == "ROW" { (r1, r2) } else { (c1, c2) };
-                        let cells: Vec<_> = (from..=to.max(from))
-                            .take(self.limits.max_range_elements)
-                            .map(|i| CellValue::Number(f64::from(i) + 1.))
-                            .collect();
-                        let column = Grid {
-                            rows: cells.len(),
-                            cols: 1,
-                            cells,
-                        };
-                        Ok(if name == "ROW" {
-                            column
-                        } else {
-                            column.transposed()
-                        })
+            "CHOOSE" if args.len() > 1 => {
+                let which = self.grid(wb, at, &args[0]);
+                if !which.is_one() {
+                    return self.one_by_one(wb, at, name, args);
+                }
+                match coerce_number(&which.first()) {
+                    Ok(n) if n >= 1. && n < args.len() as f64 => {
+                        Ok(self.chosen(wb, at, &args[n as usize]))
                     }
-                    None => Err(CellError::Ref),
-                },
+                    Ok(_) => Err(CellError::Value),
+                    Err(error) => Err(error),
+                }
+            }
+            "IFERROR" | "IFNA" if args.len() == 2 => {
+                let value = self.grid(wb, at, &args[0]);
+                if !value.is_one() {
+                    return self.one_by_one(wb, at, name, args);
+                }
+                match value.first() {
+                    CellValue::Error(error) if name == "IFERROR" || error == CellError::Na => {
+                        Ok(self.grid(wb, at, &args[1]))
+                    }
+                    _ => {
+                        // Whether one value is repeated for a block here is not described.
+                        self.unsupported |= block(wb, at, &args[1], &mut Vec::new(), 0, true);
+                        Ok(value)
+                    }
+                }
+            }
+            "ROWS" | "COLUMNS" if args.len() == 1 => {
+                let range = self.resolve_range_bounds(wb, at.0, &args[0]);
+                let (rows, cols) = match range {
+                    Some(range) => Source::Cells(range).size(),
+                    None => {
+                        let grid = self.grid(wb, at, &args[0]);
+                        if let [CellValue::Error(error)] = grid.cells.as_slice() {
+                            return Grid::error(*error);
+                        }
+                        grid.size()
+                    }
+                };
+                let count = if name == "ROWS" { rows } else { cols };
+                return Grid::one(CellValue::Number(count as f64));
+            }
+            "ROW" | "COLUMN" => match args {
+                [arg] => self.numbers(wb, at, name == "ROW", arg),
                 _ => return Grid::one(self.eval_function(wb, at.0, at.1, at.2, name, args)),
             },
             _ => return self.one_by_one(wb, at, name, args),
         };
         result.unwrap_or_else(Grid::error)
+    }
+
+    /// A result that a function was told. One that is left out is zero.
+    fn chosen(&mut self, wb: &Workbook, at: CellCoord, arg: &Expr) -> Grid {
+        match arg {
+            Expr::Missing => Grid::one(CellValue::Number(0.)),
+            _ => self.grid(wb, at, arg),
+        }
+    }
+
+    /// The number of each row, or of each column, of some cells.
+    fn numbers(&mut self, wb: &Workbook, at: CellCoord, down: bool, arg: &Expr) -> Attempt<Grid> {
+        let range = match self.resolve_range_bounds(wb, at.0, arg) {
+            Some(range) => range,
+            None => {
+                let grid = self.grid(wb, at, arg);
+                if let [CellValue::Error(error)] = grid.cells.as_slice() {
+                    return Err(*error);
+                }
+                grid.place.ok_or_else(|| {
+                    self.unsupported = true;
+                    CellError::Ref
+                })?
+            }
+        };
+        let (_, r1, c1, r2, c2) = range;
+        let (end_row, end_col) = used_end(wb, r2, c2);
+        let (from, to, last) = if down {
+            (r1, end_row.max(r1), r2)
+        } else {
+            (c1, end_col.max(c1), c2)
+        };
+        let len = (to - from) as usize + 1;
+        if len > self.limits.max_range_elements {
+            return Err(self.hit_limit());
+        }
+        if let Some(error) = self.charge_work(len as u64) {
+            return Err(error);
+        }
+        let mut cells: Vec<_> = (from..=to)
+            .map(|i| CellValue::Number(f64::from(i) + 1.))
+            .collect();
+        if to < last {
+            // One value for many different ones.
+            cells[len - 1] = CellValue::Number(f64::NAN);
+        }
+        let column = Grid {
+            more_rows: (last - to) as usize,
+            ..Grid::new(len, 1, cells)
+        };
+        Ok(if down { column } else { column.transposed() })
+    }
+
+    /// The products of the values in the same place, added up. It works with blocks without
+    /// being told to, in every Excel.
+    fn sum_product(&mut self, wb: &Workbook, at: CellCoord, args: &[Expr]) -> Attempt<CellValue> {
+        let mut grids = Vec::with_capacity(args.len());
+        for arg in args {
+            let grid = self.grid(wb, at, arg);
+            if self.limit_hit {
+                return Err(CellError::Limit);
+            }
+            grids.push(grid);
+        }
+        let first = grids.first().ok_or(CellError::Value)?;
+        if grids.iter().any(|grid| grid.size() != first.size()) {
+            // An error says more than that.
+            let error = grids.iter().find_map(|grid| match grid.cells.as_slice() {
+                [CellValue::Error(error)] => Some(*error),
+                _ => None,
+            });
+            return Err(error.unwrap_or(CellError::Value));
+        }
+        let mut total = 0.;
+        for index in 0..first.cells.len() {
+            if let Some(error) = self.tick() {
+                return Err(error);
+            }
+            let mut product = 1.;
+            let mut nothing = false;
+            for grid in &grids {
+                match &grid.cells[index] {
+                    CellValue::Error(error) => return Err(*error),
+                    CellValue::Number(n) => {
+                        nothing |= *n == 0.;
+                        product *= n;
+                    }
+                    _ => nothing = true,
+                }
+            }
+            if nothing {
+                continue;
+            }
+            let (row, col) = (index / first.cols, index % first.cols);
+            // It would have to be added once more for each row that is not kept.
+            self.unsupported |= product.is_nan()
+                || (first.more_rows > 0 && row + 1 == first.rows)
+                || (first.more_cols > 0 && col + 1 == first.cols);
+            total += product;
+        }
+        Ok(CellValue::Number(total))
+    }
+
+    /// An argument that a function takes as a whole, as a reference or a block.
+    fn whole(
+        &mut self,
+        wb: &Workbook,
+        at: CellCoord,
+        name: &str,
+        arg: &Expr,
+        skips_blanks: bool,
+    ) -> Expr {
+        let text = matches!(name, "TEXTJOIN" | "CONCAT");
+        if is_reference(arg) || names_cells(wb, at, arg) {
+            if name == "TEXTJOIN" && !skips_blanks {
+                let (_, r1, c1, r2, c2) = self
+                    .resolve_range_bounds(wb, at.0, arg)
+                    .unwrap_or((at.0, 0, 0, 0, 0));
+                // A text for each of a million blank cells is not one that is wanted.
+                self.unsupported |= r2 - r1 + 1 == MAX_EXCEL_ROWS || c2 - c1 + 1 == MAX_EXCEL_COLS;
+            }
+            return arg.clone();
+        }
+        let mut grid = self.grid(wb, at, arg);
+        if let Some(range) = grid.place {
+            return reference(wb, range);
+        }
+        if let [CellValue::Error(error)] = grid.cells.as_slice() {
+            return Expr::Error(*error);
+        }
+        if needs_cells(name) {
+            self.unsupported = true;
+            return Expr::Error(CellError::Value);
+        }
+        // Text and TRUE count in a function, but not in a block.
+        if grid.is_one() && !from_block(arg) {
+            return literal(&grid.first());
+        }
+        if matches!(name, "INDEX" | "MATCH" | "VLOOKUP" | "SINGLE") {
+            return Expr::Array(Arc::new(grid));
+        }
+        // A blank that is passed on is the zero that it shows.
+        for value in &mut grid.cells {
+            if value.is_empty() {
+                self.unsupported |= text || matches!(name, "AND" | "OR" | "XOR");
+                *value = CellValue::Number(0.);
+            }
+        }
+        let (rows, cols) = (grid.rows, grid.cols);
+        for (index, value) in grid.cells.iter().enumerate() {
+            let kept_once = (grid.more_rows > 0 && index / cols + 1 == rows)
+                || (grid.more_cols > 0 && index % cols + 1 == cols);
+            if !kept_once {
+                continue;
+            }
+            // Whether it is the same to have it once and to have it many times.
+            let same = match (name, value) {
+                (_, value) if unknown(value) => false,
+                ("COUNTA" | "XOR", _) => false,
+                (_, CellValue::Error(_)) => true,
+                ("TEXTJOIN" | "CONCAT", CellValue::Text(t)) => {
+                    t.is_empty() && (skips_blanks || name == "CONCAT")
+                }
+                ("TEXTJOIN" | "CONCAT", _) => false,
+                ("SUM", CellValue::Number(n)) => *n == 0.,
+                ("PRODUCT", CellValue::Number(n)) => *n == 0. || *n == 1.,
+                ("MIN" | "MAX" | "AND" | "OR", _) => true,
+                (_, CellValue::Number(_)) => false,
+                _ => true,
+            };
+            self.unsupported |= !same;
+        }
+        Expr::Array(Arc::new(grid))
     }
 
     /// Call a function that knows nothing of blocks, once for each value.
@@ -569,22 +994,25 @@ impl EvalCtx<'_, '_> {
         let mut places = Vec::new();
         let mut grids = Vec::new();
         for (i, arg) in args.iter().enumerate() {
-            if takes_whole(name, i) {
-                given.push(if is_reference(arg) || names_cells(wb, at, arg) {
-                    arg.clone()
-                } else {
-                    let grid = self.grid(wb, at, arg);
-                    // Text and TRUE count in a function, but not in a block.
-                    match grid.cells.as_slice() {
-                        [value] if !has_blocks(arg) => literal(value),
-                        _ => Expr::Array(Arc::new(grid)),
-                    }
-                });
+            let is_setting = name == "TEXTJOIN" && i < 2;
+            if takes_whole(name, i) && !is_setting {
+                let skips = matches!(given.get(1), Some(Expr::Bool(true)))
+                    || matches!(given.get(1), Some(Expr::Number(n)) if *n != 0.);
+                given.push(self.whole(wb, at, name, arg, skips));
                 continue;
             }
-            let grid = self.grid(wb, at, arg);
+            let grid = if name == "IF" || name == "CHOOSE" {
+                self.chosen(wb, at, arg)
+            } else {
+                self.grid(wb, at, arg)
+            };
             given.push(literal(&grid.first()));
-            if grid.cells.len() > 1 {
+            if !grid.is_one() {
+                // What other functions do with a block is not known here.
+                let known = EACH.contains(&name)
+                    || name.starts_with("HIJRI")
+                    || name.starts_with("GREGORIAN");
+                self.unsupported |= !known;
                 places.push(i);
                 grids.push(grid);
             }
@@ -594,6 +1022,10 @@ impl EvalCtx<'_, '_> {
         }
         let grids: Vec<&Grid> = grids.iter().collect();
         self.each(&grids, |ctx, values| {
+            let test = places.first() == Some(&0) && unknown(&values[0]);
+            if values.iter().any(unknown) && (name != "IF" || test) {
+                return CellValue::Number(f64::NAN);
+            }
             for (&place, value) in places.iter().zip(values) {
                 given[place] = literal(value);
             }
@@ -625,9 +1057,14 @@ impl EvalCtx<'_, '_> {
         if let [CellValue::Error(error)] = include.cells.as_slice() {
             return Err(*error);
         }
-        let by_row = include.cols == 1 && include.rows == from.rows;
-        if !by_row && !(include.rows == 1 && include.cols == from.cols) {
+        let ((rows, cols), size) = (from.size(), include.size());
+        let by_row = size == (rows, 1);
+        if !by_row && size != (1, cols) {
             return Err(CellError::Value);
+        }
+        // More rows than anyone can see.
+        if let Some(value) = include.cells.last().filter(|_| include.is_cut()) {
+            self.unsupported |= coerce_bool(value) != Ok(false);
         }
         let mut kept = Vec::new();
         for (i, value) in include.cells.iter().enumerate() {
@@ -654,6 +1091,7 @@ impl EvalCtx<'_, '_> {
         }
         let by_col = self.setting(wb, at, args, 3, 0.)? != 0.;
         let mut from = self.grid(wb, at, &args[0]);
+        from.place = None;
         if by_col {
             from = from.transposed();
         }
@@ -672,17 +1110,17 @@ impl EvalCtx<'_, '_> {
         let mut keys = Vec::new();
         for (i, column) in columns.iter().enumerate() {
             let down = descending(*orders.get(i).unwrap_or(&orders[0]))?;
-            if !(1. ..from.cols as f64 + 1.).contains(column) {
+            if !(1. ..from.size().1 as f64 + 1.).contains(column) {
                 return Err(CellError::Value);
             }
             if let Some(error) = self.charge_work(from.rows as u64) {
                 return Err(error);
             }
-            let column = *column as usize - 1;
+            let column = (*column as usize).min(from.cols) - 1;
             let key = (0..from.rows).map(|row| SortKey::of(from.at(row, column)));
             keys.push((key.collect(), down));
         }
-        let sorted = from.rows_at(&sorted(from.rows, &keys));
+        let sorted = self.in_order(&from, &keys);
         Ok(if by_col { sorted.transposed() } else { sorted })
     }
 
@@ -696,8 +1134,8 @@ impl EvalCtx<'_, '_> {
         for pair in by.chunks(2) {
             let key = self.grid(wb, at, &pair[0]);
             let down = descending(self.setting(wb, at, pair, 1, 1.)?)?;
-            let is_rows = key.cols == 1 && key.rows == from.rows;
-            if !is_rows && !(key.rows == 1 && key.cols == from.cols)
+            let is_rows = key.size() == (from.size().0, 1);
+            if !is_rows && key.size() != (1, from.size().1)
                 || by_row.is_some_and(|by| by != is_rows)
             {
                 return Err(CellError::Value);
@@ -706,13 +1144,23 @@ impl EvalCtx<'_, '_> {
             keys.push((key.cells.iter().map(SortKey::of).collect(), down));
         }
         match by_row {
-            Some(true) => Ok(from.rows_at(&sorted(from.rows, &keys))),
-            Some(false) => {
-                let order = sorted(from.cols, &keys);
-                Ok(from.transposed().rows_at(&order).transposed())
-            }
+            Some(true) => Ok(self.in_order(&from, &keys)),
+            Some(false) => Ok(self.in_order(&from.transposed(), &keys).transposed()),
             None => Err(CellError::Value),
         }
+    }
+
+    /// The rows of a block in another order. The ones that are kept once stay at the end if
+    /// they are blank.
+    fn in_order(&mut self, from: &Grid, keys: &[(Vec<SortKey>, bool)]) -> Grid {
+        let mut out = from.rows_at(&sorted(from.rows, keys));
+        if from.more_rows > 0 {
+            self.unsupported |= keys
+                .iter()
+                .any(|(key, _)| key.last() != Some(&SortKey::Blank));
+            out.more_rows = from.more_rows;
+        }
+        out
     }
 
     fn unique(&mut self, wb: &Workbook, at: CellCoord, args: &[Expr]) -> Attempt<Grid> {
@@ -730,9 +1178,15 @@ impl EvalCtx<'_, '_> {
         for (i, row) in from.cells.chunks(from.cols).enumerate() {
             let next = firsts.len();
             let index = *seen.entry(row_key(row)).or_insert(next);
+            self.unsupported |= row.iter().any(unknown);
+            let times = if i + 1 == from.rows {
+                1 + from.more_rows
+            } else {
+                1
+            };
             match firsts.get_mut(index) {
-                Some((_, count)) => *count += 1,
-                None => firsts.push((i, 1)),
+                Some((_, count)) => *count += times,
+                None => firsts.push((i, times)),
             }
         }
         let rows: Vec<usize> = firsts
@@ -785,7 +1239,7 @@ impl EvalCtx<'_, '_> {
                 CellValue::Error(CellError::Num)
             });
         }
-        Ok(Grid { rows, cols, cells })
+        Ok(Grid::new(rows, cols, cells))
     }
 
     fn rand_array(&mut self, wb: &Workbook, at: CellCoord, args: &[Expr]) -> Attempt<Grid> {
@@ -820,7 +1274,7 @@ impl EvalCtx<'_, '_> {
                 from + part * (to - from)
             }));
         }
-        Ok(Grid { rows, cols, cells })
+        Ok(Grid::new(rows, cols, cells))
     }
 
     /// `LET(x,1,y,x+1,x*y)` with the values in the place of the names. A reference stays
@@ -848,9 +1302,10 @@ impl EvalCtx<'_, '_> {
             } else {
                 let value = args[i + 1].clone();
                 let grid = self.grid(wb, at, &value);
-                match grid.cells.as_slice() {
-                    [value] => literal(value),
-                    _ => Expr::Array(Arc::new(grid)),
+                match grid.place {
+                    Some(range) => reference(wb, range),
+                    None if grid.is_one() => literal(&grid.first()),
+                    None => Expr::Array(Arc::new(grid)),
                 }
             };
             let mut work = 0;
@@ -868,63 +1323,76 @@ impl EvalCtx<'_, '_> {
         args.pop().ok_or(CellError::Value)
     }
 
-    fn source(&mut self, wb: &Workbook, at: CellCoord, expr: &Expr) -> Source {
-        match self.resolve_range_bounds(wb, at.0, expr) {
-            Some((sheet, r1, c1, r2, c2)) => {
-                let (r2, c2) = used_end(wb, r2, c2);
-                Source::Cells((sheet, r1, c1, r2.max(r1), c2.max(c1)))
-            }
-            None => Source::Block(self.grid(wb, at, expr)),
+    /// An argument that a function looks into.
+    pub(super) fn source(&mut self, wb: &Workbook, at: CellCoord, expr: &Expr) -> Source {
+        if let Some(range) = self.resolve_range_bounds(wb, at.0, expr) {
+            return Source::Cells(range);
+        }
+        let grid = self.grid(wb, at, expr);
+        match grid.place {
+            Some(range) => Source::Cells(range),
+            None => Source::Block(grid),
         }
     }
 
-    /// Some rows and columns of a block, from the first to the last ones.
+    /// One row and column of a block, or all of them.
     fn part(
         &mut self,
         wb: &Workbook,
         source: &Source,
-        rows: std::ops::RangeInclusive<usize>,
-        cols: std::ops::RangeInclusive<usize>,
+        row: Option<usize>,
+        col: Option<usize>,
     ) -> Grid {
         match source {
-            Source::Cells((sheet, r1, c1, _, _)) => self.cells(
-                wb,
-                (
-                    *sheet,
-                    r1 + *rows.start() as u32,
-                    c1 + *cols.start() as u32,
-                    r1 + *rows.end() as u32,
-                    c1 + *cols.end() as u32,
-                ),
-            ),
+            Source::Cells((sheet, r1, c1, r2, c2)) => {
+                let (r1, r2) = row.map_or((*r1, *r2), |row| (r1 + row as u32, r1 + row as u32));
+                let (c1, c2) = col.map_or((*c1, *c2), |col| (c1 + col as u32, c1 + col as u32));
+                self.cells(wb, (*sheet, r1, c1, r2, c2))
+            }
             Source::Block(grid) => {
+                let one = |index: usize, len: usize| {
+                    let index = index.min(len - 1);
+                    (index..index + 1, 0)
+                };
+                let (rows, more_rows) =
+                    row.map_or((0..grid.rows, grid.more_rows), |row| one(row, grid.rows));
+                let (cols, more_cols) =
+                    col.map_or((0..grid.cols, grid.more_cols), |col| one(col, grid.cols));
+                let (height, width) = (rows.len(), cols.len());
                 let cells = rows
-                    .clone()
-                    .flat_map(|row| cols.clone().map(move |col| (row, col)))
-                    .map(|(row, col)| grid.at(row, col).clone())
+                    .flat_map(|row| cols.clone().map(move |col| grid.at(row, col).clone()))
                     .collect();
                 Grid {
-                    rows: rows.count(),
-                    cols: cols.count(),
-                    cells,
+                    more_rows,
+                    more_cols,
+                    ..Grid::new(height, width, cells)
                 }
             }
         }
     }
 
-    fn index(&mut self, wb: &Workbook, at: CellCoord, args: &[Expr]) -> Attempt<Grid> {
-        let source = self.source(wb, at, &args[0]);
+    pub(super) fn index(&mut self, wb: &Workbook, at: CellCoord, args: &[Expr]) -> Attempt<Grid> {
+        let ([from, _] | [from, _, _]) = args else {
+            // One of several areas.
+            self.unsupported = true;
+            return Err(CellError::Value);
+        };
+        let source = self.source(wb, at, from);
+        if let Source::Block(grid) = &source {
+            if let [CellValue::Error(error)] = grid.cells.as_slice() {
+                return Err(*error);
+            }
+        }
         let (height, width) = source.size();
         let mut row = self.grid(wb, at, &args[1]);
         let mut col = match args.get(2) {
             Some(arg) => self.grid(wb, at, arg),
-            None => Grid::one(CellValue::Number(if height == 1 { 1. } else { 0. })),
+            None if width == 1 => Grid::one(CellValue::Number(1.)),
+            None => Grid::one(CellValue::Number(0.)),
         };
         if args.len() == 2 && height == 1 {
             // One number for a single row counts its columns.
-            std::mem::swap(&mut row, &mut col);
-        } else if args.len() == 2 && width == 1 {
-            col = Grid::one(CellValue::Number(1.));
+            col = std::mem::replace(&mut row, Grid::one(CellValue::Number(1.)));
         }
         let place = |value: &CellValue, size: usize| {
             let n = coerce_number(value)?.trunc();
@@ -933,86 +1401,114 @@ impl EvalCtx<'_, '_> {
             } else if n > size as f64 {
                 Err(CellError::Ref)
             } else {
-                Ok(n as usize)
+                // Zero is all of them.
+                Ok((n as usize).checked_sub(1))
             }
         };
-        if row.cells.len() * col.cells.len() > 1 {
+        if !row.is_one() || !col.is_one() {
             return Ok(self.each(&[&row, &col], |ctx, values| {
+                ctx.unsupported |= values.iter().any(unknown);
                 match (place(&values[0], height), place(&values[1], width)) {
                     (Ok(row), Ok(col)) => {
-                        let (row, col) = (row.max(1) - 1, col.max(1) - 1);
-                        ctx.part(wb, &source, row..=row, col..=col).first()
+                        // A block of blocks.
+                        ctx.unsupported |=
+                            (row.is_none() && height > 1) || (col.is_none() && width > 1);
+                        let (row, col) = (row.unwrap_or(0), col.unwrap_or(0));
+                        ctx.part(wb, &source, Some(row), Some(col)).first()
                     }
                     (Err(error), _) | (_, Err(error)) => CellValue::Error(error),
                 }
             }));
         }
+        self.unsupported |= unknown(&row.first()) || unknown(&col.first());
         let row = place(&row.first(), height)?;
         let col = place(&col.first(), width)?;
-        // Zero is all of them.
-        let span = |n: usize, size: usize| if n == 0 { 0..=size - 1 } else { n - 1..=n - 1 };
-        Ok(self.part(wb, &source, span(row, height), span(col, width)))
+        Ok(self.part(wb, &source, row, col))
     }
 
     /// Where a value is in a list, as `XLOOKUP` and `XMATCH` look for it.
     fn find(
         &mut self,
         value: &CellValue,
-        list: &[CellValue],
+        list: &Grid,
         kind: f64,
         direction: f64,
     ) -> Attempt<Option<usize>> {
         if let CellValue::Error(error) = value {
             return Err(*error);
         }
-        if ![-1., 0., 1., 2.].contains(&kind) || ![-2., -1., 1., 2.].contains(&direction) {
+        let by_halves = direction.abs() == 2.;
+        if ![-1., 0., 1., 2.].contains(&kind)
+            || ![-2., -1., 1., 2.].contains(&direction)
+            || (kind == 2. && by_halves)
+        {
             return Err(CellError::Value);
         }
-        if let Some(error) = self.charge_work(list.len() as u64) {
+        if let Some(error) = self.charge_work(list.cells.len() as u64) {
             return Err(error);
+        }
+        self.unsupported |= unknown(value) || list.cells.iter().any(unknown);
+        if by_halves {
+            // Where it looks in a list that is not sorted is not described.
+            let in_order = list.cells.windows(2).all(|pair| {
+                compare_same_type(&pair[1], &pair[0])
+                    .is_some_and(|order| f64::from(order) * direction > 0.)
+            });
+            let same_type = compare_same_type(value, &list.cells[0]).is_some();
+            self.unsupported |= !in_order || !same_type || list.is_cut();
         }
         let pattern = match value {
             CellValue::Text(_) | CellValue::RichText(_) if kind == 2. => {
-                let text: String = lower_chars(&value.to_plain_string()).into_iter().collect();
+                let text = value.to_plain_string();
+                if text.chars().nth(MAX_CRITERIA_CHARS).is_some() {
+                    return Err(CellError::Value);
+                }
+                let text: String = lower_chars(&text).into_iter().collect();
                 Some(parse_wildcard_pattern(&text))
             }
             _ => None,
         };
+        // A blank cell is found by another one, and not by a zero. Whether an empty text
+        // finds it is not described.
+        let no_text =
+            |value: &CellValue| type_rank(value) == 2 && value.to_plain_string().is_empty();
+        let any_text = pattern
+            .as_ref()
+            .is_some_and(|p| p.iter().all(|t| *t == PatternToken::AnyRun));
+        let mut unsure = false;
+        let mut found = None;
         let mut near: Option<usize> = None;
-        for step in 0..list.len() {
+        for step in 0..list.cells.len() {
             let i = if direction == -1. {
-                list.len() - 1 - step
+                list.cells.len() - 1 - step
             } else {
                 step
             };
-            let candidate = &list[i];
+            let candidate = &list.cells[i];
+            if candidate.is_empty() || value.is_empty() {
+                if candidate.is_empty() && value.is_empty() {
+                    found = Some(i);
+                    break;
+                }
+                unsure |= no_text(candidate) || no_text(value) || any_text;
+                continue;
+            }
             if let Some(pattern) = &pattern {
-                if type_rank(candidate) != 2 {
-                    continue;
+                if type_rank(candidate) == 2 && self.is_like(pattern, candidate)? {
+                    found = Some(i);
+                    break;
                 }
-                let text = lower_chars(&candidate.to_plain_string());
-                let mut work = text.len() as u64;
-                let hit = wildcard_match(pattern, &text, &mut work, self.work_allowance());
-                if let Some(error) = self.charge_work(work) {
-                    return Err(error);
-                }
-                match hit {
-                    Some(true) => return Ok(Some(i)),
-                    Some(false) => continue,
-                    None => {
-                        self.timed_out = true;
-                        return Err(self.hit_limit());
-                    }
-                }
+                continue;
             }
             if values_equal(candidate, value) {
-                return Ok(Some(i));
+                found = Some(i);
+                break;
             }
             if kind == -1. || kind == 1. {
                 let on_its_side =
                     compare_same_type(candidate, value).is_some_and(|o| f64::from(o) * kind > 0.);
                 let nearer = near.is_none_or(|near| {
-                    compare_same_type(candidate, &list[near])
+                    compare_same_type(candidate, &list.cells[near])
                         .is_some_and(|o| f64::from(o) * kind < 0.)
                 });
                 if on_its_side && nearer {
@@ -1020,7 +1516,11 @@ impl EvalCtx<'_, '_> {
                 }
             }
         }
-        Ok(near)
+        let found = found.or(near);
+        // From the end, the last one of those that are kept once.
+        let last = found == Some(list.cells.len() - 1) && list.is_cut() && direction < 0.;
+        self.unsupported |= unsure || last;
+        Ok(found)
     }
 
     fn xmatch(&mut self, wb: &Workbook, at: CellCoord, args: &[Expr]) -> Attempt<Grid> {
@@ -1031,11 +1531,12 @@ impl EvalCtx<'_, '_> {
         let list = self.grid(wb, at, &args[1]);
         let kind = self.setting(wb, at, args, 2, 0.)?;
         let direction = self.setting(wb, at, args, 3, 1.)?;
-        if list.rows > 1 && list.cols > 1 {
+        let (rows, cols) = list.size();
+        if rows > 1 && cols > 1 {
             return Err(CellError::Value);
         }
         Ok(self.each(&[&wanted], |ctx, values| {
-            match ctx.find(&values[0], &list.cells, kind, direction) {
+            match ctx.find(&values[0], &list, kind, direction) {
                 Ok(Some(i)) => CellValue::Number(i as f64 + 1.),
                 Ok(None) => CellValue::Error(CellError::Na),
                 Err(error) => CellValue::Error(error),
@@ -1056,14 +1557,14 @@ impl EvalCtx<'_, '_> {
         let kind = self.setting(wb, at, args, 4, 0.)?;
         let direction = self.setting(wb, at, args, 5, 1.)?;
         let (rows, cols) = results.size();
-        let by_row = list.cols == 1 && list.rows == rows;
-        if !by_row && !(list.rows == 1 && list.cols == cols) {
+        let by_row = list.size() == (rows, 1);
+        if !by_row && list.size() != (1, cols) {
             return Err(CellError::Value);
         }
-        if let [value] = wanted.cells.as_slice() {
-            return Ok(match self.find(value, &list.cells, kind, direction)? {
-                Some(i) if by_row => self.part(wb, &results, i..=i, 0..=cols - 1),
-                Some(i) => self.part(wb, &results, 0..=rows - 1, i..=i),
+        if wanted.is_one() {
+            return Ok(match self.find(&wanted.first(), &list, kind, direction)? {
+                Some(i) if by_row => self.part(wb, &results, Some(i), None),
+                Some(i) => self.part(wb, &results, None, Some(i)),
                 None => match args.get(3) {
                     Some(arg) if *arg != Expr::Missing => self.grid(wb, at, arg),
                     _ => Grid::error(CellError::Na),
@@ -1071,18 +1572,43 @@ impl EvalCtx<'_, '_> {
             });
         }
         let missing = match args.get(3) {
-            Some(arg) if *arg != Expr::Missing => self.grid(wb, at, arg).first(),
+            Some(arg) if *arg != Expr::Missing => {
+                let missing = self.grid(wb, at, arg);
+                self.unsupported |= !missing.is_one();
+                missing.first()
+            }
             _ => CellValue::Error(CellError::Na),
         };
+        // Several values with several results each.
+        self.unsupported |= if by_row { cols > 1 } else { rows > 1 };
         Ok(self.each(&[&wanted], |ctx, values| {
-            match ctx.find(&values[0], &list.cells, kind, direction) {
-                Ok(Some(i)) if by_row => ctx.part(wb, &results, i..=i, 0..=0).first(),
-                Ok(Some(i)) => ctx.part(wb, &results, 0..=0, i..=i).first(),
+            match ctx.find(&values[0], &list, kind, direction) {
+                Ok(Some(i)) if by_row => ctx.part(wb, &results, Some(i), Some(0)).first(),
+                Ok(Some(i)) => ctx.part(wb, &results, Some(0), Some(i)).first(),
                 Ok(None) => missing.clone(),
                 Err(error) => CellValue::Error(error),
             }
         }))
     }
+}
+
+/// The length that blocks have together, and how many more there are like the last one. One
+/// row or column goes with any number of them.
+fn common(lengths: impl Iterator<Item = (usize, usize)>) -> Option<(usize, usize)> {
+    lengths
+        .filter(|&length| length != (1, 0))
+        .try_fold((1, 0), |all, length| match (all, length) {
+            ((1, 0), length) => Some(length),
+            (all, length) if all == length => Some(all),
+            // A shorter one ends with #N/A. After the data of a whole column nobody knows where.
+            ((a, 0), (b, 0)) => Some((a.max(b), 0)),
+            _ => None,
+        })
+}
+
+/// Whether this is a whole formula that works with blocks.
+fn is_block_formula(expr: &Expr) -> bool {
+    matches!(expr, Expr::Call { name, .. } if name == BLOCK)
 }
 
 fn descending(order: f64) -> Attempt<bool> {

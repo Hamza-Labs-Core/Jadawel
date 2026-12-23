@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Replace what a search finds: in one cell, a sheet or the whole workbook.
 use super::*;
-use crate::formula::parse_formula;
 use crate::model::{FindMatcher, FindOptions, RichTextRun};
 use std::ops::Range;
 
@@ -33,7 +32,31 @@ enum Change {
     Header(usize, String),
 }
 
+/// The state before a command, and the steps before it.
+struct Kept {
+    wb: Workbook,
+    recalc: RecalcReport,
+    revision: u64,
+    undo: VecDeque<UndoEntry>,
+    redo: VecDeque<UndoEntry>,
+    bytes: usize,
+}
+
 type Planned = ((usize, u32, u32), Change);
+
+/// Whether the new text can be one of a cell. This is asked before it is built.
+fn check_size(text: &str, found: &[Range<usize>], with: &str) -> Result<()> {
+    let removed: usize = found.iter().map(|r| r.len()).sum();
+    let bytes = found.len().saturating_mul(with.len());
+    if bytes.saturating_add(text.len() - removed) > 4 * MAX_CELL_TEXT_CHARS {
+        return Err(too_long());
+    }
+    Ok(())
+}
+
+fn too_long() -> JadawelError {
+    JadawelError::SecurityLimit("cell text exceeds maximum character limit".to_string())
+}
 
 fn replaced(text: &str, found: &[Range<usize>], with: &str) -> String {
     let removed: usize = found.iter().map(|r| r.len()).sum();
@@ -129,7 +152,7 @@ impl EditSession {
                 let change = if is_result {
                     None
                 } else {
-                    self.replace_in(cell, &matcher, with, options)
+                    self.replace_in(cell, &matcher, with, options)?
                 };
                 let Some(mut change) = change else {
                     report.left += 1;
@@ -149,9 +172,7 @@ impl EditSession {
                     && self.wb.input_text(&change).chars().count() > MAX_CELL_TEXT_CHARS
                     || written > MAX_REPLACED_BYTES
                 {
-                    return Err(JadawelError::SecurityLimit(
-                        "cell text exceeds maximum character limit".to_string(),
-                    ));
+                    return Err(too_long());
                 }
                 check_length(&change)?;
                 let header = sheet
@@ -162,7 +183,9 @@ impl EditSession {
                     Some(table) => {
                         // A name of a column is a text, whatever it looks like.
                         let text = cell.value.to_plain_string();
-                        let text = replaced(&text, &matcher.ranges(&text), with);
+                        let found = matcher.ranges(&text);
+                        check_size(&text, &found, with)?;
+                        let text = replaced(&text, &found, with);
                         Change::Header(table, format!("'{text}"))
                     }
                     None => Change::Cell(change),
@@ -182,7 +205,8 @@ impl EditSession {
             removes_cell: false,
             adds_cell: false,
         };
-        self.run_recalc_transaction(projection, |wb| {
+        let history = self.keep_history();
+        let result = self.run_recalc_transaction(projection, |wb| {
             let mut headers = Vec::new();
             for ((sheet, row, col), change) in plan {
                 match change {
@@ -196,7 +220,11 @@ impl EditSession {
             for (sheet, table, row, col, text) in headers {
                 rename_table_header(wb, sheet, table, row, col, &text);
             }
-        })?;
+        });
+        if let Err(error) = result {
+            self.put_history_back(history);
+            return Err(error);
+        }
         for (sheet, row) in rows {
             let wraps = |cell: &Cell| self.wb.style(cell.style_id).alignment.wrap_text;
             let own = &self.wb.sheets[sheet];
@@ -207,7 +235,63 @@ impl EditSession {
                 self.refit_rows(sheet, row..=row);
             }
         }
+        self.add_to_history(history)?;
         Ok(report)
+    }
+
+    /// The history before a command, when the workbook is too large to be kept whole.
+    fn keep_history(&mut self) -> Option<Kept> {
+        if approx_workbook_bytes(&self.wb) <= MAX_HISTORY_BYTES {
+            return None;
+        }
+        Some(Kept {
+            wb: self.wb.clone(),
+            recalc: self.recalc.clone(),
+            revision: self.revision,
+            undo: std::mem::take(&mut self.undo_stack),
+            redo: std::mem::take(&mut self.redo_stack),
+            bytes: std::mem::take(&mut self.history_bytes),
+        })
+    }
+
+    fn put_history_back(&mut self, kept: Option<Kept>) {
+        if let Some(kept) = kept {
+            self.undo_stack = kept.undo;
+            self.redo_stack = kept.redo;
+            self.history_bytes = kept.bytes;
+        }
+    }
+
+    /// Make the command one undo step, or take it back when that is not possible.
+    fn add_to_history(&mut self, kept: Option<Kept>) -> Result<()> {
+        let Some(mut kept) = kept else {
+            return Ok(());
+        };
+        let old = std::mem::replace(&mut kept.wb, Workbook::new("", SourceFormat::Xlsx));
+        let mut change = cell_change::CellChange::between(old, &self.wb);
+        let approx_bytes = change.size();
+        if approx_bytes > MAX_HISTORY_BYTES {
+            change.swap(&mut self.wb);
+            self.recalc = kept.recalc.clone();
+            self.revision = kept.revision;
+            self.put_history_back(Some(kept));
+            return Err(JadawelError::MalformedContent(
+                "This operation is too large to undo.".into(),
+            ));
+        }
+        for entry in kept.redo.drain(..) {
+            kept.bytes = kept.bytes.saturating_sub(entry.approx_bytes);
+        }
+        kept.undo.push_back(UndoEntry {
+            state: UndoState::Cells(Box::new(change)),
+            recalc: kept.recalc.clone(),
+            revision: kept.revision,
+            approx_bytes,
+        });
+        kept.bytes = kept.bytes.saturating_add(approx_bytes);
+        self.put_history_back(Some(kept));
+        self.trim_history();
+        Ok(())
     }
 
     /// The cell with its text replaced, or `None` when the text is not one that is typed.
@@ -217,17 +301,63 @@ impl EditSession {
         matcher: &FindMatcher,
         with: &str,
         options: FindOptions,
-    ) -> Option<Cell> {
+    ) -> Result<Option<Cell>> {
         if cell.formula.is_some() && !options.formulas {
-            return None;
+            return Ok(None);
         }
         let old = self.wb.input_text(cell);
         let found = matcher.ranges(&old);
-        if found.is_empty() {
+        check_size(&old, &found, with)?;
+        let new = (!found.is_empty()).then(|| replaced(&old, &found, with));
+        if options.formulas || !matches!(cell.value, CellValue::Number(_)) {
+            return Ok(new.and_then(|new| self.typed_again(cell, &old, &found, &new, with)));
+        }
+        // A number is found by what it shows, which may be far from what is typed: 5% is
+        // 0.05, and a Hijri date is typed as another one. It must show what was asked for.
+        let show = |value: &CellValue| self.wb.format_cell_value(value, cell.style_id);
+        let shown = show(&cell.value);
+        let places = matcher.ranges(&shown);
+        check_size(&shown, &places, with)?;
+        let wanted = replaced(&shown, &places, with);
+        let typed = new.and_then(|new| self.typed_again(cell, &old, &found, &new, with));
+        let fits = |new: &Cell| new.formula.is_some() || show(&new.value) == wanted;
+        Ok(typed
+            .filter(fits)
+            .or_else(|| self.percent_again(cell, &shown, &wanted).filter(fits)))
+    }
+
+    /// Excel types a percentage as it is shown. That is right here if nothing of the number
+    /// is hidden.
+    fn percent_again(&self, cell: &Cell, shown: &str, wanted: &str) -> Option<Cell> {
+        let code = self.wb.format_code_for(cell.style_id)?;
+        if !code.contains('%') {
             return None;
         }
-        let new = replaced(&old, &found, with);
-        let valid = |formula: &str| parse_formula(formula, self.eval_limits.max_depth).is_ok();
+        let id = self.wb.style(cell.style_id).num_fmt_id;
+        let value = |text: &str| match crate::shown::through_format(text, code, id) {
+            Some(crate::clipboard::ClipContent::Value(value)) => Some(value),
+            _ => None,
+        };
+        if value(shown)? != cell.value {
+            return None;
+        }
+        Some(Cell {
+            value: value(wanted)?,
+            ..cell.clone()
+        })
+    }
+
+    /// The cell with `new` typed in it in place of `old`.
+    fn typed_again(
+        &self,
+        cell: &Cell,
+        old: &str,
+        found: &[Range<usize>],
+        new: &str,
+        with: &str,
+    ) -> Option<Cell> {
+        let depth = self.eval_limits.max_depth;
+        let valid = |formula: &str| self.wb.parse_formula(formula, depth).is_ok();
         let formula = |text: &str| {
             let formula = text.strip_prefix('=')?.trim();
             (!formula.is_empty()).then(|| Arc::<str>::from(formula))
@@ -239,9 +369,9 @@ impl EditSession {
             && is_text
             && (style.quote_prefix
                 || self.wb.format_code_for(cell.style_id) == Some("@")
-                || text_needs_quote_prefix(&old));
+                || text_needs_quote_prefix(old));
         if !literal {
-            if let Some(formula) = formula(&new) {
+            if let Some(formula) = formula(new) {
                 let was_valid = cell.formula.as_deref().is_none_or(valid);
                 if was_valid && !valid(&formula) {
                     return None;
@@ -260,15 +390,15 @@ impl EditSession {
         let value = match &cell.value {
             _ if new.is_empty() => CellValue::Empty,
             CellValue::RichText(runs) if cell.formula.is_none() => {
-                let runs = replaced_runs(runs, &found, with);
-                match typed_value(&self.wb, cell.style_id, &new) {
+                let runs = replaced_runs(runs, found, with);
+                match typed_value(&self.wb, cell.style_id, new) {
                     CellValue::Text(_) => CellValue::RichText(runs.into()),
                     _ if literal => CellValue::RichText(runs.into()),
                     typed => typed,
                 }
             }
             _ if literal => CellValue::text(new),
-            _ => typed_value(&self.wb, cell.style_id, &new),
+            _ => typed_value(&self.wb, cell.style_id, new),
         };
         Some(Cell {
             value,

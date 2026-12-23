@@ -279,11 +279,11 @@ impl Parser {
             Token::String(s) => Ok(Expr::Text(s)),
             Token::Bool(b) => Ok(Expr::Bool(b)),
             Token::Error(e) => Ok(Expr::Error(e)),
-            Token::Array(cols, cells) => Ok(Expr::Array(std::sync::Arc::new(Grid {
-                rows: cells.len() / cols,
+            Token::Array(cols, cells) => Ok(Expr::Array(std::sync::Arc::new(Grid::new(
+                cells.len() / cols,
                 cols,
                 cells,
-            }))),
+            )))),
             Token::ExternalRef(raw) => {
                 // Consume optional trailing cell/range reference after external prefix.
                 if matches!(self.peek(), Token::Ident(_) | Token::Number(_)) {

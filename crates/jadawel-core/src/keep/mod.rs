@@ -7,13 +7,16 @@
 //! in their places. New formats and strings are added after the ones that were there, so
 //! that every index in the file still means the same.
 //!
-//! What is kept may point to cells. Once cells of a sheet have moved, or the sheet has
-//! another name or is gone, whatever points there would be wrong. It is left out, and
-//! [`losses`] names it.
+//! What is kept may point to cells. Edits record where cells and sheets went, and
+//! [`adjust`] follows them. What has no right place any more is left out, and [`losses`]
+//! names it.
+mod adjust;
+mod carry;
 mod metadata;
 mod package;
 mod plan;
 mod sheet;
+mod steps;
 mod strings;
 mod styles;
 mod workbook;
@@ -27,10 +30,13 @@ use std::sync::Arc;
 use roxmltree::Node;
 
 use crate::error::{JadawelError, Result};
+use crate::excel_kind::ExcelKind;
+use crate::formula::excel_names::OwnFunctions;
 use crate::losses::{KindSet, LossKind};
 use crate::model::{Cell, CellValue, Sheet, Workbook};
 use crate::security::SecurityLimits;
 use package::Archive;
+pub(crate) use steps::Step;
 use xml::{child, elements, is_on, raw};
 
 const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
@@ -128,16 +134,21 @@ impl Kept {
         &self.path
     }
 
-    pub fn new(path: &str, root: Node<'_, '_>) -> Self {
-        let mut kept = Self {
+    /// A sheet that is kept whole or not at all.
+    pub fn unread(path: &str, position: usize) -> Self {
+        Self {
             path: path.to_owned(),
-            position: 0,
+            position,
             shell: String::new(),
             cells: 0..0,
             print: 0,
             strings: Vec::new(),
             model: None,
-        };
+        }
+    }
+
+    pub fn new(path: &str, root: Node<'_, '_>) -> Self {
+        let mut kept = Self::unread(path, 0);
         let ordinary =
             root.tag_name().name() == "worksheet" && root.tag_name().namespace() == Some(MAIN);
         if let Some(data) = child(root, "sheetData").filter(|_| ordinary) {
@@ -351,21 +362,26 @@ fn ready(wb: &Workbook) -> Option<&Source> {
 }
 
 /// Put what changed in `wb` into the opened file. `rebuilt` is the workbook as a new file.
-pub(crate) fn save(wb: &Workbook, rebuilt: Vec<u8>) -> Result<Vec<u8>> {
+pub(crate) fn save(wb: &Workbook, kind: ExcelKind, rebuilt: Vec<u8>) -> Result<Vec<u8>> {
     let Some(source) = ready(wb) else {
         return Ok(rebuilt);
     };
-    let Some(plan) = plan::Plan::new(wb, source) else {
+    let Some(plan) = plan::Plan::new(wb, source, kind) else {
         return Ok(rebuilt);
     };
     let saved = package::write(plan, &rebuilt);
     debug_assert!(saved.is_some(), "the opened file could not be used");
-    let saved = saved.unwrap_or(rebuilt);
+    // The rebuilt file has less, and nobody was told what is missing.
+    let Some(saved) = saved else {
+        return Err(JadawelError::MalformedContent(NOT_KEPT.into()));
+    };
     if *saved != *source.bytes && !opens_again(&saved, &SecurityLimits::default()) {
         return Err(JadawelError::SecurityLimit(TOO_LARGE.into()));
     }
     Ok(saved)
 }
+
+const NOT_KEPT: &str = "the opened workbook could not be kept whole";
 
 /// The new cells and what is kept may each be small enough, and too large together.
 const TOO_LARGE: &str = "the saved workbook would be too large to open again";
@@ -386,10 +402,75 @@ fn opens_again(bytes: &[u8], limits: &SecurityLimits) -> bool {
     is_small || crate::parser::parse_bytes(bytes, Some("saved.xlsx"), limits).is_ok()
 }
 
+/// Whether a part has macros. Buttons on the ribbon may be there without any.
+fn is_macro(path: &str) -> bool {
+    crate::losses::part_kind(path) == Some(LossKind::Macros) && !path.starts_with("customui")
+}
+
+/// Sheets that do not have the name any more that macros may know them by.
+pub(crate) fn sheets_macros_may_miss(wb: &Workbook, kind: ExcelKind) -> Vec<String> {
+    let Some(source) = ready(wb).filter(|s| s.parts.iter().any(|part| is_macro(part))) else {
+        return Vec::new();
+    };
+    let is_here = |position: usize, name: &str| {
+        wb.sheets.iter().any(|sheet| {
+            let kept = sheet.kept.as_ref();
+            kept.is_some_and(|kept| kept.position == position) && sheet.name == name
+        })
+    };
+    let names = source.names.iter();
+    let missing: Vec<_> = names
+        .filter(|(position, name)| !is_here(**position, name))
+        .map(|(_, name)| name.clone())
+        .collect();
+    // Without a plan the macros do not stay, and that is said instead.
+    if missing.is_empty() || plan::Plan::new(wb, source, kind).is_none() {
+        return Vec::new();
+    }
+    missing
+}
+
+/// The functions of the macros in a file that was just read. The rules for its cells may
+/// call some that no cell does.
+pub(crate) fn own_functions(wb: &Workbook, parts: &[String]) -> OwnFunctions {
+    if !parts
+        .iter()
+        .any(|part| is_macro(&part.to_ascii_lowercase()))
+    {
+        return OwnFunctions::default();
+    }
+    let mut rules = Vec::new();
+    for kept in wb.sheets.iter().filter_map(|sheet| sheet.kept.as_ref()) {
+        let Ok(doc) = roxmltree::Document::parse(&kept.shell) else {
+            continue;
+        };
+        let formula = |node: &Node<'_, '_>| {
+            matches!(
+                node.tag_name().name(),
+                "formula" | "formula1" | "formula2" | "f"
+            )
+        };
+        let found = doc.descendants().filter(formula);
+        rules.extend(found.filter_map(|node| node.text().map(str::to_owned)));
+    }
+    let sheets = || wb.sheets.iter();
+    let cells = sheets().flat_map(|s| s.cells.values().filter_map(|c| c.formula.as_deref()));
+    let columns = sheets().flat_map(|s| s.tables.iter().flat_map(|t| &t.columns));
+    let columns = columns.flat_map(|c| [&c.calculated_column_formula, &c.totals_row_formula]);
+    let names = sheets().flat_map(|s| s.local_names.values());
+    let names = names.chain(wb.defined_names.values()).map(String::as_str);
+    OwnFunctions::in_formulas(
+        cells
+            .chain(columns.filter_map(|f| f.as_deref()))
+            .chain(names)
+            .chain(rules.iter().map(String::as_str)),
+    )
+}
+
 /// What a save loses on each sheet, and in the whole workbook. `None` if the save does not
 /// start from an opened file.
-pub(crate) fn losses(wb: &Workbook) -> Option<(Vec<KindSet>, KindSet)> {
-    let plan = plan::Plan::new(wb, ready(wb)?)?;
+pub(crate) fn losses(wb: &Workbook, kind: ExcelKind) -> Option<(Vec<KindSet>, KindSet)> {
+    let plan = plan::Plan::new(wb, ready(wb)?, kind)?;
     Some((
         plan.sheets.iter().map(|sheet| sheet.lost).collect(),
         plan.lost,

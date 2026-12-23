@@ -5,7 +5,6 @@ use std::time::Duration;
 use crate::clock::{CalcClock, MonotonicDeadline};
 use crate::error::Result;
 use crate::formula::cells::{is_shared, FormulaCells, RangeKey, SharedRanges};
-use crate::formula::parser::parse_formula;
 use crate::formula::tables;
 use crate::formula::EvalStart;
 use crate::model::{CellError, CellValue, Workbook};
@@ -39,15 +38,42 @@ pub struct Grid {
     pub(crate) rows: usize,
     pub(crate) cols: usize,
     pub(crate) cells: Vec<CellValue>,
+    /// How many more rows there are like the last one. A whole column has nothing but blank
+    /// cells after its data, and only one of them is kept.
+    pub(crate) more_rows: usize,
+    pub(crate) more_cols: usize,
+    /// The cells that these are, if nothing was worked out with them.
+    pub(crate) place: Option<RangeKey>,
 }
 
 impl Grid {
-    pub(crate) fn one(value: CellValue) -> Self {
+    pub(crate) fn new(rows: usize, cols: usize, cells: Vec<CellValue>) -> Self {
         Self {
-            rows: 1,
-            cols: 1,
-            cells: vec![value],
+            rows,
+            cols,
+            cells,
+            more_rows: 0,
+            more_cols: 0,
+            place: None,
         }
+    }
+
+    pub(crate) fn one(value: CellValue) -> Self {
+        Self::new(1, 1, vec![value])
+    }
+
+    pub(crate) fn is_one(&self) -> bool {
+        self.size() == (1, 1)
+    }
+
+    /// The rows and columns, with the ones that are not kept.
+    pub(crate) fn size(&self) -> (usize, usize) {
+        (self.rows + self.more_rows, self.cols + self.more_cols)
+    }
+
+    /// Whether the last row or column stands for others too.
+    pub(crate) fn is_cut(&self) -> bool {
+        self.more_rows + self.more_cols > 0
     }
 
     pub(crate) fn error(error: CellError) -> Self {
@@ -65,8 +91,13 @@ impl Grid {
 
     /// The value for a place in a larger block. A single row or column is repeated.
     pub(crate) fn repeated(&self, row: usize, col: usize) -> CellValue {
-        let row = if self.rows == 1 { 0 } else { row };
-        let col = if self.cols == 1 { 0 } else { col };
+        let within = |index: usize, len: usize, more: usize| match (len, more) {
+            (1, _) => 0,
+            (_, 0) => index,
+            _ => index.min(len - 1),
+        };
+        let row = within(row, self.rows, self.more_rows);
+        let col = within(col, self.cols, self.more_cols);
         if row < self.rows && col < self.cols {
             self.at(row, col).clone()
         } else {
@@ -75,23 +106,24 @@ impl Grid {
     }
 
     pub(crate) fn transposed(&self) -> Self {
+        let cells = (0..self.cols)
+            .flat_map(|col| (0..self.rows).map(move |row| self.at(row, col).clone()))
+            .collect();
         Self {
-            rows: self.cols,
-            cols: self.rows,
-            cells: (0..self.cols)
-                .flat_map(|col| (0..self.rows).map(move |row| self.at(row, col).clone()))
-                .collect(),
+            more_rows: self.more_cols,
+            more_cols: self.more_rows,
+            ..Self::new(self.cols, self.rows, cells)
         }
     }
 
     pub(crate) fn rows_at(&self, rows: &[usize]) -> Self {
+        let cells = rows
+            .iter()
+            .flat_map(|&row| (0..self.cols).map(move |col| self.at(row, col).clone()))
+            .collect();
         Self {
-            rows: rows.len(),
-            cols: self.cols,
-            cells: rows
-                .iter()
-                .flat_map(|&row| (0..self.cols).map(move |col| self.at(row, col).clone()))
-                .collect(),
+            more_cols: self.more_cols,
+            ..Self::new(rows.len(), self.cols, cells)
         }
     }
 }
@@ -366,6 +398,16 @@ const MAX_NAME_DEPTH: usize = 8;
 /// Parser nesting allowed inside a defined name's definition.
 const NAME_PARSE_DEPTH: usize = 64;
 
+/// Whether a function only asks where these cells are, as `COLUMN(B:B)` does. It can be
+/// in one of them.
+fn is_only_located(function: &str, arg: &Expr) -> bool {
+    matches!(function, "ROW" | "COLUMN" | "ROWS" | "COLUMNS")
+        && matches!(
+            arg,
+            Expr::CellRef { .. } | Expr::RangeRef { .. } | Expr::Name(_)
+        )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_expr_deps_budgeted(
     wb: &Workbook,
@@ -464,8 +506,8 @@ fn collect_expr_deps_budgeted(
                 name_depth,
             )
         }
-        Expr::Call { args, .. } => {
-            for a in args {
+        Expr::Call { name, args } => {
+            for a in args.iter().filter(|arg| !is_only_located(name, arg)) {
                 if collect_expr_deps_budgeted(
                     wb,
                     formula_cells,
@@ -492,7 +534,7 @@ fn collect_expr_deps_budgeted(
             let Some((scope, def)) = wb.resolve_name(current_sheet, name) else {
                 return false;
             };
-            let Ok(mut sub) = parse_formula(def, NAME_PARSE_DEPTH) else {
+            let Ok(mut sub) = wb.parse_formula(def, NAME_PARSE_DEPTH) else {
                 return false;
             };
             tables::resolve(wb, (scope, u32::MAX, u32::MAX), &mut sub);
@@ -622,8 +664,8 @@ fn collect_expr_deps_with_deadline(
                 name_depth,
             )
         }
-        Expr::Call { args, .. } => {
-            for a in args {
+        Expr::Call { name, args } => {
+            for a in args.iter().filter(|arg| !is_only_located(name, arg)) {
                 if collect_expr_deps_with_deadline(
                     wb,
                     formula_cells,
@@ -648,7 +690,7 @@ fn collect_expr_deps_with_deadline(
             let Some((scope, def)) = wb.resolve_name(current_sheet, name) else {
                 return Ok(false);
             };
-            let Ok(mut sub) = parse_formula(def, NAME_PARSE_DEPTH) else {
+            let Ok(mut sub) = wb.parse_formula(def, NAME_PARSE_DEPTH) else {
                 return Ok(false);
             };
             tables::resolve(wb, (scope, u32::MAX, u32::MAX), &mut sub);

@@ -21,7 +21,7 @@ fn sample() -> Workbook {
         ),
         (
             "xl/worksheets/sheet1.xml",
-            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cols><col min="1" max="3" width="21"/></cols><sheetData>
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cols><col min="1" max="3" width="21.7109375"/></cols><sheetData>
         <row r="1" ht="24"><c r="A1" t="inlineStr"><is><t>Invoice</t></is></c><c r="B1" t="inlineStr"><is><t>Status</t></is></c><c r="C1" t="inlineStr"><is><t>Amount</t></is></c></row>
         <row r="2" ht="24"><c r="A2" s="2" t="inlineStr"><is><t>INV-1024</t></is></c><c r="B2" s="1" t="inlineStr"><is><t>Due today</t></is></c><c r="C2"><v>1250</v></c></row>
         <row r="3" ht="24"><c r="A3" s="2" t="inlineStr"><is><t>INV-1025</t></is></c><c r="B3" s="3" t="inlineStr"><is><t>Pending</t></is></c><c r="C3"><v>340</v></c></row>

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 use super::*;
+use crate::keep::Step;
 use crate::model::Cell;
 
 /// Shown when cells that a filter hides would be moved or written over.
@@ -11,18 +12,18 @@ pub const MOVE_HEADER_MESSAGE: &str =
 pub const MOVE_SPACE_MESSAGE: &str = "The cut cells do not fit here.";
 
 /// Cut cells on their way to another place.
-struct Move<'a> {
-    from: &'a str,
-    to: &'a str,
-    source: MergedRange,
-    target: MergedRange,
+pub(crate) struct Move<'a> {
+    pub(crate) from: &'a str,
+    pub(crate) to: &'a str,
+    pub(crate) source: MergedRange,
+    pub(crate) target: MergedRange,
 }
 
-fn same_name(a: &str, b: &str) -> bool {
-    a.to_lowercase() == b.to_lowercase()
+pub(crate) fn same_name(a: &str, b: &str) -> bool {
+    a == b || a.to_lowercase() == b.to_lowercase()
 }
 
-fn holds(outer: MergedRange, inner: MergedRange) -> bool {
+pub(crate) fn holds(outer: MergedRange, inner: MergedRange) -> bool {
     outer.contains(inner.start_row, inner.start_col) && outer.contains(inner.end_row, inner.end_col)
 }
 
@@ -31,7 +32,7 @@ fn refuse<T>(message: &str) -> Result<T> {
 }
 
 /// Where a reference points once the cells have moved.
-enum Moved {
+pub(crate) enum Moved {
     Stays(MergedRange),
     Follows(MergedRange),
     /// Other cells took the place of all that it pointed to.
@@ -43,7 +44,7 @@ impl Move<'_> {
         same_name(self.from, self.to)
     }
 
-    fn shifted(&self, r: MergedRange) -> MergedRange {
+    pub(crate) fn shifted(&self, r: MergedRange) -> MergedRange {
         let row = |row: u32| row - self.source.start_row + self.target.start_row;
         let col = |col: u32| col - self.source.start_col + self.target.start_col;
         MergedRange {
@@ -54,7 +55,7 @@ impl Move<'_> {
         }
     }
 
-    fn range(&self, sheet: &str, range: MergedRange) -> Moved {
+    pub(crate) fn range(&self, sheet: &str, range: MergedRange) -> Moved {
         let at_source = same_name(sheet, self.from);
         if at_source && holds(self.source, range) {
             return Moved::Follows(self.shifted(range));
@@ -112,65 +113,78 @@ impl Move<'_> {
     /// `formula` of a cell on `home` as it reads on `new_home` after the move. The two
     /// differ only for cells that move to another sheet.
     fn formula(&self, formula: &str, home: &str, new_home: &str) -> String {
-        let mut out = String::with_capacity(formula.len() + 8);
-        let mut i = 0;
-        while i < formula.len() {
-            let kept = quoted_len(&formula[i..])
-                .or_else(|| external_ref_len(formula, i))
-                .or_else(|| skip_structured_ref_brackets(formula, i).map(|end| end - i));
-            if let Some(len) = kept {
-                out.push_str(&formula[i..i + len]);
-                i += len;
+        let change = |sheet: &str, range| self.range(sheet, range);
+        map_references(formula, [home, new_home], self.to, &change)
+    }
+}
+
+/// Rewrite the references in `formula`, which moves from the first of `homes` to the
+/// second. `change` gets the sheet and the cells of each. What follows goes to the sheet `to`.
+/// References that span several sheets stay as they are.
+pub(crate) fn map_references(
+    formula: &str,
+    [home, new_home]: [&str; 2],
+    to: &str,
+    change: &dyn Fn(&str, MergedRange) -> Moved,
+) -> String {
+    let mut out = String::with_capacity(formula.len() + 8);
+    let mut i = 0;
+    while i < formula.len() {
+        let kept = quoted_len(&formula[i..])
+            .or_else(|| external_ref_len(formula, i))
+            .or_else(|| skip_structured_ref_brackets(formula, i).map(|end| end - i));
+        if let Some(len) = kept {
+            out.push_str(&formula[i..i + len]);
+            i += len;
+            continue;
+        }
+        let before = formula[..i].chars().next_back();
+        let starts =
+            before.is_none_or(|c| !(c.is_alphanumeric() || matches!(c, '_' | '!' | '.' | '$')));
+        if starts {
+            let prefix = parse_sheet_prefix(&formula[i..]);
+            // `Jan:Mar!A1` spans several sheets, and stays as it is.
+            let spans = prefix.is_some() && before == Some(':');
+            let at = i + prefix.as_ref().map_or(0, |(len, _)| *len);
+            if let Some((len, reference)) = Reference::read(&formula[at..]) {
+                let sheet = prefix.as_ref().map_or(home, |(_, name)| name);
+                if spans {
+                    out.push_str(&formula[i..at + len]);
+                } else {
+                    let (range, now) = match change(sheet, reference.range()) {
+                        Moved::Lost => {
+                            out.push_str("#REF!");
+                            i = at + len;
+                            continue;
+                        }
+                        Moved::Follows(range) => (range, to),
+                        Moved::Stays(range) => (range, sheet),
+                    };
+                    if prefix.is_some() && same_name(now, sheet) {
+                        out.push_str(&formula[i..at]);
+                    } else if prefix.is_some() || !same_name(now, new_home) {
+                        out.push_str(&format_sheet_qualifier(now));
+                    }
+                    if range == reference.range() {
+                        out.push_str(&formula[at..at + len]);
+                    } else {
+                        out.push_str(&reference.at(range));
+                    }
+                }
+                i = at + len;
                 continue;
             }
-            let before = formula[..i].chars().next_back();
-            let starts =
-                before.is_none_or(|c| !(c.is_alphanumeric() || matches!(c, '_' | '!' | '.' | '$')));
-            if starts {
-                let prefix = parse_sheet_prefix(&formula[i..]);
-                // `Jan:Mar!A1` spans several sheets, and stays as it is.
-                let spans = prefix.is_some() && before == Some(':');
-                let at = i + prefix.as_ref().map_or(0, |(len, _)| *len);
-                if let Some((len, reference)) = Reference::read(&formula[at..]) {
-                    let sheet = prefix.as_ref().map_or(home, |(_, name)| name);
-                    if spans {
-                        out.push_str(&formula[i..at + len]);
-                    } else {
-                        let (range, now) = match self.range(sheet, reference.range()) {
-                            Moved::Lost => {
-                                out.push_str("#REF!");
-                                i = at + len;
-                                continue;
-                            }
-                            Moved::Follows(range) => (range, self.to),
-                            Moved::Stays(range) => (range, sheet),
-                        };
-                        if prefix.is_some() && same_name(now, sheet) {
-                            out.push_str(&formula[i..at]);
-                        } else if prefix.is_some() || !same_name(now, new_home) {
-                            out.push_str(&format_sheet_qualifier(now));
-                        }
-                        if range == reference.range() {
-                            out.push_str(&formula[at..at + len]);
-                        } else {
-                            out.push_str(&reference.at(range));
-                        }
-                    }
-                    i = at + len;
-                    continue;
-                }
-                if at > i {
-                    out.push_str(&formula[i..at]);
-                    i = at;
-                    continue;
-                }
+            if at > i {
+                out.push_str(&formula[i..at]);
+                i = at;
+                continue;
             }
-            let ch = formula[i..].chars().next().expect("not at the end");
-            out.push(ch);
-            i += ch.len_utf8();
         }
-        out
+        let ch = formula[i..].chars().next().expect("not at the end");
+        out.push(ch);
+        i += ch.len_utf8();
     }
+    out
 }
 
 /// The length of a text in double quotes at the start.
@@ -353,6 +367,7 @@ impl EditSession {
                 check_formula_length(&text)?;
                 cell.formula = Some(text.into());
             }
+            rewrite_link(&mut cell, |link| mv.formula(link, &from_name, &to_name));
             cell.array_range = cell.array_range.map(|a| mv.shifted(a));
             cells.push(((place.start_row, place.start_col), cell));
         }
@@ -379,6 +394,12 @@ impl EditSession {
                 recompute_sheet_extents(&mut wb.sheets[idx]);
                 wb.sheets[idx].moved = true;
             }
+            wb.record(Step::Move {
+                from: from_name.clone(),
+                to: to_name.clone(),
+                source,
+                target,
+            });
         })?;
         Ok(target)
     }

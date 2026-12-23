@@ -229,6 +229,34 @@ fn release(wb: &mut Workbook, home: usize, table: &Table) {
                 cell.formula = Some(Arc::from(next));
             }
         }
+        for other in &mut sheet.tables {
+            if index == home && other.id == table.id {
+                continue;
+            }
+            // The rows of a column have one formula, written as it is in the first of them.
+            let first = other.data_row_bounds().map_or(u32::MAX, |(first, _)| first);
+            for column in &mut other.columns {
+                for formula in [
+                    &mut column.calculated_column_formula,
+                    &mut column.totals_row_formula,
+                ] {
+                    let Some(old) = formula.as_deref() else {
+                        continue;
+                    };
+                    let lost = std::cell::Cell::new(false);
+                    let next = without_table(old, |name, spec| {
+                        let cells = range(Some(index), first, false, name, spec);
+                        lost.set(lost.get() || (ours(name) && cells.is_none()));
+                        cells
+                    });
+                    if lost.get() || next != old {
+                        // Without a formula, new rows are left to be typed in.
+                        *formula = (!lost.get()).then_some(next);
+                        other.dirty = true;
+                    }
+                }
+            }
+        }
         drawings.sheet(sheet, away);
     }
     drawings.finish(wb);

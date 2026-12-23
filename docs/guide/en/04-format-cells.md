@@ -33,7 +33,7 @@ The second row of buttons places the text in the height of the cell: **Align top
 
 The list in the inspector shows the value of the selected cell in each format, before you choose.
 
-For another format, press <kbd>Ctrl+1</kbd> or choose **Custom format…** at the end of the list. Type a format code of Excel, such as `0.000`, or pick one of the examples. The dialog shows the result as you type, and says when Excel does not accept the code.
+For another format, press <kbd>Ctrl+1</kbd> or choose **Custom format…** at the end of the list. Type a format code of Excel, such as `0.000`, or pick one of the examples. The dialog shows the result as you type, and says when the code cannot be used.
 
 Quick buttons on the toolbar: **Hijri date** applies the Hijri date format. **SAR** applies the Saudi riyal format.
 
@@ -47,7 +47,7 @@ The status bar leaves dates out of the **Sum** and **Average**.
 
 In the inspector, under **Font & style**:
 
-1. Type a font name, or choose the arrow to open the list. The list has **Alexandria**, **Noto Naskh Arabic**, **Carlito**, **Caladea**, **Liberation Sans** and **Liberation Mono**.
+1. Type a font name, or choose the arrow to open the list. Fonts that come with Jadawel are at the top: **Alexandria**, **Noto Naskh Arabic**, **Carlito**, **Caladea**, **Liberation Sans** and **Liberation Mono**. Below them are common fonts of Excel, such as **Calibri**, **Arial** and **Simplified Arabic**.
 2. Type a size from 1 to 409, or choose **Smaller text** or **Larger text** to change it by one point. Rows grow with their text.
 3. Choose **Bold**, **Italic**, **Underline** or **Strikethrough**.
 

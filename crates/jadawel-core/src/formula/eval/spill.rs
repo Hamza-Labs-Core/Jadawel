@@ -86,6 +86,8 @@ fn update_extents(sheet: &mut Sheet) {
 
 /// Take all results back into their formulas.
 pub(crate) fn retract(wb: &mut Workbook) {
+    // Only a damaged file has claims on more cells than a workbook can have here.
+    let mut room = crate::edit::MAX_EDIT_WORKBOOK_CELLS;
     for sheet in &mut wb.sheets {
         let out: Vec<((u32, u32), MergedRange)> = sheet
             .cells
@@ -107,9 +109,11 @@ pub(crate) fn retract(wb: &mut Workbook) {
             let rows = range.end_row - range.start_row + 1;
             let cols = range.end_col - range.start_col + 1;
             // Too large to work out here. It keeps the results of the file.
-            if rows as usize * cols as usize > crate::edit::MAX_RANGE_EDIT_CELLS {
+            let size = rows as usize * cols as usize;
+            if size > crate::edit::MAX_RANGE_EDIT_CELLS.min(room) {
                 continue;
             }
+            room -= size;
             let spill = Spill {
                 rows,
                 cols,
@@ -336,10 +340,9 @@ pub(super) fn settle(
             }
         }
     };
-    let mut left = limits.clone();
     let mut steps = 0usize;
     for number in 1.. {
-        let result = pass(wb, &left, deadline, &mut spills);
+        let result = pass(wb, limits, deadline, &mut spills);
         let mut report = match result {
             Ok(report) => report,
             Err(error) => {
@@ -364,7 +367,6 @@ pub(super) fn settle(
             spills.finish(wb);
             return Ok(report);
         }
-        left.max_steps = limits.max_steps.saturating_sub(steps);
         spills.withdraw(wb, None);
         restore(wb);
         for held in spills.held.values_mut() {
@@ -523,6 +525,7 @@ impl EvalCtx<'_, '_> {
             return CellValue::Error(error);
         }
         let mut grid = self.grid(wb, at, expr);
+        self.unsupported |= unknown(&grid.first());
         if self.deadline.clock_error().is_some() {
             return CellValue::Empty;
         }
@@ -532,11 +535,8 @@ impl EvalCtx<'_, '_> {
         let saved = held.saved.clone();
         let is_saved = (self.limit_hit || self.unsupported) && !saved.values.is_empty();
         if is_saved {
-            grid = Grid {
-                rows: saved.rows as usize,
-                cols: saved.cols as usize,
-                cells: saved.values.clone(),
-            };
+            let (rows, cols) = (saved.rows as usize, saved.cols as usize);
+            grid = Grid::new(rows, cols, saved.values.clone());
         } else {
             // A blank cell that is passed on is 0, as it is in Excel.
             for value in &mut grid.cells {
@@ -545,7 +545,7 @@ impl EvalCtx<'_, '_> {
                 }
             }
         }
-        let size = (grid.rows as u32, grid.cols as u32);
+        let size = (grid.size().0 as u32, grid.size().1 as u32);
         let blocked = spills.blocked(wb, at, size, &mut |work| self.charge_work(work).is_some());
         if let Some(error) = blocked {
             if error == CellError::Limit {

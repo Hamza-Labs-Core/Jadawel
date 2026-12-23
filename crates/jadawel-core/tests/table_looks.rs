@@ -411,3 +411,98 @@ fn arabic_tables_from_right_to_left() {
     assert_eq!(TableSetup::of(&book.sheets[0].tables[0]).name, "المبيعات");
     assert_eq!(text(&s, 3, 0), "الإجمالي");
 }
+
+#[test]
+fn a_table_that_goes_leaves_no_name_in_another_table() {
+    let mut s = sales();
+    let id = s.format_as_table(0, SALES, &setup(None)).unwrap();
+    for (row, text) in ["Share", "1", "2"].iter().enumerate() {
+        s.set_cell_input(0, row as u32, 4, text).unwrap();
+        s.set_cell_input(0, row as u32, 5, text).unwrap();
+    }
+    let mut other = setup(None);
+    (other.name, other.total_row) = ("Shares".into(), true);
+    let range = MergedRange {
+        start_col: 4,
+        end_col: 5,
+        end_row: 2,
+        ..SALES
+    };
+    s.format_as_table(0, range, &other).unwrap();
+    let mut wb = s.workbook().clone();
+    let shares = wb.sheets[0].tables.iter_mut().find(|t| t.id != id).unwrap();
+    let [first, second] = shares.columns.as_mut_slice() else {
+        panic!()
+    };
+    first.calculated_column_formula = Some("SUM(Sales[Units])+Sales[@Units]".into());
+    first.totals_row_formula = Some("MAX(Sales[Amount])".into());
+    // It has no such column, so there is nothing to put in its place.
+    second.calculated_column_formula = Some("Sales[Nothing]".into());
+    let mut s = EditSession::from_workbook(wb);
+    s.table_to_range(0, id).unwrap();
+    let [first, second] = s.workbook().sheets[0].tables[0].columns.as_slice() else {
+        panic!()
+    };
+    assert_eq!(
+        first.calculated_column_formula.as_deref(),
+        Some("SUM($B$2:$B$4)+$B2")
+    );
+    assert_eq!(first.totals_row_formula.as_deref(), Some("MAX($C$2:$C$4)"));
+    assert_eq!(second.calculated_column_formula, None);
+}
+
+/// Formulas with tables kept the result of the file before Jadawel read them. They have
+/// the result of Excel now, or still keep it.
+#[test]
+fn results_of_a_file_are_replaced_by_right_ones() {
+    const ONE_CELL: &str = "https://support.microsoft.com/en-us/office/implicit-intersection-operator-ce3be07b-0101-4450-a24e-c1c999be2b34";
+    const TABLES: &str = "https://support.microsoft.com/en-us/office/using-structured-references-with-excel-tables-f5ed2452-2337-4f71-bed3-c8ae6d2b276e";
+    const KEPT: &str = "from the file";
+    let mut s = sales();
+    s.format_as_table(0, SALES, &setup(None)).unwrap();
+    let book = s.workbook().clone();
+    for (typed, row, expected, source) in [
+        ("Sales[@Units]*2", 2, "8", TABLES),
+        ("SUM(Sales[@])", 2, "48.5", TABLES),
+        (
+            "SUM(Sales[[#This Row],[Units]:[Amount]])",
+            2,
+            "48.5",
+            TABLES,
+        ),
+        ("COUNTA(Sales[#Headers])", 9, "3", TABLES),
+        ("INDEX(Sales[Amount],2)", 9, "44.5", TABLES),
+        ("ROWS(Sales)", 9, "3", TABLES),
+        // The cell in the row of the formula, as in files of older versions.
+        ("Sales[Units]*2", 2, "8", ONE_CELL),
+        ("Sales[Units]*2", 9, "#VALUE!", ONE_CELL),
+        // One cell after the other.
+        (
+            "SUM((Sales[Branch]=\"South\")*Sales[Units])",
+            2,
+            KEPT,
+            TABLES,
+        ),
+        (
+            "SUMPRODUCT((Sales[Branch]=\"South\")*Sales[Units])",
+            2,
+            KEPT,
+            TABLES,
+        ),
+        // There is nothing like that.
+        ("SUM(Sales[Nothing])", 2, KEPT, TABLES),
+        ("SUM(Sales[#Totals])", 2, KEPT, TABLES),
+        ("SUM(Sales[@Units])", 9, KEPT, TABLES),
+    ] {
+        let mut wb = book.clone();
+        let cell = jadawel_core::model::Cell {
+            value: CellValue::text(KEPT),
+            formula: Some(typed.into()),
+            ..Default::default()
+        };
+        wb.sheets[0].set_cell(row, 8, cell);
+        let mut s = EditSession::from_workbook(wb);
+        s.set_cell_input(0, 20, 10, "1").unwrap();
+        assert_eq!(text(&s, row, 8), expected, "{typed} ({source})");
+    }
+}

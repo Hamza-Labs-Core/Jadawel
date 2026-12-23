@@ -3,6 +3,7 @@
 //! structural row/column shifting with A1 reference rewriting, and bounded undo/redo.
 
 mod axis;
+mod cell_change;
 mod cut;
 mod format;
 mod paste;
@@ -24,6 +25,7 @@ use crate::formula::{
     gives_block, recalculate_workbook_with_clock, recalculate_workbook_with_date_and_clock, spill,
     CellCoord, EvalLimits, RecalcReport,
 };
+use crate::keep::Step;
 use crate::model::{
     new_reference_state, Cell, CellError, CellStyle, CellValue, Color, DrawingChange, FreezePanes,
     HorizontalAlign, MergedRange, Sheet, SourceFormat, Spill, VerticalAlign, Workbook,
@@ -41,6 +43,7 @@ use crate::table_xml::{
     ShiftAxis, StructuredRefRewrite,
 };
 
+pub(crate) use cut::{holds, map_references, same_name, Move, Moved};
 pub use cut::{MOVE_FILTER_MESSAGE, MOVE_HEADER_MESSAGE, MOVE_SPACE_MESSAGE};
 pub use format::{
     font_size, number_format_is_valid, shown_borders, BorderPatch, NUMBER_FORMAT_MESSAGE,
@@ -168,6 +171,7 @@ impl StylePatch {
 enum UndoState {
     Full(Box<Workbook>),
     Rows(Box<sort_filter::RowChange>),
+    Cells(Box<cell_change::CellChange>),
 }
 
 #[derive(Debug, Clone)]
@@ -487,6 +491,10 @@ impl EditSession {
                 }
                 entry.approx_bytes = change.size();
             }
+            UndoState::Cells(change) => {
+                change.swap(&mut self.wb);
+                entry.approx_bytes = change.size();
+            }
         }
         // Restore the exact visibility snapshot, including filters that have
         // not been reapplied since a visible cell was edited.
@@ -523,17 +531,24 @@ impl EditSession {
         rev
     }
 
-    /// Drawing parts held only by the history, each counted once.
-    fn history_drawing_bytes(&self) -> usize {
+    /// Drawing parts and columns held only by the history, each counted once.
+    fn history_shared_bytes(&self) -> usize {
         let mut seen = HashSet::new();
-        count_drawing_parts(&self.wb, &mut seen);
+        let mut columns = HashSet::new();
+        let mut count = |wb: &Workbook| {
+            let sheets = wb.sheets.iter();
+            let columns = sheets.map(|s| s.columns.unshared_bytes(&mut columns));
+            columns.sum::<usize>() + count_drawing_parts(wb, &mut seen)
+        };
+        count(&self.wb);
         let steps = self.undo_stack.iter().chain(&self.redo_stack);
         steps
             .filter_map(|entry| match &entry.state {
-                UndoState::Full(wb) => Some(wb),
+                UndoState::Full(wb) => Some(wb.as_ref()),
+                UndoState::Cells(change) => Some(&change.shell),
                 UndoState::Rows(_) => None,
             })
-            .map(|wb| count_drawing_parts(wb, &mut seen))
+            .map(count)
             .sum()
     }
 
@@ -561,7 +576,7 @@ impl EditSession {
         }
         while self
             .history_bytes
-            .saturating_add(self.history_drawing_bytes())
+            .saturating_add(self.history_shared_bytes())
             > MAX_HISTORY_BYTES
         {
             if let Some(ev) = self.redo_stack.pop_front() {
@@ -1442,6 +1457,7 @@ impl EditSession {
         self.check_coords(sheet_idx, r1, c1)?;
         self.check_coords(sheet_idx, r2, c2)?;
         let range = MergedRange::clamped(r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2));
+        let range = size::over_hidden_edges(&self.wb.sheets[sheet_idx], range);
         let whole = size::is_all_rows(&(range.start_row..=range.end_row))
             || size::is_all_cols(&(range.start_col..=range.end_col));
         if !whole {
@@ -2524,7 +2540,7 @@ impl EditSession {
             let mut dup = wb.sheets[sheet_idx].clone();
             crate::chart_parts::copy_targets(&mut dup, wb);
             let source_name = dup.name.clone();
-            let mut drawings = crate::chart_parts::Rewriter::default();
+            let mut drawings = crate::chart_parts::Rewriter::for_a_copy();
             drawings.sheet(&mut dup, |f| {
                 replace_sheet_refs_in_formula(f, &source_name, Some(&target_name))
             });
@@ -2574,6 +2590,7 @@ impl EditSession {
                         &tbl.columns,
                         usize::MAX,
                         true,
+                        &wb.own_functions,
                     ) {
                         rp.xml = patched;
                         tbl.raw_part = Some(rp);
@@ -3433,7 +3450,10 @@ fn check_formula_length(formula: &str) -> Result<()> {
     // Prefixes make a function name less than ten times as long.
     if long(formula)
         || formula.len() > MAX_FORMULA_CHARS / 10
-            && long(&crate::formula::excel_names::to_file(formula))
+            && long(&crate::formula::excel_names::to_file(
+                formula,
+                &Default::default(),
+            ))
     {
         return Err(JadawelError::MalformedContent(
             FORMULA_LENGTH_MESSAGE.to_string(),
@@ -4061,7 +4081,7 @@ fn count_drawing_parts(wb: &Workbook, seen: &mut HashSet<*const u8>) -> usize {
     total
 }
 
-/// Size of a workbook without the drawing parts it shares with other undo steps.
+/// Size of a workbook without the drawing parts and columns it shares with other undo steps.
 fn approx_workbook_bytes(wb: &Workbook) -> usize {
     let mut total = 1024usize.saturating_add(wb.title.len());
     for st in &wb.styles {
@@ -4123,7 +4143,6 @@ fn approx_workbook_bytes(wb: &Workbook) -> usize {
             .saturating_add(s.filter_parts.size())
             .saturating_add(s.filter_hidden_rows.len().saturating_mul(32))
             .saturating_add(s.auto_filter.as_ref().map_or(0, |f| f.approx_bytes()))
-            .saturating_add(s.columns.len().saturating_mul(32))
             .saturating_add(s.merged_cells.len().saturating_mul(24))
             .saturating_add(s.hidden_row_ranges.len().saturating_mul(8));
         for (key, value) in &s.local_names {
@@ -4329,13 +4348,41 @@ fn rewrite_all_sheet_formulas(
     for sheet in &mut wb.sheets {
         sheet.moved |= sheet.name == target_sheet;
     }
+    wb.record(Step::Shift {
+        sheet: target_sheet.to_owned(),
+        at,
+        delta,
+        rows: is_row,
+    });
     rewrite_every_formula(wb, |f, home| {
         shift_formula_refs_scoped(f, home, target_sheet, at, delta, is_row)
     });
 }
 
-/// Rewrite the formulas of all cells, names and charts. `rewrite` gets each formula and
-/// the sheet that its references without a sheet name are on.
+/// Whether this names cells and nothing else, as the place a link leads to.
+pub(crate) fn is_place(text: &str) -> bool {
+    let text = text.strip_prefix('#').unwrap_or(text);
+    let cells = parse_sheet_prefix(text).map_or(text, |(len, _)| &text[len..]);
+    parse_a1_cell_or_range(cells).is_some_and(|(len, _)| len == cells.len())
+}
+
+/// Bring a link to a place in this workbook up to date.
+fn rewrite_link(cell: &mut Cell, rewrite: impl Fn(&str) -> String) {
+    let Some(link) = cell.hyperlink.as_ref().filter(|link| !link.is_external) else {
+        return;
+    };
+    if is_place(&link.target) {
+        let target = rewrite(&link.target);
+        if *target != *link.target {
+            let mut link = (**link).clone();
+            link.target = target.into();
+            cell.hyperlink = Some(Arc::new(link));
+        }
+    }
+}
+
+/// Rewrite the formulas of all cells, names and charts, and the links to cells. `rewrite`
+/// gets each formula and the sheet that its references without a sheet name are on.
 fn rewrite_every_formula(wb: &mut Workbook, rewrite: impl Fn(&str, &str) -> String) {
     wb.references.0 = new_reference_state();
     let mut drawings = crate::chart_parts::Rewriter::default();
@@ -4343,6 +4390,7 @@ fn rewrite_every_formula(wb: &mut Workbook, rewrite: impl Fn(&str, &str) -> Stri
         let current_name = sheet.name.clone();
         drawings.sheet(sheet, |f| rewrite(f, &current_name));
         for cell in sheet.cells.values_mut() {
+            rewrite_link(cell, |place| rewrite(place, &current_name));
             if let Some(ref f) = cell.formula {
                 let updated = rewrite(f, &current_name);
                 if updated != f.as_ref() {
@@ -4437,6 +4485,13 @@ fn format_sheet_qualifier(name: &str) -> String {
 }
 
 fn rewrite_sheet_name_in_formulas(wb: &mut Workbook, old_name: &str, new_name: Option<&str>) {
+    wb.record(match new_name {
+        Some(new) => Step::Rename {
+            old: old_name.to_owned(),
+            new: new.to_owned(),
+        },
+        None => Step::Delete(old_name.to_owned()),
+    });
     wb.references.0 = new_reference_state();
     let mut drawings = crate::chart_parts::Rewriter::default();
     for sheet in wb.sheets.iter_mut() {
@@ -4444,6 +4499,9 @@ fn rewrite_sheet_name_in_formulas(wb: &mut Workbook, old_name: &str, new_name: O
             replace_sheet_refs_in_formula(f, old_name, new_name)
         });
         for cell in sheet.cells.values_mut() {
+            rewrite_link(cell, |place| {
+                replace_sheet_refs_in_formula(place, old_name, new_name)
+            });
             if let Some(ref f) = cell.formula {
                 let updated = replace_sheet_refs_in_formula(f, old_name, new_name);
                 if updated != f.as_ref() {
@@ -4568,7 +4626,11 @@ fn external_ref_len(formula: &str, start: usize) -> Option<usize> {
     Some(end + 1 + cells - start)
 }
 
-fn replace_sheet_refs_in_formula(formula: &str, old_name: &str, new_name: Option<&str>) -> String {
+pub(crate) fn replace_sheet_refs_in_formula(
+    formula: &str,
+    old_name: &str,
+    new_name: Option<&str>,
+) -> String {
     let bytes = formula.as_bytes();
     let n = bytes.len();
     let mut out = String::with_capacity(n + 8);
@@ -4940,7 +5002,7 @@ fn shift_a1_relative(a: ParsedA1, d_row: i64, d_col: i64) -> Option<ParsedA1> {
     })
 }
 
-fn shift_formula_relative(formula: &str, d_row: i64, d_col: i64) -> String {
+pub(crate) fn shift_formula_relative(formula: &str, d_row: i64, d_col: i64) -> String {
     if d_row == 0 && d_col == 0 {
         return formula.to_string();
     }
@@ -5066,7 +5128,7 @@ fn intern_style_in(wb: &mut Workbook, style: CellStyle) -> usize {
     }
 }
 
-fn ranges_intersect(a: MergedRange, b: MergedRange) -> bool {
+pub(crate) fn ranges_intersect(a: MergedRange, b: MergedRange) -> bool {
     a.start_row <= b.end_row
         && a.end_row >= b.start_row
         && a.start_col <= b.end_col

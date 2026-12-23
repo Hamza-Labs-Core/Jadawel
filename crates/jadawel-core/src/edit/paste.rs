@@ -270,7 +270,9 @@ impl EditSession {
                                 // Excel does not say which kind of block it is.
                                 None if copied.array.is_some() => {
                                     let formula = cell.formula.as_deref();
-                                    formula.is_some_and(is_newer).then(Arc::default)
+                                    formula
+                                        .is_some_and(|formula| is_newer(&self.wb, formula))
+                                        .then(Arc::default)
                                 }
                                 None => {
                                     self.spill_of((sheet_idx, row, col), cell.formula.as_deref())

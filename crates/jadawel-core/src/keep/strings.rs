@@ -178,7 +178,7 @@ impl Strings {
         &mut self,
         cells: &str,
         sheet: &crate::Sheet,
-        special: bool,
+        special: Option<&super::Special>,
     ) -> Option<String> {
         let mut out = String::with_capacity(cells.len() + cells.len() / 16);
         let mut rest = cells;
@@ -196,7 +196,7 @@ impl Strings {
             let name = &cell[6..6 + cell[6..].find('"')?];
             let place = crate::model::parse_cell_ref(name)?;
             let model = sheet.cells.get(&place);
-            let extra = sheet.special.get(&place).filter(|_| special);
+            let extra = special.and_then(|list| list.get(&place));
             let extra = extra.filter(|e| model.is_some_and(|cell| e.fits(cell)));
             let mut cell = cell.to_owned();
             if let Some(range) = shared(&cell, tag) {

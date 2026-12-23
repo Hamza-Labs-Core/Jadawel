@@ -272,6 +272,11 @@ pub fn parse_xlsx_from_zip(
             sheet.visibility = visibility;
             sheet.local_names = names;
             sheet.unkept.missing(&sheet_path);
+            let mut unread = zip.ignored_active_parts.iter();
+            if unread.any(|part| part.eq_ignore_ascii_case(&sheet_path)) {
+                // Nobody opens macros, but a save can copy them.
+                sheet.kept = Some(Arc::new(crate::keep::Kept::unread(&sheet_path, index)));
+            }
             wb.sheets.push(sheet);
             continue;
         };
@@ -395,6 +400,7 @@ fn note_unkept_parts(
     names.extend(zip.ignored_active_parts.iter().cloned());
     names.retain(|name| !held.contains(&name.to_ascii_lowercase()));
     crate::losses::parts(wb, names.iter().map(String::as_str));
+    wb.own_functions = crate::keep::own_functions(wb, &names);
 }
 
 /// Repairs duplicate/zero table IDs or duplicate/empty table names across sheets
@@ -1405,7 +1411,7 @@ fn parse_worksheet(
                     .and_then(|s| s.parse::<f32>().ok())
                 {
                     if cw > 0.0 {
-                        sheet.default_col_width_px = excel_col_chars_to_px(cw);
+                        sheet.default_col_width_px = crate::columns::file_width_to_px(cw);
                     }
                 }
             }
@@ -1426,7 +1432,7 @@ fn parse_worksheet(
                     let width_px = col_node
                         .attribute("width")
                         .and_then(|s| s.parse::<f32>().ok())
-                        .map(excel_col_chars_to_px);
+                        .map(crate::columns::file_width_to_px);
                     let hidden = is_xml_true(col_node.attribute("hidden"));
                     let style = col_node
                         .attribute("style")
@@ -2479,21 +2485,6 @@ fn parse_chart_series(chart_el: Node<'_, '_>, out: &mut Vec<ChartSeries>) {
         }
         out.push(s);
     }
-}
-
-/// Converts OOXML column width (in Calibri/Carlito 11pt MDW=7 characters) to
-/// Excel's exact logical pixel width: `8.43 -> 64px`, `20.0 -> 145px`.
-pub fn excel_col_chars_to_px(chars: f32) -> f32 {
-    if !chars.is_finite() || chars <= 0.0 {
-        return 0.0;
-    }
-    const MDW: f32 = 7.0;
-    let px = if chars < 1.0 {
-        (chars * (MDW + 5.0)).round()
-    } else {
-        (chars * MDW + 5.0).floor()
-    };
-    px.clamp(0.0, 2000.0)
 }
 
 fn attr_any_ns<'a>(node: Node<'a, 'a>, local_name: &str) -> Option<&'a str> {

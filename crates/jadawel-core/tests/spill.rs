@@ -541,3 +541,98 @@ fn arabic_text_is_filtered_and_sorted() {
     put(&mut s, "A4", "تمر");
     assert_eq!(shown(&s, "E1"), "لا شيء");
 }
+
+#[test]
+fn a_list_in_braces_can_be_looked_up() {
+    let mut s = session(&[("A1", "65"), ("A2", "b"), ("C1", "a"), ("C2", "b")]);
+    put(&mut s, "D1", "10");
+    put(&mut s, "D2", "20");
+    for (cell, input, expected) in [
+        (
+            "F1",
+            "=VLOOKUP(A1,{0,\"F\";60,\"D\";70,\"C\";90,\"A\"},2)",
+            "D",
+        ),
+        ("F2", "=VLOOKUP(A2,{\"a\",1;\"b\",2},2,FALSE)", "2"),
+        ("F3", "=VLOOKUP(20,CHOOSE({1,2},D1:D2,C1:C2),2,FALSE)", "b"),
+    ] {
+        put(&mut s, cell, input);
+        assert_eq!(shown(&s, cell), expected, "{input}");
+    }
+}
+
+#[test]
+fn an_argument_that_is_left_out_is_zero() {
+    let mut s = session(&[("A1", "1"), ("B1", "2"), ("A2", "3"), ("B2", "4")]);
+    for (cell, input, expected) in [
+        ("D1", "=SUM(INDEX(A1:B2,,2))", "6"),
+        ("D2", "=SUM(INDEX(A1:B2,2,))", "7"),
+        ("D3", "=IF(A1>0,,5)", "0"),
+    ] {
+        put(&mut s, cell, input);
+        assert_eq!(shown(&s, cell), expected, "{input}");
+    }
+}
+
+#[test]
+fn a_blank_that_is_passed_on_counts_as_the_zero_it_shows() {
+    let mut s = session(&[("A1", "x"), ("A3", "y")]);
+    put(&mut s, "C1", "=UNIQUE(A1:A3)");
+    put(&mut s, "E1", "=COUNTA(C1#)");
+    put(&mut s, "F1", "=COUNTA(UNIQUE(A1:A3))");
+    assert_eq!((shown(&s, "E1"), shown(&s, "F1")), ("3".into(), "3".into()));
+}
+
+#[test]
+fn a_new_size_does_not_use_up_the_work_of_the_workbook() {
+    let mut s = session(&[]);
+    put(
+        &mut s,
+        "A1",
+        "=FILTER(SEQUENCE(120000),SEQUENCE(120000)>119990)",
+    );
+    assert_eq!(
+        (shown(&s, "A1"), shown(&s, "A10")),
+        ("119991".into(), "120000".into())
+    );
+    assert!(!s.recalc_report().incomplete());
+}
+
+/// A damaged file can say that every formula fills a large part of the sheet.
+#[test]
+fn many_large_claims_in_a_file_do_not_fill_the_memory() {
+    let formulas: Vec<String> = (1..=300).map(|row| format!("A{row}")).collect();
+    let cells: Vec<(&str, &str)> = formulas
+        .iter()
+        .map(|cell| (cell.as_str(), "=SEQUENCE(1)"))
+        .collect();
+    let bytes = with_part(
+        &saved(&session(&cells)),
+        "xl/worksheets/sheet1.xml",
+        |xml| {
+            (1..=300).fold(xml, |xml, row| {
+                // 250 columns and 1000 rows, for each formula.
+                let claim = format!("ref=\"A{row}:IP{}\"", row + 999);
+                xml.replace(&format!("ref=\"A{row}\""), &claim)
+            })
+        },
+    );
+    let wb = parse_bytes(&bytes, Some("a.xlsx"), &SecurityLimits::default()).unwrap();
+    let mut s = EditSession::from_workbook(wb);
+    let start = std::time::Instant::now();
+    put(&mut s, "A5001", "1");
+    assert!(start.elapsed().as_secs() < 5);
+    assert_eq!(shown(&s, "A5001"), "1");
+}
+
+/// Text is in the order of the sort button: a letter with a hamza is where the letter is.
+#[test]
+fn arabic_letters_with_a_hamza_are_sorted_with_their_letter() {
+    let s = session(&[
+        ("A1", "أمل"),
+        ("A2", "باسم"),
+        ("A3", "ابتسام"),
+        ("C1", "=SORT(A1:A3)"),
+    ]);
+    assert_eq!(column(&s, "C", 1..=3), ["ابتسام", "أمل", "باسم"]);
+}
