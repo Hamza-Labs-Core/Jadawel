@@ -2647,7 +2647,7 @@ impl Editor {
         w.set_chart_hover("".into());
         let pixmap = self.renderer.render(
             &dl,
-            &editor_theme(w.get_dark_theme()),
+            &editor_theme(w.get_page_dark()),
             w.window().scale_factor(),
         );
         let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(pixmap.width(), pixmap.height());

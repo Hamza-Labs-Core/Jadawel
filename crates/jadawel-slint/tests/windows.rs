@@ -21,7 +21,10 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{atomic::AtomicBool, Arc},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -129,6 +132,8 @@ fn window(root: &Path) {
     i_slint_backend_testing::init_integration_test_with_system_time();
     let log = root.join(format!("{name}.log"));
     let ended = log.clone();
+    let closed = Arc::new(AtomicBool::new(false));
+    let closing = closed.clone();
     let updates = UpdateInjection {
         config: config(root, &version),
         installed: true,
@@ -138,6 +143,7 @@ fn window(root: &Path) {
         }),
         on_exit: Arc::new(move |_: &JadawelEditor| {
             append(&ended, "closed for the update");
+            closing.store(true, Ordering::SeqCst);
             slint::quit_event_loop().unwrap();
         }),
     };
@@ -186,6 +192,11 @@ fn window(root: &Path) {
         slint::TimerMode::Repeated,
         Duration::from_millis(20),
         move || {
+            // The event loop runs the timers once more before it ends. The
+            // window has said its last word by then.
+            if closed.load(Ordering::SeqCst) {
+                return;
+            }
             let ui = weak.unwrap();
             let state = format!(
                 "{:?} asking={} frozen={} dirty={} {}",

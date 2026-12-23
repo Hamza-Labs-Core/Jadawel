@@ -551,7 +551,7 @@ impl CellValue {
     pub fn to_plain_string(&self) -> String {
         match self {
             Self::Empty => String::new(),
-            Self::Number(n) => numfmt::format_general_number(*n),
+            Self::Number(n) => numfmt::plain_number(*n),
             Self::Text(s) => s.to_string(),
             Self::RichText(runs) => runs.iter().map(|r| r.text.as_ref()).collect(),
             Self::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
