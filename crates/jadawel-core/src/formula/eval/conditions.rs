@@ -7,7 +7,6 @@ use super::dates::{
 use super::lookup::Attempt;
 use super::*;
 use std::collections::{BTreeMap, VecDeque};
-use std::rc::Rc;
 use std::sync::OnceLock;
 
 /// The most conditions that Excel takes.
@@ -26,7 +25,7 @@ const BLANK: &CellValue = &CellValue::Empty;
 const CIRCULAR: &CellValue = &CellValue::Error(CellError::Circular);
 
 /// The blocks of the same columns, by their first row. No two of them touch.
-pub(super) type Blocks = BTreeMap<u32, Rc<Block>>;
+pub(super) type Blocks = BTreeMap<u32, Arc<Block>>;
 
 /// What there is in some rows of some columns. It grows when a formula asks for more
 /// rows, so that a count that runs down a column reads each cell once. Rows that no
@@ -53,7 +52,7 @@ pub(super) struct Block {
 
 struct Condition {
     range: RangeKey,
-    block: Rc<Block>,
+    block: Arc<Block>,
     test: Criteria,
     /// Whether a cell with nothing in it is one that is looked for.
     blank: bool,
@@ -584,7 +583,7 @@ impl EvalCtx<'_, '_> {
     }
 
     /// The block that has all rows of a range, after `load`.
-    fn block(&self, (sheet, r1, c1, r2, c2): RangeKey) -> Option<Rc<Block>> {
+    fn block(&self, (sheet, r1, c1, r2, c2): RangeKey) -> Option<Arc<Block>> {
         let blocks = self.blocks.get(&(sheet, c1, c2))?;
         let (_, block) = blocks.range(..=r1).next_back()?;
         block.has((r1, r2)).then(|| block.clone())
@@ -620,7 +619,7 @@ impl EvalCtx<'_, '_> {
             };
             (first, last) = (first.min(block.first), last.max(block.last));
             // Nothing else holds on to it at this time.
-            if let Ok(block) = Rc::try_unwrap(block) {
+            if let Ok(block) = Arc::try_unwrap(block) {
                 if largest
                     .as_ref()
                     .is_none_or(|other| other.filled.len() < block.filled.len())
@@ -657,7 +656,7 @@ impl EvalCtx<'_, '_> {
             )?;
         }
         (block.first, block.last) = (first, last);
-        blocks.insert(first, Rc::new(block));
+        blocks.insert(first, Arc::new(block));
         self.blocks.insert((sheet, c1, c2), blocks);
         Ok(())
     }
