@@ -308,10 +308,7 @@ impl EvalCtx<'_, '_> {
         let (mut sum, mut count) = (0., 0usize);
         let mut best: Option<f64> = None;
         for place in places {
-            if !self.limit_coords.is_empty() {
-                let cell = (sheet, r1 + place.0, c1 + place.1);
-                self.limit_hit |= self.limit_coords.contains(&cell);
-            }
+            self.reads((sheet, r1 + place.0, c1 + place.1));
             match self.cell_at(wb, range, place) {
                 CellValue::Error(error) => return Err(*error),
                 CellValue::Number(n) => {
@@ -363,8 +360,7 @@ impl EvalCtx<'_, '_> {
             if *like.get_or_insert(size(range)) != size(range) {
                 return Err(CellError::Value);
             }
-            let (sheet, r1, c1, r2, c2) = range;
-            self.limit_hit |= self.range_has_limited(sheet, r1, c1, r2, c2);
+            self.reads_range(range);
             asked.push((range, self.eval_expr(wb, at.0, at.1, at.2, condition)));
         }
         if self.totals.is_none() {

@@ -161,6 +161,15 @@ fn broken(package: &Package) -> BTreeSet<String> {
             }
             continue;
         }
+        let rules = doc
+            .descendants()
+            .filter(|n| n.tag_name().name() == "cfRule");
+        let mut priorities = BTreeSet::new();
+        for priority in rules.filter_map(|n| n.attribute("priority")) {
+            if !priorities.insert(priority) {
+                problems.insert(format!("{path} has two rules with priority {priority}"));
+            }
+        }
         let (folder, file) = path.rsplit_once('/').unwrap_or(("", path));
         let links = package.parts.get(&format!("{folder}/_rels/{file}.rels"));
         let links = links.map_or(String::new(), |l| String::from_utf8_lossy(l).into_owned());
@@ -1547,28 +1556,72 @@ fn a_rule_that_compares_with_cells_beside_a_table_is_split() {
     assert_eq!(losses(&session), []);
     let saved = save("split-rules", &package, &session);
     let sheet = saved.text(SALES).replace("&apos;", "'");
-    for kept in [
-        r#"<conditionalFormatting sqref="B2:B5"><cfRule type="expression" priority="1" stopIfTrue="1"><formula>$B2&gt;$E2</formula></cfRule><cfRule type="cellIs" priority="2" operator="lessThan"><formula>$E2</formula></cfRule></conditionalFormatting>"#.to_owned(),
-        r#"<conditionalFormatting sqref="B6:B11"><cfRule type="expression" priority="1" stopIfTrue="1"><formula>$B6&gt;$E5</formula></cfRule><cfRule type="cellIs" priority="2" operator="lessThan"><formula>$E5</formula></cfRule></conditionalFormatting>"#.to_owned(),
+    let parts = [
+        r#"<conditionalFormatting sqref="B2:B5"><cfRule type="expression" priority="1" stopIfTrue="1"><formula>$B2&gt;$E2</formula></cfRule><cfRule type="cellIs" priority="3" operator="lessThan"><formula>$E2</formula></cfRule></conditionalFormatting>"#.to_owned(),
+        r#"<conditionalFormatting sqref="B6:B11"><cfRule type="expression" priority="2" stopIfTrue="1"><formula>$B6&gt;$E5</formula></cfRule><cfRule type="cellIs" priority="4" operator="lessThan"><formula>$E5</formula></cfRule></conditionalFormatting>"#.to_owned(),
         r#"<dataValidations count="3">"#.to_owned(),
         format!(r#"<dataValidation type="custom" sqref="A2:A5" xmlns:xr="{XR}" xr:uid="{uid}"><formula1>$A2&lt;$E2</formula1></dataValidation>"#),
         r#"<dataValidation type="custom" sqref="A6:A11" "#.to_owned(),
         "<formula1>$A6&lt;$E5</formula1></dataValidation>".to_owned(),
         format!("<xm:f>$B2&gt;'{ARABIC_NAME}'!$E2</xm:f></x14:cfRule><xm:sqref>B2:B5</xm:sqref>"),
         format!("<xm:f>$B6&gt;'{ARABIC_NAME}'!$E5</xm:f></x14:cfRule><xm:sqref>B6:B11</xm:sqref>"),
-    ] {
-        assert!(sheet.contains(&kept), "{kept}\n{sheet}");
+    ];
+    for (index, part) in parts.iter().enumerate() {
+        assert!(sheet.contains(part), "part {index} is missing");
     }
+    // The first rule still comes first in both halves, and no two are alike.
+    for priority in 1..=6 {
+        let written = format!(" priority=\"{priority}\"");
+        assert_eq!(sheet.matches(&written).count(), 1, "{priority}");
+    }
+    assert_eq!(sheet.matches(" priority=").count(), 6);
     // Each half of the newer rule and of the list has a name of its own.
-    assert_eq!(sheet.matches(id).count(), 1, "{sheet}");
-    assert_eq!(sheet.matches(uid).count(), 1, "{sheet}");
-    assert_eq!(sheet.matches(" xr:uid=\"{").count(), 2, "{sheet}");
-    assert_eq!(sheet.matches("<x14:cfRule ").count(), 2, "{sheet}");
+    assert_eq!(sheet.matches(id).count(), 1);
+    assert_eq!(sheet.matches(uid).count(), 1);
+    assert_eq!(sheet.matches(" xr:uid=\"{").count(), 2);
+    assert_eq!(sheet.matches("<x14:cfRule ").count(), 2);
 
     assert!(session.undo());
     assert!(session.undo());
     let saved = save("split-rules-back", &package, &session);
     assert_eq!(differences(&package, &saved), [""; 0]);
+}
+
+/// A pivot table names its rules by their priorities.
+#[test]
+fn a_pivot_table_follows_the_new_priority_of_its_rule() {
+    const PIVOT: &str = "xl/pivotTables/pivotTable1.xml";
+    let format = |priority: u32| {
+        format!(
+            r#"<conditionalFormat priority="{priority}"><pivotAreas count="1"><pivotArea/></pivotAreas></conditionalFormat>"#
+        )
+    };
+    let package = Package::new()
+        .after(
+            SALES,
+            "</sheetData>",
+            r#"<conditionalFormatting sqref="B2:B10"><cfRule type="expression" priority="1"><formula>$B2&gt;$E2</formula></cfRule></conditionalFormatting><conditionalFormatting pivot="1" sqref="H20:H22"><cfRule type="cellIs" priority="2" operator="lessThan"><formula>5</formula></cfRule></conditionalFormatting><conditionalFormatting sqref="J20"><cfRule type="cellIs" priority="7" operator="lessThan"><formula>5</formula></cfRule></conditionalFormatting>"#,
+        )
+        .part(
+            PIVOT,
+            "pivotTable",
+            format!(r#"<pivotTableDefinition xmlns="{MAIN}" name="P" cacheId="1"><location ref="H20:I22" firstHeaderRow="1" firstDataRow="1" firstDataCol="1"/><conditionalFormats count="2">{}{}</conditionalFormats></pivotTableDefinition>"#, format(2), format(9)),
+        )
+        .link(SALES, "rId1", "pivotTable", "../pivotTables/pivotTable1.xml");
+    let session = with_total(&package);
+    let saved = Package::read(&write_excel(session.workbook(), ExcelKind::Xlsx).unwrap());
+    let sheet = saved.text(SALES);
+    let find = |text: &str| sheet.find(text).unwrap_or_else(|| panic!("no {text}"));
+    assert_eq!(sheet.matches("<cfRule ").count(), 4);
+    assert!(find(r#"priority="1""#) < find(r#"priority="2""#));
+    let pivot = &sheet[find("pivot=\"1\"")..];
+    assert!(
+        pivot.contains(r#"<cfRule type="cellIs" priority="3""#),
+        "{pivot}"
+    );
+    assert!(sheet.contains(r#"priority="7""#));
+    let table = saved.text(PIVOT);
+    assert!(table.contains(&(format(3) + &format(9))), "{table}");
 }
 
 /// A color scale needs all of its cells together, so its rules are not split.

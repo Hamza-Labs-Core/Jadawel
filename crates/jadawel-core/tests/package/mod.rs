@@ -77,7 +77,27 @@ impl Package {
         }
     }
 
+    /// Without the list of the results that Jadawel worked out, which every file with
+    /// formulas gets.
     pub fn read(bytes: &[u8]) -> Self {
+        let mut package = Self::read_all(bytes);
+        package.parts.remove("xl/jadawelResults.xml");
+        for path in ["[Content_Types].xml", "xl/_rels/workbook.xml.rels"] {
+            let Some(data) = package.parts.get_mut(path) else {
+                continue;
+            };
+            let mut text = String::from_utf8(data.clone()).unwrap();
+            if let Some(at) = text.find("jadawelResults.xml") {
+                let start = text[..at].rfind('<').unwrap();
+                let end = at + text[at..].find('>').unwrap() + 1;
+                text.replace_range(start..end, "");
+                *data = text.into_bytes();
+            }
+        }
+        package
+    }
+
+    pub fn read_all(bytes: &[u8]) -> Self {
         let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
         let mut parts = BTreeMap::new();
         for index in 0..zip.len() {

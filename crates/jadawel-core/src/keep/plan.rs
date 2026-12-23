@@ -8,6 +8,7 @@ use roxmltree::Node;
 
 use super::adjust::{self, Outcome};
 use super::package::{Archive, Link};
+use super::priorities;
 use super::steps::{Fate, Track};
 use super::xml::{child, elements, raw};
 use super::{print, Kept, Source, Special, R};
@@ -123,6 +124,7 @@ fn part_points(path: &str) -> Points {
             "xl/externallinks/",
             "xl/featurepropertybag/",
             "xl/ink/",
+            "xl/jadawelresults.xml",
             "xl/macrosheets/",
             "xl/media/",
             "xl/metadata.xml",
@@ -648,6 +650,7 @@ impl<'a> Plan<'a> {
                 || (name == "ext" && child(node, "conditionalFormattings").is_some())
         };
         let mut lost_rules = false;
+        let mut rules = Vec::new();
         let by_id = by_id(&links);
         for node in elements(root).chain(list) {
             let ids: Vec<&str> = node
@@ -703,6 +706,7 @@ impl<'a> Plan<'a> {
                 own.lost.add(losses::element(node));
                 unneeded.extend(ids.iter().map(|id| id.to_string()));
             } else {
+                rules.extend(is_rule(node).then(|| node.range()));
                 own.edits.extend(outcome.edits);
                 needed.extend(ids.iter().map(|id| id.to_string()));
             }
@@ -716,6 +720,26 @@ impl<'a> Plan<'a> {
             let list = child(root, "extLst").into_iter().flat_map(elements);
             for node in elements(root).chain(list).filter(linked) {
                 own.dropped.insert(node.range().start);
+            }
+            rules.retain(|rule: &std::ops::Range<usize>| !own.dropped.contains(&rule.start));
+        }
+        if !own.edits.is_empty() {
+            let new = priorities::distinct(&kept.shell, &rules, &mut own.edits);
+            let tables = links.iter().filter(|link| {
+                let is_here = !new.is_empty() && !own.copy;
+                is_here && kind_of(link) == "pivottable" && !self.is_dropped(link)
+            });
+            let tables: Vec<String> = tables
+                .filter_map(|link| Some(link.part.as_ref()?.to_ascii_lowercase()))
+                .collect();
+            for part in tables {
+                let xml = match self.edited.get(&part) {
+                    Some(xml) => xml.clone(),
+                    None => self.archive.text(&part)?,
+                };
+                if let Some(xml) = priorities::in_pivot_table(&xml, &new) {
+                    self.edited.insert(part, xml);
+                }
             }
         }
         for link in &links {
