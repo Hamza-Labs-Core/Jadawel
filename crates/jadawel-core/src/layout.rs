@@ -113,18 +113,38 @@ impl SelectionRange {
         )
     }
 
-    pub fn contains_row(self, row: u32) -> bool {
-        let (r1, _, r2, _) = self.normalized();
-        row >= r1 && row <= r2
-    }
-
-    pub fn contains_col(self, col: u32) -> bool {
-        let (_, c1, _, c2) = self.normalized();
-        col >= c1 && col <= c2
-    }
-
-    pub fn contains_cell(self, row: u32, col: u32) -> bool {
-        self.contains_row(row) && self.contains_col(col)
+    /// The selected cells. If there are several, merged cells that are partly among them
+    /// are there as a whole, as in Excel.
+    pub fn area_on(self, sheet: &Sheet) -> MergedRange {
+        let (r1, c1, r2, c2) = self.normalized();
+        let mut area = MergedRange::clamped(r1, c1, r2, c2);
+        if (r1, c1) == (r2, c2) {
+            return area;
+        }
+        let grow = |area: &mut MergedRange, m: &MergedRange| {
+            let touches = m.start_row <= area.end_row
+                && m.end_row >= area.start_row
+                && m.start_col <= area.end_col
+                && m.end_col >= area.start_col;
+            if touches {
+                area.start_row = area.start_row.min(m.start_row);
+                area.start_col = area.start_col.min(m.start_col);
+                area.end_row = area.end_row.max(m.end_row);
+                area.end_col = area.end_col.max(m.end_col);
+            }
+        };
+        // One merged cell can bring in the next. Going both ways follows a chain in
+        // either order; the limit is for files made to have endless ones.
+        for _ in 0..32 {
+            let before = area;
+            sheet.merged_cells.iter().for_each(|m| grow(&mut area, m));
+            if area == before {
+                break;
+            }
+            let back = sheet.merged_cells.iter().rev();
+            back.for_each(|m| grow(&mut area, m));
+        }
+        area
     }
 }
 
@@ -863,6 +883,9 @@ impl GridLayout {
     ) -> DisplayList {
         let zoom = vp.zoom.clamp(0.25, 4.0);
         let z = zoom as f64;
+        let selected = vp.selection.map(|s| s.area_on(sheet));
+        let selected_row = |r| selected.is_some_and(|s| s.contains(r, s.start_col));
+        let selected_col = |c| selected.is_some_and(|s| s.contains(s.start_row, c));
         let hdr_w = if vp.show_headers {
             self.header_col_width * zoom
         } else {
@@ -1079,7 +1102,7 @@ impl GridLayout {
                     cmds.push(DisplayCommand::DrawHeaderCell {
                         rect: Rect::new(x, 0.0, w, hdr_h),
                         label: col_index_to_name(c),
-                        selected: vp.selection.is_some_and(|s| s.contains_col(c)),
+                        selected: selected_col(c),
                         is_row_header: false,
                     });
                 }
@@ -1097,7 +1120,7 @@ impl GridLayout {
                     cmds.push(DisplayCommand::DrawHeaderCell {
                         rect: Rect::new(x, 0.0, w, hdr_h),
                         label: col_index_to_name(c),
-                        selected: vp.selection.is_some_and(|s| s.contains_col(c)),
+                        selected: selected_col(c),
                         is_row_header: false,
                     });
                 }
@@ -1124,7 +1147,7 @@ impl GridLayout {
                     cmds.push(DisplayCommand::DrawHeaderCell {
                         rect: Rect::new(row_hdr_x, y, hdr_w, h),
                         label: r.saturating_add(1).to_string(),
-                        selected: vp.selection.is_some_and(|s| s.contains_row(r)),
+                        selected: selected_row(r),
                         is_row_header: true,
                     });
                 }
@@ -1141,7 +1164,7 @@ impl GridLayout {
                     cmds.push(DisplayCommand::DrawHeaderCell {
                         rect: Rect::new(row_hdr_x, y, hdr_w, h),
                         label: r.saturating_add(1).to_string(),
-                        selected: vp.selection.is_some_and(|s| s.contains_row(r)),
+                        selected: selected_row(r),
                         is_row_header: true,
                     });
                 }
@@ -1196,6 +1219,7 @@ impl GridLayout {
             0.0
         };
 
+        let selected = vp.selection.map(|s| s.area_on(sheet));
         let r_start = *row_range.start();
         let r_end = *row_range.end();
         let c_start = *col_range.start();
@@ -1541,7 +1565,7 @@ impl GridLayout {
                 }
 
                 if let Some(sel) = vp.selection {
-                    if sel.contains_cell(anchor_r, anchor_c) {
+                    if selected.is_some_and(|s| s.contains(anchor_r, anchor_c)) {
                         overlay_cmds.push(DisplayCommand::DrawSelectionFill { rect });
                     }
                     if sel.focus_row == anchor_r && sel.focus_col == anchor_c {

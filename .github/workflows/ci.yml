@@ -6,6 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+# A new push to a pull request replaces the run for the old one.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 permissions:
   contents: read
 
@@ -110,8 +114,9 @@ jobs:
           set -euo pipefail
           sudo apt-get install -y poppler-utils
           python3 -m venv "$RUNNER_TEMP/pdf"
-          "$RUNNER_TEMP/pdf/bin/pip" install --quiet pypdfium2==4.30.0 pillow==11.0.0
-          check=$(find ~/.cargo/git/checkouts/maktab-kit-*/ -path '*/.github/scripts/check_pdf.py' | head -1)
+          "$RUNNER_TEMP/pdf/bin/pip" install --quiet pypdfium2==4.30.0 pillow==12.0.0
+          kit=$(grep -om1 'Maktab-Kit?.*#[0-9a-f]\{7\}' Cargo.lock | tail -c 8)
+          check=$(ls ~/.cargo/git/checkouts/maktab-kit-*/"$kit"/.github/scripts/check_pdf.py)
           for file in "$RUNNER_TEMP"/print/*.pdf; do
             "$RUNNER_TEMP/pdf/bin/python" "$check" "$file" --any-order \
               --lines "${file%.pdf}.txt" --png "$RUNNER_TEMP/print/pages"
@@ -122,6 +127,20 @@ jobs:
           name: print
           path: ${{ runner.temp }}/print
           if-no-files-found: error
+      # Replaces what is on the clipboard, so it is never part of a normal test run.
+      - name: Copy and paste through the system clipboard
+        shell: bash
+        env:
+          SLINT_EMIT_DEBUG_INFO: "1"
+          JADAWEL_TEST_SYSTEM_CLIPBOARD: "1"
+          RUST_BACKTRACE: "1"
+        run: |
+          run=()
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get install -y xvfb xclip
+            run=(xvfb-run -a)
+          fi
+          ${run[@]+"${run[@]}"} cargo test --release --locked -j 4 -p jadawel-slint --test system_clipboard -- --ignored --nocapture
       - name: Render website samples at 1440x900
         if: runner.os == 'Linux'
         env:

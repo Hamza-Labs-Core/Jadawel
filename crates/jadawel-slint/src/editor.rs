@@ -1,6 +1,7 @@
 //! Window-owned editor state. Only the journal owns a workbook. Grid layout and
 //! the on-screen raster are derived from its current revision.
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
@@ -12,8 +13,8 @@ use jadawel_core::model::{
 };
 use jadawel_core::write::{save_xlsx_atomic, write_bytes_atomic};
 use jadawel_core::{
-    write_delimited, CellStyle, CellValue, CsvExportOptions, EditSession, GridLayout, JadawelError,
-    Result, SelectionRange, Sheet, StylePatch, Viewport,
+    write_delimited, CellStyle, CellValue, Clip, CsvExportOptions, EditSession, FillDirection,
+    GridLayout, JadawelError, PasteMode, Result, SelectionRange, Sheet, StylePatch, Viewport,
 };
 use jadawel_render::{RenderTheme, Renderer};
 use slint::{
@@ -36,6 +37,8 @@ const FIND_TURN: Duration = Duration::from_millis(6);
 /// Most cells and bytes one copy puts on the clipboard.
 const COPY_CELLS: usize = 250_000;
 const COPY_BYTES: usize = 16 * 1024 * 1024;
+/// Most cells that are also copied as a table with formats, for other apps.
+const COPY_TABLE_CELLS: u64 = 50_000;
 const FAMILIES: [&str; 6] = [
     "Alexandria",
     "Noto Naskh Arabic",
@@ -181,7 +184,10 @@ fn bind_editor_inner(
         search: None,
         find_timer: slint::Timer::default(),
         this: Weak::new(),
+        copied: None,
+        notice: None,
         used: None,
+        places: BTreeMap::new(),
     };
     state.normalize_selection();
     win.set_families(ModelRc::from(Rc::new(VecModel::from(
@@ -252,7 +258,10 @@ fn bind_editor_inner(
             let mut e = model.borrow_mut();
             let result = e.commit(&w);
             if e.finish(&w, result) {
-                e.copy(&w);
+                if let Some(message) = e.copy(w.get_ui_rtl(), false) {
+                    w.set_message(message.into());
+                }
+                e.sync_cut(&w);
             }
         }
     });
@@ -470,6 +479,10 @@ struct Search {
     landed: Option<SelectionRange>,
 }
 
+fn corners(area: jadawel_core::model::MergedRange) -> (u32, u32, u32, u32) {
+    (area.start_row, area.start_col, area.end_row, area.end_col)
+}
+
 // Walk populated cells only. A selection can span the entire worksheet.
 fn statistics(
     book: &jadawel_core::Workbook,
@@ -479,7 +492,7 @@ fn statistics(
     let Some(selection) = selection else {
         return Default::default();
     };
-    let (top, left, bottom, right) = selection.normalized();
+    let (top, left, bottom, right) = corners(selection.area_on(sheet));
     if top == bottom && left == right {
         return Default::default();
     }
@@ -514,6 +527,17 @@ fn statistics(
             .into()
     };
     (display(sum), display(sum / f64::from(count)))
+}
+
+/// A name for one copy that no other window uses.
+fn copy_marker() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COPIES: AtomicU64 = AtomicU64::new(0);
+    let time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let copy = COPIES.fetch_add(1, Ordering::Relaxed);
+    format!("{:x}-{:x}-{copy}", std::process::id(), time.as_nanos())
 }
 
 fn invalid(message: &str) -> JadawelError {
@@ -569,6 +593,12 @@ fn xlsx_omissions(sheets: &[Sheet], arabic: bool) -> String {
         format!("The XLSX copy will omit {}.", features.join(", "))
     }
 }
+
+/// When formulas could not stay formulas, in English and Arabic.
+const FORMULAS_AS_RESULTS: (&str, &str) = (
+    "Some formulas became their results, because they cannot work in their new place.",
+    "حلّت النتائج محل بعض الصيغ، لأنها لا تعمل في مكانها الجديد.",
+);
 
 fn editor_error(err: &JadawelError, arabic: bool) -> String {
     use JadawelError::*;
@@ -645,6 +675,49 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             }
             "Sorting cannot preserve comments, hyperlinks or conditional formatting." => "يتعذر الحفاظ على التعليقات والارتباطات التشعبية والتنسيق الشرطي عند الفرز.",
             "Cannot sort because a formula result is unavailable." => "تعذّر الفرز لأن نتيجة إحدى الصيغ غير متاحة.",
+            "Nothing to paste." => "لا يوجد ما يمكن لصقه.",
+            "Could not paste. The clipboard is not available right now." => {
+                "تعذّر اللصق. الحافظة غير متاحة الآن."
+            }
+            "Cut cells move with everything in them. Copy them to paste only their values." => {
+                "تنتقل الخلايا المقصوصة بكل ما فيها. انسخها إن أردت لصق قيمها فقط."
+            }
+            jadawel_core::edit::MOVE_FILTER_MESSAGE => {
+                "امسح عامل التصفية قبل نقل خلايا عبر صفوفه."
+            }
+            jadawel_core::edit::MOVE_HEADER_MESSAGE => {
+                "لا يمكن نقل عناوين جدول أو تصفية أو صف الإجمالي، ولا لصق خلايا مكانها."
+            }
+            jadawel_core::edit::MOVE_SPACE_MESSAGE => "لا يوجد مكان كافٍ هنا للخلايا المقصوصة.",
+            jadawel_core::edit::PASTE_MERGE_MESSAGE => "لا يمكن تنفيذ ذلك على خلية مدمجة.",
+            jadawel_core::edit::PASTE_SPACE_MESSAGE => "لا يوجد مكان كافٍ هنا للخلايا المنسوخة.",
+            jadawel_core::edit::PASTE_ARRAY_FILTER_MESSAGE => {
+                "امسح عامل التصفية قبل لصق صيغة صفيف."
+            }
+            jadawel_core::edit::PASTE_NUMBER_FORMATS_MESSAGE => {
+                "تنسيقات الأرقام في هذه الخلايا أكثر مما يتسع له مصنف Excel. الصق قيمها فقط."
+            }
+            jadawel_core::edit::PASTE_CELL_FORMATS_MESSAGE => {
+                "تنسيقات هذه الخلايا أكثر مما يتسع له مصنف Excel. الصق قيمها فقط."
+            }
+            jadawel_core::edit::FORMULA_LENGTH_MESSAGE => {
+                "هذه الصيغة طويلة جدًا. أقصى طول يسمح به Excel هو 8192 حرفًا."
+            }
+            jadawel_core::edit::ARRAY_IN_TABLE_MESSAGE => {
+                "لا يمكن وضع صيغة الصفيف هذه داخل جدول."
+            }
+            STALE_COPY_MESSAGE => {
+                "تغيّرت الورقة بعد نسخ هذه الخلايا، فلم تعد صيغها صالحة. انسخها من جديد، أو الصق قيمها فقط."
+            }
+            UNREADABLE_COPY_MESSAGE => {
+                "تعذّرت قراءة الخلايا المنسوخة. انسخ عددًا أقل من الخلايا في كل مرة."
+            }
+            jadawel_core::edit::PASTE_FILTER_MESSAGE => {
+                "امسح عامل التصفية قبل لصق الخلايا المدمجة."
+            }
+            jadawel_core::edit::MERGE_SIZE_MESSAGE => {
+                "لتنفيذ ذلك، يجب أن تكون الخلايا المدمجة كلها بالحجم نفسه."
+            }
             "Select a visible row." => "حدّد صفًا ظاهرًا.",
             "Clear the filter before shifting its rows."
             | "Clear the filter before shifting its columns."
@@ -675,6 +748,10 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             r if r.contains("truncated") => "لا يمكن تعديل مصنف لم يُحمّل بالكامل أو حفظه.",
             r if r.contains("cell text") => "يتجاوز نص الخلية الحد الأقصى لعدد الأحرف.",
             r if r.contains("styled range") => "نطاق التنسيق كبير جدًا. حدّد عددًا أقل من الخلايا.",
+            r if r.contains("pasted range") => {
+                "الخلايا المنسوخة أكثر من اللازم. انسخ عددًا أقل منها."
+            }
+            r if r.contains("fill range") => "نطاق التعبئة كبير جدًا. حدّد عددًا أقل من الخلايا.",
             r if r.contains("sheet limit") => "بلغ المصنف الحد الأقصى لعدد الأوراق.",
             r if r.contains("row limit") => "سيؤدي الإدراج إلى تجاوز الحد الأقصى للصفوف.",
             r if r.contains("column limit") => "سيؤدي الإدراج إلى تجاوز الحد الأقصى للأعمدة.",
@@ -699,6 +776,48 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
     .into()
 }
 
+/// A copied formula would refer to other cells than it did when it was copied.
+const STALE_COPY_MESSAGE: &str = "The sheet changed after these cells were copied, so their formulas no longer fit. Copy them again, or paste only their values.";
+const UNREADABLE_COPY_MESSAGE: &str =
+    "The copied cells could not be read. Copy fewer cells at a time.";
+
+/// A sheet and what is selected on it.
+type Place = (usize, SelectionRange);
+
+struct Copied {
+    /// Says whether the table on the clipboard is still this one.
+    marker: String,
+    text: String,
+    clip: Rc<Clip>,
+    cut: Cut,
+    /// [`EditSession::reference_state`] at the time of the copy.
+    references: (u64, u64),
+}
+
+/// What the next paste is made from.
+struct ToPaste<'a> {
+    clip: Rc<Clip>,
+    /// Set if it is what was copied or cut here, to say which of the two.
+    cut: Option<&'a Cut>,
+    /// Its formulas refer to cells that have moved, or have another name now.
+    stale: bool,
+    /// The form that has the formulas could not be read.
+    unread: bool,
+}
+
+/// Whether the copied cells are to leave their place.
+enum Cut {
+    No,
+    /// They move with the next paste, if nothing else changes before.
+    Pending {
+        sheet: usize,
+        range: jadawel_core::model::MergedRange,
+        revision: u64,
+    },
+    /// They have moved, so there is nothing left to paste.
+    Done,
+}
+
 struct Editor {
     session: EditSession,
     source: Option<PathBuf>,
@@ -713,8 +832,14 @@ struct Editor {
     /// Continues a search that did not finish within one turn.
     find_timer: slint::Timer,
     this: Weak<RefCell<Editor>>,
+    /// What was copied here last, with more than the clipboard can hold.
+    copied: Option<Copied>,
+    /// Something to say about an action that worked.
+    notice: Option<String>,
     /// The revision and sheet of the last used area, and its rows and columns.
     used: Option<((u64, usize), (u32, u32))>,
+    /// The selections that undo (first) and redo (second) go back to, by revision.
+    places: BTreeMap<u64, (Option<Place>, Option<Place>)>,
 }
 
 impl Editor {
@@ -857,6 +982,11 @@ impl Editor {
             .unwrap_or(SelectionRange::single(0, 0))
     }
 
+    /// The first and last row and column that an action is for.
+    fn selected_cells(&self) -> (u32, u32, u32, u32) {
+        corners(self.selection().area_on(self.current()))
+    }
+
     fn style(&self) -> &CellStyle {
         let s = self.selection();
         let id = self
@@ -876,8 +1006,10 @@ impl Editor {
             if self.viewport.selection.is_none() {
                 return Err(invalid("No visible cells"));
             }
+            let before = self.place();
             self.session
                 .set_cell_input(self.sheet, s.focus_row, s.focus_col, draft.as_str())?;
+            self.remember_place(before);
             w.set_confirming_stale(false);
             // An action after a successful commit may itself fail. Never apply
             // the same edit twice on retry.
@@ -886,15 +1018,35 @@ impl Editor {
         Ok(())
     }
 
+    fn place(&self) -> (u64, Option<Place>) {
+        let place = self.viewport.selection.map(|s| (self.sheet, s));
+        (self.session.revision(), place)
+    }
+
+    /// Keep what was selected around an edit, for undo and redo.
+    fn remember_place(&mut self, before: (u64, Option<Place>)) {
+        let after = self.place();
+        if before.0 == after.0 {
+            return;
+        }
+        self.places.entry(before.0).or_default().0 = before.1;
+        self.places.entry(after.0).or_default().1 = after.1;
+        // More than the history has steps.
+        while self.places.len() > 300 {
+            self.places.pop_first();
+        }
+    }
+
     fn finish(&mut self, w: &Window, result: Result<()>) -> bool {
         w.set_notice("".into());
+        let notice = self.notice.take().unwrap_or_default();
         if let Err(err) = result {
             w.set_message(editor_error(&err, w.get_ui_rtl()).into());
             self.sync_revision(w);
             self.paint(w);
             return false;
         }
-        w.set_message("".into());
+        w.set_message(notice.into());
         w.set_inline_edit(false);
         self.sync(w);
         true
@@ -910,7 +1062,7 @@ impl Editor {
             }
             return Ok(filter.range);
         }
-        let (mut top, mut left, mut bottom, mut right) = self.selection().normalized();
+        let (mut top, mut left, mut bottom, mut right) = self.selected_cells();
         if top == bottom {
             // A single cell uses the contiguous block in the active column.
             let key = self.selection().focus_col;
@@ -996,6 +1148,9 @@ impl Editor {
         if action == Cancel
             || (action == Undo && (w.get_inline_edit() || w.get_draft() != w.get_original()))
         {
+            if action == Cancel && !w.get_inline_edit() && w.get_draft() == w.get_original() {
+                self.keep_cut_cells();
+            }
             return Ok(());
         }
         self.commit(w)?;
@@ -1019,7 +1174,8 @@ impl Editor {
             return Err(invalid("No visible cells"));
         }
         let sheet = self.sheet;
-        let (r, c, r2, c2) = self.selection().normalized();
+        let before = self.place();
+        let (r, c, r2, c2) = self.selected_cells();
         let rtl = self.current().right_to_left;
         match action {
             Commit | Cancel => return Ok(()),
@@ -1088,6 +1244,23 @@ impl Editor {
             }
             Clear => {
                 self.session.clear_range(sheet, r, c, r2, c2)?;
+            }
+            Action::Cut => {
+                self.session.ensure_editable()?;
+                self.notice = self.copy(w.get_ui_rtl(), true);
+            }
+            Paste => self.paste(w, (r, c, r2, c2), arg == 1)?,
+            FillDown | FillRight => {
+                let direction = if action == FillDown {
+                    FillDirection::Down
+                } else {
+                    FillDirection::Right
+                };
+                let report = self.session.fill_range(sheet, r, c, r2, c2, direction)?;
+                if report.formulas_as_values > 0 {
+                    let (en, ar) = FORMULAS_AS_RESULTS;
+                    self.notice = Some(if w.get_ui_rtl() { ar } else { en }.into());
+                }
             }
             InsertRow => {
                 self.session.insert_rows(sheet, r, 1)?;
@@ -1224,6 +1397,17 @@ impl Editor {
             self.viewport.scroll_x = 0.;
             self.viewport.scroll_y = 0.;
         }
+        if matches!(action, Undo | Redo) {
+            let places = self.places.get(&self.session.revision());
+            let place = places.and_then(|p| if action == Undo { p.0 } else { p.1 });
+            let sheets = &self.session.workbook().sheets;
+            if let Some((sheet, selection)) =
+                place.filter(|(i, _)| sheets.get(*i).is_some_and(Sheet::is_visible))
+            {
+                self.sheet = sheet;
+                self.viewport.selection = Some(selection);
+            }
+        }
         if matches!(
             action,
             Undo | Redo
@@ -1235,6 +1419,9 @@ impl Editor {
                 | DeleteRow
                 | InsertCol
                 | DeleteCol
+                | Paste
+                | FillDown
+                | FillRight
                 | Merge
                 | Unmerge
                 | Freeze
@@ -1248,6 +1435,9 @@ impl Editor {
             self.normalize_selection();
         }
         self.reveal();
+        if !matches!(action, Undo | Redo) {
+            self.remember_place(before);
+        }
         Ok(())
     }
 
@@ -1542,37 +1732,251 @@ impl Editor {
         (self.layout.col_offset(cols), self.layout.row_offset(rows))
     }
 
-    fn copy(&self, w: &Window) {
-        if self.viewport.selection.is_none() {
-            return;
+    /// Paste at the selection, then select what was pasted.
+    fn paste(&mut self, w: &Window, at: (u32, u32, u32, u32), values: bool) -> Result<()> {
+        self.session.ensure_editable()?;
+        let (r, c, r2, c2) = at;
+        let arabic = w.get_ui_rtl();
+        let say = |en: &'static str, ar: &'static str| if arabic { ar } else { en };
+        let mut notices = Vec::new();
+        let ToPaste {
+            clip,
+            cut,
+            stale,
+            unread,
+        } = self.clip_to_paste()?;
+        let mut left_in_place = false;
+        let range = match cut {
+            Some(Cut::Done) => return Err(invalid("Nothing to paste.")),
+            Some(Cut::Pending { .. }) if values => {
+                return Err(invalid(
+                    "Cut cells move with everything in them. Copy them to paste only their values.",
+                ))
+            }
+            Some(&Cut::Pending {
+                sheet,
+                range,
+                revision,
+            }) if revision == self.session.revision() => {
+                let moved = self.session.move_range(sheet, range, self.sheet, (r, c))?;
+                if let Some(copied) = &mut self.copied {
+                    copied.cut = Cut::Done;
+                }
+                moved
+            }
+            _ if stale && !values => return Err(invalid(STALE_COPY_MESSAGE)),
+            cut => {
+                left_in_place = matches!(cut, Some(Cut::Pending { .. }));
+                let mode = if values {
+                    PasteMode::Values
+                } else {
+                    PasteMode::All
+                };
+                let area = jadawel_core::model::MergedRange::clamped(r, c, r2, c2);
+                let report = self.session.paste(self.sheet, area, &clip, mode)?;
+                if report.formulas_as_values > 0 {
+                    let (en, ar) = FORMULAS_AS_RESULTS;
+                    notices.push(say(en, ar));
+                }
+                if report.arrays_as_values > 0 {
+                    notices.push(say(
+                        "Only part of an array formula was copied, so its results were pasted instead.",
+                        "نُسخ جزء فقط من صيغة صفيف، فلُصقت نتائجه بدل الصيغة.",
+                    ));
+                }
+                if unread {
+                    notices.push(say(
+                        "The full copy could not be read, so only what the cells show was pasted, without any formulas.",
+                        "تعذّرت قراءة النسخة الكاملة، فلُصق ما تعرضه الخلايا فقط، من دون أي صيغ.",
+                    ));
+                }
+                report.range
+            }
+        };
+        if left_in_place {
+            self.keep_cut_cells();
+            notices.push(say(
+                "The cells were copied and the originals stayed, because the workbook changed after the cut.",
+                "لُصقت نسخة من الخلايا وبقي الأصل في مكانه، لأن المصنف تغيّر بعد القص.",
+            ));
         }
-        let (r1, c1, r2, c2) = self.selection().normalized();
+        if !notices.is_empty() {
+            self.notice = Some(notices.join(" "));
+        }
+        self.viewport.selection = Some(SelectionRange {
+            anchor_row: range.end_row,
+            anchor_col: range.end_col,
+            focus_row: range.start_row,
+            focus_col: range.start_col,
+        });
+        Ok(())
+    }
+
+    /// Cut cells that have not moved yet stay where they are. They can still be pasted.
+    fn keep_cut_cells(&mut self) {
+        if let Some(copied) = &mut self.copied {
+            if matches!(copied.cut, Cut::Pending { .. }) {
+                copied.cut = Cut::No;
+            }
+        }
+    }
+
+    /// Say in the status bar which cells the next paste moves.
+    fn sync_cut(&self, w: &Window) {
+        let cells = match self.copied.as_ref().map(|copied| &copied.cut) {
+            Some(&Cut::Pending {
+                range, revision, ..
+            }) if revision == self.session.revision() => {
+                let first = format_cell_ref(range.start_row, range.start_col);
+                let last = format_cell_ref(range.end_row, range.end_col);
+                if first == last {
+                    first
+                } else {
+                    format!("{first}:{last}")
+                }
+            }
+            _ => String::new(),
+        };
+        w.set_cut_cells(cells.into());
+    }
+
+    fn clip_to_paste(&self) -> Result<ToPaste<'_>> {
+        let content = self.clipboard.read().map_err(|error| {
+            tracing::warn!(%error, "could not read the clipboard");
+            invalid("Could not paste. The clipboard is not available right now.")
+        })?;
+        let text = content.text.as_deref().filter(|text| !text.is_empty());
+        let html = content.html.as_deref();
+        if let Some(copied) = &self.copied {
+            let still_there = match html {
+                Some(html) => {
+                    jadawel_core::clipboard::marker_of(html) == Some(copied.marker.as_str())
+                }
+                None => {
+                    let plain = |text: &str| text.replace('\r', "");
+                    content.spreadsheet.is_none() && text.map(plain) == Some(plain(&copied.text))
+                }
+            };
+            if still_there {
+                let (cells, tables) = self.session.reference_state();
+                let clip = &copied.clip;
+                let stale = (cells != copied.references.0 && clip.has_formulas())
+                    || (tables != copied.references.1 && clip.has_table_references());
+                return Ok(ToPaste {
+                    clip: clip.clone(),
+                    cut: Some(&copied.cut),
+                    stale,
+                    unread: false,
+                });
+            }
+        }
+        // From the form that keeps the most to the one that keeps the least.
+        let xml = content.spreadsheet.as_deref();
+        let full = xml.and_then(|xml| Clip::from_xml_spreadsheet(xml, text));
+        let unread = full.is_none() && (xml.is_some() || content.spreadsheet_unread);
+        full.or_else(|| Clip::from_html(html?, text))
+            .or_else(|| Clip::from_text(text?))
+            .map(|clip| ToPaste {
+                clip: Rc::new(clip),
+                cut: None,
+                stale: false,
+                unread,
+            })
+            .ok_or_else(|| {
+                invalid(if unread {
+                    UNREADABLE_COPY_MESSAGE
+                } else {
+                    "Nothing to paste."
+                })
+            })
+    }
+
+    /// Copy the selection, and remember it as cut if it is to move. Returns what there
+    /// is to say about it.
+    fn copy(&mut self, arabic: bool, cut: bool) -> Option<String> {
+        self.viewport.selection?;
+        let (r1, c1, mut r2, mut c2) = self.selected_cells();
+        let whole = jadawel_core::model::MergedRange::clamped(r1, c1, r2, c2);
+        let area = |r2: u32, c2: u32| u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1);
+        if area(r2, c2) > COPY_CELLS as u64 {
+            // Whole rows and columns are mostly empty.
+            let (rows, cols) = self.used_cells();
+            r2 = r2.min(rows.saturating_sub(1).max(r1));
+            c2 = c2.min(cols.saturating_sub(1).max(c1));
+        }
         let book = self.session.workbook();
         let export = self
             .current()
             .range_to_tsv_ex(r1, c1, r2, c2, book, COPY_CELLS, COPY_BYTES);
-        let arabic = w.get_ui_rtl();
-        if let Err(error) = self.clipboard.set_text(&export.text) {
-            tracing::warn!(%error, "could not copy the selection");
-            w.set_message(
+        if cut && export.truncated {
+            return Some(
                 if arabic {
-                    "تعذّر النسخ. الحافظة غير متاحة الآن."
+                    "التحديد كبير جدًا ولا يمكن قصّه. حدّد عددًا أقل من الخلايا."
                 } else {
-                    "Could not copy. The clipboard is not available right now."
-                }
-                .into(),
-            );
-        } else if export.truncated {
-            let (rows, cols) = (export.rows_exported, export.cols_exported);
-            w.set_message(
-                if arabic {
-                    format!("التحديد كبير جدًا، فنُسخ جزء منه فقط: {rows} × {cols}.")
-                } else {
-                    format!("The selection is too large. Only {rows} × {cols} cells were copied.")
+                    "The selection is too large to cut. Select fewer cells."
                 }
                 .into(),
             );
         }
+        let mut copied = None;
+        let result = if export.truncated {
+            self.clipboard.set_text(&export.text)
+        } else {
+            let range = jadawel_core::model::MergedRange::clamped(r1, c1, r2, c2);
+            // What is pasted here also clears cells next to whole rows and columns.
+            let clip = Clip::copy(book, self.current(), whole);
+            let marker = copy_marker();
+            let small = area(r2, c2) <= COPY_TABLE_CELLS;
+            let result = if small {
+                let html = if range == whole {
+                    clip.to_html(book, &marker)
+                } else {
+                    Clip::copy(book, self.current(), range).to_html(book, &marker)
+                };
+                self.clipboard.set_table(&export.text, &html)
+            } else {
+                self.clipboard.set_text(&export.text)
+            };
+            copied = Some(Copied {
+                marker,
+                text: export.text,
+                clip: Rc::new(clip),
+                references: self.session.reference_state(),
+                cut: if cut {
+                    Cut::Pending {
+                        sheet: self.sheet,
+                        range: whole,
+                        revision: self.session.revision(),
+                    }
+                } else {
+                    Cut::No
+                },
+            });
+            result
+        };
+        if result.is_ok() {
+            self.copied = copied;
+        }
+        if let Err(error) = result {
+            tracing::warn!(%error, "could not copy the selection");
+            return Some(
+                match (cut, arabic) {
+                    (true, true) => "تعذّر القص. الحافظة غير متاحة الآن.",
+                    (true, false) => "Could not cut. The clipboard is not available right now.",
+                    (false, true) => "تعذّر النسخ. الحافظة غير متاحة الآن.",
+                    (false, false) => "Could not copy. The clipboard is not available right now.",
+                }
+                .into(),
+            );
+        }
+        let (rows, cols) = (export.rows_exported, export.cols_exported);
+        export.truncated.then(|| {
+            if arabic {
+                format!("التحديد كبير جدًا، فنُسخ جزء منه فقط: {rows} × {cols}.")
+            } else {
+                format!("The selection is too large. Only {rows} × {cols} cells were copied.")
+            }
+        })
     }
 
     /// Search the active sheet for `query`. An empty query ends the search.
@@ -1788,6 +2192,7 @@ impl Editor {
         let sheet = self.current();
         let book = self.session.workbook();
         self.sync_revision(w);
+        self.sync_cut(w);
         w.set_no_visible_cells(self.viewport.selection.is_none());
         w.set_read_only(
             self.viewport.selection.is_none() || self.session.ensure_editable().is_err(),
@@ -1871,7 +2276,7 @@ impl Editor {
         } else {
             "".into()
         });
-        let (r1, c1, r2, c2) = s.normalized();
+        let (r1, c1, r2, c2) = self.selected_cells();
         let (sum, average) = statistics(book, sheet, self.viewport.selection);
         w.set_selection_sum(sum);
         w.set_selection_average(average);
@@ -1886,7 +2291,7 @@ impl Editor {
             .and_then(|_| sheet.get_cell(r, c))
             .map(|cell| {
                 if let Some(formula) = &cell.formula {
-                    format!("={formula}")
+                    format!("={}", jadawel_core::formula::shown_formula(formula))
                 } else if let CellValue::Number(n) = &cell.value {
                     if n.fract() == 0.
                         && book

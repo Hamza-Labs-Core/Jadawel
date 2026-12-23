@@ -19,6 +19,8 @@ pub use editor::{
     bind_editor_with_update_backend,
 };
 
+#[cfg(not(target_os = "macos"))]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -54,23 +56,204 @@ pub fn ui_has_debug_info() -> bool {
 /// while headless tests can inspect writes deterministically.
 pub trait ClipboardProvider: Send + Sync {
     fn set_text(&self, text: &str) -> std::result::Result<(), String>;
+
+    /// Write a table as HTML, and as `text` for apps that take nothing else.
+    fn set_table(&self, text: &str, _html: &str) -> std::result::Result<(), String> {
+        self.set_text(text)
+    }
+
+    /// What there is to paste. Empty if a provider can only write.
+    fn read(&self) -> std::result::Result<ClipboardContent, String> {
+        Ok(ClipboardContent::default())
+    }
 }
+
+/// One copy, in each form that a sheet can read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClipboardContent {
+    pub text: Option<String>,
+    pub html: Option<String>,
+    /// `XML Spreadsheet`, which Excel for Windows offers.
+    pub spreadsheet: Option<String>,
+    /// There was an `XML Spreadsheet`, but it could not be read.
+    pub spreadsheet_unread: bool,
+}
+
+/// The most of one form that is read. A larger one is passed over.
+const MAX_CLIPBOARD_BYTES: usize = 32 * 1024 * 1024;
 
 /// Real OS clipboard backed by `arboard`.
 pub struct SystemClipboard;
 
+impl SystemClipboard {
+    /// On X11 and Wayland what was copied is gone once the last handle closes, so one
+    /// stays open there.
+    fn with<T>(
+        f: impl FnOnce(&mut arboard::Clipboard) -> std::result::Result<T, arboard::Error>,
+    ) -> std::result::Result<T, String> {
+        let open = || arboard::Clipboard::new().map_err(|e| format!("clipboard init: {e}"));
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            static KEPT: Mutex<Option<arboard::Clipboard>> = Mutex::new(None);
+            let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+            if kept.is_none() {
+                *kept = Some(open()?);
+            }
+            let clipboard = kept.as_mut().expect("opened above");
+            f(clipboard).map_err(|e| format!("clipboard: {e}"))
+        }
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        f(&mut open()?).map_err(|e| format!("clipboard: {e}"))
+    }
+}
+
 impl ClipboardProvider for SystemClipboard {
     fn set_text(&self, text: &str) -> std::result::Result<(), String> {
-        let mut cb = arboard::Clipboard::new().map_err(|e| format!("clipboard init: {e}"))?;
-        cb.set_text(text.to_owned())
-            .map_err(|e| format!("clipboard write: {e}"))
+        Self::with(|cb| cb.set_text(text))
     }
+
+    fn set_table(&self, text: &str, html: &str) -> std::result::Result<(), String> {
+        Self::with(|cb| cb.set_html(html, Some(text)))
+    }
+
+    fn read(&self) -> std::result::Result<ClipboardContent, String> {
+        #[cfg(target_os = "macos")]
+        return read_clipboard();
+        #[cfg(not(target_os = "macos"))]
+        {
+            // Reading asks the app that copied, which may have stopped answering. The
+            // window must not wait for it, nor start another read on top of that one.
+            static READING: AtomicBool = AtomicBool::new(false);
+            #[cfg(unix)]
+            Self::with(|_| Ok(()))?;
+            if READING.swap(true, Ordering::AcqRel) {
+                return Err("clipboard: the last read has not ended".into());
+            }
+            let (send, receive) = std::sync::mpsc::channel();
+            let reader = std::thread::Builder::new()
+                .name("clipboard".into())
+                .spawn(move || {
+                    let content = read_clipboard();
+                    READING.store(false, Ordering::Release);
+                    let _ = send.send(content);
+                });
+            if let Err(error) = reader {
+                READING.store(false, Ordering::Release);
+                return Err(format!("clipboard: {error}"));
+            }
+            receive
+                .recv_timeout(CLIPBOARD_WAIT)
+                .unwrap_or_else(|_| Err("clipboard: no answer from the other app".into()))
+        }
+    }
+}
+
+/// How long a paste waits for the app that the copy comes from.
+#[cfg(not(target_os = "macos"))]
+const CLIPBOARD_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(windows)]
+fn read_clipboard() -> std::result::Result<ClipboardContent, String> {
+    use clipboard_win::{formats::CF_UNICODETEXT, raw, register_format, Clipboard};
+    let _open = Clipboard::new_attempts(10).map_err(|e| format!("clipboard open: {e}"))?;
+    let format = |name: &str| register_format(name).map(|format| format.get());
+    let bytes = |name: &str| {
+        let format = format(name)?;
+        raw::size(format).filter(|size| size.get() <= MAX_CLIPBOARD_BYTES)?;
+        let mut bytes = Vec::new();
+        raw::get_vec(format, &mut bytes).ok()?;
+        let text = String::from_utf8_lossy(&bytes);
+        Some(text.trim_end_matches('\0').to_owned())
+    };
+    let text = raw::size(CF_UNICODETEXT)
+        .filter(|size| size.get() <= MAX_CLIPBOARD_BYTES)
+        .and_then(|_| {
+            let mut text = Vec::new();
+            raw::get_string(&mut text).ok()?;
+            String::from_utf8(text).ok()
+        });
+    const XML: &str = "XML Spreadsheet";
+    let spreadsheet = bytes(XML);
+    Ok(ClipboardContent {
+        text,
+        html: bytes("HTML Format").map(|raw| html_page(&raw).to_owned()),
+        spreadsheet_unread: spreadsheet.is_none() && format(XML).is_some_and(raw::is_format_avail),
+        spreadsheet,
+    })
+}
+
+#[cfg(not(windows))]
+fn read_clipboard() -> std::result::Result<ClipboardContent, String> {
+    let mut clipboard = arboard::Clipboard::new().map_err(|e| format!("clipboard init: {e}"))?;
+    html_and_text(|form| match form {
+        Form::Html => clipboard.get().html(),
+        Form::Text => clipboard.get_text(),
+    })
+}
+
+/// The forms that `arboard` can read.
+#[cfg(any(test, not(windows)))]
+#[derive(Clone, Copy, PartialEq)]
+enum Form {
+    Html,
+    Text,
+}
+
+/// Some programs on X11, such as `xclip`, answer each request with the one type they have.
+/// For a form they lack, `arboard` then gives an error instead of saying that it is not there.
+/// The same happens to a form that they do have if they copy while text is being read, as
+/// `arboard` asks for text under several names. So the whole read is tried again before
+/// such a form counts as missing. Other errors stay errors.
+///
+/// An app that was stuck first answers the requests that nobody waits for any more, and
+/// the next read may take those answers for its own. So a read that finds nothing is tried
+/// again too, unless the app is slow to answer.
+#[cfg(any(test, not(windows)))]
+fn html_and_text(
+    mut get: impl FnMut(Form) -> std::result::Result<String, arboard::Error>,
+) -> std::result::Result<ClipboardContent, String> {
+    use arboard::Error;
+    const TRIES: usize = 5;
+    let started = std::time::Instant::now();
+    let other_type = |error: &Error| matches!(error, Error::Unknown { description } if description.contains("incorrect type"));
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let html = get(Form::Html).ok();
+        let text = match get(Form::Text) {
+            Ok(text) => Some(text),
+            // A table will do.
+            Err(_) if html.is_some() => None,
+            Err(Error::ContentNotAvailable | Error::ConversionFailure) => None,
+            Err(error) if other_type(&error) => None,
+            Err(error) => return Err(format!("clipboard: {error}")),
+        };
+        let again = tries < TRIES && started.elapsed() < std::time::Duration::from_secs(1);
+        if html.is_none() && text.is_none() && again {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            continue;
+        }
+        let small = |form: &String| form.len() <= MAX_CLIPBOARD_BYTES;
+        return Ok(ClipboardContent {
+            html: html.filter(small),
+            text: text.filter(small),
+            ..Default::default()
+        });
+    }
+}
+
+/// The page itself, with its styles, from the format that Windows apps share. The lines
+/// before it only say where its parts are.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn html_page(raw: &str) -> &str {
+    raw.find('<').map_or("", |start| &raw[start..])
 }
 
 /// In-memory clipboard implementation for deterministic unit & UI tests.
 #[derive(Default)]
 pub struct MemoryClipboard {
     writes: Mutex<Vec<String>>,
+    content: Mutex<ClipboardContent>,
 }
 
 impl MemoryClipboard {
@@ -89,6 +272,11 @@ impl MemoryClipboard {
     pub fn write_count(&self) -> usize {
         self.writes.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
+
+    /// Stand in for a copy from another app.
+    pub fn put(&self, content: ClipboardContent) {
+        *self.content.lock().unwrap_or_else(|e| e.into_inner()) = content;
+    }
 }
 
 impl ClipboardProvider for MemoryClipboard {
@@ -97,7 +285,29 @@ impl ClipboardProvider for MemoryClipboard {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(text.to_owned());
+        self.put(ClipboardContent {
+            text: Some(text.to_owned()),
+            ..Default::default()
+        });
         Ok(())
+    }
+
+    fn set_table(&self, text: &str, html: &str) -> std::result::Result<(), String> {
+        self.set_text(text)?;
+        self.put(ClipboardContent {
+            text: Some(text.to_owned()),
+            html: Some(html.to_owned()),
+            ..Default::default()
+        });
+        Ok(())
+    }
+
+    fn read(&self) -> std::result::Result<ClipboardContent, String> {
+        Ok(self
+            .content
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone())
     }
 }
 
@@ -704,7 +914,8 @@ impl ViewerState {
             .viewport
             .selection
             .unwrap_or_else(|| SelectionRange::single(0, 0));
-        let (r1, c1, r2, c2) = sel.normalized();
+        let area = sel.area_on(self.current_sheet());
+        let (r1, c1, r2, c2) = (area.start_row, area.start_col, area.end_row, area.end_col);
         let export = self.current_sheet().range_to_tsv_ex(
             r1,
             c1,
@@ -887,7 +1098,11 @@ impl ViewerState {
         let sheet = self.current_sheet();
         if let Some(cell) = sheet.get_cell(r, c) {
             if let Some(formula) = &cell.formula {
-                return (cell_ref, format!("={formula}"), true);
+                return (
+                    cell_ref,
+                    format!("={}", jadawel_core::formula::shown_formula(formula)),
+                    true,
+                );
             }
             return (
                 cell_ref,
@@ -906,7 +1121,8 @@ impl ViewerState {
             .viewport
             .selection
             .unwrap_or_else(|| SelectionRange::single(0, 0));
-        let (r1, c1, r2, c2) = sel.normalized();
+        let area = sel.area_on(self.current_sheet());
+        let (r1, c1, r2, c2) = (area.start_row, area.start_col, area.end_row, area.end_col);
         let mut base = if r1 == r2 && c1 == c2 {
             format!("{} • {} cells", dir, sheet.cells.len())
         } else {
@@ -1572,4 +1788,78 @@ pub fn demo_workbook() -> Workbook {
     wb.sheets.push(en);
     let _ = recalculate_workbook(&mut wb, &EvalLimits::default());
     wb
+}
+
+#[cfg(test)]
+mod clipboard_tests {
+    use super::{html_and_text, Form};
+    use arboard::Error;
+
+    fn other_type() -> Error {
+        Error::Unknown {
+            description: "incorrect type received from clipboard".into(),
+        }
+    }
+
+    #[test]
+    fn a_copy_made_during_the_read_is_read_again() {
+        let mut reads = 0;
+        let got = html_and_text(|form| {
+            reads += 1;
+            match (form, reads) {
+                (Form::Html, 1) => Err(Error::ContentNotAvailable),
+                (Form::Html, _) | (Form::Text, 2) => Err(other_type()),
+                (Form::Text, _) => Ok("5".into()),
+            }
+        });
+        assert_eq!(got.unwrap().text.as_deref(), Some("5"));
+        assert_eq!(reads, 4);
+    }
+
+    #[test]
+    fn an_app_that_was_stuck_is_asked_again() {
+        let mut reads = 0;
+        let got = html_and_text(|_| {
+            reads += 1;
+            if reads < 5 {
+                return Err(Error::ContentNotAvailable);
+            }
+            Ok("<table>".into())
+        });
+        assert_eq!(got.unwrap().html.as_deref(), Some("<table>"));
+        // One that takes long is not asked over and over.
+        let mut reads = 0;
+        let got = html_and_text(|_| {
+            reads += 1;
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            Err(Error::ContentNotAvailable)
+        });
+        assert_eq!((got, reads), (Ok(Default::default()), 4));
+    }
+
+    #[test]
+    fn a_form_of_another_type_is_missing() {
+        // An image, for example.
+        assert_eq!(html_and_text(|_| Err(other_type())), Ok(Default::default()));
+        let table = html_and_text(|form| match form {
+            Form::Html => Ok("<table>".into()),
+            Form::Text => Err(other_type()),
+        });
+        assert_eq!(table.unwrap().html.as_deref(), Some("<table>"));
+    }
+
+    #[test]
+    fn a_busy_clipboard_stays_an_error() {
+        let mut reads = 0;
+        let got = html_and_text(|_| {
+            reads += 1;
+            Err(Error::ClipboardOccupied)
+        });
+        assert!(got.is_err());
+        assert_eq!(reads, 2);
+        let gone = || Error::Unknown {
+            description: "connection closed".into(),
+        };
+        assert!(html_and_text(|_| Err(gone())).is_err());
+    }
 }
