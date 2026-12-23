@@ -733,7 +733,9 @@ export component JadawelEditor inherits Window {
                     root.cycle-find(ev.modifiers.shift || ev.text == Key.Backtab);
                     return accept;
                 }
-                if (ev.text != Key.F6) { return reject; }
+                // Save, bold, italic and the command search work from here too.
+                if (ev.text != Key.F6 && !((ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.alt
+                    && (ev.text == "s" || ev.text == "S" || ev.text == "b" || ev.text == "B" || ev.text == "i" || ev.text == "I" || ev.text == "k" || ev.text == "K"))) { return reject; }
             }
             if (ev.modifiers.control || ev.modifiers.meta) {
                 if (ev.modifiers.shift && (ev.text == "u" || ev.text == "U")) {
