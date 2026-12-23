@@ -77,8 +77,58 @@ fn formulas<'a, 'i>(node: Node<'a, 'i>) -> Vec<(Written<'a, 'i>, String)> {
     found
 }
 
-/// A rule for the cells in its `sqref`, which is an attribute or an element.
-fn rule(track: Track<'_>, node: Node<'_, '_>, edits: &mut Edits<'_>) -> Fate<()> {
+/// Whether a rule says something about each cell alone. A color scale, for example, needs
+/// all of them together.
+fn is_for_each_cell(node: Node<'_, '_>) -> bool {
+    const ALONE: [&str; 11] = [
+        "expression",
+        "cellIs",
+        "containsText",
+        "notContainsText",
+        "beginsWith",
+        "endsWith",
+        "containsBlanks",
+        "notContainsBlanks",
+        "containsErrors",
+        "notContainsErrors",
+        "timePeriod",
+    ];
+    match node.tag_name().name() {
+        "dataValidation" => true,
+        "conditionalFormatting" => {
+            let alone =
+                |rule: Node<'_, '_>| rule.attribute("type").is_some_and(|t| ALONE.contains(&t));
+            elements(node).all(|part| match part.tag_name().name() {
+                "cfRule" => alone(part) && child(part, "extLst").is_none(),
+                name => name == "sqref",
+            })
+        }
+        _ => false,
+    }
+}
+
+/// An identifier for a part of a rule, the same one each time.
+fn part_id(id: &str, part: usize) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let half = |half: u8| {
+        let mut hasher = DefaultHasher::new();
+        (id, part, half).hash(&mut hasher);
+        hasher.finish()
+    };
+    let (a, b) = (half(0), half(1));
+    format!(
+        "{{{:08X}-{:04X}-{:04X}-{:04X}-{:012X}}}",
+        a >> 32,
+        (a >> 16) & 0xFFFF,
+        a & 0xFFFF,
+        b >> 48,
+        b & 0xFFFF_FFFF_FFFF
+    )
+}
+
+/// A rule for the cells in its `sqref`, which is an attribute or an element. The answer is
+/// how many rules it has become.
+fn rule(track: Track<'_>, node: Node<'_, '_>, edits: &mut Edits<'_>) -> Fate<usize> {
     let list = child(node, "sqref");
     let written = match list {
         Some(list) => text(list),
@@ -92,50 +142,76 @@ fn rule(track: Track<'_>, node: Node<'_, '_>, edits: &mut Edits<'_>) -> Fate<()>
         areas,
         formulas: texts,
     };
-    let new = match track.rule(old.clone()) {
+    let new = match is_for_each_cell(node) {
+        true => track.parts(old.clone()),
+        false => match track.rule(old.clone()) {
+            Fate::Stays(new) => Fate::Stays(vec![new]),
+            Fate::Gone => Fate::Gone,
+            Fate::Lost => Fate::Lost,
+        },
+    };
+    let new = match new {
         Fate::Stays(new) => new,
         Fate::Gone => return Fate::Gone,
         Fate::Lost => return Fate::Lost,
     };
-    if new.areas != old.areas {
-        if is_on(node.attribute("pivot")) {
-            return Fate::Lost;
-        }
-        let areas = write_areas(&new.areas);
-        match list {
-            Some(list) => edits.text(list, &areas),
-            None => edits.attribute(node, "sqref", Some(&areas)),
-        }
+    if is_on(node.attribute("pivot")) && !matches!(&new[..], [one] if one.areas == old.areas) {
+        return Fate::Lost;
     }
-    for ((place, old), new) in places.iter().zip(&old.formulas).zip(&new.formulas) {
-        if old != new {
-            match place {
-                Written::Text(node) => edits.text(*node, new),
-                Written::Attribute(node, name) => edits.attribute(*node, name, Some(new)),
+    let write = |new: &Rule, edits: &mut Edits<'_>| {
+        if new.areas != old.areas {
+            let areas = write_areas(&new.areas);
+            match list {
+                Some(list) => edits.text(list, &areas),
+                None => edits.attribute(node, "sqref", Some(&areas)),
             }
         }
+        for ((place, old), new) in places.iter().zip(&old.formulas).zip(&new.formulas) {
+            if old != new {
+                match place {
+                    Written::Text(node) => edits.text(*node, new),
+                    Written::Attribute(node, name) => edits.attribute(*node, name, Some(new)),
+                }
+            }
+        }
+    };
+    if let [one] = &new[..] {
+        write(one, edits);
+        return Fate::Stays(1);
     }
-    Fate::Stays(())
+    let mut copies = String::new();
+    for (index, part) in new.iter().enumerate() {
+        let mut copy = Edits::new(node.document().input_text());
+        write(part, &mut copy);
+        let named = elements(node).filter(|n| index > 0 && n.has_attribute("id"));
+        for (rule, id) in named.filter_map(|n| Some((n, n.attribute("id")?))) {
+            copy.attribute(rule, "id", Some(&part_id(id, index)));
+        }
+        copies.push_str(&copy.finish_part(node.range()));
+    }
+    edits.replace(node.range(), copies);
+    Fate::Stays(new.len())
 }
 
 /// Go through the items of a list, each on its own, and leave out those without a place.
+/// `item` says how many there are now in place of one.
 fn list<'a, 'i>(
     node: Node<'a, 'i>,
-    mut item: impl FnMut(Node<'a, 'i>, &mut Edits<'a>) -> Fate<()>,
+    mut item: impl FnMut(Node<'a, 'i>, &mut Edits<'a>) -> Fate<usize>,
 ) -> Outcome {
     let mut edits = Edits::new(node.document().input_text());
     let (mut left, mut lost, mut all) = (0, false, 0);
     for part in elements(node) {
         all += 1;
         match item(part, &mut edits) {
-            Fate::Stays(()) => left += 1,
+            Fate::Stays(count) => left += count,
             fate => {
                 lost |= fate == Fate::Lost;
                 edits.remove(part);
             }
         }
     }
-    if left < all && node.has_attribute("count") {
+    if left != all && node.has_attribute("count") {
         edits.attribute(node, "count", Some(&left.to_string()));
     }
     Outcome::of(left == 0, lost, edits)
@@ -146,7 +222,7 @@ fn cell_attribute(
     node: Node<'_, '_>,
     name: &str,
     edits: &mut Edits<'_>,
-) -> Fate<()> {
+) -> Fate<usize> {
     let Some((row, col)) = node.attribute(name).and_then(parse_cell_ref) else {
         return Fate::Lost;
     };
@@ -158,7 +234,7 @@ fn cell_attribute(
     match new {
         Fate::Stays(rule) => {
             edits.attribute(node, name, Some(&write_areas(&rule.areas)));
-            Fate::Stays(())
+            Fate::Stays(1)
         }
         Fate::Gone => Fate::Gone,
         Fate::Lost => Fate::Lost,
@@ -197,7 +273,7 @@ fn breaks(track: Track<'_>, node: Node<'_, '_>, is_row: bool) -> Outcome {
         }
         edits.attribute(part, "id", Some(&id.to_string()));
         manual += u32::from(is_on(part.attribute("man")));
-        Fate::Stays(())
+        Fate::Stays(1)
     });
     if !outcome.gone && node.has_attribute("manualBreakCount") {
         let mut edits = Edits::new(node.document().input_text());
@@ -227,7 +303,7 @@ fn sparklines(track: Track<'_>, groups: Node<'_, '_>) -> Outcome {
                 "sparklines" => {
                     for chart in elements(part) {
                         match rule(track, chart, edits) {
-                            Fate::Stays(()) => left += 1,
+                            Fate::Stays(count) => left += count,
                             fate => {
                                 lost |= fate == Fate::Lost;
                                 edits.remove(chart);
@@ -240,7 +316,7 @@ fn sparklines(track: Track<'_>, groups: Node<'_, '_>) -> Outcome {
         }
         match left {
             0 => Fate::Gone,
-            _ => Fate::Stays(()),
+            _ => Fate::Stays(1),
         }
     });
     outcome.lost |= lost;
@@ -253,7 +329,7 @@ pub(super) fn element(track: Track<'_>, node: Node<'_, '_>) -> Outcome {
         "conditionalFormatting" => {
             let mut edits = Edits::new(node.document().input_text());
             match rule(track, node, &mut edits) {
-                Fate::Stays(()) => Outcome::of(false, false, edits),
+                Fate::Stays(_) => Outcome::of(false, false, edits),
                 Fate::Gone => Outcome::of(true, false, edits),
                 Fate::Lost => Outcome::lost(),
             }
@@ -272,13 +348,13 @@ pub(super) fn element(track: Track<'_>, node: Node<'_, '_>) -> Outcome {
             let mut edits = Edits::new(node.document().input_text());
             if node.has_attribute("sqref") {
                 // The cells with the results, which go to a summary.
-                if rule(track, node, &mut edits) != Fate::Stays(()) {
+                if !matches!(rule(track, node, &mut edits), Fate::Stays(_)) {
                     return Outcome::lost();
                 }
             }
             let cells = node.descendants();
             for part in cells.filter(|n| n.tag_name().name() == "inputCells") {
-                if cell_attribute(track, part, "r", &mut edits) != Fate::Stays(()) {
+                if !matches!(cell_attribute(track, part, "r", &mut edits), Fate::Stays(_)) {
                     return Outcome::lost();
                 }
             }

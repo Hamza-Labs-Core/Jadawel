@@ -712,6 +712,73 @@ fn a_cell_in_the_last_row_does_not_fall_out() {
 }
 
 #[test]
+fn formats_in_the_last_row_stay() {
+    let mut s = neighbors();
+    let red = StylePatch {
+        fill_color: Some(Some(Color {
+            r: 255,
+            g: 0,
+            b: 0,
+            a: 255,
+        })),
+        ..StylePatch::default()
+    };
+    s.set_range_style(0, 1_048_575, 0, 1_048_575, 2, &red)
+        .unwrap();
+    let wanted = fill(s.workbook(), 1_048_575, 1);
+    assert!(wanted.is_some());
+    let mut on = setup(None);
+    on.total_row = true;
+    s.format_as_table(0, SALES, &on).unwrap();
+    // The cells beside the table did not move, so this was not a whole row.
+    assert_eq!(text(&s, 5, 4), "four");
+    assert_eq!(text(&s, 5, 0), "A note");
+    for col in 0..3 {
+        assert_eq!(fill(s.workbook(), 1_048_575, col), wanted);
+    }
+}
+
+#[test]
+fn formulas_on_other_sheets_follow_the_cells_under_a_table() {
+    let mut s = neighbors();
+    let other = s.add_sheet("Other", false).unwrap();
+    let home = s.workbook().sheets[0].name.clone();
+    let cases = [
+        ("B7", "B8"),
+        ("SUM(B5:B20)", "SUM(B6:B21)"),
+        ("SUM(B2:B9)", "SUM(B2:B10)"),
+        ("SUM(B2:B4)", "SUM(B2:B4)"),
+        ("SUM(B5:E20)", "SUM(B5:E20)"),
+        ("E6", "E6"),
+    ];
+    let named = |f: &str| match f.strip_prefix("SUM(") {
+        Some(range) => format!("SUM('{home}'!{range}"),
+        None => format!("'{home}'!{f}"),
+    };
+    for (row, (before, _)) in cases.iter().enumerate() {
+        let input = format!("={}", named(before));
+        s.set_cell_input(other, row as u32, 0, &input).unwrap();
+    }
+    // The same address on its own sheet has nothing to do with it.
+    s.set_cell_input(other, 9, 0, "=B7").unwrap();
+    let mut on = setup(None);
+    on.total_row = true;
+    s.format_as_table(0, SALES, &on).unwrap();
+    let read = |book: &Workbook, row: usize| -> String {
+        let cell = book.sheets[other].get_cell(row as u32, 0).unwrap();
+        cell.formula.as_deref().unwrap().replace('\'', "")
+    };
+    for book in [s.workbook(), &saved(&s, "table-total-elsewhere")] {
+        for (row, (_, after)) in cases.iter().enumerate() {
+            assert_eq!(read(book, row), named(after).replace('\'', ""));
+        }
+        assert_eq!(read(book, 9), "B7");
+        let first = &book.sheets[other].get_cell(0, 0).unwrap().value;
+        assert_eq!(*first, CellValue::Number(7.0));
+    }
+}
+
+#[test]
 fn an_option_gives_no_fill_back_that_was_taken() {
     let mut s = sales();
     let mut wanted = setup(look(Layout::Columns));
