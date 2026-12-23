@@ -2,7 +2,7 @@
 
 ## Open a file
 
-Double-click the file, or drop it on the Jadawel shortcut. Jadawel reads `.xlsx`, `.ods`, `.csv` and `.tsv` files.
+Double-click the file, or drop it on the Jadawel shortcut. Jadawel reads `.xlsx`, `.xlsm`, `.xltx`, `.xltm`, `.ods`, `.csv` and `.tsv` files.
 
 The file you open is never changed. Jadawel always writes a new file.
 
@@ -21,10 +21,10 @@ When a workbook has hidden sheets, the sheets pane lists **Show hidden sheets…
 
 ## Save a new copy
 
-Saving always creates a new `.xlsx` file. It never replaces the file you opened or any other file.
+Saving always creates a new file. It never replaces the file you opened or any other file.
 
 1. Press <kbd>Ctrl+S</kbd>, click **Save** in the title bar, or choose **File** > **Save a new copy**.
-2. The **Save a new copy · XLSX** dialog shows a suggested path. Keep it or type another path that ends in `.xlsx`.
+2. The **Save a new copy · XLSX** dialog shows a suggested path. Keep it or type another path that ends in `.xlsx`, `.xlsm` (with macros), `.xltx` (template) or `.xltm` (template with macros). The name of the dialog shows the type.
 3. Choose **Save**.
 
 After the save, the title bar shows the new file and the status bar says **Saved on this device**. The next save makes another file: Jadawel suggests the name with a number at the end.
@@ -42,7 +42,8 @@ Jadawel starts from the file you opened and changes only what you changed. What 
 
 Some things cannot stay. The save dialog names them, with their sheets:
 
-- **Macros and digital signatures.** An `.xlsx` file cannot have macros, and a signature is only valid for the original file.
+- **Macros, if you save as `.xlsx` or `.xltx`.** Keep the extension `.xlsm` or `.xltm` and the macros stay as they are. Jadawel never runs or changes them. If you renamed or deleted a sheet, the dialog reminds you that macros may still look for it. Jadawel does not check cell addresses inside macros.
+- **The digital signature.** It is valid only for the original file. A signature on the macros themselves stays with them.
 - **What has no right place any more.** You inserted a row in the middle of a pivot table, sorted some of the rows that a rule is for, or deleted cells that a rule uses. If you move cells at all, the copy also leaves out saved views, form controls and embedded objects on that sheet. Undo the change and they are kept.
 - **What uses a sheet that you deleted,** for example a rule or a pivot table that uses its cells.
 - **What Jadawel cannot read in an `.ods` file or a Strict Open XML workbook.** It builds a new workbook from these files.

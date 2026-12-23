@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
 use crate::error::{JadawelError, Result};
+use crate::excel_kind::ExcelKind;
 use crate::formula::excel_names::to_file;
 use crate::model::{
     BorderLineStyle, CellError, CellValue, Color, HorizontalAlign, VerticalAlign, Workbook,
@@ -109,12 +110,18 @@ fn border_style_str(s: BorderLineStyle) -> Option<&'static str> {
 
 /// Serialize `wb` into a valid, self-contained OOXML `.xlsx` ZIP package.
 pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
-    let rebuilt = rebuild(wb)?;
-    crate::keep::save(wb, rebuilt)
+    write_excel(wb, ExcelKind::Xlsx)
+}
+
+/// Serialize `wb` into an Excel file of this kind. Macros of the opened file stay as they
+/// are if the new file may have them. They are never run or read.
+pub fn write_excel(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
+    let rebuilt = rebuild(wb, kind)?;
+    crate::keep::save(wb, kind, rebuilt)
 }
 
 /// A new file with everything the model holds and nothing else.
-fn rebuild(wb: &Workbook) -> Result<Vec<u8>> {
+fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
     if !wb.truncation_warnings.is_empty() || wb.sheets.iter().any(|s| s.truncated) {
         return Err(JadawelError::SecurityLimit(
             "refusing to serialize truncated workbook".to_string(),
@@ -2275,9 +2282,10 @@ fn rebuild(wb: &Workbook) -> Result<Vec<u8>> {
              <Types xmlns=\"{CT_NS}\">\
              <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
              <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
-             <Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>\
+             <Override PartName=\"/xl/workbook.xml\" ContentType=\"{}\"/>\
              <Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>\
-             <Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/>"
+             <Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/>",
+            kind.content_type()
         ))?;
         for idx in 0..wb.sheets.len() {
             let sid = idx + 1;
@@ -2583,7 +2591,8 @@ pub fn write_bytes_atomic(
     Ok(())
 }
 
-/// Atomically save a [`Workbook`] as `.xlsx` to `target`, refusing to silently clobber
+/// Atomically save a [`Workbook`] to `target`, as the kind of Excel file that its extension
+/// names and otherwise as `.xlsx`, refusing to silently clobber
 /// `protected_input` when provided and refusing to overwrite an existing file unless
 /// `allow_overwrite` is `true`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -2593,7 +2602,7 @@ pub fn save_xlsx_atomic(
     protected_input: Option<&Path>,
     allow_overwrite: bool,
 ) -> Result<()> {
-    let bytes = write_xlsx(wb)?;
+    let bytes = write_excel(wb, ExcelKind::of(target).unwrap_or_default())?;
     write_bytes_atomic(&bytes, target, protected_input, allow_overwrite)
 }
 

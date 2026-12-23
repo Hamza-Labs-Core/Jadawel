@@ -13,8 +13,9 @@ use jadawel_core::model::{
 };
 use jadawel_core::write::{save_xlsx_atomic, write_bytes_atomic};
 use jadawel_core::{
-    write_delimited, CellStyle, CellValue, Clip, CsvExportOptions, EditSession, FillDirection,
-    GridLayout, JadawelError, PasteMode, Result, SelectionRange, Sheet, StylePatch, Viewport,
+    write_delimited, CellStyle, CellValue, Clip, CsvExportOptions, EditSession, ExcelKind,
+    FillDirection, GridLayout, JadawelError, PasteMode, Result, SelectionRange, Sheet, StylePatch,
+    Viewport,
 };
 use jadawel_render::{RenderTheme, Renderer};
 use slint::{
@@ -362,9 +363,14 @@ fn bind_editor_inner(
             .map(|hint| SharedString::from(hint.text.as_str()))
             .unwrap_or_default()
     });
-    win.on_xlsx_omissions(move |arabic| {
+    win.on_file_omissions(move |name, arabic| {
         let e = editor.borrow();
-        crate::loss_text::for_copy(e.session.workbook(), arabic).into()
+        let kind = ExcelKind::of(Path::new(name.as_str())).unwrap_or_default();
+        crate::loss_text::for_copy(e.session.workbook(), kind, arabic).into()
+    });
+    win.on_excel_kind(|name| {
+        let kind = ExcelKind::of(Path::new(name.as_str())).unwrap_or_default();
+        kind.extension().to_uppercase().into()
     });
     win.on_change_extension(move |ext| {
         if let Some(w) = weak.upgrade() {
@@ -555,7 +561,9 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
     match err {
         MalformedContent(reason) => match reason.as_str() {
             "Expected .xlsx, .csv or .tsv" => "اختر امتداد ‎.xlsx أو ‎.csv أو ‎.tsv للتصدير.",
-            "Save requires .xlsx" => "يتطلب الحفظ امتداد ‎.xlsx.",
+            "Save requires .xlsx, .xlsm, .xltx or .xltm" => {
+                "يتطلب الحفظ امتداد ‎.xlsx أو ‎.xlsm أو ‎.xltx أو ‎.xltm."
+            }
             "Confirm use of potentially stale formula results" => {
                 "أكّد استخدام نتائج الصيغ التي قد تكون قديمة."
             }
@@ -775,7 +783,10 @@ impl Editor {
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Jadawel".to_owned());
-        let filename = format!("{stem}-{suffix}.xlsx");
+        // A workbook with macros stays one, and a template too.
+        let kind = self.source.as_deref().and_then(ExcelKind::of);
+        let extension = kind.unwrap_or_default().extension();
+        let filename = format!("{stem}-{suffix}.{extension}");
         if let Some(src) = self.source.as_deref() {
             if !crate::update::is_path_in_protected_install_dirs(src, &self.protected_install_dirs)
             {
@@ -824,7 +835,7 @@ impl Editor {
         let source = self.source.as_deref();
         let book = self.session.workbook();
         match ext.as_str() {
-            "xlsx" => save_xlsx_atomic(book, path, source, false)?,
+            _ if ExcelKind::of(path).is_some() => save_xlsx_atomic(book, path, source, false)?,
             "csv" | "tsv" if export => {
                 let bytes = write_delimited(
                     book,
@@ -841,7 +852,7 @@ impl Editor {
                 return Err(invalid(if export {
                     "Expected .xlsx, .csv or .tsv"
                 } else {
-                    "Save requires .xlsx"
+                    "Save requires .xlsx, .xlsm, .xltx or .xltm"
                 }))
             }
         }
@@ -868,7 +879,7 @@ impl Editor {
             // The writer never overwrites. Suggest a fresh revision for the next save.
             let stem = path.file_stem().unwrap_or_default().to_string_lossy();
             w.set_save_path(
-                path.with_file_name(format!("{stem}-{}.xlsx", self.session.revision()))
+                path.with_file_name(format!("{stem}-{}.{ext}", self.session.revision()))
                     .to_string_lossy()
                     .as_ref()
                     .into(),
@@ -2409,8 +2420,8 @@ mod arabic_text_tests {
     #[test]
     fn omissions_and_errors_keep_ascii_digits_and_parity() {
         let demo = crate::demo_workbook();
-        let en = crate::loss_text::for_copy(&demo, false);
-        let ar = crate::loss_text::for_copy(&demo, true);
+        let en = crate::loss_text::for_copy(&demo, ExcelKind::Xlsx, false);
+        let ar = crate::loss_text::for_copy(&demo, ExcelKind::Xlsx, true);
         assert!(
             en.contains("XLSX") && en.contains("Pictures") && en.contains("Links in cells"),
             "en={en}"

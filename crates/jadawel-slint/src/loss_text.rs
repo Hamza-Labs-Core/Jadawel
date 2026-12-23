@@ -1,28 +1,48 @@
 // SPDX-License-Identifier: MPL-2.0
 //! What saving leaves out, in words.
-use jadawel_core::losses::{losses_on_save, Loss, LossKind};
-use jadawel_core::Workbook;
+use jadawel_core::losses::{losses_on_save_as, sheets_macros_may_miss, Loss, LossKind};
+use jadawel_core::{ExcelKind, Workbook};
 
 /// Sheets named one by one. The others are counted.
 const NAMED_SHEETS: usize = 3;
 
 /// The message above a file name. Empty if nothing is lost.
-pub(crate) fn for_copy(book: &Workbook, arabic: bool) -> String {
-    let list = list(book, arabic);
+pub(crate) fn for_copy(book: &Workbook, kind: ExcelKind, arabic: bool) -> String {
+    let list = list(book, kind, arabic);
+    let macros = macros(book, kind, arabic);
     if list.is_empty() {
-        return list;
+        return macros;
     }
+    let name = kind.extension().to_uppercase();
     let head = if arabic {
-        "لا يستطيع جداول حفظ كل ما في هذا المصنف. لن يحتوي ملف \u{2066}XLSX\u{2069} الجديد على:"
+        format!("لا يستطيع جداول حفظ كل ما في هذا المصنف. لن يحتوي ملف \u{2066}{name}\u{2069} الجديد على:")
     } else {
-        "Jadawel cannot save everything in this workbook. The new XLSX file will not have:"
+        format!(
+            "Jadawel cannot save everything in this workbook. The new {name} file will not have:"
+        )
     };
-    format!("{head}\n{list}")
+    let gap = if macros.is_empty() { "" } else { "\n" };
+    format!("{head}\n{list}{gap}{macros}")
+}
+
+/// A line about macros that stay, but may not work any more.
+fn macros(book: &Workbook, kind: ExcelKind, arabic: bool) -> String {
+    let missing = sheets_macros_may_miss(book, kind);
+    if missing.is_empty() {
+        return String::new();
+    }
+    let names: Vec<_> = missing.iter().map(String::as_str).collect();
+    let names = sheet_names(&names, arabic);
+    if arabic {
+        format!("تبقى وحدات الماكرو، لكنها قد لا تعمل إذا كانت تستخدم أوراقًا غيّرت اسمها أو حذفتها: {names}")
+    } else {
+        format!("The macros stay, but may not work if they use sheets that you renamed or deleted: {names}")
+    }
 }
 
 /// A line for each kind of content that saving leaves out, with its sheets.
-pub(crate) fn list(book: &Workbook, arabic: bool) -> String {
-    let lines: Vec<_> = losses_on_save(book)
+pub(crate) fn list(book: &Workbook, kind: ExcelKind, arabic: bool) -> String {
+    let lines: Vec<_> = losses_on_save_as(book, kind)
         .iter()
         .map(|loss| line(loss, book, arabic))
         .collect();
@@ -44,23 +64,27 @@ fn line(loss: &Loss, book: &Workbook, arabic: bool) -> String {
         }
         .to_owned()
     } else {
-        // One more is as short as saying so.
-        let named = if count == NAMED_SHEETS + 1 {
-            count
-        } else {
-            count.min(NAMED_SHEETS)
-        };
-        let names: Vec<_> = loss.sheets[..named]
-            .iter()
-            .map(|&index| sheet_name(&book.sheets[index].name))
-            .collect();
-        let mut text = names.join(if arabic { "، " } else { ", " });
-        if count > named {
-            text.push_str(&more_sheets(count - named, arabic));
-        }
-        text
+        let names = loss.sheets.iter().map(|&index| &*book.sheets[index].name);
+        sheet_names(&names.collect::<Vec<_>>(), arabic)
     };
     format!("• {kind}: {sheets}")
+}
+
+/// The first few names, and how many more there are.
+fn sheet_names(names: &[&str], arabic: bool) -> String {
+    let count = names.len();
+    // One more is as short as saying so.
+    let named = if count == NAMED_SHEETS + 1 {
+        count
+    } else {
+        count.min(NAMED_SHEETS)
+    };
+    let list: Vec<_> = names[..named].iter().map(|name| sheet_name(name)).collect();
+    let mut text = list.join(if arabic { "، " } else { ", " });
+    if count > named {
+        text.push_str(&more_sheets(count - named, arabic));
+    }
+    text
 }
 
 /// A name from the file, which must not change the order or the lines of the message.
@@ -94,7 +118,10 @@ fn name(kind: LossKind) -> (&'static str, &'static str) {
     use LossKind::*;
     match kind {
         Macros => ("Macros", "وحدات الماكرو"),
-        Signature => ("The digital signature", "التوقيع الرقمي"),
+        Signature => (
+            "The digital signature, which is valid only for the original file",
+            "التوقيع الرقمي، لأنه لا يصح إلا للملف الأصلي",
+        ),
         Comments => ("Notes and comments", "الملاحظات والتعليقات"),
         ConditionalFormatting => (
             "Colours and icons by rule (conditional formatting)",
@@ -268,7 +295,7 @@ mod tests {
     fn sheets_are_named_and_the_rest_are_counted() {
         let names: Vec<_> = (1..=9).map(|n| format!("ورقة{n}")).collect();
         let names: Vec<_> = names.iter().map(String::as_str).collect();
-        let text = |linked, arabic| list(&book(&names, linked), arabic);
+        let text = |linked, arabic| list(&book(&names, linked), ExcelKind::Xlsx, arabic);
         assert_eq!(text(0, false), "");
         assert_eq!(text(1, false), "• Links in cells: \u{2068}ورقة1\u{2069}");
         assert!(!text(4, false).contains("more"));
@@ -299,7 +326,7 @@ mod tests {
 
     #[test]
     fn a_sheet_name_cannot_rearrange_the_message() {
-        let text = list(&book(&["a\n\u{202e}b\u{2069}"], 1), false);
+        let text = list(&book(&["a\n\u{202e}b\u{2069}"], 1), ExcelKind::Xlsx, false);
         assert_eq!(text, "• Links in cells: \u{2068}ab\u{2069}");
     }
 }

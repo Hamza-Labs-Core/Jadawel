@@ -5,9 +5,11 @@ mod package;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use jadawel_core::losses::{losses_on_save, LossKind as K};
+use jadawel_core::losses::{
+    losses_on_save, losses_on_save_as, sheets_macros_may_miss, LossKind as K,
+};
 use jadawel_core::model::{Color, MergedRange};
-use jadawel_core::{write_xlsx, EditSession, StylePatch, Workbook};
+use jadawel_core::{write_excel, EditSession, ExcelKind, StylePatch, Workbook};
 use package::{Package, ARABIC, ARABIC_NAME, MAIN, REL, SALES};
 
 const BOOK: &str = "xl/workbook.xml";
@@ -27,7 +29,11 @@ fn open(package: &Package) -> EditSession {
 /// Save and check that the new file is whole. `name` is the name of the pair of files that
 /// the Open XML SDK checks in CI.
 fn save(name: &str, before: &Package, session: &EditSession) -> Package {
-    let bytes = write_xlsx(session.workbook()).unwrap();
+    save_as(name, before, session, ExcelKind::Xlsx)
+}
+
+fn save_as(name: &str, before: &Package, session: &EditSession, kind: ExcelKind) -> Package {
+    let bytes = write_excel(session.workbook(), kind).unwrap();
     if let Some(folder) = std::env::var_os("JADAWEL_KEEP_DIR") {
         let folder = std::path::PathBuf::from(folder);
         std::fs::create_dir_all(&folder).unwrap();
@@ -47,7 +53,11 @@ fn save(name: &str, before: &Package, session: &EditSession) -> Package {
         cells(again.workbook()),
         "{name}: cells"
     );
-    assert_eq!(losses(&again), [], "{name}: nothing is left to lose");
+    assert_eq!(
+        losses_as(&again, kind),
+        [],
+        "{name}: nothing is left to lose"
+    );
     after
 }
 
@@ -725,26 +735,47 @@ fn links_in_cells_stay_and_follow_the_cells() {
     assert!(!saved.text(ARABIC).contains("location="));
 }
 
-#[test]
-fn macros_and_signatures_are_left_out_of_an_xlsx_file() {
-    let package = everything()
+const VBA: &str = "xl/vbaProject.bin";
+
+/// The full workbook with macros, their signature and a button on the ribbon.
+fn with_macros() -> Package {
+    let link =
+        |name: &str| format!("http://schemas.microsoft.com/office/2006/relationships/{name}");
+    everything()
         .part(
-            "xl/vbaProject.bin",
+            VBA,
             "application/vnd.ms-office.vbaProject",
-            vec![1],
+            vec![208, 207, 17, 224],
+        )
+        .link(BOOK, "rId20", &link("vbaProject"), "vbaProject.bin")
+        .part(
+            "xl/vbaProjectSignature.bin",
+            "application/vnd.ms-office.vbaProjectSignature",
+            vec![1, 2],
         )
         .link(
-            BOOK,
-            "rId20",
-            "http://schemas.microsoft.com/office/2006/relationships/vbaProject",
-            "vbaProject.bin",
+            VBA,
+            "rId1",
+            &link("vbaProjectSignature"),
+            "vbaProjectSignature.bin",
         )
-        .part("_xmlsignatures/sig1.xml", "application/xml", "<x/>")
         .replace(
             "[Content_Types].xml",
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
             "application/vnd.ms-excel.sheet.macroEnabled.main+xml",
-        );
+        )
+}
+
+fn losses_as(session: &EditSession, kind: ExcelKind) -> Vec<(K, Vec<usize>)> {
+    losses_on_save_as(session.workbook(), kind)
+        .into_iter()
+        .map(|loss| (loss.kind, loss.sheets))
+        .collect()
+}
+
+#[test]
+fn macros_and_signatures_are_left_out_of_an_xlsx_file() {
+    let package = with_macros().part("_xmlsignatures/sig1.xml", "application/xml", "<x/>");
     let session = open(&package);
     assert_eq!(
         losses(&session),
@@ -754,6 +785,82 @@ fn macros_and_signatures_are_left_out_of_an_xlsx_file() {
     let types = saved.text("[Content_Types].xml");
     assert!(!types.contains("macroEnabled") && !types.contains("vbaProject"));
     assert_eq!(saved.text(ARABIC), package.text(ARABIC));
+    // With macros, only the signature of the whole file goes.
+    assert_eq!(
+        losses_as(&session, ExcelKind::Xlsm),
+        [(K::Signature, vec![])]
+    );
+}
+
+#[test]
+fn a_workbook_with_macros_stays_one() {
+    let package = with_macros();
+    let mut session = open(&package);
+    assert_eq!(losses_as(&session, ExcelKind::Xlsm), []);
+    let saved = save_as("same-macros", &package, &session, ExcelKind::Xlsm);
+    assert_eq!(differences(&package, &saved), [""; 0]);
+
+    session.set_cell_input(0, 0, 0, "4").unwrap();
+    assert_eq!(losses_as(&session, ExcelKind::Xlsm), []);
+    let saved = save_as("edited-macros", &package, &session, ExcelKind::Xlsm);
+    assert_eq!(differences(&package, &saved), [BOOK, SALES]);
+    let none: [String; 0] = [];
+    assert_eq!(
+        sheets_macros_may_miss(session.workbook(), ExcelKind::Xlsm),
+        none
+    );
+}
+
+#[test]
+fn macros_stay_when_the_sheets_that_they_may_use_are_gone() {
+    let package = with_macros();
+    let mut session = open(&package);
+    session.rename_sheet(1, "تقرير").unwrap();
+    session.copy_sheet(1, None).unwrap();
+    session.delete_sheet(0).unwrap();
+    let book = session.workbook();
+    assert_eq!(
+        sheets_macros_may_miss(book, ExcelKind::Xlsm),
+        ["Sales", ARABIC_NAME]
+    );
+    assert!(sheets_macros_may_miss(book, ExcelKind::Xlsx).is_empty());
+    let lost = losses_as(&session, ExcelKind::Xlsm);
+    assert!(!lost.iter().any(|(kind, _)| *kind == K::Macros), "{lost:?}");
+    let saved = save_as("macros-miss", &package, &session, ExcelKind::Xlsm);
+    for part in [VBA, "xl/vbaProjectSignature.bin"] {
+        assert_eq!(saved.parts[part], package.parts[part]);
+    }
+    // Macros know sheets by their code names, so two cannot have the same.
+    let sheets = saved.parts.iter();
+    let sheets = sheets.filter(|(path, _)| path.starts_with("xl/worksheets/sheet"));
+    let named = sheets.filter(|(_, xml)| String::from_utf8_lossy(xml).contains("codeName"));
+    assert_eq!(named.count(), 1);
+    assert!(session.undo() && session.undo() && session.undo());
+    assert!(sheets_macros_may_miss(session.workbook(), ExcelKind::Xlsm).is_empty());
+}
+
+#[test]
+fn every_kind_of_file_has_its_own_type() {
+    let new = EditSession::new_blank(true);
+    let opened = open(&with_macros());
+    for (kind, name) in [
+        (ExcelKind::Xlsx, "spreadsheetml.sheet.main"),
+        (ExcelKind::Xlsm, "sheet.macroEnabled.main"),
+        (ExcelKind::Xltx, "spreadsheetml.template.main"),
+        (ExcelKind::Xltm, "template.macroEnabled.main"),
+    ] {
+        for session in [&new, &opened] {
+            let bytes = write_excel(session.workbook(), kind).unwrap();
+            let saved = Package::read(&bytes);
+            let types = saved.text("[Content_Types].xml");
+            assert_eq!(types.matches(".main+xml").count(), 1, "{types}");
+            assert!(types.contains(name), "{types}");
+        }
+        let saved = Package::read(&write_excel(opened.workbook(), kind).unwrap());
+        assert_eq!(saved.parts.contains_key(VBA), kind.has_macros());
+        let again = EditSession::open(&saved.bytes(), Some("a.xltm"), &Default::default());
+        assert_eq!(again.unwrap().workbook().sheets.len(), 2);
+    }
 }
 
 /// A pivot table of `Sales` with a slicer on the Arabic sheet. `drawing` adds its frame,

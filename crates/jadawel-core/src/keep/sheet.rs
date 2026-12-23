@@ -402,6 +402,10 @@ pub(super) fn write(
     }
 
     // What points to cells that are elsewhere now, and what cannot be kept.
+    if let Some(node) = child(root, "sheetPr").filter(|_| own.copy) {
+        // Macros know a sheet by this name, so there must not be two.
+        changes.edits.attribute(node, "codeName", None);
+    }
     for (range, xml) in &own.edits {
         changes.edits.replace(range.clone(), xml.as_str());
     }

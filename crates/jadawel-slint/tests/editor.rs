@@ -651,6 +651,37 @@ fn save_warns_about_pictures_that_could_not_be_read() {
         .contains("• Pictures, charts or shapes that cannot be kept: \u{2068}"));
 }
 
+#[test]
+fn a_file_with_macros_can_keep_them() {
+    let package = package::Package::new()
+        .part(
+            "xl/vbaProject.bin",
+            "application/vnd.ms-office.vbaProject",
+            vec![1],
+        )
+        .link(
+            "xl/workbook.xml",
+            "rId9",
+            "http://schemas.microsoft.com/office/2006/relationships/vbaProject",
+            "vbaProject.bin",
+        );
+    let name = Some("macros.xlsm");
+    let mut session = EditSession::open(&package.bytes(), name, &Default::default()).unwrap();
+    session.rename_sheet(0, "Income").unwrap();
+    let w = editor(session);
+    let text = |rtl, name: &str| {
+        w.set_ui_rtl(rtl);
+        w.invoke_open_dialog("save".into(), name.into());
+        let text = w.get_omissions().to_string();
+        press(&w, Key::Escape);
+        text
+    };
+    assert!(text(false, "a.xlsx").contains("• Macros"));
+    let kept = text(false, "a.XLSM");
+    assert!(!kept.contains("•") && kept.contains("The macros stay") && kept.contains("Sales"));
+    assert!(text(true, "a.xlsm").starts_with("تبقى وحدات الماكرو"));
+}
+
 /// Sheets in both languages that lose much more than the dialog can show at once.
 fn losing_book() -> EditSession {
     let everything = r#"<protectedRanges/><scenarios/><conditionalFormatting/><dataValidations/><pageMargins/><headerFooter><oddHeader/></headerFooter><rowBreaks><brk id="1"/></rowBreaks><ignoredErrors/><oleObjects/><controls/>"#;

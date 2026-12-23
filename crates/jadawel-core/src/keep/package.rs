@@ -808,7 +808,7 @@ impl Package<'_, '_> {
         let root = doc.root_element();
         let mut edits = Edits::new(&xml);
         let mut changed = false;
-        let book = format!("{SHEET_TYPE}.sheet.main+xml");
+        let book = self.plan.kind.content_type();
         for node in elements(root) {
             let Some(name) = node.attribute("PartName") else {
                 continue;
@@ -818,9 +818,9 @@ impl Package<'_, '_> {
             if !self.parts.contains_key(&lower) && self.plan.archive.has(&lower) {
                 edits.remove(node);
                 changed = true;
-            } else if lower == BOOK && node.attribute("ContentType") != Some(&*book) {
+            } else if lower == BOOK && node.attribute("ContentType") != Some(book) {
                 // The file may have been a template, or one with macros.
-                edits.attribute(node, "ContentType", Some(&book));
+                edits.attribute(node, "ContentType", Some(book));
                 changed = true;
             }
         }
@@ -835,14 +835,16 @@ impl Package<'_, '_> {
             }
             let extension = extension(lower);
             let wanted = if lower == BOOK {
-                Some(&book)
+                Some(book)
             } else if self.plan.archive.has(lower) {
                 None
             } else {
                 let own = self.types.get(lower).or_else(|| new.get(lower));
-                own.or_else(|| new_extensions.get(extension))
+                let own = own.or_else(|| new_extensions.get(extension));
+                own.map(String::as_str)
             };
-            if let Some(wanted) = wanted.filter(|w| extensions.get(extension) != Some(w)) {
+            let usual = extensions.get(extension).map(String::as_str);
+            if let Some(wanted) = wanted.filter(|w| usual != Some(*w)) {
                 added += &format!(
                     r#"<{prefix}Override PartName="/{}" ContentType="{}"/>"#,
                     escape(name),

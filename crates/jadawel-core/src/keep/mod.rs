@@ -28,6 +28,7 @@ use std::sync::Arc;
 use roxmltree::Node;
 
 use crate::error::{JadawelError, Result};
+use crate::excel_kind::ExcelKind;
 use crate::losses::{KindSet, LossKind};
 use crate::model::{Cell, CellValue, Sheet, Workbook};
 use crate::security::SecurityLimits;
@@ -343,11 +344,11 @@ fn ready(wb: &Workbook) -> Option<&Source> {
 }
 
 /// Put what changed in `wb` into the opened file. `rebuilt` is the workbook as a new file.
-pub(crate) fn save(wb: &Workbook, rebuilt: Vec<u8>) -> Result<Vec<u8>> {
+pub(crate) fn save(wb: &Workbook, kind: ExcelKind, rebuilt: Vec<u8>) -> Result<Vec<u8>> {
     let Some(source) = ready(wb) else {
         return Ok(rebuilt);
     };
-    let Some(plan) = plan::Plan::new(wb, source) else {
+    let Some(plan) = plan::Plan::new(wb, source, kind) else {
         return Ok(rebuilt);
     };
     let saved = package::write(plan, &rebuilt);
@@ -378,10 +379,33 @@ fn opens_again(bytes: &[u8], limits: &SecurityLimits) -> bool {
     is_small || crate::parser::parse_bytes(bytes, Some("saved.xlsx"), limits).is_ok()
 }
 
+/// Whether a part has macros. Buttons on the ribbon may be there without any.
+fn is_macro(path: &str) -> bool {
+    crate::losses::part_kind(path) == Some(LossKind::Macros) && !path.starts_with("customui")
+}
+
+/// Sheets that do not have the name any more that macros may know them by.
+pub(crate) fn sheets_macros_may_miss(wb: &Workbook) -> Vec<String> {
+    let Some(source) = ready(wb).filter(|s| s.parts.iter().any(|part| is_macro(part))) else {
+        return Vec::new();
+    };
+    let is_here = |position: usize, name: &str| {
+        wb.sheets.iter().any(|sheet| {
+            let kept = sheet.kept.as_ref();
+            kept.is_some_and(|kept| kept.position == position) && sheet.name == name
+        })
+    };
+    let names = source.names.iter();
+    names
+        .filter(|(position, name)| !is_here(**position, name))
+        .map(|(_, name)| name.clone())
+        .collect()
+}
+
 /// What a save loses on each sheet, and in the whole workbook. `None` if the save does not
 /// start from an opened file.
-pub(crate) fn losses(wb: &Workbook) -> Option<(Vec<KindSet>, KindSet)> {
-    let plan = plan::Plan::new(wb, ready(wb)?)?;
+pub(crate) fn losses(wb: &Workbook, kind: ExcelKind) -> Option<(Vec<KindSet>, KindSet)> {
+    let plan = plan::Plan::new(wb, ready(wb)?, kind)?;
     Some((
         plan.sheets.iter().map(|sheet| sheet.lost).collect(),
         plan.lost,

@@ -11,12 +11,14 @@ use super::package::{Archive, Link};
 use super::steps::{Fate, Track};
 use super::xml::{child, elements, raw};
 use super::{print, Kept, Source, Special, R};
+use crate::excel_kind::ExcelKind;
 use crate::losses::{self, KindSet, LossKind as K};
 use crate::model::{Hyperlink, Sheet, Workbook};
 
 pub(super) struct Plan<'a> {
     pub wb: &'a Workbook,
     pub source: &'a Source,
+    pub kind: ExcelKind,
     pub archive: Archive<'a>,
     pub sheets: Vec<SheetPlan<'a>>,
     /// Lower-case names of parts that are left out.
@@ -301,10 +303,11 @@ fn same_tables(old: &Sheet, sheet: &Sheet) -> bool {
 }
 
 impl<'a> Plan<'a> {
-    pub fn new(wb: &'a Workbook, source: &'a Source) -> Option<Self> {
+    pub fn new(wb: &'a Workbook, source: &'a Source, kind: ExcelKind) -> Option<Self> {
         let mut plan = Self {
             wb,
             source,
+            kind,
             archive: Archive::open(&source.bytes)?,
             sheets: Vec::new(),
             dropped: HashSet::new(),
@@ -378,15 +381,15 @@ impl<'a> Plan<'a> {
     fn drop_parts(&mut self, changed: &Changed) -> Option<()> {
         let names: Vec<String> = self.source.parts.clone();
         let mut gone = HashSet::new();
-        let macros = names.iter().any(|name| {
-            losses::part_kind(name) == Some(K::Macros) && !name.starts_with("customui")
-        });
+        let macros = !self.kind.has_macros() && names.iter().any(|name| super::is_macro(name));
         for name in &names {
             let kind = losses::part_kind(name);
             // An `.xlsx` file must not have macros, and a signature is for the old content.
             let forbidden = kind == Some(K::Signature) || (kind == Some(K::Macros) && macros);
             let wrong = match part_points(name) {
                 _ if forbidden => true,
+                // Nobody but the macros themselves can change them.
+                _ if super::is_macro(name) => false,
                 Points::Nowhere => false,
                 Points::Anywhere => !changed.is_empty(),
                 Points::Named if changed.is_empty() => false,
