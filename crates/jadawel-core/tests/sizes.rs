@@ -1,0 +1,414 @@
+//! Row heights and column widths: exact, fitted, hidden, and kept in a saved file.
+use jadawel_core::edit::{
+    StylePatch, HIDE_ALL_MESSAGE, MAX_COL_WIDTH_PX, MAX_RANGE_EDIT_CELLS, MAX_ROW_HEIGHT_PX,
+};
+use jadawel_core::layout::{HeaderHit, Viewport};
+use jadawel_core::model::{MergedRange, Sheet, MAX_EXCEL_COLS, MAX_EXCEL_ROWS};
+use jadawel_core::text::MetricTextMeasurer;
+use jadawel_core::write::write_xlsx;
+use jadawel_core::{parse_bytes, EditSession, GridLayout, SecurityLimits, Workbook};
+use std::io::{Cursor, Read, Write};
+use std::sync::Arc;
+
+const LAST_ROW: u32 = MAX_EXCEL_ROWS - 1;
+const LAST_COL: u32 = MAX_EXCEL_COLS - 1;
+
+fn session() -> EditSession {
+    let mut s = EditSession::new_blank(false);
+    s.set_text_measurer(Arc::new(MetricTextMeasurer));
+    s
+}
+
+fn sheet(s: &EditSession) -> &Sheet {
+    &s.workbook().sheets[0]
+}
+
+fn save(book: &Workbook) -> Vec<u8> {
+    let bytes = write_xlsx(book).unwrap();
+    // CI checks these files with the validator of the Open XML SDK.
+    if let Some(dir) = std::env::var_os("JADAWEL_XLSX_DIR") {
+        let test = std::thread::current().name().unwrap_or("test").to_owned();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(std::path::Path::new(&dir).join(test + ".xlsx"), &bytes).unwrap();
+    }
+    bytes
+}
+
+fn open(bytes: &[u8]) -> Workbook {
+    parse_bytes(bytes, Some("copy.xlsx"), &SecurityLimits::default()).unwrap()
+}
+
+fn part(bytes: &[u8], name: &str) -> String {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+    let mut text = String::new();
+    let mut file = archive.by_name(name).unwrap();
+    file.read_to_string(&mut text).unwrap();
+    text
+}
+
+/// The same package with another first sheet.
+fn with_sheet(bytes: &[u8], xml: &str) -> Vec<u8> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+    let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for i in 0..archive.len() {
+        let mut file = archive.by_index(i).unwrap();
+        let mut data = Vec::new();
+        file.read_to_end(&mut data).unwrap();
+        if file.name() == "xl/worksheets/sheet1.xml" {
+            data = xml.as_bytes().to_vec();
+        }
+        out.start_file(
+            file.name().to_owned(),
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        out.write_all(&data).unwrap();
+    }
+    out.finish().unwrap().into_inner()
+}
+
+fn wrap() -> StylePatch {
+    StylePatch {
+        wrap_text: Some(true),
+        ..StylePatch::default()
+    }
+}
+
+#[test]
+fn several_lines_take_one_size_in_one_undo_step() {
+    let mut s = session();
+    let usual = (sheet(&s).col_width_px(0), sheet(&s).row_height_px(0));
+    s.set_col_widths(0, 1..=3, 120.0).unwrap();
+    s.set_row_heights(0, 2..=4, 40.0).unwrap();
+    for i in 0..6 {
+        let width = if (1..=3).contains(&i) { 120.0 } else { usual.0 };
+        let height = if (2..=4).contains(&i) { 40.0 } else { usual.1 };
+        assert_eq!(sheet(&s).col_width_px(i), width);
+        assert_eq!(sheet(&s).row_height_px(i), height);
+    }
+    assert!(s.undo());
+    assert_eq!(sheet(&s).row_height_px(3), usual.1);
+    assert_eq!(sheet(&s).col_width_px(2), 120.0);
+    assert!(s.undo());
+    assert_eq!(sheet(&s).col_width_px(2), usual.0);
+    assert!(s.redo());
+    assert_eq!(sheet(&s).col_width_px(2), 120.0);
+
+    s.set_col_widths(0, 0..=0, 1e9).unwrap();
+    s.set_row_heights(0, 0..=0, 1e9).unwrap();
+    assert_eq!(sheet(&s).col_width_px(0), MAX_COL_WIDTH_PX);
+    assert_eq!(sheet(&s).row_height_px(0), MAX_ROW_HEIGHT_PX);
+    for wrong in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        assert!(s.set_col_widths(0, 0..=0, wrong).is_err());
+        assert!(s.set_row_heights(0, 0..=0, wrong).is_err());
+    }
+}
+
+#[test]
+fn the_whole_sheet_takes_one_height() {
+    let mut s = session();
+    s.set_row_heights(0, 3..=3, 90.0).unwrap();
+    s.hide_rows(0, 5..=6).unwrap();
+    s.set_row_heights(0, 0..=LAST_ROW, 32.0).unwrap();
+    for row in [0, 3, 5, 700_000, LAST_ROW] {
+        assert_eq!(sheet(&s).row_height_px(row), 32.0);
+        assert!(!sheet(&s).is_row_hidden(row));
+    }
+    let bytes = save(s.workbook());
+    assert!(part(&bytes, "xl/worksheets/sheet1.xml").contains("customHeight=\"1\""));
+    assert_eq!(open(&bytes).sheets[0].row_height_px(9), 32.0);
+    assert!(s
+        .set_row_heights(0, 0..=MAX_RANGE_EDIT_CELLS as u32, 30.0)
+        .is_err());
+}
+
+#[test]
+fn best_fit_follows_the_longest_text() {
+    let mut s = session();
+    s.set_cell_input(0, 0, 0, "short").unwrap();
+    s.set_cell_input(0, 0, 1, "a text that is much longer than the column is wide")
+        .unwrap();
+    s.set_cell_input(0, 1, 1, "tiny").unwrap();
+    s.set_cell_input(0, 0, 2, "a text that is much longer than the column is wide")
+        .unwrap();
+    s.set_cell_input(0, 5, 2, "=1+1").unwrap();
+    let usual = sheet(&s).col_width_px(3);
+    s.fit_cols(0, 0..=3).unwrap();
+    let widths: Vec<f32> = (0..4).map(|c| sheet(&s).col_width_px(c)).collect();
+    assert!(widths[0] < usual && widths[0] > 20.0, "{widths:?}");
+    assert!(widths[1] > 3.0 * usual, "{widths:?}");
+    assert_eq!(widths[1], widths[2]);
+    assert_eq!(widths[3], usual, "an empty column stays as it is");
+    assert!(s.undo());
+    assert_eq!(sheet(&s).col_width_px(1), usual);
+
+    // A larger bold font needs more room.
+    let style = StylePatch {
+        bold: Some(true),
+        font_size_pt: Some(24.0),
+        ..StylePatch::default()
+    };
+    s.set_range_style(0, 0, 0, 0, 0, &style).unwrap();
+    s.fit_cols(0, 0..=0).unwrap();
+    assert!(sheet(&s).col_width_px(0) > 1.5 * widths[0]);
+
+    // A title over several columns does not widen the first one, and hidden rows do not count.
+    let mut s = session();
+    s.set_cell_input(0, 0, 0, "a title across the whole table, long enough")
+        .unwrap();
+    s.merge_cells(0, 0, 0, 0, 3).unwrap();
+    s.set_cell_input(0, 1, 0, "hidden but very long text in the column")
+        .unwrap();
+    s.hide_rows(0, 1..=1).unwrap();
+    s.set_cell_input(0, 2, 0, "ab").unwrap();
+    s.fit_cols(0, 0..=0).unwrap();
+    assert!(sheet(&s).col_width_px(0) < 40.0);
+}
+
+#[test]
+fn wrapped_rows_grow_and_shrink_with_their_text() {
+    let mut s = session();
+    let usual = sheet(&s).row_height_px(0);
+    let long = "one two three four five six seven eight nine ten eleven twelve";
+    s.set_cell_input(0, 0, 0, long).unwrap();
+    assert_eq!(sheet(&s).row_height_px(0), usual);
+    s.set_range_style(0, 0, 0, 1, 0, &wrap()).unwrap();
+    let wrapped = sheet(&s).row_height_px(0);
+    assert!(wrapped > 3.0 * usual, "{wrapped}");
+    assert_eq!(sheet(&s).row_height_px(1), usual);
+    // The style and the height are one step.
+    assert!(s.undo());
+    assert_eq!(sheet(&s).row_height_px(0), usual);
+    assert!(s.redo());
+    assert_eq!(sheet(&s).row_height_px(0), wrapped);
+
+    s.set_cell_input(0, 0, 0, "one").unwrap();
+    assert_eq!(sheet(&s).row_height_px(0), usual);
+    s.set_cell_input(0, 1, 0, "one\ntwo\nthree").unwrap();
+    assert!(sheet(&s).row_height_px(1) > 2.0 * usual);
+
+    // A height that the user chose stays, until the row is fitted again.
+    s.set_row_heights(0, 0..=0, 30.0).unwrap();
+    s.set_cell_input(0, 0, 0, long).unwrap();
+    assert_eq!(sheet(&s).row_height_px(0), 30.0);
+    s.fit_rows(0, 0..=0).unwrap();
+    assert_eq!(sheet(&s).row_height_px(0), wrapped);
+
+    // The file says which heights are the user's.
+    s.set_row_heights(0, 4..=4, 50.0).unwrap();
+    let bytes = save(s.workbook());
+    let xml = part(&bytes, "xl/worksheets/sheet1.xml");
+    let row = |n: u32| {
+        let start = xml.find(&format!("<row r=\"{n}\"")).unwrap();
+        xml[start..].split('>').next().unwrap().to_owned()
+    };
+    assert!(!row(1).contains("customHeight"), "{}", row(1));
+    assert!(row(5).contains("customHeight=\"1\""), "{}", row(5));
+    let mut again = EditSession::from_workbook(open(&bytes));
+    again.set_text_measurer(Arc::new(MetricTextMeasurer));
+    again.set_cell_input(0, 0, 0, "one").unwrap();
+    assert_eq!(sheet(&again).row_height_px(0), usual);
+}
+
+#[test]
+fn hidden_lines_come_back_with_their_size() {
+    let mut s = session();
+    s.set_col_widths(0, 1..=1, 130.0).unwrap();
+    s.set_row_heights(0, 1..=1, 50.0).unwrap();
+    s.hide_cols(0, 1..=2).unwrap();
+    s.hide_rows(0, 1..=2).unwrap();
+    for i in 1..=2 {
+        assert!(sheet(&s).is_col_hidden(i) && sheet(&s).is_row_hidden(i));
+    }
+    let book = open(&save(s.workbook()));
+    assert!(book.sheets[0].is_col_hidden(2) && book.sheets[0].is_row_hidden(2));
+    let mut s = EditSession::from_workbook(book);
+    s.show_cols(0, 0..=3).unwrap();
+    s.show_rows(0, 0..=3).unwrap();
+    assert!((0..5).all(|i| !sheet(&s).is_col_hidden(i) && !sheet(&s).is_row_hidden(i)));
+    assert!((sheet(&s).col_width_px(1) - 130.0).abs() < 1.0);
+    assert_eq!(sheet(&s).row_height_px(1), 50.0);
+}
+
+#[test]
+fn something_always_stays_visible() {
+    let mut s = session();
+    for result in [s.hide_rows(0, 0..=LAST_ROW), s.hide_cols(0, 0..=LAST_COL)] {
+        assert!(result.unwrap_err().to_string().contains(HIDE_ALL_MESSAGE));
+    }
+    s.hide_cols(0, 1..=LAST_COL).unwrap();
+    s.hide_rows(0, 1..=LAST_ROW).unwrap();
+    assert!(s.hide_cols(0, 0..=0).is_err() && s.hide_rows(0, 0..=0).is_err());
+    assert!(!s.workbook().sheets[0].is_row_hidden(0));
+}
+
+#[test]
+fn the_rest_of_a_sheet_can_be_hidden_and_saved() {
+    let mut s = session();
+    s.set_cell_input(0, 0, 0, "a").unwrap();
+    s.set_cell_input(0, 9, 3, "b").unwrap();
+    s.hide_rows(0, 10..=LAST_ROW).unwrap();
+    s.hide_cols(0, 4..=LAST_COL).unwrap();
+    let bytes = save(s.workbook());
+    let xml = part(&bytes, "xl/worksheets/sheet1.xml");
+    assert!(xml.len() < 5_000, "{} bytes", xml.len());
+    assert!(xml.contains("zeroHeight=\"1\""));
+    assert!(xml.contains("min=\"5\" max=\"16384\""), "{xml}");
+    let book = open(&bytes);
+    let hidden = |row| book.sheets[0].is_row_hidden(row);
+    assert!((0..10).all(|row| !hidden(row)));
+    assert!([10, 11, 5_000, LAST_ROW].into_iter().all(hidden));
+    assert!(book.sheets[0].is_col_hidden(LAST_COL) && !book.sheets[0].is_col_hidden(3));
+
+    // Rows and columns can still be inserted, and the rest stays hidden.
+    let mut s = EditSession::from_workbook(book);
+    s.insert_rows(0, 5, 2).unwrap();
+    s.insert_cols(0, 1, 1).unwrap();
+    assert!(!sheet(&s).is_col_hidden(4) && sheet(&s).is_col_hidden(5));
+    s.delete_cols(0, 1, 1).unwrap();
+    assert!(!sheet(&s).is_col_hidden(3) && sheet(&s).is_col_hidden(LAST_COL));
+    assert!(!sheet(&s).is_row_hidden(11) && sheet(&s).is_row_hidden(12));
+    s.delete_rows(0, 5, 2).unwrap();
+    assert!(!sheet(&s).is_row_hidden(9));
+    assert!(sheet(&s).is_row_hidden(10) && sheet(&s).is_row_hidden(LAST_ROW));
+    s.show_rows(0, 0..=LAST_ROW).unwrap();
+    assert!(!sheet(&s).is_row_hidden(LAST_ROW));
+}
+
+#[test]
+fn a_run_of_many_rows_is_hidden_in_the_file() {
+    let mut s = session();
+    s.set_cell_input(0, 5_000, 0, "end").unwrap();
+    s.hide_rows(0, 1_000..=3_999).unwrap();
+    s.show_rows(0, 2_000..=2_000).unwrap();
+    let book = open(&save(s.workbook()));
+    for (row, hidden) in [
+        (999, false),
+        (1_000, true),
+        (1_999, true),
+        (2_000, false),
+        (2_001, true),
+        (3_999, true),
+        (4_000, false),
+    ] {
+        assert_eq!(book.sheets[0].is_row_hidden(row), hidden, "{row}");
+    }
+}
+
+#[test]
+fn a_filter_keeps_the_rows_that_it_hides() {
+    let mut s = session();
+    for (r, text) in ["Kind", "a", "b", "a"].iter().enumerate() {
+        s.set_cell_input(0, r as u32, 0, text).unwrap();
+    }
+    let usual = sheet(&s).row_height_px(2);
+    let range = MergedRange::clamped(0, 0, 3, 0);
+    s.filter_values(0, range, 0, ["a".to_string()].into())
+        .unwrap();
+    s.set_row_heights(0, 1..=3, 60.0).unwrap();
+    s.show_rows(0, 0..=5).unwrap();
+    assert!(sheet(&s).is_row_hidden(2), "the filter still hides it");
+    // Whole columns, too, change only what is shown.
+    let bold = StylePatch {
+        bold: Some(true),
+        ..StylePatch::default()
+    };
+    s.set_range_style(0, 0, 0, LAST_ROW, 0, &bold).unwrap();
+    s.clear_filter(0).unwrap();
+    assert_eq!(sheet(&s).row_height_px(1), 60.0);
+    assert_eq!(sheet(&s).row_height_px(2), usual);
+    let book = s.workbook();
+    let is_bold = |row| book.style(sheet(&s).get_cell(row, 0).unwrap().style_id);
+    assert!(is_bold(1).font.bold && !is_bold(2).font.bold && is_bold(3).font.bold);
+}
+
+#[test]
+fn whole_rows_and_columns_have_a_format() {
+    let mut s = session();
+    s.set_cell_input(0, 2, 1, "kept").unwrap();
+    let bold = StylePatch {
+        bold: Some(true),
+        ..StylePatch::default()
+    };
+    let italic = StylePatch {
+        italic: Some(true),
+        ..StylePatch::default()
+    };
+    s.set_range_style(0, 0, 1, LAST_ROW, 1, &bold).unwrap();
+    s.set_range_style(0, 2, 0, 2, LAST_COL, &italic).unwrap();
+    assert!(sheet(&s).cells.len() < 5, "no cell for every empty place");
+    s.set_cell_input(0, 900_000, 1, "far").unwrap();
+    s.set_cell_input(0, 2, 7, "right").unwrap();
+    let check = |book: &Workbook| {
+        let look = |row, col| {
+            let id = book.sheets[0].get_cell(row, col).unwrap().style_id;
+            (book.style(id).font.bold, book.style(id).font.italic)
+        };
+        assert_eq!(look(900_000, 1), (true, false));
+        assert_eq!(look(2, 7), (false, true));
+        assert_eq!(look(2, 1), (true, true), "where they cross, both");
+    };
+    check(s.workbook());
+    check(&open(&save(s.workbook())));
+    // Clearing a cell keeps the format of its line.
+    s.clear_range(0, 900_000, 1, 900_000, 1).unwrap();
+    s.set_cell_input(0, 900_000, 1, "again").unwrap();
+    check(s.workbook());
+}
+
+#[test]
+fn sheets_that_hide_missing_rows_open_the_same() {
+    let s = session();
+    let base = save(s.workbook());
+    let head = r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#;
+    let xml = format!(
+        r#"{head}<sheetFormatPr defaultRowHeight="15" zeroHeight="1"/><cols><col min="1" max="16384" width="20" customWidth="1"/></cols><sheetData><row r="1"/><row r="3"><c r="A3"><v>1</v></c></row></sheetData></worksheet>"#
+    );
+    let book = open(&with_sheet(&base, &xml));
+    let first = &book.sheets[0];
+    let hidden: Vec<bool> = (0..5).map(|row| first.is_row_hidden(row)).collect();
+    assert_eq!(hidden, [false, true, false, true, true]);
+    assert_eq!(first.col_width_px(0), first.col_width_px(LAST_COL));
+    // Columns that overlap in a damaged file do not take forever.
+    let cols = r#"<col min="1" max="16384" width="9"/>"#.repeat(20_000);
+    let xml = format!("{head}<cols>{cols}</cols><sheetData/></worksheet>");
+    let _ = parse_bytes(
+        &with_sheet(&base, &xml),
+        Some("a.xlsx"),
+        &SecurityLimits::default(),
+    );
+}
+
+#[test]
+fn the_headers_are_found_from_both_sides() {
+    for rtl in [false, true] {
+        let mut s = EditSession::new_blank(rtl);
+        s.set_col_widths(0, 0..=9, 100.0).unwrap();
+        s.set_row_heights(0, 0..=9, 40.0).unwrap();
+        s.hide_cols(0, 2..=2).unwrap();
+        let layout = GridLayout::for_editor(sheet(&s));
+        for zoom in [1.0, 2.0] {
+            let vp = Viewport {
+                width: 1_000.0,
+                height: 800.0,
+                zoom,
+                show_headers: true,
+                ..Viewport::default()
+            };
+            let (left, top) = (layout.header_col_width(), layout.header_row_height());
+            // From where the headers meet, whatever the direction.
+            let at = |x: f32, y: f32| {
+                let x = x * zoom;
+                layout.header_at(if rtl { vp.width - x } else { x }, y * zoom, &vp)
+            };
+            assert_eq!(at(2.0, 2.0), Some(HeaderHit::Corner));
+            assert_eq!(at(left + 50.0, 5.0), Some(HeaderHit::Column(0)));
+            assert_eq!(at(left + 99.0, 5.0), Some(HeaderHit::ColumnEdge(0)));
+            assert_eq!(at(left + 101.0, 5.0), Some(HeaderHit::ColumnEdge(0)));
+            assert_eq!(at(left + 250.0, 5.0), Some(HeaderHit::Column(3)));
+            assert_eq!(at(5.0, top + 20.0), Some(HeaderHit::Row(0)));
+            assert_eq!(at(5.0, top + 79.0), Some(HeaderHit::RowEdge(1)));
+            assert_eq!(at(left + 50.0, top + 20.0), None);
+        }
+    }
+}

@@ -604,6 +604,7 @@ fn parse_ods_row(
                             height_px,
                             hidden: false,
                             default_style_id: None,
+                            fitted: false,
                         },
                     );
                 }
@@ -706,6 +707,7 @@ fn parse_ods_row(
                     height_px,
                     hidden,
                     default_style_id: None,
+                    fitted: false,
                 },
             );
         }

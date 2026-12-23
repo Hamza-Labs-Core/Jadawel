@@ -1232,6 +1232,7 @@ pub fn demo_workbook() -> Workbook {
             height_px: Some(36.0),
             hidden: false,
             default_style_id: None,
+            fitted: false,
         },
     );
     ar.rows.insert(
@@ -1240,6 +1241,7 @@ pub fn demo_workbook() -> Workbook {
             height_px: Some(28.0),
             hidden: false,
             default_style_id: None,
+            fitted: false,
         },
     );
     ar.merged_cells.push(MergedRange {
@@ -1461,6 +1463,7 @@ pub fn demo_workbook() -> Workbook {
             height_px: Some(36.0),
             hidden: false,
             default_style_id: None,
+            fitted: false,
         },
     );
     en.merged_cells.push(MergedRange {

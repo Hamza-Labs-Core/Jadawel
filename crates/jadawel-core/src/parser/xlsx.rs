@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -316,6 +316,9 @@ pub fn parse_xlsx_from_zip(
     }
     Ok(wb)
 }
+
+/// Hidden runs that are kept of a sheet whose missing rows are hidden.
+const MAX_HIDDEN_RUNS: usize = 1_000;
 
 /// Repairs duplicate/zero table IDs or duplicate/empty table names across sheets
 /// in damaged workbooks while leaving valid tables untouched.
@@ -1224,6 +1227,8 @@ fn parse_worksheet(
         .descendants()
         .any(|n| n.has_tag_name("conditionalFormatting"));
     let mut shared_formulas: HashMap<u32, SharedFormulaDef> = HashMap::new();
+    let mut zero_height = false;
+    let mut shown_rows = BTreeSet::new();
     // Shared-formula followers that appeared before their anchor `<f t="shared" si="..."/>`.
     let mut pending_followers: Vec<(u32, u32, u32)> = Vec::new();
     let mut drawing_rids: Vec<String> = Vec::new();
@@ -1306,6 +1311,8 @@ fn parse_worksheet(
                         sheet.default_row_height_px = (ht * (96.0 / 72.0)).clamp(12.0, 400.0);
                     }
                 }
+                sheet.custom_default_height = is_xml_true(section.attribute("customHeight"));
+                zero_height = is_xml_true(section.attribute("zeroHeight"));
                 if let Some(cw) = section
                     .attribute("defaultColWidth")
                     .and_then(|s| s.parse::<f32>().ok())
@@ -1316,6 +1323,8 @@ fn parse_worksheet(
                 }
             }
             "cols" => {
+                // Valid entries do not overlap. A damaged file must not take longer.
+                let mut room = 4 * crate::model::MAX_EXCEL_COLS;
                 for col_node in section.children().filter(|n| n.tag_name().name() == "col") {
                     let min_c = col_node
                         .attribute("min")
@@ -1338,7 +1347,8 @@ fn parse_worksheet(
 
                     let capped_max = max_c
                         .min(limits.max_col_index)
-                        .min(min_c.saturating_add(1024));
+                        .min(min_c.saturating_add(room));
+                    room -= (capped_max + 1).saturating_sub(min_c).min(room);
                     for c in min_c..=capped_max {
                         sheet.columns.insert(
                             c,
@@ -1376,6 +1386,11 @@ fn parse_worksheet(
                     let row_style = row_node
                         .attribute("s")
                         .and_then(|s| s.parse::<usize>().ok());
+                    if zero_height {
+                        shown_rows.insert(row_idx);
+                    }
+                    let fitted =
+                        height_px.is_some() && !is_xml_true(row_node.attribute("customHeight"));
                     if height_px.is_some() || hidden || row_style.is_some() {
                         sheet.rows.insert(
                             row_idx,
@@ -1383,6 +1398,7 @@ fn parse_worksheet(
                                 height_px,
                                 hidden,
                                 default_style_id: row_style,
+                                fitted,
                             },
                         );
                     }
@@ -1757,6 +1773,20 @@ fn parse_worksheet(
         }
     }
 
+    if zero_height {
+        // Rows that are not in the file are hidden.
+        let mut next = 0;
+        for row in shown_rows {
+            if row > next && sheet.hidden_row_ranges.len() < MAX_HIDDEN_RUNS {
+                sheet.hidden_row_ranges.push((next, row - 1));
+            }
+            next = row + 1;
+        }
+        let last = limits.max_row_index.min(crate::model::MAX_EXCEL_ROWS - 1);
+        if next <= last {
+            sheet.hidden_row_ranges.push((next, last));
+        }
+    }
     if sheet.default_col_width_px <= 0.0 {
         sheet.default_col_width_px = DEFAULT_COL_WIDTH_PX;
     }

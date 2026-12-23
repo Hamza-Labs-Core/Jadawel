@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: MPL-2.0
+// Row heights and column widths: what the headers of the grid do under the pointer, the
+// dialog for an exact size, and the menu of a header.
+import { Tokens } from "@maktab-kit/kit.slint";
+import { Label, DialogButton } from "widgets.slint";
+import { Card, Entry } from "format-dialogs.slint";
+
+export global CellSize {
+    /// The size of the selected columns in characters and of the rows in points. Empty
+    /// when they differ.
+    in property <string> width;
+    in property <string> height;
+    /// 1 when whole columns are selected, 2 for whole rows.
+    in property <int> whole;
+    /// The pointer holds a header, or the edge of one.
+    in property <bool> held;
+    in property <bool> sizing;
+    in property <length> guide;
+    in property <bool> guide-column;
+    in property <string> guide-text;
+
+    /// Do `kind` with `value` to the selected columns or rows. `false` when it did not work.
+    callback apply(string, string) -> bool;
+    /// 0 outside the headers, 1 on one, 2 on the edge of a column, 3 on that of a row.
+    pure callback place(float, float) -> int;
+    callback press(float, float, bool) -> bool;
+    callback drag(float, float);
+    callback release();
+    callback cancel();
+    /// Fit the size at the edge under the pointer. `false` outside the headers.
+    callback fit-at(float, float) -> bool;
+    /// 1 for the menu of a column, 2 for that of a row, 0 for none.
+    callback menu-at(float, float) -> int;
+}
+
+export component SizeDialog inherits Rectangle {
+    /// Of columns, or of rows.
+    in property <bool> column;
+    in property <string> message;
+    callback apply(string, string);
+    callback cancel();
+    private property <string> kind: root.column ? "cols" : "rows";
+    private property <string> name: root.column ? (Tokens.rtl ? "عرض العمود" : "Column width") : (Tokens.rtl ? "ارتفاع الصف" : "Row height");
+    function confirm() { root.apply(root.column ? "width" : "height", size.text); }
+
+    public function open() {
+        size.text = root.column ? CellSize.width : CellSize.height;
+        size.start();
+    }
+    /// Keep Tab inside the dialog. `true` when the focus went round.
+    public function wrap(backwards: bool) -> bool {
+        if (backwards && size.has-focus) { ok.focus(); return true; }
+        if (!backwards && ok.has-focus) { size.start(); return true; }
+        return false;
+    }
+
+    background: Tokens.scrim;
+    TouchArea { scroll-event(ev) => { accept } }
+    Card {
+        title: root.name;
+        width: 380px; height: 196px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+        size := Entry { x: 18px; y: 48px; width: 344px; name: root.name; accepted => { root.confirm(); } }
+        Label {
+            x: 18px; y: 82px; width: 344px; height: 36px; wrap: word-wrap; font-size: 11px;
+            color: root.message != "" ? Tokens.err-ink : Tokens.ink-body;
+            text: root.message != "" ? root.message
+                : root.column ? (Tokens.rtl ? "عدد الأحرف، من 0 إلى 255. يخفي 0 العمود." : "Characters, from 0 to 255. 0 hides the column.")
+                : (Tokens.rtl ? "بالنقاط، من 0 إلى 409.5. يخفي 0 الصف." : "Points, from 0 to 409.5. 0 hides the row.");
+        }
+        DialogButton {
+            x: Tokens.rtl ? 246px : 18px; y: 148px; width: 116px; ghost: true;
+            label: Tokens.rtl ? "ملاءمة المحتوى" : "Best fit";
+            clicked => { root.apply("fit-" + root.kind, ""); }
+        }
+        DialogButton { x: Tokens.rtl ? 122px : 158px; y: 148px; width: 100px; label: Tokens.rtl ? "إلغاء" : "Cancel"; clicked => { root.cancel(); } }
+        ok := DialogButton { x: Tokens.rtl ? 18px : 262px; y: 148px; width: 100px; primary: true; label: Tokens.rtl ? "تطبيق" : "Apply"; clicked => { root.confirm(); } }
+    }
+}
+
+/// The menu of a column or row header.
+export component HeaderMenu inherits FocusScope {
+    in property <bool> column;
+    /// Where the pointer is.
+    in property <length> at-x;
+    in property <length> at-y;
+    /// "insert", "delete", "size", "fit", "hide" or "show".
+    callback pick(string);
+    callback close();
+    private property <int> current: -1;
+    private property <[string]> kinds: ["insert", "delete", "size", "fit", "hide", "show"];
+    private property <[string]> names: root.column
+        ? (Tokens.rtl ? ["إدراج أعمدة", "حذف الأعمدة", "عرض العمود…", "ملاءمة العرض", "إخفاء الأعمدة", "إظهار الأعمدة"]
+            : ["Insert columns", "Delete columns", "Column width…", "Best fit width", "Hide columns", "Unhide columns"])
+        : (Tokens.rtl ? ["إدراج صفوف", "حذف الصفوف", "ارتفاع الصف…", "ملاءمة الارتفاع", "إخفاء الصفوف", "إظهار الصفوف"]
+            : ["Insert rows", "Delete rows", "Row height…", "Best fit height", "Hide rows", "Unhide rows"]);
+
+    public function open() { root.current = -1; self.focus(); }
+
+    accessible-role: list;
+    accessible-label: (root.column ? (Tokens.rtl ? "الأعمدة" : "Columns") : (Tokens.rtl ? "الصفوف" : "Rows"))
+        + (root.current < 0 ? "" : " · " + root.names[root.current]);
+    accessible-item-count: root.names.length;
+    key-pressed(ev) => {
+        if (ev.text == Key.DownArrow) { root.current = mod(root.current + 1, root.names.length); return accept; }
+        if (ev.text == Key.UpArrow) { root.current = root.current <= 0 ? root.names.length - 1 : root.current - 1; return accept; }
+        if (ev.text == Key.Return || ev.text == " ") {
+            if (root.current >= 0) { root.pick(root.kinds[root.current]); }
+            return accept;
+        }
+        if (ev.text == Key.Escape || ev.text == Key.Tab || ev.text == Key.Backtab) { root.close(); }
+        accept
+    }
+    // A press anywhere else closes the menu.
+    TouchArea {
+        pointer-event(ev) => { if (ev.kind == PointerEventKind.down) { root.close(); } }
+        scroll-event(ev) => { accept }
+    }
+    Rectangle {
+        width: 200px; height: 12px + root.names.length * 30px + 9px;
+        x: clamp(Tokens.rtl ? root.at-x - self.width : root.at-x, 0px, max(0px, root.width - self.width));
+        y: clamp(root.at-y, 0px, max(0px, root.height - self.height));
+        background: Tokens.popover; border-width: 1px; border-color: Tokens.border-control; border-radius: 8px;
+        drop-shadow-blur: 16px; drop-shadow-offset-y: 4px; drop-shadow-color: Tokens.dark ? #00000073 : #1118271f;
+        TouchArea { }
+        Rectangle { x: 6px; y: 6px + 2 * 30px + 4px; width: parent.width - 12px; height: 1px; background: Tokens.border-card; }
+        for name[i] in root.names: DialogButton {
+            x: 6px; y: 6px + i * 30px + (i >= 2 ? 9px : 0px); width: parent.width - 12px;
+            list-item: true; label: name; active: i == root.current;
+            clicked => { root.pick(root.kinds[i]); }
+        }
+    }
+}

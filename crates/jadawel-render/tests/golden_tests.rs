@@ -221,6 +221,7 @@ pub fn build_arabic_rtl_workbook() -> Workbook {
             height_px: Some(36.0),
             hidden: false,
             default_style_id: None,
+            fitted: false,
         },
     );
     sheet.rows.insert(
@@ -229,6 +230,7 @@ pub fn build_arabic_rtl_workbook() -> Workbook {
             height_px: Some(28.0),
             hidden: false,
             default_style_id: None,
+            fitted: false,
         },
     );
     for r in 2..=7 {
@@ -238,6 +240,7 @@ pub fn build_arabic_rtl_workbook() -> Workbook {
                 height_px: Some(26.0),
                 hidden: false,
                 default_style_id: None,
+                fitted: false,
             },
         );
     }
@@ -625,6 +628,7 @@ pub fn build_english_ltr_workbook() -> Workbook {
             height_px: Some(36.0),
             hidden: false,
             default_style_id: None,
+            fitted: false,
         },
     );
     sheet.rows.insert(
@@ -633,6 +637,7 @@ pub fn build_english_ltr_workbook() -> Workbook {
             height_px: Some(28.0),
             hidden: false,
             default_style_id: None,
+            fitted: false,
         },
     );
     for r in 2..=6 {
@@ -642,6 +647,7 @@ pub fn build_english_ltr_workbook() -> Workbook {
                 height_px: Some(26.0),
                 hidden: false,
                 default_style_id: None,
+                fitted: false,
             },
         );
     }

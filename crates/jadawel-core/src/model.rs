@@ -636,6 +636,8 @@ pub struct RowSpec {
     pub height_px: Option<f32>,
     pub hidden: bool,
     pub default_style_id: Option<usize>,
+    /// The height came from the content, not from the user, and follows the content.
+    pub fitted: bool,
 }
 
 /// Frozen header rows and columns at the leading edges of the sheet.
@@ -814,6 +816,8 @@ pub struct Sheet {
     pub(crate) table_filter_active: bool,
     pub default_col_width_px: f32,
     pub default_row_height_px: f32,
+    /// The user chose the height of all rows. Otherwise it comes from the font.
+    pub(crate) custom_default_height: bool,
     pub freeze_panes: FreezePanes,
     pub images: Vec<ImagePlaceholder>,
     pub charts: Vec<ChartModel>,
@@ -874,6 +878,7 @@ impl Sheet {
             filter_hidden_rows: Default::default(),
             default_col_width_px: DEFAULT_COL_WIDTH_PX,
             default_row_height_px: DEFAULT_ROW_HEIGHT_PX,
+            custom_default_height: false,
             freeze_panes: FreezePanes::default(),
             images: Vec::new(),
             charts: Vec::new(),
@@ -947,6 +952,16 @@ impl Sheet {
             Some(spec) => visible_size_px(spec.height_px, self.default_row_height_px),
             None => visible_size_px(None, self.default_row_height_px),
         }
+    }
+
+    /// The style that an empty cell has from its row, or else from its column.
+    pub fn empty_style(&self, row: u32, col: u32) -> Option<usize> {
+        let row = self.rows.get(&row).and_then(|spec| spec.default_style_id);
+        row.or_else(|| {
+            let spec = self.columns.get(&col);
+            spec.and_then(|spec| spec.default_style_id)
+        })
+        .filter(|&id| id != 0)
     }
 
     pub fn is_col_hidden(&self, col: u32) -> bool {

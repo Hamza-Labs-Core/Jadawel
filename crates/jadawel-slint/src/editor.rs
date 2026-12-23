@@ -1,6 +1,7 @@
 //! Window-owned editor state. Only the journal owns a workbook. Grid layout and
 //! the on-screen raster are derived from its current revision.
 mod format;
+mod size;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -170,6 +171,8 @@ fn bind_editor_inner(
         }
         None => crate::update::attach_editor(win),
     };
+    let mut session = session;
+    session.set_text_measurer(Arc::new(jadawel_render::NososShaper::new()));
     let mut state = Editor {
         layout: GridLayout::for_editor(sheet),
         session,
@@ -184,6 +187,7 @@ fn bind_editor_inner(
         find_timer: slint::Timer::default(),
         this: Weak::new(),
         used: None,
+        held: None,
     };
     state.normalize_selection();
     win.set_families(ModelRc::from(Rc::new(VecModel::from(
@@ -219,6 +223,7 @@ fn bind_editor_inner(
     let editor = Rc::new(RefCell::new(state));
     editor.borrow_mut().this = Rc::downgrade(&editor);
     format::bind(win, &editor);
+    size::bind(win, &editor);
 
     let weak = win.as_weak();
     let model = editor.clone();
@@ -644,6 +649,9 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             "Invalid number format" => "تنسيق الأرقام غير صالح.",
             "Invalid swatch" => "اللون المحدد غير صالح.",
             jadawel_core::edit::NUMBER_FORMAT_MESSAGE => "تنسيق الأرقام غير صالح.",
+            jadawel_core::edit::HIDE_ALL_MESSAGE => "اترك صفًا واحدًا وعمودًا واحدًا ظاهرين على الأقل.",
+            size::WIDTH_MESSAGE => "اكتب عرض عمود بين 0 و255.",
+            size::HEIGHT_MESSAGE => "اكتب ارتفاع صف بين 0 و409.5.",
             format::SIZE_MESSAGE => "اكتب حجم خط بين 1 و409.",
             format::FONT_MESSAGE => "اكتب اسم خط من 1 إلى 31 حرفًا.",
             format::COLOUR_MESSAGE => "اكتب لونًا مثل ‎#1D4ED8‎.",
@@ -701,6 +709,8 @@ struct Editor {
     this: Weak<RefCell<Editor>>,
     /// The revision and sheet of the last used area, and its rows and columns.
     used: Option<((u64, usize), (u32, u32))>,
+    /// The header, or its edge, that the pointer holds.
+    held: Option<size::Held>,
 }
 
 impl Editor {
@@ -824,12 +834,22 @@ impl Editor {
             .unwrap_or(SelectionRange::single(0, 0))
     }
 
-    fn style(&self) -> &CellStyle {
+    /// The cell that typing goes to: of a merged cell, the one that holds its value.
+    fn active(&self) -> (u32, u32) {
         let s = self.selection();
-        let id = self
-            .current()
-            .get_cell(s.focus_row, s.focus_col)
-            .map_or(0, |c| c.style_id);
+        let (row, col) = (s.focus_row, s.focus_col);
+        let merged = self.layout.merged_range_at(row, col);
+        merged.map_or((row, col), |m| (m.start_row, m.start_col))
+    }
+
+    fn style(&self) -> &CellStyle {
+        let (row, col) = self.active();
+        let sheet = self.current();
+        let id = sheet
+            .get_cell(row, col)
+            .map(|c| c.style_id)
+            .or_else(|| sheet.empty_style(row, col))
+            .unwrap_or(0);
         self.session.workbook().style(id)
     }
 
@@ -839,12 +859,16 @@ impl Editor {
         }
         let draft = w.get_draft();
         if draft != w.get_original() {
-            let s = self.selection();
             if self.viewport.selection.is_none() {
                 return Err(invalid("No visible cells"));
             }
+            let (row, col) = self.active();
+            let height = self.current().row_height_px(row);
             self.session
-                .set_cell_input(self.sheet, s.focus_row, s.focus_col, draft.as_str())?;
+                .set_cell_input(self.sheet, row, col, draft.as_str())?;
+            if self.current().row_height_px(row) != height {
+                self.lay_out();
+            }
             w.set_confirming_stale(false);
             // An action after a successful commit may itself fail. Never apply
             // the same edit twice on retry.
@@ -986,6 +1010,11 @@ impl Editor {
         }
         let sheet = self.sheet;
         let (r, c, r2, c2) = self.selection().normalized();
+        // Whole rows and columns come and go as many as are selected.
+        let count = |lines: Option<std::ops::RangeInclusive<u32>>| {
+            lines.map_or(1, |lines| lines.end() - lines.start() + 1)
+        };
+        let (rows, cols) = (count(self.whole(false)), count(self.whole(true)));
         let rtl = self.current().right_to_left;
         match action {
             Commit | Cancel => return Ok(()),
@@ -1056,16 +1085,16 @@ impl Editor {
                 self.session.clear_range(sheet, r, c, r2, c2)?;
             }
             InsertRow => {
-                self.session.insert_rows(sheet, r, 1)?;
+                self.session.insert_rows(sheet, r, rows)?;
             }
             DeleteRow => {
-                self.session.delete_rows(sheet, r, 1)?;
+                self.session.delete_rows(sheet, r, rows)?;
             }
             InsertCol => {
-                self.session.insert_cols(sheet, c, 1)?;
+                self.session.insert_cols(sheet, c, cols)?;
             }
             DeleteCol => {
-                self.session.delete_cols(sheet, c, 1)?;
+                self.session.delete_cols(sheet, c, cols)?;
             }
             Merge => {
                 if (r, c) == (r2, c2) {
@@ -1188,6 +1217,8 @@ impl Editor {
             action,
             Undo | Redo
                 | FontSize
+                | FontFamily
+                | Format
                 | InsertChart
                 | ApplyFilter
                 | ClearFilter
@@ -1252,7 +1283,12 @@ impl Editor {
                 |i| sheet.is_col_hidden(i),
             )
         };
+        // Whole rows and columns go through merged cells.
+        let whole = self.whole(true).is_some() || self.whole(false).is_some();
         let normalize_point = |r: u32, c: u32| -> Option<(u32, u32)> {
+            if whole {
+                return row(r).zip(col(c));
+            }
             if let Some(m) = l.merged_range_at(r, c) {
                 let visible_h =
                     l.row_offset(m.end_row.saturating_add(1)) - l.row_offset(m.start_row);
@@ -1507,8 +1543,16 @@ impl Editor {
         if self.viewport.selection.is_none() {
             return;
         }
-        let (r1, c1, r2, c2) = self.selection().normalized();
+        let (r1, c1, mut r2, mut c2) = self.selection().normalized();
         let book = self.session.workbook();
+        // Whole rows and columns end with the last filled cell.
+        let sheet = self.current();
+        if self.whole(true).is_some() {
+            r2 = r2.min(sheet.max_row.max(r1));
+        }
+        if self.whole(false).is_some() {
+            c2 = c2.min(sheet.max_col.max(c1));
+        }
         let export = self
             .current()
             .range_to_tsv_ex(r1, c1, r2, c2, book, COPY_CELLS, COPY_BYTES);
@@ -1825,7 +1869,7 @@ impl Editor {
             ))));
         }
         let s = self.selection();
-        let (r, c) = (s.focus_row, s.focus_col);
+        let (r, c) = self.active();
         w.set_merged(self.layout.merged_range_at(r, c).is_some());
         w.set_address(if self.viewport.selection.is_some() {
             format_cell_ref(r, c).into()
@@ -1905,6 +1949,7 @@ impl Editor {
                 .unwrap_or(FORMATS.len()) as i32,
         );
         self.sync_format(w);
+        self.sync_sizes(w);
         self.paint(w);
     }
 

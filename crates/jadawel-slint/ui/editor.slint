@@ -10,6 +10,7 @@ import { TitleBar } from "editor-caption.slint";
 import { JadawelIcons } from "icons.slint";
 import { AppInk, Label, Tool, DialogButton, Caption, Field } from "widgets.slint";
 import { CellFormat } from "cell-format.slint";
+import { CellSize, SizeDialog, HeaderMenu } from "cell-size.slint";
 import { FormatPane } from "format-pane.slint";
 import { ColourDialog, NumberFormatDialog } from "format-dialogs.slint";
 export { Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase }
@@ -238,7 +239,7 @@ export component JadawelEditor inherits Window {
     out property <bool> grid-has-focus: grid-keys.has-focus;
     out property <bool> formula-has-focus: formula.has-focus;
     out property <bool> entry-has-focus: entry.has-focus;
-    out property <bool> editing-active: root.inline-edit || root.pending || formula.has-focus || entry.has-focus || root.dialog != "";
+    out property <bool> editing-active: root.inline-edit || root.pending || formula.has-focus || entry.has-focus || root.dialog != "" || root.menu != 0;
     private property <bool> pending: root.draft != root.original;
     private property <bool> structure;
     private property <bool> formats-open;
@@ -300,6 +301,41 @@ export component JadawelEditor inherits Window {
         root.formats-open = false;
         root.dialog = "number-format";
         number-formats.open();
+    }
+    /// The menu of a column (1) or row (2) header is open.
+    private property <int> menu;
+    private property <length> menu-x;
+    private property <length> menu-y;
+    function run-size(kind: string, value: string) {
+        if (root.update-installing) { return; }
+        if (CellSize.apply(kind,value)) { root.focus-grid(); }
+    }
+    public function open-size(column: bool) {
+        if (root.update-installing || !root.action(EditAction.commit,0)) { return; }
+        root.sizing-columns = column;
+        root.dialog = "size";
+        sizes.open();
+    }
+    private property <bool> sizing-columns;
+    function open-header-menu(x: length, y: length) {
+        root.menu = CellSize.menu-at(x / 1px,y / 1px);
+        if (root.menu != 0) { root.open-menu(root.menu,x,y); }
+    }
+    function pick-menu(kind: string) {
+        root.picked-column = root.menu == 1;
+        root.menu = 0;
+        root.focus-grid();
+        if (kind == "insert") { root.run-action(root.picked-column ? EditAction.insert-col : EditAction.insert-row,0); }
+        else if (kind == "delete") { root.run-action(root.picked-column ? EditAction.delete-col : EditAction.delete-row,0); }
+        else if (kind == "size") { root.open-size(root.picked-column); }
+        else { root.run-size(kind + (root.picked-column ? "-cols" : "-rows"),""); }
+    }
+    private property <bool> picked-column;
+    function open-menu(kind: int, x: length, y: length) {
+        root.menu = kind;
+        root.menu-x = x;
+        root.menu-y = y;
+        header-menu.open();
     }
     function start-inline(value: string) {
         if (!root.read-only && !root.update-installing) {
@@ -459,6 +495,18 @@ export component JadawelEditor inherits Window {
         { id: 62, ar: "حدود داخلية", en: "Inside borders", keys: "" },
         { id: 63, ar: "بلا حدود", en: "No borders", keys: "Ctrl+Shift+-" },
         { id: 64, ar: "الانتقال إلى لوحة التنسيق", en: "Go to the format pane", keys: "" },
+        { id: 65, ar: "التفاف النص", en: "Wrap text", keys: "" },
+        { id: 66, ar: "عرض العمود", en: "Column width", keys: "" },
+        { id: 67, ar: "ملاءمة عرض الأعمدة", en: "Best fit columns", keys: "" },
+        { id: 68, ar: "إخفاء الأعمدة", en: "Hide columns", keys: "Ctrl+0" },
+        { id: 69, ar: "إظهار الأعمدة", en: "Unhide columns", keys: "Ctrl+Shift+0" },
+        { id: 70, ar: "ارتفاع الصف", en: "Row height", keys: "" },
+        { id: 71, ar: "ملاءمة ارتفاع الصفوف", en: "Best fit rows", keys: "" },
+        { id: 72, ar: "إخفاء الصفوف", en: "Hide rows", keys: "Ctrl+9" },
+        { id: 73, ar: "إظهار الصفوف", en: "Unhide rows", keys: "Ctrl+Shift+9" },
+        { id: 74, ar: "تحديد العمود", en: "Select column", keys: "Ctrl+Space" },
+        { id: 75, ar: "تحديد الصف", en: "Select row", keys: "Shift+Space" },
+        { id: 76, ar: "تحديد الكل", en: "Select all", keys: "Ctrl+A" },
     ];
     function run-command(id: int) {
         if id == 35 { root.show-chart(); return; }
@@ -481,6 +529,12 @@ export component JadawelEditor inherits Window {
         if (id == 58 || id == 59) { root.run-format("indent",max(0,CellFormat.indent + (id == 58 ? 1 : -1))); return; }
         if (id >= 60 && id <= 63) { root.run-format("borders",["all","outside","inside","none"][id - 60]); return; }
         if (id == 64) { root.enter-pane(); return; }
+        if (id == 65) { root.run-format("wrap",""); return; }
+        if (id == 66 || id == 70) { root.open-size(id == 66); return; }
+        if (id >= 67 && id <= 76) {
+            root.run-size(["fit-cols","hide-cols","show-cols","","fit-rows","hide-rows","show-rows","select-cols","select-rows","select-all"][id - 67],"");
+            return;
+        }
         if (id == 0) { root.open-dialog("save",root.save-path); }
         else if (id == 1) { root.open-dialog("export",root.export-path); }
         else if (id == 2) { root.run-action(EditAction.undo,0); }
@@ -664,6 +718,15 @@ export component JadawelEditor inherits Window {
                 }
                 return reject;
             }
+            if (root.menu != 0) { return reject; }
+            if (CellSize.held && ev.text == Key.Escape) { CellSize.cancel(); return accept; }
+            if (root.dialog == "size") {
+                if (ev.text == Key.Escape) { root.dismiss(); return accept; }
+                if (ev.text == Key.Tab || ev.text == Key.Backtab) {
+                    if (sizes.wrap(ev.modifiers.shift || ev.text == Key.Backtab)) { return accept; }
+                }
+                return reject;
+            }
             if (root.dialog == "colour" || root.dialog == "number-format") {
                 if (ev.text == Key.Escape) { root.dismiss(); return accept; }
                 if (ev.text == Key.Tab || ev.text == Key.Backtab) {
@@ -730,6 +793,8 @@ export component JadawelEditor inherits Window {
                 if (ev.text == "1" || ev.text == "١") { root.open-number-format(); return accept; }
                 if (ev.modifiers.shift && (ev.text == "&" || ev.text == "7")) { root.run-format("borders","outside"); return accept; }
                 if (ev.modifiers.shift && (ev.text == "_" || ev.text == "-")) { root.run-format("borders","none"); return accept; }
+                if (ev.text == "9" || ev.text == "٩" || ev.text == "(") { root.run-size(ev.modifiers.shift ? "show-rows" : "hide-rows",""); return accept; }
+                if (ev.text == "0" || ev.text == "٠" || ev.text == ")") { root.run-size(ev.modifiers.shift ? "show-cols" : "hide-cols",""); return accept; }
                 if (ev.text == "y" || ev.text == "Y") { root.run-action(EditAction.redo,0); return accept; }
                 if (ev.text == "k" || ev.text == "K") { titlebar.open-palette(); return accept; }
                 return reject;
@@ -930,7 +995,7 @@ export component JadawelEditor inherits Window {
                 }
                 if root.structure: Flickable {
                     x: 10px; y: 61px; width: 204px; height: parent.height - 71px;
-                    content-width: self.width; content-height: max(self.height, 270px);
+                    content-width: self.width; content-height: max(self.height, 216px);
                     // Rows, columns, then cells, one icon each, from the start edge.
                     for op[i] in [EditAction.insert-row,EditAction.delete-row,EditAction.insert-col,EditAction.delete-col,EditAction.merge,EditAction.unmerge,EditAction.clear]: IconButton {
                         private property <int> column: i < 4 ? mod(i, 2) : i - 4;
@@ -944,6 +1009,16 @@ export component JadawelEditor inherits Window {
                             : ["Insert row","Delete row","Insert column","Delete column","Merge cells","Unmerge","Clear contents"][i];
                         shortcut: op == EditAction.clear ? "Delete" : "";
                         clicked => { root.run-action(op,0); }
+                    }
+                    // The size of columns, then of rows.
+                    for kind[i] in ["width","fit-cols","hide-cols","show-cols","height","fit-rows","hide-rows","show-rows"]: IconButton {
+                        x: root.ui-rtl ? 204px - 32px - mod(i, 4) * 38px : mod(i, 4) * 38px;
+                        y: (3 + floor(i / 4)) * 40px; size: 32px; enabled: !root.update-installing;
+                        icon: [JadawelIcons.column-width,JadawelIcons.fit-columns,JadawelIcons.hide-columns,JadawelIcons.show-columns,
+                            JadawelIcons.row-height,JadawelIcons.fit-rows,JadawelIcons.hide-rows,JadawelIcons.show-rows][i];
+                        text: root.ui-rtl ? ["عرض العمود","ملاءمة عرض الأعمدة","إخفاء الأعمدة","إظهار الأعمدة","ارتفاع الصف","ملاءمة ارتفاع الصفوف","إخفاء الصفوف","إظهار الصفوف"][i]
+                            : ["Column width","Best fit columns","Hide columns","Unhide columns","Row height","Best fit rows","Hide rows","Unhide rows"][i];
+                        clicked => { if (mod(i, 4) == 0) { root.open-size(i == 0); } else { root.run-size(kind,""); } }
                     }
                 }
             }
@@ -1007,6 +1082,8 @@ export component JadawelEditor inherits Window {
                         if (root.dialog != "" || ev.modifiers.alt) { return reject; }
                         if (ev.modifiers.control || ev.modifiers.meta) {
                             if (ev.text == "c" || ev.text == "C") { root.copy-selection(); return accept; }
+                            if (ev.text == " ") { root.run-size("select-cols",""); return accept; }
+                            if (ev.text == "a" || ev.text == "A" || ev.text == "ش") { root.run-size("select-all",""); return accept; }
                             if (ev.text == Key.Home) { root.jump-cell("first",ev.modifiers.shift); return accept; }
                             if (ev.text == Key.End) { root.jump-cell("last",ev.modifiers.shift); return accept; }
                             if (ev.text == Key.UpArrow) { root.jump-cell("up",ev.modifiers.shift); return accept; }
@@ -1038,14 +1115,38 @@ export component JadawelEditor inherits Window {
                         if (ev.text == Key.Delete || ev.text == Key.Backspace) {
                             root.run-action(EditAction.clear,0); return accept;
                         }
+                        if (ev.text == Key.Menu || (ev.text == Key.F10 && ev.modifiers.shift)) {
+                            if (CellSize.whole != 0) { root.open-menu(CellSize.whole,root.cell-x,root.cell-y); }
+                            return accept;
+                        }
+                        if (ev.text == " " && ev.modifiers.shift) { root.run-size("select-rows",""); return accept; }
                         if (ev.text == Key.F2) { root.start-inline(root.draft); return accept; }
                         if (root.printable(ev.text)) { root.start-inline(ev.text); return accept; }
                         reject
                     }
                 }
                 grid-pointer := TouchArea {
+                    private property <int> place: !self.has-hover || root.dialog != "" ? 0 : CellSize.place(self.mouse-x / 1px,self.mouse-y / 1px);
+                    mouse-cursor: (CellSize.sizing ? CellSize.guide-column : self.place == 2) ? MouseCursor.col-resize
+                        : CellSize.sizing || self.place == 3 ? MouseCursor.row-resize : MouseCursor.default;
                     pointer-event(ev) => {
                         if (root.update-installing) { return; }
+                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                            root.open-header-menu(self.mouse-x,self.mouse-y);
+                            return;
+                        }
+                        if (ev.kind != PointerEventKind.down && CellSize.held) {
+                            if (ev.kind == PointerEventKind.up) { CellSize.release(); }
+                            if (ev.kind == PointerEventKind.cancel) { CellSize.cancel(); }
+                            return;
+                        }
+                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left
+                            && CellSize.press(self.mouse-x / 1px,self.mouse-y / 1px,ev.modifiers.shift)) {
+                            root.formats-open = false;
+                            root.selecting = false;
+                            root.focus-grid();
+                            return;
+                        }
                         if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
                             root.formats-open = false;
                             root.selecting = root.pick(self.mouse-x / 1px,self.mouse-y / 1px,ev.modifiers.shift);
@@ -1055,8 +1156,11 @@ export component JadawelEditor inherits Window {
                     moved => {
                         root.chart-hover = self.pressed ? "" : root.chart-tip(self.mouse-x / 1px, self.mouse-y / 1px);
                         if (!root.update-installing && self.pressed && root.selecting) { root.pick(self.mouse-x / 1px,self.mouse-y / 1px,true); }
+                        if (!root.update-installing && self.pressed && CellSize.held) { CellSize.drag(self.mouse-x / 1px,self.mouse-y / 1px); }
                     }
-                    double-clicked => { if (!root.update-installing) { root.start-inline(root.draft); } }
+                    double-clicked => {
+                        if (!root.update-installing && !CellSize.fit-at(self.mouse-x / 1px,self.mouse-y / 1px)) { root.start-inline(root.draft); }
+                    }
                     scroll-event(ev) => {
                         if (root.update-installing) { return accept; }
                         if (ev.modifiers.control || ev.modifiers.meta) {
@@ -1069,6 +1173,19 @@ export component JadawelEditor inherits Window {
                     }
                 }
                 Tooltip { width: 100%; height: 100%; hovered: grid-pointer.has-hover && root.chart-hover != "" && root.dialog == ""; text: root.chart-hover; }
+                if CellSize.sizing: Rectangle {
+                    x: CellSize.guide-column ? CellSize.guide - 1px : 0px; y: CellSize.guide-column ? 0px : CellSize.guide - 1px;
+                    width: CellSize.guide-column ? 2px : parent.width; height: CellSize.guide-column ? parent.height : 2px;
+                    background: Tokens.accent-ink;
+                }
+                if CellSize.sizing: Rectangle {
+                    x: CellSize.guide-column ? clamp(CellSize.guide + 8px,0px,parent.width - self.width) : 60px;
+                    y: CellSize.guide-column ? 32px : clamp(CellSize.guide + 8px,0px,parent.height - self.height);
+                    width: guide-label.preferred-width + 20px; height: 28px;
+                    background: Tokens.popover; border-width: 1px; border-color: Tokens.border-control; border-radius: 6px;
+                    guide-label := Label { x: 10px; width: parent.width - 20px; height: 100%; horizontal-alignment: center;
+                        text: CellSize.guide-text; accessible-live-region: polite; }
+                }
                 Rectangle {
                     visible: root.inline-edit;
                     x: root.cell-x; y: root.cell-y; width: root.cell-width; height: root.cell-height;
@@ -1115,6 +1232,13 @@ export component JadawelEditor inherits Window {
                         text: root.ui-rtl ? "النتيجة التالية" : "Next match"; shortcut: "F3"; clicked => { root.find-step(true); } }
                     find-close := IconButton { x: find-card.start(326px,28px); y: 6px; icon: AppIcons.close; enabled: root.find-open;
                         text: root.ui-rtl ? "إغلاق البحث" : "Close find"; shortcut: "Esc"; clicked => { root.close-find(); } }
+                }
+                header-menu := HeaderMenu {
+                    visible: root.menu != 0; width: 100%; height: 100%; enabled: root.menu != 0;
+                    focus-on-click: false; focus-on-tab-navigation: false;
+                    column: root.menu == 1; at-x: root.menu-x; at-y: root.menu-y;
+                    close => { root.menu = 0; root.focus-grid(); }
+                    pick(kind) => { root.pick-menu(kind); }
                 }
                 if root.warning != "" && root.dialog == "": Rectangle {
                     x: 12px; y: parent.height - 46px; width: parent.width - 24px; height: 36px;
@@ -1283,6 +1407,12 @@ export component JadawelEditor inherits Window {
             apply(code) => { if (CellFormat.apply("number-format",code)) { root.dismiss(); } }
             cancel => { root.dismiss(); }
         }
+        sizes := SizeDialog {
+            visible: root.dialog == "size"; width: 100%; height: 100%;
+            column: root.sizing-columns; message: root.message;
+            apply(kind,value) => { if (CellSize.apply(kind,value)) { root.dismiss(); } }
+            cancel => { root.dismiss(); }
+        }
         Rectangle {
             visible: root.dialog == "about"; width: 100%; height: 100%; background: Tokens.scrim;
             TouchArea { clicked => { root.dismiss(); } scroll-event(ev) => { accept } }
@@ -1310,7 +1440,7 @@ export component JadawelEditor inherits Window {
             }
         }
         Rectangle {
-            visible: root.dialog != "" && root.dialog != "filter" && root.dialog != "chart" && root.dialog != "about" && root.dialog != "colour" && root.dialog != "number-format"; width: 100%; height: 100%; background: Tokens.scrim;
+            visible: root.dialog != "" && root.dialog != "filter" && root.dialog != "chart" && root.dialog != "about" && root.dialog != "colour" && root.dialog != "number-format" && root.dialog != "size"; width: 100%; height: 100%; background: Tokens.scrim;
             TouchArea { scroll-event(ev) => { accept } }
             Rectangle {
                 property <length> loss-height: root.omissions != "" ? 46px : 0px;

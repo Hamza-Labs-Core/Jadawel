@@ -1365,6 +1365,41 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
 
         // Default row height & column width (`<sheetFormatPr>`).
         let def_rh_pt = (sheet.default_row_height_px * 0.75).clamp(9.0, 300.0);
+        // Rows hidden to the end of the sheet are the default, and the ones above it are
+        // written out. Whatever is shorter.
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        let mut ranges = sheet.hidden_row_ranges.clone();
+        ranges.sort_unstable();
+        for (start, end) in ranges {
+            let end = end.min(MAX_EXCEL_ROWS - 1);
+            match runs.last_mut() {
+                Some(last) if start <= last.1.saturating_add(1) => last.1 = last.1.max(end),
+                _ => runs.push((start, end)),
+            }
+        }
+        let hidden_from = runs
+            .last()
+            .filter(|&&(start, end)| end == MAX_EXCEL_ROWS - 1 && start < end - start)
+            .map(|&(start, _)| start);
+        let mut row_marks: std::iter::Peekable<Box<dyn Iterator<Item = u32>>> = match hidden_from {
+            Some(start) => (Box::new(0..start) as Box<dyn Iterator<Item = u32>>).peekable(),
+            None => {
+                let runs = runs.clone();
+                let rows = runs.into_iter().flat_map(|(start, end)| start..=end);
+                (Box::new(rows) as Box<dyn Iterator<Item = u32>>).peekable()
+            }
+        };
+        let mut run = 0;
+        let zero_height = if hidden_from.is_some() {
+            " zeroHeight=\"1\""
+        } else {
+            ""
+        };
+        let custom_height = if sheet.custom_default_height {
+            " customHeight=\"1\""
+        } else {
+            ""
+        };
         let def_cw_chars = if sheet.default_col_width_px < 12.0 {
             (sheet.default_col_width_px / 12.0).clamp(0.1, 0.99)
         } else {
@@ -1372,16 +1407,25 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         };
         w.charge_nodes(1)?;
         w.push_str(&format!(
-            "<sheetFormatPr defaultRowHeight=\"{def_rh_pt:.2}\" defaultColWidth=\"{def_cw_chars:.2}\"/>"
+            "<sheetFormatPr defaultRowHeight=\"{def_rh_pt:.2}\" defaultColWidth=\"{def_cw_chars:.2}\"{custom_height}{zero_height}/>"
         ))?;
 
         if !sheet.columns.is_empty() {
             w.charge_nodes(1)?;
             w.push_str("<cols>")?;
-            for (&col, spec) in &sheet.columns {
+            let mut specs = sheet.columns.iter().peekable();
+            while let Some((&col, spec)) = specs.next() {
                 w.charge_nodes(1)?;
-                let c1 = col + 1;
-                w.push_str(&format!("<col min=\"{c1}\" max=\"{c1}\""))?;
+                // Equal columns side by side are one entry.
+                let mut last = col;
+                while specs
+                    .next_if(|&(&next, other)| next == last + 1 && other == spec)
+                    .is_some()
+                {
+                    last += 1;
+                }
+                let (c1, c2) = (col + 1, last + 1);
+                w.push_str(&format!("<col min=\"{c1}\" max=\"{c2}\""))?;
                 if let Some(w_px) = spec.width_px.filter(|v| v.is_finite() && *v > 0.0) {
                     let width_chars = if w_px < 12.0 {
                         (w_px / 12.0).clamp(0.1, 0.99)
@@ -1422,7 +1466,8 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             let next_cell_row = cell_iter.peek().map(|&(&(r, _), _)| r);
             let next_hdr_row = hdr_iter.peek().map(|&(&(r, _), _)| r);
             let next_spec_row = row_iter.peek().map(|&(&r, _)| r);
-            let r = match [next_cell_row, next_hdr_row, next_spec_row]
+            let next_mark = row_marks.peek().copied();
+            let r = match [next_cell_row, next_hdr_row, next_spec_row, next_mark]
                 .into_iter()
                 .flatten()
                 .min()
@@ -1435,20 +1480,33 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             } else {
                 None
             };
+            if next_mark == Some(r) {
+                row_marks.next();
+            }
+            while runs.get(run).is_some_and(|&(_, end)| end < r) {
+                run += 1;
+            }
+            let mut hidden = runs.get(run).is_some_and(|&(start, _)| start <= r);
             w.charge_nodes(1)?;
             let r1 = r + 1;
             w.push_str(&format!("<row r=\"{r1}\""))?;
             if let Some(spec) = spec_opt {
                 if let Some(h_px) = spec.height_px.filter(|v| v.is_finite() && *v > 0.0) {
                     let h_pt = (h_px * 0.75).clamp(2.25, 409.5);
-                    w.push_str(&format!(" ht=\"{h_pt:.2}\" customHeight=\"1\""))?;
+                    let own = if spec.fitted {
+                        ""
+                    } else {
+                        " customHeight=\"1\""
+                    };
+                    w.push_str(&format!(" ht=\"{h_pt:.2}\"{own}"))?;
                 }
-                if spec.hidden {
-                    w.push_str(" hidden=\"1\"")?;
-                }
+                hidden |= spec.hidden;
                 if let Some(sid) = spec.default_style_id.filter(|&id| id < wb.styles.len()) {
                     w.push_str(&format!(" s=\"{sid}\" customFormat=\"1\""))?;
                 }
+            }
+            if hidden {
+                w.push_str(" hidden=\"1\"")?;
             }
             w.push_str(">")?;
             loop {
@@ -2916,6 +2974,7 @@ mod tests {
                 height_px: Some(40.0),
                 hidden: false,
                 default_style_id: Some(rot_sid),
+                fitted: false,
             },
         );
         ush.columns.insert(

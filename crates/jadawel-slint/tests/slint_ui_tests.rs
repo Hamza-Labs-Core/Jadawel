@@ -94,6 +94,7 @@ fn slint_navigation_skips_hidden_supports_home_end_page_ctrl_arrow_and_increment
             height_px: None,
             hidden: true,
             default_style_id: None,
+            fitted: false,
         },
     );
     sh.columns.insert(

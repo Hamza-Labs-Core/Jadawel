@@ -1864,6 +1864,18 @@ fn toolbar_preserves_quick_commands() {
         (62, "Inside borders"),
         (63, "No borders"),
         (64, "Go to the format pane"),
+        (65, "Wrap text"),
+        (66, "Column width"),
+        (67, "Best fit columns"),
+        (68, "Hide columns"),
+        (69, "Unhide columns"),
+        (70, "Row height"),
+        (71, "Best fit rows"),
+        (72, "Hide rows"),
+        (73, "Unhide rows"),
+        (74, "Select column"),
+        (75, "Select row"),
+        (76, "Select all"),
     ];
     for rtl in [false, true] {
         w.set_ui_rtl(rtl);
