@@ -1,0 +1,377 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Printing and "Save as PDF" from the editor. The printers only take notes.
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use jadawel_core::model::{FreezePanes, MergedRange, SourceFormat};
+use jadawel_core::{Cell, CellValue, EditSession, GridLayout, Sheet, Viewport, Workbook};
+use jadawel_render::{RenderTheme, Renderer};
+use jadawel_slint::print::{Desktop, Paper};
+use jadawel_slint::{
+    bind_editor_with_desktop, demo_workbook, ClipboardProvider, EditAction, JadawelEditor,
+    PrintState,
+};
+use maktab_kit::print::{
+    preview::Preview,
+    session::Printers,
+    setup::{Margins, Orientation, Paper as Sized, Scale},
+    system::{JobOptions, Printer},
+    Cancel, Error, Printout, Result, Setup, Source,
+};
+use slint::platform::{Key, WindowEvent};
+use slint::{ComponentHandle, LogicalSize};
+
+fn build(paper: &Paper, setup: &Setup) -> Printout {
+    paper.build(setup, &Cancel::default()).unwrap()
+}
+
+fn first(paper: &Paper) -> Setup {
+    paper.config(false).setup
+}
+
+/// A sheet of this many rows and columns under a row of headings.
+fn ledger(rows: u32, cols: u32, rtl: bool) -> Workbook {
+    let mut sheet = Sheet::new(if rtl { "الدفتر" } else { "Ledger" });
+    sheet.right_to_left = rtl;
+    for r in 0..rows {
+        for c in 0..cols {
+            let value = if r > 0 {
+                CellValue::Number(f64::from(r * 100 + c))
+            } else if rtl {
+                CellValue::Text(format!("عمود {}", c + 1).into())
+            } else {
+                CellValue::Text(format!("Heading {}", c + 1).into())
+            };
+            let cell = Cell {
+                value,
+                ..Cell::default()
+            };
+            sheet.set_cell(r, c, cell);
+        }
+    }
+    let mut book = Workbook::new("Ledger", SourceFormat::Xlsx);
+    book.sheets.push(sheet);
+    book
+}
+
+/// Keeps the file for other PDF readers, with the text they must find.
+fn keep(name: &str, job: &Printout, pages: &[Vec<String>]) {
+    let Some(folder) = std::env::var_os("JADAWEL_PRINT_OUT") else {
+        return;
+    };
+    let folder = PathBuf::from(folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join(name).with_extension("pdf"), &job.pdf).unwrap();
+    let pages: Vec<String> = pages.iter().map(|lines| lines.join("\n")).collect();
+    std::fs::write(
+        folder.join(name).with_extension("txt"),
+        pages.join("\n\u{c}\n"),
+    )
+    .unwrap();
+}
+
+/// At its real size a sheet is on paper what it is on screen: cells, colours,
+/// borders, charts and text, from the right in Arabic.
+#[test]
+fn a_page_is_the_sheet_on_screen() {
+    let mut book = demo_workbook();
+    for sheet in &mut book.sheets {
+        sheet.freeze_panes = FreezePanes::default();
+        sheet.show_gridlines = false;
+    }
+    let renderer = Renderer::new();
+    for index in 0..book.sheets.len() {
+        let paper = Paper::new(book.clone(), index, None, "Demo");
+        let mut setup = first(&paper);
+        setup.scale = Scale::Actual;
+        setup.paper = Sized::A3;
+        setup.orientation = Orientation::Landscape;
+        setup.margins = Margins::None;
+        setup.options.insert("repeat", 0);
+        let job = build(&paper, &setup);
+        let pdf = Preview::open(Arc::new(job.pdf.clone())).unwrap();
+        let printed = pdf.page(0, 96. / 72., &Cancel::default()).unwrap();
+
+        let sheet = &book.sheets[index];
+        let grid = GridLayout::for_editor(sheet);
+        // The same columns from the same edge of the paper.
+        let paper_width = f64::from(job.sheets[0].0) / 0.75;
+        let cols = grid.col_at_x(paper_width.min(grid.col_offset(sheet.extent_cols())) - 1.);
+        let end = (0..=cols + 1)
+            .map(|c| grid.col_offset(c))
+            .filter(|&x| x <= paper_width)
+            .fold(0., f64::max);
+        let view = Viewport {
+            width: end as f32,
+            height: 700.,
+            show_headers: false,
+            selection: None,
+            ..Viewport::default()
+        };
+        let list = grid.build_display_list(&book, sheet, &view, renderer.shaper());
+        let shown = renderer.render(&list, &RenderTheme::light(), 1.);
+        // Only down to the last row the paper shows.
+        let bottom = grid.row_offset(sheet.max_row + 1).min(690.) as u32;
+        let right = printed.width;
+        let mut far = 0;
+        let (w, h) = (shown.width(), bottom.min(printed.height));
+        assert!(w > 200 && h > 100, "sheet {index}: {w} by {h}");
+        for y in 2..h - 2 {
+            for x in 2..w - 2 {
+                let at = |x: u32, y: u32| {
+                    // A sheet from right to left ends at the right of both.
+                    let x = if sheet.right_to_left {
+                        (x + right).saturating_sub(w)
+                    } else {
+                        x
+                    };
+                    let i = ((y * printed.width + x.min(right - 1)) * 4) as usize;
+                    printed.rgba[i..i + 3]
+                        .iter()
+                        .map(|&v| i32::from(v))
+                        .sum::<i32>()
+                };
+                let here = shown.pixel(x, y).unwrap();
+                let here = i32::from(here.red()) + i32::from(here.green()) + i32::from(here.blue());
+                let near = (y - 2..=y + 2)
+                    .flat_map(|y| (x - 2..=x + 2).map(move |x| (x, y)))
+                    .map(|(x, y)| (at(x, y) - here).abs())
+                    .min()
+                    .unwrap();
+                far += u32::from(near > 200);
+            }
+        }
+        assert!(
+            far * 200 < w * h,
+            "sheet {index}: {far} pixels of {}",
+            w * h
+        );
+        keep(&format!("demo-{index}"), &job, &[]);
+    }
+}
+
+#[test]
+fn pages_follow_the_choices() {
+    for rtl in [false, true] {
+        let book = ledger(120, 14, rtl);
+        let paper = Paper::new(book.clone(), 0, None, "Ledger");
+        let mut setup = first(&paper);
+        setup.orientation = Orientation::Portrait;
+        // All columns on each page.
+        assert_eq!(setup.scale, Scale::Width);
+        let wide = build(&paper, &setup);
+        assert!(!wide.partial);
+        assert_eq!(wide.sheets.len(), 2);
+        // At its real size the columns go on over more pages.
+        setup.scale = Scale::Actual;
+        let actual = build(&paper, &setup);
+        assert!(actual.sheets.len() > wide.sheets.len());
+        assert_eq!(actual.sheets.len() % 2, 0);
+        setup.scale = Scale::Fit;
+        assert_eq!(build(&paper, &setup).sheets.len(), 1);
+
+        // The headings are on every page.
+        setup.scale = Scale::Width;
+        setup.options.insert("repeat", 1);
+        setup.options.insert("names", 1);
+        setup.options.insert("gridlines", 1);
+        let job = build(&paper, &setup);
+        let headings: Vec<String> = (0..14)
+            .map(|c| book.sheets[0].formatted_cell_text(0, c, &book))
+            .collect();
+        let mut pages = vec![headings; job.sheets.len()];
+        pages[0].push(book.sheets[0].formatted_cell_text(1, 13, &book));
+        let last = pages.len() - 1;
+        pages[last].push(book.sheets[0].formatted_cell_text(119, 0, &book));
+        keep(if rtl { "ledger-ar" } else { "ledger-en" }, &job, &pages);
+
+        // Only what is selected.
+        let selection = MergedRange::clamped(3, 1, 8, 2);
+        let paper = Paper::new(book, 0, Some(selection), "Ledger");
+        let mut setup = first(&paper);
+        setup.options.insert("what", 1);
+        assert_eq!(build(&paper, &setup).sheets.len(), 1);
+        setup.pages = "2".into();
+        let cancel = Cancel::default();
+        assert_eq!(paper.build(&setup, &cancel), Err(Error::NoPages));
+        cancel.cancel();
+        setup.pages.clear();
+        assert_eq!(paper.build(&setup, &cancel), Err(Error::Cancelled));
+    }
+}
+
+/// A sheet from right to left starts at the right margin, the other at the left.
+#[test]
+fn a_sheet_starts_on_its_own_side() {
+    for rtl in [false, true] {
+        let paper = Paper::new(ledger(4, 2, rtl), 0, None, "Ledger");
+        let job = build(&paper, &first(&paper));
+        let pdf = Preview::open(Arc::new(job.pdf)).unwrap();
+        let page = pdf.page(0, 1., &Cancel::default()).unwrap();
+        let ink = |columns: std::ops::Range<u32>| {
+            columns
+                .flat_map(|x| (0..page.height).map(move |y| (x, y)))
+                .filter(|(x, y)| page.rgba[((y * page.width + x) * 4) as usize] < 128)
+                .count()
+        };
+        let (left, right) = (ink(0..page.width / 2), ink(page.width / 2..page.width));
+        assert_eq!(rtl, right > left, "{left} {right}");
+        assert_eq!(left.min(right), 0);
+    }
+}
+
+#[test]
+fn empty_and_strange_sheets_print() {
+    let mut book = ledger(3, 3, false);
+    book.sheets.push(Sheet::new("Empty"));
+    let paper = Paper::new(book.clone(), 1, None, "Empty");
+    assert_eq!(build(&paper, &first(&paper)).sheets.len(), 1);
+
+    // One row far higher than a page, one hidden, one merged over pages.
+    let mut session = EditSession::from_workbook(book);
+    session.set_row_height(0, 1, 400.).unwrap();
+    session.set_row_height(0, 2, 0.).unwrap();
+    session.merge_cells(0, 3, 0, 90, 2).unwrap();
+    session.set_cell_input(0, 3, 0, "Tall").unwrap();
+    let paper = Paper::new(session.workbook().clone(), 0, None, "Strange");
+    for scale in [
+        Scale::Fit,
+        Scale::Width,
+        Scale::Percent(400),
+        Scale::Percent(10),
+    ] {
+        for margins in Margins::ALL {
+            let setup = Setup {
+                scale,
+                margins,
+                paper: Sized::A5,
+                ..first(&paper)
+            };
+            assert!(!build(&paper, &setup).sheets.is_empty());
+        }
+    }
+}
+
+static JOBS: Mutex<Vec<(usize, JobOptions)>> = Mutex::new(vec![]);
+struct Notes;
+impl Printers for Notes {
+    fn list(&self) -> Result<Vec<Printer>> {
+        Ok(vec![Printer {
+            name: "Office".into(),
+            title: "Office".into(),
+            default: true,
+            duplex: true,
+            color: true,
+        }])
+    }
+    fn print(&self, job: &Printout, options: &JobOptions, _: &Cancel) -> Result<()> {
+        JOBS.lock()
+            .unwrap()
+            .push((job.sheets.len(), options.clone()));
+        Ok(())
+    }
+}
+
+struct NoClipboard;
+impl ClipboardProvider for NoClipboard {
+    fn set_text(&self, _: &str) -> std::result::Result<(), String> {
+        Ok(())
+    }
+}
+
+fn saved_to() -> PathBuf {
+    std::env::temp_dir().join(format!("jadawel-print-{}.pdf", std::process::id()))
+}
+
+fn ctrl_p(ui: &JadawelEditor) {
+    let send = |event| ui.window().dispatch_event(event);
+    send(WindowEvent::KeyPressed {
+        text: Key::Control.into(),
+    });
+    send(WindowEvent::KeyPressed { text: "p".into() });
+    send(WindowEvent::KeyReleased { text: "p".into() });
+    send(WindowEvent::KeyReleased {
+        text: Key::Control.into(),
+    });
+}
+
+fn wait(ui: &JadawelEditor, ready: impl Fn(&PrintState<'_>) -> bool) {
+    let end = Instant::now() + Duration::from_secs(60);
+    let state = ui.global::<PrintState>();
+    loop {
+        state.invoke_refresh();
+        if ready(&state) {
+            return;
+        }
+        assert!(Instant::now() < end, "never ready");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn ctrl_p_prints_and_saves() {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = JadawelEditor::new().unwrap();
+    let desktop = Desktop {
+        save_pdf: |suggested, arabic| {
+            assert_eq!(suggested.file_name().unwrap(), "Ledger.pdf");
+            assert!(!arabic);
+            Some(saved_to())
+        },
+        printers: || Arc::new(Notes),
+    };
+    let session = EditSession::from_workbook(ledger(5, 3, false));
+    let source = Some(Path::new("Ledger.xlsx").into());
+    bind_editor_with_desktop(&ui, session, source, Arc::new(NoClipboard), desktop).unwrap();
+    ui.window().set_size(LogicalSize::new(1360., 840.));
+    ui.set_ui_rtl(false);
+    ui.set_dark_theme(true);
+    ui.show().unwrap();
+    ui.invoke_focus_grid();
+    let state = ui.global::<PrintState>();
+    ctrl_p(&ui);
+    assert!(state.get_open());
+    wait(&ui, |s| {
+        !s.get_busy() && s.get_can_print() && s.get_preview().size().width > 0
+    });
+    // The dark page is only for the screen.
+    let corner = state.get_preview().to_rgba8().unwrap().as_slice()[0];
+    assert_eq!((corner.r, corner.g, corner.b), (255, 255, 255));
+    // Typing goes to the window and not into the sheet.
+    ui.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: "x".into() });
+    assert!(!ui.get_dirty() && ui.get_draft() == "Heading 1");
+    state.invoke_write("copies".into(), "2".into());
+    state.invoke_print();
+    wait(&ui, |s| !s.get_open());
+    assert_eq!(ui.get_notice(), "Sent to the printer.");
+    let jobs = JOBS.lock().unwrap();
+    assert_eq!((jobs.len(), jobs[0].1.copies), (1, 2));
+    assert_eq!(jobs[0].1.title, "Ledger");
+    drop(jobs);
+    assert!(ui.get_grid_has_focus());
+
+    ctrl_p(&ui);
+    wait(&ui, |s| s.get_can_save());
+    state.invoke_save();
+    wait(&ui, |s| !s.get_open());
+    let pdf = std::fs::read(saved_to()).unwrap();
+    std::fs::remove_file(saved_to()).unwrap();
+    assert!(pdf.starts_with(b"%PDF-"));
+    assert!(ui.get_notice().starts_with("Saved as "));
+
+    // The next command takes the news away, and the print area can be undone.
+    assert!(ui.invoke_navigate(1, 1, true));
+    assert_eq!(ui.get_notice(), "");
+    assert!(ui.invoke_action(EditAction::SetPrintArea, 0));
+    assert!(ui.get_dirty());
+    assert!(ui.invoke_action(EditAction::Undo, 0));
+    assert!(!ui.get_dirty());
+
+    ctrl_p(&ui);
+    ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Escape.into(),
+    });
+    assert!(!state.get_open());
+}

@@ -22,6 +22,7 @@ pub mod layout;
 pub mod logging;
 pub mod model;
 pub mod numfmt;
+pub mod page_setup;
 pub mod parser;
 pub mod security;
 pub mod table;

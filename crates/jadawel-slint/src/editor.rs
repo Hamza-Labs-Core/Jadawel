@@ -80,7 +80,18 @@ pub fn bind_editor_with_clipboard(
     source: Option<PathBuf>,
     clipboard: Arc<dyn ClipboardProvider>,
 ) -> Result<()> {
-    let _ = bind_editor_inner(win, session, source, None, clipboard)?;
+    bind_editor_with_desktop(win, session, source, clipboard, Default::default())
+}
+
+/// Like [`bind_editor_with_clipboard`], with these printers and this file picker.
+pub fn bind_editor_with_desktop(
+    win: &Window,
+    session: EditSession,
+    source: Option<PathBuf>,
+    clipboard: Arc<dyn ClipboardProvider>,
+    desktop: crate::print::Desktop,
+) -> Result<()> {
+    let _ = bind_editor_inner(win, session, source, None, clipboard, desktop)?;
     Ok(())
 }
 
@@ -107,6 +118,7 @@ pub fn bind_editor_with_update_backend(
             on_exit,
         }),
         Arc::new(SystemClipboard),
+        Default::default(),
     )?;
     Ok(handle.expect("injected updater always returns a handle"))
 }
@@ -117,6 +129,7 @@ fn bind_editor_inner(
     source: Option<PathBuf>,
     injected: Option<UpdateInjection>,
     clipboard: Arc<dyn ClipboardProvider>,
+    desktop: crate::print::Desktop,
 ) -> Result<Option<Rc<UpdateHandle>>> {
     crate::register_document_font();
     let all_hidden = !session.workbook().sheets.iter().any(Sheet::is_visible);
@@ -242,6 +255,27 @@ fn bind_editor_inner(
                 e.copy(&w);
             }
         }
+    });
+    let weak = win.as_weak();
+    let model = editor.clone();
+    win.on_print(move || {
+        let Some(w) = weak.upgrade() else { return };
+        if w.get_update_installing() {
+            return;
+        }
+        let (paper, suggested) = {
+            let mut e = model.borrow_mut();
+            let result = e.commit(&w);
+            if !e.finish(&w, result) {
+                return;
+            }
+            e.paper()
+        };
+        crate::print::open(&w, paper, suggested, desktop, |w, outcome| {
+            let told = crate::print::told(&outcome, w.get_ui_rtl());
+            w.set_notice(told.unwrap_or_default().into());
+            w.invoke_focus_grid();
+        });
     });
     let weak = win.as_weak();
     let model = editor.clone();
@@ -711,6 +745,25 @@ impl Editor {
             .into_owned()
     }
 
+    /// The active sheet for the print window, and where its PDF would go.
+    fn paper(&self) -> (crate::print::Paper, PathBuf) {
+        let suggested = PathBuf::from(self.suggested_path("print"));
+        let stem = self.source.as_deref().and_then(Path::file_stem);
+        let title = stem.map_or_else(
+            || self.session.workbook().title.clone(),
+            |s| s.to_string_lossy().into_owned(),
+        );
+        let (top, left, bottom, right) = self.selection().normalized();
+        let several = (top, left) != (bottom, right);
+        let range = jadawel_core::model::MergedRange::clamped(top, left, bottom, right);
+        let single = self.layout.merged_range_at(top, left) == Some(range);
+        let selection = (several && !single).then_some(range);
+        let book = self.session.workbook().clone();
+        let paper = crate::print::Paper::new(book, self.sheet, selection, title);
+        let name = stem.unwrap_or("Jadawel".as_ref()).to_string_lossy();
+        (paper, suggested.with_file_name(format!("{name}.pdf")))
+    }
+
     fn save(&mut self, w: &Window, export: bool) -> Result<()> {
         self.session.ensure_editable()?;
         let name = w.get_parameter();
@@ -834,6 +887,7 @@ impl Editor {
     }
 
     fn finish(&mut self, w: &Window, result: Result<()>) -> bool {
+        w.set_notice("".into());
         if let Err(err) = result {
             w.set_message(editor_error(&err, w.get_ui_rtl()).into());
             self.sync_revision(w);
@@ -1056,6 +1110,12 @@ impl Editor {
             }
             Unmerge => self.session.unmerge_cells(sheet, r, c, r2, c2)?,
             Direction => self.session.set_sheet_rtl(sheet, !rtl)?,
+            SetPrintArea => {
+                use jadawel_core::model::MergedRange;
+                let area = MergedRange::clamped(r, c, r2, c2);
+                self.session.set_print_area(sheet, Some(area))?;
+            }
+            ClearPrintArea => self.session.set_print_area(sheet, None)?,
             Freeze => {
                 let (rows, cols) = if self.frozen() {
                     (0, 0)

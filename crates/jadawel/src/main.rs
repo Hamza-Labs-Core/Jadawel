@@ -60,7 +60,7 @@ fn run_cli_export(args: &[String]) -> Result<(), String> {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "usage: jadawel export [--format=xlsx|csv|tsv] [--sheet N] [--force] [--allow-partial] <input> -o <out>"
+                    "usage: jadawel export [--format=xlsx|csv|tsv|pdf] [--sheet N] [--force] [--allow-partial] <input> -o <out>"
                 );
                 return Ok(());
             }
@@ -70,7 +70,7 @@ fn run_cli_export(args: &[String]) -> Result<(), String> {
                     .get(i)
                     .filter(|s| !s.starts_with('-'))
                     .cloned()
-                    .ok_or_else(|| "missing value for --format (xlsx|csv|tsv)".to_string())?;
+                    .ok_or_else(|| "missing value for --format (xlsx|csv|tsv|pdf)".to_string())?;
                 format = v;
             }
             s if s.strip_prefix("--format=").is_some() => {
@@ -98,14 +98,14 @@ fn run_cli_export(args: &[String]) -> Result<(), String> {
             }
             s if s.starts_with('-') => {
                 return Err(
-                    "usage: jadawel export [--format=xlsx|csv|tsv] [--sheet N] [--force] [--allow-partial] <input> -o <out>"
+                    "usage: jadawel export [--format=xlsx|csv|tsv|pdf] [--sheet N] [--force] [--allow-partial] <input> -o <out>"
                         .to_string(),
                 );
             }
             other if input.is_none() => input = Some(PathBuf::from(other)),
             _ => {
                 return Err(
-                    "usage: jadawel export [--format=xlsx|csv|tsv] [--sheet N] [--force] [--allow-partial] <input> -o <out>"
+                    "usage: jadawel export [--format=xlsx|csv|tsv|pdf] [--sheet N] [--force] [--allow-partial] <input> -o <out>"
                         .to_string(),
                 )
             }
@@ -113,7 +113,7 @@ fn run_cli_export(args: &[String]) -> Result<(), String> {
         i += 1;
     }
     let input = input.ok_or_else(|| {
-        "usage: jadawel export [--format=xlsx|csv|tsv] [--sheet N] [--force] [--allow-partial] <input> -o <out>"
+        "usage: jadawel export [--format=xlsx|csv|tsv|pdf] [--sheet N] [--force] [--allow-partial] <input> -o <out>"
             .to_string()
     })?;
     let output = output.ok_or_else(|| "missing required -o <out> path".to_string())?;
@@ -130,6 +130,19 @@ fn run_cli_export(args: &[String]) -> Result<(), String> {
                 return Err("--allow-partial is only supported for csv/tsv export (xlsx refuses truncated workbooks)".to_string());
             }
             save_xlsx_atomic(&wb, &output, Some(&input), force).map_err(|e| e.to_string())
+        }
+        "pdf" => {
+            let title = input.file_stem().unwrap_or_default().to_string_lossy();
+            if sheet_idx.is_some_and(|i| i >= wb.sheets.len()) {
+                return Err("invalid --sheet index".to_string());
+            }
+            // Without a sheet, every sheet of the workbook.
+            let job =
+                jadawel_slint::print::to_pdf(wb, sheet_idx, &title).map_err(|e| e.to_string())?;
+            if job.partial && !allow_partial {
+                return Err("part of the workbook cannot be drawn; use --allow-partial".to_string());
+            }
+            write_bytes_atomic(&job.pdf, &output, Some(&input), force).map_err(|e| e.to_string())
         }
         "csv" => {
             let bytes = write_delimited(
@@ -161,7 +174,7 @@ fn run_cli_export(args: &[String]) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
             write_bytes_atomic(&bytes, &output, Some(&input), force).map_err(|e| e.to_string())
         }
-        _ => Err("unsupported --format value (expected xlsx, csv, or tsv)".to_string()),
+        _ => Err("unsupported --format value (expected xlsx, csv, tsv, or pdf)".to_string()),
     }
 }
 
@@ -172,7 +185,7 @@ USAGE:
   jadawel [FILE.xlsx|FILE.ods|FILE.csv|FILE.tsv] [--rtl|--ltr] [--dark] [--sheet N]
   jadawel [FILE] --render-png OUT.png [--sheet N] [--dark]
   jadawel new [--rtl|--ltr] [--force] <OUT.xlsx>
-  jadawel export [--format=xlsx|csv|tsv] [--sheet N] [--force] [--allow-partial] <IN> -o <OUT>
+  jadawel export [--format=xlsx|csv|tsv|pdf] [--sheet N] [--force] [--allow-partial] <IN> -o <OUT>
 
 Without a file, Jadawel opens a blank workbook. `jadawel edit [FILE]` does the same.";
 

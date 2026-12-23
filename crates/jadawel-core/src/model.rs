@@ -784,6 +784,7 @@ pub struct Sheet {
     pub(crate) visibility: Option<String>,
     pub(crate) protection: Option<Vec<(String, String)>>,
     pub(crate) local_names: BTreeMap<String, String>,
+    pub(crate) page_parts: crate::page_setup::PageParts,
     /// Data was left out while loading (a cell, row, column or range cap was reached).
     /// Viewers show a warning for this.
     pub truncated: bool,
@@ -852,6 +853,7 @@ impl Sheet {
             visibility: None,
             protection: None,
             local_names: BTreeMap::new(),
+            page_parts: Default::default(),
             truncated: false,
             formatting_truncated: false,
             tab_color: None,

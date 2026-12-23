@@ -1684,6 +1684,7 @@ impl EditSession {
                 {
                     let sheet = &mut wb.sheets[sheet_idx];
                     sort_filter::shift_filter(sheet, at_row, count, true, false);
+                    sheet.page_parts.shift(at_row, count, true, false);
                     let old_cells = std::mem::take(&mut sheet.cells);
                     let mut new_max_row = 0u32;
                     for ((r, c), mut cell) in old_cells {
@@ -1855,6 +1856,7 @@ impl EditSession {
                 let deleted_tables = {
                     let sheet = &mut wb.sheets[sheet_idx];
                     sort_filter::shift_filter(sheet, at_row, count, true, true);
+                    sheet.page_parts.shift(at_row, count, true, true);
                     let old_cells = std::mem::take(&mut sheet.cells);
                     for ((r, c), mut cell) in old_cells {
                         if r >= at_row && r < del_end {
@@ -2039,6 +2041,7 @@ impl EditSession {
                 {
                     let sheet = &mut wb.sheets[sheet_idx];
                     sort_filter::shift_filter(sheet, at_col, count, false, false);
+                    sheet.page_parts.shift(at_col, count, false, false);
                     let old_cells = std::mem::take(&mut sheet.cells);
                     let mut new_max_col = 0u32;
                     for ((r, c), mut cell) in old_cells {
@@ -2204,6 +2207,7 @@ impl EditSession {
                 let (deleted_tables, deleted_cols) = {
                     let sheet = &mut wb.sheets[sheet_idx];
                     sort_filter::shift_filter(sheet, at_col, count, false, true);
+                    sheet.page_parts.shift(at_col, count, false, true);
                     let old_cells = std::mem::take(&mut sheet.cells);
                     for ((r, c), mut cell) in old_cells {
                         if c >= at_col && c < del_end {
@@ -2846,6 +2850,19 @@ impl EditSession {
             frozen_rows,
             frozen_cols,
         };
+        Ok(())
+    }
+
+    /// Choose the only range of `sheet_idx` that is printed, or `None` for all of it.
+    pub fn set_print_area(
+        &mut self,
+        sheet_idx: usize,
+        area: Option<crate::model::MergedRange>,
+    ) -> Result<()> {
+        self.ensure_editable()?;
+        self.check_coords(sheet_idx, 0, 0)?;
+        self.push_undo_checkpoint();
+        self.wb.sheets[sheet_idx].name_print_area(area);
         Ok(())
     }
 

@@ -1226,6 +1226,7 @@ fn parse_worksheet(
     let mut rel_target_arcs: HashMap<String, Arc<str>> = HashMap::new();
 
     for section in root.children().filter(|n| n.is_element()) {
+        sheet.page_parts.read(section);
         match section.tag_name().name() {
             "sheetPr" => {
                 if let Some(tc) = section

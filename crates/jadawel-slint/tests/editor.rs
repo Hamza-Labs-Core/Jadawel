@@ -1844,6 +1844,9 @@ fn toolbar_preserves_quick_commands() {
         (34, "Sort and filter"),
         (35, "Insert chart"),
         (40, "Find in sheet"),
+        (43, "Print or save as PDF…"),
+        (44, "Set print area"),
+        (45, "Clear print area"),
         (41, "Copy selected cells"),
         (42, "About Jadawel"),
     ];

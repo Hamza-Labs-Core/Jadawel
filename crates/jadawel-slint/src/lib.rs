@@ -2,6 +2,7 @@
 //! `JadawelViewer` component (`ui/viewer.slint`): [`ViewerState`].
 
 slint::include_modules!();
+maktab_kit::print_window!(JadawelEditor);
 
 /// Use the kit's existing variable font for documents that request Alexandria.
 fn register_document_font() {
@@ -11,8 +12,12 @@ fn register_document_font() {
 
 pub mod chrome;
 mod editor;
+pub mod print;
 pub mod update;
-pub use editor::{bind_editor, bind_editor_with_clipboard, bind_editor_with_update_backend};
+pub use editor::{
+    bind_editor, bind_editor_with_clipboard, bind_editor_with_desktop,
+    bind_editor_with_update_backend,
+};
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};

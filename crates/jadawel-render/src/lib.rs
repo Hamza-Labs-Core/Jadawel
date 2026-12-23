@@ -5,7 +5,10 @@
 
 mod charts;
 pub use charts::{category_hints, CategoryHint};
+mod page;
 pub mod text_shaper;
+
+pub use page::{Ink, Page};
 
 use tiny_skia::{
     Color as SkiaColor, FillRule, LineCap, LineJoin, Mask, Paint, PathBuilder, Pixmap,
@@ -18,13 +21,14 @@ use jadawel_core::model::{ChartKind, ChartModel, Color, HorizontalAlign, Vertica
 use jadawel_core::text::TextStyleSpec;
 
 /// Register runtime font bytes before rendering when bundled fonts are disabled.
-pub use nosos_text::FontRegistry;
+pub use nosos_text::{FontRegistry, Line};
 pub use text_shaper::NososShaper;
 
 pub use nosos_text::register_alexandria;
 
 mod cell_ink;
 use cell_ink::CellInk;
+use page::Target;
 
 /// Light/dark color theme synchronized with Bareed's WCAG AA palette.
 #[derive(Debug, Clone)]
@@ -245,7 +249,7 @@ impl Renderer {
                             Some(c) => ink.resolve(Some(c), font.theme_text),
                             None => eff_color,
                         },
-                        &mut pixmap,
+                        &mut Target::Pixels(&mut pixmap, None),
                         *rect,
                         *clip_rect,
                         cur_clip,
@@ -396,41 +400,14 @@ impl Renderer {
                     description,
                 } => {
                     let mask = clip_mask(cur_clip, full_clip, pw, ph, scale, &mut mask_cache);
-                    fill_rect(&mut pixmap, *rect, theme.placeholder_bg, scale, mask);
-                    stroke_rect(
-                        &mut pixmap,
-                        *rect,
-                        1.5,
-                        theme.placeholder_border,
-                        true,
-                        scale,
-                        mask,
-                    );
-                    let label = match description {
-                        Some(d) if !d.is_empty() => format!("[Image: {name}] — {d}"),
-                        _ => format!("[Image: {name}]"),
-                    };
-                    self.shaper.draw_text(
-                        &mut pixmap,
-                        *rect,
+                    self.draw_image_card(
+                        &mut Target::Pixels(&mut pixmap, mask),
                         *rect,
                         cur_clip,
-                        &label,
-                        None,
-                        &TextStyleSpec {
-                            font_family: "Carlito".into(),
-                            font_size_pt: 10.0 * dl.zoom,
-                            bold: false,
-                            italic: true,
-                            rtl: jadawel_core::text::is_rtl_text(&label),
-                        },
-                        theme.muted,
-                        HorizontalAlign::Center,
-                        VerticalAlign::Center,
-                        true,
-                        false,
-                        false,
-                        0,
+                        name,
+                        description.as_deref(),
+                        theme,
+                        dl.zoom,
                         scale,
                     );
                 }
@@ -444,7 +421,7 @@ impl Renderer {
                 } => {
                     let mask = clip_mask(cur_clip, full_clip, pw, ph, scale, &mut mask_cache);
                     self.draw_chart_card(
-                        &mut pixmap,
+                        Target::Pixels(&mut pixmap, mask),
                         *rect,
                         cur_clip,
                         chart,
@@ -455,7 +432,6 @@ impl Renderer {
                         theme,
                         dl.zoom,
                         scale,
-                        mask,
                     );
                 }
             }
@@ -495,9 +471,52 @@ impl Renderer {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn draw_image_card(
+        &self,
+        target: &mut Target<'_>,
+        rect: Rect,
+        clip: Rect,
+        name: &str,
+        description: Option<&str>,
+        theme: &RenderTheme,
+        zoom: f32,
+        scale: f32,
+    ) {
+        target.fill_rect(rect, theme.placeholder_bg, scale);
+        target.stroke_rect(rect, 1.5, theme.placeholder_border, true, scale);
+        let label = match description {
+            Some(d) if !d.is_empty() => format!("[Image: {name}] — {d}"),
+            _ => format!("[Image: {name}]"),
+        };
+        self.shaper.draw_target(
+            target,
+            rect,
+            rect,
+            clip,
+            &label,
+            None,
+            &TextStyleSpec {
+                font_family: "Carlito".into(),
+                font_size_pt: 10.0 * zoom,
+                bold: false,
+                italic: true,
+                rtl: jadawel_core::text::is_rtl_text(&label),
+            },
+            theme.muted,
+            HorizontalAlign::Center,
+            VerticalAlign::Center,
+            true,
+            false,
+            false,
+            0,
+            scale,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn draw_chart_card(
         &self,
-        pixmap: &mut Pixmap,
+        mut target: Target<'_>,
         rect: Rect,
         clip: Rect,
         chart: &ChartModel,
@@ -508,7 +527,6 @@ impl Renderer {
         theme: &RenderTheme,
         zoom: f32,
         scale: f32,
-        mask: Option<&Mask>,
     ) {
         // Full plots need room for category labels and a numeric scale.
         let full_plot = matches!(
@@ -518,7 +536,7 @@ impl Renderer {
             && (rect.h >= 180. * zoom || chart.series.len() > 1));
         if full_plot {
             self.plot(
-                pixmap,
+                target,
                 rect,
                 clip,
                 chart,
@@ -529,12 +547,11 @@ impl Renderer {
                 theme,
                 zoom,
                 scale,
-                mask,
             );
             return;
         }
-        fill_rect(pixmap, rect, theme.placeholder_bg, scale, mask);
-        stroke_rect(pixmap, rect, 1.5, theme.accent, false, scale, mask);
+        target.fill_rect(rect, theme.placeholder_bg, scale);
+        target.stroke_rect(rect, 1.5, theme.accent, false, scale);
         let title = chart.title.as_deref().unwrap_or_else(|| chart.kind.label());
         let title_rect = Rect::new(
             rect.x + 8.0,
@@ -542,8 +559,8 @@ impl Renderer {
             (rect.w - 16.0).max(1.0),
             22.0 * zoom,
         );
-        self.shaper.draw_text(
-            pixmap,
+        self.shaper.draw_target(
+            &mut target,
             title_rect,
             title_rect,
             clip,
@@ -595,7 +612,7 @@ impl Renderer {
                     let bw = (slot_w * 0.68).max(3.0);
                     let by = plot_y + (plot_h - bh);
                     let bar_color = palette[i % palette.len()];
-                    fill_rect(pixmap, Rect::new(bx, by, bw, bh), bar_color, scale, mask);
+                    target.fill_rect(Rect::new(bx, by, bw, bh), bar_color, scale);
                 }
                 return;
             }
@@ -603,8 +620,8 @@ impl Renderer {
 
         let subtitle = format!("[{}]", chart.kind.label());
         let plot_rect = Rect::new(plot_x, plot_y, plot_w, plot_h);
-        self.shaper.draw_text(
-            pixmap,
+        self.shaper.draw_target(
+            &mut target,
             plot_rect,
             plot_rect,
             clip,
