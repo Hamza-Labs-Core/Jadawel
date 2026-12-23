@@ -2273,7 +2273,6 @@ impl Editor {
                     .collect::<Vec<_>>(),
             ))));
         }
-        let s = self.selection();
         let (r, c) = self.active();
         w.set_merged(self.layout.merged_range_at(r, c).is_some());
         w.set_address(if self.viewport.selection.is_some() {
