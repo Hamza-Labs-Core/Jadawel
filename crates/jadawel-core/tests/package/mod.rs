@@ -160,7 +160,14 @@ impl Package {
     /// Give cell A1 of a sheet the second format, with this font, fill, border and rest.
     pub fn format(self, sheet: &str, font: &str, fill: &str, border: &str, rest: &str) -> Self {
         let styles = "xl/styles.xml";
-        self.before(styles, "</fonts>", &format!("<font>{font}</font>"))
+        let counted = [("fonts", 1), ("fills", 2), ("borders", 1), ("cellXfs", 1)]
+            .into_iter()
+            .fold(self, |package, (list, count)| {
+                let open = |count| format!(r#"<{list} count="{count}">"#);
+                package.replace(styles, &open(count), &open(count + 1))
+            });
+        counted
+            .before(styles, "</fonts>", &format!("<font>{font}</font>"))
             .before(styles, "</fills>", &format!("<fill>{fill}</fill>"))
             .before(styles, "</borders>", border)
             .before(

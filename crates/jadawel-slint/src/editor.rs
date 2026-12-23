@@ -561,6 +561,14 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             .into();
         }
     }
+    if matches!(err, SecurityLimit(reason) if reason.contains("too large to open again")) {
+        return if arabic {
+            "هذا المصنف كبير جدًا، ولن يستطيع جداول فتحه بعد حفظه. لذلك لم يُحفظ شيء، ولم يتغيّر أي ملف."
+        } else {
+            "This workbook is too large. Jadawel could not open it again after saving, so nothing was saved and no file was changed."
+        }
+        .into();
+    }
     if !arabic {
         return match err {
             MalformedContent(reason) => reason.clone(),
@@ -824,7 +832,6 @@ impl Editor {
         let path = Path::new(name.as_str());
         if crate::update::is_path_in_protected_install_dirs(path, &self.protected_install_dirs) {
             tracing::warn!(
-                path = %path.display(),
                 export,
                 "refusing to save/export workbook inside managed installation directory"
             );
