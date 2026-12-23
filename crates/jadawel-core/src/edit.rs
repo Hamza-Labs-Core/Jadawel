@@ -2,6 +2,7 @@
 //! Reversible spreadsheet editing session (`EditSession`), live formula recalculation,
 //! structural row/column shifting with A1 reference rewriting, and bounded undo/redo.
 
+mod cut;
 mod paste;
 mod sort_filter;
 
@@ -33,6 +34,7 @@ use crate::table_xml::{
     ShiftAxis, StructuredRefRewrite,
 };
 
+pub use cut::{MOVE_FILTER_MESSAGE, MOVE_HEADER_MESSAGE, MOVE_SPACE_MESSAGE};
 pub use paste::{
     PasteMode, PasteReport, PASTE_FILTER_MESSAGE, PASTE_MERGE_MESSAGE, PASTE_SPACE_MESSAGE,
 };
@@ -4252,16 +4254,21 @@ fn rewrite_all_sheet_formulas(
     delta: i64,
     is_row: bool,
 ) {
+    rewrite_every_formula(wb, |f, home| {
+        shift_formula_refs_scoped(f, home, target_sheet, at, delta, is_row)
+    });
+}
+
+/// Rewrite the formulas of all cells, names and charts. `rewrite` gets each formula and
+/// the sheet that its references without a sheet name are on.
+fn rewrite_every_formula(wb: &mut Workbook, rewrite: impl Fn(&str, &str) -> String) {
     let mut drawings = crate::chart_parts::Rewriter::default();
     for sheet in wb.sheets.iter_mut() {
         let current_name = sheet.name.clone();
-        drawings.sheet(sheet, |f| {
-            shift_formula_refs_scoped(f, &current_name, target_sheet, at, delta, is_row)
-        });
+        drawings.sheet(sheet, |f| rewrite(f, &current_name));
         for cell in sheet.cells.values_mut() {
             if let Some(ref f) = cell.formula {
-                let updated =
-                    shift_formula_refs_scoped(f, &current_name, target_sheet, at, delta, is_row);
+                let updated = rewrite(f, &current_name);
                 if updated != f.as_ref() {
                     cell.formula = Some(Arc::from(updated));
                 }
@@ -4271,7 +4278,7 @@ fn rewrite_all_sheet_formulas(
     drawings.finish(wb);
     for sheet in &mut wb.sheets {
         for expr in sheet.local_names.values_mut() {
-            *expr = shift_formula_refs_scoped(expr, &sheet.name, target_sheet, at, delta, is_row);
+            *expr = rewrite(expr, &sheet.name);
         }
     }
     let default_sheet = wb
@@ -4280,8 +4287,7 @@ fn rewrite_all_sheet_formulas(
         .map(|s| s.name.clone())
         .unwrap_or_default();
     for expr in wb.defined_names.values_mut() {
-        let updated =
-            shift_formula_refs_scoped(expr, &default_sheet, target_sheet, at, delta, is_row);
+        let updated = rewrite(expr, &default_sheet);
         if updated != *expr {
             *expr = updated;
         }

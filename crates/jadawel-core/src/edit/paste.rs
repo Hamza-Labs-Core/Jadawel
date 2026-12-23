@@ -387,7 +387,7 @@ fn moved_formula(sheet: &Sheet, f: &ClipFormula, row: u32, col: u32) -> Result<A
 }
 
 /// Outside its table, `[@Price]` has to say which table it means.
-fn name_table(formula: &str, table: &str) -> String {
+pub(super) fn name_table(formula: &str, table: &str) -> String {
     let mut out = String::with_capacity(formula.len());
     let mut i = 0;
     let mut quoted = false;
