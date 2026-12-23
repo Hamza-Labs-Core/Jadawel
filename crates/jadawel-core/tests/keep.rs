@@ -408,73 +408,191 @@ fn text_effects_stay_and_deleted_text_does_not() {
     assert!(strings.contains("vertAlign") && strings.contains("とうきょう"));
 }
 
+/// What an edit loses that saving the opened file would not.
+fn new_losses(package: &Package, session: &EditSession) -> Vec<(K, Vec<usize>)> {
+    let old = losses(&open(package));
+    let mut new = losses(session);
+    new.retain(|loss| !old.contains(loss));
+    new
+}
+
+fn first_cell() -> MergedRange {
+    MergedRange {
+        start_row: 0,
+        start_col: 0,
+        end_row: 0,
+        end_col: 0,
+    }
+}
+
 #[test]
-fn what_points_to_cells_goes_when_they_move_and_comes_back() {
+fn what_points_to_cells_follows_them_and_comes_back() {
     let package = everything();
     let original = losses(&open(&package));
     type Edit = fn(&mut EditSession);
-    let edits: [(&str, Edit); 4] = [
-        ("row", |s| {
-            s.insert_rows(1, 0, 1).unwrap();
-        }),
-        ("no-row", |s| {
-            s.delete_rows(1, 1, 1).unwrap();
-        }),
-        ("column", |s| {
-            s.insert_cols(1, 0, 1).unwrap();
-        }),
-        ("cut", |s| {
-            let first = MergedRange {
-                start_row: 0,
-                start_col: 0,
-                end_row: 0,
-                end_col: 0,
-            };
-            s.move_range(1, first, 1, (30, 6)).unwrap();
-        }),
+    // The places of: both rules, the list of answers, the breaks between rows and columns,
+    // the cells of the small chart, itself, the protected cells and the note.
+    let edits: [(&str, Edit, [&str; 9], (u32, u32)); 4] = [
+        (
+            "row",
+            |s| {
+                s.insert_rows(1, 0, 1).unwrap();
+            },
+            [
+                "A2:A11", "B2:B11", "A2", "5", "1", "A2:B2", "F2", "A2:A3", "A2",
+            ],
+            (1, 0),
+        ),
+        (
+            "no-row",
+            |s| {
+                s.delete_rows(1, 1, 1).unwrap();
+            },
+            ["A1:A9", "B1:B9", "A1", "3", "1", "A1:B1", "F1", "A1", "A1"],
+            (0, 0),
+        ),
+        (
+            "column",
+            |s| {
+                s.insert_cols(1, 0, 1).unwrap();
+            },
+            [
+                "B1:B10", "C1:C10", "B1", "4", "2", "B1:C1", "G1", "B1:B2", "B1",
+            ],
+            (0, 1),
+        ),
+        (
+            "cut",
+            |s| {
+                s.move_range(1, first_cell(), 1, (30, 6)).unwrap();
+            },
+            [
+                "A2:A10 G31",
+                "B1:B10",
+                "G31",
+                "4",
+                "1",
+                "A1:B1",
+                "F1",
+                "A2 G31",
+                "G31",
+            ],
+            (30, 6),
+        ),
     ];
-    for (name, edit) in edits {
+    for (name, edit, places, (row, col)) in edits {
         let mut session = open(&package);
         edit(&mut session);
-        let lost = losses(&session);
-        for kind in [
-            K::ConditionalFormatting,
-            K::DataValidation,
-            K::Sparklines,
-            K::Comments,
-            K::PageBreaks,
-            K::ProtectedRanges,
-            K::Scenarios,
-            K::IgnoredErrors,
-        ] {
-            assert!(lost.contains(&(kind, vec![1])), "{name}: {kind:?} {lost:?}");
-        }
-        assert!(
-            !lost.iter().any(|(kind, _)| *kind == K::PageSetup),
-            "{lost:?}"
+        // Saved views have their own filters, breaks and selections.
+        assert_eq!(
+            new_losses(&package, &session),
+            [(K::CustomViews, vec![1])],
+            "{name}"
         );
         let saved = save(&format!("moved-{name}"), &package, &session);
-        let sheet = saved.text(ARABIC);
-        for gone in ["conditionalFormatting", "sparkline", "legacyDrawing", "brk"] {
-            assert!(!sheet.contains(gone), "{name}: {gone}");
+        let sheet = saved.text(ARABIC).replace("&apos;", "'");
+        let [first, second, answers, row_break, col_break, chart, at, guarded, note] = places;
+        for kept in [
+            format!(r#"<conditionalFormatting sqref="{first}">"#),
+            format!(r#"<conditionalFormatting sqref="{second}">"#),
+            format!(r#"<dataValidation type="list" allowBlank="1" sqref="{answers}">"#),
+            format!(r#"<brk id="{row_break}" max="16383" man="1"/>"#),
+            format!(r#"<brk id="{col_break}" max="1048575" man="1"/>"#),
+            format!("<xm:f>'{ARABIC_NAME}'!{chart}</xm:f>"),
+            format!("<xm:sqref>{at}</xm:sqref>"),
+            format!(r#"<protectedRange sqref="{guarded}" name="Team"/>"#),
+            format!(r#"<inputCells r="{note}" val="5"/>"#),
+            format!(r#"<cellWatch r="{note}"/>"#),
+            format!(r#"<ignoredError sqref="{note}" numberStoredAsText="1"/>"#),
+            "<legacyDrawing ".into(),
+            "<pageMargins ".into(),
+            "<oddHeader>".into(),
+        ] {
+            assert!(sheet.contains(&kept), "{name}: {kept}\n{sheet}");
         }
-        for kept in ["pageMargins", "headerFooter", "printOptions", "tabColor"] {
-            assert!(sheet.contains(kept), "{name}: {kept}");
-        }
-        assert!(!saved.parts.contains_key("xl/comments1.xml"));
-        assert!(!saved.parts.contains_key("xl/drawings/vmlDrawing1.vml"));
+        assert!(!sheet.contains("customSheetView"), "{name}");
+        let comments = saved.text("xl/comments1.xml");
+        assert!(
+            comments.contains(&format!(r#"<comment ref="{note}""#)),
+            "{name}: {comments}"
+        );
+        let drawing = saved.text("xl/drawings/vmlDrawing1.vml");
+        let place = format!("<x:Row>{row}</x:Row><x:Column>{col}</x:Column>");
+        assert!(drawing.contains(&place), "{name}: {drawing}");
         assert_eq!(saved.text(SALES), package.text(SALES), "{name}");
 
         assert!(session.undo());
         assert_eq!(losses(&session), original);
         let saved = save(&format!("moved-back-{name}"), &package, &session);
         assert_eq!(differences(&package, &saved), [""; 0], "{name}");
+        assert!(session.redo());
+        let saved = save(&format!("moved-again-{name}"), &package, &session);
+        assert!(saved.text(ARABIC).contains(&format!(r#"sqref="{first}""#)));
     }
 }
 
 #[test]
+fn what_belongs_to_deleted_cells_goes_with_them() {
+    let package = everything();
+    let mut session = open(&package);
+    session.delete_rows(1, 0, 1).unwrap();
+    // A scenario without one of its cells would give other results.
+    let mut lost = new_losses(&package, &session);
+    lost.sort_by_key(|(kind, _)| *kind != K::Scenarios);
+    assert_eq!(lost, [(K::Scenarios, vec![1]), (K::CustomViews, vec![1])]);
+    let saved = save("without-cells", &package, &session);
+    let sheet = saved.text(ARABIC);
+    for gone in ["dataValidation", "sparkline", "cellWatch", "ignoredError"] {
+        assert!(!sheet.contains(gone), "{gone}");
+    }
+    assert!(sheet.contains(r#"<conditionalFormatting sqref="A1:A9">"#));
+    assert!(!saved.text("xl/comments1.xml").contains("<comment "));
+}
+
+/// A bar in each cell, whose newer half has a limit in `D5`.
+fn with_bars() -> Package {
+    let id = "{22222222-2222-2222-2222-222222222222}";
+    let end = format!(
+        r#"<conditionalFormatting sqref="A1:A10"><cfRule type="dataBar" priority="1"><dataBar><cfvo type="min"/><cfvo type="max"/><color rgb="FF638EC6"/></dataBar><extLst><ext uri="{{B025F937-C7B1-47D3-B67F-A62EFF666E3E}}" xmlns:x14="{X14}"><x14:id>{id}</x14:id></ext></extLst></cfRule></conditionalFormatting><extLst><ext uri="{{78C0D931-6437-407d-A8EE-F0AAD7539E65}}" xmlns:x14="{X14}"><x14:conditionalFormattings><x14:conditionalFormatting xmlns:xm="{XM}"><x14:cfRule type="dataBar" id="{id}"><x14:dataBar minLength="0" maxLength="100"><x14:cfvo type="num"><xm:f>$D$5</xm:f></x14:cfvo><x14:cfvo type="autoMax"/></x14:dataBar></x14:cfRule><xm:sqref>A1:A10</xm:sqref></x14:conditionalFormatting></x14:conditionalFormattings></ext></extLst>"#
+    );
+    Package::new().after(ARABIC, "</sheetData>", &end)
+}
+
+#[test]
+fn both_halves_of_a_rule_stay_together() {
+    let package = with_bars();
+    let mut session = open(&package);
+    session.insert_rows(1, 0, 2).unwrap();
+    assert_eq!(losses(&session), []);
+    let saved = save("bars", &package, &session);
+    let sheet = saved.text(ARABIC);
+    assert!(sheet.contains(r#"<conditionalFormatting sqref="A3:A12">"#));
+    assert!(sheet.contains("<xm:sqref>A3:A12</xm:sqref>") && sheet.contains("<xm:f>$D$7</xm:f>"));
+
+    // The limit is gone, and half a rule would look different.
+    let mut session = open(&package);
+    session.delete_rows(1, 4, 1).unwrap();
+    assert_eq!(losses(&session), [(K::ConditionalFormatting, vec![1])]);
+    let saved = save("no-bars", &package, &session);
+    let sheet = saved.text(ARABIC);
+    assert!(!sheet.contains("onditionalFormatting"), "{sheet}");
+}
+
+#[test]
+fn text_effects_follow_their_cells() {
+    let package = with_strings();
+    let mut session = open(&package);
+    session.insert_rows(1, 1, 1).unwrap();
+    session.sort_rows(1, 0, 10, 0, true).unwrap();
+    assert_eq!(losses(&session), []);
+    let saved = save("moved-strings", &package, &session);
+    let strings = saved.text(STRINGS);
+    assert!(strings.contains("vertAlign") && strings.contains("とうきょう"));
+}
+
+#[test]
 fn sorting_moves_cells_too() {
-    let end = r#"<protectedRanges><protectedRange sqref="A3" name="Team"/></protectedRanges><dataValidations count="1"><dataValidation type="whole" sqref="B2"><formula1>5</formula1></dataValidation></dataValidations>"#;
+    let end = r#"<protectedRanges><protectedRange sqref="A3" name="Team"/></protectedRanges><dataValidations count="2"><dataValidation type="whole" sqref="B2"><formula1>5</formula1></dataValidation><dataValidation type="whole" sqref="A1:A10"><formula1>7</formula1></dataValidation></dataValidations>"#;
     let package = Package::new().after(ARABIC, "</sheetData>", end);
     let mut session = open(&package);
     session.sort_rows(1, 0, 9, 0, true).unwrap();
@@ -483,28 +601,40 @@ fn sorting_moves_cells_too() {
         [(K::DataValidation, vec![1]), (K::ProtectedRanges, vec![1])]
     );
     let saved = save("sorted", &package, &session);
-    assert!(!saved.text(ARABIC).contains("sqref"));
+    let sheet = saved.text(ARABIC);
+    // What is the same for all sorted rows stays right.
+    assert!(sheet.contains(
+        r#"<dataValidations count="1"><dataValidation type="whole" sqref="A1:A10"><formula1>7<"#
+    ));
+    assert_eq!(sheet.matches("sqref").count(), 1);
     assert!(session.undo());
     let saved = save("unsorted", &package, &session);
     assert_eq!(differences(&package, &saved), [""; 0]);
 }
 
 #[test]
-fn a_rule_that_names_another_sheet_goes_when_that_one_changes() {
+fn a_rule_follows_the_sheet_that_it_names() {
     let rule = r#"<dataValidations count="1"><dataValidation type="list" sqref="A1"><formula1>Sales!$A$1:$A$3</formula1></dataValidation></dataValidations>"#;
     let package = Package::new().after(ARABIC, "</sheetData>", rule);
     let mut session = open(&package);
-    session.set_cell_input(0, 0, 0, "5").unwrap();
-    assert_eq!(losses(&session), []);
-    session.rename_sheet(0, "Income").unwrap();
-    assert_eq!(losses(&session), [(K::DataValidation, vec![1])]);
-    let saved = save("renamed", &package, &session);
-    assert!(!saved.text(ARABIC).contains("dataValidation"));
-    assert!(saved.text(BOOK).contains(r#"name="Income" sheetId="1""#));
-    assert!(session.undo());
-    assert_eq!(losses(&session), []);
+    session.rename_sheet(0, "دخل 2026").unwrap();
     session.insert_rows(0, 0, 1).unwrap();
-    assert_eq!(losses(&session), [(K::DataValidation, vec![1])]);
+    assert_eq!(losses(&session), []);
+    let saved = save("renamed", &package, &session);
+    let sheet = saved.text(ARABIC).replace("&apos;", "'");
+    assert!(
+        sheet.contains("<formula1>'دخل 2026'!$A$2:$A$4</formula1>"),
+        "{sheet}"
+    );
+    assert!(saved.text(BOOK).contains(r#"name="دخل 2026" sheetId="1""#));
+    assert!(session.undo() && session.undo());
+    let saved = save("not-renamed", &package, &session);
+    assert_eq!(differences(&package, &saved), [""; 0]);
+
+    session.delete_sheet(0).unwrap();
+    assert_eq!(losses(&session), [(K::DataValidation, vec![0])]);
+    let saved = save("deleted-source", &package, &session);
+    assert!(!saved.text(ARABIC).contains("dataValidation"));
 }
 
 #[test]
@@ -545,6 +675,14 @@ fn sheets_can_be_deleted_added_and_copied() {
     assert!(copy.contains("<conditionalFormatting") && copy.contains("rightToLeft"));
     assert!(!copy.contains("legacyDrawing") && !copy.contains("sparkline"));
     assert_eq!(saved.text(ARABIC), package.text(ARABIC));
+
+    // The copy of a sheet whose cells moved says what it cannot have.
+    let mut session = open(&package);
+    session.insert_rows(1, 0, 1).unwrap();
+    session.copy_sheet(1, None).unwrap();
+    assert!(losses(&session).contains(&(K::ConditionalFormatting, vec![2])));
+    let saved = save("moved-and-copied", &package, &session);
+    assert!(saved.text(ARABIC).contains(r#"sqref="A2:A11""#));
 }
 
 #[test]
@@ -564,6 +702,18 @@ fn links_in_cells_stay_and_follow_the_cells() {
     assert!(sheet.contains(r#"ref="A4""#) && sheet.contains(r#"tooltip="Go""#));
     assert!(sheet.contains(r#"location="Sales!A1""#));
     assert!(!sheet.contains(r#"ref="A3""#));
+
+    // The link leads to the same cell, wherever that is.
+    let mut session = open(&package);
+    session.insert_rows(0, 0, 1).unwrap();
+    session.rename_sheet(0, "Income").unwrap();
+    let saved = save("links-to-moved", &package, &session);
+    let sheet = saved.text(ARABIC);
+    assert!(sheet.contains(r#"location="Income!A2""#), "{sheet}");
+    session.delete_sheet(0).unwrap();
+    assert!(losses(&session).contains(&(K::Links, vec![0])));
+    let saved = save("links-to-deleted", &package, &session);
+    assert!(!saved.text(ARABIC).contains("location="));
 }
 
 #[test]
@@ -632,11 +782,26 @@ fn slicers_go_with_their_pivot_table() {
     let saved = save("pivot", &package, &session);
     assert_eq!(differences(&package, &saved), [BOOK, SALES]);
 
-    // The cells that the pivot table counts are elsewhere now.
+    // The cells that the pivot table counts are elsewhere now, and so is the table.
     session.insert_rows(0, 0, 1).unwrap();
+    session.insert_cols(1, 0, 2).unwrap();
+    session.rename_sheet(0, "Income").unwrap();
+    assert_eq!(losses(&session), []);
+    let saved = save("moved-pivot", &package, &session);
+    let cache = saved.text("xl/pivotCache/pivotCacheDefinition1.xml");
+    assert!(
+        cache.contains(r#"<worksheetSource ref="A2:B11" sheet="Income"/>"#),
+        "{cache}"
+    );
+    let table = saved.text("xl/pivotTables/pivotTable1.xml");
+    assert!(table.contains(r#"<location ref="F1:G3""#), "{table}");
+    assert!(saved.text(ARABIC).contains("slicerList"));
+
+    // A new row in the middle of the table would tear it apart.
+    session.insert_rows(1, 1, 1).unwrap();
     let lost: Vec<K> = losses(&session).into_iter().map(|(kind, _)| kind).collect();
     assert_eq!(lost, [K::PivotTables, K::Slicers]);
-    let saved = save("moved-pivot", &package, &session);
+    let saved = save("torn-pivot", &package, &session);
     for path in saved.parts.keys() {
         assert!(
             !path.contains("pivot") && !path.contains("slicer"),

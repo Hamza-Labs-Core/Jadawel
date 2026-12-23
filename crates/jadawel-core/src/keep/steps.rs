@@ -759,7 +759,7 @@ mod tests {
     fn rules_are_split_when_cells_are_cut() {
         assert_eq!(
             rule(vec![cut("A1:A2", "D1:D2")], "A1:A5", "5"),
-            "A3:A5 D1:D2 5"
+            "D1:D2 A3:A5 5"
         );
         assert_eq!(
             rule(vec![cut("A2", "A9")], "A1:A3", "A1>5"),
