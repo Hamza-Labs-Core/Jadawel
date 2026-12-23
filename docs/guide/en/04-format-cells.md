@@ -14,6 +14,8 @@ Choose **Align left**, **Align center** or **Align right** on the toolbar. In th
 
 The second row of buttons places the text in the height of the cell: **Align top**, **Align middle** or **Align bottom**. **Increase indent** and **Decrease indent** move the text away from the edge of the cell and back.
 
+**Wrap text**, the last button of that row, shows a long text on several lines. The row grows and shrinks with its text, unless you gave it a height yourself.
+
 ## Number format
 
 1. Choose **Number format** on the toolbar. The list opens in the inspector.
