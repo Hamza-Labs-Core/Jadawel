@@ -128,7 +128,7 @@ fn constant(value: &CellValue) -> Option<String> {
             })
         }
         CellValue::Bool(b) => Some(b.to_string().to_uppercase()),
-        CellValue::Error(e) => Some(e.as_str().to_owned()),
+        CellValue::Error(e) => Some(crate::write::saved_error(*e).to_owned()),
         _ => None,
     }
 }

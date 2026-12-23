@@ -2,7 +2,7 @@
 //! `SUMIFS`, `COUNTIFS`, `AVERAGEIFS`, `MAXIFS` and `MINIFS`. The cells of each range are
 //! put in order once, so that thousands of formulas can ask for them.
 use super::dates::{
-    can_be_date, date_bounds, date_numbers, numbers_of_date, plain_digits, read, Meant,
+    can_be_date, date_bounds, date_numbers, names_month, numbers_of_date, plain_digits, read, Meant,
 };
 use super::lookup::Attempt;
 use super::*;
@@ -309,10 +309,7 @@ impl EvalCtx<'_, '_> {
         let (mut sum, mut count) = (0., 0usize);
         let mut best: Option<f64> = None;
         for place in places {
-            if !self.limit_coords.is_empty() {
-                let cell = (sheet, r1 + place.0, c1 + place.1);
-                self.limit_hit |= self.limit_coords.contains(&cell);
-            }
+            self.reads((sheet, r1 + place.0, c1 + place.1));
             match self.cell_at(wb, range, place) {
                 CellValue::Error(error) => return Err(*error),
                 CellValue::Number(n) => {
@@ -364,8 +361,7 @@ impl EvalCtx<'_, '_> {
             if *like.get_or_insert(size(range)) != size(range) {
                 return Err(CellError::Value);
             }
-            let (sheet, r1, c1, r2, c2) = range;
-            self.limit_hit |= self.range_has_limited(sheet, r1, c1, r2, c2);
+            self.reads_range(range);
             asked.push((range, self.eval_expr(wb, at.0, at.1, at.2, condition)));
         }
         if self.totals.is_none() {
@@ -427,6 +423,9 @@ impl EvalCtx<'_, '_> {
                         let numbers = plain_text(&test).and_then(|text| date_numbers(&text));
                         if let Some(numbers) = numbers {
                             self.look_for_date(wb, &numbers, test.op, block, rows)?;
+                            if names_month(lower) {
+                                self.look_for_text(wb, (lower, &numbers), test.op, block, rows);
+                            }
                         }
                     }
                 }
@@ -444,6 +443,26 @@ impl EvalCtx<'_, '_> {
             }
         }
         Ok(test)
+    }
+
+    /// A condition such as `may 5` is a date of this year, which Excel also finds in a text
+    /// that says it in another way.
+    fn look_for_text(
+        &mut self,
+        wb: &Workbook,
+        (text, numbers): (&str, &[u32]),
+        op: CriteriaOp,
+        block: &Block,
+        rows: Rows,
+    ) {
+        let count = |places: Option<&Places>| places.map_or(0, |all| part(all, rows).len());
+        let (low, high) = date_bounds(numbers, wb.date_1904);
+        self.unsupported |= !matches!(op, CriteriaOp::Eq | CriteriaOp::Ne)
+            || count(Some(&block.unsure)) > 0
+            || count(block.dated.get(numbers)) > count(block.texts.get(text))
+            || block.written.range(key(low)..=key(high)).any(|(&at, all)| {
+                can_be_date(numbers, number(at), wb.date_1904) && count(Some(all)) > 0
+            });
     }
 
     /// A condition may be a date with a month in a language that is not known here. It makes

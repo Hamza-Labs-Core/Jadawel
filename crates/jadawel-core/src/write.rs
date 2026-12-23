@@ -80,11 +80,13 @@ pub(crate) fn cell_ref_a1(row: u32, col: u32) -> String {
 
 /// The error as Excel knows it. Excel refuses a file with an error of our own in it,
 /// and works out the formula itself when it opens the file.
-fn saved_error(error: CellError) -> &'static str {
+pub(crate) fn saved_error(error: CellError) -> &'static str {
     match error {
-        CellError::Circular | CellError::Limit | CellError::Spill | CellError::Calc => {
-            CellError::Value.as_str()
-        }
+        CellError::Circular
+        | CellError::Limit
+        | CellError::Spill
+        | CellError::Calc
+        | CellError::Unknown => CellError::Value.as_str(),
         known => known.as_str(),
     }
 }
@@ -2348,6 +2350,9 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
             }
             w.push_str("</definedNames>")?;
         }
+        // Excel works out what Jadawel could not.
+        w.charge_nodes(1)?;
+        w.push_str("<calcPr fullCalcOnLoad=\"1\"/>")?;
         w.push_str("</workbook>")?;
     }
     {

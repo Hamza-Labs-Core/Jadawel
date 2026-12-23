@@ -361,6 +361,8 @@ pub enum CellError {
     Spill,
     /// There is nothing to show, as when `FILTER` finds nothing.
     Calc,
+    /// Jadawel cannot say for sure what Excel would show.
+    Unknown,
 }
 
 impl CellError {
@@ -377,7 +379,13 @@ impl CellError {
             Self::Limit => "#LIMIT!",
             Self::Spill => "#SPILL!",
             Self::Calc => "#CALC!",
+            Self::Unknown => "#UNKNOWN!",
         }
+    }
+
+    /// Whether this only says that there is no result here. Excel does not know it.
+    pub(crate) fn is_ours(self) -> bool {
+        matches!(self, Self::Unknown | Self::Limit | Self::Circular)
     }
 
     pub fn from_code(s: &str) -> Option<Self> {
@@ -393,6 +401,7 @@ impl CellError {
             "#LIMIT!" => Some(Self::Limit),
             "#SPILL!" => Some(Self::Spill),
             "#CALC!" => Some(Self::Calc),
+            "#UNKNOWN!" => Some(Self::Unknown),
             _ => None,
         }
     }
@@ -459,6 +468,18 @@ pub struct Hyperlink {
     pub is_external: bool,
 }
 
+/// Whether the value of a formula was worked out here, and is not the one of the file. It
+/// goes out of date when the formula cannot be worked out any more. Two cells that only
+/// differ in this are the same.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WorkedOut(pub(crate) bool);
+
+impl PartialEq for WorkedOut {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 /// A single sparse cell in a worksheet.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Cell {
@@ -473,9 +494,19 @@ pub struct Cell {
     /// The formula fills as many cells as its result needs (Excel calls it a dynamic
     /// array). Without this, `array_range` was chosen by somebody and stays as it is.
     pub spill: Option<Arc<Spill>>,
+    pub worked_out: WorkedOut,
 }
 
 impl Cell {
+    /// Put a new result of the formula in the cell. The same result again is still the one
+    /// of the file.
+    pub(crate) fn set_result(&mut self, value: CellValue) {
+        if self.value != value {
+            self.value = value;
+            self.worked_out = WorkedOut(true);
+        }
+    }
+
     /// The cells of an array formula that can only be changed together.
     pub fn fixed_array(&self) -> Option<MergedRange> {
         self.array_range.filter(|_| self.spill.is_none())

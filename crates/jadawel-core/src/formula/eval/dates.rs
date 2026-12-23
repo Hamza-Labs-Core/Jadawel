@@ -183,6 +183,11 @@ fn may_be_number(text: &str) -> bool {
         })
 }
 
+/// Whether a month is named in a text that is known here, in any order with the day.
+pub(super) fn names_month(text: &str) -> bool {
+    names(&text.to_lowercase()).any(is_month)
+}
+
 /// The numbers in a text that can be a date with the name of a month, which is not known here
 /// or does not say everything, such as `januar 2016`, `1-janv-26`, `2026年1月5日` or `may 5`:
 /// from small to large, each of them once. Without the time of day.
