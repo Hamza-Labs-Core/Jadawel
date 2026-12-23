@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use crate::columns::Columns;
 use crate::numfmt;
+pub use crate::search::{FindMatcher, FindOptions};
 use crate::table::{self, DxfStyle, OpaqueTablePart, Table, TableStyleDef};
 
 /// Default Excel column width in logical pixels (MDW=7, 8.43 chars -> 64px).
@@ -25,10 +26,6 @@ pub const MIN_CELL_SIZE_PX: f32 = 3.0;
 /// Number of leading characters of a cell's text that Find inspects (the same cap the
 /// layout applies before a cell is drawn).
 pub const FIND_SCAN_CHARS: usize = MAX_CELL_TEXT_CHARS;
-/// Upper bound on memoized per-string Find results kept by one [`FindMatcher`].
-const FIND_MEMO_MAX_ENTRIES: usize = 65_536;
-/// Longest Find needle, in characters, after trimming.
-const FIND_MAX_NEEDLE_CHARS: usize = 1_024;
 
 /// Effective size of a visible row or column: an explicit size of zero (or less) means
 /// "hidden", anything else is clamped up to [`MIN_CELL_SIZE_PX`]. `NaN` becomes the floor.
@@ -37,130 +34,6 @@ pub fn visible_size_px(explicit: Option<f32>, default_px: f32) -> f32 {
         Some(px) if px <= 0.0 => 0.0,
         Some(px) => px.max(MIN_CELL_SIZE_PX),
         None => default_px.max(MIN_CELL_SIZE_PX),
-    }
-}
-
-/// Case-insensitive substring test that allocates nothing and looks at no more than
-/// the first `max_chars` characters of `hay` as match starting points.
-fn contains_case_insensitive(hay: &str, needle: &[char], max_chars: usize) -> bool {
-    let Some(&first) = needle.first() else {
-        return false;
-    };
-    for (scanned, (idx, ch)) in hay.char_indices().enumerate() {
-        if scanned >= max_chars {
-            break;
-        }
-        if ch.to_lowercase().next() != Some(first) {
-            continue;
-        }
-        let mut lowered = hay[idx..].chars().flat_map(char::to_lowercase);
-        if needle.iter().all(|&n| lowered.next() == Some(n)) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Reusable matcher for Find.
-///
-/// The needle is lowercased once. Cell text is compared without building a lowercase
-/// copy, only its first [`FIND_SCAN_CHARS`] characters are inspected, and the result for
-/// each distinct shared string (`Arc` pointer, length and style) is memoized, so a
-/// workbook that references one huge shared string from many cells costs one scan.
-///
-/// The memo is keyed by pointer: use one matcher against one workbook snapshot only.
-#[derive(Debug, Clone)]
-pub struct FindMatcher {
-    needle: Vec<char>,
-    memo: HashMap<(usize, usize, usize), bool>,
-    scans: u64,
-}
-
-impl FindMatcher {
-    pub fn new(query: &str) -> Self {
-        Self {
-            needle: query
-                .trim()
-                .chars()
-                .flat_map(char::to_lowercase)
-                .take(FIND_MAX_NEEDLE_CHARS)
-                .collect(),
-            memo: HashMap::new(),
-            scans: 0,
-        }
-    }
-
-    /// How many texts this matcher really scanned: memoized answers are not counted.
-    /// A deterministic measure of Find work, for tests and diagnostics.
-    pub fn scans(&self) -> u64 {
-        self.scans
-    }
-
-    /// `true` when the query was blank, in which case nothing ever matches.
-    pub fn is_empty(&self) -> bool {
-        self.needle.is_empty()
-    }
-
-    /// Case-insensitive, allocation-free match against the leading part of `hay`.
-    pub fn matches_str(&self, hay: &str) -> bool {
-        contains_case_insensitive(hay, &self.needle, FIND_SCAN_CHARS)
-    }
-
-    fn memoized(
-        &mut self,
-        key: (usize, usize, usize),
-        compute: impl FnOnce(&[char]) -> bool,
-    ) -> bool {
-        if let Some(&hit) = self.memo.get(&key) {
-            return hit;
-        }
-        self.scans += 1;
-        let hit = compute(&self.needle);
-        if self.memo.len() < FIND_MEMO_MAX_ENTRIES {
-            self.memo.insert(key, hit);
-        }
-        hit
-    }
-
-    /// Whether `cell`'s displayed text or its formula contains the needle.
-    pub fn cell_matches(&mut self, cell: &Cell, wb: &Workbook) -> bool {
-        if self.needle.is_empty() {
-            return false;
-        }
-        if let Some(formula) = &cell.formula {
-            let key = (formula.as_ptr() as usize, formula.len(), usize::MAX);
-            if self.memoized(key, |needle| {
-                contains_case_insensitive(formula, needle, FIND_SCAN_CHARS)
-            }) {
-                return true;
-            }
-        }
-        let style_id = cell.style_id;
-        match &cell.value {
-            CellValue::Empty => false,
-            CellValue::Text(text) => {
-                let key = (text.as_ptr() as usize, text.len(), style_id);
-                self.memoized(key, |needle| {
-                    if wb.text_passes_through_format(style_id) {
-                        contains_case_insensitive(text, needle, FIND_SCAN_CHARS)
-                    } else {
-                        let shown = wb.format_cell_value(&cell.value, style_id);
-                        contains_case_insensitive(&shown, needle, FIND_SCAN_CHARS)
-                    }
-                })
-            }
-            CellValue::RichText(runs) => {
-                let key = (runs.as_ptr() as usize, runs.len(), style_id);
-                self.memoized(key, |needle| {
-                    let shown = wb.format_cell_value(&cell.value, style_id);
-                    contains_case_insensitive(&shown, needle, FIND_SCAN_CHARS)
-                })
-            }
-            other => {
-                let shown = wb.format_cell_value(other, style_id);
-                contains_case_insensitive(&shown, &self.needle, FIND_SCAN_CHARS)
-            }
-        }
     }
 }
 

@@ -2167,6 +2167,7 @@ fn toolbar_preserves_quick_commands() {
         (74, "Select column"),
         (75, "Select row"),
         (76, "Select all"),
+        (77, "Find and replace"),
     ];
     for rtl in [false, true] {
         w.set_ui_rtl(rtl);
