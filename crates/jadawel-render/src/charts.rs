@@ -55,7 +55,7 @@ fn axis_tick(low: f64, step: f64, index: usize) -> f64 {
     }
     // Steps are decimal multiples of 1, 2, 2.5 or 5. Round the tick to
     // Excel's 15 significant digits without scaling tiny values to zero.
-    format!("{raw:.14e}").parse().unwrap_or(raw)
+    jadawel_core::decimal::to_15_digits(raw)
 }
 
 fn formatted(value: f64, code: Option<&str>, date_1904: bool) -> String {
@@ -798,6 +798,19 @@ fn pie_layout(rect: Rect, z: f32, rtl: bool) -> (f32, f32, f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn labels_round_halves_like_the_cells() {
+        for (value, code, expected) in [
+            (1240.5, Some("0"), "1241"),
+            (1.005, Some("0.00"), "1.01"),
+            (0.125, Some("0%"), "13%"),
+            (0.000_000_5, None, "5E-07"),
+            (1.000_000_5, None, "1.000001"),
+        ] {
+            assert_eq!(formatted(value, code, false), expected);
+        }
+    }
 
     #[test]
     fn scientific_values_survive_any_axis_scale() {

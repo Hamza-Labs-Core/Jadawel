@@ -7,6 +7,7 @@ On a Mac, use <kbd>Cmd</kbd> instead of <kbd>Ctrl</kbd>.
 | Keys | What it does |
 | --- | --- |
 | <kbd>Ctrl+K</kbd> | Open the command field |
+| <kbd>Ctrl+N</kbd> | New workbook |
 | <kbd>Ctrl+S</kbd> | Save |
 | <kbd>Ctrl+Shift+S</kbd>, <kbd>F12</kbd> | Save as |
 | <kbd>Ctrl+F</kbd> | Find in sheet |
@@ -22,6 +23,7 @@ On a Mac, use <kbd>Cmd</kbd> instead of <kbd>Ctrl</kbd>.
 | <kbd>Ctrl+Shift+-</kbd> | No borders |
 | <kbd>Ctrl+Z</kbd> | Undo |
 | <kbd>Ctrl+Y</kbd> or <kbd>Ctrl+Shift+Z</kbd> | Redo |
+| <kbd>Ctrl+Shift+9</kbd> | White page or dark page, in the dark appearance |
 | <kbd>F6</kbd> | Move the keyboard focus to the title bar |
 | <kbd>Shift+F6</kbd> or <kbd>Ctrl+Shift+U</kbd> | Move the keyboard focus to the update bar, when it is shown |
 
