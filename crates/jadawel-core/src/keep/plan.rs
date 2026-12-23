@@ -140,9 +140,15 @@ fn part_points(path: &str) -> Points {
 }
 
 /// Sheets whose cells are elsewhere now, by the names they have in the file.
+#[derive(Clone)]
 pub(super) struct Changed(Vec<[String; 2]>);
 
 impl Changed {
+    fn add(&mut self, name: &str) {
+        let name = name.to_lowercase();
+        self.0.push([name.clone(), name.replace('\'', "''")]);
+    }
+
     fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -473,6 +479,11 @@ impl<'a> Plan<'a> {
 
         let doc = roxmltree::Document::parse(&kept.shell).ok()?;
         let root = doc.root_element();
+        // What names its own sheet still means the first one in a copy.
+        let mut elsewhere = changed.clone();
+        if own.copy {
+            elsewhere.add(self.source.names.get(&kept.position)?);
+        }
         let mut needed = HashSet::new();
         let mut unneeded = HashSet::new();
         let list = child(root, "extLst").into_iter().flat_map(elements);
@@ -501,7 +512,7 @@ impl<'a> Plan<'a> {
                 None => false,
             };
             let points = points_to_cells(node);
-            if (points && (sheet.moved || changed.in_text(raw(node))))
+            if (points && (sheet.moved || elsewhere.in_text(raw(node))))
                 || (undrawn && matches!(name, "legacyDrawing" | "oleObjects" | "controls"))
                 || (self.views_dropped && name == "customSheetViews")
                 || ids.iter().any(missing)
@@ -548,8 +559,15 @@ impl<'a> Plan<'a> {
         own.same_drawing &= !drawings.iter().any(|link| self.is_dropped(link));
         if sheet.lost_drawings && own.same_drawing {
             // What the reader does not know stays. What is damaged does not.
-            let mut parts = drawings.iter().filter_map(|link| link.part.as_ref());
-            own.same_drawing = parts.all(|part| super::package::is_whole(&mut self.archive, part));
+            let start: Vec<_> = drawings.iter().filter_map(|l| l.part.clone()).collect();
+            let archive = &mut self.archive;
+            own.same_drawing = start
+                .iter()
+                .all(|part| super::package::is_whole(archive, part))
+                && !super::package::reachable(archive, start)
+                    .iter()
+                    .filter(|path| path.ends_with(".xml"))
+                    .any(|path| changed.in_text(&archive.text(path).unwrap_or_default()));
         }
         if !own.same_drawing {
             if sheet.lost_drawings {

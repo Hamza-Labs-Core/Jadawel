@@ -23,13 +23,13 @@ const ORDER: [&str; 11] = [
     "extLst",
 ];
 
-/// The number of formats that cells can have, or `None` if nothing can be added to them.
+/// The number of formats that cells can have, or `None` if nothing can be added to the file.
 pub(super) fn count(xml: &str) -> Option<usize> {
     let doc = Document::parse(xml).ok()?;
     let root = doc.root_element();
     let main = root.tag_name().namespace() == Some(MAIN);
-    let formats = child(root, "cellXfs").filter(|_| main)?;
-    Some(named(formats, "xf").count()).filter(|count| *count > 0)
+    let formats = child(root, "cellXfs").into_iter();
+    main.then(|| formats.flat_map(|list| named(list, "xf")).count())
 }
 
 fn named<'a, 'i>(node: Node<'a, 'i>, name: &'a str) -> impl Iterator<Item = Node<'a, 'i>> {
@@ -276,7 +276,16 @@ pub(super) fn extend(
         .collect();
     let has_named_styles = child(root, "cellStyleXfs").is_some_and(|n| named(n, "xf").count() > 0);
 
-    for (index, style) in wb.styles.iter().enumerate().skip(source.formats) {
+    // Excel has its own use for the first two fills.
+    for fill in new_fills.iter().take(2).skip(fills.items.len()) {
+        fills.add(raw(*fill).to_owned());
+    }
+    // A file without formats gets the one that its cells have as well.
+    let first = match formats.items.len() {
+        0 => 0,
+        _ => source.formats,
+    };
+    for (index, style) in wb.styles.iter().enumerate().skip(first) {
         let new = *new_formats.get(index)?;
         let base = style
             .origin

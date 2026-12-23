@@ -272,7 +272,8 @@ fn source(wb: &mut Workbook, bytes: &[u8]) -> Option<()> {
     let bytes: Arc<[u8]> = bytes.into();
     let mut archive = Archive::open(&bytes)?;
     let formats = match archive.has("xl/styles.xml") {
-        true => styles::count(&archive.text("xl/styles.xml")?)?,
+        // Without any format, cells have a default one.
+        true => styles::count(&archive.text("xl/styles.xml")?)?.max(1),
         false => wb.styles.len(),
     };
     if formats != wb.styles.len() || !package::usable(&mut archive) {

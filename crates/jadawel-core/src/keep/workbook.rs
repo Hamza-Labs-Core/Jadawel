@@ -144,6 +144,7 @@ pub(super) fn write(
         }
     }
     let extensions = child(root, "extLst").into_iter().flat_map(elements);
+    let mut left = child(root, "extLst").map_or(0, |list| elements(list).count());
     for part in elements(root).chain(extensions) {
         if matches!(part.tag_name().name(), "sheets" | "extLst") {
             continue;
@@ -160,11 +161,17 @@ pub(super) fn write(
         other = true;
         if lost.len() == links.len() {
             edits.remove(part);
+            if part.tag_name().name() == "ext" {
+                left -= 1;
+            }
         } else {
             for node in lost {
                 edits.remove(*node);
             }
         }
+    }
+    if let Some(list) = child(root, "extLst").filter(|list| left == 0 && list.has_children()) {
+        edits.remove(list);
     }
     if !other && !changed {
         return Some(None);

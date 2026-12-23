@@ -263,7 +263,13 @@ impl Package<'_, '_> {
     /// Write the links of a part, which are those of the file if they are the same.
     fn put_links(&mut self, path: &str, links: &[Link]) {
         let known = links_path(path);
-        if self.plan.archive.has(&known) && self.plan.archive.links(path) == links {
+        let mut is_same = self.plan.archive.has(&known) && self.plan.archive.links(path) == links;
+        if is_same && links.is_empty() {
+            // Damaged links look like none at all.
+            let xml = self.plan.archive.text(&known);
+            is_same = xml.is_some_and(|xml| Document::parse(&xml).is_ok());
+        }
+        if is_same {
             self.add(&known, Body::Source);
         } else if !links.is_empty() {
             self.add(&known, Body::New(write_links(links).into_bytes()));
@@ -391,7 +397,10 @@ pub(super) fn write(mut plan: Plan<'_>, rebuilt: &[u8]) -> Option<Vec<u8>> {
     let new_styles = rebuilt.text(STYLES)?;
     let styles = match plan.archive.has(STYLES) {
         true => styles::extend(wb, plan.source, &plan.archive.text(STYLES)?, &new_styles)?,
-        false => Some(new_styles),
+        false => {
+            let needed = wb.styles.len() > plan.source.formats || new_styles.contains("<dxf>");
+            needed.then_some(new_styles)
+        }
     };
     let old_strings = match plan.archive.has(STRINGS) {
         true => Some(plan.archive.text(STRINGS)?),
@@ -598,7 +607,7 @@ pub(super) fn write(mut plan: Plan<'_>, rebuilt: &[u8]) -> Option<Vec<u8>> {
         }
     }
     for (path, kind, there) in [
-        (STYLES, "styles", true),
+        (STYLES, "styles", styles.is_some()),
         (STRINGS, "sharedStrings", strings.is_some()),
     ] {
         if there && !book_links.iter().any(|link| link.is(kind)) {

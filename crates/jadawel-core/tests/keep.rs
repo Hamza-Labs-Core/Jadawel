@@ -203,15 +203,13 @@ fn elements(package: &Package, path: &str) -> Vec<String> {
 
 /// Every kind of element that a sheet can have, in the order of the schema.
 fn full() -> Package {
-    let start = format!(
-        r#"<sheetPr codeName="Blad"><tabColor theme="4" tint="0.4"/><outlinePr summaryBelow="0"/><pageSetUpPr fitToPage="1"/></sheetPr><dimension ref="A1:B10"/>"#
-    );
+    let start = r#"<sheetPr codeName="Blad"><tabColor theme="4" tint="0.4"/><outlinePr summaryBelow="0"/><pageSetUpPr fitToPage="1"/></sheetPr><dimension ref="A1:B10"/>"#;
     let end = format!(
         r##"<sheetCalcPr fullCalcOnLoad="1"/><sheetProtection sheet="1" formatCells="0"/><protectedRanges><protectedRange sqref="A1:A2" name="Team"/></protectedRanges><scenarios current="0"><scenario name="Best" count="1"><inputCells r="A1" val="5"/></scenario></scenarios><customSheetViews><customSheetView guid="{{11111111-1111-1111-1111-111111111111}}"><selection activeCell="A1" sqref="A1"/></customSheetView></customSheetViews><mergeCells count="1"><mergeCell ref="D1:E1"/></mergeCells><phoneticPr fontId="0" type="noConversion"/><conditionalFormatting sqref="A1:A10"><cfRule type="cellIs" dxfId="1" priority="1" operator="greaterThan"><formula>5</formula></cfRule></conditionalFormatting><conditionalFormatting sqref="B1:B10"><cfRule type="colorScale" priority="2"><colorScale><cfvo type="min"/><cfvo type="max"/><color rgb="FFFFFFFF"/><color rgb="FFFF0000"/></colorScale></cfRule></conditionalFormatting><dataValidations count="1"><dataValidation type="list" allowBlank="1" sqref="A1"><formula1>"نعم,لا"</formula1></dataValidation></dataValidations><hyperlinks><hyperlink ref="A3" r:id="rId9" tooltip="Go"/><hyperlink ref="A4" location="Sales!A1" display="x"/></hyperlinks><printOptions gridLines="1"/><pageMargins left="1" right="1" top="1" bottom="1" header="0.3" footer="0.3"/><pageSetup paperSize="9" orientation="landscape" r:id="rId1"/><headerFooter><oddHeader>&amp;Cتقرير</oddHeader></headerFooter><rowBreaks count="1" manualBreakCount="1"><brk id="4" max="16383" man="1"/></rowBreaks><colBreaks count="1" manualBreakCount="1"><brk id="1" max="1048575" man="1"/></colBreaks><cellWatches><cellWatch r="A1"/></cellWatches><ignoredErrors><ignoredError sqref="A1" numberStoredAsText="1"/></ignoredErrors><legacyDrawing r:id="rId2"/><extLst><ext uri="{{05C60535-1F16-4fd2-B633-F4F36F0B64E0}}" xmlns:x14="{X14}"><x14:sparklineGroups xmlns:xm="{XM}"><x14:sparklineGroup><x14:colorSeries rgb="FF376092"/><x14:sparklines><x14:sparkline><xm:f>'{ARABIC_NAME}'!A1:B1</xm:f><xm:sqref>F1</xm:sqref></x14:sparkline></x14:sparklines></x14:sparklineGroup></x14:sparklineGroups></ext></extLst>"##
     );
     let vml = r##"<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel"><v:shape id="_x0000_s1025" type="#_x0000_t202"><x:ClientData ObjectType="Note"><x:Row>0</x:Row><x:Column>0</x:Column></x:ClientData></v:shape></xml>"##;
     Package::new()
-        .before(ARABIC, "<sheetViews>", &start)
+        .before(ARABIC, "<sheetViews>", start)
         .after(ARABIC, "</sheetData>", &end)
         .part(
             "xl/printerSettings/printerSettings1.bin",
@@ -415,7 +413,7 @@ fn what_points_to_cells_goes_when_they_move_and_comes_back() {
     let package = everything();
     let original = losses(&open(&package));
     type Edit = fn(&mut EditSession);
-    let edits: [(&str, Edit); 5] = [
+    let edits: [(&str, Edit); 4] = [
         ("row", |s| {
             s.insert_rows(1, 0, 1).unwrap();
         }),
@@ -424,9 +422,6 @@ fn what_points_to_cells_goes_when_they_move_and_comes_back() {
         }),
         ("column", |s| {
             s.insert_cols(1, 0, 1).unwrap();
-        }),
-        ("sort", |s| {
-            s.sort_rows(1, 0, 9, 0, true).unwrap();
         }),
         ("cut", |s| {
             let first = MergedRange {
@@ -439,15 +434,6 @@ fn what_points_to_cells_goes_when_they_move_and_comes_back() {
         }),
     ];
     for (name, edit) in edits {
-        // Sorting is not possible with merged cells.
-        let package = match name {
-            "sort" => package.clone().replace(
-                ARABIC,
-                r#"<mergeCells count="1"><mergeCell ref="D1:E1"/></mergeCells>"#,
-                "",
-            ),
-            _ => package.clone(),
-        };
         let mut session = open(&package);
         edit(&mut session);
         let lost = losses(&session);
@@ -484,6 +470,23 @@ fn what_points_to_cells_goes_when_they_move_and_comes_back() {
         let saved = save(&format!("moved-back-{name}"), &package, &session);
         assert_eq!(differences(&package, &saved), [""; 0], "{name}");
     }
+}
+
+#[test]
+fn sorting_moves_cells_too() {
+    let end = r#"<protectedRanges><protectedRange sqref="A3" name="Team"/></protectedRanges><dataValidations count="1"><dataValidation type="whole" sqref="B2"><formula1>5</formula1></dataValidation></dataValidations>"#;
+    let package = Package::new().after(ARABIC, "</sheetData>", end);
+    let mut session = open(&package);
+    session.sort_rows(1, 0, 9, 0, true).unwrap();
+    assert_eq!(
+        losses(&session),
+        [(K::DataValidation, vec![1]), (K::ProtectedRanges, vec![1])]
+    );
+    let saved = save("sorted", &package, &session);
+    assert!(!saved.text(ARABIC).contains("sqref"));
+    assert!(session.undo());
+    let saved = save("unsorted", &package, &session);
+    assert_eq!(differences(&package, &saved), [""; 0]);
 }
 
 #[test]
@@ -737,7 +740,7 @@ fn sample_files_keep_everything() {
                     || path == "xl/_rels/workbook.xml.rels"
                     || path == "-xl/calcChain.xml"
                     || path == "[Content_Types].xml"
-                    || path == STRINGS;
+                    || path.trim_start_matches('+') == STRINGS;
                 if !fine {
                     changed.push(format!("edited: {path}"));
                 }
