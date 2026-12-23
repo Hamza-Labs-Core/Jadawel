@@ -73,7 +73,9 @@ fn cells(wb: &Workbook) -> Vec<String> {
             found.push(format!(
                 "{at:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
                 cell.value,
-                cell.formula,
+                cell.formula
+                    .as_deref()
+                    .map(jadawel_core::formula::shown_formula),
                 style.font,
                 style.fill,
                 style.borders,
