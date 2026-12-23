@@ -8,6 +8,7 @@
 //!   and first-class Hijri functions
 //! - Virtualized grid layout emitting renderer-agnostic display lists
 
+mod accepted;
 pub mod chart;
 mod chart_parts;
 pub mod clipboard;
@@ -34,6 +35,7 @@ pub mod table_xml;
 pub mod text;
 pub mod write;
 
+pub use accepted::AcceptedLosses;
 pub use clipboard::Clip;
 pub use clock::{CalcClock, CalcContext, CivilDate, ClockError, SystemClock};
 pub use edit::{EditSession, FillDirection, PasteMode, PasteReport, StylePatch};

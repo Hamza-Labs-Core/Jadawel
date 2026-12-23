@@ -15,9 +15,9 @@
 //!    does not stop the update
 //! 4. Dirty/dialog/IME workbook -> save -> palette "Check for updates" restoring
 //!    `Available` (never auto-installing/exiting) until explicit "Update now"
-//! 5. The question about unsaved changes: Save (through the save dialog, with what
-//!    the file would lose), Don't save and Cancel, and what each leaves for the new
-//!    version to open
+//! 5. The question about unsaved changes: Save (in the open file, or through the
+//!    save dialog; both name what the file would lose), Don't save and Cancel, and
+//!    what each leaves for the new version to open
 //! 6. Cooperative cancellation on dismiss, racing completion queued right before
 //!    dismissal staying dismissed, live `Checking -> Downloading` progress +
 //!    user-reachable cancel button / Escape, and real `WindowEvent::CloseRequested`
@@ -32,9 +32,10 @@ use std::time::{Duration, Instant};
 
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 use jadawel_core::EditSession;
+use jadawel_slint::reopen::{start_window, Opening};
 use jadawel_slint::update::{
     install_dir_blocked_error, is_path_inside_dir, parse_release_public_key, UpdateBackend,
-    RELEASE_PUB_HEX,
+    UpdateInjection, RELEASE_PUB_HEX,
 };
 use jadawel_slint::{
     bind_editor_with_update_backend, EditAction, JadawelEditor, KitText, UpdatePhase,
@@ -46,6 +47,10 @@ use maktab_kit::update::{
 };
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model, SharedString};
+
+#[path = "../../jadawel-core/tests/package/mod.rs"]
+mod package;
+use package::{Package, SALES};
 
 const PATIENCE: Duration = Duration::from_secs(30);
 
@@ -798,6 +803,139 @@ fn saving_shows_the_losses_and_brings_the_new_file_back() {
     assert_eq!(records(&staging).len(), 1);
 }
 
+/// A window on `file` as the app opens it, with unsaved work and the question.
+fn asked_about(
+    file: &Path,
+    config: UpdateConfig,
+    installed: bool,
+    change: EditAction,
+) -> (JadawelEditor, Arc<AtomicUsize>, Arc<MockBackend>) {
+    let backend = MockBackend::new(CheckMode::Immediate(Ok(Some(sample_staged("0.2.0")))));
+    let exits = Arc::new(AtomicUsize::new(0));
+    let exits_cb = exits.clone();
+    let updates = UpdateInjection {
+        config: config.clone(),
+        installed,
+        backend: backend.clone(),
+        on_exit: Arc::new(move |win: &JadawelEditor| {
+            exits_cb.fetch_add(1, Ordering::SeqCst);
+            let _ = win.hide();
+        }),
+    };
+    let opening = Opening {
+        file: Some(file.into()),
+        rtl: Some(false),
+        ..Default::default()
+    };
+    let ui = start_window(&opening, false, || Ok(config), Some(updates)).unwrap();
+    ui.window().set_size(LogicalSize::new(1360., 840.));
+    ui.show().unwrap();
+    pump();
+    ui.invoke_check_updates();
+    pump_until("Available banner", || {
+        ui.get_update_phase() == UpdatePhase::Available
+    });
+    assert!(ui.invoke_action(change, 0));
+    ui.invoke_focus_grid();
+    assert!(ui.get_dirty());
+    ui.invoke_install_update();
+    pump_until("the question", || ui.get_update_asking());
+    assert_eq!(ui.get_dialog(), "update");
+    (ui, exits, backend)
+}
+
+fn save_writes_the_open_file_and_updates() {
+    let file = test_root().join("open.xlsx");
+    let before = Package::new().bytes();
+    std::fs::write(&file, &before).unwrap();
+    let config = default_test_config();
+    let staging = config.staging_dir.clone();
+    let (ui, exits, backend) = asked_about(&file, config, false, EditAction::Bold);
+    // Save asks nothing more: there is nothing to lose.
+    press_key(ui.window(), Key::Return);
+    backend.wait_for_handoff_entered();
+    assert!(!ui.get_update_asking() && !ui.get_dirty());
+    assert!(ui.get_dialog().is_empty() && ui.get_save_warning().is_empty());
+    assert_ne!(std::fs::read(&file).unwrap(), before);
+    let saved = records(&staging);
+    assert_eq!(saved.len(), 1);
+    assert!(saved[0].contains("open.xlsx"), "{saved:?}");
+    backend.release_handoff(Ok(()));
+    pump_until("exit", || exits.load(Ordering::SeqCst) == 1);
+}
+
+fn save_names_what_the_open_file_would_lose_before_the_update() {
+    const RULE: &str = r#"<conditionalFormatting sqref="A1:A3"><cfRule type="expression" priority="1"><formula>A1&gt;1</formula></cfRule></conditionalFormatting>"#;
+    let file = test_root().join("rule.xlsx");
+    let before = Package::new().after(SALES, "</sheetData>", RULE).bytes();
+    std::fs::write(&file, &before).unwrap();
+    // With a new row, the rule no longer knows its cells.
+    let (ui, exits, backend) =
+        asked_about(&file, default_test_config(), false, EditAction::InsertRow);
+    press_key(ui.window(), Key::Return);
+    let lost = ui.get_save_warning();
+    assert!(lost.contains("conditional formatting"), "{lost}");
+    assert!(ui.get_update_asking() && ui.get_dialog().is_empty());
+
+    // Cancel goes back to the question, also from the dialog for a copy.
+    press_key(ui.window(), Key::Escape);
+    assert!(ui.get_save_warning().is_empty() && ui.get_update_asking());
+    assert_eq!(ui.get_dialog(), "update");
+    press_key(ui.window(), Key::Return);
+    assert_eq!(ui.get_save_warning(), lost);
+    press_key(ui.window(), Key::Return);
+    assert_eq!(ui.get_dialog(), "save");
+    assert!(!ui.get_omissions().is_empty());
+    press_key(ui.window(), Key::Escape);
+    assert_eq!(ui.get_dialog(), "update");
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    assert_eq!(backend.handoff_calls.load(Ordering::SeqCst), 0);
+
+    // When the update is called off, the list of losses goes with the question.
+    press_key(ui.window(), Key::Return);
+    assert_eq!(ui.get_save_warning(), lost);
+    ui.invoke_dismiss_update();
+    pump_until("the update is offered again", || {
+        ui.get_update_phase() == UpdatePhase::Available && !ui.get_update_asking()
+    });
+    assert!(ui.get_save_warning().is_empty() && ui.get_dialog().is_empty());
+    assert!(ui.get_dirty());
+
+    // "Replace anyway" is the second button. It saves, and the update goes on.
+    ui.invoke_install_update();
+    pump_until("the question again", || ui.get_update_asking());
+    press_key(ui.window(), Key::Return);
+    press_key(ui.window(), Key::Tab);
+    press_key(ui.window(), Key::Return);
+    backend.wait_for_handoff_entered();
+    assert!(!ui.get_dirty() && ui.get_save_warning().is_empty());
+    assert_ne!(std::fs::read(&file).unwrap(), before);
+    backend.release_handoff(Ok(()));
+    pump_until("exit", || exits.load(Ordering::SeqCst) == 1);
+}
+
+fn a_save_that_fails_keeps_the_question_and_says_why() {
+    let config = default_test_config();
+    std::fs::create_dir_all(&config.install_dir).unwrap();
+    // Nothing is ever saved in the folder of the app.
+    let file = config.install_dir.join("inside.xlsx");
+    let before = Package::new().bytes();
+    std::fs::write(&file, &before).unwrap();
+    let (ui, exits, backend) = asked_about(&file, config, true, EditAction::Bold);
+    press_key(ui.window(), Key::Return);
+    assert!(ui.get_update_asking() && ui.get_dirty());
+    assert_eq!(ui.get_dialog(), "update");
+    assert!(!ui.get_message().is_empty());
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    std::fs::remove_file(&file).unwrap();
+    press_key(ui.window(), Key::Escape);
+    pump_until("the update is offered again", || {
+        ui.get_update_phase() == UpdatePhase::Available && !ui.get_update_asking()
+    });
+    assert_eq!(backend.handoff_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(exits.load(Ordering::SeqCst), 0);
+}
+
 fn not_saving_brings_back_only_what_was_saved() {
     for source in [None, Some(test_root().join("before.xlsx"))] {
         let named = source.is_some();
@@ -1059,6 +1197,9 @@ fn production_update_controller_hardening_guarantees() {
     dirty_save_palette_check_stays_available_until_explicit_update_now();
     cancelling_the_question_keeps_everything_as_it_was();
     saving_shows_the_losses_and_brings_the_new_file_back();
+    save_writes_the_open_file_and_updates();
+    save_names_what_the_open_file_would_lose_before_the_update();
+    a_save_that_fails_keeps_the_question_and_says_why();
     not_saving_brings_back_only_what_was_saved();
     what_is_being_typed_is_entered_before_the_question();
     cooperative_cancellation_queued_completion_race_and_close_shutdown();

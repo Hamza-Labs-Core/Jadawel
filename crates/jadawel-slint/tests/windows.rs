@@ -149,6 +149,8 @@ fn window(root: &Path) {
     let ui = start_window(&opening, args.is_empty(), config, Some(updates)).unwrap();
     if name == "start" {
         let path = ui.get_workbook_path();
+        // Ctrl+S saves a workbook that came back in its own file.
+        assert_eq!(ui.get_can_replace(), !path.is_empty());
         let file = Path::new(path.as_str()).file_name().unwrap_or_default();
         let line = format!(
             "{}|{}|{}|{}|{}",
