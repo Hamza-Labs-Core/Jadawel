@@ -13,6 +13,15 @@ const MAX_PASSES: usize = 12;
 const MAX_IN_DOUBT: u32 = 100_000;
 /// The rows and columns that a function may fill if nobody knows what it was told.
 const ANY_SIZE: (u32, u32) = (1000, 100);
+/// Functions that are told a size, or take one from a text.
+const ANY: &[&str] = &[
+    "EXPAND",
+    "MAKEARRAY",
+    "MUNIT",
+    "TEXTSPLIT",
+    "WRAPCOLS",
+    "WRAPROWS",
+];
 /// From this pass on, a result that still changes its size is not shown.
 const SETTLED_AFTER: usize = 8;
 
@@ -169,7 +178,11 @@ struct Held {
     /// Whether `saved` is still needed after this.
     unseen: bool,
     /// The cells that it may fill in Excel, while nobody knows what comes out.
-    in_doubt: Option<MergedRange>,
+    in_doubt: Vec<MergedRange>,
+    /// The ones that the other formulas were told before this one was worked out.
+    told: Vec<MergedRange>,
+    /// The size that it may have then.
+    most: (u32, u32),
 }
 
 /// The formulas that fill other cells, while a workbook is worked out.
@@ -208,7 +221,9 @@ impl Spills {
                                 worked_out: cell.worked_out.0,
                                 forced: None,
                                 unseen: false,
-                                in_doubt: None,
+                                in_doubt: Vec::new(),
+                                told: Vec::new(),
+                                most: (1, 1),
                             },
                         );
                     }
@@ -216,6 +231,13 @@ impl Spills {
                         .fixed
                         .extend(cell.array_range.map(|range| (index, range))),
                 }
+            }
+        }
+        for (&at, held) in &mut out.held {
+            // Nobody knew what came out the last time either.
+            if held.saved.values.is_empty() && held.expected != (1, 1) {
+                held.most = std::mem::replace(&mut held.expected, (1, 1));
+                held.told = free_cells(wb, at, held.most, &out.fixed);
             }
         }
         out.room = crate::edit::MAX_EDIT_WORKBOOK_CELLS.saturating_sub(cells);
@@ -232,15 +254,28 @@ impl Spills {
         self.held.contains_key(&at)
     }
 
+    /// The cells of formulas that have to stay in doubt, whatever the others are told.
+    pub(super) fn stuck(&self) -> impl Iterator<Item = CellCoord> + '_ {
+        let stuck = self.held.iter();
+        let stuck = stuck.filter(|(_, held)| held.forced == Some(CellError::Unknown));
+        stuck.flat_map(|(&at, held)| held.told.iter().flat_map(move |&range| cells(at, range)))
+    }
+
     /// Where results are expected, and the formula of each.
     pub(super) fn expected(&self) -> Vec<(RangeKey, CellCoord)> {
         self.held
             .iter()
-            .filter(|(_, held)| held.forced.is_none() && held.expected != (1, 1))
-            .map(|(&at, held)| {
+            .filter(|(_, held)| held.forced.is_none())
+            .flat_map(|(&at, held)| {
                 let (sheet, row, col) = at;
                 let (rows, cols) = held.expected;
-                ((sheet, row, col, row + rows - 1, col + cols - 1), at)
+                let known = (sheet, row, col, row + rows - 1, col + cols - 1);
+                let known = (held.expected != (1, 1)).then_some((known, at));
+                let told = held.told.iter().map(move |range| {
+                    let (start, end) = (range.start_row, range.end_row);
+                    ((sheet, start, range.start_col, end, range.end_col), at)
+                });
+                known.into_iter().chain(told)
             })
             .collect()
     }
@@ -275,17 +310,37 @@ impl Spills {
     /// Prepare the next pass. Returns whether there has to be one.
     fn next(&mut self, circular: &BTreeSet<CellCoord>, pass: usize) -> bool {
         let mut again = std::mem::take(&mut self.again);
+        // Cells that it may fill are no reason to call the others circular.
+        let mut in_doubt = false;
+        for (at, held) in &mut self.held {
+            if held.forced.is_none() && !held.told.is_empty() && circular.contains(at) {
+                in_doubt = true;
+                // What is left from the last recalculation may not be true any more.
+                if pass == 1 {
+                    held.told.clear();
+                } else {
+                    held.forced = Some(CellError::Unknown);
+                }
+            }
+        }
+        if in_doubt {
+            return true;
+        }
         for (at, held) in &mut self.held {
             // It needs the cells that it would fill.
             if held.expected != (1, 1) && circular.contains(at) {
-                held.forced = Some(match held.in_doubt {
-                    Some(_) => CellError::Unknown,
-                    None => CellError::Circular,
-                });
+                held.forced = Some(CellError::Circular);
             }
             let Some(found) = held.found else {
                 continue;
             };
+            if held.forced.is_none() && held.in_doubt != held.told {
+                held.told = std::mem::take(&mut held.in_doubt);
+                again = true;
+                if pass >= SETTLED_AFTER {
+                    held.forced = Some(CellError::Unknown);
+                }
+            }
             if found != held.expected {
                 held.expected = found;
                 again = true;
@@ -310,6 +365,13 @@ impl Spills {
                     Arc::new(Spill {
                         out: false,
                         ..(*held.saved).clone()
+                    })
+                } else if held.most != (1, 1) {
+                    // The next recalculation starts with this.
+                    Arc::new(Spill {
+                        rows: held.most.0,
+                        cols: held.most.1,
+                        ..Spill::default()
                     })
                 } else {
                     Arc::default()
@@ -386,6 +448,7 @@ pub(super) fn settle(
         for held in spills.held.values_mut() {
             held.found = None;
             held.unseen = false;
+            held.in_doubt.clear();
         }
     }
     unreachable!("the loop only ends with a result")
@@ -519,19 +582,76 @@ impl Spills {
     }
 }
 
-/// The cells in a range that nobody typed anything into, without the one `at` its start.
-fn empty_cells(
+/// The cells of a range, without the one `at` its start.
+fn cells(at: CellCoord, range: MergedRange) -> impl Iterator<Item = CellCoord> {
+    let rows = range.start_row..=range.end_row;
+    let cells = rows
+        .flat_map(move |row| (range.start_col..=range.end_col).map(move |col| (at.0, row, col)));
+    cells.filter(move |&cell| cell != at)
+}
+
+/// The cells that a result of at most this size can fill. It has no place over anything
+/// that is there already, so only cells count that are part of a free rectangle.
+fn free_cells(
     wb: &Workbook,
     at: CellCoord,
-    range: MergedRange,
-) -> impl Iterator<Item = CellCoord> + '_ {
-    let cells = (range.start_row..=range.end_row)
-        .flat_map(move |row| (range.start_col..=range.end_col).map(move |col| (at.0, row, col)));
-    cells.filter(move |&cell| {
-        let known = wb.sheets.get(cell.0);
-        let known = known.and_then(|sheet| sheet.get_cell(cell.1, cell.2));
-        cell != at && known.is_none_or(|cell| cell.formula.is_none() && cell.value.is_empty())
-    })
+    (rows, cols): (u32, u32),
+    fixed: &[(usize, MergedRange)],
+) -> Vec<MergedRange> {
+    let (index, row, col) = at;
+    let cols = cols.clamp(1, (MAX_EXCEL_COLS - col).max(1));
+    let rows = rows.clamp(1, (MAX_EXCEL_ROWS - row).max(1).min(MAX_IN_DOUBT / cols));
+    let Some(sheet) = wb.sheets.get(index) else {
+        return Vec::new();
+    };
+    let whole = MergedRange {
+        start_row: row,
+        start_col: col,
+        end_row: row + rows - 1,
+        end_col: col + cols - 1,
+    };
+    // How many columns are free in each row.
+    let mut free = vec![cols; rows as usize];
+    let merged = sheet.merged_cells.iter().copied();
+    let tables = sheet.tables.iter().map(|table| table.range);
+    let fixed = fixed.iter().filter(|(sheet, _)| *sheet == index);
+    let taken = merged.chain(tables).chain(fixed.map(|(_, range)| *range));
+    for range in taken.filter(|range| intersect(*range, whole)) {
+        for r in range.start_row.max(row)..=range.end_row.min(whole.end_row) {
+            let free = &mut free[(r - row) as usize];
+            *free = (*free).min(range.start_col.saturating_sub(col));
+        }
+    }
+    for (&(r, c), cell) in sheet.cells.range((row, 0)..=(whole.end_row, u32::MAX)) {
+        let is_taken = cell.formula.is_some() || !cell.value.is_empty();
+        if is_taken && (r, c) != (row, col) && c >= col {
+            let free = &mut free[(r - row) as usize];
+            *free = (*free).min(c - col);
+        }
+    }
+    let mut areas: Vec<MergedRange> = Vec::new();
+    let mut last = cols;
+    for (r, free) in (row..).zip(free) {
+        last = last.min(free);
+        if last == 0 {
+            break;
+        }
+        let end_col = col + last - 1;
+        match areas.last_mut() {
+            Some(area) if area.end_col == end_col => area.end_row = r,
+            _ => areas.push(MergedRange {
+                start_row: r,
+                start_col: col,
+                end_row: r,
+                end_col,
+            }),
+        }
+    }
+    // Only its own cell is left.
+    if matches!(&areas[..], [one] if (one.end_row, one.end_col) == (row, col)) {
+        areas.clear();
+    }
+    areas
 }
 
 impl Spills {
@@ -568,7 +688,9 @@ impl Spills {
                     .as_ref()
                     .map_or(Some(at.0), |name| wb.sheet_index_by_name(name));
                 let held = sheet.and_then(|sheet| self.held.get(&(sheet, *row, *col)));
-                held.map_or((1, 1), |held| held.found.unwrap_or(held.expected))
+                held.map_or((1, 1), |held| {
+                    both(held.most, held.found.unwrap_or(held.expected))
+                })
             }
             Expr::Name(name) => {
                 let known = names.iter().rev().find(|(n, _)| same_name(n, name));
@@ -618,6 +740,9 @@ impl Spills {
                     };
                     return (told(0, ANY_SIZE.0), told(1, ANY_SIZE.1));
                 }
+                if ANY.contains(&name.as_str()) {
+                    return ANY_SIZE;
+                }
                 let mut sizes = Vec::with_capacity(args.len());
                 for (index, arg) in args.iter().enumerate() {
                     if name == "INDEX" || !takes_whole(name, index) {
@@ -654,7 +779,7 @@ impl EvalCtx<'_, '_> {
     ) -> CellValue {
         spills.touched = false;
         let before = spills.withdraw(wb, Some(at));
-        let doubted = self.no_doubt(wb, at, spills);
+        let doubted = self.no_doubt(at, spills);
         let Some(held) = spills.held.get_mut(&at) else {
             return CellValue::Empty;
         };
@@ -708,17 +833,21 @@ impl EvalCtx<'_, '_> {
             if let Some(held) = spills.held.get_mut(&at) {
                 held.found = Some((1, 1));
             }
-            spills.touched = before.len() > 1 || doubted.is_some();
+            spills.touched = before.len() > 1 || !doubted.is_empty();
             return self.own(wb, at, CellValue::Error(error), is_saved);
         }
         if let Some(held) = spills.held.get_mut(&at) {
             held.found = Some(size);
         }
-        spills.touched = doubted.is_some()
+        spills.touched = !doubted.is_empty()
             || before.get(1..).unwrap_or_default() != grid.cells.get(1..).unwrap_or_default();
         let first = grid.first();
         if grid.cells.len() > 1 {
             spills.fill(wb, at, size, &grid.cells);
+            // Another formula may have been in doubt about them.
+            if let Some(range) = spills.held.get(&at).and_then(|held| held.now) {
+                self.is_known(at, range);
+            }
         }
         self.own(wb, at, first, is_saved)
     }
@@ -732,52 +861,56 @@ impl EvalCtx<'_, '_> {
         expr: &Expr,
         spills: &mut Spills,
         (rows, cols): (usize, usize),
-    ) -> Option<MergedRange> {
+    ) -> Vec<MergedRange> {
         let most = spills.most(wb, at, expr, &mut Vec::new(), 0);
-        let held = spills.held.get_mut(&at)?;
-        let cols = most.1.max(cols as u32).max(held.saved.cols);
-        let cols = cols.clamp(1, MAX_EXCEL_COLS - at.2);
-        let rows = most.0.max(rows as u32).max(held.saved.rows);
-        let rows = rows.clamp(1, (MAX_EXCEL_ROWS - at.1).min(MAX_IN_DOUBT / cols));
-        held.found = Some((rows, cols));
-        held.in_doubt = ((rows, cols) != (1, 1)).then_some(MergedRange {
-            start_row: at.1,
-            start_col: at.2,
-            end_row: at.1 + rows - 1,
-            end_col: at.2 + cols - 1,
-        });
-        let range = held.in_doubt?;
-        if self
-            .charge_work(u64::from(rows) * u64::from(cols))
-            .is_some()
-        {
-            return None;
-        }
-        for cell in empty_cells(wb, at, range) {
+        let Some(held) = spills.held.get_mut(&at) else {
+            return Vec::new();
+        };
+        held.found = Some((1, 1));
+        held.most = (
+            most.0.max(rows as u32).max(held.saved.rows),
+            most.1.max(cols as u32).max(held.saved.cols),
+        );
+        held.in_doubt = free_cells(wb, at, held.most, &spills.fixed);
+        let areas = held.in_doubt.clone();
+        for &range in &areas {
+            let size = u64::from(range.end_row - range.start_row + 1)
+                * u64::from(range.end_col - range.start_col + 1);
+            if self.charge_work(size).is_some() {
+                break;
+            }
             if self.limit_hit {
-                self.limit_coords.insert(cell);
+                self.limit_coords.extend(cells(at, range));
             } else {
-                self.unknown_coords.insert(cell);
+                self.unknown_coords.extend(cells(at, range));
             }
         }
-        Some(range)
+        areas
     }
 
     /// Forget the cells of [`Self::in_doubt`].
-    fn no_doubt(
-        &mut self,
-        wb: &Workbook,
-        at: CellCoord,
-        spills: &mut Spills,
-    ) -> Option<MergedRange> {
-        let held = spills.held.get_mut(&at)?;
-        // Those of an earlier pass are forgotten already.
-        let range = held.in_doubt.take().filter(|_| held.found.is_some())?;
-        for cell in empty_cells(wb, at, range) {
+    fn no_doubt(&mut self, at: CellCoord, spills: &mut Spills) -> Vec<MergedRange> {
+        let Some(held) = spills.held.get_mut(&at) else {
+            return Vec::new();
+        };
+        if held.forced.is_none() {
+            held.most = (1, 1);
+        }
+        let areas = std::mem::take(&mut held.in_doubt);
+        for &range in &areas {
+            self.is_known(at, range);
+        }
+        areas
+    }
+
+    fn is_known(&mut self, at: CellCoord, range: MergedRange) {
+        if self.limit_coords.is_empty() && self.unknown_coords.is_empty() {
+            return;
+        }
+        for cell in cells(at, range) {
             self.limit_coords.remove(&cell);
             self.unknown_coords.remove(&cell);
         }
-        Some(range)
     }
 
     /// The caller leaves a cell alone whose formula cannot be worked out, so a saved
