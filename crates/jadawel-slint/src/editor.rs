@@ -792,7 +792,6 @@ impl Editor {
         let path = Path::new(name.as_str());
         if crate::update::is_path_in_protected_install_dirs(path, &self.protected_install_dirs) {
             tracing::warn!(
-                path = %path.display(),
                 export,
                 "refusing to save/export workbook inside managed installation directory"
             );
