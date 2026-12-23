@@ -18,7 +18,9 @@ use jadawel_core::write::{
 };
 use jadawel_core::{parse_file, SecurityLimits, Workbook};
 use jadawel_render::{RenderTheme, Renderer};
-use jadawel_slint::{bind_editor, demo_workbook, EditAction, JadawelEditor};
+use jadawel_slint::{
+    bind_editor, bind_opened, demo_workbook, EditAction, JadawelEditor, OpenedFile,
+};
 
 /// The name of the app, for the title of a message box.
 const APP: &str = "Jadawel · جداول";
@@ -242,19 +244,24 @@ impl Start {
 
     /// The app's one window: the editor, on the file or on a blank workbook.
     fn editor(&self) -> Result<JadawelEditor, String> {
-        let (session, rtl) = match self.load()? {
-            Some(book) => {
-                let first = book.sheets.iter().find(|s| s.is_visible());
-                let rtl = first.is_some_and(|s| s.right_to_left);
-                (EditSession::from_workbook(book), self.rtl.unwrap_or(rtl))
+        let opened = match &self.file {
+            Some(path) => {
+                info!(path = %path.display(), "opening spreadsheet file");
+                let opened = OpenedFile::read(path)
+                    .map_err(|e| format!("Error opening {}: {e}", path.display()))?;
+                Some(opened)
             }
-            None => {
-                let rtl = self.rtl.unwrap_or(true);
-                (EditSession::new_blank(rtl), rtl)
-            }
+            None => None,
         };
+        let sheets = opened
+            .as_ref()
+            .map_or(&[][..], |o| &o.session().workbook().sheets);
+        let first = sheets.iter().find(|s| s.is_visible());
+        let rtl = self.rtl.unwrap_or(match &opened {
+            Some(_) => first.is_some_and(|s| s.right_to_left),
+            None => true,
+        });
         // `--sheet` counts every sheet of the file; the window lists the visible ones.
-        let sheets = &session.workbook().sheets;
         let sheet = self
             .sheet
             .filter(|&i| sheets.get(i).is_some_and(|s| s.is_visible()))
@@ -262,7 +269,17 @@ impl Start {
         let win = JadawelEditor::new().map_err(|e| format!("Failed to open the window: {e}"))?;
         win.set_ui_rtl(rtl);
         win.set_dark_theme(self.dark);
-        bind_editor(&win, session, self.file.clone()).map_err(|e| e.to_string())?;
+        match opened {
+            Some(opened) => bind_opened(&win, opened),
+            None => bind_editor(&win, EditSession::new_blank(rtl), None),
+        }
+        .map_err(|e| e.to_string())?;
+        // Another file gets another window, as when it is opened on the desktop.
+        win.on_open_file(|path| {
+            std::env::current_exe()
+                .and_then(|app| std::process::Command::new(app).arg(path.as_str()).spawn())
+                .is_ok()
+        });
         if let Some(index) = sheet {
             win.invoke_action(EditAction::SelectSheet, index as i32);
         }

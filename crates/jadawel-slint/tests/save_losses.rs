@@ -1,0 +1,308 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Ctrl+S on a workbook with content the editor does not show: what a save would lose is
+//! named before it is lost, once, and no other kind of file is ever written over.
+use jadawel_slint::{open_editor_file, EditAction as A, JadawelEditor};
+use slint::platform::{Key, WindowEvent};
+use slint::{ComponentHandle, SharedString};
+use std::path::{Path, PathBuf};
+
+#[path = "../../jadawel-core/tests/package/mod.rs"]
+mod package;
+use package::{Package, ARABIC, SALES};
+
+/// Both use the first cell, so they are lost with it.
+const RULE: &str = r#"<conditionalFormatting sqref="A2:A3"><cfRule type="expression" priority="1"><formula>$A$1&gt;1</formula></cfRule></conditionalFormatting>"#;
+const LIMIT: &str = r#"<dataValidations count="1"><dataValidation type="whole" operator="lessThan" allowBlank="1" sqref="B2:B3"><formula1>$A$1</formula1></dataValidation></dataValidations>"#;
+
+/// A rule on the first sheet, and a limit for input on the second one.
+fn book() -> Vec<u8> {
+    Package::new()
+        .after(SALES, "</sheetData>", RULE)
+        .after(ARABIC, "</sheetData>", LIMIT)
+        .bytes()
+}
+
+fn open(dir: &Path, name: &str, bytes: &[u8]) -> (JadawelEditor, PathBuf) {
+    let path = dir.join(name);
+    std::fs::write(&path, bytes).unwrap();
+    let ui = JadawelEditor::new().unwrap();
+    ui.set_ui_rtl(false);
+    open_editor_file(&ui, path.clone()).unwrap();
+    ui.show().unwrap();
+    ui.invoke_focus_grid();
+    (ui, path)
+}
+
+fn press(ui: &JadawelEditor, text: impl Into<SharedString>) {
+    let text = text.into();
+    ui.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+    ui.window()
+        .dispatch_event(WindowEvent::KeyReleased { text });
+}
+
+fn ctrl_s(ui: &JadawelEditor) {
+    let control = SharedString::from(Key::Control);
+    ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: control.clone(),
+    });
+    press(ui, "s");
+    ui.window()
+        .dispatch_event(WindowEvent::KeyReleased { text: control });
+}
+
+fn act(ui: &JadawelEditor, action: A, value: i32) {
+    assert!(ui.invoke_action(action, value), "{}", ui.get_message());
+}
+
+fn has(path: &Path, sheet: &str, xml: &str) -> bool {
+    Package::read(&std::fs::read(path).unwrap())
+        .text(sheet)
+        .contains(xml)
+}
+
+fn saved_silently(ui: &JadawelEditor) {
+    ctrl_s(ui);
+    assert_eq!(ui.get_save_warning(), "");
+    assert_eq!(ui.get_message(), "");
+    assert!(!ui.get_dirty());
+}
+
+/// Delete the first row, and with it the cell that the rules use.
+fn delete_row(ui: &JadawelEditor) {
+    act(ui, A::DeleteRow, 0);
+    assert!(ui.get_dirty());
+}
+
+#[test]
+fn the_save_starts_from_the_opened_file() {
+    i_slint_backend_testing::init_no_event_loop();
+    let dir = tempfile::tempdir().unwrap();
+    let (ui, path) = open(dir.path(), "book.xlsx", &book());
+    act(&ui, A::Bold, 0);
+    saved_silently(&ui);
+    assert!(has(&path, SALES, RULE) && has(&path, ARABIC, LIMIT));
+    // The second save too, although the file is another one by now.
+    act(&ui, A::Italic, 0);
+    saved_silently(&ui);
+    assert!(has(&path, SALES, RULE) && has(&path, ARABIC, LIMIT));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn a_loss_is_named_with_its_sheet_before_it_happens() {
+    i_slint_backend_testing::init_no_event_loop();
+    let dir = tempfile::tempdir().unwrap();
+    let before = book();
+    for (rtl, name) in [(false, "conditional formatting"), (true, "التنسيق الشرطي")] {
+        let (ui, path) = open(dir.path(), "book.xlsx", &before);
+        ui.set_ui_rtl(rtl);
+        delete_row(&ui);
+        ctrl_s(&ui);
+        let text = ui.get_save_warning();
+        assert!(text.contains(name) && text.contains("Sales"), "{text}");
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert!(!ui.get_copy_only());
+        press(&ui, Key::Escape);
+        assert!(ui.get_dirty() && ui.get_save_warning().is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        // Undo leaves nothing to ask about.
+        act(&ui, A::Undo, 0);
+        saved_silently(&ui);
+        assert!(has(&path, SALES, RULE));
+    }
+}
+
+#[test]
+fn only_a_new_loss_is_asked_about_again() {
+    i_slint_backend_testing::init_no_event_loop();
+    let dir = tempfile::tempdir().unwrap();
+    let (ui, path) = open(dir.path(), "book.xlsx", &book());
+    delete_row(&ui);
+    ctrl_s(&ui);
+    assert!(ui.get_save_warning().contains("conditional formatting"));
+    // "Replace anyway" is the second button.
+    press(&ui, Key::Tab);
+    press(&ui, Key::Return);
+    assert!(ui.get_save_warning().is_empty() && !ui.get_dirty());
+    assert!(!has(&path, SALES, "conditionalFormatting") && has(&path, ARABIC, LIMIT));
+
+    // The same list again: no question.
+    act(&ui, A::Bold, 0);
+    saved_silently(&ui);
+    delete_row(&ui);
+    saved_silently(&ui);
+
+    // Another sheet loses something of its own.
+    act(&ui, A::SelectSheet, 1);
+    delete_row(&ui);
+    ctrl_s(&ui);
+    let text = ui.get_save_warning();
+    assert!(text.to_lowercase().contains("data validation"), "{text}");
+    ui.invoke_quick_save(true);
+    assert!(ui.get_save_warning().is_empty() && !ui.get_dirty());
+    assert!(!has(&path, ARABIC, "dataValidation"));
+
+    // Undo and a save bring it back to the file. Losing it again is new.
+    act(&ui, A::Undo, 0);
+    saved_silently(&ui);
+    assert!(has(&path, ARABIC, LIMIT));
+    act(&ui, A::Redo, 0);
+    ctrl_s(&ui);
+    let text = ui.get_save_warning();
+    assert!(text.to_lowercase().contains("data validation"), "{text}");
+    assert!(ui.get_dirty() && has(&path, ARABIC, LIMIT));
+}
+
+#[test]
+fn an_ods_file_is_never_written_over() {
+    i_slint_backend_testing::init_no_event_loop();
+    let dir = tempfile::tempdir().unwrap();
+    for (extension, rtl) in [("ods", true), ("ODS", false)] {
+        let before = book();
+        let (ui, path) = open(dir.path(), &format!("{rtl}.{extension}"), &before);
+        ui.set_ui_rtl(rtl);
+        act(&ui, A::Bold, 0);
+        ctrl_s(&ui);
+        let text = ui.get_save_warning();
+        assert!(text.contains(".ods") && text.contains("Excel"), "{text}");
+        assert_eq!(text.lines().count(), 1);
+        assert!(ui.get_copy_only(), "{extension}: only a copy is offered");
+        // Not even a direct call replaces it.
+        ui.invoke_quick_save(true);
+        ui.invoke_save_current(true);
+        assert!(ui.get_dirty());
+        assert_eq!(std::fs::read(&path).unwrap(), before, "{extension}");
+        // The copy is a workbook of its own, and Ctrl+S goes there from now on.
+        press(&ui, Key::Return);
+        assert_eq!(ui.get_dialog(), "save");
+        let copy = dir.path().join(format!("copy of {extension} {rtl}.xlsx"));
+        ui.set_parameter(copy.to_string_lossy().as_ref().into());
+        act(&ui, A::Save, 0);
+        ui.set_dialog("".into());
+        ui.invoke_focus_grid();
+        assert!(!ui.get_dirty());
+        act(&ui, A::Italic, 0);
+        saved_silently(&ui);
+        assert!(has(&copy, SALES, RULE));
+        assert_eq!(std::fs::read(&path).unwrap(), before, "{extension}");
+    }
+}
+
+#[test]
+fn a_file_with_macros_and_a_template_stay_what_they_are() {
+    i_slint_backend_testing::init_no_event_loop();
+    const VBA: &str = "xl/vbaProject.bin";
+    const TYPES: &str = "[Content_Types].xml";
+    let dir = tempfile::tempdir().unwrap();
+    let office = "application/vnd.openxmlformats-officedocument.spreadsheetml";
+    for (extension, rtl, kind) in [
+        ("xlsm", false, "application/vnd.ms-excel.sheet.macroEnabled"),
+        (
+            "XLTM",
+            true,
+            "application/vnd.ms-excel.template.macroEnabled",
+        ),
+        ("xltx", false, &*format!("{office}.template")),
+    ] {
+        let mut package = Package::read(&book()).replace(
+            TYPES,
+            &format!("{office}.sheet.main+xml"),
+            &format!("{kind}.main+xml"),
+        );
+        let macros = extension != "xltx";
+        if macros {
+            package = package
+                .part(VBA, "application/vnd.ms-office.vbaProject", *b"macros")
+                .link(
+                    "xl/workbook.xml",
+                    "rId20",
+                    "http://schemas.microsoft.com/office/2006/relationships/vbaProject",
+                    "vbaProject.bin",
+                );
+        }
+        let (ui, path) = open(dir.path(), &format!("book.{extension}"), &package.bytes());
+        ui.set_ui_rtl(rtl);
+        let is_whole = || {
+            let saved = Package::read(&std::fs::read(&path).unwrap());
+            assert!(saved.text(TYPES).contains(kind), "{extension}");
+            assert_eq!(saved.parts.get(VBA), package.parts.get(VBA));
+            assert!(has(&path, SALES, RULE));
+        };
+        act(&ui, A::Bold, 0);
+        saved_silently(&ui);
+        is_whole();
+
+        // Macros may look for the old name. That is said once.
+        ui.set_parameter("Renamed".into());
+        act(&ui, A::Rename, 0);
+        if macros {
+            ctrl_s(&ui);
+            let text = ui.get_save_warning();
+            let word = if rtl {
+                "وحدات الماكرو"
+            } else {
+                "macros"
+            };
+            assert!(text.contains(word) && text.contains("Sales"), "{text}");
+            assert_eq!(text.lines().count(), 1, "{text}");
+            assert!(!ui.get_copy_only() && ui.get_dirty());
+            ui.invoke_quick_save(true);
+            assert!(ui.get_save_warning().is_empty() && !ui.get_dirty());
+        } else {
+            saved_silently(&ui);
+        }
+        is_whole();
+        act(&ui, A::Italic, 0);
+        saved_silently(&ui);
+    }
+}
+
+/// As many parts as a file may have. The workbook links to them, so a save keeps them all.
+fn fullest_book() -> Vec<u8> {
+    let mut package = Package::new();
+    // Drawings may use as many again as the rest of the file.
+    let most = jadawel_core::SecurityLimits::default().max_zip_entries * 2;
+    let mut links = String::new();
+    for number in 0..most - package.parts.len() {
+        let name = format!("extra/part{number}.xml");
+        links += &format!(
+            r#"<Relationship Id="extra{number}" Type="https://example.com/extra" Target="{name}"/>"#
+        );
+        let part = (format!("xl/{name}"), b"<extra/>".to_vec());
+        package.parts.insert(part.0, part.1);
+    }
+    let links_path = "xl/_rels/workbook.xml.rels";
+    let package = package.before(links_path, "</Relationships>", &links);
+    assert_eq!(package.parts.len(), most);
+    package.bytes()
+}
+
+#[test]
+fn a_file_that_would_be_too_large_to_open_again_is_not_saved() {
+    i_slint_backend_testing::init_no_event_loop();
+    let dir = tempfile::tempdir().unwrap();
+    let before = fullest_book();
+    for (rtl, words) in [(false, "too large"), (true, "كبير جدًا")] {
+        let (ui, path) = open(dir.path(), "book.xlsx", &before);
+        ui.set_ui_rtl(rtl);
+        // The file opens, but with one more sheet it would not.
+        act(&ui, A::AddSheet, 0);
+        ui.set_message("".into());
+        // The second time it is no different.
+        for _ in 0..2 {
+            ctrl_s(&ui);
+            let text = ui.get_message();
+            assert!(text.contains(words), "{text}");
+            assert_eq!(ui.get_save_warning(), "", "there is nothing to choose");
+            assert!(ui.get_dirty());
+            assert!(std::fs::read(&path).unwrap() == before, "the file changed");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+            ui.set_message("".into());
+        }
+        // Without the sheet it can be saved.
+        act(&ui, A::Undo, 0);
+        saved_silently(&ui);
+        assert!(std::fs::read(&path).unwrap() == before);
+    }
+}

@@ -25,6 +25,18 @@ pub(crate) fn for_copy(book: &Workbook, kind: ExcelKind, arabic: bool) -> String
     format!("{head}\n{list}{gap}{macros}")
 }
 
+/// The question before the open file is replaced.
+pub(crate) fn for_replacing(book: &Workbook, kind: ExcelKind, arabic: bool) -> String {
+    let list = list(book, kind, arabic);
+    let macros = macros(book, kind, arabic);
+    if list.is_empty() {
+        return macros;
+    }
+    let gap = if macros.is_empty() { "" } else { "\n" };
+    let list = crate::save_text::replacing(&list, arabic);
+    format!("{list}{gap}{macros}")
+}
+
 /// A line about macros that stay, but may not work any more.
 fn macros(book: &Workbook, kind: ExcelKind, arabic: bool) -> String {
     let missing = sheets_macros_may_miss(book, kind);

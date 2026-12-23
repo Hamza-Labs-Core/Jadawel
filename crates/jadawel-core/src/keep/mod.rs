@@ -126,6 +126,11 @@ impl PartialEq for Kept {
 }
 
 impl Kept {
+    /// The name of its part in the opened file.
+    pub fn part(&self) -> &str {
+        &self.path
+    }
+
     /// A sheet that is kept whole or not at all.
     pub fn unread(path: &str, position: usize) -> Self {
         Self {

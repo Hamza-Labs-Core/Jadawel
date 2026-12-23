@@ -13,9 +13,9 @@ use jadawel_core::model::{
 };
 use jadawel_core::write::{save_xlsx_atomic, write_bytes_atomic};
 use jadawel_core::{
-    write_delimited, CellStyle, CellValue, Clip, CsvExportOptions, EditSession, ExcelKind,
-    FillDirection, GridLayout, JadawelError, PasteMode, Result, SelectionRange, Sheet, StylePatch,
-    Viewport,
+    write_delimited, write_excel, AcceptedLosses, CellStyle, CellValue, Clip, CsvExportOptions,
+    EditSession, ExcelKind, FillDirection, GridLayout, JadawelError, PasteMode, Result,
+    SelectionRange, Sheet, StylePatch, Viewport,
 };
 use jadawel_render::{RenderTheme, Renderer};
 use slint::{
@@ -71,8 +71,8 @@ struct UpdateInjection {
     on_exit: Arc<dyn Fn(&Window) + Send + Sync + 'static>,
 }
 
-/// Connect a standalone editor to its journal. The original input path stays
-/// protected for the entire session, including after saving a copy.
+/// Bind a session without the bytes it came from: Save asks for a new path.
+/// Use [`bind_opened`] to save in place.
 pub fn bind_editor(win: &Window, session: EditSession, source: Option<PathBuf>) -> Result<()> {
     bind_editor_with_clipboard(win, session, source, Arc::new(SystemClipboard))
 }
@@ -84,7 +84,57 @@ pub fn bind_editor_with_clipboard(
     source: Option<PathBuf>,
     clipboard: Arc<dyn ClipboardProvider>,
 ) -> Result<()> {
-    let _ = bind_editor_inner(win, session, source, None, clipboard)?;
+    let document = crate::store::Document::default();
+    let _ = bind_editor_inner(win, session, source, document, None, clipboard)?;
+    Ok(())
+}
+
+/// A file with the exact bytes the parser saw, even if the file changes while
+/// a large workbook is opening. Saving compares the file on disk with them.
+pub struct OpenedFile {
+    path: PathBuf,
+    session: EditSession,
+    document: crate::store::Document,
+}
+
+impl OpenedFile {
+    pub fn read(path: &Path) -> Result<Self> {
+        use std::io::Read;
+        crate::store::restore_missing(path);
+        let limits = jadawel_core::SecurityLimits::default();
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?
+            .take(limits.max_package_bytes() + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limits.max_package_bytes() {
+            return Err(JadawelError::SecurityLimit(format!(
+                "file is larger than {} bytes",
+                limits.max_package_bytes()
+            )));
+        }
+        let name = path.file_name().and_then(|n| n.to_str());
+        Ok(Self {
+            session: EditSession::open(&bytes, name, &limits)?,
+            document: crate::store::Document::from_input(path, bytes),
+            path: path.to_owned(),
+        })
+    }
+
+    pub fn session(&self) -> &EditSession {
+        &self.session
+    }
+}
+
+/// Edit an opened file, with Ctrl+S saving it in place.
+pub fn bind_opened(win: &Window, file: OpenedFile) -> Result<()> {
+    let clipboard = Arc::new(SystemClipboard);
+    let path = Some(file.path);
+    let _ = bind_editor_inner(win, file.session, path, file.document, None, clipboard)?;
+    Ok(())
+}
+
+pub fn open_editor_file(win: &Window, path: PathBuf) -> Result<()> {
+    bind_opened(win, OpenedFile::read(&path)?)?;
     Ok(())
 }
 
@@ -100,10 +150,12 @@ pub fn bind_editor_with_update_backend(
     backend: Arc<dyn UpdateBackend>,
     on_exit: Arc<dyn Fn(&Window) + Send + Sync + 'static>,
 ) -> Result<Rc<UpdateHandle>> {
+    let document = crate::store::Document::default();
     let handle = bind_editor_inner(
         win,
         session,
         source,
+        document,
         Some(UpdateInjection {
             config,
             installed,
@@ -119,6 +171,7 @@ fn bind_editor_inner(
     win: &Window,
     session: EditSession,
     source: Option<PathBuf>,
+    document: crate::store::Document,
     injected: Option<UpdateInjection>,
     clipboard: Arc<dyn ClipboardProvider>,
 ) -> Result<Option<Rc<UpdateHandle>>> {
@@ -159,8 +212,13 @@ fn bind_editor_inner(
         }
         None => crate::update::attach_editor(win),
     };
+    let recovered = document.take_recovery(win.get_ui_rtl());
     let mut state = Editor {
+        recovered,
         layout: GridLayout::for_editor(sheet),
+        document,
+        accepted: AcceptedLosses::default(),
+        accepted_stale: false,
         session,
         source,
         protected_install_dirs,
@@ -186,6 +244,14 @@ fn bind_editor_inner(
     ))));
     win.set_workbook_title(state.session.workbook().title.as_str().into());
     win.set_on_disk(state.source.is_some());
+    let opened = state
+        .source
+        .as_deref()
+        .filter(|_| state.document.imported());
+    let other = opened.is_some_and(|path| state.other_format(path).is_some());
+    let excel = opened.and_then(ExcelKind::of).is_some();
+    win.set_other_format(other);
+    win.set_can_replace(excel && !other);
     win.set_workbook_path(
         state
             .source
@@ -208,9 +274,34 @@ fn bind_editor_inner(
             .into(),
         );
     }
+    let offer = (state.recovered.as_ref()).map(|found| found.message(win.get_ui_rtl()));
     let editor = Rc::new(RefCell::new(state));
     editor.borrow_mut().this = Rc::downgrade(&editor);
 
+    let weak = win.as_weak();
+    let model = editor.clone();
+    win.on_save_current(move |confirmed| {
+        let Some(w) = weak.upgrade() else { return };
+        let mut e = model.borrow_mut();
+        let result = e.commit(&w).and_then(|_| e.overwrite(&w, confirmed));
+        e.finish(&w, result);
+    });
+    let weak = win.as_weak();
+    let model = editor.clone();
+    win.on_answer_recovered(move |open| {
+        let Some(w) = weak.upgrade() else { return };
+        let Some(found) = model.borrow_mut().recovered.take() else {
+            return;
+        };
+        let done = if open {
+            open_beside(&w, found.path())
+        } else {
+            found.discard()
+        };
+        if !done {
+            w.set_message(crate::save_text::recovered_failed(open, w.get_ui_rtl()).into());
+        }
+    });
     let weak = win.as_weak();
     let model = editor.clone();
     win.on_jump(move |kind, extend| {
@@ -396,6 +487,7 @@ fn bind_editor_inner(
                 return CloseRequestResponse::KeepWindowShown;
             }
             if w.get_dirty() || w.get_draft() != w.get_original() {
+                w.set_save_warning(SharedString::new());
                 w.invoke_open_dialog("discard".into(), "".into());
                 return CloseRequestResponse::KeepWindowShown;
             }
@@ -419,6 +511,9 @@ fn bind_editor_inner(
             let _ = w.hide();
         }
     });
+    if let Some(message) = offer {
+        win.invoke_offer_recovered(message.into());
+    }
     Ok(updater)
 }
 
@@ -516,6 +611,8 @@ fn invalid(message: &str) -> JadawelError {
     JadawelError::MalformedContent(message.into())
 }
 
+const EXCEL_ONLY: &str = "Save requires .xlsx, .xlsm, .xltx or .xltm";
+
 /// When formulas could not stay formulas, in English and Arabic.
 const FORMULAS_AS_RESULTS: (&str, &str) = (
     "Some formulas became their results, because they cannot work in their new place.",
@@ -569,7 +666,8 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
     match err {
         MalformedContent(reason) => match reason.as_str() {
             "Expected .xlsx, .csv or .tsv" => "اختر امتداد ‎.xlsx أو ‎.csv أو ‎.tsv للتصدير.",
-            "Save requires .xlsx, .xlsm, .xltx or .xltm" => {
+            r if r == crate::store::failure(true) => crate::store::failure(true),
+            EXCEL_ONLY => {
                 "يتطلب الحفظ امتداد ‎.xlsx أو ‎.xlsm أو ‎.xltx أو ‎.xltm."
             }
             "Confirm use of potentially stale formula results" => {
@@ -716,6 +814,11 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
     .into()
 }
 
+/// Open a file in a window of its own, the way the desktop does.
+fn open_beside(w: &Window, path: &Path) -> bool {
+    w.invoke_open_file(path.to_string_lossy().as_ref().into())
+}
+
 /// A copied formula would refer to other cells than it did when it was copied.
 const STALE_COPY_MESSAGE: &str = "The sheet changed after these cells were copied, so their formulas no longer fit. Copy them again, or paste only their values.";
 const UNREADABLE_COPY_MESSAGE: &str =
@@ -759,6 +862,12 @@ enum Cut {
 }
 
 struct Editor {
+    /// Offered once, until it is answered.
+    recovered: Option<crate::store::Recovered>,
+    document: crate::store::Document,
+    /// What the file on disk has lost already, and the user knows about.
+    accepted: AcceptedLosses,
+    accepted_stale: bool,
     session: EditSession,
     source: Option<PathBuf>,
     protected_install_dirs: Vec<PathBuf>,
@@ -813,6 +922,79 @@ impl Editor {
             .into_owned()
     }
 
+    /// The extension of an opened workbook that must never become an Excel file inside.
+    fn other_format(&self, path: &Path) -> Option<String> {
+        let ods = self.session.workbook().source_format == jadawel_core::SourceFormat::Ods;
+        let format = path.extension()?.to_str()?.to_ascii_lowercase();
+        (format == "ods" || ods && self.document.imported()).then(|| "ods".into())
+    }
+
+    /// The file is saved, so what it lost is no news to the user any more.
+    fn accept_losses(&mut self) {
+        let kind = self.source.as_deref().and_then(ExcelKind::of);
+        self.accepted = AcceptedLosses::of(self.session.workbook(), kind.unwrap_or_default());
+        self.accepted_stale = self.session.recalc_report().incomplete();
+    }
+
+    fn overwrite(&mut self, w: &Window, confirmed: bool) -> Result<()> {
+        self.session.ensure_editable()?;
+        let format = self
+            .source
+            .as_deref()
+            .and_then(|path| self.other_format(path));
+        if let Some(format) = format {
+            w.set_copy_only(true);
+            w.set_save_warning(crate::save_text::other_format(&format, w.get_ui_rtl()).into());
+            return Ok(());
+        }
+        let path = self
+            .source
+            .as_deref()
+            .filter(|_| w.get_can_replace())
+            .ok_or_else(|| invalid(EXCEL_ONLY))?;
+        let kind = ExcelKind::of(path).ok_or_else(|| invalid(EXCEL_ONLY))?;
+        if crate::update::is_path_in_protected_install_dirs(path, &self.protected_install_dirs) {
+            return Err(JadawelError::SecurityLimit(
+                "refusing to save inside installation directory".into(),
+            ));
+        }
+        let rtl = w.get_ui_rtl();
+        let book = self.session.workbook();
+        let mut warning = String::new();
+        if !self.accepted.cover(book, kind) {
+            warning = crate::loss_text::for_replacing(book, kind, rtl);
+        }
+        let stale = self.session.recalc_report().incomplete();
+        if stale && !self.accepted_stale {
+            if !warning.is_empty() {
+                warning.push('\n');
+            }
+            warning.push_str(crate::save_text::stale(rtl));
+        }
+        let bytes = write_excel(book, kind)?;
+        let sheets = book.sheets.len();
+        let reads_back = |data: &[u8]| {
+            EditSession::open(data, Some("book.xlsx"), &Default::default())
+                .is_ok_and(|saved| saved.workbook().sheets.len() == sheets)
+        };
+        match self
+            .document
+            .save(path, bytes, &warning, rtl, confirmed, reads_back)
+        {
+            Ok(()) => {
+                self.accept_losses();
+                self.session.mark_saved();
+            }
+            Err(crate::store::Stop::Copy(message)) => {
+                w.set_copy_only(true);
+                w.set_save_warning(message.into());
+            }
+            Err(crate::store::Stop::Ask(message)) => w.set_save_warning(message.into()),
+            Err(crate::store::Stop::Failed) => return Err(invalid(crate::store::failure(rtl))),
+        }
+        Ok(())
+    }
+
     fn save(&mut self, w: &Window, export: bool) -> Result<()> {
         self.session.ensure_editable()?;
         let name = w.get_parameter();
@@ -842,8 +1024,20 @@ impl Editor {
         }
         let source = self.source.as_deref();
         let book = self.session.workbook();
+        let kind = ExcelKind::of(path);
         match ext.as_str() {
-            _ if ExcelKind::of(path).is_some() => save_xlsx_atomic(book, path, source, false)?,
+            _ if kind.is_some() && !export => {
+                let bytes = write_excel(book, kind.unwrap_or_default())?;
+                EditSession::open(&bytes, Some("book.xlsx"), &Default::default())?;
+                write_bytes_atomic(&bytes, path, source, false)?;
+                self.document.saved(path.to_owned(), bytes);
+                self.source = Some(path.to_owned());
+                // The dialog has named them.
+                self.accept_losses();
+                w.set_can_replace(true);
+                w.set_other_format(false);
+            }
+            _ if kind.is_some() => save_xlsx_atomic(book, path, source, false)?,
             "csv" | "tsv" if export => {
                 let bytes = write_delimited(
                     book,
@@ -860,7 +1054,7 @@ impl Editor {
                 return Err(invalid(if export {
                     "Expected .xlsx, .csv or .tsv"
                 } else {
-                    "Save requires .xlsx, .xlsm, .xltx or .xltm"
+                    EXCEL_ONLY
                 }))
             }
         }
@@ -884,7 +1078,7 @@ impl Editor {
                     .as_ref()
                     .into(),
             );
-            // The writer never overwrites. Suggest a fresh revision for the next save.
+            // Suggest a fresh revision for Save as.
             let stem = path.file_stem().unwrap_or_default().to_string_lossy();
             w.set_save_path(
                 path.with_file_name(format!("{stem}-{}.{ext}", self.session.revision()))
