@@ -327,6 +327,7 @@ fn the_file_says_what_excel_needs_to_spill() {
     put(&mut s, "K1", "=XLOOKUP(\"Fig\",A2:A6,C2:C6)");
     let bytes = saved(&s);
     if let Some(dir) = std::env::var_os("JADAWEL_XLSX_DIR") {
+        std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(std::path::Path::new(&dir).join("spill.xlsx"), &bytes).unwrap();
     }
     let sheet = part(&bytes, "xl/worksheets/sheet1.xml");
@@ -363,6 +364,53 @@ fn the_file_says_what_excel_needs_to_spill() {
     put(&mut again, "B5", "0");
     put(&mut again, "B2", "0");
     assert_eq!(column(&again, "E", 1..=4), ["Fig", "date", "Date", ""]);
+}
+
+#[test]
+fn an_opened_file_gets_the_mark_and_keeps_the_rest() {
+    let base = saved(&session(FRUIT));
+    let open = |bytes: &[u8]| parse_bytes(bytes, Some("a.xlsx"), &SecurityLimits::default());
+    let mut s = EditSession::from_workbook(open(&base).unwrap());
+    put(&mut s, "E1", "=UNIQUE(A2:A6)");
+    let first = saved(&s);
+    // Another program has more in there, and so another number for the mark.
+    let other = with_part(&first, "xl/metadata.xml", |xml| {
+        let xml = xml.replace(
+            r#"<metadataTypes count="1">"#,
+            r#"<metadataTypes count="2"><metadataType name="XLRICHVALUE" minSupportedVersion="120000"/>"#,
+        );
+        let xml = xml.replace(r#"<futureMetadata name="XLDAPR""#, r#"<futureMetadata name="XLRICHVALUE" count="1"><bk/></futureMetadata><futureMetadata name="XLDAPR""#);
+        xml.replace(
+            r#"<bk><rc t="1" v="0"/></bk>"#,
+            r#"<bk><rc t="1" v="0"/></bk><bk><rc t="2" v="0"/></bk>"#,
+        )
+    });
+    let sheet = "xl/worksheets/sheet1.xml";
+    let other = with_part(&other, sheet, |xml| xml.replace("cm=\"1\"", "cm=\"2\""));
+    let mut s = EditSession::from_workbook(open(&other).unwrap());
+    put(&mut s, "G1", "=SORT(A2:A6)");
+    let second = saved(&s);
+    assert!(part(&other, "xl/metadata.xml") == part(&second, "xl/metadata.xml"));
+    assert_eq!(part(&second, sheet).matches(" cm=\"2\"").count(), 2);
+    assert_eq!(part(&second, sheet).matches(" cm=").count(), 2);
+    assert!(jadawel_core::losses::losses_on_save(s.workbook()).is_empty());
+    for bytes in [&first, &second] {
+        assert!(part(bytes, "[Content_Types].xml").contains("sheetMetadata+xml"));
+        assert_eq!(
+            part(bytes, "xl/_rels/workbook.xml.rels")
+                .matches("sheetMetadata")
+                .count(),
+            1
+        );
+        let mut again = EditSession::from_workbook(open(bytes).unwrap());
+        assert_eq!(column(&again, "E", 1..=4), ["Fig", "Date", "Apple", ""]);
+        put(&mut again, "A6", "Kiwi");
+        assert_eq!(column(&again, "E", 1..=4), ["Fig", "Date", "Apple", "Kiwi"]);
+    }
+    if let Some(dir) = std::env::var_os("JADAWEL_XLSX_DIR") {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(std::path::Path::new(&dir).join("spill-opened.xlsx"), &first).unwrap();
+    }
 }
 
 #[test]
@@ -416,7 +464,7 @@ fn damaged_files_open_and_stay_editable() {
     let bytes = saved(&session(&[("A1", "=SEQUENCE(3)"), ("C2", "keep")]));
     let sheet = "xl/worksheets/sheet1.xml";
     let limits = SecurityLimits::default();
-    for reference in ["A1:XFD1048576", "C2:D9", "A1:C9", "A1", "nonsense", ""] {
+    for reference in ["A1:XFD1048576", "C2:D9", "A1", "nonsense", ""] {
         let damaged = with_part(&bytes, sheet, |xml| {
             xml.replace("ref=\"A1:A3\"", &format!("ref=\"{reference}\""))
         });

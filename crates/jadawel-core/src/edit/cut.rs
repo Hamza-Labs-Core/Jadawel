@@ -377,6 +377,7 @@ impl EditSession {
                 .extend(landing.iter().map(|&m| mv.shifted(m)));
             for idx in [from, to] {
                 recompute_sheet_extents(&mut wb.sheets[idx]);
+                wb.sheets[idx].moved = true;
             }
         })?;
         Ok(target)

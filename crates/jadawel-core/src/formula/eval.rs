@@ -19,7 +19,7 @@ use crate::numfmt;
 
 mod arrays;
 pub(crate) mod spill;
-pub(crate) use arrays::gives_block;
+pub(crate) use arrays::{gives_block, is_newer};
 use arrays::{has_blocks, literal};
 use spill::Spills;
 

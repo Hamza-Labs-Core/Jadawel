@@ -45,6 +45,36 @@ const SPILLING: &[&str] = &[
     "WRAPROWS",
 ];
 
+/// Those that older versions of Excel have, for formulas with a fixed block of cells.
+const OLDER: &[&str] = &[
+    "FREQUENCY",
+    "LINEST",
+    "LOGEST",
+    "MINVERSE",
+    "MMULT",
+    "MODE.MULT",
+    "MUNIT",
+    "TRANSPOSE",
+    "TREND",
+];
+
+/// Whether a formula has something that only came with formulas that fill the cells they
+/// need.
+pub(crate) fn is_newer(formula: &str) -> bool {
+    fn newer(expr: &Expr) -> bool {
+        match expr {
+            Expr::Spilled(_) => true,
+            Expr::Unary { expr, .. } => newer(expr),
+            Expr::Binary { left, right, .. } => newer(left) || newer(right),
+            Expr::Call { name, args } => {
+                (SPILLING.contains(&&**name) && !OLDER.contains(&&**name)) || args.iter().any(newer)
+            }
+            _ => false,
+        }
+    }
+    parse_formula(formula, EvalLimits::default().max_depth).is_ok_and(|expr| newer(&expr))
+}
+
 /// Whether a function takes this argument as a whole, not one cell of it at a time.
 fn takes_whole(name: &str, index: usize) -> bool {
     match name {

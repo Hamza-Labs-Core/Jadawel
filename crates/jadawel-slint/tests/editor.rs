@@ -630,8 +630,8 @@ fn save_does_not_warn_about_pictures_that_are_kept() {
     let w = editor(session);
     w.set_ui_rtl(false);
     ctrl(&w, "s");
-    // The file has a theme and margins, which are not written yet.
-    assert!(!w.get_omissions().is_empty() && !w.get_omissions().contains("Pictures"));
+    // The theme and margins stay too, although the model does not have them.
+    assert_eq!(w.get_omissions(), "");
 }
 
 #[test]
@@ -664,7 +664,11 @@ fn losing_book() -> EditSession {
     for path in ["xl/vbaProject.bin", "xl/theme/theme1.xml", "xl/new.xml"] {
         book = book.part(path, "application/octet-stream", "<x/>");
     }
-    EditSession::open(&book.bytes(), Some("losses.xlsx"), &Default::default()).unwrap()
+    let name = Some("losses.xlsx");
+    let mut wb = jadawel_core::parse_bytes(&book.bytes(), name, &Default::default()).unwrap();
+    // A save that starts from the file keeps most of this.
+    wb.forget_source();
+    EditSession::from_workbook(wb)
 }
 
 #[test]
@@ -1035,7 +1039,7 @@ fn unparseable_array_with_empty_anchor_marks_recalc_incomplete() {
         1,
         Cell {
             value: CellValue::Empty,
-            formula: Some("A1*{1;2}".into()),
+            formula: Some("A1*{1;2".into()),
             array_range: Some(MergedRange::clamped(0, 1, 1, 1)),
             ..Default::default()
         },

@@ -392,6 +392,42 @@ fn sheets_that_hide_missing_rows_open_the_same() {
 }
 
 #[test]
+fn sizes_are_changed_in_the_opened_file() {
+    let base = save(session().workbook());
+    let xml = r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetFormatPr defaultRowHeight="15" thickBottom="1" zeroHeight="1"/><cols><col min="1" max="16384" width="20" customWidth="1" bestFit="1"/></cols><sheetData><row r="1"/><row r="3"><c r="A3"><v>1</v></c></row></sheetData></worksheet>"#;
+    let file = with_sheet(&base, xml);
+    let shape = |book: &Workbook| {
+        let first = &book.sheets[0];
+        let rows: Vec<bool> = (0..6).map(|row| first.is_row_hidden(row)).collect();
+        (rows, first.row_height_px(0), first.col_width_px(LAST_COL))
+    };
+
+    // Typing changes neither.
+    let mut s = EditSession::from_workbook(open(&file));
+    let before = shape(s.workbook());
+    s.set_cell_input(0, 0, 0, "x").unwrap();
+    assert_eq!(shape(&open(&save(s.workbook()))), before);
+
+    // Rows that were hidden by default are shown, and one column gets another width.
+    s.show_rows(0, 0..=LAST_ROW).unwrap();
+    s.set_col_widths(0, 3..=3, 200.0).unwrap();
+    let now = open(&save(s.workbook()));
+    assert_eq!(shape(&now), shape(s.workbook()));
+    assert!((0..6).all(|row| !now.sheets[0].is_row_hidden(row)));
+    let width = |col| now.sheets[0].col_width_px(col);
+    assert_eq!((width(2), width(LAST_COL)), (before.2, before.2));
+    assert!((width(3) - 200.0).abs() < 1.0);
+
+    // All rows but the first ones are hidden, and the others get one height.
+    let mut s = EditSession::from_workbook(open(&base));
+    s.hide_rows(0, 5..=LAST_ROW).unwrap();
+    s.set_row_heights(0, 0..=LAST_ROW, 40.0).unwrap();
+    let now = open(&save(s.workbook()));
+    assert_eq!(shape(&now), shape(s.workbook()));
+    assert!((now.sheets[0].row_height_px(2) - 40.0).abs() < 1.0);
+}
+
+#[test]
 fn the_headers_are_found_from_both_sides() {
     for rtl in [false, true] {
         let mut s = EditSession::new_blank(rtl);

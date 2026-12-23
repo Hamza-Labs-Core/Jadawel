@@ -180,6 +180,7 @@ pub fn build_arabic_rtl_workbook() -> Workbook {
             width_px: Some(150.0),
             hidden: false,
             default_style_id: None,
+            ..Default::default()
         },
     );
     sheet.columns.insert(
@@ -188,6 +189,7 @@ pub fn build_arabic_rtl_workbook() -> Workbook {
             width_px: Some(135.0),
             hidden: false,
             default_style_id: None,
+            ..Default::default()
         },
     );
     sheet.columns.insert(
@@ -196,6 +198,7 @@ pub fn build_arabic_rtl_workbook() -> Workbook {
             width_px: Some(135.0),
             hidden: false,
             default_style_id: None,
+            ..Default::default()
         },
     );
     sheet.columns.insert(
@@ -204,6 +207,7 @@ pub fn build_arabic_rtl_workbook() -> Workbook {
             width_px: Some(140.0),
             hidden: false,
             default_style_id: None,
+            ..Default::default()
         },
     );
     sheet.columns.insert(
@@ -212,6 +216,7 @@ pub fn build_arabic_rtl_workbook() -> Workbook {
             width_px: Some(105.0),
             hidden: false,
             default_style_id: None,
+            ..Default::default()
         },
     );
 
@@ -221,7 +226,7 @@ pub fn build_arabic_rtl_workbook() -> Workbook {
             height_px: Some(36.0),
             hidden: false,
             default_style_id: None,
-            fitted: false,
+            ..Default::default()
         },
     );
     sheet.rows.insert(
@@ -230,7 +235,7 @@ pub fn build_arabic_rtl_workbook() -> Workbook {
             height_px: Some(28.0),
             hidden: false,
             default_style_id: None,
-            fitted: false,
+            ..Default::default()
         },
     );
     for r in 2..=7 {
@@ -240,7 +245,7 @@ pub fn build_arabic_rtl_workbook() -> Workbook {
                 height_px: Some(26.0),
                 hidden: false,
                 default_style_id: None,
-                fitted: false,
+                ..Default::default()
             },
         );
     }
@@ -579,6 +584,7 @@ pub fn build_english_ltr_workbook() -> Workbook {
             width_px: Some(150.0),
             hidden: false,
             default_style_id: None,
+            ..Default::default()
         },
     );
     sheet.columns.insert(
@@ -587,6 +593,7 @@ pub fn build_english_ltr_workbook() -> Workbook {
             width_px: Some(110.0),
             hidden: false,
             default_style_id: None,
+            ..Default::default()
         },
     );
     sheet.columns.insert(
@@ -595,6 +602,7 @@ pub fn build_english_ltr_workbook() -> Workbook {
             width_px: Some(125.0),
             hidden: false,
             default_style_id: None,
+            ..Default::default()
         },
     );
     sheet.columns.insert(
@@ -603,6 +611,7 @@ pub fn build_english_ltr_workbook() -> Workbook {
             width_px: Some(125.0),
             hidden: false,
             default_style_id: None,
+            ..Default::default()
         },
     );
     sheet.columns.insert(
@@ -611,6 +620,7 @@ pub fn build_english_ltr_workbook() -> Workbook {
             width_px: Some(125.0),
             hidden: false,
             default_style_id: None,
+            ..Default::default()
         },
     );
     sheet.columns.insert(
@@ -619,6 +629,7 @@ pub fn build_english_ltr_workbook() -> Workbook {
             width_px: Some(95.0),
             hidden: false,
             default_style_id: None,
+            ..Default::default()
         },
     );
 
@@ -628,7 +639,7 @@ pub fn build_english_ltr_workbook() -> Workbook {
             height_px: Some(36.0),
             hidden: false,
             default_style_id: None,
-            fitted: false,
+            ..Default::default()
         },
     );
     sheet.rows.insert(
@@ -637,7 +648,7 @@ pub fn build_english_ltr_workbook() -> Workbook {
             height_px: Some(28.0),
             hidden: false,
             default_style_id: None,
-            fitted: false,
+            ..Default::default()
         },
     );
     for r in 2..=6 {
@@ -647,7 +658,7 @@ pub fn build_english_ltr_workbook() -> Workbook {
                 height_px: Some(26.0),
                 hidden: false,
                 default_style_id: None,
-                fitted: false,
+                ..Default::default()
             },
         );
     }

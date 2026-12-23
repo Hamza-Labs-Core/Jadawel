@@ -3,7 +3,7 @@ use super::*;
 use crate::clipboard::{
     shown_value, Clip, ClipCell, ClipContent, ClipFormula, Lost, StyleIndex, DAYS_1904, NO_DAY,
 };
-use crate::formula::{parse_formula, Expr};
+use crate::formula::{is_newer, parse_formula, Expr};
 use crate::model::Hyperlink;
 use crate::numfmt::format_value;
 use std::collections::BTreeSet;
@@ -266,6 +266,11 @@ impl EditSession {
                             cell.spill = match known {
                                 Some(spills) => {
                                     (spills && cell.formula.is_some()).then(Arc::default)
+                                }
+                                // Excel does not say which kind of block it is.
+                                None if copied.array.is_some() => {
+                                    let formula = cell.formula.as_deref();
+                                    formula.is_some_and(is_newer).then(Arc::default)
                                 }
                                 None => {
                                     self.spill_of((sheet_idx, row, col), cell.formula.as_deref())

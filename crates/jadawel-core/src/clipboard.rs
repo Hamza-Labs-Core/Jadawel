@@ -776,7 +776,8 @@ impl StyleIndex {
     /// The position of `style` in `styles`, at the end if it is new.
     pub fn intern(&mut self, styles: &mut Vec<CellStyle>, style: CellStyle) -> usize {
         let known = self.0.entry(Self::key(&style)).or_default();
-        if let Some(&i) = known.iter().find(|&&i| styles.get(i) == Some(&style)) {
+        let same = |s: &CellStyle| s == &style && s.origin.is(style.origin);
+        if let Some(&i) = known.iter().find(|&&i| styles.get(i).is_some_and(same)) {
             return i;
         }
         known.push(styles.len());

@@ -246,7 +246,7 @@ fn repro_arabic_currency_mixed_id_diacritics_and_wrap() {
             height_px: Some(54.0),
             hidden: false,
             default_style_id: None,
-            fitted: false,
+            ..Default::default()
         },
     );
     sh.set_cell(
