@@ -105,10 +105,16 @@ fn remove_header() {
     assert!(!s.workbook().sheets[0].is_row_hidden(1));
 }
 #[test]
-fn legacy_clear() {
+fn empty_legacy_filter_has_no_criteria_to_clear() {
     let mut s = open(include_bytes!("filters/op-deletecol.xlsx"));
+    assert!(s.workbook().sheets[0]
+        .auto_filter
+        .as_ref()
+        .unwrap()
+        .columns
+        .is_empty());
     s.clear_filter(0).unwrap();
-    assert!(!s.workbook().sheets[0].is_row_hidden(2));
+    assert!(s.workbook().sheets[0].is_row_hidden(2));
 }
 #[test]
 fn uncached_sort() {
@@ -426,5 +432,37 @@ fn mixed_filter_edits_match_fresh_evaluation() {
                     .is_some_and(|f| sh.formatted_cell_text(r, f.range.start_col, b) == "drop");
             assert_eq!(sh.is_row_hidden(r), excluded, "step {step}, row {r}");
         }
+    }
+}
+
+#[test]
+fn arrows_without_criteria_preserve_manual_hiding() {
+    let mut s = open(include_bytes!("fixtures/arrows.xlsx"));
+    assert!(s.workbook().sheets[0].is_row_hidden(2));
+    s.clear_filter(0).unwrap();
+    assert!(s.workbook().sheets[0].is_row_hidden(2));
+    assert!(s.undo() && s.redo());
+    let reopened = open(&write_xlsx(s.workbook()).unwrap());
+    assert!(reopened.workbook().sheets[0].is_row_hidden(2));
+}
+
+#[test]
+fn formula_filter_keys_use_recalculated_values_before_save() {
+    for dependent in [false, true] {
+        let mut s = open(include_bytes!("fixtures/sheet.xlsx"));
+        assert!(s.workbook().sheets[0].is_row_hidden(2));
+        if dependent {
+            s.set_cell_input(0, 0, 9, "drop").unwrap();
+            s.set_cell_input(0, 2, 4, "=J1").unwrap();
+            assert!(s.workbook().sheets[0].is_row_hidden(2));
+            s.set_cell_input(0, 0, 9, "keep").unwrap();
+        } else {
+            s.set_cell_input(0, 2, 4, "=\"keep\"").unwrap();
+        }
+        assert!(!s.workbook().sheets[0].is_row_hidden(2));
+        assert_eq!(number(&s, 0, 5), Some(660.));
+        let mut reopened = open(&write_xlsx(s.workbook()).unwrap());
+        reopened.clear_filter(0).unwrap();
+        assert!(!reopened.workbook().sheets[0].is_row_hidden(2));
     }
 }
