@@ -243,6 +243,8 @@ const BLOCKS: &[(&str, &str, &str)] = &[
     ("AVERAGE(1,,2)", KEPT, ARRAYS),
     ("SUM((A:A=\"\")*1)", KEPT, ARRAYS),
     ("SUM(ROW(A:A))", KEPT, ROW),
+    ("MIN(IF(A:A=\"\",ROW(A:A)))", KEPT, ARRAYS),
+    ("ROUND(INDEX(ROW(A:A),5000),0)", KEPT, ARRAYS),
     ("SUM(ROW(D1:D4))", "10", ROW),
     ("COUNTA(IF(D1:D5>0,D1:D5,E1:E5))", "5", COUNTA),
     ("ROWS(IF(A:A=\"\",1))", "1048576", ROWS),
