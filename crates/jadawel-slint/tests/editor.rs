@@ -522,7 +522,8 @@ fn selection_avoids_hidden_axes_on_open_switch_and_structural_edits() {
     assert_eq!(w.get_display_value(), "visible");
     act(&w, A::Undo, 0);
     act(&w, A::Undo, 0);
-    assert_eq!(w.get_address(), "D3");
+    // The column was deleted from there.
+    assert_eq!(w.get_address(), "B3");
 }
 
 #[test]

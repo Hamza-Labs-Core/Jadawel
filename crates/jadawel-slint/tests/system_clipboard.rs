@@ -243,7 +243,10 @@ fn excel_for_windows() {
     let start = header(0, 0).len();
     let html = format!("{}{HTML}\0", header(start, start + HTML.len()));
     let xml = format!("{XML}\0");
-    for with_xml in [true, false] {
+    // Larger than what is read of one form.
+    let large = " ".repeat(33 * 1024 * 1024);
+    for (with_xml, xml) in [(true, xml.as_str()), (false, ""), (true, large.as_str())] {
+        let read = with_xml && xml.len() < large.len();
         {
             let _open = Clipboard::new_attempts(10).unwrap();
             raw::empty().unwrap();
@@ -262,7 +265,11 @@ fn excel_for_windows() {
         let w = window(session(&[]));
         select(&w, (0, 0), (0, 0));
         assert!(w.invoke_action(A::Paste, 0), "{}", w.get_message());
-        let total = if with_xml { "=C4*D4+$G$1" } else { "4018" };
+        let unread = w
+            .get_message()
+            .starts_with("The full copy could not be read");
+        assert_eq!(unread, with_xml && !read, "{}", w.get_message());
+        let total = if read { "=C4*D4+$G$1" } else { "4018" };
         assert_eq!(cell(&w, 3, 4), total);
         assert_eq!(cell(&w, 2, 1), "فرع <A> & \"B\"");
         assert!(w.get_bold());

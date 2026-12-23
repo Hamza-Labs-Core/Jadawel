@@ -70,6 +70,8 @@ pub struct ClipboardContent {
     pub html: Option<String>,
     /// `XML Spreadsheet`, which Excel for Windows offers.
     pub spreadsheet: Option<String>,
+    /// There was an `XML Spreadsheet`, but it could not be read.
+    pub spreadsheet_unread: bool,
 }
 
 /// The most of one form that is read. A larger one is passed over.
@@ -149,8 +151,9 @@ const CLIPBOARD_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 fn read_clipboard() -> std::result::Result<ClipboardContent, String> {
     use clipboard_win::{formats::CF_UNICODETEXT, raw, register_format, Clipboard};
     let _open = Clipboard::new_attempts(10).map_err(|e| format!("clipboard open: {e}"))?;
+    let format = |name: &str| register_format(name).map(|format| format.get());
     let bytes = |name: &str| {
-        let format = register_format(name)?.get();
+        let format = format(name)?;
         raw::size(format).filter(|size| size.get() <= MAX_CLIPBOARD_BYTES)?;
         let mut bytes = Vec::new();
         raw::get_vec(format, &mut bytes).ok()?;
@@ -164,10 +167,13 @@ fn read_clipboard() -> std::result::Result<ClipboardContent, String> {
             raw::get_string(&mut text).ok()?;
             String::from_utf8(text).ok()
         });
+    const XML: &str = "XML Spreadsheet";
+    let spreadsheet = bytes(XML);
     Ok(ClipboardContent {
         text,
         html: bytes("HTML Format").map(|raw| html_page(&raw).to_owned()),
-        spreadsheet: bytes("XML Spreadsheet"),
+        spreadsheet_unread: spreadsheet.is_none() && format(XML).is_some_and(raw::is_format_avail),
+        spreadsheet,
     })
 }
 
@@ -182,7 +188,7 @@ fn read_clipboard() -> std::result::Result<ClipboardContent, String> {
     Ok(ClipboardContent {
         html: some(clipboard.get().html()).unwrap_or_default(),
         text: some(clipboard.get_text())?,
-        spreadsheet: None,
+        ..Default::default()
     })
 }
 
@@ -241,7 +247,7 @@ impl ClipboardProvider for MemoryClipboard {
         self.put(ClipboardContent {
             text: Some(text.to_owned()),
             html: Some(html.to_owned()),
-            spreadsheet: None,
+            ..Default::default()
         });
         Ok(())
     }

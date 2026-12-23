@@ -20,9 +20,9 @@ use crate::formula::{
     RecalcReport,
 };
 use crate::model::{
-    Cell, CellError, CellStyle, CellValue, Color, DrawingChange, FreezePanes, HorizontalAlign,
-    MergedRange, Sheet, SourceFormat, VerticalAlign, Workbook, MAX_CELL_TEXT_CHARS, MAX_EXCEL_COLS,
-    MAX_EXCEL_ROWS, MIN_CELL_SIZE_PX,
+    new_reference_state, Cell, CellError, CellStyle, CellValue, Color, DrawingChange, FreezePanes,
+    HorizontalAlign, MergedRange, Sheet, SourceFormat, VerticalAlign, Workbook,
+    MAX_CELL_TEXT_CHARS, MAX_EXCEL_COLS, MAX_EXCEL_ROWS, MIN_CELL_SIZE_PX,
 };
 use crate::parser::parse_bytes;
 use crate::security::SecurityLimits;
@@ -402,6 +402,13 @@ impl EditSession {
     /// Style and view edits inherit it. Opening a workbook is cache-first.
     pub fn recalc_report(&self) -> &RecalcReport {
         &self.recalc
+    }
+
+    /// Changes when cells or sheets that formulas refer to move, are renamed or go away
+    /// (first), or tables and their columns do (second). A formula that was copied
+    /// before that no longer fits.
+    pub fn reference_state(&self) -> (u64, u64) {
+        self.wb.references
     }
 
     pub fn revision(&self) -> u64 {
@@ -3361,6 +3368,7 @@ fn rewrite_workbook_structured_refs(
     owning_table: Option<(usize, MergedRange)>,
     action: &StructuredRefRewrite<'_>,
 ) {
+    wb.references.1 = new_reference_state();
     let qualified_only = match action {
         StructuredRefRewrite::RenameColumn {
             table_name,
@@ -4269,6 +4277,7 @@ fn rewrite_all_sheet_formulas(
 /// Rewrite the formulas of all cells, names and charts. `rewrite` gets each formula and
 /// the sheet that its references without a sheet name are on.
 fn rewrite_every_formula(wb: &mut Workbook, rewrite: impl Fn(&str, &str) -> String) {
+    wb.references.0 = new_reference_state();
     let mut drawings = crate::chart_parts::Rewriter::default();
     for sheet in wb.sheets.iter_mut() {
         let current_name = sheet.name.clone();
@@ -4313,6 +4322,7 @@ fn format_sheet_qualifier(name: &str) -> String {
 }
 
 fn rewrite_sheet_name_in_formulas(wb: &mut Workbook, old_name: &str, new_name: Option<&str>) {
+    wb.references.0 = new_reference_state();
     let mut drawings = crate::chart_parts::Rewriter::default();
     for sheet in wb.sheets.iter_mut() {
         drawings.sheet(sheet, |f| {

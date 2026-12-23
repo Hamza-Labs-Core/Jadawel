@@ -172,6 +172,7 @@ fn copies_of_other_apps_replace_the_own_one() {
         text: text("3\t6"),
         html: text("<table><tr><td>3</td><td>6</td></tr></table>"),
         spreadsheet: text(xml),
+        ..Default::default()
     });
     select(&w, (2, 0), (2, 0));
     ctrl(&w, "v");
@@ -180,7 +181,7 @@ fn copies_of_other_apps_replace_the_own_one() {
     clipboard.put(ClipboardContent {
         text: text("1,240\t"),
         html: text("<table><tr><td>1,240</td><td></td></tr></table>"),
-        spreadsheet: None,
+        ..Default::default()
     });
     select(&w, (3, 0), (3, 0));
     ctrl(&w, "v");
@@ -415,6 +416,190 @@ fn a_screen_reader_is_told_each_result() {
     said("قُصّت \u{2066}A1\u{2069}. الصقها لنقلها، أو اضغط Esc للإلغاء.");
     assert!(!w.invoke_action(A::Paste, 1));
     said("تنتقل الخلايا المقصوصة بكل ما فيها. انسخها إن أردت لصق قيمها فقط.");
+}
+
+const STALE: &str = "The sheet changed after these cells were copied, so their formulas no longer fit. Copy them again, or paste only their values.";
+
+#[test]
+fn copied_formulas_are_not_pasted_after_their_cells_have_moved() {
+    let session = || session(&[(4, 0, "2"), (0, 5, "10"), (4, 1, "=A5*$F$1"), (6, 0, "k")]);
+    let stale = |w: &JadawelEditor| {
+        select(w, (7, 1), (7, 1));
+        ctrl(w, "v");
+        assert_eq!(w.get_message(), STALE);
+        assert_eq!(cell(w, 7, 1), "");
+    };
+    let fits = |w: &JadawelEditor| {
+        select(w, (7, 1), (7, 1));
+        ctrl(w, "v");
+        assert_eq!(
+            (w.get_message(), cell(w, 7, 1)),
+            ("".into(), "=A8*$F$1".into())
+        );
+        ctrl(w, "z");
+    };
+    let (w, _) = editor(session());
+    let copy = || {
+        select(&w, (4, 1), (4, 1));
+        ctrl(&w, "c");
+    };
+    copy();
+    // An edit of values moves nothing.
+    select(&w, (8, 8), (8, 8));
+    assert!(w.invoke_action(A::Bold, 0));
+    fits(&w);
+    for action in [A::InsertRow, A::DeleteCol] {
+        copy();
+        select(&w, (0, 2), (0, 2));
+        assert!(w.invoke_action(action, 0));
+        stale(&w);
+        // Undo puts the cells back where the formula has them.
+        ctrl(&w, "z");
+        fits(&w);
+        // Undone and moved again.
+        ctrl(&w, "y");
+        ctrl(&w, "z");
+    }
+    // A copy that was made after the insertion does not outlive its undo.
+    select(&w, (0, 2), (0, 2));
+    assert!(w.invoke_action(A::InsertRow, 0));
+    select(&w, (5, 1), (5, 1));
+    ctrl(&w, "c");
+    ctrl(&w, "z");
+    stale(&w);
+    // Another name for a sheet.
+    copy();
+    w.set_parameter("Prices".into());
+    assert!(w.invoke_action(A::Rename, 0));
+    stale(&w);
+    w.set_ui_rtl(true);
+    assert!(!w.invoke_action(A::Paste, 0));
+    assert!(w.get_message().starts_with("تغيّرت الورقة"));
+    w.set_ui_rtl(false);
+    // The values are as good as before, and so are cells without formulas.
+    assert!(w.invoke_action(A::Paste, 1));
+    assert_eq!(cell(&w, 7, 1), "20");
+    select(&w, (6, 0), (6, 0));
+    ctrl(&w, "c");
+    select(&w, (0, 2), (0, 2));
+    assert!(w.invoke_action(A::InsertRow, 0));
+    select(&w, (2, 2), (2, 2));
+    ctrl(&w, "v");
+    assert_eq!(cell(&w, 2, 2), "k");
+}
+
+#[test]
+fn a_formula_of_a_deleted_sheet_is_not_pasted() {
+    let (w, _) = editor(session(&[(0, 0, "4")]));
+    assert!(w.invoke_action(A::AddSheet, 0));
+    select(&w, (0, 0), (0, 0));
+    w.set_draft("=Sheet1!A1".into());
+    ctrl(&w, "c");
+    assert!(w.invoke_action(A::SelectSheet, 0));
+    assert!(w.invoke_action(A::DeleteSheet, 0));
+    select(&w, (1, 0), (1, 0));
+    ctrl(&w, "v");
+    assert_eq!((w.get_message(), cell(&w, 1, 0)), (STALE.into(), "".into()));
+}
+
+#[test]
+fn a_paste_says_when_the_formulas_could_not_be_read() {
+    let (w, clipboard) = editor(session(&[]));
+    let unread = "The full copy could not be read, so only what the cells show was pasted, without any formulas.";
+    let content = |xml: Option<&str>, too_large: bool| ClipboardContent {
+        text: Some("6".into()),
+        html: Some("<table><tr><td>6</td></tr></table>".into()),
+        spreadsheet: xml.map(Into::into),
+        spreadsheet_unread: too_large,
+    };
+    for (xml, too_large, message) in [
+        (None, false, ""),
+        (None, true, unread),
+        (Some("<Workbook"), false, unread),
+    ] {
+        clipboard.put(content(xml, too_large));
+        ctrl(&w, "v");
+        assert_eq!(w.get_message(), message);
+        assert_eq!(cell(&w, 0, 0), "6");
+    }
+    clipboard.put(ClipboardContent {
+        spreadsheet_unread: true,
+        ..Default::default()
+    });
+    ctrl(&w, "v");
+    assert!(w
+        .get_message()
+        .starts_with("The copied cells could not be read."));
+    // Part of an array formula.
+    let xml = r#"<Workbook><Worksheet><Table><Row><Cell ArrayRange="RC:R[1]C" Formula="=R1C5:R2C5*2"><Data Type="Number">2</Data></Cell></Row></Table></Worksheet></Workbook>"#;
+    clipboard.put(content(Some(xml), false));
+    ctrl(&w, "v");
+    assert!(w
+        .get_message()
+        .starts_with("Only part of an array formula was copied"));
+    assert_eq!(cell(&w, 0, 0), "2");
+}
+
+#[test]
+fn a_whole_column_clears_the_one_it_is_pasted_on() {
+    // The other sheet has more rows than the one it is copied from.
+    let mut s = session(&[(0, 0, "1"), (1, 0, "2")]);
+    let other = s.add_sheet("Other", false).unwrap();
+    for (c, text) in [(3, "old"), (4, "x")] {
+        s.set_cell_input(other, 8, c, text).unwrap();
+    }
+    let (w, clipboard) = editor(s);
+    select(&w, (0, 0), (0, 0));
+    assert!(w.invoke_navigate(1_048_575, 0, true));
+    ctrl(&w, "c");
+    assert_eq!(clipboard.last().unwrap().lines().count(), 2);
+    assert!(w.invoke_action(A::SelectSheet, 1));
+    select(&w, (0, 3), (0, 3));
+    ctrl(&w, "v");
+    assert_eq!(w.get_message(), "");
+    assert_eq!((cell(&w, 1, 3), cell(&w, 8, 3)), ("2".into(), "".into()));
+    assert_eq!(cell(&w, 8, 4), "x");
+    ctrl(&w, "z");
+    assert_eq!(cell(&w, 8, 3), "old");
+}
+
+#[test]
+fn undo_and_redo_go_back_to_what_was_selected() {
+    let (w, _) = editor(session(&[(0, 0, "1"), (1, 0, "2")]));
+    select(&w, (0, 0), (1, 0));
+    ctrl(&w, "c");
+    select(&w, (4, 4), (4, 4));
+    ctrl(&w, "v");
+    select(&w, (2, 2), (3, 3));
+    press(&w, Key::Delete);
+    assert!(w.invoke_action(A::Bold, 0));
+    select(&w, (9, 0), (9, 0));
+    ctrl(&w, "z");
+    assert_eq!(w.get_address(), "D4", "the cells that were made bold");
+    ctrl(&w, "z");
+    ctrl(&w, "z");
+    assert_eq!(w.get_address(), "E5");
+    select(&w, (9, 0), (9, 0));
+    ctrl(&w, "y");
+    assert_eq!(w.get_address(), "E5");
+    // What was pasted is selected again, all of it.
+    press(&w, Key::Delete);
+    assert_eq!((cell(&w, 4, 4), cell(&w, 5, 4)), Default::default());
+    // On another sheet.
+    ctrl(&w, "z");
+    assert!(w.invoke_action(A::AddSheet, 0));
+    select(&w, (3, 0), (3, 0));
+    w.set_draft("7".into());
+    press(&w, Key::Return);
+    assert!(w.invoke_action(A::SelectSheet, 0));
+    ctrl(&w, "z");
+    assert_eq!((w.get_active_sheet(), w.get_address()), (1, "A4".into()));
+}
+
+#[test]
+fn the_formula_bar_shows_newer_functions_without_their_prefix() {
+    let (w, _) = editor(session(&[(0, 0, "=_xlfn.XLOOKUP(1,B1:B2,B1:B2)")]));
+    assert_eq!(cell(&w, 0, 0), "=XLOOKUP(1,B1:B2,B1:B2)");
 }
 
 fn buttons(w: &JadawelEditor, label: &str) -> Vec<ElementHandle> {
