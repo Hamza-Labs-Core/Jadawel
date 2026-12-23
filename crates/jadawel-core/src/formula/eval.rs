@@ -1368,6 +1368,69 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         }
     }
 
+    fn subtotal_table_bounds(
+        wb: &Workbook,
+        index: usize,
+        row: u32,
+        col: u32,
+        raw: &str,
+    ) -> Option<(usize, u32, u32, u32, u32)> {
+        use crate::table_xml::{parse_sref_items, SrefItem};
+        let (name, spec) = raw.split_at(raw.find('[')?);
+        let items = parse_sref_items(spec)?;
+        let (si, table) = wb.sheets.iter().enumerate().find_map(|(si, sh)| {
+            sh.tables
+                .iter()
+                .find(|t| {
+                    if name.is_empty() {
+                        si == index && t.range.contains(row, col)
+                    } else {
+                        t.name.eq_ignore_ascii_case(name)
+                    }
+                })
+                .map(|t| (si, t))
+        })?;
+        let mut bounds = table.data_row_bounds();
+        let mut columns = Vec::new();
+        for item in items {
+            match item {
+                SrefItem::Column(name) => columns.push(
+                    table.range.start_col
+                        + table
+                            .columns
+                            .iter()
+                            .position(|c| c.name.eq_ignore_ascii_case(&name))?
+                            as u32,
+                ),
+                SrefItem::Special(s) => {
+                    bounds = match s.to_ascii_lowercase().as_str() {
+                        "#data" => table.data_row_bounds(),
+                        "#all" => Some((table.range.start_row, table.range.end_row)),
+                        "#headers" if table.header_row => {
+                            Some((table.range.start_row, table.range.start_row))
+                        }
+                        "#totals" if table.total_row => {
+                            Some((table.range.end_row, table.range.end_row))
+                        }
+                        "#this row" if table.is_data_row(row) => Some((row, row)),
+                        _ => return None,
+                    }
+                }
+            }
+        }
+        if spec.starts_with("[@") {
+            bounds = table.is_data_row(row).then_some((row, row))
+        }
+        let (first, last) = bounds?;
+        let (left, right) = match columns.as_slice() {
+            [] => (table.range.start_col, table.range.end_col),
+            [c] => (*c, *c),
+            [a, b] => (*a, *b),
+            _ => return None,
+        };
+        Some((si, first, left, last, right))
+    }
+
     fn subtotal(
         &mut self,
         wb: &Workbook,
@@ -1394,26 +1457,22 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         let (mut sum, mut mean, mut m2, mut product) = (0., 0., 0., 1.);
         let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
         for arg in refs {
-            let (name, r1, c1, r2, c2) = match arg {
-                Expr::RangeRef {
-                    sheet,
-                    start_row,
-                    start_col,
-                    end_row,
-                    end_col,
-                } => (sheet, *start_row, *start_col, *end_row, *end_col),
-                Expr::CellRef { sheet, row, col } => (sheet, *row, *col, *row, *col),
+            let bounds = match arg {
+                Expr::StructuredRef(raw) => Self::subtotal_table_bounds(wb, index, row, col, raw),
+                Expr::CellRef { .. } | Expr::RangeRef { .. } => {
+                    self.resolve_range_bounds(wb, index, arg)
+                }
                 _ => {
                     self.unsupported = true;
                     return CellValue::Error(CellError::Value);
                 }
             };
-            let si = match name {
-                None => index,
-                Some(name) => match wb.sheet_index_by_name(name) {
-                    Some(i) => i,
-                    None => return CellValue::Error(CellError::Ref),
-                },
+            let Some((si, r1, c1, r2, c2)) = bounds else {
+                // Keep Excel's cached value for an unresolved structured source.
+                if matches!(arg, Expr::StructuredRef(_)) {
+                    self.unsupported = true;
+                }
+                return CellValue::Error(CellError::Ref);
             };
             let sh = &wb.sheets[si];
             for (&(r, c), cell) in sh.cells.range((r1.min(r2), 0)..=(r1.max(r2), u32::MAX)) {
@@ -1421,8 +1480,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                     return CellValue::Error(e);
                 }
                 if !(c1.min(c2)..=c1.max(c2)).contains(&c)
-                    || sh.filter_hidden_rows.contains(&r)
-                    || (code > 100. && sh.is_row_hidden(r))
+                    || sh.skip_row(r, code > 100.)
                     || cell.formula.as_ref().is_some_and(|f| {
                         f.trim_start()
                             .get(..9)
