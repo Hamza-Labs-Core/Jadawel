@@ -92,14 +92,14 @@ export component FindCard inherits Rectangle {
     }
     Label { x: root.start-edge(188px,66px); y: 0px; width: 66px; height: 40px; horizontal-alignment: center; color: Tokens.ink-body; text: root.status; accessible-live-region: polite; }
     previous := IconButton { x: root.start-edge(256px,28px); y: 6px; icon: EditIcons.move-up; enabled: root.open;
-        text: Tokens.rtl ? "النتيجة السابقة" : "Previous match"; shortcut: "Shift+F3"; clicked => { root.step(false); } }
+        text: Tokens.rtl ? "النتيجة السابقة" : "Previous match"; clicked => { root.step(false); } }
     next := IconButton { x: root.start-edge(284px,28px); y: 6px; icon: EditIcons.move-down; enabled: root.open;
-        text: Tokens.rtl ? "النتيجة التالية" : "Next match"; shortcut: "F3"; clicked => { root.step(true); } }
+        text: Tokens.rtl ? "النتيجة التالية" : "Next match"; clicked => { root.step(true); } }
     more := IconButton { x: root.start-edge(312px,28px); y: 6px; icon: JadawelIcons.replace; enabled: root.ready && !root.read-only; directional: true;
         checked: root.can-replace; text: Tokens.rtl ? "استبدال" : "Replace";
         clicked => { root.replacing = !root.replacing; if (root.replacing) { with-field.focus(); } else { query-field.focus(); } } }
     closing := IconButton { x: root.start-edge(340px,28px); y: 6px; icon: AppIcons.close; enabled: root.open;
-        text: Tokens.rtl ? "إغلاق البحث" : "Close find"; shortcut: "Esc"; clicked => { root.close(); } }
+        text: Tokens.rtl ? "إغلاق البحث" : "Close find"; clicked => { root.close(); } }
 
     Rectangle {
         visible: root.can-replace; x: root.start-edge(26px,152px); y: 41px; width: 152px; height: 30px; clip: true;

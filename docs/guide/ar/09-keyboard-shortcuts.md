@@ -7,6 +7,7 @@
 | المفاتيح | ما تفعله |
 | --- | --- |
 | <kbd>Ctrl+K</kbd> | فتح حقل الأوامر |
+| <kbd>Ctrl+N</kbd> | مصنف جديد |
 | <kbd>Ctrl+S</kbd> | حفظ |
 | <kbd>Ctrl+Shift+S</kbd>، <kbd>F12</kbd> | حفظ باسم |
 | <kbd>Ctrl+F</kbd> | بحث في الورقة |
@@ -23,6 +24,7 @@
 | <kbd>Ctrl+Shift+-</kbd> | بلا حدود |
 | <kbd>Ctrl+Z</kbd> | تراجع |
 | <kbd>Ctrl+Y</kbd> أو <kbd>Ctrl+Shift+Z</kbd> | إعادة |
+| <kbd>Ctrl+Shift+9</kbd> | صفحة بيضاء أو داكنة في المظهر الداكن |
 | <kbd>F6</kbd> | نقل تركيز لوحة المفاتيح إلى شريط العنوان |
 | <kbd>Shift+F6</kbd> أو <kbd>Ctrl+Shift+U</kbd> | نقل التركيز إلى شريط التحديث، عندما يكون ظاهرًا |
 
