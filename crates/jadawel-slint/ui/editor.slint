@@ -158,6 +158,37 @@ component Swatches inherits Rectangle {
     }
 }
 
+/// A slim scrollbar over the edge of the grid.
+component ScrollThumb inherits Rectangle {
+    in property <bool> vertical;
+    /// The ratio grows from right to left (a right-to-left sheet).
+    in property <bool> mirrored;
+    in property <float> thumb;
+    in property <float> ratio;
+    callback moved-to(float);
+    private property <length> track: root.vertical ? root.height : root.width;
+    private property <length> size: max(28px,root.track * root.thumb);
+    private property <length> at: (root.track - root.size) * (root.mirrored ? 1 - root.ratio : root.ratio);
+    function go(position: length) {
+        if (root.track > root.size) {
+            root.moved-to(clamp((position - root.size / 2) / (root.track - root.size),0,1));
+        }
+    }
+    Rectangle {
+        x: root.vertical ? 3px : root.at; y: root.vertical ? root.at : 3px;
+        width: root.vertical ? 6px : root.size; height: root.vertical ? root.size : 6px;
+        border-radius: 3px;
+        background: area.pressed ? Tokens.accent : area.has-hover ? Tokens.ink-muted : Tokens.border-control;
+    }
+    area := TouchArea {
+        property <length> position: root.vertical ? self.mouse-y : root.mirrored ? root.width - self.mouse-x : self.mouse-x;
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) { root.go(self.position); }
+        }
+        moved => { if (self.pressed) { root.go(self.position); } }
+    }
+}
+
 component Field inherits TextInput {
     font-size: 12.5px;
     color: Tokens.ink;
@@ -251,6 +282,25 @@ export component JadawelEditor inherits Window {
     in property <bool> no-visible-cells;
     in-out property <bool> confirming-stale;
     out property <string> omissions;
+    /// Every sheet of the opened workbook is hidden: a blank page stands in, read only.
+    in property <bool> all-sheets-hidden;
+    in property <string> app-version;
+    /// Find (Ctrl+F): the host scans the active sheet and reports "current / total".
+    out property <bool> find-open;
+    in-out property <string> find-query;
+    in property <string> find-status;
+    callback find-changed(string);
+    callback find-step(bool);
+    callback copy-selection();
+    /// Longer steps than `navigate`: "home", "end", "page-up", "page-down",
+    /// and "up", "down", "left", "right", "first", "last" for the Ctrl keys.
+    callback jump(string, bool) -> bool;
+    /// Scrollbars over the used part of the sheet. A thumb of 1 is not shown.
+    in property <float> thumb-x: 1;
+    in property <float> thumb-y: 1;
+    in property <float> scroll-x-ratio;
+    in property <float> scroll-y-ratio;
+    callback scroll-to(bool, float);
     private property <bool> file-dialog: root.dialog == "save" || root.dialog == "export";
     private property <bool> buttons-only: root.dialog == "discard" || root.dialog == "delete" || root.confirming-stale;
     out property <string> recalc-warning: !root.recalc-incomplete ? ""
@@ -317,7 +367,9 @@ export component JadawelEditor inherits Window {
         : ["General", "Number", "Currency · SAR", "Currency · USD", "Percent", "Hijri date", "Gregorian date", "Custom"];
     private property <string> warning: root.message != "" ? root.message
         : root.no-visible-cells ? (root.ui-rtl ? "لا توجد خلايا ظاهرة في هذه الورقة." : "No visible cells on this sheet")
-        : root.read-only ? (root.ui-rtl ? "للقراءة فقط · تجاوز المصنف حدود التحميل" : "Read only · workbook truncated or over budget")
+        : root.read-only ? (root.all-sheets-hidden
+            ? (root.ui-rtl ? "للقراءة فقط: جميع أوراق هذا المصنف مخفية." : "Read only: every sheet in this workbook is hidden.")
+            : (root.ui-rtl ? "للقراءة فقط: هذا المصنف أكبر من أن يُحرَّر في جداول." : "Read only: this workbook is too large to edit in Jadawel."))
         : root.recalc-incomplete ? root.recalc-warning
         : root.history-limited ? (root.ui-rtl ? "التراجع غير متاح · حدّ السجل 128 خطوة أو 16 MiB، أيهما أسبق" : "Undo unavailable · History is limited to 128 steps or 16 MiB, whichever comes first.")
         : root.frame-truncated ? (root.ui-rtl ? "عرض جزئي · كبّر الورقة" : "Incomplete grid · zoom in") : "";
@@ -348,6 +400,32 @@ export component JadawelEditor inherits Window {
             entry.select-all();
             entry.clear-selection();
         }
+    }
+    public function open-find() {
+        if (root.update-installing || root.dialog != "" || !root.action(EditAction.commit,0)) { return; }
+        root.find-open = true;
+        find-field.focus();
+        find-field.select-all();
+        root.find-changed(root.find-query);
+    }
+    public function close-find() {
+        root.find-open = false;
+        root.find-changed("");
+        root.focus-grid();
+    }
+    function cycle-find(backwards: bool) {
+        if (find-field.has-focus) { if (backwards) { find-close.focus-button(); } else { find-previous.focus-button(); } }
+        else if (find-previous.has-focus) { if (backwards) { find-field.focus(); } else { find-next.focus-button(); } }
+        else if (find-next.has-focus) { if (backwards) { find-previous.focus-button(); } else { find-close.focus-button(); } }
+        else { if (backwards) { find-next.focus-button(); } else { find-field.focus(); } }
+    }
+    public function open-about() {
+        if (root.update-installing || !root.action(EditAction.commit,0)) { return; }
+        root.dialog = "about";
+        about-close.focus();
+    }
+    function jump-cell(kind: string, extend: bool) {
+        if (!root.update-installing && root.jump(kind,extend)) { root.focus-grid(); }
     }
     public function open-dialog(kind: string, value: string) {
         if (root.update-installing) { return; }
@@ -452,6 +530,9 @@ export component JadawelEditor inherits Window {
         { id: 31, ar: "التبديل إلى الإنجليزية · English", en: "Switch to Arabic · العربية", keys: "" },
         { id: 32, ar: "الانتقال إلى شريط العنوان", en: "Move to the title bar", keys: "F6" },
         { id: 33, ar: Tokens.rtl ? KitText.check-for-updates : "التحقق من وجود تحديثات", en: Tokens.rtl ? "Check for updates" : KitText.check-for-updates, keys: "" },
+        { id: 40, ar: "بحث في الورقة", en: "Find in sheet", keys: "Ctrl+F" },
+        { id: 41, ar: "نسخ الخلايا المحددة", en: "Copy selected cells", keys: "Ctrl+C" },
+        { id: 42, ar: "حول جداول", en: "About Jadawel", keys: "" },
     ];
     function run-command(id: int) {
         if (id == 33) {
@@ -460,6 +541,9 @@ export component JadawelEditor inherits Window {
             return;
         }
         if (root.update-installing) { return; }
+        if (id == 40) { root.open-find(); return; }
+        if (id == 41) { root.copy-selection(); root.focus-grid(); return; }
+        if (id == 42) { root.open-about(); return; }
         if (id == 0) { root.open-dialog("save",root.save-path); }
         else if (id == 1) { root.open-dialog("export",root.export-path); }
         else if (id == 2) { root.run-action(EditAction.undo,0); }
@@ -622,6 +706,14 @@ export component JadawelEditor inherits Window {
             if (root.update-installing) {
                 return accept;
             }
+            if (root.dialog == "about") {
+                if (ev.text == Key.Escape) { root.dismiss(); return accept; }
+                if (ev.text == Key.Tab || ev.text == Key.Backtab) {
+                    if (about-close.has-focus) { about-update.focus(); } else { about-close.focus(); }
+                    return accept;
+                }
+                return reject;
+            }
             if (root.dialog != "") {
                 if (ev.text == Key.Escape) { root.dismiss(); return accept; }
                 if (ev.text == Key.Return && parameter-field.has-focus && !root.buttons-only) { root.confirm(); return accept; }
@@ -630,6 +722,20 @@ export component JadawelEditor inherits Window {
                     return accept;
                 }
                 return reject;
+            }
+            if ((ev.modifiers.control || ev.modifiers.meta) && (ev.text == "f" || ev.text == "F")) { root.open-find(); return accept; }
+            if (root.find-open && ev.text == Key.F3) { root.find-step(!ev.modifiers.shift); return accept; }
+            // The find field keeps its own editing keys, such as Ctrl+Z.
+            if (find-field.has-focus || find-previous.has-focus || find-next.has-focus || find-close.has-focus) {
+                if (ev.text == Key.Escape) { root.close-find(); return accept; }
+                if (ev.text == Key.Return && find-field.has-focus) { root.find-step(!ev.modifiers.shift); return accept; }
+                if (ev.text == Key.Tab || ev.text == Key.Backtab) {
+                    root.cycle-find(ev.modifiers.shift || ev.text == Key.Backtab);
+                    return accept;
+                }
+                // Save, bold, italic and the command search work from here too.
+                if (ev.text != Key.F6 && !((ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.alt
+                    && (ev.text == "s" || ev.text == "S" || ev.text == "b" || ev.text == "B" || ev.text == "i" || ev.text == "I" || ev.text == "k" || ev.text == "K"))) { return reject; }
             }
             if (ev.modifiers.control || ev.modifiers.meta) {
                 if (ev.modifiers.shift && (ev.text == "u" || ev.text == "U")) {
@@ -954,7 +1060,29 @@ export component JadawelEditor inherits Window {
                     width: 100%; height: 100%;
                     key-pressed(ev) => {
                         if (root.update-installing) { return accept; }
-                        if (root.dialog != "" || ev.modifiers.control || ev.modifiers.meta || ev.modifiers.alt) { return reject; }
+                        if (root.dialog != "" || ev.modifiers.alt) { return reject; }
+                        if (ev.modifiers.control || ev.modifiers.meta) {
+                            if (ev.text == "c" || ev.text == "C") { root.copy-selection(); return accept; }
+                            if (ev.text == Key.Home) { root.jump-cell("first",ev.modifiers.shift); return accept; }
+                            if (ev.text == Key.End) { root.jump-cell("last",ev.modifiers.shift); return accept; }
+                            if (ev.text == Key.UpArrow) { root.jump-cell("up",ev.modifiers.shift); return accept; }
+                            if (ev.text == Key.DownArrow) { root.jump-cell("down",ev.modifiers.shift); return accept; }
+                            if (ev.text == Key.LeftArrow) { root.jump-cell("left",ev.modifiers.shift); return accept; }
+                            if (ev.text == Key.RightArrow) { root.jump-cell("right",ev.modifiers.shift); return accept; }
+                            if (ev.text == Key.PageUp) {
+                                if (root.active-sheet > 0) { root.run-action(EditAction.select-sheet,root.active-sheet - 1); }
+                                return accept;
+                            }
+                            if (ev.text == Key.PageDown) {
+                                if (root.active-sheet < root.sheets.length - 1) { root.run-action(EditAction.select-sheet,root.active-sheet + 1); }
+                                return accept;
+                            }
+                            return reject;
+                        }
+                        if (ev.text == Key.Home) { root.jump-cell("home",ev.modifiers.shift); return accept; }
+                        if (ev.text == Key.End) { root.jump-cell("end",ev.modifiers.shift); return accept; }
+                        if (ev.text == Key.PageUp) { root.jump-cell("page-up",ev.modifiers.shift); return accept; }
+                        if (ev.text == Key.PageDown) { root.jump-cell("page-down",ev.modifiers.shift); return accept; }
                         if (ev.text == Key.LeftArrow || ev.text == Key.RightArrow) {
                             root.move-cell(0, (ev.text == Key.LeftArrow) == root.sheet-rtl ? 1 : -1,ev.modifiers.shift);
                             return accept;
@@ -1006,6 +1134,42 @@ export component JadawelEditor inherits Window {
                         enabled: !root.update-installing;
                     }
                 }
+                if root.thumb-y < 1: ScrollThumb {
+                    x: root.sheet-rtl ? 0px : parent.width - self.width; y: 0px; width: 12px; height: parent.height - 12px;
+                    vertical: true; thumb: root.thumb-y; ratio: root.scroll-y-ratio;
+                    moved-to(ratio) => { root.scroll-to(true,ratio); }
+                }
+                if root.thumb-x < 1: ScrollThumb {
+                    x: root.sheet-rtl ? 12px : 0px; y: parent.height - self.height; width: parent.width - 12px; height: 12px;
+                    thumb: root.thumb-x; ratio: root.scroll-x-ratio; mirrored: root.sheet-rtl;
+                    moved-to(ratio) => { root.scroll-to(false,ratio); }
+                }
+                find-card := Rectangle {
+                    visible: root.find-open;
+                    width: 360px; height: 40px; y: 12px; x: root.ui-rtl ? 16px : parent.width - self.width - 16px;
+                    background: Tokens.popover; border-width: 1px; border-color: Tokens.border-control; border-radius: 8px;
+                    drop-shadow-blur: 16px; drop-shadow-offset-y: 4px; drop-shadow-color: Tokens.dark ? #00000073 : #1118271f;
+                    pure function start(offset: length, size: length) -> length { return root.ui-rtl ? self.width - offset - size : offset; }
+                    TouchArea { scroll-event(ev) => { accept } }
+                    Icon { x: find-card.start(10px,16px); y: 12px; width: 16px; height: 16px; icon: JadawelIcons.find; color: Tokens.ink-body; }
+                    Rectangle {
+                        x: find-card.start(34px,152px); y: 4px; width: 152px; height: 32px; clip: true;
+                        if root.find-query == "": Label { width: 100%; height: 100%; text: root.ui-rtl ? "بحث في الورقة" : "Find in sheet"; color: Tokens.ink-muted; accessible-role: none; }
+                        find-field := Field {
+                            width: 100%; height: 100%; horizontal-alignment: root.ui-rtl ? right : left;
+                            text <=> root.find-query; enabled: root.find-open && !root.update-installing;
+                            accessible-label: root.ui-rtl ? "بحث في الورقة" : "Find in sheet";
+                            edited => { root.find-changed(self.text); }
+                        }
+                    }
+                    Label { x: find-card.start(190px,70px); width: 70px; height: 100%; horizontal-alignment: center; color: Tokens.ink-body; text: root.find-status; }
+                    find-previous := IconButton { x: find-card.start(264px,28px); y: 6px; icon: EditIcons.move-up; enabled: root.find-open;
+                        text: root.ui-rtl ? "النتيجة السابقة" : "Previous match"; shortcut: "Shift+F3"; clicked => { root.find-step(false); } }
+                    find-next := IconButton { x: find-card.start(294px,28px); y: 6px; icon: EditIcons.move-down; enabled: root.find-open;
+                        text: root.ui-rtl ? "النتيجة التالية" : "Next match"; shortcut: "F3"; clicked => { root.find-step(true); } }
+                    find-close := IconButton { x: find-card.start(326px,28px); y: 6px; icon: AppIcons.close; enabled: root.find-open;
+                        text: root.ui-rtl ? "إغلاق البحث" : "Close find"; shortcut: "Esc"; clicked => { root.close-find(); } }
+                }
                 if root.warning != "" && root.dialog == "": Rectangle {
                     x: 12px; y: parent.height - 46px; width: parent.width - 24px; height: 36px;
                     background: Tokens.warn-bg; border-radius: 6px;
@@ -1052,7 +1216,33 @@ export component JadawelEditor inherits Window {
         }
 
         Rectangle {
-            visible: root.dialog != ""; width: 100%; height: 100%; background: Tokens.scrim;
+            visible: root.dialog == "about"; width: 100%; height: 100%; background: Tokens.scrim;
+            TouchArea { clicked => { root.dismiss(); } scroll-event(ev) => { accept } }
+            Rectangle {
+                width: 400px; height: 268px; x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
+                background: Tokens.popover; border-width: 1px; border-color: Tokens.border-control; border-radius: 10px;
+                drop-shadow-blur: 32px; drop-shadow-offset-y: 12px; drop-shadow-color: Tokens.dark ? #00000073 : #1118271f;
+                accessible-role: groupbox; accessible-label: root.ui-rtl ? "حول جداول" : "About Jadawel";
+                TouchArea { }
+                Image { x: (parent.width - self.width)/2; y: 20px; width: 48px; height: 48px; source: @image-url("../../../assets/logo.png"); }
+                Label { x: 20px; y: 76px; width: 360px; height: 24px; horizontal-alignment: center; font-size: 16px; font-weight: 600;
+                    text: (root.ui-rtl ? "جداول" : "Jadawel") + " " + root.app-version; }
+                Label { x: 20px; y: 104px; width: 360px; height: 20px; horizontal-alignment: center; color: Tokens.ink-body;
+                    text: root.ui-rtl ? "جداول حسابية بالعربية والإنجليزية" : "Spreadsheets in Arabic and English"; }
+                Label { x: 20px; y: 128px; width: 360px; height: 20px; horizontal-alignment: center; color: Tokens.ink-body;
+                    text: root.ui-rtl ? "مفتوح المصدر برخصة MPL-2.0" : "Open source under the MPL-2.0 licence"; }
+                // Plain text on purpose: nothing in the app opens a browser.
+                Label { x: 20px; y: 156px; width: 360px; height: 20px; horizontal-alignment: center;
+                    text: (root.ui-rtl ? "صُنع باستخدام Slint" : "Made with Slint") + " · slint.dev"; }
+                about-update := DialogButton { x: root.ui-rtl ? 116px : 20px; y: parent.height - 50px; width: 264px; ghost: true;
+                    label: KitText.check-for-updates;
+                    clicked => { root.dismiss(); root.check-updates(); } }
+                about-close := DialogButton { x: root.ui-rtl ? 20px : 292px; y: parent.height - 50px; width: 88px; primary: true;
+                    label: root.ui-rtl ? "إغلاق" : "Close"; clicked => { root.dismiss(); } }
+            }
+        }
+        Rectangle {
+            visible: root.dialog != "" && root.dialog != "about"; width: 100%; height: 100%; background: Tokens.scrim;
             TouchArea { scroll-event(ev) => { accept } }
             Rectangle {
                 property <length> loss-height: root.omissions != "" ? 46px : 0px;

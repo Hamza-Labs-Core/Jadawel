@@ -11,7 +11,7 @@ fn register_document_font() {
 pub mod chrome;
 mod editor;
 pub mod update;
-pub use editor::{bind_editor, bind_editor_with_update_backend};
+pub use editor::{bind_editor, bind_editor_with_clipboard, bind_editor_with_update_backend};
 
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

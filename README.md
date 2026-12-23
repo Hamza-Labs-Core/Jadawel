@@ -12,13 +12,14 @@ Jadawel is part of an Arabic-native office suite alongside **Nosos** (documents 
 
 ## Desktop editor
 
-Run `jadawel edit` for a blank Arabic workbook or `jadawel edit report.xlsx --ltr` for English controls. The equivalent `jadawel --edit` form accepts the same file and flags. Use `--dark` to start in dark mode. Opening a file without the edit command still launches the read-only viewer.
+Run `jadawel` for a blank Arabic workbook or `jadawel report.xlsx` to open a file; double-clicking a file does the same. There is one window, and it edits. The controls follow the direction of the file's first sheet; `--rtl` and `--ltr` choose the language yourself, `--sheet 2` starts on another sheet and `--dark` starts in dark mode. `jadawel edit` and `jadawel --edit` still work and do the same.
 
 - Click a cell and type, double-click, press F2, or use the formula bar. Enter moves down. Tab moves to the next column in sheet order. Escape cancels the draft.
 - Drag or use Shift with the arrow keys to select a range. Delete clears values and formulas while preserving formatting. Use Ctrl+B and Ctrl+I for bold and italic, Ctrl+Z to undo, and Ctrl+Y or Ctrl+Shift+Z to redo.
 - Use **Structure** for row, column and merge operations. **Freeze panes** pins the rows above and the columns before the active cell. At A1 it pins the first row and column. Changing the interface language in the status bar leaves sheet direction unchanged.
 - Ctrl+S opens **Save** with a suggested new XLSX path. Enter a new path for each save. The writer refuses to replace the source or an existing file. **Export** writes the workbook as XLSX or the active sheet’s formatted values as UTF-8 CSV or TSV. Export leaves the saved revision unchanged.
-- A workbook truncated by the loader stays read-only. Keep the original file for features outside the core writer’s model.
+- Ctrl+F finds text in the sheet; F3 and Shift+F3 step through the matches. Ctrl+C copies the selected cells as tab-separated text. **File > About** shows the version, the licence and the update check.
+- A workbook truncated by the loader, or one whose sheets are all hidden, opens read-only with a line that says why. Keep the original file for features outside the core writer’s model.
 
 ## Screenshots
 
@@ -58,7 +59,7 @@ Jadawel/
 │   ├── jadawel-slint/   # Embeddable Slint 1.19 `JadawelViewer` component & `JadawelWindow`
 │   │                    # matching Bareed's WCAG AA light/dark theme, RTL UI, coalescing
 │   │                    # background render worker, OS clipboard, and About dialog.
-│   └── jadawel/         # Desktop viewer, editor, and CLI exports.
+│   └── jadawel/         # Desktop editor and CLI exports.
 ├── fuzz/                # cargo-fuzz target for untrusted spreadsheet inputs (run in CI).
 ├── deny.toml            # cargo-deny license policy (MPL-2.0 + permissive only).
 └── docs/                # Rendered Arabic RTL and English LTR showcase screenshots.
@@ -137,7 +138,7 @@ those assertions are skipped with a message and everything else still runs; CI a
 builds (`cargo test`) have the debug info without the variable. A release build without the variable
 carries none, and neither does a release build of an application that depends on `jadawel-slint`.
 
-Run the standalone viewer with the built-in bilingual demo workbook or a file:
+Run the app on a blank workbook or a file, or draw a picture of one (without a file, `--render-png` draws the built-in bilingual demo workbook):
 
 ```bash
 cargo run --release -p jadawel
