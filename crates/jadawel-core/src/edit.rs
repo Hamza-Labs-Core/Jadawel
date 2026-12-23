@@ -2263,7 +2263,7 @@ impl EditSession {
                     if let Some(spec) = last_col {
                         // Columns that are alike to the end of the sheet stay so.
                         for c in MAX_EXCEL_COLS - count.min(MAX_EXCEL_COLS)..MAX_EXCEL_COLS {
-                            sheet.columns.insert(c, spec.clone());
+                            sheet.columns.insert(c, spec);
                         }
                     }
                     shrink_merges(&mut sheet.merged_cells, at_col, del_end, count, false);
