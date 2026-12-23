@@ -1,25 +1,48 @@
 // SPDX-License-Identifier: MPL-2.0
-// Checks the workbooks in a folder against the schema of Excel. For CI only.
+// Checks every `name.after.xlsx` in a folder with the Open XML SDK. A problem counts only
+// if `name.before.xlsx`, the file that was opened, does not have it already. Other files are
+// new ones, which must have no problems at all.
 using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
 using DocumentFormat.OpenXml.Validation;
 
-var files = Directory.GetFiles(args[0], "*.xlsx").Order().ToArray();
-if (files.Length == 0)
+var failures = 0;
+var files = Directory.GetFiles(args[0], "*.xlsx").Where(file => !file.EndsWith(".before.xlsx")).Order().ToList();
+foreach (var after in files)
 {
-    Console.Error.WriteLine("no workbooks to check");
-    return 1;
-}
-var failed = 0;
-foreach (var file in files)
-{
-    using var book = SpreadsheetDocument.Open(file, false);
-    var errors = new OpenXmlValidator(FileFormatVersions.Microsoft365).Validate(book).ToList();
-    Console.WriteLine($"{Path.GetFileName(file)}: {errors.Count} errors");
-    foreach (var error in errors.Take(20))
+    var before = after.Replace(".after.xlsx", ".before.xlsx");
+    var old = before == after ? [] : Problems(before);
+    if (old.Any(problem => problem.Where == "package"))
     {
-        Console.WriteLine($"  {error.Part?.Uri} {error.Path?.XPath}: {error.Description}");
+        // The SDK gives up on such files, so it says nothing about their other parts.
+        Console.WriteLine($"{Path.GetFileName(before)}: not checked in full: {old[0].Description}");
     }
-    failed += errors.Count;
+    var known = old.Select(problem => problem.Description).ToHashSet();
+    foreach (var (where, description) in Problems(after))
+    {
+        if (!known.Contains(description))
+        {
+            failures++;
+            Console.WriteLine($"{Path.GetFileName(after)}: {where}: {description}");
+        }
+    }
 }
-return failed == 0 ? 0 : 1;
+Console.WriteLine($"{files.Count} files, {failures} new problems");
+return failures == 0 && files.Count > 0 ? 0 : 1;
+
+static List<(string Where, string Description)> Problems(string path)
+{
+    try
+    {
+        using var document = SpreadsheetDocument.Open(path, false);
+        var validator = new OpenXmlValidator(FileFormatVersions.Microsoft365);
+        return validator
+            .Validate(document)
+            .Select(error => ($"{error.Part?.Uri} {error.Path?.XPath}", error.Description))
+            .ToList();
+    }
+    catch (Exception error) when (error is OpenXmlPackageException or InvalidDataException or InvalidOperationException or System.Xml.XmlException)
+    {
+        return [("package", error.Message)];
+    }
+}

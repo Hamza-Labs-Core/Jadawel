@@ -7,5 +7,5 @@
 .DS_Store
 Thumbs.db
 
-/tools/*/bin/
-/tools/*/obj/
+tools/validate-xlsx/bin/
+tools/validate-xlsx/obj/

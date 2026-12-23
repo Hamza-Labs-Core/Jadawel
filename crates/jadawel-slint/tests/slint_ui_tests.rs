@@ -94,6 +94,7 @@ fn slint_navigation_skips_hidden_supports_home_end_page_ctrl_arrow_and_increment
             height_px: None,
             hidden: true,
             default_style_id: None,
+            ..Default::default()
         },
     );
     sh.columns.insert(
@@ -102,6 +103,7 @@ fn slint_navigation_skips_hidden_supports_home_end_page_ctrl_arrow_and_increment
             width_px: None,
             hidden: true,
             default_style_id: None,
+            ..Default::default()
         },
     );
     for r in [0u32, 2, 3, 40] {

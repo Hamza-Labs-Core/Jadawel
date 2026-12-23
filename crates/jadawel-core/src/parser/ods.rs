@@ -181,6 +181,7 @@ pub fn parse_ods_from_zip(
                                         width_px,
                                         hidden,
                                         default_style_id,
+                                        ..Default::default()
                                     },
                                 );
                             }
@@ -604,6 +605,7 @@ fn parse_ods_row(
                             height_px,
                             hidden: false,
                             default_style_id: None,
+                            ..Default::default()
                         },
                     );
                 }
@@ -706,6 +708,7 @@ fn parse_ods_row(
                     height_px,
                     hidden,
                     default_style_id: None,
+                    ..Default::default()
                 },
             );
         }
@@ -1206,6 +1209,7 @@ fn collect_ods_styles(
                     num_fmt_id: 0,
                     num_fmt_code,
                     quote_prefix: false,
+                    origin: Default::default(),
                 });
                 style_map.insert(name.to_string(), id);
             }
