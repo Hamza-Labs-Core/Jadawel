@@ -4209,6 +4209,9 @@ fn rewrite_all_sheet_formulas(
     delta: i64,
     is_row: bool,
 ) {
+    for sheet in &mut wb.sheets {
+        sheet.moved |= sheet.name == target_sheet;
+    }
     rewrite_every_formula(wb, |f, home| {
         shift_formula_refs_scoped(f, home, target_sheet, at, delta, is_row)
     });
@@ -4220,7 +4223,6 @@ fn rewrite_every_formula(wb: &mut Workbook, rewrite: impl Fn(&str, &str) -> Stri
     wb.references.0 = new_reference_state();
     let mut drawings = crate::chart_parts::Rewriter::default();
     for sheet in wb.sheets.iter_mut() {
-        sheet.moved |= sheet.name == target_sheet;
         let current_name = sheet.name.clone();
         drawings.sheet(sheet, |f| rewrite(f, &current_name));
         for cell in sheet.cells.values_mut() {

@@ -6,7 +6,7 @@ mod package;
 use std::collections::{BTreeMap, BTreeSet};
 
 use jadawel_core::losses::{losses_on_save, LossKind as K};
-use jadawel_core::model::Color;
+use jadawel_core::model::{Color, MergedRange};
 use jadawel_core::{write_xlsx, EditSession, StylePatch, Workbook};
 use package::{Package, ARABIC, ARABIC_NAME, MAIN, REL, SALES};
 
@@ -415,7 +415,7 @@ fn what_points_to_cells_goes_when_they_move_and_comes_back() {
     let package = everything();
     let original = losses(&open(&package));
     type Edit = fn(&mut EditSession);
-    let edits: [(&str, Edit); 4] = [
+    let edits: [(&str, Edit); 5] = [
         ("row", |s| {
             s.insert_rows(1, 0, 1).unwrap();
         }),
@@ -427,6 +427,15 @@ fn what_points_to_cells_goes_when_they_move_and_comes_back() {
         }),
         ("sort", |s| {
             s.sort_rows(1, 0, 9, 0, true).unwrap();
+        }),
+        ("cut", |s| {
+            let first = MergedRange {
+                start_row: 0,
+                start_col: 0,
+                end_row: 0,
+                end_col: 0,
+            };
+            s.move_range(1, first, 1, (30, 6)).unwrap();
         }),
     ];
     for (name, edit) in edits {
