@@ -358,12 +358,17 @@ pub(crate) fn save(wb: &Workbook, kind: ExcelKind, rebuilt: Vec<u8>) -> Result<V
     };
     let saved = package::write(plan, &rebuilt);
     debug_assert!(saved.is_some(), "the opened file could not be used");
-    let saved = saved.unwrap_or(rebuilt);
+    // The rebuilt file has less, and nobody was told what is missing.
+    let Some(saved) = saved else {
+        return Err(JadawelError::MalformedContent(NOT_KEPT.into()));
+    };
     if *saved != *source.bytes && !opens_again(&saved, &SecurityLimits::default()) {
         return Err(JadawelError::SecurityLimit(TOO_LARGE.into()));
     }
     Ok(saved)
 }
+
+const NOT_KEPT: &str = "the opened workbook could not be kept whole";
 
 /// The new cells and what is kept may each be small enough, and too large together.
 const TOO_LARGE: &str = "the saved workbook would be too large to open again";

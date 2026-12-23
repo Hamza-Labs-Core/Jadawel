@@ -1293,7 +1293,10 @@ impl Workbook {
 
     pub(crate) fn record(&mut self, step: crate::keep::Step) {
         if self.source.is_some() {
-            self.steps.push(Arc::new(step));
+            match self.steps.last().and_then(|last| last.merged(&step)) {
+                Some(both) => *self.steps.last_mut().expect("there is one") = Arc::new(both),
+                None => self.steps.push(Arc::new(step)),
+            }
         }
     }
 

@@ -544,6 +544,14 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             .into();
         }
     }
+    if matches!(err, MalformedContent(reason) if reason.contains("could not be kept whole")) {
+        return if arabic {
+            "تعذّر حفظ كل ما في هذا المصنف، لذلك لم يُحفظ شيء، ولم يتغيّر أي ملف."
+        } else {
+            "Jadawel could not keep everything in this workbook, so nothing was saved and no file was changed."
+        }
+        .into();
+    }
     if matches!(err, SecurityLimit(reason) if reason.contains("too large to open again")) {
         return if arabic {
             "هذا المصنف كبير جدًا، ولن يستطيع جداول فتحه بعد حفظه. لذلك لم يُحفظ شيء، ولم يتغيّر أي ملف."

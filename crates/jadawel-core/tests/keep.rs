@@ -1259,3 +1259,63 @@ fn sample_files_keep_everything() {
     assert!(files > 10);
     assert!(problems.is_empty(), "{problems:#?}");
 }
+
+#[test]
+fn a_rule_goes_when_the_sheet_of_its_name_is_deleted() {
+    // `List` belongs to the sheet `Sales` only, so others write `Sales!List`.
+    let rule = r#"<dataValidations count="1"><dataValidation type="list" sqref="A1"><formula1>Sales!List</formula1></dataValidation></dataValidations>"#;
+    let package = Package::new()
+        .after(
+            BOOK,
+            "</sheets>",
+            r#"<definedNames><definedName name="List" localSheetId="0">Sales!$A$1:$A$3</definedName></definedNames>"#,
+        )
+        .after(ARABIC, "</sheetData>", rule);
+    let mut session = open(&package);
+    session.delete_sheet(0).unwrap();
+    assert_eq!(losses(&session), [(K::DataValidation, vec![0])]);
+    let saved = save("deleted-name", &package, &session);
+    assert!(!saved.text(ARABIC).contains("Sales!"));
+}
+
+#[test]
+fn a_new_sheet_name_that_looks_like_a_cell_is_quoted() {
+    let rule = r#"<dataValidations count="1"><dataValidation type="list" sqref="A1"><formula1>Sales!$A$1:$A$3</formula1></dataValidation></dataValidations>"#;
+    let package = Package::new().after(ARABIC, "</sheetData>", rule);
+    for name in ["Q1", "FY24", "R1C1", "RC"] {
+        let mut session = open(&package);
+        session.rename_sheet(0, name).unwrap();
+        assert_eq!(losses(&session), [], "{name}");
+        let saved = save(&format!("renamed-{name}"), &package, &session);
+        let sheet = saved.text(ARABIC).replace("&apos;", "'");
+        assert!(
+            sheet.contains(&format!("<formula1>'{name}'!$A$1:$A$3</formula1>")),
+            "{sheet}"
+        );
+    }
+}
+
+/// Thousands of rules and hundreds of inserted rows, which the save dialog goes through.
+#[test]
+fn many_rules_and_many_steps_take_no_time() {
+    let rules: String = (1..=2000)
+        .map(|r| {
+            let row = r * 2;
+            format!(r#"<conditionalFormatting sqref="A{row}:A{}"><cfRule type="expression" priority="{r}"><formula>$B{row}&gt;$D$1</formula></cfRule></conditionalFormatting>"#, row + 1)
+        })
+        .collect();
+    let package = Package::new().after(SALES, "</sheetData>", &rules);
+    for apart in [0, 17] {
+        let mut session = open(&package);
+        for step in 0..200 {
+            session.insert_rows(0, 5 + step * apart, 1).unwrap();
+        }
+        let start = std::time::Instant::now();
+        let lost = losses(&session);
+        let time = start.elapsed();
+        assert_eq!(lost, []);
+        // Unoptimised code is for finding mistakes, not for speed.
+        let most = if cfg!(debug_assertions) { 60. } else { 1. };
+        assert!(time.as_secs_f32() < most, "{apart} rows apart: {time:?}");
+    }
+}
