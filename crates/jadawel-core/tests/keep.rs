@@ -11,7 +11,9 @@ use jadawel_core::losses::{
 };
 use jadawel_core::model::{BorderEdge, BorderLineStyle, CellValue, Color, MergedRange};
 use jadawel_core::table_looks::{Layout, Look};
-use jadawel_core::{write_excel, write_xlsx, EditSession, ExcelKind, StylePatch, Workbook};
+use jadawel_core::{
+    write_excel, write_xlsx, Clip, EditSession, ExcelKind, PasteMode, StylePatch, Workbook,
+};
 use package::{Package, ARABIC, ARABIC_NAME, MAIN, REL, SALES};
 
 const BOOK: &str = "xl/workbook.xml";
@@ -1542,4 +1544,233 @@ fn many_rules_and_many_steps_take_no_time() {
     // The clock and a busy computer are not exact.
     assert!(twice < 3. * once + 0.1, "{once} s and {twice} s");
     assert!(twice < 20., "{twice} s");
+}
+
+/// #72: a link that is pasted is in the file, whether it leads to a page or to a cell.
+#[test]
+fn pasted_links_are_in_the_file() {
+    let package = full();
+    let mut session = open(&package);
+    let html = r#"<table><tr><td><a href="https://example.com/a?b=1&amp;c=2">Site</a></td><td><a href="javascript:alert(1)">Trap</a></td></tr></table>"#;
+    let clip = Clip::from_html(html, None).unwrap();
+    session
+        .paste(0, MergedRange::clamped(0, 3, 0, 3), &clip, PasteMode::All)
+        .unwrap();
+    let wb = session.workbook();
+    let clip = Clip::copy(wb, &wb.sheets[1], MergedRange::clamped(2, 0, 3, 0));
+    session
+        .paste(0, MergedRange::clamped(4, 3, 4, 3), &clip, PasteMode::All)
+        .unwrap();
+    assert_eq!(losses(&session), []);
+    let saved = save("pasted-links", &package, &session);
+    assert!(!saved.text(SALES).contains("javascript"));
+    let links = saved.text("xl/worksheets/_rels/sheet1.xml.rels");
+    assert!(!links.contains("javascript"));
+    let again = open_bytes(&saved.bytes());
+    let link = |row, col| {
+        let cell = again.workbook().sheets[0].get_cell(row, col).unwrap();
+        let link = cell.hyperlink.as_deref()?;
+        Some((
+            link.target.to_string(),
+            link.is_external,
+            link.tooltip.as_deref().map(str::to_owned),
+        ))
+    };
+    let page = "https://example.com/a?b=1&c=2";
+    assert_eq!(link(0, 3), Some((page.into(), true, None)));
+    assert_eq!(link(0, 4), None);
+    let page = "https://example.com/a";
+    assert_eq!(link(4, 3), Some((page.into(), true, Some("Go".into()))));
+    assert_eq!(link(5, 3), Some(("Sales!A1".into(), false, None)));
+}
+
+/// #80: what a workbook knows of its sources, and a table of what would be if.
+#[test]
+fn connections_queries_and_what_if_tables_stay() {
+    let table = r#"<c r="B3"><f t="dataTable" ref="B3:B4" dt2D="0" dtr="0" r1="A1"/><v>30</v></c>"#;
+    let package = everything()
+        .replace(SALES, r#"<c r="B3"><v>30</v></c>"#, table)
+        .part(
+            "xl/connections.xml",
+            "connections",
+            format!(
+                r#"<connections xmlns="{MAIN}"><connection id="1" name="فروع" type="5" refreshedVersion="6"><dbPr connection="Provider=Microsoft.Mashup.OleDb.1;Data Source=$Workbook$" command="SELECT * FROM [Branches]"/></connection></connections>"#
+            ),
+        )
+        .link(BOOK, "rId20", "connections", "connections.xml")
+        .part(
+            "xl/queryTables/queryTable1.xml",
+            "queryTable",
+            format!(
+                r#"<queryTable xmlns="{MAIN}" name="Branches" connectionId="1" autoFormatId="16"/>"#
+            ),
+        )
+        .link(SALES, "rId20", "queryTable", "../queryTables/queryTable1.xml");
+    let source = ["xl/connections.xml", "xl/queryTables/queryTable1.xml"];
+
+    let session = open(&package);
+    assert_eq!(losses(&session), []);
+    let saved = save("sources", &package, &session);
+    assert_eq!(differences(&package, &saved), [""; 0]);
+
+    let mut session = open(&package);
+    session.set_cell_input(0, 6, 1, "77").unwrap();
+    assert_eq!(losses(&session), []);
+    let saved = save("sources-edited", &package, &session);
+    assert_eq!(differences(&package, &saved), [BOOK, SALES]);
+    assert_eq!(elements(&package, SALES), elements(&saved, SALES));
+    assert!(saved
+        .text(SALES)
+        .contains(r#"<f t="dataTable" ref="B3:B4" dt2D="0" dtr="0" r1="A1"/>"#));
+    assert!(saved.text(BOOK).contains(r#"calcMode="manual""#));
+
+    // The table is one that cannot follow its cells, so it is named.
+    session.insert_rows(0, 0, 1).unwrap();
+    assert!(losses(&session).contains(&(K::WhatIfTables, vec![0])));
+    let saved = save("sources-moved", &package, &session);
+    assert!(!saved.text(SALES).contains("dataTable"));
+    assert!(source
+        .iter()
+        .all(|path| saved.parts.get(*path) == package.parts.get(*path)));
+}
+
+/// #100: colors and fonts of the theme are still those of the theme, and named styles are
+/// still the styles of their cells.
+#[test]
+fn a_theme_and_named_styles_stay_in_use() {
+    let font = r#"<sz val="11"/><color theme="4" tint="-0.249977111117893"/><name val="Calibri"/><family val="2"/><scheme val="minor"/>"#;
+    let fill = r#"<patternFill patternType="solid"><fgColor theme="5" tint="0.39997558519241921"/><bgColor indexed="64"/></patternFill>"#;
+    let theme = r#"<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="X"><a:themeElements><a:fontScheme name="X"><a:minorFont><a:latin typeface="Calibri"/><a:ea typeface=""/><a:cs typeface=""/><a:font script="Arab" typeface="Arial"/></a:minorFont></a:fontScheme></a:themeElements></a:theme>"#;
+    let good = r#"<cellStyle name="Good" xfId="1" builtinId="26"/>"#;
+    let own = r#"<cellStyle name="مدخلات" xfId="1"/>"#;
+    let package = Package::new()
+        .format(
+            ARABIC,
+            font,
+            fill,
+            r#"<border><left style="thin"><color theme="6"/></left><right/><top/><bottom/><diagonal/></border>"#,
+            "",
+        )
+        .replace(
+            STYLES,
+            r#"<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0">"#,
+            r#"<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="1">"#,
+        )
+        .replace(
+            STYLES,
+            r#"<cellStyleXfs count="1">"#,
+            r#"<cellStyleXfs count="2">"#,
+        )
+        .before(
+            STYLES,
+            "</cellStyleXfs>",
+            r#"<xf numFmtId="0" fontId="1" fillId="2" borderId="1"/>"#,
+        )
+        .replace(
+            STYLES,
+            r#"<cellStyles count="1">"#,
+            r#"<cellStyles count="3">"#,
+        )
+        .before(STYLES, "</cellStyles>", &format!("{good}{own}"))
+        .part(
+            "xl/theme/theme1.xml",
+            "application/vnd.openxmlformats-officedocument.theme+xml",
+            theme,
+        )
+        .link(BOOK, "rId8", "theme", "theme/theme1.xml");
+    let mut session = open(&package);
+    let bold = StylePatch {
+        bold: Some(true),
+        ..Default::default()
+    };
+    session.set_range_style(1, 0, 0, 0, 0, &bold).unwrap();
+    // Another cell gets the style, and everything moves.
+    let wb = session.workbook();
+    let clip = Clip::copy(wb, &wb.sheets[1], MergedRange::clamped(0, 0, 0, 0));
+    session
+        .paste(1, MergedRange::clamped(6, 3, 6, 3), &clip, PasteMode::All)
+        .unwrap();
+    session.insert_rows(1, 0, 1).unwrap();
+    assert_eq!(losses(&session), []);
+    let saved = save("theme", &package, &session);
+    assert_eq!(saved.text("xl/theme/theme1.xml"), theme);
+    let styles = saved.text(STYLES);
+    assert!(styles.contains(good) && styles.contains(own), "{styles}");
+    let doc = roxmltree::Document::parse(styles).unwrap();
+    let item = |list: &str, index: usize| {
+        let list = doc.descendants().find(|n| n.has_tag_name((MAIN, list)));
+        let mut items = list.unwrap().children().filter(|n| n.is_element());
+        items.nth(index).unwrap()
+    };
+    let sheet = roxmltree::Document::parse(saved.text(ARABIC)).unwrap();
+    for place in ["A2", "D8"] {
+        let cell = sheet
+            .descendants()
+            .find(|n| n.attribute("r") == Some(place));
+        let number = |node: roxmltree::Node<'_, '_>, name: &str| {
+            node.attribute(name).unwrap().parse::<usize>().unwrap()
+        };
+        let format = item("cellXfs", number(cell.unwrap(), "s"));
+        assert_eq!(format.attribute("xfId"), Some("1"), "{place}");
+        let font = &styles[item("fonts", number(format, "fontId")).range()];
+        for part in [
+            "<b/>",
+            r#"<color theme="4" tint="-0.249977111117893"/>"#,
+            r#"<scheme val="minor"/>"#,
+        ] {
+            assert!(font.contains(part), "{place}: {part} in {font}");
+        }
+        let fill = &styles[item("fills", number(format, "fillId")).range()];
+        assert!(
+            fill.contains(r#"theme="5" tint="0.39997558519241921""#),
+            "{place}: {fill}"
+        );
+        let border = &styles[item("borders", number(format, "borderId")).range()];
+        assert!(
+            border.contains(r#"<color theme="6"/>"#),
+            "{place}: {border}"
+        );
+    }
+}
+
+/// #102: small charts stay with a filter and without one, also when the filter changes.
+#[test]
+fn small_charts_stay_beside_a_filter() {
+    let charts = format!(
+        r#"<extLst><ext uri="{{05C60535-1F16-4fd2-B633-F4F36F0B64E0}}" xmlns:x14="{X14}"><x14:sparklineGroups xmlns:xm="{XM}"><x14:sparklineGroup displayEmptyCellsAs="gap" rightToLeft="1"><x14:colorSeries rgb="FF376092"/><x14:sparklines><x14:sparkline><xm:f>'{ARABIC_NAME}'!A2:B2</xm:f><xm:sqref>D2</xm:sqref></x14:sparkline></x14:sparklines></x14:sparklineGroup></x14:sparklineGroups></ext></extLst>"#
+    );
+    let range = MergedRange::clamped(0, 0, 9, 1);
+    let two = || BTreeSet::from(["2".to_owned(), "3".to_owned()]);
+    for (name, filter) in [
+        ("no-filter", ""),
+        ("filter", r#"<autoFilter ref="A1:B10"/>"#),
+    ] {
+        let package = Package::new().after(ARABIC, "</sheetData>", &format!("{filter}{charts}"));
+        let session = open(&package);
+        assert_eq!(losses(&session), [], "{name}");
+        let saved = save(&format!("charts-{name}"), &package, &session);
+        assert_eq!(differences(&package, &saved), [""; 0], "{name}");
+
+        let mut session = open(&package);
+        session.filter_values(1, range, 0, two()).unwrap();
+        assert_eq!(losses(&session), [], "{name}");
+        let saved = save(&format!("charts-{name}-set"), &package, &session);
+        let sheet = saved.text(ARABIC);
+        assert!(sheet.contains("<autoFilter "), "{name}: {sheet}");
+        assert!(sheet.contains(&charts), "{name}: {sheet}");
+
+        session.clear_filter(1).unwrap();
+        session.insert_rows(1, 0, 1).unwrap();
+        session.insert_cols(1, 0, 1).unwrap();
+        assert_eq!(losses(&session), [], "{name}");
+        let saved = save(&format!("charts-{name}-moved"), &package, &session);
+        let sheet = saved.text(ARABIC).replace("&apos;", "'");
+        for part in [
+            r#"rightToLeft="1"><x14:colorSeries"#.to_owned(),
+            format!("<xm:f>'{ARABIC_NAME}'!B3:C3</xm:f>"),
+            "<xm:sqref>E3</xm:sqref>".to_owned(),
+        ] {
+            assert!(sheet.contains(&part), "{name}: {part} in {sheet}");
+        }
+    }
 }
