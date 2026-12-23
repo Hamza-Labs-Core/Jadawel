@@ -254,13 +254,46 @@ export component JadawelEditor inherits Window {
     in property <bool> update-busy;
     /// True while update installation handoff is in progress; freezes all workbook edits.
     in property <bool> update-installing: false;
-    private property <bool> can-cancel-update-check: (root.update-phase == UpdatePhase.checking || root.update-phase == UpdatePhase.downloading) && !root.update-installing;
+    /// The installation still waits for the windows, and can be called off.
+    in property <bool> update-cancellable;
+    private property <bool> can-cancel-update: root.update-cancellable
+        || ((root.update-phase == UpdatePhase.checking || root.update-phase == UpdatePhase.downloading) && !root.update-installing);
+    /// An update waits for the answer about unsaved changes.
+    out property <bool> update-asking;
+    /// The answer. True: the workbook is saved, or its changes may go.
+    callback update-answer(bool);
+    /// The place in the workbook and the look of the window, for the window
+    /// that opens in its place after an update.
+    callback view-state() -> string;
+    callback restore-view(string);
+    public function ask-update(ask: bool) {
+        if (ask) {
+            root.update-asking = true;
+            root.show-update-question();
+        } else if (root.update-asking) {
+            root.update-asking = false;
+            root.save-warning = "";
+            root.dismiss();
+        }
+    }
+    function show-update-question() {
+        root.confirming-stale = false;
+        root.omissions = "";
+        root.formats-open = false;
+        root.dialog = "update";
+        confirm-button.focus();
+    }
+    /// Close what is open, as its Cancel does.
+    public function close-dialogs() {
+        if (root.save-warning != "") { root.end-warning(); }
+        if (root.dialog != "") { root.dismiss(); }
+    }
     out property <length> update-banner-height: update-banner.height;
     out property <bool> update-banner-has-focus: banner-scope.has-focus || cancel-check-btn.has-focus;
     callback focus-update-banner();
     public function enter-update-banner() {
         if (root.update-phase == UpdatePhase.idle) { return; }
-        if (root.can-cancel-update-check) {
+        if (root.can-cancel-update) {
             cancel-check-btn.focus-button();
         } else {
             banner-scope.focus();
@@ -315,7 +348,7 @@ export component JadawelEditor inherits Window {
     in property <float> scroll-y-ratio;
     callback scroll-to(bool, float);
     private property <bool> file-dialog: root.dialog == "save" || root.dialog == "export";
-    private property <bool> buttons-only: root.dialog == "discard" || root.dialog == "delete" || root.confirming-stale;
+    private property <bool> buttons-only: root.dialog == "discard" || root.dialog == "update" || root.dialog == "delete" || root.confirming-stale;
     out property <string> recalc-warning: !root.recalc-incomplete ? ""
         : root.unsupported-formulas ? (root.ui-rtl ? "صيغ غير مدعومة · قد تكون النتائج المحفوظة قديمة" : "Unsupported formulas · cached results may be stale")
         : (root.ui-rtl ? "لم تكتمل إعادة الحساب · قد تكون بعض النتائج قديمة" : "Recalculation incomplete · some results may be stale");
@@ -346,12 +379,13 @@ export component JadawelEditor inherits Window {
     private property <int> value-index;
     private property <int> page-start: floor(root.value-index / 6) * 6;
     function show-chart() {
+        if (root.update-asking) { return; }
         root.message = "";
         root.dialog = "chart";
         columns-chart.focus();
     }
     function show-filter(offset: int) {
-        if root.action(EditAction.prepare-filter,offset) {
+        if !root.update-asking && root.action(EditAction.prepare-filter,offset) {
             root.dialog = "filter";
             root.value-index = 0;
             if root.filter-preserved { clear-filter.focus(); } else { choices.focus(); }
@@ -478,7 +512,7 @@ export component JadawelEditor inherits Window {
         else { if (backwards) { find-next.focus-button(); } else { find-field.focus(); } }
     }
     public function open-about() {
-        if (root.update-installing || !root.action(EditAction.commit,0)) { return; }
+        if (root.update-installing || root.update-asking || !root.action(EditAction.commit,0)) { return; }
         root.dialog = "about";
         about-close.focus();
     }
@@ -486,7 +520,7 @@ export component JadawelEditor inherits Window {
         if (!root.update-installing && root.jump(kind,extend)) { root.focus-grid(); }
     }
     public function open-dialog(kind: string, value: string) {
-        if (root.update-installing) { return; }
+        if (root.update-installing || (root.update-asking && kind != "save")) { return; }
         if (kind == "discard" || root.action(EditAction.commit,0)) {
             root.confirming-stale = false;
             losses.content-y = 0px;
@@ -504,6 +538,12 @@ export component JadawelEditor inherits Window {
         }
     }
     function cycle-dialog(backwards: bool) {
+        if (root.dialog == "update") {
+            if (cancel-button.has-focus) { if (backwards) { confirm-button.focus(); } else { skip-button.focus(); } }
+            else if (skip-button.has-focus) { if (backwards) { cancel-button.focus-button(); } else { confirm-button.focus(); } }
+            else if (backwards) { skip-button.focus(); } else { cancel-button.focus-button(); }
+            return;
+        }
         if (cancel-button.has-focus) {
             if (backwards && !root.buttons-only) { parameter-field.focus(); }
             else { confirm-button.focus(); }
@@ -521,6 +561,12 @@ export component JadawelEditor inherits Window {
     /// How far down the list of losses is.
     out property <length> losses-scrolled: -losses.content-y;
     function dismiss() {
+        if (root.update-asking) {
+            // Cancel keeps the window open. In the save dialog it goes back to the question.
+            root.message = "";
+            if (root.dialog == "update") { root.update-answer(false); } else { root.show-update-question(); }
+            return;
+        }
         root.confirming-stale = false;
         root.omissions = "";
         root.dialog = "";
@@ -534,10 +580,11 @@ export component JadawelEditor inherits Window {
             root.message = "";
             cancel-button.focus-button();
         } else if (root.dialog == "discard") { root.discard(); }
+        else if (root.dialog == "update") { root.quick-save(false); }
         else if (root.action(root.dialog == "export" ? EditAction.export :
                      root.dialog == "save" ? EditAction.save :
                      root.dialog == "delete" ? EditAction.delete-sheet : EditAction.rename,0)) {
-            root.dismiss();
+            if (root.update-asking) { root.update-answer(true); } else { root.dismiss(); }
         }
     }
     function move-cell(dr: int, dc: int, extend: bool) {
@@ -704,7 +751,7 @@ export component JadawelEditor inherits Window {
         accessible-label: update-banner.display-message;
         capture-key-pressed(ev) => {
             if (ev.text == Key.Escape) {
-                if (root.can-cancel-update-check) {
+                if (root.can-cancel-update) {
                     root.dismiss-update();
                 }
                 root.focus-grid();
@@ -722,7 +769,7 @@ export component JadawelEditor inherits Window {
                     root.check-updates();
                     return accept;
                 }
-                if (root.update-phase == UpdatePhase.latest || root.can-cancel-update-check) {
+                if (root.update-phase == UpdatePhase.latest || root.can-cancel-update) {
                     root.dismiss-update();
                     root.focus-grid();
                     return accept;
@@ -752,10 +799,10 @@ export component JadawelEditor inherits Window {
             }
         }
         Rectangle {
-            visible: root.can-cancel-update-check;
+            visible: root.can-cancel-update;
             x: Tokens.rtl ? 1px : parent.width - 45px;
             y: 1px;
-            width: root.can-cancel-update-check ? 44px : 0px;
+            width: root.can-cancel-update ? 44px : 0px;
             height: max(0px, parent.height - 2px);
             background: Tokens.surface;
             clip: true;
@@ -763,8 +810,9 @@ export component JadawelEditor inherits Window {
                 x: Tokens.rtl ? 11px : 5px;
                 y: (parent.height - self.height) / 2;
                 icon: AppIcons.close;
-                text: Tokens.rtl ? "إلغاء التحقق من التحديثات" : "Cancel update check";
-                enabled: root.can-cancel-update-check;
+                text: root.update-cancellable ? (Tokens.rtl ? "إلغاء التحديث" : "Cancel the update")
+                    : Tokens.rtl ? "إلغاء التحقق من التحديثات" : "Cancel update check";
+                enabled: root.can-cancel-update;
                 clicked => {
                     root.dismiss-update();
                     root.focus-grid();
@@ -790,6 +838,8 @@ export component JadawelEditor inherits Window {
         focus-on-tab-navigation: false;
         capture-key-pressed(ev) => {
             if (root.update-installing) {
+                // Only the update can still be called off.
+                if (ev.text == Key.F6 && root.update-cancellable) { root.focus-update-banner(); }
                 return accept;
             }
             if root.dialog == "chart" {
@@ -1533,7 +1583,7 @@ export component JadawelEditor inherits Window {
                 property <length> loss-height: root.omissions != "" ? min(152px, loss-text.preferred-height + 12px) : 0px;
                 property <length> stale-height: root.file-dialog && root.recalc-incomplete ? 46px : 0px;
                 // The formats of an export need a row, and a message needs room only when there is one.
-                property <length> message-y: root.dialog == "export" ? 122px : root.dialog == "discard" ? 46px : 86px;
+                property <length> message-y: root.dialog == "export" ? 122px : root.dialog == "discard" || root.dialog == "update" ? 46px : 86px;
                 property <length> message-height: message-label.text != "" ? message-label.preferred-height + 8px : 0px;
                 property <length> below-message: self.message-y + self.message-height;
                 width: 480px; height: self.below-message + self.loss-height + self.stale-height + 58px; x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
@@ -1544,10 +1594,11 @@ export component JadawelEditor inherits Window {
                         : root.dialog == "export" ? (root.ui-rtl ? "تصدير المصنف أو الورقة النشطة" : "Export workbook or active sheet")
                         : root.dialog == "rename" ? (root.ui-rtl ? "تسمية الورقة" : "Rename sheet")
                         : root.dialog == "delete" ? (root.ui-rtl ? "حذف الورقة؟" : "Delete sheet?")
+                        : root.dialog == "update" ? (root.ui-rtl ? "هل تريد حفظ تغييراتك قبل التحديث؟" : "Save your changes before updating?")
                         : (root.ui-rtl ? "تجاهل التغييرات غير المحفوظة؟" : "Discard unsaved changes?"); }
                 Rectangle {
                     x: 20px; y: 50px; width: 440px; height: 30px;
-                    visible: root.dialog != "delete" && root.dialog != "discard";
+                    visible: root.dialog != "delete" && root.dialog != "discard" && root.dialog != "update";
                     border-radius: 6px; background: Tokens.base; border-width: 1px; border-color: Tokens.border-control; clip: true;
                     parameter-field := Field { x: 8px; width: 424px; height: 100%; text <=> root.parameter; read-only: root.confirming-stale || root.update-installing; enabled: !root.update-installing; }
                 }
@@ -1583,12 +1634,16 @@ export component JadawelEditor inherits Window {
                 cancel-button := IconButton { x: root.ui-rtl ? 180px : 268px; y: parent.height - 49px; size: 32px;
                     icon: AppIcons.close; text: root.ui-rtl ? "إلغاء" : "Cancel"; shortcut: "Esc";
                     clicked => { root.dismiss(); } }
+                skip-button := DialogButton { x: root.ui-rtl ? 220px : 128px; y: parent.height - 50px; width: 132px; ghost: true;
+                    visible: root.dialog == "update";
+                    label: root.ui-rtl ? "عدم الحفظ" : "Don’t save";
+                    clicked => { root.update-answer(true); } }
                 confirm-button := DialogButton { x: root.ui-rtl ? 20px : 308px; y: parent.height - 50px; width: 152px; primary: true;
                     label: root.confirming-stale ? (root.ui-rtl ? "استخدام النتائج المحفوظة" : "Use cached results")
                         : root.dialog == "discard" ? (root.ui-rtl ? "تجاهل التغييرات" : "Discard changes")
                         : root.dialog == "delete" ? (root.ui-rtl ? "حذف الورقة" : "Delete sheet")
                         : root.dialog == "export" ? (root.ui-rtl ? "تصدير" : "Export")
-                        : root.dialog == "save" ? (root.ui-rtl ? "حفظ" : "Save") : (root.ui-rtl ? "تطبيق" : "Apply");
+                        : root.dialog == "save" || root.dialog == "update" ? (root.ui-rtl ? "حفظ" : "Save") : (root.ui-rtl ? "تطبيق" : "Apply");
                     clicked => { root.confirm(); } }
             }
         }
@@ -1622,8 +1677,13 @@ export component JadawelEditor inherits Window {
         root.recovery = false;
         root.copy-only = false;
         root.save-current(confirmed);
-        if root.save-warning != "" { save-dialog.take-focus(); }
-        else { root.focus-grid(); }
+        if root.save-warning != "" {
+            if root.update-asking { root.dialog = ""; }
+            save-dialog.take-focus();
+        } else if !root.update-asking { root.focus-grid(); }
+        // A save that failed leaves the question open, with the reason.
+        else if root.dirty || root.pending { root.show-update-question(); }
+        else { root.update-answer(true); }
     }
     public function offer-recovered(text: string) {
         root.recovery = true;
@@ -1633,7 +1693,7 @@ export component JadawelEditor inherits Window {
     function end-warning() {
         root.save-warning = "";
         root.recovery = false;
-        root.focus-grid();
+        if root.update-asking { root.show-update-question(); } else { root.focus-grid(); }
     }
     save-dialog := SaveDialog {
         visible: root.save-warning != "";
