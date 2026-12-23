@@ -154,29 +154,30 @@ fn sheets_with_arabic_names_are_followed() {
     );
 }
 
-/// The name, the print titles and the values of the chart.
+/// The name and the print titles as they are saved, and the values of the chart.
 fn elsewhere(wb: &Workbook) -> [String; 3] {
-    let sheet = &wb.sheets[0];
-    let chart = sheet.charts.first();
-    [
-        wb.defined_names["Total"].clone(),
-        sheet.local_names[TITLES].clone(),
-        chart
-            .and_then(|chart| chart.series[0].values_formula.clone())
-            .unwrap_or_default(),
-    ]
+    let saved = Package::read(&write_xlsx(wb).unwrap());
+    let book = saved.text("xl/workbook.xml");
+    let name = |name: &str| {
+        let (_, rest) = book.split_once(&format!("name=\"{name}\"")).expect(name);
+        let (_, rest) = rest.split_once('>').unwrap();
+        rest.split_once('<').unwrap().0.to_owned()
+    };
+    let chart = wb.sheets[0].charts.first();
+    let values = chart.and_then(|chart| chart.series[0].values_formula.clone());
+    [name("Total"), name(TITLES), values.unwrap_or_default()]
 }
 
 #[test]
 fn names_print_titles_and_charts_follow() {
-    let mut wb = session().workbook().clone();
-    wb.defined_names.insert("Total".into(), "Data!$D:$D".into());
-    wb.sheets[0]
-        .local_names
-        .insert(TITLES.into(), "Data!$A:$B,Data!$1:$2".into());
+    let names = format!(
+        r#"<definedNames><definedName name="{TITLES}" localSheetId="0">Sales!$A:$B,Sales!$1:$2</definedName><definedName name="Total">Sales!$D:$D</definedName></definedNames>"#
+    );
+    let package = Package::new().after("xl/workbook.xml", "</sheets>", &names);
+    let mut wb = parse_bytes(&package.bytes(), Some("a.xlsx"), &Default::default()).unwrap();
     wb.sheets[0].charts.push(ChartModel {
         series: vec![ChartSeries {
-            values_formula: Some("Data!$D:$D".into()),
+            values_formula: Some("Sales!$D:$D".into()),
             ..Default::default()
         }],
         ..Default::default()
@@ -185,35 +186,17 @@ fn names_print_titles_and_charts_follow() {
     let old = elsewhere(s.workbook());
     s.insert_cols(0, 0, 1).unwrap();
     s.insert_rows(0, 0, 1).unwrap();
-    let new = ["Data!$E:$E", "Data!$B:$C,Data!$2:$3", "Data!$E:$E"];
-    assert_eq!(elsewhere(s.workbook()), new);
-    let bytes = write_xlsx(s.workbook()).unwrap();
-    let again = parse_bytes(&bytes, Some("a.xlsx"), &Default::default()).unwrap();
-    assert_eq!(elsewhere(&again)[..2], new[..2]);
-
+    assert_eq!(
+        elsewhere(s.workbook()),
+        ["Sales!$E:$E", "Sales!$B:$C,Sales!$2:$3", "Sales!$E:$E"]
+    );
     assert!(s.undo() && s.undo());
     assert_eq!(elsewhere(s.workbook()), old);
     s.delete_cols(0, 1, 3).unwrap();
     assert_eq!(
         elsewhere(s.workbook()),
-        ["#REF!", "Data!$A:$A,Data!$1:$2", "#REF!"]
+        ["#REF!", "Sales!$A:$A,Sales!$1:$2", "#REF!"]
     );
-}
-
-#[test]
-fn print_titles_of_an_opened_file_follow() {
-    let package = Package::new().after(
-        "xl/workbook.xml",
-        "</sheets>",
-        &format!(
-            r#"<definedNames><definedName name="{TITLES}" localSheetId="0">Sales!$1:$2</definedName></definedNames>"#
-        ),
-    );
-    let mut s = EditSession::open(&package.bytes(), Some("a.xlsx"), &Default::default()).unwrap();
-    s.insert_rows(0, 0, 1).unwrap();
-    let saved = Package::read(&write_xlsx(s.workbook()).unwrap());
-    let book = saved.text("xl/workbook.xml");
-    assert!(book.contains(">Sales!$2:$3<"), "{book}");
 }
 
 #[test]
