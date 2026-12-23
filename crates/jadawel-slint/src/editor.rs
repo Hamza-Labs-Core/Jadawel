@@ -364,7 +364,7 @@ fn bind_editor_inner(
     });
     win.on_xlsx_omissions(move |arabic| {
         let e = editor.borrow();
-        xlsx_omissions(&e.session.workbook().sheets, arabic).into()
+        crate::loss_text::for_copy(e.session.workbook(), arabic).into()
     });
     win.on_change_extension(move |ext| {
         if let Some(w) = weak.upgrade() {
@@ -508,56 +508,6 @@ fn copy_marker() -> String {
 
 fn invalid(message: &str) -> JadawelError {
     JadawelError::MalformedContent(message.into())
-}
-
-fn xlsx_omissions(sheets: &[Sheet], arabic: bool) -> String {
-    let mut features = Vec::new();
-    if sheets.iter().any(|s| s.has_comments) {
-        features.push(if arabic {
-            "التعليقات"
-        } else {
-            "comments"
-        });
-    }
-    if sheets.iter().any(|s| s.has_conditional_formats) {
-        features.push(if arabic {
-            "التنسيق الشرطي"
-        } else {
-            "conditional formatting"
-        });
-    }
-    if sheets
-        .iter()
-        .any(|s| s.cells.values().any(|c| c.hyperlink.is_some()))
-    {
-        features.push(if arabic {
-            "الارتباطات التشعبية"
-        } else {
-            "hyperlinks"
-        });
-    }
-    if sheets
-        .iter()
-        .any(|s| !s.images.is_empty() && !s.keeps_pictures())
-    {
-        features.push(if arabic { "الصور" } else { "pictures" });
-    } else if sheets.iter().any(Sheet::loses_drawings) {
-        features.push(if arabic {
-            "صور أو مخططات تعذّرت قراءتها من الملف"
-        } else {
-            "pictures or charts that could not be read from the file"
-        });
-    }
-    if features.is_empty() {
-        String::new()
-    } else if arabic {
-        format!(
-            "لن تتضمن نسخة XLSX العناصر التالية: {}.",
-            features.join("، ")
-        )
-    } else {
-        format!("The XLSX copy will omit {}.", features.join(", "))
-    }
 }
 
 /// When formulas could not stay formulas, in English and Arabic.
@@ -2450,16 +2400,16 @@ mod arabic_text_tests {
     }
 
     #[test]
-    fn xlsx_omissions_and_errors_keep_ascii_digits_and_parity() {
+    fn omissions_and_errors_keep_ascii_digits_and_parity() {
         let demo = crate::demo_workbook();
-        let en = xlsx_omissions(&demo.sheets, false);
-        let ar = xlsx_omissions(&demo.sheets, true);
+        let en = crate::loss_text::for_copy(&demo, false);
+        let ar = crate::loss_text::for_copy(&demo, true);
         assert!(
-            en.contains("XLSX") && !en.contains("charts") && en.contains("hyperlinks"),
+            en.contains("XLSX") && en.contains("Pictures") && en.contains("Links in cells"),
             "en={en}"
         );
         assert!(
-            ar.contains("XLSX") && !ar.contains("المخططات") && ar.contains("الارتباطات التشعبية"),
+            ar.contains("XLSX") && ar.contains("صور") && ar.contains("الروابط في الخلايا"),
             "ar={ar}"
         );
 
