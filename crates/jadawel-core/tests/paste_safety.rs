@@ -922,12 +922,20 @@ fn reading_takes_time_in_proportion_to_the_size() {
                 read(input);
                 start.elapsed().as_secs_f64()
             };
-            // So much that a run takes far longer than a pause of the machine does.
+            let best = |input: &str| (0..3).map(|_| time(input)).fold(f64::INFINITY, f64::min);
+            // So much that a run takes far longer than a pause of the machine does, and that
+            // neither size fits in the cache of the processor. Above the first sizes only as
+            // long as more input takes more time: a limit would hide what is slow below it.
             let mut size = 10_000;
             let mut small = make(size);
-            while size < 40_000 && time(&small) < 0.02 {
-                size *= 2;
-                small = make(size);
+            let mut taken = best(&small);
+            while taken < 0.05 && size < 5_000_000 {
+                let next = make(2 * size);
+                let longer = best(&next);
+                if size >= 40_000 && longer < 1.5 * taken {
+                    break;
+                }
+                (size, small, taken) = (2 * size, next, longer);
             }
             let large = make(4 * size);
             // The best of three runs, and of more if they say that it is slow.
