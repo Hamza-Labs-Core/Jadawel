@@ -803,6 +803,7 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             format::SIZE_MESSAGE => "اكتب حجم خط بين 1 و409.",
             format::FONT_MESSAGE => "اكتب اسم خط من 1 إلى 31 حرفًا.",
             format::COLOUR_MESSAGE => "اكتب لونًا مثل ‎#1D4ED8‎.",
+            "This operation is too large to undo." => "هذه العملية أكبر من أن يمكن التراجع عنها.",
             "Nothing to undo" => "لا يوجد إجراء للتراجع عنه.",
             "Nothing to redo" => "لا يوجد إجراء لإعادته.",
             r if r.starts_with("Undo unavailable") => {

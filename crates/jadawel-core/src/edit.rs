@@ -3,6 +3,7 @@
 //! structural row/column shifting with A1 reference rewriting, and bounded undo/redo.
 
 mod axis;
+mod cell_change;
 mod cut;
 mod format;
 mod paste;
@@ -166,6 +167,7 @@ impl StylePatch {
 enum UndoState {
     Full(Box<Workbook>),
     Rows(Box<sort_filter::RowChange>),
+    Cells(Box<cell_change::CellChange>),
 }
 
 #[derive(Debug, Clone)]
@@ -485,6 +487,10 @@ impl EditSession {
                 }
                 entry.approx_bytes = change.size();
             }
+            UndoState::Cells(change) => {
+                change.swap(&mut self.wb);
+                entry.approx_bytes = change.size();
+            }
         }
         // Restore the exact visibility snapshot, including filters that have
         // not been reapplied since a visible cell was edited.
@@ -534,10 +540,11 @@ impl EditSession {
         let steps = self.undo_stack.iter().chain(&self.redo_stack);
         steps
             .filter_map(|entry| match &entry.state {
-                UndoState::Full(wb) => Some(wb),
+                UndoState::Full(wb) => Some(wb.as_ref()),
+                UndoState::Cells(change) => Some(&change.shell),
                 UndoState::Rows(_) => None,
             })
-            .map(|wb| count(wb))
+            .map(count)
             .sum()
     }
 
