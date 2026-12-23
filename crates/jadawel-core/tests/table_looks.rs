@@ -1,6 +1,6 @@
 //! Tables from a range and back, their totals, their looks, and references to them.
 use jadawel_core::edit::{TableSetup, TABLE_ROOM_MESSAGE, TABLE_ROWS_MESSAGE};
-use jadawel_core::model::{Color, MergedRange};
+use jadawel_core::model::{ChartKind, Color, MergedRange};
 use jadawel_core::table_looks::{Layout, Look, HUES, LAYOUTS};
 use jadawel_core::{
     effective_cell_style, parse_bytes, wcag_contrast_ratio, write_xlsx, CellValue, EditSession,
@@ -539,6 +539,7 @@ fn a_total_moves_only_the_cells_under_the_table() {
         assert_eq!(text(&s, row, 4), word);
     }
     assert_eq!(formula(&s, 0, 6), "B8*2");
+    assert_eq!(formula(&s, 1, 6), "SUM(B8:B9)");
     assert_eq!(text(&s, 0, 6), "14");
     let book = saved(&s, "table-total-beside");
     assert_eq!(book.sheets[0].tables[0].range.end_row, 4);
@@ -617,4 +618,114 @@ fn a_name_in_let_wins_over_a_table() {
     assert_eq!(formula(&s, 2, 5), "LET(sales,SUM($B$2:$B$4),sales+1)");
     assert_eq!(text(&s, 0, 5), "10");
     assert_eq!(text(&s, 2, 5), "13");
+}
+
+#[test]
+fn a_total_shifts_ranges_that_reach_past_the_moved_cells() {
+    let mut s = sales();
+    for (r, c, t) in [
+        (4, 1, "a"),
+        (5, 1, "b"),
+        (6, 1, "c"),
+        (4, 2, "1"),
+        (5, 2, "2"),
+        (6, 2, "3"),
+        (5, 4, "x"),
+        (0, 6, "=SUM(C5:C20)"),
+        (1, 6, "=SUM(C6:C7)"),
+        (2, 6, "=SUM(C2:C9)"),
+        (3, 6, "=C8"),
+        (4, 6, "=SUM(C:C)"),
+        (5, 6, "=SUM(C5:E20)"),
+        (6, 6, "=SUM(C5:C1048576)"),
+        (7, 6, "=SUM(C2:C4)"),
+        (8, 6, "=SUM(B5:C20)"),
+    ] {
+        s.set_cell_input(0, r, c, t).unwrap();
+    }
+    let chart = MergedRange {
+        start_row: 4,
+        start_col: 1,
+        end_row: 8,
+        end_col: 2,
+    };
+    s.insert_chart(0, chart, ChartKind::Column).unwrap();
+    let mut book = s.workbook().clone();
+    let home = book.sheets[0].name.clone();
+    let name = format!("'{home}'!$C$5:$C$20");
+    book.defined_names.insert("Below".into(), name);
+    let mut s = EditSession::from_workbook(book);
+    // The numbers of the rows that the chart reads.
+    let chart_rows = |book: &Workbook| -> Vec<u32> {
+        let series = &book.sheets[0].charts[0].series[0];
+        let range = series.values_formula.as_deref().unwrap();
+        let range = range.rsplit('!').next().unwrap();
+        range
+            .split(|c: char| !c.is_ascii_digit())
+            .filter_map(|row| row.parse().ok())
+            .collect()
+    };
+    let before = chart_rows(s.workbook());
+
+    let mut on = setup(None);
+    on.total_row = true;
+    s.format_as_table(0, SALES, &on).unwrap();
+    for (row, wanted) in [
+        "SUM(C6:C21)",
+        "SUM(C7:C8)",
+        "SUM(C2:C10)",
+        "C9",
+        "SUM(C:C)",
+        // As in Excel, a range with other columns in it stays.
+        "SUM(C5:E20)",
+        "SUM(C6:C1048576)",
+        "SUM(C2:C4)",
+        "SUM(B6:C21)",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(formula(&s, row as u32, 6), *wanted);
+    }
+    assert_eq!(text(&s, 0, 6), "6");
+    assert_eq!(text(&s, 5, 4), "x");
+    let book = s.workbook();
+    assert!(book.defined_names["Below"].ends_with("$C$6:$C$21"));
+    let after = chart_rows(book);
+    assert!(!before.is_empty());
+    assert_eq!(after, before.iter().map(|row| row + 1).collect::<Vec<_>>());
+    let book = saved(&s, "table-total-ranges");
+    assert_eq!(chart_rows(&book), after);
+    assert!(s.undo());
+    assert_eq!(formula(&s, 0, 6), "SUM(C5:C20)");
+}
+
+#[test]
+fn a_cell_in_the_last_row_does_not_fall_out() {
+    let mut s = neighbors();
+    s.set_cell_input(0, 1_048_575, 1, "end").unwrap();
+    let before = s.workbook().clone();
+    let mut on = setup(None);
+    on.total_row = true;
+    assert!(s.format_as_table(0, SALES, &on).is_err());
+    assert_eq!(s.workbook().sheets[0].cells, before.sheets[0].cells);
+}
+
+#[test]
+fn an_option_gives_no_fill_back_that_was_taken() {
+    let mut s = sales();
+    let mut wanted = setup(look(Layout::Columns));
+    let id = s.format_as_table(0, SALES, &wanted).unwrap();
+    let none = StylePatch {
+        fill_color: Some(None),
+        ..StylePatch::default()
+    };
+    s.set_range_style(0, 2, 1, 2, 1, &none).unwrap();
+    let band = fill(s.workbook(), 2, 0);
+    wanted.first_column = true;
+    wanted.total_row = true;
+    s.change_table(0, id, &wanted).unwrap();
+    assert_eq!(fill(s.workbook(), 2, 1), None);
+    assert_ne!(fill(s.workbook(), 2, 0), band);
+    assert!(fill(s.workbook(), 4, 1).is_some());
 }

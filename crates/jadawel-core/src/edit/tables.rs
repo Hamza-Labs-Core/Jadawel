@@ -425,7 +425,13 @@ impl EditSession {
         install(&mut self.wb, setup.style.as_deref());
         if look.is_some() || (was_painted.is_some() && paintable(&table)) {
             let rows = table.range.start_row..=table.range.end_row;
-            paint(&mut self.wb, sheet, &table, look, rows, |_, _| true);
+            // In a painted table, a cell has no fill because somebody took it.
+            let new = |row: u32, _| {
+                was_painted.is_none()
+                    || (table.is_header_row(row) && !now.header_row)
+                    || (table.is_total_row(row) && !now.total_row)
+            };
+            paint(&mut self.wb, sheet, &table, look, rows, new);
         }
         if self.wb.styles.len() > formats && self.wb.styles.len() > MAX_CELL_FORMATS {
             return Err(too_many_formats());
@@ -479,27 +485,8 @@ impl EditSession {
         if under && shown {
             let below = || page.cells.range((row, 0)..);
             let others = below().any(|((_, col), cell)| !cols.contains(col) && filled(cell));
-            let last = below()
-                .filter(|((_, col), _)| cols.contains(col))
-                .map(|((row, _), _)| *row)
-                .max();
-            let last = page
-                .merged_cells
-                .iter()
-                .filter(|m| m.start_row >= row && cols.contains(&m.start_col))
-                .map(|m| m.end_row)
-                .chain(last)
-                .max();
-            if let Some(end_row) = last.filter(|_| others) {
-                let source = MergedRange {
-                    start_row: row,
-                    end_row,
-                    ..table.range
-                };
-                let at = (row + 1, table.range.start_col);
-                if self.move_range(sheet, source, sheet, at).is_ok() {
-                    return Ok(());
-                }
+            if others && self.insert_cells(sheet, row, cols).is_ok() {
+                return Ok(());
             }
         }
         if split {
