@@ -2522,7 +2522,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jadawel"
-version = "0.1.44"
+version = "0.1.45"
 dependencies = [
  "i-slint-backend-testing",
  "jadawel-core",
@@ -2537,7 +2537,7 @@ dependencies = [
 
 [[package]]
 name = "jadawel-core"
-version = "0.1.44"
+version = "0.1.45"
 dependencies = [
  "chardetng",
  "chrono",
@@ -2554,7 +2554,7 @@ dependencies = [
 
 [[package]]
 name = "jadawel-render"
-version = "0.1.44"
+version = "0.1.45"
 dependencies = [
  "jadawel-core",
  "nosos-text",
@@ -2565,7 +2565,7 @@ dependencies = [
 
 [[package]]
 name = "jadawel-slint"
-version = "0.1.44"
+version = "0.1.45"
 dependencies = [
  "arboard",
  "clipboard-win",
@@ -2852,8 +2852,8 @@ dependencies = [
 
 [[package]]
 name = "maktab-kit"
-version = "0.9.17"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?tag=v0.9.17#0f95a25425ebf812fc36f278646948f1c4a92b3b"
+version = "0.9.19"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?tag=v0.9.19#ad20bdaf59560255ddd15a81ee4c33e73c75ee19"
 dependencies = [
  "ed25519-dalek",
  "flate2",
