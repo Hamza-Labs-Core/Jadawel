@@ -55,6 +55,9 @@ pub struct RecalcReport {
     /// Formula cells that kept a cached value because their syntax, function
     /// or name is unsupported.
     pub unsupported_cells: usize,
+    /// Formulas that an edit replaced by their results, because a table header only
+    /// holds text.
+    pub formulas_as_values: usize,
     /// Formula cells evaluated to a fresh result in this pass.
     pub evaluated_coords: BTreeSet<CellCoord>,
     /// Formula cells participating in a circular reference cycle.
@@ -251,6 +254,7 @@ fn recalculate_workbook_inner(
             circular_cells: 0,
             steps_used: preflight_steps,
             timed_out: true,
+            formulas_as_values: 0,
             unsupported_cells: 0,
             evaluated_coords: BTreeSet::new(),
             circular_coords: BTreeSet::new(),
@@ -288,6 +292,7 @@ fn recalculate_workbook_inner(
             circular_cells: 0,
             steps_used: preflight_steps.saturating_add(graph_steps),
             timed_out: true,
+            formulas_as_values: 0,
             unsupported_cells: unsupported_coords.len(),
             evaluated_coords: BTreeSet::new(),
             circular_coords: BTreeSet::new(),
@@ -768,6 +773,7 @@ fn recalculate_workbook_inner(
         circular_cells: circular.len(),
         steps_used: ctx.steps,
         timed_out: ctx.timed_out,
+        formulas_as_values: 0,
         unsupported_cells: unsupported_coords.len(),
         evaluated_coords,
         circular_coords: circular.into_iter().collect(),
@@ -1463,14 +1469,13 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         let mut columns = Vec::new();
         for item in items {
             match item {
-                SrefItem::Column(name) => columns.push(
+                SrefItem::Column(name) => columns.push({
+                    let text = crate::table::column_text(&name);
                     table.range.start_col
-                        + table
-                            .columns
-                            .iter()
-                            .position(|c| c.name.eq_ignore_ascii_case(&name))?
-                            as u32,
-                ),
+                        + table.columns.iter().position(|c| {
+                            crate::table::column_text(&c.name).eq_ignore_ascii_case(&text)
+                        })? as u32
+                }),
                 SrefItem::Special(s) => {
                     bounds = match s.to_ascii_lowercase().as_str() {
                         "#data" => table.data_row_bounds(),

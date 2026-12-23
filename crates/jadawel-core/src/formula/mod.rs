@@ -1,6 +1,7 @@
 pub mod ast;
 mod cells;
 pub mod eval;
+pub(crate) mod excel_names;
 pub mod lexer;
 pub mod parser;
 
@@ -10,6 +11,7 @@ pub use eval::{
     recalculate_workbook, recalculate_workbook_at, recalculate_workbook_with_clock,
     recalculate_workbook_with_date_and_clock, EvalLimits, RecalcReport,
 };
+pub use excel_names::to_shown as shown_formula;
 pub use parser::parse_formula;
 
 // Keep the native build_budgeted API compatible with std::time::Instant.

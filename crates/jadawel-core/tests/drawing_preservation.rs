@@ -937,6 +937,61 @@ fn many_large_charts_open_and_save() {
     assert!(sizes.len() == 50 && sizes.iter().all(|&len| len > 1_600_000));
 }
 
+/// One sheet of numbers, plotted by many charts that carry no values yet.
+fn charts_without_values(charts: usize, rows: usize) -> Vec<u8> {
+    let cells: String = (1..=rows)
+        .map(|r| {
+            let value = 0.123_456_789 + r as f64;
+            format!(r#"<row r="{r}"><c r="A{r}"><v>{value}</v></c></row>"#)
+        })
+        .collect();
+    let mut book = Book::new().sheet(Some("drawing1.xml"));
+    let sheet = String::from_utf8(book.parts["xl/worksheets/sheet1.xml"].clone()).unwrap();
+    let (head, rest) = sheet.split_once("<sheetData>").unwrap();
+    let (_, tail) = rest.split_once("</sheetData>").unwrap();
+    book = book.file(
+        "xl/worksheets/sheet1.xml",
+        format!("{head}<sheetData>{cells}</sheetData>{tail}"),
+    );
+    let chart = format!(
+        r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea><c:lineChart><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:f>Sheet1!$A$1:$A${rows}</c:f><c:numCache><c:ptCount val="0"/></c:numCache></c:numRef></c:val></c:ser></c:lineChart></c:plotArea></c:chart></c:chartSpace>"#
+    );
+    let ids: Vec<_> = (1..=charts)
+        .map(|n| (format!("rId{n}"), format!("../charts/chart{n}.xml")))
+        .collect();
+    let mut anchors = String::new();
+    for (n, (id, _)) in ids.iter().enumerate() {
+        let path = format!("xl/charts/chart{}.xml", n + 1);
+        book = book.part(&path, CHART_TYPE, chart.clone());
+        anchors += &anchored("", &frame(2 + n as u32)).replace("rId1", id);
+    }
+    let targets: Vec<_> = ids
+        .iter()
+        .map(|(id, target)| (id.as_str(), "chart", target.as_str()))
+        .collect();
+    book.drawing("drawing1.xml", &anchors, &targets)
+        .build("charts-without-values")
+}
+
+#[test]
+fn every_chart_that_is_saved_with_new_values_opens_again() {
+    // With all their values, these charts take more than a file may hold.
+    let mut session = open(&charts_without_values(75, 40_000));
+    session.set_cell_input(0, 0, 0, "5").unwrap();
+    let bytes = write_xlsx(session.workbook()).unwrap();
+    let sizes: Vec<_> = unpack(&bytes)
+        .iter()
+        .filter(|(name, _)| name.starts_with("xl/charts/chart"))
+        .map(|(_, data)| data.len())
+        .collect();
+    assert_eq!(sizes.len(), 75);
+    assert!(sizes.iter().filter(|&&len| len > 1_000_000).count() > 40);
+    let again = open(&bytes);
+    let sheet = &again.workbook().sheets[0];
+    assert_eq!(sheet.charts.len(), 75);
+    assert!(!sheet.loses_drawings());
+}
+
 #[test]
 fn parts_beyond_the_limit_are_left_out_when_opening() {
     let limits = SecurityLimits {
