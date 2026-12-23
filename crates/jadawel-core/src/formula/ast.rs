@@ -3,7 +3,6 @@ use std::time::Duration;
 
 use crate::clock::{CalcClock, MonotonicDeadline};
 use crate::error::Result;
-use crate::formula::parser::parse_formula;
 use crate::formula::EvalStart;
 use crate::model::{CellError, Workbook};
 
@@ -424,7 +423,7 @@ fn collect_expr_deps_budgeted(
             let Some((scope, def)) = wb.resolve_name(current_sheet, name) else {
                 return false;
             };
-            let Ok(sub) = parse_formula(def, NAME_PARSE_DEPTH) else {
+            let Ok(sub) = wb.parse_formula(def, NAME_PARSE_DEPTH) else {
                 return false;
             };
             collect_expr_deps_budgeted(
@@ -568,7 +567,7 @@ fn collect_expr_deps_with_deadline(
             let Some((scope, def)) = wb.resolve_name(current_sheet, name) else {
                 return Ok(false);
             };
-            let Ok(sub) = parse_formula(def, NAME_PARSE_DEPTH) else {
+            let Ok(sub) = wb.parse_formula(def, NAME_PARSE_DEPTH) else {
                 return Ok(false);
             };
             collect_expr_deps_with_deadline(

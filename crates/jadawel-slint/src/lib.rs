@@ -1102,7 +1102,7 @@ impl ViewerState {
             if let Some(formula) = &cell.formula {
                 return (
                     cell_ref,
-                    format!("={}", jadawel_core::formula::shown_formula(formula)),
+                    format!("={}", self.workbook.shown_formula(formula)),
                     true,
                 );
             }
