@@ -369,6 +369,7 @@ fn whole_columns_are_formatted_and_wrapped() {
 
     with(&w, &[Key::Control], " ");
     assert_eq!(w.global::<CellSize>().get_whole(), 1);
+    assert_eq!(w.get_count(), "1", "only filled cells count");
     assert!(w.invoke_action(A::Bold, 0), "{}", w.get_message());
     go(&w, 500, 0);
     assert!(w.get_bold(), "empty cells of the column too");
