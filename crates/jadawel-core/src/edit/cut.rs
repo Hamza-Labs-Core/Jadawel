@@ -317,6 +317,12 @@ impl EditSession {
             return refuse(MERGE_IN_TABLE_MESSAGE);
         }
 
+        let arrays: Vec<MergedRange> = cells_in(&self.wb.sheets[from], source)
+            .filter(|(_, cell)| cell.formula.is_some())
+            .filter_map(|(_, cell)| Some(mv.shifted(cell.array_range?)))
+            .collect();
+        paste::check_arrays_in_tables(&self.wb.sheets[to], &arrays)?;
+
         let mut cells = Vec::new();
         for (&(r, c), cell) in cells_in(&self.wb.sheets[from], source) {
             let mut cell = cell.clone();

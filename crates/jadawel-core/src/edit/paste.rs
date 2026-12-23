@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 use super::*;
-use crate::clipboard::{shown_value, Clip, ClipCell, ClipContent, ClipFormula};
+use crate::clipboard::{shown_value, Clip, ClipCell, ClipContent, ClipFormula, Lost, StyleIndex};
 use crate::formula::{parse_formula, Expr};
 use crate::model::Hyperlink;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 /// Shown when a paste would change part of a merged cell. Same wording as Excel.
 pub const PASTE_MERGE_MESSAGE: &str = "We can't do that to a merged cell.";
@@ -11,6 +11,11 @@ pub const PASTE_MERGE_MESSAGE: &str = "We can't do that to a merged cell.";
 pub const PASTE_SPACE_MESSAGE: &str = "The copied cells do not fit here.";
 /// Shown when merged cells or an array formula would be torn by rows that a filter hides.
 pub const PASTE_FILTER_MESSAGE: &str = "Clear the filter before pasting merged cells.";
+
+/// Shown when rows that a filter hides are between those of an array formula.
+pub const PASTE_ARRAY_FILTER_MESSAGE: &str = "Clear the filter before pasting an array formula.";
+/// Shown when an array formula would be in a table, where Excel does not open it.
+pub const ARRAY_IN_TABLE_MESSAGE: &str = "This array formula cannot be placed in a table.";
 
 /// What a paste takes from the copied cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +34,8 @@ pub struct PasteReport {
     /// Formulas of another app or workbook that were pasted as their results, because
     /// they need a sheet, a name or a table that is not here.
     pub formulas_as_values: usize,
+    /// Cells of an array formula that was not copied whole, pasted as their results.
+    pub arrays_as_values: usize,
 }
 
 /// The format of a pasted cell, before it has a number in this workbook.
@@ -66,15 +73,18 @@ impl EditSession {
     ) -> Result<PasteReport> {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, selection.end_row, selection.end_col)?;
+        // Whole rows and columns are mostly empty. What was copied but not filled only
+        // clears the cells that it lands on.
         let trimmed;
-        let clip = if u64::from(clip.rows) * u64::from(clip.cols) > MAX_RANGE_EDIT_CELLS as u64 {
-            trimmed = clip.trimmed();
-            &trimmed
-        } else {
-            clip
-        };
+        let (filled_rows, filled_cols) =
+            if u64::from(clip.rows) * u64::from(clip.cols) > MAX_RANGE_EDIT_CELLS as u64 {
+                trimmed = clip.trimmed();
+                (trimmed.rows, trimmed.cols)
+            } else {
+                (clip.rows, clip.cols)
+            };
         let sheet = &self.wb.sheets[sheet_idx];
-        let (rows, cols) = paste_target(sheet, selection, clip)?;
+        let (rows, cols) = paste_target(sheet, selection, clip, (filled_rows, filled_cols))?;
         let target = MergedRange {
             start_row: rows[0],
             start_col: cols.start,
@@ -97,13 +107,20 @@ impl EditSession {
             covered_cells(sheet, target)
         };
 
-        let mut as_values = 0;
+        let (mut as_values, mut arrays_as_values) = (0, 0);
         let mut usable: HashMap<Arc<str>, bool> = HashMap::new();
-        let mut planned: Vec<Planned> = Vec::with_capacity(rows.len() * cols.len());
+        let mut planned: Vec<Planned> = Vec::new();
         let mut net_added = 0isize;
         for (i, &row) in rows.iter().enumerate() {
+            let from_row = i as u32 % clip.rows;
+            if from_row >= filled_rows {
+                continue;
+            }
             for col in cols.clone() {
-                let key = (i as u32 % clip.rows, (col - cols.start) % clip.cols);
+                let key = (from_row, (col - cols.start) % clip.cols);
+                if key.1 >= filled_cols {
+                    continue;
+                }
                 let copied = clip.cells.get(&key);
                 let blank = copied.is_none_or(ClipCell::is_blank);
                 if covered.contains(&(row, col)) {
@@ -119,6 +136,10 @@ impl EditSession {
                     None if formatted => None,
                     None => kept_format(old),
                     Some(copied) => {
+                        if mode == PasteMode::All {
+                            as_values += usize::from(copied.lost == Some(Lost::Formula));
+                            arrays_as_values += usize::from(copied.lost == Some(Lost::Array));
+                        }
                         let formula = match &copied.formula {
                             Some(f) if mode == PasteMode::All => {
                                 let ok = !clip.foreign
@@ -153,8 +174,32 @@ impl EditSession {
                 planned.push(((row, col), next));
             }
         }
+        if (filled_rows, filled_cols) != (clip.rows, clip.cols) && clip.formatted {
+            for (&(row, col), old) in sheet
+                .cells
+                .range((target.start_row, 0)..=(target.end_row, u32::MAX))
+            {
+                let Ok(i) = rows.binary_search(&row) else {
+                    continue;
+                };
+                let filled = i as u32 % clip.rows < filled_rows
+                    && (col.wrapping_sub(cols.start)) % clip.cols < filled_cols;
+                if filled || !cols.contains(&col) || covered.contains(&(row, col)) {
+                    continue;
+                }
+                let next = if formatted {
+                    None
+                } else {
+                    kept_format(Some(old))
+                };
+                net_added -= isize::from(next.is_none());
+                planned.push(((row, col), next));
+            }
+            planned.sort_by_key(|(at, _)| *at);
+        }
+        let mut arrays = Vec::new();
         if mode == PasteMode::All {
-            plan_arrays(clip, &rows, &cols, &mut planned);
+            arrays = plan_arrays(sheet, clip, &rows, &cols, &mut planned)?;
         }
         if self.total_cells().saturating_add_signed(net_added) > MAX_EDIT_WORKBOOK_CELLS {
             return Err(JadawelError::SecurityLimit(
@@ -172,6 +217,7 @@ impl EditSession {
         };
         self.run_recalc_transaction(projection, |wb| {
             let mut styles: HashMap<Format, usize> = HashMap::new();
+            let mut known = StyleIndex::of(&wb.styles);
             let mut written = Vec::with_capacity(planned.len());
             let mut last_content = None;
             for (key, next) in planned {
@@ -183,7 +229,7 @@ impl EditSession {
                 cell.style_id = match styles.get(&format) {
                     Some(&style) => style,
                     None => {
-                        let style = format_style(wb, clip, &format);
+                        let style = format_style(wb, &mut known, clip, &format);
                         styles.insert(format, style);
                         style
                     }
@@ -201,13 +247,20 @@ impl EditSession {
             rename_table_headers(wb, sheet_idx, &written);
             let sheet = &mut wb.sheets[sheet_idx];
             if let Some(last) = last_content {
-                extend_tables(sheet, &rows, last, target);
+                extend_tables(sheet, &rows, last, target, &arrays);
             }
             recompute_sheet_extents(sheet);
         })?;
+        let last_row = (rows.len() as u32 - 1) / clip.rows * clip.rows + filled_rows - 1;
+        let last_col = (cols.len() as u32 - 1) / clip.cols * clip.cols + filled_cols - 1;
         Ok(PasteReport {
-            range: target,
+            range: MergedRange {
+                end_row: rows[last_row as usize],
+                end_col: cols.start + last_col,
+                ..target
+            },
             formulas_as_values: as_values,
+            arrays_as_values,
         })
     }
 
@@ -231,11 +284,13 @@ impl EditSession {
 }
 
 /// The rows and columns to paste on: as many visible rows as are needed, and the whole
-/// selection if it holds the copy a whole number of times.
+/// selection if it holds the copy a whole number of times. Only the first `filled` rows
+/// and columns of the copy have something in them, and only they need a place.
 fn paste_target(
     sheet: &Sheet,
     selection: MergedRange,
     clip: &Clip,
+    filled: (u32, u32),
 ) -> Result<(Vec<u32>, std::ops::Range<u32>)> {
     if clip.rows == 0 || clip.cols == 0 {
         return refuse("Nothing to paste.");
@@ -264,19 +319,23 @@ fn paste_target(
         u64::from(clip.rows) * u64::from(down),
         u64::from(clip.cols) * u64::from(across),
     );
-    if count * width > MAX_RANGE_EDIT_CELLS as u64 {
+    let filled_cells = u64::from(filled.0) * u64::from(filled.1);
+    if filled_cells * u64::from(down) * u64::from(across) > MAX_RANGE_EDIT_CELLS as u64 {
         return Err(JadawelError::SecurityLimit(
             "pasted range exceeds maximum cell count".to_string(),
         ));
     }
-    let end_col = u64::from(selection.start_col) + width;
+    let first_col = u64::from(selection.start_col);
+    let end_col = first_col + width - u64::from(clip.cols - filled.1);
     let rows: Vec<u32> = (selection.start_row..MAX_EXCEL_ROWS)
         .filter(|&r| !sheet.filtered_out(r))
         .take(count as usize)
         .collect();
-    if rows.len() < count as usize || end_col > u64::from(MAX_EXCEL_COLS) {
+    let needed = count - u64::from(clip.rows - filled.0);
+    if (rows.len() as u64) < needed || end_col > u64::from(MAX_EXCEL_COLS) {
         return refuse(PASTE_SPACE_MESSAGE);
     }
+    let end_col = (first_col + width).min(u64::from(MAX_EXCEL_COLS));
     Ok((rows, selection.start_col..end_col as u32))
 }
 
@@ -507,46 +566,83 @@ impl<'a> Pasted<'a> {
     }
 }
 
-/// Array formulas that were copied whole are pasted as arrays. The results around the
-/// first cell follow from the recalculation.
-fn plan_arrays(clip: &Clip, rows: &[u32], cols: &std::ops::Range<u32>, planned: &mut [Planned]) {
+/// Array formulas that were copied whole are pasted as arrays, or not at all. The
+/// results around the first cell follow from the recalculation. Returns their places.
+fn plan_arrays(
+    sheet: &Sheet,
+    clip: &Clip,
+    rows: &[u32],
+    cols: &std::ops::Range<u32>,
+    planned: &mut [Planned],
+) -> Result<Vec<MergedRange>> {
     let arrays: Vec<_> = clip
         .cells
         .iter()
         .filter_map(|(&at, cell)| Some((at, cell.array?)))
         .collect();
+    let mut placed = Vec::new();
     if arrays.is_empty() {
-        return;
+        return Ok(placed);
     }
     for top in (0..rows.len()).step_by(clip.rows as usize) {
         for left in cols.clone().step_by(clip.cols as usize) {
             for &((r, c), (down, across)) in &arrays {
                 let (first, last) = (top + r as usize, top + (r + down) as usize - 1);
-                if last >= rows.len() || !unbroken(rows, first, last) {
-                    continue;
+                if last >= rows.len() || left + c + across > cols.end {
+                    return refuse(PASTE_SPACE_MESSAGE);
                 }
                 let at = (rows[first], left + c);
                 let Ok(i) = planned.binary_search_by_key(&at, |(key, _)| *key) else {
                     continue;
                 };
-                if let Some((cell, _)) = &mut planned[i].1 {
-                    if cell.formula.is_some() {
-                        cell.array_range = Some(MergedRange {
-                            start_row: at.0,
-                            start_col: at.1,
-                            end_row: rows[last],
-                            end_col: at.1 + across - 1,
-                        });
-                    }
+                // Its results were pasted instead if the formula cannot be used here.
+                let Some((cell, _)) = &mut planned[i].1 else {
+                    continue;
+                };
+                if cell.formula.is_none() {
+                    continue;
                 }
+                if !unbroken(rows, first, last) {
+                    return refuse(PASTE_ARRAY_FILTER_MESSAGE);
+                }
+                let range = MergedRange {
+                    start_row: at.0,
+                    start_col: at.1,
+                    end_row: rows[last],
+                    end_col: at.1 + across - 1,
+                };
+                cell.array_range = Some(range);
+                placed.push(range);
             }
         }
     }
+    check_arrays_in_tables(sheet, &placed)?;
+    Ok(placed)
 }
 
-fn format_style(wb: &mut Workbook, clip: &Clip, format: &Format) -> usize {
+/// Excel refuses a file with an array formula of several cells in a table, or with one
+/// that stands for a total.
+pub(super) fn check_arrays_in_tables(sheet: &Sheet, arrays: &[MergedRange]) -> Result<()> {
+    for &array in arrays {
+        let single = (array.start_row, array.start_col) == (array.end_row, array.end_col);
+        let inside = |t: &Table| {
+            ranges_intersect(t.range, array) && (!single || t.is_total_row(array.start_row))
+        };
+        if sheet.tables.iter().any(inside) {
+            return refuse(ARRAY_IN_TABLE_MESSAGE);
+        }
+        if !single {
+            check_opaque_table_collision(sheet, |table| {
+                table.range_hint.is_none_or(|r| ranges_intersect(r, array))
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn format_style(wb: &mut Workbook, known: &mut StyleIndex, clip: &Clip, format: &Format) -> usize {
     match *format {
-        Format::Copied(style) => intern_style_in(wb, clip.styles[style].clone()),
+        Format::Copied(style) => known.intern(&mut wb.styles, clip.styles[style].clone()),
         Format::Kept {
             style,
             content,
@@ -563,7 +659,7 @@ fn format_style(wb: &mut Workbook, clip: &Clip, format: &Format) -> usize {
                 next.num_fmt_id = 0;
                 next.num_fmt_code = Some(code.into());
             }
-            intern_style_in(wb, next)
+            known.intern(&mut wb.styles, next)
         }
     }
 }
@@ -571,57 +667,99 @@ fn format_style(wb: &mut Workbook, clip: &Clip, format: &Format) -> usize {
 /// Header cells name the columns of their table: give each a text that no other column
 /// has, and carry new names over to the formulas that use them.
 fn rename_table_headers(wb: &mut Workbook, sheet_idx: usize, written: &[(u32, u32)]) {
+    struct Renamed {
+        display: String,
+        internal: String,
+        range: MergedRange,
+        before: String,
+        after: String,
+    }
     let sheet = &mut wb.sheets[sheet_idx];
-    let mut renamed: Vec<(String, String, MergedRange, String, String)> = Vec::new();
+    let mut renamed: Vec<Renamed> = Vec::new();
     for t in 0..sheet.tables.len() {
-        let range = sheet.tables[t].range;
-        for col in range.start_col..=range.end_col {
-            let at = (range.start_row, col);
-            if !sheet.tables[t].header_row || written.binary_search(&at).is_err() {
-                continue;
-            }
-            let table = &mut sheet.tables[t];
-            let i = (col - range.start_col) as usize;
+        let table = &mut sheet.tables[t];
+        let range = table.range;
+        if !table.header_row {
+            continue;
+        }
+        let is_new = |i: usize| {
+            written
+                .binary_search(&(range.start_row, range.start_col + i as u32))
+                .is_ok()
+        };
+        // Only names that stay are in the way. The others give theirs up.
+        let columns = table.columns.iter().enumerate();
+        let mut used: HashSet<String> = columns
+            .filter(|(i, _)| !is_new(*i))
+            .map(|(_, column)| column.name.to_lowercase())
+            .collect();
+        for i in (0..table.columns.len()).filter(|&i| is_new(i)) {
+            let at = (range.start_row, range.start_col + i as u32);
             let old = sheet.cells.get(&at);
             let text = old.map_or(String::new(), |cell| cell.value.to_plain_string());
             let style_id = old.map_or(0, |cell| cell.style_id);
             let wanted = (!text.trim().is_empty()).then_some(text.as_str());
-            let name = table.unique_column_name(wanted, Some(i));
-            if let Some(column) = table.columns.get_mut(i).filter(|c| c.name != name) {
+            let name = unique_column_name_against(wanted, &used);
+            used.insert(name.to_lowercase());
+            let column = &mut table.columns[i];
+            if column.name != name {
                 let before = std::mem::replace(&mut column.name, name.clone());
                 table.dirty = true;
-                renamed.push((
-                    table.display_name.clone(),
-                    table.name.clone(),
+                renamed.push(Renamed {
+                    display: table.display_name.clone(),
+                    internal: table.name.clone(),
                     range,
                     before,
-                    name.clone(),
-                ));
+                    after: name.clone(),
+                });
             }
             let cell = Cell {
                 value: CellValue::text(name),
                 style_id,
                 ..Cell::default()
             };
-            sheet.set_cell(at.0, at.1, cell);
+            sheet.cells.insert(at, cell);
         }
     }
-    for (display, internal, range, old_col, new_col) in &renamed {
+    let mut rename = |r: &Renamed, old_col: &str, new_col: &str| {
         let rename = |table_name, rewrite_unqualified| StructuredRefRewrite::RenameColumn {
             table_name,
             old_col,
             new_col,
             rewrite_unqualified,
         };
-        rewrite_workbook_structured_refs(wb, Some((sheet_idx, *range)), &rename(display, true));
-        if !internal.eq_ignore_ascii_case(display) {
-            rewrite_workbook_structured_refs(wb, None, &rename(internal, false));
+        let home = Some((sheet_idx, r.range));
+        rewrite_workbook_structured_refs(wb, home, &rename(&r.display, true));
+        if !r.internal.eq_ignore_ascii_case(&r.display) {
+            rewrite_workbook_structured_refs(wb, None, &rename(&r.internal, false));
+        }
+    };
+    // Columns that swap their names need a name in between that nobody has.
+    let taken: HashSet<String> = renamed.iter().map(|r| r.before.to_lowercase()).collect();
+    let swaps = |r: &Renamed| taken.contains(&r.after.to_lowercase());
+    let between = |i: usize| format!("\u{E000}{i}");
+    if renamed.iter().any(swaps) {
+        for (i, r) in renamed.iter().enumerate() {
+            rename(r, &r.before, &between(i));
+        }
+        for (i, r) in renamed.iter().enumerate() {
+            rename(r, &between(i), &r.after);
+        }
+    } else {
+        for r in &renamed {
+            rename(r, &r.before, &r.after);
         }
     }
 }
 
 /// A table grows over rows that are pasted right below it, as it does when typing there.
-fn extend_tables(sheet: &mut Sheet, rows: &[u32], last: u32, target: MergedRange) {
+fn extend_tables(
+    sheet: &mut Sheet,
+    rows: &[u32],
+    last: u32,
+    target: MergedRange,
+    arrays: &[MergedRange],
+) {
     for t in 0..sheet.tables.len() {
         let table = &sheet.tables[t];
         let end = table.range.end_row;
@@ -647,7 +785,8 @@ fn extend_tables(sheet: &mut Sheet, rows: &[u32], last: u32, target: MergedRange
         let blocked = others
             .filter(|(i, _)| *i != t)
             .any(|(_, other)| ranges_intersect(other.range, new))
-            || sheet.merged_cells.iter().any(|&m| ranges_intersect(m, new));
+            || sheet.merged_cells.iter().any(|&m| ranges_intersect(m, new))
+            || arrays.iter().any(|&a| ranges_intersect(a, new));
         if !blocked {
             extend_table(&mut sheet.tables[t], last);
         }

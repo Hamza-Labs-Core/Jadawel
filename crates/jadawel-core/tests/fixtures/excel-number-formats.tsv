@@ -1,0 +1,549 @@
+ok	B2[$-2060401]dd/mm/yyyy
+no	[HIJ][$-2060401]dd/mm/yyyy
+ok	B2dd/mm/yyyy
+ok	B1dd/mm/yyyy
+no	[ENG][$-409]d\-mmm\-yy;@
+ok	[$-409]d\-mmm\-yy;@
+no	BOOLEAN
+no	TT.MM.JJJJ
+no	NNNNMMMM D, YYYY
+ok	YYYY
+no	[[[
+no	"abc
+no	Yes/No
+ok	"Yes";"Yes";"No"
+ok	[$€-2] #,##0.00_);[Red]([$€-2] #,##0.00)
+ok	0 5
+ok	0" of 10"
+ok	0 ر.س
+ok	0.0.0
+ok	#,##0 €
+ok	€0
+ok	£0
+ok	$0
+ok	0!
+ok	0a
+ok	0 x
+no	0E0
+ok	0E+00
+no	0E+
+ok	# ?/?
+ok	# ?/16
+ok	0/0
+ok	h:mm:ss.000
+ok	ss.0
+ok	yyyy.0
+ok	[h]:mm:ss
+ok	[hh]:mm
+ok	[m]
+ok	[ss].00
+ok	[Red]0
+ok	[Color10]0
+no	[Color57]0
+no	[Blau]0
+ok	[<=100]0;[Red]0
+ok	[>0]0;[<0]0;0
+no	[<100]0;[>5]0;[=3]0
+ok	0;0;0;@
+no	0;0;0;@;0
+no	@;0
+no	0@
+ok	@@
+ok	General" x"
+ok	General;-General
+ok	GENERAL
+no	Standard
+ok	_(* #,##0_)
+ok	0**
+ok	0* * 0
+no	0_
+no	0\
+no	*
+no	_
+ok	AM/PM
+ok	h AM/PM
+ok	h a/p
+ok	e
+ok	ge
+ok	gggee
+ok	b
+ok	bbbb
+ok	yyyyy
+ok	yyyyyyyyy
+ok	ddddd
+ok	mmmmmm
+ok	hhh
+ok	sss
+ok	0%%
+ok	%
+ok	0,
+ok	,0
+ok	0-0-0
+ok	(0)
+ok	{0}
+ok	0~
+ok	0^
+ok	0&
+ok	0'
+ok	0<
+ok	0>
+ok	0=
+ok	0|
+ok	0`
+no	0@0
+ok	#
+ok	?
+ok	[$-401]0
+ok	[$-zzz]0
+ok	[$]0
+ok	[$x]0
+ok	[$-,200]0
+ok	[$-F800]dddd, mmmm dd, yyyy
+ok	[DBNum1]0
+ok	[$-1170000]yyyy-mm-dd
+no	[~Hijri]yyyy-mm-dd
+ok	d"th" mmm
+ok	d.m.yyyy h:mm
+no	0 h
+no	dd-0
+ok	yyyy/mm/dd;@
+ok	a
+no	n
+ok	0;;;
+ok	;;;
+ok	;
+no	General General
+ok	"a""b"0
+ok	+0
+no	0:00
+no	0/00/00
+no	E+0
+ok	1
+ok	12
+ok	0 "x" 1
+no	[Black][White]0
+ok	[Red][<5]0
+ok	[<5][Red]0
+no	[ ]0
+no	[]0
+ok	0]
+no	"""0
+ok	x
+ok	G/General
+no	GEN
+no	0 dd
+ok	0.00E+00 "V"
+ok	0€0
+ok	د
+ok	yyyy年m月d日
+ok	yyyy"年"m"月"
+ok	#.##0,00
+ok	0.000.0
+ok	aaa
+ok	aaaa
+ok	r
+ok	rr
+ok	0 0
+ok	0 0
+ok	h:m:s
+no	mm:ss.0000
+ok	[s].0
+ok	@" x"
+no	"x"@0
+ok	[$USD] 0
+ok	[$USD-409]0
+ok	[$-409]AM/PM
+ok	[$-FFFFFFFFF]0
+ok	[$-409]h:mm AM/PM;@
+ok	[$-1000000]0
+ok	[Magenta]General
+ok	0" "\ 
+ok	0;[Red]-0;"-"
+ok	0{TAB}0
+ok	000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+ok	0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+no	"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+no	"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+no	"ممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممم"
+ok	yyyy,mm
+ok	yyyy:mm
+no	yyyy%
+no	yyyy#
+no	yyyy ?
+no	yyyy 0
+no	0 yyyy
+no	General0
+no	0General
+ok	General"x"
+ok	"x"General
+ok	yyyy General
+ok	General yyyy
+no	@ yyyy
+no	General@
+ok	General %
+no	General.0
+no	hh:mm AM/PM 0
+no	[h]0
+ok	[h] yyyy
+ok	yyyy [h]
+no	[h]:[m]
+no	E+00
+ok	0.0E+0 0
+no	0E+00E+00
+ok	0E+0.0
+no	0e+0
+ok	0E-0
+ok	0E+#
+ok	0E+?
+ok	#E+0
+no	0E 0
+no	0.0/0
+no	0/0.0
+ok	# ?/? x
+ok	0/5
+ok	0/50
+no	?/?/?
+no	0E+00/0
+no	0/0E+0
+ok	# ?/?%
+ok	0 0/0
+ok	0/0 0
+no	#/
+no	/0
+ok	0 / 0
+ok	0 "x"/0
+ok	ss.000
+no	ss.0000
+ok	.00
+ok	s.00
+ok	h.00
+ok	m.00
+ok	h:mm.0
+no	ss,0
+no	ss.0 0
+ok	yyyy.00
+ok	yyyy .0
+ok	A/P
+no	A/P 0
+ok	h A/p
+ok	0;@
+ok	0;0;@
+no	@;@
+no	@;0;0
+no	0;@;0
+no	0;0;0;0
+no	[Red]@;0
+no	[>1]@
+ok	;;;@
+no	;;;;
+ok	;;@
+ok	0;yyyy;@
+ok	yyyy;0;@
+ok	[>1]0;0;0;@
+no	[>1]0;[>2]0;0;0
+ok	[>1]0;[>2]0;0;@
+ok	[>1]0;[>2]0;@
+ok	[>1]0;[>2]0;[Red]0
+no	[>1]0;[>2]0;[>3]0
+no	[>1]0;0;[>2]0
+ok	0;[>1]0
+no	0;0;[>1]0
+ok	[>=1e3]0
+ok	[>-1]0
+ok	[> 1]0
+no	[ >1]0
+ok	[>x]0
+ok	[>]0
+ok	[>1.5]0
+ok	[>1,5]0
+ok	[=0]"x";0
+ok	[>1]
+ok	[<>1]0
+ok	[=>1]0
+ok	[Color 1]0
+ok	[color1]0
+no	[Color0]0
+ok	[Color56]0
+ok	[Color01]0
+ok	[RED]0
+no	[ Red]0
+ok	[Red ]0
+ok	[red] 0
+ok	0[Red]
+ok	[Red]0[$x]
+ok	[Red]
+ok	yyyy[Red]
+ok	0[>1]
+no	[>1][<5]0
+no	[DBNum5]0
+ok	[DBNum4]0
+no	[DBNum]0
+ok	[dbnum1]0
+no	[Rot]0
+ok	[$-0401]0
+ok	[$-xyz12]0
+ok	[$-409;]0
+ok	[$a-b-c]0
+ok	[$"x"]0
+ok	[$x]
+ok	[$-]0
+ok	[$[]0
+ok	[$a]yyyy
+ok	yyyy[$-409]
+ok	0[$-409]0
+ok	[$$-409]#,##0.00
+ok	[$ر.س-401] #,##0.00
+ok	[$ر.س.‏-401]#,##0.00
+ok	#,##0.00 [$ر.س.‏-401]
+no	[$123456789012345678901234567890123456789012345678901234567890-401]0
+ok	[h]:mm;@
+ok	[hhh]
+ok	[hhhhhhhhhhhh]
+ok	[mm]:ss
+no	[y]
+no	[d]
+no	[m]0
+ok	[h]:mm:ss.00
+no	[hm]
+ok	[H]:MM
+no	[h][m]
+no	h[h]
+ok	B2yyyy;@
+ok	b2yyyy
+no	B20
+ok	B2
+ok	B2General
+no	B3yyyy
+no	B 2
+no	0B2
+no	B2B1yyyy
+no	yyyyB2
+ok	[$-401]B2yyyy
+no	"x"B2yyyy
+ok	B2[$-401]yyyy
+ok	B2;B2
+ok	0\"
+ok	\\0
+ok	0_"0
+ok	*"0
+no	0*
+ok	0_\
+ok	""0
+ok	0""
+ok	0"a;b"
+ok	0\;
+ok	_;0
+ok	#,##0 ,0
+ok	0,,,
+ok	0,0,0
+ok	0.0,0
+ok	0..0
+ok	0. 0
+ok	0.0.
+ok	%0%
+no	%yyyy
+ok	dd.mm.yyyy;@
+ok	d/m/yyyy
+ok	d\/m
+ok	yyyy-mm-dd"T"hh:mm:ss
+ok	yyyy-mm-ddThh:mm:ss
+ok	hh:mm:ss Z
+ok	hh"h"mm
+ok	hh h
+ok	@"x"@
+no	@0
+no	@#
+no	@yyyy
+no	@General
+ok	@@@
+no	@.@
+ok	@,@
+no	@/@
+no	@%
+ok	@:@
+ok	@ $
+no	0:0
+ok	0 :
+no	:0
+ok	0_:
+no	0.0:0
+no	yyyy:0
+ok	$yyyy
+ok	€yyyy
+ok	yyyy€
+ok	yyyy$
+ok	yyyy(m)
+ok	yyyy{
+ok	yyyy!
+ok	yyyy&m
+ok	yyyy^m
+ok	yyyy~m
+ok	yyyy+m
+ok	yyyy=m
+ok	yyyy<m
+ok	yyyy|m
+ok	yyyy`m
+ok	yyyy'm
+ok	yyyy]
+ok	yyyy;;
+ok	yyyy**
+ok	yyyy_m
+ok	# #
+ok	#?0
+ok	0#
+ok	0?#
+ok	0 #
+ok	General;General;General;General
+no	General;General;General;General;General
+ok	General;@
+ok	[Red]General
+ok	[Red]General;0
+ok	_-* #,##0.00\ "€"_-;\-* #,##0.00\ "€"_-;_-* "-"??\ "€"_-;_-@_-
+ok	_($* #,##0.00_);_($* (#,##0.00);_($* "-"??_);_(@_)
+ok	#,##0_);[Red]\(#,##0\)
+ok	[$-F400]h:mm:ss AM/PM
+ok	[$-10000]0
+ok	[$-1010000]yyyy/mm/dd;@
+ok	[$-2010401]d/mm/yyyy;@
+ok	0 ;(0)
+ok	#"x"#
+ok	0"x"0.0
+ok	mmm yyyy
+ok	mm/dd
+ok	mm:ss
+ok	mm:mm
+ok	hh:mm:ss:ss
+ok	yyyy yyyy
+ok	c
+ok	d
+ok	f
+ok	g
+ok	h
+ok	i
+ok	j
+ok	k
+ok	l
+ok	m
+ok	o
+ok	p
+ok	q
+ok	s
+ok	t
+ok	u
+ok	v
+ok	w
+ok	y
+ok	z
+ok	A
+no	B
+ok	C
+ok	D
+no	E
+ok	F
+ok	G
+ok	H
+ok	I
+ok	J
+ok	K
+ok	L
+ok	M
+no	N
+ok	O
+ok	P
+ok	Q
+ok	R
+ok	S
+ok	T
+ok	U
+ok	V
+ok	W
+ok	X
+ok	Y
+ok	Z
+no	0b
+ok	0c
+no	0d
+no	0e
+ok	0f
+no	0g
+no	0h
+ok	0i
+ok	0j
+ok	0k
+ok	0l
+no	0m
+no	0n
+ok	0o
+ok	0p
+ok	0q
+ok	0r
+no	0s
+ok	0t
+ok	0u
+ok	0v
+ok	0w
+ok	0x
+no	0y
+ok	0z
+ok	yyyy a
+ok	yyyy b
+ok	yyyy c
+ok	yyyy e
+ok	yyyy f
+ok	yyyy g
+ok	yyyy i
+ok	yyyy j
+ok	yyyy k
+ok	yyyy l
+no	yyyy n
+ok	yyyy o
+ok	yyyy p
+ok	yyyy q
+ok	yyyy r
+ok	yyyy t
+ok	yyyy u
+ok	yyyy v
+ok	yyyy w
+ok	yyyy x
+ok	yyyy z
+ok	0‏
+ok	‏0
+ok	؜0
+ok	0‏‎;-0
+ok	0٫0
+ok	٠
+ok	０
+ok	0­
+ok	0{LF}0
+ok	0 0
+ok	0😀
+ok	"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+no	"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+no	"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+no	"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+no	"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+no	"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"0
+no	"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"0
+ok	0"مممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممم"
+no	0"مممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممم"
+no	0"مممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممم"
+no	0"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"0"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+no	0"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"0"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+no	0"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"0"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+no	0"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"0"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+no	0_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x
+no	0_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x
+no	0_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x
+no	0_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x_x
+no	0\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x
+no	0\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x
+no	0\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x
+no	0\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x\x
+ok	000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+ok	0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+no	0مممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممم
+no	0مممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممم
+no	0ممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممم
+no	0مممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممم
+no	0مممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممم
+no	0مممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممممم

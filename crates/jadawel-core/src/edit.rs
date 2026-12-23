@@ -37,7 +37,8 @@ use crate::table_xml::{
 
 pub use cut::{MOVE_FILTER_MESSAGE, MOVE_HEADER_MESSAGE, MOVE_SPACE_MESSAGE};
 pub use paste::{
-    PasteMode, PasteReport, PASTE_FILTER_MESSAGE, PASTE_MERGE_MESSAGE, PASTE_SPACE_MESSAGE,
+    PasteMode, PasteReport, ARRAY_IN_TABLE_MESSAGE, PASTE_ARRAY_FILTER_MESSAGE,
+    PASTE_FILTER_MESSAGE, PASTE_MERGE_MESSAGE, PASTE_SPACE_MESSAGE,
 };
 
 /// Shown when merged cells make a fill impossible. Same wording as Excel.

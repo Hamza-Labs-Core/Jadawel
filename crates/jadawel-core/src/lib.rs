@@ -22,9 +22,11 @@ pub mod layout;
 #[cfg(all(feature = "logging", not(target_arch = "wasm32")))]
 pub mod logging;
 pub mod model;
+mod number_code;
 pub mod numfmt;
 pub mod parser;
 pub mod security;
+mod shown;
 pub mod table;
 pub mod table_xml;
 pub mod text;
