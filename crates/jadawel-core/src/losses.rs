@@ -945,9 +945,11 @@ fn border(node: Node<'_, '_>) -> KindSet {
 }
 
 impl Unkept {
-    /// Note that the file does not have the sheet.
-    pub(crate) fn missing(&mut self) {
-        self.kinds.insert(K::Other);
+    /// Note that the sheet could not be read. The file does not have it, or it has macros,
+    /// which nobody opens.
+    pub(crate) fn missing(&mut self, path: &str) {
+        let kind = part_kind(&path.to_ascii_lowercase());
+        self.kinds.insert(kind.unwrap_or(K::Other));
     }
 
     /// What was on the sheet that the model does not have.
