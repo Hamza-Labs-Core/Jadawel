@@ -22,7 +22,8 @@ use slint::{
     SharedString, VecModel,
 };
 
-use crate::update::{UpdateBackend, UpdateHandle};
+use crate::reopen::View;
+use crate::update::{UpdateBackend, UpdateHandle, UpdateInjection};
 use crate::{
     ClipboardProvider, EditAction as Action, JadawelEditor as Window, SystemClipboard,
     MAX_FIND_MATCHES,
@@ -62,13 +63,6 @@ const ALIGN: [HorizontalAlign; 4] = [
     HorizontalAlign::Center,
     HorizontalAlign::Right,
 ];
-
-struct UpdateInjection {
-    config: UpdateConfig,
-    installed: bool,
-    backend: Arc<dyn UpdateBackend>,
-    on_exit: Arc<dyn Fn(&Window) + Send + Sync + 'static>,
-}
 
 /// Connect a standalone editor to its journal. The original input path stays
 /// protected for the entire session, including after saving a copy.
@@ -114,7 +108,7 @@ pub fn bind_editor_with_update_backend(
     Ok(handle.expect("injected updater always returns a handle"))
 }
 
-fn bind_editor_inner(
+pub(crate) fn bind_editor_inner(
     win: &Window,
     session: EditSession,
     source: Option<PathBuf>,
@@ -147,14 +141,7 @@ fn bind_editor_inner(
         Some(inj) => {
             let dirs =
                 crate::update::protected_install_dirs(&inj.config.install_dir, inj.installed);
-            let handle = crate::update::attach_editor_with_backend(
-                win,
-                inj.config,
-                inj.installed,
-                inj.backend,
-                inj.on_exit,
-            );
-            (Some(handle), dirs)
+            (Some(crate::update::attach_editor_with(win, inj)), dirs)
         }
         None => crate::update::attach_editor(win),
     };
@@ -350,7 +337,6 @@ fn bind_editor_inner(
             e.paint(&w);
         }
     });
-    let weak = win.as_weak();
     let hover = editor.clone();
     win.on_chart_tip(move |x, y| {
         hover
@@ -362,6 +348,21 @@ fn bind_editor_inner(
             .map(|hint| SharedString::from(hint.text.as_str()))
             .unwrap_or_default()
     });
+    let weak = win.as_weak();
+    let model = editor.clone();
+    win.on_view_state(move || {
+        weak.upgrade()
+            .map(|w| model.borrow().view_state(&w).into())
+            .unwrap_or_default()
+    });
+    let weak = win.as_weak();
+    let model = editor.clone();
+    win.on_restore_view(move |view| {
+        if let (Some(w), Some(view)) = (weak.upgrade(), View::parse(&view)) {
+            model.borrow_mut().restore_view(&w, &view);
+        }
+    });
+    let weak = win.as_weak();
     win.on_xlsx_omissions(move |arabic| {
         let e = editor.borrow();
         crate::loss_text::for_copy(e.session.workbook(), arabic).into()
@@ -890,6 +891,46 @@ impl Editor {
             .get_cell(s.focus_row, s.focus_col)
             .map_or(0, |c| c.style_id);
         self.session.workbook().style(id)
+    }
+
+    /// The view of the window, for the window that opens in its place.
+    fn view_state(&self, w: &Window) -> String {
+        let s = self.selection();
+        View {
+            sheet: self.sheet,
+            zoom: self.viewport.zoom,
+            scroll: [self.viewport.scroll_x, self.viewport.scroll_y],
+            selection: [s.anchor_row, s.anchor_col, s.focus_row, s.focus_col],
+            rtl: w.get_ui_rtl(),
+            dark: w.get_dark_theme(),
+            rail: w.get_rail_open(),
+            inspector: w.get_inspector_open(),
+        }
+        .to_string()
+    }
+
+    /// The workbook may have changed since: a sheet that is not there any more
+    /// gives the first one, and a place outside the sheet the nearest one.
+    fn restore_view(&mut self, w: &Window, view: &View) {
+        view.restore_look(w);
+        let sheets = &self.session.workbook().sheets;
+        if sheets.get(view.sheet).is_some_and(Sheet::is_visible) {
+            self.sheet = view.sheet;
+            self.layout = GridLayout::for_editor(self.current());
+            let [scroll_x, scroll_y] = view.scroll.map(|at| at.max(0.));
+            let [anchor_row, anchor_col, focus_row, focus_col] = view.selection;
+            self.viewport.scroll_x = scroll_x;
+            self.viewport.scroll_y = scroll_y;
+            self.viewport.selection = Some(SelectionRange {
+                anchor_row: anchor_row.min(MAX_EXCEL_ROWS - 1),
+                anchor_col: anchor_col.min(MAX_EXCEL_COLS - 1),
+                focus_row: focus_row.min(MAX_EXCEL_ROWS - 1),
+                focus_col: focus_col.min(MAX_EXCEL_COLS - 1),
+            });
+            self.normalize_selection();
+        }
+        self.viewport.zoom = view.zoom.clamp(0.5, 2.);
+        self.sync(w);
     }
 
     fn commit(&mut self, w: &Window) -> Result<()> {

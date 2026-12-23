@@ -1,22 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
 //! UI integration tests for the in-app update banner, bilingual "Check for updates"
-//! command palette entry, and dirty/mid-edit install handoff guard in
-//! `JadawelEditor`.
+//! command palette entry, and the question about unsaved changes in `JadawelEditor`.
 
 use std::cell::Cell;
-use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Duration;
 
 use i_slint_backend_testing::ElementHandle;
 use jadawel_core::EditSession;
-use jadawel_slint::update::{
-    parse_release_public_key, HandoffDecision, ManualCheckAction, UpdateModel, RELEASE_PUB_HEX,
-};
 use jadawel_slint::{
     bind_editor, Accents, EditAction, JadawelEditor, KitText, Tokens, UpdatePhase,
 };
-use maktab_kit::update::{AuthenticodePolicy, Lang, ReleaseAsset, StagedUpdate, UpdateConfig};
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model, SharedString};
 
@@ -66,41 +59,6 @@ fn has_debug_info() -> bool {
         return false;
     }
     true
-}
-
-fn staged_update_model() -> UpdateModel {
-    let key = parse_release_public_key(RELEASE_PUB_HEX).unwrap();
-    let mut cfg = UpdateConfig::with_dirs(
-        "Jadawel",
-        "جداول",
-        "0.1.7",
-        "https://github.com/Hamza-Labs-Core/Jadawel/releases/latest/download/release.json",
-        key,
-        PathBuf::from("/tmp/jadawel-install"),
-        PathBuf::from("/tmp/jadawel-staging"),
-    );
-    cfg.authenticode_policy = AuthenticodePolicy::RequireValid;
-    let mut model = UpdateModel::new(cfg, true, Lang::En);
-    assert_eq!(
-        model.request_manual_check(Duration::from_secs(5)),
-        ManualCheckAction::StartWorker
-    );
-    model.finish_check(
-        Duration::from_secs(6),
-        0,
-        Ok(Some(StagedUpdate {
-            version: "0.2.0".to_owned(),
-            target: "windows-x64".to_owned(),
-            path: PathBuf::from("JadawelSetup-0.2.0-windows-x64.exe"),
-            asset: ReleaseAsset {
-                size: 1024,
-                sha256: "0".repeat(64),
-                url: None,
-                filename: None,
-            },
-        })),
-    );
-    model
 }
 
 #[test]
@@ -240,64 +198,92 @@ fn editor_update_installing_freezes_mutations_and_unfreezes_cleanly() {
     assert!(ui.get_dirty());
 }
 
+/// The question about unsaved changes, driven as the updater drives it.
 #[test]
-fn editor_handoff_guard_blocks_inline_cell_edit_formula_bar_and_dirty_workbook() {
+fn the_question_before_an_update_saves_through_the_save_dialog() {
     i_slint_backend_testing::init_no_event_loop();
     let ui = JadawelEditor::new().unwrap();
     bind_editor(&ui, EditSession::new_blank(false), None).unwrap();
     ui.window().set_size(LogicalSize::new(1360., 840.));
     ui.show().unwrap();
     ui.invoke_focus_grid();
+    let answers = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let told = answers.clone();
+    ui.on_update_answer(move |agreed| told.borrow_mut().push(agreed));
+    assert!(ui.invoke_action(EditAction::Bold, 0));
 
-    let mut model = staged_update_model();
+    // What is open closes first, as its Cancel does.
+    ui.invoke_open_dialog("rename".into(), "Other".into());
+    ui.invoke_close_dialogs();
+    assert!(ui.get_dialog().is_empty());
+    assert!(answers.borrow().is_empty());
 
-    // Clean workbook with grid focused: not dirty, not mid-edit.
-    assert!(!ui.get_dirty());
-    assert!(!ui.get_editing_active());
+    ui.invoke_ask_update(true);
+    assert!(ui.get_update_asking());
+    assert_eq!(ui.get_dialog(), "update");
+    // Nothing else opens over the question.
+    ui.invoke_open_dialog("rename".into(), "Other".into());
+    ui.invoke_open_about();
+    assert_eq!(ui.get_dialog(), "update");
 
-    // 1. Active inline cell edit (F2) blocks handoff even before any workbook commit.
-    press_key(ui.window(), Key::F2);
-    assert!(ui.get_inline_edit());
-    assert!(ui.get_editing_active());
-    assert!(!ui.get_dirty());
-    assert_eq!(
-        model.begin_handoff(ui.get_dirty(), ui.get_editing_active(), false),
-        HandoffDecision::BlockedEditing
-    );
-    assert_eq!(model.banner_view().phase, UpdatePhase::Blocked);
-
-    // Cancel inline edit -> returns to clean state.
+    // Return is Save, and leads to the usual dialog. Escape there comes back.
+    press_key(ui.window(), Key::Return);
+    assert_eq!(ui.get_dialog(), "save");
+    assert_eq!(ui.get_parameter(), ui.get_save_path());
     press_key(ui.window(), Key::Escape);
-    assert!(!ui.get_inline_edit());
-    assert!(!ui.get_editing_active());
+    assert_eq!(ui.get_dialog(), "update");
+    assert!(answers.borrow().is_empty());
+    // Escape in the question calls the update off.
+    press_key(ui.window(), Key::Escape);
+    assert_eq!(answers.take(), [false]);
 
-    // 2. Active formula-bar edit blocks handoff even before commit.
-    ui.invoke_focus_formula();
-    ui.set_draft("=1+2".into());
-    assert!(ui.get_editing_active());
-    assert!(!ui.get_dirty());
-    assert_eq!(
-        model.begin_handoff(ui.get_dirty(), ui.get_editing_active(), false),
-        HandoffDecision::BlockedEditing
-    );
+    // Tab goes from Save to Cancel, then to Don't save.
+    press_key(ui.window(), Key::Tab);
+    press_key(ui.window(), Key::Tab);
+    press_key(ui.window(), Key::Return);
+    assert_eq!(answers.take(), [true]);
+    press_key(ui.window(), Key::Tab);
+    press_key(ui.window(), Key::Return);
+    assert_eq!(ui.get_dialog(), "save", "Tab came back to Save");
 
-    // 3. Committed unsaved edit sets dirty=true -> blocks handoff as BlockedDirty.
-    assert!(ui.invoke_action(EditAction::Commit, 0));
-    ui.invoke_focus_grid();
+    // A save that fails answers nothing, and says why.
+    ui.set_parameter("".into());
+    press_key(ui.window(), Key::Return);
+    assert_eq!(ui.get_dialog(), "save");
+    assert!(!ui.get_message().is_empty());
+    assert!(answers.borrow().is_empty());
+
+    // The update went on, or was called off elsewhere.
+    ui.invoke_ask_update(false);
+    assert!(!ui.get_update_asking() && ui.get_dialog().is_empty());
+    assert!(answers.borrow().is_empty());
     assert!(ui.get_dirty());
-    assert!(!ui.get_editing_active());
-    assert_eq!(
-        model.begin_handoff(ui.get_dirty(), ui.get_editing_active(), false),
-        HandoffDecision::BlockedDirty
-    );
-    assert_eq!(model.banner_view().phase, UpdatePhase::Blocked);
+}
 
-    // 4. Undo back to clean state -> handoff proceeds cleanly.
-    assert!(ui.invoke_action(EditAction::Undo, 0));
-    assert!(!ui.get_dirty());
-    assert!(!ui.get_editing_active());
-    assert!(matches!(
-        model.begin_handoff(ui.get_dirty(), ui.get_editing_active(), false),
-        HandoffDecision::Proceed(_)
-    ));
+/// Escape and Return on the banner call off an update that waits for windows.
+#[test]
+fn an_update_that_waits_can_be_called_off_from_the_banner() {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = JadawelEditor::new().unwrap();
+    bind_editor(&ui, EditSession::new_blank(false), None).unwrap();
+    ui.window().set_size(LogicalSize::new(1360., 840.));
+    ui.show().unwrap();
+    let calls = Rc::new(Cell::new(0));
+    let told = calls.clone();
+    ui.on_dismiss_update(move || told.set(told.get() + 1));
+    ui.set_update_phase(UpdatePhase::Waiting);
+    ui.set_update_busy(true);
+    ui.set_update_installing(true);
+    ui.set_update_cancellable(true);
+    ui.invoke_focus_grid();
+    press_key(ui.window(), Key::F6);
+    press_key(ui.window(), Key::Escape);
+    assert_eq!(calls.get(), 1);
+    if has_debug_info() {
+        for (rtl, label) in [(false, "Cancel the update"), (true, "إلغاء التحديث")] {
+            ui.set_ui_rtl(rtl);
+            click_label(&ui, label);
+        }
+        assert_eq!(calls.get(), 3);
+    }
 }

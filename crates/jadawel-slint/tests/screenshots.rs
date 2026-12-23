@@ -176,6 +176,21 @@ fn screenshots() {
     hover(&editor, &["تراجع (Ctrl+Z)", "تراجع"]);
     save(&editor, &folder.join("editor-ar-light-tooltip.png"));
     editor.window().dispatch_event(WindowEvent::PointerExited);
+    editor.set_update_phase(jadawel_slint::UpdatePhase::Waiting);
+    editor.set_update_busy(true);
+    editor.set_update_cancellable(true);
+    for (name, rtl, dark, message) in [
+        ("en-light", false, false, "Save your changes to continue."),
+        ("ar-dark", true, true, "احفظ تغييراتك للمتابعة."),
+    ] {
+        editor.set_ui_rtl(rtl);
+        editor.set_dark_theme(dark);
+        editor.set_update_message(message.into());
+        editor.invoke_ask_update(true);
+        save(&editor, &folder.join(format!("update-question-{name}.png")));
+        editor.invoke_ask_update(false);
+    }
+    editor.set_update_phase(jadawel_slint::UpdatePhase::Idle);
     editor.hide().unwrap();
 
     website::capture(folder);

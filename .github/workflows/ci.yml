@@ -133,6 +133,7 @@ jobs:
           path: |
             ${{ runner.temp }}/website/cell-text-*-2x.png
             ${{ runner.temp }}/website/editor-??-dark.png
+            ${{ runner.temp }}/website/update-question-*.png
             ${{ runner.temp }}/website/editor-??-light.png
             ${{ runner.temp }}/website/sales-??-*.xlsx
             ${{ runner.temp }}/website/detail-??-*.png

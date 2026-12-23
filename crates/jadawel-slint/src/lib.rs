@@ -12,6 +12,7 @@ fn register_document_font() {
 pub mod chrome;
 mod editor;
 mod loss_text;
+pub mod reopen;
 pub mod update;
 pub use editor::{bind_editor, bind_editor_with_clipboard, bind_editor_with_update_backend};
 
