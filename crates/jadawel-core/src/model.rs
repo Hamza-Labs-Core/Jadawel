@@ -367,7 +367,7 @@ pub struct FillStyle {
 }
 
 /// Line weight / dash pattern for a cell border edge.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum BorderLineStyle {
     #[default]
     None,
@@ -393,7 +393,7 @@ impl BorderLineStyle {
 }
 
 /// Single border edge specification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct BorderEdge {
     pub style: BorderLineStyle,
     pub color: Option<Color>,
