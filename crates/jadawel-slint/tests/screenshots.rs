@@ -184,7 +184,9 @@ fn screenshots() {
     // The two questions of a save, over the document.
     let window = editor.window();
     window.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 2. });
-    window.set_size(LogicalSize::new(1200., 760.));
+    let size = LogicalSize::new(1200., 760.);
+    window.set_size(size.to_physical(2.));
+    window.dispatch_event(WindowEvent::Resized { size });
     for (rtl, lost) in [
         (
             true,
