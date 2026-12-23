@@ -10,6 +10,7 @@
 
 pub mod chart;
 mod chart_parts;
+pub mod clipboard;
 pub mod clock;
 mod drawing_shift;
 pub mod edit;
@@ -21,16 +22,19 @@ pub mod layout;
 #[cfg(all(feature = "logging", not(target_arch = "wasm32")))]
 pub mod logging;
 pub mod model;
+mod number_code;
 pub mod numfmt;
 pub mod parser;
 pub mod security;
+mod shown;
 pub mod table;
 pub mod table_xml;
 pub mod text;
 pub mod write;
 
+pub use clipboard::Clip;
 pub use clock::{CalcClock, CalcContext, CivilDate, ClockError, SystemClock};
-pub use edit::{EditSession, FillDirection, StylePatch};
+pub use edit::{EditSession, FillDirection, PasteMode, PasteReport, StylePatch};
 pub use error::{JadawelError, Result};
 pub use formula::{
     evaluate_formula_str, evaluate_formula_str_at, evaluate_formula_str_with_clock,

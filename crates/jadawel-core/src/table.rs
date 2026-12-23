@@ -403,18 +403,70 @@ impl Table {
     }
 }
 
+/// The longest column name that Excel opens, in units of UTF-16.
+pub const MAX_COLUMN_NAME: usize = 255;
+
+/// The name of a column as its header cell shows it, with real line breaks.
+pub fn column_text(name: &str) -> std::borrow::Cow<'_, str> {
+    if !name.contains("_x") {
+        return name.into();
+    }
+    let mut out = String::with_capacity(name.len());
+    let mut rest = name;
+    while let Some(at) = rest.find("_x") {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let hex = rest.get(2..6).filter(|_| rest[6..].starts_with('_'));
+        let hex = hex.filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()));
+        let ch = hex.and_then(|hex| char::from_u32(u32::from_str_radix(hex, 16).ok()?));
+        let (ch, len) = ch.map_or(('_', 1), |ch| (ch, 7));
+        out.push(ch);
+        rest = &rest[len..];
+    }
+    out.push_str(rest);
+    out.into()
+}
+
+/// `text` as the name of a column. A name that is fine already stays as it is.
+fn column_name(text: &str, longest: usize) -> String {
+    let shown = column_text(text);
+    let fits = shown.encode_utf16().count() <= longest;
+    if fits && !text.contains(char::is_control) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut room = longest;
+    for ch in shown.replace("\r\n", "\n").chars() {
+        if ch.len_utf16() > room {
+            break;
+        }
+        room -= ch.len_utf16();
+        match ch {
+            '\r' => out.push_str("_x000a_"),
+            _ if ch.is_control() => out.push_str(&format!("_x{:04x}_", ch as u32)),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// Allocates a unique non-empty column name given a set of already-used lowercase names.
 /// Preserves leading/trailing spaces verbatim (as Excel requires so header cells and
 /// structured references like `Sales[[ Cost ]]` always agree).
+///
+/// The name is written as Excel files have it: at most [`MAX_COLUMN_NAME`] characters, and
+/// a line break as `_x000a_`. [`column_text`] gives what its header cell shows.
 pub fn unique_column_name_against(preferred: Option<&str>, used_lower: &HashSet<String>) -> String {
     let base = preferred.filter(|s| !s.trim().is_empty());
     if let Some(raw) = base {
+        let raw = column_name(raw, MAX_COLUMN_NAME);
         if !used_lower.contains(&raw.to_lowercase()) {
-            return raw.to_string();
+            return raw;
         }
         let mut suffix = 2u32;
         loop {
-            let candidate = format!("{raw}{suffix}");
+            let end = suffix.to_string();
+            let candidate = column_name(&raw, MAX_COLUMN_NAME - end.len()) + &end;
             if !used_lower.contains(&candidate.to_lowercase()) {
                 return candidate;
             }

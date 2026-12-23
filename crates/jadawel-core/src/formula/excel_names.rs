@@ -1,0 +1,485 @@
+// SPDX-License-Identifier: MPL-2.0
+//! The names that Excel files use for functions newer than Excel 2007. A file says
+//! `_xlfn.XLOOKUP(...)` where Excel shows `XLOOKUP(...)`; without the prefix Excel
+//! shows `#NAME?`.
+
+use std::borrow::Cow;
+
+/// Functions that Excel saves with `_xlfn.`, in order. Taken from a workbook that Excel
+/// saved. Newer looking ones that are not here, such as `NETWORKDAYS.INTL`, have none.
+const PREFIXED: &[&str] = &[
+    "ACOT",
+    "ACOTH",
+    "AGGREGATE",
+    "ANCHORARRAY",
+    "ARABIC",
+    "ARRAYTOTEXT",
+    "BASE",
+    "BETA.DIST",
+    "BETA.INV",
+    "BINOM.DIST",
+    "BINOM.DIST.RANGE",
+    "BINOM.INV",
+    "BITAND",
+    "BITLSHIFT",
+    "BITOR",
+    "BITRSHIFT",
+    "BITXOR",
+    "BYCOL",
+    "BYROW",
+    "CEILING.MATH",
+    "CEILING.PRECISE",
+    "CHISQ.DIST",
+    "CHISQ.DIST.RT",
+    "CHISQ.INV",
+    "CHISQ.INV.RT",
+    "CHISQ.TEST",
+    "CHOOSECOLS",
+    "CHOOSEROWS",
+    "COMBINA",
+    "CONCAT",
+    "CONFIDENCE.NORM",
+    "CONFIDENCE.T",
+    "COT",
+    "COTH",
+    "COVARIANCE.P",
+    "COVARIANCE.S",
+    "CSC",
+    "CSCH",
+    "DAYS",
+    "DECIMAL",
+    "DETECTLANGUAGE",
+    "DROP",
+    "ENCODEURL",
+    "ERF.PRECISE",
+    "ERFC.PRECISE",
+    "EXPAND",
+    "EXPON.DIST",
+    "F.DIST",
+    "F.DIST.RT",
+    "F.INV",
+    "F.INV.RT",
+    "F.TEST",
+    "FIELDVALUE",
+    "FILTER",
+    "FILTERXML",
+    "FLOOR.MATH",
+    "FLOOR.PRECISE",
+    "FORECAST.ETS",
+    "FORECAST.ETS.CONFINT",
+    "FORECAST.ETS.SEASONALITY",
+    "FORECAST.ETS.STAT",
+    "FORECAST.LINEAR",
+    "FORMULATEXT",
+    "GAMMA",
+    "GAMMA.DIST",
+    "GAMMA.INV",
+    "GAMMALN.PRECISE",
+    "GAUSS",
+    "GROUPBY",
+    "HSTACK",
+    "HYPGEOM.DIST",
+    "IFNA",
+    "IFS",
+    "IMAGE",
+    "IMCOSH",
+    "IMCOT",
+    "IMCSC",
+    "IMCSCH",
+    "IMSEC",
+    "IMSECH",
+    "IMSINH",
+    "IMTAN",
+    "ISFORMULA",
+    "ISOMITTED",
+    "ISOWEEKNUM",
+    "LAMBDA",
+    "LET",
+    "LOGNORM.DIST",
+    "LOGNORM.INV",
+    "MAKEARRAY",
+    "MAP",
+    "MAXIFS",
+    "MINIFS",
+    "MODE.MULT",
+    "MODE.SNGL",
+    "MUNIT",
+    "NEGBINOM.DIST",
+    "NORM.DIST",
+    "NORM.INV",
+    "NORM.S.DIST",
+    "NORM.S.INV",
+    "NUMBERVALUE",
+    "PDURATION",
+    "PERCENTILE.EXC",
+    "PERCENTILE.INC",
+    "PERCENTOF",
+    "PERCENTRANK.EXC",
+    "PERCENTRANK.INC",
+    "PERMUTATIONA",
+    "PHI",
+    "PIVOTBY",
+    "POISSON.DIST",
+    "QUARTILE.EXC",
+    "QUARTILE.INC",
+    "RANDARRAY",
+    "RANK.AVG",
+    "RANK.EQ",
+    "REDUCE",
+    "REGEXEXTRACT",
+    "REGEXREPLACE",
+    "REGEXTEST",
+    "RRI",
+    "SCAN",
+    "SEC",
+    "SECH",
+    "SEQUENCE",
+    "SHEET",
+    "SHEETS",
+    "SINGLE",
+    "SKEW.P",
+    "SORT",
+    "SORTBY",
+    "STDEV.P",
+    "STDEV.S",
+    "STOCKHISTORY",
+    "SWITCH",
+    "T.DIST",
+    "T.DIST.2T",
+    "T.DIST.RT",
+    "T.INV",
+    "T.INV.2T",
+    "T.TEST",
+    "TAKE",
+    "TEXTAFTER",
+    "TEXTBEFORE",
+    "TEXTJOIN",
+    "TEXTSPLIT",
+    "TOCOL",
+    "TOROW",
+    "TRANSLATE",
+    "TRIMRANGE",
+    "UNICHAR",
+    "UNICODE",
+    "UNIQUE",
+    "VALUETOTEXT",
+    "VAR.P",
+    "VAR.S",
+    "VSTACK",
+    "WEBSERVICE",
+    "WEIBULL.DIST",
+    "WRAPCOLS",
+    "WRAPROWS",
+    "XLOOKUP",
+    "XMATCH",
+    "XOR",
+    "Z.TEST",
+];
+
+const FUNCTION: &str = "_xlfn.";
+/// Before the names of the two functions that Excel had other meanings for.
+const WORKSHEET: &str = "_xlws.";
+/// Names that `LET` and `LAMBDA` give to their values.
+const PARAMETER: &str = "_xlpm.";
+/// A parameter that may be left out, shown as `[name]`.
+const OPTIONAL: &str = "_xlop.";
+/// A function that is handed over by its name, as in `BYROW(A1:C3,SUM)`.
+const HANDED_OVER: &str = "_xleta.";
+
+fn is_prefixed(name: &str) -> bool {
+    PREFIXED
+        .binary_search_by(|known| {
+            known
+                .bytes()
+                .cmp(name.bytes().map(|b| b.to_ascii_uppercase()))
+        })
+        .is_ok()
+}
+
+fn without<'a>(name: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = name.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &name[prefix.len()..])
+}
+
+/// A function name without the prefixes of the file.
+pub(super) fn plain_function(name: &str) -> &str {
+    let name = without(name, FUNCTION).unwrap_or(name);
+    without(name, WORKSHEET).unwrap_or(name)
+}
+
+fn in_name(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '.' | '\\' | '?' | '$')
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Piece<'a> {
+    Name(&'a str),
+    /// Texts, sheet names, table columns and constants in braces.
+    Closed(&'a str),
+    Other(char),
+}
+
+/// The next part of a formula. Joined together, the parts are the formula again.
+fn piece(rest: &str) -> Option<(Piece<'_>, usize)> {
+    let first = rest.chars().next()?;
+    let closed = |len: usize| Some((Piece::Closed(&rest[..len]), len));
+    match first {
+        // A doubled quote inside reads as the start of another text.
+        '"' | '\'' => closed(rest[1..].find(first).map_or(rest.len(), |end| end + 2)),
+        '[' => closed(crate::table_xml::scan_balanced_brackets(rest, 0).unwrap_or(rest.len())),
+        '{' => {
+            let mut quoted = false;
+            let end = rest.char_indices().find(|&(_, c)| {
+                quoted ^= c == '"';
+                c == '}' && !quoted
+            });
+            closed(end.map_or(rest.len(), |(i, _)| i + 1))
+        }
+        _ if in_name(first) => {
+            let len = rest.find(|c| !in_name(c)).unwrap_or(rest.len());
+            Some((Piece::Name(&rest[..len]), len))
+        }
+        _ => Some((Piece::Other(first), first.len_utf8())),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Call {
+    Let,
+    Lambda,
+    /// Takes a function as an argument.
+    Higher,
+    Other,
+}
+
+struct Open {
+    call: Call,
+    argument: usize,
+    /// How many names were known outside.
+    names: usize,
+}
+
+/// A formula as Excel files have it. One that has the prefixes already stays the same.
+pub(crate) fn to_file(formula: &str) -> Cow<'_, str> {
+    if !formula.contains('(') {
+        return formula.into();
+    }
+    let mut out = String::new();
+    // What is in `out`. Nothing is copied until something changes.
+    let mut done = 0;
+    let mut open: Vec<Open> = Vec::new();
+    let mut names: Vec<&str> = Vec::new();
+    let mut last = Call::Other;
+    let mut before = None;
+    let mut i = 0;
+    while let Some((piece, len)) = piece(&formula[i..]) {
+        let after = formula[i + len..].trim_start().chars().next();
+        let whole = |before| matches!(before, Some('(' | ',')) && matches!(after, Some(',' | ')'));
+        let mut change: Option<(&str, &str)> = None;
+        let mut call = Call::Other;
+        match piece {
+            Piece::Name(name) => {
+                let called = formula[i + len..].starts_with('(');
+                let plain = plain_function(name);
+                if before == Some('!') || after == Some('!') {
+                    // A name of a sheet, or the sheet itself.
+                } else if names.iter().any(|n| same(n, name)) {
+                    change = Some((PARAMETER, name));
+                } else if called {
+                    call = match () {
+                        _ if same(plain, "LET") => Call::Let,
+                        _ if same(plain, "LAMBDA") => Call::Lambda,
+                        _ if HIGHER.iter().any(|f| same(plain, f)) => Call::Higher,
+                        _ => Call::Other,
+                    };
+                    if plain == name && is_prefixed(name) {
+                        let own = same(name, "FILTER") || same(name, "SORT");
+                        change = Some((if own { "_xlfn._xlws." } else { FUNCTION }, name));
+                    }
+                } else if let Some(open) = open.last().filter(|_| whole(before)) {
+                    let gives_name = after == Some(',')
+                        && (open.call == Call::Lambda
+                            || open.call == Call::Let && open.argument % 2 == 0);
+                    if gives_name && !name.starts_with("_xl") {
+                        names.push(name);
+                        change = Some((PARAMETER, name));
+                    } else if open.call == Call::Higher && PLAIN.iter().any(|f| same(name, f)) {
+                        change = Some((HANDED_OVER, name));
+                    }
+                }
+            }
+            Piece::Closed(text) => {
+                let lambda = open.last().is_some_and(|open| open.call == Call::Lambda);
+                let inner = text.strip_prefix('[').and_then(|t| t.strip_suffix(']'));
+                if let Some(name) = inner.filter(|_| lambda && whole(before)) {
+                    if !name.is_empty() && name.chars().all(in_name) {
+                        names.push(name);
+                        change = Some((OPTIONAL, name));
+                    }
+                }
+            }
+            Piece::Other('(') => open.push(Open {
+                call: last,
+                argument: 0,
+                names: names.len(),
+            }),
+            Piece::Other(')') => {
+                if let Some(open) = open.pop() {
+                    names.truncate(open.names);
+                }
+            }
+            Piece::Other(',' | ';') => {
+                if let Some(open) = open.last_mut() {
+                    open.argument += 1;
+                }
+            }
+            Piece::Other(_) => {}
+        }
+        if let Some((prefix, name)) = change {
+            out.push_str(&formula[done..i]);
+            out.push_str(prefix);
+            out.push_str(name);
+            done = i + len;
+        }
+        last = call;
+        let text = &formula[i..i + len];
+        before = text.trim_end().chars().next_back().or(before);
+        i += len;
+    }
+    finish(formula, out, done)
+}
+
+/// A formula as people read and type it.
+pub fn to_shown(formula: &str) -> Cow<'_, str> {
+    if !formula.contains("_xl") && !formula.contains("_XL") {
+        return formula.into();
+    }
+    let mut out = String::new();
+    let (mut i, mut done) = (0, 0);
+    while let Some((piece, len)) = piece(&formula[i..]) {
+        if let Piece::Name(name) = piece {
+            let called = formula[i + len..].starts_with('(');
+            let plain = plain_function(name);
+            let (open, shown, close) = if called && plain != name && is_prefixed(plain) {
+                ("", plain, "")
+            } else if let Some(name) = without(name, PARAMETER) {
+                ("", name, "")
+            } else if let Some(name) = without(name, HANDED_OVER) {
+                ("", name, "")
+            } else if let Some(name) = without(name, OPTIONAL) {
+                ("[", name, "]")
+            } else {
+                ("", name, "")
+            };
+            // Shown only as what is saved in the same way again.
+            if shown.len() != name.len() {
+                out.push_str(&formula[done..i]);
+                out.push_str(open);
+                out.push_str(shown);
+                out.push_str(close);
+                done = i + len;
+            }
+        }
+        i += len;
+    }
+    finish(formula, out, done)
+}
+
+fn finish(formula: &str, mut out: String, done: usize) -> Cow<'_, str> {
+    if done == 0 {
+        return formula.into();
+    }
+    out.push_str(&formula[done..]);
+    out.into()
+}
+
+fn same(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+const HIGHER: &[&str] = &[
+    "BYCOL",
+    "BYROW",
+    "GROUPBY",
+    "MAKEARRAY",
+    "MAP",
+    "PIVOTBY",
+    "REDUCE",
+    "SCAN",
+];
+
+/// Functions that make sense by their name alone.
+const PLAIN: &[&str] = &[
+    "ARRAYTOTEXT",
+    "AVERAGE",
+    "CONCAT",
+    "COUNT",
+    "COUNTA",
+    "MAX",
+    "MEDIAN",
+    "MIN",
+    "MODE.SNGL",
+    "PERCENTOF",
+    "PRODUCT",
+    "STDEV.P",
+    "STDEV.S",
+    "SUM",
+    "VAR.P",
+    "VAR.S",
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_excel_prefixes_is_prefixed_and_shown_plain_again() {
+        assert!(PREFIXED.windows(2).all(|pair| pair[0] < pair[1]));
+        for (shown, file) in [
+            ("SEQUENCE(3)", "_xlfn.SEQUENCE(3)"),
+            ("sum(xlookup(1,A:A,B:B))", "sum(_xlfn.xlookup(1,A:A,B:B))"),
+            ("FILTER(A1:A3,B1:B3)", "_xlfn._xlws.FILTER(A1:A3,B1:B3)"),
+            ("SORT(UNIQUE(A1:A3))", "_xlfn._xlws.SORT(_xlfn.UNIQUE(A1:A3))"),
+            (
+                "LET(x,1,y,x+1,x+y)",
+                "_xlfn.LET(_xlpm.x,1,_xlpm.y,_xlpm.x+1,_xlpm.x+_xlpm.y)",
+            ),
+            (
+                "LAMBDA(a,[b],a+b)(1,2)",
+                "_xlfn.LAMBDA(_xlpm.a,_xlop.b,_xlpm.a+_xlpm.b)(1,2)",
+            ),
+            (
+                "LET( مبلغ , A1 , مبلغ * 2 )+مبلغ",
+                "_xlfn.LET( _xlpm.مبلغ , A1 , _xlpm.مبلغ * 2 )+مبلغ",
+            ),
+            (
+                "LET(x,SEQUENCE(2),SUM(x,LAMBDA(x,x*2)(x)))",
+                "_xlfn.LET(_xlpm.x,_xlfn.SEQUENCE(2),SUM(_xlpm.x,_xlfn.LAMBDA(_xlpm.x,_xlpm.x*2)(_xlpm.x)))",
+            ),
+            ("BYROW(A1:B2,SUM)", "_xlfn.BYROW(A1:B2,_xleta.SUM)"),
+            (
+                "GROUPBY(A1:A2,B1:B2,SUM,,0)",
+                "_xlfn.GROUPBY(A1:A2,B1:B2,_xleta.SUM,,0)",
+            ),
+            ("IFNA(Days[IFS],{1,2;\"}\",3})", "_xlfn.IFNA(Days[IFS],{1,2;\"}\",3})"),
+        ] {
+            assert_eq!(to_file(shown), file);
+            assert_eq!(to_file(file), file);
+            assert_eq!(to_shown(file), shown);
+        }
+        for same in [
+            "SUM(A1:A3)+NETWORKDAYS.INTL(1,2)+ISO.CEILING(1)",
+            "\"XLOOKUP(\"&'SEQUENCE(1)'!A1&IF(1,\"a \"\"IFS(\"\"\")",
+            "Sheet1!XLOOKUP(1)+XLOOKUP+Table1[XLOOKUP(]",
+            "SUM(x,1)",
+        ] {
+            assert_eq!(to_file(same), same);
+            assert_eq!(to_shown(same), same);
+        }
+        // Unknown to this list, so it would not be saved with its prefix again.
+        assert_eq!(to_shown("_xlfn.NEXTYEAR(1)"), "_xlfn.NEXTYEAR(1)");
+        assert_eq!(to_file("LET(x"), "_xlfn.LET(x");
+        assert_eq!(to_file("'open"), "'open");
+    }
+}

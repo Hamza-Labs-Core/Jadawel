@@ -19,9 +19,10 @@ use crate::security::{
     is_ignored_active_part, parse_xml_safe, resolve_ooxml_target, SafeZip, SecurityLimits,
 };
 use crate::table::{
-    unique_column_name_against, DxfStyle, OpaqueTablePart, Table, TableAutoFilter, TableBorders,
-    TableColumn, TableRawPart, TableStyleDef, TableStyleElement, TableStyleElementType,
-    MAX_TABLE_AUTOFILTER_XML_BYTES, MAX_TABLE_NAME_CHARS, MAX_TABLE_STYLE_ELEMENTS,
+    column_text, unique_column_name_against, DxfStyle, OpaqueTablePart, Table, TableAutoFilter,
+    TableBorders, TableColumn, TableRawPart, TableStyleDef, TableStyleElement,
+    TableStyleElementType, MAX_TABLE_AUTOFILTER_XML_BYTES, MAX_TABLE_NAME_CHARS,
+    MAX_TABLE_STYLE_ELEMENTS,
 };
 
 /// Most cells a single `<hyperlink ref="A1:Z99">` range is applied to.
@@ -2712,8 +2713,9 @@ fn parse_table_xml(
         );
         used_col_names.insert(unique.to_lowercase());
         if col.name != unique {
+            // Another way to write the same name is no repair.
+            dirty |= column_text(&col.name) != column_text(&unique);
             col.name = unique;
-            dirty = true;
         }
     }
     while columns.len() < width {

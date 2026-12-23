@@ -106,6 +106,20 @@ jobs:
           SLINT_EMIT_DEBUG_INFO: "1"
           JADAWEL_CELL_SHOTS: ${{ runner.temp }}/website
         run: cargo test --release --locked -j 4
+      # Replaces what is on the clipboard, so it is never part of a normal test run.
+      - name: Copy and paste through the system clipboard
+        shell: bash
+        env:
+          SLINT_EMIT_DEBUG_INFO: "1"
+          JADAWEL_TEST_SYSTEM_CLIPBOARD: "1"
+          RUST_BACKTRACE: "1"
+        run: |
+          run=()
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get install -y xvfb xclip
+            run=(xvfb-run -a)
+          fi
+          ${run[@]+"${run[@]}"} cargo test --release --locked -j 4 -p jadawel-slint --test system_clipboard -- --ignored --nocapture
       - name: Render website samples at 1440x900
         if: runner.os == 'Linux'
         env:
