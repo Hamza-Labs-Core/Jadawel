@@ -424,6 +424,11 @@ fn bind_editor_inner(
                 return CloseRequestResponse::KeepWindowShown;
             }
             if w.get_dirty() || w.get_draft() != w.get_original() {
+                // The question must not end up under the print window.
+                let print = w.global::<crate::PrintState>();
+                if print.get_open() {
+                    print.invoke_close();
+                }
                 w.invoke_open_dialog("discard".into(), "".into());
                 return CloseRequestResponse::KeepWindowShown;
             }

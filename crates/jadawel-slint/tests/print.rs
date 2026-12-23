@@ -377,6 +377,13 @@ fn ctrl_p_prints_and_saves() {
         text: Key::Escape.into(),
     });
     assert!(!state.get_open());
+
+    // Closing with unsaved changes asks where the question can be seen.
+    assert!(ui.invoke_action(EditAction::SetPrintArea, 0));
+    ctrl_p(&ui);
+    assert!(state.get_open());
+    ui.window().dispatch_event(WindowEvent::CloseRequested);
+    assert!(!state.get_open() && ui.get_dialog() == "discard");
 }
 
 /// The print window at twice the size, in both languages and appearances.
@@ -418,7 +425,6 @@ fn print_window_captures() {
         });
         ui.invoke_focus_grid();
         ctrl_p(&ui);
-        let state = ui.global::<PrintState>();
         for (look, dark) in [("dark", true), ("light", false)] {
             ui.set_dark_theme(dark);
             wait(&ui, |s| {
