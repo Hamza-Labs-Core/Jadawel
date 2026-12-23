@@ -10,6 +10,7 @@ use std::collections::HashMap;
 
 use roxmltree::Node;
 
+use crate::excel_kind::ExcelKind;
 use crate::model::{SourceFormat, Workbook, MAX_FONT_SIZE_PT, MIN_FONT_SIZE_PT};
 
 macro_rules! kinds {
@@ -141,9 +142,23 @@ pub struct Loss {
     pub sheets: Vec<usize>,
 }
 
-/// Everything that saving `wb` as `.xlsx` leaves out, in the order of a message.
-/// Call it when saving: it leaves out what was on a sheet that has been deleted since.
+/// The names of sheets that macros may look for in vain: those that were renamed or deleted
+/// since the file was opened. Empty if the saved file has no macros.
+pub fn sheets_macros_may_miss(wb: &Workbook, kind: ExcelKind) -> Vec<String> {
+    if !kind.has_macros() {
+        return Vec::new();
+    }
+    crate::keep::sheets_macros_may_miss(wb, kind)
+}
+
+/// Everything that saving `wb` as `.xlsx` leaves out. See [`losses_on_save_as`].
 pub fn losses_on_save(wb: &Workbook) -> Vec<Loss> {
+    losses_on_save_as(wb, ExcelKind::Xlsx)
+}
+
+/// Everything that saving `wb` as this kind of file leaves out, in the order of a message.
+/// Call it when saving: it leaves out what was on a sheet that has been deleted since.
+pub fn losses_on_save_as(wb: &Workbook, kind: ExcelKind) -> Vec<Loss> {
     let mut found: Vec<Loss> = LossKind::ALL
         .iter()
         .map(|&kind| Loss {
@@ -151,7 +166,7 @@ pub fn losses_on_save(wb: &Workbook) -> Vec<Loss> {
             sheets: Vec::new(),
         })
         .collect();
-    if let Some((sheets, book)) = crate::keep::losses(wb) {
+    if let Some((sheets, book)) = crate::keep::losses(wb, kind) {
         for (index, kinds) in sheets.iter().enumerate() {
             for kind in kinds.iter() {
                 found[kind as usize].sheets.push(index);

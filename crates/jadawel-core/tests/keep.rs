@@ -6,9 +6,11 @@ mod package;
 use std::collections::{BTreeMap, BTreeSet};
 
 use jadawel_core::edit::BorderPatch;
-use jadawel_core::losses::{losses_on_save, LossKind as K};
-use jadawel_core::model::{BorderEdge, BorderLineStyle, Color, MergedRange};
-use jadawel_core::{write_xlsx, EditSession, StylePatch, Workbook};
+use jadawel_core::losses::{
+    losses_on_save, losses_on_save_as, sheets_macros_may_miss, LossKind as K,
+};
+use jadawel_core::model::{BorderEdge, BorderLineStyle, CellValue, Color, MergedRange};
+use jadawel_core::{write_excel, write_xlsx, EditSession, ExcelKind, StylePatch, Workbook};
 use package::{Package, ARABIC, ARABIC_NAME, MAIN, REL, SALES};
 
 const BOOK: &str = "xl/workbook.xml";
@@ -28,7 +30,11 @@ fn open(package: &Package) -> EditSession {
 /// Save and check that the new file is whole. `name` is the name of the pair of files that
 /// the Open XML SDK checks in CI.
 fn save(name: &str, before: &Package, session: &EditSession) -> Package {
-    let bytes = write_xlsx(session.workbook()).unwrap();
+    save_as(name, before, session, ExcelKind::Xlsx)
+}
+
+fn save_as(name: &str, before: &Package, session: &EditSession, kind: ExcelKind) -> Package {
+    let bytes = write_excel(session.workbook(), kind).unwrap();
     if let Some(folder) = std::env::var_os("JADAWEL_KEEP_DIR") {
         let folder = std::path::PathBuf::from(folder);
         std::fs::create_dir_all(&folder).unwrap();
@@ -48,7 +54,11 @@ fn save(name: &str, before: &Package, session: &EditSession) -> Package {
         cells(again.workbook()),
         "{name}: cells"
     );
-    assert_eq!(losses(&again), [], "{name}: nothing is left to lose");
+    assert_eq!(
+        losses_as(&again, kind),
+        [],
+        "{name}: nothing is left to lose"
+    );
     after
 }
 
@@ -465,73 +475,200 @@ fn text_effects_stay_and_deleted_text_does_not() {
     assert!(strings.contains("vertAlign") && strings.contains("とうきょう"));
 }
 
+/// What an edit loses that saving the opened file would not.
+fn new_losses(package: &Package, session: &EditSession) -> Vec<(K, Vec<usize>)> {
+    let old = losses(&open(package));
+    let mut new = losses(session);
+    new.retain(|loss| !old.contains(loss));
+    new
+}
+
+fn first_cell() -> MergedRange {
+    MergedRange {
+        start_row: 0,
+        start_col: 0,
+        end_row: 0,
+        end_col: 0,
+    }
+}
+
 #[test]
-fn what_points_to_cells_goes_when_they_move_and_comes_back() {
+fn what_points_to_cells_follows_them_and_comes_back() {
     let package = everything();
     let original = losses(&open(&package));
     type Edit = fn(&mut EditSession);
-    let edits: [(&str, Edit); 4] = [
-        ("row", |s| {
-            s.insert_rows(1, 0, 1).unwrap();
-        }),
-        ("no-row", |s| {
-            s.delete_rows(1, 1, 1).unwrap();
-        }),
-        ("column", |s| {
-            s.insert_cols(1, 0, 1).unwrap();
-        }),
-        ("cut", |s| {
-            let first = MergedRange {
-                start_row: 0,
-                start_col: 0,
-                end_row: 0,
-                end_col: 0,
-            };
-            s.move_range(1, first, 1, (30, 6)).unwrap();
-        }),
+    type Case = (&'static str, Edit, [&'static str; 9], (u32, u32));
+    // The places of: both rules, the list of answers, the breaks between rows and columns,
+    // the cells of the small chart, itself, the protected cells and the note.
+    let edits: [Case; 4] = [
+        (
+            "row",
+            |s| {
+                s.insert_rows(1, 0, 1).unwrap();
+            },
+            [
+                "A2:A11", "B2:B11", "A2", "5", "1", "A2:B2", "F2", "A2:A3", "A2",
+            ],
+            (1, 0),
+        ),
+        (
+            "no-row",
+            |s| {
+                s.delete_rows(1, 1, 1).unwrap();
+            },
+            ["A1:A9", "B1:B9", "A1", "3", "1", "A1:B1", "F1", "A1", "A1"],
+            (0, 0),
+        ),
+        (
+            "column",
+            |s| {
+                s.insert_cols(1, 0, 1).unwrap();
+            },
+            [
+                "B1:B10", "C1:C10", "B1", "4", "2", "B1:C1", "G1", "B1:B2", "B1",
+            ],
+            (0, 1),
+        ),
+        (
+            "cut",
+            |s| {
+                s.move_range(1, first_cell(), 1, (30, 6)).unwrap();
+            },
+            [
+                "A2:A10 G31",
+                "B1:B10",
+                "G31",
+                "4",
+                "1",
+                "A1:B1",
+                "F1",
+                "A2 G31",
+                "G31",
+            ],
+            (30, 6),
+        ),
     ];
-    for (name, edit) in edits {
+    for (name, edit, places, (row, col)) in edits {
         let mut session = open(&package);
         edit(&mut session);
-        let lost = losses(&session);
-        for kind in [
-            K::ConditionalFormatting,
-            K::DataValidation,
-            K::Sparklines,
-            K::Comments,
-            K::PageBreaks,
-            K::ProtectedRanges,
-            K::Scenarios,
-            K::IgnoredErrors,
-        ] {
-            assert!(lost.contains(&(kind, vec![1])), "{name}: {kind:?} {lost:?}");
-        }
-        assert!(
-            !lost.iter().any(|(kind, _)| *kind == K::PageSetup),
-            "{lost:?}"
+        // Saved views have their own filters, breaks and selections, and nobody knows what
+        // the strange part in this file points to.
+        assert_eq!(
+            new_losses(&package, &session),
+            [(K::CustomViews, vec![1]), (K::Other, vec![])],
+            "{name}"
         );
         let saved = save(&format!("moved-{name}"), &package, &session);
-        let sheet = saved.text(ARABIC);
-        for gone in ["conditionalFormatting", "sparkline", "legacyDrawing", "brk"] {
-            assert!(!sheet.contains(gone), "{name}: {gone}");
+        let sheet = saved.text(ARABIC).replace("&apos;", "'");
+        let [first, second, answers, row_break, col_break, chart, at, guarded, note] = places;
+        for kept in [
+            format!(r#"<conditionalFormatting sqref="{first}">"#),
+            format!(r#"<conditionalFormatting sqref="{second}">"#),
+            format!(r#"<dataValidation type="list" allowBlank="1" sqref="{answers}">"#),
+            format!(r#"<brk id="{row_break}" max="16383" man="1"/>"#),
+            format!(r#"<brk id="{col_break}" max="1048575" man="1"/>"#),
+            format!("<xm:f>'{ARABIC_NAME}'!{chart}</xm:f>"),
+            format!("<xm:sqref>{at}</xm:sqref>"),
+            format!(r#"<protectedRange sqref="{guarded}" name="Team"/>"#),
+            format!(r#"<inputCells r="{note}" val="5"/>"#),
+            format!(r#"<cellWatch r="{note}"/>"#),
+            format!(r#"<ignoredError sqref="{note}" numberStoredAsText="1"/>"#),
+            "<legacyDrawing ".into(),
+            "<pageMargins ".into(),
+            "<oddHeader>".into(),
+        ] {
+            assert!(sheet.contains(&kept), "{name}: {kept}\n{sheet}");
         }
-        for kept in ["pageMargins", "headerFooter", "printOptions", "tabColor"] {
-            assert!(sheet.contains(kept), "{name}: {kept}");
-        }
-        assert!(!saved.parts.contains_key("xl/comments1.xml"));
-        assert!(!saved.parts.contains_key("xl/drawings/vmlDrawing1.vml"));
+        assert!(!sheet.contains("customSheetView"), "{name}");
+        let comments = saved.text("xl/comments1.xml");
+        assert!(
+            comments.contains(&format!(r#"<comment ref="{note}""#)),
+            "{name}: {comments}"
+        );
+        let drawing = saved.text("xl/drawings/vmlDrawing1.vml");
+        let place = format!("<x:Row>{row}</x:Row><x:Column>{col}</x:Column>");
+        assert!(drawing.contains(&place), "{name}: {drawing}");
         assert_eq!(saved.text(SALES), package.text(SALES), "{name}");
 
         assert!(session.undo());
         assert_eq!(losses(&session), original);
         let saved = save(&format!("moved-back-{name}"), &package, &session);
         assert_eq!(differences(&package, &saved), [""; 0], "{name}");
+        assert!(session.redo());
+        let saved = save(&format!("moved-again-{name}"), &package, &session);
+        assert!(saved.text(ARABIC).contains(&format!(r#"sqref="{first}""#)));
     }
 }
 
 #[test]
+fn what_belongs_to_deleted_cells_goes_with_them() {
+    let package = everything();
+    let mut session = open(&package);
+    session.delete_rows(1, 0, 1).unwrap();
+    // A scenario without one of its cells would give other results.
+    let mut lost = new_losses(&package, &session);
+    lost.sort_by_key(|(kind, _)| *kind != K::Scenarios);
+    assert_eq!(
+        lost,
+        [
+            (K::Scenarios, vec![1]),
+            (K::CustomViews, vec![1]),
+            (K::Other, vec![])
+        ]
+    );
+    let saved = save("without-cells", &package, &session);
+    let sheet = saved.text(ARABIC);
+    for gone in ["dataValidation", "sparkline", "cellWatch", "ignoredError"] {
+        assert!(!sheet.contains(gone), "{gone}");
+    }
+    assert!(sheet.contains(r#"<conditionalFormatting sqref="A1:A9">"#));
+    assert!(!saved.text("xl/comments1.xml").contains("<comment "));
+}
+
+/// A bar in each cell, whose newer half has a limit in `D5`.
+fn with_bars() -> Package {
+    let id = "{22222222-2222-2222-2222-222222222222}";
+    let end = format!(
+        r#"<conditionalFormatting sqref="A1:A10"><cfRule type="dataBar" priority="1"><dataBar><cfvo type="min"/><cfvo type="max"/><color rgb="FF638EC6"/></dataBar><extLst><ext uri="{{B025F937-C7B1-47D3-B67F-A62EFF666E3E}}" xmlns:x14="{X14}"><x14:id>{id}</x14:id></ext></extLst></cfRule></conditionalFormatting><extLst><ext uri="{{78C0D931-6437-407d-A8EE-F0AAD7539E65}}" xmlns:x14="{X14}"><x14:conditionalFormattings><x14:conditionalFormatting xmlns:xm="{XM}"><x14:cfRule type="dataBar" id="{id}"><x14:dataBar minLength="0" maxLength="100"><x14:cfvo type="num"><xm:f>$D$5</xm:f></x14:cfvo><x14:cfvo type="autoMax"/></x14:dataBar></x14:cfRule><xm:sqref>A1:A10</xm:sqref></x14:conditionalFormatting></x14:conditionalFormattings></ext></extLst>"#
+    );
+    Package::new().after(ARABIC, "</sheetData>", &end)
+}
+
+#[test]
+fn both_halves_of_a_rule_stay_together() {
+    let package = with_bars();
+    let mut session = open(&package);
+    session.insert_rows(1, 0, 2).unwrap();
+    assert_eq!(losses(&session), []);
+    let saved = save("bars", &package, &session);
+    let sheet = saved.text(ARABIC);
+    assert!(sheet.contains(r#"<conditionalFormatting sqref="A3:A12">"#));
+    assert!(sheet.contains("<xm:sqref>A3:A12</xm:sqref>") && sheet.contains("<xm:f>$D$7</xm:f>"));
+
+    // The limit is gone, and half a rule would look different.
+    let mut session = open(&package);
+    session.delete_rows(1, 4, 1).unwrap();
+    assert_eq!(losses(&session), [(K::ConditionalFormatting, vec![1])]);
+    let saved = save("no-bars", &package, &session);
+    let sheet = saved.text(ARABIC);
+    assert!(!sheet.contains("onditionalFormatting"), "{sheet}");
+}
+
+#[test]
+fn text_effects_follow_their_cells() {
+    let package = with_strings();
+    let mut session = open(&package);
+    session.insert_rows(1, 1, 1).unwrap();
+    session.sort_rows(1, 0, 10, 0, true).unwrap();
+    assert_eq!(losses(&session), []);
+    let saved = save("moved-strings", &package, &session);
+    let strings = saved.text(STRINGS);
+    assert!(strings.contains("vertAlign") && strings.contains("とうきょう"));
+}
+
+#[test]
 fn sorting_moves_cells_too() {
-    let end = r#"<protectedRanges><protectedRange sqref="A3" name="Team"/></protectedRanges><dataValidations count="1"><dataValidation type="whole" sqref="B2"><formula1>5</formula1></dataValidation></dataValidations>"#;
+    let end = r#"<protectedRanges><protectedRange sqref="A3" name="Team"/></protectedRanges><dataValidations count="2"><dataValidation type="whole" sqref="B2"><formula1>5</formula1></dataValidation><dataValidation type="whole" sqref="A1:A10"><formula1>7</formula1></dataValidation></dataValidations>"#;
     let package = Package::new().after(ARABIC, "</sheetData>", end);
     let mut session = open(&package);
     session.sort_rows(1, 0, 9, 0, true).unwrap();
@@ -540,28 +677,40 @@ fn sorting_moves_cells_too() {
         [(K::DataValidation, vec![1]), (K::ProtectedRanges, vec![1])]
     );
     let saved = save("sorted", &package, &session);
-    assert!(!saved.text(ARABIC).contains("sqref"));
+    let sheet = saved.text(ARABIC);
+    // What is the same for all sorted rows stays right.
+    assert!(sheet.contains(
+        r#"<dataValidations count="1"><dataValidation type="whole" sqref="A1:A10"><formula1>7<"#
+    ));
+    assert_eq!(sheet.matches("sqref").count(), 1);
     assert!(session.undo());
     let saved = save("unsorted", &package, &session);
     assert_eq!(differences(&package, &saved), [""; 0]);
 }
 
 #[test]
-fn a_rule_that_names_another_sheet_goes_when_that_one_changes() {
+fn a_rule_follows_the_sheet_that_it_names() {
     let rule = r#"<dataValidations count="1"><dataValidation type="list" sqref="A1"><formula1>Sales!$A$1:$A$3</formula1></dataValidation></dataValidations>"#;
     let package = Package::new().after(ARABIC, "</sheetData>", rule);
     let mut session = open(&package);
-    session.set_cell_input(0, 0, 0, "5").unwrap();
-    assert_eq!(losses(&session), []);
-    session.rename_sheet(0, "Income").unwrap();
-    assert_eq!(losses(&session), [(K::DataValidation, vec![1])]);
-    let saved = save("renamed", &package, &session);
-    assert!(!saved.text(ARABIC).contains("dataValidation"));
-    assert!(saved.text(BOOK).contains(r#"name="Income" sheetId="1""#));
-    assert!(session.undo());
-    assert_eq!(losses(&session), []);
+    session.rename_sheet(0, "دخل 2026").unwrap();
     session.insert_rows(0, 0, 1).unwrap();
-    assert_eq!(losses(&session), [(K::DataValidation, vec![1])]);
+    assert_eq!(losses(&session), []);
+    let saved = save("renamed", &package, &session);
+    let sheet = saved.text(ARABIC).replace("&apos;", "'");
+    assert!(
+        sheet.contains("<formula1>'دخل 2026'!$A$2:$A$4</formula1>"),
+        "{sheet}"
+    );
+    assert!(saved.text(BOOK).contains(r#"name="دخل 2026" sheetId="1""#));
+    assert!(session.undo() && session.undo());
+    let saved = save("not-renamed", &package, &session);
+    assert_eq!(differences(&package, &saved), [""; 0]);
+
+    session.delete_sheet(0).unwrap();
+    assert_eq!(losses(&session), [(K::DataValidation, vec![0])]);
+    let saved = save("deleted-source", &package, &session);
+    assert!(!saved.text(ARABIC).contains("dataValidation"));
 }
 
 #[test]
@@ -602,6 +751,14 @@ fn sheets_can_be_deleted_added_and_copied() {
     assert!(copy.contains("<conditionalFormatting") && copy.contains("rightToLeft"));
     assert!(!copy.contains("legacyDrawing") && !copy.contains("sparkline"));
     assert_eq!(saved.text(ARABIC), package.text(ARABIC));
+
+    // The copy of a sheet whose cells moved says what it cannot have.
+    let mut session = open(&package);
+    session.insert_rows(1, 0, 1).unwrap();
+    session.copy_sheet(1, None).unwrap();
+    assert!(losses(&session).contains(&(K::ConditionalFormatting, vec![2])));
+    let saved = save("moved-and-copied", &package, &session);
+    assert!(saved.text(ARABIC).contains(r#"sqref="A2:A11""#));
 }
 
 #[test]
@@ -621,28 +778,61 @@ fn links_in_cells_stay_and_follow_the_cells() {
     assert!(sheet.contains(r#"ref="A4""#) && sheet.contains(r#"tooltip="Go""#));
     assert!(sheet.contains(r#"location="Sales!A1""#));
     assert!(!sheet.contains(r#"ref="A3""#));
+
+    // The link leads to the same cell, wherever that is.
+    let mut session = open(&package);
+    session.insert_rows(0, 0, 1).unwrap();
+    session.rename_sheet(0, "Income").unwrap();
+    let saved = save("links-to-moved", &package, &session);
+    let sheet = saved.text(ARABIC);
+    assert!(sheet.contains(r#"location="Income!A2""#), "{sheet}");
+    session.delete_sheet(0).unwrap();
+    assert!(losses(&session).contains(&(K::Links, vec![0])));
+    let saved = save("links-to-deleted", &package, &session);
+    assert!(!saved.text(ARABIC).contains("location="));
 }
 
-#[test]
-fn macros_and_signatures_are_left_out_of_an_xlsx_file() {
-    let package = everything()
+const VBA: &str = "xl/vbaProject.bin";
+
+/// The full workbook with macros, their signature and a button on the ribbon.
+fn with_macros() -> Package {
+    let link =
+        |name: &str| format!("http://schemas.microsoft.com/office/2006/relationships/{name}");
+    everything()
         .part(
-            "xl/vbaProject.bin",
+            VBA,
             "application/vnd.ms-office.vbaProject",
-            vec![1],
+            vec![208, 207, 17, 224],
+        )
+        .link(BOOK, "rId20", &link("vbaProject"), "vbaProject.bin")
+        .part(
+            "xl/vbaProjectSignature.bin",
+            "application/vnd.ms-office.vbaProjectSignature",
+            vec![1, 2],
         )
         .link(
-            BOOK,
-            "rId20",
-            "http://schemas.microsoft.com/office/2006/relationships/vbaProject",
-            "vbaProject.bin",
+            VBA,
+            "rId1",
+            &link("vbaProjectSignature"),
+            "vbaProjectSignature.bin",
         )
-        .part("_xmlsignatures/sig1.xml", "application/xml", "<x/>")
         .replace(
             "[Content_Types].xml",
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
             "application/vnd.ms-excel.sheet.macroEnabled.main+xml",
-        );
+        )
+}
+
+fn losses_as(session: &EditSession, kind: ExcelKind) -> Vec<(K, Vec<usize>)> {
+    losses_on_save_as(session.workbook(), kind)
+        .into_iter()
+        .map(|loss| (loss.kind, loss.sheets))
+        .collect()
+}
+
+#[test]
+fn macros_and_signatures_are_left_out_of_an_xlsx_file() {
+    let package = with_macros().part("_xmlsignatures/sig1.xml", "application/xml", "<x/>");
     let session = open(&package);
     assert_eq!(
         losses(&session),
@@ -652,6 +842,196 @@ fn macros_and_signatures_are_left_out_of_an_xlsx_file() {
     let types = saved.text("[Content_Types].xml");
     assert!(!types.contains("macroEnabled") && !types.contains("vbaProject"));
     assert_eq!(saved.text(ARABIC), package.text(ARABIC));
+    // With macros, only the signature of the whole file goes.
+    assert_eq!(
+        losses_as(&session, ExcelKind::Xlsm),
+        [(K::Signature, vec![])]
+    );
+}
+
+#[test]
+fn a_workbook_with_macros_stays_one() {
+    let package = with_macros();
+    let mut session = open(&package);
+    assert_eq!(losses_as(&session, ExcelKind::Xlsm), []);
+    let saved = save_as("same-macros", &package, &session, ExcelKind::Xlsm);
+    assert_eq!(differences(&package, &saved), [""; 0]);
+
+    session.set_cell_input(0, 0, 0, "4").unwrap();
+    assert_eq!(losses_as(&session, ExcelKind::Xlsm), []);
+    let saved = save_as("edited-macros", &package, &session, ExcelKind::Xlsm);
+    assert_eq!(differences(&package, &saved), [BOOK, SALES]);
+    let none: [String; 0] = [];
+    assert_eq!(
+        sheets_macros_may_miss(session.workbook(), ExcelKind::Xlsm),
+        none
+    );
+}
+
+/// A workbook whose macros have functions with names that Excel has used since.
+fn with_own_functions() -> Package {
+    with_macros().after(
+        SALES,
+        r#"<c r="B1"><v>10</v></c>"#,
+        r#"<c r="C1" t="str"><f>RegexExtract(A1,1)</f><v>kept</v></c><c r="D1" t="str"><f>TextJoin(A1,B1)</f><v>kept too</v></c><c r="E1"><f>_xlfn.TEXTJOIN(",",TRUE,1,2)</f><v>0</v></c><c r="F1"><f>_xlfn.IFNA(5,1)</f><v>5</v></c>"#,
+    )
+    .after(BOOK, "<definedNames>", r#"<definedName name="Joined">Concat(Sales!$A$1)</definedName>"#)
+}
+
+#[test]
+fn functions_of_the_macros_are_not_taken_for_those_of_excel() {
+    let mut session = open(&with_own_functions());
+    let cell = |session: &EditSession, sheet: usize, col| {
+        let cell = session.workbook().sheets[sheet].get_cell(0, col).unwrap();
+        (
+            cell.value.clone(),
+            cell.formula.clone().unwrap().to_string(),
+        )
+    };
+    let text = |text: &str| CellValue::text(text);
+    // The edit calculates everything again, except what only the macros can.
+    session.set_cell_input(0, 0, 0, "4").unwrap();
+    assert!(session.recalc_report().incomplete());
+    assert_eq!(cell(&session, 0, 2).0, text("kept"));
+    assert_eq!(cell(&session, 0, 3).0, text("kept too"));
+    assert_eq!(cell(&session, 0, 4).0, text("1,2"));
+    let book = session.workbook();
+    assert_eq!(book.shown_formula("TextJoin(A1,B1)"), "TextJoin(A1,B1)");
+    assert_eq!(book.shown_formula("_xlfn.TEXTJOIN(1)"), "_xlfn.TEXTJOIN(1)");
+    assert_eq!(book.shown_formula("_xlfn.IFNA(1,2)"), "IFNA(1,2)");
+
+    // Typed, it is the function of the macros too. Others are those of Excel.
+    session
+        .set_cell_input(0, 1, 2, "=TEXTJOIN(\",\",TRUE,1,2)")
+        .unwrap();
+    session
+        .set_cell_input(0, 1, 3, "=XLOOKUP(1,A1:A2,B1:B2)")
+        .unwrap();
+    assert!(session.undo() && session.redo());
+    session.rename_sheet(0, "Income").unwrap();
+    let copy = session.copy_sheet(0, None).unwrap();
+    assert_eq!(
+        cell(&session, copy, 3),
+        (text("kept too"), "TextJoin(A1,B1)".into())
+    );
+
+    for kind in [ExcelKind::Xlsm, ExcelKind::Xlsx] {
+        let saved = Package::read(&write_excel(session.workbook(), kind).unwrap());
+        assert!(saved.text(BOOK).contains(">Concat(Income!$A$1)<"));
+        let sheets = saved
+            .parts
+            .keys()
+            .filter(|p| p.starts_with("xl/worksheets/sheet"));
+        let sheets = sheets.map(|path| saved.text(path));
+        let sheets: Vec<_> = sheets.filter(|xml| xml.contains("RegexExtract")).collect();
+        assert_eq!(sheets.len(), 2, "the sheet and its copy");
+        for sheet in sheets {
+            for part in [
+                "<f>RegexExtract(A1,1)</f><v>kept</v>",
+                "<f>TextJoin(A1,B1)</f><v>kept too</v>",
+                "<f>_xlfn.TEXTJOIN(",
+                "<f>_xlfn.IFNA(5,1)</f>",
+                "<f>TEXTJOIN(",
+                "<f>_xlfn.XLOOKUP(",
+            ] {
+                assert_eq!(sheet.matches(part).count(), 1, "{part} in {sheet}");
+            }
+        }
+    }
+}
+
+#[test]
+fn rules_that_call_the_macros_count_too() {
+    let rule = r#"<conditionalFormatting sqref="A1"><cfRule type="expression" priority="9"><formula>Unique(A1)&gt;1</formula></cfRule></conditionalFormatting>"#;
+    let types = "application/vnd.ms-office.vbaProject";
+    let plain = Package::new().after(SALES, "</sheetData>", rule);
+    let macros = plain.clone().part(VBA, types, vec![1]);
+    for (package, file) in [
+        (macros, "<f>UNIQUE(A1)</f>"),
+        (plain, "<f>_xlfn.UNIQUE(A1)</f>"),
+    ] {
+        let mut session = open(&package);
+        session.set_cell_input(0, 0, 3, "=UNIQUE(A1)").unwrap();
+        let saved = write_excel(session.workbook(), ExcelKind::Xlsm).unwrap();
+        let saved = Package::read(&saved);
+        assert!(saved.text(SALES).contains(file), "{}", saved.text(SALES));
+        assert!(saved.text(SALES).contains(rule));
+    }
+}
+
+/// Excel does not run the macros of a file from the internet, nor those of its copy.
+#[cfg(windows)]
+#[test]
+fn a_copy_of_a_download_is_marked_as_one() {
+    let dir = std::env::temp_dir().join(format!("jadawel-mark-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mark = |name: &str| dir.join(format!("{name}:Zone.Identifier"));
+    let source = dir.join("a.xlsm");
+    let package = with_macros().bytes();
+    std::fs::write(&source, &package).unwrap();
+    let copy = |name: &str| {
+        let target = dir.join(name);
+        jadawel_core::write::write_bytes_atomic(&package, &target, Some(&source), false).unwrap();
+        std::fs::read_to_string(mark(name)).ok()
+    };
+    assert_eq!(copy("b.xlsm"), None);
+    let text = "[ZoneTransfer]\r\nZoneId=3\r\n";
+    std::fs::write(mark("a.xlsm"), text).unwrap();
+    assert_eq!(copy("c.xlsm").as_deref(), Some(text));
+    assert_eq!(copy("d.csv"), None);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn macros_stay_when_the_sheets_that_they_may_use_are_gone() {
+    let package = with_macros();
+    let mut session = open(&package);
+    session.rename_sheet(1, "تقرير").unwrap();
+    session.copy_sheet(1, None).unwrap();
+    session.delete_sheet(0).unwrap();
+    let book = session.workbook();
+    assert_eq!(
+        sheets_macros_may_miss(book, ExcelKind::Xlsm),
+        ["Sales", ARABIC_NAME]
+    );
+    assert!(sheets_macros_may_miss(book, ExcelKind::Xlsx).is_empty());
+    let lost = losses_as(&session, ExcelKind::Xlsm);
+    assert!(!lost.iter().any(|(kind, _)| *kind == K::Macros), "{lost:?}");
+    let saved = save_as("macros-miss", &package, &session, ExcelKind::Xlsm);
+    for part in [VBA, "xl/vbaProjectSignature.bin"] {
+        assert_eq!(saved.parts[part], package.parts[part]);
+    }
+    // Macros know sheets by their code names, so two cannot have the same.
+    let sheets = saved.parts.iter();
+    let sheets = sheets.filter(|(path, _)| path.starts_with("xl/worksheets/sheet"));
+    let named = sheets.filter(|(_, xml)| String::from_utf8_lossy(xml).contains("codeName"));
+    assert_eq!(named.count(), 1);
+    assert!(session.undo() && session.undo() && session.undo());
+    assert!(sheets_macros_may_miss(session.workbook(), ExcelKind::Xlsm).is_empty());
+}
+
+#[test]
+fn every_kind_of_file_has_its_own_type() {
+    let new = EditSession::new_blank(true);
+    let opened = open(&with_macros());
+    for (kind, name) in [
+        (ExcelKind::Xlsx, "spreadsheetml.sheet.main"),
+        (ExcelKind::Xlsm, "sheet.macroEnabled.main"),
+        (ExcelKind::Xltx, "spreadsheetml.template.main"),
+        (ExcelKind::Xltm, "template.macroEnabled.main"),
+    ] {
+        for session in [&new, &opened] {
+            let bytes = write_excel(session.workbook(), kind).unwrap();
+            let saved = Package::read(&bytes);
+            let types = saved.text("[Content_Types].xml");
+            assert_eq!(types.matches(".main+xml").count(), 1, "{types}");
+            assert!(types.contains(name), "{types}");
+        }
+        let saved = Package::read(&write_excel(opened.workbook(), kind).unwrap());
+        assert_eq!(saved.parts.contains_key(VBA), kind.has_macros());
+        let again = EditSession::open(&saved.bytes(), Some("a.xltm"), &Default::default());
+        assert_eq!(again.unwrap().workbook().sheets.len(), 2);
+    }
 }
 
 /// A workbook whose third sheet has macros of the kind that Excel had before Visual Basic.
@@ -686,6 +1066,31 @@ fn a_sheet_of_old_macros_is_an_ordinary_one_in_an_xlsx_file() {
     });
     assert!(!has_macros, "{:?}", saved.parts.keys());
     assert_eq!(saved.text(ARABIC), package.text(ARABIC));
+}
+
+#[test]
+fn a_sheet_of_old_macros_stays_in_a_file_with_macros() {
+    let package = with_macro_sheet().replace(
+        "[Content_Types].xml",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+        "application/vnd.ms-excel.sheet.macroEnabled.main+xml",
+    );
+    let mut session = open(&package);
+    assert_eq!(losses_as(&session, ExcelKind::Xlsm), []);
+    let saved = save_as("same-macro-sheet", &package, &session, ExcelKind::Xlsm);
+    assert_eq!(differences(&package, &saved), [""; 0]);
+
+    // Rows move on another sheet.
+    session.insert_rows(0, 0, 1).unwrap();
+    assert_eq!(losses_as(&session, ExcelKind::Xlsm), []);
+    let saved = save_as("macro-sheet-moved", &package, &session, ExcelKind::Xlsm);
+    assert_eq!(saved.text(MACRO_SHEET), package.text(MACRO_SHEET));
+
+    // Its own cells change, so it cannot be kept, and that is said.
+    session.set_cell_input(2, 0, 0, "8").unwrap();
+    assert_eq!(losses_as(&session, ExcelKind::Xlsm), [(K::Macros, vec![2])]);
+    let saved = save_as("macro-sheet-typed", &package, &session, ExcelKind::Xlsm);
+    assert!(!saved.parts.contains_key(MACRO_SHEET));
 }
 
 /// A pivot table of `Sales` with a slicer on the Arabic sheet. `drawing` adds its frame,
@@ -748,11 +1153,19 @@ fn sliced(drawing: bool) -> Package {
 #[test]
 fn a_slicer_that_goes_leaves_no_frame_in_the_drawing() {
     let package = sliced(true);
+    let mut session = open(&package);
+    session.rename_sheet(0, "Income").unwrap();
+    session.insert_rows(0, 20, 1).unwrap();
+    let saved = save("slicer-stays", &package, &session);
+    let path = "xl/drawings/drawing1.xml";
+    assert_eq!(saved.text(path), package.text(path));
+    assert!(saved.parts.contains_key("xl/slicers/slicer1.xml"));
+
     type Edit = fn(&mut EditSession);
     let edits: [(&str, Edit); 2] = [
-        ("renamed", |s| s.rename_sheet(0, "Income").unwrap()),
-        ("below", |s| {
-            s.insert_rows(0, 20, 1).unwrap();
+        ("deleted", |s| s.delete_sheet(0).unwrap()),
+        ("torn", |s| {
+            s.insert_rows(1, 1, 1).unwrap();
         }),
     ];
     for (name, edit) in edits {
@@ -777,7 +1190,7 @@ fn a_pivot_table_that_goes_does_not_take_the_view_along() {
     session.set_cell_input(1, 0, 0, "4").unwrap();
     let saved = save("pivot-selected", &package, &session);
     assert!(saved.text(ARABIC).contains("<pivotSelection"));
-    session.rename_sheet(0, "Income").unwrap();
+    session.delete_sheet(0).unwrap();
     let saved = save("pivot-view", &package, &session);
     let sheet = saved.text(ARABIC);
     assert!(sheet.contains(r#"<sheetView rightToLeft="1""#), "{sheet}");
@@ -800,11 +1213,9 @@ fn a_reference_with_numbers_for_letters_is_seen() {
         let package = Package::new().after(path, "</sheetData>", &rule);
         let mut session = open(&package);
         session.insert_rows(sheet, 0, 1).unwrap();
-        assert_eq!(
-            losses(&session),
-            [(K::ConditionalFormatting, vec![other])],
-            "{written}"
-        );
+        assert_eq!(losses(&session), [], "{written}");
+        let saved = save(&format!("numbers-{sheet}"), &package, &session);
+        assert!(saved.text(path).contains("!$A$2&gt;5<"), "{written}");
     }
 }
 
@@ -829,6 +1240,15 @@ fn a_formula_that_spills_still_does_when_its_source_is_renamed() {
     let sheet = saved.text(ARABIC);
     assert!(
         sheet.contains(r#"<c r="D1" cm="1""#) && sheet.contains("Income!A1:A3"),
+        "{sheet}"
+    );
+    session.insert_rows(0, 0, 1).unwrap();
+    session.insert_rows(1, 0, 1).unwrap();
+    assert_eq!(losses(&session), []);
+    let saved = save("moved-spill", &package, &session);
+    let sheet = saved.text(ARABIC);
+    assert!(
+        sheet.contains(r#"<c r="D2" cm="1""#) && sheet.contains("Income!A2:A4"),
         "{sheet}"
     );
 }
@@ -871,11 +1291,26 @@ fn slicers_go_with_their_pivot_table() {
     let saved = save("pivot", &package, &session);
     assert_eq!(differences(&package, &saved), [BOOK, SALES]);
 
-    // The cells that the pivot table counts are elsewhere now.
+    // The cells that the pivot table counts are elsewhere now, and so is the table.
     session.insert_rows(0, 0, 1).unwrap();
+    session.insert_cols(1, 0, 2).unwrap();
+    session.rename_sheet(0, "Income").unwrap();
+    assert_eq!(losses(&session), []);
+    let saved = save("moved-pivot", &package, &session);
+    let cache = saved.text("xl/pivotCache/pivotCacheDefinition1.xml");
+    assert!(
+        cache.contains(r#"<worksheetSource ref="A2:B11" sheet="Income"/>"#),
+        "{cache}"
+    );
+    let table = saved.text("xl/pivotTables/pivotTable1.xml");
+    assert!(table.contains(r#"<location ref="F1:G3""#), "{table}");
+    assert!(saved.text(ARABIC).contains("slicerList"));
+
+    // A new row in the middle of the table would tear it apart.
+    session.insert_rows(1, 1, 1).unwrap();
     let lost: Vec<K> = losses(&session).into_iter().map(|(kind, _)| kind).collect();
     assert_eq!(lost, [K::PivotTables, K::Slicers]);
-    let saved = save("moved-pivot", &package, &session);
+    let saved = save("torn-pivot", &package, &session);
     for path in saved.parts.keys() {
         assert!(
             !path.contains("pivot") && !path.contains("slicer"),
@@ -994,4 +1429,73 @@ fn sample_files_keep_everything() {
     }
     assert!(files > 10);
     assert!(problems.is_empty(), "{problems:#?}");
+}
+
+#[test]
+fn a_rule_goes_when_the_sheet_of_its_name_is_deleted() {
+    // `List` belongs to the sheet `Sales` only, so others write `Sales!List`.
+    let rule = r#"<dataValidations count="1"><dataValidation type="list" sqref="A1"><formula1>Sales!List</formula1></dataValidation></dataValidations>"#;
+    let package = Package::new()
+        .after(
+            BOOK,
+            "</sheets>",
+            r#"<definedNames><definedName name="List" localSheetId="0">Sales!$A$1:$A$3</definedName></definedNames>"#,
+        )
+        .after(ARABIC, "</sheetData>", rule);
+    let mut session = open(&package);
+    session.delete_sheet(0).unwrap();
+    assert_eq!(losses(&session), [(K::DataValidation, vec![0])]);
+    let saved = save("deleted-name", &package, &session);
+    assert!(!saved.text(ARABIC).contains("Sales!"));
+}
+
+#[test]
+fn a_new_sheet_name_that_looks_like_a_cell_is_quoted() {
+    let rule = r#"<dataValidations count="1"><dataValidation type="list" sqref="A1"><formula1>Sales!$A$1:$A$3</formula1></dataValidation></dataValidations>"#;
+    let package = Package::new().after(ARABIC, "</sheetData>", rule);
+    for name in ["Q1", "FY24", "R1C1", "RC"] {
+        let mut session = open(&package);
+        session.rename_sheet(0, name).unwrap();
+        assert_eq!(losses(&session), [], "{name}");
+        let saved = save(&format!("renamed-{name}"), &package, &session);
+        let sheet = saved.text(ARABIC).replace("&apos;", "'");
+        assert!(
+            sheet.contains(&format!("<formula1>'{name}'!$A$1:$A$3</formula1>")),
+            "{sheet}"
+        );
+    }
+}
+
+/// Thousands of rules and hundreds of inserted rows, which the save dialog goes through.
+/// Twice as many rows may take twice as long, but not four times.
+#[test]
+fn many_rules_and_many_steps_take_no_time() {
+    let rules: String = (1..=2000)
+        .map(|r| {
+            let row = r * 2;
+            format!(r#"<conditionalFormatting sqref="A{row}:A{}"><cfRule type="expression" priority="{r}"><formula>$B{row}&gt;$D$1</formula></cfRule></conditionalFormatting>"#, row + 1)
+        })
+        .collect();
+    let package = Package::new().after(SALES, "</sheetData>", &rules);
+    let time = |steps: u32, apart: u32| {
+        let mut session = open(&package);
+        for step in 0..steps {
+            session.insert_rows(0, 5 + step * apart, 1).unwrap();
+        }
+        let times = (0..3).map(|_| {
+            let start = std::time::Instant::now();
+            assert_eq!(losses(&session), []);
+            start.elapsed().as_secs_f32()
+        });
+        // The others were interrupted by something else.
+        times.fold(f32::MAX, f32::min)
+    };
+    let (once, twice) = (time(200, 17), time(400, 17));
+    println!(
+        "one place {}, 200 rows {once}, 400 rows {twice}",
+        time(200, 0)
+    );
+    // The clock and a busy computer are not exact.
+    assert!(twice < 3. * once + 0.1, "{once} s and {twice} s");
+    assert!(twice < 20., "{twice} s");
 }
