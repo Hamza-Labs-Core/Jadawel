@@ -241,6 +241,38 @@ impl EditSession {
     }
 
     fn recalculate(&mut self) -> Result<RecalcReport> {
+        let report = self.calculate_values()?;
+        // Filter keys can depend on cells anywhere in the workbook. Check the
+        // evaluated results, then refresh visibility-dependent subtotals once.
+        let mut before = Vec::new();
+        for index in 0..self.wb.sheets.len() {
+            let sheet = &self.wb.sheets[index];
+            if sheet.filter_hidden_rows.is_empty() {
+                continue;
+            }
+            let next =
+                crate::filter::visibility(&self.wb, sheet, crate::filter::Visibility::Recalculated);
+            if next.changed(sheet) {
+                before.push((
+                    index,
+                    crate::filter::visibility(&self.wb, sheet, crate::filter::Visibility::Restore),
+                ));
+                next.apply(&mut self.wb.sheets[index]);
+            }
+        }
+        if before.is_empty() {
+            return Ok(report);
+        }
+        let result = self.calculate_values();
+        if result.is_err() {
+            for (index, visibility) in before {
+                visibility.apply(&mut self.wb.sheets[index]);
+            }
+        }
+        result
+    }
+
+    fn calculate_values(&mut self) -> Result<RecalcReport> {
         if let Some(date) = self.civil_date {
             recalculate_workbook_with_date_and_clock(
                 &mut self.wb,
@@ -781,22 +813,15 @@ impl EditSession {
                 adds_cell,
             },
             |wb, needs_rollback| {
-                let was_filtered = wb.sheets[sheet_idx].filter_hidden_rows.contains(&row);
-                let backup = needs_rollback.then(|| {
-                    (
-                        was_filtered,
-                        wb.sheets[sheet_idx].rows.get(&row).cloned(),
-                        CellDeltaBackup {
-                            sheet: sheet_idx,
-                            prev_cells: vec![(
-                                (row, col),
-                                wb.sheets[sheet_idx].get_cell(row, col).cloned(),
-                            )],
-                            prev_tables: wb.sheets[sheet_idx].tables.clone(),
-                            prev_max_row: wb.sheets[sheet_idx].max_row,
-                            prev_max_col: wb.sheets[sheet_idx].max_col,
-                        },
-                    )
+                let backup = needs_rollback.then(|| CellDeltaBackup {
+                    sheet: sheet_idx,
+                    prev_cells: vec![(
+                        (row, col),
+                        wb.sheets[sheet_idx].get_cell(row, col).cloned(),
+                    )],
+                    prev_tables: wb.sheets[sheet_idx].tables.clone(),
+                    prev_max_row: wb.sheets[sheet_idx].max_row,
+                    prev_max_col: wb.sheets[sheet_idx].max_col,
                 });
                 let target_style = if wb.style(existing_style).quote_prefix != want_quote_prefix {
                     let mut next = wb.style(existing_style).clone();
@@ -884,28 +909,11 @@ impl EditSession {
                 if header_table_idx.is_none() && !raw.is_empty() {
                     maybe_extend_table_for_cell(&mut wb.sheets[sheet_idx], row, col);
                 }
-                // A direct edit of a filtered-out key may make the row visible.
-                // Resolve it before saving so reopening cannot turn it into a manual hide.
-                if was_filtered {
-                    crate::filter::visibility(
-                        wb,
-                        &wb.sheets[sheet_idx],
-                        crate::filter::Visibility::Edited(row),
-                    )
-                    .apply(&mut wb.sheets[sheet_idx]);
-                }
                 backup
             },
             |wb, backup| {
-                if let Some((was_filtered, spec, delta)) = backup {
+                if let Some(delta) = backup {
                     delta.restore(wb);
-                    if was_filtered {
-                        let sheet = &mut wb.sheets[sheet_idx];
-                        sheet.filter_hidden_rows.insert(row);
-                        if let Some(spec) = spec {
-                            sheet.rows.insert(row, spec);
-                        }
-                    }
                 }
             },
         )

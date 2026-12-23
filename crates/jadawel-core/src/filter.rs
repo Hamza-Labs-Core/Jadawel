@@ -334,7 +334,7 @@ pub(crate) enum Visibility {
     Open,
     Reapply,
     Restore,
-    Edited(u32),
+    Recalculated,
 }
 
 pub(crate) struct RowVisibility {
@@ -344,6 +344,9 @@ pub(crate) struct RowVisibility {
 }
 
 impl RowVisibility {
+    pub(crate) fn changed(&self, sheet: &Sheet) -> bool {
+        self.filtered != sheet.filter_hidden_rows
+    }
     pub(crate) fn apply(self, sheet: &mut Sheet) {
         sheet.table_filter_active = self.table_active;
         if self.mode != Visibility::Open {
@@ -366,14 +369,7 @@ impl RowVisibility {
 }
 
 pub(crate) fn visibility(book: &Workbook, sheet: &Sheet, mode: Visibility) -> RowVisibility {
-    let mut filtered = match mode {
-        Visibility::Edited(row) => {
-            let mut rows = sheet.filter_hidden_rows.clone();
-            rows.remove(&row);
-            rows
-        }
-        _ => BTreeSet::new(),
-    };
+    let mut filtered = BTreeSet::new();
     let mut table_active = false;
     let mut remaining = crate::edit::MAX_RANGE_EDIT_CELLS;
     let mut add = |filter: &AutoFilter| {
@@ -381,8 +377,11 @@ pub(crate) fn visibility(book: &Workbook, sheet: &Sheet, mode: Visibility) -> Ro
         if range.start_row >= range.end_row {
             return;
         }
-        let preserved =
-            filter.is_preserved() || (mode == Visibility::Open && filter.columns.is_empty());
+        // An arrow alone never owns a hidden row.
+        if filter.columns.is_empty() {
+            return;
+        }
+        let preserved = filter.is_preserved();
         let mut folded = None;
         let cost = filter.columns.len().max(1);
         let mut excludes = |row| {
@@ -407,10 +406,14 @@ pub(crate) fn visibility(book: &Workbook, sheet: &Sheet, mode: Visibility) -> Ro
                     .range(rows)
                     .filter_map(|(&r, s)| (s.hidden && excludes(r)).then_some(r)),
             );
-        } else if let Visibility::Edited(row) = mode {
-            if rows.contains(&row) && excludes(row) {
-                filtered.insert(row);
-            }
+        } else if mode == Visibility::Recalculated {
+            filtered.extend(
+                sheet
+                    .filter_hidden_rows
+                    .range(rows)
+                    .copied()
+                    .filter(|&r| excludes(r)),
+            );
         } else if mode == Visibility::Reapply {
             for row in rows {
                 if sheet.is_row_hidden(row) && !sheet.filter_hidden_rows.contains(&row) {
