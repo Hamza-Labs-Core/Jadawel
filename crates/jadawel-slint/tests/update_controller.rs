@@ -460,7 +460,7 @@ fn delayed_handoff_freezes_edits_ime_clipboard_dialogs_and_window_close() {
     assert!(!ui.invoke_navigate(0, 1, false));
     assert!(!ui.invoke_pick(120., 60., false));
     if jadawel_slint::ui_has_debug_info() {
-        for label in ["Bold (Ctrl+B)", "Italic (Ctrl+I)", "Insert row"] {
+        for label in ["Bold", "Italic", "Insert row"] {
             if let Some(btn) = ElementHandle::find_by_accessible_label(&ui, label).next() {
                 btn.invoke_accessible_default_action();
             }

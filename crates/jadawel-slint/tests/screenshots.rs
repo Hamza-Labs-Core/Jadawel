@@ -169,11 +169,11 @@ fn screenshots() {
             "{extension} changed with the theme"
         );
     }
-    hover(&editor, &["Bold (Ctrl+B)", "B"]);
+    hover(&editor, &["Bold", "B"]);
     save(&editor, &folder.join("editor-en-light-tooltip.png"));
     editor.window().dispatch_event(WindowEvent::PointerExited);
     editor.set_ui_rtl(true);
-    hover(&editor, &["تراجع (Ctrl+Z)", "تراجع"]);
+    hover(&editor, &["تراجع", "تراجع"]);
     save(&editor, &folder.join("editor-ar-light-tooltip.png"));
     editor.window().dispatch_event(WindowEvent::PointerExited);
     editor.set_update_phase(jadawel_slint::UpdatePhase::Waiting);
