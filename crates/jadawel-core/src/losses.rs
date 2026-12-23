@@ -1319,7 +1319,6 @@ pub(crate) fn element(node: Node<'_, '_>) -> KindSet {
         match rule.map(|(_, rule)| *rule) {
             _ if !is_main(node) => found.insert(K::Other),
             Some(Lost(kind)) => found.insert(kind),
-            Some(LostContent(kind)) if elements(node).next().is_some() => found.insert(kind),
             Some(_) => {}
             None => found.insert(K::Other),
         }
