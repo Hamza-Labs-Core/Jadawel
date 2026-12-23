@@ -43,7 +43,7 @@ The formula needs more than one cell, and something is in the way: text, a merge
 
 ## Undo does not work
 
-Jadawel keeps up to 128 steps or 16 MiB of history. When the limit is passed, the line *Undo unavailable* appears at the bottom of the grid.
+Jadawel keeps up to 128 steps or 16 MiB of history. When the limit is passed, the line “Undo unavailable” appears at the bottom of the grid.
 
 ## Something is missing in the saved file
 

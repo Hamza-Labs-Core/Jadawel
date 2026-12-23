@@ -31,7 +31,7 @@ With the keyboard: use the arrow keys to move through the values, <kbd>Space</kb
 
 ### A filter made in Excel
 
-If the sheet already has an Excel filter rule that Jadawel cannot edit, the dialog says: *This sheet uses an Excel filter rule. Hidden rows stay as saved until you clear the filter.* It offers **Clear filter** and **Cancel** only.
+If the sheet already has an Excel filter rule that Jadawel cannot edit, the dialog says: “This sheet uses an Excel filter rule. Hidden rows stay as saved until you clear the filter.” It offers **Clear filter** and **Cancel** only.
 
 ## Format cells as a table
 
@@ -84,4 +84,4 @@ A pie chart takes one column of numbers, and none of them may be negative.
 - You cannot move, resize, edit or delete a chart. If it is not what you want, press <kbd>Ctrl+Z</kbd> right after you insert it.
 - Save as XLSX to keep the chart in the file. See [Open and save](02-open-and-save.md).
 
-If the selection does not fit, the dialog says: *Select headings, labels and numeric values for the chart.*
+If the selection does not fit, the dialog says: “Select headings, labels and numeric values for the chart.”
