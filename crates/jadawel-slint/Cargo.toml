@@ -20,6 +20,10 @@ maktab-kit = { workspace = true, features = ["slint", "update"] }
 slint.workspace = true
 tracing.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+# Reads the spreadsheet format that Excel puts on the clipboard. arboard uses it too.
+clipboard-win = "5"
+
 [build-dependencies]
 slint-build.workspace = true
 
