@@ -378,7 +378,7 @@ mod tests {
 
     #[test]
     fn names_are_read_back() {
-        for (hue, (hue_name, _)) in HUES.iter().enumerate() {
+        for hue in 0..HUES.len() {
             for (_, layout) in LAYOUTS {
                 let look = Look { hue, layout };
                 assert_eq!(Look::from_name(&look.style_name()), Some(look));
@@ -396,9 +396,8 @@ mod tests {
         let night = |color| on_dark(color).unwrap_or(color);
         // The usual text of a cell without a colour, on a light and a dark page.
         let (dark_text, light_text) = (Color::rgb(8, 8, 8), Color::rgb(0xe5, 0xe7, 0xeb));
-        for (hue, (hue_name, _)) in HUES.iter().enumerate() {
+        for (hue, (name, _)) in HUES.iter().enumerate() {
             let s = Shades::of(hue);
-            let name = hue_name;
             assert!(contrast(WHITE, s.solid) >= 4.5, "{name}");
             assert!(contrast(s.ink, WHITE) >= 4.5, "{name}");
             assert!(contrast(night(s.ink), NIGHT) >= 4.5, "{name}");
@@ -417,7 +416,7 @@ mod tests {
     #[test]
     fn no_two_shades_are_the_same() {
         let mut seen = Vec::new();
-        for (hue, (hue_name, _)) in HUES.iter().enumerate() {
+        for hue in 0..HUES.len() {
             let s = Shades::of(hue);
             for color in [s.solid, s.band, s.total, s.title, s.line, s.ink] {
                 assert!(!seen.contains(&color), "{color:?}");
