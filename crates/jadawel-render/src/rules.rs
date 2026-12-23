@@ -36,12 +36,7 @@ pub(crate) struct Bar {
 }
 
 pub(crate) fn draw_bar(pixmap: &mut Pixmap, bar: &Bar, scale: f32, mask: Option<&Mask>) {
-    let edges = [
-        bar.rect.x,
-        bar.rect.y,
-        bar.rect.right(),
-        bar.rect.bottom(),
-    ];
+    let edges = [bar.rect.x, bar.rect.y, bar.rect.right(), bar.rect.bottom()];
     let [x1, y1, x2, y2] = edges.map(|v| (v * scale).round());
     let Some(area) = tiny_skia::Rect::from_ltrb(x1, y1, x2, y2) else {
         return;
@@ -78,12 +73,8 @@ pub(crate) fn draw_bar(pixmap: &mut Pixmap, bar: &Bar, scale: f32, mask: Option<
         (x1, y1, x1 + line, y2),
         (x2 - line, y1, x2, y2),
     ] {
-        let side = tiny_skia::Rect::from_ltrb(
-            left.max(x1),
-            top.max(y1),
-            right.min(x2),
-            bottom.min(y2),
-        );
+        let side =
+            tiny_skia::Rect::from_ltrb(left.max(x1), top.max(y1), right.min(x2), bottom.min(y2));
         if let Some(side) = side {
             pixmap.fill_rect(side, &paint, Transform::identity(), mask);
         }
@@ -126,7 +117,13 @@ fn slice(quarters: u8) -> Option<Path> {
     let mut path = PathBuilder::new();
     path.move_to(8.0, 8.0);
     path.line_to(8.0, 8.0 - radius);
-    let turns = [(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)];
+    let turns = [
+        (0.0, -1.0),
+        (1.0, 0.0),
+        (0.0, 1.0),
+        (-1.0, 0.0),
+        (0.0, -1.0),
+    ];
     for turn in turns.windows(2).take(usize::from(quarters)) {
         let ((ax, ay), (bx, by)) = (turn[0], turn[1]);
         let at = |v: f32| 8.0 + radius * v;
@@ -245,7 +242,11 @@ pub(crate) fn draw_icon(
             color,
             0.0,
         ),
-        Shape::Warning => fill(polygon(&[(8.0, 1.5), (15.0, 14.5), (1.0, 14.5)]), color, 0.0),
+        Shape::Warning => fill(
+            polygon(&[(8.0, 1.5), (15.0, 14.5), (1.0, 14.5)]),
+            color,
+            0.0,
+        ),
         Shape::Check(on_disc) => {
             if on_disc {
                 fill(disc(7.0), color, 0.0);
@@ -304,7 +305,11 @@ pub(crate) fn draw_icon(
             }
             lines.push((polygon(&points), color, 1.0));
         }
-        Shape::Up => fill(polygon(&[(8.0, 3.0), (14.5, 13.0), (1.5, 13.0)]), color, 0.0),
+        Shape::Up => fill(
+            polygon(&[(8.0, 3.0), (14.5, 13.0), (1.5, 13.0)]),
+            color,
+            0.0,
+        ),
         Shape::Down => fill(polygon(&[(8.0, 13.0), (14.5, 3.0), (1.5, 3.0)]), color, 0.0),
         Shape::Dash => fill(rect(1.5, 6.0, 13.0, 4.0), color, 0.0),
         Shape::Boxes(filled) => {
@@ -314,7 +319,11 @@ pub(crate) fn draw_icon(
                 .enumerate()
             {
                 let is_filled = index < usize::from(filled);
-                fill(rect(x, y, 6.0, 6.0), if is_filled { color } else { empty }, 0.0);
+                fill(
+                    rect(x, y, 6.0, 6.0),
+                    if is_filled { color } else { empty },
+                    0.0,
+                );
             }
         }
     }

@@ -27,7 +27,8 @@ const OFFICE: &str = "http://schemas.openxmlformats.org/officeDocument/2006";
 const PROPERTIES: &str = "application/vnd.openxmlformats-officedocument.customXmlProperties+xml";
 
 /// A list in a file, and the lower-case names of its parts.
-struct List {
+#[derive(Debug)]
+pub(crate) struct List {
     xml: String,
     parts: Vec<String>,
 }
@@ -308,10 +309,27 @@ pub(crate) fn print<R: Read + Seek>(zip: &mut ZipArchive<R>, without: &[String])
     Some(format!("{hash:016x}"))
 }
 
+/// The lists of a file. They are read once.
+fn lists_in(zip: &mut SafeZip) -> &[List] {
+    if zip.lists.is_none() {
+        let names = zip.entry_names();
+        let found = lists(&names, |name| zip.read_utf8(name).ok().flatten());
+        zip.lists = Some(found);
+    }
+    zip.lists.as_deref().unwrap_or_default()
+}
+
+/// The lower-case names of the parts that belong to a list. A save writes a new one, so
+/// nothing is lost with them.
+pub(crate) fn own_parts(zip: &mut SafeZip) -> Vec<String> {
+    let lists = lists_in(zip).iter();
+    lists.flat_map(|list| list.parts.iter().cloned()).collect()
+}
+
 /// Mark the results in a file that was just read, if the list still counts.
 pub(crate) fn read(wb: &mut Workbook, zip: &mut SafeZip, limits: &SecurityLimits) {
-    let names = zip.entry_names();
-    let lists = lists(&names, |name| zip.read_utf8(name).ok().flatten());
+    lists_in(zip);
+    let lists = zip.lists.take().unwrap_or_default();
     let [list] = &lists[..] else {
         return;
     };

@@ -1057,8 +1057,25 @@ fn errors_of_our_own_are_saved_as_one_that_excel_knows() {
         jadawel_core::parse_bytes(&bytes, Some("a.xlsx"), &Default::default()).unwrap(),
     );
     assert_eq!(formula(&again, "A1"), long[1..]);
+    // Jadawel knows what they were. For every other program there is an error of Excel.
     let saved = ["A1", "A2", "A3"].map(|c| shown(&again, c));
-    assert_eq!(saved, ["#VALUE!", "#VALUE!", "#DIV/0!"]);
+    assert_eq!(saved, ["#LIMIT!", "#CIRC!", "#DIV/0!"]);
+    let mut sheet = String::new();
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+    let mut part = zip.by_name("xl/worksheets/sheet1.xml").unwrap();
+    part.read_to_string(&mut sheet).unwrap();
+    let errors = sheet.matches("<v>#").count();
+    assert_eq!(
+        sheet.matches("<v>#VALUE!</v>").count(),
+        errors - 1,
+        "{sheet}"
+    );
+    assert_eq!(sheet.matches("<v>#DIV/0!</v>").count(), 1, "{sheet}");
+    for cell in ["A1", "A2"] {
+        let start = sheet.find(&format!("<c r=\"{cell}\"")).unwrap();
+        let end = start + sheet[start..].find("</c>").unwrap();
+        assert!(sheet[start..end].contains("<v>#VALUE!</v>"), "{sheet}");
+    }
     for cell in ["B1", "B2"] {
         assert_ne!(value(&again, cell), CellValue::Error(CellError::Limit));
         assert_ne!(value(&again, cell), CellValue::Error(CellError::Circular));

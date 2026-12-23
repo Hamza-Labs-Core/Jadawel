@@ -138,7 +138,11 @@ mod tests {
     fn the_colors_of_a_rule_can_be_read_on_a_dark_page() {
         let theme = RenderTheme::dark();
         let shades = [0u8, 51, 102, 153, 204, 255];
-        for fill in [None, Some(Color::rgb(99, 190, 123)), Some(Color::rgb(255, 199, 206))] {
+        for fill in [
+            None,
+            Some(Color::rgb(99, 190, 123)),
+            Some(Color::rgb(255, 199, 206)),
+        ] {
             let ink = CellInk {
                 theme: &theme,
                 fill,
@@ -151,7 +155,10 @@ mod tests {
                     for b in shades {
                         let color = Color::rgb(r, g, b);
                         let shown = ink.resolve(Some(color), false);
-                        assert!(contrast(shown, behind) >= READABLE, "{color:?} on {behind:?}");
+                        assert!(
+                            contrast(shown, behind) >= READABLE,
+                            "{color:?} on {behind:?}"
+                        );
                         if contrast(color, behind) >= READABLE {
                             assert_eq!(shown, color);
                         }

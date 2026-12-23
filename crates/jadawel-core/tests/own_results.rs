@@ -187,3 +187,19 @@ fn the_list_is_an_ordinary_custom_xml_part() {
         assert_eq!(ids.collect::<std::collections::BTreeSet<_>>().len(), count);
     }
 }
+
+/// Only what others put there is lost when the file has to be written new.
+#[test]
+fn the_list_itself_is_never_lost() {
+    let saved = Package::read_all(&summed());
+    let lost = |package: &Package| {
+        let mut wb = open(&package.bytes()).workbook().clone();
+        wb.forget_source();
+        let lost = jadawel_core::losses::losses_on_save(&wb).into_iter();
+        lost.map(|loss| loss.kind).collect::<Vec<_>>()
+    };
+    assert_eq!(saved.list(), Some(1));
+    assert_eq!(lost(&saved), []);
+    let other = saved.part("customXml/item7.xml", "application/xml", "<x/>");
+    assert_eq!(lost(&other), [jadawel_core::losses::LossKind::CustomXml]);
+}
