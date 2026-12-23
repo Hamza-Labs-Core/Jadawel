@@ -260,18 +260,23 @@ struct Open {
     names: usize,
 }
 
-/// A formula as Excel files have it. One that has the prefixes already stays the same.
+/// A formula as Excel files have it. One that is like that already stays the same.
 pub(crate) fn to_file(formula: &str) -> Cow<'_, str> {
-    if formula.contains('#') {
-        if let Some(formula) = results_to_file(formula) {
-            return prefixed(&formula).into_owned().into();
-        }
+    let quoted = crate::edit::quote_sheet_names(formula);
+    if let Some(formula) = results_to_file(&quoted) {
+        return prefixed(&formula).into_owned().into();
     }
-    prefixed(formula)
+    match quoted {
+        Cow::Borrowed(same) => prefixed(same),
+        Cow::Owned(new) => prefixed(&new).into_owned().into(),
+    }
 }
 
 /// `A1#` as `_xlfn.ANCHORARRAY(A1)`, or nothing if there is none in the formula.
 fn results_to_file(formula: &str) -> Option<String> {
+    if !formula.contains('#') {
+        return None;
+    }
     let mut out = String::new();
     let (mut i, mut done) = (0, 0);
     // Where the name of the sheet before a cell starts.
@@ -326,6 +331,7 @@ fn only_cell(rest: &str) -> Option<(&str, usize)> {
     None
 }
 
+/// A formula with the prefixes that newer functions have in files.
 fn prefixed(formula: &str) -> Cow<'_, str> {
     if !formula.contains('(') {
         return formula.into();
@@ -543,6 +549,7 @@ mod tests {
                 "_xlfn._xlws.SORT(_xlfn.ANCHORARRAY('My \"sheet\"'!$B$2))&_xlfn.ANCHORARRAY(A1)&\"A1#\"",
             ),
             ("Data!C3#", "_xlfn.ANCHORARRAY(Data!C3)"),
+            ("SORT('Q1'!C3#)", "_xlfn._xlws.SORT(_xlfn.ANCHORARRAY('Q1'!C3))"),
             ("SUM(#REF!#)", "SUM(_xlfn.ANCHORARRAY(#REF!))"),
             ("IFNA(Days[IFS],{1,2;\"}\",3})", "_xlfn.IFNA(Days[IFS],{1,2;\"}\",3})"),
         ] {

@@ -340,6 +340,15 @@ fn shortcuts_hide_and_show_lines() {
     assert_eq!(step(0, 1), "C1");
     with(&w, &[Key::Control, Key::Shift], ")");
     assert_eq!(step(0, 1), "B1");
+    // On an Arabic keyboard, the bracket of the other key arrives.
+    go(&w, 1, 1);
+    with(&w, &[Key::Control], "9");
+    with(&w, &[Key::Control, Key::Shift], ")");
+    assert_eq!(step(1, 0), "A2");
+    go(&w, 1, 1);
+    with(&w, &[Key::Control], "0");
+    with(&w, &[Key::Control, Key::Shift], "(");
+    assert_eq!(step(0, 1), "B1");
     // The whole sheet cannot be hidden.
     with(&w, &[Key::Control], "a");
     with(&w, &[Key::Control], "9");

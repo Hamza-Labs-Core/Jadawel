@@ -198,7 +198,7 @@ fn they_follow_what_is_inserted_and_deleted() {
         same(&[
             (2, "SUM(#REF!)"),
             (3, "SUM($2:$2)"),
-            (5, "\"B:B\"&SUM(A1:A1048574)")
+            (5, "\"B:B\"&SUM(A1:A1048576)")
         ])
     );
 }
