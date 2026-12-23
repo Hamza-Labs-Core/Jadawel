@@ -202,7 +202,7 @@ fn shortcuts_and_commands_reach_every_format() {
 fn the_colour_dialog_works_with_the_keyboard() {
     let w = editor(EditSession::new_blank(false));
     let format = w.global::<CellFormat>();
-    command(&w, "Fill colour");
+    command(&w, "Fill color");
     assert_eq!(w.get_dialog(), "colour");
     // The first colour of the palette, then the one below it.
     press(&w, Key::DownArrow);
@@ -211,7 +211,7 @@ fn the_colour_dialog_works_with_the_keyboard() {
     assert_eq!(w.get_dialog(), "");
     assert_eq!(format.invoke_hex(format.get_fill()), "#E5E7EB");
     // Tab stays in the dialog, and Escape changes nothing.
-    command(&w, "Text colour");
+    command(&w, "Text color");
     for _ in 0..9 {
         press(&w, Key::Tab);
         assert_eq!(w.get_dialog(), "colour");
@@ -258,7 +258,7 @@ fn buttons_work_with_the_pointer_in_both_languages() {
     let format = w.global::<CellFormat>();
     input(&w, "12");
     for (rtl, labels) in [
-        (false, ["Underline", "Align top", "More fill colours"]),
+        (false, ["Underline", "Align top", "More fill colors"]),
         (true, ["تسطير", "محاذاة إلى الأعلى", "لون تعبئة آخر"]),
     ] {
         w.set_ui_rtl(rtl);

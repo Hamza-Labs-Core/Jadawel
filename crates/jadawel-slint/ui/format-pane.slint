@@ -202,7 +202,7 @@ export component FormatPane inherits VerticalLayout {
             }
             IconButton {
                 x: 2px + 7 * 26.5px; y: 2px; width: 26.5px; height: 24px; enabled: root.enabled;
-                icon: JadawelIcons.palette; text: Tokens.rtl ? "لون الحدود" : "Border colour";
+                icon: JadawelIcons.palette; text: Tokens.rtl ? "لون الحدود" : "Border color";
                 clicked => { root.more-colours("line"); }
                 Rectangle { x: 6px; y: parent.height - 4px; width: parent.width - 12px; height: 3px; background: CellFormat.line-colour; }
             }
@@ -212,14 +212,14 @@ export component FormatPane inherits VerticalLayout {
     VerticalLayout {
         padding: 14px;
         ColourCaption {
-            title: Tokens.rtl ? "التعبئة" : "Fill"; button: Tokens.rtl ? "لون تعبئة آخر" : "More fill colours"; enabled: root.enabled;
+            title: Tokens.rtl ? "التعبئة" : "Fill"; button: Tokens.rtl ? "لون تعبئة آخر" : "More fill colors"; enabled: root.enabled;
             custom: CellFormat.has-fill && root.fill < 0; colour: CellFormat.fill;
             more => { root.more-colours("fill"); }
         }
         Swatches { selected: root.fill; enabled: root.enabled; pick(i) => { root.run("fill-swatch", i); } }
         Rectangle { height: 12px; }
         ColourCaption {
-            title: Tokens.rtl ? "لون النص" : "Ink"; button: Tokens.rtl ? "لون نص آخر" : "More text colours"; enabled: root.enabled;
+            title: Tokens.rtl ? "لون النص" : "Ink"; button: Tokens.rtl ? "لون نص آخر" : "More text colors"; enabled: root.enabled;
             custom: CellFormat.has-ink && root.ink < 0; colour: CellFormat.ink;
             more => { root.more-colours("ink"); }
         }

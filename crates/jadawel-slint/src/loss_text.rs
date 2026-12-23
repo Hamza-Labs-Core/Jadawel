@@ -136,7 +136,7 @@ fn name(kind: LossKind) -> (&'static str, &'static str) {
         ),
         Comments => ("Notes and comments", "الملاحظات والتعليقات"),
         ConditionalFormatting => (
-            "Colours and icons by rule (conditional formatting)",
+            "Colors and icons by rule (conditional formatting)",
             "الألوان والأيقونات حسب القواعد (التنسيق الشرطي)",
         ),
         DataValidation => (
@@ -172,7 +172,7 @@ fn name(kind: LossKind) -> (&'static str, &'static str) {
             "جداول بيانات تحليل الاحتمالات (تبقى أرقامها)",
         ),
         SpilledFormulas => (
-            "Formulas that fill neighbouring cells by themselves",
+            "Formulas that fill neighboring cells by themselves",
             "الصيغ التي تملأ الخلايا المجاورة تلقائيًا",
         ),
         RichValues => (
@@ -205,7 +205,7 @@ fn name(kind: LossKind) -> (&'static str, &'static str) {
         ),
         WorkbookProtection => ("Protection of the workbook", "حماية المصنف"),
         Groups => ("Groups of rows and columns", "مجموعات الصفوف والأعمدة"),
-        TabColours => ("Colours of sheet tabs", "ألوان ألسنة الأوراق"),
+        TabColours => ("Colors of sheet tabs", "ألوان ألسنة الأوراق"),
         View => (
             "Zoom, split windows and other view settings",
             "التكبير وتقسيم النافذة وإعدادات العرض الأخرى",
@@ -216,7 +216,7 @@ fn name(kind: LossKind) -> (&'static str, &'static str) {
             "بعض المقاسات الافتراضية للصفوف والأعمدة",
         ),
         Theme => (
-            "The workbook theme (colours stay as they look now)",
+            "The workbook theme (colors stay as they look now)",
             "نسق المصنف (تبقى الألوان كما تظهر الآن)",
         ),
         NamedStyles => ("Named styles", "الأنماط المسماة"),
