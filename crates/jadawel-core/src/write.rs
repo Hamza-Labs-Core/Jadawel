@@ -1438,7 +1438,7 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
         w.push_str("</sheetView></sheetViews>")?;
 
         // Default row height & column width (`<sheetFormatPr>`).
-        let def_rh_pt = (sheet.default_row_height_px * 0.75).clamp(9.0, 300.0);
+        let def_rh_pt = (sheet.default_row_height_px * 0.75).clamp(9.0, 409.5);
         // Rows hidden to the end of the sheet are the default, and the ones above it are
         // written out. Whatever is shorter.
         let mut runs: Vec<(u32, u32)> = Vec::new();

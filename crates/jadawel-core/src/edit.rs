@@ -46,7 +46,8 @@ use crate::table_xml::{
 pub(crate) use cut::{holds, map_references, same_name, Move, Moved};
 pub use cut::{MOVE_FILTER_MESSAGE, MOVE_HEADER_MESSAGE, MOVE_SPACE_MESSAGE};
 pub use format::{
-    font_size, number_format_is_valid, shown_borders, BorderPatch, NUMBER_FORMAT_MESSAGE,
+    font_size, number_format_is_valid, shown_borders, BorderPatch, CELL_FORMATS_MESSAGE,
+    NUMBER_FORMAT_MESSAGE,
 };
 pub use paste::{
     PasteMode, PasteReport, ARRAY_IN_TABLE_MESSAGE, PASTE_ARRAY_FILTER_MESSAGE,
@@ -56,7 +57,7 @@ pub use paste::{
 
 pub use replace::{ReplaceIn, ReplaceReport};
 pub use size::{HIDE_ALL_MESSAGE, MAX_COL_WIDTH_PX, MAX_ROW_HEIGHT_PX};
-pub use tables::{TableSetup, TABLE_ROWS_MESSAGE};
+pub use tables::{TableSetup, TABLE_ROOM_MESSAGE, TABLE_ROWS_MESSAGE};
 
 /// Shown when merged cells make a fill impossible. Same wording as Excel.
 pub const MERGE_SIZE_MESSAGE: &str = "To do this, all the merged cells need to be the same size.";
@@ -795,9 +796,6 @@ impl EditSession {
         self.check_coords(sheet_idx, row, col)?;
         self.check_array_edit(sheet_idx, MergedRange::clamped(row, col, row, col))?;
         check_text_length(raw)?;
-        if let Some(formula) = raw.strip_prefix('=') {
-            check_formula_length(formula.trim())?;
-        }
         let already_exists = self.wb.sheets[sheet_idx].get_cell(row, col).is_some();
         let header_table_idx = self.wb.sheets[sheet_idx]
             .tables
@@ -810,6 +808,17 @@ impl EditSession {
             ));
         }
         let existing_style = format::base_style(&self.wb, &self.wb.sheets[sheet_idx], row, col);
+        // A cell for text keeps what is typed, unless it has a formula already.
+        let formula = raw.strip_prefix('=').map(str::trim).filter(|formula| {
+            !formula.is_empty()
+                && (self.wb.format_code_for(existing_style) != Some("@")
+                    || self.wb.sheets[sheet_idx]
+                        .get_cell(row, col)
+                        .is_some_and(|cell| cell.formula.is_some()))
+        });
+        if let Some(formula) = formula {
+            check_formula_length(formula)?;
+        }
         // Without a cell, the style of the row or column would show again.
         let inherits = self.wb.sheets[sheet_idx].empty_style(row, col).is_some();
         let want_quote_prefix = header_table_idx.is_none() && raw.starts_with('\'');
@@ -900,32 +909,19 @@ impl EditSession {
                             ..Cell::default()
                         },
                     );
-                } else if let Some(expr) = raw.strip_prefix('=') {
-                    let trimmed = expr.trim();
-                    if trimmed.is_empty() {
-                        wb.sheets[sheet_idx].set_cell(
-                            row,
-                            col,
-                            Cell {
-                                value: CellValue::text(raw),
-                                style_id: target_style,
-                                ..Cell::default()
-                            },
-                        );
-                    } else {
-                        let spills = gives_block(wb, (sheet_idx, row, col), trimmed);
-                        wb.sheets[sheet_idx].set_cell(
-                            row,
-                            col,
-                            Cell {
-                                value: CellValue::Empty,
-                                formula: Some(Arc::from(trimmed)),
-                                spill: spills.then(Arc::default),
-                                style_id: target_style,
-                                ..Cell::default()
-                            },
-                        );
-                    }
+                } else if let Some(formula) = formula {
+                    let spills = gives_block(wb, (sheet_idx, row, col), formula);
+                    wb.sheets[sheet_idx].set_cell(
+                        row,
+                        col,
+                        Cell {
+                            value: CellValue::Empty,
+                            formula: Some(Arc::from(formula)),
+                            spill: spills.then(Arc::default),
+                            style_id: target_style,
+                            ..Cell::default()
+                        },
+                    );
                 } else {
                     let val = typed_value(wb, target_style, raw);
                     wb.sheets[sheet_idx].set_cell(
@@ -992,8 +988,10 @@ impl EditSession {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, r1, c1)?;
         self.check_coords(sheet_idx, r2, c2)?;
-        let (r_lo, r_hi) = (r1.min(r2), r1.max(r2));
-        let (c_lo, c_hi) = (c1.min(c2), c1.max(c2));
+        let range = MergedRange::clamped(r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2));
+        let range = used_part(&self.wb.sheets[sheet_idx], range);
+        let (r_lo, r_hi) = (range.start_row, range.end_row);
+        let (c_lo, c_hi) = (range.start_col, range.end_col);
 
         let (t_r_lo, t_r_hi, t_c_lo, t_c_hi, src_axis) = match direction {
             FillDirection::Down => {
@@ -1458,6 +1456,15 @@ impl EditSession {
         self.check_coords(sheet_idx, r2, c2)?;
         let range = MergedRange::clamped(r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2));
         let range = size::over_hidden_edges(&self.wb.sheets[sheet_idx], range);
+        self.within_formats(|edit| edit.style_range(sheet_idx, range, patch))
+    }
+
+    fn style_range(
+        &mut self,
+        sheet_idx: usize,
+        range: MergedRange,
+        patch: &StylePatch,
+    ) -> Result<()> {
         let whole = size::is_all_rows(&(range.start_row..=range.end_row))
             || size::is_all_cols(&(range.start_col..=range.end_col));
         if !whole {
@@ -1668,7 +1675,8 @@ impl EditSession {
                         delete: false,
                     },
                 );
-                tables::repaint(wb, sheet_idx);
+                let new = at_row..at_row + count;
+                tables::repaint(wb, sheet_idx, |row, _| new.contains(&row));
             },
         )
     }
@@ -2059,7 +2067,8 @@ impl EditSession {
                         delete: false,
                     },
                 );
-                tables::repaint(wb, sheet_idx);
+                let new = at_col..at_col + count;
+                tables::repaint(wb, sheet_idx, |_, col| new.contains(&col));
             },
         )
     }
@@ -4002,6 +4011,28 @@ fn rename_table_header(
             );
         }
     }
+}
+
+/// Of whole columns and rows, the part up to the last cell of the sheet that has something
+/// in it. Other ranges stay as they are.
+pub fn used_part(sheet: &Sheet, mut range: MergedRange) -> MergedRange {
+    let all_rows = size::is_all_rows(&(range.start_row..=range.end_row));
+    let all_cols = size::is_all_cols(&(range.start_col..=range.end_col));
+    if !all_rows && !all_cols {
+        return range;
+    }
+    let used = sheet
+        .cells
+        .iter()
+        .filter(|(_, cell)| !cell.value.is_empty() || cell.formula.is_some())
+        .fold((0, 0), |(r, c), (at, _)| (r.max(at.0), c.max(at.1)));
+    if all_rows {
+        range.end_row = used.0;
+    }
+    if all_cols {
+        range.end_col = used.1;
+    }
+    range
 }
 
 /// The value of what is typed in a cell with this style. A date is typed by its digits.

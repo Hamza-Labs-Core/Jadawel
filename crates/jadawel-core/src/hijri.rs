@@ -142,7 +142,7 @@ pub fn to_gregorian(hijri: HijriDate) -> Option<NaiveDate> {
         };
     }
     offset += (hijri.day - 1) as i64;
-    Some(epoch_gregorian() + Duration::days(offset))
+    Some(epoch_gregorian() + Duration::try_days(offset)?)
 }
 
 /// Converts a Gregorian date to Julian Day Number (integer astronomical JDN at noon).
@@ -265,6 +265,30 @@ pub fn gregorian_to_excel_serial(date: NaiveDate, date_1904: bool) -> f64 {
         let adjusted = if days >= 60 { days + 1 } else { days };
         adjusted as f64
     }
+}
+
+/// The serial number that Excel's `DATE` gives for any three numbers: months and days
+/// that are too many or too few count on into other years. `None` before the first day
+/// of the workbook and after the year 9999.
+pub fn serial_of_parts(year: f64, month: f64, day: f64, date_1904: bool) -> Option<f64> {
+    let year = year.trunc();
+    if !(0.0..10_000.0).contains(&year) {
+        return None;
+    }
+    let year = if year < 1900.0 { year + 1900.0 } else { year };
+    let months = year * 12.0 + month.trunc() - 1.0;
+    // A little more than the years there are, for days that lead back into them.
+    if !(0.0..11_000.0 * 12.0).contains(&months) {
+        return None;
+    }
+    let months = months as u32;
+    let first = NaiveDate::from_ymd_opt((months / 12) as i32, months % 12 + 1, 1)?;
+    // Counted as a serial number, for 29 February 1900 is a day in Excel.
+    let serial = gregorian_to_excel_serial(first, date_1904) + day.trunc() - 1.0;
+    let last = NaiveDate::from_ymd_opt(9999, 12, 31)?;
+    (0.0..=gregorian_to_excel_serial(last, date_1904))
+        .contains(&serial)
+        .then_some(serial)
 }
 
 /// Parses an ISO-8601 date or date-time string (`YYYY-MM-DD`,

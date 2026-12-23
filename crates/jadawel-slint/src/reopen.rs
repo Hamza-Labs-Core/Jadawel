@@ -91,11 +91,16 @@ impl Opening {
         )
         .map_err(|e| e.to_string())?;
         // Another file gets another window, as when it is opened on the desktop.
-        win.on_open_file(|path| start_app(&[path.as_str()]));
+        let weak = win.as_weak();
+        win.on_open_file(move |path| {
+            let mut args = weak.upgrade().as_ref().map(look_args).unwrap_or_default();
+            args.push(path.as_str());
+            start_app(&args)
+        });
         let weak = win.as_weak();
         win.on_new_workbook(move || {
             weak.upgrade()
-                .is_some_and(|win| start_app(&new_workbook_args(&win)))
+                .is_some_and(|win| start_app(&look_args(&win)))
         });
         if let Some(index) = sheet {
             win.invoke_action(EditAction::SelectSheet, index as i32);
@@ -112,9 +117,10 @@ fn start_app(args: &[&str]) -> bool {
         .is_ok()
 }
 
-/// The arguments that start the app on a blank workbook in the language and
-/// the look of `win`. There is always one, so nothing else is brought back.
-pub fn new_workbook_args(win: &JadawelEditor) -> Vec<&'static str> {
+/// The arguments that start the app in the language and the look of `win`, on
+/// a blank workbook or, with a path after them, on a file. There is always
+/// one, so nothing else is brought back.
+pub fn look_args(win: &JadawelEditor) -> Vec<&'static str> {
     let mut args = vec![if win.get_ui_rtl() { "--rtl" } else { "--ltr" }];
     if win.get_dark_theme() {
         args.push("--dark");

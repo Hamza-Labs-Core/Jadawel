@@ -1,5 +1,5 @@
 //! Fonts, borders, alignment and number formats: editing, undo, and what a saved file keeps.
-use jadawel_core::edit::{font_size, shown_borders, BorderPatch, StylePatch};
+use jadawel_core::edit::{font_size, shown_borders, BorderPatch, StylePatch, CELL_FORMATS_MESSAGE};
 use jadawel_core::layout::{DisplayCommand, Viewport};
 use jadawel_core::model::{
     BorderEdge, BorderLineStyle, Borders, CellValue, Color, ColumnSpec, HorizontalAlign,
@@ -307,4 +307,60 @@ fn an_empty_cell_starts_with_the_format_of_its_column() {
     s.set_range_style(0, 0, 2, 0, 3, &patch).unwrap();
     assert!(style(&s, 0, 2).font.bold && style(&s, 0, 2).font.italic);
     assert!(!style(&s, 0, 3).font.bold && style(&s, 0, 3).font.italic);
+}
+
+#[test]
+fn a_text_cell_keeps_a_typed_formula_as_text() {
+    let mut s = EditSession::new_blank(false);
+    let text = StylePatch {
+        num_fmt_code: Some(Some("@".into())),
+        ..StylePatch::default()
+    };
+    s.set_cell_input(0, 0, 1, "=1+1").unwrap();
+    s.set_range_style(0, 0, 0, 0, 1, &text).unwrap();
+    s.set_cell_input(0, 0, 0, "=1+1").unwrap();
+    let cell = |s: &EditSession, col| s.workbook().sheets[0].get_cell(0, col).unwrap().clone();
+    assert_eq!(cell(&s, 0).formula, None);
+    assert_eq!(cell(&s, 0).value, CellValue::text("=1+1"));
+    // One that is a formula already can still be changed.
+    s.set_cell_input(0, 0, 1, "=1+2").unwrap();
+    assert_eq!(cell(&s, 1).formula.as_deref(), Some("1+2"));
+
+    let bytes = write_xlsx(s.workbook()).unwrap();
+    let book = parse_bytes(&bytes, Some("t.xlsx"), &SecurityLimits::default()).unwrap();
+    let again = book.sheets[0].get_cell(0, 0).unwrap();
+    assert_eq!(
+        (&again.formula, &again.value),
+        (&None, &CellValue::text("=1+1"))
+    );
+}
+
+#[test]
+fn a_workbook_gets_no_more_formats_than_excel_can_keep() {
+    let mut s = EditSession::new_blank(false);
+    s.set_cell_input(0, 0, 0, "x").unwrap();
+    let mut book = s.workbook().clone();
+    while book.styles.len() < 64_000 {
+        let mut style = book.styles[0].clone();
+        style.num_fmt_code = Some(format!("0\"{}\"", book.styles.len()).into());
+        book.styles.push(style);
+    }
+    let mut s = EditSession::from_workbook(book);
+    let bold = StylePatch {
+        bold: Some(true),
+        ..StylePatch::default()
+    };
+    let whole = jadawel_core::model::MAX_EXCEL_ROWS - 1;
+    for end in [0, whole] {
+        let error = s.set_range_style(0, 0, 0, end, 0, &bold).unwrap_err();
+        assert!(error.to_string().contains(CELL_FORMATS_MESSAGE));
+    }
+    assert_eq!(s.workbook().styles.len(), 64_000);
+    assert_eq!(s.workbook().sheets[0].get_cell(0, 0).unwrap().style_id, 0);
+    // A format that is there already can still be used.
+    let first = StylePatch {
+        num_fmt_code: Some(Some("0\"1000\"".into())),
+        ..StylePatch::default()
+    };
+    s.set_range_style(0, 0, 0, 0, 0, &first).unwrap();
 }

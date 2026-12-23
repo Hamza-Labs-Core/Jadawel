@@ -326,6 +326,7 @@ fn main() {
     let window = start_window(&start.opening, args.is_empty(), default_update_config, None)
         .unwrap_or_else(|e| fail_window(&e));
     jadawel_slint::page::remember(&window);
+    jadawel_slint::recent::remember(&window);
     // The window outlives the terminal the app was started from.
     console::detach();
     if let Err(e) = window.run() {
@@ -512,7 +513,7 @@ mod tests {
             let win = start(&[]).unwrap();
             win.set_ui_rtl(rtl);
             win.set_dark_theme(dark);
-            let args = jadawel_slint::reopen::new_workbook_args(&win);
+            let args = jadawel_slint::reopen::look_args(&win);
             assert!(!args.is_empty(), "a start without arguments is a plain one");
             let new = start(&args).unwrap();
             assert_eq!((new.get_ui_rtl(), new.get_dark_theme()), (rtl, dark));

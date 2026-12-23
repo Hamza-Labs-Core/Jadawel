@@ -288,6 +288,10 @@ pub(crate) fn bind_editor_inner(
             .unwrap_or_default()
             .into(),
     );
+    // The file was read just now, so its disk answers.
+    let real = state.source.as_deref().map(std::fs::canonicalize);
+    let real = real.and_then(|path| path.ok()).unwrap_or_default();
+    win.set_real_path(real.to_string_lossy().as_ref().into());
     crate::chrome::bind_chrome(win);
     win.set_save_path(state.suggested_path("edited").into());
     win.set_export_path(state.suggested_path("export").into());
@@ -714,9 +718,15 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             }
             .into();
         }
-        if reason.starts_with("destination file already exists")
-            || reason.starts_with("refusing to overwrite protected input")
-        {
+        if reason.starts_with("refusing to overwrite protected input") {
+            return if arabic {
+                "هذا هو الملف المفتوح هنا. اختر اسمًا آخر."
+            } else {
+                "This file is open here. Choose another name."
+            }
+            .into();
+        }
+        if reason.starts_with("destination file already exists") {
             return if arabic {
                 "الملف موجود بالفعل. اختر اسمًا جديدًا."
             } else {
@@ -864,6 +874,12 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             format::FONT_MESSAGE => "اكتب اسم خط من 1 إلى 31 حرفًا.",
             format::COLOUR_MESSAGE => "اكتب لونًا مثل ‎#1D4ED8‎.",
             jadawel_core::edit::TABLE_ROWS_MESSAGE => "يحتاج الجدول إلى صف تحت صف العناوين.",
+            jadawel_core::edit::TABLE_ROOM_MESSAGE => {
+                "لا مكان لهذا الصف. أضف صفًا فارغًا بجوار الجدول أولًا."
+            }
+            jadawel_core::edit::CELL_FORMATS_MESSAGE => {
+                "سيصبح في المصنف من تنسيقات الخلايا أكثر مما يتسع له Excel. استخدم تنسيقات موجودة فيه."
+            }
             table::NO_TABLE_MESSAGE => "حدّد خلية داخل جدول.",
             "Table name already exists." => "يوجد جدول أو اسم آخر بهذا الاسم.",
             "Table name must be 1 to 255 characters." => "اكتب اسمًا للجدول من 1 إلى 255 حرفًا.",
@@ -1151,11 +1167,13 @@ impl Editor {
         let source = self.source.as_deref();
         let book = self.session.workbook();
         let kind = ExcelKind::of(path);
+        // Only the system's window asks before it replaces a file.
+        let replace = !name.is_empty() && w.get_replace_path() == name;
         match ext.as_str() {
             _ if kind.is_some() && !export => {
                 let bytes = write_excel(book, kind.unwrap_or_default())?;
                 EditSession::open(&bytes, Some("book.xlsx"), &Default::default())?;
-                write_bytes_atomic(&bytes, path, source, false)?;
+                write_bytes_atomic(&bytes, path, source, replace)?;
                 self.document.saved(path.to_owned(), bytes);
                 self.source = Some(path.to_owned());
                 // The dialog has named them.
@@ -1163,7 +1181,7 @@ impl Editor {
                 w.set_can_replace(true);
                 w.set_other_format(false);
             }
-            _ if kind.is_some() => save_xlsx_atomic(book, path, source, false)?,
+            _ if kind.is_some() => save_xlsx_atomic(book, path, source, replace)?,
             "csv" | "tsv" if export => {
                 let bytes = write_delimited(
                     book,
@@ -1174,7 +1192,7 @@ impl Editor {
                         ..Default::default()
                     },
                 )?;
-                write_bytes_atomic(&bytes, path, source, false)?;
+                write_bytes_atomic(&bytes, path, source, replace)?;
             }
             _ => {
                 return Err(invalid(if export {
@@ -1197,6 +1215,8 @@ impl Editor {
                 }
             });
             w.set_workbook_path(saved_path.to_string_lossy().as_ref().into());
+            w.set_real_path(w.get_workbook_path());
+            w.invoke_saved_as(w.get_workbook_path());
             w.set_workbook_title(
                 path.file_name()
                     .unwrap_or_default()
@@ -1359,7 +1379,11 @@ impl Editor {
             }
             return Ok(filter.range);
         }
-        let (mut top, mut left, mut bottom, mut right) = self.selected_cells();
+        let (top, left, bottom, right) = self.selected_cells();
+        let selected = jadawel_core::model::MergedRange::clamped(top, left, bottom, right);
+        let selected = jadawel_core::edit::used_part(sheet, selected);
+        let (mut top, mut bottom) = (selected.start_row, selected.end_row);
+        let (mut left, mut right) = (selected.start_col, selected.end_col);
         if top == bottom {
             // A single cell uses the contiguous block in the active column.
             let key = self.selection().focus_col;
