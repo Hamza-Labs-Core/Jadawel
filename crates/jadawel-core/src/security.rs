@@ -368,9 +368,9 @@ impl SafeZip {
         self.index_by_lower.contains_key(&path.to_ascii_lowercase())
     }
 
-    /// A number that changes with every part but the list of results.
-    pub(crate) fn print(&mut self) -> Option<String> {
-        crate::keep::print(&mut self.archive)
+    /// A number that changes with every part but these, which have lower-case names.
+    pub(crate) fn print(&mut self, without: &[String]) -> Option<String> {
+        crate::keep::print(&mut self.archive, without)
     }
 
     pub fn entry_names(&self) -> Vec<String> {

@@ -38,7 +38,7 @@ use crate::losses::{KindSet, LossKind};
 use crate::model::{Cell, CellValue, Sheet, Workbook};
 use crate::security::SecurityLimits;
 use package::Archive;
-pub(crate) use results::{add as add_results, print, read as read_results, PART as RESULTS};
+pub(crate) use results::{add as add_results, print, read as read_results};
 pub(crate) use steps::Step;
 use xml::{child, elements, is_on, raw};
 

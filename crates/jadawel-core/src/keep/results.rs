@@ -2,9 +2,10 @@
 //! Which results in a saved file Jadawel worked out itself. Nobody else has checked them, so
 //! they must not stay in their cells as the ones of Excel do.
 //!
-//! They are listed in a part of their own, together with a number made of all other parts.
-//! Another program that saves the file writes these parts anew. If it takes the list along,
-//! the number is wrong and the list does not count.
+//! They are listed in a custom XML part, which is the place of the format for data of other
+//! programs, together with a number made of all other parts. Another program that saves the
+//! file writes these parts anew. It takes the list along, but then the number is wrong and
+//! the list does not count.
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Seek};
 
@@ -17,11 +18,69 @@ use crate::model::{CellError, CellValue, Workbook, WorkedOut};
 use crate::security::{parse_xml_safe, SafeZip, SecurityLimits};
 use crate::write::{cell_ref_a1, write_drawing_part};
 
-pub(crate) const PART: &str = "xl/jadawelResults.xml";
 const BOOK_LINKS: &str = "xl/_rels/workbook.xml.rels";
-const TYPE: &str = "application/vnd.jadawel.results+xml";
-/// The kind of the link from the workbook, and the namespace of the list.
-const KIND: &str = "https://github.com/Hamza-Labs-Core/Jadawel/relationships/results";
+/// The namespace of the list, by which it is found.
+const KIND: &str = "https://github.com/Hamza-Labs-Core/Jadawel/results";
+/// The name of the list among the custom XML parts of a file.
+const ID: &str = "{6F0C2B7E-5D0B-4B0C-9C43-1E1F6A7D2B84}";
+const OFFICE: &str = "http://schemas.openxmlformats.org/officeDocument/2006";
+const PROPERTIES: &str = "application/vnd.openxmlformats-officedocument.customXmlProperties+xml";
+
+/// A list in a file, and the lower-case names of its parts.
+struct List {
+    xml: String,
+    parts: Vec<String>,
+}
+
+/// The names of a custom XML part, of its properties and of the link between them.
+fn names_of(number: u32) -> [String; 3] {
+    [
+        format!("customXml/item{number}.xml"),
+        format!("customXml/itemProps{number}.xml"),
+        format!("customXml/_rels/item{number}.xml.rels"),
+    ]
+}
+
+/// The last part of a path, in lower case.
+fn file_name(path: &str) -> String {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.to_ascii_lowercase()
+}
+
+/// The lists in a file with these parts. There is more than one if another program put
+/// files together.
+fn lists(names: &[String], mut text: impl FnMut(&str) -> Option<String>) -> Vec<List> {
+    let mut found = Vec::new();
+    for name in names {
+        let lower = name.to_ascii_lowercase();
+        let number = lower.strip_prefix("customxml/item");
+        let number = number.and_then(|rest| rest.strip_suffix(".xml"));
+        let Some(number) = number.and_then(|number| number.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(xml) = text(name).filter(|xml| xml.contains(KIND)) else {
+            continue;
+        };
+        let is_list = Document::parse(xml.trim_start_matches('\u{feff}'))
+            .is_ok_and(|doc| doc.root_element().tag_name().namespace() == Some(KIND));
+        if !is_list {
+            continue;
+        }
+        let links = names_of(number)[2].to_ascii_lowercase();
+        let mut parts = vec![lower];
+        let written = names.iter().find(|name| name.eq_ignore_ascii_case(&links));
+        if let Some(written) = written {
+            let xml = text(written).unwrap_or_default();
+            if let Ok(doc) = Document::parse(xml.trim_start_matches('\u{feff}')) {
+                let targets = elements(doc.root_element()).filter_map(|n| n.attribute("Target"));
+                parts.extend(targets.map(|target| format!("customxml/{}", file_name(target))));
+            }
+            parts.push(links);
+        }
+        found.push(List { xml, parts });
+    }
+    found
+}
 
 /// Put the list into a file that was just written.
 pub(crate) fn add(wb: &Workbook, saved: Vec<u8>) -> Vec<u8> {
@@ -80,46 +139,83 @@ fn with_list(saved: &[u8], sheets: &str) -> Option<Vec<u8>> {
     let names: Vec<String> = (0..old.len())
         .map(|index| Some(old.by_index_raw(index).ok()?.name().ok()?.into_owned()))
         .collect::<Option<_>>()?;
-    let is_ours = |name: &str| name.eq_ignore_ascii_case(PART);
-    if sheets.is_empty() && !names.iter().any(|name| is_ours(name)) {
+    let mut text = |name: &str| {
+        let mut text = String::new();
+        let index = names.iter().position(|n| n == name)?;
+        let mut part = old.by_index(index).ok()?;
+        part.read_to_string(&mut text).ok()?;
+        Some(text)
+    };
+    let gone: Vec<String> = lists(&names, &mut text)
+        .into_iter()
+        .flat_map(|list| list.parts)
+        .collect();
+    if sheets.is_empty() && gone.is_empty() {
         return None;
     }
-    let is_new = !sheets.is_empty();
+    let left: Vec<String> = names
+        .iter()
+        .map(|name| name.to_ascii_lowercase())
+        .filter(|name| !gone.contains(name))
+        .collect();
+    let is_free = |number: &u32| {
+        let new = names_of(*number).map(|name| name.to_ascii_lowercase());
+        !new.iter().any(|name| left.contains(name))
+    };
+    let number = (1..).find(is_free).filter(|_| !sheets.is_empty());
+    let edited =
+        |name: &String| name.eq_ignore_ascii_case(TYPES) || name.eq_ignore_ascii_case(BOOK_LINKS);
+    let mut new = Vec::new();
+    for name in names.iter().filter(|name| edited(name)) {
+        let xml = text(name)?;
+        let xml = xml.trim_start_matches('\u{feff}');
+        new.push(if name.eq_ignore_ascii_case(TYPES) {
+            types(xml, &gone, number)?
+        } else {
+            links(xml, &gone, number)?
+        });
+    }
+    if new.len() != 2 {
+        return None;
+    }
+    let mut new = new.into_iter();
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
-    let mut linked = 0;
     for (index, name) in names.iter().enumerate() {
-        if is_ours(name) {
-            continue;
+        if edited(name) {
+            write_drawing_part(&mut zip, name, new.next()?.as_bytes()).ok()?;
+        } else if !gone.contains(&name.to_ascii_lowercase()) {
+            zip.raw_copy_file(old.by_index_raw(index).ok()?).ok()?;
         }
-        let edit = match name {
-            name if name.eq_ignore_ascii_case(TYPES) => types,
-            name if name.eq_ignore_ascii_case(BOOK_LINKS) => links,
-            _ => {
-                zip.raw_copy_file(old.by_index_raw(index).ok()?).ok()?;
-                continue;
-            }
-        };
-        let mut xml = String::new();
-        old.by_index(index).ok()?.read_to_string(&mut xml).ok()?;
-        let start = xml.len() - xml.trim_start_matches('\u{feff}').len();
-        let xml = edit(&xml[start..], is_new)?;
-        write_drawing_part(&mut zip, name, xml.as_bytes()).ok()?;
-        linked += 1;
-    }
-    if linked != 2 {
-        return None;
     }
     let saved = zip.finish().ok()?.into_inner();
-    if !is_new {
+    let Some(number) = number else {
         return Some(saved);
-    }
-    let print = print(&mut ZipArchive::new(Cursor::new(&saved[..])).ok()?)?;
-    let list = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
-         <results xmlns=\"{KIND}\" print=\"{print}\">{sheets}</results>"
-    );
+    };
+    let print = print(&mut ZipArchive::new(Cursor::new(&saved[..])).ok()?, &[])?;
+    let start = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n";
+    let [list, properties, link] = names_of(number);
+    let parts = [
+        (
+            list,
+            format!(r#"<results xmlns="{KIND}" print="{print}">{sheets}</results>"#),
+        ),
+        (
+            properties,
+            format!(
+                r#"<ds:datastoreItem ds:itemID="{ID}" xmlns:ds="{OFFICE}/customXml"><ds:schemaRefs><ds:schemaRef ds:uri="{KIND}"/></ds:schemaRefs></ds:datastoreItem>"#
+            ),
+        ),
+        (
+            link,
+            format!(
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{OFFICE}/relationships/customXmlProps" Target="itemProps{number}.xml"/></Relationships>"#
+            ),
+        ),
+    ];
     let mut zip = ZipWriter::new_append(Cursor::new(saved)).ok()?;
-    write_drawing_part(&mut zip, PART, list.as_bytes()).ok()?;
+    for (name, xml) in parts {
+        write_drawing_part(&mut zip, &name, (start.to_owned() + &xml).as_bytes()).ok()?;
+    }
     Some(zip.finish().ok()?.into_inner())
 }
 
@@ -145,47 +241,59 @@ fn replaced(
     Some(edits.finish())
 }
 
-fn types(xml: &str, is_new: bool) -> Option<String> {
-    let name = format!("/{PART}");
-    replaced(
-        xml,
-        |node| {
-            let part = node.attribute("PartName");
-            part.is_some_and(|part| part.eq_ignore_ascii_case(&name))
-        },
-        |_, prefix| {
-            let new = format!(r#"<{prefix}Override PartName="{name}" ContentType="{TYPE}"/>"#);
-            is_new.then_some(new)
-        },
-    )
-}
-
-fn links(xml: &str, is_new: bool) -> Option<String> {
-    let is_ours = |node: roxmltree::Node<'_, '_>| node.attribute("Type") == Some(KIND);
-    replaced(xml, is_ours, |root, prefix| {
-        let used = |id: &String| {
-            let mut links = elements(root).filter(|node| !is_ours(*node));
-            links.any(|node| {
-                node.attribute("Id")
-                    .is_some_and(|n| n.eq_ignore_ascii_case(id))
-            })
+/// The types of the parts without the `gone` ones, and with those of a new list.
+fn types(xml: &str, gone: &[String], number: Option<u32>) -> Option<String> {
+    let is_gone = |node: roxmltree::Node<'_, '_>| {
+        let part = node.attribute("PartName").map(str::to_ascii_lowercase);
+        part.is_some_and(|part| gone.iter().any(|gone| part.trim_start_matches('/') == gone))
+    };
+    replaced(xml, is_gone, |root, prefix| {
+        let [list, properties, _] = names_of(number?);
+        let is_xml = |node: roxmltree::Node<'_, '_>| {
+            let extension = node.attribute("Extension");
+            extension.is_some_and(|extension| extension.eq_ignore_ascii_case("xml"))
+                && node.attribute("ContentType") == Some("application/xml")
         };
-        let id = (1..)
-            .map(|n| format!("rIdResults{n}"))
-            .find(|id| !used(id))?;
-        let target = PART.trim_start_matches("xl/");
-        let new = format!(r#"<{prefix}Relationship Id="{id}" Type="{KIND}" Target="{target}"/>"#);
-        is_new.then_some(new)
+        let mut new =
+            format!(r#"<{prefix}Override PartName="/{properties}" ContentType="{PROPERTIES}"/>"#);
+        if !elements(root).any(is_xml) {
+            new +=
+                &format!(r#"<{prefix}Override PartName="/{list}" ContentType="application/xml"/>"#);
+        }
+        Some(new)
     })
 }
 
-/// A number that changes with every part but the list. The file has the sums already.
-pub(crate) fn print<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Option<String> {
+/// The links of the workbook without those to `gone` parts, and with one to a new list.
+fn links(xml: &str, gone: &[String], number: Option<u32>) -> Option<String> {
+    let is_gone = |node: roxmltree::Node<'_, '_>| {
+        let kind = node.attribute("Type").unwrap_or_default();
+        let target = file_name(node.attribute("Target").unwrap_or_default());
+        kind.ends_with("/customXml") && gone.contains(&format!("customxml/{target}"))
+    };
+    replaced(xml, is_gone, |root, prefix| {
+        let [list, ..] = names_of(number?);
+        let used = |id: &String| {
+            let mut links = elements(root);
+            links.any(|node| {
+                let other = node.attribute("Id");
+                other.is_some_and(|other| other.eq_ignore_ascii_case(id))
+            })
+        };
+        let id = (1..).map(|n| format!("rId{n}")).find(|id| !used(id))?;
+        Some(format!(
+            r#"<{prefix}Relationship Id="{id}" Type="{OFFICE}/relationships/customXml" Target="../{list}"/>"#
+        ))
+    })
+}
+
+/// A number that changes with every part but these. The file has the sums already.
+pub(crate) fn print<R: Read + Seek>(zip: &mut ZipArchive<R>, without: &[String]) -> Option<String> {
     let mut parts = Vec::with_capacity(zip.len());
     for index in 0..zip.len() {
         let entry = zip.by_index_raw(index).ok()?;
         let name = entry.name().ok()?.to_ascii_lowercase();
-        if !name.eq_ignore_ascii_case(PART) {
+        if !without.contains(&name) {
             parts.push((name, entry.crc32(), entry.size()));
         }
     }
@@ -202,21 +310,17 @@ pub(crate) fn print<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Option<String> {
 
 /// Mark the results in a file that was just read, if the list still counts.
 pub(crate) fn read(wb: &mut Workbook, zip: &mut SafeZip, limits: &SecurityLimits) {
-    if !zip.has_exactly(PART) {
-        return;
-    }
-    let Ok(Some(xml)) = zip.read_utf8(PART) else {
+    let names = zip.entry_names();
+    let lists = lists(&names, |name| zip.read_utf8(name).ok().flatten());
+    let [list] = &lists[..] else {
         return;
     };
-    let Ok(doc) = parse_xml_safe(PART, &xml, limits) else {
+    let Ok(doc) = parse_xml_safe(&list.parts[0], &list.xml, limits) else {
         return;
     };
     let root = doc.root_element();
-    let print = zip.print();
-    if root.tag_name().namespace() != Some(KIND)
-        || print.is_none()
-        || root.attribute("print") != print.as_deref()
-    {
+    let print = zip.print(&list.parts);
+    if print.is_none() || root.attribute("print") != print.as_deref() {
         return;
     }
     for node in elements(root) {

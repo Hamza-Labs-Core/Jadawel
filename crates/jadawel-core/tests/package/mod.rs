@@ -14,6 +14,18 @@ pub const SALES: &str = "xl/worksheets/sheet1.xml";
 pub const ARABIC: &str = "xl/worksheets/sheet2.xml";
 pub const ARABIC_NAME: &str = "المبيعات";
 
+/// The namespace of the list of results that Jadawel worked out.
+pub const RESULTS: &str = "https://github.com/Hamza-Labs-Core/Jadawel/results";
+
+/// The parts of a list with this number: itself, its properties and the link to them.
+pub fn list_parts(number: u32) -> [String; 3] {
+    [
+        format!("customXml/item{number}.xml"),
+        format!("customXml/itemProps{number}.xml"),
+        format!("customXml/_rels/item{number}.xml.rels"),
+    ]
+}
+
 /// The parts of a workbook with the sheets `Sales` and `المبيعات`, of which a save keeps
 /// everything. Each sheet has ten rows of two numbers.
 #[derive(Clone)]
@@ -81,20 +93,38 @@ impl Package {
     /// formulas gets.
     pub fn read(bytes: &[u8]) -> Self {
         let mut package = Self::read_all(bytes);
-        package.parts.remove("xl/jadawelResults.xml");
-        for path in ["[Content_Types].xml", "xl/_rels/workbook.xml.rels"] {
-            let Some(data) = package.parts.get_mut(path) else {
-                continue;
-            };
-            let mut text = String::from_utf8(data.clone()).unwrap();
-            if let Some(at) = text.find("jadawelResults.xml") {
-                let start = text[..at].rfind('<').unwrap();
-                let end = at + text[at..].find('>').unwrap() + 1;
-                text.replace_range(start..end, "");
-                *data = text.into_bytes();
-            }
+        let Some(number) = package.list() else {
+            return package;
+        };
+        for path in list_parts(number) {
+            package.parts.remove(&path).unwrap();
+        }
+        for (path, gone) in [
+            (
+                "[Content_Types].xml",
+                format!("/customXml/itemProps{number}.xml"),
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                format!("../customXml/item{number}.xml"),
+            ),
+        ] {
+            let mut text = package.text(path).to_owned();
+            let at = text.find(&gone).unwrap();
+            let start = text[..at].rfind('<').unwrap();
+            let end = at + text[at..].find('>').unwrap() + 1;
+            text.replace_range(start..end, "");
+            package.parts.insert(path.into(), text.into());
         }
         package
+    }
+
+    /// The number of the custom XML part with that list.
+    pub fn list(&self) -> Option<u32> {
+        (1..100).find(|number| {
+            let part = self.parts.get(&list_parts(*number)[0]);
+            part.is_some_and(|data| String::from_utf8_lossy(data).contains(RESULTS))
+        })
     }
 
     pub fn read_all(bytes: &[u8]) -> Self {
