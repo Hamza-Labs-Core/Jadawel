@@ -766,6 +766,8 @@ pub struct Sheet {
     pub rows: BTreeMap<u32, RowSpec>,
     /// Compact inclusive `(start_row, end_row)` hidden empty-row runs (e.g. from ODS repeats).
     pub hidden_row_ranges: Vec<(u32, u32)>,
+    pub has_comments: bool,
+    pub has_conditional_formats: bool,
     pub auto_filter: Option<crate::filter::AutoFilter>,
     pub(crate) filter_parts: crate::filter::FilterParts,
     /// Rows hidden by the worksheet filter, excluding manually hidden rows.
@@ -814,6 +816,8 @@ impl Sheet {
             columns: BTreeMap::new(),
             rows: BTreeMap::new(),
             hidden_row_ranges: Vec::new(),
+            has_comments: false,
+            has_conditional_formats: false,
             auto_filter: None,
             filter_parts: Default::default(),
             filter_hidden_rows: Default::default(),
@@ -887,6 +891,10 @@ impl Sheet {
             .any(|&(s, e)| row >= s && row <= e)
     }
 
+    pub fn filtered_out(&self, row: u32) -> bool {
+        self.auto_filter.is_some() && self.is_row_hidden(row)
+    }
+
     pub fn is_row_hidden(&self, row: u32) -> bool {
         self.is_row_in_hidden_range(row) || self.rows.get(&row).map(|s| s.hidden).unwrap_or(false)
     }
@@ -947,8 +955,11 @@ impl Sheet {
         let mut cols_exported = 0usize;
 
         'outer: for r in r_min..=r_max {
+            if self.filtered_out(r) {
+                continue;
+            }
             let mut row_cols = 0usize;
-            if r > r_min {
+            if rows_exported > 0 {
                 out.push('\n');
             }
             for c in c_min..=c_max {
@@ -1003,7 +1014,7 @@ impl Sheet {
             return hits;
         }
         for (&(r, c), cell) in &self.cells {
-            if matcher.cell_matches(cell, wb) {
+            if !self.filtered_out(r) && matcher.cell_matches(cell, wb) {
                 hits.push((r, c));
             }
         }
@@ -1051,7 +1062,7 @@ impl Sheet {
         };
 
         for (&(r, c), cell) in range_iter {
-            if matcher.cell_matches(cell, wb) {
+            if !self.filtered_out(r) && matcher.cell_matches(cell, wb) {
                 hits.push((r, c));
             }
             scanned += 1;

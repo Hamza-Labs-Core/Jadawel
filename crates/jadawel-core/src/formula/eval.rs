@@ -1368,6 +1368,120 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         }
     }
 
+    fn subtotal(
+        &mut self,
+        wb: &Workbook,
+        index: usize,
+        row: u32,
+        col: u32,
+        args: &[Expr],
+    ) -> CellValue {
+        let Some((code, refs)) = args.split_first() else {
+            return CellValue::Error(CellError::Value);
+        };
+        let CellValue::Number(code) = self.eval_expr(wb, index, row, col, code) else {
+            return CellValue::Error(CellError::Value);
+        };
+        if refs.is_empty()
+            || code.fract() != 0.
+            || !((1.0..=11.).contains(&code) || (101.0..=111.).contains(&code))
+        {
+            return CellValue::Error(CellError::Value);
+        }
+        let op = code as u32 % 100;
+        let mut n = 0usize;
+        let mut nonempty = 0usize;
+        let (mut sum, mut mean, mut m2, mut product) = (0., 0., 0., 1.);
+        let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
+        for arg in refs {
+            let (name, r1, c1, r2, c2) = match arg {
+                Expr::RangeRef {
+                    sheet,
+                    start_row,
+                    start_col,
+                    end_row,
+                    end_col,
+                } => (sheet, *start_row, *start_col, *end_row, *end_col),
+                Expr::CellRef { sheet, row, col } => (sheet, *row, *col, *row, *col),
+                _ => {
+                    self.unsupported = true;
+                    return CellValue::Error(CellError::Value);
+                }
+            };
+            let si = match name {
+                None => index,
+                Some(name) => match wb.sheet_index_by_name(name) {
+                    Some(i) => i,
+                    None => return CellValue::Error(CellError::Ref),
+                },
+            };
+            let sh = &wb.sheets[si];
+            for (&(r, c), cell) in sh.cells.range((r1.min(r2), 0)..=(r1.max(r2), u32::MAX)) {
+                if let Some(e) = self.tick() {
+                    return CellValue::Error(e);
+                }
+                if !(c1.min(c2)..=c1.max(c2)).contains(&c)
+                    || sh.filter_hidden_rows.contains(&r)
+                    || (code > 100. && sh.is_row_hidden(r))
+                    || cell.formula.as_ref().is_some_and(|f| {
+                        f.trim_start()
+                            .get(..9)
+                            .is_some_and(|v| v.eq_ignore_ascii_case("SUBTOTAL("))
+                    })
+                {
+                    continue;
+                }
+                if !cell.value.is_empty() {
+                    nonempty += 1;
+                }
+                if nonempty > self.limits.max_range_elements {
+                    return CellValue::Error(self.hit_limit());
+                }
+                if let CellValue::Error(e) = cell.value {
+                    if op != 2 && op != 3 {
+                        return CellValue::Error(e);
+                    }
+                }
+                if let CellValue::Number(v) = cell.value {
+                    n += 1;
+                    sum += v;
+                    product *= v;
+                    min = min.min(v);
+                    max = max.max(v);
+                    let delta = v - mean;
+                    mean += delta / n as f64;
+                    m2 += delta * (v - mean);
+                }
+            }
+        }
+        let value = match op {
+            2 => n as f64,
+            3 => nonempty as f64,
+            9 => sum,
+            1 | 7 | 8 | 10 | 11 if n == 0 => return CellValue::Error(CellError::Div0),
+            7 | 10 if n < 2 => return CellValue::Error(CellError::Div0),
+            _ if n == 0 => 0.,
+            1 => mean,
+            4 => max,
+            5 => min,
+            6 => product,
+            7 | 8 | 10 | 11 => {
+                let v = m2 / (n - usize::from(op == 7 || op == 10)) as f64;
+                if op <= 8 {
+                    v.sqrt()
+                } else {
+                    v
+                }
+            }
+            _ => return CellValue::Error(CellError::Value),
+        };
+        if value.is_finite() {
+            CellValue::Number(value)
+        } else {
+            CellValue::Error(CellError::Num)
+        }
+    }
+
     fn eval_function(
         &mut self,
         wb: &Workbook,
@@ -1378,6 +1492,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         args: &[Expr],
     ) -> CellValue {
         match name {
+            "SUBTOTAL" => self.subtotal(wb, sheet_idx, cur_row, cur_col, args),
             // === Aggregation ===
             "SUM" => match self.numeric_args(wb, sheet_idx, cur_row, cur_col, args) {
                 Ok(nums) => CellValue::Number(nums.iter().sum()),

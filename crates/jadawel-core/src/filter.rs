@@ -42,7 +42,19 @@ impl AutoFilter {
             .values()
             .any(|r| matches!(r, FilterRule::Preserved(_)))
     }
+    pub(crate) fn folded(&self) -> Self {
+        let mut copy = self.clone();
+        for rule in copy.columns.values_mut() {
+            if let FilterRule::Values(values) = rule {
+                *values = values.iter().map(|v| v.to_lowercase()).collect();
+            }
+        }
+        copy
+    }
     pub fn matches(&self, book: &Workbook, sheet: &Sheet, row: u32) -> bool {
+        self.folded().matches_folded(book, sheet, row)
+    }
+    pub(crate) fn matches_folded(&self, book: &Workbook, sheet: &Sheet, row: u32) -> bool {
         if row <= self.range.start_row || row > self.range.end_row {
             return true;
         }
@@ -50,11 +62,11 @@ impl AutoFilter {
             return !sheet.is_row_hidden(row);
         }
         self.columns.iter().all(|(&offset, rule)| match rule {
-            FilterRule::Values(choices) => choices.contains(&sheet.formatted_cell_text(
-                row,
-                self.range.start_col.saturating_add(offset),
-                book,
-            )),
+            FilterRule::Values(choices) => choices.contains(
+                &sheet
+                    .formatted_cell_text(row, self.range.start_col.saturating_add(offset), book)
+                    .to_lowercase(),
+            ),
             FilterRule::Preserved(_) => unreachable!(),
         })
     }
@@ -197,6 +209,29 @@ impl FilterParts {
                 .flatten()
                 .map(String::len)
                 .sum::<usize>()
+    }
+    pub fn remove_nested_sort(&mut self) {
+        let Some(raw) = self.filter.as_deref() else {
+            return;
+        };
+        let prefix = self.wrapper();
+        let xml = format!("{prefix}{raw}</worksheet>");
+        let Ok(doc) = roxmltree::Document::parse(&xml) else {
+            return;
+        };
+        let Some(root) = doc.root_element().first_element_child() else {
+            return;
+        };
+        let mut out = raw.to_owned();
+        for n in root
+            .children()
+            .rev()
+            .filter(|n| n.has_tag_name("sortState"))
+        {
+            let span = n.range();
+            out.replace_range(span.start - prefix.len()..span.end - prefix.len(), "");
+        }
+        self.filter = Some(out);
     }
     pub fn wrapper(&self) -> String {
         let mut out = String::from("<worksheet");

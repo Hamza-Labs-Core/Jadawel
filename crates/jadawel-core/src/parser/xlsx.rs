@@ -264,7 +264,8 @@ pub fn parse_xlsx_from_zip(
         // Never recompute a file's saved visibility on open. Track which
         // hidden rows Clear should restore, without hiding additional rows.
         if let Some(filter) = &sheet.auto_filter {
-            let preserved = filter.is_preserved();
+            let preserved = filter.is_preserved() || filter.columns.is_empty();
+            let folded = filter.folded();
             let mut remaining = crate::edit::MAX_RANGE_EDIT_CELLS;
             let range = filter.range;
             if range.start_row < range.end_row {
@@ -278,8 +279,11 @@ pub fn parse_xlsx_from_zip(
                         if preserved {
                             return Some(row);
                         }
-                        remaining = remaining.checked_sub(filter.columns.len())?;
-                        (!filter.matches(&wb, &sheet, row)).then_some(row)
+                        let Some(left) = remaining.checked_sub(filter.columns.len()) else {
+                            return Some(row);
+                        };
+                        remaining = left;
+                        (!folded.matches_folded(&wb, &sheet, row)).then_some(row)
                     })
                     .collect();
             }
@@ -1192,6 +1196,12 @@ fn parse_worksheet(
     let doc = parse_xml_safe(part_path, xml, limits)?;
     let root = doc.root_element();
     let mut sheet = Sheet::new(name);
+    sheet.has_comments = rels
+        .values()
+        .any(|r| r.rel_type.to_ascii_lowercase().contains("comments"));
+    sheet.has_conditional_formats = root
+        .descendants()
+        .any(|n| n.has_tag_name("conditionalFormatting"));
     let mut shared_formulas: HashMap<u32, SharedFormulaDef> = HashMap::new();
     // Shared-formula followers that appeared before their anchor `<f t="shared" si="..."/>`.
     let mut pending_followers: Vec<(u32, u32, u32)> = Vec::new();

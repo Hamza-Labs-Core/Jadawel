@@ -1949,3 +1949,29 @@ fn preserved_filter_only_offers_clear_and_cancel() {
     act(&w, A::Undo, 0);
     assert!(w.get_filter_preserved());
 }
+
+#[test]
+fn filtered_selection_totals_only_visible_rows() {
+    let mut s = EditSession::new_blank(false);
+    for (row, flag, number) in [
+        (0, "Flag", "Qty"),
+        (1, "keep", "10"),
+        (2, "drop", "200"),
+        (3, "keep", "30"),
+    ] {
+        s.set_cell_input(0, row, 0, flag).unwrap();
+        s.set_cell_input(0, row, 1, number).unwrap();
+    }
+    s.filter_values(
+        0,
+        jadawel_core::model::MergedRange::clamped(0, 0, 3, 1),
+        0,
+        ["keep".into()].into_iter().collect(),
+    )
+    .unwrap();
+    let w = editor(s);
+    assert!(w.invoke_navigate(1, 1, false));
+    assert!(w.invoke_navigate(2, 0, true));
+    assert_eq!(w.get_selection_sum(), "40");
+    assert_eq!(w.get_selection_average(), "20");
+}

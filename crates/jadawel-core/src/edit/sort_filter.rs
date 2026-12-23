@@ -63,20 +63,21 @@ impl EditSession {
                 "Filter exceeds the range limit.".into(),
             ));
         }
+        let folded = filter.folded();
         let hidden = (range.start_row + 1..=range.end_row)
-            .filter(|&row| !filter.matches(&self.wb, sheet, row))
+            .filter(|&row| !folded.matches_folded(&self.wb, sheet, row))
             .collect::<Vec<_>>();
-        self.push_undo_checkpoint();
-        let sheet = &mut self.wb.sheets[index];
-        restore_rows(sheet);
-        sheet.filter_parts.filter = updated;
-        sheet.auto_filter = Some(filter);
-        for row in hidden {
-            if !sheet.is_row_hidden(row) {
-                sheet.rows.entry(row).or_default().hidden = true;
-                sheet.filter_hidden_rows.insert(row);
+        self.change_rows(index, 0, vec![], |sheet| {
+            restore_rows(sheet);
+            sheet.filter_parts.filter = updated;
+            sheet.auto_filter = Some(filter);
+            for row in hidden {
+                if !sheet.is_row_hidden(row) {
+                    sheet.rows.entry(row).or_default().hidden = true;
+                    sheet.filter_hidden_rows.insert(row);
+                }
             }
-        }
+        })?;
         Ok(())
     }
 
@@ -84,11 +85,11 @@ impl EditSession {
         self.ensure_editable()?;
         self.check_coords(index, 0, 0)?;
         if self.wb.sheets[index].auto_filter.is_some() {
-            self.push_undo_checkpoint();
-            let sheet = &mut self.wb.sheets[index];
-            restore_rows(sheet);
-            sheet.filter_parts.filter = None;
-            sheet.auto_filter = None;
+            self.change_rows(index, 0, vec![], |sheet| {
+                restore_rows(sheet);
+                sheet.filter_parts.filter = None;
+                sheet.auto_filter = None;
+            })?;
         }
         Ok(())
     }
@@ -146,9 +147,39 @@ impl EditSession {
                 "Cannot sort merged cells, array formulas or hidden row runs.",
             ));
         }
+        if sheet.has_comments
+            || sheet.has_conditional_formats
+            || sheet.cells.values().any(|c| c.hyperlink.is_some())
+        {
+            return Err(invalid(
+                "Sorting cannot preserve comments, hyperlinks or conditional formatting.",
+            ));
+        }
+        let has_formulas = (first..=last).any(|r| {
+            !sheet.is_row_hidden(r) && sheet.get_cell(r, key).is_some_and(|c| c.formula.is_some())
+        });
+        if has_formulas {
+            let report = self.recalculate()?;
+            let sh = &self.wb.sheets[index];
+            if (first..=last).any(|r| {
+                !sh.is_row_hidden(r)
+                    && sh.get_cell(r, key).is_some_and(|c| {
+                        c.formula.is_some()
+                            && (!report.evaluated_coords.contains(&(index, r, key))
+                                || matches!(c.value, CellValue::Empty | CellValue::Error(_)))
+                    })
+            }) {
+                return Err(invalid(
+                    "Cannot sort because a formula result is unavailable.",
+                ));
+            }
+            self.recalc = report;
+        }
+        let sheet = &self.wb.sheets[index];
         let collator = Collator::try_new(locale!("ar").into(), Default::default())
             .map_err(|_| invalid("Arabic collation is unavailable."))?;
         let mut order = (first..=last)
+            .filter(|&r| !sheet.is_row_hidden(r))
             .map(|row| {
                 let key = match sheet.get_cell(row, key).map(|c| &c.value) {
                     None | Some(CellValue::Empty) => Key::Blank,
@@ -175,41 +206,169 @@ impl EditSession {
                 cmp
             }
         });
-        let mut destinations = vec![0; order.len()];
-        for (offset, (old, _)) in order.into_iter().enumerate() {
-            destinations[(old - first) as usize] = first + offset as u32;
+        let mut destinations: Vec<_> = (first..=last).collect();
+        let visible = (first..=last).filter(|&r| !sheet.is_row_hidden(r));
+        for ((old, _), to) in order.into_iter().zip(visible) {
+            destinations[(old - first) as usize] = to;
         }
-        let map = |row: u32| {
-            if (first..=last).contains(&row) {
-                destinations[(row - first) as usize]
-            } else {
-                row
+        self.change_rows(index, first, destinations, |sheet| {
+            sheet.filter_parts.sort = None;
+            sheet.filter_parts.remove_nested_sort();
+        })
+    }
+
+    fn change_rows(
+        &mut self,
+        index: usize,
+        first: u32,
+        order: Vec<u32>,
+        apply: impl FnOnce(&mut Sheet),
+    ) -> Result<RecalcReport> {
+        let sheet = &mut self.wb.sheets[index];
+        let mut change = RowChange::capture(sheet, index, first, &order);
+        if change.size() > MAX_HISTORY_BYTES {
+            return Err(invalid("This operation is too large to undo."));
+        }
+        permute(sheet, first, &order);
+        apply(sheet);
+        let result = self.recalculate();
+        let report = match result {
+            Ok(r) if self.total_cells() <= MAX_EDIT_WORKBOOK_CELLS => r,
+            other => {
+                change.swap(&mut self.wb);
+                return Err(other
+                    .err()
+                    .unwrap_or_else(|| invalid("Recalculation exceeded the cell limit.")));
             }
         };
-        self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
-            let sheet = &mut wb.sheets[index];
-            let old = std::mem::take(&mut sheet.cells);
-            for ((row, col), mut cell) in old {
-                let to = map(row);
-                if row != to {
-                    if let Some(f) = &cell.formula {
-                        cell.formula = Some(
-                            shift_formula_relative(f, i64::from(to) - i64::from(row), 0).into(),
-                        )
-                    }
-                }
-                sheet.cells.insert((to, col), cell);
+        for item in self.redo_stack.drain(..) {
+            self.history_bytes = self.history_bytes.saturating_sub(item.approx_bytes);
+        }
+        let approx_bytes = change.size();
+        self.history_bytes += approx_bytes;
+        self.undo_stack.push_back(UndoEntry {
+            state: UndoState::Rows(Box::new(change)),
+            revision: self.revision,
+            recalc: std::mem::replace(&mut self.recalc, report.clone()),
+            approx_bytes,
+        });
+        self.revision = self.alloc_revision();
+        self.trim_history();
+        Ok(report)
+    }
+}
+
+/// Store an inverse row permutation and only the state a row operation can change.
+/// Formula text is retained because a relative shift can produce an irreversible #REF!.
+#[derive(Debug, Clone)]
+pub(super) struct RowChange {
+    index: usize,
+    first: u32,
+    order: Vec<u32>,
+    formulas: Vec<((u32, u32), std::sync::Arc<str>)>,
+    filter: Option<AutoFilter>,
+    parts: crate::filter::FilterParts,
+    hidden: Vec<u32>,
+}
+impl RowChange {
+    fn capture(sh: &Sheet, index: usize, first: u32, order: &[u32]) -> Self {
+        let mut inverse = vec![0; order.len()];
+        for (i, &dest) in order.iter().enumerate() {
+            inverse[(dest - first) as usize] = first + i as u32;
+        }
+        let formulas = if order.is_empty() {
+            vec![]
+        } else {
+            sh.cells
+                .range((first, 0)..(first + order.len() as u32, 0))
+                .filter_map(|(&key, c)| Some((key, c.formula.clone()?)))
+                .collect()
+        };
+        Self {
+            index,
+            first,
+            order: inverse,
+            formulas,
+            filter: sh.auto_filter.clone(),
+            parts: sh.filter_parts.clone(),
+            hidden: sh.filter_hidden_rows.iter().copied().collect(),
+        }
+    }
+    pub(super) fn size(&self) -> usize {
+        128 + self.order.len() * 4
+            + self.hidden.len() * 4
+            + self.parts.size()
+            + self.filter.as_ref().map_or(0, AutoFilter::approx_bytes)
+            + self
+                .formulas
+                .iter()
+                .map(|(_, f)| 24 + f.len())
+                .sum::<usize>()
+    }
+    pub(super) fn swap(&mut self, wb: &mut Workbook) {
+        let sh = &mut wb.sheets[self.index];
+        let inverse = Self::capture(sh, self.index, self.first, &self.order);
+        permute(sh, self.first, &self.order);
+        for (k, f) in self.formulas.drain(..) {
+            if let Some(c) = sh.cells.get_mut(&k) {
+                c.formula = Some(f);
             }
-            sheet.rows = std::mem::take(&mut sheet.rows)
-                .into_iter()
-                .map(|(row, spec)| (map(row), spec))
-                .collect();
-            sheet.filter_hidden_rows = std::mem::take(&mut sheet.filter_hidden_rows)
-                .into_iter()
-                .map(map)
-                .collect();
-            recompute_sheet_extents(sheet);
-        })
+        }
+        restore_rows(sh);
+        for r in self.hidden.drain(..) {
+            sh.rows.entry(r).or_default().hidden = true;
+            sh.filter_hidden_rows.insert(r);
+        }
+        sh.auto_filter = self.filter.take();
+        sh.filter_parts = std::mem::take(&mut self.parts);
+        *self = inverse;
+    }
+}
+fn permute(sheet: &mut Sheet, first: u32, order: &[u32]) {
+    if order.is_empty() {
+        return;
+    }
+    let map = |row: u32| {
+        row.checked_sub(first)
+            .and_then(|i| order.get(i as usize))
+            .copied()
+            .unwrap_or(row)
+    };
+    for ((row, col), mut cell) in std::mem::take(&mut sheet.cells) {
+        let to = map(row);
+        if row != to {
+            if let Some(f) = &cell.formula {
+                cell.formula =
+                    Some(shift_formula_relative(f, i64::from(to) - i64::from(row), 0).into());
+            }
+        }
+        sheet.cells.insert((to, col), cell);
+    }
+    sheet.rows = std::mem::take(&mut sheet.rows)
+        .into_iter()
+        .map(|(r, s)| (map(r), s))
+        .collect();
+    recompute_sheet_extents(sheet);
+}
+
+pub(super) fn refresh_visibility(wb: &mut Workbook, index: usize) {
+    let sheet = &wb.sheets[index];
+    let Some(filter) = sheet.auto_filter.as_ref().filter(|f| !f.is_preserved()) else {
+        return;
+    };
+    let folded = filter.folded();
+    let show: Vec<_> = sheet
+        .filter_hidden_rows
+        .iter()
+        .filter(|&&r| folded.matches_folded(wb, sheet, r))
+        .copied()
+        .collect();
+    let sheet = &mut wb.sheets[index];
+    for r in show {
+        sheet.filter_hidden_rows.remove(&r);
+        if let Some(spec) = sheet.rows.get_mut(&r) {
+            spec.hidden = false;
+        }
     }
 }
 
@@ -259,7 +418,9 @@ pub(super) fn shift_filter(sheet: &mut Sheet, at: u32, count: u32, rows: bool, d
         Some(r)
     };
     let old = sheet.auto_filter.as_ref().map(|f| f.range);
-    let new = old.and_then(range);
+    let new = old
+        .filter(|r| !(rows && delete && (at..end).contains(&r.start_row)))
+        .and_then(range);
     let column = |id: u32| {
         if rows {
             return Some(id);

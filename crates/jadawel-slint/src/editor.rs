@@ -318,8 +318,8 @@ fn statistics(
     }
     let mut count = 0_u32;
     let mut sum = 0.;
-    for (&(_, column), cell) in sheet.cells.range((top, left)..=(bottom, right)) {
-        if !(left..=right).contains(&column) {
+    for (&(row, column), cell) in sheet.cells.range((top, left)..=(bottom, right)) {
+        if sheet.filtered_out(row) || !(left..=right).contains(&column) {
             continue;
         }
         if let CellValue::Number(value) = cell.value {
@@ -355,6 +355,20 @@ fn invalid(message: &str) -> JadawelError {
 
 fn xlsx_omissions(sheets: &[Sheet], arabic: bool) -> String {
     let mut features = Vec::new();
+    if sheets.iter().any(|s| s.has_comments) {
+        features.push(if arabic {
+            "التعليقات"
+        } else {
+            "comments"
+        });
+    }
+    if sheets.iter().any(|s| s.has_conditional_formats) {
+        features.push(if arabic {
+            "التنسيق الشرطي"
+        } else {
+            "conditional formatting"
+        });
+    }
     if sheets
         .iter()
         .any(|s| s.cells.values().any(|c| c.hyperlink.is_some()))
@@ -460,6 +474,9 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             "Select a header, at least one data row and a filter value." => {
                 "اختر قيمة واحدة على الأقل للتصفية."
             }
+            "Sorting cannot preserve comments, hyperlinks or conditional formatting." => "يتعذر الحفاظ على التعليقات والارتباطات التشعبية والتنسيق الشرطي عند الفرز.",
+            "Cannot sort because a formula result is unavailable." => "تعذّر الفرز لأن نتيجة إحدى الصيغ غير متاحة.",
+            "Select a visible row." => "حدّد صفًا ظاهرًا.",
             "Clear the filter before shifting its rows."
             | "Clear the filter before shifting its columns."
             | "Clear the current filter first." => "امسح عامل التصفية الحالي أولًا.",

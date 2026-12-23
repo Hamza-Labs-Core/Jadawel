@@ -185,7 +185,7 @@ fn combined_filters_move_with_sorted_rows_and_keep_manual_hiding() {
     let sheet = &session.workbook().sheets[0];
     assert_eq!(
         (1..=4).map(|r| sheet.is_row_hidden(r)).collect::<Vec<_>>(),
-        [true, true, false, true]
+        [false, true, true, true]
     );
     session.clear_filter(0).unwrap();
     let sheet = &session.workbook().sheets[0];
