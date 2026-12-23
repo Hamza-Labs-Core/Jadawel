@@ -415,7 +415,7 @@ fn every_window_comes_back_once_and_any_cancel_keeps_them_all() {
     app.until("B", "Another Jadawel window is updating");
     app.until("D", "frozen=true");
     app.order("C.refuse");
-    app.until("A", "cancelled in another Jadawel window");
+    app.until("A", "canceled in another Jadawel window");
     for name in everyone {
         app.until(name, "asking=false frozen=false");
     }

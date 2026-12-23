@@ -40,11 +40,11 @@ fn remember_in(win: &JadawelEditor, folder: Option<PathBuf>) {
         }
     });
     let weak = win.as_weak();
-    win.on_ask_save(move || {
+    win.on_ask_save(move |export| {
         let Some(win) = weak.upgrade() else {
             return false;
         };
-        ask_save(&win);
+        ask_save(&win, export);
         true
     });
     win.on_is_file(|path| Path::new(path.as_str()).is_file());
@@ -88,22 +88,42 @@ fn ask(win: &JadawelEditor, recent: &Shown) {
     });
 }
 
-/// Ask where to save with the system's window, or for a path where there is none.
-fn ask_save(win: &JadawelEditor) {
+/// Ask where to save, or to export, with the system's window, or for a path
+/// where there is none.
+fn ask_save(win: &JadawelEditor, export: bool) {
     let rtl = win.get_ui_rtl();
-    let suggested = PathBuf::from(win.get_save_path().as_str());
+    let suggested = if export {
+        win.get_export_path()
+    } else {
+        win.get_save_path()
+    };
+    let path = PathBuf::from(suggested.as_str());
     // The kind of the workbook comes first.
-    let own = ExcelKind::of(&suggested).unwrap_or_default();
+    let own = ExcelKind::of(&path).unwrap_or_default();
     let mut kinds = ExcelKind::ALL.to_vec();
     kinds.sort_by_key(|kind| *kind != own);
+    let mut kinds: Vec<_> = kinds
+        .into_iter()
+        .map(|kind| (kind_name(kind, rtl).into(), vec![kind.extension().into()]))
+        .collect();
+    if export {
+        let sheet = |ar: &str, en: &str| if rtl { ar } else { en }.to_owned();
+        let csv = sheet("الورقة النشطة بصيغة CSV", "Active sheet as CSV");
+        let tsv = sheet("الورقة النشطة بصيغة TSV", "Active sheet as TSV");
+        kinds.insert(1, (csv, vec!["csv".into()]));
+        kinds.insert(2, (tsv, vec!["tsv".into()]));
+    }
+    let title = match (export, rtl) {
+        (false, false) => "Save as",
+        (false, true) => "حفظ باسم",
+        (true, false) => "Export",
+        (true, true) => "تصدير",
+    };
     let question = Save {
-        title: if rtl { "حفظ باسم" } else { "Save as" }.into(),
-        kinds: kinds
-            .into_iter()
-            .map(|kind| (kind_name(kind, rtl).into(), vec![kind.extension().into()]))
-            .collect(),
-        folder: suggested.parent().map(Path::to_owned),
-        name: suggested
+        title: title.into(),
+        kinds,
+        folder: path.parent().map(Path::to_owned),
+        name: path
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
@@ -115,12 +135,13 @@ fn ask_save(win: &JadawelEditor) {
         match answer {
             Answer::Files(paths) => {
                 if let Some(path) = paths.first() {
-                    save_to(&win, path);
+                    save_to(&win, path, export);
                 }
             }
             Answer::Cancelled => {}
             Answer::Unavailable => {
-                win.invoke_open_dialog("save".into(), win.get_save_path());
+                let kind = if export { "export" } else { "save" };
+                win.invoke_open_dialog(kind.into(), suggested);
             }
         }
     });
@@ -139,8 +160,8 @@ fn kind_name(kind: ExcelKind, rtl: bool) -> &'static str {
     }
 }
 
-fn save_to(win: &JadawelEditor, path: &Path) {
-    if win.get_can_replace() && is_own(win, path) {
+fn save_to(win: &JadawelEditor, path: &Path, export: bool) {
+    if !export && win.get_can_replace() && is_own(win, path) {
         // The open file: the same questions as Save, and the same way back.
         win.invoke_quick_save(false);
         return;
@@ -149,7 +170,7 @@ fn save_to(win: &JadawelEditor, path: &Path) {
     // A file that appears only after the answer is not replaced.
     let replaces = path.exists();
     win.set_replace_path(if replaces { &*name } else { "" }.into());
-    win.invoke_save_to((&*name).into());
+    win.invoke_save_to((&*name).into(), export);
 }
 
 /// Whether this is the file that is open in the window.
@@ -193,6 +214,7 @@ mod tests {
     use super::*;
     use crate::reopen::Opening;
     use crate::{EditAction, RecentFiles};
+    use jadawel_core::{Cell, CellValue};
     use slint::Model;
 
     struct Folder(PathBuf);
@@ -389,14 +411,80 @@ mod tests {
     }
 
     #[test]
+    fn export_asks_with_the_systems_window() {
+        let folder = Folder::new("export");
+        let open = folder.file("open.csv");
+        let (csv, book) = (folder.0.join("out.csv"), folder.0.join("out.xlsx"));
+        std::fs::write(&csv, "another file").unwrap();
+        let answers = Rc::new(RefCell::new(vec![
+            Answer::Files(vec![csv.clone()]),
+            Answer::Files(vec![book.clone()]),
+            Answer::Files(vec![open.clone()]),
+            Answer::Unavailable,
+        ]));
+        let asked = Rc::new(RefCell::new(vec![]));
+        let (next, seen) = (answers.clone(), asked.clone());
+        files::stand_in_save(move |save| {
+            seen.borrow_mut().push(save.clone());
+            next.borrow_mut().remove(0)
+        });
+        let (win, _) = folder.window(Some(&open));
+        win.set_draft("typed".into());
+        win.invoke_export();
+        // The system asked before replacing it.
+        assert!(std::fs::read_to_string(&csv).unwrap().contains("typed"));
+        let kinds: Vec<_> = asked.borrow()[0]
+            .kinds
+            .iter()
+            .map(|k| k.1[0].clone())
+            .collect();
+        assert_eq!(kinds, ["xlsx", "csv", "tsv", "xlsm", "xltx", "xltm"]);
+        win.invoke_export();
+        assert!(jadawel_core::parse_file(&book, &Default::default()).is_ok());
+        // An export is not a save, and not a workbook that was opened.
+        assert!(win.get_dirty() && win.get_dialog().is_empty());
+        assert_eq!(names(&win), ["open.csv"]);
+
+        // The open file is changed only by a save.
+        win.invoke_export();
+        assert_eq!(
+            win.get_message(),
+            "This file is open here. Choose another name."
+        );
+        assert_eq!(std::fs::read(&open).unwrap(), b"a,1\n");
+        assert!(win.get_replace_path().is_empty());
+
+        win.invoke_export();
+        assert_eq!(win.get_dialog(), "export");
+        assert_eq!(win.get_parameter(), win.get_export_path());
+    }
+
+    #[test]
     fn save_as_shows_old_results_before_it_replaces_a_file() {
         let folder = Folder::new("stale");
         let old = folder.0.join("old.xlsx");
         std::fs::write(&old, "another file").unwrap();
         let answer = old.clone();
         files::stand_in_save(move |_| Answer::Files(vec![answer.clone()]));
-        let (win, _) = folder.window(None);
-        win.set_draft("=NOSUCHFUNCTION(1)".into());
+        // Jadawel keeps the last result of FACT, and cannot calculate it again.
+        let mut book = jadawel_core::edit::EditSession::new_blank(false)
+            .workbook()
+            .clone();
+        let mut cell = |col, value, formula: Option<&str>| {
+            let cell = Cell {
+                value: CellValue::Number(value),
+                formula: formula.map(Into::into),
+                ..Default::default()
+            };
+            book.sheets[0].set_cell(0, col, cell);
+        };
+        cell(0, 5., None);
+        cell(1, 120., Some("FACT(A1)"));
+        let source = folder.0.join("source.xlsx");
+        std::fs::write(&source, jadawel_core::write_xlsx(&book).unwrap()).unwrap();
+        let (win, _) = folder.window(Some(&source));
+        assert!(!win.get_recalc_incomplete());
+        win.set_draft("6".into());
         win.invoke_save_as();
         assert!(win.get_recalc_incomplete());
         assert_eq!(win.get_dialog(), "save");

@@ -631,9 +631,15 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             }
             .into();
         }
-        if reason.starts_with("destination file already exists")
-            || reason.starts_with("refusing to overwrite protected input")
-        {
+        if reason.starts_with("refusing to overwrite protected input") {
+            return if arabic {
+                "هذا هو الملف المفتوح هنا. اختر اسمًا آخر."
+            } else {
+                "This file is open here. Choose another name."
+            }
+            .into();
+        }
+        if reason.starts_with("destination file already exists") {
             return if arabic {
                 "الملف موجود بالفعل. اختر اسمًا جديدًا."
             } else {
@@ -1027,7 +1033,7 @@ impl Editor {
         let book = self.session.workbook();
         let kind = ExcelKind::of(path);
         // Only the system's window asks before it replaces a file.
-        let replace = !export && !name.is_empty() && w.get_replace_path() == name;
+        let replace = !name.is_empty() && w.get_replace_path() == name;
         match ext.as_str() {
             _ if kind.is_some() && !export => {
                 let bytes = write_excel(book, kind.unwrap_or_default())?;
@@ -1040,7 +1046,7 @@ impl Editor {
                 w.set_can_replace(true);
                 w.set_other_format(false);
             }
-            _ if kind.is_some() => save_xlsx_atomic(book, path, source, false)?,
+            _ if kind.is_some() => save_xlsx_atomic(book, path, source, replace)?,
             "csv" | "tsv" if export => {
                 let bytes = write_delimited(
                     book,
@@ -1051,7 +1057,7 @@ impl Editor {
                         ..Default::default()
                     },
                 )?;
-                write_bytes_atomic(&bytes, path, source, false)?;
+                write_bytes_atomic(&bytes, path, source, replace)?;
             }
             _ => {
                 return Err(invalid(if export {

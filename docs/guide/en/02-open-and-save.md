@@ -93,10 +93,10 @@ Some things cannot stay. Jadawel names them before it saves, with their sheets:
 Export writes a file and leaves the saved state of the workbook as it was.
 
 1. Press <kbd>Ctrl+K</kbd> and run **Export workbook or active sheet**, choose **Export** on the side rail, or choose **File** > **Export workbook or active sheet**.
-2. Choose **XLSX**, **CSV** or **TSV**. The path ends in that extension.
-3. Choose **Export**.
+2. The save window of your system opens. Choose the folder, the name and the type.
+3. Choose **Save**. You cannot export over the file that is open in the window.
 
-- **XLSX** writes the whole workbook, with the same limits as a save. See [What a saved file loses](#what-a-saved-file-loses).
+- **Excel** files (`.xlsx`, `.xlsm`, `.xltx`, `.xltm`) hold the whole workbook, with the same limits as a save. See [What a saved file loses](#what-a-saved-file-loses).
 - **CSV** and **TSV** write the active sheet only, as text, the way the cells show it. A CSV file separates values with commas. A TSV file separates them with tabs. Formulas, formatting and charts are not in these files. Text that starts with `=`, `+`, `-` or `@` gets a `'` in front of it, so that another program does not run it as a formula.
 
 ## Close with unsaved changes

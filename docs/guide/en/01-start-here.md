@@ -14,7 +14,7 @@ A blank workbook starts in Arabic. When you open a file, the window follows the 
 - **Toolbar.** **Formula**, **Undo**, **Redo**, **Bold**, **Italic**, the three alignment buttons, **Insert row**, **Insert column**, **Merge cells**, the sheet direction button, **Insert chart**, **Sort and filter**, **Number format**, **Hijri date** and **Saudi riyal**. In a wide window, **Cut**, **Copy**, **Paste**, **Fill down** and **Fill right** are on the toolbar too. In the dark appearance there is also a button for a white or dark page.
 - The buttons in the title bar and the toolbar are icons. Rest the pointer on one to see its name.
 - **Formula bar.** The name box shows the selected cell, such as `A1`. Next to it, the formula bar shows what the cell holds.
-- **Side rail.** **Sheets** shows or hides the sheets pane. **Inspector** shows or hides the format pane. **Focus grid** closes both panes, or opens both again. **Export** opens the export dialog.
+- **Side rail.** **Sheets** shows or hides the sheets pane. **Inspector** shows or hides the format pane. **Focus grid** closes both panes, or opens both again. **Export** asks where to put the exported file.
 - **Sheets pane.** The list of sheets, and the **Sheets** and **Structure** tabs.
 - **Inspector.** **Number format**, **Font & style**, **Alignment**, **Fill** and **Ink** for the selected cells, and **Sheet** for the whole sheet.
 - **Status bar.** The sheet name, the **Count** of selected cells when more than one is selected, their **Sum** and **Average**, **Saved on this device** or **Not saved**, and the zoom buttons.
