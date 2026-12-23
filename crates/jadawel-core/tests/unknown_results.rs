@@ -399,6 +399,23 @@ fn what_reads_the_cells_of_an_unknown_block_is_unknown() {
     assert_eq!(shown(&s, "D1"), "0");
     put(&mut s, "C1", "=SORT(B1:B3)");
     assert_eq!(shown(&s, "D1"), UNKNOWN);
+    // How many cells it fills is not known either.
+    for reader in [
+        "=ROWS(C1#)",
+        "=COLUMNS(C1#)",
+        "=IFERROR(INDEX(C1#,2),0)",
+        "=SUBTOTAL(9,C2:C3)",
+        "=SUBTOTAL(3,C2:C3)",
+        "=COUNTBLANK(C2:C3)",
+        "=IFERROR(VLOOKUP(1,C2:C3,1,FALSE),0)",
+        "=SUMIF(B1:B3,\">0\",C1:C3)",
+        "=SUMPRODUCT(C2:C3*1)",
+    ] {
+        put(&mut s, "D1", reader);
+        assert_eq!(shown(&s, "D1"), UNKNOWN, "{reader}");
+        put(&mut s, "H9", reader);
+        assert_eq!(shown(&s, "D1"), UNKNOWN, "{reader} again");
+    }
     // What somebody types there is known.
     put(&mut s, "C1", "");
     put(&mut s, "C2", "7");
@@ -414,4 +431,54 @@ fn an_unknown_result_is_pasted_as_an_error_that_excel_knows() {
     let clip = copy(&s, "E1");
     s.paste(0, at("F1"), &clip, PasteMode::Values).unwrap();
     assert_eq!(shown(&s, "F1"), "#VALUE!");
+}
+
+/// An unknown block cannot fill what is there already, and what follows that is known.
+#[test]
+fn an_unknown_block_ends_before_the_next_cell_with_something_in_it() {
+    let mut s = EditSession::new_blank(false);
+    for row in 20..=60 {
+        put(&mut s, &format!("C{row}"), &row.to_string());
+    }
+    put(&mut s, "C30", "=IFERROR(FACT(5),1)");
+    put(&mut s, "C1", "=SORT(C20:C60)");
+    put(&mut s, "G1", "=C20:C25*2");
+    put(&mut s, "H1", "=SUM(G2:G6)");
+    put(&mut s, "D1", "=IFERROR(C2,0)");
+    for edit in ["1", "2"] {
+        put(&mut s, "K9", edit);
+        let block = ["G1", "G2", "G3", "G4", "G5", "G6"].map(|cell| shown(&s, cell));
+        assert_eq!(block, ["40", "42", "44", "46", "48", "50"]);
+        assert_eq!(shown(&s, "H1"), "230");
+        assert_eq!(shown(&s, "D1"), UNKNOWN);
+    }
+
+    let mut s = session(&[("B1", "=IFERROR(FACT(5),1)"), ("C1", "=SEQUENCE(B1)")]);
+    for row in 10..=20 {
+        put(&mut s, &format!("C{row}"), "2");
+    }
+    put(&mut s, "D1", "=SUM(C12:C20)");
+    put(&mut s, "D2", "=SUM(C5:C6)");
+    assert_eq!(shown(&s, "D1"), "18");
+    assert_eq!(shown(&s, "D2"), UNKNOWN);
+}
+
+/// A block that may need the cells that it fills does not make the others circular.
+#[test]
+fn a_circle_that_is_in_doubt_stays_with_its_own_formula() {
+    let mut s = session(&[
+        ("B1", "=IFERROR(FACT(5),1)"),
+        ("D1", "=SUM(C2:C3)"),
+        ("G1", "=A1:A3+1"),
+    ]);
+    put(&mut s, "C1", "=SEQUENCE(B1+D1)");
+    put(&mut s, "H1", "=SUM(G1:G3)");
+    for edit in ["1", "2"] {
+        put(&mut s, "K9", edit);
+        assert_eq!(shown(&s, "C1"), UNKNOWN);
+        assert_eq!(shown(&s, "D1"), UNKNOWN);
+        assert_eq!(shown(&s, "H1"), "3");
+    }
+    put(&mut s, "B1", "1");
+    assert_eq!((shown(&s, "C1"), shown(&s, "D1")), ("1".into(), "0".into()));
 }

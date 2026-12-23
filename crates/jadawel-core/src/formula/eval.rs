@@ -378,6 +378,8 @@ fn recalculate_once(
         }
     }
 
+    unknown_coords.extend(spills.stuck());
+
     let nodes: Vec<CellCoord> = parsed.keys().copied().collect();
     let (order, circular) = graph.topo_sort(&nodes);
 
@@ -1611,8 +1613,10 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         Some(totals)
     }
 
+    /// The cells that are meant. Nobody knows how many `A1#` are if A1 is not known, so
+    /// that counts as reading A1.
     fn resolve_range_bounds(
-        &self,
+        &mut self,
         wb: &Workbook,
         sheet_idx: usize,
         expr: &Expr,
@@ -1640,6 +1644,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             }
             Expr::Spilled(cell) => {
                 let (s, row, col, _, _) = self.resolve_range_bounds(wb, sheet_idx, cell)?;
+                self.reads((s, row, col));
                 let cell = wb.sheets.get(s)?.get_cell(row, col)?;
                 cell.spill.as_ref()?;
                 let (end_row, end_col) = cell
@@ -1706,6 +1711,24 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 return CellValue::Error(CellError::Ref);
             };
             let sh = &wb.sheets[si];
+            // Cells that look empty because nobody knows what fills them.
+            let rows = (si, r1.min(r2), 0)..=(si, r1.max(r2), u32::MAX);
+            let mut seen = 0;
+            let mut doubtful = |coords: &BTreeSet<CellCoord>| {
+                coords.range(rows.clone()).any(|&(_, r, c)| {
+                    seen += 1;
+                    let cell = sh.get_cell(r, c);
+                    (c1.min(c2)..=c1.max(c2)).contains(&c)
+                        && !sh.skip_row(r, code > 100.)
+                        && cell.is_none_or(|cell| cell.formula.is_none() && cell.value.is_empty())
+                })
+            };
+            let (limited, unknown) = (doubtful(&self.limit_coords), doubtful(&self.unknown_coords));
+            self.limit_hit |= limited;
+            self.unsupported |= unknown;
+            if let Some(e) = self.charge_work(seen) {
+                return CellValue::Error(e);
+            }
             for (&(r, c), cell) in sh.cells.range((r1.min(r2), 0)..=(r1.max(r2), u32::MAX)) {
                 if let Some(e) = self.tick() {
                     return CellValue::Error(e);
