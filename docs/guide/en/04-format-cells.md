@@ -33,7 +33,7 @@ The list in the inspector shows the value of the selected cell in each format, b
 
 For another format, press <kbd>Ctrl+1</kbd> or choose **Custom format…** at the end of the list. Type a format code of Excel, such as `0.000`, or pick one of the examples. The dialog shows the result as you type, and says when the code cannot be used.
 
-Quick buttons on the toolbar: **Hijri date** applies the Hijri date format. **SAR** applies the Saudi riyal format.
+Quick buttons on the toolbar: **Hijri date** applies the Hijri date format. **Saudi riyal** applies the Saudi riyal format.
 
 When a cell has a format that is not in the list, the number format box in the inspector shows **Custom**. The format stays as it is.
 
