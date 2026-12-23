@@ -7,6 +7,7 @@ use tracing::{debug, trace, warn};
 
 use crate::error::{JadawelError, Result};
 use crate::hijri;
+use crate::losses::{CellContent, Unkept};
 use crate::model::{
     col_index_to_name, col_name_to_index, parse_cell_ref, parse_range_ref, Alignment, BorderEdge,
     BorderLineStyle, Borders, Cell, CellError, CellStyle, CellValue, ChartBlanks, ChartKind,
@@ -121,9 +122,18 @@ pub fn parse_xlsx_from_zip(
         });
     }
 
+    // What cells lose by their format or their shared string.
+    let mut lost_content = CellContent::default();
+
     // 3. Styles (`xl/styles.xml`).
     if let Some(styles_xml) = zip.read_utf8("xl/styles.xml")? {
-        parse_styles(&styles_xml, &mut wb, &mut total_bytes, limits)?;
+        parse_styles(
+            &styles_xml,
+            &mut wb,
+            &mut lost_content,
+            &mut total_bytes,
+            limits,
+        )?;
     }
 
     // 4. Shared strings (`xl/sharedStrings.xml`).
@@ -132,6 +142,7 @@ pub fn parse_xlsx_from_zip(
             &ss_xml,
             &wb.theme_colors,
             &wb.indexed_colors,
+            &mut lost_content,
             &mut total_bytes,
             limits,
         )?
@@ -144,6 +155,7 @@ pub fn parse_xlsx_from_zip(
         .read_utf8("xl/workbook.xml")?
         .ok_or_else(|| JadawelError::MalformedArchive("missing xl/workbook.xml".into()))?;
     let wb_doc = parse_xml_safe("xl/workbook.xml", &wb_xml, limits)?;
+    wb.unkept.workbook(wb_doc.root_element());
 
     let mut sheet_entries = Vec::new();
     let mut local_names = HashMap::<usize, std::collections::BTreeMap<String, String>>::new();
@@ -238,6 +250,7 @@ pub fn parse_xlsx_from_zip(
     let theme_colors = wb.theme_colors.clone();
     let indexed_colors = wb.indexed_colors.clone();
     let mut preserved = PreservedParts::default();
+    let mut read_sheets = HashSet::new();
 
     for (sheet_name, sheet_path, index, visibility) in sheet_entries {
         let names = local_names.remove(&index).unwrap_or_default();
@@ -250,6 +263,7 @@ pub fn parse_xlsx_from_zip(
             continue;
         };
 
+        read_sheets.insert(sheet_path.to_ascii_lowercase());
         let sheet_rels = load_part_rels(zip, &sheet_path, limits)?;
         let mut sheet = parse_worksheet(
             zip,
@@ -264,6 +278,7 @@ pub fn parse_xlsx_from_zip(
             &mut total_cells,
             &mut link_visits,
             &mut total_bytes,
+            &lost_content,
             &mut preserved,
             limits,
         )?;
@@ -290,6 +305,7 @@ pub fn parse_xlsx_from_zip(
     }
 
     normalize_parsed_tables(&mut wb);
+    note_unkept_parts(zip, &mut wb, read_sheets, &preserved);
 
     for index in 0..wb.sheets.len() {
         for ordinal in 0..wb.sheets[index].charts.len() {
@@ -320,6 +336,46 @@ pub fn parse_xlsx_from_zip(
 
 /// Hidden runs that are kept of a sheet whose missing rows are hidden.
 const MAX_HIDDEN_RUNS: usize = 1_000;
+
+/// Note the parts that nothing in the workbook holds.
+fn note_unkept_parts(
+    zip: &SafeZip,
+    wb: &mut Workbook,
+    mut held: HashSet<String>,
+    preserved: &PreservedParts,
+) {
+    let own = [
+        "xl/workbook.xml",
+        "xl/styles.xml",
+        "xl/sharedstrings.xml",
+        "docprops/core.xml",
+        "docprops/app.xml",
+        "docprops/custom.xml",
+    ];
+    held.extend(own.map(str::to_owned));
+    let mut hold = |path: &str| {
+        held.insert(path.trim_start_matches('/').to_ascii_lowercase());
+    };
+    preserved.drawings.keys().for_each(|path| hold(path));
+    for sheet in &wb.sheets {
+        sheet.chart_paths.iter().for_each(|path| hold(path));
+        let drawing = sheet.drawing_parts.iter();
+        drawing
+            .flat_map(|d| d.files.keys())
+            .for_each(|path| hold(path));
+        let raw = sheet.tables.iter().filter_map(|t| t.raw_part.as_ref());
+        let tables = raw.map(|t| (&t.part_path, &t.related_parts));
+        let opaque = sheet.opaque_tables.iter();
+        for (path, related) in tables.chain(opaque.map(|t| (&t.part_path, &t.related_parts))) {
+            path.iter().for_each(|path| hold(path));
+            related.iter().for_each(|(path, _)| hold(path));
+        }
+    }
+    let mut names = zip.entry_names();
+    names.extend(zip.ignored_active_parts.iter().cloned());
+    names.retain(|name| !held.contains(&name.to_ascii_lowercase()));
+    crate::losses::parts(wb, names.iter().map(String::as_str));
+}
 
 /// Repairs duplicate/zero table IDs or duplicate/empty table names across sheets
 /// in damaged workbooks while leaving valid tables untouched.
@@ -484,10 +540,12 @@ fn parse_shared_strings(
     xml: &str,
     theme_colors: &[Color],
     indexed_colors: &[Color],
+    lost_content: &mut CellContent,
     total_bytes: &mut usize,
     limits: &SecurityLimits,
 ) -> Result<Vec<CellValue>> {
     let doc = parse_xml_safe("xl/sharedStrings.xml", xml, limits)?;
+    lost_content.strings(doc.root_element());
     let mut list = Vec::new();
     for node in doc.root_element().children() {
         if node.tag_name().name() != "si" {
@@ -571,11 +629,13 @@ fn parse_si_or_is(
 fn parse_styles(
     xml: &str,
     wb: &mut Workbook,
+    lost_content: &mut CellContent,
     total_bytes: &mut usize,
     limits: &SecurityLimits,
 ) -> Result<()> {
     let doc = parse_xml_safe("xl/styles.xml", xml, limits)?;
     let root = doc.root_element();
+    wb.unkept.styles(root, lost_content);
 
     // Parse optional custom workbook indexed color palette first so fonts/fills/borders can resolve it.
     if let Some(colors_node) = root
@@ -1215,12 +1275,15 @@ fn parse_worksheet(
     total_cells: &mut usize,
     link_visits: &mut usize,
     total_bytes: &mut usize,
+    lost_content: &CellContent,
     preserved: &mut PreservedParts,
     limits: &SecurityLimits,
 ) -> Result<Sheet> {
     let doc = parse_xml_safe(part_path, xml, limits)?;
     let root = doc.root_element();
     let mut sheet = Sheet::new(name);
+    let links = rels.values().map(|r| r.rel_type.as_str());
+    sheet.unkept.sheet(root, links, lost_content);
     sheet.has_comments = rels
         .values()
         .any(|r| r.rel_type.to_ascii_lowercase().contains("comments"));
@@ -1464,7 +1527,7 @@ fn parse_worksheet(
                 account_bytes(total_bytes, section.range().len(), limits)?;
                 sheet.filter_parts.capture(section);
             }
-            "extLst" if sheet.auto_filter.is_some() => {
+            "extLst" if sheet.auto_filter.is_some() && Unkept::can_copy_extensions(section) => {
                 account_bytes(total_bytes, section.range().len(), limits)?;
                 sheet.filter_parts.capture(section);
             }

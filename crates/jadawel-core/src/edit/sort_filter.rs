@@ -201,6 +201,8 @@ impl EditSession {
         }
         self.change_rows(index, first, destinations, |sheet| {
             sheet.filter_parts.sort = None;
+            // Small charts and rules in them belong to rows that move now.
+            sheet.filter_parts.extensions = None;
             sheet.filter_parts.remove_nested_sort();
         })
     }
@@ -423,6 +425,8 @@ pub(super) fn shift_filter(sheet: &mut Sheet, at: u32, count: u32, rows: bool, d
     let axis = if rows { ShiftAxis::Row } else { ShiftAxis::Col };
     let delta = i64::from(count) * if delete { -1 } else { 1 };
     let parts = &mut sheet.filter_parts;
+    // The cells they name have moved. Without them, saving says what is missing.
+    parts.extensions = None;
     if parts.filter.is_none() && parts.sort.is_none() {
         return;
     }
