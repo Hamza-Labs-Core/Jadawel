@@ -2520,7 +2520,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jadawel"
-version = "0.1.24"
+version = "0.1.25"
 dependencies = [
  "i-slint-backend-testing",
  "jadawel-core",
@@ -2535,7 +2535,7 @@ dependencies = [
 
 [[package]]
 name = "jadawel-core"
-version = "0.1.24"
+version = "0.1.25"
 dependencies = [
  "chardetng",
  "chrono",
@@ -2552,7 +2552,7 @@ dependencies = [
 
 [[package]]
 name = "jadawel-render"
-version = "0.1.24"
+version = "0.1.25"
 dependencies = [
  "jadawel-core",
  "nosos-text",
@@ -2563,7 +2563,7 @@ dependencies = [
 
 [[package]]
 name = "jadawel-slint"
-version = "0.1.24"
+version = "0.1.25"
 dependencies = [
  "arboard",
  "clipboard-win",
@@ -2851,13 +2851,12 @@ dependencies = [
 [[package]]
 name = "maktab-kit"
 version = "0.9.14"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?rev=de57d3866fff4f04ffcf8629fa368f36ee70411b#de57d3866fff4f04ffcf8629fa368f36ee70411b"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?rev=ae55df6b06d02e13b3f3b5a4a618bc2a99cae0ce#ae55df6b06d02e13b3f3b5a4a618bc2a99cae0ce"
 dependencies = [
  "ed25519-dalek",
  "flate2",
  "getrandom 0.3.4",
  "libc",
- "roxmltree",
  "semver",
  "serde",
  "serde_json",
@@ -2869,7 +2868,6 @@ dependencies = [
  "ureq",
  "url",
  "windows-sys 0.61.2",
- "zip",
 ]
 
 [[package]]
