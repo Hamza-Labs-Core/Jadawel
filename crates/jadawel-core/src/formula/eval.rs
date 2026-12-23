@@ -6,6 +6,7 @@ use chrono::{NaiveDate, NaiveDateTime, Timelike};
 use tracing::{debug, warn};
 
 use crate::clock::{CalcClock, CivilDate, ClockError, MonotonicDeadline, SystemClock};
+use crate::decimal::{self, Rounding};
 use crate::error::Result;
 use crate::formula::ast::{BinaryOp, CellCoord, DependencyGraph, Expr, UnaryOp};
 use crate::formula::cells::RangeKey;
@@ -2100,22 +2101,15 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 } else {
                     0
                 };
-                let factor = 10f64.powi(digits.clamp(-15, 15));
-                // Excel rounds the decimal value it displays (15 significant digits), not
-                // the binary one: 1.005 * 100 is 100.49999999999999 in binary and must
-                // still round up to 101.
-                let scaled = snap_to_15_significant_digits(n * factor);
-                let res = match name {
-                    "ROUND" => scaled.round() / factor,
-                    "ROUNDUP" => {
-                        if scaled >= 0.0 {
-                            scaled.ceil() / factor
-                        } else {
-                            scaled.floor() / factor
-                        }
-                    }
-                    _ => scaled.trunc() / factor,
+                let rounding = match name {
+                    "ROUND" => Rounding::Nearest,
+                    "ROUNDUP" => Rounding::AwayFromZero,
+                    _ => Rounding::TowardsZero,
                 };
+                let res = decimal::round(n, digits, rounding);
+                if !res.is_finite() {
+                    return CellValue::Error(CellError::Num);
+                }
                 CellValue::Number(res)
             }
             "MOD" => {
@@ -2155,12 +2149,15 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 if sig == 0.0 {
                     return CellValue::Number(0.0);
                 }
-                let res = if name == "CEILING" {
-                    (n / sig).ceil() * sig
+                // 0.3 / 0.1 is a little less than 3 in binary.
+                let steps = decimal::to_15_digits(n / sig);
+                let steps = if name == "CEILING" {
+                    steps.ceil()
                 } else {
-                    (n / sig).floor() * sig
+                    steps.floor()
                 };
-                CellValue::Number(res)
+                // Without the sign of a zero.
+                CellValue::Number(decimal::to_15_digits(steps * sig) + 0.0)
             }
 
             // === Logical ===
@@ -2917,14 +2914,6 @@ fn eval_binary(op: BinaryOp, lv: CellValue, rv: CellValue) -> CellValue {
             }
         }
     }
-}
-
-/// Rounds `x` to 15 significant decimal digits, the precision Excel calculates with.
-fn snap_to_15_significant_digits(x: f64) -> f64 {
-    if x == 0.0 || !x.is_finite() {
-        return x;
-    }
-    format!("{x:.14e}").parse::<f64>().unwrap_or(x)
 }
 
 /// Number equality with a relative tolerance, so `0.1+0.2=0.3` holds while two different
