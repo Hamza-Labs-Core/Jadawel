@@ -330,6 +330,35 @@ pub(super) fn reachable(archive: &mut Archive<'_>, start: Vec<String>) -> HashSe
     found
 }
 
+/// Whether a drawing and all that it needs is there and can be read.
+pub(super) fn is_whole(archive: &mut Archive<'_>, drawing: &str) -> bool {
+    let parts = reachable(archive, vec![drawing.to_owned()]);
+    !parts.is_empty()
+        && parts.iter().all(|path| {
+            let foreign = path == BOOK || path == "[content_types].xml";
+            if foreign || path.starts_with("xl/worksheets/") || path.ends_with(".rels") {
+                return false;
+            }
+            let is_xml = |xml: Option<String>| xml.is_some_and(|x| Document::parse(&x).is_ok());
+            let list = links_path(path);
+            if archive.has(&list) && !is_xml(archive.text(&list)) {
+                return false;
+            }
+            let readable = match path.ends_with(".xml") {
+                true => is_xml(archive.text(path)),
+                false => archive.bytes(path).is_some(),
+            };
+            let links = archive.links(path);
+            let there = |link: Link| {
+                let part = link.part.as_ref();
+                link.external
+                    || link.target.starts_with('#')
+                    || part.is_some_and(|part| archive.has(part))
+            };
+            readable && links.into_iter().all(there)
+        })
+}
+
 /// Types of content by the names of parts and by extensions.
 fn read_types(xml: &str) -> (HashMap<String, String>, HashMap<String, String>) {
     let mut parts = HashMap::new();
@@ -592,13 +621,13 @@ pub(super) fn write(mut plan: Plan<'_>, rebuilt: &[u8]) -> Option<Vec<u8>> {
         BOOK,
         book.map_or(Body::Source, |xml| Body::New(xml.into_bytes())),
     );
-    if let Some(xml) = styles {
-        package.add(STYLES, Body::New(xml.into_bytes()));
-        package.follow_known(STYLES);
-    }
-    if let Some(xml) = strings {
-        package.add(STRINGS, Body::New(xml.into_bytes()));
-        package.follow_known(STRINGS);
+    for (path, xml) in [(STYLES, styles), (STRINGS, strings)] {
+        if let Some(xml) = xml {
+            package.add(path, Body::New(xml.into_bytes()));
+            package.follow_known(path);
+        } else if package.plan.archive.has(path) {
+            package.copy(path);
+        }
     }
     for sheet in &mut sheets {
         let body = std::mem::replace(&mut sheet.body, Body::Source);
@@ -761,6 +790,13 @@ impl Package<'_, '_> {
     fn finish(mut self, order: &[String]) -> Option<Vec<u8>> {
         let types = self.write_types()?;
         self.add(TYPES, types);
+        // Nothing changed at all.
+        let mut bodies = self.parts.values().map(|(_, body)| body);
+        if self.parts.len() == self.plan.archive.zip.len()
+            && bodies.all(|body| matches!(body, Body::Source))
+        {
+            return Some(self.plan.source.bytes.to_vec());
+        }
         let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
         // In the order of the file. What is new comes last.
         let first = [TYPES.to_ascii_lowercase()].into_iter();

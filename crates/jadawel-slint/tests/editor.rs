@@ -627,8 +627,8 @@ fn save_does_not_warn_about_pictures_that_are_kept() {
     let w = editor(session);
     w.set_ui_rtl(false);
     ctrl(&w, "s");
-    // The file has a theme and margins, which are not written yet.
-    assert!(!w.get_omissions().is_empty() && !w.get_omissions().contains("Pictures"));
+    // The theme and margins stay too, although the model does not have them.
+    assert_eq!(w.get_omissions(), "");
 }
 
 #[test]

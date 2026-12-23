@@ -546,6 +546,11 @@ impl<'a> Plan<'a> {
         let drawings = links.iter().filter(|link| link.is("drawing"));
         let drawings: Vec<&Link> = drawings.collect();
         own.same_drawing &= !drawings.iter().any(|link| self.is_dropped(link));
+        if sheet.lost_drawings && own.same_drawing {
+            // What the reader does not know stays. What is damaged does not.
+            let mut parts = drawings.iter().filter_map(|link| link.part.as_ref());
+            own.same_drawing = parts.all(|part| super::package::is_whole(&mut self.archive, part));
+        }
         if !own.same_drawing {
             if sheet.lost_drawings {
                 own.lost.insert(K::Drawings);
