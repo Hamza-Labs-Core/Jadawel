@@ -87,8 +87,10 @@ fn typing_formula_navigation_recalc_cancel_and_history() {
 fn ranges_styles_and_structure() {
     let w = editor(EditSession::new_blank(false));
     input(&w, "0.5");
+    assert_eq!(w.get_count(), "");
     assert!(w.invoke_navigate(0, 1, true));
-    assert_eq!(w.get_count(), "2");
+    // The empty cell is not counted.
+    assert_eq!(w.get_count(), "1");
     ctrl(&w, "b");
     ctrl(&w, "i");
     act(&w, A::Fill, 2);
