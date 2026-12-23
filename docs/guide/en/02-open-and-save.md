@@ -38,13 +38,13 @@ Jadawel refuses to save in its own program folder. Choose a folder such as Docum
 
 ### What the saved copy leaves out
 
-Jadawel starts from the file you opened and changes only what you changed. What it cannot show, such as conditional formatting, comments, data validation, pivot tables, sparklines and page setup, stays in the copy.
+Jadawel starts from the file you opened and changes only what you changed. What it cannot show, such as conditional formatting, comments, data validation, pivot tables, sparklines and page setup, stays in the copy. When you insert, delete, sort or move cells, or rename a sheet, these follow their cells.
 
 Some things cannot stay. The save dialog names them, with their sheets:
 
 - **Macros and digital signatures.** An `.xlsx` file cannot have macros, and a signature is only valid for the original file.
-- **What points to cells that moved.** You inserted or deleted rows or columns, sorted, or cut cells and pasted them somewhere else. The copy then leaves out what Jadawel cannot adjust on that sheet: conditional formatting, data validation, comments, sparklines, page breaks, pivot tables, slicers, protected ranges, form controls and embedded objects. Undo the change and they are kept.
-- **What names a sheet that you renamed or deleted,** for example a rule or a pivot table that uses its cells.
+- **What has no right place any more.** You inserted a row in the middle of a pivot table, sorted some of the rows that a rule is for, or deleted cells that a rule uses. If you move cells at all, the copy also leaves out saved views, form controls and embedded objects on that sheet. Undo the change and they are kept.
+- **What uses a sheet that you deleted,** for example a rule or a pivot table that uses its cells.
 - **What Jadawel cannot read in an `.ods` file or a Strict Open XML workbook.** It builds a new workbook from these files.
 
 **Keep the original file** if the dialog names something you need.

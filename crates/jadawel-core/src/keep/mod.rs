@@ -7,9 +7,9 @@
 //! in their places. New formats and strings are added after the ones that were there, so
 //! that every index in the file still means the same.
 //!
-//! What is kept may point to cells. Once cells of a sheet have moved, or the sheet has
-//! another name or is gone, whatever points there would be wrong. It is left out, and
-//! [`losses`] names it.
+//! What is kept may point to cells. Edits record where cells and sheets went, and
+//! [`adjust`] follows them. What has no right place any more is left out, and [`losses`]
+//! names it.
 mod adjust;
 mod package;
 mod plan;
