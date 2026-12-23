@@ -23,7 +23,6 @@ fn book() -> Vec<u8> {
 }
 
 fn open(dir: &Path, name: &str, bytes: &[u8]) -> (JadawelEditor, PathBuf) {
-    i_slint_backend_testing::init_no_event_loop();
     let path = dir.join(name);
     std::fs::write(&path, bytes).unwrap();
     let ui = JadawelEditor::new().unwrap();
@@ -77,6 +76,7 @@ fn insert_row(ui: &JadawelEditor) {
 
 #[test]
 fn the_save_starts_from_the_opened_file() {
+    i_slint_backend_testing::init_no_event_loop();
     let dir = tempfile::tempdir().unwrap();
     let (ui, path) = open(dir.path(), "book.xlsx", &book());
     act(&ui, A::Bold, 0);
@@ -91,6 +91,7 @@ fn the_save_starts_from_the_opened_file() {
 
 #[test]
 fn a_loss_is_named_with_its_sheet_before_it_happens() {
+    i_slint_backend_testing::init_no_event_loop();
     let dir = tempfile::tempdir().unwrap();
     let before = book();
     for (rtl, name) in [(false, "conditional formatting"), (true, "التنسيق الشرطي")] {
@@ -114,6 +115,7 @@ fn a_loss_is_named_with_its_sheet_before_it_happens() {
 
 #[test]
 fn only_a_new_loss_is_asked_about_again() {
+    i_slint_backend_testing::init_no_event_loop();
     let dir = tempfile::tempdir().unwrap();
     let (ui, path) = open(dir.path(), "book.xlsx", &book());
     insert_row(&ui);
@@ -154,6 +156,7 @@ fn only_a_new_loss_is_asked_about_again() {
 
 #[test]
 fn a_file_with_macros_a_template_or_an_ods_file_is_never_written_over() {
+    i_slint_backend_testing::init_no_event_loop();
     let dir = tempfile::tempdir().unwrap();
     for (extension, rtl) in [
         ("xlsm", false),
