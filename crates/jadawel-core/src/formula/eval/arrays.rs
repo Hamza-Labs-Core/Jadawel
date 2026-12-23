@@ -627,7 +627,7 @@ impl EvalCtx<'_, '_> {
         if by_col {
             from = from.transposed();
         }
-        let mut list = |ctx: &mut Self, i: usize| match args.get(i) {
+        let list = |ctx: &mut Self, i: usize| match args.get(i) {
             None | Some(Expr::Missing) => Ok(vec![1.]),
             Some(arg) => {
                 let grid = ctx.grid(wb, at, arg);
@@ -795,7 +795,12 @@ impl EvalCtx<'_, '_> {
 
     /// `LET(x,1,y,x+1,x*y)` with the values in the place of the names. A reference stays
     /// one, so `LET(sales,B2:B9,SUM(sales))` reads the cells as `SUM` always does.
-    fn without_names(&mut self, wb: &Workbook, at: CellCoord, args: &[Expr]) -> Attempt<Expr> {
+    pub(super) fn without_names(
+        &mut self,
+        wb: &Workbook,
+        at: CellCoord,
+        args: &[Expr],
+    ) -> Attempt<Expr> {
         if args.len() < 3 || args.len().is_multiple_of(2) {
             return Err(CellError::Value);
         }

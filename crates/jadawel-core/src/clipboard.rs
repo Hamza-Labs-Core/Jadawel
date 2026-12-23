@@ -258,7 +258,7 @@ impl Clip {
             }
         }
         let arrays = sheet.cells.values().filter(|cell| cell.formula.is_some());
-        for array in arrays.filter_map(Cell::fixed_array) {
+        for array in arrays.filter_map(crate::model::Cell::fixed_array) {
             let first = (
                 array.start_row.max(range.start_row),
                 array.start_col.max(range.start_col),
@@ -997,6 +997,7 @@ fn read_xml_spreadsheet(xml: &str, text: Option<&str>) -> Option<Clip> {
                     style,
                     hyperlink: link.and_then(|target| external_link(&target)),
                     lost,
+                    spilled: false,
                 },
             );
             if !room {

@@ -377,7 +377,7 @@ fn recalculate_once(
     let mut ctx = EvalCtx {
         limits,
         now,
-        deadline: deadline,
+        deadline,
         steps: preflight_steps.saturating_add(graph_steps),
         skips: 0,
         work_carry: 0,
