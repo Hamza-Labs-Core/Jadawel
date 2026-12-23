@@ -1537,7 +1537,7 @@ fn parse_worksheet(
                                 cell.spill = Some(Arc::default());
                                 // In a damaged file, other cells keep what they have.
                                 let starts = (range.start_row, range.start_col) == (r_idx, c_idx);
-                                cell.array_range = Some(range).filter(|_| starts);
+                                cell.array_range = starts.then_some(range);
                             }
                         }
                         if let Some(extra) = crate::keep::SpecialCell::read(c_node, &cell) {
