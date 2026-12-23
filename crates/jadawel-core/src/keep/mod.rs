@@ -11,6 +11,7 @@
 //! [`adjust`] follows them. What has no right place any more is left out, and [`losses`]
 //! names it.
 mod adjust;
+mod carry;
 mod package;
 mod plan;
 mod sheet;
