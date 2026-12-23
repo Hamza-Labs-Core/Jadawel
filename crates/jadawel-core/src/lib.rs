@@ -11,6 +11,7 @@
 pub mod clock;
 pub mod edit;
 pub mod error;
+pub mod filter;
 pub mod formula;
 pub mod hijri;
 pub mod layout;

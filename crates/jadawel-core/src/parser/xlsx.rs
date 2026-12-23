@@ -261,6 +261,7 @@ pub fn parse_xlsx_from_zip(
             &mut total_bytes,
             limits,
         )?;
+        crate::filter::visibility(&wb, &sheet, crate::filter::Visibility::Open).apply(&mut sheet);
         sheet.visibility = visibility;
         sheet.local_names = names;
         if sheet.truncated {
@@ -1169,6 +1170,12 @@ fn parse_worksheet(
     let doc = parse_xml_safe(part_path, xml, limits)?;
     let root = doc.root_element();
     let mut sheet = Sheet::new(name);
+    sheet.has_comments = rels
+        .values()
+        .any(|r| r.rel_type.to_ascii_lowercase().contains("comments"));
+    sheet.has_conditional_formats = root
+        .descendants()
+        .any(|n| n.has_tag_name("conditionalFormatting"));
     let mut shared_formulas: HashMap<u32, SharedFormulaDef> = HashMap::new();
     // Shared-formula followers that appeared before their anchor `<f t="shared" si="..."/>`.
     let mut pending_followers: Vec<(u32, u32, u32)> = Vec::new();
@@ -1383,6 +1390,19 @@ fn parse_worksheet(
                         }
                     }
                 }
+            }
+            "autoFilter" => {
+                account_bytes(total_bytes, section.range().len(), limits)?;
+                sheet.auto_filter = crate::filter::AutoFilter::read(section);
+                sheet.filter_parts.capture(section);
+            }
+            "sortState" => {
+                account_bytes(total_bytes, section.range().len(), limits)?;
+                sheet.filter_parts.capture(section);
+            }
+            "extLst" if sheet.auto_filter.is_some() => {
+                account_bytes(total_bytes, section.range().len(), limits)?;
+                sheet.filter_parts.capture(section);
             }
             "mergeCells" => {
                 let mut seen: HashSet<MergedRange> = HashSet::new();

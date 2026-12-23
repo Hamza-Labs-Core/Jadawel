@@ -260,6 +260,20 @@ fn bind_editor_inner(
     });
 
     let weak = win.as_weak();
+    win.on_toggle_filter_value(move |index| {
+        let Some(w) = weak.upgrade() else { return };
+        let checked = w.get_filter_checked();
+        if index < 0 {
+            w.set_filter_checked(ModelRc::from(Rc::new(VecModel::from(vec![
+                index == -1;
+                checked
+                    .row_count()
+            ]))));
+        } else if let Some(value) = checked.row_data(index as usize) {
+            checked.set_row_data(index as usize, !value);
+        }
+    });
+    let weak = win.as_weak();
     let model = editor.clone();
     win.on_action(move |action, arg| {
         let Some(w) = weak.upgrade() else {
@@ -425,8 +439,8 @@ fn statistics(
     }
     let mut count = 0_u32;
     let mut sum = 0.;
-    for (&(_, column), cell) in sheet.cells.range((top, left)..=(bottom, right)) {
-        if !(left..=right).contains(&column) {
+    for (&(row, column), cell) in sheet.cells.range((top, left)..=(bottom, right)) {
+        if sheet.filtered_out(row) || !(left..=right).contains(&column) {
             continue;
         }
         if let CellValue::Number(value) = cell.value {
@@ -462,6 +476,20 @@ fn invalid(message: &str) -> JadawelError {
 
 fn xlsx_omissions(sheets: &[Sheet], arabic: bool) -> String {
     let mut features = Vec::new();
+    if sheets.iter().any(|s| s.has_comments) {
+        features.push(if arabic {
+            "التعليقات"
+        } else {
+            "comments"
+        });
+    }
+    if sheets.iter().any(|s| s.has_conditional_formats) {
+        features.push(if arabic {
+            "التنسيق الشرطي"
+        } else {
+            "conditional formatting"
+        });
+    }
     if sheets
         .iter()
         .any(|s| s.cells.values().any(|c| c.hyperlink.is_some()))
@@ -559,6 +587,26 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             "Invalid sheet" | "sheet index out of bounds" => "الورقة المحددة غير موجودة.",
             "No visible cells" => "لا توجد خلايا ظاهرة في هذه الورقة.",
             "cell coordinates exceed Excel grid bounds" => "تتجاوز الخلية حدود الورقة.",
+            "Use the table filter for this range." => "استخدم تصفية الجدول لهذا النطاق.",
+            "Sorting would move a table header, total or filtered row." => {
+                "سيؤدي الفرز إلى نقل عنوان جدول أو صف إجمالي أو صف خاضع للتصفية."
+            }
+            "Select a header and data rows." => "حدّد صف العناوين وصفوف البيانات.",
+            "Select a header, at least one data row and a filter value." => {
+                "اختر قيمة واحدة على الأقل للتصفية."
+            }
+            "Sorting cannot preserve comments, hyperlinks or conditional formatting." => "يتعذر الحفاظ على التعليقات والارتباطات التشعبية والتنسيق الشرطي عند الفرز.",
+            "Cannot sort because a formula result is unavailable." => "تعذّر الفرز لأن نتيجة إحدى الصيغ غير متاحة.",
+            "Select a visible row." => "حدّد صفًا ظاهرًا.",
+            "Clear the filter before shifting its rows."
+            | "Clear the filter before shifting its columns."
+            | "Clear the current filter first." => "امسح عامل التصفية الحالي أولًا.",
+            "Select at least two data rows within the range limit." => {
+                "حدّد صفّين من البيانات على الأقل ضمن حدود النطاق."
+            }
+            "Cannot sort merged cells, array formulas or hidden row runs." => {
+                "لا يمكن فرز خلايا مدمجة أو صيغ صفيف أو نطاق صفوف مخفية."
+            }
             "Invalid alignment" => "المحاذاة المحددة غير صالحة.",
             "Invalid number format" => "تنسيق الأرقام غير صالح.",
             "Invalid swatch" => "اللون المحدد غير صالح.",
@@ -780,6 +828,94 @@ impl Editor {
         true
     }
 
+    fn filter_range(&self) -> Result<jadawel_core::model::MergedRange> {
+        let sheet = self.current();
+        if let Some(filter) = &sheet.auto_filter {
+            if (filter.range.end_row - filter.range.start_row) as usize
+                > jadawel_core::edit::MAX_RANGE_EDIT_CELLS
+            {
+                return Err(invalid("Clear the current filter first."));
+            }
+            return Ok(filter.range);
+        }
+        let (mut top, mut left, mut bottom, mut right) = self.selection().normalized();
+        if top == bottom {
+            // A single cell uses the contiguous block in the active column.
+            let key = self.selection().focus_col;
+            let populated = |r, c| sheet.get_cell(r, c).is_some_and(|v| !v.value.is_empty());
+            while top > 0 && populated(top - 1, key) {
+                top -= 1;
+            }
+            while bottom + 1 < MAX_EXCEL_ROWS && populated(bottom + 1, key) {
+                bottom += 1;
+            }
+            while left > 0 && populated(top, left - 1) {
+                left -= 1;
+            }
+            while right + 1 < MAX_EXCEL_COLS && populated(top, right + 1) {
+                right += 1;
+            }
+        }
+        if bottom <= top || (bottom - top) as usize > jadawel_core::edit::MAX_RANGE_EDIT_CELLS {
+            return Err(invalid("Select a header and data rows."));
+        }
+        Ok(jadawel_core::model::MergedRange::clamped(
+            top, left, bottom, right,
+        ))
+    }
+
+    fn prepare_filter(&self, w: &Window, offset: i32) -> Result<()> {
+        let sheet = self.current();
+        if w.get_filter_preserved() {
+            return Ok(());
+        }
+        let range = self.filter_range()?;
+        let col = if offset == 0 {
+            self.selection().focus_col
+        } else {
+            (w.get_filter_column() as u32).saturating_add_signed(offset)
+        }
+        .clamp(range.start_col, range.end_col);
+        let book = self.session.workbook();
+        let text = |row| sheet.formatted_cell_text(row, col, book);
+        let mut values = (range.start_row + 1..=range.end_row)
+            .map(text)
+            .collect::<std::collections::BTreeSet<_>>();
+        let existing = sheet
+            .auto_filter
+            .as_ref()
+            .and_then(|f| f.columns.get(&(col - range.start_col)));
+        let checked = if let Some(jadawel_core::filter::FilterRule::Values(selected)) = existing {
+            values.extend(selected.iter().cloned());
+            values
+                .iter()
+                .map(|v| selected.contains(v))
+                .collect::<Vec<_>>()
+        } else {
+            vec![true; values.len()]
+        };
+        w.set_filter_column(col as i32);
+        w.set_previous_column(col > range.start_col);
+        w.set_next_column(col < range.end_col);
+        w.set_filter_heading(
+            format!(
+                "{} · {}–{}",
+                text(range.start_row),
+                format_cell_ref(range.start_row, col),
+                format_cell_ref(range.end_row, col)
+            )
+            .into(),
+        );
+        w.set_filter_checked(ModelRc::from(Rc::new(VecModel::from(checked))));
+        w.set_filter_values(ModelRc::from(Rc::new(VecModel::from(
+            values
+                .into_iter()
+                .map(SharedString::from)
+                .collect::<Vec<_>>(),
+        ))));
+        Ok(())
+    }
+
     fn execute(&mut self, w: &Window, action: Action, arg: i32) -> Result<()> {
         use Action::*;
         if w.get_update_installing() {
@@ -815,6 +951,35 @@ impl Editor {
         let rtl = self.current().right_to_left;
         match action {
             Commit | Cancel => return Ok(()),
+            PrepareFilter => return self.prepare_filter(w, arg),
+            ClearFilter => self.session.clear_filter(sheet)?,
+            ApplyFilter | SortRows => {
+                let range = self.filter_range()?;
+                let col = w.get_filter_column() as u32;
+                if !(range.start_col..=range.end_col).contains(&col) {
+                    return Err(invalid("Select a header and data rows."));
+                }
+                if action == SortRows {
+                    self.session.sort_rows(
+                        sheet,
+                        range.start_row + 1,
+                        range.end_row,
+                        col,
+                        arg < 0,
+                    )?;
+                } else {
+                    let checked = w.get_filter_checked();
+                    let selected = w
+                        .get_filter_values()
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| checked.row_data(*i) == Some(true))
+                        .map(|(_, v)| v.to_string())
+                        .collect();
+                    self.session.filter_values(sheet, range, col, selected)?;
+                }
+                self.viewport.selection = Some(SelectionRange::single(range.start_row, col));
+            }
             Save | Export => return self.save(w, action == Export),
             Zoom => self.viewport.zoom = (arg as f32 / 100.).clamp(0.5, 2.),
             Undo => {
@@ -966,6 +1131,9 @@ impl Editor {
         if matches!(
             action,
             Undo | Redo
+                | ApplyFilter
+                | ClearFilter
+                | SortRows
                 | InsertRow
                 | DeleteRow
                 | InsertCol
@@ -1527,6 +1695,12 @@ impl Editor {
         w.set_read_only(
             self.viewport.selection.is_none() || self.session.ensure_editable().is_err(),
         );
+        w.set_filter_active(sheet.auto_filter.is_some());
+        w.set_filter_preserved(sheet.auto_filter.as_ref().is_some_and(|f| {
+            f.is_preserved()
+                || (f.range.end_row - f.range.start_row) as usize
+                    > jadawel_core::edit::MAX_RANGE_EDIT_CELLS
+        }));
         w.set_sheet_rtl(sheet.right_to_left);
         w.set_frozen(self.frozen());
         w.set_active_sheet(

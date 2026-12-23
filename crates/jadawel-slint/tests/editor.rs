@@ -1806,6 +1806,7 @@ fn toolbar_preserves_quick_commands() {
         (31, "Switch to Arabic · العربية"),
         (32, "Move to the title bar"),
         (33, "Check for updates"),
+        (34, "Sort and filter"),
         (40, "Find in sheet"),
         (41, "Copy selected cells"),
         (42, "About Jadawel"),
@@ -1894,4 +1895,86 @@ fn alexandria_selection_survives_export_and_undo() {
     assert_eq!(book.style(cell.style_id).font.family.as_ref(), "Alexandria");
     act(&w, A::Undo, 0);
     assert_eq!(w.get_font_name(), previous);
+}
+
+#[test]
+fn filter_keyboard_and_sort_actions_keep_full_rows_in_both_directions() {
+    let mut session = EditSession::new_blank(true);
+    for (r, value) in ["Region", "West", "East", "West"].iter().enumerate() {
+        session.set_cell_input(0, r as u32, 0, value).unwrap();
+    }
+    let w = editor(session);
+    for rtl in [true, false] {
+        w.set_ui_rtl(rtl);
+        w.invoke_focus_grid();
+        filter_shortcut(&w);
+        assert_eq!(w.get_dialog(), "filter");
+        assert_eq!(w.get_filter_values().row_count(), 2);
+        press(&w, " ");
+        press(&w, Key::Return);
+        assert!(w.get_filter_active());
+        assert_eq!(w.get_dialog(), "");
+        act(&w, A::ClearFilter, 0);
+        assert!(!w.get_filter_active());
+        act(&w, A::PrepareFilter, 0);
+        act(&w, A::SortRows, 1);
+        assert!(w.invoke_navigate(1, 0, false));
+        assert_eq!(w.get_draft(), "East");
+        assert!(w.invoke_navigate(-1, 0, false));
+    }
+}
+
+fn filter_shortcut(w: &JadawelEditor) {
+    w.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Shift.into(),
+    });
+    ctrl(w, "l");
+    w.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Shift.into(),
+    });
+}
+
+#[test]
+fn preserved_filter_only_offers_clear_and_cancel() {
+    let data = include_bytes!("../../jadawel-core/tests/filters/top-ten.xlsx");
+    let w =
+        editor(EditSession::open(data, Some("top-ten.xlsx"), &SecurityLimits::default()).unwrap());
+    assert!(w.get_filter_active() && w.get_filter_preserved());
+    filter_shortcut(&w);
+    assert_eq!(w.get_dialog(), "filter");
+    assert_eq!(w.get_filter_values().row_count(), 0);
+    press(&w, Key::Escape);
+    assert!(w.get_filter_active());
+    filter_shortcut(&w);
+    press(&w, Key::Return);
+    assert_eq!(w.get_dialog(), "");
+    assert!(!w.get_filter_active());
+    act(&w, A::Undo, 0);
+    assert!(w.get_filter_preserved());
+}
+
+#[test]
+fn filtered_selection_totals_only_visible_rows() {
+    let mut s = EditSession::new_blank(false);
+    for (row, flag, number) in [
+        (0, "Flag", "Qty"),
+        (1, "keep", "10"),
+        (2, "drop", "200"),
+        (3, "keep", "30"),
+    ] {
+        s.set_cell_input(0, row, 0, flag).unwrap();
+        s.set_cell_input(0, row, 1, number).unwrap();
+    }
+    s.filter_values(
+        0,
+        jadawel_core::model::MergedRange::clamped(0, 0, 3, 1),
+        0,
+        ["keep".into()].into_iter().collect(),
+    )
+    .unwrap();
+    let w = editor(s);
+    assert!(w.invoke_navigate(1, 1, false));
+    assert!(w.invoke_navigate(2, 0, true));
+    assert_eq!(w.get_selection_sum(), "40");
+    assert_eq!(w.get_selection_average(), "20");
 }

@@ -154,6 +154,14 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             }
             Ok(())
         }
+        fn write_namespaces(&mut self, raw: &crate::filter::PreservedRule) -> Result<()> {
+            for (prefix, uri) in raw.namespaces.iter() {
+                self.push_str(&format!(" xmlns:{prefix}=\""))?;
+                self.write_escaped_attr(uri)?;
+                self.push_str("\"")?;
+            }
+            Ok(())
+        }
         fn write_escaped_attr(&mut self, text: &str) -> Result<()> {
             let mut buf = String::with_capacity(text.len().min(4096));
             for ch in text.chars() {
@@ -1279,17 +1287,21 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         zip.start_file(name, opts)
             .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
         let mut w = BudgetZipWriter::new(&mut zip, &mut total_uncompressed);
-        if total_sheet_table_parts == 0 {
-            w.push_str(&format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-                 <worksheet xmlns=\"{SS_NS}\">"
-            ))?;
-        } else {
-            w.push_str(&format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-                 <worksheet xmlns=\"{SS_NS}\" xmlns:r=\"{R_NS}\">"
-            ))?;
+        w.push_str(&format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="{SS_NS}""#
+        ))?;
+        if total_sheet_table_parts > 0 || sheet.filter_parts.headers.contains_key("xmlns:r") {
+            w.push_str(&format!(r#" xmlns:r="{R_NS}""#))?;
         }
+        for (name, value) in &sheet.filter_parts.headers {
+            if name == "xmlns:r" {
+                continue;
+            }
+            w.push_str(&format!(" {name}=\""))?;
+            w.write_escaped_attr(value)?;
+            w.push_str("\"")?;
+        }
+        w.push_str(">")?;
         w.push_str("<sheetViews><sheetView workbookViewId=\"0\"")?;
         if sheet.right_to_left {
             w.push_str(" rightToLeft=\"1\"")?;
@@ -1565,6 +1577,55 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             w.charge_nodes(1)?;
             w.push_str("<sheetProtection sheet=\"1\"/>")?;
         }
+        if let Some(raw) = &sheet.filter_parts.filter {
+            w.charge_nodes(raw.matches('<').count())?;
+            w.push_str(raw)?;
+        } else if let Some(filter) = &sheet.auto_filter {
+            use crate::filter::FilterRule;
+            let range = filter.range;
+            let a = cell_ref_a1(range.start_row, range.start_col);
+            let b = cell_ref_a1(range.end_row, range.end_col);
+            w.charge_nodes(1)?;
+            w.push_str(&format!("<autoFilter ref=\"{a}:{b}\""))?;
+            if let Some(raw) = filter.columns.values().find_map(|r| {
+                if let FilterRule::Preserved(raw) = r {
+                    Some(raw)
+                } else {
+                    None
+                }
+            }) {
+                w.write_namespaces(raw)?;
+            }
+            w.push_str(">")?;
+            for (id, rule) in &filter.columns {
+                match rule {
+                    FilterRule::Preserved(raw) => {
+                        w.charge_nodes(raw.nodes)?;
+                        w.push_str(raw.as_str())?;
+                    }
+                    FilterRule::Values(values) => {
+                        w.charge_nodes(2)?;
+                        w.push_str(&format!("<filterColumn colId=\"{id}\"><filters"))?;
+                        if values.contains("") {
+                            w.push_str(" blank=\"1\"")?;
+                        }
+                        w.push_str(">")?;
+                        for value in values.iter().filter(|v| !v.is_empty()) {
+                            w.charge_nodes(1)?;
+                            w.push_str("<filter val=\"")?;
+                            w.write_escaped_attr(value)?;
+                            w.push_str("\"/>")?;
+                        }
+                        w.push_str("</filters></filterColumn>")?;
+                    }
+                }
+            }
+            w.push_str("</autoFilter>")?;
+        }
+        if let Some(raw) = &sheet.filter_parts.sort {
+            w.charge_nodes(raw.matches('<').count())?;
+            w.push_str(raw)?;
+        }
         if !sheet.merged_cells.is_empty() {
             w.charge_nodes(1)?;
             w.push_str(&format!(
@@ -1595,6 +1656,10 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                 w.push_str("\"/>")?;
             }
             w.push_str("</tableParts>")?;
+        }
+        if let Some(raw) = &sheet.filter_parts.extensions {
+            w.charge_nodes(raw.matches('<').count())?;
+            w.push_str(raw)?;
         }
         w.push_str("</worksheet>")?;
 

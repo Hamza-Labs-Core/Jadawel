@@ -2,6 +2,8 @@
 //! Reversible spreadsheet editing session (`EditSession`), live formula recalculation,
 //! structural row/column shifting with A1 reference rewriting, and bounded undo/redo.
 
+mod sort_filter;
+
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -135,8 +137,14 @@ impl StylePatch {
 }
 
 #[derive(Debug, Clone)]
+enum UndoState {
+    Full(Box<Workbook>),
+    Rows(Box<sort_filter::RowChange>),
+}
+
+#[derive(Debug, Clone)]
 struct UndoEntry {
-    wb: Workbook,
+    state: UndoState,
     recalc: RecalcReport,
     revision: u64,
     approx_bytes: usize,
@@ -233,6 +241,38 @@ impl EditSession {
     }
 
     fn recalculate(&mut self) -> Result<RecalcReport> {
+        let report = self.calculate_values()?;
+        // Filter keys can depend on cells anywhere in the workbook. Check the
+        // evaluated results, then refresh visibility-dependent subtotals once.
+        let mut before = Vec::new();
+        for index in 0..self.wb.sheets.len() {
+            let sheet = &self.wb.sheets[index];
+            if sheet.filter_hidden_rows.is_empty() {
+                continue;
+            }
+            let next =
+                crate::filter::visibility(&self.wb, sheet, crate::filter::Visibility::Recalculated);
+            if next.changed(sheet) {
+                before.push((
+                    index,
+                    crate::filter::visibility(&self.wb, sheet, crate::filter::Visibility::Restore),
+                ));
+                next.apply(&mut self.wb.sheets[index]);
+            }
+        }
+        if before.is_empty() {
+            return Ok(report);
+        }
+        let result = self.calculate_values();
+        if result.is_err() {
+            for (index, visibility) in before {
+                visibility.apply(&mut self.wb.sheets[index]);
+            }
+        }
+        result
+    }
+
+    fn calculate_values(&mut self) -> Result<RecalcReport> {
         if let Some(date) = self.civil_date {
             recalculate_workbook_with_date_and_clock(
                 &mut self.wb,
@@ -371,54 +411,66 @@ impl EditSession {
 
     /// Undo the most recent editing mutation.
     pub fn undo(&mut self) -> bool {
-        let Some(prev) = self.undo_stack.pop_back() else {
-            return false;
-        };
-        self.history_bytes = self.history_bytes.saturating_sub(prev.approx_bytes);
-        let cur_bytes = approx_workbook_bytes(&self.wb);
-        if cur_bytes <= MAX_HISTORY_BYTES {
-            self.history_bytes = self.history_bytes.saturating_add(cur_bytes);
-            self.redo_stack.push_back(UndoEntry {
-                wb: self.wb.clone(),
-                recalc: self.recalc.clone(),
-                revision: self.revision,
-                approx_bytes: cur_bytes,
-            });
-        } else {
-            for ev in self.redo_stack.drain(..) {
-                self.history_bytes = self.history_bytes.saturating_sub(ev.approx_bytes);
-            }
-        }
-        self.wb = prev.wb;
-        self.recalc = prev.recalc;
-        self.revision = prev.revision;
-        self.trim_history();
-        true
+        self.step_history(false)
+    }
+    pub fn redo(&mut self) -> bool {
+        self.step_history(true)
     }
 
-    /// Redo the most recently undone editing mutation.
-    pub fn redo(&mut self) -> bool {
-        let Some(next) = self.redo_stack.pop_back() else {
+    fn step_history(&mut self, redo: bool) -> bool {
+        let Some(mut entry) = (if redo {
+            self.redo_stack.pop_back()
+        } else {
+            self.undo_stack.pop_back()
+        }) else {
             return false;
         };
-        self.history_bytes = self.history_bytes.saturating_sub(next.approx_bytes);
-        let cur_bytes = approx_workbook_bytes(&self.wb);
-        if cur_bytes <= MAX_HISTORY_BYTES {
-            self.history_bytes = self.history_bytes.saturating_add(cur_bytes);
-            self.undo_stack.push_back(UndoEntry {
-                wb: self.wb.clone(),
-                recalc: self.recalc.clone(),
-                revision: self.revision,
-                approx_bytes: cur_bytes,
-            });
-        } else {
-            for ev in self.undo_stack.drain(..) {
-                self.history_bytes = self.history_bytes.saturating_sub(ev.approx_bytes);
+        self.history_bytes = self.history_bytes.saturating_sub(entry.approx_bytes);
+        match &mut entry.state {
+            UndoState::Full(wb) => {
+                entry.approx_bytes = approx_workbook_bytes(&self.wb);
+                std::mem::swap(&mut self.wb, wb);
+            }
+            UndoState::Rows(change) => {
+                change.swap(&mut self.wb);
+                if self.recalculate().is_err() {
+                    change.swap(&mut self.wb);
+                    self.history_bytes += entry.approx_bytes;
+                    if redo {
+                        self.redo_stack.push_back(entry)
+                    } else {
+                        self.undo_stack.push_back(entry)
+                    }
+                    return false;
+                }
+                entry.approx_bytes = change.size();
             }
         }
-        self.wb = next.wb;
-        self.recalc = next.recalc;
-        self.revision = next.revision;
+        // Restore the exact visibility snapshot, including filters that have
+        // not been reapplied since a visible cell was edited.
+        for i in 0..self.wb.sheets.len() {
+            crate::filter::visibility(
+                &self.wb,
+                &self.wb.sheets[i],
+                crate::filter::Visibility::Restore,
+            )
+            .apply(&mut self.wb.sheets[i]);
+        }
+        std::mem::swap(&mut entry.recalc, &mut self.recalc);
+        std::mem::swap(&mut entry.revision, &mut self.revision);
+        let target = if redo {
+            &mut self.undo_stack
+        } else {
+            &mut self.redo_stack
+        };
+        if entry.approx_bytes <= MAX_HISTORY_BYTES {
+            self.history_bytes += entry.approx_bytes;
+            target.push_back(entry);
+        } else {
+            for item in target.drain(..) {
+                self.history_bytes = self.history_bytes.saturating_sub(item.approx_bytes);
+            }
+        }
         self.trim_history();
         true
     }
@@ -459,7 +511,7 @@ impl EditSession {
         if cur_bytes <= MAX_HISTORY_BYTES {
             self.history_bytes = self.history_bytes.saturating_add(cur_bytes);
             self.undo_stack.push_back(UndoEntry {
-                wb: self.wb.clone(),
+                state: UndoState::Full(Box::new(self.wb.clone())),
                 recalc: self.recalc.clone(),
                 revision: self.revision,
                 approx_bytes: cur_bytes,
@@ -520,7 +572,7 @@ impl EditSession {
                     }
                     self.history_bytes = self.history_bytes.saturating_add(cur_bytes);
                     self.undo_stack.push_back(UndoEntry {
-                        wb: prev_wb,
+                        state: UndoState::Full(Box::new(prev_wb)),
                         recalc: self.recalc.clone(),
                         revision: self.revision,
                         approx_bytes: cur_bytes,
@@ -898,9 +950,20 @@ impl EditSession {
                     if r_lo == 0 {
                         return Ok(self.recalc.clone());
                     }
-                    (r_lo, r_lo, c_lo, c_hi, r_lo - 1)
+                    let Some(previous) = (0..r_lo)
+                        .rev()
+                        .find(|&r| !self.wb.sheets[sheet_idx].filtered_out(r))
+                    else {
+                        return Ok(self.recalc.clone());
+                    };
+                    (r_lo, r_lo, c_lo, c_hi, previous)
                 } else {
-                    (r_lo + 1, r_hi, c_lo, c_hi, r_lo)
+                    let Some(first) =
+                        (r_lo..r_hi).find(|&r| !self.wb.sheets[sheet_idx].filtered_out(r))
+                    else {
+                        return Ok(self.recalc.clone());
+                    };
+                    (first + 1, r_hi, c_lo, c_hi, first)
                 }
             }
             FillDirection::Right => {
@@ -957,6 +1020,9 @@ impl EditSession {
         let mut net_added: isize = 0;
 
         for r in t_r_lo..=t_r_hi {
+            if sheet.filtered_out(r) {
+                continue;
+            }
             for c in t_c_lo..=t_c_hi {
                 if !merges.writes(r, c) {
                     continue;
@@ -1286,7 +1352,8 @@ impl EditSession {
                     .cells
                     .range((r_lo, c_lo)..=(r_hi, c_hi))
                     .filter_map(|(&(r, c), _)| {
-                        (r >= r_lo && r <= r_hi && c >= c_lo && c <= c_hi).then_some((r, c))
+                        (!sheet.filtered_out(r) && r >= r_lo && r <= r_hi && c >= c_lo && c <= c_hi)
+                            .then_some((r, c))
                     })
                     .collect();
                 let mut renamed_cols: Vec<(String, String, MergedRange, String, String)> =
@@ -1366,7 +1433,8 @@ impl EditSession {
                     .cells
                     .range((r_lo, c_lo)..=(r_hi, c_hi))
                     .filter_map(|(&(r, c), _)| {
-                        (r >= r_lo && r <= r_hi && c >= c_lo && c <= c_hi).then_some((r, c))
+                        (!sheet.filtered_out(r) && r >= r_lo && r <= r_hi && c >= c_lo && c <= c_hi)
+                            .then_some((r, c))
                     })
                     .collect();
                 let backup = needs_rollback.then(|| CellDeltaBackup {
@@ -1492,6 +1560,9 @@ impl EditSession {
         self.push_undo_checkpoint();
         let mut style_cache: BTreeMap<usize, usize> = BTreeMap::new();
         for r in r_lo..=r_hi {
+            if self.wb.sheets[sheet_idx].filtered_out(r) {
+                continue;
+            }
             for c in c_lo..=c_hi {
                 let old_id = self.wb.sheets[sheet_idx]
                     .get_cell(r, c)
@@ -1544,6 +1615,11 @@ impl EditSession {
             self.recalc = self.recalculate()?;
             return Ok(self.recalc.clone());
         }
+        if self.wb.sheets[sheet_idx].filtered_out(at_row) {
+            return Err(JadawelError::MalformedContent(
+                "Select a visible row.".into(),
+            ));
+        }
         let max_row_used = sheet_max_row_extent(&self.wb.sheets[sheet_idx]);
         if max_row_used.saturating_add(count) >= MAX_EXCEL_ROWS {
             return Err(JadawelError::SecurityLimit(
@@ -1563,6 +1639,7 @@ impl EditSession {
                 let target_sheet_name = wb.sheets[sheet_idx].name.clone();
                 {
                     let sheet = &mut wb.sheets[sheet_idx];
+                    sort_filter::shift_filter(sheet, at_row, count, true, false);
                     let old_cells = std::mem::take(&mut sheet.cells);
                     let mut new_max_row = 0u32;
                     for ((r, c), mut cell) in old_cells {
@@ -1655,6 +1732,7 @@ impl EditSession {
                     }
                 }
                 rewrite_all_sheet_formulas(wb, &target_sheet_name, at_row, count as i64, true);
+                sort_filter::refresh_visibility(wb, sheet_idx);
             },
         )
     }
@@ -1673,6 +1751,40 @@ impl EditSession {
             return Ok(self.recalc.clone());
         }
         let del_end = at_row.saturating_add(count);
+        let sheet = &self.wb.sheets[sheet_idx];
+        if (at_row..del_end.min(MAX_EXCEL_ROWS)).any(|r| sheet.filtered_out(r)) {
+            let end = del_end.min(MAX_EXCEL_ROWS);
+            let mut runs = Vec::new();
+            let mut start = None;
+            for row in at_row..=end {
+                if row == end || sheet.filtered_out(row) {
+                    if let Some(first) = start.take() {
+                        runs.push((first, row - first));
+                    }
+                } else {
+                    start.get_or_insert(row);
+                }
+            }
+            if runs.is_empty() {
+                return Ok(self.recalc.clone());
+            }
+            if runs.as_slice() != [(at_row, count)] {
+                // Apply disjoint visible blocks from the bottom in a private
+                // session. Commit them as a single undoable edit.
+                let mut staged = Self::from_workbook(self.wb.clone());
+                staged.eval_limits = self.eval_limits.clone();
+                staged.clock = self.clock.clone();
+                staged.eval_time = self.eval_time;
+                staged.civil_date = self.civil_date;
+                for (first, n) in runs.into_iter().rev() {
+                    staged.delete_rows(sheet_idx, first, n)?;
+                    staged.undo_stack.clear();
+                    staged.history_bytes = 0;
+                }
+                return self
+                    .run_recalc_transaction(ArrayBudgetProjection::None, |wb| *wb = staged.wb);
+            }
+        }
         check_opaque_table_collision(&self.wb.sheets[sheet_idx], |op| {
             op.range_hint.is_none_or(|r| at_row <= r.end_row)
         })?;
@@ -1687,6 +1799,7 @@ impl EditSession {
                 let target_sheet_name = wb.sheets[sheet_idx].name.clone();
                 let deleted_tables = {
                     let sheet = &mut wb.sheets[sheet_idx];
+                    sort_filter::shift_filter(sheet, at_row, count, true, true);
                     let old_cells = std::mem::take(&mut sheet.cells);
                     for ((r, c), mut cell) in old_cells {
                         if r >= at_row && r < del_end {
@@ -1804,6 +1917,7 @@ impl EditSession {
                     }
                 }
                 rewrite_all_sheet_formulas(wb, &target_sheet_name, at_row, -(count as i64), true);
+                sort_filter::refresh_visibility(wb, sheet_idx);
             },
         )
     }
@@ -1858,6 +1972,7 @@ impl EditSession {
                 let target_sheet_name = wb.sheets[sheet_idx].name.clone();
                 {
                     let sheet = &mut wb.sheets[sheet_idx];
+                    sort_filter::shift_filter(sheet, at_col, count, false, false);
                     let old_cells = std::mem::take(&mut sheet.cells);
                     let mut new_max_col = 0u32;
                     for ((r, c), mut cell) in old_cells {
@@ -1978,6 +2093,7 @@ impl EditSession {
                     }
                 }
                 rewrite_all_sheet_formulas(wb, &target_sheet_name, at_col, count as i64, false);
+                sort_filter::refresh_visibility(wb, sheet_idx);
             },
         )
     }
@@ -2010,6 +2126,7 @@ impl EditSession {
                 let target_sheet_name = wb.sheets[sheet_idx].name.clone();
                 let (deleted_tables, deleted_cols) = {
                     let sheet = &mut wb.sheets[sheet_idx];
+                    sort_filter::shift_filter(sheet, at_col, count, false, true);
                     let old_cells = std::mem::take(&mut sheet.cells);
                     for ((r, c), mut cell) in old_cells {
                         if c >= at_col && c < del_end {
@@ -2152,6 +2269,7 @@ impl EditSession {
                     }
                 }
                 rewrite_all_sheet_formulas(wb, &target_sheet_name, at_col, -(count as i64), false);
+                sort_filter::refresh_visibility(wb, sheet_idx);
             },
         )
     }
@@ -2212,6 +2330,12 @@ impl EditSession {
         self.check_coords(sheet_idx, r1, c1)?;
         self.check_coords(sheet_idx, r2, c2)?;
         let mr = MergedRange::clamped(r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2));
+        let sh = &self.wb.sheets[sheet_idx];
+        if (mr.start_row..=mr.end_row).any(|r| sh.filtered_out(r)) {
+            return Err(JadawelError::MalformedContent(
+                "Select a visible row.".into(),
+            ));
+        }
         if mr.start_row == mr.end_row && mr.start_col == mr.end_col {
             return Ok(());
         }
@@ -2260,6 +2384,18 @@ impl EditSession {
         self.check_coords(sheet_idx, r2, c2)?;
         let (r_lo, r_hi) = (r1.min(r2), r1.max(r2));
         let (c_lo, c_hi) = (c1.min(c2), c1.max(c2));
+        let sh = &self.wb.sheets[sheet_idx];
+        if sh.merged_cells.iter().any(|m| {
+            m.start_row <= r_hi
+                && m.end_row >= r_lo
+                && m.start_col <= c_hi
+                && m.end_col >= c_lo
+                && (m.start_row..=m.end_row).any(|r| sh.filtered_out(r))
+        }) {
+            return Err(JadawelError::MalformedContent(
+                "Select a visible row.".into(),
+            ));
+        }
         self.push_undo_checkpoint();
         self.wb.sheets[sheet_idx].merged_cells.retain(|m| {
             !(m.start_row <= r_hi && m.end_row >= r_lo && m.start_col <= c_hi && m.end_col >= c_lo)
@@ -2803,6 +2939,8 @@ impl EditSession {
             .ok_or_else(|| JadawelError::MalformedContent("Table not found.".to_string()))?;
         self.push_undo_checkpoint();
         self.wb.sheets[sheet_idx].tables.remove(pos);
+        sort_filter::refresh_visibility(&mut self.wb, sheet_idx);
+        self.recalc = self.recalculate()?;
         Ok(())
     }
 
@@ -3004,10 +3142,13 @@ impl EditSession {
                     );
                 }
                 wb.sheets[sheet_idx].tables[pos] = next;
+                sort_filter::refresh_visibility(wb, sheet_idx);
             })?;
         } else {
             self.push_undo_checkpoint();
             self.wb.sheets[sheet_idx].tables[pos] = next;
+            sort_filter::refresh_visibility(&mut self.wb, sheet_idx);
+            self.recalc = self.recalculate()?;
         }
         Ok(())
     }
@@ -3766,6 +3907,9 @@ fn approx_workbook_bytes(wb: &Workbook) -> usize {
             .saturating_add(512)
             .saturating_add(s.name.len())
             .saturating_add(s.rows.len().saturating_mul(32))
+            .saturating_add(s.filter_parts.size())
+            .saturating_add(s.filter_hidden_rows.len().saturating_mul(32))
+            .saturating_add(s.auto_filter.as_ref().map_or(0, |f| f.approx_bytes()))
             .saturating_add(s.columns.len().saturating_mul(32))
             .saturating_add(s.merged_cells.len().saturating_mul(24))
             .saturating_add(s.hidden_row_ranges.len().saturating_mul(8));
@@ -4063,25 +4207,10 @@ fn parse_sheet_prefix(slice: &str) -> Option<(usize, String)> {
 
 /// If `bytes[start]` is `[` and begins a structured table reference (not an external
 /// workbook prefix like `[1]Sheet1!A1`), returns the byte index right after the matching `]`.
-fn skip_structured_ref_brackets(bytes: &[u8], start: usize) -> Option<usize> {
-    if bytes.get(start) != Some(&b'[') {
-        return None;
-    }
+fn skip_structured_ref_brackets(formula: &str, start: usize) -> Option<usize> {
+    let bytes = formula.as_bytes();
     let n = bytes.len();
-    let mut j = start + 1;
-    let mut depth = 1usize;
-    while j < n && depth > 0 {
-        if bytes[j] == b'\'' && j + 1 < n {
-            j += 2;
-            continue;
-        }
-        if bytes[j] == b'[' {
-            depth += 1;
-        } else if bytes[j] == b']' {
-            depth -= 1;
-        }
-        j += 1;
-    }
+    let j = crate::table_xml::scan_balanced_brackets(formula, start)?;
     let mut k = j;
     while k < n
         && !matches!(
@@ -4131,7 +4260,7 @@ fn replace_sheet_refs_in_formula(formula: &str, old_name: &str, new_name: Option
             out.push_str(&formula[start..i]);
             continue;
         }
-        if let Some(end) = skip_structured_ref_brackets(bytes, i) {
+        if let Some(end) = skip_structured_ref_brackets(formula, i) {
             out.push_str(&formula[i..end]);
             i = end;
             continue;
@@ -4387,7 +4516,7 @@ fn shift_formula_refs_scoped(
             out.push_str(&formula[start..i]);
             continue;
         }
-        if let Some(end) = skip_structured_ref_brackets(bytes, i) {
+        if let Some(end) = skip_structured_ref_brackets(formula, i) {
             out.push_str(&formula[i..end]);
             i = end;
             continue;
@@ -4491,7 +4620,7 @@ fn shift_formula_relative(formula: &str, d_row: i64, d_col: i64) -> String {
             out.push_str(&formula[start..i]);
             continue;
         }
-        if let Some(end) = skip_structured_ref_brackets(bytes, i) {
+        if let Some(end) = skip_structured_ref_brackets(formula, i) {
             out.push_str(&formula[i..end]);
             i = end;
             continue;
