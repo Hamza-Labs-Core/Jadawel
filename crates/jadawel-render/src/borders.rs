@@ -20,6 +20,11 @@ pub(crate) fn draw(
     let mut paint = tiny_skia::Paint::default();
     paint.set_color(crate::to_skia(color));
     paint.anti_alias = false;
+    let visible = if flat {
+        pixmap.width() as f32
+    } else {
+        pixmap.height() as f32
+    };
     let mut bar = |from: f32, to: f32, across: f32, width: f32| {
         let rect = if flat {
             Rect::from_ltrb(from, across, to, across + width)
@@ -40,11 +45,7 @@ pub(crate) fn draw(
         // From a fixed grid, so that the pattern goes on into the next cell. What the
         // mask cuts off needs no drawing: a merged cell can be a million pixels long.
         let (on, step) = (on * one, (on + off) * one);
-        let end = to.min(if flat {
-            pixmap.width() as f32
-        } else {
-            pixmap.height() as f32
-        });
+        let end = to.min(visible);
         let mut at = (from.max(0.0) / step).floor() * step;
         while at < end {
             bar(at.max(from), (at + on).min(end), across, one);

@@ -962,7 +962,7 @@ export component JadawelEditor inherits Window {
                             enabled: !root.update-installing;
                             format-index: root.format-index;
                             font-name: root.font-name; families: root.families; font-points: root.font-points;
-                            alignment: root.alignment; bold: root.bold; italic: root.italic;
+                            side: root.alignment; bold: root.bold; italic: root.italic;
                             fill: root.fill; ink: root.ink;
                             formats-open <=> root.formats-open;
                             run(kind, value) => { root.run-format(kind,value); }

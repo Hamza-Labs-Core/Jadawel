@@ -63,7 +63,7 @@ export component FormatPane inherits VerticalLayout {
     in property <string> font-name;
     in property <[string]> families;
     in property <int> font-points;
-    in property <int> alignment;
+    in property <int> side;
     in property <bool> bold;
     in property <bool> italic;
     /// Indexes in the row of colours, or -1.
@@ -154,7 +154,7 @@ export component FormatPane inherits VerticalLayout {
         spacing: 6px;
         Caption { height: 18px; text: Tokens.rtl ? "المحاذاة" : "Alignment"; }
         Segments {
-            for pos[i] in 4: IconButton { x: 2px + i * 53px; y: 2px; width: 53px; height: 24px; checked: root.alignment == i; enabled: root.enabled;
+            for pos[i] in 4: IconButton { x: 2px + i * 53px; y: 2px; width: 53px; height: 24px; checked: root.side == i; enabled: root.enabled;
                 icon: [JadawelIcons.align-auto, FormatIcons.align-start, FormatIcons.align-center, FormatIcons.align-end][i];
                 text: Tokens.rtl ? ["محاذاة تلقائية","محاذاة إلى اليسار","توسيط","محاذاة إلى اليمين"][i] : ["Automatic alignment","Align left","Align center","Align right"][i];
                 clicked => { root.run("align", i); } }
