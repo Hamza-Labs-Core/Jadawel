@@ -3,6 +3,7 @@ mod cells;
 pub mod eval;
 pub mod lexer;
 pub mod parser;
+pub(crate) mod tables;
 
 pub use ast::{CellCoord, DependencyGraph, Expr};
 pub use eval::{

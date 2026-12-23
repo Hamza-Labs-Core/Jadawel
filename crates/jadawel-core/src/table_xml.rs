@@ -46,11 +46,11 @@ pub enum ShiftAxis {
     Col,
 }
 
-fn is_ident_char(ch: char) -> bool {
+pub(crate) fn is_ident_char(ch: char) -> bool {
     ch == '_' || ch == '.' || ch == '\\' || ch.is_alphanumeric()
 }
 
-fn is_ident_start(ch: char) -> bool {
+pub(crate) fn is_ident_start(ch: char) -> bool {
     ch == '_' || ch == '\\' || ch.is_alphabetic()
 }
 
@@ -410,7 +410,7 @@ pub(crate) fn rewrite_references(
     out
 }
 
-fn is_external_workbook_ref(formula: &str, after_bracket: usize) -> bool {
+pub(crate) fn is_external_workbook_ref(formula: &str, after_bracket: usize) -> bool {
     // External workbook ref looks like `[1]Sheet1!A1` or `[Book.xlsx]Sheet1!A1`:
     // immediately followed by a sheet name and `!` (no operators/spaces before `!`).
     let rest = &formula[after_bracket..];

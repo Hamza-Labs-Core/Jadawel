@@ -5,6 +5,7 @@ use crate::clock::{CalcClock, MonotonicDeadline};
 use crate::error::Result;
 use crate::formula::cells::{is_shared, FormulaCells, RangeKey, SharedRanges};
 use crate::formula::parser::parse_formula;
+use crate::formula::tables;
 use crate::formula::EvalStart;
 use crate::model::{CellError, Workbook};
 
@@ -419,9 +420,10 @@ fn collect_expr_deps_budgeted(
             let Some((scope, def)) = wb.resolve_name(current_sheet, name) else {
                 return false;
             };
-            let Ok(sub) = parse_formula(def, NAME_PARSE_DEPTH) else {
+            let Ok(mut sub) = parse_formula(def, NAME_PARSE_DEPTH) else {
                 return false;
             };
+            tables::resolve(wb, (scope, u32::MAX, u32::MAX), &mut sub);
             collect_expr_deps_budgeted(
                 wb,
                 formula_cells,
@@ -570,9 +572,10 @@ fn collect_expr_deps_with_deadline(
             let Some((scope, def)) = wb.resolve_name(current_sheet, name) else {
                 return Ok(false);
             };
-            let Ok(sub) = parse_formula(def, NAME_PARSE_DEPTH) else {
+            let Ok(mut sub) = parse_formula(def, NAME_PARSE_DEPTH) else {
                 return Ok(false);
             };
+            tables::resolve(wb, (scope, u32::MAX, u32::MAX), &mut sub);
             collect_expr_deps_with_deadline(
                 wb,
                 formula_cells,

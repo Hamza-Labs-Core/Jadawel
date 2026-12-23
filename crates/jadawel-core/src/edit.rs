@@ -7,6 +7,7 @@ mod format;
 mod replace;
 mod size;
 mod sort_filter;
+mod tables;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::Arc;
@@ -42,6 +43,7 @@ pub use format::{
 
 pub use replace::{ReplaceIn, ReplaceReport};
 pub use size::{HIDE_ALL_MESSAGE, MAX_COL_WIDTH_PX, MAX_ROW_HEIGHT_PX};
+pub use tables::{TableSetup, TABLE_ROWS_MESSAGE};
 
 /// Shown when merged cells make a fill impossible. Same wording as Excel.
 pub const MERGE_SIZE_MESSAGE: &str = "To do this, all the merged cells need to be the same size.";
@@ -806,10 +808,13 @@ impl EditSession {
             |wb, needs_rollback| {
                 let backup = needs_rollback.then(|| CellDeltaBackup {
                     sheet: sheet_idx,
-                    prev_cells: vec![(
-                        (row, col),
-                        wb.sheets[sheet_idx].get_cell(row, col).cloned(),
-                    )],
+                    prev_cells: next_row_of_table(&wb.sheets[sheet_idx], row, col)
+                        .chain([col])
+                        .map(|col| {
+                            let cell = wb.sheets[sheet_idx].get_cell(row, col).cloned();
+                            ((row, col), cell)
+                        })
+                        .collect(),
                     prev_tables: wb.sheets[sheet_idx].tables.clone(),
                     prev_max_row: wb.sheets[sheet_idx].max_row,
                     prev_max_col: wb.sheets[sheet_idx].max_col,
@@ -888,8 +893,11 @@ impl EditSession {
                 // Typing directly under a table (without a total row) extends the table
                 // and its autofilter, unless the new row would overlap another table or a merge.
                 if header_table_idx.is_none() && !raw.is_empty() {
-                    maybe_extend_table_for_cell(&mut wb.sheets[sheet_idx], row, col);
+                    if maybe_extend_table_for_cell(&mut wb.sheets[sheet_idx], row, col) {
+                        tables::dress_row(wb, sheet_idx, row);
+                    }
                 }
+                tables::note_total(wb, sheet_idx, row, col);
                 backup
             },
             |wb, backup| {
@@ -1394,6 +1402,7 @@ impl EditSession {
                     }
                 }
                 recompute_sheet_extents(sheet);
+                tables::note_totals(wb, sheet_idx, MergedRange::clamped(r_lo, c_lo, r_hi, c_hi));
                 for (disp, internal, rng, old_c, new_c) in renamed_cols {
                     rewrite_workbook_structured_refs(
                         wb,
@@ -1486,6 +1495,7 @@ impl EditSession {
                     }
                 }
                 recompute_sheet_extents(sheet);
+                tables::note_totals(wb, sheet_idx, MergedRange::clamped(r_lo, c_lo, r_hi, c_hi));
                 for (disp, internal, rng, old_c, new_c) in renamed_cols {
                     rewrite_workbook_structured_refs(
                         wb,
@@ -1741,6 +1751,7 @@ impl EditSession {
                         delete: false,
                     },
                 );
+                tables::repaint(wb, sheet_idx);
             },
         )
     }
@@ -2129,6 +2140,7 @@ impl EditSession {
                         delete: false,
                     },
                 );
+                tables::repaint(wb, sheet_idx);
             },
         )
     }
@@ -3407,14 +3419,28 @@ fn rewrite_workbook_structured_refs(
     drawings.finish(wb);
 }
 
-fn maybe_extend_table_for_cell(sheet: &mut Sheet, row: u32, col: u32) {
+/// The columns that typing in this cell adds a row to, when a table ends right above it.
+fn next_row_of_table(sheet: &Sheet, row: u32, col: u32) -> impl Iterator<Item = u32> {
+    sheet
+        .tables
+        .iter()
+        .find(|t| {
+            t.range.end_row.checked_add(1) == Some(row) && t.column_index_for_col(col).is_some()
+        })
+        .map(|t| t.range.start_col..=t.range.end_col)
+        .into_iter()
+        .flatten()
+}
+
+/// Whether the table got the row.
+fn maybe_extend_table_for_cell(sheet: &mut Sheet, row: u32, col: u32) -> bool {
     let Some(t_idx) = sheet.tables.iter().position(|t| {
         !t.total_row
             && t.range.end_row.checked_add(1) == Some(row)
             && col >= t.range.start_col
             && col <= t.range.end_col
     }) else {
-        return;
+        return false;
     };
     let candidate = MergedRange::clamped(
         row,
@@ -3432,7 +3458,7 @@ fn maybe_extend_table_for_cell(sheet: &mut Sheet, row: u32, col: u32) {
         .iter()
         .any(|&m| ranges_intersect(m, candidate));
     if overlaps_other_table || overlaps_merge {
-        return;
+        return false;
     }
     let tbl = &mut sheet.tables[t_idx];
     let old_end = tbl.range.end_row;
@@ -3444,6 +3470,7 @@ fn maybe_extend_table_for_cell(sheet: &mut Sheet, row: u32, col: u32) {
             remap_autofilter_xml(af, None, None);
         }
     }
+    true
 }
 
 struct CellDeltaBackup {
