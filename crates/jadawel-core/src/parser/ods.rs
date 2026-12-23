@@ -1135,7 +1135,10 @@ fn collect_ods_styles(
                                 .and_then(|s| s.strip_suffix("pt"))
                                 .and_then(|s| s.parse::<f32>().ok())
                             {
-                                font.size_pt = sz.clamp(4.0, 144.0);
+                                font.size_pt = sz.clamp(
+                                    crate::model::MIN_FONT_SIZE_PT,
+                                    crate::model::MAX_FONT_SIZE_PT,
+                                );
                             }
                             if attr_local(ch, "font-weight") == Some("bold") {
                                 font.bold = true;

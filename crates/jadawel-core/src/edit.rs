@@ -4,6 +4,7 @@
 
 mod axis;
 mod cut;
+mod format;
 mod paste;
 mod sort_filter;
 mod totals;
@@ -24,7 +25,8 @@ use crate::keep::Step;
 use crate::model::{
     new_reference_state, Cell, CellError, CellStyle, CellValue, Color, DrawingChange, FreezePanes,
     HorizontalAlign, MergedRange, Sheet, SourceFormat, VerticalAlign, Workbook,
-    MAX_CELL_TEXT_CHARS, MAX_EXCEL_COLS, MAX_EXCEL_ROWS, MIN_CELL_SIZE_PX,
+    MAX_CELL_TEXT_CHARS, MAX_EXCEL_COLS, MAX_EXCEL_ROWS, MAX_FONT_SIZE_PT, MAX_INDENT,
+    MIN_CELL_SIZE_PX, MIN_FONT_SIZE_PT,
 };
 use crate::parser::parse_bytes;
 use crate::security::SecurityLimits;
@@ -39,6 +41,9 @@ use crate::table_xml::{
 
 pub(crate) use cut::{holds, map_references, same_name, Move, Moved};
 pub use cut::{MOVE_FILTER_MESSAGE, MOVE_HEADER_MESSAGE, MOVE_SPACE_MESSAGE};
+pub use format::{
+    font_size, number_format_is_valid, shown_borders, BorderPatch, NUMBER_FORMAT_MESSAGE,
+};
 pub use paste::{
     PasteMode, PasteReport, ARRAY_IN_TABLE_MESSAGE, PASTE_ARRAY_FILTER_MESSAGE,
     PASTE_CELL_FORMATS_MESSAGE, PASTE_FILTER_MESSAGE, PASTE_MERGE_MESSAGE,
@@ -94,6 +99,7 @@ pub struct StylePatch {
     pub fill_color: Option<Option<Color>>,
     pub horizontal_align: Option<HorizontalAlign>,
     pub vertical_align: Option<VerticalAlign>,
+    pub indent: Option<u8>,
     pub wrap_text: Option<bool>,
     pub reading_order: Option<u8>,
     pub num_fmt_id: Option<u32>,
@@ -119,7 +125,7 @@ impl StylePatch {
         }
         if let Some(sz) = self.font_size_pt {
             if sz.is_finite() {
-                style.font.size_pt = sz.clamp(4.0, 144.0);
+                style.font.size_pt = sz.clamp(MIN_FONT_SIZE_PT, MAX_FONT_SIZE_PT);
             }
         }
         if let Some(c) = self.text_color {
@@ -134,6 +140,9 @@ impl StylePatch {
         }
         if let Some(v) = self.vertical_align {
             style.alignment.vertical = v;
+        }
+        if let Some(indent) = self.indent {
+            style.alignment.indent = indent.min(MAX_INDENT);
         }
         if let Some(w) = self.wrap_text {
             style.alignment.wrap_text = w;
@@ -950,6 +959,9 @@ impl EditSession {
                         crate::hijri::parse_iso_datetime_to_serial(raw, wb.date_1904)
                             .map(CellValue::Number)
                             .unwrap_or_else(|| parse_literal_input(raw))
+                    } else if wb.format_code_for(target_style) == Some("@") {
+                        // A cell for text keeps what is typed, such as 007.
+                        CellValue::text(raw)
                     } else {
                         parse_literal_input(raw)
                     };
@@ -1461,62 +1473,44 @@ impl EditSession {
         c2: u32,
         patch: &StylePatch,
     ) -> Result<()> {
-        self.ensure_editable()?;
         self.check_coords(sheet_idx, r1, c1)?;
         self.check_coords(sheet_idx, r2, c2)?;
-        let (r_lo, r_hi) = (r1.min(r2), r1.max(r2));
-        let (c_lo, c_hi) = (c1.min(c2), c1.max(c2));
-        let area = u64::from(r_hi - r_lo + 1).saturating_mul(u64::from(c_hi - c_lo + 1));
-        if area > MAX_RANGE_EDIT_CELLS as u64 {
-            return Err(JadawelError::SecurityLimit(
-                "styled range exceeds maximum cell count".to_string(),
-            ));
-        }
-        let existing_in_range = self.wb.sheets[sheet_idx]
-            .cells
-            .range((r_lo, c_lo)..=(r_hi, c_hi))
-            .filter(|(&(r, c), _)| r >= r_lo && r <= r_hi && c >= c_lo && c <= c_hi)
-            .count();
-        let new_cells = (area as usize).saturating_sub(existing_in_range);
-        if self.total_cells().saturating_add(new_cells) > MAX_EDIT_WORKBOOK_CELLS {
-            return Err(JadawelError::SecurityLimit(
-                "workbook cell budget exceeded".to_string(),
-            ));
+        let range = MergedRange::clamped(r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2));
+        self.check_style_range(sheet_idx, range)?;
+        if let Some(Some(code)) = &patch.num_fmt_code {
+            if !number_format_is_valid(code) {
+                return Err(JadawelError::MalformedContent(
+                    NUMBER_FORMAT_MESSAGE.to_string(),
+                ));
+            }
         }
 
         self.push_undo_checkpoint();
         let mut style_cache: BTreeMap<usize, usize> = BTreeMap::new();
-        for r in r_lo..=r_hi {
+        let points = patch.font_size_pt.filter(|p| p.is_finite());
+        let mut larger = false;
+        for r in range.start_row..=range.end_row {
             if self.wb.sheets[sheet_idx].filtered_out(r) {
                 continue;
             }
-            for c in c_lo..=c_hi {
-                let old_id = self.wb.sheets[sheet_idx]
-                    .get_cell(r, c)
-                    .map(|cell| cell.style_id)
-                    .unwrap_or(0);
+            for c in range.start_col..=range.end_col {
+                let old_id = format::base_style(&self.wb, &self.wb.sheets[sheet_idx], r, c);
                 let new_id = if let Some(&cached) = style_cache.get(&old_id) {
                     cached
                 } else {
                     let mut next = self.wb.style(old_id).clone();
+                    larger |= points.is_some_and(|p| p > next.font.size_pt);
                     patch.apply_to(&mut next);
                     let id = self.intern_style(next);
                     style_cache.insert(old_id, id);
                     id
                 };
-                if let Some(cell) = self.wb.sheets[sheet_idx].get_cell_mut(r, c) {
-                    cell.style_id = new_id;
-                } else {
-                    self.wb.sheets[sheet_idx].set_cell(
-                        r,
-                        c,
-                        Cell {
-                            style_id: new_id,
-                            ..Cell::default()
-                        },
-                    );
-                }
+                self.set_style_id(sheet_idx, r, c, new_id);
             }
+        }
+        if let Some(points) = points.filter(|_| larger) {
+            let rows = range.start_row..=range.end_row;
+            format::grow_rows(&mut self.wb.sheets[sheet_idx], rows, points);
         }
         Ok(())
     }

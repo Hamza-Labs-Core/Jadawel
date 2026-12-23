@@ -214,7 +214,7 @@ fn screenshots() {
         ),
         (
             false,
-            "Replacing the file will remove this from it:\n• Notes and comments: \u{2068}Visits\u{2069}\n• Colours and icons by rule (conditional formatting): \u{2068}Visits\u{2069}, \u{2068}Branches\u{2069}",
+            "Replacing the file will remove this from it:\n• Notes and comments: \u{2068}Visits\u{2069}\n• Colors and icons by rule (conditional formatting): \u{2068}Visits\u{2069}, \u{2068}Branches\u{2069}",
         ),
     ] {
         editor.set_ui_rtl(rtl);

@@ -367,7 +367,7 @@ pub struct FillStyle {
 }
 
 /// Line weight / dash pattern for a cell border edge.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum BorderLineStyle {
     #[default]
     None,
@@ -393,7 +393,7 @@ impl BorderLineStyle {
 }
 
 /// Single border edge specification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct BorderEdge {
     pub style: BorderLineStyle,
     pub color: Option<Color>,
@@ -407,6 +407,12 @@ pub struct Borders {
     pub top: BorderEdge,
     pub bottom: BorderEdge,
 }
+
+/// The font sizes that Excel takes, in points.
+pub const MIN_FONT_SIZE_PT: f32 = 1.0;
+pub const MAX_FONT_SIZE_PT: f32 = 409.0;
+/// The largest indent that Excel's dialog takes.
+pub const MAX_INDENT: u8 = 250;
 
 /// Horizontal text alignment within a cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

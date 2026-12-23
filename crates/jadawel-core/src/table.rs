@@ -2079,7 +2079,10 @@ fn apply_dxf_for_region(
     }
     if let Some(sz) = dxf.font_size_pt {
         if sz.is_finite() {
-            out.font.size_pt = sz.clamp(4.0, 144.0);
+            out.font.size_pt = sz.clamp(
+                crate::model::MIN_FONT_SIZE_PT,
+                crate::model::MAX_FONT_SIZE_PT,
+            );
         }
     }
     if let Some(b) = dxf.bold {

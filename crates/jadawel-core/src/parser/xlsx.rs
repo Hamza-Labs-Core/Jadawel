@@ -958,7 +958,10 @@ fn parse_dxf_font_node(
             }
             "sz" => {
                 if let Some(v) = ch.attribute("val").and_then(|s| s.parse::<f32>().ok()) {
-                    let clamped = v.clamp(4.0, 144.0);
+                    let clamped = v.clamp(
+                        crate::model::MIN_FONT_SIZE_PT,
+                        crate::model::MAX_FONT_SIZE_PT,
+                    );
                     f.size_pt = clamped;
                     d.font_size_pt = Some(clamped);
                 }
@@ -1078,7 +1081,10 @@ fn parse_font_node(
             }
             "sz" => {
                 if let Some(v) = ch.attribute("val").and_then(|s| s.parse::<f32>().ok()) {
-                    f.size_pt = v.clamp(4.0, 144.0);
+                    f.size_pt = v.clamp(
+                        crate::model::MIN_FONT_SIZE_PT,
+                        crate::model::MAX_FONT_SIZE_PT,
+                    );
                 }
             }
             "b" => {

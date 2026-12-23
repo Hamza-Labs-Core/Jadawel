@@ -396,7 +396,7 @@ fn scrollbars_cover_the_used_cells() {
 fn about_names_the_version_and_licence_and_checks_for_updates() {
     let (w, _) = open(vec![blocks(false)]);
     for (rtl, close, licence) in [
-        (false, "Close", "Open source under the MPL-2.0 licence"),
+        (false, "Close", "Open source under the MPL-2.0 license"),
         (true, "إغلاق", "مفتوح المصدر برخصة MPL-2.0"),
     ] {
         w.set_ui_rtl(rtl);

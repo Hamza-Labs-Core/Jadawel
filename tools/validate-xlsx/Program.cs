@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
 // Checks every `name.after.xlsx` in a folder with the Open XML SDK. A problem counts only
-// if `name.before.xlsx`, the file that was opened, does not have it already.
+// if `name.before.xlsx`, the file that was opened, does not have it already. Other files are
+// new ones, which must have no problems at all.
 using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
 using DocumentFormat.OpenXml.Validation;
 
 var failures = 0;
-var files = Directory.GetFiles(args[0], "*.after.xlsx").Order().ToList();
+var files = Directory.GetFiles(args[0], "*.xlsx").Where(file => !file.EndsWith(".before.xlsx")).Order().ToList();
 foreach (var after in files)
 {
     var before = after.Replace(".after.xlsx", ".before.xlsx");
-    var old = Problems(before);
+    var old = before == after ? [] : Problems(before);
     if (old.Any(problem => problem.Where == "package"))
     {
         // The SDK gives up on such files, so it says nothing about their other parts.
