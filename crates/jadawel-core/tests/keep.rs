@@ -1606,7 +1606,6 @@ fn connections_queries_and_what_if_tables_stay() {
             ),
         )
         .link(SALES, "rId20", "queryTable", "../queryTables/queryTable1.xml");
-    let source = ["xl/connections.xml", "xl/queryTables/queryTable1.xml"];
 
     let session = open(&package);
     assert_eq!(losses(&session), []);
@@ -1624,14 +1623,16 @@ fn connections_queries_and_what_if_tables_stay() {
         .contains(r#"<f t="dataTable" ref="B3:B4" dt2D="0" dtr="0" r1="A1"/>"#));
     assert!(saved.text(BOOK).contains(r#"calcMode="manual""#));
 
-    // The table is one that cannot follow its cells, so it is named.
+    // The table and the query cannot follow their cells, so they are named and left out.
     session.insert_rows(0, 0, 1).unwrap();
-    assert!(losses(&session).contains(&(K::WhatIfTables, vec![0])));
+    let lost = losses(&session);
+    assert!(lost.contains(&(K::WhatIfTables, vec![0])), "{lost:?}");
+    assert!(lost.contains(&(K::DataConnections, vec![0])), "{lost:?}");
     let saved = save("sources-moved", &package, &session);
     assert!(!saved.text(SALES).contains("dataTable"));
-    assert!(source
-        .iter()
-        .all(|path| saved.parts.get(*path) == package.parts.get(*path)));
+    assert!(!saved.parts.contains_key("xl/queryTables/queryTable1.xml"));
+    let source = "xl/connections.xml";
+    assert_eq!(saved.text(source), package.text(source));
 }
 
 /// #100: colors and fonts of the theme are still those of the theme, and named styles are
