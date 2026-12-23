@@ -7,6 +7,9 @@ use crate::model::{
 };
 use roxmltree::Node;
 
+/// The first and the last of some rows or columns, counted from 0.
+pub type Span = (u32, u32);
+
 const AREA: &str = "_xlnm.Print_Area";
 const TITLES: &str = "_xlnm.Print_Titles";
 /// More breaks than this in one direction are of no use to anybody.
@@ -320,7 +323,7 @@ impl Sheet {
     }
 
     /// The rows and the columns to print on every page, first and last.
-    pub fn print_titles(&self) -> (Option<(u32, u32)>, Option<(u32, u32)>) {
+    pub fn print_titles(&self) -> (Option<Span>, Option<Span>) {
         let (mut rows, mut cols) = (None, None);
         for r in self.local_name(TITLES).map(ranges).unwrap_or_default() {
             if r.start_col == 0 && r.end_col == MAX_EXCEL_COLS - 1 {
