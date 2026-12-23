@@ -1396,7 +1396,7 @@ fn parse_worksheet(
                     .and_then(|s| s.parse::<f32>().ok())
                 {
                     if cw > 0.0 {
-                        sheet.default_col_width_px = excel_col_chars_to_px(cw);
+                        sheet.default_col_width_px = crate::columns::file_width_to_px(cw);
                     }
                 }
             }
@@ -1417,7 +1417,7 @@ fn parse_worksheet(
                     let width_px = col_node
                         .attribute("width")
                         .and_then(|s| s.parse::<f32>().ok())
-                        .map(excel_col_chars_to_px);
+                        .map(crate::columns::file_width_to_px);
                     let hidden = is_xml_true(col_node.attribute("hidden"));
                     let style = col_node
                         .attribute("style")
@@ -2461,21 +2461,6 @@ fn parse_chart_series(chart_el: Node<'_, '_>, out: &mut Vec<ChartSeries>) {
         }
         out.push(s);
     }
-}
-
-/// Converts OOXML column width (in Calibri/Carlito 11pt MDW=7 characters) to
-/// Excel's exact logical pixel width: `8.43 -> 64px`, `20.0 -> 145px`.
-pub fn excel_col_chars_to_px(chars: f32) -> f32 {
-    if !chars.is_finite() || chars <= 0.0 {
-        return 0.0;
-    }
-    const MDW: f32 = 7.0;
-    let px = if chars < 1.0 {
-        (chars * (MDW + 5.0)).round()
-    } else {
-        (chars * MDW + 5.0).floor()
-    };
-    px.clamp(0.0, 2000.0)
 }
 
 fn attr_any_ns<'a>(node: Node<'a, 'a>, local_name: &str) -> Option<&'a str> {

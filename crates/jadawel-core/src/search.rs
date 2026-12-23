@@ -43,6 +43,29 @@ fn is_ignored(c: char) -> bool {
     )
 }
 
+/// Marks that change the letter before them, in any script.
+fn is_mark(c: char) -> bool {
+    matches!(c,
+        '\u{0300}'..='\u{036F}'
+        | '\u{0483}'..='\u{0489}'
+        | '\u{0591}'..='\u{05BD}'
+        | '\u{05BF}' | '\u{05C1}' | '\u{05C2}' | '\u{05C4}' | '\u{05C5}' | '\u{05C7}'
+        | '\u{0610}'..='\u{061A}'
+        | '\u{064B}'..='\u{065F}'
+        | '\u{0670}'
+        | '\u{06D6}'..='\u{06DC}'
+        | '\u{06DF}'..='\u{06E4}'
+        | '\u{06E7}'..='\u{06E8}'
+        | '\u{06EA}'..='\u{06ED}'
+        | '\u{08D3}'..='\u{08E1}'
+        | '\u{08E3}'..='\u{08FF}'
+        | '\u{1AB0}'..='\u{1AFF}'
+        | '\u{1DC0}'..='\u{1DFF}'
+        | '\u{20D0}'..='\u{20FF}'
+        | '\u{FE20}'..='\u{FE2F}'
+    )
+}
+
 /// The letter that stands for all the forms of one.
 fn plain(c: char) -> char {
     match c {
@@ -106,7 +129,12 @@ impl Needle {
                 }
             }
             if found == self.chars.len() {
-                return Some(at + i + c.len_utf8());
+                let end = at + i + c.len_utf8();
+                // An e with a mark on it is another letter, as it is in one character.
+                // A search for marks or tatweel alone is not about letters.
+                let mut rest = hay[end..].chars().skip_while(|&c| self.skips(c));
+                let letter = !is_mark(c) && !is_ignored(c);
+                return (!letter || !rest.next().is_some_and(is_mark)).then_some(end);
             }
         }
         None
@@ -357,6 +385,22 @@ mod tests {
         assert_eq!(ranges("سلام", "«سَلامٌ» سلام", loose), ["سَلامٌ", "سلام"]);
         assert_eq!(ranges("aa", "aAaaa", loose), ["aA", "aa"]);
         assert_eq!(ranges("", "abc", loose), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_letter_with_a_mark_of_its_own_is_another_letter() {
+        let loose = FindOptions::default();
+        let exact = FindOptions {
+            exact: true,
+            ..loose
+        };
+        for options in [loose, exact] {
+            assert_eq!(ranges("e", "e\u{301}te", options), ["e"]);
+            assert_eq!(ranges("e\u{301}", "e\u{301}te", options), ["e\u{301}"]);
+        }
+        assert!(finds("م", "مُ", loose) && !finds("م", "مُ", exact));
+        assert_eq!(ranges("ُ", "مُّ", exact), ["ُ"]);
+        assert_eq!(ranges("ـ", "كـُ", exact), ["ـ"]);
     }
 
     #[test]

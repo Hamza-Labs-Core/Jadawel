@@ -67,7 +67,7 @@ Formulas follow the cells they point at when rows or columns move. A formula tha
 
 1. Select cells in the columns or rows.
 2. Choose **Hide columns** or **Hide rows** in **Structure**, or press <kbd>Ctrl+0</kbd> or <kbd>Ctrl+9</kbd>.
-3. To bring them back, select the cells on both sides of them and choose **Unhide columns** or **Unhide rows**. The keys are the same with <kbd>Shift</kbd>.
+3. To bring them back, select the cells on both sides of them and choose **Unhide columns** or **Unhide rows**. Both are in the menu of the headers and in the command field too.
 
 At least one row and one column stay visible.
 

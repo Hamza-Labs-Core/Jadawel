@@ -322,7 +322,7 @@ fn exact_sizes_are_typed_in_the_dialog() {
 }
 
 #[test]
-fn shortcuts_hide_and_show_lines() {
+fn shortcuts_hide_lines_and_commands_show_them() {
     let w = editor(EditSession::new_blank(false));
     go(&w, 1, 1);
     let step = |rows: i32, cols: i32| {
@@ -332,22 +332,19 @@ fn shortcuts_hide_and_show_lines() {
     };
     with(&w, &[Key::Control], "9");
     assert_eq!(step(1, 0), "A3");
-    // Hidden rows between the selected ones, or beside them, come back.
+    // With Shift the keys are for the white page, on both kinds of keyboard.
     with(&w, &[Key::Control, Key::Shift], "(");
+    with(&w, &[Key::Control, Key::Shift], ")");
+    assert_eq!(step(1, 0), "A3");
+    // Hidden rows between the selected ones, or beside them, come back.
+    go(&w, 0, 0);
+    w.invoke_navigate(1, 0, false);
+    command(&w, "Unhide rows");
     assert_eq!(step(1, 0), "A2");
     go(&w, 1, 1);
     with(&w, &[Key::Control], "0");
     assert_eq!(step(0, 1), "C1");
-    with(&w, &[Key::Control, Key::Shift], ")");
-    assert_eq!(step(0, 1), "B1");
-    // On an Arabic keyboard, the bracket of the other key arrives.
-    go(&w, 1, 1);
-    with(&w, &[Key::Control], "9");
-    with(&w, &[Key::Control, Key::Shift], ")");
-    assert_eq!(step(1, 0), "A2");
-    go(&w, 1, 1);
-    with(&w, &[Key::Control], "0");
-    with(&w, &[Key::Control, Key::Shift], "(");
+    command(&w, "Unhide columns");
     assert_eq!(step(0, 1), "B1");
     // The whole sheet cannot be hidden.
     with(&w, &[Key::Control], "a");

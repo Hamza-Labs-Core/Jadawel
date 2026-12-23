@@ -52,8 +52,8 @@
 | <kbd>Ctrl+A</kbd> | تحديد الورقة كلها |
 | <kbd>Ctrl+Space</kbd> | تحديد العمود |
 | <kbd>Shift+Space</kbd> | تحديد الصف |
-| <kbd>Ctrl+9</kbd>، <kbd>Ctrl+Shift+9</kbd> | إخفاء الصفوف وإظهارها |
-| <kbd>Ctrl+0</kbd>، <kbd>Ctrl+Shift+0</kbd> | إخفاء الأعمدة وإظهارها |
+| <kbd>Ctrl+9</kbd> | إخفاء الصفوف |
+| <kbd>Ctrl+0</kbd> | إخفاء الأعمدة |
 | مفتاح القائمة أو <kbd>Shift+F10</kbd> | فتح قائمة الأعمدة أو الصفوف المحددة |
 | <kbd>F2</kbd> | تحرير الخلية |
 | أي حرف | بدء الكتابة في الخلية |
