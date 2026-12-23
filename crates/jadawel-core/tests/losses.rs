@@ -570,6 +570,8 @@ fn every_element_the_writer_drops_is_named_or_does_not_matter() {
         "definedNames",
         "numFmts",
         "charset",
+        // An empty list.
+        "dxfs",
         // Text inside a cell moves to the shared strings.
         "is",
         "t",

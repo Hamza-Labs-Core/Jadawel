@@ -648,7 +648,7 @@ fn save_warns_about_pictures_that_could_not_be_read() {
     ctrl(&w, "s");
     assert!(w
         .get_omissions()
-        .contains("• Pictures or charts that could not be read from the file: \u{2068}"));
+        .contains("• Pictures, charts or shapes that cannot be kept: \u{2068}"));
 }
 
 /// Sheets in both languages that lose much more than the dialog can show at once.
@@ -666,8 +666,26 @@ fn losing_book() -> EditSession {
 
 #[test]
 fn a_long_list_of_losses_scrolls_by_keyboard_and_leaves_the_buttons_in_reach() {
-    let w = editor(losing_book());
-    w.window().set_size(LogicalSize::new(860., 540.));
+    use i_slint_backend_testing::{TestingBackend, TestingBackendOptions};
+    slint::platform::set_platform(Box::new(TestingBackend::new(TestingBackendOptions {
+        mock_time: true,
+        threading: false,
+        renderer_name: Some("software".into()),
+    })))
+    .unwrap();
+    let w = JadawelEditor::new().unwrap();
+    bind_editor(&w, losing_book(), None).unwrap();
+    w.show().unwrap();
+    w.invoke_focus_grid();
+    // The test window keeps its size in pixels, so set both sizes.
+    let resize = |(width, height), scale_factor| {
+        let size = LogicalSize::new(width, height);
+        let window = w.window();
+        window.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
+        window.set_size(size.to_physical(scale_factor));
+        window.dispatch_event(WindowEvent::Resized { size });
+    };
+    resize((860., 540.), 1.);
     for (rtl, dark) in [(false, true), (true, true), (true, false)] {
         w.set_ui_rtl(rtl);
         w.set_dark_theme(dark);
@@ -678,18 +696,12 @@ fn a_long_list_of_losses_scrolls_by_keyboard_and_leaves_the_buttons_in_reach() {
         assert!(text.contains("\u{2068}المبيعات\u{2069}"));
         assert_eq!(w.get_losses_scrolled(), 0.);
         for size in [(860., 540.), (1360., 840.)] {
-            w.window().set_size(LogicalSize::new(size.0, size.1));
             if let Some(dir) = std::env::var_os("JADAWEL_SNAPSHOT_DIR") {
                 let dir = std::path::PathBuf::from(dir);
                 std::fs::create_dir_all(&dir).unwrap();
-                let scale = |scale_factor| {
-                    w.window()
-                        .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
-                    w.window().set_size(LogicalSize::new(size.0, size.1));
-                };
-                scale(2.);
+                resize(size, 2.);
+                w.invoke_redraw(0., 0.);
                 let image = w.window().take_snapshot().unwrap();
-                scale(1.);
                 let mut pixmap = tiny_skia::Pixmap::new(image.width(), image.height()).unwrap();
                 pixmap.data_mut().copy_from_slice(image.as_bytes());
                 let name = format!(
@@ -700,6 +712,7 @@ fn a_long_list_of_losses_scrolls_by_keyboard_and_leaves_the_buttons_in_reach() {
                 );
                 pixmap.save_png(dir.join(name)).unwrap();
             }
+            resize(size, 1.);
         }
         press(&w, Key::PageDown);
         let first = w.get_losses_scrolled();

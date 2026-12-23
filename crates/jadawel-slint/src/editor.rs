@@ -2405,11 +2405,11 @@ mod arabic_text_tests {
         let en = crate::loss_text::for_copy(&demo, false);
         let ar = crate::loss_text::for_copy(&demo, true);
         assert!(
-            en.contains("XLSX") && !en.contains("charts") && en.contains("Links in cells"),
+            en.contains("XLSX") && en.contains("Pictures") && en.contains("Links in cells"),
             "en={en}"
         );
         assert!(
-            ar.contains("XLSX") && !ar.contains("المخططات") && ar.contains("الروابط في الخلايا"),
+            ar.contains("XLSX") && ar.contains("صور") && ar.contains("الروابط في الخلايا"),
             "ar={ar}"
         );
 

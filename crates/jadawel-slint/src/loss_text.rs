@@ -123,8 +123,8 @@ fn name(kind: LossKind) -> (&'static str, &'static str) {
             "ملفات وكائنات من برامج أخرى",
         ),
         Drawings => (
-            "Pictures or charts that could not be read from the file",
-            "صور أو مخططات تعذّرت قراءتها من الملف",
+            "Pictures, charts or shapes that cannot be kept",
+            "صور أو مخططات أو أشكال لا يمكن الاحتفاظ بها",
         ),
         ExternalLinks => ("Links to other workbooks", "الارتباطات بمصنفات أخرى"),
         DataConnections => ("Data connections and queries", "اتصالات البيانات والاستعلامات"),
