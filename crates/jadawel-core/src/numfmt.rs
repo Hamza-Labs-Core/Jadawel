@@ -3,6 +3,7 @@
 
 use chrono::{Datelike, NaiveDate, Weekday};
 
+use crate::decimal::{self, Decimal, Rounding};
 use crate::hijri::{self, HijriCalendar, HijriLang};
 use crate::model::{CellValue, Color};
 
@@ -53,34 +54,70 @@ pub fn builtin_format_code(id: u32) -> Option<&'static str> {
     }
 }
 
-/// Formats a floating-point number using Excel's `General` rules.
+/// Formats a floating-point number using Excel's `General` rules: at most 11 characters
+/// besides the minus, and digits with an exponent if that is not enough.
 pub fn format_general_number(v: f64) -> String {
     if !v.is_finite() {
         return "#NUM!".to_string();
     }
-    if v == 0.0 {
-        return "0".to_string();
-    }
-    let abs = v.abs();
-    if abs >= 1e11 || (abs > 0.0 && abs < 1e-4) {
-        let s = format!("{v:.5E}");
-        // Only a non-negative exponent takes an explicit plus ("1.5E+11", "1.5E-5").
-        return if s.contains("E-") {
-            s
+    let number = Decimal::of(v);
+    // `0.` takes as much room as a digit and the point.
+    let places = (9 - number.exponent().max(0)).max(0);
+    let number = if number.exponent() < -4 {
+        // Without zeros between, a small number may fit as well.
+        let short = number.rounded(12, Rounding::Nearest);
+        let fits = number.exponent() >= -9 && short.places() <= 9;
+        let digits = number.rounded_to(6);
+        if fits {
+            short
+        } else if digits.exponent() < -4 {
+            return exponential(v, digits);
         } else {
-            s.replace('E', "E+")
-        };
-    }
-    if (v.fract()).abs() < 1e-12 && abs < 1e15 {
-        return format!("{}", v.round() as i64);
-    }
-    let s = format!("{v:.10}");
-    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
-    if trimmed == "-0" {
-        "0".to_string()
+            digits
+        }
     } else {
-        trimmed.to_string()
+        number.rounded(places, Rounding::Nearest)
+    };
+    if number.exponent() > 10 {
+        return exponential(v, Decimal::of(v).rounded_to(6));
     }
+    plain(v, number)
+}
+
+/// A number as formulas make a text of it, for example in `A1&""`: like `General`, but
+/// with all of its 15 digits.
+pub fn plain_number(v: f64) -> String {
+    if !v.is_finite() {
+        return "#NUM!".to_string();
+    }
+    let number = Decimal::of(v);
+    if number.exponent() > 14 || (number.exponent() < -4 && number.places() > 9) {
+        return exponential(v, number);
+    }
+    plain(v, number)
+}
+
+/// All digits of `number` with the sign of `v`.
+fn plain(v: f64, number: Decimal) -> String {
+    let text = number.fixed(number.places());
+    if v < 0.0 && !number.is_zero() {
+        format!("-{text}")
+    } else {
+        text
+    }
+}
+
+/// `1.23457E+11`, with the sign of `v`.
+fn exponential(v: f64, number: Decimal) -> String {
+    let sign = if v < 0.0 { "-" } else { "" };
+    let exponent = number.exponent();
+    let digits = number.shifted(-exponent);
+    let digits = digits.fixed(digits.places());
+    let exponent_sign = if exponent < 0 { '-' } else { '+' };
+    format!(
+        "{sign}{digits}E{exponent_sign}{:02}",
+        exponent.unsigned_abs()
+    )
 }
 
 /// Formats a `CellValue` according to an optional Excel format code string.
@@ -543,8 +580,13 @@ pub fn is_date_time_format(pattern: &str) -> bool {
     let mut escaped = false;
     let mut has_date_token = false;
     let mut has_num_token = false;
+    // In `ss.000` the zeros stand for parts of a second.
+    let mut after_seconds = false;
+    let mut in_second_part = false;
 
     for ch in pattern.chars() {
+        let was_seconds = std::mem::replace(&mut after_seconds, matches!(ch, 's' | 'S'));
+        let was_part = std::mem::take(&mut in_second_part);
         if escaped {
             escaped = false;
             continue;
@@ -556,6 +598,8 @@ pub fn is_date_time_format(pattern: &str) -> bool {
             'y' | 'Y' | 'm' | 'M' | 'd' | 'D' | 'h' | 'H' | 's' | 'S' => {
                 has_date_token = true;
             }
+            '.' if was_seconds => in_second_part = true,
+            '0' if was_part => in_second_part = true,
             '#' | '0' | '?' | '%' => {
                 has_num_token = true;
             }
@@ -623,6 +667,20 @@ fn format_date_time(
     hints: &LocaleHints,
     is_elapsed_hour: bool,
 ) -> String {
+    // Excel rounds the seconds to what the format shows of them, and cuts off minutes
+    // and hours after that.
+    let decimals = second_places(pattern);
+    let per_second = 10_u64.pow(decimals as u32);
+    // The binary value of a time today is exact to about a microsecond.
+    let exact = (serial.fract().abs() * 86_400.0 * 1e5).round() as u64;
+    let step = 100_000 / per_second;
+    let mut parts = (exact + step / 2) / step;
+    let mut serial = serial;
+    if parts >= 86_400 * per_second && shows_time(pattern) {
+        parts = 0;
+        serial = serial.floor() + 1.0;
+    }
+
     let Some((gy, gm, gd)) = hijri::excel_serial_to_date_parts(serial, date_1904) else {
         return "####".to_string();
     };
@@ -638,8 +696,8 @@ fn format_date_time(
         (gy, gm, gd)
     };
 
-    let frac = serial.fract().abs();
-    let total_secs = (frac * 86_400.0).round() as u32;
+    let total_secs = (parts / per_second) as u32;
+    let second_part = parts % per_second;
     let hours_24 = (total_secs / 3600) % 24;
     let minutes = (total_secs % 3600) / 60;
     let seconds = total_secs % 60;
@@ -823,6 +881,13 @@ fn format_date_time(
                     } else {
                         out.push_str(&format!("{seconds:02}"));
                     }
+                    let zeros = zeros_after_point(&chars[i + count..]);
+                    if zeros > 0 {
+                        // Excel has no more than three of them.
+                        out.push_str(&format!(".{second_part:0decimals$}"));
+                        out.extend(std::iter::repeat_n('0', zeros.saturating_sub(decimals)));
+                        count += 1 + zeros;
+                    }
                     prev_was_hour = false;
                 }
                 _ => {}
@@ -838,6 +903,44 @@ fn format_date_time(
     }
 
     out
+}
+
+/// How many zeros follow in `.000`.
+fn zeros_after_point(chars: &[char]) -> usize {
+    match chars.split_first() {
+        Some(('.', rest)) => rest.iter().take_while(|c| **c == '0').count(),
+        _ => 0,
+    }
+}
+
+/// The letters of a pattern for dates, without quoted text.
+fn date_letters(pattern: &str) -> Vec<char> {
+    let mut letters = Vec::new();
+    let mut quoted = false;
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => quoted = !quoted,
+            '\\' if !quoted => {
+                chars.next();
+            }
+            _ if !quoted => letters.push(ch.to_ascii_lowercase()),
+            _ => {}
+        }
+    }
+    letters
+}
+
+/// How many decimals of a second a pattern shows: 2 for `mm:ss.00`, and 3 at most.
+fn second_places(pattern: &str) -> usize {
+    let letters = date_letters(pattern);
+    let after = (1..letters.len()).filter(|&i| letters[i - 1] == 's');
+    let zeros = after.map(|i| zeros_after_point(&letters[i..])).max();
+    zeros.unwrap_or(0).min(3)
+}
+
+fn shows_time(pattern: &str) -> bool {
+    date_letters(pattern).iter().any(|c| matches!(c, 'h' | 's'))
 }
 
 fn weekday_index(d: NaiveDate) -> usize {
@@ -943,12 +1046,8 @@ fn format_numeric_pattern(raw_val: f64, pattern: &str, prepend_minus: bool) -> S
     let trailing_commas = core.chars().rev().take_while(|&c| c == ',').count();
     let core_clean = &core[..core.len() - trailing_commas];
 
-    let scaled = if is_percent { raw_val * 100.0 } else { raw_val };
-    let mag = if trailing_commas > 0 {
-        scaled.abs() / 1000f64.powi(trailing_commas as i32)
-    } else {
-        scaled.abs()
-    };
+    let scale = if is_percent { 2 } else { 0 } - 3 * trailing_commas.min(100) as i32;
+    let mag = Decimal::of(raw_val).shifted(scale);
 
     let (int_pat, frac_pat) = match core_clean.split_once('.') {
         Some((a, b)) => (a, b),
@@ -980,7 +1079,7 @@ fn format_numeric_pattern(raw_val: f64, pattern: &str, prepend_minus: bool) -> S
             exp_min_digits,
         )
     } else {
-        let rounded = format!("{mag:.prec$}", prec = max_frac_digits);
+        let rounded = mag.fixed(max_frac_digits);
         let (int_part, frac_part) = match rounded.split_once('.') {
             Some((a, b)) => (a, b),
             None => (rounded.as_str(), ""),
@@ -1014,27 +1113,23 @@ fn format_numeric_pattern(raw_val: f64, pattern: &str, prepend_minus: bool) -> S
         }
     };
 
-    let sign = if prepend_minus { "-" } else { "" };
+    // What was rounded to zero has no minus.
+    let is_zero = !formatted_num.contains(|c| matches!(c, '1'..='9'));
+    let sign = if prepend_minus && !is_zero { "-" } else { "" };
     format!("{sign}{prefix}{formatted_num}{suffix}")
 }
 
-/// Splits `{:e}` output into its significant digits (no decimal point) and exponent.
-fn scientific_parts(mag: f64, significant: usize) -> (String, i32) {
-    let formatted = format!("{mag:.prec$e}", prec = significant.saturating_sub(1));
-    let (mantissa, exp) = formatted
-        .split_once('e')
-        .unwrap_or((formatted.as_str(), "0"));
-    (
-        mantissa.chars().filter(char::is_ascii_digit).collect(),
-        exp.parse::<i32>().unwrap_or(0),
-    )
+/// The significant digits (no decimal point) and the exponent.
+fn scientific_parts(mag: Decimal, significant: usize) -> (String, i32) {
+    let rounded = mag.rounded_to(significant);
+    (rounded.first_digits(significant), rounded.exponent())
 }
 
 /// Renders the number part of a scientific format such as `0.00E+00` (`1.23E+04`) or the
 /// engineering form `##0.0E+0` (`12.3E+3`), where the exponent is a multiple of the
 /// number of integer placeholders.
 fn format_scientific(
-    mag: f64,
+    mag: Decimal,
     int_slots: usize,
     min_frac_digits: usize,
     max_frac_digits: usize,
@@ -1043,7 +1138,7 @@ fn format_scientific(
 ) -> String {
     let step = int_slots.clamp(1, 15) as i32;
     let max_frac = max_frac_digits.min(30);
-    let (digits, exp) = if mag == 0.0 {
+    let (digits, exp) = if mag.is_zero() {
         ("0".repeat(1 + max_frac), 0)
     } else {
         // How many digits sit before the decimal point depends on the exponent, and the
@@ -1157,10 +1252,14 @@ fn format_fraction_pattern(mag: f64, pattern: &str, prepend_minus: bool) -> Opti
         return None;
     }
 
+    let mag = decimal::to_15_digits(mag);
     let mut whole = if has_int { mag.floor() } else { 0.0 };
     let part = mag - whole;
     let (mut numerator, denominator) = match fixed_den {
-        Some(d) => ((part * d as f64).round() as u64, d),
+        Some(d) => {
+            let all = decimal::round(mag * d as f64, 0, Rounding::Nearest);
+            ((all - whole * d as f64) as u64, d)
+        }
         None => {
             // Closest fraction whose denominator fits the placeholders (at most 3 digits).
             let max_den = 10u64.pow(den_len.min(3) as u32) - 1;
@@ -1193,7 +1292,8 @@ fn format_fraction_pattern(mag: f64, pattern: &str, prepend_minus: bool) -> Opti
     } else {
         format!("{numerator}/{denominator}")
     };
-    let sign = if prepend_minus { "-" } else { "" };
+    let is_zero = numerator == 0 && whole == 0.0;
+    let sign = if prepend_minus && !is_zero { "-" } else { "" };
     Some(format!("{sign}{prefix}{body}{suffix}"))
 }
 
