@@ -5,8 +5,8 @@ use std::io::Read;
 
 use jadawel_core::{
     edit::TableSetup,
-    model::{Cell, CellError, CellValue, Sheet, SourceFormat, Workbook},
-    parse_bytes, write_xlsx, EditSession, FillDirection, SecurityLimits,
+    model::{Cell, CellError, CellValue, MergedRange, Sheet, SourceFormat, Workbook},
+    parse_bytes, write_xlsx, EditSession, FillDirection, PasteMode, SecurityLimits,
 };
 
 mod cells;
@@ -322,4 +322,96 @@ fn no_part_of_a_file_has_an_error_of_our_own() {
         errors += text.matches("#VALUE!").count();
     }
     assert!(errors >= 4, "{errors}");
+}
+
+/// An older array formula: `{=B1:B2*2}` in C1:C2, with nothing known about B2.
+fn older_array(reader: &str, result: Option<CellValue>) -> EditSession {
+    let cells = [("B1", "1"), ("B2", "=IFERROR(FACT(5),1)")];
+    let mut wb = session(&cells).workbook().clone();
+    let array = Cell {
+        formula: Some("B1:B2*2".into()),
+        array_range: Some(MergedRange::clamped(0, 2, 1, 2)),
+        ..Cell::default()
+    };
+    wb.sheets[0].set_cell(0, 2, array);
+    let reader = Cell {
+        value: result.unwrap_or_default(),
+        formula: Some(reader.into()),
+        ..Cell::default()
+    };
+    wb.sheets[0].set_cell(0, 3, reader);
+    EditSession::from_workbook(wb)
+}
+
+#[test]
+fn what_reads_an_older_array_stays_unknown_after_each_edit() {
+    for reader in ["IFERROR(C2,0)", "COUNT(C2:C2)"] {
+        let mut s = older_array(reader, None);
+        let mut saved = older_array(reader, Some(CellValue::Number(9.)));
+        for edit in ["1", "2", "3"] {
+            put(&mut s, "H9", edit);
+            assert_eq!(shown(&s, "C2"), UNKNOWN, "{reader} {edit}");
+            assert_eq!(shown(&s, "D1"), UNKNOWN, "{reader} {edit}");
+            put(&mut saved, "H9", edit);
+            assert_eq!(shown(&saved, "D1"), "9", "{reader} {edit}");
+        }
+        put(&mut s, "B2", "4");
+        let known = if reader.starts_with("COUNT") {
+            "1"
+        } else {
+            "8"
+        };
+        assert_eq!(shown(&s, "D1"), known, "{reader}");
+    }
+}
+
+/// The cells that Excel fills look empty here, and are no zeros.
+#[test]
+fn what_reads_the_cells_of_an_unknown_block_is_unknown() {
+    for (block, known) in [
+        ("=B1:B3*2", "10"),
+        ("=FILTER(B1:B3,B1:B3>0)", "5"),
+        ("=TRANSPOSE(TRANSPOSE(B1:B3))", "5"),
+        ("=LET(x,B1:B3,SORT(x))", "5"),
+        ("=SEQUENCE(B2+1)", "5"),
+    ] {
+        let mut s = session(&[("B1", "1"), ("B2", "2"), ("B3", "3")]);
+        put(&mut s, "C1", block);
+        put(&mut s, "D1", "=SUM(C2:C3)");
+        put(&mut s, "D2", "=IFERROR(C2,0)");
+        put(&mut s, "D3", "=COUNTIF(C2:C3,\">0\")");
+        put(&mut s, "D4", "=SUM(E1:E3)");
+        assert_eq!(shown(&s, "D1"), known, "{block}");
+        put(&mut s, "B2", "=IFERROR(FACT(5),1)");
+        for edit in ["1", "2", "3"] {
+            for cell in ["C1", "D1", "D2", "D3"] {
+                assert_eq!(shown(&s, cell), UNKNOWN, "{block} {cell} {edit}");
+            }
+            assert_eq!(shown(&s, "D4"), "0", "{block}: these are not its cells");
+            put(&mut s, "H9", edit);
+        }
+        put(&mut s, "B2", "2");
+        assert_eq!(shown(&s, "D1"), known, "{block}");
+    }
+    // It may as well be typed with nothing known from the start.
+    let mut s = session(&[("B1", "1"), ("B2", "=FACT(5)"), ("B3", "3")]);
+    put(&mut s, "D1", "=SUM(C2:C3)");
+    assert_eq!(shown(&s, "D1"), "0");
+    put(&mut s, "C1", "=SORT(B1:B3)");
+    assert_eq!(shown(&s, "D1"), UNKNOWN);
+    // What somebody types there is known.
+    put(&mut s, "C1", "");
+    put(&mut s, "C2", "7");
+    put(&mut s, "C1", "=SORT(B1:B3)");
+    put(&mut s, "D1", "=C2");
+    assert_eq!(shown(&s, "D1"), "7");
+}
+
+#[test]
+fn an_unknown_result_is_pasted_as_an_error_that_excel_knows() {
+    let mut s = session(TABLE);
+    put(&mut s, "E1", SUM);
+    let clip = copy(&s, "E1");
+    s.paste(0, at("F1"), &clip, PasteMode::Values).unwrap();
+    assert_eq!(shown(&s, "F1"), "#VALUE!");
 }

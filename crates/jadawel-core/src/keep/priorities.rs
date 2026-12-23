@@ -4,14 +4,28 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use super::xml::{tag_len, tag_name, Edits};
+use roxmltree::Document;
 
-/// Where the priorities of the rules in an XML text are written, and what they are.
-fn priorities(xml: &str) -> Vec<(Range<usize>, u32)> {
+use super::xml::{is_on, tag_len, tag_name, Edits};
+
+struct Written {
+    /// Where it is in the text.
+    range: Range<usize>,
+    priority: u32,
+    /// The rule belongs to a pivot table, which names it by its priority.
+    pivot: bool,
+}
+
+/// The priorities of the rules in an XML text.
+fn priorities(xml: &str) -> Vec<Written> {
     let mut found = Vec::new();
+    let mut pivot = false;
     for (start, _) in xml.match_indices('<') {
         let tag = &xml[start..start + tag_len(&xml[start..])];
-        if tag_name(&tag[1..]).rsplit(':').next() != Some("cfRule") {
+        let name = tag_name(&tag[1..]).rsplit(':').next();
+        if name == Some("conditionalFormatting") {
+            pivot = false;
+        } else if name != Some("cfRule") {
             continue;
         }
         let mut at = 0;
@@ -24,9 +38,15 @@ fn priorities(xml: &str) -> Vec<(Range<usize>, u32)> {
             let Some(close) = tag[open + 1..].find(quote).map(|len| open + 1 + len) else {
                 break;
             };
-            if name == Some("priority") {
+            if name == Some("pivot") {
+                pivot = is_on(Some(&tag[open + 1..close]));
+            } else if name == Some("priority") {
                 if let Ok(priority) = tag[open + 1..close].trim().parse() {
-                    found.push((start + open + 1..start + close, priority));
+                    found.push(Written {
+                        range: start + open + 1..start + close,
+                        priority,
+                        pivot,
+                    });
                 }
             }
             at = close + 1;
@@ -36,8 +56,13 @@ fn priorities(xml: &str) -> Vec<(Range<usize>, u32)> {
 }
 
 /// The changes to a sheet, with other priorities if a rule in one of its `nodes` has become
-/// more than one.
-pub(super) fn distinct(xml: &str, nodes: &[Range<usize>], edits: &mut Vec<(Range<usize>, String)>) {
+/// more than one. Returns the old and new priorities of the rules of pivot tables.
+pub(super) fn distinct(
+    xml: &str,
+    nodes: &[Range<usize>],
+    edits: &mut Vec<(Range<usize>, String)>,
+) -> BTreeMap<u32, u32> {
+    let mut pivots = BTreeMap::new();
     let inside = |node: &Range<usize>, range: &Range<usize>| {
         node.start <= range.start && range.end <= node.end
     };
@@ -52,28 +77,32 @@ pub(super) fn distinct(xml: &str, nodes: &[Range<usize>], edits: &mut Vec<(Range
         })
         .collect();
     let mut counts = BTreeMap::<u32, i64>::new();
-    for (_, priority) in nodes.iter().flat_map(|node| priorities(&xml[node.clone()])) {
-        *counts.entry(priority).or_default() -= 1;
+    for rule in nodes.iter().flat_map(|node| priorities(&xml[node.clone()])) {
+        *counts.entry(rule.priority).or_default() -= 1;
     }
     let mut all = Vec::new();
     for (index, text) in texts.iter().enumerate() {
-        for (range, priority) in priorities(text) {
-            *counts.entry(priority).or_default() += 1;
-            all.push((priority, index, range));
+        for rule in priorities(text) {
+            *counts.entry(rule.priority).or_default() += 1;
+            all.push((rule, index));
         }
     }
     if counts.values().all(|&more| more <= 0) {
-        return;
+        return pivots;
     }
     // Rules with the same one stay in the order of the file.
-    all.sort_by_key(|&(priority, ..)| priority);
+    all.sort_by_key(|(rule, _)| rule.priority);
     let mut new: Vec<Edits<'_>> = texts.iter().map(|text| Edits::new(text)).collect();
     let mut last = None;
-    for (old, index, range) in all {
+    for (rule, index) in all {
+        let old = rule.priority;
         let priority = last.map_or(old, |last: u32| old.max(last.saturating_add(1)));
         last = Some(priority);
         if priority != old {
-            new[index].replace(range, priority.to_string());
+            new[index].replace(rule.range, priority.to_string());
+            if rule.pivot {
+                pivots.entry(old).or_insert(priority);
+            }
         }
     }
     let new: Vec<String> = new.into_iter().map(Edits::finish).collect();
@@ -83,6 +112,24 @@ pub(super) fn distinct(xml: &str, nodes: &[Range<usize>], edits: &mut Vec<(Range
             edits.push((node.clone(), new));
         }
     }
+    pivots
+}
+
+/// A pivot table with the new priorities of its rules, if it has any of them.
+pub(super) fn in_pivot_table(xml: &str, new: &BTreeMap<u32, u32>) -> Option<String> {
+    let doc = Document::parse(xml).ok()?;
+    let mut edits = Edits::new(xml);
+    for node in doc.descendants() {
+        let written = node
+            .attribute("priority")
+            .and_then(|n| n.trim().parse().ok());
+        let priority = written.and_then(|old: u32| new.get(&old));
+        if let Some(priority) = priority.filter(|_| node.tag_name().name() == "conditionalFormat") {
+            edits.attribute(node, "priority", Some(&priority.to_string()));
+        }
+    }
+    let new = edits.finish();
+    (new != xml).then_some(new)
 }
 
 #[cfg(test)]
@@ -92,7 +139,7 @@ mod tests {
     const XML: &str = r#"<s><c><cfRule type="top10" priority="2"/><x:cfRule priority = '1' text="priority=&quot;7"/></c><c><cfRule priority="3"/></c><d priority="2"/></s>"#;
 
     fn numbers(xml: &str) -> Vec<u32> {
-        priorities(xml).into_iter().map(|(_, n)| n).collect()
+        priorities(xml).iter().map(|rule| rule.priority).collect()
     }
 
     #[test]
