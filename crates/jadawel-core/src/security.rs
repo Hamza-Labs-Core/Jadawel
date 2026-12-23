@@ -370,7 +370,7 @@ impl SafeZip {
 
     /// A number that changes with every part but these, which have lower-case names.
     pub(crate) fn print(&mut self, without: &[String]) -> Option<String> {
-        crate::keep::print(&mut self.archive, without)
+        crate::keep::parts_print(&mut self.archive, without)
     }
 
     pub fn entry_names(&self) -> Vec<String> {
