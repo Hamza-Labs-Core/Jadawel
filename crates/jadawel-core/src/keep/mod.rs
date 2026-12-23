@@ -17,9 +17,9 @@ mod package;
 mod plan;
 mod priorities;
 mod results;
+mod rules;
 mod sheet;
 mod steps;
-mod rules;
 mod strings;
 mod styles;
 mod workbook;
@@ -43,8 +43,8 @@ pub(crate) use results::{add as add_results, print as parts_print, read as read_
 pub(crate) use rules::sheet_with_rules;
 pub(crate) use steps::Step;
 pub(crate) use steps::{anchor, read_areas};
-pub(crate) use xml::{child, elements, is_on};
 use xml::raw;
+pub(crate) use xml::{child, elements, is_on};
 
 const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";

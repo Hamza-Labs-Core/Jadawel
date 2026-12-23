@@ -911,59 +911,52 @@ pub(crate) fn read_dxf(
     total_bytes: &mut usize,
     limits: &SecurityLimits,
 ) -> Result<(CellStyle, DxfStyle)> {
-                    let mut style = CellStyle::default();
-                    let mut dxf_style = DxfStyle::default();
-                    for ch in dxf.children().filter(|n| n.is_element()) {
-                        match ch.tag_name().name() {
-                            "font" => {
-                                let (font, dxf_font) = parse_dxf_font_node(
-                                    ch,
-                                    theme_colors,
-                                    indexed_colors,
-                                    total_bytes,
-                                    limits,
-                                )?;
-                                style.font = font;
-                                dxf_style.font_family = dxf_font.font_family;
-                                dxf_style.font_size_pt = dxf_font.font_size_pt;
-                                dxf_style.bold = dxf_font.bold;
-                                dxf_style.italic = dxf_font.italic;
-                                dxf_style.underline = dxf_font.underline;
-                                dxf_style.strikethrough = dxf_font.strikethrough;
-                                dxf_style.text_color = dxf_font.text_color;
-                                dxf_style.theme_text = dxf_font.theme_text;
-                            }
-                            "fill" => {
-                                style.fill =
-                                    parse_fill_node(ch, theme_colors, indexed_colors, true);
-                                dxf_style.fill_color = style.fill.background;
-                            }
-                            "border" => {
-                                let (b, tb) =
-                                    parse_dxf_border_node(ch, theme_colors, indexed_colors);
-                                style.borders = b;
-                                dxf_style.borders = tb;
-                            }
-                            "alignment" => {
-                                style.alignment = parse_alignment_node(ch);
-                            }
-                            "numFmt" => {
-                                if let Some(id_s) = ch.attribute("numFmtId") {
-                                    if let Ok(id) = id_s.parse::<u32>() {
-                                        style.num_fmt_id = id;
-                                        dxf_style.num_fmt_id = Some(id);
-                                    }
-                                }
-                                if let Some(code) = ch.attribute("formatCode") {
-                                    account_bytes(total_bytes, code.len(), limits)?;
-                                    let arc: Arc<str> = Arc::from(code);
-                                    style.num_fmt_code = Some(Arc::clone(&arc));
-                                    dxf_style.num_fmt_code = Some(arc);
-                                }
-                            }
-                            _ => {}
-                        }
+    let mut style = CellStyle::default();
+    let mut dxf_style = DxfStyle::default();
+    for ch in dxf.children().filter(|n| n.is_element()) {
+        match ch.tag_name().name() {
+            "font" => {
+                let (font, dxf_font) =
+                    parse_dxf_font_node(ch, theme_colors, indexed_colors, total_bytes, limits)?;
+                style.font = font;
+                dxf_style.font_family = dxf_font.font_family;
+                dxf_style.font_size_pt = dxf_font.font_size_pt;
+                dxf_style.bold = dxf_font.bold;
+                dxf_style.italic = dxf_font.italic;
+                dxf_style.underline = dxf_font.underline;
+                dxf_style.strikethrough = dxf_font.strikethrough;
+                dxf_style.text_color = dxf_font.text_color;
+                dxf_style.theme_text = dxf_font.theme_text;
+            }
+            "fill" => {
+                style.fill = parse_fill_node(ch, theme_colors, indexed_colors, true);
+                dxf_style.fill_color = style.fill.background;
+            }
+            "border" => {
+                let (b, tb) = parse_dxf_border_node(ch, theme_colors, indexed_colors);
+                style.borders = b;
+                dxf_style.borders = tb;
+            }
+            "alignment" => {
+                style.alignment = parse_alignment_node(ch);
+            }
+            "numFmt" => {
+                if let Some(id_s) = ch.attribute("numFmtId") {
+                    if let Ok(id) = id_s.parse::<u32>() {
+                        style.num_fmt_id = id;
+                        dxf_style.num_fmt_id = Some(id);
                     }
+                }
+                if let Some(code) = ch.attribute("formatCode") {
+                    account_bytes(total_bytes, code.len(), limits)?;
+                    let arc: Arc<str> = Arc::from(code);
+                    style.num_fmt_code = Some(Arc::clone(&arc));
+                    dxf_style.num_fmt_code = Some(arc);
+                }
+            }
+            _ => {}
+        }
+    }
     Ok((style, dxf_style))
 }
 
