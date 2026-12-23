@@ -13,7 +13,7 @@ use crate::edit::shift_formula_relative;
 use crate::formula::ast::BinaryOp;
 use crate::formula::eval::{holds, Checks, Shared};
 use crate::keep::{Kept, Step};
-use crate::model::{BorderEdge, CellError, CellStyle, CellValue, Color, MergedRange, Workbook};
+use crate::model::{BorderEdge, CellStyle, CellValue, Color, MergedRange, Workbook};
 use crate::table::DxfStyle;
 
 mod icons;
@@ -65,7 +65,7 @@ impl Look {
         macro_rules! take {
             ($($name:ident).+) => {
                 if format.$($name).+.is_none() {
-                    format.$($name).+ = other.$($name).+.clone();
+                    format.$($name).+.clone_from(&other.$($name).+);
                 }
             };
         }
