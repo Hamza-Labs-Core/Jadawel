@@ -16,7 +16,7 @@ winit = ["slint/backend-winit", "slint/unstable-winit-030", "maktab-kit/winit"]
 arboard.workspace = true
 jadawel-core.workspace = true
 jadawel-render.workspace = true
-maktab-kit = { workspace = true, features = ["slint", "update", "print"] }
+maktab-kit = { workspace = true, features = ["slint", "update", "save", "print"] }
 slint.workspace = true
 tracing.workspace = true
 
@@ -28,6 +28,7 @@ clipboard-win = "5"
 slint-build.workspace = true
 
 [dev-dependencies]
+tempfile = "3"
 i-slint-backend-testing = { workspace = true, features = ["renderer-software"] }
 tiny-skia.workspace = true
 zip.workspace = true
