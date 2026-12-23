@@ -26,6 +26,7 @@ pub mod model;
 mod number_code;
 pub mod numfmt;
 pub mod parser;
+mod search;
 pub mod security;
 pub mod table;
 pub mod table_xml;

@@ -1,6 +1,7 @@
 //! Window-owned editor state. Only the journal owns a workbook. Grid layout and
 //! the on-screen raster are derived from its current revision.
 mod format;
+mod replace;
 mod size;
 
 use std::cell::RefCell;
@@ -224,6 +225,7 @@ fn bind_editor_inner(
     editor.borrow_mut().this = Rc::downgrade(&editor);
     format::bind(win, &editor);
     size::bind(win, &editor);
+    replace::bind(win, &editor);
 
     let weak = win.as_weak();
     let model = editor.clone();
@@ -441,6 +443,7 @@ fn nothing_to_show(session: EditSession) -> EditSession {
 /// One search of the active sheet.
 struct Search {
     query: String,
+    options: jadawel_core::model::FindOptions,
     matcher: FindMatcher,
     /// The revision and the sheet the matches belong to.
     of: (u64, usize),
@@ -1586,18 +1589,20 @@ impl Editor {
             self.finish(w, Err(error));
             return;
         }
-        self.begin_find(query);
+        w.global::<crate::FindBar>().set_result("".into());
+        self.begin_find(query, replace::options(w));
         self.continue_find(w, true);
         self.finish(w, Ok(()));
     }
 
-    fn begin_find(&mut self, query: &str) {
+    fn begin_find(&mut self, query: &str, options: jadawel_core::model::FindOptions) {
         self.find_timer.stop();
         self.viewport.find_matches.clear();
         self.viewport.current_find_match = None;
-        self.search = (!query.trim().is_empty()).then(|| Search {
+        self.search = (!query.is_empty()).then(|| Search {
             query: query.to_owned(),
-            matcher: FindMatcher::new(query),
+            options,
+            matcher: FindMatcher::with(query, options),
             of: (self.session.revision(), self.sheet),
             cursor: None,
             current: 0,
@@ -1695,6 +1700,22 @@ impl Editor {
         self.refresh_find(w);
         let selected = self.selection();
         let cell = (selected.focus_row, selected.focus_col);
+        // At either end, the search goes on in the other sheets.
+        let landed = self.search.as_ref().filter(|s| s.landed == Some(selected));
+        let landed = landed.map(|search| search.current);
+        let before = |found: &[(u32, u32)]| match (landed, forward) {
+            (Some(at), true) => found.len().saturating_sub(at + 1),
+            (Some(at), false) => at,
+            (None, true) => found.len() - found.partition_point(|&at| at <= cell),
+            (None, false) => found.partition_point(|&at| at < cell),
+        };
+        if self.search.as_ref().is_some_and(|search| search.done)
+            && before(&self.viewport.find_matches) == 0
+            && self.find_in_other_sheets(w, forward)
+        {
+            self.finish(w, Ok(()));
+            return;
+        }
         let found = &self.viewport.find_matches;
         let total = found.len();
         if let Some(search) = self.search.as_mut().filter(|_| total > 0) {
@@ -1724,8 +1745,8 @@ impl Editor {
         let Some(search) = self.search.as_ref().filter(|s| s.of != now) else {
             return;
         };
-        let query = search.query.clone();
-        self.begin_find(&query);
+        let (query, options) = (search.query.clone(), search.options);
+        self.begin_find(&query, options);
         self.continue_find(w, false);
         let selected = self.selection();
         let cell = (selected.focus_row, selected.focus_col);

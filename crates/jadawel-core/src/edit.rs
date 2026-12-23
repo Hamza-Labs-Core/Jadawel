@@ -3,6 +3,7 @@
 //! structural row/column shifting with A1 reference rewriting, and bounded undo/redo.
 
 mod format;
+mod replace;
 mod size;
 mod sort_filter;
 
@@ -38,6 +39,7 @@ pub use format::{
     font_size, number_format_is_valid, shown_borders, BorderPatch, NUMBER_FORMAT_MESSAGE,
 };
 
+pub use replace::{ReplaceIn, ReplaceReport};
 pub use size::{HIDE_ALL_MESSAGE, MAX_COL_WIDTH_PX, MAX_ROW_HEIGHT_PX};
 
 /// Shown when merged cells make a fill impossible. Same wording as Excel.
@@ -788,71 +790,7 @@ impl EditSession {
                     removes_cell,
                     adds_cell,
                 },
-                |wb| {
-                    let target_style = if wb.style(existing_style).quote_prefix != want_quote_prefix
-                    {
-                        let mut next = wb.style(existing_style).clone();
-                        next.quote_prefix = want_quote_prefix;
-                        intern_style_in(wb, next)
-                    } else {
-                        existing_style
-                    };
-                    let raw_text = raw.strip_prefix('\'').unwrap_or(raw);
-                    let tbl = &mut wb.sheets[sheet_idx].tables[t_idx];
-                    let col_idx = tbl
-                        .column_index_for_col(col)
-                        .expect("header_table_idx checked column bounds");
-                    let old_col_name = tbl
-                        .columns
-                        .get(col_idx)
-                        .map(|c| c.name.clone())
-                        .unwrap_or_default();
-                    let tbl_display_name = tbl.display_name.clone();
-                    let tbl_internal_name = tbl.name.clone();
-                    let tbl_range = tbl.range;
-                    let preferred = (!raw_text.trim().is_empty()).then_some(raw_text);
-                    let unique_name = tbl.unique_column_name(preferred, Some(col_idx));
-                    if let Some(tc) = tbl.columns.get_mut(col_idx) {
-                        if tc.name != unique_name {
-                            tc.name = unique_name.clone();
-                            tbl.dirty = true;
-                        }
-                    }
-                    wb.sheets[sheet_idx].set_cell(
-                        row,
-                        col,
-                        Cell {
-                            value: CellValue::text(unique_name.as_str()),
-                            formula: None,
-                            style_id: target_style,
-                            ..Cell::default()
-                        },
-                    );
-                    if !old_col_name.is_empty() && old_col_name != unique_name {
-                        rewrite_workbook_structured_refs(
-                            wb,
-                            Some((sheet_idx, tbl_range)),
-                            &StructuredRefRewrite::RenameColumn {
-                                table_name: &tbl_display_name,
-                                old_col: &old_col_name,
-                                new_col: &unique_name,
-                                rewrite_unqualified: true,
-                            },
-                        );
-                        if !tbl_internal_name.eq_ignore_ascii_case(&tbl_display_name) {
-                            rewrite_workbook_structured_refs(
-                                wb,
-                                None,
-                                &StructuredRefRewrite::RenameColumn {
-                                    table_name: &tbl_internal_name,
-                                    old_col: &old_col_name,
-                                    new_col: &unique_name,
-                                    rewrite_unqualified: false,
-                                },
-                            );
-                        }
-                    }
-                },
+                |wb| rename_table_header(wb, sheet_idx, t_idx, row, col, raw),
             );
         }
 
@@ -934,20 +872,7 @@ impl EditSession {
                         );
                     }
                 } else {
-                    let val = if raw.contains('-')
-                        && wb
-                            .format_code_for(target_style)
-                            .is_some_and(crate::numfmt::is_calendar_date)
-                    {
-                        crate::hijri::parse_iso_datetime_to_serial(raw, wb.date_1904)
-                            .map(CellValue::Number)
-                            .unwrap_or_else(|| parse_literal_input(raw))
-                    } else if wb.format_code_for(target_style) == Some("@") {
-                        // A cell for text keeps what is typed, such as 007.
-                        CellValue::text(raw)
-                    } else {
-                        parse_literal_input(raw)
-                    };
+                    let val = typed_value(wb, target_style, raw);
                     wb.sheets[sheet_idx].set_cell(
                         row,
                         col,
@@ -2263,7 +2188,7 @@ impl EditSession {
                     if let Some(spec) = last_col {
                         // Columns that are alike to the end of the sheet stay so.
                         for c in MAX_EXCEL_COLS - count.min(MAX_EXCEL_COLS)..MAX_EXCEL_COLS {
-                            sheet.columns.insert(c, spec.clone());
+                            sheet.columns.insert(c, spec);
                         }
                     }
                     shrink_merges(&mut sheet.merged_cells, at_col, del_end, count, false);
@@ -3947,6 +3872,91 @@ fn validate_sheet_name(raw: &str, existing: &[Sheet], skip_idx: Option<usize>) -
         ));
     }
     Ok(trimmed.to_string())
+}
+
+/// Type in the header cell of a table column, which renames the column in every formula.
+fn rename_table_header(
+    wb: &mut Workbook,
+    sheet_idx: usize,
+    t_idx: usize,
+    row: u32,
+    col: u32,
+    raw: &str,
+) {
+    let existing_style = format::base_style(wb, &wb.sheets[sheet_idx], row, col);
+    let target_style = if wb.style(existing_style).quote_prefix {
+        let mut next = wb.style(existing_style).clone();
+        next.quote_prefix = false;
+        intern_style_in(wb, next)
+    } else {
+        existing_style
+    };
+    let raw_text = raw.strip_prefix('\'').unwrap_or(raw);
+    let tbl = &mut wb.sheets[sheet_idx].tables[t_idx];
+    let col_idx = tbl
+        .column_index_for_col(col)
+        .expect("header_table_idx checked column bounds");
+    let old_col_name = tbl
+        .columns
+        .get(col_idx)
+        .map(|c| c.name.clone())
+        .unwrap_or_default();
+    let tbl_display_name = tbl.display_name.clone();
+    let tbl_internal_name = tbl.name.clone();
+    let tbl_range = tbl.range;
+    let preferred = (!raw_text.trim().is_empty()).then_some(raw_text);
+    let unique_name = tbl.unique_column_name(preferred, Some(col_idx));
+    if let Some(tc) = tbl.columns.get_mut(col_idx) {
+        if tc.name != unique_name {
+            tc.name = unique_name.clone();
+            tbl.dirty = true;
+        }
+    }
+    wb.sheets[sheet_idx].set_cell(
+        row,
+        col,
+        Cell {
+            value: CellValue::text(unique_name.as_str()),
+            formula: None,
+            style_id: target_style,
+            ..Cell::default()
+        },
+    );
+    if !old_col_name.is_empty() && old_col_name != unique_name {
+        rewrite_workbook_structured_refs(
+            wb,
+            Some((sheet_idx, tbl_range)),
+            &StructuredRefRewrite::RenameColumn {
+                table_name: &tbl_display_name,
+                old_col: &old_col_name,
+                new_col: &unique_name,
+                rewrite_unqualified: true,
+            },
+        );
+        if !tbl_internal_name.eq_ignore_ascii_case(&tbl_display_name) {
+            rewrite_workbook_structured_refs(
+                wb,
+                None,
+                &StructuredRefRewrite::RenameColumn {
+                    table_name: &tbl_internal_name,
+                    old_col: &old_col_name,
+                    new_col: &unique_name,
+                    rewrite_unqualified: false,
+                },
+            );
+        }
+    }
+}
+
+/// The value of what is typed in a cell with this style. A date is typed by its digits.
+fn typed_value(wb: &Workbook, style_id: usize, raw: &str) -> CellValue {
+    let date = raw.contains('-')
+        && wb
+            .format_code_for(style_id)
+            .is_some_and(crate::numfmt::is_calendar_date);
+    date.then(|| crate::hijri::parse_iso_datetime_to_serial(raw, wb.date_1904))
+        .flatten()
+        .map_or_else(|| parse_literal_input(raw), CellValue::Number)
 }
 
 fn parse_literal_input(raw: &str) -> CellValue {

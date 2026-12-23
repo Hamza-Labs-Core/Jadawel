@@ -12,6 +12,7 @@ import { AppInk, Label, Tool, DialogButton, Caption, Field } from "widgets.slint
 import { CellFormat } from "cell-format.slint";
 import { CellSize, SizeDialog, HeaderMenu } from "cell-size.slint";
 import { FormatPane } from "format-pane.slint";
+import { FindBar, FindCard } from "find-card.slint";
 import { ColourDialog, NumberFormatDialog } from "format-dialogs.slint";
 export { Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase }
 
@@ -349,20 +350,17 @@ export component JadawelEditor inherits Window {
     public function open-find() {
         if (root.update-installing || root.dialog != "" || !root.action(EditAction.commit,0)) { return; }
         root.find-open = true;
-        find-field.focus();
-        find-field.select-all();
+        find-card.start();
         root.find-changed(root.find-query);
+    }
+    public function open-replace() {
+        find-card.replacing = true;
+        root.open-find();
     }
     public function close-find() {
         root.find-open = false;
         root.find-changed("");
         root.focus-grid();
-    }
-    function cycle-find(backwards: bool) {
-        if (find-field.has-focus) { if (backwards) { find-close.focus-button(); } else { find-previous.focus-button(); } }
-        else if (find-previous.has-focus) { if (backwards) { find-field.focus(); } else { find-next.focus-button(); } }
-        else if (find-next.has-focus) { if (backwards) { find-previous.focus-button(); } else { find-close.focus-button(); } }
-        else { if (backwards) { find-next.focus-button(); } else { find-field.focus(); } }
     }
     public function open-about() {
         if (root.update-installing || !root.action(EditAction.commit,0)) { return; }
@@ -507,6 +505,7 @@ export component JadawelEditor inherits Window {
         { id: 74, ar: "تحديد العمود", en: "Select column", keys: "Ctrl+Space" },
         { id: 75, ar: "تحديد الصف", en: "Select row", keys: "Shift+Space" },
         { id: 76, ar: "تحديد الكل", en: "Select all", keys: "Ctrl+A" },
+        { id: 77, ar: "بحث واستبدال", en: "Find and replace", keys: "Ctrl+H" },
     ];
     function run-command(id: int) {
         if id == 35 { root.show-chart(); return; }
@@ -518,6 +517,7 @@ export component JadawelEditor inherits Window {
         }
         if (root.update-installing) { return; }
         if (id == 40) { root.open-find(); return; }
+        if (id == 77) { root.open-replace(); return; }
         if (id == 41) { root.copy-selection(); root.focus-grid(); return; }
         if (id == 42) { root.open-about(); return; }
         if (id == 50) { root.run-format("underline",""); return; }
@@ -764,13 +764,14 @@ export component JadawelEditor inherits Window {
                 if (ev.text == Key.Tab || ev.text == Key.Backtab || ev.text == Key.Return) { return reject; }
             }
             if ((ev.modifiers.control || ev.modifiers.meta) && (ev.text == "f" || ev.text == "F")) { root.open-find(); return accept; }
+            if (ev.modifiers.control && !ev.modifiers.alt && (ev.text == "h" || ev.text == "H")) { root.open-replace(); return accept; }
             if (root.find-open && ev.text == Key.F3) { root.find-step(!ev.modifiers.shift); return accept; }
             // The find field keeps its own editing keys, such as Ctrl+Z.
-            if (find-field.has-focus || find-previous.has-focus || find-next.has-focus || find-close.has-focus) {
+            if (find-card.has-focus) {
                 if (ev.text == Key.Escape) { root.close-find(); return accept; }
-                if (ev.text == Key.Return && find-field.has-focus) { root.find-step(!ev.modifiers.shift); return accept; }
+                if (ev.text == Key.Return && find-card.enter(ev.modifiers.shift)) { return accept; }
                 if (ev.text == Key.Tab || ev.text == Key.Backtab) {
-                    root.cycle-find(ev.modifiers.shift || ev.text == Key.Backtab);
+                    find-card.cycle(ev.modifiers.shift || ev.text == Key.Backtab);
                     return accept;
                 }
                 // Save, bold, italic and the command search work from here too.
@@ -1207,31 +1208,13 @@ export component JadawelEditor inherits Window {
                     thumb: root.thumb-x; ratio: root.scroll-x-ratio; mirrored: root.sheet-rtl;
                     moved-to(ratio) => { root.scroll-to(false,ratio); }
                 }
-                find-card := Rectangle {
-                    visible: root.find-open;
-                    width: 360px; height: 40px; y: 12px; x: root.ui-rtl ? 16px : parent.width - self.width - 16px;
-                    background: Tokens.popover; border-width: 1px; border-color: Tokens.border-control; border-radius: 8px;
-                    drop-shadow-blur: 16px; drop-shadow-offset-y: 4px; drop-shadow-color: Tokens.dark ? #00000073 : #1118271f;
-                    pure function start(offset: length, size: length) -> length { return root.ui-rtl ? self.width - offset - size : offset; }
-                    TouchArea { scroll-event(ev) => { accept } }
-                    Icon { x: find-card.start(10px,16px); y: 12px; width: 16px; height: 16px; icon: JadawelIcons.find; color: Tokens.ink-body; }
-                    Rectangle {
-                        x: find-card.start(34px,152px); y: 4px; width: 152px; height: 32px; clip: true;
-                        if root.find-query == "": Label { width: 100%; height: 100%; text: root.ui-rtl ? "بحث في الورقة" : "Find in sheet"; color: Tokens.ink-muted; accessible-role: none; }
-                        find-field := Field {
-                            width: 100%; height: 100%; horizontal-alignment: root.ui-rtl ? right : left;
-                            text <=> root.find-query; enabled: root.find-open && !root.update-installing;
-                            accessible-label: root.ui-rtl ? "بحث في الورقة" : "Find in sheet";
-                            edited => { root.find-changed(self.text); }
-                        }
-                    }
-                    Label { x: find-card.start(190px,70px); width: 70px; height: 100%; horizontal-alignment: center; color: Tokens.ink-body; text: root.find-status; }
-                    find-previous := IconButton { x: find-card.start(264px,28px); y: 6px; icon: EditIcons.move-up; enabled: root.find-open;
-                        text: root.ui-rtl ? "النتيجة السابقة" : "Previous match"; shortcut: "Shift+F3"; clicked => { root.find-step(false); } }
-                    find-next := IconButton { x: find-card.start(294px,28px); y: 6px; icon: EditIcons.move-down; enabled: root.find-open;
-                        text: root.ui-rtl ? "النتيجة التالية" : "Next match"; shortcut: "F3"; clicked => { root.find-step(true); } }
-                    find-close := IconButton { x: find-card.start(326px,28px); y: 6px; icon: AppIcons.close; enabled: root.find-open;
-                        text: root.ui-rtl ? "إغلاق البحث" : "Close find"; shortcut: "Esc"; clicked => { root.close-find(); } }
+                find-card := FindCard {
+                    visible: root.find-open; open: root.find-open; available: !root.update-installing;
+                    read-only: root.read-only; y: 12px; x: root.ui-rtl ? 16px : parent.width - self.width - 16px;
+                    query <=> root.find-query; status: root.find-status;
+                    edited(query) => { root.find-changed(query); }
+                    step(forward) => { root.find-step(forward); }
+                    close => { root.close-find(); }
                 }
                 header-menu := HeaderMenu {
                     visible: root.menu != 0; width: 100%; height: 100%; enabled: root.menu != 0;
