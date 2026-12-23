@@ -255,8 +255,8 @@ impl Step {
         let new = match self {
             Self::Rename { old, new } => replace_sheet_refs_in_formula(formula, old, Some(new)),
             Self::Delete(name) => {
-                let used = sheets_in(formula, home);
-                if used.iter().any(|sheet| same_name(sheet, name)) {
+                // Also `Sheet!Name`, which has no cells in it.
+                if replace_sheet_refs_in_formula(formula, name, Some("\u{1}")) != formula {
                     return None;
                 }
                 formula.to_owned()
@@ -412,7 +412,116 @@ impl Step {
         }
     }
 
+    /// This step and the next one in one, if they insert or delete at the same place.
+    pub(crate) fn merged(&self, next: &Self) -> Option<Self> {
+        let (
+            Self::Shift {
+                sheet,
+                at,
+                delta,
+                rows,
+            },
+            Self::Shift {
+                sheet: next_sheet,
+                at: next_at,
+                delta: next_delta,
+                rows: next_rows,
+            },
+        ) = (self, next)
+        else {
+            return None;
+        };
+        let (a, b) = (i64::from(*at), i64::from(*next_at));
+        let together = match (*delta > 0, *next_delta > 0) {
+            // In what was just inserted, or right before or behind it.
+            (true, true) => (a..=a + delta).contains(&b),
+            // Up to what was just deleted, from both sides.
+            (false, false) => b <= a && a <= b - next_delta,
+            _ => false,
+        };
+        (together && sheet == next_sheet && rows == next_rows).then(|| Self::Shift {
+            sheet: sheet.clone(),
+            at: *at.min(next_at),
+            delta: delta + next_delta,
+            rows: *rows,
+        })
+    }
+
+    /// The rule after rows or columns are inserted or deleted, if all of its cells and all
+    /// that it looks at are on one side of them. `None` if it takes a closer look.
+    fn beside(&self, home: &str, rule: &Rule) -> Option<Fate<Rule>> {
+        let Self::Shift {
+            sheet,
+            at,
+            delta,
+            rows,
+        } = self
+        else {
+            return None;
+        };
+        let line = |r: &MergedRange| match rows {
+            true => (i64::from(r.start_row), i64::from(r.end_row)),
+            false => (i64::from(r.start_col), i64::from(r.end_col)),
+        };
+        let from = anchor(&rule.areas).filter(|_| same_name(sheet, home))?;
+        let from = i64::from(if *rows { from.0 } else { from.1 });
+        let span = std::cell::Cell::new((i64::MAX, i64::MIN));
+        let add = |(first, last): (i64, i64)| {
+            let (low, high) = span.get();
+            span.set((low.min(first), high.max(last)));
+        };
+        rule.areas.iter().for_each(|area| add(line(area)));
+        let elsewhere = std::cell::Cell::new(false);
+        for formula in &rule.formulas {
+            if formula.contains('!') && spans_sheets(formula) {
+                return None;
+            }
+            map_references(formula, [home, home], home, &|sheet, range| {
+                if !same_name(sheet, home) {
+                    elsewhere.set(true);
+                }
+                let (first, last) = line(&range);
+                add((first, last));
+                // The last cell of the rule may look further than the first.
+                for area in &rule.areas {
+                    let (low, high) = line(area);
+                    add((low + first - from, high + last - from));
+                }
+                Moved::Stays(range)
+            });
+        }
+        let (low, high) = span.get();
+        let at = i64::from(*at);
+        if high < at {
+            return Some(Fate::Stays(rule.clone()));
+        }
+        let limit = i64::from(if *rows {
+            MAX_EXCEL_ROWS
+        } else {
+            MAX_EXCEL_COLS
+        });
+        let behind = low >= at - (*delta).min(0) && high + delta < limit;
+        if !behind || elsewhere.get() {
+            return None;
+        }
+        let Fate::Stays(areas) = self.areas(home, &rule.areas) else {
+            return None;
+        };
+        let formulas = rule.formulas.iter().map(|text| self.formula(text, home));
+        Some(Fate::Stays(Rule {
+            areas,
+            formulas: formulas.collect::<Option<_>>()?,
+        }))
+    }
+
     pub(super) fn rule(&self, home: &str, rule: Rule) -> Fate<Rule> {
+        if let Some(fate) = self.beside(home, &rule) {
+            return fate;
+        }
+        self.closely(home, rule)
+    }
+
+    fn closely(&self, home: &str, rule: Rule) -> Fate<Rule> {
         let areas = match self.areas(home, &rule.areas) {
             Fate::Stays(areas) => areas,
             Fate::Gone => return Fate::Gone,
@@ -753,6 +862,69 @@ mod tests {
         assert_eq!(rule(vec![rows(0, 1)], "A1:A10", "A1>A2"), "A2:A11 A2>A3");
         // All rules are above the new row, and all they look at is below it.
         assert_eq!(rule(vec![rows(4, 1)], "A1:A3", "A1>A9"), "A1:A3 A1>A10");
+    }
+
+    #[test]
+    fn the_short_way_gives_the_same_answer() {
+        let formulas = [
+            "B1>$D$1",
+            "A1>A2",
+            "$B1>$D$5",
+            "SUM(A$1:A1)>5",
+            "T!A1>B9",
+            "5",
+        ];
+        for areas in ["A1:A10", "B4:C6", "B4:B5 D8:D9", "A7"] {
+            for formula in formulas {
+                for at in 0..14 {
+                    for (delta, rows) in
+                        [(1, true), (-1, true), (-3, true), (2, false), (-1, false)]
+                    {
+                        let step = Step::Shift {
+                            sheet: "S".into(),
+                            at,
+                            delta,
+                            rows,
+                        };
+                        let rule = Rule {
+                            areas: read_areas(areas).unwrap(),
+                            formulas: vec![formula.into()],
+                        };
+                        if let Some(short) = step.beside("S", &rule) {
+                            let long = step.closely("S", rule);
+                            assert_eq!(short, long, "{areas} {formula} {step:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn steps_at_one_place_become_one() {
+        let merged = |a: (u32, i64), b: (u32, i64)| {
+            let step = rows(a.0, a.1).merged(&rows(b.0, b.1))?;
+            for cell in 0..30 {
+                let one = match rows(a.0, a.1).cell("S", cell, 0) {
+                    Place::Here(row, col) => rows(b.0, b.1).cell("S", row, col),
+                    gone => gone,
+                };
+                assert_eq!(step.cell("S", cell, 0), one, "{a:?} {b:?} {cell}");
+            }
+            match step {
+                Step::Shift { at, delta, .. } => Some((at, delta)),
+                _ => None,
+            }
+        };
+        assert_eq!(merged((4, 1), (4, 1)), Some((4, 2)));
+        assert_eq!(merged((4, 2), (6, 3)), Some((4, 5)));
+        assert_eq!(merged((4, 2), (7, 1)), None);
+        assert_eq!(merged((4, 2), (3, 1)), None);
+        assert_eq!(merged((4, -1), (4, -2)), Some((4, -3)));
+        assert_eq!(merged((4, -2), (3, -1)), Some((3, -3)));
+        assert_eq!(merged((4, -2), (2, -4)), Some((2, -6)));
+        assert_eq!(merged((4, -2), (5, -1)), None);
+        assert_eq!(merged((4, 1), (4, -1)), None);
     }
 
     #[test]
