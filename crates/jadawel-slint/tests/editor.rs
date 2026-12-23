@@ -1739,6 +1739,28 @@ fn click_label(w: &JadawelEditor, label: &str) {
     click_at(w, at.x + size.width / 2., at.y + size.height / 2.);
 }
 
+/// Click a row of the open File menu. The menu is its own surface: its rows
+/// report positions inside it. It hangs 32px below the top of its button, 340px
+/// wide, flush with the button's outer edge.
+fn click_file_row(w: &JadawelEditor, label: &str) {
+    let find = |label: &str| {
+        i_slint_backend_testing::ElementHandle::find_by_accessible_label(w, label)
+            .find(|e| e.accessible_role() == Some(i_slint_backend_testing::AccessibleRole::Button))
+            .unwrap_or_else(|| panic!("no button labelled {label:?}"))
+    };
+    let rtl = w.get_ui_rtl();
+    let file = find(if rtl { "ملف" } else { "File" });
+    let (at, size) = (file.absolute_position(), file.size());
+    let left = if rtl { at.x + size.width - 340. } else { at.x };
+    let row = find(label);
+    let (place, size) = (row.absolute_position(), row.size());
+    click_at(
+        w,
+        left + place.x + size.width / 2.,
+        at.y + 32. + place.y + size.height / 2.,
+    );
+}
+
 fn has_label(w: &JadawelEditor, label: &str) -> bool {
     i_slint_backend_testing::ElementHandle::find_by_accessible_label(w, label)
         .any(|e| e.size().width > 0.)
@@ -1807,20 +1829,13 @@ fn every_title_bar_control_answers_a_click() {
 
         click_label(&w, t("ملف", "File"));
         assert!(has_label(&w, t("حفظ باسم", "Save as")));
-        assert!(has_label(
+        click_file_row(
             &w,
             t(
                 "تصدير المصنف أو الورقة النشطة",
-                "Export workbook or active sheet"
-            )
-        ));
-        // The fourth file-menu row is Export, below the File button.
-        let file =
-            i_slint_backend_testing::ElementHandle::find_by_accessible_label(&w, t("ملف", "File"))
-                .next()
-                .unwrap();
-        let pos = file.absolute_position();
-        click_at(&w, pos.x + 20., pos.y + 30. + 4. + 126.);
+                "Export workbook or active sheet",
+            ),
+        );
         assert_eq!(w.get_dialog(), "export");
         w.set_dialog("".into());
         w.invoke_focus_grid();
@@ -1833,7 +1848,7 @@ fn every_title_bar_control_answers_a_click() {
             true
         });
         click_label(&w, t("ملف", "File"));
-        click_at(&w, pos.x + 20., pos.y + 30. + 4. + 18.);
+        click_file_row(&w, t("مصنف جديد", "New workbook"));
         assert_eq!(started.get(), 1);
         assert!(w.get_dialog().is_empty() && w.get_message().is_empty());
         for key in ["n", "ى"] {
@@ -1847,6 +1862,17 @@ fn every_title_bar_control_answers_a_click() {
             t("تعذّر فتح نافذة جديدة.", "Could not open a new window.")
         );
         w.set_message("".into());
+
+        // The next row asks for a file, as does Ctrl+O.
+        let asked = Rc::new(std::cell::Cell::new(0));
+        let count = asked.clone();
+        w.on_open_files(move || count.set(count.get() + 1));
+        click_label(&w, t("ملف", "File"));
+        click_file_row(&w, t("فتح…", "Open…"));
+        for key in ["o", "خ"] {
+            ctrl(&w, key);
+        }
+        assert_eq!(asked.get(), 3);
 
         // Quick save opens the save dialog.
         click_label(&w, t("حفظ", "Save"));
@@ -2132,6 +2158,7 @@ fn toolbar_preserves_quick_commands() {
         (33, "Check for updates"),
         (34, "Sort and filter"),
         (35, "Insert chart"),
+        (200, "Open a file"),
         (40, "Find in sheet"),
         (47, "Cut selected cells"),
         (41, "Copy selected cells"),
@@ -2182,6 +2209,21 @@ fn toolbar_preserves_quick_commands() {
                 assert_eq!(command.en.as_str(), name);
                 assert!(!command.ar.is_empty());
             }
+        }
+    }
+}
+
+/// Two commands with one id would run the same thing. The files opened last
+/// take the ids from `first-command` on.
+#[test]
+fn every_command_has_an_id_of_its_own() {
+    let w = editor(EditSession::new_blank(false));
+    let files = w.global::<jadawel_slint::RecentFiles>().get_first_command();
+    let mut names = std::collections::BTreeMap::new();
+    for command in w.get_commands().iter() {
+        assert!((0..files).contains(&command.id), "{}", command.en);
+        if let Some(other) = names.insert(command.id, command.en.clone()) {
+            panic!("{} is both {other} and {}", command.id, command.en);
         }
     }
 }
