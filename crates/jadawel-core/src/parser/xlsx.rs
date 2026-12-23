@@ -233,6 +233,7 @@ pub fn parse_xlsx_from_zip(
     let date_1904 = wb.date_1904;
     let theme_colors = wb.theme_colors.clone();
     let indexed_colors = wb.indexed_colors.clone();
+    let mut preserved = PreservedParts::default();
 
     for (sheet_name, sheet_path, index, visibility) in sheet_entries {
         let names = local_names.remove(&index).unwrap_or_default();
@@ -259,6 +260,7 @@ pub fn parse_xlsx_from_zip(
             &mut total_cells,
             &mut link_visits,
             &mut total_bytes,
+            &mut preserved,
             limits,
         )?;
         crate::filter::visibility(&wb, &sheet, crate::filter::Visibility::Open).apply(&mut sheet);
@@ -304,8 +306,7 @@ pub fn parse_xlsx_from_zip(
                                 .sum::<usize>()
                     })
                     .sum();
-                account_bytes(&mut total_bytes, bytes, limits)?;
-                Some(Arc::new(resolved))
+                account_optional(&mut total_bytes, bytes, limits).then(|| Arc::new(resolved))
             };
             wb.sheets[index].chart_baselines.push(baseline);
         }
@@ -382,6 +383,16 @@ fn account_bytes(total_bytes: &mut usize, add: usize, limits: &SecurityLimits) -
         )));
     }
     Ok(())
+}
+
+/// Count bytes that the workbook can do without. False if they do not fit.
+fn account_optional(total_bytes: &mut usize, add: usize, limits: &SecurityLimits) -> bool {
+    let total = total_bytes.saturating_add(add);
+    let fits = total <= limits.max_materialized_bytes;
+    if fits {
+        *total_bytes = total;
+    }
+    fits
 }
 
 fn load_part_rels(
@@ -1190,6 +1201,7 @@ fn parse_worksheet(
     total_cells: &mut usize,
     link_visits: &mut usize,
     total_bytes: &mut usize,
+    preserved: &mut PreservedParts,
     limits: &SecurityLimits,
 ) -> Result<Sheet> {
     let doc = parse_xml_safe(part_path, xml, limits)?;
@@ -1609,7 +1621,7 @@ fn parse_worksheet(
                     &drawing_path,
                     drawing_xml,
                     &sheet.chart_paths,
-                    total_bytes,
+                    preserved,
                     limits,
                 )?;
                 parts.rel_id = rid;
@@ -2098,13 +2110,12 @@ fn parse_drawing(
                                             anchor.clone(),
                                             limits,
                                         )?;
-                                        account_bytes(total_bytes, chart_xml.len(), limits)?;
-                                        let colors = chart_colors(&chart_xml, model.kind);
-                                        account_bytes(
-                                            total_bytes,
-                                            colors.len() * std::mem::size_of::<Option<Color>>(),
-                                            limits,
-                                        )?;
+                                        let mut colors = chart_colors(&chart_xml, model.kind);
+                                        let size =
+                                            colors.len() * std::mem::size_of::<Option<Color>>();
+                                        if !account_optional(total_bytes, size, limits) {
+                                            colors.clear();
+                                        }
                                         sheet.chart_colors.push(colors);
                                         sheet.chart_paths.push(chart_path);
                                         sheet.chart_parts.push(chart_xml.into());
@@ -2760,35 +2771,71 @@ fn parse_table_xml(
     }))
 }
 
+/// Parts kept as they were in the file. Sheets often share a logo, so each
+/// part is read once and its bytes are shared.
+#[derive(Default)]
+struct PreservedParts {
+    files: HashMap<String, Option<Arc<[u8]>>>,
+    /// Content types by lower-case part name or extension.
+    types: Option<HashMap<String, String>>,
+}
+
+impl PreservedParts {
+    fn read(&mut self, zip: &mut SafeZip, path: &str) -> Result<Option<Arc<[u8]>>> {
+        if let Some(bytes) = self.files.get(path) {
+            return Ok(bytes.clone());
+        }
+        let bytes: Option<Arc<[u8]>> = zip.read_bytes(path)?.map(Into::into);
+        self.files.insert(path.to_owned(), bytes.clone());
+        Ok(bytes)
+    }
+
+    fn content_type(
+        &mut self,
+        zip: &mut SafeZip,
+        path: &str,
+        limits: &SecurityLimits,
+    ) -> Result<Option<String>> {
+        if self.types.is_none() {
+            let mut types = HashMap::new();
+            if let Some(xml) = zip.read_utf8("[Content_Types].xml")? {
+                let doc = parse_xml_safe("[Content_Types].xml", &xml, limits).ok();
+                for node in doc.iter().flat_map(|d| d.root_element().children()) {
+                    let key = node.attribute("PartName").or(node.attribute("Extension"));
+                    if let (Some(key), Some(value)) = (key, node.attribute("ContentType")) {
+                        types.insert(key.to_ascii_lowercase(), value.to_owned());
+                    }
+                }
+            }
+            self.types = Some(types);
+        }
+        let name = format!("/{path}").to_ascii_lowercase();
+        let types = self.types.as_ref();
+        Ok(types.and_then(|types| {
+            types
+                .get(&name)
+                .or_else(|| types.get(name.rsplit('.').next()?))
+                .cloned()
+        }))
+    }
+}
+
+/// Keep everything the drawing refers to. The archive reader already limits the
+/// size of these parts, so they do not count as workbook text.
 fn capture_drawing(
     zip: &mut SafeZip,
     root: &str,
     xml: String,
     charts: &[String],
-    total: &mut usize,
+    preserved: &mut PreservedParts,
     limits: &SecurityLimits,
 ) -> Result<crate::model::DrawingParts> {
-    use std::collections::HashSet;
-    account_bytes(total, xml.len(), limits)?;
     let mut parts = crate::model::DrawingParts {
         xml: xml.into(),
         ..Default::default()
     };
     let mut queue = vec![root.to_owned()];
-    let mut visited = HashSet::new();
-    let mut types = HashMap::new();
-    if let Some(ct) = zip.read_utf8("[Content_Types].xml")? {
-        let doc = parse_xml_safe("[Content_Types].xml", &ct, limits)?;
-        for node in doc.root_element().children().filter(|n| n.is_element()) {
-            if let (Some(key), Some(value)) = (
-                node.attribute("PartName")
-                    .or_else(|| node.attribute("Extension")),
-                node.attribute("ContentType"),
-            ) {
-                types.insert(key.to_owned(), value.to_owned());
-            }
-        }
-    }
+    let mut visited = std::collections::HashSet::new();
     while let Some(path) = queue.pop() {
         if !visited.insert(path.clone()) {
             continue;
@@ -2797,11 +2844,20 @@ fn capture_drawing(
             continue;
         };
         let rel_path = format!("{dir}/_rels/{file}.rels");
-        let Some(rels) = zip.read_utf8(&rel_path)? else {
+        let Some(raw) = preserved.read(zip, &rel_path)? else {
             continue;
         };
-        account_bytes(total, rels.len(), limits)?;
-        let doc = parse_xml_safe(&rel_path, &rels, limits)?;
+        if path != root {
+            parts.files.insert(rel_path.clone(), raw.clone());
+        }
+        // Damage below the drawing itself must not keep the workbook from opening.
+        let Ok(rels) = std::str::from_utf8(&raw) else {
+            continue;
+        };
+        let Ok(doc) = parse_xml_safe(&rel_path, rels, limits) else {
+            continue;
+        };
+        let mut moved = Vec::new();
         for node in doc.root_element().children().filter(|n| n.is_element()) {
             if node
                 .attribute("TargetMode")
@@ -2809,10 +2865,22 @@ fn capture_drawing(
             {
                 continue;
             }
-            let Some(target) = node.attribute("Target") else {
+            let Some(target) = node.attribute_node("Target") else {
                 continue;
             };
-            let name = resolve_ooxml_target(dir, target)?;
+            // A target such as `#Sheet2!A1` is a place in this workbook.
+            if target.value().starts_with('#') {
+                continue;
+            }
+            let Ok(name) = resolve_ooxml_target(dir, target.value()) else {
+                continue;
+            };
+            if path == root {
+                moved.push((
+                    target.range_value(),
+                    crate::table_xml::escape_xml_attr(&format!("/{name}")),
+                ));
+            }
             if visited.contains(&name) || parts.files.contains_key(&name) {
                 continue;
             }
@@ -2820,23 +2888,21 @@ fn capture_drawing(
                 queue.push(name);
                 continue;
             }
-            if let Some(bytes) = zip.read_bytes(&name)? {
-                account_bytes(total, bytes.len(), limits)?;
-                let key = format!("/{name}");
-                if let Some(ty) = types
-                    .get(&key)
-                    .or_else(|| types.get(name.rsplit('.').next()?))
-                {
-                    parts.types.insert(key, ty.clone());
+            if let Some(bytes) = preserved.read(zip, &name)? {
+                if let Some(ty) = preserved.content_type(zip, &name, limits)? {
+                    parts.types.insert(format!("/{name}"), ty);
                 }
                 queue.push(name.clone());
-                parts.files.insert(name, bytes.into());
+                parts.files.insert(name, bytes);
             }
         }
         if path == root {
-            parts.rels = rels.into();
-        } else {
-            parts.files.insert(rel_path, rels.into_bytes().into());
+            // The drawing is always saved in xl/drawings.
+            parts.rels = if dir == "xl/drawings" {
+                rels.into()
+            } else {
+                crate::drawing_shift::apply_edits(doc.input_text(), moved).into()
+            };
         }
     }
     Ok(parts)

@@ -597,7 +597,7 @@ fn save_lists_only_features_present_across_the_workbook() {
     let w = editor(EditSession::from_workbook(wb));
     w.set_ui_rtl(false);
     ctrl(&w, "s");
-    for feature in ["hyperlinks", "image placeholders"] {
+    for feature in ["hyperlinks", "pictures"] {
         assert!(w.get_omissions().contains(feature));
     }
     press(&w, Key::Escape);
@@ -607,6 +607,20 @@ fn save_lists_only_features_present_across_the_workbook() {
     press(&w, Key::Escape);
     act(&w, A::SelectSheet, 1);
     act(&w, A::DeleteSheet, 0);
+    ctrl(&w, "s");
+    assert!(w.get_omissions().is_empty());
+}
+
+#[test]
+fn save_does_not_warn_about_pictures_that_are_kept() {
+    let session = EditSession::open(
+        include_bytes!("../../jadawel-core/tests/fixtures/mixed.xlsx"),
+        Some("mixed.xlsx"),
+        &Default::default(),
+    )
+    .unwrap();
+    assert!(!session.workbook().sheets[0].images.is_empty());
+    let w = editor(session);
     ctrl(&w, "s");
     assert!(w.get_omissions().is_empty());
 }

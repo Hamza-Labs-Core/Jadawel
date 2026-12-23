@@ -91,6 +91,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
     const MAX_XLSX_PART_BYTES: usize = 32 * 1024 * 1024;
     const MAX_XLSX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
     const MAX_XLSX_XML_NODES: usize = 2_000_000;
+    const MAX_XLSX_PRESERVED_BYTES: usize = 128 * 1024 * 1024;
 
     struct BudgetZipWriter<'a> {
         zip: &'a mut ZipWriter<Cursor<Vec<u8>>>,
@@ -1208,7 +1209,15 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
     }
 
     let chart_paths = crate::chart_parts::paths(wb);
-    let mut written_extra_parts: HashSet<String> = HashSet::new();
+    let drawing_names = crate::chart_parts::drawing_names(wb);
+    // Part names are case-insensitive. Start with those that sheets own.
+    let mut written_extra_parts: HashSet<String> = chart_paths
+        .iter()
+        .flatten()
+        .map(|path| path.to_ascii_lowercase())
+        .collect();
+    let mut written_charts: HashSet<String> = HashSet::new();
+    let mut preserved_bytes = 0usize;
     let mut extra_content_types: BTreeMap<String, String> = BTreeMap::new();
     let is_safe_extra_part = |path: &str| -> bool {
         let p = path.trim_start_matches('/');
@@ -1711,11 +1720,11 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             }
             if sheet.drawing_parts.is_some() || !sheet.charts.is_empty() {
                 rw.charge_nodes(1)?;
-                rw.push_str(&format!(r#"<Relationship Id="{drawing_id}" Type="{R_NS}/drawing" Target="../drawings/drawing{}.xml"/>"#,idx+1))?;
+                rw.push_str(&format!(r#"<Relationship Id="{drawing_id}" Type="{R_NS}/drawing" Target="../drawings/{}"/>"#, drawing_names[idx]))?;
             }
             rw.push_str("</Relationships>")?;
             if sheet.drawing_parts.is_some() || !sheet.charts.is_empty() {
-                let sid = idx + 1;
+                let name = &drawing_names[idx];
                 let (drawing, rels) = crate::chart_parts::drawing(sheet, &chart_paths[idx])?;
                 let mut emit = |path: String, xml: String| -> Result<()> {
                     zip.start_file(path, opts)
@@ -1724,20 +1733,31 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                     out.charge_nodes(xml.matches('<').count())?;
                     out.push_str(&xml)
                 };
-                emit(format!("xl/drawings/drawing{sid}.xml"), drawing)?;
+                emit(format!("xl/drawings/{name}"), drawing)?;
                 if !rels.is_empty() {
-                    emit(format!("xl/drawings/_rels/drawing{sid}.xml.rels"), rels)?;
+                    emit(format!("xl/drawings/_rels/{name}.rels"), rels)?;
                 }
                 for (i, path) in chart_paths[idx].iter().enumerate() {
-                    emit(path.clone(), crate::chart_parts::part(wb, sheet, i)?)?;
+                    if written_charts.insert(path.to_ascii_lowercase()) {
+                        emit(path.clone(), crate::chart_parts::part(wb, sheet, i)?)?;
+                    }
                 }
                 if let Some(parts) = &sheet.drawing_parts {
                     for (path, data) in &parts.files {
-                        if is_safe_extra_part(path) && written_extra_parts.insert(path.clone()) {
+                        if is_safe_extra_part(path)
+                            && written_extra_parts.insert(path.to_ascii_lowercase())
+                        {
+                            // Pictures came from the file within the reader's own limit,
+                            // so they do not use up the budget for generated XML.
+                            preserved_bytes = preserved_bytes.saturating_add(data.len());
+                            if preserved_bytes > MAX_XLSX_PRESERVED_BYTES {
+                                return Err(JadawelError::SecurityLimit(
+                                    "preserved pictures exceed 128 MiB".to_string(),
+                                ));
+                            }
                             zip.start_file(path, opts)
                                 .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
-                            BudgetZipWriter::new(&mut zip, &mut total_uncompressed)
-                                .write_bytes(data)?;
+                            zip.write_all(data)?;
                             if let Some(ct) = parts.types.get(&format!("/{path}")) {
                                 extra_content_types.insert(format!("/{path}"), ct.clone());
                             }
@@ -2206,10 +2226,13 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             .enumerate()
             .filter(|(_, s)| s.drawing_parts.is_some() || !s.charts.is_empty())
         {
-            let sid = idx + 1;
+            let name = &drawing_names[idx];
             w.charge_nodes(1 + sheet.charts.len())?;
-            w.push_str(&format!(r#"<Override PartName="/xl/drawings/drawing{sid}.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>"#))?;
+            w.push_str(&format!(r#"<Override PartName="/xl/drawings/{name}" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>"#))?;
             for path in &chart_paths[idx] {
+                if !written_charts.remove(&path.to_ascii_lowercase()) {
+                    continue;
+                }
                 let chart_path = crate::table_xml::escape_xml_attr(path);
                 w.push_str(&format!(r#"<Override PartName="/{chart_path}" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>"#))?;
             }

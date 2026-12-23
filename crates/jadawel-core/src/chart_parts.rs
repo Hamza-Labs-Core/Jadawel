@@ -85,6 +85,45 @@ pub(crate) fn paths(wb: &Workbook) -> Vec<Vec<String>> {
         .collect()
 }
 
+/// One drawing file name per sheet. Excel numbers chart text boxes and sheet
+/// drawings in one series, so a preserved part may already own the usual name.
+pub(crate) fn drawing_names(wb: &Workbook) -> Vec<String> {
+    let used = reserved(wb);
+    let mut next = wb.sheets.len();
+    (1..=wb.sheets.len())
+        .map(|mut number| loop {
+            let file = format!("drawing{number}.xml");
+            if !used.contains(&format!("xl/drawings/{file}"))
+                && !used.contains(&format!("xl/drawings/_rels/{file}.rels"))
+            {
+                break file;
+            }
+            next += 1;
+            number = next;
+        })
+        .collect()
+}
+
+/// Split before the closing tag of the root, opening a self-closing root.
+/// Also returns the namespace prefix of the root, including its colon.
+fn open_root(xml: &str) -> Option<(String, String, String)> {
+    let doc = roxmltree::Document::parse(xml).ok()?;
+    let range = doc.root_element().range();
+    let root = &xml[range.clone()];
+    let name = root[1..]
+        .split(|c: char| c.is_whitespace() || matches!(c, '/' | '>'))
+        .next()?;
+    let prefix = name.rfind(':').map_or("", |i| &name[..=i]).to_owned();
+    let rest = &xml[range.end..];
+    if let Some(open) = root.strip_suffix("/>") {
+        let head = format!("{}{open}>", &xml[..range.start]);
+        Some((head, format!("</{name}>{rest}"), prefix))
+    } else {
+        let end = range.start + root.rfind("</")?;
+        Some((xml[..end].to_owned(), xml[end..].to_owned(), prefix))
+    }
+}
+
 pub(crate) fn drawing(sheet: &Sheet, paths: &[String]) -> Result<(String, String)> {
     let raw = sheet.drawing_parts.as_deref();
     let mut xml = raw
@@ -106,8 +145,10 @@ pub(crate) fn drawing(sheet: &Sheet, paths: &[String]) -> Result<(String, String
         .filter_map(|n| n.attribute("id")?.parse::<u32>().ok())
         .max()
         .unwrap_or(0);
-    let xml_tail = xml.split_off(xml.rfind("</").ok_or_else(invalid)?);
-    let rel_tail = rels.split_off(rels.rfind("</").ok_or_else(invalid)?);
+    let (head, xml_tail, _) = open_root(&xml).ok_or_else(invalid)?;
+    xml = head;
+    let (head, rel_tail, prefix) = open_root(&rels).ok_or_else(invalid)?;
+    rels = head;
     for (i, chart) in sheet
         .charts
         .iter()
@@ -130,7 +171,7 @@ pub(crate) fn drawing(sheet: &Sheet, paths: &[String]) -> Result<(String, String
         write!(xml,r#"<xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="{id}" name="Chart {id}"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="{C}"><c:chart r:id="rId{id}"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor>"#).unwrap();
         write!(
             rels,
-            r#"<Relationship Id="rId{id}" Type="{R}/chart" Target="../{}"/>"#,
+            r#"<{prefix}Relationship Id="rId{id}" Type="{R}/chart" Target="../{}"/>"#,
             paths[i].trim_start_matches("xl/")
         )
         .unwrap();
@@ -407,30 +448,81 @@ pub(crate) fn rewrite(sheet: &mut Sheet, transform: impl Fn(&str) -> String) {
         }
     }
     for raw in &mut sheet.chart_parts {
-        let Ok(doc) = roxmltree::Document::parse(raw) else {
-            continue;
-        };
-        let mut copy = String::new();
-        let mut pos = 0;
-        for node in doc.descendants().filter(|n| n.has_tag_name((C, "f"))) {
-            let Some(text) = node.first_child().filter(|c| c.is_text()) else {
-                continue;
-            };
-            let old = text.text().unwrap_or_default();
-            let new = transform(old);
-            if new == old {
-                continue;
-            }
-            let span = text.range();
-            copy.push_str(&raw[pos..span.start]);
-            copy.push_str(&escape(&new));
-            pos = span.end;
-        }
-        if pos > 0 {
-            copy.push_str(&raw[pos..]);
-            *raw = copy.into();
+        if let Some(xml) = rewrite_xml(raw, &transform) {
+            *raw = xml.into();
         }
     }
+    let Some(drawing) = sheet.drawing_parts.as_mut() else {
+        return;
+    };
+    // Linked shapes, and charts inside a group, which are kept as files.
+    let xml = rewrite_xml(&drawing.xml, &transform);
+    let files: Vec<_> = drawing
+        .files
+        .iter()
+        .filter(|(path, _)| {
+            drawing.types.get(&format!("/{path}")).is_some_and(|ty| {
+                ty.contains("drawingml.chart") || ty.contains("ms-office.chartex")
+            })
+        })
+        .filter_map(|(path, bytes)| {
+            let xml = rewrite_xml(std::str::from_utf8(bytes).ok()?, &transform)?;
+            Some((path.clone(), xml.into_bytes().into()))
+        })
+        .collect();
+    if xml.is_none() && files.is_empty() {
+        return;
+    }
+    let drawing = std::sync::Arc::make_mut(drawing);
+    if let Some(xml) = xml {
+        drawing.xml = xml.into();
+    }
+    drawing.files.extend(files);
+}
+
+/// Rewrite chart references and the cell links of shapes. `None` if nothing changed.
+fn rewrite_xml(raw: &str, transform: impl Fn(&str) -> String) -> Option<String> {
+    let doc = roxmltree::Document::parse(raw).ok()?;
+    let mut edits = Vec::new();
+    for node in doc.descendants().filter(|n| n.is_element()) {
+        if let Some(link) = node.attribute_node("textlink") {
+            let new = transform(link.value());
+            if new != link.value() {
+                edits.push((link.range_value(), crate::table_xml::escape_xml_attr(&new)));
+            }
+        }
+        let tag = node.tag_name();
+        // Covers the chart namespace, its 2012 extension and the 2014 chart types.
+        let is_chart = tag
+            .namespace()
+            .is_some_and(|n| n.ends_with("/chart") || n.ends_with("/chartex"));
+        if !is_chart || !matches!(tag.name(), "f" | "sqref") {
+            continue;
+        }
+        let Some(text) = node.first_child().filter(|c| c.is_text()) else {
+            continue;
+        };
+        let old = text.text().unwrap_or_default();
+        let new = transform(old);
+        if new != old {
+            edits.push((text.range(), escape(&new)));
+        }
+    }
+    (!edits.is_empty()).then(|| crate::drawing_shift::apply_edits(raw, edits))
+}
+
+/// A copied sheet gets its own chart parts. Other parts can be shared only if
+/// they are pictures: Excel refuses two charts with one style part, for example.
+pub(crate) fn can_copy(sheet: &Sheet) -> bool {
+    sheet.drawing_parts.as_ref().is_none_or(|drawing| {
+        drawing.files.keys().all(|path| {
+            path.ends_with(".rels")
+                || drawing
+                    .types
+                    .get(&format!("/{path}"))
+                    .is_some_and(|ty| ty.starts_with("image/"))
+        })
+    })
 }
 
 /// A copied worksheet needs independent chart parts. Keep all other drawing

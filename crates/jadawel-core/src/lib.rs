@@ -11,6 +11,7 @@
 pub mod chart;
 mod chart_parts;
 pub mod clock;
+mod drawing_shift;
 pub mod edit;
 pub mod error;
 pub mod filter;

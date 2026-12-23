@@ -173,6 +173,8 @@ pub fn resolve_ooxml_target(base_dir: &str, target: &str) -> Result<String> {
 pub struct SafeZip {
     archive: ZipArchive<Cursor<Vec<u8>>>,
     index_by_path: HashMap<String, usize>,
+    /// OPC part names are case-insensitive, so an exact match is only preferred.
+    index_by_lower: HashMap<String, usize>,
     limits: SecurityLimits,
     total_read_bytes: u64,
     /// Names of active/dangerous payloads (macros, OLE, ActiveX) that were
@@ -204,6 +206,7 @@ impl SafeZip {
         }
 
         let mut index_by_path = HashMap::with_capacity(count);
+        let mut index_by_lower = HashMap::with_capacity(count);
         let mut declared_total: u64 = 0;
         let mut ignored_active_parts = Vec::new();
 
@@ -257,6 +260,7 @@ impl SafeZip {
             }
 
             index_by_path.insert(clean, i);
+            index_by_lower.entry(lower).or_insert(i);
         }
 
         debug!(
@@ -269,15 +273,23 @@ impl SafeZip {
         Ok(Self {
             archive,
             index_by_path,
+            index_by_lower,
             limits,
             total_read_bytes: 0,
             ignored_active_parts,
         })
     }
 
+    fn find(&self, key: &str) -> Option<usize> {
+        self.index_by_path
+            .get(key)
+            .or_else(|| self.index_by_lower.get(&key.to_ascii_lowercase()))
+            .copied()
+    }
+
     pub fn contains(&self, path: &str) -> bool {
         let key = path.trim_start_matches('/');
-        self.index_by_path.contains_key(key)
+        self.find(key).is_some()
     }
 
     pub fn entry_names(&self) -> Vec<String> {
@@ -288,7 +300,7 @@ impl SafeZip {
     /// headers with tiny declared sizes cannot bypass uncompressed limits.
     pub fn read_bytes(&mut self, path: &str) -> Result<Option<Vec<u8>>> {
         let key = sanitize_zip_path(path)?;
-        let Some(&idx) = self.index_by_path.get(&key) else {
+        let Some(idx) = self.find(&key) else {
             return Ok(None);
         };
 

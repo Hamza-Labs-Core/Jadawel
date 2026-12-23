@@ -10,6 +10,7 @@ use std::sync::Arc;
 use chrono::NaiveDateTime;
 
 use crate::clock::{CalcClock, CivilDate, MonotonicDeadline, SystemClock};
+use crate::drawing_shift;
 use crate::error::{JadawelError, Result};
 use crate::formula::{
     recalculate_workbook_with_clock, recalculate_workbook_with_date_and_clock, EvalLimits,
@@ -486,6 +487,22 @@ impl EditSession {
         rev
     }
 
+    /// Drawing XML held only by the history, each part counted once.
+    fn history_drawing_bytes(&self) -> usize {
+        let mut seen: HashSet<_> = shared_drawing_xml(&self.wb).map(|part| part.0).collect();
+        self.undo_stack
+            .iter()
+            .chain(&self.redo_stack)
+            .filter_map(|entry| match &entry.state {
+                UndoState::Full(wb) => Some(wb),
+                UndoState::Rows(_) => None,
+            })
+            .flat_map(|wb| shared_drawing_xml(wb))
+            .filter(|part| seen.insert(part.0))
+            .map(|part| part.1)
+            .sum()
+    }
+
     fn trim_history(&mut self) {
         while self.undo_stack.len() > MAX_UNDO_STEPS {
             if let Some(ev) = self.undo_stack.pop_front() {
@@ -497,7 +514,11 @@ impl EditSession {
                 self.history_bytes = self.history_bytes.saturating_sub(ev.approx_bytes);
             }
         }
-        while self.history_bytes > MAX_HISTORY_BYTES {
+        while self
+            .history_bytes
+            .saturating_add(self.history_drawing_bytes())
+            > MAX_HISTORY_BYTES
+        {
             if let Some(ev) = self.redo_stack.pop_front() {
                 self.history_bytes = self.history_bytes.saturating_sub(ev.approx_bytes);
             } else if let Some(ev) = self.undo_stack.pop_front() {
@@ -1641,6 +1662,7 @@ impl EditSession {
                 count,
             },
             |wb| {
+                let before = drawing_shift::axis_before(&wb.sheets[sheet_idx], true);
                 let target_sheet_name = wb.sheets[sheet_idx].name.clone();
                 {
                     let sheet = &mut wb.sheets[sheet_idx];
@@ -1738,6 +1760,16 @@ impl EditSession {
                 }
                 rewrite_all_sheet_formulas(wb, &target_sheet_name, at_row, count as i64, true);
                 sort_filter::refresh_visibility(wb, sheet_idx);
+                drawing_shift::shift(
+                    &mut wb.sheets[sheet_idx],
+                    before,
+                    drawing_shift::Shift {
+                        at: at_row,
+                        count,
+                        rows: true,
+                        delete: false,
+                    },
+                );
             },
         )
     }
@@ -1801,6 +1833,7 @@ impl EditSession {
                 count,
             },
             |wb| {
+                let before = drawing_shift::axis_before(&wb.sheets[sheet_idx], true);
                 let target_sheet_name = wb.sheets[sheet_idx].name.clone();
                 let deleted_tables = {
                     let sheet = &mut wb.sheets[sheet_idx];
@@ -1923,6 +1956,16 @@ impl EditSession {
                 }
                 rewrite_all_sheet_formulas(wb, &target_sheet_name, at_row, -(count as i64), true);
                 sort_filter::refresh_visibility(wb, sheet_idx);
+                drawing_shift::shift(
+                    &mut wb.sheets[sheet_idx],
+                    before,
+                    drawing_shift::Shift {
+                        at: at_row,
+                        count,
+                        rows: true,
+                        delete: true,
+                    },
+                );
             },
         )
     }
@@ -1974,6 +2017,7 @@ impl EditSession {
                 count,
             },
             |wb| {
+                let before = drawing_shift::axis_before(&wb.sheets[sheet_idx], false);
                 let target_sheet_name = wb.sheets[sheet_idx].name.clone();
                 {
                     let sheet = &mut wb.sheets[sheet_idx];
@@ -2099,6 +2143,16 @@ impl EditSession {
                 }
                 rewrite_all_sheet_formulas(wb, &target_sheet_name, at_col, count as i64, false);
                 sort_filter::refresh_visibility(wb, sheet_idx);
+                drawing_shift::shift(
+                    &mut wb.sheets[sheet_idx],
+                    before,
+                    drawing_shift::Shift {
+                        at: at_col,
+                        count,
+                        rows: false,
+                        delete: false,
+                    },
+                );
             },
         )
     }
@@ -2128,6 +2182,7 @@ impl EditSession {
                 count,
             },
             |wb| {
+                let before = drawing_shift::axis_before(&wb.sheets[sheet_idx], false);
                 let target_sheet_name = wb.sheets[sheet_idx].name.clone();
                 let (deleted_tables, deleted_cols) = {
                     let sheet = &mut wb.sheets[sheet_idx];
@@ -2275,6 +2330,16 @@ impl EditSession {
                 }
                 rewrite_all_sheet_formulas(wb, &target_sheet_name, at_col, -(count as i64), false);
                 sort_filter::refresh_visibility(wb, sheet_idx);
+                drawing_shift::shift(
+                    &mut wb.sheets[sheet_idx],
+                    before,
+                    drawing_shift::Shift {
+                        at: at_col,
+                        count,
+                        rows: false,
+                        delete: true,
+                    },
+                );
             },
         )
     }
@@ -2522,6 +2587,11 @@ impl EditSession {
         if self.wb.sheets.len() >= MAX_SHEETS {
             return Err(JadawelError::SecurityLimit(
                 "workbook sheet limit exceeded".to_string(),
+            ));
+        }
+        if !crate::chart_parts::can_copy(&self.wb.sheets[sheet_idx]) {
+            return Err(JadawelError::MalformedContent(
+                "This sheet has a styled chart or diagram that cannot be copied.".to_string(),
             ));
         }
         let added_cells = self.wb.sheets[sheet_idx].cells.len();
@@ -3851,6 +3921,29 @@ pub fn text_needs_quote_prefix(text: &str) -> bool {
         )
 }
 
+/// Address and size of the XML that undo steps share until an edit replaces it.
+///
+/// Pictures are left out. No edit adds or changes one, so however many steps refer
+/// to them, there is a single copy: the one read from the opened file.
+fn shared_drawing_xml(wb: &Workbook) -> impl Iterator<Item = (*const u8, usize)> + '_ {
+    wb.sheets.iter().flat_map(|sheet| {
+        let drawing = sheet.drawing_parts.as_deref();
+        let changed = drawing.into_iter().flat_map(|d| {
+            d.files
+                .iter()
+                .filter(|(path, _)| path.ends_with(".xml"))
+                .map(|(_, bytes)| (bytes.as_ptr(), bytes.len()))
+        });
+        drawing
+            .into_iter()
+            .flat_map(|d| [&d.xml, &d.rels])
+            .chain(&sheet.chart_parts)
+            .map(|part| (part.as_ptr(), part.len()))
+            .chain(changed)
+    })
+}
+
+/// Size of a workbook without the drawing parts it shares with other undo steps.
 fn approx_workbook_bytes(wb: &Workbook) -> usize {
     let mut total = 1024usize.saturating_add(wb.title.len());
     for st in &wb.styles {
@@ -3933,17 +4026,6 @@ fn approx_workbook_bytes(wb: &Workbook) -> usize {
                 .saturating_add(img.name.len())
                 .saturating_add(img.description.as_ref().map_or(0, String::len))
                 .saturating_add(img.target_part.as_ref().map_or(0, String::len));
-        }
-        if let Some(drawing) = &s.drawing_parts {
-            total = total
-                .saturating_add(drawing.xml.len())
-                .saturating_add(drawing.rels.len());
-            for bytes in drawing.files.values() {
-                total = total.saturating_add(bytes.len());
-            }
-        }
-        for part in &s.chart_parts {
-            total = total.saturating_add(part.len());
         }
         for chart in s
             .charts
@@ -4262,6 +4344,30 @@ fn skip_structured_ref_brackets(formula: &str, start: usize) -> Option<usize> {
     Some(j)
 }
 
+/// Length of a reference to another workbook such as `[1]Data!$B$2:$B$4` at `start`,
+/// which edits to this workbook must leave alone. A quoted one, `'[1]My data'!A1`,
+/// reads as a sheet name that no local sheet can have.
+fn external_ref_len(formula: &str, start: usize) -> Option<usize> {
+    let follows_name = formula[..start]
+        .chars()
+        .next_back()
+        .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ']' | '\\'));
+    if follows_name {
+        return None;
+    }
+    let name = crate::table_xml::scan_balanced_brackets(formula, start)?;
+    let len = formula[name..].find(|c: char| {
+        // `[1]Jan:Mar!A1` spans several sheets.
+        !(c.is_alphanumeric() || matches!(c, '_' | '.' | ':'))
+    })?;
+    let end = name + len;
+    if formula[name..].starts_with(':') || !formula[end..].starts_with('!') {
+        return None;
+    }
+    let cells = parse_a1_cell_or_range(&formula[end + 1..]).map_or(0, |(len, _)| len);
+    Some(end + 1 + cells - start)
+}
+
 fn replace_sheet_refs_in_formula(formula: &str, old_name: &str, new_name: Option<&str>) -> String {
     let bytes = formula.as_bytes();
     let n = bytes.len();
@@ -4283,6 +4389,11 @@ fn replace_sheet_refs_in_formula(formula: &str, old_name: &str, new_name: Option
                 i += 1;
             }
             out.push_str(&formula[start..i]);
+            continue;
+        }
+        if let Some(len) = external_ref_len(formula, i) {
+            out.push_str(&formula[i..i + len]);
+            i += len;
             continue;
         }
         if let Some(end) = skip_structured_ref_brackets(formula, i) {
@@ -4310,6 +4421,11 @@ fn replace_sheet_refs_in_formula(formula: &str, old_name: &str, new_name: Option
                             continue;
                         }
                     }
+                } else {
+                    // Skip the whole name, which may end in the name looked for.
+                    out.push_str(&formula[i..i + prefix_len]);
+                    i += prefix_len;
+                    continue;
                 }
             }
         }
@@ -4539,6 +4655,11 @@ fn shift_formula_refs_scoped(
                 i += 1;
             }
             out.push_str(&formula[start..i]);
+            continue;
+        }
+        if let Some(len) = external_ref_len(formula, i) {
+            out.push_str(&formula[i..i + len]);
+            i += len;
             continue;
         }
         if let Some(end) = skip_structured_ref_brackets(formula, i) {

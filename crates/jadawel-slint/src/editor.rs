@@ -512,12 +512,11 @@ fn xlsx_omissions(sheets: &[Sheet], arabic: bool) -> String {
             "hyperlinks"
         });
     }
-    if sheets.iter().any(|s| !s.images.is_empty()) {
-        features.push(if arabic {
-            "العناصر النائبة للصور"
-        } else {
-            "image placeholders"
-        });
+    if sheets
+        .iter()
+        .any(|s| !s.images.is_empty() && !s.keeps_pictures())
+    {
+        features.push(if arabic { "الصور" } else { "pictures" });
     }
     if features.is_empty() {
         String::new()

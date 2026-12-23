@@ -893,6 +893,11 @@ impl Sheet {
         self.cells.get_mut(&(row, col))
     }
 
+    /// Whether saving as XLSX keeps the pictures and shapes on this sheet.
+    pub fn keeps_pictures(&self) -> bool {
+        self.drawing_parts.is_some()
+    }
+
     pub fn local_names(&self) -> &BTreeMap<String, String> {
         &self.local_names
     }
