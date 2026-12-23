@@ -267,16 +267,20 @@ impl<'a> Plan<'a> {
                     && old.rows == sheet.rows
                     && old.hidden_row_ranges == sheet.hidden_row_ranges
                     && same_tables(old, sheet);
-                let nothing = sheet.charts.is_empty() && sheet.drawing_parts.is_none();
-                own.same_drawing = (sheet.lost_drawings || nothing)
-                    && !own.copy
-                    && !sheet.moved
-                    && same_links(old, sheet);
+                own.same_drawing = !own.copy && same_links(old, sheet);
             }
             plan.sheets.push(own);
         }
         let here = plan.sheets.iter().filter(|s| s.kept.is_some() && !s.copy);
-        if here.count() < source.names.len() {
+        let deleted = here.count() < source.names.len();
+        // Charts show values of cells on any sheet. Otherwise the model knows better, except
+        // where it does not have everything.
+        let still = !deleted && plan.sheets.iter().all(|s| s.same_cells);
+        for (sheet, own) in wb.sheets.iter().zip(&mut plan.sheets) {
+            let nothing = sheet.charts.is_empty() && sheet.drawing_parts.is_none();
+            own.same_drawing &= still || nothing || (sheet.lost_drawings && !sheet.moved);
+        }
+        if deleted {
             let book = plan.archive.text("xl/workbook.xml")?;
             plan.views_dropped = book.contains("customWorkbookViews");
             if plan.views_dropped {
@@ -539,8 +543,27 @@ impl<'a> Plan<'a> {
         if !own.same_cells {
             own.lost.add(sheet.unkept.rows);
         }
-        if sheet.lost_drawings && !own.same_drawing {
-            own.lost.insert(K::Drawings);
+        let drawings = links.iter().filter(|link| link.is("drawing"));
+        let drawings: Vec<&Link> = drawings.collect();
+        own.same_drawing &= !drawings.iter().any(|link| self.is_dropped(link));
+        if !own.same_drawing {
+            if sheet.lost_drawings {
+                own.lost.insert(K::Drawings);
+            }
+            // What the drawing leads to and the model does not have, such as the workbook
+            // with the values of a chart that was copied from Word.
+            let start = drawings.iter().filter_map(|link| link.part.clone());
+            let mut parts = super::package::reachable(&mut self.archive, start.collect());
+            for part in drawings.iter().filter_map(|link| link.part.as_ref()) {
+                parts.remove(&part.to_ascii_lowercase());
+            }
+            let files = old.drawing_parts.iter().flat_map(|d| d.files.keys());
+            for path in files.chain(&old.chart_paths) {
+                parts.remove(&path.trim_start_matches('/').to_ascii_lowercase());
+            }
+            for kind in parts.iter().filter_map(|path| losses::part_kind(path)) {
+                own.lost.insert(kind);
+            }
         }
         own.same = own.same_cells
             && same_shell

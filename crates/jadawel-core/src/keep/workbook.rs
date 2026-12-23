@@ -60,15 +60,9 @@ pub(super) fn write(
     let from: Vec<Option<usize>> = plan
         .sheets
         .iter()
-        .zip(&wb.sheets)
         .zip(ids)
-        .map(|((own, sheet), id)| {
-            let kept = own.kept.filter(|_| !own.copy);
-            let position = match kept {
-                Some(kept) => kept.position,
-                // A sheet without a part in the file.
-                None => return None,
-            };
+        .map(|(own, id)| {
+            let position = own.kept.filter(|_| !own.copy)?.position;
             let same = old.get(position)?.attribute((R, "id")) == Some(id);
             same.then_some(position)
         })

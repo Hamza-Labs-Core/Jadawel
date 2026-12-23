@@ -313,7 +313,7 @@ impl Package<'_, '_> {
 }
 
 /// Every part that can be reached from `start`.
-fn reachable(archive: &mut Archive<'_>, start: Vec<String>) -> HashSet<String> {
+pub(super) fn reachable(archive: &mut Archive<'_>, start: Vec<String>) -> HashSet<String> {
     let mut found = HashSet::new();
     let mut queue = start;
     while let Some(path) = queue.pop() {

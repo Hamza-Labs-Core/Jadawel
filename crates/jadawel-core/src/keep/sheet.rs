@@ -250,7 +250,7 @@ impl Changes<'_, '_> {
     }
 
     /// The colour of the tab, and the note that rows are hidden by a filter.
-    fn properties(&mut self, old_color: Option<crate::Color>, sheet: &Sheet) {
+    fn properties(&mut self, old_color: Option<crate::model::Color>, sheet: &Sheet) {
         let node = child(self.root, "sheetPr");
         if old_color != sheet.tab_color {
             let color = sheet.tab_color.map_or(String::new(), |c| {
