@@ -809,6 +809,10 @@ impl EvalCtx<'_, '_> {
             let Expr::Name(name) = args[i].clone() else {
                 return Err(CellError::Name);
             };
+            let mut earlier = args[..i].iter().step_by(2);
+            if earlier.any(|arg| matches!(arg, Expr::Name(n) if same_name(n, &name))) {
+                return Err(CellError::Value);
+            }
             let value = if is_reference(&args[i + 1]) {
                 args[i + 1].clone()
             } else {
