@@ -91,7 +91,6 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
     const MAX_XLSX_PART_BYTES: usize = 32 * 1024 * 1024;
     const MAX_XLSX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
     const MAX_XLSX_XML_NODES: usize = 2_000_000;
-    const MAX_XLSX_PRESERVED_BYTES: usize = 128 * 1024 * 1024;
 
     struct BudgetZipWriter<'a> {
         zip: &'a mut ZipWriter<Cursor<Vec<u8>>>,
@@ -1217,7 +1216,10 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         .map(|path| path.to_ascii_lowercase())
         .collect();
     let mut written_charts: HashSet<String> = HashSet::new();
-    let mut preserved_bytes = 0usize;
+    // Drawings have their own budget, the one they were opened with, so that every
+    // workbook that opens can be saved.
+    let mut spare_drawing_bytes =
+        crate::chart_parts::MAX_STORED_BYTES.saturating_sub(crate::chart_parts::stored_bytes(wb));
     let mut extra_content_types: BTreeMap<String, String> = BTreeMap::new();
     let is_safe_extra_part = |path: &str| -> bool {
         let p = path.trim_start_matches('/');
@@ -1726,38 +1728,26 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             if sheet.drawing_parts.is_some() || !sheet.charts.is_empty() {
                 let name = &drawing_names[idx];
                 let (drawing, rels) = crate::chart_parts::drawing(sheet, &chart_paths[idx])?;
-                let mut emit = |path: String, xml: String| -> Result<()> {
-                    zip.start_file(path, opts)
-                        .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
-                    let mut out = BudgetZipWriter::new(&mut zip, &mut total_uncompressed);
-                    out.charge_nodes(xml.matches('<').count())?;
-                    out.push_str(&xml)
-                };
-                emit(format!("xl/drawings/{name}"), drawing)?;
+                write_drawing_part(&mut zip, &format!("xl/drawings/{name}"), drawing.as_bytes())?;
                 if !rels.is_empty() {
-                    emit(format!("xl/drawings/_rels/{name}.rels"), rels)?;
+                    let path = format!("xl/drawings/_rels/{name}.rels");
+                    write_drawing_part(&mut zip, &path, rels.as_bytes())?;
                 }
                 for (i, path) in chart_paths[idx].iter().enumerate() {
                     if written_charts.insert(path.to_ascii_lowercase()) {
-                        emit(path.clone(), crate::chart_parts::part(wb, sheet, i)?)?;
+                        let xml = crate::chart_parts::part(wb, sheet, i, &mut spare_drawing_bytes)?;
+                        write_drawing_part(&mut zip, path, xml.as_bytes())?;
                     }
                 }
                 if let Some(parts) = &sheet.drawing_parts {
                     for (path, data) in &parts.files {
-                        if is_safe_extra_part(path)
-                            && written_extra_parts.insert(path.to_ascii_lowercase())
+                        let lower = path.to_ascii_lowercase();
+                        if crate::security::is_drawing_part_name(path)
+                            && !claimed_table_paths.contains(&lower)
+                            && !all_table_rels_paths.contains(&lower)
+                            && written_extra_parts.insert(lower)
                         {
-                            // Pictures came from the file within the reader's own limit,
-                            // so they do not use up the budget for generated XML.
-                            preserved_bytes = preserved_bytes.saturating_add(data.len());
-                            if preserved_bytes > MAX_XLSX_PRESERVED_BYTES {
-                                return Err(JadawelError::SecurityLimit(
-                                    "preserved pictures exceed 128 MiB".to_string(),
-                                ));
-                            }
-                            zip.start_file(path, opts)
-                                .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
-                            zip.write_all(data)?;
+                            write_drawing_part(&mut zip, path, data)?;
                             if let Some(ct) = parts.types.get(&format!("/{path}")) {
                                 extra_content_types.insert(format!("/{path}"), ct.clone());
                             }
@@ -2299,6 +2289,34 @@ impl Default for CsvExportOptions {
             allow_partial: false,
         }
     }
+}
+
+/// Write a chart, picture or other drawing part. Opening refuses a part that is
+/// compressed more than 100 times, so such a part is compressed less.
+fn write_drawing_part(zip: &mut ZipWriter<Cursor<Vec<u8>>>, path: &str, data: &[u8]) -> Result<()> {
+    let failed = |e: zip::result::ZipError| JadawelError::MalformedArchive(e.to_string());
+    let limits = crate::security::SecurityLimits::default();
+    let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    if (data.len() as u64) < limits.min_bytes_for_ratio_check {
+        zip.start_file(path, deflated).map_err(failed)?;
+        zip.write_all(data)?;
+        return Ok(());
+    }
+    for options in [deflated, deflated.compression_level(Some(1))] {
+        let mut single = ZipWriter::new(Cursor::new(Vec::new()));
+        single.start_file(path, options).map_err(failed)?;
+        single.write_all(data)?;
+        let mut single = single.finish_into_readable().map_err(failed)?;
+        let entry = single.by_index_raw(0).map_err(failed)?;
+        let ratio = data.len() as f64 / entry.compressed_size().max(1) as f64;
+        if ratio <= limits.max_compression_ratio {
+            return zip.raw_copy_file(entry).map_err(failed);
+        }
+    }
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    zip.start_file(path, stored).map_err(failed)?;
+    zip.write_all(data)?;
+    Ok(())
 }
 
 /// Export worksheet `sheet_idx` as RFC 4180 CSV or TSV bytes.

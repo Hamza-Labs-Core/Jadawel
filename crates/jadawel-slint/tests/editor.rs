@@ -626,6 +626,27 @@ fn save_does_not_warn_about_pictures_that_are_kept() {
 }
 
 #[test]
+fn save_warns_about_pictures_that_could_not_be_read() {
+    // Change one byte of the only picture, which breaks its checksum.
+    let mut bytes = include_bytes!("../../jadawel-core/tests/fixtures/mixed.xlsx").to_vec();
+    let name = b"xl/media/image1.png";
+    let entry = bytes.windows(name.len()).position(|w| w == name).unwrap();
+    bytes[entry + name.len() + 20] ^= 0xff;
+    let session = EditSession::open(&bytes, Some("mixed.xlsx"), &Default::default()).unwrap();
+    let w = editor(session);
+    w.set_ui_rtl(true);
+    ctrl(&w, "s");
+    assert!(w.get_omissions().contains("صور أو مخططات"));
+    press(&w, Key::Escape);
+    w.set_ui_rtl(false);
+    ctrl(&w, "s");
+    assert_eq!(
+        w.get_omissions(),
+        "The XLSX copy will omit pictures or charts that could not be read from the file."
+    );
+}
+
+#[test]
 fn destructive_dialogs_cycle_keyboard_focus_and_default_to_cancel() {
     let w = editor(EditSession::new_blank(false));
     act(&w, A::AddSheet, 0);

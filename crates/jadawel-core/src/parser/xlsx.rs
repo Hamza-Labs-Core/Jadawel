@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use roxmltree::Node;
@@ -14,7 +15,9 @@ use crate::model::{
     RowSpec, Sheet, SourceFormat, VerticalAlign, Workbook, DEFAULT_COL_WIDTH_PX,
     DEFAULT_ROW_HEIGHT_PX, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
 };
-use crate::security::{parse_xml_safe, resolve_ooxml_target, SafeZip, SecurityLimits};
+use crate::security::{
+    is_ignored_active_part, parse_xml_safe, resolve_ooxml_target, SafeZip, SecurityLimits,
+};
 use crate::table::{
     unique_column_name_against, DxfStyle, OpaqueTablePart, Table, TableAutoFilter, TableBorders,
     TableColumn, TableRawPart, TableStyleDef, TableStyleElement, TableStyleElementType,
@@ -306,7 +309,7 @@ pub fn parse_xlsx_from_zip(
                                 .sum::<usize>()
                     })
                     .sum();
-                account_optional(&mut total_bytes, bytes, limits).then(|| Arc::new(resolved))
+                account_optional(&mut preserved.extras, bytes, limits).then(|| Arc::new(resolved))
             };
             wb.sheets[index].chart_baselines.push(baseline);
         }
@@ -386,6 +389,7 @@ fn account_bytes(total_bytes: &mut usize, add: usize, limits: &SecurityLimits) -
 }
 
 /// Count bytes that the workbook can do without. False if they do not fit.
+/// They are counted apart from the text that a workbook needs.
 fn account_optional(total_bytes: &mut usize, add: usize, limits: &SecurityLimits) -> bool {
     let total = total_bytes.saturating_add(add);
     let fits = total <= limits.max_materialized_bytes;
@@ -1604,28 +1608,12 @@ fn parse_worksheet(
             if rel.external {
                 continue;
             }
-            let drawing_path = resolve_ooxml_target(base_dir, &rel.target)?;
-            if let Some(drawing_xml) = zip.read_utf8(&drawing_path)? {
-                let drawing_rels = load_part_rels(zip, &drawing_path, limits)?;
-                parse_drawing(
-                    zip,
-                    &drawing_path,
-                    &drawing_xml,
-                    &drawing_rels,
-                    &mut sheet,
-                    total_bytes,
-                    limits,
-                )?;
-                let mut parts = capture_drawing(
-                    zip,
-                    &drawing_path,
-                    drawing_xml,
-                    &sheet.chart_paths,
-                    preserved,
-                    limits,
-                )?;
-                parts.rel_id = rid;
-                sheet.drawing_parts = Some(Arc::new(parts));
+            // Damage here must not keep the cells from opening.
+            let kept = resolve_ooxml_target(base_dir, &rel.target)
+                .is_ok_and(|path| preserved.sheet_drawing(zip, &path, &mut sheet, limits));
+            sheet.lost_drawings |= !kept;
+            if let Some(parts) = &mut sheet.drawing_parts {
+                Arc::make_mut(parts).rel_id = rid;
             }
         }
     }
@@ -2047,16 +2035,13 @@ pub fn shift_formula_refs(formula: &str, dr: i64, dc: i64) -> String {
 
 fn parse_drawing(
     zip: &mut SafeZip,
-    drawing_path: &str,
-    xml: &str,
+    base_dir: &str,
+    doc: &roxmltree::Document<'_>,
     rels: &HashMap<String, RelEntry>,
     sheet: &mut Sheet,
-    total_bytes: &mut usize,
+    preserved: &mut PreservedParts,
     limits: &SecurityLimits,
-) -> Result<()> {
-    let doc = parse_xml_safe(drawing_path, xml, limits)?;
-    let base_dir = drawing_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-
+) {
     for anchor_node in doc.root_element().children().filter(|n| n.is_element()) {
         let tag = anchor_node.tag_name().name();
         if tag != "twoCellAnchor" && tag != "oneCellAnchor" && tag != "absoluteAnchor" {
@@ -2102,25 +2087,25 @@ fn parse_drawing(
                         if let Some(rid) = attr_any_ns(chart_node, "id") {
                             if let Some(rel) = rels.get(rid) {
                                 if !rel.external {
-                                    let chart_path = resolve_ooxml_target(base_dir, &rel.target)?;
-                                    if let Some(chart_xml) = zip.read_utf8(&chart_path)? {
-                                        let model = parse_chart_xml(
-                                            &chart_path,
-                                            &chart_xml,
-                                            anchor.clone(),
-                                            limits,
-                                        )?;
-                                        let mut colors = chart_colors(&chart_xml, model.kind);
-                                        let size =
-                                            colors.len() * std::mem::size_of::<Option<Color>>();
-                                        if !account_optional(total_bytes, size, limits) {
-                                            colors.clear();
-                                        }
-                                        sheet.chart_colors.push(colors);
-                                        sheet.chart_paths.push(chart_path);
-                                        sheet.chart_parts.push(chart_xml.into());
-                                        sheet.charts.push(model);
+                                    let Ok(chart_path) =
+                                        resolve_ooxml_target(base_dir, &rel.target)
+                                    else {
+                                        continue;
+                                    };
+                                    let Some((xml, model)) =
+                                        preserved.chart(zip, &chart_path, anchor.clone(), limits)
+                                    else {
+                                        continue;
+                                    };
+                                    let mut colors = chart_colors(&xml, model.kind);
+                                    let size = colors.len() * std::mem::size_of::<Option<Color>>();
+                                    if !account_optional(&mut preserved.extras, size, limits) {
+                                        colors.clear();
                                     }
+                                    sheet.chart_colors.push(colors);
+                                    sheet.chart_paths.push(chart_path);
+                                    sheet.chart_parts.push(xml);
+                                    sheet.charts.push(model);
                                 }
                             }
                         }
@@ -2130,7 +2115,6 @@ fn parse_drawing(
             }
         }
     }
-    Ok(())
 }
 
 fn parse_drawing_anchor(node: Node<'_, '_>) -> DrawingAnchor {
@@ -2771,93 +2755,161 @@ fn parse_table_xml(
     }))
 }
 
-/// Parts kept as they were in the file. Sheets often share a logo, so each
-/// part is read once and its bytes are shared.
+/// The XML or bytes of one part. Text and bytes share the same memory.
+#[derive(Clone)]
+struct PartContent {
+    text: Option<Arc<str>>,
+    bytes: Arc<[u8]>,
+}
+
+/// The relationships of one part, without those that lead nowhere.
+#[derive(Default)]
+struct PartLinks {
+    xml: Option<Arc<str>>,
+    names: Vec<String>,
+    /// Something was dropped, so its users have to be removed too.
+    dropped: bool,
+    /// Something readable by other programs may have been dropped.
+    lost: bool,
+}
+
+struct PreservedPart {
+    content: PartContent,
+    content_type: String,
+    links: Rc<PartLinks>,
+}
+
+/// Parts kept as they were in the file. Sheets often share a logo, so each part
+/// is read and examined once. All of them are optional: whatever is damaged,
+/// has an unusable name or does not fit the limits is left out.
 #[derive(Default)]
 struct PreservedParts {
-    files: HashMap<String, Option<Arc<[u8]>>>,
+    /// By entry number, because names that differ in case are the same part.
+    contents: HashMap<usize, Option<PartContent>>,
+    parts: HashMap<String, Option<Rc<PreservedPart>>>,
+    drawings: HashMap<String, Rc<PartLinks>>,
+    damaged_charts: HashSet<String>,
     /// Content types by lower-case part name or extension.
     types: Option<HashMap<String, String>>,
+    bytes: u64,
+    packed_bytes: u64,
+    count: usize,
+    followed: usize,
+    /// Chart XML examined, counting a chart again for each use.
+    chart_bytes: u64,
+    /// Bytes of colours and refreshed values that the workbook can do without.
+    extras: usize,
 }
 
 impl PreservedParts {
-    fn read(&mut self, zip: &mut SafeZip, path: &str) -> Result<Option<Arc<[u8]>>> {
-        if let Some(bytes) = self.files.get(path) {
-            return Ok(bytes.clone());
-        }
-        let bytes: Option<Arc<[u8]>> = zip.read_bytes(path)?.map(Into::into);
-        self.files.insert(path.to_owned(), bytes.clone());
-        Ok(bytes)
-    }
-
-    fn content_type(
+    fn read(
         &mut self,
         zip: &mut SafeZip,
         path: &str,
         limits: &SecurityLimits,
-    ) -> Result<Option<String>> {
-        if self.types.is_none() {
-            let mut types = HashMap::new();
-            if let Some(xml) = zip.read_utf8("[Content_Types].xml")? {
-                let doc = parse_xml_safe("[Content_Types].xml", &xml, limits).ok();
-                for node in doc.iter().flat_map(|d| d.root_element().children()) {
-                    let key = node.attribute("PartName").or(node.attribute("Extension"));
-                    if let (Some(key), Some(value)) = (key, node.attribute("ContentType")) {
-                        types.insert(key.to_ascii_lowercase(), value.to_owned());
-                    }
+    ) -> Option<PartContent> {
+        let index = zip.drawing_part(path)?;
+        if let Some(content) = self.contents.get(&index) {
+            return content.clone();
+        }
+        let content = self.load(zip, index, path, limits);
+        self.contents.insert(index, content.clone());
+        content
+    }
+
+    fn load(
+        &mut self,
+        zip: &mut SafeZip,
+        index: usize,
+        path: &str,
+        limits: &SecurityLimits,
+    ) -> Option<PartContent> {
+        if self.count >= limits.max_zip_entries {
+            warn!(part = %path, "too many drawing parts; skipping");
+            return None;
+        }
+        let left = limits.max_drawing_bytes.saturating_sub(self.bytes);
+        let packed_left = limits
+            .max_drawing_input_bytes
+            .saturating_sub(self.packed_bytes);
+        let (data, packed) = zip
+            .read_optional(index, path, left, packed_left)
+            .map_err(|e| warn!(part = %path, err = %e, "unreadable drawing part; skipping"))
+            .ok()?;
+        self.count += 1;
+        self.bytes += data.len() as u64;
+        self.packed_bytes += packed;
+        Some(match String::from_utf8(data) {
+            Ok(text) => {
+                let text: Arc<str> = text.into();
+                PartContent {
+                    bytes: text.clone().into(),
+                    text: Some(text),
                 }
             }
-            self.types = Some(types);
-        }
-        let name = format!("/{path}").to_ascii_lowercase();
-        let types = self.types.as_ref();
-        Ok(types.and_then(|types| {
-            types
-                .get(&name)
-                .or_else(|| types.get(name.rsplit('.').next()?))
-                .cloned()
-        }))
+            Err(e) => PartContent {
+                text: None,
+                bytes: e.into_bytes().into(),
+            },
+        })
     }
-}
 
-/// Keep everything the drawing refers to. The archive reader already limits the
-/// size of these parts, so they do not count as workbook text.
-fn capture_drawing(
-    zip: &mut SafeZip,
-    root: &str,
-    xml: String,
-    charts: &[String],
-    preserved: &mut PreservedParts,
-    limits: &SecurityLimits,
-) -> Result<crate::model::DrawingParts> {
-    let mut parts = crate::model::DrawingParts {
-        xml: xml.into(),
-        ..Default::default()
-    };
-    let mut queue = vec![root.to_owned()];
-    let mut visited = std::collections::HashSet::new();
-    while let Some(path) = queue.pop() {
-        if !visited.insert(path.clone()) {
-            continue;
+    fn part(
+        &mut self,
+        zip: &mut SafeZip,
+        path: &str,
+        limits: &SecurityLimits,
+    ) -> Option<Rc<PreservedPart>> {
+        if let Some(part) = self.parts.get(path) {
+            return part.clone();
         }
-        let Some((dir, file)) = path.rsplit_once('/') else {
-            continue;
-        };
-        let rel_path = format!("{dir}/_rels/{file}.rels");
-        let Some(raw) = preserved.read(zip, &rel_path)? else {
-            continue;
-        };
-        if path != root {
-            parts.files.insert(rel_path.clone(), raw.clone());
+        let part = self.read(zip, path, limits).map(|mut content| {
+            let content_type = self.content_type(zip, path, limits);
+            let links = Rc::new(self.links(zip, path, limits));
+            if links.dropped && !content_type.starts_with("image/") {
+                let rels = links.xml.as_deref().unwrap_or_default();
+                let fixed = content.text.as_ref();
+                let fixed = fixed.and_then(|xml| crate::chart_parts::without_lost(xml, rels));
+                if let Some(fixed) = fixed {
+                    let text: Arc<str> = fixed.into();
+                    content = PartContent {
+                        bytes: text.clone().into(),
+                        text: Some(text),
+                    };
+                }
+            }
+            Rc::new(PreservedPart {
+                content,
+                content_type,
+                links,
+            })
+        });
+        self.parts.insert(path.to_owned(), part.clone());
+        part
+    }
+
+    /// Read the relationships of a part and check that their targets are readable.
+    fn links(&mut self, zip: &mut SafeZip, path: &str, limits: &SecurityLimits) -> PartLinks {
+        let (dir, _) = path.rsplit_once('/').unwrap_or(("", path));
+        let rel_path = rels_path_of(path);
+        if zip.drawing_part(&rel_path).is_none() {
+            return PartLinks::default();
         }
-        // Damage below the drawing itself must not keep the workbook from opening.
-        let Ok(rels) = std::str::from_utf8(&raw) else {
-            continue;
+        let content = self.read(zip, &rel_path, limits);
+        let text = content.and_then(|c| c.text);
+        let doc = text
+            .as_ref()
+            .and_then(|xml| parse_xml_safe(&rel_path, xml, limits).ok());
+        let (Some(text), Some(doc)) = (&text, doc) else {
+            return PartLinks {
+                dropped: true,
+                lost: true,
+                ..Default::default()
+            };
         };
-        let Ok(doc) = parse_xml_safe(&rel_path, rels, limits) else {
-            continue;
-        };
-        let mut moved = Vec::new();
+        let mut links = PartLinks::default();
+        let mut seen = HashSet::new();
+        let (mut edits, mut moved) = (Vec::new(), Vec::new());
         for node in doc.root_element().children().filter(|n| n.is_element()) {
             if node
                 .attribute("TargetMode")
@@ -2872,38 +2924,186 @@ fn capture_drawing(
             if target.value().starts_with('#') {
                 continue;
             }
-            let Ok(name) = resolve_ooxml_target(dir, target.value()) else {
+            let name = resolve_ooxml_target(dir, target.value()).ok();
+            let Some(name) = name.filter(|name| {
+                !self.damaged_charts.contains(name) && self.read(zip, name, limits).is_some()
+            }) else {
+                // Macros and embedded programs are left out on purpose.
+                links.lost |= !is_ignored_active_part(&target.value().to_ascii_lowercase());
+                links.dropped = true;
+                edits.push((node.range(), String::new()));
                 continue;
             };
-            if path == root {
-                moved.push((
-                    target.range_value(),
-                    crate::table_xml::escape_xml_attr(&format!("/{name}")),
-                ));
-            }
-            if visited.contains(&name) || parts.files.contains_key(&name) {
-                continue;
-            }
-            if charts.contains(&name) {
-                queue.push(name);
-                continue;
-            }
-            if let Some(bytes) = preserved.read(zip, &name)? {
-                if let Some(ty) = preserved.content_type(zip, &name, limits)? {
-                    parts.types.insert(format!("/{name}"), ty);
-                }
-                queue.push(name.clone());
-                parts.files.insert(name, bytes);
+            moved.push((
+                target.range_value(),
+                crate::table_xml::escape_xml_attr(&format!("/{name}")),
+            ));
+            if seen.insert(name.clone()) {
+                links.names.push(name);
             }
         }
-        if path == root {
-            // The drawing is always saved in xl/drawings.
-            parts.rels = if dir == "xl/drawings" {
-                rels.into()
-            } else {
-                crate::drawing_shift::apply_edits(doc.input_text(), moved).into()
-            };
+        // The drawing of a sheet is always saved in xl/drawings.
+        if dir != "xl/drawings" && self.drawings.contains_key(path) {
+            edits.extend(moved);
+        }
+        links.xml = Some(if edits.is_empty() {
+            text.clone()
+        } else {
+            crate::drawing_shift::apply_edits(doc.input_text(), edits).into()
+        });
+        links
+    }
+
+    fn content_type(&mut self, zip: &mut SafeZip, path: &str, limits: &SecurityLimits) -> String {
+        if self.types.is_none() {
+            let mut types = HashMap::new();
+            if let Ok(Some(xml)) = zip.read_utf8("[Content_Types].xml") {
+                let doc = parse_xml_safe("[Content_Types].xml", &xml, limits).ok();
+                for node in doc.iter().flat_map(|d| d.root_element().children()) {
+                    let key = node.attribute("PartName").or(node.attribute("Extension"));
+                    if let (Some(key), Some(value)) = (key, node.attribute("ContentType")) {
+                        types.insert(key.to_ascii_lowercase(), value.to_owned());
+                    }
+                }
+            }
+            self.types = Some(types);
+        }
+        let name = format!("/{path}").to_ascii_lowercase();
+        let extension = name.rsplit('.').next().unwrap_or_default();
+        let types = self.types.as_ref();
+        if let Some(ty) = types.and_then(|t| t.get(&name).or_else(|| t.get(extension))) {
+            return ty.clone();
+        }
+        // Every part needs a type, or Excel refuses the saved workbook.
+        match extension {
+            "png" | "gif" | "bmp" | "tiff" | "jpeg" => format!("image/{extension}"),
+            "jpg" => "image/jpeg".into(),
+            "emf" | "wmf" => format!("image/x-{extension}"),
+            "svg" => "image/svg+xml".into(),
+            "xml" => "application/xml".into(),
+            _ => "application/octet-stream".into(),
         }
     }
-    Ok(parts)
+
+    /// Chart XML for one use of a chart. `None` if it is damaged or if charts
+    /// already used up the limit; in that case the part itself is still kept.
+    fn chart(
+        &mut self,
+        zip: &mut SafeZip,
+        path: &str,
+        anchor: DrawingAnchor,
+        limits: &SecurityLimits,
+    ) -> Option<(Arc<str>, ChartModel)> {
+        let xml = self.part(zip, path, limits)?.content.text.clone();
+        let Some(xml) = xml else {
+            self.damaged_charts.insert(path.to_owned());
+            return None;
+        };
+        self.chart_bytes = self.chart_bytes.saturating_add(xml.len() as u64);
+        if self.chart_bytes > limits.max_drawing_bytes {
+            warn!(part = %path, "too much chart data to show; skipping");
+            return None;
+        }
+        match parse_chart_xml(path, &xml, anchor, limits) {
+            Ok(model) => Some((xml, model)),
+            Err(e) => {
+                warn!(part = %path, err = %e, "damaged chart; skipping");
+                self.damaged_charts.insert(path.to_owned());
+                None
+            }
+        }
+    }
+
+    /// Read the drawing of a sheet and everything it refers to. Returns false if
+    /// some of it could not be read, in which case saving leaves that out.
+    fn sheet_drawing(
+        &mut self,
+        zip: &mut SafeZip,
+        path: &str,
+        sheet: &mut Sheet,
+        limits: &SecurityLimits,
+    ) -> bool {
+        let Some(xml) = self.read(zip, path, limits).and_then(|c| c.text) else {
+            return false;
+        };
+        // Each sheet is saved with its own copy of the drawing.
+        let reads = self.drawings.contains_key(path);
+        if reads {
+            let rels = self.drawings[path].xml.as_ref().map_or(0, |r| r.len());
+            let size = (xml.len() + rels) as u64;
+            if self.bytes.saturating_add(size) > limits.max_drawing_bytes {
+                warn!(part = %path, "too much drawing data; skipping");
+                return false;
+            }
+            self.bytes += size;
+        }
+        // Leave room for charts that are added later.
+        if xml.len() as u64 > limits.max_entry_uncompressed_bytes / 16 * 15 {
+            return false;
+        }
+        let Ok(doc) = parse_xml_safe(path, &xml, limits) else {
+            return false;
+        };
+        if doc.descendants().count() > limits.max_xml_nodes / 16 * 15 {
+            return false;
+        }
+        let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let rels = self.read(zip, &rels_path_of(path), limits);
+        let rels = rels
+            .and_then(|c| parse_rels(&c.text?, limits).ok())
+            .unwrap_or_default();
+        parse_drawing(zip, dir, &doc, &rels, sheet, self, limits);
+        if !reads {
+            self.drawings.insert(path.to_owned(), Rc::default());
+            let links = Rc::new(self.links(zip, path, limits));
+            self.drawings.insert(path.to_owned(), links);
+        }
+        let links = self.drawings[path].clone();
+        let mut parts = crate::model::DrawingParts {
+            rels: links.xml.clone().unwrap_or_default(),
+            xml: xml.clone(),
+            ..Default::default()
+        };
+        let mut lost = links.lost;
+        let mut visited = HashSet::from([path.to_owned()]);
+        let mut queue = links.names.clone();
+        self.followed += 1 + queue.len();
+        while let Some(name) = queue.pop() {
+            if self.followed > limits.max_drawing_links {
+                warn!(part = %path, "too many links between drawing parts; skipping");
+                // Without their parts, the charts are saved like new ones.
+                sheet.chart_paths.clear();
+                sheet.chart_parts.clear();
+                sheet.chart_colors.clear();
+                return false;
+            }
+            if !visited.insert(name.clone()) {
+                continue;
+            }
+            let Some(part) = self.part(zip, &name, limits) else {
+                continue;
+            };
+            lost |= part.links.lost;
+            self.followed += 1 + part.links.names.len();
+            queue.extend(part.links.names.iter().cloned());
+            if let Some(xml) = &part.links.xml {
+                parts.files.insert(rels_path_of(&name), xml.clone().into());
+            }
+            if !sheet.chart_paths.contains(&name) {
+                parts
+                    .types
+                    .insert(format!("/{name}"), part.content_type.clone());
+                parts.files.insert(name, part.content.bytes.clone());
+            }
+        }
+        sheet.drawing_parts = Some(Arc::new(parts));
+        !lost
+    }
+}
+
+fn rels_path_of(path: &str) -> String {
+    match path.rsplit_once('/') {
+        Some((dir, file)) => format!("{dir}/_rels/{file}.rels"),
+        None => format!("_rels/{path}.rels"),
+    }
 }

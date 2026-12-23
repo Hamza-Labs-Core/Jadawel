@@ -752,6 +752,15 @@ pub struct TsvExport {
     pub cols_exported: usize,
 }
 
+/// What an edit did to the drawing parts of the workbook.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) enum DrawingChange {
+    #[default]
+    None,
+    Rewritten,
+    TooLarge,
+}
+
 /// Original DrawingML containers and dependent parts, shared by undo snapshots.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DrawingParts {
@@ -804,6 +813,8 @@ pub struct Sheet {
     pub charts: Vec<ChartModel>,
     /// Original chart parts, indexed by imported chart ordinal.
     pub(crate) drawing_parts: Option<Arc<DrawingParts>>,
+    /// A picture, chart or shape could not be read, or did not fit the limits.
+    pub(crate) lost_drawings: bool,
     pub(crate) chart_paths: Vec<String>,
     pub(crate) chart_parts: Vec<Arc<str>>,
     pub(crate) chart_colors: Vec<Vec<Option<Color>>>,
@@ -861,6 +872,7 @@ impl Sheet {
             images: Vec::new(),
             charts: Vec::new(),
             drawing_parts: None,
+            lost_drawings: false,
             chart_paths: Vec::new(),
             chart_parts: Vec::new(),
             chart_colors: Vec::new(),
@@ -896,6 +908,12 @@ impl Sheet {
     /// Whether saving as XLSX keeps the pictures and shapes on this sheet.
     pub fn keeps_pictures(&self) -> bool {
         self.drawing_parts.is_some()
+    }
+
+    /// Whether the file has pictures, charts or shapes that could not be read,
+    /// so saving leaves them out.
+    pub fn loses_drawings(&self) -> bool {
+        self.lost_drawings
     }
 
     pub fn local_names(&self) -> &BTreeMap<String, String> {
@@ -1191,6 +1209,8 @@ pub struct Workbook {
     pub ignored_active_parts: Vec<String>,
     pub truncation_warnings: Vec<String>,
     pub omitted_names: bool,
+    /// Set while an edit rewrites drawings, for the check that they still fit.
+    pub(crate) drawing_change: DrawingChange,
 }
 
 impl Workbook {
@@ -1223,6 +1243,7 @@ impl Workbook {
             ignored_active_parts: Vec::new(),
             truncation_warnings: Vec::new(),
             omitted_names: false,
+            drawing_change: DrawingChange::None,
         }
     }
 

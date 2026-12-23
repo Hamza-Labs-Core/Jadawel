@@ -449,7 +449,7 @@ fn more_pictures_than_the_text_limit_still_open_and_save() {
         .sheet(Some("drawing1.xml"))
         .drawing("drawing1.xml", &anchors, &targets);
     let limits = SecurityLimits {
-        max_input_bytes: 128 << 20, // The helper stores without compression.
+        max_drawing_input_bytes: 128 << 20, // The helper stores without compression.
         ..Default::default()
     };
     let bytes = book.build("large-pictures");
@@ -772,4 +772,269 @@ fn a_drawing_stored_elsewhere_still_finds_its_pictures() {
     parts.insert("xl/worksheets/sheet1.xml".into(), sheet.into());
     let saved = save(&open(&pack(&parts)), "elsewhere");
     assert_eq!(saved["xl/art/images/a.png"], png);
+}
+
+/// Two pictures and a chart, each object with its own relationship.
+fn three_objects(first: &str) -> Book {
+    let png = unpack(MIXED)["xl/media/image1.png"].clone();
+    let objects = anchored("", &picture(2))
+        + &anchored("", &picture(3)).replace("rId1", "rId2")
+        + &anchored("", &frame(4)).replace("rId1", "rId3");
+    Book::new()
+        .extension("png", "image/png")
+        .sheet(Some("drawing1.xml"))
+        .sheet(None)
+        .file("xl/media/image1.png", png.clone())
+        .file("xl/media/image2.png", png)
+        .drawing(
+            "drawing1.xml",
+            &objects,
+            &[
+                ("rId1", "image", first),
+                ("rId2", "image", "../media/image2.png"),
+                ("rId3", "chart", "../charts/chart1.xml"),
+            ],
+        )
+        .chart("Sheet1", "")
+}
+
+/// Change one byte of an entry, so that its checksum is wrong.
+fn damage(mut bytes: Vec<u8>, content: &[u8]) -> Vec<u8> {
+    let at = bytes.windows(content.len()).position(|w| w == content);
+    bytes[at.unwrap() + content.len() / 2] ^= 0xff;
+    bytes
+}
+
+fn names(xml: &str) -> Vec<&str> {
+    let doc = roxmltree::Document::parse(xml).unwrap();
+    doc.descendants()
+        .filter(|n| n.has_tag_name("cNvPr"))
+        .filter_map(|n| n.attribute_node("name").map(|a| &xml[a.range_value()]))
+        .collect()
+}
+
+#[test]
+fn a_damaged_picture_is_left_out_and_the_rest_is_kept() {
+    let png = [&unpack(MIXED)["xl/media/image1.png"][..], b"only here"].concat();
+    let book = three_objects("../media/image1.png").file("xl/media/image1.png", png.clone());
+    let source = damage(book.build("damaged-picture"), &png);
+    let mut session = open(&source);
+    let sheet = &session.workbook().sheets[0];
+    assert!(sheet.loses_drawings() && !session.workbook().sheets[1].loses_drawings());
+    assert_eq!((sheet.images.len(), sheet.charts.len()), (2, 1));
+    let saved = save(&session, "damaged-picture");
+    assert!(!saved.contains_key("xl/media/image1.png"));
+    assert!(saved.contains_key("xl/media/image2.png"));
+    assert_eq!(names(drawing(&saved, 1)), ["Picture 3", "Chart 4"]);
+    // The objects that are left still move with the cells.
+    session.insert_rows(0, 0, 3).unwrap();
+    let saved = save(&session, "damaged-picture-moved");
+    let moved = [(7, 47625), (12, 47625)];
+    assert_eq!(edges(drawing(&saved, 1), "row"), [moved, moved]);
+}
+
+#[test]
+fn unusable_picture_targets_do_not_stop_a_file() {
+    for target in [
+        "/C:/Users/someone/a.png",
+        "../..",
+        "/",
+        "../../../a.png",
+        "",
+        "../media/missing.png",
+        "../workbook.xml",
+        "../worksheets/sheet1.xml",
+        "/[Content_Types].xml",
+    ] {
+        let session = open(&three_objects(target).build("odd-target"));
+        assert!(session.workbook().sheets[0].loses_drawings(), "{target}");
+        let saved = save(&session, "odd-target");
+        assert_eq!(names(drawing(&saved, 1)), ["Picture 3", "Chart 4"]);
+        assert!(saved.keys().all(|n| !n.contains(':') && !n.contains("..")));
+    }
+}
+
+#[test]
+fn damaged_charts_and_drawings_do_not_stop_a_file() {
+    let target = "../media/image1.png";
+    let broken_xml = b"<c:chartSpace".to_vec();
+    let book = three_objects(target).file("xl/charts/chart1.xml", broken_xml);
+    let session = open(&book.build("broken-chart"));
+    assert!(session.workbook().sheets[0].loses_drawings());
+    let saved = save(&session, "broken-chart");
+    assert_eq!(names(drawing(&saved, 1)), ["Picture 2", "Picture 3"]);
+    assert!(!saved.contains_key("xl/charts/chart1.xml"));
+
+    // Without readable relationships nothing in the drawing can be found.
+    let book = three_objects(target).file("xl/drawings/_rels/drawing1.xml.rels", "<Rel");
+    let session = open(&book.build("broken-relationships"));
+    assert!(session.workbook().sheets[0].loses_drawings());
+    assert!(names(drawing(&save(&session, "broken-relationships"), 1)).is_empty());
+
+    let book = three_objects(target).file("xl/drawings/drawing1.xml", "<xdr:wsDr");
+    let session = open(&book.build("broken-drawing"));
+    let sheet = &session.workbook().sheets[0];
+    assert!(sheet.loses_drawings() && sheet.cells.len() == 20);
+    save(&session, "broken-drawing");
+
+    // A damaged part below a chart costs only that part.
+    let source = Book::new()
+        .sheet(Some("drawing1.xml"))
+        .drawing(
+            "drawing1.xml",
+            &anchored("", &frame(2)),
+            &[("rId1", "chart", "../charts/chart1.xml")],
+        )
+        .text_box_in_chart();
+    let text_box = source.parts["xl/drawings/drawing2.xml"].clone();
+    let session = open(&damage(source.build("broken-text-box"), &text_box));
+    assert!(session.workbook().sheets[0].loses_drawings());
+    let saved = save(&session, "broken-text-box");
+    assert!(!text(&saved, "xl/charts/chart1.xml").contains("userShapes"));
+    assert_eq!(names(drawing(&saved, 1)), ["Chart 2"]);
+}
+
+#[test]
+fn many_large_charts_open_and_save() {
+    // 50 charts of 1.6 MB: more than the 64 MB kept for generated XML.
+    let mut book = Book::new().sheet(Some("drawing1.xml"));
+    let mut anchors = String::new();
+    let ids: Vec<_> = (1..=50)
+        .map(|n| (format!("rId{n}"), format!("../charts/chart{n}.xml")))
+        .collect();
+    let chart = String::from_utf8(unpack(MIXED)["xl/charts/chart1.xml"].clone()).unwrap();
+    let chart = chart.replace("Data!", "Sheet1!");
+    for (n, (id, _)) in ids.iter().enumerate() {
+        let note: String = (0..200_000u32)
+            .map(|i| format!("{:08x}", (i ^ n as u32).wrapping_mul(2_654_435_761)))
+            .collect();
+        book = book.part(
+            &format!("xl/charts/chart{}.xml", n + 1),
+            CHART_TYPE,
+            format!("{chart}<!--{note}-->"),
+        );
+        anchors += &anchored("", &frame(2 + n as u32)).replace("rId1", id);
+    }
+    let targets: Vec<_> = ids
+        .iter()
+        .map(|(id, target)| (id.as_str(), "chart", target.as_str()))
+        .collect();
+    let source = book
+        .drawing("drawing1.xml", &anchors, &targets)
+        .build("large-charts");
+    // The helper stores without compression.
+    let limits = SecurityLimits {
+        max_drawing_input_bytes: 128 << 20,
+        ..Default::default()
+    };
+    let session = EditSession::open(&source, Some("book.xlsx"), &limits).unwrap();
+    assert_eq!(session.workbook().sheets[0].charts.len(), 50);
+    let saved = unpack(&write_xlsx(session.workbook()).unwrap());
+    let charts = saved
+        .iter()
+        .filter(|(name, _)| name.starts_with("xl/charts/"));
+    let sizes: Vec<_> = charts.map(|(_, data)| data.len()).collect();
+    assert!(sizes.len() == 50 && sizes.iter().all(|&len| len > 1_600_000));
+}
+
+#[test]
+fn parts_beyond_the_limit_are_left_out_when_opening() {
+    let limits = SecurityLimits {
+        max_drawing_bytes: 9 << 20,
+        ..Default::default()
+    };
+    let source = three_objects("../media/image1.png")
+        .file("xl/media/image1.png", photo(10))
+        .build("over-the-limit");
+    let session = EditSession::open(&source, Some("book.xlsx"), &limits).unwrap();
+    assert!(session.workbook().sheets[0].loses_drawings());
+    assert_eq!(session.workbook().sheets[1].cells.len(), 20);
+    let saved = save(&session, "over-the-limit");
+    assert!(!saved.contains_key("xl/media/image1.png"));
+    assert_eq!(names(drawing(&saved, 1)), ["Picture 3", "Chart 4"]);
+}
+
+#[test]
+fn a_picture_that_compresses_very_well_opens_again() {
+    let source = three_objects("../media/image1.png").file("xl/media/image1.png", vec![0; 1 << 20]);
+    let session = open(&source.build("blank-picture"));
+    assert_eq!(
+        save(&session, "blank-picture")["xl/media/image1.png"].len(),
+        1 << 20
+    );
+}
+
+#[test]
+fn a_chart_can_join_a_drawing_that_uses_the_highest_number() {
+    let source = Book::new()
+        .sheet(Some("drawing1.xml"))
+        .drawing("drawing1.xml", &anchored("", &shape(u32::MAX, "")), &[])
+        .build("highest-number");
+    let mut session = open(&source);
+    session
+        .insert_chart(0, MergedRange::clamped(0, 0, 3, 1), ChartKind::Column)
+        .unwrap();
+    let saved = save(&session, "highest-number");
+    assert_eq!(names(drawing(&saved, 1)).len(), 2);
+}
+
+#[test]
+fn a_large_relationship_part_shared_by_many_sheets_is_examined_once() {
+    let book = |sheets: usize| {
+        let png = unpack(MIXED)["xl/media/image1.png"].clone();
+        let noise = "<a/>".repeat(150_000);
+        let mut book = Book::new()
+            .extension("png", "image/png")
+            .file("xl/media/image1.png", png)
+            .file(
+                "xl/media/_rels/image1.png.rels",
+                format!(r#"<Relationships xmlns="{PACKAGE_REL}">{noise}</Relationships>"#),
+            );
+        for n in 1..=sheets {
+            let name = format!("drawing{n}.xml");
+            book = book.sheet(Some(&name)).drawing(
+                &name,
+                &anchored("", &picture(2)),
+                &[("rId1", "image", "../media/image1.png")],
+            );
+        }
+        book.build("shared-relationships")
+    };
+    let time = |bytes: &[u8]| {
+        let start = std::time::Instant::now();
+        open(bytes);
+        start.elapsed()
+    };
+    let (one, many) = (book(1), book(200));
+    let single = time(&one);
+    let all = time(&many);
+    assert!(
+        all < single * 40 + std::time::Duration::from_secs(1),
+        "{single:?} {all:?}"
+    );
+}
+
+#[test]
+fn history_counts_a_rewritten_chart_whatever_its_name() {
+    let note: String = "0123456789abcdef".repeat(6 << 16);
+    let base = unpack(&grouped());
+    let chart = text(&base, "xl/charts/chart1.xml").to_owned() + &format!("<!--{note}-->");
+    let objects = drawing(&base, 1);
+    let anchors = &objects[objects.find('>').unwrap() + 1..objects.rfind("</").unwrap()];
+    let source = Book::new()
+        .sheet(Some("drawing1.xml"))
+        .drawing(
+            "drawing1.xml",
+            anchors,
+            &[("rId1", "chart", "../charts/chart1.bin")],
+        )
+        .part("xl/charts/chart1.bin", CHART_TYPE, chart)
+        .build("chart-with-another-name");
+    let mut session = open(&source);
+    for n in 0..10 {
+        session.rename_sheet(0, &format!("Name{n}")).unwrap();
+    }
+    // Each step holds 6 MB of its own, and the history is limited to 16 MB.
+    let steps = std::iter::from_fn(|| session.undo().then_some(())).count();
+    assert!((1..=3).contains(&steps), "{steps}");
 }

@@ -517,6 +517,12 @@ fn xlsx_omissions(sheets: &[Sheet], arabic: bool) -> String {
         .any(|s| !s.images.is_empty() && !s.keeps_pictures())
     {
         features.push(if arabic { "الصور" } else { "pictures" });
+    } else if sheets.iter().any(Sheet::loses_drawings) {
+        features.push(if arabic {
+            "صور أو مخططات تعذّرت قراءتها من الملف"
+        } else {
+            "pictures or charts that could not be read from the file"
+        });
     }
     if features.is_empty() {
         String::new()

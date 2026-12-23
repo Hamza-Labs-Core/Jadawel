@@ -17,9 +17,9 @@ use crate::formula::{
     RecalcReport,
 };
 use crate::model::{
-    Cell, CellError, CellStyle, CellValue, Color, FreezePanes, HorizontalAlign, MergedRange, Sheet,
-    SourceFormat, VerticalAlign, Workbook, MAX_CELL_TEXT_CHARS, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
-    MIN_CELL_SIZE_PX,
+    Cell, CellError, CellStyle, CellValue, Color, DrawingChange, FreezePanes, HorizontalAlign,
+    MergedRange, Sheet, SourceFormat, VerticalAlign, Workbook, MAX_CELL_TEXT_CHARS, MAX_EXCEL_COLS,
+    MAX_EXCEL_ROWS, MIN_CELL_SIZE_PX,
 };
 use crate::parser::parse_bytes;
 use crate::security::SecurityLimits;
@@ -487,20 +487,29 @@ impl EditSession {
         rev
     }
 
-    /// Drawing XML held only by the history, each part counted once.
+    /// Drawing parts held only by the history, each counted once.
     fn history_drawing_bytes(&self) -> usize {
-        let mut seen: HashSet<_> = shared_drawing_xml(&self.wb).map(|part| part.0).collect();
-        self.undo_stack
-            .iter()
-            .chain(&self.redo_stack)
+        let mut seen = HashSet::new();
+        count_drawing_parts(&self.wb, &mut seen);
+        let steps = self.undo_stack.iter().chain(&self.redo_stack);
+        steps
             .filter_map(|entry| match &entry.state {
                 UndoState::Full(wb) => Some(wb),
                 UndoState::Rows(_) => None,
             })
-            .flat_map(|wb| shared_drawing_xml(wb))
-            .filter(|part| seen.insert(part.0))
-            .map(|part| part.1)
+            .map(|wb| count_drawing_parts(wb, &mut seen))
             .sum()
+    }
+
+    /// Whether the drawings still fit in a file after an edit.
+    fn drawings_fit(&mut self) -> bool {
+        match std::mem::take(&mut self.wb.drawing_change) {
+            DrawingChange::None => true,
+            DrawingChange::TooLarge => false,
+            DrawingChange::Rewritten => {
+                crate::chart_parts::stored_bytes(&self.wb) <= crate::chart_parts::MAX_STORED_BYTES
+            }
+        }
     }
 
     fn trim_history(&mut self) {
@@ -591,6 +600,10 @@ impl EditSession {
         if cur_bytes <= MAX_HISTORY_BYTES {
             let prev_wb = self.wb.clone();
             let _ = mutate(&mut self.wb, false);
+            if !self.drawings_fit() {
+                self.wb = prev_wb;
+                return Err(drawings_too_large());
+            }
             match self.recalculate() {
                 Ok(report) if self.total_cells() <= MAX_EDIT_WORKBOOK_CELLS => {
                     for ev in self.redo_stack.drain(..) {
@@ -630,6 +643,10 @@ impl EditSession {
                 proj,
             )?;
             let rollback_token = mutate(&mut self.wb, true);
+            if !self.drawings_fit() {
+                rollback(&mut self.wb, rollback_token);
+                return Err(drawings_too_large());
+            }
             match self.recalculate() {
                 Ok(report) if self.total_cells() <= MAX_EDIT_WORKBOOK_CELLS => {
                     self.redo_stack.clear();
@@ -2623,9 +2640,15 @@ impl EditSession {
             let mut dup = wb.sheets[sheet_idx].clone();
             crate::chart_parts::copy_targets(&mut dup, wb);
             let source_name = dup.name.clone();
-            crate::chart_parts::rewrite(&mut dup, |f| {
+            let mut drawings = crate::chart_parts::Rewriter::default();
+            drawings.sheet(&mut dup, |f| {
                 replace_sheet_refs_in_formula(f, &source_name, Some(&target_name))
             });
+            drawings.finish(wb);
+            // The copy is saved next to the original.
+            if wb.drawing_change == DrawingChange::None {
+                wb.drawing_change = DrawingChange::Rewritten;
+            }
             dup.name = target_name.clone();
             dup.opaque_tables.clear();
 
@@ -2757,7 +2780,8 @@ impl EditSession {
                         }
                     }
                 }
-                crate::chart_parts::rewrite(&mut dup, |f| {
+                let mut drawings = crate::chart_parts::Rewriter::default();
+                drawings.sheet(&mut dup, |f| {
                     let updated = rewrite_copy(f, &act1);
                     if old_internal.eq_ignore_ascii_case(old_disp) {
                         updated
@@ -2771,6 +2795,7 @@ impl EditSession {
                         )
                     }
                 });
+                drawings.finish(wb);
             }
             new_idx = wb.sheets.len();
             wb.sheets.push(dup);
@@ -3012,8 +3037,9 @@ impl EditSession {
             .ok_or_else(|| JadawelError::MalformedContent("Table not found.".to_string()))?;
         self.push_undo_checkpoint();
         let old = self.wb.sheets[sheet_idx].tables.remove(pos);
+        let mut drawings = crate::chart_parts::Rewriter::default();
         for sheet in &mut self.wb.sheets {
-            crate::chart_parts::rewrite(sheet, |f| {
+            drawings.sheet(sheet, |f| {
                 crate::table_xml::rewrite_structured_refs_in_formula(
                     f,
                     &crate::table_xml::StructuredRefRewrite::DeleteTable {
@@ -3362,6 +3388,7 @@ fn rewrite_workbook_structured_refs(
         }
     }
 
+    let mut drawings = crate::chart_parts::Rewriter::default();
     for (s_idx, sheet) in wb.sheets.iter_mut().enumerate() {
         let local_shadow = shadowed
             .as_ref()
@@ -3408,8 +3435,9 @@ fn rewrite_workbook_structured_refs(
                 }
             }
         }
-        crate::chart_parts::rewrite(sheet, |f| rewrite(f, &qualified_only));
+        drawings.sheet(sheet, |f| rewrite(f, &qualified_only));
     }
+    drawings.finish(wb);
 }
 
 fn maybe_extend_table_for_cell(sheet: &mut Sheet, row: u32, col: u32) {
@@ -3921,26 +3949,42 @@ pub fn text_needs_quote_prefix(text: &str) -> bool {
         )
 }
 
-/// Address and size of the XML that undo steps share until an edit replaces it.
+fn drawings_too_large() -> JadawelError {
+    JadawelError::SecurityLimit("the charts and drawings would become too large to save".into())
+}
+
+/// Add the drawing parts of `wb` that are not in `seen` yet, and return their size.
 ///
 /// Pictures are left out. No edit adds or changes one, so however many steps refer
 /// to them, there is a single copy: the one read from the opened file.
-fn shared_drawing_xml(wb: &Workbook) -> impl Iterator<Item = (*const u8, usize)> + '_ {
-    wb.sheets.iter().flat_map(|sheet| {
-        let drawing = sheet.drawing_parts.as_deref();
-        let changed = drawing.into_iter().flat_map(|d| {
-            d.files
-                .iter()
-                .filter(|(path, _)| path.ends_with(".xml"))
-                .map(|(_, bytes)| (bytes.as_ptr(), bytes.len()))
-        });
-        drawing
-            .into_iter()
-            .flat_map(|d| [&d.xml, &d.rels])
-            .chain(&sheet.chart_parts)
-            .map(|part| (part.as_ptr(), part.len()))
-            .chain(changed)
-    })
+fn count_drawing_parts(wb: &Workbook, seen: &mut HashSet<*const u8>) -> usize {
+    let mut total = 0usize;
+    for sheet in &wb.sheets {
+        for part in &sheet.chart_parts {
+            if seen.insert(part.as_ptr()) {
+                total += part.len();
+            }
+        }
+        let Some(drawing) = &sheet.drawing_parts else {
+            continue;
+        };
+        // Most steps share the whole drawing, so there is no need to look inside.
+        if !seen.insert(Arc::as_ptr(drawing).cast()) {
+            continue;
+        }
+        let names = drawing.files.keys().chain(drawing.types.keys());
+        total += names.map(|name| name.len() + 64).sum::<usize>();
+        let files = drawing.files.iter();
+        let files = files.filter(|(path, _)| crate::chart_parts::is_rewritten(drawing, path));
+        let parts = files.map(|(_, bytes)| (bytes.as_ptr(), bytes.len()));
+        let own = [&drawing.xml, &drawing.rels].map(|part| (part.as_ptr(), part.len()));
+        for (address, len) in parts.chain(own) {
+            if seen.insert(address) {
+                total += len;
+            }
+        }
+    }
+    total
 }
 
 /// Size of a workbook without the drawing parts it shares with other undo steps.
@@ -4027,11 +4071,15 @@ fn approx_workbook_bytes(wb: &Workbook) -> usize {
                 .saturating_add(img.description.as_ref().map_or(0, String::len))
                 .saturating_add(img.target_part.as_ref().map_or(0, String::len));
         }
-        for chart in s
-            .charts
-            .iter()
-            .chain(s.chart_baselines.iter().filter_map(Option::as_deref))
-        {
+        // All steps share the baselines, which no edit changes.
+        for path in &s.chart_paths {
+            total = total.saturating_add(24).saturating_add(path.len());
+        }
+        for colors in &s.chart_colors {
+            let size = colors.len() * std::mem::size_of::<Option<Color>>();
+            total = total.saturating_add(24).saturating_add(size);
+        }
+        for chart in &s.charts {
             total = total
                 .saturating_add(128)
                 .saturating_add(chart.title.as_ref().map_or(0, String::len));
@@ -4194,9 +4242,10 @@ fn rewrite_all_sheet_formulas(
     delta: i64,
     is_row: bool,
 ) {
+    let mut drawings = crate::chart_parts::Rewriter::default();
     for sheet in wb.sheets.iter_mut() {
         let current_name = sheet.name.clone();
-        crate::chart_parts::rewrite(sheet, |f| {
+        drawings.sheet(sheet, |f| {
             shift_formula_refs_scoped(f, &current_name, target_sheet, at, delta, is_row)
         });
         for cell in sheet.cells.values_mut() {
@@ -4209,6 +4258,7 @@ fn rewrite_all_sheet_formulas(
             }
         }
     }
+    drawings.finish(wb);
     for sheet in &mut wb.sheets {
         for expr in sheet.local_names.values_mut() {
             *expr = shift_formula_refs_scoped(expr, &sheet.name, target_sheet, at, delta, is_row);
@@ -4240,8 +4290,9 @@ fn format_sheet_qualifier(name: &str) -> String {
 }
 
 fn rewrite_sheet_name_in_formulas(wb: &mut Workbook, old_name: &str, new_name: Option<&str>) {
+    let mut drawings = crate::chart_parts::Rewriter::default();
     for sheet in wb.sheets.iter_mut() {
-        crate::chart_parts::rewrite(sheet, |f| {
+        drawings.sheet(sheet, |f| {
             replace_sheet_refs_in_formula(f, old_name, new_name)
         });
         for cell in sheet.cells.values_mut() {
@@ -4253,6 +4304,7 @@ fn rewrite_sheet_name_in_formulas(wb: &mut Workbook, old_name: &str, new_name: O
             }
         }
     }
+    drawings.finish(wb);
     for sheet in &mut wb.sheets {
         for expr in sheet.local_names.values_mut() {
             *expr = replace_sheet_refs_in_formula(expr, old_name, new_name);
