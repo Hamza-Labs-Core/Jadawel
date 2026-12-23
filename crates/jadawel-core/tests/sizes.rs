@@ -54,11 +54,11 @@ fn with_sheet(bytes: &[u8], xml: &str) -> Vec<u8> {
         let mut file = archive.by_index(i).unwrap();
         let mut data = Vec::new();
         file.read_to_end(&mut data).unwrap();
-        if file.name() == "xl/worksheets/sheet1.xml" {
+        if file.name().unwrap() == "xl/worksheets/sheet1.xml" {
             data = xml.as_bytes().to_vec();
         }
         out.start_file(
-            file.name().to_owned(),
+            file.name().unwrap().into_owned(),
             zip::write::SimpleFileOptions::default(),
         )
         .unwrap();
