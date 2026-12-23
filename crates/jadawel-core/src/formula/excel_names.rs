@@ -260,8 +260,16 @@ struct Open {
     names: usize,
 }
 
-/// A formula as Excel files have it. One that has the prefixes already stays the same.
+/// A formula as Excel files have it. One that is like that already stays the same.
 pub(crate) fn to_file(formula: &str) -> Cow<'_, str> {
+    match crate::edit::quote_sheet_names(formula) {
+        Cow::Borrowed(same) => prefixed(same),
+        Cow::Owned(new) => prefixed(&new).into_owned().into(),
+    }
+}
+
+/// A formula with the prefixes that newer functions have in files.
+fn prefixed(formula: &str) -> Cow<'_, str> {
     if !formula.contains('(') {
         return formula.into();
     }
