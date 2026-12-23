@@ -2530,10 +2530,7 @@ impl EditSession {
             let mut dup = wb.sheets[sheet_idx].clone();
             crate::chart_parts::copy_targets(&mut dup, wb);
             let source_name = dup.name.clone();
-            let mut drawings = crate::chart_parts::Rewriter {
-                is_copy: true,
-                ..Default::default()
-            };
+            let mut drawings = crate::chart_parts::Rewriter::for_a_copy();
             drawings.sheet(&mut dup, |f| {
                 replace_sheet_refs_in_formula(f, &source_name, Some(&target_name))
             });

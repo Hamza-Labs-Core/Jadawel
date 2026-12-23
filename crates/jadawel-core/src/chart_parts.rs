@@ -619,7 +619,7 @@ type RewrittenPart = (Arc<[u8]>, Option<Arc<str>>);
 #[derive(Default)]
 pub(crate) struct Rewriter {
     /// The sheet is a copy, which refers to itself now.
-    pub is_copy: bool,
+    is_copy: bool,
     /// By address. The original is kept so that its address is not used again.
     parts: HashMap<*const u8, RewrittenPart>,
     drawings: HashMap<*const u8, (Arc<str>, Vec<Arc<str>>)>,
@@ -628,6 +628,13 @@ pub(crate) struct Rewriter {
 }
 
 impl Rewriter {
+    pub fn for_a_copy() -> Self {
+        Self {
+            is_copy: true,
+            ..Self::default()
+        }
+    }
+
     fn new_text(&mut self, xml: String) -> Option<Arc<str>> {
         self.bytes = self.bytes.saturating_add(xml.len());
         self.too_large |= xml.len() > MAX_PART_BYTES || self.bytes > MAX_STORED_BYTES;
