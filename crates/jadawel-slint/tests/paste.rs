@@ -253,7 +253,7 @@ fn messages_say_why_nothing_was_pasted() {
     ctrl(&w, "v");
     assert!(w
         .get_message()
-        .starts_with("Some formulas were pasted as their results"));
+        .starts_with("Some formulas became their results"));
     assert_eq!(cell(&w, 6, 0), "6");
     assert_eq!(w.get_message(), "", "the next step clears the message");
 

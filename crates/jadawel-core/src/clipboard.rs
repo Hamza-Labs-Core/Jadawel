@@ -2,16 +2,18 @@
 //! Cells on the clipboard: copied from a sheet, or read from what Excel, LibreOffice,
 //! Google Sheets and other apps put there.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
+use crate::edit::MAX_RANGE_EDIT_CELLS;
 use crate::model::{
     BorderEdge, BorderLineStyle, CellError, CellStyle, CellValue, Color, HorizontalAlign,
     Hyperlink, MergedRange, Sheet, VerticalAlign, Workbook, MAX_CELL_TEXT_CHARS, MAX_EXCEL_COLS,
     MAX_EXCEL_ROWS,
 };
 use crate::number_code::{self, Format};
+use crate::numfmt::{date_pattern, is_calendar_date};
 use crate::security::{parse_xml_safe, SecurityLimits};
 use crate::table_xml::escape_xml_text;
 use crate::write::col_index_to_letters;
@@ -19,6 +21,8 @@ use crate::write::col_index_to_letters;
 /// Most cells that the merged cells of one copy cover together. A few bytes can ask for
 /// a merged cell as large as the sheet.
 const MAX_MERGED_CELLS: u64 = 250_000;
+/// The day that times without a day have in `XML Spreadsheet`.
+pub(crate) const NO_DAY: &str = "1899-12-31";
 /// Where formulas from another app are placed before they are moved to their cell.
 /// They use relative positions, which fit around the middle of a sheet.
 const MIDDLE: (u32, u32) = (MAX_EXCEL_ROWS / 2, MAX_EXCEL_COLS / 2);
@@ -38,6 +42,8 @@ pub struct Clip {
     pub(crate) formatted: bool,
     /// Not from this workbook: names, tables and other sheets are not the same here.
     pub(crate) foreign: bool,
+    /// Reading stopped at the most cells that one paste can take.
+    pub(crate) too_large: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -64,6 +70,8 @@ pub(crate) enum ClipContent {
     Value(CellValue),
     /// An ISO date, which becomes a number in the date system of the workbook.
     Date(String),
+    /// A date or time as a number that counts from 1900.
+    Serial(f64),
     /// Text as displayed or typed, which may stand for a number or a date.
     Shown(String),
 }
@@ -78,6 +86,7 @@ impl ClipContent {
     pub fn is_empty(&self) -> bool {
         match self {
             Self::Value(value) => value.is_empty(),
+            Self::Serial(_) => false,
             Self::Date(text) | Self::Shown(text) => text.is_empty(),
         }
     }
@@ -104,7 +113,36 @@ impl Clip {
             source_styles: vec![0],
             formatted,
             foreign,
+            too_large: false,
         }
+    }
+
+    /// Add a cell, unless there are more than a paste can take. Then reading ends.
+    fn add(&mut self, at: (u32, u32), cell: ClipCell) -> bool {
+        self.cells.insert(at, cell);
+        self.too_large |= self.cells.len() > MAX_RANGE_EDIT_CELLS;
+        !self.too_large
+    }
+
+    /// Excel refuses a file with merged cells that overlap, and what is below a merged
+    /// cell cannot be seen. Only merges that do neither are kept.
+    fn settle_merges(&mut self) {
+        let mut taken = HashSet::new();
+        let cells = &self.cells;
+        self.merges.retain(|m| {
+            let area = || {
+                (m.start_row..=m.end_row)
+                    .flat_map(|r| (m.start_col..=m.end_col).map(move |c| (r, c)))
+            };
+            let hides = |at: (u32, u32)| {
+                at != (m.start_row, m.start_col) && cells.get(&at).is_some_and(|c| !c.is_blank())
+            };
+            if area().any(|at| taken.contains(&at) || hides(at)) {
+                return false;
+            }
+            taken.extend(area());
+            true
+        });
     }
 
     pub fn rows(&self) -> u32 {
@@ -246,16 +284,15 @@ impl Clip {
     /// Tab-separated text. Excel puts a cell with line breaks in quotes.
     pub fn from_text(text: &str) -> Option<Self> {
         let mut clip = Self::empty(false, true);
-        for (r, fields) in text_rows(text).into_iter().enumerate() {
-            for (c, field) in fields.into_iter().enumerate() {
-                clip.cols = clip.cols.max(c as u32 + 1);
-                let cell = ClipCell {
-                    content: ClipContent::Shown(field),
-                    ..Default::default()
-                };
-                clip.cells.insert((r as u32, c as u32), cell);
+        for (at, field) in text_fields(text) {
+            (clip.rows, clip.cols) = (at.0 + 1, clip.cols.max(at.1 + 1));
+            let cell = ClipCell {
+                content: ClipContent::Shown(field),
+                ..Default::default()
+            };
+            if !clip.add(at, cell) {
+                break;
             }
-            clip.rows = r as u32 + 1;
         }
         (!clip.cells.is_empty()).then_some(clip)
     }
@@ -302,7 +339,7 @@ impl Clip {
             .collect();
         // Excel reads the values only if the page itself names their namespace.
         let mut out = format!(
-            r#"<html xmlns:x="urn:schemas-microsoft-com:office:excel"><body><table {MARKER}="{}" style="border-collapse:collapse">"#,
+            r#"<html xmlns:x="urn:schemas-microsoft-com:office:excel"><body><table {MARKER}="{}" {DATES}="1900" style="border-collapse:collapse">"#,
             html_attr(marker)
         );
         for r in 0..self.rows {
@@ -330,7 +367,14 @@ impl Clip {
                 }
                 match value {
                     CellValue::Number(n) => {
-                        let _ = write!(out, r#" x:num="{n}""#);
+                        // Other apps count dates from 1900, unless their workbook does not.
+                        let code = wb.format_code_for(self.source_styles[cell.style]);
+                        let days = if wb.date_1904 && counts_days(*n, code.unwrap_or("General")) {
+                            DAYS_1904
+                        } else {
+                            0.0
+                        };
+                        let _ = write!(out, r#" x:num="{}""#, n + days);
                     }
                     CellValue::Bool(b) => {
                         let _ = write!(out, r#" x:bool="{}""#, b.to_string().to_uppercase());
@@ -378,31 +422,45 @@ const LINE_BREAK: &str = r#"<br style="mso-data-placement:same-cell">"#;
 const MARKER: &str = "data-jadawel";
 const FORMULA: &str = "data-jadawel-formula";
 const FORMULA_AT: &str = "data-jadawel-at";
+/// The year that dates count from.
+const DATES: &str = "data-jadawel-dates";
+/// How much later dates begin to count in a workbook of old versions of Excel for Mac.
+pub(crate) const DAYS_1904: f64 = 1462.0;
 
-/// Split tab-separated text. The line break after the last row starts no new row.
-fn text_rows(text: &str) -> Vec<Vec<String>> {
-    let text = text.trim_end_matches('\0');
-    let mut rows = Vec::new();
-    let mut row = Vec::new();
-    let mut rest = text;
-    while !rest.is_empty() || !row.is_empty() {
+/// Whether a number with this format is a day, or a time of one, and not a duration.
+fn counts_days(n: f64, code: &str) -> bool {
+    match date_pattern(code) {
+        Some((_, elapsed)) => !elapsed && (n >= 1.0 || is_calendar_date(code)),
+        None => false,
+    }
+}
+
+/// The fields of tab-separated text one by one, with their row and column. The line
+/// break after the last row starts no new row.
+fn text_fields(text: &str) -> impl Iterator<Item = ((u32, u32), String)> + '_ {
+    let mut rest = text.trim_end_matches('\0');
+    let (mut row, mut col) = (0u32, 0u32);
+    std::iter::from_fn(move || {
+        if rest.is_empty() && col == 0 {
+            return None;
+        }
         let (field, len) = quoted_field(rest).unwrap_or_else(|| {
             let len = rest.find(['\t', '\n', '\r']).unwrap_or(rest.len());
             (rest[..len].to_owned(), len)
         });
-        row.push(field);
+        let at = (row, col);
         rest = &rest[len..];
         if let Some(after) = rest.strip_prefix('\t') {
             rest = after;
-            continue;
+            col += 1;
+        } else {
+            let end = rest.strip_prefix("\r\n");
+            let end = end.or_else(|| rest.strip_prefix(['\r', '\n']));
+            rest = end.unwrap_or(rest);
+            (row, col) = (row + 1, 0);
         }
-        rest = rest
-            .strip_prefix("\r\n")
-            .or_else(|| rest.strip_prefix(['\r', '\n']))
-            .unwrap_or(rest);
-        rows.push(std::mem::take(&mut row));
-    }
-    rows
+        Some((at, field))
+    })
 }
 
 /// A field in quotes, and how much of `text` it takes. `None` if the quotes are
@@ -666,7 +724,7 @@ fn set_format(style: &mut CellStyle, format: &Format) {
     (style.num_fmt_id, style.num_fmt_code) = match format {
         Format::BuiltIn(id) => (*id, None),
         Format::Code(code) => (0, Some(Arc::from(code.as_str()))),
-        Format::Boolean | Format::Unknown { .. } => (0, None),
+        Format::Boolean | Format::Unknown => (0, None),
     };
 }
 
@@ -731,6 +789,16 @@ impl Hidden {
     }
 }
 
+/// Excel refuses a file with a longer font name.
+const MAX_FONT_NAME: usize = 31;
+
+fn set_font_family(style: &mut CellStyle, name: &str) {
+    let known = !name.is_empty() && !name.chars().any(char::is_control);
+    if known && name.encode_utf16().count() <= MAX_FONT_NAME {
+        style.font.family = name.into();
+    }
+}
+
 /// An attribute by its local name, whatever its namespace.
 fn xml_attr(node: roxmltree::Node<'_, '_>, name: &str) -> Option<String> {
     node.attributes()
@@ -776,11 +844,14 @@ fn read_xml_spreadsheet(xml: &str, text: Option<&str>) -> Option<Clip> {
     let mut column_styles: Vec<(u32, u32, usize)> = Vec::new();
     // Dates whose format means nothing here are still shown as dates.
     let mut dated: HashMap<usize, usize> = HashMap::new();
+    // Numbers whose format means nothing here, and which would look different.
+    let mut unclear: HashSet<(u32, u32)> = HashSet::new();
+    let from_1904 = doc.descendants().any(|n| child(n, "Date1904"));
     let mut hidden = Hidden::default();
-    let mut merged = 0u64;
+    let (mut merged, mut in_arrays) = (0u64, 0u64);
     let (mut next_row, mut next_col) = (0u32, 0u32);
     let (mut last_row, mut last_col) = (0u32, 0u32);
-    for node in table.children().filter(Node::is_element) {
+    'rows: for node in table.children().filter(Node::is_element) {
         let span = number(node, "Span").unwrap_or(0);
         if child(node, "Column") {
             let first = number(node, "Index").map_or(next_col, |i| i.saturating_sub(1));
@@ -850,7 +921,10 @@ fn read_xml_spreadsheet(xml: &str, text: Option<&str>) -> Option<Clip> {
                 {
                     content = ClipContent::Value(CellValue::Bool(*n == 1.0));
                 }
-                (Some(Format::Unknown { .. }), ClipContent::Date(_)) => {
+                (Some(Format::Unknown), ClipContent::Value(CellValue::Number(_))) => {
+                    unclear.insert((row, col));
+                }
+                (Some(Format::Unknown), ClipContent::Date(_)) => {
                     style = *dated.entry(style).or_insert_with(|| {
                         let mut as_date = clip.styles[style].clone();
                         as_date.num_fmt_id = 22;
@@ -859,6 +933,13 @@ fn read_xml_spreadsheet(xml: &str, text: Option<&str>) -> Option<Clip> {
                     });
                 }
                 _ => {}
+            }
+            // The first day of the other workbook is only there for its time.
+            if let ClipContent::Date(iso) = &mut content {
+                let time = iso.strip_prefix("1904-01-01T").filter(|_| from_1904);
+                if let Some(time) = time.filter(|t| t.contains(|c| matches!(c, '1'..='9'))) {
+                    *iso = format!("{NO_DAY}T{time}");
+                }
             }
             let range = xml_attr(cell, "ArrayRange");
             let array = range.as_deref().and_then(|range| {
@@ -871,13 +952,18 @@ fn read_xml_spreadsheet(xml: &str, text: Option<&str>) -> Option<Clip> {
                 let ((r1, c1), (r2, c2)) = (corner(a)?, corner(b)?);
                 (r1 == row && c1 == col && r2 >= r1 && c2 >= c1).then(|| (r2 - r1 + 1, c2 - c1 + 1))
             });
+            // Arrays do not overlap, so together they are no larger than the copy.
+            in_arrays += array.map_or(0, |(down, across)| u64::from(down) * u64::from(across));
+            if in_arrays > MAX_MERGED_CELLS {
+                return None;
+            }
             let link = xml_attr(cell, "HRef");
             let raw = xml_attr(cell, "Formula");
             let (mut formula, mut lost) = read_formula(raw.as_deref(), row, col);
             if range.is_some() && array.is_none() {
                 (formula, lost) = (None, Some(Lost::Array));
             }
-            clip.cells.insert(
+            let room = clip.add(
                 (row, col),
                 ClipCell {
                     content,
@@ -888,6 +974,9 @@ fn read_xml_spreadsheet(xml: &str, text: Option<&str>) -> Option<Clip> {
                     lost,
                 },
             );
+            if !room {
+                break 'rows;
+            }
             if across + down > 0 {
                 clip.merges.push(MergedRange {
                     start_row: row,
@@ -936,6 +1025,10 @@ fn read_xml_spreadsheet(xml: &str, text: Option<&str>) -> Option<Clip> {
         );
         clip.tear_array((r, c), last);
     }
+    clip.settle_merges();
+    if !unclear.is_empty() {
+        clip.take_shown(&unclear, &hidden, text.unwrap_or_default());
+    }
     clip.leave_out_filtered(&hidden, text);
     Some(clip)
 }
@@ -945,9 +1038,33 @@ impl Clip {
     /// someone hid are part of the copy, and then the text has them too.
     fn leave_out_filtered(&mut self, hidden: &Hidden, text: Option<&str>) {
         let visible = self.rows - hidden.before(self.rows);
-        let copied = text.map(|text| text_rows(text).len() as u32);
-        if visible < self.rows && visible > 0 && copied == Some(visible) {
+        if visible < self.rows && visible > 0 && text.map(count_rows) == Some(visible) {
             self.leave_out_rows(hidden);
+        }
+    }
+
+    /// Numbers in `cells` become what the other app shows, if that is something else.
+    fn take_shown(&mut self, cells: &HashSet<(u32, u32)>, hidden: &Hidden, text: &str) {
+        let copied = count_rows(text);
+        let all = copied == self.rows;
+        if !all && copied != self.rows - hidden.before(self.rows) {
+            return;
+        }
+        let mut rows = (0..self.rows).filter(|&r| all || !hidden.contains(r));
+        let (mut at, mut row) = (None, None);
+        for ((r, c), shown) in text_fields(text) {
+            if at != Some(r) {
+                (at, row) = (Some(r), rows.next());
+            }
+            let Some(key) = row.map(|row| (row, c)).filter(|key| cells.contains(key)) else {
+                continue;
+            };
+            let Some(cell) = self.cells.get_mut(&key) else {
+                continue;
+            };
+            if let ClipContent::Value(CellValue::Number(n)) = cell.content {
+                cell.content = plain_or_shown(n, &shown);
+            }
         }
     }
 
@@ -977,6 +1094,22 @@ impl Clip {
             m.start_row != m.end_row || m.start_col != m.end_col
         });
         self.rows = rows.len() as u32;
+    }
+}
+
+fn count_rows(text: &str) -> u32 {
+    text_fields(text).filter(|((_, col), _)| *col == 0).count() as u32
+}
+
+/// The number, if it is shown as it is without a format, or what is shown.
+fn plain_or_shown(n: f64, shown: &str) -> ClipContent {
+    let value = CellValue::Number(n);
+    // Nothing is shown of a number that is wider than its column.
+    let hidden = shown.trim().chars().all(|c| c == '#');
+    if hidden || crate::shown::looks_like(n, shown) {
+        ClipContent::Value(value)
+    } else {
+        ClipContent::Value(CellValue::text(shown))
     }
 }
 
@@ -1065,9 +1198,6 @@ fn xml_style_part(style: &mut CellStyle, part: roxmltree::Node<'_, '_>) -> Optio
         }
         "Font" => {
             let font = &mut style.font;
-            if let Some(family) = xml_attr(part, "FontName").filter(|f| !f.is_empty()) {
-                font.family = family.into();
-            }
             if let Some(size) = xml_attr(part, "Size").and_then(|s| s.parse::<f32>().ok()) {
                 font.size_pt = size.clamp(1.0, 409.0);
             }
@@ -1076,6 +1206,7 @@ fn xml_style_part(style: &mut CellStyle, part: roxmltree::Node<'_, '_>) -> Optio
             font.underline = xml_attr(part, "Underline").is_some_and(|u| u != "None");
             font.strikethrough = on("StrikeThrough");
             font.color = color("Color").filter(|c| *c != Color::rgb(0, 0, 0));
+            set_font_family(style, &xml_attr(part, "FontName").unwrap_or_default());
         }
         "Interior" => {
             let solid = xml_attr(part, "Pattern").is_none_or(|p| p != "None");
@@ -1428,8 +1559,8 @@ fn apply_css(style: &mut CellStyle, css: &str, look: bool) -> Option<Format> {
             "font-family" => {
                 let family = css_string(value.split(',').next().unwrap_or_default());
                 let generic = matches!(&*family, "" | "sans-serif" | "serif" | "inherit");
-                if !generic && family.chars().count() <= 64 {
-                    style.font.family = family.into();
+                if !generic {
+                    set_font_family(style, &family);
                 }
             }
             "border" => {
@@ -1597,6 +1728,8 @@ struct HtmlCell {
     /// Rules of formatting tags that enclose all the text.
     inline: String,
     text: String,
+    /// Whether there is anything but white space in the text.
+    started: bool,
     link: Option<Arc<Hyperlink>>,
 }
 
@@ -1618,8 +1751,46 @@ struct HtmlTable {
     known: StyleIndex,
     usual: Option<CellStyle>,
     /// Cells that a merged cell above or beside them takes.
-    taken: BTreeSet<(u32, u32)>,
+    taken: HashSet<(u32, u32)>,
     cell: Option<HtmlCell>,
+    dates: Dates,
+}
+
+/// How the numbers of dates are read. Apps do not say in which system they count, but
+/// what the cells show tells.
+#[derive(Default)]
+struct Dates {
+    /// The page says that they count from 1900.
+    certain: bool,
+    /// The page or another cell says that they count from 1904.
+    from_1904: bool,
+    /// The last cell shows nothing that would tell.
+    open: bool,
+    /// All such cells.
+    unclear: Vec<(u32, u32)>,
+}
+
+impl Dates {
+    /// The date as a number that counts from 1900, if the cell shows that date.
+    fn read(&mut self, n: f64, shown: &str, code: &str) -> Option<f64> {
+        if self.certain {
+            return Some(n);
+        }
+        let as_1904 = n + DAYS_1904;
+        match [n, as_1904].map(|n| crate::shown::shows_date(n, shown, code)) {
+            [Some(true), _] if !self.from_1904 => Some(n),
+            [_, Some(true)] => {
+                self.from_1904 = true;
+                Some(as_1904)
+            }
+            [Some(true), _] => Some(n),
+            [None, _] => {
+                self.open = true;
+                Some(n)
+            }
+            _ => None,
+        }
+    }
 }
 
 impl HtmlTable {
@@ -1642,8 +1813,13 @@ impl HtmlTable {
             styles: HashMap::new(),
             known: StyleIndex::of(&[CellStyle::default()]),
             usual: None,
-            taken: BTreeSet::new(),
+            taken: HashSet::new(),
             cell: None,
+            dates: Dates {
+                certain: html.contains(&format!("{DATES}=\"1900\"")),
+                from_1904: html.contains("<x:Date1904"),
+                ..Default::default()
+            },
         };
         let (mut row, mut col) = (None::<u32>, 0u32);
         let (mut tables, mut inside) = (0, false);
@@ -1654,12 +1830,12 @@ impl HtmlTable {
             let at = rest.find('<').unwrap_or(rest.len());
             let (text, tail) = rest.split_at(at);
             match &mut table.cell {
-                Some(cell) => push_text(&mut cell.text, text),
+                Some(cell) => cell.push_text(text),
                 None if !unescape(text).trim().is_empty() => return None,
                 None => {}
             }
             rest = tail;
-            if rest.is_empty() {
+            if rest.is_empty() || table.clip.too_large {
                 break;
             }
             if rest.starts_with("<!--") {
@@ -1779,6 +1955,16 @@ impl HtmlTable {
         table.close_cell();
         let mut clip = table.clip;
         clip.rows = clip.rows.max(row.map_or(0, |r| r + 1));
+        if table.dates.from_1904 {
+            for at in &table.dates.unclear {
+                if let Some(ClipContent::Serial(n)) =
+                    clip.cells.get_mut(at).map(|cell| &mut cell.content)
+                {
+                    *n += DAYS_1904;
+                }
+            }
+        }
+        clip.settle_merges();
         clip.leave_out_filtered(&hidden, plain);
         (tables == 1 && clip.rows > 0 && clip.cols > 0).then_some(clip)
     }
@@ -1874,7 +2060,10 @@ impl HtmlTable {
         };
         let text = cell.text.trim_matches([' ', '\n']).replace('\u{a0}', " ");
         let (formula, lost) = html_formula(&cell);
-        let content = html_value(&cell.attrs, &text, &format);
+        let content = html_value(&cell.attrs, &text, &format, &mut self.dates);
+        if std::mem::take(&mut self.dates.open) {
+            self.dates.unclear.push((cell.row, cell.col));
+        }
         if style != 0 {
             // The rest of a merged cell has the same borders and colour.
             if let Some(m) = self.clip.merges.last() {
@@ -1891,7 +2080,7 @@ impl HtmlTable {
                 }
             }
         }
-        self.clip.cells.insert(
+        self.clip.add(
             (cell.row, cell.col),
             ClipCell {
                 content,
@@ -1948,26 +2137,35 @@ fn find_ignoring_case(text: &str, wanted: &str) -> Option<usize> {
         .position(|part| part.eq_ignore_ascii_case(wanted.as_bytes()))
 }
 
-/// Append text as a browser shows it, with one space for any run of white space.
-fn push_text(out: &mut String, raw: &str) {
-    if out.len() > MAX_CELL_TEXT_CHARS * 4 {
-        return;
-    }
-    let mut spaces = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        let ch = if ch.is_ascii_whitespace() { ' ' } else { ch };
-        let last = spaces.chars().next_back().or(out.chars().next_back());
-        if ch != ' ' || !matches!(last, None | Some(' ' | '\n')) {
-            spaces.push(ch);
-        }
-    }
-    out.push_str(&unescape(&spaces));
-}
-
 impl HtmlCell {
+    /// More text than a cell can have. The paste says so.
+    fn is_full(&self) -> bool {
+        self.text.len() > MAX_CELL_TEXT_CHARS * 4
+    }
+
+    /// Append text as a browser shows it, with one space for any run of white space.
+    fn push_text(&mut self, raw: &str) {
+        if self.is_full() {
+            return;
+        }
+        let mut spaces = String::with_capacity(raw.len());
+        for ch in raw.chars() {
+            let ch = if ch.is_ascii_whitespace() { ' ' } else { ch };
+            let last = spaces.chars().next_back();
+            let last = last.or(self.text.chars().next_back());
+            if ch != ' ' || !matches!(last, None | Some(' ' | '\n')) {
+                spaces.push(ch);
+            }
+        }
+        let text = unescape(&spaces);
+        self.started |= !text.trim().is_empty();
+        self.text.push_str(&text);
+    }
+
     fn inline_tag(&mut self, name: &str, attrs: &Attributes, css: &str) {
-        let started = !self.text.trim().is_empty();
+        let started = self.started;
         match name {
+            _ if self.is_full() => {}
             "br" => self.text.push('\n'),
             "p" | "div" | "li" if started && !self.text.ends_with('\n') => self.text.push('\n'),
             _ => {}
@@ -2020,17 +2218,27 @@ fn html_formula(cell: &HtmlCell) -> (Option<ClipFormula>, Option<Lost>) {
 }
 
 /// The value itself if the other app gives it, or else what its cell shows.
-fn html_value(attrs: &Attributes, shown: &str, format: &Format) -> ClipContent {
-    let number = |raw: &str| -> Option<ClipContent> {
+fn html_value(attrs: &Attributes, shown: &str, format: &Format, dates: &mut Dates) -> ClipContent {
+    let (code, id) = match format {
+        Format::BuiltIn(0) | Format::Boolean => ("General", 0),
+        Format::BuiltIn(id) => (
+            crate::numfmt::builtin_format_code(*id).unwrap_or("General"),
+            *id,
+        ),
+        Format::Code(code) => (code.as_str(), 0),
+        Format::Unknown => ("", 0),
+    };
+    let mut number = |raw: &str| -> Option<ClipContent> {
         let n = raw.trim().parse::<f64>().ok().filter(|n| n.is_finite())?;
-        Some(ClipContent::Value(match format {
-            Format::Boolean if n == 0.0 || n == 1.0 => CellValue::Bool(n == 1.0),
-            // A date in a format that means nothing here would be some large number.
-            Format::Unknown { number: false } if shown.trim().parse() != Ok(n) => {
-                CellValue::text(shown)
+        Some(match format {
+            Format::Boolean if n == 0.0 || n == 1.0 => {
+                ClipContent::Value(CellValue::Bool(n == 1.0))
             }
-            _ => CellValue::Number(n),
-        }))
+            Format::Unknown => plain_or_shown(n, shown),
+            // The shown date counts if the number stands for another one.
+            _ if counts_days(n, code) => ClipContent::Serial(dates.read(n, shown, code)?),
+            _ => ClipContent::Value(CellValue::Number(n)),
+        })
     };
     let text = |text: &str| {
         ClipContent::Value(if text.is_empty() {
@@ -2059,7 +2267,7 @@ fn html_value(attrs: &Attributes, shown: &str, format: &Format) -> ClipContent {
         match field("1") {
             Some("2") => return text(field("2").unwrap_or(shown)),
             Some("3") => {
-                if let Some(value) = field("3").and_then(number) {
+                if let Some(value) = field("3").and_then(&mut number) {
                     return value;
                 }
             }
@@ -2067,15 +2275,6 @@ fn html_value(attrs: &Attributes, shown: &str, format: &Format) -> ClipContent {
             _ => {}
         }
     }
-    let (code, id) = match format {
-        Format::BuiltIn(0) | Format::Boolean => ("General", 0),
-        Format::BuiltIn(id) => (
-            crate::numfmt::builtin_format_code(*id).unwrap_or("General"),
-            *id,
-        ),
-        Format::Code(code) => (code.as_str(), 0),
-        Format::Unknown { .. } => ("", 0),
-    };
     if code == "@" || shown.starts_with('=') {
         return text(shown);
     }

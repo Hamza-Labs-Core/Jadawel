@@ -560,6 +560,12 @@ fn xlsx_omissions(sheets: &[Sheet], arabic: bool) -> String {
     }
 }
 
+/// When formulas could not stay formulas, in English and Arabic.
+const FORMULAS_AS_RESULTS: (&str, &str) = (
+    "Some formulas became their results, because they cannot work in their new place.",
+    "حلّت النتائج محل بعض الصيغ، لأنها لا تعمل في مكانها الجديد.",
+);
+
 fn editor_error(err: &JadawelError, arabic: bool) -> String {
     use JadawelError::*;
     if let SecurityLimit(reason) = err {
@@ -653,6 +659,15 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             jadawel_core::edit::PASTE_SPACE_MESSAGE => "لا يوجد مكان كافٍ هنا للخلايا المنسوخة.",
             jadawel_core::edit::PASTE_ARRAY_FILTER_MESSAGE => {
                 "امسح عامل التصفية قبل لصق صيغة صفيف."
+            }
+            jadawel_core::edit::PASTE_NUMBER_FORMATS_MESSAGE => {
+                "تنسيقات الأرقام في هذه الخلايا أكثر مما يتسع له مصنف Excel. الصق قيمها فقط."
+            }
+            jadawel_core::edit::PASTE_CELL_FORMATS_MESSAGE => {
+                "تنسيقات هذه الخلايا أكثر مما يتسع له مصنف Excel. الصق قيمها فقط."
+            }
+            jadawel_core::edit::FORMULA_LENGTH_MESSAGE => {
+                "هذه الصيغة طويلة جدًا. أقصى طول يسمح به Excel هو 8192 حرفًا."
             }
             jadawel_core::edit::ARRAY_IN_TABLE_MESSAGE => {
                 "لا يمكن وضع صيغة الصفيف هذه داخل جدول."
@@ -1187,7 +1202,11 @@ impl Editor {
                 } else {
                     FillDirection::Right
                 };
-                self.session.fill_range(sheet, r, c, r2, c2, direction)?;
+                let report = self.session.fill_range(sheet, r, c, r2, c2, direction)?;
+                if report.formulas_as_values > 0 {
+                    let (en, ar) = FORMULAS_AS_RESULTS;
+                    self.notice = Some(if w.get_ui_rtl() { ar } else { en }.into());
+                }
             }
             InsertRow => {
                 self.session.insert_rows(sheet, r, 1)?;
@@ -1696,10 +1715,8 @@ impl Editor {
                 let area = jadawel_core::model::MergedRange::clamped(r, c, r2, c2);
                 let report = self.session.paste(self.sheet, area, &clip, mode)?;
                 if report.formulas_as_values > 0 {
-                    notices.push(say(
-                        "Some formulas were pasted as their results, because what they refer to is not available in this workbook.",
-                        "لُصقت نتائج بعض الصيغ بدل الصيغ نفسها، لأن ما تعتمد عليه غير متاح في هذا المصنف.",
-                    ));
+                    let (en, ar) = FORMULAS_AS_RESULTS;
+                    notices.push(say(en, ar));
                 }
                 if report.arrays_as_values > 0 {
                     notices.push(say(

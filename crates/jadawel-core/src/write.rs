@@ -2,6 +2,7 @@
 //! Deterministic OOXML `.xlsx` serializer and RFC 4180 `.csv`/`.tsv` exporter.
 
 pub(crate) mod excel_format;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::fs::{self, OpenOptions};
@@ -13,12 +14,12 @@ use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 use crate::error::{JadawelError, Result};
 use crate::formula::excel_names::to_file;
 use crate::model::{
-    BorderLineStyle, CellValue, Color, HorizontalAlign, VerticalAlign, Workbook, MAX_EXCEL_COLS,
-    MAX_EXCEL_ROWS,
+    BorderLineStyle, CellError, CellValue, Color, HorizontalAlign, VerticalAlign, Workbook,
+    MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
 };
 use crate::table::{
-    unique_column_name_against, validate_table_name, DxfStyle, OpaqueTablePart, TableAutoFilter,
-    TableColumn, TableRawPart,
+    column_text, unique_column_name_against, validate_table_name, DxfStyle, OpaqueTablePart,
+    TableAutoFilter, TableColumn, TableRawPart,
 };
 use crate::table_xml::{
     patch_table_xml, raw_table_has_invalid_dxf_id, rewrite_structured_refs_in_formula,
@@ -56,6 +57,25 @@ pub fn col_index_to_letters(mut col: u32) -> String {
 
 fn cell_ref_a1(row: u32, col: u32) -> String {
     format!("{}{}", col_index_to_letters(col), row + 1)
+}
+
+/// The error as Excel knows it. Excel refuses a file with an error of our own in it,
+/// and works out the formula itself when it opens the file.
+fn saved_error(error: CellError) -> &'static str {
+    match error {
+        CellError::Circular | CellError::Limit => CellError::Value.as_str(),
+        known => known.as_str(),
+    }
+}
+
+/// A number as Excel reads it. It refuses a file with a very large or small one that is
+/// written out digit by digit.
+fn number(n: f64) -> String {
+    if n != 0.0 && !(1e-7..1e21).contains(&n.abs()) {
+        format!("{n:E}")
+    } else {
+        n.to_string()
+    }
 }
 
 fn argb_hex(c: Color) -> String {
@@ -784,6 +804,30 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             Ok(idx)
         }
     }
+    // Collect header cell text overrides so Excel always sees header cells matching `<tableColumn name="..."/>`.
+    let header_overrides: Vec<BTreeMap<(u32, u32), Cow<'_, str>>> = wb
+        .sheets
+        .iter()
+        .zip(&prepared_tables_by_sheet)
+        .map(|(sheet, tables)| {
+            let mut texts = BTreeMap::new();
+            for tbl in tables.iter().filter(|tbl| tbl.header_row) {
+                for (i, col) in tbl.columns.iter().enumerate() {
+                    let r = tbl.range.start_row;
+                    let c = tbl.range.start_col.saturating_add(i as u32);
+                    let name = column_text(&col.name);
+                    let already_matches = sheet.get_cell(r, c).is_some_and(|cell| {
+                        cell.formula.is_none()
+                            && matches!(&cell.value, CellValue::Text(t) if t.as_ref() == name)
+                    });
+                    if !already_matches {
+                        texts.insert((r, c), name);
+                    }
+                }
+            }
+            texts
+        })
+        .collect();
     let mut sst = SstBuilder::new();
 
     // 3. Resolve custom number formats (consulting both inline `style.num_fmt_code` and `wb.number_formats`)
@@ -1292,23 +1336,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             drawing_id.push('_');
         }
         let drawing_id = crate::table_xml::escape_xml_attr(&drawing_id);
-        // Collect header cell text overrides so Excel always sees header cells matching `<tableColumn name="..."/>`.
-        let mut header_overrides: BTreeMap<(u32, u32), &str> = BTreeMap::new();
-        for tbl in sheet_tables {
-            if tbl.header_row {
-                for (i, col) in tbl.columns.iter().enumerate() {
-                    let r = tbl.range.start_row;
-                    let c = tbl.range.start_col.saturating_add(i as u32);
-                    let already_matches = sheet.get_cell(r, c).is_some_and(|cell| {
-                        cell.formula.is_none()
-                            && matches!(&cell.value, CellValue::Text(t) if t.as_ref() == col.name.as_str())
-                    });
-                    if !already_matches {
-                        header_overrides.insert((r, c), col.name.as_str());
-                    }
-                }
-            }
-        }
+        let header_overrides = &header_overrides[idx];
 
         let name = format!("xl/worksheets/sheet{}.xml", idx + 1);
         zip.start_file(name, opts)
@@ -1466,7 +1494,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                     None
                 };
                 let hdr_opt = if next_hc == Some(c) {
-                    hdr_iter.next().map(|(_, &text)| text)
+                    hdr_iter.next().map(|(_, text)| text)
                 } else {
                     None
                 };
@@ -1524,13 +1552,13 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                     w.push_str("</f>")?;
                     match &cell.value {
                         CellValue::Number(n) if n.is_finite() => {
-                            w.push_str(&format!("<v>{n}</v>"))?;
+                            w.push_str(&format!("<v>{}</v>", number(*n)))?;
                         }
                         CellValue::Bool(b) => {
                             w.push_str(if *b { "<v>1</v>" } else { "<v>0</v>" })?;
                         }
                         CellValue::Error(e) => {
-                            w.push_str(&format!("<v>{}</v>", e.as_str()))?;
+                            w.push_str(&format!("<v>{}</v>", saved_error(*e)))?;
                         }
                         CellValue::Text(t) => {
                             w.push_str("<v>")?;
@@ -1557,7 +1585,10 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                         }
                         CellValue::Number(n) if n.is_finite() => {
                             w.charge_nodes(3)?;
-                            w.push_str(&format!("<c r=\"{aref}\"{style_attr}><v>{n}</v></c>"))?;
+                            w.push_str(&format!(
+                                "<c r=\"{aref}\"{style_attr}><v>{}</v></c>",
+                                number(*n)
+                            ))?;
                         }
                         CellValue::Number(_) => {}
                         CellValue::Bool(b) => {
@@ -1571,7 +1602,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                             w.charge_nodes(3)?;
                             w.push_str(&format!(
                                 "<c r=\"{aref}\"{style_attr} t=\"e\"><v>{}</v></c>",
-                                e.as_str()
+                                saved_error(*e)
                             ))?;
                         }
                         CellValue::Text(t) => {

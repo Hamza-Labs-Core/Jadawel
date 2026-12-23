@@ -74,7 +74,7 @@ impl Totals {
                 cell.formula = Some(formula.clone());
             }
             let table = &mut sheet.tables[t];
-            let name = &table.columns[i].name;
+            let name = &crate::table::column_text(&table.columns[i].name);
             let (label, function, formula) = match (formula, now) {
                 (Some(f), _) => match subtotal(&f, table, name) {
                     Some(function) => (None, Some(function.to_owned()), None),

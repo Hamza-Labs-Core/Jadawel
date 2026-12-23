@@ -27,8 +27,8 @@ use crate::model::{
 use crate::parser::parse_bytes;
 use crate::security::SecurityLimits;
 use crate::table::{
-    unique_column_name_against, validate_table_name, OpaqueTablePart, Table, TableAutoFilter,
-    TableColumn, TableCreateOptions, TableOptionsPatch,
+    column_text, unique_column_name_against, validate_table_name, OpaqueTablePart, Table,
+    TableAutoFilter, TableColumn, TableCreateOptions, TableOptionsPatch,
 };
 use crate::table_xml::{
     remap_autofilter_xml, shift_autofilter_nested_sort, shift_sort_state_xml, FilterColOp,
@@ -38,7 +38,8 @@ use crate::table_xml::{
 pub use cut::{MOVE_FILTER_MESSAGE, MOVE_HEADER_MESSAGE, MOVE_SPACE_MESSAGE};
 pub use paste::{
     PasteMode, PasteReport, ARRAY_IN_TABLE_MESSAGE, PASTE_ARRAY_FILTER_MESSAGE,
-    PASTE_FILTER_MESSAGE, PASTE_MERGE_MESSAGE, PASTE_SPACE_MESSAGE,
+    PASTE_CELL_FORMATS_MESSAGE, PASTE_FILTER_MESSAGE, PASTE_MERGE_MESSAGE,
+    PASTE_NUMBER_FORMATS_MESSAGE, PASTE_SPACE_MESSAGE,
 };
 
 /// Shown when merged cells make a fill impossible. Same wording as Excel.
@@ -746,10 +747,9 @@ impl EditSession {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, row, col)?;
         self.check_array_edit(sheet_idx, MergedRange::clamped(row, col, row, col))?;
-        if raw.chars().count() > MAX_CELL_TEXT_CHARS {
-            return Err(JadawelError::SecurityLimit(
-                "cell text exceeds maximum character limit".to_string(),
-            ));
+        check_text_length(raw)?;
+        if let Some(formula) = raw.strip_prefix('=') {
+            check_formula_length(formula.trim())?;
         }
         let already_exists = self.wb.sheets[sheet_idx].get_cell(row, col).is_some();
         let header_table_idx = self.wb.sheets[sheet_idx]
@@ -827,7 +827,7 @@ impl EditSession {
                         row,
                         col,
                         Cell {
-                            value: CellValue::text(unique_name.as_str()),
+                            value: CellValue::text(column_text(&unique_name)),
                             formula: None,
                             style_id: target_style,
                             ..Cell::default()
@@ -1080,6 +1080,8 @@ impl EditSession {
         }
         let mut planned: Vec<((u32, u32), Option<Cell>)> = Vec::with_capacity(target_area as usize);
         let mut net_added: isize = 0;
+        let headers = paste::Headers::of(sheet, merges.target);
+        let mut as_values = 0;
 
         for r in t_r_lo..=t_r_hi {
             if sheet.filtered_out(r) {
@@ -1109,14 +1111,21 @@ impl EditSession {
                     {
                         None
                     }
+                    // A header names its column with what the cell shows.
+                    Some(src) if headers.contain(r, c) => {
+                        as_values += usize::from(src.formula.is_some());
+                        let shown = self.wb.format_cell_value(&src.value, src.style_id);
+                        Some(Cell {
+                            value: CellValue::text(shown),
+                            style_id: src.style_id,
+                            hyperlink: src.hyperlink.clone(),
+                            ..Cell::default()
+                        })
+                    }
                     Some(src) => {
                         let shifted_formula = if let Some(ref f) = src.formula {
                             let shifted = shift_formula_relative(f, dr, dc);
-                            if shifted.chars().count() > MAX_CELL_TEXT_CHARS {
-                                return Err(JadawelError::SecurityLimit(
-                                    "cell text exceeds maximum character limit".to_string(),
-                                ));
-                            }
+                            check_formula_length(&shifted)?;
                             Some(Arc::<str>::from(shifted))
                         } else {
                             None
@@ -1172,10 +1181,12 @@ impl EditSession {
             net_added,
         };
         if touches_table_header {
-            return self.run_recalc_transaction(proj, move |wb| {
+            let mut report = self.run_recalc_transaction(proj, move |wb| {
                 let sheet = &mut wb.sheets[sheet_idx];
                 merges.apply(&mut sheet.merged_cells);
+                let mut written = Vec::with_capacity(planned.len());
                 for ((r, c), next_cell) in planned {
+                    written.push((r, c));
                     match next_cell {
                         Some(cell) => sheet.set_cell(r, c, cell),
                         None => {
@@ -1183,83 +1194,11 @@ impl EditSession {
                         }
                     }
                 }
-                let mut renamed_cols: Vec<(String, String, MergedRange, String, String)> =
-                    Vec::new();
-                let mut header_updates: Vec<(u32, u32, String)> = Vec::new();
-                for tbl in &mut sheet.tables {
-                    if !tbl.header_row {
-                        continue;
-                    }
-                    let hr = tbl.range.start_row;
-                    if hr < merges.target.start_row || hr > merges.target.end_row {
-                        continue;
-                    }
-                    let c0 = tbl.range.start_col.max(merges.target.start_col);
-                    let c1 = tbl.range.end_col.min(merges.target.end_col);
-                    for c in c0..=c1 {
-                        let col_idx = (c - tbl.range.start_col) as usize;
-                        let raw_txt = sheet
-                            .cells
-                            .get(&(hr, c))
-                            .map(|cell| cell.value.to_plain_string())
-                            .unwrap_or_default();
-                        let pref = (!raw_txt.trim().is_empty()).then_some(raw_txt.as_str());
-                        let unique = tbl.unique_column_name(pref, Some(col_idx));
-                        if let Some(tc) = tbl.columns.get_mut(col_idx) {
-                            if tc.name != unique {
-                                renamed_cols.push((
-                                    tbl.display_name.clone(),
-                                    tbl.name.clone(),
-                                    tbl.range,
-                                    tc.name.clone(),
-                                    unique.clone(),
-                                ));
-                                tc.name = unique.clone();
-                                tbl.dirty = true;
-                            }
-                        }
-                        header_updates.push((hr, c, unique));
-                    }
-                }
-                for (hr, hc, name) in header_updates {
-                    let sid = sheet.get_cell(hr, hc).map_or(0, |c| c.style_id);
-                    sheet.set_cell(
-                        hr,
-                        hc,
-                        Cell {
-                            value: CellValue::text(name),
-                            formula: None,
-                            style_id: sid,
-                            ..Cell::default()
-                        },
-                    );
-                }
-                recompute_sheet_extents(sheet);
-                for (disp, internal, rng, old_c, new_c) in renamed_cols {
-                    rewrite_workbook_structured_refs(
-                        wb,
-                        Some((sheet_idx, rng)),
-                        &StructuredRefRewrite::RenameColumn {
-                            table_name: &disp,
-                            old_col: &old_c,
-                            new_col: &new_c,
-                            rewrite_unqualified: true,
-                        },
-                    );
-                    if !internal.eq_ignore_ascii_case(&disp) {
-                        rewrite_workbook_structured_refs(
-                            wb,
-                            None,
-                            &StructuredRefRewrite::RenameColumn {
-                                table_name: &internal,
-                                old_col: &old_c,
-                                new_col: &new_c,
-                                rewrite_unqualified: false,
-                            },
-                        );
-                    }
-                }
-            });
+                paste::rename_table_headers(wb, sheet_idx, &written);
+                recompute_sheet_extents(&mut wb.sheets[sheet_idx]);
+            })?;
+            report.formulas_as_values = as_values;
+            return Ok(report);
         }
 
         self.run_recalc_transaction_with_rollback(
@@ -1288,84 +1227,7 @@ impl EditSession {
                         }
                     }
                 }
-                let mut renamed_cols: Vec<(String, String, MergedRange, String, String)> =
-                    Vec::new();
-                if !sheet.tables.is_empty() {
-                    let mut header_updates: Vec<(u32, u32, String)> = Vec::new();
-                    for tbl in &mut sheet.tables {
-                        if !tbl.header_row {
-                            continue;
-                        }
-                        let hr = tbl.range.start_row;
-                        if hr < merges.target.start_row || hr > merges.target.end_row {
-                            continue;
-                        }
-                        let c0 = tbl.range.start_col.max(merges.target.start_col);
-                        let c1 = tbl.range.end_col.min(merges.target.end_col);
-                        for c in c0..=c1 {
-                            let col_idx = (c - tbl.range.start_col) as usize;
-                            let raw_txt = sheet
-                                .cells
-                                .get(&(hr, c))
-                                .map(|cell| cell.value.to_plain_string())
-                                .unwrap_or_default();
-                            let pref = (!raw_txt.trim().is_empty()).then_some(raw_txt.as_str());
-                            let unique = tbl.unique_column_name(pref, Some(col_idx));
-                            if let Some(tc) = tbl.columns.get_mut(col_idx) {
-                                if tc.name != unique {
-                                    renamed_cols.push((
-                                        tbl.display_name.clone(),
-                                        tbl.name.clone(),
-                                        tbl.range,
-                                        tc.name.clone(),
-                                        unique.clone(),
-                                    ));
-                                    tc.name = unique.clone();
-                                    tbl.dirty = true;
-                                }
-                            }
-                            header_updates.push((hr, c, unique));
-                        }
-                    }
-                    for (hr, hc, name) in header_updates {
-                        let sid = sheet.get_cell(hr, hc).map_or(0, |c| c.style_id);
-                        sheet.set_cell(
-                            hr,
-                            hc,
-                            Cell {
-                                value: CellValue::text(name),
-                                formula: None,
-                                style_id: sid,
-                                ..Cell::default()
-                            },
-                        );
-                    }
-                }
                 recompute_sheet_extents(sheet);
-                for (disp, internal, rng, old_c, new_c) in renamed_cols {
-                    rewrite_workbook_structured_refs(
-                        wb,
-                        Some((sheet_idx, rng)),
-                        &StructuredRefRewrite::RenameColumn {
-                            table_name: &disp,
-                            old_col: &old_c,
-                            new_col: &new_c,
-                            rewrite_unqualified: true,
-                        },
-                    );
-                    if !internal.eq_ignore_ascii_case(&disp) {
-                        rewrite_workbook_structured_refs(
-                            wb,
-                            None,
-                            &StructuredRefRewrite::RenameColumn {
-                                table_name: &internal,
-                                old_col: &old_c,
-                                new_col: &new_c,
-                                rewrite_unqualified: false,
-                            },
-                        );
-                    }
-                }
                 backup
             },
             |wb, backup| {
@@ -3028,7 +2890,7 @@ impl EditSession {
                         table.range.start_row,
                         c,
                         Cell {
-                            value: CellValue::text(col.name.as_str()),
+                            value: CellValue::text(column_text(&col.name)),
                             formula: None,
                             style_id: existing_style,
                             ..Cell::default()
@@ -3369,6 +3231,37 @@ fn rewrite_workbook_structured_refs(
     action: &StructuredRefRewrite<'_>,
 ) {
     wb.references.1 = new_reference_state();
+    // Formulas name a column by its text.
+    let (old, new);
+    let action = &match action {
+        StructuredRefRewrite::RenameColumn {
+            table_name,
+            old_col,
+            new_col,
+            rewrite_unqualified,
+        } => {
+            (old, new) = (column_text(old_col), column_text(new_col));
+            StructuredRefRewrite::RenameColumn {
+                table_name,
+                old_col: &old,
+                new_col: &new,
+                rewrite_unqualified: *rewrite_unqualified,
+            }
+        }
+        StructuredRefRewrite::DeleteColumn {
+            table_name,
+            deleted_col,
+            rewrite_unqualified,
+        } => {
+            old = column_text(deleted_col);
+            StructuredRefRewrite::DeleteColumn {
+                table_name,
+                deleted_col: &old,
+                rewrite_unqualified: *rewrite_unqualified,
+            }
+        }
+        other => other.clone(),
+    };
     let qualified_only = match action {
         StructuredRefRewrite::RenameColumn {
             table_name,
@@ -3487,10 +3380,56 @@ fn maybe_extend_table_for_cell(sheet: &mut Sheet, row: u32, col: u32) {
         .merged_cells
         .iter()
         .any(|&m| ranges_intersect(m, candidate));
-    if overlaps_other_table || overlaps_merge {
+    if overlaps_other_table || overlaps_merge || touches_array(sheet, candidate) {
         return;
     }
     extend_table(&mut sheet.tables[t_idx], row);
+}
+
+/// Whether an array formula of several cells is in a range. Excel refuses a file that has
+/// one in a table.
+fn touches_array(sheet: &Sheet, range: MergedRange) -> bool {
+    let mut arrays = sheet.cells.values().filter_map(|cell| cell.array_range);
+    arrays
+        .any(|a| (a.start_row, a.start_col) != (a.end_row, a.end_col) && ranges_intersect(a, range))
+}
+
+/// Excel counts text in units of UTF-16, and refuses a file with a longer one in a cell.
+fn check_text_length(text: &str) -> Result<()> {
+    if text.len() > MAX_CELL_TEXT_CHARS && text.encode_utf16().count() > MAX_CELL_TEXT_CHARS {
+        return Err(JadawelError::SecurityLimit(
+            "cell text exceeds maximum character limit".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// The longest formula in a file that Excel opens, with the prefixes that functions have
+/// there.
+const MAX_FORMULA_CHARS: usize = 8_192;
+/// Shown when a formula is longer than that.
+pub const FORMULA_LENGTH_MESSAGE: &str = "This formula is too long. Excel allows 8,192 characters.";
+
+fn check_formula_length(formula: &str) -> Result<()> {
+    let long = |text: &str| text.encode_utf16().count() > MAX_FORMULA_CHARS;
+    // Prefixes make a function name less than ten times as long.
+    if long(formula)
+        || formula.len() > MAX_FORMULA_CHARS / 10
+            && long(&crate::formula::excel_names::to_file(formula))
+    {
+        return Err(JadawelError::MalformedContent(
+            FORMULA_LENGTH_MESSAGE.to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn check_length(cell: &Cell) -> Result<()> {
+    match (&cell.formula, &cell.value) {
+        (Some(formula), _) => check_formula_length(formula),
+        (None, CellValue::Text(text)) => check_text_length(text),
+        _ => Ok(()),
+    }
 }
 
 /// Make a table and its filter end at `row`.

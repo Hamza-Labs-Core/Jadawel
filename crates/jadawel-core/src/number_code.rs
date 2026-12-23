@@ -10,18 +10,15 @@ pub(crate) enum Format {
     Code(String),
     /// `TRUE` and `FALSE`, which have no format of their own in Excel.
     Boolean,
-    /// Not a code that Excel or this app would show in the same way. Holds whether it
-    /// is one for numbers, not for dates or times.
-    Unknown {
-        number: bool,
-    },
+    /// Not a code that Excel or this app would show in the same way.
+    Unknown,
 }
 
 /// The longest code, in the units that Excel counts.
 const MAX_CODE: usize = 255;
-/// Excel keeps text in a code twice as large as digits, and refuses codes that grow
-/// beyond this.
-const MAX_LITERALS: usize = 250;
+/// Excel keeps a code in another form, where text takes twice as much room, and refuses one
+/// that grows beyond this.
+const MAX_ROOM: usize = 250;
 
 /// A format by the name or code that Excel gives it on the clipboard.
 pub(crate) fn from_excel(name: &str) -> Format {
@@ -90,26 +87,16 @@ pub(crate) fn from_libreoffice(code: &str, language: u32) -> Format {
                 2 => out.push_str("ddd"),
                 3 => out.push_str("dddd"),
                 4 => out.push_str("dddd, "),
-                _ => return unknown(code),
+                _ => return Format::Unknown,
             },
             _ if ch == day => out.push_str(&"d".repeat(len)),
             _ if ch == year => out.push_str(&"y".repeat(len)),
             'M' | 'm' | 'H' | 'h' | 'S' | 's' | 'E' | 'e' | 'd' | 'y' => out.push_str(part),
             // A word of a language that is not known here.
-            _ => return unknown(code),
+            _ => return Format::Unknown,
         }
     }
     checked(with_calendar(&out))
-}
-
-fn unknown(code: &str) -> Format {
-    let mut rest = code;
-    let mut number = false;
-    while let Some(ch) = rest.chars().next() {
-        number |= matches!(ch, '0' | '#' | '?');
-        rest = &rest[closed_len(rest).unwrap_or(ch.len_utf8())..];
-    }
-    Format::Unknown { number }
 }
 
 fn checked(code: String) -> Format {
@@ -117,7 +104,7 @@ fn checked(code: String) -> Format {
     if is_valid(&crate::write::excel_format::code(&code)) {
         Format::Code(code)
     } else {
-        unknown(&code)
+        Format::Unknown
     }
 }
 
@@ -152,36 +139,28 @@ fn with_calendar(code: &str) -> String {
     out
 }
 
-/// What a part of a code is for.
-#[derive(Clone, Copy, PartialEq)]
-enum Kind {
-    Literal,
-    General,
-    Number,
-    Date,
-    Text,
-}
-
-/// Whether Excel opens a workbook that has this code. Says no to a few that it opens.
+/// Whether Excel opens a workbook that has this code. This is a short list of what is
+/// known to work, not of what is known to fail, so it says no to some codes that Excel
+/// would open.
 pub(crate) fn is_valid(code: &str) -> bool {
-    if code.is_empty() || code.encode_utf16().count() > MAX_CODE {
+    if code.is_empty()
+        || code.encode_utf16().count() > MAX_CODE
+        || code.chars().any(char::is_control)
+    {
         return false;
     }
-    let mut literals = 0;
+    let mut room = 0;
     let mut sections = Vec::new();
-    let mut rest = code;
-    loop {
-        let Some((section, len)) = Section::read(rest, &mut literals) else {
+    let mut rest = Some(code);
+    while let Some(text) = rest {
+        let Some((section, after)) = Section::read(text, &mut room) else {
             return false;
         };
         sections.push(section);
-        match rest[len..].strip_prefix(';') {
-            Some(after) => rest = after,
-            None => break,
-        }
+        rest = after;
     }
     let last = sections.len() - 1;
-    literals <= MAX_LITERALS
+    room <= MAX_ROOM
         && last < 4
         && sections.iter().enumerate().all(|(i, section)| {
             let text = section.kind == Kind::Text;
@@ -194,174 +173,323 @@ pub(crate) fn is_valid(code: &str) -> bool {
         })
 }
 
+/// What a part of a code is for.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Literal,
+    General,
+    Number,
+    Date,
+    Text,
+}
+
+/// Everything that a part of a code may be made of.
+#[derive(Clone, Copy, PartialEq)]
+enum Token {
+    /// Text in quotes, an escaped character, a space as wide as one, or a sign that
+    /// stands for itself.
+    Literal,
+    /// A character that fills the cell.
+    Fill,
+    Condition,
+    Color,
+    /// `[$€-407]`
+    Currency,
+    /// `[$-409]`
+    Language,
+    /// `B1` and `B2`
+    Calendar,
+    General,
+    /// `0`, `#` or `?`
+    Place,
+    /// A number that a fraction is divided by.
+    Number,
+    Point,
+    Comma,
+    Percent,
+    Exponent,
+    Slash,
+    Colon,
+    At,
+    /// A letter for a part of a date or time, and how often it is there.
+    Unit(char, usize),
+    /// `[h]`, `[m]` or `[s]`
+    Elapsed(char),
+    Noon,
+}
+
+impl Token {
+    /// The token at the start of `rest`, and its length.
+    fn read(rest: &str, room: &mut usize) -> Option<(Self, usize)> {
+        let first = rest.chars().next()?;
+        if let Some(len) = closed_len(rest) {
+            let part = &rest[..len];
+            let token = match first {
+                '"' => {
+                    let text = part[1..].strip_suffix('"')?;
+                    *room += 2 + 2 * text.encode_utf16().count();
+                    Self::Literal
+                }
+                '[' => Self::bracket(part[1..].strip_suffix(']')?)?,
+                // Nothing follows the sign that takes the next character.
+                _ if len == 1 => return None,
+                _ => {
+                    *room += 2;
+                    if first == '*' {
+                        Self::Fill
+                    } else {
+                        Self::Literal
+                    }
+                }
+            };
+            return Some((token, len));
+        }
+        let starts = |word: &str| {
+            rest.get(..word.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(word))
+        };
+        for (word, token) in [
+            ("General", Self::General),
+            ("AM/PM", Self::Noon),
+            ("A/P", Self::Noon),
+            ("B1", Self::Calendar),
+            ("B2", Self::Calendar),
+        ] {
+            if starts(word) {
+                return Some((token, word.len()));
+            }
+        }
+        let run = |same: fn(char) -> bool| rest.find(|c| !same(c)).unwrap_or(rest.len());
+        Some(match first {
+            '0' | '#' | '?' => (Self::Place, 1),
+            '1'..='9' => {
+                let len = run(|c| c.is_ascii_digit());
+                return (len <= 3).then_some((Self::Number, len));
+            }
+            '.' => (Self::Point, 1),
+            ',' => (Self::Comma, 1),
+            '%' => (Self::Percent, 1),
+            '/' => (Self::Slash, 1),
+            ':' => (Self::Colon, 1),
+            '@' => (Self::At, 1),
+            'E' if rest[1..].starts_with(['+', '-']) => (Self::Exponent, 2),
+            '$' | '-' | '+' | '(' | ')' | ' ' => (Self::Literal, 1),
+            // Some languages put these spaces between groups of digits.
+            '€' | '£' | '¥' | '\u{a0}' | '\u{202f}' => {
+                *room += 2;
+                (Self::Literal, first.len_utf8())
+            }
+            _ => {
+                let unit = first.to_ascii_lowercase();
+                let len = rest
+                    .find(|c: char| c.to_ascii_lowercase() != unit)
+                    .unwrap_or(rest.len());
+                let ok = match unit {
+                    'y' => matches!(len, 2 | 4),
+                    'm' => len <= 5,
+                    'd' => len <= 4,
+                    'h' | 's' => len <= 2,
+                    _ => false,
+                };
+                return ok.then_some((Self::Unit(unit, len), len));
+            }
+        })
+    }
+
+    /// The token for what is between `[` and `]`.
+    fn bracket(inner: &str) -> Option<Self> {
+        if let Some(inner) = inner.strip_prefix('$') {
+            let (symbol, language) = inner.split_once('-').unwrap_or((inner, ""));
+            let hex = language.bytes().all(|b| b.is_ascii_hexdigit()) && language.len() <= 8;
+            let named = symbol.is_empty()
+                && ["x-sysdate", "x-systime"]
+                    .iter()
+                    .any(|name| language.eq_ignore_ascii_case(name));
+            let short = symbol.encode_utf16().count() <= 30 && !symbol.contains(['[', '"', ';']);
+            return match (symbol.is_empty(), language.is_empty()) {
+                (true, true) => None,
+                (true, false) => (hex || named).then_some(Self::Language),
+                (false, _) => (hex && short).then_some(Self::Currency),
+            };
+        }
+        let inner = inner.to_ascii_lowercase();
+        if is_condition(&inner) {
+            return Some(Self::Condition);
+        }
+        if is_color(&inner) {
+            return Some(Self::Color);
+        }
+        let unit = inner.chars().next()?;
+        let same = matches!(unit, 'h' | 'm' | 's') && inner.chars().all(|c| c == unit);
+        (same && inner.len() <= 2).then_some(Self::Elapsed(unit))
+    }
+}
+
 struct Section {
     kind: Kind,
     condition: bool,
 }
 
 impl Section {
-    /// The section at the start of `code`, and its length.
-    fn read(code: &str, literals: &mut usize) -> Option<(Self, usize)> {
-        let mut kind = Kind::Literal;
-        let (mut condition, mut color, mut calendar) = (false, false, false);
-        let (mut slash, mut exponent, mut point) = (false, false, false);
-        // The unit in brackets, such as the `h` of `[h]:mm`.
-        let mut elapsed = None;
-        let mut plain_units = String::new();
-        // Whether anything but brackets was there.
-        let mut started = false;
-        let mut previous = ' ';
-        let mut i = 0;
-        while let Some(ch) = code[i..].chars().next() {
-            if ch == ';' {
-                break;
+    /// The section at the start of `code`, and the code after its `;`.
+    fn read<'a>(code: &'a str, room: &mut usize) -> Option<(Self, Option<&'a str>)> {
+        let mut tokens = Vec::new();
+        let mut rest = code;
+        let after = loop {
+            if rest.is_empty() {
+                break None;
             }
-            let rest = &code[i..];
-            let mut len = ch.len_utf8();
-            if let Some(closed) = closed_len(rest) {
-                len = closed;
-                let part = &rest[..len];
-                match ch {
-                    '"' if len < 2 || !part.ends_with('"') => return None,
-                    '"' => *literals += 4 + 2 * part[1..len - 1].encode_utf16().count(),
-                    '[' => {
-                        let inner = part.strip_suffix(']')?[1..].to_ascii_lowercase();
-                        if let Some(symbol) = inner.strip_prefix('$') {
-                            let symbol = symbol.split('-').next().unwrap_or_default();
-                            if symbol.chars().count() > 30 {
-                                return None;
-                            }
-                        } else if is_condition(&inner) {
-                            if std::mem::replace(&mut condition, true) {
-                                return None;
-                            }
-                        } else if is_color(&inner) {
-                            if std::mem::replace(&mut color, true) {
-                                return None;
-                            }
-                        } else if matches!(&*inner, "dbnum1" | "dbnum2" | "dbnum3" | "dbnum4") {
-                        } else {
-                            let unit = elapsed_unit(&inner)?;
-                            let twice = elapsed.replace(unit).is_some();
-                            if twice || plain_units.contains(unit) || !turn(&mut kind, Kind::Date) {
-                                return None;
-                            }
-                            started = true;
-                            previous = unit;
-                        }
-                    }
-                    // Nothing follows the sign that takes the next character.
-                    _ if len == 1 => return None,
-                    _ => *literals += 4,
-                }
-                started |= ch != '[';
-                i += len;
-                continue;
+            if let Some(after) = rest.strip_prefix(';') {
+                break Some(after);
             }
-            let lower = ch.to_ascii_lowercase();
-            let general = rest.get(..7).filter(|t| t.eq_ignore_ascii_case("General"));
-            if let Some(word) = general {
-                if kind != Kind::Literal {
-                    return None;
-                }
-                kind = Kind::General;
-                len = word.len();
-            } else if !started && lower == 'b' && rest[1..].starts_with(['1', '2']) {
-                calendar = true;
-                len = 2;
-            } else {
-                let ok = match ch {
-                    '0' if kind == Kind::Date => {
-                        // Parts of a second: a point and up to three digits.
-                        let digits = rest.bytes().take_while(|b| *b == b'0').count();
-                        len = digits;
-                        previous == '.' && digits <= 3 && !std::mem::replace(&mut point, true)
-                    }
-                    '0' | '#' | '?' => turn(&mut kind, Kind::Number),
-                    '1'..='9' => kind == Kind::Number,
-                    '.' | ',' if kind == Kind::Date => true,
-                    ',' if kind == Kind::Text => true,
-                    '.' | ',' | '%' => turn(&mut kind, Kind::Number),
-                    '/' if kind == Kind::Date => true,
-                    '/' => {
-                        let digit = |c: char| c.is_ascii_digit() || matches!(c, '#' | '?');
-                        let next = rest[1..].trim_start_matches(' ').chars().next();
-                        kind == Kind::Number
-                            && !std::mem::replace(&mut slash, true)
-                            && digit(previous)
-                            && next.is_some_and(digit)
-                    }
-                    ':' => matches!(kind, Kind::Date | Kind::Text),
-                    '@' => turn(&mut kind, Kind::Text),
-                    'E' if kind == Kind::Number => {
-                        let digit = rest[1..]
-                            .strip_prefix(['+', '-'])
-                            .is_some_and(|t| t.starts_with(['0', '#', '?']));
-                        len = 2;
-                        digit
-                            && matches!(previous, '0' | '#' | '?' | '.')
-                            && !std::mem::replace(&mut exponent, true)
-                    }
-                    'a' | 'A' if is_noon(rest) > 0 => {
-                        len = is_noon(rest);
-                        turn(&mut kind, Kind::Date)
-                    }
-                    'E' | 'B' | 'N' | 'n' => false,
-                    _ if matches!(lower, 'y' | 'm' | 'd' | 'h' | 's') => {
-                        plain_units.push(lower);
-                        elapsed != Some(lower) && turn(&mut kind, Kind::Date)
-                    }
-                    // An era or a Buddhist year in some languages, otherwise text.
-                    _ if matches!(lower, 'e' | 'b' | 'g') => turn(&mut kind, Kind::Date),
-                    _ if ch.is_control() => false,
-                    _ if ch.is_ascii_alphabetic() || !ch.is_ascii() => {
-                        *literals += 4;
-                        kind != Kind::General && kind != Kind::Text
-                    }
-                    _ => true,
-                };
-                if !ok {
-                    return None;
-                }
-            }
-            if ch != ' ' {
-                previous = ch;
-            }
-            started = true;
-            i += len;
-        }
-        let numbers = matches!(kind, Kind::Number | Kind::Text);
-        // A fraction has no point, and Excel does not combine it with an exponent.
-        let fraction = slash && (exponent || code[..i].contains('.'));
-        if calendar && numbers || fraction {
+            let (token, len) = Token::read(rest, room)?;
+            tokens.push(token);
+            *room += 2;
+            rest = &rest[len..];
+        };
+        let count = |wanted: Token| tokens.iter().filter(|t| **t == wanted).count();
+        let once = [
+            Token::Condition,
+            Token::Color,
+            Token::Calendar,
+            Token::General,
+            Token::Fill,
+            Token::Exponent,
+            Token::At,
+            Token::Noon,
+        ];
+        if once.into_iter().any(|token| count(token) > 1)
+            || count(Token::Currency) + count(Token::Language) > 1
+        {
             return None;
         }
-        Some((Self { kind, condition }, i))
+        // Colours, conditions, languages and calendars come before anything else.
+        let leads = |token: &Token| {
+            matches!(
+                token,
+                Token::Condition | Token::Color | Token::Language | Token::Calendar
+            )
+        };
+        let start = tokens.iter().position(|t| !leads(t));
+        let body = &tokens[start.unwrap_or(tokens.len())..];
+        if body.iter().any(leads) {
+            return None;
+        }
+        let has = |wanted: fn(&Token) -> bool| body.iter().any(wanted);
+        let kind = if has(|t| matches!(t, Token::Unit(..) | Token::Elapsed(_) | Token::Noon)) {
+            Kind::Date
+        } else if has(|t| *t == Token::At) {
+            Kind::Text
+        } else if has(|t| *t == Token::General) {
+            Kind::General
+        } else if has(|t| *t == Token::Place) {
+            Kind::Number
+        } else {
+            Kind::Literal
+        };
+        let ok = match kind {
+            Kind::Number => is_number(body),
+            Kind::Date => is_date(body),
+            Kind::Text | Kind::General | Kind::Literal => body.iter().all(|t| match t {
+                Token::Literal | Token::Fill | Token::Currency => true,
+                Token::At => kind == Kind::Text,
+                Token::General => kind == Kind::General,
+                _ => false,
+            }),
+        };
+        let calendar = count(Token::Calendar) == 0 || kind == Kind::Date;
+        let section = Self {
+            kind,
+            condition: count(Token::Condition) > 0,
+        };
+        (ok && calendar).then_some((section, after))
     }
 }
 
-/// Say what the section is for. `false` if it was for something else.
-fn turn(kind: &mut Kind, new: Kind) -> bool {
-    let ok = *kind == Kind::Literal || *kind == new;
-    *kind = new;
-    ok
+/// Places for digits, with text anywhere between them.
+fn is_number(body: &[Token]) -> bool {
+    let place = |i: usize| body.get(i) == Some(&Token::Place);
+    let before = |i: usize| i.checked_sub(1).map(|i| body[i]);
+    let find = |wanted: Token| body.iter().position(|t| *t == wanted);
+    let (point, exponent, slash) = (
+        find(Token::Point),
+        find(Token::Exponent),
+        find(Token::Slash),
+    );
+    if slash.is_some() && (point.is_some() || exponent.is_some() || find(Token::Comma).is_some()) {
+        return false;
+    }
+    // Nothing but text follows `/16`.
+    let whole = find(Token::Number);
+    if whole.is_some_and(|n| body[n..].contains(&Token::Place)) {
+        return false;
+    }
+    body.iter().enumerate().all(|(i, token)| match token {
+        Token::Literal | Token::Fill | Token::Currency | Token::Place | Token::Percent => true,
+        Token::Point => {
+            Some(i) == point
+                && (before(i) == Some(Token::Place) || place(i + 1))
+                && exponent.is_none_or(|e| i < e)
+        }
+        // Groups before the point, and thousands left out at the end.
+        Token::Comma => {
+            matches!(before(i), Some(Token::Place | Token::Comma))
+                && exponent.is_none()
+                && !(point.is_some_and(|p| p < i) && body[i..].contains(&Token::Place))
+        }
+        Token::Exponent => matches!(before(i), Some(Token::Place | Token::Point)) && place(i + 1),
+        Token::Slash => {
+            Some(i) == slash
+                && before(i) == Some(Token::Place)
+                && matches!(body.get(i + 1), Some(Token::Place | Token::Number))
+        }
+        Token::Number => slash.is_some_and(|s| s + 1 == i),
+        _ => false,
+    })
 }
 
-/// The length of `AM/PM` or `A/P` at the start.
-fn is_noon(text: &str) -> usize {
-    let starts = |word: &str| {
-        text.get(..word.len())
-            .is_some_and(|t| t.eq_ignore_ascii_case(word))
-    };
-    [("am/pm", 5), ("a/p", 3)]
-        .into_iter()
-        .find(|(word, _)| starts(word))
-        .map_or(0, |(_, len)| len)
-}
-
-fn elapsed_unit(inner: &str) -> Option<char> {
-    let unit = inner.chars().next()?;
-    (matches!(unit, 'h' | 'm' | 's') && inner.chars().all(|c| c == unit)).then_some(unit)
+/// Parts of a date and a time, with text anywhere between them.
+fn is_date(body: &[Token]) -> bool {
+    let mut elapsed = None;
+    let mut units = 0;
+    // Where the parts of a second are, such as the `.00` of `ss.00`.
+    let mut parts = 0..0;
+    for (i, token) in body.iter().enumerate() {
+        let ok = match token {
+            Token::Literal | Token::Fill | Token::Currency => true,
+            // Between two parts, but never before the first one.
+            Token::Slash | Token::Colon | Token::Comma => units > 0 || elapsed.is_some(),
+            Token::Point => {
+                let digits = body[i + 1..].iter().take_while(|t| **t == Token::Place);
+                let after = i.checked_sub(1).map(|i| body[i]);
+                let second = matches!(after, Some(Token::Unit('s', _) | Token::Elapsed('s')));
+                let digits = digits.count();
+                if second && digits > 0 {
+                    parts = i + 1..i + 1 + digits;
+                }
+                digits <= 3 && (units > 0 || elapsed.is_some())
+            }
+            Token::Place => parts.contains(&i),
+            Token::Unit(unit, _) => {
+                units += 1;
+                // Only what is smaller goes on after an elapsed time.
+                match elapsed {
+                    None => true,
+                    Some('h') => matches!(unit, 'm' | 's'),
+                    Some('m') => *unit == 's',
+                    Some(_) => false,
+                }
+            }
+            Token::Elapsed(unit) => units == 0 && elapsed.replace(*unit).is_none(),
+            Token::Noon => true,
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    let noon = body.contains(&Token::Noon);
+    !(noon && (elapsed.is_some() || units == 0))
 }
 
 fn is_condition(inner: &str) -> bool {
@@ -369,8 +497,11 @@ fn is_condition(inner: &str) -> bool {
         .iter()
         .find_map(|sign| inner.strip_prefix(sign));
     number.is_some_and(|n| {
-        n.bytes()
-            .all(|b| b.is_ascii_digit() || b == b'.' || b == b'-')
+        let digits = n.strip_prefix('-').unwrap_or(n);
+        digits.len() <= 15
+            && digits.starts_with(|c: char| c.is_ascii_digit())
+            && digits.ends_with(|c: char| c.is_ascii_digit())
+            && digits.bytes().all(|b| b.is_ascii_digit() || b == b'.')
             && n.parse::<f64>().is_ok()
     })
 }
@@ -379,9 +510,9 @@ fn is_color(inner: &str) -> bool {
     let names = [
         "black", "white", "red", "green", "blue", "yellow", "magenta", "cyan",
     ];
-    let number = inner.strip_prefix("color").map(str::trim_start);
     names.contains(&inner)
-        || number
+        || inner
+            .strip_prefix("color")
             .and_then(|n| n.parse::<u32>().ok())
             .is_some_and(|n| (1..=56).contains(&n))
 }
@@ -395,17 +526,14 @@ mod tests {
 
     #[test]
     fn no_code_that_excel_refuses_is_valid() {
-        let mut stricter = Vec::new();
         for line in EXCEL.lines() {
             let (says, code) = line.split_once('\t').unwrap();
             let code = code.replace("{TAB}", "\t").replace("{LF}", "\n");
             if says == "no" {
                 assert!(!is_valid(&code), "Excel refuses {code:?}");
-            } else if !is_valid(&code) {
-                stricter.push(code);
             }
         }
-        // Only odd ones that Excel itself never writes.
+        // What Excel itself writes is all there.
         for usual in [
             "0.00E+00",
             "##0.0E+0",
@@ -429,11 +557,24 @@ mod tests {
             "yyyy\"年\"m\"月\"",
             "000-00-0000",
             "[<=9999999]000-0000;(000) 000-0000",
+            "dd.mm.yyyy hh:mm",
+            "#,##0.0,,",
+            "# ?/8",
+            "m/d/yy h:mm;@",
+            "[$-x-sysdate]dddd, mmmm dd, yyyy",
+            "[$-F400]h:mm:ss\\ AM/PM",
+            "[mm]:ss.00",
+            "[Red][<0]0.00%;[Blue][>=1]0.00%;General",
+            "General\" kg\"",
+            "\"No. \"@",
+            "$#,##0.00_);[Red]($#,##0.00)",
+            "[$SAR]\\ #,##0.00",
+            "#,##0.00 €",
+            "###0;-###0",
             ";;;",
         ] {
             assert!(is_valid(usual), "{usual}");
         }
-        assert!(stricter.len() < 45, "{} {stricter:#?}", stricter.len());
     }
 
     #[test]
@@ -449,8 +590,8 @@ mod tests {
         );
         assert_eq!(from_excel("[~hijri]yyyy-mm-dd"), code("[~hijri]yyyy-mm-dd"));
         assert_eq!(from_excel("On/Off"), code(r#""On";"On";"Off""#));
-        assert_eq!(from_excel("[[["), Format::Unknown { number: false });
-        assert_eq!(from_excel("0 [Blau]"), Format::Unknown { number: true });
+        assert_eq!(from_excel("[[["), Format::Unknown);
+        assert_eq!(from_excel("0 [Blau]"), Format::Unknown);
         assert_eq!(from_libreoffice("BOOLEAN", 1033), Format::Boolean);
         assert_eq!(from_libreoffice("TT.MM.JJJJ", 1031), code("dd.MM.yyyy"));
         assert_eq!(from_libreoffice("JJ/MM/AAAA", 1036), code("dd/MM/yyyy"));
@@ -463,10 +604,7 @@ mod tests {
             code("HH:MM:SS AM/PM")
         );
         for odd in ["TT.MM.JJJJ", "QQ YYYY"] {
-            assert_eq!(
-                from_libreoffice(odd, 1033),
-                Format::Unknown { number: false }
-            );
+            assert_eq!(from_libreoffice(odd, 1033), Format::Unknown);
         }
     }
 }

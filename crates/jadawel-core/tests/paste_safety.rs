@@ -2,7 +2,7 @@
 //! A paste never changes a value silently, never makes a file that Excel refuses, and
 //! never takes long or much memory, whatever is on the clipboard.
 use jadawel_core::{
-    model::{CellValue, MergedRange},
+    model::{CellError, CellValue, MergedRange},
     table::TableCreateOptions,
     write_xlsx, Clip, EditSession, FillDirection, PasteMode,
 };
@@ -421,7 +421,544 @@ fn headers_can_swap_their_names() {
     assert_eq!(formula(&s, "G2"), "SUM(Sales[A])");
 }
 
+// ---- What Excel refuses, wherever it comes from ----
+
+fn overlaps(s: &EditSession) -> bool {
+    let merges = &s.workbook().sheets[0].merged_cells;
+    merges.iter().enumerate().any(|(i, a)| {
+        merges[i + 1..].iter().any(|b| {
+            a.start_row <= b.end_row
+                && b.start_row <= a.end_row
+                && a.start_col <= b.end_col
+                && b.start_col <= a.end_col
+        })
+    })
+}
+
+#[test]
+fn merged_cells_never_overlap_and_never_hide_a_value() {
+    let html =
+        "<table><tr><td>a</td><td rowspan=2>b</td></tr><tr><td colspan=2>c</td></tr></table>";
+    let mut s = session(&[]);
+    paste(&mut s, "A1", &Clip::from_html(html, None).unwrap());
+    assert!(!overlaps(&s));
+    assert_eq!(
+        ["A1", "B1", "A2", "B2"].map(|c| shown(&s, c)),
+        ["a", "b", "c", ""]
+    );
+    // The cell of the next row goes beside the one that reaches down to it.
+    let html =
+        "<table><tr><td rowspan=2 colspan=2>a</td><td>b</td></tr><tr><td>c</td></tr></table>";
+    let mut s = session(&[]);
+    paste(&mut s, "A1", &Clip::from_html(html, None).unwrap());
+    assert_eq!(shown(&s, "C2"), "c");
+    assert_eq!(s.workbook().sheets[0].merged_cells, [at("A1:B2")]);
+
+    let cell = |merge: &str, text: &str| {
+        format!(r#"<Row><Cell {merge}><Data ss:Type="String">{text}</Data></Cell></Row>"#)
+    };
+    let rows = cell(r#"ss:MergeDown="1""#, "a") + &cell(r#"ss:MergeAcross="1""#, "b");
+    let mut s = session(&[]);
+    paste(&mut s, "A1", &from_xml("", &rows));
+    assert!(!overlaps(&s));
+    let hidden = &s.workbook().sheets[0].merged_cells;
+    assert!(
+        !hidden.contains(&at("A1:A2")),
+        "it would hide the value of A2"
+    );
+    assert_eq!((shown(&s, "A1"), shown(&s, "A2")), ("a".into(), "b".into()));
+}
+
+/// A table `Sales` in A1:B2 with the headers Item and Price.
+fn sales() -> EditSession {
+    let mut s = session(&[
+        ("A1", "Item"),
+        ("B1", "Price"),
+        ("A2", "x"),
+        ("B2", "3"),
+        ("E1", "North"),
+        ("F1", "=E1&\" total\""),
+        ("H1", "=SUM(Sales[Price])"),
+    ]);
+    table(&mut s, "A1:B2", false);
+    s
+}
+
+fn header(s: &EditSession) -> &str {
+    &s.workbook().sheets[0].tables[0].columns[1].name
+}
+
+#[test]
+fn a_table_header_takes_what_a_formula_shows() {
+    let mut s = sales();
+    let clip = copy(&s, "F1");
+    let report = paste(&mut s, "B1", &clip);
+    assert_eq!(shown(&s, "B1"), "North total");
+    assert_eq!(report.formulas_as_values, 1);
+    assert_eq!(formula(&s, "H1"), "SUM(Sales[[North total]])");
+
+    // The same when it is filled, down or across, and with the format of a number.
+    let mut s = session(&[("A1", "0.5"), ("A2", "h"), ("A3", "1"), ("B1", "=A1*2.5")]);
+    restyle(
+        &mut s,
+        "A1:B1",
+        jadawel_core::StylePatch {
+            num_fmt_code: Some(Some("0.00%".into())),
+            ..Default::default()
+        },
+    );
+    table(&mut s, "A2:B3", false);
+    let report = s.fill_range(0, 0, 0, 1, 1, FillDirection::Down).unwrap();
+    assert_eq!(report.formulas_as_values, 1);
+    assert_eq!(
+        (shown(&s, "A2"), shown(&s, "B2")),
+        ("50.00%".into(), "125.00%".into())
+    );
+    let clip = copy(&s, "B1");
+    let mut s = sales();
+    paste(&mut s, "A1", &clip);
+    assert_eq!(shown(&s, "A1"), "125.00%");
+}
+
+#[test]
+fn header_names_fit_into_a_file() {
+    for typed in [false, true] {
+        let enter = |text: &str| {
+            let mut s = sales();
+            if typed {
+                s.set_cell_input(0, 0, 1, text).unwrap();
+            } else {
+                let quoted = format!("\"{text}\"");
+                paste(&mut s, "B1", &Clip::from_text(&quoted).unwrap());
+            }
+            s
+        };
+        assert_eq!(header(&enter(&"x".repeat(256))), "x".repeat(255));
+        assert_eq!(header(&enter(&"😀".repeat(200))), "😀".repeat(127));
+        // A name that is taken gets a number, and is still not too long.
+        let mut s = enter(&"x".repeat(300));
+        put(&mut s, "A1", &"x".repeat(300));
+        let first = &s.workbook().sheets[0].tables[0].columns[0].name;
+        assert_eq!(*first, "x".repeat(254) + "2");
+
+        let s = enter("a\nb");
+        assert_eq!(header(&s), "a_x000a_b");
+        assert_eq!(shown(&s, "B1"), "a\nb");
+        assert_eq!(formula(&s, "H1"), "SUM(Sales[[a\nb]])");
+        let bytes = write_xlsx(s.workbook()).unwrap();
+        assert!(part(&bytes, "xl/tables/table1.xml").contains("name=\"a_x000a_b\""));
+        assert!(part(&bytes, "xl/sharedStrings.xml").contains("a\nb"));
+        // Opened again, nothing about the table changes.
+        let again = EditSession::from_workbook(reopened(s.workbook()));
+        assert!(!again.workbook().sheets[0].tables[0].dirty);
+        assert_eq!(shown(&again, "B1"), "a\nb");
+        assert_eq!(
+            part(
+                &write_xlsx(again.workbook()).unwrap(),
+                "xl/tables/table1.xml"
+            ),
+            part(&bytes, "xl/tables/table1.xml")
+        );
+    }
+}
+
+#[test]
+fn fonts_with_long_names_are_left_out() {
+    for (len, kept) in [(31, true), (32, false)] {
+        let name = "F".repeat(len);
+        let html = format!(
+            "<!--office:excel--><table><tr><td style=\"font-family:'{name}'\">a</td></tr></table>"
+        );
+        let style = format!(r#"<Style ss:ID="s1"><Font ss:FontName="{name}"/></Style>"#);
+        let row = r#"<Row><Cell ss:StyleID="s1"><Data ss:Type="Number">1</Data></Cell></Row>"#;
+        for clip in [Clip::from_html(&html, None).unwrap(), from_xml(&style, row)] {
+            let mut s = session(&[]);
+            paste(&mut s, "A1", &clip);
+            assert_eq!(*style_of(&s, "A1") == *name, kept, "{len}");
+        }
+    }
+}
+
+fn style_of<'a>(s: &'a EditSession, cell: &str) -> &'a str {
+    &style(s, cell).font.family
+}
+
+#[test]
+fn a_table_does_not_grow_over_an_array_formula() {
+    let mut s = sales();
+    paste(&mut s, "B3", &from_xml("", ARRAY));
+    put(&mut s, "A3", "typed");
+    assert_eq!(s.workbook().sheets[0].tables[0].range, at("A1:B2"));
+    paste(&mut s, "A3", &Clip::from_text("pasted").unwrap());
+    assert_eq!(s.workbook().sheets[0].tables[0].range, at("A1:B2"));
+    // Without one it grows.
+    let mut s = sales();
+    put(&mut s, "A3", "typed");
+    assert_eq!(s.workbook().sheets[0].tables[0].range, at("A1:B3"));
+}
+
+#[test]
+fn a_number_in_an_unknown_format_stays_as_it_was_shown() {
+    let styles = r#"<Style ss:ID="s1"><NumberFormat ss:Format="[DBNum1][DBNum1]0"/></Style>"#;
+    let cell =
+        |n: &str| format!(r#"<Cell ss:StyleID="s1"><Data ss:Type="Number">{n}</Data></Cell>"#);
+    let row = format!("<Row>{}{}{}</Row>", cell("1.5"), cell("7"), cell("8"));
+    let clip = Clip::from_xml_spreadsheet(&xml(styles, &row), Some("一.五\t7\t###")).unwrap();
+    let mut s = session(&[]);
+    paste(&mut s, "A1", &clip);
+    assert_eq!(value(&s, "A1"), CellValue::text("一.五"));
+    assert_eq!(value(&s, "B1"), CellValue::Number(7.0));
+    assert_eq!(value(&s, "C1"), CellValue::Number(8.0));
+    assert_eq!(code(&s, "A1"), "General");
+}
+
+#[test]
+fn pasted_formats_stay_below_the_limits_of_excel() {
+    let numbers = |from: usize, to: usize| {
+        let cells: String = (from..to)
+            .map(|i| {
+                format!(r#"<tr><td style="mso-number-format:'0\0022 {i}\0022'">1 {i}</td></tr>"#)
+            })
+            .collect();
+        Clip::from_html(&format!("<!--office:excel--><table>{cells}</table>"), None).unwrap()
+    };
+    let mut s = session(&[]);
+    paste(&mut s, "A1", &numbers(0, 200));
+    let more = refused(&mut s, "C1", &numbers(200, 201));
+    assert!(
+        more.contains("more number formats than Excel can keep"),
+        "{more}"
+    );
+    // Formats that are there already are no more of them, and values have none.
+    paste(&mut s, "C1", &numbers(100, 200));
+    s.paste(0, at("D1"), &numbers(200, 300), PasteMode::Values)
+        .unwrap();
+
+    let fills = |n: u32| {
+        let cells: String = (1..=n)
+            .map(|i| format!("<tr><td style='background:#{i:06x}'>1</td></tr>"))
+            .collect();
+        Clip::from_html(&format!("<!--office:excel--><table>{cells}</table>"), None).unwrap()
+    };
+    let mut s = session(&[]);
+    let more = refused(&mut s, "A1", &fills(64_001));
+    assert!(more.contains("more formats than Excel can keep"), "{more}");
+}
+
+#[test]
+fn formulas_texts_and_numbers_are_not_too_long_for_a_file() {
+    let mut s = session(&[]);
+    let mut enter = |raw: String| s.set_cell_input(0, 0, 0, &raw).is_ok();
+    // A long sum must not run out of stack either.
+    let sum = |terms: usize| format!("=1{}", "+1".repeat(terms));
+    assert!(enter(sum(4095)));
+    assert!(!enter(sum(4096)), "8,193 characters");
+    // What counts is the file, where newer functions have a prefix.
+    let concat = |n: usize| format!("={}", vec!["CONCAT(1)"; n].join("&"));
+    assert!(enter(concat(512)));
+    assert!(!enter(concat(513)));
+    assert!(enter("😀".repeat(16_383)));
+    assert!(!enter("😀".repeat(16_384)));
+
+    let mut s = session(&[]);
+    for terms in [50, 100, 1500] {
+        put(&mut s, "A1", &sum(terms));
+    }
+    for text in [concat(513), "😀".repeat(16_384)] {
+        refused(&mut s, "A1", &Clip::from_text(&text).unwrap());
+    }
+    for (raw, saved) in [
+        ("1E300", "<v>1E300</v>"),
+        ("-1E300", "<v>-1E300</v>"),
+        ("1E-300", "<v>1E-300</v>"),
+        ("1234567890123", "<v>1234567890123</v>"),
+        ("0.000001", "<v>0.000001</v>"),
+    ] {
+        put(&mut s, "A1", raw);
+        put(&mut s, "A2", "=A1");
+        let xml = part(
+            &write_xlsx(s.workbook()).unwrap(),
+            "xl/worksheets/sheet1.xml",
+        );
+        assert_eq!(xml.matches(saved).count(), 2, "{raw}: {xml}");
+        assert_eq!(
+            EditSession::from_workbook(reopened(s.workbook()))
+                .workbook()
+                .sheets[0]
+                .get_cell(0, 0)
+                .unwrap()
+                .value,
+            value(&s, "A1")
+        );
+    }
+}
+
+// ---- Dates that count from 1904 ----
+
+fn book(date_1904: bool, cells: &[(&str, &str, &str)]) -> EditSession {
+    let mut wb = EditSession::new_blank(false).workbook().clone();
+    wb.date_1904 = date_1904;
+    let mut s = EditSession::from_workbook(wb);
+    for (cell, input, code) in cells {
+        put(&mut s, cell, input);
+        let num_fmt_code = Some(Some((*code).into()));
+        let patch = jadawel_core::StylePatch {
+            num_fmt_code,
+            ..Default::default()
+        };
+        restyle(&mut s, cell, patch);
+    }
+    s
+}
+
+#[test]
+fn dates_stay_the_same_between_date_systems() {
+    let cells = [
+        ("A1", "44538", "yyyy-mm-dd"),
+        ("B1", "0.25", "h:mm"),
+        ("C1", "44538.75", "h:mm"),
+        ("D1", "1.5", "[h]:mm"),
+        ("E1", "44538", "0"),
+        ("F1", "44538", "mmm"),
+        ("G1", "44538", "dd/mm/yy"),
+    ];
+    let names = cells.map(|(cell, ..)| cell);
+    for (from, to) in [(true, false), (false, true), (true, true)] {
+        let from = book(from, &cells);
+        let html = copy(&from, "A1:G1").to_html(from.workbook(), "m");
+        let mut to = book(to, &[]);
+        paste(&mut to, "A1", &Clip::from_html(&html, None).unwrap());
+        assert_eq!(names.map(|c| shown(&to, c)), names.map(|c| shown(&from, c)));
+        assert_eq!(value(&to, "D1"), CellValue::Number(1.5));
+    }
+}
+
+/// A cell of Excel or LibreOffice with a number, its format and what it shows.
+fn dated(cells: &[(&str, &str, &str)]) -> Clip {
+    let cells: String = cells
+        .iter()
+        .map(|(n, code, text)| {
+            let code: String = code.chars().map(css_escape).collect();
+            format!(r#"<td x:num="{n}" style='mso-number-format:"{code}"'>{text}</td>"#)
+        })
+        .collect();
+    let html = format!("<!--office:excel--><table><tr>{cells}</tr></table>");
+    Clip::from_html(&html, None).unwrap()
+}
+
+#[test]
+fn the_shown_date_counts_when_a_number_stands_for_another_one() {
+    // 46381 is 25 December 2026, or in the other system four years and a day later.
+    let one = |n: &str, code: &str, text: &str| {
+        let mut s = session(&[]);
+        paste(&mut s, "A1", &dated(&[(n, code, text)]));
+        value(&s, "A1")
+    };
+    let day = CellValue::Number(46381.0);
+    for (code, text) in [
+        ("yyyy-mm-dd", "2026-12-25"),
+        ("Short Date", "25/12/2026"),
+        ("Short Date", "12/25/26"),
+        ("d mmm yyyy", "25 déc. 2026"),
+        ("dddd, mmmm d, yyyy", "٢٥ ديسمبر ٢٠٢٦"),
+        ("dd/mm/yy", "25/12/26"),
+        ("d mmm", "25 Dec"),
+    ] {
+        assert_eq!(one("46381", code, text), day, "{code} {text}");
+        assert_eq!(one("44919", code, text), day, "{code} {text}");
+    }
+    // Nothing else is guessed: what the cell shows stays.
+    assert_eq!(one("40000", "yyyy-mm-dd", "2026-12-25"), day);
+    assert_eq!(
+        one("40000", "d mmm yyyy", "25 déc. 2026"),
+        CellValue::text("25 déc. 2026")
+    );
+    assert_eq!(one("46381", "yyyy-mm-dd", "########"), day);
+
+    // A cell that does not say is read like the others.
+    let mut s = session(&[]);
+    paste(
+        &mut s,
+        "A1",
+        &dated(&[("44919", "mmmm", "December"), ("44919", "yyyy", "2026")]),
+    );
+    assert_eq!((value(&s, "A1"), value(&s, "B1")), (day.clone(), day));
+}
+
+#[test]
+fn times_of_a_1904_workbook_have_no_day() {
+    let style = r#"<Style ss:ID="s1"><NumberFormat ss:Format="[h]:mm"/></Style>"#;
+    let row = r#"<Row><Cell ss:StyleID="s1"><Data ss:Type="DateTime">1904-01-01T06:00:00.000</Data></Cell><Cell><Data ss:Type="DateTime">1899-12-31T06:00:00.000</Data></Cell></Row>"#;
+    let xml = xml(style, row).replace(
+        "<Styles>",
+        "<ExcelWorkbook xmlns=\"urn:schemas-microsoft-com:office:excel\"><Date1904/></ExcelWorkbook><Styles>",
+    );
+    for to in [false, true] {
+        let mut s = book(to, &[]);
+        paste(
+            &mut s,
+            "A1",
+            &Clip::from_xml_spreadsheet(&xml, None).unwrap(),
+        );
+        assert_eq!(value(&s, "A1"), CellValue::Number(0.25));
+        assert_eq!(value(&s, "B1"), CellValue::Number(0.25));
+    }
+}
+
 // ---- Time and memory ----
+
+/// Reading something that is there four times as often takes about four times as long,
+/// not sixteen times.
+#[test]
+fn reading_takes_time_in_proportion_to_the_size() {
+    type Make = fn(usize) -> String;
+    type Kind<'a> = (&'a str, &'a [(&'a str, Make)], &'a dyn Fn(&str));
+    fn cell(inside: String) -> String {
+        format!("<table><tr><td>{inside}</td></tr></table>")
+    }
+    let html: &[(&str, Make)] = &[
+        ("tags", |n| cell("<b></b>".repeat(n))),
+        ("tags after text", |n| cell("x<i>y</i>".repeat(n))),
+        ("line breaks", |n| cell("<br>".repeat(n) + "x")),
+        ("line breaks after text", |n| {
+            cell("x".to_owned() + &"<br>".repeat(n))
+        }),
+        ("paragraphs", |n| cell("<p> </p>".repeat(n))),
+        ("spans", |n| {
+            cell("<span style='color:red'></span>".repeat(n))
+        }),
+        ("entities", |n| cell("&amp;&nbsp;".repeat(n))),
+        ("loose ampersands", |n| cell("&".repeat(4 * n))),
+        ("white space", |n| cell(" \n".repeat(4 * n))),
+        ("comments", |n| cell("<!-- -->".repeat(n))),
+        ("attributes", |n| {
+            let attributes: String = (0..n).map(|i| format!(" a{i}='1'")).collect();
+            format!("<table><tr><td{attributes}>x</td></tr></table>")
+        }),
+        ("declarations", |n| {
+            let css = "color:red;".repeat(n);
+            format!("<!--office:excel--><table><tr><td style='{css}'>x</td></tr></table>")
+        }),
+        ("rules", |n| {
+            let rules: String = (0..n).map(|i| format!(".c{i}{{color:red}}")).collect();
+            format!("<style>{rules}</style><table><tr><td class=c1>x</td></tr></table>")
+        }),
+        ("one rule", |n| {
+            let rules = ".a{color:red}.a{}".repeat(n);
+            let cells = "<td class=a>x</td>".repeat(n / 10);
+            format!("<style>{rules}</style><table><tr>{cells}</tr></table>")
+        }),
+        ("rows", |n| format!("<table>{}</table>", "<tr>".repeat(n))),
+        ("cells", |n| {
+            format!("<table>{}</table>", "<tr><td>1<td>2</tr>".repeat(n / 2))
+        }),
+        ("cells with their own style", |n| {
+            let cell = |i| format!("<tr><td style='background:#{i:06x}'>1</td></tr>");
+            let cells: String = (0..n / 4).map(cell).collect();
+            format!("<!--office:excel--><table>{cells}</table>")
+        }),
+        ("merged cells", |n| {
+            let row = "<tr><td rowspan=2 colspan=2>1</td></tr><tr></tr>";
+            format!("<table>{}</table>", row.repeat(n / 4))
+        }),
+        ("hidden rows", |n| {
+            let rows = "<tr style='display:none'></tr><tr><td>1</td></tr>";
+            format!("<table>{}</table>", rows.repeat(n / 4))
+        }),
+    ];
+    let sheet: &[(&str, Make)] = &[
+        ("rows", |n| xml("", &"<Row/>".repeat(n))),
+        ("cells", |n| {
+            let row = r#"<Row><Cell><Data ss:Type="Number">1</Data></Cell></Row>"#;
+            xml("", &row.repeat(n / 4))
+        }),
+        ("texts in one cell", |n| {
+            let text = "<B>x</B>".repeat(n);
+            xml(
+                "",
+                &format!(r#"<Row><Cell><Data ss:Type="String">{text}</Data></Cell></Row>"#),
+            )
+        }),
+        ("styles", |n| {
+            let one = |i| format!(r#"<Style ss:ID="s{i}"><Font ss:Bold="1"/></Style>"#);
+            let styles: String = (0..n / 4).map(one).collect();
+            xml(&styles, r#"<Row><Cell ss:StyleID="s1"/></Row>"#)
+        }),
+        ("columns", |n| {
+            let cells = format!("<Row>{}</Row>", "<Cell/>".repeat(1000)).repeat(4);
+            xml("", &format!("{}{cells}", "<Column/>".repeat(n)))
+        }),
+        ("torn array formulas", |n| {
+            let cell = r#"<Row><Cell ss:ArrayRange="RC:R[100]C" ss:Formula="=1"><Data ss:Type="Number">1</Data></Cell></Row>"#;
+            xml("", &cell.repeat(n / 20))
+        }),
+        ("formulas", |n| {
+            let formula = "RC[-1]+".repeat(n / 4) + "1";
+            xml(
+                "",
+                &format!(r#"<Row><Cell ss:Formula="={formula}"/></Row>"#),
+            )
+        }),
+    ];
+    let text: &[(&str, Make)] = &[
+        ("fields", |n| "a\t".repeat(n)),
+        ("rows", |n| "a\n".repeat(n)),
+        ("open quotes", |n| "\"a\t".repeat(n)),
+        ("doubled quotes", |n| "\"\"\"a\t".repeat(n)),
+    ];
+    let html_read = |s: &str| drop(Clip::from_html(s, Some("x")));
+    let xml_read = |s: &str| drop(Clip::from_xml_spreadsheet(s, Some("x")));
+    let text_read = |s: &str| drop(Clip::from_text(s));
+    let kinds: [Kind; 3] = [
+        ("HTML", html, &html_read),
+        ("XML", sheet, &xml_read),
+        ("text", text, &text_read),
+    ];
+    let mut slow = Vec::new();
+    for (kind, cases, read) in kinds {
+        for (what, make) in cases {
+            let (small, large) = (make(10_000), make(40_000));
+            let best = |input: &str| {
+                let runs = (0..3).map(|_| {
+                    let start = Instant::now();
+                    read(input);
+                    start.elapsed()
+                });
+                runs.min().unwrap().as_secs_f64()
+            };
+            let (a, b) = (best(&small), best(&large));
+            println!("{kind} {what}: {:.1} ms, {:.1} ms", a * 1e3, b * 1e3);
+            // Very short times say little.
+            if b > 0.05 && b / a > 9.0 {
+                slow.push(format!("{kind} {what}: {a:.3} s, then {b:.3} s"));
+            }
+        }
+    }
+    assert!(slow.is_empty(), "{slow:#?}");
+}
+
+#[test]
+fn reading_stops_at_the_most_cells_that_can_be_pasted() {
+    let row = "x\t".repeat(999) + "x\n";
+    let limit = row.repeat(250);
+    let mut s = session(&[]);
+    paste(&mut s, "A1", &Clip::from_text(&limit).unwrap());
+
+    let text = Clip::from_text(&(limit.clone() + &row.repeat(500))).unwrap();
+    let html = format!("<table>{}</table>", "<tr><td>x</tr>".repeat(300_000));
+    let html = Clip::from_html(&html, None).unwrap();
+    let sheet = from_xml(
+        "",
+        &format!("<Row>{}</Row>", "<Cell/>".repeat(1000)).repeat(260),
+    );
+    for clip in [text, html, sheet] {
+        assert!(clip.rows() <= 250_001, "read on to row {}", clip.rows());
+        assert!(clip.rows() * clip.cols() <= 251_000, "it read on");
+        let mut s = session(&[]);
+        let error = refused(&mut s, "A1", &clip);
+        assert!(error.contains("pasted range exceeds"), "{error}");
+    }
+}
 
 #[test]
 fn a_text_full_of_ampersands_is_read_quickly() {
@@ -479,9 +1016,31 @@ fn repeated_rows_rules_and_formats_are_read_once() {
     within(Duration::from_secs(8), "formats", || {
         let clip = Clip::from_html(&html, None).unwrap();
         let mut s = session(&[]);
-        let report = s
-            .paste(0, MergedRange::clamped(0, 0, 0, 0), &clip, PasteMode::All)
-            .unwrap();
+        refused(&mut s, "A1", &clip);
+        let at = MergedRange::clamped(0, 0, 0, 0);
+        let report = s.paste(0, at, &clip, PasteMode::Values).unwrap();
         assert_eq!(report.range.end_row, 19_999);
     });
+}
+
+#[test]
+fn errors_of_our_own_are_saved_as_one_that_excel_knows() {
+    let long = format!("=1{}", "+1".repeat(99));
+    let mut s = session(&[("A1", &long), ("A2", "=A2"), ("A3", "=1/0")]);
+    paste(&mut s, "B1", &Clip::from_text("#LIMIT!\n#CIRC!").unwrap());
+    assert_eq!(
+        (shown(&s, "A1"), shown(&s, "A2")),
+        ("#LIMIT!".into(), "#CIRC!".into())
+    );
+    let bytes = write_xlsx(s.workbook()).unwrap();
+    let again = EditSession::from_workbook(
+        jadawel_core::parse_bytes(&bytes, Some("a.xlsx"), &Default::default()).unwrap(),
+    );
+    assert_eq!(formula(&again, "A1"), long[1..]);
+    let saved = ["A1", "A2", "A3"].map(|c| shown(&again, c));
+    assert_eq!(saved, ["#VALUE!", "#VALUE!", "#DIV/0!"]);
+    for cell in ["B1", "B2"] {
+        assert_ne!(value(&again, cell), CellValue::Error(CellError::Limit));
+        assert_ne!(value(&again, cell), CellValue::Error(CellError::Circular));
+    }
 }

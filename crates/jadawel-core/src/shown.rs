@@ -32,6 +32,58 @@ pub(crate) fn through_format(shown: &str, code: &str, built_in: u32) -> Option<C
     }
 }
 
+/// Whether a number without a format is shown like this.
+pub(crate) fn looks_like(n: f64, shown: &str) -> bool {
+    let shown = tidy(shown);
+    shown.parse() == Ok(n) || format(n, "General") == shown
+}
+
+/// Whether the day `serial`, which counts from 1900, is the one that `shown` shows.
+/// `None` if nothing in there tells which day it is. Only the numbers of the year, the
+/// month and the day are compared: names and their order are different in every country.
+pub(crate) fn shows_date(serial: f64, shown: &str, code: &str) -> Option<bool> {
+    let shown = tidy(shown);
+    let mut there: Vec<(usize, u32)> = digit_runs(&shown)
+        .into_iter()
+        .filter_map(|run| Some((run.len(), run.parse().ok()?)))
+        .collect();
+    let units = units(&date_pattern(code)?.0)?;
+    let has = |wanted: char, longest: usize| {
+        let mut all = units.iter().enumerate();
+        all.any(|(i, &(unit, count))| {
+            unit == wanted && count <= longest && !(unit == 'm' && is_minute(&units, i))
+        })
+    };
+    let (year, month, day) = (has('y', 4), has('m', 2), has('d', 2));
+    if there.is_empty() || !(year || month || day) {
+        return None;
+    }
+    if is_hijri(code) {
+        if !year {
+            return None;
+        }
+        // Calendars differ by a day or two, which may be another year.
+        let own = crate::hijri::excel_serial_to_hijri(serial, false)?.year as u32;
+        return Some(there.iter().any(|&(len, n)| {
+            let own = if len > 2 { own } else { own % 100 };
+            n.abs_diff(own) <= 1
+        }));
+    }
+    let Some((y, m, d)) = crate::hijri::excel_serial_to_date_parts(serial, false) else {
+        return Some(false);
+    };
+    let y = y as u32;
+    let mut take = |found: &dyn Fn(usize, u32) -> bool| {
+        let at = there.iter().position(|&(len, n)| found(len, n));
+        at.map(|at| there.swap_remove(at)).is_some()
+    };
+    Some(
+        (!year || take(&|len, n| if len > 2 { n == y } else { n == y % 100 }))
+            && (!month || take(&|_, n| n == m))
+            && (!day || take(&|_, n| n == d)),
+    )
+}
+
 /// Western digits and signs, plain spaces and no direction marks.
 fn tidy(shown: &str) -> String {
     let plain = shown.chars().filter_map(|ch| {
@@ -165,9 +217,9 @@ enum Part {
     Noon,
 }
 
-/// The parts of a date or time in the order of its format. `None` for years of two
-/// digits, which do not say what century they are in.
-fn parts(pattern: &str) -> Option<Vec<Part>> {
+/// The letters of a format for dates and times in their order, and how often each is
+/// repeated. `a` stands for `AM/PM`.
+fn units(pattern: &str) -> Option<Vec<(char, usize)>> {
     let mut runs: Vec<(char, usize)> = Vec::new();
     let mut chars = pattern.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -196,14 +248,25 @@ fn parts(pattern: &str) -> Option<Vec<Part>> {
             _ => {}
         }
     }
+    Some(runs)
+}
+
+/// `m` next to hours or seconds stands for minutes.
+fn is_minute(units: &[(char, usize)], i: usize) -> bool {
+    let is = |i: Option<usize>, unit| i.and_then(|i| units.get(i)).is_some_and(|u| u.0 == unit);
+    is(i.checked_sub(1), 'h') || is(Some(i + 1), 's')
+}
+
+/// The parts of a date or time in the order of its format. `None` for years of two
+/// digits, which do not say what century they are in.
+fn parts(pattern: &str) -> Option<Vec<Part>> {
+    let runs = units(pattern)?;
     let mut parts = Vec::new();
     for (i, &(unit, count)) in runs.iter().enumerate() {
-        let before = i.checked_sub(1).map(|i| runs[i].0);
-        let after = runs.get(i + 1).map(|run| run.0);
         parts.push(match unit {
             'y' if count < 3 => return None,
             'y' => Part::Year,
-            'm' if before == Some('h') || after == Some('s') => Part::Minute,
+            'm' if is_minute(&runs, i) => Part::Minute,
             'm' if count > 2 => Part::MonthName,
             'm' => Part::Month,
             // The day of the week follows from the date.
@@ -293,7 +356,7 @@ fn date_or_time(shown: &str, code: &str, pattern: &str, elapsed: bool) -> Option
 }
 
 /// The date in a way that does not depend on where the days of the workbook start.
-fn date_content(value: f64, timed: bool) -> Option<ClipContent> {
+pub(crate) fn date_content(value: f64, timed: bool) -> Option<ClipContent> {
     let (year, month, day) = crate::hijri::excel_serial_to_date_parts(value, false)?;
     let mut text = format!("{year:04}-{month:02}-{day:02}");
     if timed {

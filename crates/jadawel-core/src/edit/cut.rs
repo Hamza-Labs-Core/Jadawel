@@ -339,11 +339,7 @@ impl EditSession {
                         text = paste::name_table(&text, &table.display_name);
                     }
                 }
-                if text.chars().count() > MAX_CELL_TEXT_CHARS {
-                    return Err(JadawelError::SecurityLimit(
-                        "cell text exceeds maximum character limit".to_string(),
-                    ));
-                }
+                check_formula_length(&text)?;
                 cell.formula = Some(text.into());
             }
             cell.array_range = cell.array_range.map(|a| mv.shifted(a));
