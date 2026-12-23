@@ -43,7 +43,7 @@ pub(super) enum Near {
 }
 
 impl EvalCtx<'_, '_> {
-    fn value(&mut self, wb: &Workbook, at: CellCoord, arg: &Expr) -> Attempt<CellValue> {
+    pub(super) fn value(&mut self, wb: &Workbook, at: CellCoord, arg: &Expr) -> Attempt<CellValue> {
         match self.eval_expr(wb, at.0, at.1, at.2, arg) {
             CellValue::Error(error) => Err(error),
             value => Ok(value),

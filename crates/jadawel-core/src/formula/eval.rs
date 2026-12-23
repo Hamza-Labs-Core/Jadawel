@@ -18,6 +18,8 @@ use crate::model::{
 use crate::numfmt;
 
 mod arrays;
+mod conditions;
+mod dates;
 mod lines;
 mod lookup;
 pub(crate) mod spill;
@@ -394,6 +396,8 @@ fn recalculate_once(
         limit_hit: false,
         limit_coords: BTreeSet::new(),
         totals: Some(HashMap::new()),
+        blocks: HashMap::new(),
+        too_long: Vec::new(),
         circular: &circular,
         seed,
     };
@@ -912,6 +916,8 @@ pub fn evaluate_formula_str_at(
         limit_hit: false,
         limit_coords: BTreeSet::new(),
         totals: Some(HashMap::new()),
+        blocks: HashMap::new(),
+        too_long: Vec::new(),
         circular: &empty,
         seed: random_seed(),
     };
@@ -960,6 +966,8 @@ pub fn evaluate_formula_str_with_clock(
         limit_hit: false,
         limit_coords: BTreeSet::new(),
         totals: Some(HashMap::new()),
+        blocks: HashMap::new(),
+        too_long: Vec::new(),
         circular: &empty,
         seed: random_seed(),
     };
@@ -1002,6 +1010,11 @@ struct EvalCtx<'a, 'c> {
     /// What the ranges that were read add up to. Every cell of a range is worked out
     /// before the first formula that reads it, so the next one can use the same totals.
     totals: Option<HashMap<RangeKey, RangeTotals>>,
+    /// The cells that conditions are for, by sheet, first and last column. They are kept
+    /// from one formula to the next as long as there are totals.
+    blocks: HashMap<(usize, u32, u32), conditions::Blocks>,
+    /// Ranges with more cells than conditions may read, so that they are only tried once.
+    too_long: Vec<RangeKey>,
     circular: &'a HashSet<CellCoord>,
     /// See [`random_seed`].
     seed: u64,
@@ -2079,6 +2092,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                     CellValue::Number(sum)
                 }
             }
+            "SUMIFS" | "COUNTIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => {
+                self.with_conditions(wb, (sheet_idx, cur_row, cur_col), name, args)
+            }
             // === Math ===
             "ABS" => self.unary_num(wb, sheet_idx, cur_row, cur_col, args, f64::abs),
             "INT" => self.unary_num(wb, sheet_idx, cur_row, cur_col, args, f64::floor),
@@ -2684,41 +2700,11 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                     None => CellValue::Error(CellError::Num),
                 }
             }
-            "YEAR" => {
-                let Some(s) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
-                    return CellValue::Error(CellError::Value);
-                };
-                match hijri::excel_serial_to_date_parts(s, wb.date_1904) {
-                    Some((y, _, _)) => CellValue::Number(y as f64),
-                    None => CellValue::Error(CellError::Num),
-                }
-            }
-            "MONTH" => {
-                let Some(s) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
-                    return CellValue::Error(CellError::Value);
-                };
-                match hijri::excel_serial_to_date_parts(s, wb.date_1904) {
-                    Some((_, m, _)) => CellValue::Number(m as f64),
-                    None => CellValue::Error(CellError::Num),
-                }
-            }
-            "DAY" => {
-                let Some(s) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
-                    return CellValue::Error(CellError::Value);
-                };
-                match hijri::excel_serial_to_date_parts(s, wb.date_1904) {
-                    Some((_, _, d)) => CellValue::Number(d as f64),
-                    None => CellValue::Error(CellError::Num),
-                }
-            }
-            "DAYS" => {
-                let (Some(end_s), Some(start_s)) = (
-                    self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0),
-                    self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 1),
-                ) else {
-                    return CellValue::Error(CellError::Value);
-                };
-                CellValue::Number(end_s.floor() - start_s.floor())
+            "YEAR" | "MONTH" | "DAY" | "DAYS" | "HOUR" | "MINUTE" | "SECOND" | "TIME"
+            | "DATEVALUE" | "TIMEVALUE" | "WEEKDAY" | "WEEKNUM" | "ISOWEEKNUM" | "EDATE"
+            | "EOMONTH" | "DATEDIF" | "DAYS360" | "YEARFRAC" | "NETWORKDAYS"
+            | "NETWORKDAYS.INTL" | "WORKDAY" | "WORKDAY.INTL" => {
+                self.date_function(wb, (sheet_idx, cur_row, cur_col), name, args)
             }
             "TODAY" | "HIJRI.TODAY" | "HIJRI_TODAY" | "NOW" => {
                 let Some(now) = self.now else {
@@ -2916,13 +2902,19 @@ fn coerce_number(v: &CellValue) -> std::result::Result<f64, CellError> {
         CellValue::Empty => Ok(0.0),
         CellValue::Number(n) => Ok(*n),
         CellValue::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
-        CellValue::Text(s) => s.trim().parse::<f64>().map_err(|_| CellError::Value),
+        CellValue::Text(s) => number_in(s),
         CellValue::RichText(runs) => {
             let s: String = runs.iter().map(|r| r.text.as_ref()).collect();
-            s.trim().parse::<f64>().map_err(|_| CellError::Value)
+            number_in(&s)
         }
         CellValue::Error(e) => Err(*e),
     }
+}
+
+/// The number that a text is. Rust also reads `NaN` and `inf`, which are only text here.
+fn number_in(text: &str) -> std::result::Result<f64, CellError> {
+    let number = text.trim().parse::<f64>().ok();
+    number.filter(|n| n.is_finite()).ok_or(CellError::Value)
 }
 
 fn coerce_bool(v: &CellValue) -> std::result::Result<bool, CellError> {
@@ -3309,7 +3301,10 @@ impl Criteria {
             // `"5"` matches both the number 5 and the text "5".
             CriteriaTarget::Number(n) => match val {
                 CellValue::Number(x) => numbers_equal(*x, *n),
-                CellValue::Text(s) => s.trim().parse::<f64>().is_ok_and(|x| numbers_equal(x, *n)),
+                CellValue::Text(s) => number_in(s).is_ok_and(|x| numbers_equal(x, *n)),
+                CellValue::RichText(_) => {
+                    number_in(&val.to_plain_string()).is_ok_and(|x| numbers_equal(x, *n))
+                }
                 _ => false,
             },
             CriteriaTarget::Bool(b) => matches!(val, CellValue::Bool(x) if x == b),

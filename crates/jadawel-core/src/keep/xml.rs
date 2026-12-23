@@ -71,11 +71,17 @@ impl<'a> Edits<'a> {
         }
     }
 
-    pub fn finish(mut self) -> String {
+    pub fn finish(self) -> String {
+        let all = 0..self.xml.len();
+        self.finish_part(all)
+    }
+
+    /// Only this part of the text, with the changes in it.
+    pub fn finish_part(mut self, part: Range<usize>) -> String {
         // What is added in front of an element comes before a change to the element.
         self.list.sort_by_key(|(range, _)| (range.start, range.end));
-        let mut out = String::with_capacity(self.xml.len());
-        let mut at = 0;
+        let mut out = String::with_capacity(part.len());
+        let mut at = part.start;
         for (range, with) in self.list {
             // Something inside an element that is already gone.
             if range.start < at {
@@ -85,7 +91,7 @@ impl<'a> Edits<'a> {
             out.push_str(&with);
             at = range.end;
         }
-        out.push_str(&self.xml[at..]);
+        out.push_str(&self.xml[at..part.end]);
         out
     }
 }
