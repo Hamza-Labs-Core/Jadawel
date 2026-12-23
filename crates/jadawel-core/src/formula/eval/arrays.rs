@@ -964,7 +964,7 @@ impl EvalCtx<'_, '_> {
                 || (first.more_cols > 0 && col + 1 == first.cols);
             total += product;
         }
-        if total.is_infinite() {
+        if !total.is_finite() {
             return Err(CellError::Num);
         }
         Ok(CellValue::Number(total))
