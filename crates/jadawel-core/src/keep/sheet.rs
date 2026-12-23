@@ -405,11 +405,15 @@ pub(super) fn write(
     for (range, xml) in &own.edits {
         changes.edits.replace(range.clone(), xml.as_str());
     }
-    for node in elements(root).filter(|n| own.dropped.contains(&n.range().start)) {
+    let is_dropped = |n: &Node<'_, '_>| own.dropped.contains(&n.range().start);
+    let views = child(root, "sheetViews").into_iter().flat_map(elements);
+    for node in elements(root)
+        .chain(views.flat_map(elements))
+        .filter(is_dropped)
+    {
         changes.edits.remove(node);
     }
     if let Some(list) = child(root, "extLst") {
-        let is_dropped = |n: &Node<'_, '_>| own.dropped.contains(&n.range().start);
         let count = elements(list).filter(is_dropped).count();
         if count > 0 && count == elements(list).count() {
             changes.edits.remove(list);

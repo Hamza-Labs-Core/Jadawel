@@ -27,8 +27,10 @@ use std::sync::Arc;
 
 use roxmltree::Node;
 
+use crate::error::{JadawelError, Result};
 use crate::losses::{KindSet, LossKind};
 use crate::model::{Cell, CellValue, Sheet, Workbook};
+use crate::security::SecurityLimits;
 use package::Archive;
 pub(crate) use steps::Step;
 use xml::{child, elements, is_on, raw};
@@ -210,7 +212,21 @@ impl SpecialCell {
     /// Whether this still belongs to `cell`. A formula may have another result by now.
     fn fits(&self, cell: &Cell) -> bool {
         let result_matters = self.formula.is_none() || self.attributes.contains(" vm=");
-        cell.formula == self.formula && (!result_matters || cell.value == self.value)
+        // A formula that is typed is no array, so this one only got new references.
+        let rewritten = self.attributes.contains(" cm=")
+            && self.formula.is_some()
+            && cell.formula.is_some()
+            && cell.array_range.is_some();
+        (cell.formula == self.formula || rewritten) && (!result_matters || cell.value == self.value)
+    }
+
+    /// Whether this is lost although nobody typed something else. The formula has new
+    /// references then, and its old result.
+    fn is_lost(&self, cell: &Cell) -> bool {
+        !self.fits(cell)
+            && self.formula.is_some()
+            && cell.formula.is_some()
+            && cell.value == self.value
     }
 }
 
@@ -327,13 +343,39 @@ fn ready(wb: &Workbook) -> Option<&Source> {
 }
 
 /// Put what changed in `wb` into the opened file. `rebuilt` is the workbook as a new file.
-pub(crate) fn save(wb: &Workbook, rebuilt: Vec<u8>) -> Vec<u8> {
+pub(crate) fn save(wb: &Workbook, rebuilt: Vec<u8>) -> Result<Vec<u8>> {
     let Some(source) = ready(wb) else {
-        return rebuilt;
+        return Ok(rebuilt);
     };
-    let saved = plan::Plan::new(wb, source).and_then(|plan| package::write(plan, &rebuilt));
+    let Some(plan) = plan::Plan::new(wb, source) else {
+        return Ok(rebuilt);
+    };
+    let saved = package::write(plan, &rebuilt);
     debug_assert!(saved.is_some(), "the opened file could not be used");
-    saved.unwrap_or(rebuilt)
+    let saved = saved.unwrap_or(rebuilt);
+    if *saved != *source.bytes && !opens_again(&saved, &SecurityLimits::default()) {
+        return Err(JadawelError::SecurityLimit(TOO_LARGE.into()));
+    }
+    Ok(saved)
+}
+
+/// The new cells and what is kept may each be small enough, and too large together.
+const TOO_LARGE: &str = "the saved workbook would be too large to open again";
+
+/// Whether the reader takes the file. Only a large one is read to find out.
+fn opens_again(bytes: &[u8], limits: &SecurityLimits) -> bool {
+    let Some(sizes) = package::sizes(bytes) else {
+        return false;
+    };
+    let is_small = bytes.len() as u64 <= limits.max_input_bytes / 2
+        && sizes.len() <= limits.max_zip_entries
+        && sizes.iter().sum::<u64>() <= limits.max_total_uncompressed_bytes / 2
+        // A part has more bytes than nodes, by far.
+        && sizes.iter().all(|size| {
+            *size <= limits.max_entry_uncompressed_bytes / 2
+                && *size <= limits.max_xml_nodes as u64 * 4
+        });
+    is_small || crate::parser::parse_bytes(bytes, Some("saved.xlsx"), limits).is_ok()
 }
 
 /// What a save loses on each sheet, and in the whole workbook. `None` if the save does not
@@ -344,4 +386,34 @@ pub(crate) fn losses(wb: &Workbook) -> Option<(Vec<KindSet>, KindSet)> {
         plan.sheets.iter().map(|sheet| sheet.lost).collect(),
         plan.lost,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_that_is_too_large_does_not_open_again() {
+        let mut session = crate::EditSession::new_blank(false);
+        for row in 0..50 {
+            session.set_cell_input(0, row, 0, "نص").unwrap();
+        }
+        let bytes = crate::write_xlsx(session.workbook()).unwrap();
+        let mut limits = SecurityLimits::default();
+        assert!(opens_again(&bytes, &limits));
+        let largest = package::sizes(&bytes).unwrap().into_iter().max().unwrap();
+        limits.max_entry_uncompressed_bytes = largest;
+        assert!(opens_again(&bytes, &limits));
+        limits.max_entry_uncompressed_bytes = largest - 1;
+        assert!(!opens_again(&bytes, &limits));
+    }
+
+    #[test]
+    fn unpacking_stops_at_the_limit() {
+        let bytes = crate::write_xlsx(crate::EditSession::new_blank(false).workbook()).unwrap();
+        let mut archive = Archive::open(&bytes).unwrap();
+        archive.limit = archive.bytes("xl/workbook.xml").unwrap().len() as u64;
+        assert!(archive.text("xl/workbook.xml").is_some() && !archive.exhausted);
+        assert!(archive.text("xl/styles.xml").is_none() && archive.exhausted);
+    }
 }

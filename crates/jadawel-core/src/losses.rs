@@ -945,6 +945,16 @@ fn border(node: Node<'_, '_>) -> KindSet {
 }
 
 impl Unkept {
+    /// Note that the file does not have the sheet.
+    pub(crate) fn missing(&mut self) {
+        self.kinds.insert(K::Other);
+    }
+
+    /// What was on the sheet that the model does not have.
+    pub(crate) fn kinds(&self) -> KindSet {
+        self.kinds
+    }
+
     /// Go through `xl/styles.xml`.
     pub(crate) fn styles(&mut self, root: Node<'_, '_>, cells: &mut CellContent) {
         let book = &mut self.kinds;

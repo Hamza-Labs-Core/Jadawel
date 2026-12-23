@@ -210,7 +210,12 @@ pub fn parse_xlsx_from_zip(
                         );
                         continue;
                     }
-                    resolve_ooxml_target("xl", &rel.target)?
+                    let target = resolve_ooxml_target("xl", &rel.target)?;
+                    // The name that the part has.
+                    let decoded = crate::security::percent_decoded(&target);
+                    decoded
+                        .filter(|name| !zip.has_exactly(&target) && zip.contains(name))
+                        .unwrap_or(target)
                 } else {
                     format!("xl/worksheets/sheet{}.xml", sheet_entries.len() + 1)
                 };
@@ -260,6 +265,7 @@ pub fn parse_xlsx_from_zip(
             let mut sheet = Sheet::new(sheet_name);
             sheet.visibility = visibility;
             sheet.local_names = names;
+            sheet.unkept.missing();
             wb.sheets.push(sheet);
             continue;
         };
