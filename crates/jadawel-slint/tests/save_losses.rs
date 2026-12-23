@@ -195,3 +195,52 @@ fn a_file_with_macros_a_template_or_an_ods_file_is_never_written_over() {
         assert_eq!(std::fs::read(&path).unwrap(), before, "{extension}");
     }
 }
+
+/// As many parts as a file may have. The workbook links to them, so a save keeps them all.
+fn fullest_book() -> Vec<u8> {
+    let mut package = Package::new();
+    // Drawings may use as many again as the rest of the file.
+    let most = jadawel_core::SecurityLimits::default().max_zip_entries * 2;
+    let mut links = String::new();
+    for number in 0..most - package.parts.len() {
+        let name = format!("extra/part{number}.xml");
+        links += &format!(
+            r#"<Relationship Id="extra{number}" Type="https://example.com/extra" Target="{name}"/>"#
+        );
+        let part = (format!("xl/{name}"), b"<extra/>".to_vec());
+        package.parts.insert(part.0, part.1);
+    }
+    let links_path = "xl/_rels/workbook.xml.rels";
+    let package = package.before(links_path, "</Relationships>", &links);
+    assert_eq!(package.parts.len(), most);
+    package.bytes()
+}
+
+#[test]
+fn a_file_that_would_be_too_large_to_open_again_is_not_saved() {
+    i_slint_backend_testing::init_no_event_loop();
+    let dir = tempfile::tempdir().unwrap();
+    let before = fullest_book();
+    for (rtl, words) in [(false, "too large"), (true, "كبير جدًا")] {
+        let (ui, path) = open(dir.path(), "book.xlsx", &before);
+        ui.set_ui_rtl(rtl);
+        // The file opens, but with one more sheet it would not.
+        act(&ui, A::AddSheet, 0);
+        ui.set_message("".into());
+        // The second time it is no different.
+        for _ in 0..2 {
+            ctrl_s(&ui);
+            let text = ui.get_message();
+            assert!(text.contains(words), "{text}");
+            assert_eq!(ui.get_save_warning(), "", "there is nothing to choose");
+            assert!(ui.get_dirty());
+            assert!(std::fs::read(&path).unwrap() == before, "the file changed");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+            ui.set_message("".into());
+        }
+        // Without the sheet it can be saved.
+        act(&ui, A::Undo, 0);
+        saved_silently(&ui);
+        assert!(std::fs::read(&path).unwrap() == before);
+    }
+}
