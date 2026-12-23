@@ -292,7 +292,21 @@ export component JadawelEditor inherits Window {
         : root.history-limited ? (root.ui-rtl ? "التراجع غير متاح · حدّ السجل 128 خطوة أو 16 MiB، أيهما أسبق" : "Undo unavailable · History is limited to 128 steps or 16 MiB, whichever comes first.")
         : root.frame-truncated ? (root.ui-rtl ? "عرض جزئي · كبّر الورقة" : "Incomplete grid · zoom in") : "";
 
-    callback xlsx-omissions(bool) -> string;
+    /// What a file with this name will not have, in Arabic or English.
+    callback file-omissions(string, bool) -> string;
+    /// The kind of Excel file that a name belongs to, such as `XLSM`.
+    pure callback excel-kind(string) -> string;
+    private property <string> file-kind: root.file-dialog ? root.excel-kind(root.parameter) : "";
+    /// The kind that the list of losses is for.
+    private property <string> omissions-kind;
+    // Another extension may keep more, or less.
+    changed file-kind => {
+        if (root.file-dialog && root.file-kind != root.omissions-kind) {
+            root.omissions-kind = root.file-kind;
+            root.omissions = root.file-omissions(root.parameter, root.ui-rtl);
+            losses.content-y = 0px;
+        }
+    }
     callback action(EditAction, int) -> bool;
     callback navigate(int, int, bool) -> bool;
     callback pick(float, float, bool) -> bool;
@@ -385,7 +399,8 @@ export component JadawelEditor inherits Window {
             root.confirming-stale = false;
             losses.content-y = 0px;
             root.dialog = kind;
-            root.omissions = kind == "save" || kind == "export" ? root.xlsx-omissions(root.ui-rtl) : "";
+            root.omissions = kind == "save" || kind == "export" ? root.file-omissions(value, root.ui-rtl) : "";
+            root.omissions-kind = root.excel-kind(value);
             root.parameter = value;
             root.formats-open = false;
             if (kind == "discard" || kind == "delete") {
@@ -1454,7 +1469,7 @@ export component JadawelEditor inherits Window {
                 background: Tokens.popover; border-color: Tokens.border-control; border-width: 1px; border-radius: 10px;
                 drop-shadow-blur: 32px; drop-shadow-offset-y: 12px; drop-shadow-color: Tokens.dark ? #00000073 : #1118271f;
                 Label { x: 20px; y: 16px; width: 440px; height: 24px; font-weight: 600; font-size: 13.5px;
-                    text: root.dialog == "save" ? (root.ui-rtl ? "حفظ باسم جديد بصيغة ⁦XLSX⁩" : "Save as a new XLSX file")
+                    text: root.dialog == "save" ? (root.ui-rtl ? "حفظ باسم جديد بصيغة ⁦" + root.file-kind + "⁩" : "Save as a new " + root.file-kind + " file")
                         : root.dialog == "export" ? (root.ui-rtl ? "تصدير المصنف أو الورقة النشطة" : "Export workbook or active sheet")
                         : root.dialog == "rename" ? (root.ui-rtl ? "تسمية الورقة" : "Rename sheet")
                         : root.dialog == "delete" ? (root.ui-rtl ? "حذف الورقة؟" : "Delete sheet?")
@@ -1524,7 +1539,7 @@ export component JadawelEditor inherits Window {
 
     // Saving over the open file.
     in property <bool> can-replace;
-    /// The open file is a workbook of a kind that is never written over.
+    /// The open file is an OpenDocument file, which is never written over.
     in property <bool> other-format;
     in-out property <bool> copy-only;
     in-out property <string> save-warning;

@@ -22,9 +22,9 @@ pub(crate) fn stale(arabic: bool) -> &'static str {
 /// Why a file with this extension is never written over.
 pub(crate) fn other_format(extension: &str, arabic: bool) -> String {
     if arabic {
-        format!("لا يحفظ جداول إلا ملفات \u{2066}.xlsx\u{2069}، لذلك يبقى ملف \u{2066}.{extension}\u{2069} هذا كما هو.")
+        format!("لا يحفظ جداول إلا ملفات \u{2066}Excel\u{2069}، لذلك يبقى ملف \u{2066}.{extension}\u{2069} هذا كما هو.")
     } else {
-        format!("Jadawel can only save .xlsx files, so this .{extension} file stays as it is.")
+        format!("Jadawel can only save Excel files, so this .{extension} file stays as it is.")
     }
 }
 

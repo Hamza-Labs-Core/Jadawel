@@ -689,6 +689,44 @@ fn save_warns_about_pictures_that_could_not_be_read() {
         .contains("• Pictures, charts or shapes that cannot be kept: \u{2068}"));
 }
 
+/// A workbook with macros and a signature, one of whose sheets has a new name.
+fn macro_book() -> EditSession {
+    let package = package::Package::new()
+        .part("_xmlsignatures/sig1.xml", "application/xml", "<x/>")
+        .part(
+            "xl/vbaProject.bin",
+            "application/vnd.ms-office.vbaProject",
+            vec![1],
+        )
+        .link(
+            "xl/workbook.xml",
+            "rId9",
+            "http://schemas.microsoft.com/office/2006/relationships/vbaProject",
+            "vbaProject.bin",
+        );
+    let name = Some("macros.xlsm");
+    let mut session = EditSession::open(&package.bytes(), name, &Default::default()).unwrap();
+    session.rename_sheet(0, "Income").unwrap();
+    session
+}
+
+#[test]
+fn a_file_with_macros_can_keep_them() {
+    let w = editor(macro_book());
+    let text = |rtl, name: &str| {
+        w.set_ui_rtl(rtl);
+        w.invoke_open_dialog("save".into(), name.into());
+        let text = w.get_omissions().to_string();
+        press(&w, Key::Escape);
+        text
+    };
+    assert!(text(false, "a.xlsx").contains("• Macros"));
+    let kept = text(false, "a.XLSM");
+    assert!(!kept.contains("• Macros") && kept.contains("• The digital signature"));
+    assert!(kept.contains("The macros stay") && kept.contains("Sales"));
+    assert!(text(true, "a.xlsm").contains("تبقى وحدات الماكرو"));
+}
+
 /// Sheets in both languages that lose much more than the dialog can show at once.
 fn losing_book() -> EditSession {
     let everything = r#"<protectedRanges/><scenarios/><conditionalFormatting/><dataValidations/><pageMargins/><headerFooter><oddHeader/></headerFooter><rowBreaks><brk id="1"/></rowBreaks><ignoredErrors/><oleObjects/><controls/>"#;
@@ -771,6 +809,24 @@ fn a_long_list_of_losses_scrolls_by_keyboard_and_leaves_the_buttons_in_reach() {
         assert_eq!(w.get_dialog(), "save");
         press(&w, Key::Escape);
         assert!(w.get_dialog().is_empty() && w.get_omissions().is_empty());
+    }
+
+    // The same dialog for a file that can have macros.
+    if let Some(dir) = std::env::var_os("JADAWEL_SNAPSHOT_DIR") {
+        bind_editor(&w, macro_book(), None).unwrap();
+        resize((1360., 840.), 2.);
+        for (name, rtl, dark) in [("ar-dark", true, true), ("en-light", false, false)] {
+            w.set_ui_rtl(rtl);
+            w.set_dark_theme(dark);
+            w.invoke_open_dialog("save".into(), "macros-1.xlsm".into());
+            w.invoke_redraw(0., 0.);
+            let image = w.window().take_snapshot().unwrap();
+            let mut pixmap = tiny_skia::Pixmap::new(image.width(), image.height()).unwrap();
+            pixmap.data_mut().copy_from_slice(image.as_bytes());
+            let path = std::path::Path::new(&dir).join(format!("macros-{name}-2x.png"));
+            pixmap.save_png(path).unwrap();
+            press(&w, Key::Escape);
+        }
     }
 }
 

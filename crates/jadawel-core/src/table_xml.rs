@@ -2,7 +2,7 @@
 //! Structured-reference rewriting, OOXML `<autoFilter>` / `<sortState>` remapping,
 //! and surgical in-place patching of preserved `xl/tables/table*.xml` parts.
 
-use crate::formula::excel_names::to_file;
+use crate::formula::excel_names::{to_file, OwnFunctions};
 use crate::model::{col_index_to_name, parse_cell_ref, MAX_EXCEL_COLS, MAX_EXCEL_ROWS};
 use crate::table::{Table, TableAutoFilter, TableColumn};
 
@@ -1246,7 +1246,12 @@ pub fn shift_autofilter_nested_sort(
     af.raw_element_xml = Some(updated);
 }
 
-fn render_table_column_xml(col: &TableColumn, valid_dxf_count: usize, elem_prefix: &str) -> String {
+fn render_table_column_xml(
+    col: &TableColumn,
+    valid_dxf_count: usize,
+    elem_prefix: &str,
+    own: &OwnFunctions,
+) -> String {
     let mut out = format!(
         "<{elem_prefix}tableColumn id=\"{}\" name=\"{}\"",
         col.id,
@@ -1277,12 +1282,12 @@ fn render_table_column_xml(col: &TableColumn, valid_dxf_count: usize, elem_prefi
         out.push('>');
         if let Some(ref f) = col.calculated_column_formula {
             out.push_str(&format!("<{elem_prefix}calculatedColumnFormula>"));
-            out.push_str(&escape_xml_text(&to_file(f)));
+            out.push_str(&escape_xml_text(&to_file(f, own)));
             out.push_str(&format!("</{elem_prefix}calculatedColumnFormula>"));
         }
         if let Some(ref f) = col.totals_row_formula {
             out.push_str(&format!("<{elem_prefix}totalsRowFormula>"));
-            out.push_str(&escape_xml_text(&to_file(f)));
+            out.push_str(&escape_xml_text(&to_file(f, own)));
             out.push_str(&format!("</{elem_prefix}totalsRowFormula>"));
         }
         out.push_str(&format!("</{elem_prefix}tableColumn>"));
@@ -1297,22 +1302,23 @@ fn patch_existing_table_column(
     valid_dxf_count: usize,
     strip_uids: bool,
     elem_prefix: &str,
+    own: &OwnFunctions,
 ) -> String {
     let Some((prefix_len, wrapped)) = parse_xml_fragment_with_ns(orig_xml, inherited_ns) else {
-        return render_table_column_xml(col, valid_dxf_count, elem_prefix);
+        return render_table_column_xml(col, valid_dxf_count, elem_prefix, own);
     };
     let Ok(doc) = roxmltree::Document::parse(&wrapped) else {
-        return render_table_column_xml(col, valid_dxf_count, elem_prefix);
+        return render_table_column_xml(col, valid_dxf_count, elem_prefix, own);
     };
     let Some(node) = doc
         .root_element()
         .children()
         .find(|n| n.is_element() && n.tag_name().name() == "tableColumn")
     else {
-        return render_table_column_xml(col, valid_dxf_count, elem_prefix);
+        return render_table_column_xml(col, valid_dxf_count, elem_prefix, own);
     };
     let Some(open_end) = opening_tag_end(orig_xml, 0) else {
-        return render_table_column_xml(col, valid_dxf_count, elem_prefix);
+        return render_table_column_xml(col, valid_dxf_count, elem_prefix, own);
     };
     let orig_open = &orig_xml[..open_end];
     let mut open = orig_open.to_string();
@@ -1349,12 +1355,12 @@ fn patch_existing_table_column(
         out.push('>');
         if let Some(ref f) = col.calculated_column_formula {
             out.push_str(&format!("<{elem_prefix}calculatedColumnFormula>"));
-            out.push_str(&escape_xml_text(&to_file(f)));
+            out.push_str(&escape_xml_text(&to_file(f, own)));
             out.push_str(&format!("</{elem_prefix}calculatedColumnFormula>"));
         }
         if let Some(ref f) = col.totals_row_formula {
             out.push_str(&format!("<{elem_prefix}totalsRowFormula>"));
-            out.push_str(&escape_xml_text(&to_file(f)));
+            out.push_str(&escape_xml_text(&to_file(f, own)));
             out.push_str(&format!("</{elem_prefix}totalsRowFormula>"));
         }
         out.push_str(&format!("</{elem_prefix}tableColumn>"));
@@ -1384,10 +1390,10 @@ fn patch_existing_table_column(
                         if c_open.ends_with("/>") {
                             format!(
                                 "<{elem_prefix}calculatedColumnFormula>{}</{elem_prefix}calculatedColumnFormula>",
-                                escape_xml_text(&to_file(f))
+                                escape_xml_text(&to_file(f, own))
                             )
                         } else {
-                            format!("{c_open}{}{close_tag}", escape_xml_text(&to_file(f)))
+                            format!("{c_open}{}{close_tag}", escape_xml_text(&to_file(f, own)))
                         }
                     }
                     None => String::new(),
@@ -1409,10 +1415,10 @@ fn patch_existing_table_column(
                         if c_open.ends_with("/>") {
                             format!(
                                 "<{elem_prefix}totalsRowFormula>{}</{elem_prefix}totalsRowFormula>",
-                                escape_xml_text(&to_file(f))
+                                escape_xml_text(&to_file(f, own))
                             )
                         } else {
-                            format!("{c_open}{}{close_tag}", escape_xml_text(&to_file(f)))
+                            format!("{c_open}{}{close_tag}", escape_xml_text(&to_file(f, own)))
                         }
                     }
                     None => String::new(),
@@ -1429,14 +1435,14 @@ fn patch_existing_table_column(
     if !saw_calc {
         if let Some(ref f) = col.calculated_column_formula {
             tail_insert.push_str(&format!("<{elem_prefix}calculatedColumnFormula>"));
-            tail_insert.push_str(&escape_xml_text(&to_file(f)));
+            tail_insert.push_str(&escape_xml_text(&to_file(f, own)));
             tail_insert.push_str(&format!("</{elem_prefix}calculatedColumnFormula>"));
         }
     }
     if !saw_tot {
         if let Some(ref f) = col.totals_row_formula {
             tail_insert.push_str(&format!("<{elem_prefix}totalsRowFormula>"));
-            tail_insert.push_str(&escape_xml_text(&to_file(f)));
+            tail_insert.push_str(&escape_xml_text(&to_file(f, own)));
             tail_insert.push_str(&format!("</{elem_prefix}totalsRowFormula>"));
         }
     }
@@ -1478,6 +1484,7 @@ pub fn patch_table_xml(
     cols: &[TableColumn],
     valid_dxf_count: usize,
     strip_uids: bool,
+    own: &OwnFunctions,
 ) -> Option<String> {
     let xml = raw_xml.strip_prefix('\u{feff}').unwrap_or(raw_xml);
     let doc = roxmltree::Document::parse(xml).ok()?;
@@ -1658,6 +1665,7 @@ pub fn patch_table_xml(
                 valid_dxf_count,
                 strip_uids,
                 &elem_prefix,
+                own,
             );
             if patched_col != orig_col_xml {
                 edits.push((orig_node.range().start, orig_node.range().end, patched_col));
@@ -1693,9 +1701,15 @@ pub fn patch_table_xml(
                     valid_dxf_count,
                     strip_uids,
                     &elem_prefix,
+                    own,
                 ));
             } else {
-                new_cols_xml.push_str(&render_table_column_xml(col, valid_dxf_count, &elem_prefix));
+                new_cols_xml.push_str(&render_table_column_xml(
+                    col,
+                    valid_dxf_count,
+                    &elem_prefix,
+                    own,
+                ));
             }
         }
         new_cols_xml.push_str(cols_close);
