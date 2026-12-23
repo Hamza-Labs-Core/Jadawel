@@ -800,6 +800,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn labels_round_halves_like_the_cells() {
+        for (value, code, expected) in [
+            (1240.5, Some("0"), "1241"),
+            (1.005, Some("0.00"), "1.01"),
+            (0.125, Some("0%"), "13%"),
+            (0.000_000_5, None, "5E-07"),
+            (1.000_000_5, None, "1.000001"),
+        ] {
+            assert_eq!(formatted(value, code, false), expected);
+        }
+    }
+
+    #[test]
     fn scientific_values_survive_any_axis_scale() {
         for (value, expected) in [
             (1e-13, "1.00E-13"),
