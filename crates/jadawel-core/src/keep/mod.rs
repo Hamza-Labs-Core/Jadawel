@@ -126,16 +126,21 @@ impl PartialEq for Kept {
 }
 
 impl Kept {
-    pub fn new(path: &str, root: Node<'_, '_>) -> Self {
-        let mut kept = Self {
+    /// A sheet that is kept whole or not at all.
+    pub fn unread(path: &str, position: usize) -> Self {
+        Self {
             path: path.to_owned(),
-            position: 0,
+            position,
             shell: String::new(),
             cells: 0..0,
             print: 0,
             strings: Vec::new(),
             model: None,
-        };
+        }
+    }
+
+    pub fn new(path: &str, root: Node<'_, '_>) -> Self {
+        let mut kept = Self::unread(path, 0);
         let ordinary =
             root.tag_name().name() == "worksheet" && root.tag_name().namespace() == Some(MAIN);
         if let Some(data) = child(root, "sheetData").filter(|_| ordinary) {
