@@ -2289,6 +2289,17 @@ fn selection_statistics_follow_edits_and_ignore_text_and_empty_cells() {
 }
 
 #[test]
+fn selection_statistics_round_halves_like_excel() {
+    let w = editor(EditSession::new_blank(false));
+    input(&w, "1.005");
+    assert!(w.invoke_navigate(1, 0, false));
+    input(&w, "0");
+    assert!(w.invoke_navigate(-1, 0, true));
+    assert_eq!(w.get_selection_sum(), "1.01");
+    assert_eq!(w.get_selection_average(), "0.50");
+}
+
+#[test]
 fn toolbar_shortcuts_act_on_the_selection_at_compact_width() {
     if !jadawel_slint::ui_has_debug_info() {
         return;
