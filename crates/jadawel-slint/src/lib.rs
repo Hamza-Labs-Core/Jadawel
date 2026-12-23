@@ -185,9 +185,15 @@ fn read_clipboard() -> std::result::Result<ClipboardContent, String> {
         Err(error) => Err(format!("clipboard: {error}")),
     };
     let mut clipboard = arboard::Clipboard::new().map_err(|e| format!("clipboard init: {e}"))?;
+    let html = some(clipboard.get().html()).unwrap_or_default();
+    // Some programs answer a request for text with another type. Their table will do.
+    let text = match some(clipboard.get_text()) {
+        Err(error) if html.is_none() => return Err(error),
+        text => text.unwrap_or_default(),
+    };
     Ok(ClipboardContent {
-        html: some(clipboard.get().html()).unwrap_or_default(),
-        text: some(clipboard.get_text())?,
+        html,
+        text,
         ..Default::default()
     })
 }

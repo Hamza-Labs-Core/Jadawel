@@ -83,6 +83,7 @@ fn the_system_clipboard() {
     large_ranges_go_through();
     cut_cells_move_once();
     other_apps_read_the_text();
+    a_copy_after_its_window_and_its_program_are_gone();
     an_empty_clipboard_gives_a_message();
     #[cfg(windows)]
     {
@@ -218,6 +219,52 @@ fn other_apps_read_the_text() {
     );
 }
 
+fn a_copy_after_its_window_and_its_program_are_gone() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    let mut program = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "copies_and_leaves", "--nocapture"])
+        .env("JADAWEL_COPY_AND_LEAVE", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(program.stdout.take().unwrap()).lines();
+    assert!(lines.any(|line| line.unwrap().contains("copied")));
+    // Only the window is closed.
+    let w = window(session(&[]));
+    pasted(&w, (0, 0));
+    assert_eq!(cell(&w, 0, 1), "=A1*2");
+    drop(program.stdin.take());
+    lines.for_each(drop);
+    assert!(program.wait().unwrap().success());
+    if cfg!(any(windows, target_os = "macos")) {
+        pasted(&w, (4, 0));
+        assert_eq!(cell(&w, 4, 1), "=A5*2");
+    } else {
+        // Without a clipboard manager, X11 has nothing left.
+        assert_eq!(paste(&w, (4, 0)), (false, "Nothing to paste.".into()));
+    }
+}
+
+/// The other program of [`a_copy_after_its_window_and_its_program_are_gone`].
+#[test]
+#[ignore = "started by another test"]
+fn copies_and_leaves() {
+    if std::env::var_os("JADAWEL_COPY_AND_LEAVE").is_none() {
+        return;
+    }
+    allowed();
+    init_no_event_loop();
+    let w = window(session(&[(0, 0, "4"), (0, 1, "=A1*2")]));
+    select(&w, (0, 0), (0, 1));
+    w.invoke_copy_selection();
+    assert_eq!(w.get_message(), "");
+    drop(w);
+    println!("copied");
+    let _ = std::io::stdin().read_line(&mut String::new());
+}
+
 fn an_empty_clipboard_gives_a_message() {
     let w = window(session(&[(0, 0, "4")]));
     select(&w, (0, 0), (0, 0));
@@ -318,8 +365,16 @@ fn holder() {
     if std::env::var_os("JADAWEL_HOLD_CLIPBOARD").is_none() {
         return;
     }
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetDesktopWindow() -> clipboard_win::types::HWND;
+    }
     allowed();
-    let _open = clipboard_win::Clipboard::new_attempts(100).unwrap();
+    // With a window, as other programs do. Windows lets two programs in at once if
+    // neither names one.
+    // SAFETY: it takes nothing and only returns a handle.
+    let desktop = unsafe { GetDesktopWindow() };
+    let _open = clipboard_win::Clipboard::new_attempts_for(desktop, 100).unwrap();
     println!("holding");
     let _ = std::io::stdin().read_line(&mut String::new());
 }
