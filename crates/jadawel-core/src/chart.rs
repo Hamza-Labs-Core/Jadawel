@@ -29,11 +29,9 @@ fn source<'a>(
                 .find(|t| t.name.to_lowercase() == name.to_lowercase())
             {
                 let col = table.range.start_col
-                    + table
-                        .columns
-                        .iter()
-                        .position(|c| c.name.eq_ignore_ascii_case(column))?
-                        as u32;
+                    + table.columns.iter().position(|c| {
+                        crate::table::column_text(&c.name).eq_ignore_ascii_case(column)
+                    })? as u32;
                 let (start, end) = table.data_row_bounds()?;
                 return Some((sheet, MergedRange::clamped(start, col, end, col)));
             }
@@ -212,6 +210,9 @@ impl EditSession {
             || sheet.charts.len() >= 128
         {
             return Err(invalid());
+        }
+        if !crate::chart_parts::has_room_for_chart(book) {
+            return Err(crate::edit::drawings_too_large());
         }
         let formula = |col| {
             let col = col_index_to_name(col);

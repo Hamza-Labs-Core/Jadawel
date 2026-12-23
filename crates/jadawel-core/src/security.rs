@@ -72,6 +72,12 @@ impl SecurityLimits {
     }
 }
 
+/// All drawing parts of a workbook. Saving keeps to the same limits, so that what
+/// is saved opens again in full.
+pub(crate) const MAX_DRAWING_BYTES: u64 = 128 * 1024 * 1024;
+/// The same parts as stored in the file, mostly compressed.
+pub(crate) const MAX_DRAWING_INPUT_BYTES: u64 = 64 * 1024 * 1024;
+
 impl Default for SecurityLimits {
     fn default() -> Self {
         Self {
@@ -79,8 +85,8 @@ impl Default for SecurityLimits {
             max_zip_entries: 4_096,
             max_entry_uncompressed_bytes: 32 * 1024 * 1024, // 32 MiB
             max_total_uncompressed_bytes: 128 * 1024 * 1024, // 128 MiB
-            max_drawing_bytes: 128 * 1024 * 1024,           // 128 MiB
-            max_drawing_input_bytes: 64 * 1024 * 1024,      // 64 MiB
+            max_drawing_bytes: MAX_DRAWING_BYTES,
+            max_drawing_input_bytes: MAX_DRAWING_INPUT_BYTES,
             max_drawing_links: 500_000,
             max_compression_ratio: 100.0,
             min_bytes_for_ratio_check: 64 * 1024, // 64 KiB

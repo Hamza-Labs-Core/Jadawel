@@ -11,6 +11,7 @@ pub fn parse_formula(input: &str, max_depth: usize) -> Result<Expr> {
         pos: 0,
         depth: 0,
         max_depth,
+        joined: 0,
     };
     let expr = parser.parse_comparison()?;
     if !matches!(parser.peek(), Token::Eof) {
@@ -27,7 +28,13 @@ struct Parser {
     pos: usize,
     depth: usize,
     max_depth: usize,
+    /// How many operators have been read. `1+1+1` is as deep as it is long.
+    joined: usize,
 }
+
+/// The most operators in one formula. Everything that walks through a formula goes as
+/// deep as this, which has to fit on the stack.
+const MAX_OPERATORS: usize = 1_000;
 
 impl Parser {
     fn peek(&self) -> &Token {
@@ -53,6 +60,16 @@ impl Parser {
         Ok(())
     }
 
+    fn join(&mut self) -> Result<()> {
+        self.joined += 1;
+        if self.joined > MAX_OPERATORS {
+            return Err(JadawelError::SecurityLimit(format!(
+                "formula has more than {MAX_OPERATORS} operators"
+            )));
+        }
+        Ok(())
+    }
+
     fn leave(&mut self) {
         self.depth = self.depth.saturating_sub(1);
     }
@@ -70,6 +87,7 @@ impl Parser {
                 _ => break,
             };
             self.advance();
+            self.join()?;
             let right = self.parse_concat()?;
             left = Expr::Binary {
                 op,
@@ -84,6 +102,7 @@ impl Parser {
         let mut left = self.parse_add_sub()?;
         while matches!(self.peek(), Token::Ampersand) {
             self.advance();
+            self.join()?;
             let right = self.parse_add_sub()?;
             left = Expr::Binary {
                 op: BinaryOp::Concat,
@@ -103,6 +122,7 @@ impl Parser {
                 _ => break,
             };
             self.advance();
+            self.join()?;
             let right = self.parse_mul_div()?;
             left = Expr::Binary {
                 op,
@@ -122,6 +142,7 @@ impl Parser {
                 _ => break,
             };
             self.advance();
+            self.join()?;
             let right = self.parse_power()?;
             left = Expr::Binary {
                 op,
@@ -136,6 +157,7 @@ impl Parser {
         let mut left = self.parse_unary()?;
         while matches!(self.peek(), Token::Caret) {
             self.advance();
+            self.join()?;
             let right = self.parse_unary()?;
             left = Expr::Binary {
                 op: BinaryOp::Pow,
@@ -175,6 +197,7 @@ impl Parser {
         let mut expr = self.parse_primary()?;
         while matches!(self.peek(), Token::Percent) {
             self.advance();
+            self.join()?;
             expr = Expr::Unary {
                 op: UnaryOp::Percent,
                 expr: Box::new(expr),
@@ -231,12 +254,8 @@ impl Parser {
                             "expected ')' after arguments to {ident}"
                         )));
                     }
-                    // Strip Excel `_xlfn.` prefix if present.
-                    let clean_name = ident
-                        .strip_prefix("_xlfn.")
-                        .or_else(|| ident.strip_prefix("_XLFN."))
-                        .unwrap_or(&ident)
-                        .to_ascii_uppercase();
+                    let clean_name =
+                        super::excel_names::plain_function(&ident).to_ascii_uppercase();
                     Ok(Expr::Call {
                         name: clean_name,
                         args,

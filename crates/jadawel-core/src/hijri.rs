@@ -276,8 +276,13 @@ pub fn parse_iso_datetime_to_serial(iso: &str, date_1904: bool) -> Option<f64> {
         Some((d, t)) => (d, Some(t)),
         None => (trimmed, None),
     };
-    let date = NaiveDate::parse_from_str(date_str, "%Y-%m-%d").ok()?;
-    let day_serial = gregorian_to_excel_serial(date, date_1904);
+    let day_serial = if date_str == "1900-02-29" && !date_1904 {
+        // Only Excel has this day.
+        60.0
+    } else {
+        let date = NaiveDate::parse_from_str(date_str, "%Y-%m-%d").ok()?;
+        gregorian_to_excel_serial(date, date_1904)
+    };
 
     let frac = if let Some(t_raw) = time_opt {
         // Strip trailing 'Z' or timezone offset (+/-HH:MM) after time portion.

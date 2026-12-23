@@ -1232,6 +1232,16 @@ pub struct Workbook {
     pub omitted_names: bool,
     /// Set while an edit rewrites drawings, for the check that they still fit.
     pub(crate) drawing_change: DrawingChange,
+    /// Which state the references to cells and sheets are in, and those to tables.
+    /// Undo brings back the state from before.
+    pub(crate) references: (u64, u64),
+}
+
+/// A number for a new state of references that no other state has.
+pub(crate) fn new_reference_state() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl Workbook {
@@ -1265,6 +1275,7 @@ impl Workbook {
             truncation_warnings: Vec::new(),
             omitted_names: false,
             drawing_change: DrawingChange::None,
+            references: (0, 0),
         }
     }
 
