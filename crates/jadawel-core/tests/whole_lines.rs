@@ -99,6 +99,13 @@ const TABLE: &[(&str, &str, &str)] = &[
     // One value: the cell of the same row or column. The formula is in column 12.
     ("1:1&\"\"", "L", ONE_CELL),
     ("fruits&\"!\"", "Fig!", ONE_CELL),
+    // The same goes for any other range.
+    ("C1:C3*2", "20", ONE_CELL),
+    ("C3:C5*2", "#VALUE!", ONE_CELL),
+    ("B1:C3*2", "#VALUE!", ONE_CELL),
+    ("A5:L5&\"\"", "", ONE_CELL),
+    ("SUM(IF(1,C2:C3,B2:B3))", KEPT, ARRAYS),
+    ("SUMPRODUCT((A1:A3=\"Fig\")*D1:D3)", KEPT, SUMPRODUCT),
 ];
 
 fn book() -> Workbook {
