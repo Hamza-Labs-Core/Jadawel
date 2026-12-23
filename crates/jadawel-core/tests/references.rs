@@ -56,7 +56,9 @@ fn check(edit: Edit, cases: &[(&str, &str)]) {
 #[test]
 fn whole_columns_follow_new_columns() {
     check(
-        |s| drop(s.insert_cols(0, 0, 1).unwrap()),
+        |s| {
+            s.insert_cols(0, 0, 1).unwrap();
+        },
         &[
             ("SUM(D:D)", "SUM(E:E)"),
             ("SUM($D:$F)", "SUM($E:$G)"),
@@ -74,7 +76,9 @@ fn whole_columns_follow_new_columns() {
     );
     // In the middle, and behind.
     check(
-        |s| drop(s.insert_cols(0, 4, 2).unwrap()),
+        |s| {
+            s.insert_cols(0, 4, 2).unwrap();
+        },
         &[
             ("SUM($D:$F)", "SUM($D:$H)"),
             ("SUM(Data!B:D)", "SUM(Data!B:D)"),
@@ -85,7 +89,9 @@ fn whole_columns_follow_new_columns() {
 #[test]
 fn whole_columns_follow_deleted_columns() {
     check(
-        |s| drop(s.delete_cols(0, 3, 1).unwrap()),
+        |s| {
+            s.delete_cols(0, 3, 1).unwrap();
+        },
         &[
             ("SUM(D:D)", "SUM(#REF!)"),
             ("SUM(Data!$D:$D)", "SUM(#REF!)"),
@@ -98,7 +104,9 @@ fn whole_columns_follow_deleted_columns() {
         ],
     );
     check(
-        |s| drop(s.delete_cols(0, 4, 4).unwrap()),
+        |s| {
+            s.delete_cols(0, 4, 4).unwrap();
+        },
         &[("SUM(B:F)", "SUM(B:D)"), ("SUM(F:J)", "SUM(E:F)")],
     );
 }
@@ -106,7 +114,9 @@ fn whole_columns_follow_deleted_columns() {
 #[test]
 fn whole_rows_follow_too() {
     check(
-        |s| drop(s.insert_rows(0, 0, 1).unwrap()),
+        |s| {
+            s.insert_rows(0, 0, 1).unwrap();
+        },
         &[
             ("SUM(4:4)", "SUM(5:5)"),
             ("SUM(Data!$1:$2)", "SUM(Data!$2:$3)"),
@@ -116,7 +126,9 @@ fn whole_rows_follow_too() {
         ],
     );
     check(
-        |s| drop(s.delete_rows(0, 1, 2).unwrap()),
+        |s| {
+            s.delete_rows(0, 1, 2).unwrap();
+        },
         &[
             ("SUM(2:3)", "SUM(#REF!)"),
             ("SUM($1:$2)", "SUM($1:$1)"),
