@@ -1807,6 +1807,9 @@ fn toolbar_preserves_quick_commands() {
         (32, "Move to the title bar"),
         (33, "Check for updates"),
         (34, "Sort and filter"),
+        (40, "Find in sheet"),
+        (41, "Copy selected cells"),
+        (42, "About Jadawel"),
     ];
     for rtl in [false, true] {
         w.set_ui_rtl(rtl);
@@ -1814,9 +1817,9 @@ fn toolbar_preserves_quick_commands() {
             w.window().set_size(LogicalSize::new(width, 700.));
             let commands = w.get_commands();
             assert_eq!(commands.row_count(), expected.len());
-            for (id, name) in expected {
-                let command = commands.row_data(id).unwrap();
-                assert_eq!(command.id, id as i32);
+            for (row, (id, name)) in expected.into_iter().enumerate() {
+                let command = commands.row_data(row).unwrap();
+                assert_eq!(command.id, id);
                 assert_eq!(command.en.as_str(), name);
                 assert!(!command.ar.is_empty());
             }
