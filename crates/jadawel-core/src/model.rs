@@ -755,6 +755,7 @@ pub struct TsvExport {
 /// Original DrawingML containers and dependent parts, shared by undo snapshots.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DrawingParts {
+    pub rel_id: String,
     pub xml: Arc<str>,
     pub rels: Arc<str>,
     pub files: BTreeMap<String, Arc<[u8]>>,

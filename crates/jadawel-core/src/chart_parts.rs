@@ -17,15 +17,75 @@ fn escape(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
-pub(crate) fn path(sheet: &Sheet, sid: usize, i: usize) -> String {
-    sheet
-        .chart_paths
-        .get(i)
-        .cloned()
-        .unwrap_or_else(|| format!("xl/charts/chart{sid}_{}.xml", i + 1))
+/// Reserve every imported path before allocating any new part. Sheet ordinals
+/// change on deletion, while relationships in preserved drawings stay intact.
+fn reserved(wb: &Workbook) -> std::collections::HashSet<String> {
+    let mut used = std::collections::HashSet::new();
+    for sheet in &wb.sheets {
+        let related = sheet
+            .tables
+            .iter()
+            .filter_map(|t| t.raw_part.as_ref())
+            .flat_map(|p| &p.related_parts)
+            .chain(sheet.opaque_tables.iter().flat_map(|p| &p.related_parts));
+        let table_paths = sheet
+            .tables
+            .iter()
+            .filter_map(|t| t.raw_part.as_ref()?.part_path.as_ref())
+            .chain(
+                sheet
+                    .opaque_tables
+                    .iter()
+                    .filter_map(|p| p.part_path.as_ref()),
+            );
+        for path in sheet
+            .chart_paths
+            .iter()
+            .chain(sheet.drawing_parts.iter().flat_map(|d| d.files.keys()))
+            .chain(related.map(|(p, _)| p))
+            .chain(table_paths)
+        {
+            used.insert(path.trim_start_matches('/').to_ascii_lowercase());
+        }
+    }
+    used
 }
 
-pub(crate) fn drawing(sheet: &Sheet, sid: usize) -> Result<(String, String)> {
+fn allocate(
+    used: &mut std::collections::HashSet<String>,
+    prefix: &str,
+    next: &mut usize,
+) -> String {
+    loop {
+        let file = format!("{prefix}_{next}.xml");
+        *next += 1;
+        if !used.contains(&format!("xl/charts/_rels/{file}.rels"))
+            && used.insert(format!("xl/charts/{file}"))
+        {
+            return file;
+        }
+    }
+}
+
+pub(crate) fn paths(wb: &Workbook) -> Vec<Vec<String>> {
+    let mut used = reserved(wb);
+    wb.sheets
+        .iter()
+        .enumerate()
+        .map(|(idx, sheet)| {
+            let mut names = sheet.chart_paths.clone();
+            names.truncate(sheet.charts.len());
+            let mut next = names.len() + 1;
+            while names.len() < sheet.charts.len() {
+                let file = allocate(&mut used, &format!("chart{}", idx + 1), &mut next);
+                names.push(format!("xl/charts/{file}"));
+            }
+            names
+        })
+        .collect()
+}
+
+pub(crate) fn drawing(sheet: &Sheet, paths: &[String]) -> Result<(String, String)> {
     let raw = sheet.drawing_parts.as_deref();
     let mut xml = raw
         .map(|p| p.xml.to_string())
@@ -70,8 +130,8 @@ pub(crate) fn drawing(sheet: &Sheet, sid: usize) -> Result<(String, String)> {
         write!(xml,r#"<xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="{id}" name="Chart {id}"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="{C}"><c:chart r:id="rId{id}"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor>"#).unwrap();
         write!(
             rels,
-            r#"<Relationship Id="rId{id}" Type="{R}/chart" Target="../charts/chart{sid}_{}.xml"/>"#,
-            i + 1
+            r#"<Relationship Id="rId{id}" Type="{R}/chart" Target="../{}"/>"#,
+            paths[i].trim_start_matches("xl/")
         )
         .unwrap();
     }
@@ -375,7 +435,7 @@ pub(crate) fn rewrite(sheet: &mut Sheet, transform: impl Fn(&str) -> String) {
 
 /// A copied worksheet needs independent chart parts. Keep all other drawing
 /// targets and the original anchor XML, including image and shape IDs.
-pub(crate) fn copy_targets(sheet: &mut Sheet, sid: usize) {
+pub(crate) fn copy_targets(sheet: &mut Sheet, wb: &Workbook) {
     let Some(raw) = sheet.drawing_parts.as_mut() else {
         return;
     };
@@ -383,6 +443,8 @@ pub(crate) fn copy_targets(sheet: &mut Sheet, sid: usize) {
     let Ok(doc) = roxmltree::Document::parse(&drawing.rels) else {
         return;
     };
+    let mut used = reserved(wb);
+    let mut next = 1;
     let mut rels = drawing.rels.to_string();
     let mut edits = Vec::new();
     for node in doc.root_element().children().filter(|n| n.is_element()) {
@@ -395,7 +457,11 @@ pub(crate) fn copy_targets(sheet: &mut Sheet, sid: usize) {
         let Some(i) = sheet.chart_paths.iter().position(|p| p == &path) else {
             continue;
         };
-        let file = format!("copy{sid}_{}.xml", i + 1);
+        let file = allocate(
+            &mut used,
+            &format!("copy{}", wb.sheets.len() + 1),
+            &mut next,
+        );
         if let Some(old) = path.rsplit('/').next() {
             if let Some(bytes) = drawing.files.remove(&format!("xl/charts/_rels/{old}.rels")) {
                 drawing
@@ -410,4 +476,26 @@ pub(crate) fn copy_targets(sheet: &mut Sheet, sid: usize) {
         rels.replace_range(range, &value);
     }
     drawing.rels = rels.into();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_preserved_part_on_a_later_sheet_reserves_its_name() {
+        let mut session = crate::EditSession::new_blank(false);
+        session.set_cell_input(0, 1, 1, "7").unwrap();
+        session
+            .insert_chart(0, MergedRange::clamped(0, 0, 1, 1), ChartKind::Column)
+            .unwrap();
+        session.add_sheet("Other", false).unwrap();
+        let mut book = session.workbook().clone();
+        let mut drawing = DrawingParts::default();
+        drawing.files.insert(
+            "xl/charts/chart1_1.xml".into(),
+            std::sync::Arc::from(&b"preserved"[..]),
+        );
+        book.sheets[1].drawing_parts = Some(drawing.into());
+        assert_eq!(paths(&book)[0], ["xl/charts/chart1_2.xml"]);
+    }
 }

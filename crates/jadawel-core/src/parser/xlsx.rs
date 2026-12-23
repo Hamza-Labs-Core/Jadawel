@@ -1630,14 +1630,16 @@ fn parse_worksheet(
                     total_bytes,
                     limits,
                 )?;
-                sheet.drawing_parts = Some(Arc::new(capture_drawing(
+                let mut parts = capture_drawing(
                     zip,
                     &drawing_path,
                     drawing_xml,
                     &sheet.chart_paths,
                     total_bytes,
                     limits,
-                )?));
+                )?;
+                parts.rel_id = rid;
+                sheet.drawing_parts = Some(Arc::new(parts));
             }
         }
     }

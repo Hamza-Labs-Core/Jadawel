@@ -2503,7 +2503,7 @@ impl EditSession {
         let mut new_idx = 0usize;
         self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
             let mut dup = wb.sheets[sheet_idx].clone();
-            crate::chart_parts::copy_targets(&mut dup, wb.sheets.len() + 1);
+            crate::chart_parts::copy_targets(&mut dup, wb);
             let source_name = dup.name.clone();
             crate::chart_parts::rewrite(&mut dup, |f| {
                 replace_sheet_refs_in_formula(f, &source_name, Some(&target_name))

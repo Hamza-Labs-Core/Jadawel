@@ -1207,6 +1207,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         w.push_str("</styleSheet>")?;
     }
 
+    let chart_paths = crate::chart_parts::paths(wb);
     let mut written_extra_parts: HashSet<String> = HashSet::new();
     let mut extra_content_types: BTreeMap<String, String> = BTreeMap::new();
     let is_safe_extra_part = |path: &str| -> bool {
@@ -1265,12 +1266,18 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         let sheet_opaque = &prepared_opaque_by_sheet[idx];
         let sheet_renames = &sheet_table_renames[idx];
         let total_sheet_table_parts = sheet_tables.len() + sheet_opaque.len();
-        let mut drawing_id = String::from("rDrawing");
+        let mut drawing_id = sheet
+            .drawing_parts
+            .as_ref()
+            .map(|p| p.rel_id.clone())
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| "rDrawing".into());
         while sheet_tables.iter().any(|t| t.rel_id == drawing_id)
             || sheet_opaque.iter().any(|t| t.rel_id == drawing_id)
         {
             drawing_id.push('_');
         }
+        let drawing_id = crate::table_xml::escape_xml_attr(&drawing_id);
         // Collect header cell text overrides so Excel always sees header cells matching `<tableColumn name="..."/>`.
         let mut header_overrides: BTreeMap<(u32, u32), &str> = BTreeMap::new();
         for tbl in sheet_tables {
@@ -1709,7 +1716,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             rw.push_str("</Relationships>")?;
             if sheet.drawing_parts.is_some() || !sheet.charts.is_empty() {
                 let sid = idx + 1;
-                let (drawing, rels) = crate::chart_parts::drawing(sheet, sid)?;
+                let (drawing, rels) = crate::chart_parts::drawing(sheet, &chart_paths[idx])?;
                 let mut emit = |path: String, xml: String| -> Result<()> {
                     zip.start_file(path, opts)
                         .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
@@ -1721,11 +1728,8 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                 if !rels.is_empty() {
                     emit(format!("xl/drawings/_rels/drawing{sid}.xml.rels"), rels)?;
                 }
-                for i in 0..sheet.charts.len() {
-                    emit(
-                        crate::chart_parts::path(sheet, sid, i),
-                        crate::chart_parts::part(wb, sheet, i)?,
-                    )?;
+                for (i, path) in chart_paths[idx].iter().enumerate() {
+                    emit(path.clone(), crate::chart_parts::part(wb, sheet, i)?)?;
                 }
                 if let Some(parts) = &sheet.drawing_parts {
                     for (path, data) in &parts.files {
@@ -2205,12 +2209,8 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             let sid = idx + 1;
             w.charge_nodes(1 + sheet.charts.len())?;
             w.push_str(&format!(r#"<Override PartName="/xl/drawings/drawing{sid}.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>"#))?;
-            for id in 1..=sheet.charts.len() {
-                let chart_path = crate::table_xml::escape_xml_attr(&crate::chart_parts::path(
-                    sheet,
-                    sid,
-                    id - 1,
-                ));
+            for path in &chart_paths[idx] {
+                let chart_path = crate::table_xml::escape_xml_attr(path);
                 w.push_str(&format!(r#"<Override PartName="/{chart_path}" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>"#))?;
             }
         }

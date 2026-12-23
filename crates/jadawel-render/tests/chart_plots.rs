@@ -371,3 +371,54 @@ fn hijri_labels_and_blank_modes_in_dark_rtl() {
         images.push(image.data().to_vec());
     }
 }
+
+#[test]
+fn dates_in_pie_tooltips_and_axis_labels_use_the_workbook_epoch() {
+    use jadawel_core::{
+        model::{ChartKind, MergedRange},
+        EditSession, StylePatch,
+    };
+    let mut s = EditSession::new_blank(false);
+    for (r, value) in ["Date", "43830", "43831"].into_iter().enumerate() {
+        s.set_cell_input(0, r as u32, 1, value).unwrap();
+    }
+    s.set_range_style(
+        0,
+        1,
+        1,
+        2,
+        1,
+        &StylePatch {
+            num_fmt_code: Some(Some("yyyy-mm-dd".into())),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    s.insert_chart(0, MergedRange::clamped(0, 0, 2, 1), ChartKind::Pie)
+        .unwrap();
+    let renderer = Renderer::new();
+    let mut book = s.workbook().clone();
+    let layout = GridLayout::for_sheet(&book.sheets[0]);
+    let vp = Viewport {
+        width: 800.,
+        height: 520.,
+        // Exclude the date cells so only the chart can change the pixels.
+        scroll_y: layout.row_offset(4),
+        show_headers: false,
+        selection: None,
+        ..Default::default()
+    };
+    let mut images = Vec::new();
+    for (date_1904, expected) in [(false, "2019-12-31"), (true, "2024-01-01")] {
+        book.date_1904 = date_1904;
+        book.sheets[0].charts[0].kind = ChartKind::Pie;
+        let dl = layout.build_display_list(&book, &book.sheets[0], &vp, renderer.shaper());
+        assert!(jadawel_render::category_hints(&dl)[0]
+            .text
+            .ends_with(expected));
+        book.sheets[0].charts[0].kind = ChartKind::Line;
+        let dl = layout.build_display_list(&book, &book.sheets[0], &vp, renderer.shaper());
+        images.push(renderer.render(&dl, &RenderTheme::light(), 1.));
+    }
+    assert!(images[0].data() != images[1].data());
+}

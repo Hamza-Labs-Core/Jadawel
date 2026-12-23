@@ -59,6 +59,15 @@ fn source<'a>(
     (range.start_col == range.end_col).then_some((source, range))
 }
 
+// Apostrophes inside quoted sheet names are doubled, so each pair
+// leaves the quoting state unchanged.
+fn broken_ref(formula: &str) -> bool {
+    formula
+        .split('\'')
+        .step_by(2)
+        .any(|part| part.contains("#REF!"))
+}
+
 impl ChartModel {
     /// Resolve local ranges for display and export. Unsupported sources retain Excel's cache.
     pub fn display_title(&self, book: &Workbook, sheet: &Sheet) -> Option<String> {
@@ -95,11 +104,7 @@ impl ChartModel {
                 series.name = source(book, sheet, f)
                     .map(|(src, r)| src.formatted_cell_text(r.start_row, r.start_col, book));
             }
-            if series
-                .values_formula
-                .as_deref()
-                .is_some_and(|f| f.contains("#REF!"))
-            {
+            if series.values_formula.as_deref().is_some_and(broken_ref) {
                 series.cached_values.clear();
                 series.cached_categories.clear();
                 series.missing.clear();
@@ -113,11 +118,7 @@ impl ChartModel {
                 .categories_formula
                 .as_deref()
                 .and_then(|f| source(book, sheet, f));
-            if series
-                .categories_formula
-                .as_deref()
-                .is_some_and(|f| f.contains("#REF!"))
-            {
+            if series.categories_formula.as_deref().is_some_and(broken_ref) {
                 series.cached_categories.clear();
             }
             if let Some((src, range)) = values.or(labels) {

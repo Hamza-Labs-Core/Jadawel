@@ -163,3 +163,65 @@ fn copied_drawing_uses_its_own_chart_sources() {
         99.
     );
 }
+
+#[test]
+fn deleting_an_earlier_sheet_does_not_reuse_a_chart_path() {
+    fn append(s: &mut EditSession, value: &str) {
+        let i = s.add_sheet("Next", false).unwrap();
+        s.set_cell_input(i, 0, 1, "Sales").unwrap();
+        s.set_cell_input(i, 1, 1, value).unwrap();
+        s.set_cell_input(i, 2, 1, "12").unwrap();
+        s.insert_chart(i, MergedRange::clamped(0, 0, 2, 1), ChartKind::Line)
+            .unwrap();
+    }
+    let mut s = EditSession::new_blank(false);
+    append(&mut s, "10");
+    let mut s = open(&write_xlsx(s.workbook()).unwrap());
+    s.delete_sheet(0).unwrap();
+    s.rename_sheet(0, "Previous").unwrap();
+    append(&mut s, "77");
+    let reopened = open(&write_xlsx(s.workbook()).unwrap());
+    for (sheet, value) in reopened.workbook().sheets.iter().zip([10., 77.]) {
+        assert_eq!(sheet.charts[0].series[0].cached_values, [value, 12.]);
+    }
+}
+
+#[test]
+fn reference_error_text_inside_a_sheet_name_is_literal() {
+    let mut s = line(3);
+    s.rename_sheet(0, "Bob's Budget #REF!").unwrap();
+    s.set_cell_input(0, 1, 0, "January").unwrap();
+    s.set_cell_input(0, 1, 1, "89").unwrap();
+    for plot in [
+        resolved(&s),
+        resolved(&open(&write_xlsx(s.workbook()).unwrap())),
+    ] {
+        assert_eq!(plot.series[0].cached_values, [89., 20., 30.]);
+        assert_eq!(plot.series[0].cached_categories[0], "January");
+    }
+}
+
+#[test]
+fn worksheet_keeps_its_drawing_relationship_id() {
+    fn id(bytes: &[u8]) -> String {
+        let xml = String::from_utf8(part(bytes, "xl/worksheets/sheet1.xml")).unwrap();
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let drawing = doc
+            .descendants()
+            .find(|n| n.has_tag_name("drawing"))
+            .unwrap();
+        drawing
+            .attribute((
+                "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+                "id",
+            ))
+            .unwrap()
+            .to_owned()
+    }
+    let saved = write_xlsx(open(MIXED).workbook()).unwrap();
+    assert_eq!(id(MIXED), id(&saved));
+    assert_eq!(
+        id(&saved),
+        id(&write_xlsx(open(&saved).workbook()).unwrap())
+    );
+}

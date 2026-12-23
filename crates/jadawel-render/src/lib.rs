@@ -439,6 +439,7 @@ impl Renderer {
                     chart,
                     rtl,
                     number_format,
+                    date_1904,
                     colors,
                 } => {
                     let mask = clip_mask(cur_clip, full_clip, pw, ph, scale, &mut mask_cache);
@@ -449,6 +450,7 @@ impl Renderer {
                         chart,
                         *rtl,
                         number_format.as_deref(),
+                        *date_1904,
                         colors,
                         theme,
                         dl.zoom,
@@ -501,6 +503,7 @@ impl Renderer {
         chart: &ChartModel,
         rtl: bool,
         number_format: Option<&str>,
+        date_1904: bool,
         colors: &[Option<Color>],
         theme: &RenderTheme,
         zoom: f32,
@@ -521,6 +524,7 @@ impl Renderer {
                 chart,
                 rtl,
                 number_format,
+                date_1904,
                 colors,
                 theme,
                 zoom,

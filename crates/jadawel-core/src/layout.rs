@@ -231,6 +231,7 @@ pub enum DisplayCommand {
         chart: ChartModel,
         colors: Vec<Option<Color>>,
         number_format: Option<String>,
+        date_1904: bool,
         rtl: bool,
     },
     DrawFreezeDivider {
@@ -1700,6 +1701,7 @@ impl GridLayout {
                     rect,
                     chart: ch.resolved(wb, sheet),
                     colors: sheet.chart_colors.get(ordinal).cloned().unwrap_or_default(),
+                    date_1904: wb.date_1904,
                     number_format: ch.number_format(wb, sheet).map(str::to_owned),
                     rtl: sheet.right_to_left,
                 });

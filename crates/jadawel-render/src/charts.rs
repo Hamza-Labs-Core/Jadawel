@@ -46,7 +46,7 @@ fn percentages(values: &[f64]) -> Vec<usize> {
     labels
 }
 
-fn formatted(value: f64, code: Option<&str>) -> String {
+fn formatted(value: f64, code: Option<&str>, date_1904: bool) -> String {
     let value = if value.abs() < 1e-12 { 0. } else { value };
     let fallback = if value.fract().abs() < 1e-9 {
         "#,##0"
@@ -56,7 +56,7 @@ fn formatted(value: f64, code: Option<&str>) -> String {
     numfmt::format_value(
         &CellValue::Number(value),
         Some(code.unwrap_or(fallback)),
-        false,
+        date_1904,
     )
     .text
 }
@@ -293,7 +293,7 @@ impl Plot<'_> {
             }
         }
     }
-    fn cartesian(&mut self, rect: Rect, chart: &ChartModel, fmt: Option<&str>) {
+    fn cartesian(&mut self, rect: Rect, chart: &ChartModel, fmt: Option<&str>, date_1904: bool) {
         let n = chart
             .series
             .iter()
@@ -319,7 +319,7 @@ impl Plot<'_> {
         let (low, step, intervals) = chart.axis();
         let high = low + step * intervals as f64;
         let labels: Vec<_> = (0..=intervals)
-            .map(|i| formatted(low + i as f64 * step, fmt))
+            .map(|i| formatted(low + i as f64 * step, fmt, date_1904))
             .collect();
         let max_chars = labels.iter().map(|s| s.chars().count()).max().unwrap_or(1);
         let gutter = ((max_chars as f32 * 8. + 16.) * z).min(rect.w * 0.35);
@@ -538,7 +538,7 @@ impl Plot<'_> {
                     let r = Rect::new(x, y.min(zero), bar * 0.97, (zero - y).abs());
                     self.path(rounded(r, 3. * z, value >= 0., value < 0.), color, 0.);
                     if n * count <= 6 && bar > 32. * z {
-                        let text = formatted(value, fmt);
+                        let text = formatted(value, fmt, date_1904);
                         let ty = if value < 0. { y + z } else { y - 22. * z };
                         self.text(
                             Rect::new(x - bar * 0.2, ty, bar * 1.4, 20. * z),
@@ -591,6 +591,7 @@ impl Renderer {
         chart: &ChartModel,
         rtl: bool,
         fmt: Option<&str>,
+        date_1904: bool,
         colors: &[Option<Color>],
         theme: &RenderTheme,
         z: f32,
@@ -654,7 +655,7 @@ impl Renderer {
         } else if chart.kind == ChartKind::Pie {
             p.pie(body, chart);
         } else {
-            p.cartesian(body, chart, fmt);
+            p.cartesian(body, chart, fmt, date_1904);
         }
     }
 }
@@ -696,6 +697,7 @@ pub fn category_hints(dl: &DisplayList) -> Vec<CategoryHint> {
             chart,
             rtl,
             number_format,
+            date_1904,
             ..
         } = command
         else {
@@ -729,7 +731,7 @@ pub fn category_hints(dl: &DisplayList) -> Vec<CategoryHint> {
                         text: format!(
                             "{} · {name} · {}",
                             i + 1,
-                            formatted(*value, number_format.as_deref())
+                            formatted(*value, number_format.as_deref(), *date_1904)
                         ),
                     });
                     angle = end;
@@ -743,7 +745,7 @@ pub fn category_hints(dl: &DisplayList) -> Vec<CategoryHint> {
         let (low, step, intervals) = chart.axis();
         let max_chars = (0..=intervals)
             .map(|i| {
-                formatted(low + i as f64 * step, number_format.as_deref())
+                formatted(low + i as f64 * step, number_format.as_deref(), *date_1904)
                     .chars()
                     .count()
             })
