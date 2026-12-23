@@ -1535,7 +1535,6 @@ fn run_platform_handoff(
     let exe = installed_dir.join("jadawel");
     tracing::info!(
         version = %staged.version,
-        exe = %exe.display(),
         args = ?relaunch_args,
         "installed Unix update archive; launching updated executable"
     );
