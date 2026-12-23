@@ -137,18 +137,19 @@ pub fn parse_xlsx_from_zip(
     }
 
     // 4. Shared strings (`xl/sharedStrings.xml`).
-    let shared_strings = if let Some(ss_xml) = zip.read_utf8("xl/sharedStrings.xml")? {
-        parse_shared_strings(
-            &ss_xml,
-            &wb.theme_colors,
-            &wb.indexed_colors,
-            &mut lost_content,
-            &mut total_bytes,
-            limits,
-        )?
-    } else {
-        Vec::new()
-    };
+    let shared_strings: Vec<CellValue> =
+        if let Some(ss_xml) = zip.read_utf8("xl/sharedStrings.xml")? {
+            parse_shared_strings(
+                &ss_xml,
+                &wb.theme_colors,
+                &wb.indexed_colors,
+                &mut lost_content,
+                &mut total_bytes,
+                limits,
+            )?
+        } else {
+            Vec::new()
+        };
 
     // 5. Workbook manifest (`xl/workbook.xml`).
     let wb_xml = zip
@@ -209,7 +210,12 @@ pub fn parse_xlsx_from_zip(
                         );
                         continue;
                     }
-                    resolve_ooxml_target("xl", &rel.target)?
+                    let target = resolve_ooxml_target("xl", &rel.target)?;
+                    // The name that the part has.
+                    let decoded = crate::security::percent_decoded(&target);
+                    decoded
+                        .filter(|name| !zip.has_exactly(&target) && zip.contains(name))
+                        .unwrap_or(target)
                 } else {
                     format!("xl/worksheets/sheet{}.xml", sheet_entries.len() + 1)
                 };
@@ -259,6 +265,7 @@ pub fn parse_xlsx_from_zip(
             let mut sheet = Sheet::new(sheet_name);
             sheet.visibility = visibility;
             sheet.local_names = names;
+            sheet.unkept.missing(&sheet_path);
             wb.sheets.push(sheet);
             continue;
         };
@@ -285,6 +292,9 @@ pub fn parse_xlsx_from_zip(
         crate::filter::visibility(&wb, &sheet, crate::filter::Visibility::Open).apply(&mut sheet);
         sheet.visibility = visibility;
         sheet.local_names = names;
+        if let Some(kept) = sheet.kept.as_mut().and_then(Arc::get_mut) {
+            kept.position = index;
+        }
         if sheet.truncated {
             wb.truncation_warnings.push(format!(
                 "worksheet '{}' reached a safety cap and was truncated",
@@ -305,6 +315,7 @@ pub fn parse_xlsx_from_zip(
     }
 
     normalize_parsed_tables(&mut wb);
+    wb.source = Some(Arc::new(crate::keep::Source::new(shared_strings)));
     note_unkept_parts(zip, &mut wb, read_sheets, &preserved);
 
     for index in 0..wb.sheets.len() {
@@ -911,6 +922,7 @@ fn parse_styles(
                 num_fmt_id,
                 num_fmt_code: wb.number_formats.get(&num_fmt_id).cloned(),
                 quote_prefix,
+                origin: Default::default(),
             };
             parsed_styles.push(style);
         }
@@ -1284,6 +1296,8 @@ fn parse_worksheet(
     let mut sheet = Sheet::new(name);
     let links = rels.values().map(|r| r.rel_type.as_str());
     sheet.unkept.sheet(root, links, lost_content);
+    sheet.kept = Some(Arc::new(crate::keep::Kept::new(part_path, root)));
+    let mut special = crate::keep::Special::new();
     sheet.has_comments = rels
         .values()
         .any(|r| r.rel_type.to_ascii_lowercase().contains("comments"));
@@ -1420,6 +1434,8 @@ fn parse_worksheet(
                                 width_px,
                                 hidden,
                                 default_style_id: style,
+                                outline: outline_level(col_node),
+                                collapsed: is_xml_true(col_node.attribute("collapsed")),
                             },
                         );
                     }
@@ -1455,7 +1471,14 @@ fn parse_worksheet(
                     }
                     let fitted =
                         height_px.is_some() && !is_xml_true(row_node.attribute("customHeight"));
-                    if height_px.is_some() || hidden || row_style.is_some() {
+                    let outline = outline_level(row_node);
+                    let collapsed = is_xml_true(row_node.attribute("collapsed"));
+                    if height_px.is_some()
+                        || hidden
+                        || row_style.is_some()
+                        || outline > 0
+                        || collapsed
+                    {
                         sheet.rows.insert(
                             row_idx,
                             RowSpec {
@@ -1463,6 +1486,8 @@ fn parse_worksheet(
                                 hidden,
                                 default_style_id: row_style,
                                 fitted,
+                                outline,
+                                collapsed,
                             },
                         );
                     }
@@ -1498,6 +1523,9 @@ fn parse_worksheet(
                             total_bytes,
                             limits,
                         )?;
+                        if let Some(extra) = crate::keep::SpecialCell::read(c_node, &cell) {
+                            special.insert((r_idx, c_idx), extra);
+                        }
                         if let Some(si) = pending_si {
                             pending_followers.push((r_idx, c_idx, si));
                         }
@@ -1573,6 +1601,15 @@ fn parse_worksheet(
                                     let a: Arc<str> = Arc::from(rel.target.as_str());
                                     rel_target_arcs.insert(id.to_string(), a.clone());
                                     a
+                                };
+                                // Excel stores the part after `#` apart from the address.
+                                let arc = match location.filter(|_| rel.external) {
+                                    Some(place) => {
+                                        let whole = crate::keep::link_target(&arc, Some(place));
+                                        account_bytes(total_bytes, whole.len(), limits)?;
+                                        whole.into()
+                                    }
+                                    None => arc,
                                 };
                                 (arc, rel.external)
                             } else {
@@ -1673,6 +1710,8 @@ fn parse_worksheet(
             _ => {}
         }
     }
+
+    sheet.special = Arc::new(special);
 
     // Second pass: resolve shared-formula followers that appeared before their anchor.
     for (r, c, si) in pending_followers {
@@ -2450,6 +2489,11 @@ fn child_u32(node: Node<'_, '_>, name: &str) -> Option<u32> {
         .find(|n| n.tag_name().name() == name)
         .and_then(|n| n.text())
         .and_then(|t| t.trim().parse::<u32>().ok())
+}
+
+fn outline_level(node: Node<'_, '_>) -> u8 {
+    let level = node.attribute("outlineLevel");
+    level.and_then(|v| v.parse().ok()).unwrap_or(0u8).min(7)
 }
 
 fn is_xml_true(val: Option<&str>) -> bool {

@@ -1,0 +1,416 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Saving starts from the opened file.
+//!
+//! [`crate::write_xlsx`] first builds a new package from the model. Then this module puts
+//! what changed into the opened package: a part that nobody touched is copied byte for
+//! byte, and a sheet that was edited gets its new cells while all its other elements stay
+//! in their places. New formats and strings are added after the ones that were there, so
+//! that every index in the file still means the same.
+//!
+//! What is kept may point to cells. Once cells of a sheet have moved, or the sheet has
+//! another name or is gone, whatever points there would be wrong. It is left out, and
+//! [`losses`] names it.
+mod package;
+mod plan;
+mod sheet;
+mod strings;
+mod styles;
+mod workbook;
+mod xml;
+
+use std::collections::{BTreeMap, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
+use std::sync::Arc;
+
+use roxmltree::Node;
+
+use crate::error::{JadawelError, Result};
+use crate::losses::{KindSet, LossKind};
+use crate::model::{Cell, CellValue, Sheet, Workbook};
+use crate::security::SecurityLimits;
+use package::Archive;
+use xml::{child, elements, is_on, raw};
+
+const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+/// The opened file. Undo steps share it.
+pub(crate) struct Source {
+    id: u32,
+    /// Empty if a save cannot start from the file.
+    bytes: Arc<[u8]>,
+    /// The shared strings. A cell that still has one of them has the same `Arc`.
+    strings: Vec<CellValue>,
+    /// How many formats of the workbook are those of the file.
+    formats: usize,
+    /// Names of the sheets, by their place in the file.
+    names: BTreeMap<usize, String>,
+    /// Lower-case names of all parts.
+    parts: Vec<String>,
+}
+
+impl std::fmt::Debug for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Source({} bytes)", self.bytes.len())
+    }
+}
+
+impl Source {
+    pub fn new(strings: Vec<CellValue>) -> Self {
+        Self {
+            id: 0,
+            bytes: Arc::new([]),
+            strings,
+            formats: 0,
+            names: BTreeMap::new(),
+            parts: Vec::new(),
+        }
+    }
+
+    pub fn part_names(&self) -> &[String] {
+        &self.parts
+    }
+}
+
+/// Which format of which file a format was made from. Formats that look alike are equal
+/// whatever they come from, so this never makes a difference to `==`.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Origin(Option<(u32, u32)>);
+
+impl PartialEq for Origin {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Origin {
+    pub(crate) fn is(self, other: Self) -> bool {
+        self.0 == other.0
+    }
+
+    /// The place of the format in this file.
+    fn index(self, source: &Source) -> Option<usize> {
+        let (id, index) = self.0?;
+        (id == source.id).then_some(index as usize)
+    }
+}
+
+/// A sheet as it was in the opened file.
+#[derive(Debug, Clone)]
+pub(crate) struct Kept {
+    path: String,
+    /// The place of the sheet in the list of the workbook.
+    pub position: usize,
+    /// The XML without the cells. Empty if this is not an ordinary sheet.
+    shell: String,
+    /// Where the cells are in the XML.
+    cells: Range<usize>,
+    /// A number that changes with the cells.
+    print: u64,
+    /// Shared strings that the cells use.
+    strings: Vec<usize>,
+    /// The sheet of the model, without its cells.
+    model: Option<Box<Sheet>>,
+}
+
+impl PartialEq for Kept {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path
+    }
+}
+
+impl Kept {
+    pub fn new(path: &str, root: Node<'_, '_>) -> Self {
+        let mut kept = Self {
+            path: path.to_owned(),
+            position: 0,
+            shell: String::new(),
+            cells: 0..0,
+            print: 0,
+            strings: Vec::new(),
+            model: None,
+        };
+        let ordinary =
+            root.tag_name().name() == "worksheet" && root.tag_name().namespace() == Some(MAIN);
+        if let Some(data) = child(root, "sheetData").filter(|_| ordinary) {
+            let xml = root.document().input_text();
+            kept.cells = data.range();
+            let name = xml::tag_name(&raw(data)[1..]);
+            kept.shell = format!(
+                "{}<{name}/>{}",
+                &xml[..kept.cells.start],
+                &xml[kept.cells.end..]
+            );
+        }
+        kept
+    }
+}
+
+/// What the file has in a cell besides its value, formula and format.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SpecialCell {
+    /// Attributes, each after a space.
+    attributes: String,
+    /// The definition of a what-if table.
+    table: Option<String>,
+    /// Text with more than the model holds.
+    inline: Option<String>,
+    kinds: KindSet,
+    value: CellValue,
+    formula: Option<Arc<str>>,
+}
+pub(crate) type Special = BTreeMap<(u32, u32), SpecialCell>;
+
+impl SpecialCell {
+    pub fn read(node: Node<'_, '_>, cell: &Cell) -> Option<Self> {
+        let mut special = Self {
+            attributes: String::new(),
+            table: None,
+            inline: None,
+            kinds: KindSet::default(),
+            value: cell.value.clone(),
+            formula: cell.formula.clone(),
+        };
+        for (name, kind) in [
+            ("cm", LossKind::SpilledFormulas),
+            ("vm", LossKind::RichValues),
+        ] {
+            let value = node.attribute(name).and_then(|v| v.parse::<u32>().ok());
+            if let Some(value) = value.filter(|v| *v > 0) {
+                special.attributes += &format!(" {name}=\"{value}\"");
+                special.kinds.insert(kind);
+            }
+        }
+        if is_on(node.attribute("ph")) {
+            special.attributes += " ph=\"1\"";
+            special.kinds.insert(LossKind::Phonetic);
+        }
+        for part in elements(node) {
+            match part.tag_name().name() {
+                "f" if part.attribute("t") == Some("dataTable") => {
+                    special.table = Some(raw(part).to_owned());
+                    special.kinds.insert(LossKind::WhatIfTables);
+                }
+                "is" => {
+                    let kinds = crate::losses::inline(part);
+                    if !kinds.is_empty() {
+                        special.inline = Some(raw(part).to_owned());
+                        special.kinds.add(kinds);
+                    }
+                }
+                _ => {}
+            }
+        }
+        (!special.kinds.is_empty()).then_some(special)
+    }
+
+    /// Whether this still belongs to `cell`. A formula may have another result by now.
+    fn fits(&self, cell: &Cell) -> bool {
+        let result_matters = self.formula.is_none() || self.attributes.contains(" vm=");
+        // A formula that is typed is no array, so this one only got new references.
+        let rewritten = self.attributes.contains(" cm=")
+            && self.formula.is_some()
+            && cell.formula.is_some()
+            && cell.array_range.is_some();
+        (cell.formula == self.formula || rewritten) && (!result_matters || cell.value == self.value)
+    }
+
+    /// Whether this is lost although nobody typed something else. The formula has new
+    /// references then, and its old result.
+    fn is_lost(&self, cell: &Cell) -> bool {
+        !self.fits(cell)
+            && self.formula.is_some()
+            && cell.formula.is_some()
+            && cell.value == self.value
+    }
+}
+
+/// The address of a link whose place in the document may be stored apart.
+pub(crate) fn link_target(address: &str, place: Option<&str>) -> String {
+    match place.filter(|p| !p.is_empty() && !address.contains('#')) {
+        Some(place) => format!("{address}#{place}"),
+        None => address.to_owned(),
+    }
+}
+
+/// A number for the values, formulas and formats of all cells.
+fn print(sheet: &Sheet) -> u64 {
+    let mut state = DefaultHasher::new();
+    for (at, cell) in &sheet.cells {
+        at.hash(&mut state);
+        cell.style_id.hash(&mut state);
+        cell.formula.hash(&mut state);
+        cell.array_range.hash(&mut state);
+        std::mem::discriminant(&cell.value).hash(&mut state);
+        match &cell.value {
+            CellValue::Empty => {}
+            CellValue::Number(n) => n.to_bits().hash(&mut state),
+            CellValue::Text(text) => text.hash(&mut state),
+            CellValue::Bool(on) => on.hash(&mut state),
+            CellValue::Error(error) => error.hash(&mut state),
+            CellValue::RichText(runs) => {
+                for run in runs.iter() {
+                    run.text.hash(&mut state);
+                    if let Some(font) = &run.font {
+                        font.family.hash(&mut state);
+                        font.size_pt.to_bits().hash(&mut state);
+                        [font.bold, font.italic, font.underline, font.strikethrough]
+                            .hash(&mut state);
+                        font.color.hash(&mut state);
+                    }
+                }
+            }
+        }
+    }
+    state.finish()
+}
+
+/// Which `Arc` a shared string is, if it is one.
+fn address(value: &CellValue) -> Option<usize> {
+    match value {
+        CellValue::Text(text) => Some(text.as_ptr() as usize),
+        CellValue::RichText(runs) => Some(runs.as_ptr() as usize),
+        _ => None,
+    }
+}
+
+/// Keep the file that `wb` was read from, so that a save can start from it.
+pub(crate) fn remember(wb: &mut Workbook, bytes: &[u8]) {
+    if source(wb, bytes).is_none() {
+        // A strict or damaged file. It is written new, and what that loses is named.
+        wb.source = None;
+    }
+}
+
+fn source(wb: &mut Workbook, bytes: &[u8]) -> Option<()> {
+    let bytes: Arc<[u8]> = bytes.into();
+    let mut archive = Archive::open(&bytes)?;
+    let formats = match archive.has("xl/styles.xml") {
+        // Without any format, cells have a default one.
+        true => styles::count(&archive.text("xl/styles.xml")?)?.max(1),
+        false => wb.styles.len(),
+    };
+    if formats != wb.styles.len() || !package::usable(&mut archive) {
+        return None;
+    }
+    let mut state = DefaultHasher::new();
+    bytes.hash(&mut state);
+    let id = state.finish() as u32;
+    let source = Arc::get_mut(wb.source.as_mut()?)?;
+    let strings: HashMap<usize, usize> = source
+        .strings
+        .iter()
+        .enumerate()
+        .filter_map(|(index, value)| Some((address(value)?, index)))
+        .collect();
+    for sheet in &mut wb.sheets {
+        let Some(mut kept) = sheet.kept.take() else {
+            continue;
+        };
+        let known = Arc::get_mut(&mut kept)?;
+        known.print = print(sheet);
+        let mut used: Vec<usize> = sheet
+            .cells
+            .values()
+            .filter_map(|cell| strings.get(&address(&cell.value)?).copied())
+            .collect();
+        used.sort_unstable();
+        used.dedup();
+        known.strings = used;
+        let cells = std::mem::take(&mut sheet.cells);
+        known.model = Some(Box::new(sheet.clone()));
+        sheet.cells = cells;
+        source.names.insert(known.position, sheet.name.clone());
+        sheet.kept = Some(kept);
+    }
+    source.id = id;
+    source.formats = formats;
+    source.parts = archive.names().map(str::to_ascii_lowercase).collect();
+    source.bytes = bytes;
+    for (index, style) in wb.styles.iter_mut().enumerate() {
+        style.origin = Origin(Some((id, index as u32)));
+    }
+    Some(())
+}
+
+fn ready(wb: &Workbook) -> Option<&Source> {
+    wb.source.as_deref().filter(|s| !s.bytes.is_empty())
+}
+
+/// Put what changed in `wb` into the opened file. `rebuilt` is the workbook as a new file.
+pub(crate) fn save(wb: &Workbook, rebuilt: Vec<u8>) -> Result<Vec<u8>> {
+    let Some(source) = ready(wb) else {
+        return Ok(rebuilt);
+    };
+    let Some(plan) = plan::Plan::new(wb, source) else {
+        return Ok(rebuilt);
+    };
+    let saved = package::write(plan, &rebuilt);
+    debug_assert!(saved.is_some(), "the opened file could not be used");
+    let saved = saved.unwrap_or(rebuilt);
+    if *saved != *source.bytes && !opens_again(&saved, &SecurityLimits::default()) {
+        return Err(JadawelError::SecurityLimit(TOO_LARGE.into()));
+    }
+    Ok(saved)
+}
+
+/// The new cells and what is kept may each be small enough, and too large together.
+const TOO_LARGE: &str = "the saved workbook would be too large to open again";
+
+/// Whether the reader takes the file. Only a large one is read to find out.
+fn opens_again(bytes: &[u8], limits: &SecurityLimits) -> bool {
+    let Some(sizes) = package::sizes(bytes) else {
+        return false;
+    };
+    let is_small = bytes.len() as u64 <= limits.max_input_bytes / 2
+        && sizes.len() <= limits.max_zip_entries
+        && sizes.iter().sum::<u64>() <= limits.max_total_uncompressed_bytes / 2
+        // A part has more bytes than nodes, by far.
+        && sizes.iter().all(|size| {
+            *size <= limits.max_entry_uncompressed_bytes / 2
+                && *size <= limits.max_xml_nodes as u64 * 4
+        });
+    is_small || crate::parser::parse_bytes(bytes, Some("saved.xlsx"), limits).is_ok()
+}
+
+/// What a save loses on each sheet, and in the whole workbook. `None` if the save does not
+/// start from an opened file.
+pub(crate) fn losses(wb: &Workbook) -> Option<(Vec<KindSet>, KindSet)> {
+    let plan = plan::Plan::new(wb, ready(wb)?)?;
+    Some((
+        plan.sheets.iter().map(|sheet| sheet.lost).collect(),
+        plan.lost,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_that_is_too_large_does_not_open_again() {
+        let mut session = crate::EditSession::new_blank(false);
+        for row in 0..50 {
+            session.set_cell_input(0, row, 0, "نص").unwrap();
+        }
+        let bytes = crate::write_xlsx(session.workbook()).unwrap();
+        let mut limits = SecurityLimits::default();
+        assert!(opens_again(&bytes, &limits));
+        let largest = package::sizes(&bytes).unwrap().into_iter().max().unwrap();
+        limits.max_entry_uncompressed_bytes = largest;
+        assert!(opens_again(&bytes, &limits));
+        limits.max_entry_uncompressed_bytes = largest - 1;
+        assert!(!opens_again(&bytes, &limits));
+    }
+
+    #[test]
+    fn unpacking_stops_at_the_limit() {
+        let bytes = crate::write_xlsx(crate::EditSession::new_blank(false).workbook()).unwrap();
+        let mut archive = Archive::open(&bytes).unwrap();
+        archive.limit = archive.bytes("xl/workbook.xml").unwrap().len() as u64;
+        assert!(archive.text("xl/workbook.xml").is_some() && !archive.exhausted);
+        assert!(archive.text("xl/styles.xml").is_none() && archive.exhausted);
+    }
+}
