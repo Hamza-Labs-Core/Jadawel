@@ -570,6 +570,9 @@ fn every_element_the_writer_drops_is_named_or_does_not_matter() {
         "definedNames",
         "numFmts",
         "charset",
+        // Text inside a cell moves to the shared strings.
+        "is",
+        "t",
     ];
     let named = |kind: K| -> &[&str] {
         match kind {
@@ -595,6 +598,7 @@ fn every_element_the_writer_drops_is_named_or_does_not_matter() {
     };
     let tests = concat!(env!("CARGO_MANIFEST_DIR"), "/tests");
     let mut files = 0;
+    let mut unnamed = Vec::new();
     for folder in ["fixtures", "filters"] {
         for entry in std::fs::read_dir(format!("{tests}/{folder}")).unwrap() {
             let path = entry.unwrap().path();
@@ -611,8 +615,11 @@ fn every_element_the_writer_drops_is_named_or_does_not_matter() {
             for (kind, _) in losses(&session) {
                 dropped.retain(|name| !named(kind).contains(&name.as_str()));
             }
-            assert!(dropped.is_empty(), "{}: {dropped:?}", path.display());
+            if !dropped.is_empty() {
+                unnamed.push(format!("{}: {dropped:?}", path.display()));
+            }
         }
     }
     assert!(files > 10);
+    assert!(unnamed.is_empty(), "{}", unnamed.join("\n"));
 }
