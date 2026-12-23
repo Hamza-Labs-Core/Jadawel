@@ -1456,14 +1456,10 @@ fn rebuild(wb: &Workbook) -> Result<Vec<u8>> {
         } else {
             ""
         };
-        let def_cw_chars = if sheet.default_col_width_px < 12.0 {
-            (sheet.default_col_width_px / 12.0).clamp(0.1, 0.99)
-        } else {
-            ((sheet.default_col_width_px - 5.0) / 7.0 + 0.005).clamp(1.0, 255.0)
-        };
+        let def_cw_chars = crate::columns::px_to_file_width(sheet.default_col_width_px);
         w.charge_nodes(1)?;
         w.push_str(&format!(
-            "<sheetFormatPr defaultRowHeight=\"{def_rh_pt:.2}\" defaultColWidth=\"{def_cw_chars:.2}\"{custom_height}{zero_height}"
+            "<sheetFormatPr defaultRowHeight=\"{def_rh_pt:.2}\" defaultColWidth=\"{def_cw_chars}\"{custom_height}{zero_height}"
         ))?;
         // Excel makes room for the outline according to these.
         let row_levels = sheet.rows.values().map(|s| s.outline).max().unwrap_or(0);
@@ -1493,12 +1489,8 @@ fn rebuild(wb: &Workbook) -> Result<Vec<u8>> {
                 let (c1, c2) = (col + 1, last + 1);
                 w.push_str(&format!("<col min=\"{c1}\" max=\"{c2}\""))?;
                 if let Some(w_px) = spec.width_px.filter(|v| v.is_finite() && *v > 0.0) {
-                    let width_chars = if w_px < 12.0 {
-                        (w_px / 12.0).clamp(0.1, 0.99)
-                    } else {
-                        ((w_px - 5.0) / 7.0 + 0.005).clamp(1.0, 255.0)
-                    };
-                    w.push_str(&format!(" width=\"{width_chars:.2}\" customWidth=\"1\""))?;
+                    let width = crate::columns::px_to_file_width(w_px);
+                    w.push_str(&format!(" width=\"{width}\" customWidth=\"1\""))?;
                 }
                 if spec.hidden {
                     w.push_str(" hidden=\"1\"")?;
