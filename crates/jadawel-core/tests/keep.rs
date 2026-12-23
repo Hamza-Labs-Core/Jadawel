@@ -531,8 +531,11 @@ fn sheets_can_be_deleted_added_and_copied() {
 
     let mut session = open(&package);
     session.copy_sheet(1, None).unwrap();
-    // The notes belong to the first of the two.
-    assert_eq!(losses(&session), [(K::Comments, vec![2])]);
+    // The notes belong to the first of the two, and the small charts name it.
+    assert_eq!(
+        losses(&session),
+        [(K::Comments, vec![2]), (K::Sparklines, vec![2])]
+    );
     let saved = save("copied", &package, &session);
     let copy = saved
         .parts
@@ -540,7 +543,7 @@ fn sheets_can_be_deleted_added_and_copied() {
         .find(|p| p.starts_with("xl/worksheets/sheet") && *p != SALES && *p != ARABIC);
     let copy = saved.text(copy.unwrap());
     assert!(copy.contains("<conditionalFormatting") && copy.contains("rightToLeft"));
-    assert!(!copy.contains("legacyDrawing"));
+    assert!(!copy.contains("legacyDrawing") && !copy.contains("sparkline"));
     assert_eq!(saved.text(ARABIC), package.text(ARABIC));
 }
 
