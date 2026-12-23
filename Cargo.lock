@@ -2520,7 +2520,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jadawel"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "i-slint-backend-testing",
  "jadawel-core",
@@ -2535,7 +2535,7 @@ dependencies = [
 
 [[package]]
 name = "jadawel-core"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "chardetng",
  "chrono",
@@ -2552,7 +2552,7 @@ dependencies = [
 
 [[package]]
 name = "jadawel-render"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "jadawel-core",
  "nosos-text",
@@ -2563,7 +2563,7 @@ dependencies = [
 
 [[package]]
 name = "jadawel-slint"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "arboard",
  "clipboard-win",
