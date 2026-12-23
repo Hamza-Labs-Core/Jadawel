@@ -93,6 +93,7 @@ fn the_system_clipboard() {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         a_table_of_another_app();
+        plain_text_of_another_app();
         another_app_does_not_answer();
     }
 }
@@ -411,6 +412,48 @@ fn a_table_of_another_app() {
     assert_eq!(cell(&w, 4, 1), "00123");
     assert_eq!(cell(&w, 7, 1), "merged");
     assert!(w.get_merged());
+    owner.kill().unwrap();
+    owner.wait().unwrap();
+}
+
+/// `xclip` answers every request with the one type it has, also when asked for a table, and
+/// may take the clipboard in the middle of a read.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn plain_text_of_another_app() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let copy = |kind: &[&str], what: &[u8]| {
+        let mut owner = Command::new("xclip")
+            .args(["-selection", "clipboard", "-quiet", "-i"])
+            .args(kind)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        owner.stdin.take().unwrap().write_all(what).unwrap();
+        owner
+    };
+    let w = window(session(&[]));
+    for round in 0..20 {
+        let mut owner = copy(&[], format!("دفتر\t{round}\n00123\tx").as_bytes());
+        // No read fails while the clipboard changes hands.
+        let started = Instant::now();
+        while !matches!(SystemClipboard.read().unwrap().text, Some(text) if text.contains("00123"))
+        {
+            assert!(started.elapsed() < Duration::from_secs(20));
+        }
+        pasted(&w, (0, 0));
+        assert_eq!(cell(&w, 0, 0), "دفتر");
+        assert_eq!(cell(&w, 0, 1), round.to_string());
+        assert_eq!(cell(&w, 1, 1), "x");
+        owner.kill().unwrap();
+        owner.wait().unwrap();
+    }
+    // An image is nothing to paste here, and not a clipboard that is busy.
+    let mut owner = copy(&["-t", "image/png"], &[0x89, b'P', b'N', b'G']);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(owner.try_wait().unwrap(), None);
+    assert_eq!(paste(&w, (5, 5)), (false, "Nothing to paste.".into()));
     owner.kill().unwrap();
     owner.wait().unwrap();
 }

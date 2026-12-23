@@ -179,23 +179,58 @@ fn read_clipboard() -> std::result::Result<ClipboardContent, String> {
 
 #[cfg(not(windows))]
 fn read_clipboard() -> std::result::Result<ClipboardContent, String> {
-    let some = |got: std::result::Result<String, arboard::Error>| match got {
-        Ok(text) => Ok(Some(text).filter(|t| t.len() <= MAX_CLIPBOARD_BYTES)),
-        Err(arboard::Error::ContentNotAvailable | arboard::Error::ConversionFailure) => Ok(None),
-        Err(error) => Err(format!("clipboard: {error}")),
-    };
     let mut clipboard = arboard::Clipboard::new().map_err(|e| format!("clipboard init: {e}"))?;
-    let html = some(clipboard.get().html()).unwrap_or_default();
-    // Some programs answer a request for text with another type. Their table will do.
-    let text = match some(clipboard.get_text()) {
-        Err(error) if html.is_none() => return Err(error),
-        text => text.unwrap_or_default(),
-    };
-    Ok(ClipboardContent {
-        html,
-        text,
-        ..Default::default()
+    html_and_text(|form| match form {
+        Form::Html => clipboard.get().html(),
+        Form::Text => clipboard.get_text(),
     })
+}
+
+/// The forms that `arboard` can read.
+#[cfg(any(test, not(windows)))]
+#[derive(Clone, Copy, PartialEq)]
+enum Form {
+    Html,
+    Text,
+}
+
+/// Some programs on X11, such as `xclip`, answer each request with the one type they have.
+/// For a form they lack, `arboard` then gives an error instead of saying that it is not there.
+/// The same happens to a form that they do have if they copy while text is being read, as
+/// `arboard` asks for text under several names. So the whole read is tried again before
+/// such a form counts as missing. Other errors stay errors.
+#[cfg(any(test, not(windows)))]
+fn html_and_text(
+    mut get: impl FnMut(Form) -> std::result::Result<String, arboard::Error>,
+) -> std::result::Result<ClipboardContent, String> {
+    use arboard::Error;
+    const TRIES: usize = 5;
+    let other_type = |error: &Error| matches!(error, Error::Unknown { description } if description.contains("incorrect type"));
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let html = get(Form::Html).ok();
+        let text = match get(Form::Text) {
+            Ok(text) => Some(text),
+            // A table will do.
+            Err(_) if html.is_some() => None,
+            Err(Error::ContentNotAvailable | Error::ConversionFailure) => None,
+            Err(error) if other_type(&error) => {
+                if tries < TRIES {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    continue;
+                }
+                None
+            }
+            Err(error) => return Err(format!("clipboard: {error}")),
+        };
+        let small = |form: &String| form.len() <= MAX_CLIPBOARD_BYTES;
+        return Ok(ClipboardContent {
+            html: html.filter(small),
+            text: text.filter(small),
+            ..Default::default()
+        });
+    }
 }
 
 /// The page itself, with its styles, from the format that Windows apps share. The lines
@@ -1744,4 +1779,57 @@ pub fn demo_workbook() -> Workbook {
     wb.sheets.push(en);
     let _ = recalculate_workbook(&mut wb, &EvalLimits::default());
     wb
+}
+
+#[cfg(test)]
+mod clipboard_tests {
+    use super::{html_and_text, Form};
+    use arboard::Error;
+
+    fn other_type() -> Error {
+        Error::Unknown {
+            description: "incorrect type received from clipboard".into(),
+        }
+    }
+
+    #[test]
+    fn a_copy_made_during_the_read_is_read_again() {
+        let mut reads = 0;
+        let got = html_and_text(|form| {
+            reads += 1;
+            match (form, reads) {
+                (Form::Html, 1) => Err(Error::ContentNotAvailable),
+                (Form::Html, _) | (Form::Text, 2) => Err(other_type()),
+                (Form::Text, _) => Ok("5".into()),
+            }
+        });
+        assert_eq!(got.unwrap().text.as_deref(), Some("5"));
+        assert_eq!(reads, 4);
+    }
+
+    #[test]
+    fn a_form_of_another_type_is_missing() {
+        // An image, for example.
+        assert_eq!(html_and_text(|_| Err(other_type())), Ok(Default::default()));
+        let table = html_and_text(|form| match form {
+            Form::Html => Ok("<table>".into()),
+            Form::Text => Err(other_type()),
+        });
+        assert_eq!(table.unwrap().html.as_deref(), Some("<table>"));
+    }
+
+    #[test]
+    fn a_busy_clipboard_stays_an_error() {
+        let mut reads = 0;
+        let got = html_and_text(|_| {
+            reads += 1;
+            Err(Error::ClipboardOccupied)
+        });
+        assert!(got.is_err());
+        assert_eq!(reads, 2);
+        let gone = || Error::Unknown {
+            description: "connection closed".into(),
+        };
+        assert!(html_and_text(|_| Err(gone())).is_err());
+    }
 }
