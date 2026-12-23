@@ -18,3 +18,10 @@ path = "fuzz_targets/parse_spreadsheet.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "evaluate_formula"
+path = "fuzz_targets/evaluate_formula.rs"
+test = false
+doc = false
+bench = false

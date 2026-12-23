@@ -109,7 +109,7 @@ pub(crate) fn retract(wb: &mut Workbook) {
             let rows = range.end_row - range.start_row + 1;
             let cols = range.end_col - range.start_col + 1;
             // Too large to work out here. It keeps the results of the file.
-            let size = rows as usize * cols as usize;
+            let size = (rows as usize).saturating_mul(cols as usize);
             if size > crate::edit::MAX_RANGE_EDIT_CELLS.min(room) {
                 continue;
             }
@@ -498,7 +498,7 @@ impl Spills {
                 return Some(CellError::Spill);
             }
         }
-        if rows as usize * cols as usize > self.room {
+        if (rows as usize).saturating_mul(cols as usize) > self.room {
             return Some(CellError::Limit);
         }
         None
