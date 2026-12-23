@@ -2302,7 +2302,7 @@ fn a_formula_workbook_with_unknown_parts_saves_without_a_question() {
     let bytes = jadawel_core::write_xlsx(session.workbook()).unwrap();
     let mut zip = zip::ZipWriter::new_append(Cursor::new(bytes)).unwrap();
     let options = zip::write::SimpleFileOptions::default();
-    zip.start_file("customXml/item1.xml", options).unwrap();
+    zip.start_file("customXml/item9.xml", options).unwrap();
     zip.write_all(b"<kept/>").unwrap();
     std::fs::write(&path, zip.finish().unwrap().into_inner()).unwrap();
 
@@ -2324,7 +2324,7 @@ fn a_formula_workbook_with_unknown_parts_saves_without_a_question() {
         assert_eq!(cell.value, jadawel_core::model::CellValue::Number(result));
         let file = std::fs::File::open(&path).unwrap();
         let mut zip = zip::ZipArchive::new(file).unwrap();
-        assert!(zip.by_name("customXml/item1.xml").is_ok());
+        assert!(zip.by_name("customXml/item9.xml").is_ok());
     }
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
