@@ -3,9 +3,13 @@
 use super::*;
 
 /// Where a range is after rows or columns are inserted or deleted. `None` when all of it
-/// is gone. A range that ends at the edge of the sheet keeps its end there.
+/// is gone. A range that ends at the edge of the sheet keeps its end there, and one that
+/// goes from edge to edge stays as it is.
 pub(super) fn shift_span(lo: u32, hi: u32, at: u32, delta: i64, limit: u32) -> Option<(u32, u32)> {
     if delta > 0 {
+        if lo == 0 && hi + 1 == limit {
+            return Some((lo, hi));
+        }
         let moved = |index: u32| {
             if index >= at {
                 i64::from(index) + delta
@@ -21,6 +25,9 @@ pub(super) fn shift_span(lo: u32, hi: u32, at: u32, delta: i64, limit: u32) -> O
     let end = at.saturating_add(count);
     if lo >= at && hi < end {
         return None;
+    }
+    if lo == 0 && hi + 1 == limit {
+        return Some((lo, hi));
     }
     if hi < at {
         return Some((lo, hi));
