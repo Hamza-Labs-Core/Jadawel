@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 //! `SUMIFS`, `COUNTIFS`, `AVERAGEIFS`, `MAXIFS` and `MINIFS`. The cells of each range are
 //! put in order once, so that thousands of formulas can ask for them.
-use super::dates::{plain_digits, read, Meant};
+use super::dates::{
+    can_be_date, date_bounds, date_numbers, numbers_of_date, plain_digits, read, Meant,
+};
 use super::lookup::Attempt;
 use super::*;
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 /// The most conditions that Excel takes.
 const MAX_CONDITIONS: usize = 127;
@@ -39,8 +42,13 @@ pub(super) struct Block {
     written: Numbers,
     /// Text that is a number in some countries.
     unsure: Places,
+    /// Text that can be a date in some language, by the numbers in it.
+    dated: HashMap<Vec<u32>, Places>,
     /// In small letters.
     texts: HashMap<String, Places>,
+    /// The cells that are numbers, without text, and the same from small to large.
+    amounts: Vec<f64>,
+    sorted: OnceLock<Vec<f64>>,
 }
 
 struct Condition {
@@ -55,6 +63,11 @@ struct Condition {
 fn key(n: f64) -> i64 {
     let bits = (n + 0.).to_bits() as i64;
     bits ^ (((bits >> 63) as u64) >> 1) as i64
+}
+
+/// The number of a key.
+fn number(key: i64) -> f64 {
+    f64::from_bits((key ^ (((key >> 63) as u64) >> 1) as i64) as u64)
 }
 
 /// Those of the places that are in these rows.
@@ -88,7 +101,10 @@ impl Block {
             numbers: Numbers::new(),
             written: Numbers::new(),
             unsure: Places::new(),
+            dated: HashMap::new(),
             texts: HashMap::new(),
+            amounts: Vec::new(),
+            sorted: OnceLock::new(),
         }
     }
 
@@ -106,7 +122,11 @@ impl Block {
         };
         add(&mut self.filled);
         match value {
-            CellValue::Number(n) if !n.is_nan() => add(self.numbers.entry(key(*n)).or_default()),
+            CellValue::Number(n) if !n.is_nan() => {
+                add(self.numbers.entry(key(*n)).or_default());
+                self.amounts.push(*n);
+                self.sorted.take();
+            }
             CellValue::Text(_) | CellValue::RichText(_) => {
                 let text: String = lower_chars(&value.to_plain_string()).into_iter().collect();
                 match text.trim().parse::<f64>() {
@@ -115,7 +135,11 @@ impl Block {
                     Err(_) => match read(&text, date_1904) {
                         Meant::Number(n) => add(self.written.entry(key(n)).or_default()),
                         Meant::Unsure => add(&mut self.unsure),
-                        Meant::Text => {}
+                        Meant::Text => {
+                            if let Some(numbers) = date_numbers(&text) {
+                                add(self.dated.entry(numbers).or_default());
+                            }
+                        }
                     },
                 }
                 add(self.texts.entry(text).or_default());
@@ -142,7 +166,7 @@ impl Condition {
         if let Some(text) = one_text(&self.test) {
             let found = self.block.texts.get(&text).map(|all| part(all, rows));
             let count = found.as_ref().map_or(0, ExactSizeIterator::len);
-            if count >= most {
+            if count > most {
                 return (None, 1);
             }
             return (Some(found.into_iter().flatten().collect()), count + 1);
@@ -170,12 +194,14 @@ impl Condition {
 
 /// The text that a condition asks for, if it asks for one text only.
 fn one_text(test: &Criteria) -> Option<String> {
+    (test.op == CriteriaOp::Eq).then(|| plain_text(test))?
+}
+
+/// The text in a condition, if nothing in it stands for other text.
+fn plain_text(test: &Criteria) -> Option<String> {
     let CriteriaTarget::Text { pattern, .. } = &test.target else {
         return None;
     };
-    if test.op != CriteriaOp::Eq {
-        return None;
-    }
     pattern
         .iter()
         .map(|token| match token {
@@ -203,6 +229,11 @@ impl EvalCtx<'_, '_> {
 
     fn count_ifs(&mut self, wb: &Workbook, at: CellCoord, args: &[Expr]) -> Attempt<f64> {
         let conditions = self.conditions(wb, at, args, None)?;
+        if let [condition] = conditions.as_slice() {
+            if let Some(count) = self.count_at_once(condition)? {
+                return Ok(count as f64);
+            }
+        }
         if conditions.iter().any(|condition| !condition.blank) {
             return Ok(self.places(wb, &conditions, None)?.len() as f64);
         }
@@ -224,6 +255,43 @@ impl EvalCtx<'_, '_> {
         let blank = all.saturating_sub(filled.len() as u64);
         let found = self.matching(wb, &conditions, filled, None)?;
         Ok((blank + found.len() as u64) as f64)
+    }
+
+    /// How many cells a single condition is true for, if it takes no look at each of them.
+    /// That makes the rank of every row, or a count that runs down a column, fast.
+    fn count_at_once(&mut self, condition: &Condition) -> Attempt<Option<usize>> {
+        let (test, block, rows) = (&condition.test, &condition.block, condition.rows());
+        if condition.blank {
+            return Ok(None);
+        }
+        if let Some(text) = one_text(test) {
+            let places = block.texts.get(&text);
+            return Ok(Some(places.map_or(0, |places| part(places, rows).len())));
+        }
+        let CriteriaTarget::Number(n) = test.target else {
+            return Ok(None);
+        };
+        let is_order = !matches!(test.op, CriteriaOp::Eq | CriteriaOp::Ne);
+        if !is_order || part(&block.filled, rows).len() < block.filled.len() {
+            return Ok(None);
+        }
+        if block.sorted.get().is_none() {
+            if let Some(error) = self.charge_work(block.amounts.len() as u64 * 16) {
+                return Err(error);
+            }
+        }
+        let sorted = block.sorted.get_or_init(|| {
+            let mut sorted = block.amounts.clone();
+            sorted.sort_unstable_by(f64::total_cmp);
+            sorted
+        });
+        let up_to = |most: i32| sorted.partition_point(|x| compare_numbers(*x, n) <= most);
+        Ok(Some(match test.op {
+            CriteriaOp::Lt => up_to(-1),
+            CriteriaOp::Le => up_to(0),
+            CriteriaOp::Gt => sorted.len() - up_to(0),
+            _ => sorted.len() - up_to(-1),
+        }))
     }
 
     fn total_ifs(
@@ -336,7 +404,7 @@ impl EvalCtx<'_, '_> {
             between(numbers, n, n).any(|places| part(places, rows).len() > 0)
         };
         // Excel finds errors with it, which is not done here.
-        self.unsupported |= matches!(asked, CellValue::Error(_));
+        self.unsupported |= matches!(asked, CellValue::Error(_)) || unknown(asked);
         let mut test = Criteria::parse(asked)?;
         if let CriteriaTarget::Text { lower, .. } = &test.target {
             let raw = asked.to_plain_string();
@@ -355,7 +423,12 @@ impl EvalCtx<'_, '_> {
                         test.target = CriteriaTarget::Number(n);
                     }
                     Meant::Unsure => self.unsupported = true,
-                    Meant::Text => {}
+                    Meant::Text => {
+                        let numbers = plain_text(&test).and_then(|text| date_numbers(&text));
+                        if let Some(numbers) = numbers {
+                            self.look_for_date(wb, &numbers, test.op, block, rows)?;
+                        }
+                    }
                 }
             }
         }
@@ -363,9 +436,42 @@ impl EvalCtx<'_, '_> {
             if matches!(test.op, CriteriaOp::Eq | CriteriaOp::Ne) {
                 // Excel finds a date that was typed as text too, if it can read it.
                 self.unsupported |= has(&block.written, n) || part(&block.unsure, rows).len() > 0;
+                if !block.dated.is_empty() {
+                    let dates = numbers_of_date(n, wb.date_1904);
+                    let mut texts = dates.iter().filter_map(|date| block.dated.get(date));
+                    self.unsupported |= texts.any(|places| part(places, rows).len() > 0);
+                }
             }
         }
         Ok(test)
+    }
+
+    /// A condition may be a date with a month in a language that is not known here. It makes
+    /// no difference unless there is such a date.
+    fn look_for_date(
+        &mut self,
+        wb: &Workbook,
+        numbers: &[u32],
+        op: CriteriaOp,
+        block: &Block,
+        rows: Rows,
+    ) -> Attempt<()> {
+        let is_order = !matches!(op, CriteriaOp::Eq | CriteriaOp::Ne);
+        let (low, high) = match is_order {
+            true => (f64::NEG_INFINITY, f64::INFINITY),
+            false => date_bounds(numbers, wb.date_1904),
+        };
+        for (&at, places) in block.numbers.range(key(low)..=key(high)) {
+            if let Some(error) = self.charge_work(4) {
+                return Err(error);
+            }
+            let is_date = is_order || can_be_date(numbers, number(at), wb.date_1904);
+            if is_date && part(places, rows).len() > 0 {
+                self.unsupported = true;
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// The places that all of the conditions are true for. If all of them are true for
@@ -467,6 +573,12 @@ impl EvalCtx<'_, '_> {
             return Ok(());
         }
         let (sheet, r1, c1, r2, c2) = range;
+        let is_too_long = self.too_long.iter().any(|&(s, first, from, last, to)| {
+            (s, from, to) == (sheet, c1, c2) && r1 <= first && last <= r2
+        });
+        if is_too_long {
+            return Err(self.hit_limit());
+        }
         let mut blocks = self.blocks.remove(&(sheet, c1, c2)).unwrap_or_default();
         // The blocks that touch the range become one.
         let (mut first, mut last) = (r1, r2);
@@ -551,6 +663,7 @@ impl EvalCtx<'_, '_> {
             }
             *count += 1;
             if *count > self.limits.max_range_elements {
+                self.too_long.push((sheet, r1, c1, r2, c2));
                 return Err(self.hit_limit());
             }
             let text = match &cell.value {

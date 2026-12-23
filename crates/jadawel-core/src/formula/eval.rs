@@ -397,6 +397,7 @@ fn recalculate_once(
         limit_coords: BTreeSet::new(),
         totals: Some(HashMap::new()),
         blocks: HashMap::new(),
+        too_long: Vec::new(),
         circular: &circular,
         seed,
     };
@@ -916,6 +917,7 @@ pub fn evaluate_formula_str_at(
         limit_coords: BTreeSet::new(),
         totals: Some(HashMap::new()),
         blocks: HashMap::new(),
+        too_long: Vec::new(),
         circular: &empty,
         seed: random_seed(),
     };
@@ -965,6 +967,7 @@ pub fn evaluate_formula_str_with_clock(
         limit_coords: BTreeSet::new(),
         totals: Some(HashMap::new()),
         blocks: HashMap::new(),
+        too_long: Vec::new(),
         circular: &empty,
         seed: random_seed(),
     };
@@ -1010,6 +1013,8 @@ struct EvalCtx<'a, 'c> {
     /// The cells that conditions are for, by sheet, first and last column. They are kept
     /// from one formula to the next as long as there are totals.
     blocks: HashMap<(usize, u32, u32), conditions::Blocks>,
+    /// Ranges with more cells than conditions may read, so that they are only tried once.
+    too_long: Vec<RangeKey>,
     circular: &'a HashSet<CellCoord>,
     /// See [`random_seed`].
     seed: u64,

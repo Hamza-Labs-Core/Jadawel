@@ -457,3 +457,180 @@ fn thousands_of_formulas_share_a_hundred_thousand_rows() {
     let value = &book.sheets[0].get_cell(13, 5).unwrap().value;
     assert_eq!(*value, CellValue::Number(f64::from(expected)));
 }
+
+/// Whether Excel reads the name of a month depends on the language of the computer.
+#[test]
+fn month_names_in_conditions_keep_the_result() {
+    let days = session(&[
+        &["=DATE(2016,1,1)", "5"],
+        &["=DATE(2026,1,1)", "5"],
+        &["=DATE(2026,1,5)", "5"],
+        &["2016", "5"],
+    ]);
+    for (asked, left) in [
+        ("januar 2016", true),
+        ("<>januar 2016", true),
+        ("1-janv-26", true),
+        ("1 janvier 2026 10:00", true),
+        ("2026年1月5日", true),
+        // A month that is known in Morocco is never sure.
+        ("٥ غشت ٢٠٢٦", true),
+        (">=januar 2016", true),
+        // No such day is there, or it is no date.
+        ("januar 2017", false),
+        ("2 janvier 2026", false),
+        ("item 9", false),
+        ("*januar 2016", false),
+        ("part 12345", false),
+    ] {
+        let formula = format!("SUMIFS(B1:B4,A1:A4,\"{asked}\")");
+        assert_eq!(is_left(days.workbook(), &formula), left, "{formula}");
+    }
+    let texts = session(&[
+        &["januar 2016", "5"],
+        &["item 5", "5"],
+        &["1-janv-26", "5"],
+        &["1 janvier 2026 10:00", "5"],
+        &["2026年1月5日", "5"],
+    ]);
+    for (row, asked, left) in [
+        (1, "DATE(2016,1,1)", true),
+        (1, "\"<>\"&DATE(2016,1,1)", true),
+        (1, "DATE(2016,1,2)", false),
+        (1, "2016", false),
+        (2, "\"item 5\"", false),
+        (2, "DATE(2016,1,1)", false),
+        (2, "5", false),
+        (3, "DATE(2026,1,1)", true),
+        (3, "DATE(2025,1,1)", false),
+        (4, "DATE(2026,1,1)+10/24", true),
+        (5, "DATE(2026,1,5)", true),
+        (5, "DATE(2026,2,5)", false),
+    ] {
+        let formula = format!("SUMIFS(B{row}:B{row},A{row}:A{row},{asked})");
+        assert_eq!(is_left(texts.workbook(), &formula), left, "{formula}");
+    }
+    let mut old = EditSession::new_blank(false).workbook().clone();
+    old.date_1904 = true;
+    for (row, value) in [CellValue::text("5 januar 2026"), CellValue::Number(5.)]
+        .into_iter()
+        .enumerate()
+    {
+        let cell = Cell {
+            value,
+            ..Cell::default()
+        };
+        old.sheets[0].set_cell(0, row as u32, cell);
+    }
+    assert!(is_left(&old, "SUMIFS(B1:B1,A1:A1,DATE(2026,1,5))"));
+    assert!(!is_left(&old, "SUMIFS(B1:B1,A1:A1,DATE(2026,1,6))"));
+}
+
+fn long_enough() -> EvalLimits {
+    // The time depends on the machine, the number of steps does not.
+    EvalLimits {
+        max_duration: Duration::from_secs(120),
+        ..EvalLimits::default()
+    }
+}
+
+fn formula(text: String) -> Cell {
+    Cell {
+        formula: Some(text.into()),
+        ..Cell::default()
+    }
+}
+
+#[test]
+fn a_column_that_is_too_long_is_read_once() {
+    let mut book = EditSession::new_blank(false).workbook().clone();
+    let sheet = &mut book.sheets[0];
+    for row in 0..200_001_u32 {
+        let cell = Cell {
+            value: CellValue::Number(1.),
+            ..Cell::default()
+        };
+        sheet.set_cell(row, 0, cell);
+    }
+    for row in 0..60_u32 {
+        sheet.set_cell(row, 3, formula(format!("COUNTIFS(A:A,{row})")));
+    }
+    // A part of it is not too long.
+    sheet.set_cell(60, 3, formula("COUNTIFS(A1:A1000,1)".into()));
+    let report = recalculate_workbook(&mut book, &long_enough()).unwrap();
+    assert!(!report.timed_out, "{} steps", report.steps_used);
+    let last = &book.sheets[0].get_cell(60, 3).unwrap().value;
+    assert_eq!(*last, CellValue::Number(1_000.));
+}
+
+#[test]
+fn ranks_and_counts_of_one_text_are_fast() {
+    const ROWS: u32 = 10_000;
+    let mut book = EditSession::new_blank(false).workbook().clone();
+    let sheet = &mut book.sheets[0];
+    for row in 0..ROWS {
+        let number = Cell {
+            value: CellValue::Number(f64::from(row * 7_919 % ROWS)),
+            ..Cell::default()
+        };
+        sheet.set_cell(row, 0, number);
+        let text = Cell {
+            value: CellValue::text("Riyadh"),
+            ..Cell::default()
+        };
+        sheet.set_cell(row, 1, text);
+        let n = row + 1;
+        sheet.set_cell(row, 3, formula(format!("COUNTIFS(A:A,\">\"&A{n})+1")));
+        if row < ROWS / 2 {
+            sheet.set_cell(row, 4, formula(format!("COUNTIFS(B$1:B{n},B{n})")));
+        }
+    }
+    let report = recalculate_workbook(&mut book, &long_enough()).unwrap();
+    assert!(!report.timed_out, "{} steps", report.steps_used);
+    for row in [0, 1, 77, ROWS - 1] {
+        let value = |col| book.sheets[0].get_cell(row, col).unwrap().value.clone();
+        let rank = f64::from(ROWS - row * 7_919 % ROWS);
+        assert_eq!(value(3), CellValue::Number(rank), "{row}");
+    }
+    let last = &book.sheets[0].get_cell(ROWS / 2 - 1, 4).unwrap().value;
+    assert_eq!(*last, CellValue::Number(f64::from(ROWS / 2)));
+}
+
+/// The short way against the general one, with two conditions.
+#[test]
+fn a_count_by_size_leaves_out_text_and_blank_cells() {
+    let mut book = session(&[&["3"], &["1"], &["x"], &["3"], &[""], &["TRUE"], &["-2"]])
+        .workbook()
+        .clone();
+    let text = Cell {
+        value: CellValue::text("9"),
+        ..Cell::default()
+    };
+    book.sheets[0].set_cell(7, 0, text);
+    for op in [">", ">=", "<", "<="] {
+        for n in ["-3", "-2", "1", "2", "3", "4"] {
+            let short = format!("COUNTIFS(A1:A8,\"{op}{n}\")");
+            let general = format!("COUNTIFS(A1:A8,\"{op}{n}\",A1:A8,\"<>none\")");
+            assert_eq!(value(&book, &short), value(&book, &general), "{short}");
+        }
+    }
+    check(
+        &session(&[&["3"], &["1"], &["3"]]),
+        &[
+            ("COUNTIFS(A:A,\">=3\")", 2.),
+            ("COUNTIFS(A:A,\"<3\")", 1.),
+            ("COUNTIFS(A2:A3,\">1\")", 1.),
+        ],
+    );
+}
+
+#[test]
+fn a_condition_that_is_not_known_keeps_the_result() {
+    let s = session(&[&["3"], &["1"]]);
+    for formula in [
+        "SUMPRODUCT(COUNTIFS(A1:A2,INDEX(ROW(A:A),5000)))",
+        "SUMPRODUCT(MONTH(INDEX(ROW(A:A),5000)))",
+    ] {
+        assert!(is_left(s.workbook(), formula), "{formula}");
+    }
+}

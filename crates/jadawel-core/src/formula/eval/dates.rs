@@ -4,12 +4,14 @@
 //! from 1904 are moved to it and back.
 use super::lookup::Attempt;
 use super::*;
-use chrono::Datelike;
+use chrono::{Datelike, NaiveDate};
 
 /// 31 December 9999.
 const LAST_DAY: i64 = 2_958_465;
 /// The first day of books that count from 1904.
 const DAY_1904: i64 = 1_462;
+/// 1 January 1930.
+const DAY_1930: i64 = 10_959;
 
 const MONTHS: [&str; 12] = [
     "january",
@@ -111,7 +113,7 @@ pub(super) fn plain_digits(text: &str) -> Option<String> {
 enum Reads {
     /// Where a date is expected. A word can be a month in any language.
     Date,
-    /// Beside others, such as `item 5`, which are no dates.
+    /// Beside others, such as `item 5`. Whether they can be a date is asked later.
     Any,
 }
 
@@ -159,27 +161,85 @@ fn may_be_number(text: &str) -> bool {
         })
 }
 
-/// Whether a text is a day, one to three words and a year, as in `1 janvier 2026`,
-/// `5 de enero de 2026` or `15 كانون الثاني 2026`.
-fn may_be_date(text: &str) -> bool {
-    let parts: Vec<&str> = text
-        .split(|c: char| c.is_whitespace() || "-/.,".contains(c))
-        .filter(|part| !part.is_empty())
-        .collect();
-    let digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
-    match parts.as_slice() {
-        [day, words @ .., year] => {
-            digits(day)
-                && day.len() <= 2
-                && digits(year)
-                && year.len() == 4
-                && (1..=3).contains(&words.len())
-                && words
-                    .iter()
-                    .all(|word| word.chars().all(char::is_alphabetic))
-        }
-        _ => false,
+/// The numbers in a text that can be a date with the name of a month that is not known here,
+/// such as `januar 2016`, `1-janv-26` or `2026年1月5日`: from small to large, each of them
+/// once. Without the time of day.
+pub(super) fn date_numbers(text: &str) -> Option<Vec<u32>> {
+    let plain = plain_digits(text);
+    let text = plain.as_deref().unwrap_or(text).to_lowercase();
+    let has_digit = text.contains(|c: char| c.is_ascii_digit());
+    if !has_digit || !text.contains(char::is_alphabetic) || may_be_number(&text) {
+        return None;
     }
+    let mut words: Vec<&str> = text.split_whitespace().collect();
+    if matches!(words.last(), Some(&"am" | &"pm")) {
+        words.truncate(words.len().saturating_sub(2));
+    }
+    let mut numbers = Vec::new();
+    for word in words.iter().filter(|word| !word.contains(':')) {
+        for digits in word.split(|c: char| !c.is_ascii_digit()) {
+            match digits.len() {
+                0 => {}
+                1..=4 => numbers.push(digits.parse().ok()?),
+                _ => return None,
+            }
+        }
+    }
+    numbers.sort_unstable();
+    numbers.dedup();
+    (1..=3).contains(&numbers.len()).then_some(numbers)
+}
+
+/// Whether these numbers, from [`date_numbers`], can be the date that `n` is.
+pub(super) fn can_be_date(numbers: &[u32], n: f64, date_1904: bool) -> bool {
+    let Ok(day) = to_day(n, date_1904) else {
+        return false;
+    };
+    let (y, m, d) = parts(day);
+    let y = y as u32;
+    if numbers == [y] {
+        // Only a month and a year, which is the first day.
+        return d == 1;
+    }
+    // Two digits are a year from 1930 on.
+    (numbers.contains(&y) || day >= DAY_1930)
+        && numbers.iter().all(|part| [y, y % 100, m, d].contains(part))
+}
+
+/// All that [`date_numbers`] can give for the date that `n` is.
+pub(super) fn numbers_of_date(n: f64, date_1904: bool) -> Vec<Vec<u32>> {
+    let Ok(day) = to_day(n, date_1904) else {
+        return Vec::new();
+    };
+    let (y, m, d) = parts(day);
+    let all = [y as u32, y as u32 % 100, m, d];
+    let mut found: Vec<Vec<u32>> = (1..16_u32)
+        .map(|chosen| {
+            let mut some: Vec<u32> = (0..4)
+                .filter(|i| (chosen >> i) & 1 == 1)
+                .map(|i| all[i])
+                .collect();
+            some.sort_unstable();
+            some.dedup();
+            some
+        })
+        .filter(|numbers| can_be_date(numbers, n, date_1904))
+        .collect();
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+/// The first and the last number that [`can_be_date`] can be true for.
+pub(super) fn date_bounds(numbers: &[u32], date_1904: bool) -> (f64, f64) {
+    let first = if date_1904 { DAY_1904 } else { 0 };
+    let year = numbers.iter().find(|n| (1900..=9999).contains(*n));
+    let (from, to) = match year {
+        Some(&y) => (day_of(y as i32, 1, 1), day_of(y as i32, 12, 31)),
+        None => (Some(DAY_1930), None),
+    };
+    let to = to.unwrap_or(LAST_DAY) - first + 1;
+    ((from.unwrap_or(0) - first) as f64, to as f64)
 }
 
 /// Read a date, a time, or both. Days and months in digits are only read after the year,
@@ -187,12 +247,13 @@ fn may_be_date(text: &str) -> bool {
 fn moment(text: &str, date_1904: bool, reads: Reads) -> Said {
     let text = text.to_lowercase();
     if !may_be_number(&text) {
-        // A month may have a name that is not known here.
-        let may_be = match reads {
-            Reads::Date => text.contains(|c: char| c.is_ascii_digit()),
-            Reads::Any => may_be_date(&text),
+        // A month may have a name that is not known here. See `date_numbers`.
+        let has_digit = text.contains(|c: char| c.is_ascii_digit());
+        return if reads == Reads::Date && has_digit {
+            Said::Unsure
+        } else {
+            Said::Text
         };
-        return if may_be { Said::Unsure } else { Said::Text };
     }
     let mut words: Vec<&str> = text.split_whitespace().collect();
     let half = match words.last() {
@@ -491,6 +552,7 @@ impl EvalCtx<'_, '_> {
 
     fn as_date_number(&mut self, wb: &Workbook, value: &CellValue) -> Attempt<f64> {
         if !matches!(value, CellValue::Text(_) | CellValue::RichText(_)) {
+            self.unsupported |= unknown(value);
             return coerce_number(value);
         }
         match read_as(&value.to_plain_string(), wb.date_1904, Reads::Date) {
