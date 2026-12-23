@@ -148,7 +148,7 @@ pub fn sheets_macros_may_miss(wb: &Workbook, kind: ExcelKind) -> Vec<String> {
     if !kind.has_macros() {
         return Vec::new();
     }
-    crate::keep::sheets_macros_may_miss(wb)
+    crate::keep::sheets_macros_may_miss(wb, kind)
 }
 
 /// Everything that saving `wb` as `.xlsx` leaves out. See [`losses_on_save_as`].

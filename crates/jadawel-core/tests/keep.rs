@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use jadawel_core::losses::{
     losses_on_save, losses_on_save_as, sheets_macros_may_miss, LossKind as K,
 };
-use jadawel_core::model::{Color, MergedRange};
+use jadawel_core::model::{CellValue, Color, MergedRange};
 use jadawel_core::{write_excel, write_xlsx, EditSession, ExcelKind, StylePatch, Workbook};
 use package::{Package, ARABIC, ARABIC_NAME, MAIN, REL, SALES};
 
@@ -809,6 +809,120 @@ fn a_workbook_with_macros_stays_one() {
         sheets_macros_may_miss(session.workbook(), ExcelKind::Xlsm),
         none
     );
+}
+
+/// A workbook whose macros have functions with names that Excel has used since.
+fn with_own_functions() -> Package {
+    with_macros().after(
+        SALES,
+        r#"<c r="B1"><v>10</v></c>"#,
+        r#"<c r="C1" t="str"><f>RegexExtract(A1,1)</f><v>kept</v></c><c r="D1" t="str"><f>TextJoin(A1,B1)</f><v>kept too</v></c><c r="E1"><f>_xlfn.TEXTJOIN(",",TRUE,1,2)</f><v>0</v></c><c r="F1"><f>_xlfn.IFNA(5,1)</f><v>5</v></c>"#,
+    )
+    .after(BOOK, "<definedNames>", r#"<definedName name="Joined">Concat(Sales!$A$1)</definedName>"#)
+}
+
+#[test]
+fn functions_of_the_macros_are_not_taken_for_those_of_excel() {
+    let mut session = open(&with_own_functions());
+    let cell = |session: &EditSession, sheet: usize, col| {
+        let cell = session.workbook().sheets[sheet].get_cell(0, col).unwrap();
+        (
+            cell.value.clone(),
+            cell.formula.clone().unwrap().to_string(),
+        )
+    };
+    let text = |text: &str| CellValue::text(text);
+    // The edit calculates everything again, except what only the macros can.
+    session.set_cell_input(0, 0, 0, "4").unwrap();
+    assert!(session.recalc_report().incomplete());
+    assert_eq!(cell(&session, 0, 2).0, text("kept"));
+    assert_eq!(cell(&session, 0, 3).0, text("kept too"));
+    assert_eq!(cell(&session, 0, 4).0, text("1,2"));
+    let book = session.workbook();
+    assert_eq!(book.shown_formula("TextJoin(A1,B1)"), "TextJoin(A1,B1)");
+    assert_eq!(book.shown_formula("_xlfn.TEXTJOIN(1)"), "_xlfn.TEXTJOIN(1)");
+    assert_eq!(book.shown_formula("_xlfn.IFNA(1,2)"), "IFNA(1,2)");
+
+    // Typed, it is the function of the macros too. Others are those of Excel.
+    session
+        .set_cell_input(0, 1, 2, "=TEXTJOIN(\",\",TRUE,1,2)")
+        .unwrap();
+    session
+        .set_cell_input(0, 1, 3, "=XLOOKUP(1,A1:A2,B1:B2)")
+        .unwrap();
+    assert!(session.undo() && session.redo());
+    session.rename_sheet(0, "Income").unwrap();
+    let copy = session.copy_sheet(0, None).unwrap();
+    assert_eq!(
+        cell(&session, copy, 3),
+        (text("kept too"), "TextJoin(A1,B1)".into())
+    );
+
+    for kind in [ExcelKind::Xlsm, ExcelKind::Xlsx] {
+        let saved = Package::read(&write_excel(session.workbook(), kind).unwrap());
+        assert!(saved.text(BOOK).contains(">Concat(Income!$A$1)<"));
+        let sheets = saved
+            .parts
+            .keys()
+            .filter(|p| p.starts_with("xl/worksheets/sheet"));
+        let sheets = sheets.map(|path| saved.text(path));
+        let sheets: Vec<_> = sheets.filter(|xml| xml.contains("RegexExtract")).collect();
+        assert_eq!(sheets.len(), 2, "the sheet and its copy");
+        for sheet in sheets {
+            for part in [
+                "<f>RegexExtract(A1,1)</f><v>kept</v>",
+                "<f>TextJoin(A1,B1)</f><v>kept too</v>",
+                "<f>_xlfn.TEXTJOIN(",
+                "<f>_xlfn.IFNA(5,1)</f>",
+                "<f>TEXTJOIN(",
+                "<f>_xlfn.XLOOKUP(",
+            ] {
+                assert_eq!(sheet.matches(part).count(), 1, "{part} in {sheet}");
+            }
+        }
+    }
+}
+
+#[test]
+fn rules_that_call_the_macros_count_too() {
+    let rule = r#"<conditionalFormatting sqref="A1"><cfRule type="expression" priority="9"><formula>Unique(A1)&gt;1</formula></cfRule></conditionalFormatting>"#;
+    let types = "application/vnd.ms-office.vbaProject";
+    let plain = Package::new().after(SALES, "</sheetData>", rule);
+    let macros = plain.clone().part(VBA, types, vec![1]);
+    for (package, file) in [
+        (macros, "<f>UNIQUE(A1)</f>"),
+        (plain, "<f>_xlfn.UNIQUE(A1)</f>"),
+    ] {
+        let mut session = open(&package);
+        session.set_cell_input(0, 0, 3, "=UNIQUE(A1)").unwrap();
+        let saved = write_excel(session.workbook(), ExcelKind::Xlsm).unwrap();
+        let saved = Package::read(&saved);
+        assert!(saved.text(SALES).contains(file), "{}", saved.text(SALES));
+        assert!(saved.text(SALES).contains(rule));
+    }
+}
+
+/// Excel does not run the macros of a file from the internet, nor those of its copy.
+#[cfg(windows)]
+#[test]
+fn a_copy_of_a_download_is_marked_as_one() {
+    let dir = std::env::temp_dir().join(format!("jadawel-mark-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mark = |name: &str| dir.join(format!("{name}:Zone.Identifier"));
+    let source = dir.join("a.xlsm");
+    let package = with_macros().bytes();
+    std::fs::write(&source, &package).unwrap();
+    let copy = |name: &str| {
+        let target = dir.join(name);
+        jadawel_core::write::write_bytes_atomic(&package, &target, Some(&source), false).unwrap();
+        std::fs::read_to_string(mark(name)).ok()
+    };
+    assert_eq!(copy("b.xlsm"), None);
+    let text = "[ZoneTransfer]\r\nZoneId=3\r\n";
+    std::fs::write(mark("a.xlsm"), text).unwrap();
+    assert_eq!(copy("c.xlsm").as_deref(), Some(text));
+    assert_eq!(copy("d.csv"), None);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

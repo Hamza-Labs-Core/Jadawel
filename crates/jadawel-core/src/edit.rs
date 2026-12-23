@@ -2580,6 +2580,7 @@ impl EditSession {
                         &tbl.columns,
                         usize::MAX,
                         true,
+                        &wb.own_functions,
                     ) {
                         rp.xml = patched;
                         tbl.raw_part = Some(rp);
@@ -3424,7 +3425,10 @@ fn check_formula_length(formula: &str) -> Result<()> {
     // Prefixes make a function name less than ten times as long.
     if long(formula)
         || formula.len() > MAX_FORMULA_CHARS / 10
-            && long(&crate::formula::excel_names::to_file(formula))
+            && long(&crate::formula::excel_names::to_file(
+                formula,
+                &Default::default(),
+            ))
     {
         return Err(JadawelError::MalformedContent(
             FORMULA_LENGTH_MESSAGE.to_string(),

@@ -388,6 +388,7 @@ fn note_unkept_parts(
     names.extend(zip.ignored_active_parts.iter().cloned());
     names.retain(|name| !held.contains(&name.to_ascii_lowercase()));
     crate::losses::parts(wb, names.iter().map(String::as_str));
+    wb.own_functions = crate::keep::own_functions(wb, &names);
 }
 
 /// Repairs duplicate/zero table IDs or duplicate/empty table names across sheets

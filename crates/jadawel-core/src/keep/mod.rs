@@ -30,6 +30,7 @@ use roxmltree::Node;
 
 use crate::error::{JadawelError, Result};
 use crate::excel_kind::ExcelKind;
+use crate::formula::excel_names::OwnFunctions;
 use crate::losses::{KindSet, LossKind};
 use crate::model::{Cell, CellValue, Sheet, Workbook};
 use crate::security::SecurityLimits;
@@ -401,7 +402,7 @@ fn is_macro(path: &str) -> bool {
 }
 
 /// Sheets that do not have the name any more that macros may know them by.
-pub(crate) fn sheets_macros_may_miss(wb: &Workbook) -> Vec<String> {
+pub(crate) fn sheets_macros_may_miss(wb: &Workbook, kind: ExcelKind) -> Vec<String> {
     let Some(source) = ready(wb).filter(|s| s.parts.iter().any(|part| is_macro(part))) else {
         return Vec::new();
     };
@@ -412,10 +413,52 @@ pub(crate) fn sheets_macros_may_miss(wb: &Workbook) -> Vec<String> {
         })
     };
     let names = source.names.iter();
-    names
+    let missing: Vec<_> = names
         .filter(|(position, name)| !is_here(**position, name))
         .map(|(_, name)| name.clone())
-        .collect()
+        .collect();
+    // Without a plan the macros do not stay, and that is said instead.
+    if missing.is_empty() || plan::Plan::new(wb, source, kind).is_none() {
+        return Vec::new();
+    }
+    missing
+}
+
+/// The functions of the macros in a file that was just read. The rules for its cells may
+/// call some that no cell does.
+pub(crate) fn own_functions(wb: &Workbook, parts: &[String]) -> OwnFunctions {
+    if !parts
+        .iter()
+        .any(|part| is_macro(&part.to_ascii_lowercase()))
+    {
+        return OwnFunctions::default();
+    }
+    let mut rules = Vec::new();
+    for kept in wb.sheets.iter().filter_map(|sheet| sheet.kept.as_ref()) {
+        let Ok(doc) = roxmltree::Document::parse(&kept.shell) else {
+            continue;
+        };
+        let formula = |node: &Node<'_, '_>| {
+            matches!(
+                node.tag_name().name(),
+                "formula" | "formula1" | "formula2" | "f"
+            )
+        };
+        let found = doc.descendants().filter(formula);
+        rules.extend(found.filter_map(|node| node.text().map(str::to_owned)));
+    }
+    let sheets = || wb.sheets.iter();
+    let cells = sheets().flat_map(|s| s.cells.values().filter_map(|c| c.formula.as_deref()));
+    let columns = sheets().flat_map(|s| s.tables.iter().flat_map(|t| &t.columns));
+    let columns = columns.flat_map(|c| [&c.calculated_column_formula, &c.totals_row_formula]);
+    let names = sheets().flat_map(|s| s.local_names.values());
+    let names = names.chain(wb.defined_names.values()).map(String::as_str);
+    OwnFunctions::in_formulas(
+        cells
+            .chain(columns.filter_map(|f| f.as_deref()))
+            .chain(names)
+            .chain(rules.iter().map(String::as_str)),
+    )
 }
 
 /// What a save loses on each sheet, and in the whole workbook. `None` if the save does not
