@@ -5295,7 +5295,7 @@ struct AxisEndpoint {
 /// Parse and shift whole-column (`A:A`, `$A:B`) or whole-row (`1:1`, `$1:5`) range references.
 /// Returns `Some((consumed_len, Some(shifted)))` on valid shift, `Some((consumed_len, None))`
 /// when shifted out of Excel bounds (`#REF!`), or `None` if `slice` does not start with one.
-fn parse_and_shift_whole_axis_range(
+pub(crate) fn parse_and_shift_whole_axis_range(
     slice: &str,
     d_row: i64,
     d_col: i64,

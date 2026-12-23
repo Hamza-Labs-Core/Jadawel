@@ -2119,6 +2119,15 @@ pub fn shift_formula_refs(formula: &str, dr: i64, dc: i64) -> String {
                 .next_back()
                 .is_some_and(|p| p.is_alphanumeric() || p == '_' || p == '.');
 
+        if !prev_is_ident && (ch == '$' || ch.is_ascii_alphanumeric()) {
+            if let Some((whole, shifted)) =
+                crate::edit::parse_and_shift_whole_axis_range(&formula[i..], dr, dc)
+            {
+                out.push_str(shifted.as_deref().unwrap_or("#REF!"));
+                i += whole;
+                continue;
+            }
+        }
         if !prev_is_ident && (ch == '$' || ch.is_ascii_alphabetic()) {
             let mut j = i;
             let abs_col = bytes.get(j) == Some(&b'$');

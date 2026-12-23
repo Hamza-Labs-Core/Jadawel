@@ -1,4 +1,5 @@
 pub mod ast;
+mod cells;
 pub mod eval;
 pub(crate) mod excel_names;
 pub mod lexer;

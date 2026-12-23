@@ -311,7 +311,8 @@ fn repro_dependency_graph_budget_and_preserve_cached_values() {
             1,
             Cell {
                 value: CellValue::Number(4000.0),
-                formula: Some("SUM(A1:A1048576)".into()),
+                // A range of its own for each, so no total can be used twice.
+                formula: Some(format!("SUM(A1:A{})", 1_048_576 - r).into()),
                 ..Default::default()
             },
         );

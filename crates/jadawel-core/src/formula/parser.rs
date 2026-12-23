@@ -1,7 +1,7 @@
 use crate::error::{JadawelError, Result};
 use crate::formula::ast::{BinaryOp, Expr, UnaryOp};
 use crate::formula::lexer::{tokenize, Token};
-use crate::model::parse_cell_ref;
+use crate::model::{col_name_to_index, parse_cell_ref, MAX_EXCEL_COLS, MAX_EXCEL_ROWS};
 
 /// Parses a formula string into an [`Expr`] AST with bounded recursion depth.
 pub fn parse_formula(input: &str, max_depth: usize) -> Result<Expr> {
@@ -21,6 +21,39 @@ pub fn parse_formula(input: &str, max_depth: usize) -> Result<Expr> {
         )));
     }
     Ok(expr)
+}
+
+/// One side of a reference to whole columns or rows, as in `$B:D` or `4:4`.
+#[derive(Clone, Copy)]
+enum AxisEnd {
+    Row(u32),
+    Col(u32),
+}
+
+fn axis_end(token: &Token) -> Option<AxisEnd> {
+    let row = |row: u32| {
+        (1..=MAX_EXCEL_ROWS)
+            .contains(&row)
+            .then(|| AxisEnd::Row(row - 1))
+    };
+    match token {
+        Token::Number(n) if n.fract() == 0. && (1. ..=f64::from(MAX_EXCEL_ROWS)).contains(n) => {
+            row(*n as u32)
+        }
+        Token::Ident(text) => {
+            let name = text.strip_prefix('$').unwrap_or(text);
+            if name.bytes().all(|b| b.is_ascii_digit()) {
+                return row(name.parse().ok()?);
+            }
+            if name.len() > 3 || !name.bytes().all(|b| b.is_ascii_alphabetic()) {
+                return None;
+            }
+            col_name_to_index(name)
+                .filter(|&col| col < MAX_EXCEL_COLS)
+                .map(AxisEnd::Col)
+        }
+        _ => None,
+    }
 }
 
 struct Parser {
@@ -72,6 +105,28 @@ impl Parser {
 
     fn leave(&mut self) {
         self.depth = self.depth.saturating_sub(1);
+    }
+
+    /// The rest of a reference to whole columns or rows that starts with `first`.
+    /// They are a range from edge to edge.
+    fn whole_axis(&mut self, first: &Token, sheet: &Option<String>) -> Option<Expr> {
+        if !matches!(self.peek(), Token::Colon) {
+            return None;
+        }
+        let ends = (axis_end(first)?, axis_end(self.tokens.get(self.pos + 1)?)?);
+        let (rows, cols) = match ends {
+            (AxisEnd::Row(a), AxisEnd::Row(b)) => ((a.min(b), a.max(b)), (0, MAX_EXCEL_COLS - 1)),
+            (AxisEnd::Col(a), AxisEnd::Col(b)) => ((0, MAX_EXCEL_ROWS - 1), (a.min(b), a.max(b))),
+            _ => return None,
+        };
+        self.pos += 2;
+        Some(Expr::RangeRef {
+            sheet: sheet.clone(),
+            start_row: rows.0,
+            start_col: cols.0,
+            end_row: rows.1,
+            end_col: cols.1,
+        })
     }
 
     fn parse_comparison(&mut self) -> Result<Expr> {
@@ -209,17 +264,19 @@ impl Parser {
     fn parse_primary(&mut self) -> Result<Expr> {
         self.enter()?;
         let res = match self.advance() {
-            Token::Number(n) => Ok(Expr::Number(n)),
+            Token::Number(n) => Ok(self
+                .whole_axis(&Token::Number(n), &None)
+                .unwrap_or(Expr::Number(n))),
             Token::String(s) => Ok(Expr::Text(s)),
             Token::Bool(b) => Ok(Expr::Bool(b)),
             Token::Error(e) => Ok(Expr::Error(e)),
             Token::ExternalRef(raw) => {
                 // Consume optional trailing cell/range reference after external prefix.
-                if matches!(self.peek(), Token::Ident(_)) {
+                if matches!(self.peek(), Token::Ident(_) | Token::Number(_)) {
                     self.advance();
                     if matches!(self.peek(), Token::Colon) {
                         self.advance();
-                        if matches!(self.peek(), Token::Ident(_)) {
+                        if matches!(self.peek(), Token::Ident(_) | Token::Number(_)) {
                             self.advance();
                         }
                     }
@@ -295,7 +352,15 @@ impl Parser {
                         })
                     }
                 } else {
-                    Ok(Expr::Name(ident))
+                    let ident = Token::Ident(ident);
+                    if let Some(range) = self.whole_axis(&ident, &None) {
+                        Ok(range)
+                    } else {
+                        let Token::Ident(ident) = ident else {
+                            unreachable!();
+                        };
+                        Ok(Expr::Name(ident))
+                    }
                 }
             }
             other => Err(JadawelError::FormulaParse(format!(
@@ -307,7 +372,11 @@ impl Parser {
     }
 
     fn parse_ref_with_sheet(&mut self, sheet: Option<String>) -> Result<Expr> {
-        let Token::Ident(first) = self.advance() else {
+        let first = self.advance();
+        if let Some(range) = self.whole_axis(&first, &sheet) {
+            return Ok(range);
+        }
+        let Token::Ident(first) = first else {
             return Err(JadawelError::FormulaParse(
                 "expected cell reference after '!'".into(),
             ));
