@@ -126,7 +126,8 @@ mod tests {
         let xml = r#"<c><cfRule priority="2"/><cfRule priority="2"/><cfRule priority="9"/></c>"#;
         let mut edits = vec![(3..25, String::new())];
         let same = edits.clone();
-        distinct(xml, &[0..xml.len()], &mut edits);
+        let whole = 0..xml.len();
+        distinct(xml, std::slice::from_ref(&whole), &mut edits);
         assert_eq!(edits, same);
     }
 }
