@@ -1743,16 +1743,39 @@ fn every_title_bar_control_answers_a_click() {
                 "Export workbook or active sheet"
             )
         ));
-        // The third file-menu row is Export, below the File button.
+        // The fourth file-menu row is Export, below the File button.
         let file =
             i_slint_backend_testing::ElementHandle::find_by_accessible_label(&w, t("ملف", "File"))
                 .next()
                 .unwrap();
         let pos = file.absolute_position();
-        click_at(&w, pos.x + 20., pos.y + 30. + 4. + 90.);
+        click_at(&w, pos.x + 20., pos.y + 30. + 4. + 126.);
         assert_eq!(w.get_dialog(), "export");
         w.set_dialog("".into());
         w.invoke_focus_grid();
+
+        // The first row is a new workbook. This one stays as it is.
+        let started = Rc::new(std::cell::Cell::new(0));
+        let count = started.clone();
+        w.on_new_workbook(move || {
+            count.set(count.get() + 1);
+            true
+        });
+        click_label(&w, t("ملف", "File"));
+        click_at(&w, pos.x + 20., pos.y + 30. + 4. + 18.);
+        assert_eq!(started.get(), 1);
+        assert!(w.get_dialog().is_empty() && w.get_message().is_empty());
+        for key in ["n", "ى"] {
+            ctrl(&w, key);
+        }
+        assert_eq!(started.get(), 3);
+        w.on_new_workbook(|| false);
+        ctrl(&w, "n");
+        assert_eq!(
+            w.get_message(),
+            t("تعذّر فتح نافذة جديدة.", "Could not open a new window.")
+        );
+        w.set_message("".into());
 
         // Quick save opens the save dialog.
         click_label(&w, t("حفظ (Ctrl+S)", "Save (Ctrl+S)"));
@@ -2005,6 +2028,7 @@ fn hidden_sheet_navigation_and_exports() {
 fn toolbar_preserves_quick_commands() {
     let w = editor(EditSession::new_blank(true));
     let expected = [
+        (49, "New workbook"),
         (0, "Save"),
         (101, "Save as"),
         (1, "Export workbook or active sheet"),

@@ -598,6 +598,7 @@ export component JadawelEditor inherits Window {
     private property <string> fill-across-en: root.sheet-rtl ? "Fill left" : "Fill right";
     // The editor's existing commands, as the command field lists them.
     out property <[PaletteItem]> commands: [
+        { id: 49, ar: "مصنف جديد", en: "New workbook", keys: "Ctrl+N" },
         { id: 0, ar: "حفظ", en: "Save", keys: "Ctrl+S" },
         { id: 101, ar: "حفظ باسم", en: "Save as", keys: "Ctrl+Shift+S" },
         { id: 1, ar: "تصدير المصنف أو الورقة النشطة", en: "Export workbook or active sheet", keys: "" },
@@ -657,6 +658,7 @@ export component JadawelEditor inherits Window {
         if (id == 41) { root.copy-selection(); root.focus-grid(); return; }
         if (id == 42) { root.open-about(); return; }
         if (id == 0) { root.quick-save(false); }
+        else if (id == 49) { root.start-new(); }
         else if id == 101 { root.open-dialog("save",root.save-path); }
         else if (id == 1) { root.open-dialog("export",root.export-path); }
         else if (id == 2) { root.run-action(EditAction.undo,0); }
@@ -870,6 +872,7 @@ export component JadawelEditor inherits Window {
                 return reject;
             }
             if ev.text == Key.F12 { root.open-dialog("save",root.save-path); return accept; }
+            if ((ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.shift && !ev.modifiers.alt && Keyboard.is(ev.text,"n","ى")) { root.start-new(); return accept; }
             if ((ev.modifiers.control || ev.modifiers.meta) && (Keyboard.is(ev.text,"f","ب"))) { root.open-find(); return accept; }
             if (root.find-open && ev.text == Key.F3) { root.find-step(!ev.modifiers.shift); return accept; }
             // The find field keeps its own editing keys, such as Ctrl+Z.
@@ -1655,6 +1658,14 @@ export component JadawelEditor inherits Window {
     callback answer-recovered(bool);
     /// Open a file in a window of its own. False when it could not start.
     callback open-file(string) -> bool;
+    /// Open a blank workbook in a window of its own. False when it could not start.
+    callback new-workbook() -> bool;
+    function start-new() {
+        if !root.new-workbook() {
+            root.message = root.ui-rtl ? "تعذّر فتح نافذة جديدة." : "Could not open a new window.";
+        }
+        root.focus-grid();
+    }
     public function quick-save(confirmed: bool) {
         if root.update-installing { return; }
         if !root.can-replace && !root.other-format { root.open-dialog("save",root.save-path); return; }
