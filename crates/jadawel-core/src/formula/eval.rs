@@ -18,6 +18,8 @@ use crate::model::{
 use crate::numfmt;
 
 mod arrays;
+mod conditions;
+mod dates;
 mod lines;
 mod lookup;
 pub(crate) mod spill;
@@ -394,6 +396,7 @@ fn recalculate_once(
         limit_hit: false,
         limit_coords: BTreeSet::new(),
         totals: Some(HashMap::new()),
+        cells: HashMap::new(),
         circular: &circular,
         seed,
     };
@@ -912,6 +915,7 @@ pub fn evaluate_formula_str_at(
         limit_hit: false,
         limit_coords: BTreeSet::new(),
         totals: Some(HashMap::new()),
+        cells: HashMap::new(),
         circular: &empty,
         seed: random_seed(),
     };
@@ -960,6 +964,7 @@ pub fn evaluate_formula_str_with_clock(
         limit_hit: false,
         limit_coords: BTreeSet::new(),
         totals: Some(HashMap::new()),
+        cells: HashMap::new(),
         circular: &empty,
         seed: random_seed(),
     };
@@ -1002,6 +1007,8 @@ struct EvalCtx<'a, 'c> {
     /// What the ranges that were read add up to. Every cell of a range is worked out
     /// before the first formula that reads it, so the next one can use the same totals.
     totals: Option<HashMap<RangeKey, RangeTotals>>,
+    /// The cells of the ranges that conditions are for, as long as there are totals.
+    cells: HashMap<RangeKey, std::rc::Rc<conditions::Cells>>,
     circular: &'a HashSet<CellCoord>,
     /// See [`random_seed`].
     seed: u64,
@@ -2062,6 +2069,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                     CellValue::Number(sum)
                 }
             }
+            "SUMIFS" | "COUNTIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => {
+                self.with_conditions(wb, (sheet_idx, cur_row, cur_col), name, args)
+            }
             // === Math ===
             "ABS" => self.unary_num(wb, sheet_idx, cur_row, cur_col, args, f64::abs),
             "INT" => self.unary_num(wb, sheet_idx, cur_row, cur_col, args, f64::floor),
@@ -2675,41 +2685,11 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 };
                 CellValue::Number(hijri::gregorian_to_excel_serial(final_date, wb.date_1904))
             }
-            "YEAR" => {
-                let Some(s) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
-                    return CellValue::Error(CellError::Value);
-                };
-                match hijri::excel_serial_to_date_parts(s, wb.date_1904) {
-                    Some((y, _, _)) => CellValue::Number(y as f64),
-                    None => CellValue::Error(CellError::Num),
-                }
-            }
-            "MONTH" => {
-                let Some(s) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
-                    return CellValue::Error(CellError::Value);
-                };
-                match hijri::excel_serial_to_date_parts(s, wb.date_1904) {
-                    Some((_, m, _)) => CellValue::Number(m as f64),
-                    None => CellValue::Error(CellError::Num),
-                }
-            }
-            "DAY" => {
-                let Some(s) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0) else {
-                    return CellValue::Error(CellError::Value);
-                };
-                match hijri::excel_serial_to_date_parts(s, wb.date_1904) {
-                    Some((_, _, d)) => CellValue::Number(d as f64),
-                    None => CellValue::Error(CellError::Num),
-                }
-            }
-            "DAYS" => {
-                let (Some(end_s), Some(start_s)) = (
-                    self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 0),
-                    self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 1),
-                ) else {
-                    return CellValue::Error(CellError::Value);
-                };
-                CellValue::Number(end_s.floor() - start_s.floor())
+            "YEAR" | "MONTH" | "DAY" | "DAYS" | "HOUR" | "MINUTE" | "SECOND" | "TIME"
+            | "DATEVALUE" | "TIMEVALUE" | "WEEKDAY" | "WEEKNUM" | "ISOWEEKNUM" | "EDATE"
+            | "EOMONTH" | "DATEDIF" | "DAYS360" | "YEARFRAC" | "NETWORKDAYS"
+            | "NETWORKDAYS.INTL" | "WORKDAY" | "WORKDAY.INTL" => {
+                self.date_function(wb, (sheet_idx, cur_row, cur_col), name, args)
             }
             "TODAY" | "HIJRI.TODAY" | "HIJRI_TODAY" | "NOW" => {
                 let Some(now) = self.now else {

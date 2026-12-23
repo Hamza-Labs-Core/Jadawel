@@ -51,6 +51,54 @@ How the result behaves:
 
 Excel 2021 and later, and Excel for Microsoft 365, open these formulas the same way.
 
+## Totals with conditions
+
+These functions only use the rows where every condition is true. You can give up to 127 conditions.
+
+- `=SUMIFS(C:C,A:A,"Fig",B:B,"Riyadh")`: adds up column C where A says Fig and B says Riyadh.
+- `=COUNTIFS(A:A,"Fig",C:C,">10")`: how many such rows there are.
+- `=AVERAGEIFS(C:C,A:A,"Fig")`: their average.
+- `=MAXIFS(C:C,A:A,"Fig")` and `=MINIFS(C:C,A:A,"Fig")`: the largest and the smallest number.
+
+A condition can be:
+
+- a text. Capital and small letters are the same. `*` stands for any letters and `?` for one letter: `"Fi*"`.
+- a comparison: `">=10"`, `"<>Fig"`, or with a cell: `">"&E1`.
+- a date, year first: `">=2026-12-01"`. Or use `">="&DATE(2026,12,1)`.
+- `"="` for blank cells and `"<>"` for cells that are not blank.
+
+All ranges have to be the same size. Otherwise the formula shows `#VALUE!`.
+
+## Dates, times and working days
+
+A date is a number of days. If you see 46379 where you want a date, choose a date in **Number format**.
+
+- `=DATEDIF(A1,TODAY(),"y")`: the age in whole years. `"m"` gives months and `"d"` gives days.
+- `=EDATE(A1,3)`: the same day three months later. `=EOMONTH(A1,0)` is the last day of the month.
+- `=WEEKDAY(A1)`: the day of the week, 1 for Sunday to 7 for Saturday.
+- `=WEEKNUM(A1)`: the number of the week in the year, with weeks that start on Sunday. `=ISOWEEKNUM(A1)` has weeks that start on Monday.
+- `=TIME(18,30,0)`, `=HOUR(A1)`, `=MINUTE(A1)` and `=SECOND(A1)` make times and take them apart.
+- `=DATEVALUE("2026-12-23")` and `=TIMEVALUE("18:30")` read text.
+- `=YEARFRAC(A1,B1)` and `=DAYS360(A1,B1)` count time for interest.
+
+`=NETWORKDAYS(A1,B1)` counts the working days from one date to another, and `=WORKDAY(A1,10)` gives the date ten working days later. For them the weekend is Saturday and Sunday. If yours is another one, use the functions that end in `.INTL`, with a number for the weekend:
+
+| Weekend | Number | Example |
+| --- | --- | --- |
+| Friday and Saturday | 7 | `=NETWORKDAYS.INTL(A1,B1,7)` |
+| Thursday and Friday | 6 | `=WORKDAY.INTL(A1,10,6)` |
+| Saturday and Sunday | 1 | `=NETWORKDAYS.INTL(A1,B1,1)` |
+| Friday only | 16 | `=NETWORKDAYS.INTL(A1,B1,16)` |
+| Sunday only | 11 | `=WORKDAY.INTL(A1,10,11)` |
+
+To leave out holidays too, put their dates in cells and add them at the end: `=NETWORKDAYS.INTL(A1,B1,7,E1:E9)`.
+
+Good to know:
+
+- In text, write the year first, as in `"2026-12-23"`. The order of day and month in `"1/2/2026"` depends on the country, so Jadawel does not guess and shows `#VALUE!`. A result that Excel saved in the file stays.
+- As in Excel, day 60 is February 29, 1900, a day that never existed.
+- `DATEDIF` with `"md"` can give a wrong or negative number, as it does in Excel. Use the other units.
+
 ## Select cells
 
 - Drag across cells.
