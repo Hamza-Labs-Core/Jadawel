@@ -61,9 +61,42 @@ fn show_runs(sheet: &mut Sheet, rows: &RangeInclusive<u32>) {
     }
 }
 
+/// Merged cells by row. A sheet can have many of them, and each cell asks.
+struct Merges {
+    /// Sorted by their first row, each with the last row that it or one before it reaches.
+    by_row: Vec<(MergedRange, u32)>,
+}
+
+impl Merges {
+    fn of(sheet: &Sheet) -> Self {
+        let mut merges = sheet.merged_cells.clone();
+        merges.sort_by_key(|m| m.start_row);
+        let mut reach = 0;
+        let by_row = merges
+            .into_iter()
+            .map(|m| {
+                reach = reach.max(m.end_row);
+                (m, reach)
+            })
+            .collect();
+        Self { by_row }
+    }
+
+    fn at(&self, row: u32, col: u32) -> Option<MergedRange> {
+        let end = self.by_row.partition_point(|(m, _)| m.start_row <= row);
+        self.by_row[..end]
+            .iter()
+            .rev()
+            .take_while(|(_, reach)| *reach >= row)
+            .map(|(m, _)| *m)
+            .find(|m| m.contains(row, col))
+    }
+}
+
 struct Fitter<'a> {
     wb: &'a Workbook,
     sheet: &'a Sheet,
+    merges: Merges,
     measurer: &'a dyn TextMeasurer,
 }
 
@@ -101,7 +134,7 @@ impl Fitter<'_> {
             if !cols.contains(&col) || cell.value.is_empty() || self.sheet.is_row_hidden(row) {
                 continue;
             }
-            let merge = self.sheet.merged_range_at(row, col);
+            let merge = self.merges.at(row, col);
             if merge.is_some_and(|m| {
                 m.start_col != m.end_col || (row, col) != (m.start_row, m.start_col)
             }) {
@@ -161,7 +194,7 @@ impl Fitter<'_> {
             if self.sheet.is_col_hidden(col) {
                 continue;
             }
-            let merge = self.sheet.merged_range_at(row, col);
+            let merge = self.merges.at(row, col);
             if merge.is_some_and(|m| m.start_row != m.end_row || col != m.start_col) {
                 continue;
             }
@@ -217,6 +250,7 @@ impl EditSession {
         Fitter {
             wb: &self.wb,
             sheet: &self.wb.sheets[sheet_idx],
+            merges: Merges::of(&self.wb.sheets[sheet_idx]),
             measurer: match &self.measurer {
                 Some(measurer) => measurer.as_ref(),
                 None => &MetricTextMeasurer,
@@ -492,6 +526,33 @@ impl EditSession {
             spec.fitted = height.is_some();
             if *spec == RowSpec::default() {
                 sheet.rows.remove(&row);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merges_are_found_by_row() {
+        let mut sheet = Sheet::new("Sheet1");
+        // A tall one beside many short ones, not in order.
+        for row in (0..40).rev().step_by(3) {
+            sheet
+                .merged_cells
+                .push(MergedRange::clamped(row, 0, row + 1, 1));
+        }
+        sheet.merged_cells.push(MergedRange::clamped(2, 3, 30, 4));
+        let merges = Merges::of(&sheet);
+        for row in 0..45 {
+            for col in 0..6 {
+                assert_eq!(
+                    merges.at(row, col),
+                    sheet.merged_range_at(row, col),
+                    "{row}:{col}"
+                );
             }
         }
     }

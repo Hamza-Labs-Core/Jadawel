@@ -245,3 +245,20 @@ fn the_viewer_still_finds_formulas_and_values() {
     assert_eq!(hits(" TOTAL "), [(0, 1)]);
     assert!(FindMatcher::new("  ").is_empty());
 }
+
+#[test]
+fn a_cell_for_text_keeps_the_digits_that_it_gets() {
+    let mut s = EditSession::new_blank(false);
+    let patch = jadawel_core::StylePatch {
+        num_fmt_id: Some(0),
+        num_fmt_code: Some(Some("@".into())),
+        ..Default::default()
+    };
+    s.set_range_style(0, 0, 0, 0, 0, &patch).unwrap();
+    s.set_cell_input(0, 0, 0, "007").unwrap();
+    let value = |s: &EditSession| s.workbook().sheets[0].get_cell(0, 0).unwrap().value.clone();
+    assert_eq!(value(&s), CellValue::text("007"));
+    s.replace("7", "8", Default::default(), ReplaceIn::Sheet(0))
+        .unwrap();
+    assert_eq!(value(&s), CellValue::text("008"));
+}
