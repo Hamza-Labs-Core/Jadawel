@@ -3035,21 +3035,22 @@ impl EditSession {
             .iter()
             .position(|t| t.id == table_id)
             .ok_or_else(|| JadawelError::MalformedContent("Table not found.".to_string()))?;
-        self.push_undo_checkpoint();
-        let old = self.wb.sheets[sheet_idx].tables.remove(pos);
-        let mut drawings = crate::chart_parts::Rewriter::default();
-        for sheet in &mut self.wb.sheets {
-            drawings.sheet(sheet, |f| {
-                crate::table_xml::rewrite_structured_refs_in_formula(
-                    f,
-                    &crate::table_xml::StructuredRefRewrite::DeleteTable {
-                        deleted_table: &old.name,
-                    },
-                )
-            });
-        }
-        sort_filter::refresh_visibility(&mut self.wb, sheet_idx);
-        self.recalc = self.recalculate()?;
+        self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
+            let old = wb.sheets[sheet_idx].tables.remove(pos);
+            let mut drawings = crate::chart_parts::Rewriter::default();
+            for sheet in &mut wb.sheets {
+                drawings.sheet(sheet, |f| {
+                    crate::table_xml::rewrite_structured_refs_in_formula(
+                        f,
+                        &crate::table_xml::StructuredRefRewrite::DeleteTable {
+                            deleted_table: &old.name,
+                        },
+                    )
+                });
+            }
+            drawings.finish(wb);
+            sort_filter::refresh_visibility(wb, sheet_idx);
+        })?;
         Ok(())
     }
 
@@ -5445,5 +5446,52 @@ mod tests {
         assert!(s.add_sheet("S2", false).is_err());
         assert!(!s.is_dirty());
         assert_eq!(s.revision(), 0);
+    }
+
+    #[test]
+    fn removing_a_table_checks_the_drawings_and_is_one_step() {
+        let book = |filler: usize| {
+            let mut session = EditSession::new_blank(false);
+            session.set_cell_input(0, 0, 0, "x").unwrap();
+            session.set_cell_input(0, 1, 0, "1").unwrap();
+            let options = TableCreateOptions {
+                name: Some("T_".into()),
+                ..Default::default()
+            };
+            let id = session.create_table(0, 0, 0, 1, 0, options).unwrap();
+            let mut wb = session.workbook().clone();
+            let mut drawing = crate::model::DrawingParts::default();
+            let chart = r#"<c:f xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">T_[]</c:f>"#;
+            drawing
+                .files
+                .insert("xl/charts/c.xml".into(), chart.as_bytes().into());
+            let ty = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
+            drawing.types.insert("/xl/charts/c.xml".into(), ty.into());
+            let size = filler.saturating_sub(chart.len());
+            drawing
+                .files
+                .insert("xl/media/a.png".into(), vec![0u8; size].into());
+            wb.sheets[0].drawing_parts = Some(drawing.into());
+            (EditSession::from_workbook(wb), id)
+        };
+        let part = |s: &EditSession| {
+            let drawing = s.workbook().sheets[0].drawing_parts.clone().unwrap();
+            String::from_utf8(drawing.files["xl/charts/c.xml"].to_vec()).unwrap()
+        };
+        let (mut session, id) = book(0);
+        session.remove_table(0, id).unwrap();
+        assert!(part(&session).contains(">#REF!<"));
+        assert!(session.undo());
+        assert!(part(&session).contains(">T_[]<"));
+        assert_eq!(session.workbook().sheets[0].tables.len(), 1);
+
+        // The new reference is one character longer, and there is no room for it.
+        let (mut session, id) = book(crate::chart_parts::MAX_STORED_BYTES);
+        let revision = session.revision();
+        assert!(session.remove_table(0, id).is_err());
+        assert!(part(&session).contains(">T_[]<"));
+        assert_eq!(session.workbook().sheets[0].tables.len(), 1);
+        assert_eq!(session.revision(), revision);
+        assert!(!session.can_undo());
     }
 }
