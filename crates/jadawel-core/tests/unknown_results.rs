@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Formulas that cannot be worked out here: a result of the file stays, and nothing that was
 //! worked out before is shown once it is out of date.
+use std::io::Read;
+
 use jadawel_core::{
-    model::{Cell, CellValue},
+    edit::TableSetup,
+    model::{Cell, CellError, CellValue, Sheet, SourceFormat, Workbook},
     parse_bytes, write_xlsx, EditSession, FillDirection, SecurityLimits,
 };
 
@@ -163,4 +166,160 @@ fn the_saved_file_has_an_error_that_excel_knows() {
     let s = EditSession::from_workbook(wb);
     assert_eq!(shown(&s, "E1"), "#VALUE!");
     assert_eq!(formula(&s, "E1"), SUM.trim_start_matches('='));
+}
+
+fn parts(s: &EditSession) -> Vec<(String, String)> {
+    let bytes = write_xlsx(s.workbook()).unwrap();
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    (0..zip.len())
+        .map(|index| {
+            let mut file = zip.by_index(index).unwrap();
+            let mut text = String::new();
+            file.read_to_string(&mut text).unwrap();
+            (file.name().to_owned(), text)
+        })
+        .collect()
+}
+
+#[test]
+fn what_reads_an_unknown_cell_is_unknown() {
+    for unknown in [SUM, "=FACT(5)"] {
+        let mut s = session(TABLE);
+        put(&mut s, "E1", unknown);
+        for formula in [
+            "=IFERROR(E1,0)",
+            "=ISERROR(E1)",
+            "=COUNT(E1)",
+            "=COUNT(E1:E2)",
+            "=COUNTA(E1:E2)",
+            "=COUNTBLANK(E1:E2)",
+            "=COUNTIF(E1:E1,\">0\")",
+            "=COUNTIFS(E1:E2,\">0\")",
+            "=SUMIF(E1:E2,\">0\")",
+            "=IFERROR(SUMIF(B1:B2,\"x\",E1:E2),0)",
+            "=IFERROR(SUMIF(D1:D2,\"\",E1:E2),0)",
+            "=IFERROR(SUMIFS(E1:E2,B1:B2,\"x\"),0)",
+            "=SUBTOTAL(2,E1:E1)",
+            "=IFERROR(VLOOKUP(\"x\",B1:E2,4,FALSE),0)",
+            "=IFERROR(SUMPRODUCT(E1:E2*1),0)",
+        ] {
+            put(&mut s, "F1", formula);
+            assert_eq!(shown(&s, "F1"), UNKNOWN, "{unknown}: {formula}");
+            // The next one uses what the first one found out about the range.
+            put(&mut s, "F2", formula);
+            put(&mut s, "F3", "=IFERROR(F2,0)");
+            assert_eq!(shown(&s, "F2"), UNKNOWN, "{unknown}: {formula}");
+            assert_eq!(shown(&s, "F3"), UNKNOWN, "{unknown}: {formula}");
+            put(&mut s, "F2", "");
+            put(&mut s, "F3", "");
+        }
+        // What does not read the cell is known.
+        put(&mut s, "F1", "=SUM(A1:A2)");
+        assert_eq!(shown(&s, "F1"), "3");
+        put(&mut s, "F1", "=SUMIF(B1:B2,\"y\",E1:E2)");
+        assert_eq!(shown(&s, "F1"), "0");
+        put(&mut s, "E1", "4");
+        put(&mut s, "F1", "=COUNT(E1:E2)");
+        assert_eq!(shown(&s, "F1"), "1");
+    }
+}
+
+#[test]
+fn a_saved_result_stays_when_it_reads_an_unknown_cell() {
+    let mut s = session(TABLE);
+    put(&mut s, "F1", SUM);
+    let mut wb = s.workbook().clone();
+    let cell = Cell {
+        value: CellValue::Number(9.),
+        formula: Some("IFERROR(F1,0)".into()),
+        ..Cell::default()
+    };
+    wb.sheets[0].set_cell(0, 4, cell);
+    let mut s = EditSession::from_workbook(wb);
+    put(&mut s, "H9", "1");
+    assert_eq!(
+        (shown(&s, "F1"), shown(&s, "E1")),
+        (UNKNOWN.into(), "9".into())
+    );
+}
+
+/// Excel may take `May 5` for a date and find it in `5 May`, so there may be an average.
+#[test]
+fn an_error_can_be_a_guess_too() {
+    let mut s = session(&[("A1", "1")]);
+    put(&mut s, "B1", "'5 May");
+    put(&mut s, "E1", "=AVERAGEIFS(A1:A1,B1:B1,\"May 5\")");
+    assert_eq!(shown(&s, "E1"), UNKNOWN);
+    put(&mut s, "E1", "=AVERAGEIFS(A1:A1,B1:B1,\"x\")");
+    assert_eq!(shown(&s, "E1"), "#DIV/0!");
+}
+
+#[test]
+fn an_old_sum_goes_when_its_range_is_too_long() {
+    let mut wb = Workbook::new("Long", SourceFormat::Xlsx);
+    let mut sheet = Sheet::new("Long");
+    for row in 0..200_000 {
+        let cell = Cell {
+            value: CellValue::Number(1.),
+            ..Cell::default()
+        };
+        sheet.set_cell(row, 0, cell);
+    }
+    wb.sheets.push(sheet);
+    let mut s = EditSession::from_workbook(wb);
+    put(&mut s, "E1", "=SUM(A:A)");
+    assert_eq!(shown(&s, "E1"), "200000");
+    put(&mut s, "A201000", "5");
+    assert_eq!(shown(&s, "E1"), "#LIMIT!");
+    assert!(s.undo());
+    assert_eq!(shown(&s, "E1"), "200000");
+}
+
+/// Excel only works everything out if the file says so.
+#[test]
+fn a_new_workbook_asks_excel_to_work_it_out() {
+    let mut s = session(TABLE);
+    put(&mut s, "E1", SUM);
+    let parts = parts(&s);
+    let (_, book) = parts
+        .iter()
+        .find(|(name, _)| name == "xl/workbook.xml")
+        .unwrap();
+    assert!(book.contains("<calcPr fullCalcOnLoad=\"1\"/>"), "{book}");
+}
+
+/// Excel refuses a formula with an error that it does not know.
+#[test]
+fn no_part_of_a_file_has_an_error_of_our_own() {
+    let mut s = session(&[
+        ("A1", "Name"),
+        ("B1", "Units"),
+        ("C1", "Price"),
+        ("A2", "Tea"),
+        ("B2", "3"),
+        ("C2", "4"),
+    ]);
+    let setup = TableSetup {
+        name: String::new(),
+        header_row: true,
+        total_row: true,
+        banded_rows: true,
+        banded_columns: false,
+        first_column: false,
+        last_column: false,
+        style: None,
+        total_label: "Total".into(),
+    };
+    s.format_as_table(0, at("A1:C2"), &setup).unwrap();
+    put(&mut s, "B3", "#LIMIT!");
+    put(&mut s, "C3", "=IFERROR(SUM(C2:C2),#UNKNOWN!)");
+    put(&mut s, "F1", "=IFERROR(C2,#CIRC!)");
+    let mut errors = 0;
+    for (name, text) in parts(&s) {
+        for ours in [CellError::Unknown, CellError::Limit, CellError::Circular] {
+            assert!(!text.contains(ours.as_str()), "{name}: {text}");
+        }
+        errors += text.matches("#VALUE!").count();
+    }
+    assert!(errors >= 4, "{errors}");
 }

@@ -537,9 +537,9 @@ impl EvalCtx<'_, '_> {
         };
         let saved = held.saved.clone();
         let has_none = self.limit_hit || self.unsupported;
-        let is_saved = !saved.values.is_empty() && has_none && (self.limit_hit || !held.worked_out);
+        let is_saved = !saved.values.is_empty() && has_none && (self.ran_out() || !held.worked_out);
         if has_none && !is_saved {
-            let first = without_result(grid.first(), self.limit_hit, self.unsupported);
+            let first = self.without_result(grid.first());
             grid = Grid::one(first);
         } else if is_saved {
             let (rows, cols) = (saved.rows as usize, saved.cols as usize);
