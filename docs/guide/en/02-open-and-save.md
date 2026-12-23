@@ -18,7 +18,7 @@ The **File** menu lists the last ten files you opened or saved under a new name.
 
 - **Keep a file in the list.** Click the pin beside it. Pinned files come first.
 - **Take a file off the list.** Go to it with the arrow keys and press <kbd>Delete</kbd>. The file itself stays where it is.
-- **Empty the list.** Choose **Clear list**. This removes pinned files from the list too.
+- **Clear the list.** Choose **Clear list**. Pinned files stay.
 
 If a file was moved or deleted, Jadawel says so and offers to remove it from the list. The list holds only the paths of the files, and it stays on your computer.
 

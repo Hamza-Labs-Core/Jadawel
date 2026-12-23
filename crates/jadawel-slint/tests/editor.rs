@@ -1828,10 +1828,7 @@ fn every_title_bar_control_answers_a_click() {
         assert_eq!(*launched.borrow(), [1]);
 
         click_label(&w, t("ملف", "File"));
-        assert!(has_label(
-            &w,
-            t("حفظ باسم (Ctrl+Shift+S)", "Save as (Ctrl+Shift+S)")
-        ));
+        assert!(has_label(&w, t("حفظ باسم", "Save as")));
         click_file_row(
             &w,
             t(
@@ -1851,7 +1848,7 @@ fn every_title_bar_control_answers_a_click() {
             true
         });
         click_label(&w, t("ملف", "File"));
-        click_file_row(&w, t("مصنف جديد (Ctrl+N)", "New workbook (Ctrl+N)"));
+        click_file_row(&w, t("مصنف جديد", "New workbook"));
         assert_eq!(started.get(), 1);
         assert!(w.get_dialog().is_empty() && w.get_message().is_empty());
         for key in ["n", "ى"] {
@@ -1871,7 +1868,7 @@ fn every_title_bar_control_answers_a_click() {
         let count = asked.clone();
         w.on_open_files(move || count.set(count.get() + 1));
         click_label(&w, t("ملف", "File"));
-        click_file_row(&w, t("فتح… (Ctrl+O)", "Open… (Ctrl+O)"));
+        click_file_row(&w, t("فتح…", "Open…"));
         for key in ["o", "خ"] {
             ctrl(&w, key);
         }
