@@ -38,7 +38,8 @@ jobs:
       icon: assets/jadawel.ico
       logo: assets/logo.png
       accent: '#10b981'
-      # All the app keeps is in `%LOCALAPPDATA%\Jadawel` (page.rs), and no workbook is.
+      # Settings, recent files, logs and updates are all in `%LOCALAPPDATA%\Jadawel`
+      # (`data_folder` in page.rs), and no workbook is.
       delete-data: true
       # The Linux packages of ci.yml's build.
       linux-packages: pkg-config libfontconfig1-dev libdbus-1-dev libxkbcommon-dev libxkbcommon-x11-0 libxcb-shape0-dev libxcb-xfixes0-dev

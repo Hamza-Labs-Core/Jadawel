@@ -16,7 +16,7 @@ If the update fails, the bar says **Update failed.** Choose **Try again**.
 
 On Windows, open **Settings** > **Apps** > **Installed apps**, choose Jadawel and uninstall it. On macOS and Linux, you can remove it with Maktab Setup. Your workbooks are not touched.
 
-Your settings and the list of recent files stay on your computer. To delete them too, tick **Delete my data** before you uninstall. It is off at first. It deletes the whole Jadawel data folder and everything in it, and you cannot undo that. The folder is:
+Your settings, the list of recent files and the logs stay on your computer. To delete them too, tick **Delete my data** in the window that opens when you uninstall. It is off at first. It deletes the whole Jadawel data folder and everything in it, and you cannot undo that. The folder is:
 
 - Windows: `%LOCALAPPDATA%\Jadawel`
 - macOS: `~/Library/Application Support/Jadawel`
@@ -59,4 +59,4 @@ The line **Incomplete grid · zoom in** means that the grid is too large to draw
 
 ## Nothing helps
 
-When you report a problem, add the version from **About Jadawel**. Jadawel writes a log in the `jadawel-logs` folder inside the temporary folder of your system. The log can hold the names of your files and sheets, but not the folders they are in. Read it before you send it.
+When you report a problem, add the version from **About Jadawel**. Jadawel writes a log for each day in the `logs` folder inside its data folder, and keeps the last 14. The place of the data folder is under **Remove Jadawel** on this page. The log can hold the names of your files and sheets, but not the folders they are in. Read it before you send it.

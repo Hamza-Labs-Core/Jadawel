@@ -4,16 +4,18 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use jadawel_core::write::write_bytes_atomic;
+
 use crate::JadawelEditor;
 
 /// The same format as the page choice of the other Maktab apps: a palette
 /// number, negative for the white page.
 const FILE: &str = "page-view";
 
-/// Where Jadawel keeps the user's choices and the list of recent files. "Delete
+/// Where Jadawel keeps the user's choices, the list of recent files and its logs. "Delete
 /// my data" deletes it all: in the uninstaller on Windows, and in Maktab Setup
 /// on macOS and Linux.
-pub(crate) fn data_folder() -> Option<PathBuf> {
+pub fn data_folder() -> Option<PathBuf> {
     data_folder_in(|name| std::env::var_os(name))
 }
 
@@ -44,43 +46,54 @@ fn old_folder() -> Option<PathBuf> {
 /// Open with the page the user chose last, and remember the next choice.
 pub fn remember(win: &JadawelEditor) {
     if let Some(folder) = data_folder() {
-        remember_in(win, moved(old_folder(), &folder));
+        remember_in(win, old_folder().as_deref(), folder.join(FILE));
     }
 }
 
-/// The file of the page choice. One in the old folder moves to the new one,
-/// where a newer choice counts. If it cannot move, it stays in use.
-fn moved(old: Option<PathBuf>, folder: &Path) -> PathBuf {
-    let file = folder.join(FILE);
-    let Some(old) = old.filter(|old| old.join(FILE).is_file()) else {
-        return file;
+/// The page choice kept last. One in the old folder moves to the new one, which always wins. No
+/// window writes to the old folder again, also when several start together. If the move fails,
+/// the old one stays for the next start.
+fn kept(old: Option<&Path>, file: &Path) -> Option<String> {
+    let read = |file: &Path| std::fs::read_to_string(file).ok();
+    let before = old.map(|old| old.join(FILE));
+    let Some(before) = before.filter(|before| before.is_file()) else {
+        return read(file);
     };
-    if !file.exists() {
-        let copied = std::fs::create_dir_all(folder)
-            .and_then(|()| std::fs::copy(old.join(FILE), &file).map(|_| ()));
-        if let Err(error) = copied {
-            tracing::warn!(kind = ?error.kind(), "could not move the page color");
-            return old.join(FILE);
+    // Without a text, another window has just moved it.
+    let text = if file.exists() { None } else { read(&before) };
+    if let Some(text) = &text {
+        // Another window may be first. Its file stays, as a newer choice may be in it.
+        if let Err(error) = put(file, text, false) {
+            if !file.exists() {
+                tracing::warn!(%error, "could not move the page color");
+            }
         }
     }
-    let _ = std::fs::remove_file(old.join(FILE));
-    // Only when nothing else is in it.
-    let _ = std::fs::remove_dir(old);
-    file
+    let now = read(file);
+    if now.is_some() {
+        let _ = std::fs::remove_file(&before);
+        // Only when nothing else is in it.
+        let _ = old.map(std::fs::remove_dir);
+    }
+    now.or(text)
 }
 
-fn remember_in(win: &JadawelEditor, file: PathBuf) {
-    let white = std::fs::read_to_string(&file)
-        .ok()
+/// Writes the whole file or nothing, so a full disk loses no choice.
+fn put(file: &Path, text: &str, replace: bool) -> jadawel_core::Result<()> {
+    if let Some(folder) = file.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    write_bytes_atomic(text.as_bytes(), file, None, replace)
+}
+
+fn remember_in(win: &JadawelEditor, old: Option<&Path>, file: PathBuf) {
+    let white = kept(old, &file)
         .and_then(|s| s.trim().parse::<i32>().ok())
         .is_some_and(|n| n < 0);
     win.set_white_page(white);
     win.on_page_chosen(move |white| {
-        if let Some(dir) = file.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Err(error) = std::fs::write(&file, if white { "-1" } else { "1" }) {
-            tracing::warn!(kind = ?error.kind(), "could not remember the page color");
+        if let Err(error) = put(&file, if white { "-1" } else { "1" }, true) {
+            tracing::warn!(%error, "could not remember the page color");
         }
     });
 }
@@ -119,31 +132,60 @@ mod tests {
     fn a_choice_in_the_old_folder_is_not_lost() {
         let dir = std::env::temp_dir().join(format!("jadawel-page-old-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let (old, new) = (dir.join("old"), dir.join("new"));
-        let put = |folder: &Path, text: &str| {
-            std::fs::create_dir_all(folder).unwrap();
-            std::fs::write(folder.join(FILE), text).unwrap();
+        let (old, file) = (dir.join("old"), dir.join("new").join(FILE));
+        let before = |text: &str| {
+            std::fs::create_dir_all(&old).unwrap();
+            std::fs::write(old.join(FILE), text).unwrap();
         };
-        let read = |file: PathBuf| std::fs::read_to_string(file).unwrap();
+        let read = |file: &Path| std::fs::read_to_string(file).unwrap();
         // Nothing was chosen: nothing is made.
-        assert_eq!(moved(Some(old.clone()), &new), new.join(FILE));
-        assert_eq!(moved(None, &new), new.join(FILE));
-        assert!(!new.exists());
+        assert_eq!(kept(Some(&old), &file), None);
+        assert_eq!(kept(None, &file), None);
+        assert!(!dir.exists());
         // The choice moves, and the empty folder goes.
-        put(&old, "-1");
-        assert_eq!(read(moved(Some(old.clone()), &new)), "-1");
+        before("-1");
+        assert_eq!(kept(Some(&old), &file).as_deref(), Some("-1"));
+        assert_eq!(read(&file), "-1");
         assert!(!old.exists());
-        // A newer choice counts, and other files stay.
-        put(&old, "1");
+        // The new folder wins, and other files stay.
+        before("1");
         std::fs::write(old.join("other"), "kept").unwrap();
-        assert_eq!(read(moved(Some(old.clone()), &new)), "-1");
+        assert_eq!(kept(Some(&old), &file).as_deref(), Some("-1"));
         assert!(!old.join(FILE).exists());
-        assert_eq!(read(old.join("other")), "kept");
-        // A file is where the new folder should be.
-        put(&old, "-1");
-        let blocked = new.join(FILE);
-        assert_eq!(read(moved(Some(old.clone()), &blocked)), "-1");
-        assert!(old.join(FILE).is_file());
+        assert_eq!(read(&old.join("other")), "kept");
+        // A file is where the new folder should be: the old choice counts and stays.
+        before("-1");
+        let blocked = file.join(FILE);
+        assert_eq!(kept(Some(&old), &blocked).as_deref(), Some("-1"));
+        assert_eq!(read(&old.join(FILE)), "-1");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn windows_that_start_together_all_get_the_old_choice() {
+        let dir = std::env::temp_dir().join(format!("jadawel-page-many-{}", std::process::id()));
+        for round in 0..20 {
+            let (old, new) = (dir.join("old"), dir.join(round.to_string()));
+            let file = new.join(FILE);
+            std::fs::create_dir_all(&old).unwrap();
+            std::fs::write(old.join(FILE), "-1").unwrap();
+            let start = std::sync::Barrier::new(8);
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        start.wait();
+                        assert_eq!(kept(Some(&old), &file).as_deref(), Some("-1"));
+                    });
+                }
+            });
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "-1");
+            assert!(!old.join(FILE).exists());
+            assert_eq!(
+                std::fs::read_dir(&new).unwrap().count(),
+                1,
+                "nothing is left over"
+            );
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -154,14 +196,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("jadawel-page-{}", std::process::id()));
         let file = dir.join("Jadawel").join("page-view");
         let win = open();
-        remember_in(&win, file.clone());
+        remember_in(&win, None, file.clone());
         win.set_dark_theme(true);
         assert!(win.get_page_dark(), "dark is the default");
         win.invoke_toggle_page();
         assert!(!win.get_page_dark());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "-1");
         let again = open();
-        remember_in(&again, file.clone());
+        remember_in(&again, None, file.clone());
         again.set_dark_theme(true);
         assert!(!again.get_page_dark(), "white is kept");
         again.invoke_toggle_page();
