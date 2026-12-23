@@ -1,0 +1,1899 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Cells on the clipboard: copied from a sheet, or read from what Excel, LibreOffice,
+//! Google Sheets and other apps put there.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Write;
+use std::sync::Arc;
+
+use crate::model::{
+    BorderEdge, BorderLineStyle, CellError, CellStyle, CellValue, Color, HorizontalAlign,
+    Hyperlink, MergedRange, Sheet, VerticalAlign, Workbook, MAX_CELL_TEXT_CHARS, MAX_EXCEL_COLS,
+    MAX_EXCEL_ROWS,
+};
+use crate::security::{parse_xml_safe, SecurityLimits};
+use crate::table_xml::escape_xml_text;
+use crate::write::col_index_to_letters;
+
+/// Where formulas from another app are placed before they are moved to their cell.
+/// They use relative positions, which fit around the middle of a sheet.
+const MIDDLE: (u32, u32) = (MAX_EXCEL_ROWS / 2, MAX_EXCEL_COLS / 2);
+
+/// A block of copied cells, ready for [`crate::EditSession::paste`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Clip {
+    pub(crate) rows: u32,
+    pub(crate) cols: u32,
+    pub(crate) cells: BTreeMap<(u32, u32), ClipCell>,
+    pub(crate) merges: Vec<MergedRange>,
+    /// Formats that cells refer to by position. The first is the default one.
+    pub(crate) styles: Vec<CellStyle>,
+    /// The formats in the workbook that this was copied from.
+    source_styles: Vec<usize>,
+    /// Plain text has no formats, so the cells it lands on keep theirs.
+    pub(crate) formatted: bool,
+    /// Not from this workbook: names, tables and other sheets are not the same here.
+    pub(crate) foreign: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct ClipCell {
+    pub content: ClipContent,
+    pub formula: Option<ClipFormula>,
+    pub style: usize,
+    pub hyperlink: Option<Arc<Hyperlink>>,
+    /// Rows and columns of an array formula that was copied whole.
+    pub array: Option<(u32, u32)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ClipContent {
+    Value(CellValue),
+    /// An ISO date, which becomes a number in the date system of the workbook.
+    Date(String),
+    /// Text as displayed or typed, which may stand for a number or a date.
+    Shown(String),
+}
+
+impl Default for ClipContent {
+    fn default() -> Self {
+        Self::Value(CellValue::Empty)
+    }
+}
+
+impl ClipContent {
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Value(value) => value.is_empty(),
+            Self::Date(text) | Self::Shown(text) => text.is_empty(),
+        }
+    }
+}
+
+/// A formula and the cell that its relative references count from.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ClipFormula {
+    pub text: Arc<str>,
+    pub row: u32,
+    pub col: u32,
+    /// The table around that cell, which references such as `[@Price]` leave out.
+    pub table: Option<Arc<str>>,
+}
+
+impl Clip {
+    fn empty(formatted: bool, foreign: bool) -> Self {
+        Self {
+            rows: 0,
+            cols: 0,
+            cells: BTreeMap::new(),
+            merges: Vec::new(),
+            styles: vec![CellStyle::default()],
+            source_styles: vec![0],
+            formatted,
+            foreign,
+        }
+    }
+
+    pub fn rows(&self) -> u32 {
+        self.rows
+    }
+
+    pub fn cols(&self) -> u32 {
+        self.cols
+    }
+
+    /// Copy a range. Rows that a filter hides are left out, as in Excel.
+    pub fn copy(wb: &Workbook, sheet: &Sheet, range: MergedRange) -> Self {
+        let mut clip = Self::empty(true, false);
+        clip.cols = range.end_col - range.start_col + 1;
+        let rows: Vec<u32> = (range.start_row..=range.end_row)
+            .filter(|&r| !sheet.filtered_out(r))
+            .collect();
+        clip.rows = rows.len() as u32;
+        let place = |row: u32| rows.binary_search(&row).ok().map(|i| i as u32);
+        // An array formula is copied as one only if all of it is.
+        let whole = |array: &MergedRange| {
+            range.contains(array.start_row, array.start_col)
+                && range.contains(array.end_row, array.end_col)
+                && (array.start_row..=array.end_row).all(|r| place(r).is_some())
+        };
+        let mut styles: HashMap<usize, usize> = HashMap::new();
+        for (&(r, c), cell) in sheet
+            .cells
+            .range((range.start_row, range.start_col)..=(range.end_row, range.end_col))
+        {
+            if c < range.start_col || c > range.end_col {
+                continue;
+            }
+            let Some(row) = place(r) else { continue };
+            let style = *styles.entry(cell.style_id).or_insert_with(|| {
+                let mut style = wb.style(cell.style_id).clone();
+                // Custom formats are numbered per workbook, so take the code along.
+                if style.num_fmt_code.is_none() {
+                    style.num_fmt_code = wb.number_formats.get(&style.num_fmt_id).cloned();
+                }
+                if style == CellStyle::default() {
+                    return 0;
+                }
+                clip.styles.push(style);
+                clip.source_styles.push(cell.style_id);
+                clip.styles.len() - 1
+            });
+            let array = cell.array_range.filter(|_| cell.formula.is_some());
+            let formula = cell
+                .formula
+                .as_ref()
+                .filter(|_| array.as_ref().is_none_or(whole))
+                .map(|text| ClipFormula {
+                    text: text.clone(),
+                    row: r,
+                    col: c,
+                    table: sheet
+                        .tables
+                        .iter()
+                        .find(|t| t.range.contains(r, c))
+                        .map(|t| t.display_name.as_str().into()),
+                });
+            clip.cells.insert(
+                (row, c - range.start_col),
+                ClipCell {
+                    content: ClipContent::Value(cell.value.clone()),
+                    array: array
+                        .filter(|_| formula.is_some())
+                        .map(|a| (a.end_row - a.start_row + 1, a.end_col - a.start_col + 1)),
+                    formula,
+                    style,
+                    hyperlink: cell.hyperlink.clone(),
+                },
+            );
+        }
+        for m in &sheet.merged_cells {
+            if !(range.contains(m.start_row, m.start_col) && range.contains(m.end_row, m.end_col)) {
+                continue;
+            }
+            let start = rows.partition_point(|&r| r < m.start_row) as u32;
+            let end = rows.partition_point(|&r| r <= m.end_row) as u32;
+            // Its text is in the first row, so without that nothing is merged.
+            if end > start && rows[start as usize] == m.start_row {
+                clip.merges.push(MergedRange {
+                    start_row: start,
+                    start_col: m.start_col - range.start_col,
+                    end_row: end - 1,
+                    end_col: m.end_col - range.start_col,
+                });
+            }
+        }
+        clip.merges
+            .retain(|m| m.start_row != m.end_row || m.start_col != m.end_col);
+        clip
+    }
+
+    /// Tab-separated text. Excel puts a cell with line breaks in quotes.
+    pub fn from_text(text: &str) -> Option<Self> {
+        let mut clip = Self::empty(false, true);
+        for (r, fields) in text_rows(text).into_iter().enumerate() {
+            for (c, field) in fields.into_iter().enumerate() {
+                clip.cols = clip.cols.max(c as u32 + 1);
+                let cell = ClipCell {
+                    content: ClipContent::Shown(field),
+                    ..Default::default()
+                };
+                clip.cells.insert((r as u32, c as u32), cell);
+            }
+            clip.rows = r as u32 + 1;
+        }
+        (!clip.cells.is_empty()).then_some(clip)
+    }
+
+    /// The one table in `html`. `None` if there is none, or if there is anything
+    /// besides it that plain text would keep. `text` is the same copy as plain text.
+    pub fn from_html(html: &str, text: Option<&str>) -> Option<Self> {
+        HtmlTable::read(html, text)
+    }
+
+    /// The `XML Spreadsheet` that Excel for Windows offers, with formulas and formats.
+    /// `text` is the same copy as plain text, which leaves out rows that a filter hides.
+    pub fn from_xml_spreadsheet(xml: &str, text: Option<&str>) -> Option<Self> {
+        read_xml_spreadsheet(xml, text)
+    }
+
+    /// Leave out empty rows and columns at the end, for a copy of whole columns.
+    pub(crate) fn trimmed(&self) -> Self {
+        let mut clip = self.clone();
+        let last = |f: fn(&(u32, u32)) -> u32| self.cells.keys().map(f).max().unwrap_or(0);
+        let merges = |f: fn(&MergedRange) -> u32| self.merges.iter().map(f).max().unwrap_or(0);
+        clip.rows = (last(|k| k.0).max(merges(|m| m.end_row)) + 1).min(clip.rows);
+        clip.cols = (last(|k| k.1).max(merges(|m| m.end_col)) + 1).min(clip.cols);
+        clip
+    }
+
+    /// The copy as a table that other spreadsheet apps read with its formats. Only for
+    /// a clip from [`Clip::copy`], together with the workbook it was copied from.
+    pub fn to_html(&self, wb: &Workbook, marker: &str) -> String {
+        let mut covered = BTreeSet::new();
+        let mut spans = HashMap::new();
+        for m in &self.merges {
+            spans.insert((m.start_row, m.start_col), m);
+            for r in m.start_row..=m.end_row {
+                covered.extend((m.start_col..=m.end_col).map(|c| (r, c)));
+            }
+            covered.remove(&(m.start_row, m.start_col));
+        }
+        let css: Vec<String> = self
+            .styles
+            .iter()
+            .zip(&self.source_styles)
+            .map(|(style, &id)| css_of(style, wb.format_code_for(id)))
+            .collect();
+        let mut out = format!(
+            r#"<table {MARKER}="{}" xmlns:x="urn:schemas-microsoft-com:office:excel" style="border-collapse:collapse">"#,
+            html_attr(marker)
+        );
+        for r in 0..self.rows {
+            out.push_str("<tr>");
+            for c in 0..self.cols {
+                if covered.contains(&(r, c)) {
+                    continue;
+                }
+                out.push_str("<td");
+                if let Some(m) = spans.get(&(r, c)) {
+                    let (down, across) = (m.end_row - m.start_row + 1, m.end_col - m.start_col + 1);
+                    let _ = write!(out, r#" rowspan="{down}" colspan="{across}""#);
+                }
+                let Some(cell) = self.cells.get(&(r, c)) else {
+                    out.push_str("></td>");
+                    continue;
+                };
+                let ClipContent::Value(value) = &cell.content else {
+                    out.push_str("></td>");
+                    continue;
+                };
+                let css = &css[cell.style];
+                if !css.is_empty() {
+                    let _ = write!(out, r#" style="{}""#, html_attr(css));
+                }
+                match value {
+                    CellValue::Number(n) => {
+                        let _ = write!(out, r#" x:num="{n}""#);
+                    }
+                    CellValue::Bool(b) => {
+                        let _ = write!(out, r#" x:bool="{}""#, b.to_string().to_uppercase());
+                    }
+                    CellValue::Error(e) => {
+                        let _ = write!(out, r#" x:err="{}""#, e.as_str());
+                    }
+                    CellValue::Text(_) | CellValue::RichText(_) => out.push_str(" x:str"),
+                    CellValue::Empty => {}
+                }
+                if let Some(f) = &cell.formula {
+                    let _ = write!(
+                        out,
+                        r#" {FORMULA}="{}" {FORMULA_AT}="{},{}""#,
+                        html_attr(&f.text),
+                        f.row,
+                        f.col
+                    );
+                }
+                out.push('>');
+                let shown = wb.format_cell_value(value, self.source_styles[cell.style]);
+                let shown = escape_xml_text(&shown).replace('\n', "<br>");
+                match cell.hyperlink.as_ref().filter(|l| l.is_external) {
+                    Some(link) => {
+                        let target = html_attr(&link.target);
+                        let _ = write!(out, r#"<a href="{target}">{shown}</a>"#);
+                    }
+                    None => out.push_str(&shown),
+                }
+                out.push_str("</td>");
+            }
+            out.push_str("</tr>");
+        }
+        out.push_str("</table>");
+        out
+    }
+}
+
+/// HTML has no `&apos;`.
+fn html_attr(value: &str) -> String {
+    crate::table_xml::escape_xml_attr(value).replace("&apos;", "&#39;")
+}
+
+/// Marks a table that Jadawel copied, and which copy it is.
+const MARKER: &str = "data-jadawel";
+const FORMULA: &str = "data-jadawel-formula";
+const FORMULA_AT: &str = "data-jadawel-at";
+
+/// Split tab-separated text. The line break after the last row starts no new row.
+fn text_rows(text: &str) -> Vec<Vec<String>> {
+    let text = text.trim_end_matches('\0');
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() || !row.is_empty() {
+        let (field, len) = quoted_field(rest).unwrap_or_else(|| {
+            let len = rest.find(['\t', '\n', '\r']).unwrap_or(rest.len());
+            (rest[..len].to_owned(), len)
+        });
+        row.push(field);
+        rest = &rest[len..];
+        if let Some(after) = rest.strip_prefix('\t') {
+            rest = after;
+            continue;
+        }
+        rest = rest
+            .strip_prefix("\r\n")
+            .or_else(|| rest.strip_prefix(['\r', '\n']))
+            .unwrap_or(rest);
+        rows.push(std::mem::take(&mut row));
+    }
+    rows
+}
+
+/// A field in quotes, and how much of `text` it takes. `None` if the quotes are
+/// part of the text.
+fn quoted_field(text: &str) -> Option<(String, usize)> {
+    let inner = text.strip_prefix('"')?;
+    let mut field = String::new();
+    let mut chars = inner.char_indices().peekable();
+    while let Some((i, ch)) = chars.next() {
+        if ch != '"' {
+            field.push(ch);
+        } else if chars.next_if(|&(_, next)| next == '"').is_some() {
+            field.push('"');
+        } else {
+            let after = &inner[i + 1..];
+            let ends = after.is_empty() || after.starts_with(['\t', '\n', '\r']);
+            // Line breaks inside a field are single characters in a cell.
+            return ends.then(|| (field.replace("\r\n", "\n"), i + 2));
+        }
+    }
+    None
+}
+
+// ---- Text that stands for a number or a date ----
+
+/// A number or date as people and other apps write it, and the format that shows it so.
+/// Plain numbers have no format of their own.
+pub(crate) fn shown_value(raw: &str, date_1904: bool) -> Option<(f64, &'static str)> {
+    if let Some((number, code)) = grouped_number(raw) {
+        return Some((number, code));
+    }
+    let text = raw.trim();
+    let b = text.as_bytes();
+    let digits = |range: std::ops::Range<usize>| {
+        b.get(range)
+            .is_some_and(|part| part.iter().all(u8::is_ascii_digit))
+    };
+    let date = digits(0..4) && digits(5..7) && digits(8..10) && b[4] == b'-' && b[7] == b'-';
+    // Before 1900 there are no date numbers. 1447-09-01 is a Hijri date.
+    if !date || &text[..4] < "1900" {
+        return None;
+    }
+    let code = match &b[10..] {
+        [] => "yyyy-mm-dd",
+        [b' ' | b'T', time @ ..] if matches!(time.len(), 5 | 8) => "yyyy-mm-dd h:mm",
+        _ => return None,
+    };
+    let serial = crate::hijri::parse_iso_datetime_to_serial(text, date_1904)?;
+    (serial >= 0.0).then_some((serial, code))
+}
+
+/// `1,240.50`, `-12.5%`, `(300)` and `١٬٢٤٠٫٥`, but not `00123` or a long account number.
+fn grouped_number(raw: &str) -> Option<(f64, &'static str)> {
+    let mut text = String::with_capacity(raw.len());
+    let mut special = false;
+    for ch in raw.trim().chars() {
+        let plain = match ch {
+            '\u{660}'..='\u{669}' => (b'0' + (ch as u32 - 0x660) as u8) as char,
+            '\u{6F0}'..='\u{6F9}' => (b'0' + (ch as u32 - 0x6F0) as u8) as char,
+            '\u{66B}' => '.',
+            '\u{66C}' => ',',
+            '\u{66A}' => '%',
+            '\u{2212}' => '-',
+            // Direction marks that Arabic text has around a sign.
+            '\u{200E}' | '\u{200F}' | '\u{61C}' => {
+                special = true;
+                continue;
+            }
+            _ => ch,
+        };
+        special |= plain != ch || matches!(plain, ',' | '%' | '(');
+        text.push(plain);
+    }
+    // Leave the rest to the rules for typed text.
+    if !special {
+        return None;
+    }
+    let (body, percent) = match text.strip_suffix('%') {
+        Some(body) => (body.trim_end(), true),
+        None => (text.as_str(), false),
+    };
+    let (body, negative) = match body.strip_prefix('(').and_then(|b| b.strip_suffix(')')) {
+        Some(body) => (body, true),
+        None => match body.strip_prefix(['-', '+']) {
+            Some(rest) => (rest, body.starts_with('-')),
+            None => (body, false),
+        },
+    };
+    let (whole, fraction) = match body.split_once('.') {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (body, None),
+    };
+    let grouped = whole.contains(',');
+    let mut groups = whole.split(',');
+    let first = groups.next()?;
+    let is_digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    if first.is_empty()
+        || !is_digits(first)
+        || (grouped && first.len() > 3)
+        || !groups.all(|g| g.len() == 3 && is_digits(g))
+        || fraction.is_some_and(|f| f.is_empty() || !is_digits(f))
+        || (whole.len() > 1 && first.starts_with('0'))
+    {
+        return None;
+    }
+    let whole = whole.replace(',', "");
+    if whole.len() > 15 {
+        return None;
+    }
+    let number: f64 = format!("{whole}.{}", fraction.unwrap_or("0"))
+        .parse()
+        .ok()?;
+    let number = if negative { -number } else { number };
+    Some(match (percent, grouped, fraction.is_some()) {
+        (true, _, false) => (number / 100.0, "0%"),
+        (true, _, true) => (number / 100.0, "0.00%"),
+        (_, true, false) => (number, "#,##0"),
+        (_, true, true) => (number, "#,##0.00"),
+        _ => (number, "General"),
+    })
+}
+
+/// A value as shown through `code`, such as `$1,240.00` or `12/25/2026`.
+fn value_through_format(shown: &str, code: &str) -> Option<ClipContent> {
+    if crate::numfmt::is_calendar_date(code) {
+        let numbers: Vec<&str> = shown
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|part| !part.is_empty())
+            .collect();
+        let mut order: Vec<char> = Vec::new();
+        for ch in code.to_ascii_lowercase().chars() {
+            if matches!(ch, 'y' | 'm' | 'd') && order.last() != Some(&ch) {
+                order.push(ch);
+            }
+        }
+        // Only whole numeric dates: a month name or a time leaves another count.
+        if order.len() != 3 || numbers.len() != 3 {
+            return None;
+        }
+        let part = |what: char| -> Option<u32> {
+            numbers[order.iter().position(|&c| c == what)?].parse().ok()
+        };
+        let (mut year, month, day) = (part('y')?, part('m')?, part('d')?);
+        if year < 100 {
+            year += if year < 30 { 2000 } else { 1900 };
+        }
+        return (1900..=9999)
+            .contains(&year)
+            .then(|| ClipContent::Date(format!("{year:04}-{month:02}-{day:02}")));
+    }
+    // Drop only what the format itself adds around the number.
+    let literal = |c: char| {
+        !(c.is_ascii_digit() || ",.-()%".contains(c)) && (code.contains(c) || c.is_whitespace())
+    };
+    let bare: String = shown.chars().filter(|&c| !literal(c)).collect();
+    grouped_number(&bare)
+        .map(|(n, _)| n)
+        .or_else(|| {
+            let plain = bare.trim_start_matches('-');
+            let number = plain.starts_with(|c: char| c.is_ascii_digit());
+            bare.parse::<f64>().ok().filter(|n| number && n.is_finite())
+        })
+        .map(|n| ClipContent::Value(CellValue::Number(n)))
+}
+
+// ---- Formulas that count rows and columns: R[-1]C[2] ----
+
+#[derive(Clone, Copy)]
+enum Axis {
+    Absolute(i64),
+    Relative(i64),
+}
+
+impl Axis {
+    /// The zero-based position seen from `at`, and whether it is fixed.
+    fn resolve(self, at: u32, limit: u32) -> Option<(u32, bool)> {
+        let (index, fixed) = match self {
+            Self::Absolute(n) => (n - 1, true),
+            Self::Relative(d) => (i64::from(at) + d, false),
+        };
+        (0..i64::from(limit))
+            .contains(&index)
+            .then_some((index as u32, fixed))
+    }
+}
+
+/// `R1C1`, `RC[-2]`, `R[1]` or `C3` at the start of `text`, with its length.
+fn r1c1_ref(text: &str) -> Option<(usize, Option<Axis>, Option<Axis>)> {
+    let b = text.as_bytes();
+    let mut i = 0;
+    let mut axis = |letter: u8| -> Option<Axis> {
+        if !b.get(i)?.eq_ignore_ascii_case(&letter) {
+            return None;
+        }
+        i += 1;
+        if b.get(i) == Some(&b'[') {
+            let end = i + text[i..].find(']')?;
+            let offset = text[i + 1..end].parse().ok()?;
+            i = end + 1;
+            return Some(Axis::Relative(offset));
+        }
+        let digits = b[i..].iter().take_while(|d| d.is_ascii_digit()).count();
+        if digits == 0 {
+            return Some(Axis::Relative(0));
+        }
+        let n = text[i..i + digits].parse().ok()?;
+        i += digits;
+        Some(Axis::Absolute(n))
+    };
+    let row = axis(b'R');
+    let col = axis(b'C');
+    if row.is_none() && col.is_none() {
+        return None;
+    }
+    let ends = text[i..].chars().next().is_none_or(|c| {
+        !(c.is_alphanumeric() || matches!(c, '_' | '.' | '(' | '[' | '!' | '\\' | '\''))
+    });
+    ends.then_some((i, row, col))
+}
+
+/// Rewrite a formula with row and column numbers as seen from a cell. `None` if a
+/// reference leaves the sheet.
+fn r1c1_to_a1(formula: &str, (row, col): (u32, u32)) -> Option<String> {
+    let part = |r: Option<Axis>, c: Option<Axis>| -> Option<String> {
+        let mut out = String::new();
+        if let Some(c) = c {
+            let (index, fixed) = c.resolve(col, MAX_EXCEL_COLS)?;
+            out.push_str(if fixed { "$" } else { "" });
+            out.push_str(&col_index_to_letters(index));
+        }
+        if let Some(r) = r {
+            let (index, fixed) = r.resolve(row, MAX_EXCEL_ROWS)?;
+            out.push_str(if fixed { "$" } else { "" });
+            let _ = write!(out, "{}", index + 1);
+        }
+        Some(out)
+    };
+    let mut out = String::with_capacity(formula.len());
+    let mut rest = formula;
+    while let Some(ch) = rest.chars().next() {
+        let len = if matches!(ch, '"' | '\'') {
+            // A doubled quote inside reads as the start of another string.
+            rest[1..].find(ch).map_or(rest.len(), |end| end + 2)
+        } else if let Some((len, r, c)) = r1c1_ref(rest) {
+            let first = part(r, c)?;
+            let whole = r.is_none() || c.is_none();
+            let second = rest[len..].strip_prefix(':').and_then(r1c1_ref);
+            rest = &rest[len..];
+            out.push_str(&first);
+            match second {
+                Some((len, r, c)) => {
+                    out.push(':');
+                    out.push_str(&part(r, c)?);
+                    rest = &rest[1 + len..];
+                }
+                None if whole => {
+                    out.push(':');
+                    out.push_str(&first);
+                }
+                None => {}
+            }
+            continue;
+        } else if ch.is_alphanumeric() || matches!(ch, '_' | '\\') {
+            rest.find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | '\\')))
+                .unwrap_or(rest.len())
+        } else if ch == '[' {
+            // Columns of a table, or another workbook.
+            crate::table_xml::scan_balanced_brackets(rest, 0)?
+        } else {
+            ch.len_utf8()
+        };
+        out.push_str(&rest[..len]);
+        rest = &rest[len..];
+    }
+    Some(out)
+}
+
+/// A formula from another app at position `(r, c)` of the copied block.
+fn foreign_formula(raw: &str, r: u32, c: u32) -> Option<ClipFormula> {
+    let at = (MIDDLE.0.checked_add(r)?, MIDDLE.1.checked_add(c)?);
+    if at.0 >= MAX_EXCEL_ROWS || at.1 >= MAX_EXCEL_COLS {
+        return None;
+    }
+    let raw = raw.trim();
+    let text = r1c1_to_a1(raw.strip_prefix('=').unwrap_or(raw), at)?;
+    Some(ClipFormula {
+        text: text.into(),
+        row: at.0,
+        col: at.1,
+        table: None,
+    })
+}
+
+// ---- XML Spreadsheet ----
+
+/// A built-in number and its code, or a code of its own, for the names Excel uses.
+fn set_format(style: &mut CellStyle, name: &str) {
+    let (id, code) = match name {
+        "" | "General" | "General Number" => (0, None),
+        "Fixed" => (2, None),
+        "Standard" => (4, None),
+        "Currency" => (8, None),
+        "Percent" => (10, None),
+        "Scientific" => (11, None),
+        "Short Date" => (14, None),
+        "Medium Date" => (15, None),
+        "Medium Time" => (18, None),
+        "Long Time" => (19, None),
+        "Short Time" => (20, None),
+        "General Date" => (22, None),
+        "Long Date" => (0, Some("dddd, mmmm d, yyyy")),
+        "Text" => (49, None),
+        code => (0, Some(code)),
+    };
+    style.num_fmt_id = id;
+    style.num_fmt_code = code.map(Arc::from);
+}
+
+/// An attribute by its local name, whatever its namespace.
+fn xml_attr(node: roxmltree::Node<'_, '_>, name: &str) -> Option<String> {
+    node.attributes()
+        .find(|a| a.name() == name)
+        .map(|a| a.value().to_owned())
+}
+
+fn read_xml_spreadsheet(xml: &str, text: Option<&str>) -> Option<Clip> {
+    let limits = SecurityLimits::default();
+    let doc = parse_xml_safe("clipboard", xml.trim_end_matches('\0'), &limits).ok()?;
+    type Node<'a> = roxmltree::Node<'a, 'a>;
+    let number = |node: Node<'_>, name: &str| xml_attr(node, name)?.trim().parse::<u32>().ok();
+    let child = |node: Node<'_>, name: &str| -> bool { node.tag_name().name() == name };
+    let table = doc.descendants().find(|n| child(*n, "Table"))?;
+
+    let mut clip = Clip::empty(true, true);
+    let mut ids: HashMap<String, usize> = HashMap::new();
+    let styles = doc.descendants().find(|n| child(*n, "Styles"));
+    for node in styles.iter().flat_map(|n| n.children()) {
+        let Some(id) = xml_attr(node, "ID").filter(|_| child(node, "Style")) else {
+            continue;
+        };
+        // The normal style of the other workbook becomes the normal style here.
+        if id == "Default" {
+            ids.insert(id, 0);
+            continue;
+        }
+        let parent = xml_attr(node, "Parent").and_then(|p| ids.get(&p).copied());
+        let mut style = clip.styles[parent.unwrap_or(0)].clone();
+        for part in node.children().filter(Node::is_element) {
+            xml_style_part(&mut style, part);
+        }
+        clip.styles.push(style);
+        ids.insert(id, clip.styles.len() - 1);
+    }
+    let style_of = |node: Node<'_>| xml_attr(node, "StyleID").and_then(|id| ids.get(&id).copied());
+
+    let table_style = style_of(table);
+    let mut column_styles: Vec<(u32, u32, usize)> = Vec::new();
+    let mut hidden: BTreeSet<u32> = BTreeSet::new();
+    let (mut next_row, mut next_col) = (0u32, 0u32);
+    let (mut last_row, mut last_col) = (0u32, 0u32);
+    for node in table.children().filter(Node::is_element) {
+        let span = number(node, "Span").unwrap_or(0);
+        if child(node, "Column") {
+            let first = number(node, "Index").map_or(next_col, |i| i.saturating_sub(1));
+            next_col = first.saturating_add(span).saturating_add(1);
+            if let Some(style) = style_of(node) {
+                column_styles.push((first, next_col - 1, style));
+            }
+            continue;
+        }
+        if !child(node, "Row") {
+            continue;
+        }
+        let row = number(node, "Index").map_or(next_row, |i| i.saturating_sub(1));
+        next_row = row.checked_add(span)?.checked_add(1)?;
+        if next_row > MAX_EXCEL_ROWS {
+            return None;
+        }
+        if xml_attr(node, "Hidden").as_deref() == Some("1") {
+            hidden.extend(row..next_row);
+        }
+        let row_style = style_of(node);
+        let mut col = 0u32;
+        for cell in node.children().filter(|n| child(*n, "Cell")) {
+            if let Some(index) = number(cell, "Index") {
+                col = index.saturating_sub(1);
+            }
+            let across = number(cell, "MergeAcross").unwrap_or(0);
+            let down = number(cell, "MergeDown").unwrap_or(0);
+            let (end_row, end_col) = (row.checked_add(down)?, col.checked_add(across)?);
+            if end_row >= MAX_EXCEL_ROWS || end_col >= MAX_EXCEL_COLS {
+                return None;
+            }
+            let style = style_of(cell)
+                .or(row_style)
+                .or_else(|| {
+                    let of = column_styles
+                        .iter()
+                        .find(|(a, b, _)| (*a..=*b).contains(&col));
+                    of.map(|&(_, _, style)| style)
+                })
+                .or(table_style)
+                .unwrap_or(0);
+            let array = xml_attr(cell, "ArrayRange").and_then(|range| {
+                let (a, b) = range.split_once(':').unwrap_or((&range, &range));
+                let corner = |text: &str| {
+                    let (_, r, c) = r1c1_ref(text)?;
+                    let r = r?.resolve(row, MAX_EXCEL_ROWS)?.0;
+                    Some((r, c?.resolve(col, MAX_EXCEL_COLS)?.0))
+                };
+                let ((r1, c1), (r2, c2)) = (corner(a)?, corner(b)?);
+                (r1 == row && c1 == col && r2 >= r1 && c2 >= c1).then(|| (r2 - r1 + 1, c2 - c1 + 1))
+            });
+            let link = xml_attr(cell, "HRef");
+            clip.cells.insert(
+                (row, col),
+                ClipCell {
+                    content: cell
+                        .children()
+                        .find(|n| child(*n, "Data"))
+                        .map(xml_value)
+                        .unwrap_or_default(),
+                    formula: xml_attr(cell, "Formula").and_then(|f| foreign_formula(&f, row, col)),
+                    style,
+                    hyperlink: link.and_then(|target| external_link(&target)),
+                    array,
+                },
+            );
+            if across + down > 0 {
+                clip.merges.push(MergedRange {
+                    start_row: row,
+                    start_col: col,
+                    end_row,
+                    end_col,
+                });
+                for r in row..=end_row {
+                    for c in col..=end_col {
+                        if (r, c) != (row, col) && style != 0 {
+                            let cell = ClipCell {
+                                style,
+                                ..Default::default()
+                            };
+                            clip.cells.entry((r, c)).or_insert(cell);
+                        }
+                    }
+                }
+            }
+            last_row = last_row.max(end_row + 1);
+            last_col = last_col.max(end_col + 1);
+            col = end_col + 1;
+        }
+    }
+    let rows = number(table, "ExpandedRowCount").unwrap_or(0);
+    let cols = number(table, "ExpandedColumnCount").unwrap_or(0);
+    clip.rows = rows.max(last_row).min(MAX_EXCEL_ROWS);
+    clip.cols = cols.max(last_col).min(MAX_EXCEL_COLS);
+    if clip.rows == 0 || clip.cols == 0 {
+        return None;
+    }
+    hidden.retain(|&r| r < clip.rows);
+    clip.leave_out_filtered(&hidden, text);
+    Some(clip)
+}
+
+impl Clip {
+    /// Excel lists rows that a filter hides, although it does not copy them. Rows that
+    /// someone hid are part of the copy, and then the text has them too.
+    fn leave_out_filtered(&mut self, hidden: &BTreeSet<u32>, text: Option<&str>) {
+        let visible = self.rows - hidden.len() as u32;
+        let copied = text.map(|text| text_rows(text).len() as u32);
+        if !hidden.is_empty() && visible > 0 && copied == Some(visible) {
+            self.leave_out_rows(hidden);
+        }
+    }
+
+    fn leave_out_rows(&mut self, hidden: &BTreeSet<u32>) {
+        let rows: Vec<u32> = (0..self.rows).filter(|r| !hidden.contains(r)).collect();
+        let place = |row: u32| rows.partition_point(|&r| r < row) as u32;
+        self.cells = std::mem::take(&mut self.cells)
+            .into_iter()
+            .filter(|((r, _), _)| !hidden.contains(r))
+            .map(|((r, c), mut cell)| {
+                // An array formula that lost a row is copied as its results.
+                let torn = |(down, _)| hidden.range(r..r + down).next().is_some();
+                if cell.array.is_some_and(torn) {
+                    (cell.array, cell.formula) = (None, None);
+                }
+                ((place(r), c), cell)
+            })
+            .collect();
+        self.merges.retain_mut(|m| {
+            let end = place(m.end_row + 1);
+            if hidden.contains(&m.start_row) || end == 0 {
+                return false;
+            }
+            (m.start_row, m.end_row) = (place(m.start_row), end - 1);
+            m.start_row != m.end_row || m.start_col != m.end_col
+        });
+        self.rows = rows.len() as u32;
+    }
+}
+
+fn xml_value(data: roxmltree::Node<'_, '_>) -> ClipContent {
+    let text: String = data
+        .descendants()
+        .filter(|n| n.is_text())
+        .filter_map(|n| n.text())
+        .collect();
+    let kind = data.attributes().find(|a| a.name() == "Type");
+    let trimmed = text.trim();
+    ClipContent::Value(match kind.map_or("String", |a| a.value()) {
+        "Number" => match trimmed.parse::<f64>() {
+            Ok(n) if n.is_finite() => CellValue::Number(n),
+            _ => CellValue::text(text),
+        },
+        "Boolean" => CellValue::Bool(trimmed == "1"),
+        "Error" => CellError::from_code(trimmed)
+            .map(CellValue::Error)
+            .unwrap_or_else(|| CellValue::text(trimmed)),
+        "DateTime" => return ClipContent::Date(trimmed.to_owned()),
+        _ if text.is_empty() => CellValue::Empty,
+        _ => CellValue::text(text.replace("\r\n", "\n")),
+    })
+}
+
+fn xml_style_part(style: &mut CellStyle, part: roxmltree::Node<'_, '_>) {
+    let on = |name: &str| xml_attr(part, name).is_some_and(|v| v == "1");
+    let color = |name: &str| xml_attr(part, name).and_then(|v| Color::from_hex(&v));
+    match part.tag_name().name() {
+        "Alignment" => {
+            let align = &mut style.alignment;
+            align.horizontal = match xml_attr(part, "Horizontal").as_deref() {
+                Some("Left") => HorizontalAlign::Left,
+                Some("Center" | "CenterAcrossSelection") => HorizontalAlign::Center,
+                Some("Right") => HorizontalAlign::Right,
+                Some("Justify" | "Distributed") => HorizontalAlign::Justify,
+                Some("Fill") => HorizontalAlign::Fill,
+                _ => HorizontalAlign::General,
+            };
+            align.vertical = match xml_attr(part, "Vertical").as_deref() {
+                Some("Top") => VerticalAlign::Top,
+                Some("Center" | "Justify" | "Distributed") => VerticalAlign::Center,
+                _ => VerticalAlign::Bottom,
+            };
+            align.wrap_text = on("WrapText");
+            align.reading_order = match xml_attr(part, "ReadingOrder").as_deref() {
+                Some("LeftToRight") => 1,
+                Some("RightToLeft") => 2,
+                _ => 0,
+            };
+            let number = |name| xml_attr(part, name).and_then(|v| v.parse::<f64>().ok());
+            align.indent = number("Indent").unwrap_or(0.0).clamp(0.0, 250.0) as u8;
+            align.text_rotation = if on("VerticalText") {
+                255
+            } else {
+                number("Rotate").unwrap_or(0.0).clamp(-90.0, 90.0) as i16
+            };
+        }
+        "Borders" => {
+            for border in part.children().filter(|n| n.is_element()) {
+                let weight = xml_attr(border, "Weight").unwrap_or_default();
+                let edge = BorderEdge {
+                    style: match (xml_attr(border, "LineStyle").as_deref(), weight.as_str()) {
+                        (None | Some("None"), _) => BorderLineStyle::None,
+                        (Some("Double"), _) => BorderLineStyle::Double,
+                        (Some("Dot"), _) => BorderLineStyle::Dotted,
+                        (Some("Continuous"), "0" | "") => BorderLineStyle::Hair,
+                        (Some("Continuous"), "1") => BorderLineStyle::Thin,
+                        (Some("Continuous"), "2") => BorderLineStyle::Medium,
+                        (Some("Continuous"), _) => BorderLineStyle::Thick,
+                        _ => BorderLineStyle::Dashed,
+                    },
+                    color: xml_attr(border, "Color").and_then(|v| Color::from_hex(&v)),
+                };
+                let borders = &mut style.borders;
+                match xml_attr(border, "Position").as_deref() {
+                    Some("Left") => borders.left = edge,
+                    Some("Right") => borders.right = edge,
+                    Some("Top") => borders.top = edge,
+                    Some("Bottom") => borders.bottom = edge,
+                    _ => {}
+                }
+            }
+        }
+        "Font" => {
+            let font = &mut style.font;
+            if let Some(family) = xml_attr(part, "FontName").filter(|f| !f.is_empty()) {
+                font.family = family.into();
+            }
+            if let Some(size) = xml_attr(part, "Size").and_then(|s| s.parse::<f32>().ok()) {
+                font.size_pt = size.clamp(1.0, 409.0);
+            }
+            font.bold = on("Bold");
+            font.italic = on("Italic");
+            font.underline = xml_attr(part, "Underline").is_some_and(|u| u != "None");
+            font.strikethrough = on("StrikeThrough");
+            font.color = color("Color").filter(|c| *c != Color::rgb(0, 0, 0));
+        }
+        "Interior" => {
+            let solid = xml_attr(part, "Pattern").is_none_or(|p| p != "None");
+            style.fill.background = color("Color").filter(|_| solid);
+        }
+        "NumberFormat" => set_format(style, &xml_attr(part, "Format").unwrap_or_default()),
+        _ => {}
+    }
+}
+
+/// Only links that open a page or a message are taken from other apps.
+fn external_link(target: &str) -> Option<Arc<Hyperlink>> {
+    let scheme = target.split(':').next()?.to_ascii_lowercase();
+    matches!(scheme.as_str(), "http" | "https" | "mailto").then(|| {
+        Arc::new(Hyperlink {
+            target: target.into(),
+            display: None,
+            tooltip: None,
+            is_external: true,
+        })
+    })
+}
+
+// ---- HTML ----
+
+type Attributes = Vec<(String, String)>;
+
+fn attribute<'a>(attrs: &'a Attributes, name: &str) -> Option<&'a str> {
+    attrs
+        .iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, value)| value.as_str())
+}
+
+/// Name in lower case, attributes, and what follows the tag that `html` starts with.
+fn html_tag(html: &str) -> Option<(String, Attributes, &str)> {
+    let rest = html.strip_prefix('<')?;
+    let len = rest
+        .find(|c: char| c.is_whitespace() || c == '>' || (c == '/' && !rest.starts_with('/')))
+        .unwrap_or(rest.len());
+    let name = rest[..len].to_ascii_lowercase();
+    let mut rest = &rest[len..];
+    let mut attrs = Attributes::new();
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '/');
+        if rest.is_empty() {
+            return None;
+        }
+        if let Some(after) = rest.strip_prefix('>') {
+            return Some((name, attrs, after));
+        }
+        let len = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '=' | '>'))
+            .unwrap_or(rest.len())
+            .max(1);
+        let key = rest.get(..len)?.to_ascii_lowercase();
+        rest = rest[len..].trim_start();
+        let mut value = "";
+        if let Some(after) = rest.strip_prefix('=') {
+            let after = after.trim_start();
+            if let Some(quote) = after.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+                let end = after[1..].find(quote)?;
+                value = &after[1..=end];
+                rest = &after[end + 2..];
+            } else {
+                let end = after
+                    .find(|c: char| c.is_whitespace() || c == '>')
+                    .unwrap_or(after.len());
+                (value, rest) = after.split_at(end);
+            }
+        }
+        attrs.push((key, unescape(value)));
+    }
+}
+
+fn unescape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let entity = rest
+            .find(';')
+            .filter(|&end| end <= 10)
+            .and_then(|end| Some((entity(&rest[1..end])?, end + 1)));
+        let (ch, len) = entity.unwrap_or(('&', 1));
+        out.push(ch);
+        rest = &rest[len..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn entity(name: &str) -> Option<char> {
+    if let Some(number) = name.strip_prefix('#') {
+        let code = match number.strip_prefix(['x', 'X']) {
+            Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+            None => number.parse().ok()?,
+        };
+        return char::from_u32(code).filter(|c| !c.is_control() || matches!(c, '\n' | '\t'));
+    }
+    Some(match name {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" => '\u{a0}',
+        "euro" => '€',
+        "pound" => '£',
+        "yen" => '¥',
+        "cent" => '¢',
+        "copy" => '©',
+        "reg" => '®',
+        "deg" => '°',
+        "middot" => '·',
+        "times" => '×',
+        "ndash" => '–',
+        "mdash" => '—',
+        "lsquo" => '‘',
+        "rsquo" => '’',
+        "ldquo" => '“',
+        "rdquo" => '”',
+        "hellip" => '…',
+        "lrm" => '\u{200e}',
+        "rlm" => '\u{200f}',
+        _ => return None,
+    })
+}
+
+/// `name: value` pairs. Values may have semicolons inside quotes.
+fn declarations(css: &str) -> Vec<(String, &str)> {
+    let mut out = Vec::new();
+    let (mut start, mut quote, mut escaped) = (0, None, false);
+    for (i, ch) in css.char_indices().chain([(css.len(), ';')]) {
+        if std::mem::take(&mut escaped) && i < css.len() {
+            continue;
+        }
+        match (ch, quote) {
+            ('\\', _) => escaped = true,
+            ('"' | '\'', None) => quote = Some(ch),
+            (_, Some(q)) if ch == q => quote = None,
+            (';', None) => {
+                if let Some((name, value)) = css[start..i].split_once(':') {
+                    out.push((name.trim().to_ascii_lowercase(), value.trim()));
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn css_color(value: &str) -> Option<Color> {
+    let value = value.trim().to_ascii_lowercase();
+    if let Some(args) = value.strip_prefix("rgb") {
+        let args = args
+            .trim_start_matches('a')
+            .trim_start()
+            .strip_prefix('(')?;
+        let mut parts = args.split_once(')')?.0.split([',', ' ', '/']);
+        let mut next = || {
+            let part = parts.find(|p| !p.is_empty())?;
+            part.parse::<f32>().ok()
+        };
+        let (r, g, b) = (next()?, next()?, next()?);
+        return (next() != Some(0.0)).then(|| Color::rgb(r as u8, g as u8, b as u8));
+    }
+    if value.starts_with('#') && value.len() == 4 && value.is_ascii() {
+        let long: String = value[1..].chars().flat_map(|c| [c, c]).collect();
+        return Color::from_hex(&long);
+    }
+    if value.starts_with('#') {
+        return Color::from_hex(&value);
+    }
+    Some(match value.as_str() {
+        "black" => Color::rgb(0, 0, 0),
+        "white" => Color::rgb(255, 255, 255),
+        "red" => Color::rgb(255, 0, 0),
+        "green" => Color::rgb(0, 128, 0),
+        "lime" => Color::rgb(0, 255, 0),
+        "blue" => Color::rgb(0, 0, 255),
+        "navy" => Color::rgb(0, 0, 128),
+        "yellow" => Color::rgb(255, 255, 0),
+        "orange" => Color::rgb(255, 165, 0),
+        "purple" => Color::rgb(128, 0, 128),
+        "fuchsia" | "magenta" => Color::rgb(255, 0, 255),
+        "aqua" | "cyan" => Color::rgb(0, 255, 255),
+        "teal" => Color::rgb(0, 128, 128),
+        "maroon" => Color::rgb(128, 0, 0),
+        "olive" => Color::rgb(128, 128, 0),
+        "gray" | "grey" => Color::rgb(128, 128, 128),
+        "silver" => Color::rgb(192, 192, 192),
+        _ => return None,
+    })
+}
+
+/// A length in points, and whether it was given in points.
+fn css_length(value: &str) -> Option<(f32, bool)> {
+    let value = value.trim();
+    let (number, points) = match value.strip_suffix("pt") {
+        Some(number) => (number, true),
+        None => (value.strip_suffix("px")?, false),
+    };
+    let number: f32 = number.trim().parse().ok()?;
+    Some((if points { number } else { number * 0.75 }, points))
+}
+
+fn css_border(value: &str) -> BorderEdge {
+    let mut edge = BorderEdge::default();
+    let mut solid = None;
+    // `rgb(1, 2, 3)` has spaces of its own.
+    let value = value.replace(", ", ",");
+    for token in value.split_whitespace() {
+        if let Some((points, in_points)) = css_length(token) {
+            // Excel writes .5pt, 1pt and 1.5pt, browsers 1px, 2px and 3px.
+            let (thin, medium) = if in_points { (0.74, 1.24) } else { (1.0, 1.9) };
+            solid = Some(if points <= 0.0 {
+                BorderLineStyle::None
+            } else if points <= thin {
+                BorderLineStyle::Thin
+            } else if points <= medium {
+                BorderLineStyle::Medium
+            } else {
+                BorderLineStyle::Thick
+            });
+            continue;
+        }
+        match token.to_ascii_lowercase().as_str() {
+            "solid" => edge.style = BorderLineStyle::Thin,
+            "double" => edge.style = BorderLineStyle::Double,
+            "dashed" => edge.style = BorderLineStyle::Dashed,
+            "dotted" => edge.style = BorderLineStyle::Dotted,
+            "hairline" => edge.style = BorderLineStyle::Hair,
+            "none" | "hidden" => return BorderEdge::default(),
+            other => edge.color = css_color(other).or(edge.color),
+        }
+    }
+    match solid {
+        Some(BorderLineStyle::None) => BorderEdge::default(),
+        Some(width) if edge.style == BorderLineStyle::Thin => BorderEdge {
+            style: width,
+            ..edge
+        },
+        _ => edge,
+    }
+}
+
+/// Undo CSS escapes such as `\#` and `\0022`, and drop the quotes around the value.
+fn css_string(value: &str) -> String {
+    let value = value.trim();
+    let quoted = value
+        .strip_prefix(['"', '\''])
+        .and_then(|v| v.strip_suffix(['"', '\'']));
+    let mut chars = quoted.unwrap_or(value).chars().peekable();
+    let mut out = String::new();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        let mut hex = String::new();
+        while hex.len() < 4 {
+            let Some(digit) = chars.next_if(|c| c.is_ascii_hexdigit()) else {
+                break;
+            };
+            hex.push(digit);
+        }
+        if hex.len() == 4 {
+            let code = u32::from_str_radix(&hex, 16).ok();
+            out.extend(code.and_then(char::from_u32));
+        } else if hex.is_empty() {
+            out.extend(chars.next());
+        } else {
+            // A digit of the format that was escaped for no reason.
+            out.push_str(&hex);
+        }
+    }
+    out
+}
+
+/// `look` is off for web pages, whose fonts and colours belong to the page.
+fn apply_css(style: &mut CellStyle, css: &str, look: bool) {
+    let visible = |c: Option<Color>| c.filter(|c| *c != Color::rgb(0, 0, 0));
+    for (name, value) in declarations(css) {
+        let word = value.to_ascii_lowercase();
+        match name.as_str() {
+            "font-weight" => {
+                style.font.bold =
+                    word.starts_with("bold") || word.parse::<f32>().is_ok_and(|w| w >= 600.0);
+            }
+            "font-style" => style.font.italic = word.starts_with("italic"),
+            "text-decoration" | "text-decoration-line" => {
+                style.font.underline |= word.contains("underline");
+                style.font.strikethrough |= word.contains("line-through");
+                if word.starts_with("none") {
+                    (style.font.underline, style.font.strikethrough) = (false, false);
+                }
+            }
+            "text-align" => {
+                style.alignment.horizontal = match word.as_str() {
+                    "left" => HorizontalAlign::Left,
+                    "center" => HorizontalAlign::Center,
+                    "right" => HorizontalAlign::Right,
+                    "justify" => HorizontalAlign::Justify,
+                    _ => HorizontalAlign::General,
+                };
+            }
+            "vertical-align" => {
+                style.alignment.vertical = match word.as_str() {
+                    "top" => VerticalAlign::Top,
+                    "middle" => VerticalAlign::Center,
+                    _ => VerticalAlign::Bottom,
+                };
+            }
+            "mso-number-format" => set_format(style, &css_string(value)),
+            _ if !look => {}
+            "white-space" => style.alignment.wrap_text = matches!(&*word, "normal" | "pre-wrap"),
+            "direction" => {
+                style.alignment.reading_order = match word.as_str() {
+                    "rtl" => 2,
+                    "ltr" => 1,
+                    _ => 0,
+                };
+            }
+            "color" => style.font.color = visible(css_color(value)),
+            "background" | "background-color" => {
+                let whole = value.replace(", ", ",");
+                style.fill.background = whole.split_whitespace().find_map(css_color);
+            }
+            "font-size" => {
+                if let Some((points, _)) = css_length(&word) {
+                    style.font.size_pt = points.clamp(1.0, 409.0);
+                }
+            }
+            "font-family" => {
+                let family = css_string(value.split(',').next().unwrap_or_default());
+                let generic = matches!(&*family, "" | "sans-serif" | "serif" | "inherit");
+                if !generic && family.chars().count() <= 64 {
+                    style.font.family = family.into();
+                }
+            }
+            "border" => {
+                let edge = css_border(value);
+                let b = &mut style.borders;
+                (b.left, b.right, b.top, b.bottom) = (edge, edge, edge, edge);
+            }
+            "border-left" => style.borders.left = css_border(value),
+            "border-right" => style.borders.right = css_border(value),
+            "border-top" => style.borders.top = css_border(value),
+            "border-bottom" => style.borders.bottom = css_border(value),
+            _ => {}
+        }
+    }
+}
+
+fn css_of(style: &CellStyle, code: Option<&str>) -> String {
+    let mut css = String::new();
+    let normal = CellStyle::default();
+    let hex = |c: Color| format!("#{:02X}{:02X}{:02X}", c.r, c.g, c.b);
+    if let Some(code) = code.filter(|code| *code != "General") {
+        css.push_str("mso-number-format:\"");
+        for ch in code.chars() {
+            match ch {
+                '"' | '\'' | '<' | '>' | '&' => {
+                    let _ = write!(css, "\\{:04x}", ch as u32);
+                }
+                _ if ch.is_ascii() && !ch.is_ascii_alphanumeric() && ch != ' ' => {
+                    css.push('\\');
+                    css.push(ch);
+                }
+                _ => css.push(ch),
+            }
+        }
+        css.push_str("\";");
+    }
+    let font = &style.font;
+    if font.family != normal.font.family {
+        let _ = write!(
+            css,
+            "font-family:\"{}\";",
+            font.family.replace(['"', '\\'], "")
+        );
+    }
+    if font.size_pt != normal.font.size_pt {
+        let _ = write!(css, "font-size:{}pt;", font.size_pt);
+    }
+    for (on, rule) in [
+        (font.bold, "font-weight:700;"),
+        (font.italic, "font-style:italic;"),
+        (style.alignment.wrap_text, "white-space:normal;"),
+        (style.alignment.reading_order == 1, "direction:ltr;"),
+        (style.alignment.reading_order == 2, "direction:rtl;"),
+    ] {
+        css.push_str(if on { rule } else { "" });
+    }
+    if font.underline || font.strikethrough {
+        let line = [
+            (font.underline, " underline"),
+            (font.strikethrough, " line-through"),
+        ];
+        let line: String = line.iter().filter(|l| l.0).map(|l| l.1).collect();
+        let _ = write!(css, "text-decoration:{};", line.trim_start());
+    }
+    if let Some(color) = font.color {
+        let _ = write!(css, "color:{};", hex(color));
+    }
+    if let Some(color) = style.fill.background {
+        let _ = write!(css, "background:{};", hex(color));
+    }
+    css.push_str(match style.alignment.horizontal {
+        HorizontalAlign::Left => "text-align:left;",
+        HorizontalAlign::Center => "text-align:center;",
+        HorizontalAlign::Right => "text-align:right;",
+        HorizontalAlign::Justify => "text-align:justify;",
+        HorizontalAlign::General | HorizontalAlign::Fill => "",
+    });
+    css.push_str(match style.alignment.vertical {
+        VerticalAlign::Top => "vertical-align:top;",
+        VerticalAlign::Center => "vertical-align:middle;",
+        VerticalAlign::Bottom => "",
+    });
+    for (side, edge) in [
+        ("left", style.borders.left),
+        ("right", style.borders.right),
+        ("top", style.borders.top),
+        ("bottom", style.borders.bottom),
+    ] {
+        let line = match edge.style {
+            BorderLineStyle::None => continue,
+            BorderLineStyle::Hair => ".5pt hairline",
+            BorderLineStyle::Thin => ".5pt solid",
+            BorderLineStyle::Medium => "1.0pt solid",
+            BorderLineStyle::Thick => "1.5pt solid",
+            BorderLineStyle::Dashed => ".5pt dashed",
+            BorderLineStyle::Dotted => ".5pt dotted",
+            BorderLineStyle::Double => "2.0pt double",
+        };
+        let color = edge.color.map_or("windowtext".to_owned(), hex);
+        let _ = write!(css, "border-{side}:{line} {color};");
+    }
+    css
+}
+
+/// The strings and numbers at the top level of a small JSON object, by key.
+fn json_fields(json: &str) -> HashMap<String, String> {
+    let mut fields = HashMap::new();
+    let mut chars = json.trim().chars().peekable();
+    let (mut depth, mut key, mut plain) = (0u32, None::<String>, String::new());
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                let mut text = String::new();
+                while let Some(ch) = chars.next().filter(|&c| c != '"') {
+                    if ch != '\\' {
+                        text.push(ch);
+                        continue;
+                    }
+                    match chars.next() {
+                        Some('n') => text.push('\n'),
+                        Some('t') => text.push('\t'),
+                        Some('u') => {
+                            let hex: String = chars.by_ref().take(4).collect();
+                            let code = u32::from_str_radix(&hex, 16).ok();
+                            text.extend(code.and_then(char::from_u32));
+                        }
+                        Some(other) => text.push(other),
+                        None => {}
+                    }
+                }
+                if depth == 1 {
+                    if chars.peek() == Some(&':') && key.is_none() {
+                        chars.next();
+                        key = Some(text);
+                    } else if let Some(key) = key.take() {
+                        fields.insert(key, text);
+                    }
+                }
+            }
+            '{' | '[' => depth += 1,
+            ',' | '}' | ']' => {
+                if depth == 1 {
+                    if let Some(key) = key.take().filter(|_| !plain.is_empty()) {
+                        fields.insert(key, std::mem::take(&mut plain));
+                    }
+                    plain.clear();
+                }
+                if ch != ',' {
+                    depth = depth.saturating_sub(1);
+                }
+            }
+            _ if depth == 1 && !ch.is_whitespace() => plain.push(ch),
+            _ => {}
+        }
+    }
+    fields
+}
+
+#[derive(Default)]
+struct HtmlCell {
+    row: u32,
+    col: u32,
+    attrs: Attributes,
+    /// Rules of formatting tags that enclose all the text.
+    inline: String,
+    text: String,
+    link: Option<Arc<Hyperlink>>,
+}
+
+struct HtmlTable {
+    clip: Clip,
+    /// Rules by selector, `td` or `.name`.
+    rules: HashMap<String, String>,
+    look: bool,
+    row_css: String,
+    styles: HashMap<String, usize>,
+    /// Cells that a merged cell above or beside them takes.
+    taken: BTreeSet<(u32, u32)>,
+    cell: Option<HtmlCell>,
+}
+
+impl HtmlTable {
+    fn read(html: &str, plain: Option<&str>) -> Option<Clip> {
+        // Fonts and colours of a web page would make the cells unreadable at night.
+        let known = [
+            MARKER,
+            "office:excel",
+            "google-sheets-html-origin",
+            "LibreOffice",
+            "sdnum=",
+        ];
+        let mut table = Self {
+            clip: Clip::empty(true, true),
+            rules: HashMap::new(),
+            look: known.iter().any(|name| html.contains(name)),
+            row_css: String::new(),
+            styles: HashMap::new(),
+            taken: BTreeSet::new(),
+            cell: None,
+        };
+        let (mut row, mut col) = (None::<u32>, 0u32);
+        let (mut tables, mut inside) = (0, false);
+        let mut hidden = BTreeSet::new();
+        let mut rest = html;
+        while !rest.is_empty() {
+            let at = rest.find('<').unwrap_or(rest.len());
+            let (text, tail) = rest.split_at(at);
+            match &mut table.cell {
+                Some(cell) => push_text(&mut cell.text, text),
+                None if !unescape(text).trim().is_empty() => return None,
+                None => {}
+            }
+            rest = tail;
+            if rest.is_empty() {
+                break;
+            }
+            if rest.starts_with("<!--") {
+                rest = rest.find("-->").map_or("", |end| &rest[end + 3..]);
+                continue;
+            }
+            // Excel ends a table with a row that only sets the widths.
+            if rest.starts_with("<![if supportMisalignedColumns]>") {
+                rest = rest.find("<![endif]>").map_or("", |end| &rest[end..]);
+                continue;
+            }
+            if rest.starts_with("<!") || rest.starts_with("<?") {
+                rest = rest.find('>').map_or("", |end| &rest[end + 1..]);
+                continue;
+            }
+            let Some((name, attrs, after)) = html_tag(rest) else {
+                break;
+            };
+            rest = after;
+            let css = attribute(&attrs, "style").unwrap_or_default();
+            match name.as_str() {
+                "style" | "script" | "title" | "xml" => {
+                    let end = format!("</{name}");
+                    let len = find_ignoring_case(rest, &end).unwrap_or(rest.len());
+                    if name == "style" {
+                        table.add_rules(&rest[..len]);
+                    }
+                    rest = &rest[len..];
+                }
+                "table" => {
+                    tables += 1;
+                    // Tables that lay out a page are better pasted as text.
+                    if tables > 1 {
+                        return None;
+                    }
+                    inside = true;
+                }
+                "/table" => {
+                    table.close_cell();
+                    inside = false;
+                }
+                "tr" if inside => {
+                    table.close_cell();
+                    let next = row.map_or(0, |r| r + 1);
+                    row = Some(next);
+                    col = 0;
+                    table.row_css = table.css_for(&attrs);
+                    if css.replace(' ', "").contains("display:none") {
+                        hidden.insert(next);
+                    }
+                }
+                "/tr" => table.close_cell(),
+                "td" | "th" if inside => {
+                    table.close_cell();
+                    let row = *row.get_or_insert(0);
+                    while table.taken.contains(&(row, col)) {
+                        col += 1;
+                    }
+                    let span = |name| {
+                        attribute(&attrs, name)
+                            .and_then(|v| v.trim().parse::<u32>().ok())
+                            .unwrap_or(1)
+                            .max(1)
+                    };
+                    let (down, across) = (span("rowspan"), span("colspan"));
+                    let end_row = row.checked_add(down - 1)?;
+                    let end_col = col.checked_add(across - 1)?;
+                    if end_row >= MAX_EXCEL_ROWS || end_col >= MAX_EXCEL_COLS {
+                        return None;
+                    }
+                    // Excel also joins empty cells that are not merged.
+                    let merged = !css.contains("mso-ignore:colspan");
+                    if merged && (down > 1 || across > 1) {
+                        if u64::from(down) * u64::from(across) > 250_000 {
+                            return None;
+                        }
+                        table.clip.merges.push(MergedRange {
+                            start_row: row,
+                            start_col: col,
+                            end_row,
+                            end_col,
+                        });
+                        for r in row..=end_row {
+                            table.taken.extend((col..=end_col).map(|c| (r, c)));
+                        }
+                    }
+                    table.clip.rows = table.clip.rows.max(end_row + 1);
+                    table.clip.cols = table.clip.cols.max(end_col + 1);
+                    table.cell = Some(HtmlCell {
+                        row,
+                        col,
+                        attrs,
+                        inline: if name == "th" {
+                            "font-weight:bold;".into()
+                        } else {
+                            String::new()
+                        },
+                        ..Default::default()
+                    });
+                    col = end_col + 1;
+                }
+                "/td" | "/th" => table.close_cell(),
+                _ => {
+                    if let Some(cell) = &mut table.cell {
+                        cell.inline_tag(&name, &attrs, css);
+                    }
+                }
+            }
+        }
+        table.close_cell();
+        let mut clip = table.clip;
+        clip.rows = clip.rows.max(row.map_or(0, |r| r + 1));
+        clip.leave_out_filtered(&hidden, plain);
+        (tables == 1 && clip.rows > 0 && clip.cols > 0).then_some(clip)
+    }
+
+    fn add_rules(&mut self, sheet: &str) {
+        let sheet = sheet.replace("<!--", "").replace("-->", "");
+        for rule in sheet.split('}') {
+            let Some((selectors, css)) = rule.split_once('{') else {
+                continue;
+            };
+            for selector in selectors.split(',') {
+                let selector = selector.trim().to_ascii_lowercase();
+                let entry = self.rules.entry(selector).or_default();
+                entry.push_str(css.trim());
+                entry.push(';');
+            }
+        }
+    }
+
+    /// Rules for the classes, the old attributes and the style of an element.
+    fn css_for(&self, attrs: &Attributes) -> String {
+        let mut css = String::new();
+        for class in attribute(attrs, "class").unwrap_or_default().split(' ') {
+            let selector = format!(".{}", class.to_ascii_lowercase());
+            if let Some(rule) = self.rules.get(&selector) {
+                css.push_str(rule);
+            }
+        }
+        for (name, rule) in [
+            ("bgcolor", "background"),
+            ("align", "text-align"),
+            ("valign", "vertical-align"),
+        ] {
+            // Excel writes where a number happens to be, not only what was chosen.
+            let chosen = name != "align" || !self.rules.contains_key("td");
+            if let Some(value) = attribute(attrs, name).filter(|_| chosen) {
+                let _ = write!(css, "{rule}:{value};");
+            }
+        }
+        css.push_str(attribute(attrs, "style").unwrap_or_default());
+        css.push(';');
+        css
+    }
+
+    fn close_cell(&mut self) {
+        let Some(cell) = self.cell.take() else { return };
+        let mut css = self.row_css.clone();
+        css.push_str(&self.css_for(&cell.attrs));
+        css.push_str(&cell.inline);
+        let sheet_format = attribute(&cell.attrs, "sdnum")
+            .and_then(|v| v.splitn(3, ';').nth(2))
+            .map(str::to_owned)
+            .or_else(|| {
+                let format = attribute(&cell.attrs, "data-sheets-numberformat")?;
+                json_fields(format).remove("2")
+            })
+            .filter(|code| !code.is_empty());
+        let key = format!("{css}\n{}", sheet_format.as_deref().unwrap_or_default());
+        let style = match self.styles.get(&key) {
+            Some(&style) => style,
+            None => {
+                let mut style = CellStyle::default();
+                apply_css(&mut style, &css, self.look);
+                self.use_normal_font(&mut style);
+                if let Some(code) = &sheet_format {
+                    set_format(&mut style, code);
+                }
+                let known = self.clip.styles.iter().position(|s| *s == style);
+                let index = known.unwrap_or_else(|| {
+                    self.clip.styles.push(style);
+                    self.clip.styles.len() - 1
+                });
+                self.styles.insert(key, index);
+                index
+            }
+        };
+        let text = cell.text.trim_matches([' ', '\n']).replace('\u{a0}', " ");
+        let code = self.clip.styles[style]
+            .num_fmt_code
+            .as_deref()
+            .or_else(|| crate::numfmt::builtin_format_code(self.clip.styles[style].num_fmt_id));
+        let formula = html_formula(&cell);
+        let content = html_value(&cell.attrs, &text, code.unwrap_or("General"));
+        if style != 0 {
+            // The rest of a merged cell has the same borders and colour.
+            if let Some(m) = self.clip.merges.last() {
+                if (m.start_row, m.start_col) == (cell.row, cell.col) {
+                    for r in m.start_row..=m.end_row {
+                        for c in m.start_col..=m.end_col {
+                            let rest = ClipCell {
+                                style,
+                                ..Default::default()
+                            };
+                            self.clip.cells.insert((r, c), rest);
+                        }
+                    }
+                }
+            }
+        }
+        self.clip.cells.insert(
+            (cell.row, cell.col),
+            ClipCell {
+                content,
+                formula,
+                style,
+                hyperlink: cell.link,
+                array: None,
+            },
+        );
+    }
+
+    /// The font that Excel gives to every cell is its normal font, not a choice.
+    fn use_normal_font(&self, style: &mut CellStyle) {
+        let Some(rule) = self.rules.get("td") else {
+            return;
+        };
+        let mut usual = CellStyle::default();
+        apply_css(&mut usual, rule, true);
+        let normal = CellStyle::default().font;
+        if style.font.family == usual.font.family {
+            style.font.family = normal.family;
+        }
+        if style.font.size_pt == usual.font.size_pt {
+            style.font.size_pt = normal.size_pt;
+        }
+    }
+}
+
+fn find_ignoring_case(text: &str, wanted: &str) -> Option<usize> {
+    text.as_bytes()
+        .windows(wanted.len())
+        .position(|part| part.eq_ignore_ascii_case(wanted.as_bytes()))
+}
+
+/// Append text as a browser shows it, with one space for any run of white space.
+fn push_text(out: &mut String, raw: &str) {
+    if out.len() > MAX_CELL_TEXT_CHARS * 4 {
+        return;
+    }
+    let mut spaces = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        let ch = if ch.is_ascii_whitespace() { ' ' } else { ch };
+        let last = spaces.chars().next_back().or(out.chars().next_back());
+        if ch != ' ' || !matches!(last, None | Some(' ' | '\n')) {
+            spaces.push(ch);
+        }
+    }
+    out.push_str(&unescape(&spaces));
+}
+
+impl HtmlCell {
+    fn inline_tag(&mut self, name: &str, attrs: &Attributes, css: &str) {
+        let started = !self.text.trim().is_empty();
+        match name {
+            "br" => self.text.push('\n'),
+            "p" | "div" | "li" if started && !self.text.ends_with('\n') => self.text.push('\n'),
+            _ => {}
+        }
+        if started || name.starts_with('/') {
+            return;
+        }
+        self.inline.push_str(match name {
+            "b" | "strong" => "font-weight:bold;",
+            "i" | "em" => "font-style:italic;",
+            "u" => "text-decoration:underline;",
+            "s" | "strike" | "del" => "text-decoration:line-through;",
+            _ => "",
+        });
+        if matches!(name, "span" | "font" | "p" | "div") {
+            self.inline.push_str(css);
+            self.inline.push(';');
+        }
+        if name == "font" {
+            for (from, to) in [("color", "color"), ("face", "font-family")] {
+                if let Some(value) = attribute(attrs, from) {
+                    let _ = write!(self.inline, "{to}:{value};");
+                }
+            }
+        }
+        if name == "a" {
+            self.link = attribute(attrs, "href").and_then(external_link);
+        }
+    }
+}
+
+fn html_formula(cell: &HtmlCell) -> Option<ClipFormula> {
+    if let Some(text) = attribute(&cell.attrs, FORMULA) {
+        let (row, col) = attribute(&cell.attrs, FORMULA_AT)?.split_once(',')?;
+        let (row, col) = (row.parse().ok()?, col.parse().ok()?);
+        return (row < MAX_EXCEL_ROWS && col < MAX_EXCEL_COLS).then(|| ClipFormula {
+            text: text.into(),
+            row,
+            col,
+            table: None,
+        });
+    }
+    let formula = attribute(&cell.attrs, "data-sheets-formula")?;
+    foreign_formula(formula, cell.row, cell.col)
+}
+
+/// The value itself if the other app gives it, or else what its cell shows.
+fn html_value(attrs: &Attributes, shown: &str, code: &str) -> ClipContent {
+    let number = |raw: &str| -> Option<ClipContent> {
+        let n = raw.trim().parse::<f64>().ok().filter(|n| n.is_finite())?;
+        Some(ClipContent::Value(CellValue::Number(n)))
+    };
+    let text = |text: &str| {
+        ClipContent::Value(if text.is_empty() {
+            CellValue::Empty
+        } else {
+            CellValue::text(text)
+        })
+    };
+    if let Some(raw) = attribute(attrs, "x:num").or(attribute(attrs, "sdval")) {
+        if let Some(value) = number(if raw.is_empty() { shown } else { raw }) {
+            return value;
+        }
+    }
+    if let Some(raw) = attribute(attrs, "x:bool") {
+        return ClipContent::Value(CellValue::Bool(raw.eq_ignore_ascii_case("true")));
+    }
+    if let Some(error) = attribute(attrs, "x:err").and_then(CellError::from_code) {
+        return ClipContent::Value(CellValue::Error(error));
+    }
+    if attribute(attrs, "x:str").is_some() {
+        return text(shown);
+    }
+    if let Some(json) = attribute(attrs, "data-sheets-value") {
+        let fields = json_fields(json);
+        let field = |name: &str| fields.get(name).map(String::as_str);
+        match field("1") {
+            Some("2") => return text(field("2").unwrap_or(shown)),
+            Some("3") => {
+                if let Some(value) = field("3").and_then(number) {
+                    return value;
+                }
+            }
+            Some("4") => return ClipContent::Value(CellValue::Bool(field("4") == Some("1"))),
+            _ => {}
+        }
+    }
+    if code == "@" || shown.starts_with('=') {
+        return text(shown);
+    }
+    let formatted = (code != "General").then(|| value_through_format(shown, code));
+    formatted
+        .flatten()
+        .unwrap_or_else(|| ClipContent::Shown(shown.to_owned()))
+}
+
+/// Which copy a table on the clipboard is, if Jadawel put it there.
+pub fn marker_of(html: &str) -> Option<&str> {
+    let (_, rest) = html.split_once(&format!("<table {MARKER}=\""))?;
+    rest.split('"').next()
+}
+
+impl ClipCell {
+    pub(crate) fn is_blank(&self) -> bool {
+        self.content.is_empty() && self.formula.is_none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::r1c1_to_a1;
+
+    #[test]
+    fn row_and_column_numbers_become_cell_names() {
+        for (r1c1, a1) in [
+            ("RC", "C5"),
+            ("R[-1]C:R[1]C[2]", "C4:E6"),
+            ("R2C[1]+RC1", "D$2+$A5"),
+            ("SUM(C,R[-1])", "SUM(C:C,4:4)"),
+            ("SUM(C1:C[1])", "SUM($A:D)"),
+            ("SUM(R3)", "SUM($3:$3)"),
+            ("'R1C1'!RC&\"RC \"\"RC\"", "'R1C1'!C5&\"RC \"\"RC\""),
+            ("Sales[R1C1]+RATE(RC,2)", "Sales[R1C1]+RATE(C5,2)"),
+            ("RC_x+ROW(R1C1)", "RC_x+ROW($A$1)"),
+            ("مبلغ+R1C1", "مبلغ+$A$1"),
+        ] {
+            assert_eq!(r1c1_to_a1(r1c1, (4, 2)).as_deref(), Some(a1), "{r1c1}");
+        }
+        assert_eq!(r1c1_to_a1("R[-5]C", (4, 2)), None);
+        assert_eq!(r1c1_to_a1("RC[16384]", (4, 2)), None);
+    }
+}

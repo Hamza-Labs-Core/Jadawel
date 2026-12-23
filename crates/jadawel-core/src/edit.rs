@@ -2,6 +2,7 @@
 //! Reversible spreadsheet editing session (`EditSession`), live formula recalculation,
 //! structural row/column shifting with A1 reference rewriting, and bounded undo/redo.
 
+mod paste;
 mod sort_filter;
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -30,6 +31,10 @@ use crate::table::{
 use crate::table_xml::{
     remap_autofilter_xml, shift_autofilter_nested_sort, shift_sort_state_xml, FilterColOp,
     ShiftAxis, StructuredRefRewrite,
+};
+
+pub use paste::{
+    PasteMode, PasteReport, PASTE_FILTER_MESSAGE, PASTE_MERGE_MESSAGE, PASTE_SPACE_MESSAGE,
 };
 
 /// Shown when merged cells make a fill impossible. Same wording as Excel.
@@ -3468,7 +3473,11 @@ fn maybe_extend_table_for_cell(sheet: &mut Sheet, row: u32, col: u32) {
     if overlaps_other_table || overlaps_merge {
         return;
     }
-    let tbl = &mut sheet.tables[t_idx];
+    extend_table(&mut sheet.tables[t_idx], row);
+}
+
+/// Make a table and its filter end at `row`.
+fn extend_table(tbl: &mut Table, row: u32) {
     let old_end = tbl.range.end_row;
     tbl.range.end_row = row;
     tbl.dirty = true;
