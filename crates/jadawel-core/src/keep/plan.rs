@@ -603,11 +603,15 @@ impl<'a> Plan<'a> {
             // A chart sheet, for example. It is kept whole or not at all.
             own.same = own.same_cells && !own.copy && !sheet.moved && same_shell(old, sheet);
             own.same &= !links.iter().any(|link| self.is_dropped(link));
+            // A sheet of old macros has no place in every file.
+            let path = kept.path.to_ascii_lowercase();
+            own.same &= !self.dropped.contains(&path);
             if own.same {
                 own.links = links;
                 own.links.retain(|link| !link.is("drawing"));
             } else {
-                own.lost.insert(K::OtherSheets);
+                own.lost
+                    .insert(losses::part_kind(&path).unwrap_or(K::OtherSheets));
                 own.kept = None;
                 own.hyperlinks = hyperlinks(None, sheet, &[], &mut own, changed);
             }
