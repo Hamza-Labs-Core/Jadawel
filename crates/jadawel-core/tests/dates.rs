@@ -311,7 +311,33 @@ fn a_result_that_depends_on_the_country_is_left() {
     ] {
         assert!(is_left(&book(), formula), "{formula}");
     }
-    assert!(!is_left(&book(), "DATEVALUE(\"2/2/2026\")"));
+    for formula in [
+        "DATEVALUE(\"2/2/2026\")",
+        "DATEVALUE(\"050-123-4567\")",
+        "DATEVALUE(\"يناير\")",
+    ] {
+        assert!(!is_left(&book(), formula), "{formula}");
+    }
+}
+
+#[test]
+fn month_names_of_other_languages_are_left() {
+    for text in [
+        "januar 2016",
+        "1 janvier 2026",
+        "5 de enero de 2026",
+        "15 كانون الثاني 2026",
+        "3 تشرين الأول 2026",
+        "5 أوت 2026",
+        "٥ غشت ٢٠٢٦",
+    ] {
+        for formula in [
+            format!("DATEVALUE(\"{text}\")"),
+            format!("YEAR(\"{text}\")"),
+        ] {
+            assert!(is_left(&book(), &formula), "{formula}");
+        }
+    }
 }
 
 #[test]

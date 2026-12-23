@@ -4,92 +4,167 @@
 use super::dates::{plain_digits, read, Meant};
 use super::lookup::Attempt;
 use super::*;
-use std::cell::OnceCell;
+use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
 /// The most conditions that Excel takes.
 const MAX_CONDITIONS: usize = 127;
 
-/// Row and column in a range, from its first cell.
+/// Row and column, in the sheet or from the first cell of a range.
 type Place = (u32, u32);
+/// The first and the last row, both included.
+type Rows = (u32, u32);
+/// Places row by row. New rows come before the first or after the last one.
+type Places = VecDeque<Place>;
+/// Numbers from small to large.
+type Numbers = BTreeMap<i64, Places>;
 
-/// The cells of a range that have something in them, row by row.
-pub(super) struct Cells {
-    cells: Vec<(Place, CellValue)>,
-    /// How many columns of the range are used.
-    width: u32,
-    index: OnceCell<Index>,
-}
+const BLANK: &CellValue = &CellValue::Empty;
+const CIRCULAR: &CellValue = &CellValue::Error(CellError::Circular);
 
-#[derive(Default)]
-struct Index {
-    /// From small to large, with the text that is a number.
-    numbers: Vec<(f64, u32)>,
-    texts: HashMap<String, Vec<u32>>,
-    /// Text that is a number only if Arabic digits count as digits.
-    arabic: Vec<f64>,
+/// The blocks of the same columns, by their first row. No two of them touch.
+pub(super) type Blocks = BTreeMap<u32, Rc<Block>>;
+
+/// What there is in some rows of some columns. It grows when a formula asks for more
+/// rows, so that a count that runs down a column reads each cell once. Rows that no
+/// formula has asked for are not read: their own formulas may not be worked out yet.
+pub(super) struct Block {
+    first: u32,
+    last: u32,
+    /// The cells that have something in them.
+    filled: Places,
+    /// With the text that is a number.
+    numbers: Numbers,
+    /// Text that is another way to write a number: a date, a percentage, Arabic digits.
+    written: Numbers,
+    /// Text that is a number in some countries.
+    unsure: Places,
+    /// In small letters.
+    texts: HashMap<String, Places>,
 }
 
 struct Condition {
     range: RangeKey,
-    cells: Rc<Cells>,
+    block: Rc<Block>,
     test: Criteria,
     /// Whether a cell with nothing in it is one that is looked for.
     blank: bool,
 }
 
-impl Cells {
-    fn at(&self, place: Place) -> Option<&CellValue> {
-        // Where it is if no cell before it is blank.
-        let guess = place.0 as usize * self.width as usize + place.1 as usize;
-        if let Some((found, value)) = self.cells.get(guess) {
-            if *found == place {
-                return Some(value);
-            }
+/// A number as a key that is in the same order. There is only one zero.
+fn key(n: f64) -> i64 {
+    let bits = (n + 0.).to_bits() as i64;
+    bits ^ (((bits >> 63) as u64) >> 1) as i64
+}
+
+/// Those of the places that are in these rows.
+fn part(places: &Places, rows: Rows) -> impl ExactSizeIterator<Item = Place> + '_ {
+    let from = places.partition_point(|(row, _)| *row < rows.0);
+    let to = places.partition_point(|(row, _)| *row <= rows.1);
+    places.range(from..to.max(from)).copied()
+}
+
+/// The places of the numbers from `low` to `high`, and of those that count as equal to them.
+fn between(numbers: &Numbers, low: f64, high: f64) -> impl Iterator<Item = &Places> {
+    let near = |n: f64| {
+        if n.is_finite() {
+            n.abs() * 2e-14
+        } else {
+            0.
         }
-        let index = self.cells.binary_search_by_key(&place, |(p, _)| *p).ok()?;
-        Some(&self.cells[index].1)
+    };
+    let (from, to) = (key(low - near(low)), key(high + near(high)));
+    let keys = (from <= to).then(|| numbers.range(from..=to));
+    keys.into_iter().flatten().map(|(_, places)| places)
+}
+
+impl Block {
+    /// A block without rows, before `row`.
+    fn new(row: u32) -> Self {
+        Self {
+            first: row,
+            last: row,
+            filled: Places::new(),
+            numbers: Numbers::new(),
+            written: Numbers::new(),
+            unsure: Places::new(),
+            texts: HashMap::new(),
+        }
     }
 
-    fn index(&self) -> &Index {
-        self.index.get_or_init(|| {
-            let mut index = Index::default();
-            for (i, (_, value)) in self.cells.iter().enumerate() {
-                match value {
-                    CellValue::Number(n) => index.numbers.push((*n, i as u32)),
-                    CellValue::Text(_) | CellValue::RichText(_) => {
-                        let text = value.to_plain_string();
-                        let number = |text: &str| text.trim().parse().ok();
-                        if let Some(n) = number(&text) {
-                            index.numbers.push((n, i as u32));
-                        } else if let Some(n) = plain_digits(&text).and_then(|t| number(&t)) {
-                            index.arabic.push(n);
-                        }
-                        let text = lower_chars(&text).into_iter().collect();
-                        index.texts.entry(text).or_default().push(i as u32);
-                    }
-                    _ => {}
-                }
-            }
-            index.numbers.retain(|(n, _)| !n.is_nan());
-            index.numbers.sort_by(|a, b| a.0.total_cmp(&b.0));
-            index
-        })
+    fn has(&self, rows: Rows) -> bool {
+        self.first <= rows.0 && rows.1 <= self.last
     }
 
-    /// The numbers from `low` to `high`, and those that count as equal to them.
-    fn between(&self, low: f64, high: f64) -> &[(f64, u32)] {
-        let near = |n: f64| {
-            if n.is_finite() {
-                n.abs() * 2e-14
+    fn add(&mut self, place: Place, value: &CellValue, in_front: bool, date_1904: bool) {
+        let add = |places: &mut Places| {
+            if in_front {
+                places.push_front(place);
             } else {
-                0.
+                places.push_back(place);
             }
         };
-        let numbers = &self.index().numbers;
-        let from = numbers.partition_point(|(n, _)| *n < low - near(low));
-        let to = numbers.partition_point(|(n, _)| *n <= high + near(high));
-        numbers.get(from..to).unwrap_or_default()
+        add(&mut self.filled);
+        match value {
+            CellValue::Number(n) if !n.is_nan() => add(self.numbers.entry(key(*n)).or_default()),
+            CellValue::Text(_) | CellValue::RichText(_) => {
+                let text: String = lower_chars(&value.to_plain_string()).into_iter().collect();
+                match text.trim().parse::<f64>() {
+                    Ok(n) if !n.is_nan() => add(self.numbers.entry(key(n)).or_default()),
+                    Ok(_) => {}
+                    Err(_) => match read(&text, date_1904) {
+                        Meant::Number(n) => add(self.written.entry(key(n)).or_default()),
+                        Meant::Unsure => add(&mut self.unsure),
+                        Meant::Text => {}
+                    },
+                }
+                add(self.texts.entry(text).or_default());
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Condition {
+    fn rows(&self) -> Rows {
+        (self.range.1, self.range.3)
+    }
+
+    /// A place in the sheet, counted from the first cell of the range.
+    fn from_first(&self, (row, col): Place) -> Place {
+        (row - self.range.1, col - self.range.2)
+    }
+
+    /// The places that this condition can be true for, if they are fewer than `most`,
+    /// and how many steps it took to find them.
+    fn candidates(&self, conditions: &[Condition], most: usize) -> (Option<Vec<Place>>, usize) {
+        let rows = self.rows();
+        if let Some(text) = one_text(&self.test) {
+            let found = self.block.texts.get(&text).map(|all| part(all, rows));
+            let count = found.as_ref().map_or(0, ExactSizeIterator::len);
+            if count >= most {
+                return (None, 1);
+            }
+            return (Some(found.into_iter().flatten().collect()), count + 1);
+        }
+        if !matches!(self.test.target, CriteriaTarget::Number(_)) {
+            return (None, 1);
+        }
+        let (low, high) = bounds(conditions, self.range);
+        let mut found = Vec::new();
+        let mut steps = 1;
+        for places in between(&self.block.numbers, low, high) {
+            let places = part(places, rows);
+            steps += 1;
+            // It is not worth more than to go through the others.
+            if found.len() + places.len() >= most || steps > 2 * most + 8 {
+                return (None, steps);
+            }
+            steps += places.len();
+            found.extend(places);
+        }
+        found.sort_unstable();
+        (Some(found), steps)
     }
 }
 
@@ -129,12 +204,15 @@ impl EvalCtx<'_, '_> {
     fn count_ifs(&mut self, wb: &Workbook, at: CellCoord, args: &[Expr]) -> Attempt<f64> {
         let conditions = self.conditions(wb, at, args, None)?;
         if conditions.iter().any(|condition| !condition.blank) {
-            return Ok(self.places(&conditions, None)?.len() as f64);
+            return Ok(self.places(wb, &conditions, None)?.len() as f64);
         }
         // Blank cells count too, and nothing is known of them but how many there are.
         let mut filled: Vec<Place> = conditions
             .iter()
-            .flat_map(|condition| condition.cells.cells.iter().map(|(place, _)| *place))
+            .flat_map(|condition| {
+                let places = part(&condition.block.filled, condition.rows());
+                places.map(move |place| condition.from_first(place))
+            })
             .collect();
         if let Some(error) = self.charge_work(filled.len() as u64 * 8) {
             return Err(error);
@@ -144,7 +222,7 @@ impl EvalCtx<'_, '_> {
         let (_, r1, c1, r2, c2) = conditions.first().ok_or(CellError::Value)?.range;
         let all = u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1);
         let blank = all.saturating_sub(filled.len() as u64);
-        let found = self.matching(&conditions, filled, None)?;
+        let found = self.matching(wb, &conditions, filled, None)?;
         Ok((blank + found.len() as u64) as f64)
     }
 
@@ -158,8 +236,7 @@ impl EvalCtx<'_, '_> {
         let (first, rest) = args.split_first().ok_or(CellError::Value)?;
         let range = self.cells_arg(wb, at, first)?;
         let conditions = self.conditions(wb, at, rest, Some(range))?;
-        let values = self.cells_of(wb, range)?;
-        let places = self.places(&conditions, Some(&values))?;
+        let places = self.places(wb, &conditions, Some(range))?;
         let (sheet, r1, c1, _, _) = range;
         let (mut sum, mut count) = (0., 0usize);
         let mut best: Option<f64> = None;
@@ -168,9 +245,9 @@ impl EvalCtx<'_, '_> {
                 let cell = (sheet, r1 + place.0, c1 + place.1);
                 self.limit_hit |= self.limit_coords.contains(&cell);
             }
-            match values.at(place) {
-                Some(CellValue::Error(error)) => return Err(*error),
-                Some(CellValue::Number(n)) => {
+            match self.cell_at(wb, range, place) {
+                CellValue::Error(error) => return Err(*error),
+                CellValue::Number(n) => {
                     sum += n;
                     count += 1;
                     best = Some(match best {
@@ -181,7 +258,7 @@ impl EvalCtx<'_, '_> {
                 }
                 // The documentation says that TRUE counts as 1, and other sources that it
                 // does not count.
-                Some(CellValue::Bool(_)) => self.unsupported = true,
+                CellValue::Bool(_) => self.unsupported = true,
                 _ => {}
             }
         }
@@ -213,21 +290,33 @@ impl EvalCtx<'_, '_> {
         }
         let size = |(_, r1, c1, r2, c2): RangeKey| (r2 - r1, c2 - c1);
         let mut like = like.map(size);
-        let mut conditions = Vec::with_capacity(args.len() / 2);
-        for [cells, asked] in args.as_chunks::<2>().0 {
+        let mut asked = Vec::with_capacity(args.len() / 2);
+        for [cells, condition] in args.as_chunks::<2>().0 {
             let range = self.cells_arg(wb, at, cells)?;
             if *like.get_or_insert(size(range)) != size(range) {
                 return Err(CellError::Value);
             }
             let (sheet, r1, c1, r2, c2) = range;
             self.limit_hit |= self.range_has_limited(sheet, r1, c1, r2, c2);
-            let asked = self.eval_expr(wb, at.0, at.1, at.2, asked);
-            let cells = self.cells_of(wb, range)?;
-            let test = self.test_of(wb, &asked, &cells)?;
-            let blank = self.criteria_matches(&test, &CellValue::Empty)?;
+            asked.push((range, self.eval_expr(wb, at.0, at.1, at.2, condition)));
+        }
+        if self.totals.is_none() {
+            // The cells may have other values by now.
+            self.blocks.clear();
+        }
+        // Two conditions can ask for the same columns, so everything is read before the
+        // first of them holds on to a block.
+        for (range, _) in &asked {
+            self.load(wb, *range)?;
+        }
+        let mut conditions = Vec::with_capacity(asked.len());
+        for (range, asked) in asked {
+            let block = self.block(range).ok_or(CellError::Ref)?;
+            let test = self.test_of(wb, &asked, &block, (range.1, range.3))?;
+            let blank = self.criteria_matches(&test, BLANK)?;
             conditions.push(Condition {
                 range,
-                cells,
+                block,
                 test,
                 blank,
             });
@@ -236,7 +325,16 @@ impl EvalCtx<'_, '_> {
     }
 
     /// What a condition asks for. Text can be a date or a percentage as well.
-    fn test_of(&mut self, wb: &Workbook, asked: &CellValue, cells: &Cells) -> Attempt<Criteria> {
+    fn test_of(
+        &mut self,
+        wb: &Workbook,
+        asked: &CellValue,
+        block: &Block,
+        rows: Rows,
+    ) -> Attempt<Criteria> {
+        let has = |numbers: &Numbers, n: f64| {
+            between(numbers, n, n).any(|places| part(places, rows).len() > 0)
+        };
         // Excel finds errors with it, which is not done here.
         self.unsupported |= matches!(asked, CellValue::Error(_));
         let mut test = Criteria::parse(asked)?;
@@ -244,16 +342,16 @@ impl EvalCtx<'_, '_> {
             let raw = asked.to_plain_string();
             let is_error = CellError::from_code(&lower.to_uppercase()).is_some();
             self.unsupported |= raw.trim() != raw || is_error;
-            let index = cells.index();
             if let Some(n) = plain_digits(lower).and_then(|text| text.trim().parse::<f64>().ok()) {
                 // Whether Arabic digits in text are a number is not documented. It makes no
                 // difference unless there is such a number.
                 let is_order = !matches!(test.op, CriteriaOp::Eq | CriteriaOp::Ne);
-                self.unsupported |= is_order || !cells.between(n, n).is_empty();
+                self.unsupported |= is_order || has(&block.numbers, n);
             } else {
                 match read(lower, wb.date_1904) {
                     Meant::Number(n) => {
-                        self.unsupported |= index.texts.contains_key(lower);
+                        let same = block.texts.get(lower);
+                        self.unsupported |= same.is_some_and(|same| part(same, rows).len() > 0);
                         test.target = CriteriaTarget::Number(n);
                     }
                     Meant::Unsure => self.unsupported = true,
@@ -263,8 +361,8 @@ impl EvalCtx<'_, '_> {
         }
         if let CriteriaTarget::Number(n) = test.target {
             if matches!(test.op, CriteriaOp::Eq | CriteriaOp::Ne) {
-                let arabic = &cells.index().arabic;
-                self.unsupported |= arabic.iter().any(|x| numbers_equal(*x, n));
+                // Excel finds a date that was typed as text too, if it can read it.
+                self.unsupported |= has(&block.written, n) || part(&block.unsure, rows).len() > 0;
             }
         }
         Ok(test)
@@ -272,51 +370,48 @@ impl EvalCtx<'_, '_> {
 
     /// The places that all of the conditions are true for. If all of them are true for
     /// blank cells, only those where there is a value.
-    fn places(&mut self, conditions: &[Condition], values: Option<&Cells>) -> Attempt<Vec<Place>> {
+    fn places(
+        &mut self,
+        wb: &Workbook,
+        conditions: &[Condition],
+        values: Option<RangeKey>,
+    ) -> Attempt<Vec<Place>> {
         // The condition that leaves the fewest cells comes first.
-        let mut fewest: Option<(usize, usize)> = None;
+        let mut fewest: Option<(Vec<Place>, Option<usize>)> = None;
         for (i, condition) in conditions.iter().enumerate().filter(|(_, c)| !c.blank) {
-            let count = match (&condition.test.target, one_text(&condition.test)) {
-                (_, Some(text)) => condition.cells.index().texts.get(&text).map_or(0, Vec::len),
-                (CriteriaTarget::Number(_), _) => {
-                    let (low, high) = bounds(conditions, condition.range);
-                    condition.cells.between(low, high).len()
-                }
-                _ => condition.cells.cells.len(),
+            let filled = part(&condition.block.filled, condition.rows());
+            let most = fewest
+                .as_ref()
+                .map_or(filled.len(), |(places, _)| places.len());
+            let (found, steps) = condition.candidates(conditions, most);
+            if let Some(error) = self.charge_work(steps as u64) {
+                return Err(error);
+            }
+            let (places, sure) = match found {
+                Some(found) => (found, one_text(&condition.test).map(|_| i)),
+                None if fewest.is_none() => (filled.collect(), None),
+                None => continue,
             };
-            if fewest.is_none_or(|(least, _)| count < least) {
-                fewest = Some((count, i));
-            }
+            let places = places.into_iter().map(|at| condition.from_first(at));
+            fewest = Some((places.collect(), sure));
         }
-        let Some((_, first)) = fewest else {
-            let filled = values.map(|values| values.cells.iter().map(|(place, _)| *place));
-            let filled = filled.map(Iterator::collect).unwrap_or_default();
-            return self.matching(conditions, filled, None);
+        if let Some((places, sure)) = fewest {
+            return self.matching(wb, conditions, places, sure);
+        }
+        let Some(range) = values else {
+            return Ok(Vec::new());
         };
-        let condition = &conditions[first];
-        let cells = &condition.cells;
-        let (places, sure) = match (&condition.test.target, one_text(&condition.test)) {
-            (_, Some(text)) => {
-                let found = cells.index().texts.get(&text);
-                let found = found.map(Vec::as_slice).unwrap_or_default();
-                let places = found.iter().map(|i| cells.cells[*i as usize].0);
-                (places.collect(), Some(first))
-            }
-            (CriteriaTarget::Number(_), _) => {
-                let (low, high) = bounds(conditions, condition.range);
-                let found = cells.between(low, high).iter();
-                let mut places: Vec<_> = found.map(|(_, i)| cells.cells[*i as usize].0).collect();
-                places.sort_unstable();
-                (places, None)
-            }
-            _ => (cells.cells.iter().map(|(place, _)| *place).collect(), None),
-        };
-        self.matching(conditions, places, sure)
+        self.load(wb, range)?;
+        let block = self.block(range).ok_or(CellError::Ref)?;
+        let filled = part(&block.filled, (range.1, range.3));
+        let filled = filled.map(|(row, col)| (row - range.1, col - range.2));
+        self.matching(wb, conditions, filled.collect(), None)
     }
 
     /// Those places that all conditions are true for. For `sure` this is known.
     fn matching(
         &mut self,
+        wb: &Workbook,
         conditions: &[Condition],
         mut places: Vec<Place>,
         sure: Option<usize>,
@@ -333,7 +428,7 @@ impl EvalCtx<'_, '_> {
                 if failed.is_some() {
                     return false;
                 }
-                let value = condition.cells.at(*place).unwrap_or(&CellValue::Empty);
+                let value = self.cell_at(wb, condition.range, *place);
                 self.criteria_matches(&condition.test, value)
                     .unwrap_or_else(|error| {
                         failed = Some(error);
@@ -347,51 +442,132 @@ impl EvalCtx<'_, '_> {
         Ok(places)
     }
 
-    /// The cells of a range, read once for all of the formulas that ask for them.
-    fn cells_of(&mut self, wb: &Workbook, range: RangeKey) -> Attempt<Rc<Cells>> {
-        if self.totals.is_some() {
-            if let Some(cells) = self.cells.get(&range) {
-                return Ok(cells.clone());
-            }
+    /// The value at a place that is counted from the first cell of the range.
+    fn cell_at<'w>(&self, wb: &'w Workbook, range: RangeKey, place: Place) -> &'w CellValue {
+        let (sheet, r1, c1, _, _) = range;
+        let (row, col) = (r1 + place.0, c1 + place.1);
+        if self.circular.contains(&(sheet, row, col)) {
+            return CIRCULAR;
+        }
+        let sheet = wb.sheets.get(sheet);
+        let cell = sheet.and_then(|sheet| sheet.cells.get(&(row, col)));
+        cell.map_or(BLANK, |cell| &cell.value)
+    }
+
+    /// The block that has all rows of a range, after `load`.
+    fn block(&self, (sheet, r1, c1, r2, c2): RangeKey) -> Option<Rc<Block>> {
+        let blocks = self.blocks.get(&(sheet, c1, c2))?;
+        let (_, block) = blocks.range(..=r1).next_back()?;
+        block.has((r1, r2)).then(|| block.clone())
+    }
+
+    /// Read those cells of a range that no formula has asked for yet.
+    fn load(&mut self, wb: &Workbook, range: RangeKey) -> Attempt<()> {
+        if self.block(range).is_some() {
+            return Ok(());
         }
         let (sheet, r1, c1, r2, c2) = range;
-        let mut cells = Vec::new();
+        let mut blocks = self.blocks.remove(&(sheet, c1, c2)).unwrap_or_default();
+        // The blocks that touch the range become one.
+        let (mut first, mut last) = (r1, r2);
+        let mut largest: Option<Block> = None;
+        loop {
+            let mut before = blocks.range(..=last.saturating_add(1));
+            let near = before.next_back().filter(|(_, block)| {
+                // The others are further away.
+                block.last.saturating_add(1) >= first
+            });
+            let Some(row) = near.map(|(row, _)| *row) else {
+                break;
+            };
+            let Some(block) = blocks.remove(&row) else {
+                break;
+            };
+            (first, last) = (first.min(block.first), last.max(block.last));
+            // Nothing else holds on to it at this time.
+            if let Ok(block) = Rc::try_unwrap(block) {
+                if largest
+                    .as_ref()
+                    .is_none_or(|other| other.filled.len() < block.filled.len())
+                {
+                    largest = Some(block);
+                }
+            }
+        }
+        let (mut block, before, after) = match largest {
+            Some(block) => {
+                let before = (first < block.first).then(|| (first, block.first - 1));
+                let after = (block.last < last).then(|| (block.last + 1, last));
+                (block, before, after)
+            }
+            None => (Block::new(first), None, Some((first, last))),
+        };
+        let mut count = 0;
+        if let Some(rows) = before {
+            self.read_rows(
+                wb,
+                (sheet, rows.0, c1, rows.1, c2),
+                true,
+                &mut block,
+                &mut count,
+            )?;
+        }
+        if let Some(rows) = after {
+            self.read_rows(
+                wb,
+                (sheet, rows.0, c1, rows.1, c2),
+                false,
+                &mut block,
+                &mut count,
+            )?;
+        }
+        (block.first, block.last) = (first, last);
+        blocks.insert(first, Rc::new(block));
+        self.blocks.insert((sheet, c1, c2), blocks);
+        Ok(())
+    }
+
+    /// Add rows before the first or after the last one of a block. `count` is how many
+    /// cells were read for this formula.
+    fn read_rows(
+        &mut self,
+        wb: &Workbook,
+        (sheet, r1, c1, r2, c2): RangeKey,
+        in_front: bool,
+        block: &mut Block,
+        count: &mut usize,
+    ) -> Attempt<()> {
         let stored = wb.sheets.get(sheet).ok_or(CellError::Ref)?;
-        for (&(row, col), cell) in stored.cells.range((r1, 0)..=(r2, u32::MAX)) {
+        let mut rows = stored.cells.range((r1, 0)..=(r2, u32::MAX));
+        while let Some((&(row, col), cell)) = match in_front {
+            true => rows.next_back(),
+            false => rows.next(),
+        } {
             if col < c1 || col > c2 {
                 if let Some(error) = self.tick_skip() {
                     return Err(error);
                 }
                 continue;
             }
-            if cells.len() >= self.limits.max_range_elements {
+            *count += 1;
+            if *count > self.limits.max_range_elements {
                 return Err(self.hit_limit());
             }
             let text = match &cell.value {
                 CellValue::Text(text) => text.len() as u64,
                 _ => 0,
             };
+            // To read the cell and to put it in order.
             if let Some(error) = self.charge_work(64 + text) {
                 return Err(error);
             }
-            let value = if self.circular.contains(&(sheet, row, col)) {
-                CellValue::Error(CellError::Circular)
-            } else {
-                cell.value.clone()
-            };
+            let is_circular = self.circular.contains(&(sheet, row, col));
+            let value = if is_circular { CIRCULAR } else { &cell.value };
             if !value.is_empty() {
-                cells.push(((row - r1, col - c1), value));
+                block.add((row, col), value, in_front, wb.date_1904);
             }
         }
-        let cells = Rc::new(Cells {
-            width: cells.iter().map(|((_, col), _)| col + 1).max().unwrap_or(0),
-            cells,
-            index: OnceCell::new(),
-        });
-        if self.totals.is_some() {
-            self.cells.insert(range, cells.clone());
-        }
-        Ok(cells)
+        Ok(())
     }
 }
 

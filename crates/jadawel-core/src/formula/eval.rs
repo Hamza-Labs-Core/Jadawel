@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{NaiveDate, NaiveDateTime, Timelike};
+use chrono::{NaiveDateTime, Timelike};
 use tracing::{debug, warn};
 
 use crate::clock::{CalcClock, CivilDate, ClockError, MonotonicDeadline, SystemClock};
@@ -396,7 +396,7 @@ fn recalculate_once(
         limit_hit: false,
         limit_coords: BTreeSet::new(),
         totals: Some(HashMap::new()),
-        cells: HashMap::new(),
+        blocks: HashMap::new(),
         circular: &circular,
         seed,
     };
@@ -915,7 +915,7 @@ pub fn evaluate_formula_str_at(
         limit_hit: false,
         limit_coords: BTreeSet::new(),
         totals: Some(HashMap::new()),
-        cells: HashMap::new(),
+        blocks: HashMap::new(),
         circular: &empty,
         seed: random_seed(),
     };
@@ -964,7 +964,7 @@ pub fn evaluate_formula_str_with_clock(
         limit_hit: false,
         limit_coords: BTreeSet::new(),
         totals: Some(HashMap::new()),
-        cells: HashMap::new(),
+        blocks: HashMap::new(),
         circular: &empty,
         seed: random_seed(),
     };
@@ -1007,8 +1007,9 @@ struct EvalCtx<'a, 'c> {
     /// What the ranges that were read add up to. Every cell of a range is worked out
     /// before the first formula that reads it, so the next one can use the same totals.
     totals: Option<HashMap<RangeKey, RangeTotals>>,
-    /// The cells of the ranges that conditions are for, as long as there are totals.
-    cells: HashMap<RangeKey, std::rc::Rc<conditions::Cells>>,
+    /// The cells that conditions are for, by sheet, first and last column. They are kept
+    /// from one formula to the next as long as there are totals.
+    blocks: HashMap<(usize, u32, u32), conditions::Blocks>,
     circular: &'a HashSet<CellCoord>,
     /// See [`random_seed`].
     seed: u64,
@@ -1684,6 +1685,22 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         name: &str,
         args: &[Expr],
     ) -> CellValue {
+        match self.function_value(wb, sheet_idx, cur_row, cur_col, name, args) {
+            // Too large for a number. No file can hold it.
+            CellValue::Number(n) if !n.is_finite() => CellValue::Error(CellError::Num),
+            value => value,
+        }
+    }
+
+    fn function_value(
+        &mut self,
+        wb: &Workbook,
+        sheet_idx: usize,
+        cur_row: u32,
+        cur_col: u32,
+        name: &str,
+        args: &[Expr],
+    ) -> CellValue {
         if matches!(name, "SUM" | "AVERAGE" | "MIN" | "MAX" | "COUNT" | "COUNTA") {
             if let Some(totals) = self.range_totals(wb, sheet_idx, args) {
                 let number = match (name, totals.error) {
@@ -2347,16 +2364,18 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 let s = self.eval_text_arg(wb, sheet_idx, cur_row, cur_col, args, 0);
                 let start1 = self
                     .eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 1)
-                    .unwrap_or(1.0) as i64;
+                    .unwrap_or(1.0)
+                    .trunc();
                 let count = self
                     .eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 2)
-                    .unwrap_or(0.0) as i64;
-                if start1 < 1 || count < 0 {
+                    .unwrap_or(0.0)
+                    .trunc();
+                if start1 < 1.0 || count < 0.0 {
                     return CellValue::Error(CellError::Value);
                 }
                 bounded_text(
                     s.chars()
-                        .skip((start1 - 1) as usize)
+                        .skip((start1 - 1.0) as usize)
                         .take(count as usize)
                         .collect(),
                 )
@@ -2458,12 +2477,15 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                     .eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 2)
                     .unwrap_or(1.0)
                     .max(1.0) as usize;
+                if start1 - 1 > hay.chars().count() {
+                    return CellValue::Error(CellError::Value);
+                }
                 let hay_tail: String = hay.chars().skip(start1 - 1).collect();
                 let pos = if name == "SEARCH" {
                     hay_tail
                         .to_lowercase()
                         .find(&needle.to_lowercase())
-                        .map(|byte_idx| hay_tail[..byte_idx].chars().count())
+                        .map(|byte_idx| chars_before_lower(&hay_tail, byte_idx))
                 } else {
                     hay_tail
                         .find(&needle)
@@ -2667,23 +2689,10 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 ) else {
                     return CellValue::Error(CellError::Value);
                 };
-                let mut year = y.trunc() as i32;
-                if (0..1900).contains(&year) {
-                    year += 1900;
+                match hijri::serial_of_parts(y, m, d, wb.date_1904) {
+                    Some(serial) => CellValue::Number(serial),
+                    None => CellValue::Error(CellError::Num),
                 }
-                let Some(jan1) = NaiveDate::from_ymd_opt(year, 1, 1) else {
-                    return CellValue::Error(CellError::Num);
-                };
-                let months_offset = m.trunc() as i32 - 1;
-                let adj_y = year + months_offset.div_euclid(12);
-                let adj_m = (months_offset.rem_euclid(12) + 1) as u32;
-                let base = NaiveDate::from_ymd_opt(adj_y, adj_m, 1).unwrap_or(jan1);
-                let Some(final_date) =
-                    base.checked_add_signed(chrono::Duration::days(d.trunc() as i64 - 1))
-                else {
-                    return CellValue::Error(CellError::Num);
-                };
-                CellValue::Number(hijri::gregorian_to_excel_serial(final_date, wb.date_1904))
             }
             "YEAR" | "MONTH" | "DAY" | "DAYS" | "HOUR" | "MINUTE" | "SECOND" | "TIME"
             | "DATEVALUE" | "TIMEVALUE" | "WEEKDAY" | "WEEKNUM" | "ISOWEEKNUM" | "EDATE"
@@ -3105,6 +3114,18 @@ struct Criteria {
     target: CriteriaTarget,
 }
 
+/// How many letters of `text` stand before the byte `at` of `text.to_lowercase()`. A letter
+/// such as `İ` is longer there.
+fn chars_before_lower(text: &str, at: usize) -> usize {
+    let mut end = 0;
+    text.chars()
+        .take_while(|ch| {
+            end += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+            end <= at
+        })
+        .count()
+}
+
 fn lower_chars(s: &str) -> Vec<char> {
     s.chars().flat_map(char::to_lowercase).collect()
 }
@@ -3266,6 +3287,11 @@ impl Criteria {
             CriteriaTarget::Number(n) => match val {
                 CellValue::Number(x) => numbers_equal(*x, *n),
                 CellValue::Text(s) => s.trim().parse::<f64>().is_ok_and(|x| numbers_equal(x, *n)),
+                CellValue::RichText(_) => {
+                    let text = val.to_plain_string();
+                    let number = text.trim().parse::<f64>();
+                    number.is_ok_and(|x| numbers_equal(x, *n))
+                }
                 _ => false,
             },
             CriteriaTarget::Bool(b) => matches!(val, CellValue::Bool(x) if x == b),

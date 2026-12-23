@@ -1535,8 +1535,10 @@ fn with_total(package: &Package) -> EditSession {
 #[test]
 fn a_rule_that_compares_with_cells_beside_a_table_is_split() {
     let id = "{33333333-3333-3333-3333-333333333333}";
+    let uid = "{44444444-4444-4444-4444-444444444444}";
+    const XR: &str = "http://schemas.microsoft.com/office/spreadsheetml/2014/revision";
     let rules = format!(
-        r#"<conditionalFormatting sqref="B2:B10"><cfRule type="expression" priority="1" stopIfTrue="1"><formula>$B2&gt;$E2</formula></cfRule><cfRule type="cellIs" priority="2" operator="lessThan"><formula>$E2</formula></cfRule></conditionalFormatting><dataValidations count="2"><dataValidation type="custom" sqref="A2:A10"><formula1>$A2&lt;$E2</formula1></dataValidation><dataValidation type="whole" sqref="E1"><formula1>1</formula1><formula2>5</formula2></dataValidation></dataValidations><extLst><ext uri="{{78C0D931-6437-407d-A8EE-F0AAD7539E65}}" xmlns:x14="{X14}"><x14:conditionalFormattings><x14:conditionalFormatting xmlns:xm="{XM}"><x14:cfRule type="expression" priority="3" id="{id}"><xm:f>$B2&gt;'{ARABIC_NAME}'!$E2</xm:f></x14:cfRule><xm:sqref>B2:B10</xm:sqref></x14:conditionalFormatting></x14:conditionalFormattings></ext></extLst>"#
+        r#"<conditionalFormatting sqref="B2:B10"><cfRule type="expression" priority="1" stopIfTrue="1"><formula>$B2&gt;$E2</formula></cfRule><cfRule type="cellIs" priority="2" operator="lessThan"><formula>$E2</formula></cfRule></conditionalFormatting><dataValidations count="2"><dataValidation type="custom" sqref="A2:A10" xmlns:xr="{XR}" xr:uid="{uid}"><formula1>$A2&lt;$E2</formula1></dataValidation><dataValidation type="whole" sqref="E1"><formula1>1</formula1><formula2>5</formula2></dataValidation></dataValidations><extLst><ext uri="{{78C0D931-6437-407d-A8EE-F0AAD7539E65}}" xmlns:x14="{X14}"><x14:conditionalFormattings><x14:conditionalFormatting xmlns:xm="{XM}"><x14:cfRule type="expression" priority="3" id="{id}"><xm:f>$B2&gt;'{ARABIC_NAME}'!$E2</xm:f></x14:cfRule><xm:sqref>B2:B10</xm:sqref></x14:conditionalFormatting></x14:conditionalFormattings></ext></extLst>"#
     );
     let package = Package::new().after(SALES, "</sheetData>", &rules);
     let mut session = with_total(&package);
@@ -1547,15 +1549,18 @@ fn a_rule_that_compares_with_cells_beside_a_table_is_split() {
         r#"<conditionalFormatting sqref="B2:B5"><cfRule type="expression" priority="1" stopIfTrue="1"><formula>$B2&gt;$E2</formula></cfRule><cfRule type="cellIs" priority="2" operator="lessThan"><formula>$E2</formula></cfRule></conditionalFormatting>"#.to_owned(),
         r#"<conditionalFormatting sqref="B6:B11"><cfRule type="expression" priority="1" stopIfTrue="1"><formula>$B6&gt;$E5</formula></cfRule><cfRule type="cellIs" priority="2" operator="lessThan"><formula>$E5</formula></cfRule></conditionalFormatting>"#.to_owned(),
         r#"<dataValidations count="3">"#.to_owned(),
-        r#"<dataValidation type="custom" sqref="A2:A5"><formula1>$A2&lt;$E2</formula1></dataValidation>"#.to_owned(),
-        r#"<dataValidation type="custom" sqref="A6:A11"><formula1>$A6&lt;$E5</formula1></dataValidation>"#.to_owned(),
+        format!(r#"<dataValidation type="custom" sqref="A2:A5" xmlns:xr="{XR}" xr:uid="{uid}"><formula1>$A2&lt;$E2</formula1></dataValidation>"#),
+        r#"<dataValidation type="custom" sqref="A6:A11" "#.to_owned(),
+        "<formula1>$A6&lt;$E5</formula1></dataValidation>".to_owned(),
         format!("<xm:f>$B2&gt;'{ARABIC_NAME}'!$E2</xm:f></x14:cfRule><xm:sqref>B2:B5</xm:sqref>"),
         format!("<xm:f>$B6&gt;'{ARABIC_NAME}'!$E5</xm:f></x14:cfRule><xm:sqref>B6:B11</xm:sqref>"),
     ] {
         assert!(sheet.contains(&kept), "{kept}\n{sheet}");
     }
-    // Each half of the newer rule has a name of its own.
+    // Each half of the newer rule and of the list has a name of its own.
     assert_eq!(sheet.matches(id).count(), 1, "{sheet}");
+    assert_eq!(sheet.matches(uid).count(), 1, "{sheet}");
+    assert_eq!(sheet.matches(" xr:uid=\"{").count(), 2, "{sheet}");
     assert_eq!(sheet.matches("<x14:cfRule ").count(), 2, "{sheet}");
 
     assert!(session.undo());

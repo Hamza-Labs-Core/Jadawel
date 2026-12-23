@@ -1,6 +1,6 @@
 //! `SUMIFS`, `COUNTIFS`, `AVERAGEIFS`, `MAXIFS` and `MINIFS`.
 use jadawel_core::formula::{evaluate_formula_str, recalculate_workbook, EvalLimits};
-use jadawel_core::model::{Cell, CellError, CellValue, Workbook};
+use jadawel_core::model::{Cell, CellError, CellValue, RichTextRun, Workbook};
 use jadawel_core::EditSession;
 use std::time::Duration;
 
@@ -183,6 +183,22 @@ fn an_error_counts_only_where_the_conditions_are_true() {
     assert_eq!(error, CellValue::Error(CellError::Div0));
 }
 
+/// Whether the number that a file has for a formula stays.
+fn is_left(book: &Workbook, formula: &str) -> bool {
+    let mut book = book.clone();
+    book.sheets[0].set_cell(
+        9,
+        9,
+        Cell {
+            value: CellValue::Number(-7.5),
+            formula: Some(formula.into()),
+            ..Cell::default()
+        },
+    );
+    recalculate_workbook(&mut book, &EvalLimits::default()).unwrap();
+    book.sheets[0].get_cell(9, 9).unwrap().value == CellValue::Number(-7.5)
+}
+
 /// Where no source says what Excel does, a file keeps what Excel had worked out.
 #[test]
 fn a_result_that_is_not_sure_is_left() {
@@ -202,20 +218,174 @@ fn a_result_that_is_not_sure_is_left() {
         ("SUMIFS(A1:A3,D1:D3,\"z\")", false),
         ("SUMIFS(A1:A3,B1:B3,\"050-123-4567\")", false),
     ] {
-        let mut book = s.workbook().clone();
-        book.sheets[0].set_cell(
-            9,
-            9,
-            Cell {
-                value: CellValue::Number(-7.5),
-                formula: Some(formula.into()),
-                ..Cell::default()
-            },
-        );
-        recalculate_workbook(&mut book, &EvalLimits::default()).unwrap();
-        let value = &book.sheets[0].get_cell(9, 9).unwrap().value;
-        assert_eq!(*value == CellValue::Number(-7.5), left, "{formula}");
+        assert_eq!(is_left(s.workbook(), formula), left, "{formula}");
     }
+}
+
+/// Excel finds a date that was typed as text, so a sum without it would be wrong.
+#[test]
+fn dates_stored_as_text_are_not_passed_over() {
+    let mut book = EditSession::new_blank(false).workbook().clone();
+    let texts = [
+        "2026-12-01",
+        "2026-12-02",
+        "item 5",
+        "050-123-4567",
+        "1/12/2026",
+        "1 décembre 2026",
+        "50%",
+    ];
+    for (row, text) in texts.iter().enumerate() {
+        for (col, value) in [CellValue::text(*text), CellValue::Number(5.)]
+            .into_iter()
+            .enumerate()
+        {
+            let cell = Cell {
+                value,
+                ..Cell::default()
+            };
+            book.sheets[0].set_cell(row as u32, col as u32, cell);
+        }
+    }
+    for (rows, asked, left) in [
+        ((1, 1), "DATE(2026,12,1)", true),
+        ((1, 1), "\"2026-12-1\"", true),
+        ((1, 1), "\"<>\"&DATE(2026,12,1)", true),
+        // Another day, and texts that are no dates in any country.
+        ((2, 4), "DATE(2026,12,1)", false),
+        ((2, 4), "\"<>\"&DATE(2026,12,1)", false),
+        // The first or the twelfth month.
+        ((5, 5), "DATE(2026,12,1)", true),
+        ((6, 6), "DATE(2026,12,1)", true),
+        ((7, 7), "0.5", true),
+        ((7, 7), "0.6", false),
+        ((1, 7), "\"item 5\"", false),
+    ] {
+        let (r1, r2) = rows;
+        let formula = format!("SUMIFS(B{r1}:B{r2},A{r1}:A{r2},{asked})");
+        assert_eq!(is_left(&book, &formula), left, "{formula}");
+    }
+}
+
+#[test]
+fn a_number_in_formatted_text_is_found() {
+    let mut book = session(&[&["", "7"], &["5", "8"]]).workbook().clone();
+    let run = RichTextRun {
+        text: "5".into(),
+        font: None,
+    };
+    let cell = Cell {
+        value: CellValue::RichText([run].into()),
+        ..Cell::default()
+    };
+    book.sheets[0].set_cell(0, 0, cell);
+    for (formula, expected) in [
+        ("SUMIFS(B1:B2,A1:A2,5)", 15.),
+        ("COUNTIFS(A1:A2,\"5\")", 2.),
+        ("COUNTIF(A1:A2,5)", 2.),
+    ] {
+        assert_eq!(
+            value(&book, formula),
+            CellValue::Number(expected),
+            "{formula}"
+        );
+    }
+}
+
+/// Ranges that share a column in any order, against the same ranges asked for alone.
+#[test]
+fn ranges_that_overlap_have_the_same_results() {
+    let mut book = EditSession::new_blank(false).workbook().clone();
+    for row in 0..60_u32 {
+        let value = match row % 5 {
+            0 => continue,
+            1 => CellValue::text(format!("item {}", row % 3)),
+            _ => CellValue::Number(f64::from(row % 7) - 3.),
+        };
+        let cell = Cell {
+            value,
+            ..Cell::default()
+        };
+        book.sheets[0].set_cell(row, 0, cell);
+    }
+    let mut formulas = Vec::new();
+    for step in 0..40_u32 {
+        // Back and forth, with gaps that are closed later.
+        let first = step * 17 % 50 + 1;
+        let last = first + step * 7 % 10;
+        for asked in [
+            "\">0\"",
+            "\"item 1\"",
+            "-2",
+            "\"<>item 2\"",
+            "\"i*\"",
+            "\"\"",
+        ] {
+            formulas.push(format!("COUNTIFS(A{first}:A{last},{asked})"));
+        }
+    }
+    let alone: Vec<_> = formulas.iter().map(|f| value(&book, f)).collect();
+    for (row, formula) in formulas.iter().enumerate() {
+        let cell = Cell {
+            formula: Some(formula.as_str().into()),
+            ..Cell::default()
+        };
+        book.sheets[0].set_cell(row as u32, 5, cell);
+    }
+    recalculate_workbook(&mut book, &EvalLimits::default()).unwrap();
+    for (row, formula) in formulas.iter().enumerate() {
+        let found = &book.sheets[0].get_cell(row as u32, 5).unwrap().value;
+        assert_eq!(*found, alone[row], "{formula}");
+    }
+}
+
+/// Each formula reads the results of those above it, which are not there from the start.
+#[test]
+fn a_running_count_can_read_its_own_column() {
+    let mut s = session(&[&["2"], &["3"], &["2"], &["2"]]);
+    for row in 0..4 {
+        let formula = format!(
+            "=COUNTIFS(A$1:A{0},A{0})+SUMIFS(B$1:B{0},B$1:B{0},\">9\")",
+            row + 1
+        );
+        s.set_cell_input(0, row, 2, &formula).unwrap();
+        let above = match row {
+            0 => "10".to_owned(),
+            _ => format!("=C{row}"),
+        };
+        s.set_cell_input(0, row, 1, &above).unwrap();
+    }
+    let book = s.workbook();
+    let text = |row| book.sheets[0].formatted_cell_text(row, 2, book);
+    let texts: Vec<_> = (0..4).map(text).collect();
+    assert_eq!(texts, ["11", "22", "45", "91"]);
+}
+
+#[test]
+fn a_running_count_leaves_time_for_other_formulas() {
+    const ROWS: u32 = 5_000;
+    let mut book = EditSession::new_blank(false).workbook().clone();
+    for row in 0..ROWS {
+        let text = Cell {
+            value: CellValue::text(format!("item {}", row % 500)),
+            ..Cell::default()
+        };
+        book.sheets[0].set_cell(row, 0, text);
+        let count = Cell {
+            formula: Some(format!("COUNTIFS(A$1:A{0},A{0})", row + 1).into()),
+            ..Cell::default()
+        };
+        book.sheets[0].set_cell(row, 1, count);
+    }
+    let limits = EvalLimits {
+        max_duration: Duration::from_secs(120),
+        ..EvalLimits::default()
+    };
+    let report = recalculate_workbook(&mut book, &limits).unwrap();
+    assert!(!report.timed_out, "{} steps", report.steps_used);
+    assert!(report.steps_used < 250_000, "{} steps", report.steps_used);
+    let last = &book.sheets[0].get_cell(ROWS - 1, 1).unwrap().value;
+    assert_eq!(*last, CellValue::Number(10.));
 }
 
 #[test]

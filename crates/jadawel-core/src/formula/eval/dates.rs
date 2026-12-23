@@ -26,7 +26,8 @@ const MONTHS: [&str; 12] = [
     "december",
 ];
 
-const ARABIC_MONTHS: [&str; 24] = [
+/// Words of the names that months have in Arabic, also in the Levant and North Africa.
+const ARABIC_MONTHS: &[&str] = &[
     "يناير",
     "فبراير",
     "مارس",
@@ -51,6 +52,23 @@ const ARABIC_MONTHS: [&str; 24] = [
     "تموز",
     "آب",
     "أيلول",
+    "كانون",
+    "تشرين",
+    "الأول",
+    "الاول",
+    "الثاني",
+    "جانفي",
+    "فيفري",
+    "أفريل",
+    "ماي",
+    "جوان",
+    "جويلية",
+    "أوت",
+    "يوليوز",
+    "غشت",
+    "شتنبر",
+    "نونبر",
+    "دجنبر",
 ];
 
 /// What a text says where a number is expected.
@@ -88,8 +106,22 @@ pub(super) fn plain_digits(text: &str) -> Option<String> {
         .then(|| text.chars().map(|c| digit(c).unwrap_or(c)).collect())
 }
 
-/// The number that a text is, also as a percentage, a date or a time.
+/// Where a text is read.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Reads {
+    /// Where a date is expected. A word can be a month in any language.
+    Date,
+    /// Beside others, such as `item 5`, which are no dates.
+    Any,
+}
+
+/// The number that the text of a cell or a condition is, also as a percentage, a date or a
+/// time.
 pub(super) fn read(text: &str, date_1904: bool) -> Meant {
+    read_as(text, date_1904, Reads::Any)
+}
+
+fn read_as(text: &str, date_1904: bool, reads: Reads) -> Meant {
     let plain = plain_digits(text);
     let text = plain.as_deref().unwrap_or(text).trim();
     let number = |text: &str| text.parse::<f64>().ok().filter(|n| n.is_finite());
@@ -99,7 +131,7 @@ pub(super) fn read(text: &str, date_1904: bool) -> Meant {
     if let Some(n) = text.strip_suffix('%').and_then(|t| number(t.trim_end())) {
         return Meant::Number(n / 100.);
     }
-    match moment(text, date_1904) {
+    match moment(text, date_1904, reads) {
         Said::Moment(at) => Meant::Number(at.day.unwrap_or(0) as f64 + at.time.unwrap_or(0.)),
         Said::Text => Meant::Text,
         Said::Unsure => Meant::Unsure,
@@ -127,12 +159,40 @@ fn may_be_number(text: &str) -> bool {
         })
 }
 
+/// Whether a text is a day, one to three words and a year, as in `1 janvier 2026`,
+/// `5 de enero de 2026` or `15 كانون الثاني 2026`.
+fn may_be_date(text: &str) -> bool {
+    let parts: Vec<&str> = text
+        .split(|c: char| c.is_whitespace() || "-/.,".contains(c))
+        .filter(|part| !part.is_empty())
+        .collect();
+    let digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
+    match parts.as_slice() {
+        [day, words @ .., year] => {
+            digits(day)
+                && day.len() <= 2
+                && digits(year)
+                && year.len() == 4
+                && (1..=3).contains(&words.len())
+                && words
+                    .iter()
+                    .all(|word| word.chars().all(char::is_alphabetic))
+        }
+        _ => false,
+    }
+}
+
 /// Read a date, a time, or both. Days and months in digits are only read after the year,
 /// as in 2026-12-31: which one comes first depends on the country.
-fn moment(text: &str, date_1904: bool) -> Said {
+fn moment(text: &str, date_1904: bool, reads: Reads) -> Said {
     let text = text.to_lowercase();
     if !may_be_number(&text) {
-        return Said::Text;
+        // A month may have a name that is not known here.
+        let may_be = match reads {
+            Reads::Date => text.contains(|c: char| c.is_ascii_digit()),
+            Reads::Any => may_be_date(&text),
+        };
+        return if may_be { Said::Unsure } else { Said::Text };
     }
     let mut words: Vec<&str> = text.split_whitespace().collect();
     let half = match words.last() {
@@ -433,7 +493,7 @@ impl EvalCtx<'_, '_> {
         if !matches!(value, CellValue::Text(_) | CellValue::RichText(_)) {
             return coerce_number(value);
         }
-        match read(&value.to_plain_string(), wb.date_1904) {
+        match read_as(&value.to_plain_string(), wb.date_1904, Reads::Date) {
             Meant::Number(n) => Ok(n),
             Meant::Text => Err(CellError::Value),
             Meant::Unsure => {
@@ -501,7 +561,7 @@ impl EvalCtx<'_, '_> {
         }
         let text = value.to_plain_string();
         let text = plain_digits(&text).unwrap_or(text);
-        match moment(text.trim(), wb.date_1904) {
+        match moment(text.trim(), wb.date_1904, Reads::Date) {
             Said::Moment(at) if day => Ok(at.day.unwrap_or(0) as f64),
             Said::Moment(at) => Ok(at.time.unwrap_or(0.).fract()),
             Said::Text => Err(CellError::Value),

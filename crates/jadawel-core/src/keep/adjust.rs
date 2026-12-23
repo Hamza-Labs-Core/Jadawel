@@ -107,6 +107,9 @@ fn is_for_each_cell(node: Node<'_, '_>) -> bool {
     }
 }
 
+/// The namespace of `xr:uid`, which tells apart things that several people edit.
+const REVISION: &str = "http://schemas.microsoft.com/office/spreadsheetml/2014/revision";
+
 /// An identifier for a part of a rule, the same one each time.
 fn part_id(id: &str, part: usize) -> String {
     use std::hash::{DefaultHasher, Hash, Hasher};
@@ -186,6 +189,10 @@ fn rule(track: Track<'_>, node: Node<'_, '_>, edits: &mut Edits<'_>) -> Fate<usi
         let named = elements(node).filter(|n| index > 0 && n.has_attribute("id"));
         for (rule, id) in named.filter_map(|n| Some((n, n.attribute("id")?))) {
             copy.attribute(rule, "id", Some(&part_id(id, index)));
+        }
+        let named = node.descendants().filter(|n| index > 0 && n.is_element());
+        for uid in named.filter_map(|n| n.attribute_node((REVISION, "uid"))) {
+            copy.replace(uid.range_value(), part_id(uid.value(), index));
         }
         copies.push_str(&copy.finish_part(node.range()));
     }
