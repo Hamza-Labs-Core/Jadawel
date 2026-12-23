@@ -484,10 +484,11 @@ fn what_points_to_cells_follows_them_and_comes_back() {
     for (name, edit, places, (row, col)) in edits {
         let mut session = open(&package);
         edit(&mut session);
-        // Saved views have their own filters, breaks and selections.
+        // Saved views have their own filters, breaks and selections, and nobody knows what
+        // the strange part in this file points to.
         assert_eq!(
             new_losses(&package, &session),
-            [(K::CustomViews, vec![1])],
+            [(K::CustomViews, vec![1]), (K::Other, vec![])],
             "{name}"
         );
         let saved = save(&format!("moved-{name}"), &package, &session);
@@ -540,7 +541,14 @@ fn what_belongs_to_deleted_cells_goes_with_them() {
     // A scenario without one of its cells would give other results.
     let mut lost = new_losses(&package, &session);
     lost.sort_by_key(|(kind, _)| *kind != K::Scenarios);
-    assert_eq!(lost, [(K::Scenarios, vec![1]), (K::CustomViews, vec![1])]);
+    assert_eq!(
+        lost,
+        [
+            (K::Scenarios, vec![1]),
+            (K::CustomViews, vec![1]),
+            (K::Other, vec![])
+        ]
+    );
     let saved = save("without-cells", &package, &session);
     let sheet = saved.text(ARABIC);
     for gone in ["dataValidation", "sparkline", "cellWatch", "ignoredError"] {

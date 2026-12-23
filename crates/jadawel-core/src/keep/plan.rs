@@ -412,6 +412,15 @@ impl<'a> Plan<'a> {
                 }
             }
         }
+        let mut caches: HashMap<String, Vec<String>> = HashMap::new();
+        for name in names.iter().filter(|n| n.starts_with("xl/pivottables/")) {
+            for link in self.archive.links(name) {
+                if let Some(part) = link.part.filter(|_| !name.ends_with(".rels")) {
+                    let tables = caches.entry(part.to_ascii_lowercase()).or_default();
+                    tables.push(name.clone());
+                }
+            }
+        }
         // A part cannot be written without the ones it needs.
         loop {
             let before = gone.len();
@@ -431,6 +440,12 @@ impl<'a> Plan<'a> {
                     .any(|part| gone.contains(&part.to_ascii_lowercase()))
                 {
                     gone.insert(name.clone());
+                }
+            }
+            // Nobody needs the numbers of pivot tables that are all gone.
+            for (cache, tables) in &caches {
+                if tables.iter().all(|table| gone.contains(table)) {
+                    gone.insert(cache.clone());
                 }
             }
             // Slicers name their tables and pivot tables without a link.
