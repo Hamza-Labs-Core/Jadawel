@@ -17,6 +17,7 @@ pub mod decimal;
 mod drawing_shift;
 pub mod edit;
 pub mod error;
+mod excel_kind;
 pub mod filter;
 pub mod formula;
 pub mod hijri;
@@ -41,6 +42,7 @@ pub use clipboard::Clip;
 pub use clock::{CalcClock, CalcContext, CivilDate, ClockError, SystemClock};
 pub use edit::{EditSession, FillDirection, PasteMode, PasteReport, StylePatch};
 pub use error::{JadawelError, Result};
+pub use excel_kind::ExcelKind;
 pub use formula::{
     evaluate_formula_str, evaluate_formula_str_at, evaluate_formula_str_with_clock,
     recalculate_workbook, recalculate_workbook_at, recalculate_workbook_with_clock,
@@ -59,4 +61,4 @@ pub use table::{
     TableRawPart, TableStyleDef, TableStyleElement, TableStyleElementType,
 };
 pub use text::{MetricTextMeasurer, TextMeasurer, TextMetrics, TextStyleSpec};
-pub use write::{col_index_to_letters, write_delimited, write_xlsx, CsvExportOptions};
+pub use write::{col_index_to_letters, write_delimited, write_excel, write_xlsx, CsvExportOptions};

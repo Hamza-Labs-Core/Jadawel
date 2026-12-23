@@ -9,7 +9,6 @@ use crate::clock::{CalcClock, CivilDate, ClockError, MonotonicDeadline, SystemCl
 use crate::decimal::{self, Rounding};
 use crate::error::Result;
 use crate::formula::ast::{BinaryOp, CellCoord, DependencyGraph, Expr, UnaryOp};
-use crate::formula::parser::parse_formula;
 use crate::hijri::{self, HijriDate, HijriLang};
 use crate::model::{Cell, CellError, CellValue, Workbook, MAX_CELL_TEXT_CHARS};
 use crate::numfmt;
@@ -224,7 +223,7 @@ fn recalculate_workbook_inner(
                         array_anchors.push(((s_idx, r, c), ar, formula.clone()));
                     }
                 }
-                match parse_formula(formula, limits.max_depth) {
+                match wb.parse_formula(formula, limits.max_depth) {
                     Ok(expr) => {
                         parsed.insert((s_idx, r, c), expr);
                     }
@@ -499,7 +498,7 @@ fn recalculate_workbook_inner(
                     unsupported_coords.insert(coord);
                     continue;
                 }
-                if let Ok(expr) = parse_formula(&formula, limits.max_depth) {
+                if let Ok(expr) = wb.parse_formula(&formula, limits.max_depth) {
                     parsed_anchors.push((coord, range, expr));
                 } else {
                     // Skipping an unparseable multi-cell array leaves its follower range
@@ -824,7 +823,7 @@ pub fn evaluate_formula_str_at(
     limits: &EvalLimits,
     now: Option<NaiveDateTime>,
 ) -> CellValue {
-    let expr = match parse_formula(formula, limits.max_depth) {
+    let expr = match wb.parse_formula(formula, limits.max_depth) {
         Ok(e) => e,
         Err(_) => return CellValue::Error(CellError::Value),
     };
@@ -871,7 +870,7 @@ pub fn evaluate_formula_str_with_clock(
         },
     };
     let mut deadline = MonotonicDeadline::start(clock, limits.max_duration)?;
-    let expr = match parse_formula(formula, limits.max_depth) {
+    let expr = match wb.parse_formula(formula, limits.max_depth) {
         Ok(e) => e,
         Err(_) => return Ok(CellValue::Error(CellError::Value)),
     };
@@ -1099,7 +1098,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             }
             Expr::Name(name) => {
                 if let Some((scope, def)) = wb.resolve_name(sheet_idx, name) {
-                    match parse_formula(def, self.limits.max_depth) {
+                    match wb.parse_formula(def, self.limits.max_depth) {
                         Ok(sub) => self.eval_expr(wb, scope, cur_row, cur_col, &sub),
                         Err(_) => {
                             self.unsupported = true;
@@ -1205,7 +1204,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 let (scope, def) = wb.resolve_name(sheet_idx, name).unzip();
                 let scope = scope.unwrap_or(0);
                 let target = def
-                    .and_then(|def| parse_formula(def, self.limits.max_depth).ok())
+                    .and_then(|def| wb.parse_formula(def, self.limits.max_depth).ok())
                     .filter(|sub| matches!(sub, Expr::RangeRef { .. } | Expr::CellRef { .. }));
                 match target {
                     Some(sub @ Expr::RangeRef { .. }) => (
