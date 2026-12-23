@@ -630,11 +630,11 @@ fn xlsx_omissions(sheets: &[Sheet], arabic: bool) -> String {
         String::new()
     } else if arabic {
         format!(
-            "سيؤدي الحفظ بصيغة \u{2066}XLSX\u{2069} إلى حذف {}.",
+            "لن تتضمن نسخة XLSX العناصر التالية: {}.",
             features.join("، ")
         )
     } else {
-        format!("Saving as XLSX will remove {}.", features.join(", "))
+        format!("The XLSX copy will omit {}.", features.join(", "))
     }
 }
 
