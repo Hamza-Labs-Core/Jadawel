@@ -98,15 +98,19 @@ fn show_runs(sheet: &mut Sheet, rows: &RangeInclusive<u32>) {
     }
 }
 
-/// Merged cells by row. A sheet can have many of them, and each cell asks.
-struct Merges {
+/// Merged cells, or those of array formulas, by row. A sheet can have many of them, and
+/// each cell asks.
+pub(super) struct Merges {
     /// Sorted by their first row, each with the last row that it or one before it reaches.
     by_row: Vec<(MergedRange, u32)>,
 }
 
 impl Merges {
     fn of(sheet: &Sheet) -> Self {
-        let mut merges = sheet.merged_cells.clone();
+        Self::new(sheet.merged_cells.clone())
+    }
+
+    pub(super) fn new(mut merges: Vec<MergedRange>) -> Self {
         merges.sort_by_key(|m| m.start_row);
         let mut reach = 0;
         let by_row = merges
@@ -119,7 +123,7 @@ impl Merges {
         Self { by_row }
     }
 
-    fn at(&self, row: u32, col: u32) -> Option<MergedRange> {
+    pub(super) fn at(&self, row: u32, col: u32) -> Option<MergedRange> {
         let end = self.by_row.partition_point(|(m, _)| m.start_row <= row);
         self.by_row[..end]
             .iter()
@@ -342,7 +346,7 @@ impl EditSession {
             self.push_undo_checkpoint();
             let sheet = &mut self.wb.sheets[sheet_idx];
             sheet.hidden_row_ranges.clear();
-            sheet.default_row_height_px = height.clamp(12.0, 400.0);
+            sheet.default_row_height_px = height.clamp(12.0, MAX_ROW_HEIGHT_PX);
             sheet.custom_default_height = true;
             for (row, spec) in &mut sheet.rows {
                 spec.height_px = None;

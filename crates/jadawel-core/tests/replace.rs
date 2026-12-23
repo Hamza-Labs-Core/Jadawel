@@ -350,3 +350,28 @@ fn formulas_are_searched_as_they_are_shown() {
     let formula = book.sheets[0].get_cell(0, 2).unwrap().formula.clone();
     assert_eq!(formula.as_deref(), Some("_xlfn.XLOOKUP(2,A1:A2,B1:B2)"));
 }
+
+#[test]
+fn a_sheet_with_many_results_is_replaced_at_once() {
+    // 20,000 formulas that fill two cells each: looking through all of them for each cell
+    // would be 800 million steps.
+    let mut book = session(&[]).workbook().clone();
+    for row in 0..20_000 {
+        let of = |value: &str| jadawel_core::model::Cell {
+            value: CellValue::text(value),
+            ..Default::default()
+        };
+        let mut first = of("old");
+        first.formula = Some("Z1:AA1".into());
+        first.array_range = Some(MergedRange::clamped(row, 0, row, 1));
+        book.sheets[0].set_cell(row, 0, first);
+        book.sheets[0].set_cell(row, 1, of("old"));
+        book.sheets[0].set_cell(row, 2, of("old"));
+    }
+    let mut s = EditSession::from_workbook(book);
+    let start = std::time::Instant::now();
+    let report = swap(&mut s, "old", "new", VALUES, SHEET);
+    assert_eq!(report.cells, 20_000);
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+    assert_eq!(typed(&s, 0, 19_999, 2), "new");
+}

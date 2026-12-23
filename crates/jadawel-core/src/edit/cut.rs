@@ -17,6 +17,9 @@ pub(crate) struct Move<'a> {
     pub(crate) to: &'a str,
     pub(crate) source: MergedRange,
     pub(crate) target: MergedRange,
+    /// The cells go down by one row, to the end of the sheet, to make room for a new one.
+    /// References change as they do when cells are inserted.
+    pub(crate) makes_room: bool,
 }
 
 pub(crate) fn same_name(a: &str, b: &str) -> bool {
@@ -57,6 +60,13 @@ impl Move<'_> {
 
     pub(crate) fn range(&self, sheet: &str, range: MergedRange) -> Moved {
         let at_source = same_name(sheet, self.from);
+        if self.makes_room {
+            return if at_source {
+                self.room_in(range).map_or(Moved::Lost, Moved::Stays)
+            } else {
+                Moved::Stays(range)
+            };
+        }
         if at_source && holds(self.source, range) {
             return Moved::Follows(self.shifted(range));
         }
@@ -64,6 +74,24 @@ impl Move<'_> {
             return Moved::Lost;
         }
         Moved::Stays(if at_source { self.edge(range) } else { range })
+    }
+
+    /// Where a range is after cells were inserted. One that also has other columns stays.
+    /// `None` if it was the last row.
+    pub(crate) fn room_in(&self, mut r: MergedRange) -> Option<MergedRange> {
+        let at = self.source.start_row;
+        let is_whole = (r.start_row, r.end_row) == (0, MAX_EXCEL_ROWS - 1);
+        let is_inside = r.start_col >= self.source.start_col && r.end_col <= self.source.end_col;
+        if is_whole || !is_inside {
+            return Some(r);
+        }
+        if r.start_row >= at {
+            r.start_row += 1;
+        }
+        if r.end_row >= at {
+            r.end_row = (r.end_row + 1).min(MAX_EXCEL_ROWS - 1);
+        }
+        (r.start_row < MAX_EXCEL_ROWS).then_some(r)
     }
 
     /// A range that loses a whole edge, as in Excel: it grows with an edge that moves
@@ -289,6 +317,40 @@ impl EditSession {
         to: usize,
         at: (u32, u32),
     ) -> Result<MergedRange> {
+        self.move_cells(from, source, to, at, false)
+    }
+
+    /// Insert one row of cells at `row` in these columns, and move what is there down. Like
+    /// [`Self::move_range`], it changes nothing if something would be split.
+    pub(super) fn insert_cells(
+        &mut self,
+        sheet: usize,
+        row: u32,
+        cols: std::ops::RangeInclusive<u32>,
+    ) -> Result<()> {
+        let last = MAX_EXCEL_ROWS - 1;
+        let page = &self.wb.sheets[sheet];
+        let source = MergedRange::clamped(row, *cols.start(), last - 1, *cols.end());
+        let falls_out = page
+            .cells
+            .range((last, *cols.start())..=(last, *cols.end()))
+            .any(|(_, cell)| !cell.value.is_empty() || cell.formula.is_some());
+        let splits = |t: &Table| ranges_intersect(t.range, source);
+        if row >= last || falls_out || page.tables.iter().any(splits) {
+            return refuse(MOVE_SPACE_MESSAGE);
+        }
+        self.move_cells(sheet, source, sheet, (row + 1, *cols.start()), true)?;
+        Ok(())
+    }
+
+    fn move_cells(
+        &mut self,
+        from: usize,
+        source: MergedRange,
+        to: usize,
+        at: (u32, u32),
+        makes_room: bool,
+    ) -> Result<MergedRange> {
         self.ensure_editable()?;
         self.check_coords(from, source.end_row, source.end_col)?;
         self.check_coords(to, at.0, at.1)?;
@@ -322,6 +384,7 @@ impl EditSession {
             to: &to_name,
             source,
             target,
+            makes_room,
         };
         let tables = &self.wb.sheets[to].tables;
         if landing.iter().any(|&m| {
@@ -399,6 +462,7 @@ impl EditSession {
                 to: to_name.clone(),
                 source,
                 target,
+                makes_room,
             });
         })?;
         Ok(target)

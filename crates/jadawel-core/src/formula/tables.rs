@@ -100,6 +100,38 @@ fn range(wb: &Workbook, at: CellCoord, name: &str, spec: &str) -> Option<Expr> {
 /// Put ranges in the place of table references. One that means nothing stays, so the cell
 /// keeps the result it was saved with.
 pub(super) fn resolve(wb: &Workbook, at: CellCoord, expr: &mut Expr) {
+    resolve_beside(wb, at, expr, &mut Vec::new());
+}
+
+/// The names that `LET` gives in a formula. They win over a table with the same name.
+pub(crate) fn let_names(expr: &Expr, found: &mut Vec<String>) {
+    match expr {
+        Expr::Unary { expr, .. } | Expr::Spilled(expr) => let_names(expr, found),
+        Expr::Binary { left, right, .. } => {
+            let_names(left, found);
+            let_names(right, found);
+        }
+        Expr::Call { name, args } => {
+            for (index, arg) in args.iter().enumerate() {
+                match arg {
+                    Expr::Name(own) if name == "LET" && gives_name(index, args.len()) => {
+                        found.push(own.clone());
+                    }
+                    _ => let_names(arg, found),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether an argument of `LET` is a name that the next one gives a value.
+fn gives_name(index: usize, count: usize) -> bool {
+    index.is_multiple_of(2) && index + 1 < count
+}
+
+/// `own` has the names that a `LET` around this part gives.
+fn resolve_beside(wb: &Workbook, at: CellCoord, expr: &mut Expr, own: &mut Vec<String>) {
     match expr {
         Expr::StructuredRef(raw) => {
             let found = raw
@@ -110,21 +142,33 @@ pub(super) fn resolve(wb: &Workbook, at: CellCoord, expr: &mut Expr) {
             }
         }
         Expr::Name(name) => {
-            if wb.resolve_name(at.0, name).is_none() {
+            if !own.iter().any(|n| same(n, name)) && wb.resolve_name(at.0, name).is_none() {
                 if let Some(found) = range(wb, at, name, "[]") {
                     *expr = found;
                 }
             }
         }
-        Expr::Unary { expr, .. } | Expr::Spilled(expr) => resolve(wb, at, expr),
+        Expr::Unary { expr, .. } | Expr::Spilled(expr) => resolve_beside(wb, at, expr, own),
         Expr::Binary { left, right, .. } => {
-            resolve(wb, at, left);
-            resolve(wb, at, right);
+            resolve_beside(wb, at, left, own);
+            resolve_beside(wb, at, right, own);
         }
-        Expr::Call { args, .. } => {
-            for arg in args {
-                resolve(wb, at, arg);
+        Expr::Call { name, args } => {
+            let known = own.len();
+            let count = args.len();
+            let mut next = None;
+            for (index, arg) in args.iter_mut().enumerate() {
+                if name == "LET" && gives_name(index, count) {
+                    if let Expr::Name(given) = arg {
+                        next = Some(given.clone());
+                        continue;
+                    }
+                }
+                resolve_beside(wb, at, arg, own);
+                // Its own value does not know the name yet.
+                own.extend(next.take());
             }
+            own.truncate(known);
         }
         _ => {}
     }

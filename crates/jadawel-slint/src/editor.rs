@@ -827,6 +827,12 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             format::FONT_MESSAGE => "اكتب اسم خط من 1 إلى 31 حرفًا.",
             format::COLOUR_MESSAGE => "اكتب لونًا مثل ‎#1D4ED8‎.",
             jadawel_core::edit::TABLE_ROWS_MESSAGE => "يحتاج الجدول إلى صف تحت صف العناوين.",
+            jadawel_core::edit::TABLE_ROOM_MESSAGE => {
+                "لا مكان لهذا الصف. أضف صفًا فارغًا بجوار الجدول أولًا."
+            }
+            jadawel_core::edit::CELL_FORMATS_MESSAGE => {
+                "سيصبح في المصنف من تنسيقات الخلايا أكثر مما يتسع له Excel. استخدم تنسيقات موجودة فيه."
+            }
             table::NO_TABLE_MESSAGE => "حدّد خلية داخل جدول.",
             "Table name already exists." => "يوجد جدول أو اسم آخر بهذا الاسم.",
             "Table name must be 1 to 255 characters." => "اكتب اسمًا للجدول من 1 إلى 255 حرفًا.",
@@ -1306,7 +1312,11 @@ impl Editor {
             }
             return Ok(filter.range);
         }
-        let (mut top, mut left, mut bottom, mut right) = self.selected_cells();
+        let (top, left, bottom, right) = self.selected_cells();
+        let selected = jadawel_core::model::MergedRange::clamped(top, left, bottom, right);
+        let selected = jadawel_core::edit::used_part(sheet, selected);
+        let (mut top, mut bottom) = (selected.start_row, selected.end_row);
+        let (mut left, mut right) = (selected.start_col, selected.end_col);
         if top == bottom {
             // A single cell uses the contiguous block in the active column.
             let key = self.selection().focus_col;
