@@ -1481,7 +1481,8 @@ impl EditSession {
     }
 
     fn intern_style(&mut self, style: CellStyle) -> usize {
-        if let Some(pos) = self.wb.styles.iter().position(|s| s == &style) {
+        let same = |s: &CellStyle| s == &style && s.origin.is(style.origin);
+        if let Some(pos) = self.wb.styles.iter().position(same) {
             pos
         } else {
             self.wb.add_style(style)
@@ -4299,6 +4300,9 @@ fn rewrite_all_sheet_formulas(
     delta: i64,
     is_row: bool,
 ) {
+    for sheet in &mut wb.sheets {
+        sheet.moved |= sheet.name == target_sheet;
+    }
     rewrite_every_formula(wb, |f, home| {
         shift_formula_refs_scoped(f, home, target_sheet, at, delta, is_row)
     });
@@ -4973,7 +4977,8 @@ fn parse_col_letters(s: &str) -> Option<u32> {
 }
 
 fn intern_style_in(wb: &mut Workbook, style: CellStyle) -> usize {
-    if let Some(pos) = wb.styles.iter().position(|s| s == &style) {
+    let same = |s: &CellStyle| s == &style && s.origin.is(style.origin);
+    if let Some(pos) = wb.styles.iter().position(same) {
         pos
     } else {
         wb.add_style(style)

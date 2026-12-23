@@ -286,6 +286,43 @@ fn a_colour_for_every_column_follows_the_table() {
 }
 
 #[test]
+fn an_opened_file_gets_new_looks_next_to_its_own() {
+    let mut s = sales();
+    let blue = Look {
+        hue: 0,
+        layout: LAYOUTS[0],
+    };
+    s.format_as_table(0, SALES, &setup(Some(blue))).unwrap();
+    let mut s = EditSession::from_workbook(saved(&s, "look-first"));
+    for col in 5..8 {
+        for (row, text) in ["Head", "1", "2"].iter().enumerate() {
+            s.set_cell_input(0, row as u32, col, text).unwrap();
+        }
+    }
+    let green = Look {
+        hue: 3,
+        layout: LAYOUTS[1],
+    };
+    let second = TableSetup {
+        name: "Second".into(),
+        ..setup(Some(green))
+    };
+    s.format_as_table(0, MergedRange::clamped(0, 5, 2, 7), &second)
+        .unwrap();
+    let again = saved(&s, "look-second");
+    for (row, col) in [(0, 0), (1, 1), (0, 5), (1, 6), (2, 7)] {
+        assert_eq!(fill(&again, row, col), fill(s.workbook(), row, col));
+    }
+    assert!(fill(&again, 0, 5).is_some() || fill(&again, 1, 6).is_some());
+    let names: Vec<_> = again.custom_table_styles.iter().map(|t| &*t.name).collect();
+    assert!(names.contains(&&*blue.style_name()) && names.contains(&&*green.style_name()));
+    // An untouched file is the same file.
+    let bytes = write_xlsx(&again).unwrap();
+    let same = parse_bytes(&bytes, Some("t.xlsx"), &SecurityLimits::default()).unwrap();
+    assert!(bytes == write_xlsx(&same).unwrap());
+}
+
+#[test]
 fn a_range_again_looks_the_same_and_still_adds_up() {
     let mut s = sales();
     let mut wanted = setup(look(Layout::Titles));

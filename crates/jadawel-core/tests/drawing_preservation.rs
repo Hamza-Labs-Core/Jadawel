@@ -337,7 +337,11 @@ fn an_upper_case_picture_extension_keeps_its_content_type() {
     };
     // The second name differs from its relationship only by case.
     for stored in ["xl/media/image1.PNG", "xl/Media/Image1.png"] {
-        let saved = save(&open(&book(stored).build("upper-case")), "upper-case");
+        let source = book(stored).build("upper-case");
+        assert!(write_xlsx(open(&source).workbook()).unwrap() == source);
+        let mut workbook = open(&source).workbook().clone();
+        workbook.forget_source();
+        let saved = save(&EditSession::from_workbook(workbook), "upper-case");
         assert_eq!(saved["xl/media/image1.PNG"], png);
         assert!(text(&saved, "[Content_Types].xml")
             .contains(r#"PartName="/xl/media/image1.PNG" ContentType="image/png""#));
@@ -1004,7 +1008,16 @@ fn parts_beyond_the_limit_are_left_out_when_opening() {
     let session = EditSession::open(&source, Some("book.xlsx"), &limits).unwrap();
     assert!(session.workbook().sheets[0].loses_drawings());
     assert_eq!(session.workbook().sheets[1].cells.len(), 20);
+    // The save takes the drawing from the file as long as nothing in it changes.
     let saved = save(&session, "over-the-limit");
+    assert!(saved["xl/media/image1.png"] == photo(10));
+    assert_eq!(
+        names(drawing(&saved, 1)),
+        ["Picture 2", "Picture 3", "Chart 4"]
+    );
+    let mut workbook = session.workbook().clone();
+    workbook.forget_source();
+    let saved = save(&EditSession::from_workbook(workbook), "over-the-limit-new");
     assert!(!saved.contains_key("xl/media/image1.png"));
     assert_eq!(names(drawing(&saved, 1)), ["Picture 3", "Chart 4"]);
 }
