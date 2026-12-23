@@ -12,8 +12,8 @@ use jadawel_core::model::{
 };
 use jadawel_core::write::{save_xlsx_atomic, write_bytes_atomic};
 use jadawel_core::{
-    write_delimited, CellStyle, CellValue, CsvExportOptions, EditSession, GridLayout, JadawelError,
-    Result, SelectionRange, Sheet, StylePatch, Viewport,
+    write_delimited, CellStyle, CellValue, Clip, CsvExportOptions, EditSession, FillDirection,
+    GridLayout, JadawelError, PasteMode, Result, SelectionRange, Sheet, StylePatch, Viewport,
 };
 use jadawel_render::{RenderTheme, Renderer};
 use slint::{
@@ -36,6 +36,8 @@ const FIND_TURN: Duration = Duration::from_millis(6);
 /// Most cells and bytes one copy puts on the clipboard.
 const COPY_CELLS: usize = 250_000;
 const COPY_BYTES: usize = 16 * 1024 * 1024;
+/// Most cells that are also copied as a table with formats, for other apps.
+const COPY_TABLE_CELLS: u64 = 50_000;
 const FAMILIES: [&str; 6] = [
     "Alexandria",
     "Noto Naskh Arabic",
@@ -168,6 +170,8 @@ fn bind_editor_inner(
         search: None,
         find_timer: slint::Timer::default(),
         this: Weak::new(),
+        copied: None,
+        notice: None,
         used: None,
     };
     state.normalize_selection();
@@ -482,6 +486,17 @@ fn statistics(
     (display(sum), display(sum / f64::from(count)))
 }
 
+/// A name for one copy that no other window uses.
+fn copy_marker() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COPIES: AtomicU64 = AtomicU64::new(0);
+    let time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let copy = COPIES.fetch_add(1, Ordering::Relaxed);
+    format!("{:x}-{:x}-{copy}", std::process::id(), time.as_nanos())
+}
+
 fn invalid(message: &str) -> JadawelError {
     JadawelError::MalformedContent(message.into())
 }
@@ -611,6 +626,18 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             }
             "Sorting cannot preserve comments, hyperlinks or conditional formatting." => "يتعذر الحفاظ على التعليقات والارتباطات التشعبية والتنسيق الشرطي عند الفرز.",
             "Cannot sort because a formula result is unavailable." => "تعذّر الفرز لأن نتيجة إحدى الصيغ غير متاحة.",
+            "Nothing to paste." => "لا يوجد ما يمكن لصقه.",
+            "Could not paste. The clipboard is not available right now." => {
+                "تعذّر اللصق. الحافظة غير متاحة الآن."
+            }
+            jadawel_core::edit::PASTE_MERGE_MESSAGE => "لا يمكن تنفيذ ذلك على خلية مدمجة.",
+            jadawel_core::edit::PASTE_SPACE_MESSAGE => "لا يوجد مكان كافٍ هنا للخلايا المنسوخة.",
+            jadawel_core::edit::PASTE_FILTER_MESSAGE => {
+                "امسح عامل التصفية قبل لصق الخلايا المدمجة."
+            }
+            jadawel_core::edit::MERGE_SIZE_MESSAGE => {
+                "لتنفيذ ذلك، يجب أن تكون الخلايا المدمجة كلها بالحجم نفسه."
+            }
             "Select a visible row." => "حدّد صفًا ظاهرًا.",
             "Clear the filter before shifting its rows."
             | "Clear the filter before shifting its columns."
@@ -641,6 +668,10 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             r if r.contains("truncated") => "لا يمكن تعديل مصنف لم يُحمّل بالكامل أو حفظه.",
             r if r.contains("cell text") => "يتجاوز نص الخلية الحد الأقصى لعدد الأحرف.",
             r if r.contains("styled range") => "نطاق التنسيق كبير جدًا. حدّد عددًا أقل من الخلايا.",
+            r if r.contains("pasted range") => {
+                "الخلايا المنسوخة أكثر من اللازم. انسخ عددًا أقل منها."
+            }
+            r if r.contains("fill range") => "نطاق التعبئة كبير جدًا. حدّد عددًا أقل من الخلايا.",
             r if r.contains("sheet limit") => "بلغ المصنف الحد الأقصى لعدد الأوراق.",
             r if r.contains("row limit") => "سيؤدي الإدراج إلى تجاوز الحد الأقصى للصفوف.",
             r if r.contains("column limit") => "سيؤدي الإدراج إلى تجاوز الحد الأقصى للأعمدة.",
@@ -665,6 +696,13 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
     .into()
 }
 
+struct Copied {
+    /// Says whether the table on the clipboard is still this one.
+    marker: String,
+    text: String,
+    clip: Rc<Clip>,
+}
+
 struct Editor {
     session: EditSession,
     source: Option<PathBuf>,
@@ -679,6 +717,10 @@ struct Editor {
     /// Continues a search that did not finish within one turn.
     find_timer: slint::Timer,
     this: Weak<RefCell<Editor>>,
+    /// What was copied here last, with more than the clipboard can hold.
+    copied: Option<Copied>,
+    /// Something to say about an action that worked.
+    notice: Option<String>,
     /// The revision and sheet of the last used area, and its rows and columns.
     used: Option<((u64, usize), (u32, u32))>,
 }
@@ -834,13 +876,14 @@ impl Editor {
     }
 
     fn finish(&mut self, w: &Window, result: Result<()>) -> bool {
+        let notice = self.notice.take().unwrap_or_default();
         if let Err(err) = result {
             w.set_message(editor_error(&err, w.get_ui_rtl()).into());
             self.sync_revision(w);
             self.paint(w);
             return false;
         }
-        w.set_message("".into());
+        w.set_message(notice.into());
         w.set_inline_edit(false);
         self.sync(w);
         true
@@ -1035,6 +1078,15 @@ impl Editor {
             Clear => {
                 self.session.clear_range(sheet, r, c, r2, c2)?;
             }
+            Paste => self.paste(w, (r, c, r2, c2), arg == 1)?,
+            FillDown | FillRight => {
+                let direction = if action == FillDown {
+                    FillDirection::Down
+                } else {
+                    FillDirection::Right
+                };
+                self.session.fill_range(sheet, r, c, r2, c2, direction)?;
+            }
             InsertRow => {
                 self.session.insert_rows(sheet, r, 1)?;
             }
@@ -1175,6 +1227,9 @@ impl Editor {
                 | DeleteRow
                 | InsertCol
                 | DeleteCol
+                | Paste
+                | FillDown
+                | FillRight
                 | Merge
                 | Unmerge
                 | Freeze
@@ -1482,17 +1537,112 @@ impl Editor {
         (self.layout.col_offset(cols), self.layout.row_offset(rows))
     }
 
-    fn copy(&self, w: &Window) {
+    /// Paste at the selection, then select what was pasted.
+    fn paste(&mut self, w: &Window, at: (u32, u32, u32, u32), values: bool) -> Result<()> {
+        self.session.ensure_editable()?;
+        let clip = self.clip_to_paste()?;
+        let mode = if values {
+            PasteMode::Values
+        } else {
+            PasteMode::All
+        };
+        let (r, c, r2, c2) = at;
+        let area = jadawel_core::model::MergedRange::clamped(r, c, r2, c2);
+        let report = self.session.paste(self.sheet, area, &clip, mode)?;
+        let range = report.range;
+        self.viewport.selection = Some(SelectionRange {
+            anchor_row: range.end_row,
+            anchor_col: range.end_col,
+            focus_row: range.start_row,
+            focus_col: range.start_col,
+        });
+        if report.formulas_as_values > 0 {
+            self.notice = Some(
+                if w.get_ui_rtl() {
+                    "لُصقت نتائج بعض الصيغ بدل الصيغ نفسها، لأن ما تعتمد عليه غير متاح في هذا المصنف."
+                } else {
+                    "Some formulas were pasted as their results, because what they refer to is not available in this workbook."
+                }
+                .into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn clip_to_paste(&self) -> Result<Rc<Clip>> {
+        let content = self.clipboard.read().map_err(|error| {
+            tracing::warn!(%error, "could not read the clipboard");
+            invalid("Could not paste. The clipboard is not available right now.")
+        })?;
+        let text = content.text.as_deref().filter(|text| !text.is_empty());
+        let html = content.html.as_deref();
+        if let Some(copied) = &self.copied {
+            let still_there = match html {
+                Some(html) => {
+                    jadawel_core::clipboard::marker_of(html) == Some(copied.marker.as_str())
+                }
+                None => {
+                    let plain = |text: &str| text.replace('\r', "");
+                    content.spreadsheet.is_none() && text.map(plain) == Some(plain(&copied.text))
+                }
+            };
+            if still_there {
+                return Ok(copied.clip.clone());
+            }
+        }
+        // From the form that keeps the most to the one that keeps the least.
+        content
+            .spreadsheet
+            .as_deref()
+            .and_then(|xml| Clip::from_xml_spreadsheet(xml, text))
+            .or_else(|| Clip::from_html(html?, text))
+            .or_else(|| Clip::from_text(text?))
+            .map(Rc::new)
+            .ok_or_else(|| invalid("Nothing to paste."))
+    }
+
+    fn copy(&mut self, w: &Window) {
         if self.viewport.selection.is_none() {
             return;
         }
-        let (r1, c1, r2, c2) = self.selection().normalized();
+        let (r1, c1, mut r2, mut c2) = self.selection().normalized();
+        let area = |r2: u32, c2: u32| u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1);
+        if area(r2, c2) > COPY_CELLS as u64 {
+            // Whole rows and columns are mostly empty.
+            let (rows, cols) = self.used_cells();
+            r2 = r2.min(rows.saturating_sub(1).max(r1));
+            c2 = c2.min(cols.saturating_sub(1).max(c1));
+        }
         let book = self.session.workbook();
         let export = self
             .current()
             .range_to_tsv_ex(r1, c1, r2, c2, book, COPY_CELLS, COPY_BYTES);
         let arabic = w.get_ui_rtl();
-        if let Err(error) = self.clipboard.set_text(&export.text) {
+        let mut copied = None;
+        let result = if export.truncated {
+            self.clipboard.set_text(&export.text)
+        } else {
+            let range = jadawel_core::model::MergedRange::clamped(r1, c1, r2, c2);
+            let clip = Clip::copy(book, self.current(), range);
+            let marker = copy_marker();
+            let small = area(r2, c2) <= COPY_TABLE_CELLS;
+            let result = if small {
+                let html = clip.to_html(book, &marker);
+                self.clipboard.set_table(&export.text, &html)
+            } else {
+                self.clipboard.set_text(&export.text)
+            };
+            copied = Some(Copied {
+                marker,
+                text: export.text,
+                clip: Rc::new(clip),
+            });
+            result
+        };
+        if result.is_ok() {
+            self.copied = copied;
+        }
+        if let Err(error) = result {
             tracing::warn!(%error, "could not copy the selection");
             w.set_message(
                 if arabic {

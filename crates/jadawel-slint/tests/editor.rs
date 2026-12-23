@@ -1845,6 +1845,10 @@ fn toolbar_preserves_quick_commands() {
         (35, "Insert chart"),
         (40, "Find in sheet"),
         (41, "Copy selected cells"),
+        (43, "Paste"),
+        (44, "Paste values only"),
+        (45, "Fill down"),
+        (46, "Fill left"),
         (42, "About Jadawel"),
     ];
     for rtl in [false, true] {

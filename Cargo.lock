@@ -2566,6 +2566,7 @@ name = "jadawel-slint"
 version = "0.1.20"
 dependencies = [
  "arboard",
+ "clipboard-win",
  "i-slint-backend-testing",
  "jadawel-core",
  "jadawel-render",

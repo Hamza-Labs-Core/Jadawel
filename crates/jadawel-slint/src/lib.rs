@@ -49,23 +49,121 @@ pub fn ui_has_debug_info() -> bool {
 /// while headless tests can inspect writes deterministically.
 pub trait ClipboardProvider: Send + Sync {
     fn set_text(&self, text: &str) -> std::result::Result<(), String>;
+
+    /// Write a table as HTML, and as `text` for apps that take nothing else.
+    fn set_table(&self, text: &str, _html: &str) -> std::result::Result<(), String> {
+        self.set_text(text)
+    }
+
+    /// What there is to paste. Empty if a provider can only write.
+    fn read(&self) -> std::result::Result<ClipboardContent, String> {
+        Ok(ClipboardContent::default())
+    }
 }
+
+/// One copy, in each form that a sheet can read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClipboardContent {
+    pub text: Option<String>,
+    pub html: Option<String>,
+    /// `XML Spreadsheet`, which Excel for Windows offers.
+    pub spreadsheet: Option<String>,
+}
+
+/// The most of one form that is read. A larger one is passed over.
+const MAX_CLIPBOARD_BYTES: usize = 32 * 1024 * 1024;
 
 /// Real OS clipboard backed by `arboard`.
 pub struct SystemClipboard;
 
+impl SystemClipboard {
+    /// On X11 and Wayland what was copied is gone once the last handle closes, so one
+    /// stays open there.
+    fn with<T>(
+        f: impl FnOnce(&mut arboard::Clipboard) -> std::result::Result<T, arboard::Error>,
+    ) -> std::result::Result<T, String> {
+        let open = || arboard::Clipboard::new().map_err(|e| format!("clipboard init: {e}"));
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            static KEPT: Mutex<Option<arboard::Clipboard>> = Mutex::new(None);
+            let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+            if kept.is_none() {
+                *kept = Some(open()?);
+            }
+            let clipboard = kept.as_mut().expect("opened above");
+            f(clipboard).map_err(|e| format!("clipboard: {e}"))
+        }
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        f(&mut open()?).map_err(|e| format!("clipboard: {e}"))
+    }
+}
+
 impl ClipboardProvider for SystemClipboard {
     fn set_text(&self, text: &str) -> std::result::Result<(), String> {
-        let mut cb = arboard::Clipboard::new().map_err(|e| format!("clipboard init: {e}"))?;
-        cb.set_text(text.to_owned())
-            .map_err(|e| format!("clipboard write: {e}"))
+        Self::with(|cb| cb.set_text(text))
     }
+
+    fn set_table(&self, text: &str, html: &str) -> std::result::Result<(), String> {
+        Self::with(|cb| cb.set_html(html, Some(text)))
+    }
+
+    #[cfg(windows)]
+    fn read(&self) -> std::result::Result<ClipboardContent, String> {
+        use clipboard_win::{formats::CF_UNICODETEXT, raw, register_format, Clipboard};
+        let _open = Clipboard::new_attempts(10).map_err(|e| format!("clipboard open: {e}"))?;
+        let bytes = |name: &str| {
+            let format = register_format(name)?.get();
+            raw::size(format).filter(|size| size.get() <= MAX_CLIPBOARD_BYTES)?;
+            let mut bytes = Vec::new();
+            raw::get_vec(format, &mut bytes).ok()?;
+            let text = String::from_utf8_lossy(&bytes);
+            Some(text.trim_end_matches('\0').to_owned())
+        };
+        let text = raw::size(CF_UNICODETEXT)
+            .filter(|size| size.get() <= MAX_CLIPBOARD_BYTES)
+            .and_then(|_| {
+                let mut text = Vec::new();
+                raw::get_string(&mut text).ok()?;
+                String::from_utf8(text).ok()
+            });
+        Ok(ClipboardContent {
+            text,
+            html: bytes("HTML Format").map(|raw| html_page(&raw).to_owned()),
+            spreadsheet: bytes("XML Spreadsheet"),
+        })
+    }
+
+    #[cfg(not(windows))]
+    fn read(&self) -> std::result::Result<ClipboardContent, String> {
+        let some = |got: std::result::Result<String, arboard::Error>| match got {
+            Ok(text) => Ok(Some(text).filter(|t| t.len() <= MAX_CLIPBOARD_BYTES)),
+            Err(arboard::Error::ContentNotAvailable | arboard::Error::ConversionFailure) => {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        };
+        Self::with(|cb| {
+            Ok(ClipboardContent {
+                html: some(cb.get().html()).unwrap_or_default(),
+                text: some(cb.get_text())?,
+                spreadsheet: None,
+            })
+        })
+    }
+}
+
+/// The page itself, with its styles, from the format that Windows apps share. The lines
+/// before it only say where its parts are.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn html_page(raw: &str) -> &str {
+    raw.find('<').map_or("", |start| &raw[start..])
 }
 
 /// In-memory clipboard implementation for deterministic unit & UI tests.
 #[derive(Default)]
 pub struct MemoryClipboard {
     writes: Mutex<Vec<String>>,
+    content: Mutex<ClipboardContent>,
 }
 
 impl MemoryClipboard {
@@ -84,6 +182,11 @@ impl MemoryClipboard {
     pub fn write_count(&self) -> usize {
         self.writes.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
+
+    /// Stand in for a copy from another app.
+    pub fn put(&self, content: ClipboardContent) {
+        *self.content.lock().unwrap_or_else(|e| e.into_inner()) = content;
+    }
 }
 
 impl ClipboardProvider for MemoryClipboard {
@@ -92,7 +195,29 @@ impl ClipboardProvider for MemoryClipboard {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(text.to_owned());
+        self.put(ClipboardContent {
+            text: Some(text.to_owned()),
+            ..Default::default()
+        });
         Ok(())
+    }
+
+    fn set_table(&self, text: &str, html: &str) -> std::result::Result<(), String> {
+        self.set_text(text)?;
+        self.put(ClipboardContent {
+            text: Some(text.to_owned()),
+            html: Some(html.to_owned()),
+            spreadsheet: None,
+        });
+        Ok(())
+    }
+
+    fn read(&self) -> std::result::Result<ClipboardContent, String> {
+        Ok(self
+            .content
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone())
     }
 }
 

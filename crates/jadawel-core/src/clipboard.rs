@@ -245,8 +245,9 @@ impl Clip {
             .zip(&self.source_styles)
             .map(|(style, &id)| css_of(style, wb.format_code_for(id)))
             .collect();
+        // Excel reads the values only if the page itself names their namespace.
         let mut out = format!(
-            r#"<table {MARKER}="{}" xmlns:x="urn:schemas-microsoft-com:office:excel" style="border-collapse:collapse">"#,
+            r#"<html xmlns:x="urn:schemas-microsoft-com:office:excel"><body><table {MARKER}="{}" style="border-collapse:collapse">"#,
             html_attr(marker)
         );
         for r in 0..self.rows {
@@ -279,11 +280,9 @@ impl Clip {
                     CellValue::Bool(b) => {
                         let _ = write!(out, r#" x:bool="{}""#, b.to_string().to_uppercase());
                     }
-                    CellValue::Error(e) => {
-                        let _ = write!(out, r#" x:err="{}""#, e.as_str());
-                    }
                     CellValue::Text(_) | CellValue::RichText(_) => out.push_str(" x:str"),
-                    CellValue::Empty => {}
+                    // Excel takes any error that is named here for #REF!, so the text says it.
+                    CellValue::Error(_) | CellValue::Empty => {}
                 }
                 if let Some(f) = &cell.formula {
                     let _ = write!(
@@ -296,7 +295,7 @@ impl Clip {
                 }
                 out.push('>');
                 let shown = wb.format_cell_value(value, self.source_styles[cell.style]);
-                let shown = escape_xml_text(&shown).replace('\n', "<br>");
+                let shown = escape_xml_text(&shown).replace('\n', LINE_BREAK);
                 match cell.hyperlink.as_ref().filter(|l| l.is_external) {
                     Some(link) => {
                         let target = html_attr(&link.target);
@@ -308,7 +307,7 @@ impl Clip {
             }
             out.push_str("</tr>");
         }
-        out.push_str("</table>");
+        out.push_str("</table></body></html>");
         out
     }
 }
@@ -318,6 +317,8 @@ fn html_attr(value: &str) -> String {
     crate::table_xml::escape_xml_attr(value).replace("&apos;", "&#39;")
 }
 
+/// Without the rule, Excel starts a new row.
+const LINE_BREAK: &str = r#"<br style="mso-data-placement:same-cell">"#;
 /// Marks a table that Jadawel copied, and which copy it is.
 const MARKER: &str = "data-jadawel";
 const FORMULA: &str = "data-jadawel-formula";
