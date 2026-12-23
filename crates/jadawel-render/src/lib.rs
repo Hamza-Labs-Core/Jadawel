@@ -210,7 +210,14 @@ impl Renderer {
                     }
                     .resolve(Some(screen(*color)), false);
                     let parts = theme.dark && table_looks::parts_cells(*color, *background);
-                    let ink = if parts { theme.paper } else { ink };
+                    let ink = if parts {
+                        theme.paper
+                    } else if theme.dark && table_looks::on_dark(*color).is_some() {
+                        // The thin lines of one table look the same on every row of it.
+                        screen(*color)
+                    } else {
+                        ink
+                    };
                     let ends = [*x1, *y1, *x2, *y2];
                     borders::draw(&mut pixmap, ends, *style, ink, scale, mask);
                 }

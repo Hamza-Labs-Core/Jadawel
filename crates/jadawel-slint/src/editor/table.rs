@@ -5,7 +5,7 @@ use crate::{TableForm, TableTile};
 use jadawel_core::edit::TableSetup;
 use jadawel_core::model::{ColumnSpec, MergedRange};
 use jadawel_core::table::{effective_cell_style_for_table, TableAutoFilter, TableStyleDef};
-use jadawel_core::table_looks::{on_dark, Look, HUES, LAYOUTS};
+use jadawel_core::table_looks::{on_dark, parts_cells, Look, HUES, LAYOUTS};
 use jadawel_core::{SourceFormat, Workbook};
 
 pub(super) const NO_TABLE_MESSAGE: &str = "Select a cell in a table.";
@@ -167,7 +167,14 @@ impl Sketch {
                 let ink = style.font.color.filter(|_| !style.font.theme_text);
                 let ink = match (ink, back) {
                     (Some(ink), _) => screen(ink),
-                    (None, Some(_)) => Color::rgb(8, 8, 8),
+                    (None, Some(back)) => {
+                        let light = u16::from(back.r) + u16::from(back.g) + u16::from(back.b);
+                        if light > 3 * 110 {
+                            Color::rgb(8, 8, 8)
+                        } else {
+                            Color::rgb(240, 240, 240)
+                        }
+                    }
                     (None, None) => theme.ink,
                 };
                 // Lighter than text, as text looks from afar.
@@ -199,7 +206,12 @@ impl Sketch {
                     (at_right, (x2, y1, x2 + line, y2 + line)),
                 ] {
                     if edge.style.width_px() > 0. {
-                        lines.push((area, edge.color.map_or(theme.ink, screen)));
+                        let parts = |c| self.dark && parts_cells(c, style.fill.background);
+                        let color = match edge.color {
+                            Some(c) if parts(c) => theme.paper,
+                            color => color.map_or(theme.ink, screen),
+                        };
+                        lines.push((area, color));
                     }
                 }
             }

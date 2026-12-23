@@ -179,7 +179,7 @@ export component TableDialog inherits Rectangle {
 
         Rectangle {
             x: Tokens.rtl ? 556px : 18px; y: 46px; width: 210px; height: 380px;
-            Label { y: 0px; height: 20px; color: Tokens.ink-body; font-size: 11px; text: Tokens.rtl ? "اسم الجدول" : "Table name"; }
+            Label { y: 0px; width: 100%; height: 20px; color: Tokens.ink-body; font-size: 11px; text: Tokens.rtl ? "اسم الجدول" : "Table name"; }
             name := Entry {
                 y: 22px; width: 100%; name: Tokens.rtl ? "اسم الجدول" : "Table name";
                 text <=> TableForm.name;
