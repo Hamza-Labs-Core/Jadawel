@@ -265,7 +265,7 @@ pub fn parse_xlsx_from_zip(
             let mut sheet = Sheet::new(sheet_name);
             sheet.visibility = visibility;
             sheet.local_names = names;
-            sheet.unkept.missing();
+            sheet.unkept.missing(&sheet_path);
             wb.sheets.push(sheet);
             continue;
         };
