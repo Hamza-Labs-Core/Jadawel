@@ -161,6 +161,15 @@ fn broken(package: &Package) -> BTreeSet<String> {
             }
             continue;
         }
+        let rules = doc
+            .descendants()
+            .filter(|n| n.tag_name().name() == "cfRule");
+        let mut priorities = BTreeSet::new();
+        for priority in rules.filter_map(|n| n.attribute("priority")) {
+            if !priorities.insert(priority) {
+                problems.insert(format!("{path} has two rules with priority {priority}"));
+            }
+        }
         let (folder, file) = path.rsplit_once('/').unwrap_or(("", path));
         let links = package.parts.get(&format!("{folder}/_rels/{file}.rels"));
         let links = links.map_or(String::new(), |l| String::from_utf8_lossy(l).into_owned());
@@ -1510,6 +1519,84 @@ fn a_new_sheet_name_that_looks_like_a_cell_is_quoted() {
             "{sheet}"
         );
     }
+}
+
+/// The first rows become a table with a total, which pushes only the cells under it down.
+fn with_total(package: &Package) -> EditSession {
+    let mut session = open(package);
+    session.set_cell_input(0, 9, 4, "beside").unwrap();
+    let setup = TableSetup {
+        name: "Branches".into(),
+        header_row: true,
+        total_row: true,
+        banded_rows: false,
+        banded_columns: false,
+        first_column: false,
+        last_column: false,
+        style: None,
+        total_label: "Total".into(),
+    };
+    let cells = MergedRange::clamped(0, 0, 3, 1);
+    session.format_as_table(0, cells, &setup).unwrap();
+    let kept = session.workbook().sheets[0].get_cell(9, 4).unwrap();
+    assert_eq!(kept.value, CellValue::Text("beside".into()));
+    session
+}
+
+#[test]
+fn a_rule_that_compares_with_cells_beside_a_table_is_split() {
+    let id = "{33333333-3333-3333-3333-333333333333}";
+    let uid = "{44444444-4444-4444-4444-444444444444}";
+    const XR: &str = "http://schemas.microsoft.com/office/spreadsheetml/2014/revision";
+    let rules = format!(
+        r#"<conditionalFormatting sqref="B2:B10"><cfRule type="expression" priority="1" stopIfTrue="1"><formula>$B2&gt;$E2</formula></cfRule><cfRule type="cellIs" priority="2" operator="lessThan"><formula>$E2</formula></cfRule></conditionalFormatting><dataValidations count="2"><dataValidation type="custom" sqref="A2:A10" xmlns:xr="{XR}" xr:uid="{uid}"><formula1>$A2&lt;$E2</formula1></dataValidation><dataValidation type="whole" sqref="E1"><formula1>1</formula1><formula2>5</formula2></dataValidation></dataValidations><extLst><ext uri="{{78C0D931-6437-407d-A8EE-F0AAD7539E65}}" xmlns:x14="{X14}"><x14:conditionalFormattings><x14:conditionalFormatting xmlns:xm="{XM}"><x14:cfRule type="expression" priority="3" id="{id}"><xm:f>$B2&gt;'{ARABIC_NAME}'!$E2</xm:f></x14:cfRule><xm:sqref>B2:B10</xm:sqref></x14:conditionalFormatting></x14:conditionalFormattings></ext></extLst>"#
+    );
+    let package = Package::new().after(SALES, "</sheetData>", &rules);
+    let mut session = with_total(&package);
+    assert_eq!(losses(&session), []);
+    let saved = save("split-rules", &package, &session);
+    let sheet = saved.text(SALES).replace("&apos;", "'");
+    let parts = [
+        r#"<conditionalFormatting sqref="B2:B5"><cfRule type="expression" priority="1" stopIfTrue="1"><formula>$B2&gt;$E2</formula></cfRule><cfRule type="cellIs" priority="3" operator="lessThan"><formula>$E2</formula></cfRule></conditionalFormatting>"#.to_owned(),
+        r#"<conditionalFormatting sqref="B6:B11"><cfRule type="expression" priority="2" stopIfTrue="1"><formula>$B6&gt;$E5</formula></cfRule><cfRule type="cellIs" priority="4" operator="lessThan"><formula>$E5</formula></cfRule></conditionalFormatting>"#.to_owned(),
+        r#"<dataValidations count="3">"#.to_owned(),
+        format!(r#"<dataValidation type="custom" sqref="A2:A5" xmlns:xr="{XR}" xr:uid="{uid}"><formula1>$A2&lt;$E2</formula1></dataValidation>"#),
+        r#"<dataValidation type="custom" sqref="A6:A11" "#.to_owned(),
+        "<formula1>$A6&lt;$E5</formula1></dataValidation>".to_owned(),
+        format!("<xm:f>$B2&gt;'{ARABIC_NAME}'!$E2</xm:f></x14:cfRule><xm:sqref>B2:B5</xm:sqref>"),
+        format!("<xm:f>$B6&gt;'{ARABIC_NAME}'!$E5</xm:f></x14:cfRule><xm:sqref>B6:B11</xm:sqref>"),
+    ];
+    for (index, part) in parts.iter().enumerate() {
+        assert!(sheet.contains(part), "part {index} is missing");
+    }
+    // The first rule still comes first in both halves, and no two are alike.
+    for priority in 1..=6 {
+        let written = format!(" priority=\"{priority}\"");
+        assert_eq!(sheet.matches(&written).count(), 1, "{priority}");
+    }
+    assert_eq!(sheet.matches(" priority=").count(), 6);
+    // Each half of the newer rule and of the list has a name of its own.
+    assert_eq!(sheet.matches(id).count(), 1);
+    assert_eq!(sheet.matches(uid).count(), 1);
+    assert_eq!(sheet.matches(" xr:uid=\"{").count(), 2);
+    assert_eq!(sheet.matches("<x14:cfRule ").count(), 2);
+
+    assert!(session.undo());
+    assert!(session.undo());
+    let saved = save("split-rules-back", &package, &session);
+    assert_eq!(differences(&package, &saved), [""; 0]);
+}
+
+/// A color scale needs all of its cells together, so its rules are not split.
+#[test]
+fn a_rule_that_cannot_be_split_is_named_before_saving() {
+    let rules = r#"<conditionalFormatting sqref="B2:B10"><cfRule type="expression" priority="1"><formula>$B2&gt;$E2</formula></cfRule><cfRule type="colorScale" priority="2"><colorScale><cfvo type="min"/><cfvo type="max"/><color rgb="FFFFFFFF"/><color rgb="FFFF0000"/></colorScale></cfRule></conditionalFormatting>"#;
+    let package = Package::new().after(SALES, "</sheetData>", rules);
+    assert_eq!(losses(&open(&package)), []);
+    let session = with_total(&package);
+    assert_eq!(losses(&session), [(K::ConditionalFormatting, vec![0])]);
+    let saved = save("unsplit-rules", &package, &session);
+    assert!(!saved.text(SALES).contains("conditionalFormatting"));
 }
 
 /// Thousands of rules and hundreds of inserted rows, which the save dialog goes through.

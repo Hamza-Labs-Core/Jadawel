@@ -334,7 +334,9 @@ impl EditSession {
         let falls_out = page
             .cells
             .range((last, *cols.start())..=(last, *cols.end()))
-            .any(|(_, cell)| !cell.value.is_empty() || cell.formula.is_some());
+            .any(|(_, cell)| {
+                !cell.value.is_empty() || cell.formula.is_some() || cell.hyperlink.is_some()
+            });
         let splits = |t: &Table| ranges_intersect(t.range, source);
         if row >= last || falls_out || page.tables.iter().any(splits) {
             return refuse(MOVE_SPACE_MESSAGE);
@@ -435,6 +437,17 @@ impl EditSession {
             cells.push(((place.start_row, place.start_col), cell));
         }
 
+        // The last row of the sheet has no other cells than these when they make room. Its
+        // formats stay where no cell comes.
+        let last_row = MergedRange {
+            start_row: target.end_row,
+            ..target
+        };
+        let formats: Vec<_> = cells_in(&self.wb.sheets[to], last_row)
+            .filter(|_| makes_room)
+            .map(|(&place, cell)| (place, cell.clone()))
+            .collect();
+
         self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
             for (idx, range) in [(from, source), (to, target)] {
                 let sheet = &mut wb.sheets[idx];
@@ -449,6 +462,9 @@ impl EditSession {
             let sheet = &mut wb.sheets[to];
             for ((r, c), cell) in cells {
                 sheet.set_cell(r, c, cell);
+            }
+            for (place, cell) in formats {
+                sheet.cells.entry(place).or_insert(cell);
             }
             sheet
                 .merged_cells
