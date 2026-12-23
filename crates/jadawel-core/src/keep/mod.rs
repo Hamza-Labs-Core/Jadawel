@@ -125,6 +125,11 @@ impl PartialEq for Kept {
 }
 
 impl Kept {
+    /// The name of its part in the opened file.
+    pub fn part(&self) -> &str {
+        &self.path
+    }
+
     pub fn new(path: &str, root: Node<'_, '_>) -> Self {
         let mut kept = Self {
             path: path.to_owned(),

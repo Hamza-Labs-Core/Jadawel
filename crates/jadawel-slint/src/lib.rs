@@ -12,8 +12,13 @@ fn register_document_font() {
 pub mod chrome;
 mod editor;
 mod loss_text;
+mod save_text;
+use maktab_kit::store;
 pub mod update;
-pub use editor::{bind_editor, bind_editor_with_clipboard, bind_editor_with_update_backend};
+pub use editor::{
+    bind_editor, bind_editor_with_clipboard, bind_editor_with_update_backend, bind_opened,
+    open_editor_file, OpenedFile,
+};
 
 #[cfg(not(target_os = "macos"))]
 use std::sync::atomic::AtomicBool;
