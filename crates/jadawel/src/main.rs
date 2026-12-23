@@ -312,6 +312,7 @@ fn main() {
     }
     let window = start_window(&start.opening, args.is_empty(), default_update_config, None)
         .unwrap_or_else(|e| fail_window(&e));
+    jadawel_slint::page::remember(&window);
     // The window outlives the terminal the app was started from.
     console::detach();
     if let Err(e) = window.run() {
