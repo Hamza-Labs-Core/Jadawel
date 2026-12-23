@@ -11,7 +11,7 @@ use super::sheet::Ids;
 use super::strings::Strings;
 use super::xml::{child, elements, escape, raw, Edits};
 use super::{styles, workbook, MAIN, R};
-use crate::security::{resolve_ooxml_target, sanitize_zip_path, SecurityLimits};
+use crate::security::{percent_decoded, resolve_ooxml_target, sanitize_zip_path, SecurityLimits};
 
 const TYPES: &str = "[Content_Types].xml";
 const BOOK: &str = "xl/workbook.xml";
@@ -124,10 +124,25 @@ pub(super) struct Archive<'a> {
     parts: HashMap<String, (String, usize)>,
     order: Vec<String>,
     links: HashMap<String, Vec<Link>>,
+    /// The parts that were unpacked, and their size.
+    unpacked: (HashSet<usize>, u64),
+    /// The most to unpack. The sizes that a file declares may be false.
+    pub limit: u64,
+    /// The limit is reached, so some parts look as if they were not there.
+    pub exhausted: bool,
+}
+
+/// The unpacked sizes of all parts, as the file declares them.
+pub(super) fn sizes(bytes: &[u8]) -> Option<Vec<u64>> {
+    let mut zip = ZipArchive::new(Cursor::new(bytes)).ok()?;
+    (0..zip.len())
+        .map(|index| Some(zip.by_index_raw(index).ok()?.size()))
+        .collect()
 }
 
 impl<'a> Archive<'a> {
     pub fn open(bytes: &'a [u8]) -> Option<Self> {
+        let limits = SecurityLimits::default();
         let mut zip = ZipArchive::new(Cursor::new(bytes)).ok()?;
         let mut parts = HashMap::new();
         let mut order = Vec::new();
@@ -146,6 +161,11 @@ impl<'a> Archive<'a> {
             parts,
             order,
             links: HashMap::new(),
+            unpacked: (HashSet::new(), 0),
+            limit: limits
+                .max_total_uncompressed_bytes
+                .saturating_add(limits.max_drawing_bytes),
+            exhausted: false,
         })
     }
 
@@ -169,7 +189,11 @@ impl<'a> Archive<'a> {
         let mut bytes = Vec::new();
         let entry = self.zip.by_index(index).ok()?;
         entry.take(limit + 1).read_to_end(&mut bytes).ok()?;
-        (bytes.len() as u64 <= limit).then_some(bytes)
+        if self.unpacked.0.insert(index) {
+            self.unpacked.1 += bytes.len() as u64;
+        }
+        self.exhausted |= self.unpacked.1 > self.limit;
+        (bytes.len() as u64 <= limit && !self.exhausted).then_some(bytes)
     }
 
     pub fn text(&mut self, path: &str) -> Option<String> {
@@ -186,10 +210,16 @@ impl<'a> Archive<'a> {
         if let Some(links) = self.links.get(&lower) {
             return links.clone();
         }
-        let links = match self.text(&links_path(path)) {
+        let mut links = match self.text(&links_path(path)) {
             Some(xml) => read_links(&xml, directory(path)),
             None => Vec::new(),
         };
+        for part in links.iter_mut().filter_map(|link| link.part.as_mut()) {
+            if !self.has(part) {
+                let decoded = percent_decoded(part).filter(|name| self.has(name));
+                *part = decoded.unwrap_or_else(|| std::mem::take(part));
+            }
+        }
         self.links.insert(lower, links.clone());
         links
     }
@@ -510,8 +540,13 @@ pub(super) fn write(mut plan: Plan<'_>, rebuilt: &[u8]) -> Option<Vec<u8>> {
             }
         }
         // The same links in the order of the file.
-        let place = |link: &Link| old_links.iter().position(|old| old.id == link.id);
-        links.sort_by_key(|link| place(link).unwrap_or(usize::MAX));
+        let places: HashMap<&str, usize> = old_links
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(place, link)| (&*link.id, place))
+            .collect();
+        links.sort_by_key(|link| places.get(&*link.id).copied().unwrap_or(usize::MAX));
 
         let old_ids: Vec<&String> = old_links
             .iter()
@@ -700,7 +735,9 @@ pub(super) fn write(mut plan: Plan<'_>, rebuilt: &[u8]) -> Option<Vec<u8>> {
     });
     package.queue.extend(lonely.cloned());
     package.collect(&own_parts)?;
-    package.finish(&all)
+    package.strip_drawings();
+    let saved = package.finish(&all);
+    saved.filter(|_| !plan.archive.exhausted)
 }
 
 struct NewSheet {
@@ -732,6 +769,28 @@ fn without(xml: &str, object: &str) -> Option<String> {
 }
 
 impl Package<'_, '_> {
+    /// Take the frames of slicers that are not there any more out of the drawings that
+    /// are copied. They go all together.
+    fn strip_drawings(&mut self) {
+        for (part, object) in [("xl/slicer", "slicer"), ("xl/timeline", "timeslicer")] {
+            if !self.plan.dropped.iter().any(|name| name.starts_with(part)) {
+                continue;
+            }
+            for (lower, (_, body)) in &mut self.parts {
+                if !lower.starts_with("xl/drawings/") || !lower.ends_with(".xml") {
+                    continue;
+                }
+                let xml = match body {
+                    Body::Source => self.plan.archive.text(lower),
+                    Body::New(bytes) => String::from_utf8(bytes.clone()).ok(),
+                };
+                if let Some(rest) = xml.and_then(|xml| without(&xml, object)) {
+                    *body = Body::New(rest.into_bytes());
+                }
+            }
+        }
+    }
+
     /// Take along what a part links to in the file.
     fn follow_known(&mut self, path: &str) {
         let links = self.plan.archive.links(path);

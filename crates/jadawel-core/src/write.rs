@@ -110,7 +110,7 @@ fn border_style_str(s: BorderLineStyle) -> Option<&'static str> {
 /// Serialize `wb` into a valid, self-contained OOXML `.xlsx` ZIP package.
 pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
     let rebuilt = rebuild(wb)?;
-    Ok(crate::keep::save(wb, rebuilt))
+    crate::keep::save(wb, rebuilt)
 }
 
 /// A new file with everything the model holds and nothing else.

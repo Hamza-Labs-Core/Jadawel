@@ -597,8 +597,9 @@ fn macros_and_signatures_are_left_out_of_an_xlsx_file() {
     assert_eq!(saved.text(ARABIC), package.text(ARABIC));
 }
 
-#[test]
-fn slicers_go_with_their_pivot_table() {
+/// A pivot table of `Sales` with a slicer on the Arabic sheet. `drawing` adds its frame,
+/// next to a shape.
+fn sliced(drawing: bool) -> Package {
     let slicers = "http://schemas.microsoft.com/office/2007/relationships/slicer";
     let caches = "http://schemas.microsoft.com/office/2007/relationships/slicerCache";
     let package = Package::new()
@@ -626,6 +627,153 @@ fn slicers_go_with_their_pivot_table() {
         .link(BOOK, "rId6", caches, "slicerCaches/slicerCache1.xml")
         .after(ARABIC, "</sheetData>", &format!(r#"<extLst><ext uri="{{A8765BA9-456A-4dab-B4F3-ACF838C121DE}}" xmlns:x14="{X14}"><x14:slicerList><x14:slicer r:id="rId2"/></x14:slicerList></ext></extLst>"#))
         .after(BOOK, "</sheets>", &format!(r#"<pivotCaches><pivotCache cacheId="1" r:id="rId5"/></pivotCaches><extLst><ext uri="{{BBE1A952-AA13-448e-AADC-164F8A28A991}}" xmlns:x14="{X14}"><x14:slicerCaches><x14:slicerCache r:id="rId6"/></x14:slicerCaches></ext></extLst>"#));
+    if !drawing {
+        return package;
+    }
+    let place = |column: u32, object: &str| {
+        let corner = |name: &str, column: u32, row: u32| {
+            format!("<xdr:{name}><xdr:col>{column}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{row}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:{name}>")
+        };
+        let (from, to) = (corner("from", column, 1), corner("to", column + 2, 9));
+        format!("<xdr:twoCellAnchor>{from}{to}{object}<xdr:clientData/></xdr:twoCellAnchor>")
+    };
+    let slicer = r#"<xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="2" name="Region"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/drawing/2010/slicer"><sle:slicer xmlns:sle="http://schemas.microsoft.com/office/drawing/2010/slicer" name="Region"/></a:graphicData></a:graphic></xdr:graphicFrame>"#;
+    let shape = r#"<xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="3" name="شكل"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="9525" cy="9525"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:sp>"#;
+    let xml = format!(
+        r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">{}{}</xdr:wsDr>"#,
+        place(5, slicer),
+        place(9, shape)
+    );
+    package
+        .part(
+            "xl/drawings/drawing1.xml",
+            "application/vnd.openxmlformats-officedocument.drawing+xml",
+            xml,
+        )
+        .before(ARABIC, "<extLst>", r#"<drawing r:id="rId3"/>"#)
+        .link(ARABIC, "rId3", "drawing", "../drawings/drawing1.xml")
+}
+
+#[test]
+fn a_slicer_that_goes_leaves_no_frame_in_the_drawing() {
+    let package = sliced(true);
+    type Edit = fn(&mut EditSession);
+    let edits: [(&str, Edit); 2] = [
+        ("renamed", |s| s.rename_sheet(0, "Income").unwrap()),
+        ("below", |s| {
+            s.insert_rows(0, 20, 1).unwrap();
+        }),
+    ];
+    for (name, edit) in edits {
+        let mut session = open(&package);
+        edit(&mut session);
+        let saved = save(&format!("slicer-{name}"), &package, &session);
+        assert!(!saved.parts.contains_key("xl/slicers/slicer1.xml"));
+        let drawing = saved.text("xl/drawings/drawing1.xml");
+        assert!(!drawing.contains("sle:slicer"), "{name}: {drawing}");
+        assert!(drawing.contains("شكل"), "{name}: {drawing}");
+    }
+}
+
+#[test]
+fn a_pivot_table_that_goes_does_not_take_the_view_along() {
+    let package = sliced(false).replace(
+        ARABIC,
+        r#"<sheetView rightToLeft="1" workbookViewId="0"/>"#,
+        r#"<sheetView rightToLeft="1" workbookViewId="0"><pivotSelection showHeader="1" r:id="rId1"><pivotArea/></pivotSelection></sheetView>"#,
+    );
+    let mut session = open(&package);
+    session.set_cell_input(1, 0, 0, "4").unwrap();
+    let saved = save("pivot-selected", &package, &session);
+    assert!(saved.text(ARABIC).contains("<pivotSelection"));
+    session.rename_sheet(0, "Income").unwrap();
+    let saved = save("pivot-view", &package, &session);
+    let sheet = saved.text(ARABIC);
+    assert!(sheet.contains(r#"<sheetView rightToLeft="1""#), "{sheet}");
+    assert!(!sheet.contains("pivotSelection"), "{sheet}");
+}
+
+#[test]
+fn a_reference_with_numbers_for_letters_is_seen() {
+    // Go writes an apostrophe as a number, and others do so with every Arabic letter.
+    let name: String = ARABIC_NAME
+        .chars()
+        .map(|c| format!("&#x{:X};", c as u32))
+        .collect();
+    for (sheet, written) in [(0, "&#39;Sales&#39;"), (1, name.as_str())] {
+        let rule = format!(
+            r#"<conditionalFormatting sqref="A1"><cfRule type="expression" priority="1"><formula>{written}!$A$1&gt;5</formula></cfRule></conditionalFormatting>"#
+        );
+        let other = 1 - sheet;
+        let path = [SALES, ARABIC][other];
+        let package = Package::new().after(path, "</sheetData>", &rule);
+        let mut session = open(&package);
+        session.insert_rows(sheet, 0, 1).unwrap();
+        assert_eq!(
+            losses(&session),
+            [(K::ConditionalFormatting, vec![other])],
+            "{written}"
+        );
+    }
+}
+
+#[test]
+fn a_formula_that_spills_still_does_when_its_source_is_renamed() {
+    let package = Package::new()
+        .after(
+            ARABIC,
+            r#"<c r="B1"><v>10</v></c>"#,
+            r#"<c r="D1" cm="1"><f t="array" ref="D1">SUM(Sales!A1:A3)</f><v>6</v></c>"#,
+        )
+        .part(
+            "xl/metadata.xml",
+            "sheetMetadata",
+            format!(r#"<metadata xmlns="{MAIN}"/>"#),
+        )
+        .link(BOOK, "rId9", "sheetMetadata", "metadata.xml");
+    let mut session = open(&package);
+    session.rename_sheet(0, "Income").unwrap();
+    assert_eq!(losses(&session), []);
+    let saved = save("renamed-spill", &package, &session);
+    let sheet = saved.text(ARABIC);
+    assert!(
+        sheet.contains(r#"<c r="D1" cm="1""#) && sheet.contains("Income!A1:A3"),
+        "{sheet}"
+    );
+}
+
+#[test]
+fn a_sheet_is_found_when_its_link_is_encoded() {
+    let mut package = Package::new()
+        .replace(
+            "xl/_rels/workbook.xml.rels",
+            "worksheets/sheet1.xml",
+            "worksheets/my%20sheet.xml",
+        )
+        .replace(
+            "[Content_Types].xml",
+            "worksheets/sheet1.xml",
+            "worksheets/my%20sheet.xml",
+        );
+    let data = package.parts.remove(SALES).unwrap();
+    let path = "xl/worksheets/my sheet.xml";
+    package.parts.insert(path.into(), data);
+    let mut session = open(&package);
+    assert_eq!(losses(&session), []);
+    session.set_cell_input(0, 0, 0, "77").unwrap();
+    let saved = save("encoded", &package, &session);
+    assert!(saved.text(path).contains("<v>77</v>"));
+    assert_eq!(session.workbook().sheets[0].cells.len(), 20);
+
+    // One that is nowhere is empty, and that is said.
+    package.parts.remove(path);
+    let session = open(&package);
+    assert_eq!(losses(&session), [(K::Other, vec![0])]);
+}
+
+#[test]
+fn slicers_go_with_their_pivot_table() {
+    let package = sliced(false);
     let mut session = open(&package);
     session.set_cell_input(0, 0, 0, "4").unwrap();
     assert_eq!(losses(&session), []);
