@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use jadawel_core::layout::{GridLayout, Rect, Viewport};
 use jadawel_core::model::{
-    col_index_to_name, CellStyle, CellValue, Color, FreezePanes, HorizontalAlign, MergedRange,
-    Sheet, Workbook, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
+    col_index_to_name, CellStyle, CellValue, Color, HorizontalAlign, MergedRange, Sheet, Workbook,
+    MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
 };
 use jadawel_core::text::{is_rtl_text, TextMeasurer, TextStyleSpec};
 use jadawel_render::{Ink, RenderTheme, Renderer};
@@ -353,7 +353,7 @@ impl Part {
     fn new(book: &Workbook, index: usize, areas: &[MergedRange], setup: &Setup) -> Self {
         let mut sheet = book.sheets[index].clone();
         let file = sheet.page_setup();
-        let frozen = std::mem::replace(&mut sheet.freeze_panes, FreezePanes::default());
+        let frozen = std::mem::take(&mut sheet.freeze_panes);
         sheet.show_gridlines = setup.option("gridlines") == 1;
         let grid = GridLayout::for_editor(&sheet);
         let rows = |(from, to): (u32, u32)| (grid.row_offset(from), grid.row_offset(to + 1));
