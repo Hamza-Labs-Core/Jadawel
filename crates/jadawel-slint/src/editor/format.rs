@@ -70,7 +70,7 @@ fn shown(color: Color) -> slint::Color {
 }
 
 /// A number typed with the digits of either language.
-fn number(text: &str) -> Option<f32> {
+pub(super) fn number(text: &str) -> Option<f32> {
     let latin: String = text
         .trim()
         .chars()
@@ -148,9 +148,9 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
 
 impl Editor {
     fn value(&self) -> CellValue {
-        let s = self.selection();
+        let (row, col) = self.active();
         self.current()
-            .get_cell(s.focus_row, s.focus_col)
+            .get_cell(row, col)
             .map_or(CellValue::Empty, |cell| cell.value.clone())
     }
 
@@ -176,6 +176,7 @@ impl Editor {
         let vertical = VERTICAL.iter().position(|v| *v == style.alignment.vertical);
         format.set_vertical(vertical.map_or(-1, |i| i as i32));
         format.set_indent(style.alignment.indent.into());
+        format.set_wrap(style.alignment.wrap_text);
         format.set_has_fill(style.fill.background.is_some());
         format.set_has_ink(style.font.color.is_some());
         format.set_fill(style.fill.background.map(shown).unwrap_or_default());
@@ -239,6 +240,7 @@ impl Editor {
                 let range = MergedRange::clamped(r1, c1, r2, c2);
                 return self.session.set_range_borders(self.sheet, range, &borders);
             }
+            "wrap" => patch.wrap_text = Some(!self.style().alignment.wrap_text),
             "underline" => patch.underline = Some(!self.style().font.underline),
             "strikethrough" => patch.strikethrough = Some(!self.style().font.strikethrough),
             "size" => {
@@ -284,9 +286,9 @@ impl Editor {
         }
         self.session
             .set_range_style(self.sheet, r1, c1, r2, c2, &patch)?;
-        if patch.font_size_pt.is_some() {
+        if matches!(kind, "size" | "font" | "wrap" | "indent" | "number-format") {
             // Rows grow with their text.
-            self.layout = GridLayout::for_editor(self.current());
+            self.lay_out();
             self.reveal();
         }
         Ok(())

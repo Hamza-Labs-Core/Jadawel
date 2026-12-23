@@ -6,10 +6,11 @@ mod axis;
 mod cut;
 mod format;
 mod paste;
+mod size;
 mod sort_filter;
 mod totals;
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use chrono::NaiveDateTime;
@@ -49,6 +50,8 @@ pub use paste::{
     PASTE_CELL_FORMATS_MESSAGE, PASTE_FILTER_MESSAGE, PASTE_MERGE_MESSAGE,
     PASTE_NUMBER_FORMATS_MESSAGE, PASTE_SPACE_MESSAGE,
 };
+
+pub use size::{HIDE_ALL_MESSAGE, MAX_COL_WIDTH_PX, MAX_ROW_HEIGHT_PX};
 
 /// Shown when merged cells make a fill impossible. Same wording as Excel.
 pub const MERGE_SIZE_MESSAGE: &str = "To do this, all the merged cells need to be the same size.";
@@ -188,6 +191,7 @@ pub struct EditSession {
     undo_stack: VecDeque<UndoEntry>,
     redo_stack: VecDeque<UndoEntry>,
     history_bytes: usize,
+    measurer: Option<Arc<dyn crate::text::TextMeasurer>>,
 }
 
 impl std::fmt::Debug for EditSession {
@@ -240,6 +244,7 @@ impl EditSession {
             undo_stack: VecDeque::new(),
             redo_stack: VecDeque::new(),
             history_bytes: 0,
+            measurer: None,
         }
     }
 
@@ -516,17 +521,23 @@ impl EditSession {
         rev
     }
 
-    /// Drawing parts held only by the history, each counted once.
-    fn history_drawing_bytes(&self) -> usize {
+    /// Drawing parts and columns held only by the history, each counted once.
+    fn history_shared_bytes(&self) -> usize {
         let mut seen = HashSet::new();
-        count_drawing_parts(&self.wb, &mut seen);
+        let mut columns = HashSet::new();
+        let mut count = |wb: &Workbook| {
+            let sheets = wb.sheets.iter();
+            let columns = sheets.map(|s| s.columns.unshared_bytes(&mut columns));
+            columns.sum::<usize>() + count_drawing_parts(wb, &mut seen)
+        };
+        count(&self.wb);
         let steps = self.undo_stack.iter().chain(&self.redo_stack);
         steps
             .filter_map(|entry| match &entry.state {
                 UndoState::Full(wb) => Some(wb),
                 UndoState::Rows(_) => None,
             })
-            .map(|wb| count_drawing_parts(wb, &mut seen))
+            .map(|wb| count(wb))
             .sum()
     }
 
@@ -554,7 +565,7 @@ impl EditSession {
         }
         while self
             .history_bytes
-            .saturating_add(self.history_drawing_bytes())
+            .saturating_add(self.history_shared_bytes())
             > MAX_HISTORY_BYTES
         {
             if let Some(ev) = self.redo_stack.pop_front() {
@@ -774,10 +785,9 @@ impl EditSession {
                 "workbook cell budget exceeded".to_string(),
             ));
         }
-        let existing_style = self.wb.sheets[sheet_idx]
-            .get_cell(row, col)
-            .map(|c| c.style_id)
-            .unwrap_or(0);
+        let existing_style = format::base_style(&self.wb, &self.wb.sheets[sheet_idx], row, col);
+        // Without a cell, the style of the row or column would show again.
+        let inherits = self.wb.sheets[sheet_idx].empty_style(row, col).is_some();
         let want_quote_prefix = header_table_idx.is_none() && raw.starts_with('\'');
         let clear_qp_style_is_default =
             if !want_quote_prefix && self.wb.style(existing_style).quote_prefix {
@@ -790,6 +800,7 @@ impl EditSession {
         let removes_cell = header_table_idx.is_none()
             && raw.is_empty()
             && already_exists
+            && !inherits
             && clear_qp_style_is_default;
         let adds_cell = will_materialize && !already_exists;
 
@@ -873,7 +884,7 @@ impl EditSession {
             );
         }
 
-        self.run_recalc_transaction_with_rollback(
+        let report = self.run_recalc_transaction_with_rollback(
             ArrayBudgetProjection::SetCell {
                 sheet: sheet_idx,
                 row,
@@ -900,7 +911,7 @@ impl EditSession {
                     existing_style
                 };
                 if raw.is_empty() {
-                    if target_style == 0 {
+                    if target_style == 0 && !inherits {
                         wb.sheets[sheet_idx].cells.remove(&(row, col));
                         recompute_sheet_extents(&mut wb.sheets[sheet_idx]);
                     } else {
@@ -988,7 +999,15 @@ impl EditSession {
                     delta.restore(wb);
                 }
             },
-        )
+        )?;
+        let sheet = &self.wb.sheets[sheet_idx];
+        let wraps = sheet
+            .get_cell(row, col)
+            .is_some_and(|cell| self.wb.style(cell.style_id).alignment.wrap_text);
+        if wraps || sheet.rows.get(&row).is_some_and(|spec| spec.fitted) {
+            self.refit_rows(sheet_idx, row..=row);
+        }
+        Ok(report)
     }
 
     /// Fill an inclusive rectangular range down (`Ctrl+D`) or right (`Ctrl+R`) matching Excel
@@ -1327,8 +1346,9 @@ impl EditSession {
                         }
                         continue;
                     }
+                    let inherits = sheet.empty_style(key.0, key.1).is_some();
                     if let Some(cell) = sheet.cells.get_mut(&key) {
-                        if cell.style_id == 0 {
+                        if cell.style_id == 0 && !inherits {
                             sheet.cells.remove(&key);
                         } else {
                             cell.value = CellValue::Empty;
@@ -1418,8 +1438,9 @@ impl EditSession {
                         }
                         continue;
                     }
+                    let inherits = sheet.empty_style(key.0, key.1).is_some();
                     if let Some(cell) = sheet.cells.get_mut(&key) {
-                        if cell.style_id == 0 {
+                        if cell.style_id == 0 && !inherits {
                             sheet.cells.remove(&key);
                         } else {
                             cell.value = CellValue::Empty;
@@ -1476,7 +1497,12 @@ impl EditSession {
         self.check_coords(sheet_idx, r1, c1)?;
         self.check_coords(sheet_idx, r2, c2)?;
         let range = MergedRange::clamped(r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2));
-        self.check_style_range(sheet_idx, range)?;
+        let range = size::over_hidden_edges(&self.wb.sheets[sheet_idx], range);
+        let whole = size::is_all_rows(&(range.start_row..=range.end_row))
+            || size::is_all_cols(&(range.start_col..=range.end_col));
+        if !whole {
+            self.check_style_range(sheet_idx, range)?;
+        }
         if let Some(Some(code)) = &patch.num_fmt_code {
             if !number_format_is_valid(code) {
                 return Err(JadawelError::MalformedContent(
@@ -1485,9 +1511,22 @@ impl EditSession {
             }
         }
 
+        let points = patch.font_size_pt.filter(|p| p.is_finite());
+        let resizes = points.is_some()
+            || patch.wrap_text.is_some()
+            || patch.font_family.is_some()
+            || patch.indent.is_some()
+            || patch.num_fmt_code.is_some();
+        let rows = range.start_row..=range.end_row;
+        if whole {
+            self.set_axis_style(sheet_idx, range, patch)?;
+            if resizes {
+                self.refit_rows(sheet_idx, rows);
+            }
+            return Ok(());
+        }
         self.push_undo_checkpoint();
         let mut style_cache: BTreeMap<usize, usize> = BTreeMap::new();
-        let points = patch.font_size_pt.filter(|p| p.is_finite());
         let mut larger = false;
         for r in range.start_row..=range.end_row {
             if self.wb.sheets[sheet_idx].filtered_out(r) {
@@ -1509,8 +1548,10 @@ impl EditSession {
             }
         }
         if let Some(points) = points.filter(|_| larger) {
-            let rows = range.start_row..=range.end_row;
-            format::grow_rows(&mut self.wb.sheets[sheet_idx], rows, points);
+            format::grow_rows(&mut self.wb.sheets[sheet_idx], rows.clone(), points);
+        }
+        if resizes {
+            self.refit_rows(sheet_idx, rows);
         }
         Ok(())
     }
@@ -1590,7 +1631,7 @@ impl EditSession {
                             *start += count;
                         }
                         if *end >= at_row {
-                            *end += count;
+                            *end = (*end + count).min(MAX_EXCEL_ROWS - 1);
                         }
                     }
                     for m in &mut sheet.merged_cells {
@@ -1763,7 +1804,10 @@ impl EditSession {
                         else {
                             return false;
                         };
-                        (*start, *end) = (range.start_row, range.end_row);
+                        // A run to the end of the sheet stays one.
+                        let to_end = *end >= MAX_EXCEL_ROWS - 1;
+                        *start = range.start_row;
+                        *end = if to_end { *end } else { range.end_row };
                         true
                     });
                     shrink_merges(&mut sheet.merged_cells, at_row, del_end, count, true);
@@ -1938,7 +1982,9 @@ impl EditSession {
                     let old_cols = std::mem::take(&mut sheet.columns);
                     for (c, spec) in old_cols {
                         let nc = if c >= at_col { c + count } else { c };
-                        sheet.columns.insert(nc, spec);
+                        if nc < MAX_EXCEL_COLS {
+                            sheet.columns.insert(nc, spec);
+                        }
                     }
                     for m in &mut sheet.merged_cells {
                         if m.start_col >= at_col {
@@ -2097,6 +2143,7 @@ impl EditSession {
                     }
                     recompute_sheet_extents(sheet);
 
+                    let last_col = sheet.columns.get(&(MAX_EXCEL_COLS - 1)).cloned();
                     let old_cols = std::mem::take(&mut sheet.columns);
                     for (c, spec) in old_cols {
                         if c >= at_col && c < del_end {
@@ -2104,6 +2151,12 @@ impl EditSession {
                         }
                         let nc = if c >= del_end { c - count } else { c };
                         sheet.columns.insert(nc, spec);
+                    }
+                    if let Some(spec) = last_col {
+                        // Columns that are alike to the end of the sheet stay so.
+                        for c in MAX_EXCEL_COLS - count.min(MAX_EXCEL_COLS)..MAX_EXCEL_COLS {
+                            sheet.columns.insert(c, spec);
+                        }
                     }
                     shrink_merges(&mut sheet.merged_cells, at_col, del_end, count, false);
                     let mut deleted_tables: Vec<(String, String)> = Vec::new();
@@ -2258,6 +2311,7 @@ impl EditSession {
             entry.hidden = false;
             entry.height_px = Some(height_px.clamp(MIN_CELL_SIZE_PX, 2000.0));
         }
+        entry.fitted = false;
         Ok(())
     }
 
@@ -3960,7 +4014,7 @@ fn count_drawing_parts(wb: &Workbook, seen: &mut HashSet<*const u8>) -> usize {
     total
 }
 
-/// Size of a workbook without the drawing parts it shares with other undo steps.
+/// Size of a workbook without the drawing parts and columns it shares with other undo steps.
 fn approx_workbook_bytes(wb: &Workbook) -> usize {
     let mut total = 1024usize.saturating_add(wb.title.len());
     for st in &wb.styles {
@@ -4022,7 +4076,6 @@ fn approx_workbook_bytes(wb: &Workbook) -> usize {
             .saturating_add(s.filter_parts.size())
             .saturating_add(s.filter_hidden_rows.len().saturating_mul(32))
             .saturating_add(s.auto_filter.as_ref().map_or(0, |f| f.approx_bytes()))
-            .saturating_add(s.columns.len().saturating_mul(32))
             .saturating_add(s.merged_cells.len().saturating_mul(24))
             .saturating_add(s.hidden_row_ranges.len().saturating_mul(8));
         for (key, value) in &s.local_names {
@@ -4125,8 +4178,13 @@ fn recompute_sheet_extents(sheet: &mut Sheet) {
 
 fn sheet_max_row_extent(sheet: &Sheet) -> u32 {
     let mut m = sheet.max_row;
-    for &(_, end) in &sheet.hidden_row_ranges {
-        m = m.max(end);
+    for &(start, end) in &sheet.hidden_row_ranges {
+        // The hidden rest of a sheet has nothing to lose.
+        m = m.max(if end >= MAX_EXCEL_ROWS - 1 {
+            start
+        } else {
+            end
+        });
     }
     if let Some(&r) = sheet.rows.keys().next_back() {
         m = m.max(r);
@@ -4147,7 +4205,12 @@ fn sheet_max_row_extent(sheet: &Sheet) -> u32 {
 
 fn sheet_max_col_extent(sheet: &Sheet) -> u32 {
     let mut m = sheet.max_col;
-    if let Some(&c) = sheet.columns.keys().next_back() {
+    // Columns that are hidden or formatted to the end of the sheet have nothing to lose.
+    let mut tail = MAX_EXCEL_COLS;
+    while tail > 0 && sheet.columns.contains_key(&(tail - 1)) {
+        tail -= 1;
+    }
+    if let Some((&c, _)) = sheet.columns.range(..tail).next_back() {
         m = m.max(c);
     }
     for mr in &sheet.merged_cells {

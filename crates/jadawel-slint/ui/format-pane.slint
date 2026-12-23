@@ -160,15 +160,18 @@ export component FormatPane inherits VerticalLayout {
                 clicked => { root.run("align", i); } }
         }
         Segments {
-            for pos[i] in 3: IconButton { x: 2px + i * 42.4px; y: 2px; width: 42.4px; height: 24px; checked: CellFormat.vertical == i; enabled: root.enabled;
+            for pos[i] in 3: IconButton { x: 2px + i * 35.3px; y: 2px; width: 35.3px; height: 24px; checked: CellFormat.vertical == i; enabled: root.enabled;
                 icon: [JadawelIcons.align-top, JadawelIcons.align-middle, JadawelIcons.align-bottom][i];
                 text: Tokens.rtl ? ["محاذاة إلى الأعلى","توسيط عمودي","محاذاة إلى الأسفل"][i] : ["Align top","Align middle","Align bottom"][i];
                 clicked => { root.run("vertical", i); } }
-            for step[i] in [-1, 1]: IconButton { x: 2px + (i + 3) * 42.4px; y: 2px; width: 42.4px; height: 24px;
+            for step[i] in [-1, 1]: IconButton { x: 2px + (i + 3) * 35.3px; y: 2px; width: 35.3px; height: 24px;
                 enabled: root.enabled && (step > 0 || CellFormat.indent > 0); directional: true;
                 icon: step < 0 ? JadawelIcons.indent-less : JadawelIcons.indent-more;
                 text: Tokens.rtl ? ["إنقاص المسافة البادئة","زيادة المسافة البادئة"][i] : ["Decrease indent","Increase indent"][i];
                 clicked => { root.run("indent", CellFormat.indent + step); } }
+            IconButton { x: 2px + 5 * 35.3px; y: 2px; width: 35.3px; height: 24px; checked: CellFormat.wrap; enabled: root.enabled;
+                icon: JadawelIcons.wrap; directional: true; text: Tokens.rtl ? "التفاف النص" : "Wrap text";
+                clicked => { root.run("wrap", ""); } }
         }
     }
     Line { }

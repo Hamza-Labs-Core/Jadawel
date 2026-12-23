@@ -618,6 +618,23 @@ impl MergeIndex {
     }
 }
 
+/// How near to the edge of a header the pointer takes hold of it.
+const HEADER_EDGE_PX: f64 = 5.0;
+
+/// A place in the headers of the grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderHit {
+    Column(u32),
+    Row(u32),
+    /// The far edge of a column, which sets its width. The one after a hidden column
+    /// shows the column again.
+    ColumnEdge(u32),
+    /// The lower edge of a row.
+    RowEdge(u32),
+    /// Where the headers meet: the whole sheet.
+    Corner,
+}
+
 /// Virtualized layout state for a single [`Sheet`].
 #[derive(Debug, Clone)]
 pub struct GridLayout {
@@ -871,6 +888,64 @@ impl GridLayout {
         } else {
             Some((row, col))
         }
+    }
+
+    /// The header at `(px, py)`, or the edge between two headers when it is near.
+    pub fn header_at(&self, px: f32, py: f32, vp: &Viewport) -> Option<HeaderHit> {
+        if !vp.show_headers || px < 0.0 || py < 0.0 || px >= vp.width || py >= vp.height {
+            return None;
+        }
+        let zoom = f64::from(vp.zoom.clamp(0.25, 4.0));
+        let (hdr_w, hdr_h) = (
+            self.header_col_width * vp.zoom,
+            self.header_row_height * vp.zoom,
+        );
+        let from_side = if self.right_to_left {
+            vp.width - px
+        } else {
+            px
+        };
+        let (in_rows, in_cols) = (from_side <= hdr_w, py < hdr_h);
+        if in_rows && in_cols {
+            return Some(HeaderHit::Corner);
+        }
+        if !in_rows && !in_cols {
+            return None;
+        }
+        let view = (
+            f64::from((vp.width - hdr_w).max(0.0)) / zoom,
+            f64::from((vp.height - hdr_h).max(0.0)) / zoom,
+        );
+        let (_, _, fw, fh) = self.effective_frozen_counts(view.0, view.1);
+        let reach = HEADER_EDGE_PX / zoom;
+        // The index at a position, and whether its far edge or the one before is near.
+        let find = |axis: &SparseAxis, at: f64, frozen: f64, scroll: f64| {
+            let scroll = if at < frozen { 0.0 } else { scroll.max(0.0) };
+            let index = axis.index_at(at + scroll);
+            let (start, end) = (axis.offset_of(index), axis.offset_of(index + 1));
+            // A thin row or column can still be picked in its middle.
+            let reach = reach.min((end - start) / 3.0);
+            if end - (at + scroll) <= reach {
+                (index, true)
+            } else if index > 0 && at + scroll - start < reach && start - scroll >= frozen - 0.5 {
+                (index - 1, true)
+            } else {
+                (index, false)
+            }
+        };
+        Some(if in_cols {
+            let at = f64::from(from_side - hdr_w) / zoom;
+            match find(&self.cols, at, fw, vp.scroll_x) {
+                (col, true) => HeaderHit::ColumnEdge(col),
+                (col, false) => HeaderHit::Column(col),
+            }
+        } else {
+            let at = f64::from(py - hdr_h) / zoom;
+            match find(&self.rows, at, fh, vp.scroll_y) {
+                (row, true) => HeaderHit::RowEdge(row),
+                (row, false) => HeaderHit::Row(row),
+            }
+        })
     }
 
     /// Builds the virtualized [`DisplayList`] for only the visible cells in `vp`.
@@ -1450,13 +1525,22 @@ impl GridLayout {
                         .find(|tc| tc.table.range.contains(anchor_r, anchor_c))
                 };
 
-                if cell_opt.is_some() || table_hit.is_some() {
+                // An empty cell looks like its row or column.
+                let empty_style = if cell_opt.is_none() {
+                    sheet.empty_style(anchor_r, anchor_c)
+                } else {
+                    None
+                };
+                if cell_opt.is_some() || table_hit.is_some() || empty_style.is_some() {
                     let style_cow: std::borrow::Cow<'_, crate::model::CellStyle> =
                         if let Some(tc) = table_hit {
-                            let sid = cell_opt.map_or(0, |cell| cell.style_id);
+                            let sid =
+                                cell_opt.map_or(empty_style.unwrap_or(0), |cell| cell.style_id);
                             tc.resolve_cell(wb, sheet, anchor_r, anchor_c, sid)
                         } else {
-                            std::borrow::Cow::Borrowed(wb.style(cell_opt.unwrap().style_id))
+                            std::borrow::Cow::Borrowed(wb.style(
+                                cell_opt.map_or(empty_style.unwrap_or(0), |cell| cell.style_id),
+                            ))
                         };
                     let style: &crate::model::CellStyle = style_cow.as_ref();
 
@@ -1789,7 +1873,7 @@ fn truncate_chars(s: String, max_chars: usize) -> String {
 }
 
 /// One step of indent.
-const INDENT_PX: f32 = 9.0;
+pub(crate) const INDENT_PX: f32 = 9.0;
 
 fn emit_border_edge(
     cmds: &mut Vec<DisplayCommand>,

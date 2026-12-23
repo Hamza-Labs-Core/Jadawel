@@ -66,7 +66,7 @@ kinds! {
     /// Zoom, split windows, page view, hidden headings and zeros.
     View,
     CustomViews,
-    /// Default sizes and settings of very wide column ranges.
+    /// The default width of columns, in characters.
     RowsColumns,
     Theme,
     NamedStyles,
@@ -376,15 +376,13 @@ const SHEET_FORMAT: Known = Known {
         "defaultRowHeight",
         "defaultColWidth",
         "customHeight",
+        "zeroHeight",
         "thickTop",
         "thickBottom",
         "outlineLevelRow",
         "outlineLevelCol",
     ],
-    lost: &[
-        ("baseColWidth", K::RowsColumns, &["8"]),
-        ("zeroHeight", K::RowsColumns, OFF),
-    ],
+    lost: &[("baseColWidth", K::RowsColumns, &["8"])],
     children: &[],
 };
 const COLS: Known = Known {
@@ -1104,13 +1102,6 @@ impl Unkept {
             found.insert(K::View);
         }
         for col in child(root, "cols").into_iter().flat_map(elements) {
-            let number = |name| col.attribute(name).and_then(|v| v.parse::<u32>().ok());
-            if let (Some(min), Some(max)) = (number("min"), number("max")) {
-                // `parse_worksheet` reads this many columns of a range.
-                if max.saturating_sub(min) > 1024 {
-                    found.insert(K::RowsColumns);
-                }
-            }
             cells.style(col.attribute("style"), found);
         }
         for row in child(root, "sheetData").into_iter().flat_map(elements) {

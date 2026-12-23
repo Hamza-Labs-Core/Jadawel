@@ -13,6 +13,7 @@ pub mod chart;
 mod chart_parts;
 pub mod clipboard;
 pub mod clock;
+pub mod columns;
 pub mod decimal;
 mod drawing_shift;
 pub mod edit;

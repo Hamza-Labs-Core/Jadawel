@@ -464,10 +464,11 @@ fn repro_numfmt_conditional_scaling_and_single_at() {
     );
 }
 
-/// #15: Real Excel MDW=7 column width formula (8.43 -> 64px, 20 -> 145px).
+/// #15: the column width formula of ECMA-376 18.3.1.13. The widths in a file have 5 px of
+/// padding in them: 64 px is 9.140625 there and 8.43 in the window of Excel.
 #[test]
 fn repro_column_width_mdw() {
-    let sheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cols><col min="1" max="1" width="8.43" customWidth="1"/><col min="2" max="2" width="20" customWidth="1"/></cols><sheetData/></worksheet>"#;
+    let sheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cols><col min="1" max="1" width="9.140625" customWidth="1"/><col min="2" max="2" width="20.7109375" customWidth="1"/></cols><sheetData/></worksheet>"#;
     let z = zip_stored(&[
         ("xl/workbook.xml", WB.as_bytes()),
         ("xl/_rels/workbook.xml.rels", WB_RELS.as_bytes()),
@@ -477,7 +478,7 @@ fn repro_column_width_mdw() {
     let a = wb.sheets[0].col_width_px(0);
     let b = wb.sheets[0].col_width_px(1);
     assert!(
-        (a - 64.0).abs() < 1.5 && (b - 145.0).abs() < 1.5,
+        a == 64.0 && b == 145.0,
         "expected 64 and 145, got {a} and {b}"
     );
 }

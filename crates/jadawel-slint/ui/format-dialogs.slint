@@ -4,7 +4,7 @@ import { Tokens } from "@maktab-kit/kit.slint";
 import { Label, DialogButton, Field } from "widgets.slint";
 import { CellFormat, TypedColour, FormatSample } from "cell-format.slint";
 
-component Card inherits Rectangle {
+export component Card inherits Rectangle {
     in property <string> title;
     background: Tokens.popover; border-width: 1px; border-color: Tokens.border-control; border-radius: 10px;
     drop-shadow-blur: 32px; drop-shadow-offset-y: 12px; drop-shadow-color: Tokens.dark ? #00000073 : #1118271f;
@@ -13,7 +13,7 @@ component Card inherits Rectangle {
     @children
 }
 
-component Entry inherits Rectangle {
+export component Entry inherits Rectangle {
     in property <string> name;
     in-out property <string> text <=> input.text;
     out property <bool> has-focus: input.has-focus;

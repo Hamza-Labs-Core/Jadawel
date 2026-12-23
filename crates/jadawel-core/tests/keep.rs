@@ -316,6 +316,8 @@ fn saved_without_a_question(name: &str, edit: impl FnOnce(&mut EditSession)) -> 
     let saved = save(name, &package, &session);
     let gone: Vec<String> = elements(&package, ARABIC)
         .into_iter()
+        // These have the sizes.
+        .filter(|element| !element.starts_with("sheetFormatPr") && !element.starts_with("col "))
         .filter(|element| !elements(&saved, ARABIC).contains(element))
         .collect();
     assert_eq!(gone, [""; 0], "{name}");
@@ -346,6 +348,18 @@ fn formats_are_saved_without_a_question() {
     for xml in ["FF010203", "FF040506", "0.000", "double"] {
         assert!(saved.text(STYLES).contains(xml), "{xml}");
     }
+}
+
+#[test]
+fn sizes_and_hidden_rows_are_saved_without_a_question() {
+    let saved = saved_without_a_question("sizes", |session| {
+        session.set_col_widths(1, 0..=2, 200.0).unwrap();
+        session.set_row_heights(1, 0..=1, 60.0).unwrap();
+        session.hide_rows(1, 20..=1_048_575).unwrap();
+        session.hide_cols(1, 5..=5).unwrap();
+    });
+    assert!(saved.text(ARABIC).contains("customHeight=\"1\""));
+    assert!(saved.text(ARABIC).contains("zeroHeight=\"1\""));
 }
 
 #[test]

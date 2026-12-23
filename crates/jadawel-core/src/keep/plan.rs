@@ -290,6 +290,7 @@ fn same_shell(old: &Sheet, sheet: &Sheet) -> bool {
         && old.filter_parts == sheet.filter_parts
         && old.default_col_width_px == sheet.default_col_width_px
         && old.default_row_height_px == sheet.default_row_height_px
+        && old.custom_default_height == sheet.custom_default_height
         && old.freeze_panes == sheet.freeze_panes
         && old.charts.is_empty() == sheet.charts.is_empty()
         && old.drawing_parts.is_some() == sheet.drawing_parts.is_some()
@@ -764,9 +765,6 @@ impl<'a> Plan<'a> {
                 moved.insert(place, special);
             }
             own.special = Some(moved);
-            if old.columns != sheet.columns && !super::sheet::wide_columns(root).is_empty() {
-                own.lost.insert(K::RowsColumns);
-            }
         } else {
             for (place, special) in sheet.special.iter() {
                 if sheet.cells.get(place).is_some_and(|c| special.is_lost(c)) {

@@ -243,12 +243,15 @@ impl EditSession {
                             }
                             _ => None,
                         };
-                        let code = old.map_or(Some("General"), |cell| {
-                            self.wb.format_code_for(cell.style_id)
-                        });
+                        // An empty cell has the format of its row or column.
+                        let had = old
+                            .map(|cell| cell.style_id)
+                            .or_else(|| sheet.empty_style(row, col))
+                            .unwrap_or(0);
+                        let code = self.wb.format_code_for(had);
                         let own_format = formatted.then_some(copied.style);
                         let pasted = Pasted::new(copied, formula, clip.foreign);
-                        pasted.cell(own_format, old, code.unwrap_or("General"), &self.wb)
+                        pasted.cell(own_format, (old, had), code.unwrap_or("General"), &self.wb)
                     }
                 };
                 if let Some((cell, _)) = &next {
@@ -331,6 +334,7 @@ impl EditSession {
             }
             recompute_sheet_extents(sheet);
         })?;
+        self.refit_rows(sheet_idx, target.start_row..=target.end_row);
         let last_row = (rows.len() as u32 - 1) / clip.rows * clip.rows + filled_rows - 1;
         let last_col = (cols.len() as u32 - 1) / clip.cols * clip.cols + filled_cols - 1;
         Ok(PasteReport {
@@ -562,12 +566,12 @@ impl<'a> Pasted<'a> {
         }
     }
 
-    /// The cell with its copied format, or with the one it had. `code` is the number
+    /// The cell with its copied format, or with the one it `had`. `code` is the number
     /// format of the old one.
     fn cell(
         self,
         copied_style: Option<usize>,
-        old: Option<&Cell>,
+        (old, had): (Option<&Cell>, usize),
         code: &str,
         wb: &Workbook,
     ) -> Option<(Cell, Format)> {
@@ -621,7 +625,7 @@ impl<'a> Pasted<'a> {
         let format = match copied_style {
             Some(style) => Format::Copied(style),
             None => Format::Kept {
-                style: old.map_or(0, |cell| cell.style_id),
+                style: had,
                 content: true,
                 code: wanted,
             },

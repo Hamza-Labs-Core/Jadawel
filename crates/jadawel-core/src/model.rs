@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Arc;
 
+use crate::columns::Columns;
 use crate::numfmt;
 use crate::table::{self, DxfStyle, OpaqueTablePart, Table, TableStyleDef};
 
@@ -643,6 +644,8 @@ pub struct RowSpec {
     pub height_px: Option<f32>,
     pub hidden: bool,
     pub default_style_id: Option<usize>,
+    /// The height came from the content, not from the user, and follows the content.
+    pub fitted: bool,
     /// Depth in the outline, from 1 to 7 in a group.
     pub outline: u8,
     /// The group that ends here is closed.
@@ -811,7 +814,7 @@ pub struct Sheet {
     pub tab_color: Option<Color>,
     pub cells: BTreeMap<(u32, u32), Cell>,
     pub merged_cells: Vec<MergedRange>,
-    pub columns: BTreeMap<u32, ColumnSpec>,
+    pub columns: Columns,
     pub rows: BTreeMap<u32, RowSpec>,
     /// Compact inclusive `(start_row, end_row)` hidden empty-row runs (e.g. from ODS repeats).
     pub hidden_row_ranges: Vec<(u32, u32)>,
@@ -833,6 +836,8 @@ pub struct Sheet {
     pub(crate) table_filter_active: bool,
     pub default_col_width_px: f32,
     pub default_row_height_px: f32,
+    /// The user chose the height of all rows. Otherwise it comes from the font.
+    pub(crate) custom_default_height: bool,
     pub freeze_panes: FreezePanes,
     pub images: Vec<ImagePlaceholder>,
     pub charts: Vec<ChartModel>,
@@ -882,7 +887,7 @@ impl Sheet {
             tab_color: None,
             cells: BTreeMap::new(),
             merged_cells: Vec::new(),
-            columns: BTreeMap::new(),
+            columns: Columns::default(),
             rows: BTreeMap::new(),
             hidden_row_ranges: Vec::new(),
             has_comments: false,
@@ -897,6 +902,7 @@ impl Sheet {
             filter_hidden_rows: Default::default(),
             default_col_width_px: DEFAULT_COL_WIDTH_PX,
             default_row_height_px: DEFAULT_ROW_HEIGHT_PX,
+            custom_default_height: false,
             freeze_panes: FreezePanes::default(),
             images: Vec::new(),
             charts: Vec::new(),
@@ -970,6 +976,16 @@ impl Sheet {
             Some(spec) => visible_size_px(spec.height_px, self.default_row_height_px),
             None => visible_size_px(None, self.default_row_height_px),
         }
+    }
+
+    /// The style that an empty cell has from its row, or else from its column.
+    pub fn empty_style(&self, row: u32, col: u32) -> Option<usize> {
+        let row = self.rows.get(&row).and_then(|spec| spec.default_style_id);
+        row.or_else(|| {
+            let spec = self.columns.get(&col);
+            spec.and_then(|spec| spec.default_style_id)
+        })
+        .filter(|&id| id != 0)
     }
 
     pub fn is_col_hidden(&self, col: u32) -> bool {
