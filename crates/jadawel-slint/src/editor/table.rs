@@ -638,6 +638,7 @@ impl Editor {
                     width_px: Some((width(col) * shrink).floor()),
                     hidden: sheet.is_col_hidden(col),
                     default_style_id: None,
+                    ..Default::default()
                 },
             );
         }
