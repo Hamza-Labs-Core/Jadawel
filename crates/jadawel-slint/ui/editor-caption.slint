@@ -224,16 +224,16 @@ export component TitleBar inherits Rectangle {
         }
         Rectangle { width: 1px; height: 16px; background: Tokens.border-card; }
         if root.show-save: Button {
-            enabled: root.commands.length > 2;
+            enabled: root.commands.length > 3;
             width: 28px; label: Tokens.rtl ? "ملف" : "File";
             trigger => { file-menu.show(); }
             Icon { x: 6px; y: 6px; width: 16px; height: 16px; icon: JadawelIcons.file; color: Tokens.ink; }
             file-menu := PopupWindow {
-                x: Tokens.rtl ? -232px : 0px; y: 30px; width: 260px; height: 152px;
+                x: Tokens.rtl ? -232px : 0px; y: 30px; width: 260px; height: 188px;
                 Rectangle { background: Tokens.panel; border-color: Tokens.border-card; border-width: 1px; }
                 VerticalLayout {
                     padding: 4px;
-                    for id in [0,1,2]: Button {
+                    for id in [0,1,2,3]: Button {
                         height: 36px; width: 252px;
                         label: Tokens.rtl ? root.commands[id].ar : root.commands[id].en;
                         trigger => { root.command(root.commands[id].id); file-menu.close(); }

@@ -10,7 +10,7 @@ A blank workbook starts in Arabic. When you open a file, the window follows the 
 
 ## The window
 
-- **Title bar.** **File** opens a menu with **Save**, **Save as**, **Export workbook or active sheet** and **About Jadawel**. The next button shows the app name and lists the Maktab apps. After it come **Save**, the command field, the **Appearance** button, the **Language** button and the window buttons.
+- **Title bar.** **File** opens a menu with **New workbook**, **Save**, **Save as**, **Export workbook or active sheet** and **About Jadawel**. The next button shows the app name and lists the Maktab apps. After it come **Save**, the command field, the **Appearance** button, the **Language** button and the window buttons.
 - **Toolbar.** **Formula**, **Undo**, **Redo**, **Bold**, **Italic**, the three alignment buttons, **Insert row**, **Insert column**, **Merge cells**, the sheet direction button, **Insert chart**, **Sort and filter**, **Number format**, **Hijri date** and **Saudi riyal**. In a wide window, **Cut**, **Copy**, **Paste**, **Fill down** and **Fill right** are on the toolbar too. In the dark appearance there is also a button for a white or dark page.
 - The buttons in the title bar and the toolbar are icons. Rest the pointer on one to see its name.
 - **Formula bar.** The name box shows the selected cell, such as `A1`. Next to it, the formula bar shows what the cell holds.
