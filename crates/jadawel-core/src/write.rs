@@ -1216,10 +1216,9 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         .map(|path| path.to_ascii_lowercase())
         .collect();
     let mut written_charts: HashSet<String> = HashSet::new();
-    // Drawings have their own budget, the one they were opened with, so that every
-    // workbook that opens can be saved.
-    let mut spare_drawing_bytes =
-        crate::chart_parts::MAX_STORED_BYTES.saturating_sub(crate::chart_parts::stored_bytes(wb));
+    // Drawings have their own budget, the one they are opened with, so that every
+    // workbook that opens can be saved, and opens again with all of them.
+    let mut drawing_room = crate::chart_parts::SaveRoom::new(wb, &chart_paths);
     let mut extra_content_types: BTreeMap<String, String> = BTreeMap::new();
     let is_safe_extra_part = |path: &str| -> bool {
         let p = path.trim_start_matches('/');
@@ -1735,7 +1734,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                 }
                 for (i, path) in chart_paths[idx].iter().enumerate() {
                     if written_charts.insert(path.to_ascii_lowercase()) {
-                        let xml = crate::chart_parts::part(wb, sheet, i, &mut spare_drawing_bytes)?;
+                        let xml = crate::chart_parts::part(wb, sheet, i, path, &mut drawing_room)?;
                         write_drawing_part(&mut zip, path, xml.as_bytes())?;
                     }
                 }

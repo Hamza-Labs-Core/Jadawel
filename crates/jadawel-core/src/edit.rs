@@ -3949,7 +3949,7 @@ pub fn text_needs_quote_prefix(text: &str) -> bool {
         )
 }
 
-fn drawings_too_large() -> JadawelError {
+pub(crate) fn drawings_too_large() -> JadawelError {
     JadawelError::SecurityLimit("the charts and drawings would become too large to save".into())
 }
 

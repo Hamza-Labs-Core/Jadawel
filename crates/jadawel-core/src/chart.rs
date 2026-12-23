@@ -213,6 +213,9 @@ impl EditSession {
         {
             return Err(invalid());
         }
+        if !crate::chart_parts::has_room_for_chart(book) {
+            return Err(crate::edit::drawings_too_large());
+        }
         let formula = |col| {
             let col = col_index_to_name(col);
             format!(
