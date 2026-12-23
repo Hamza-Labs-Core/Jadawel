@@ -5,8 +5,9 @@
 mod cut;
 mod paste;
 mod sort_filter;
+mod totals;
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use chrono::NaiveDateTime;
@@ -604,9 +605,11 @@ impl EditSession {
         R: FnOnce(&mut Workbook, T),
     {
         let cur_bytes = approx_workbook_bytes(&self.wb);
+        let totals = totals::Totals::of(&self.wb);
         if cur_bytes <= MAX_HISTORY_BYTES {
             let prev_wb = self.wb.clone();
             let _ = mutate(&mut self.wb, false);
+            totals.follow(&mut self.wb);
             if !self.drawings_fit() {
                 self.wb = prev_wb;
                 return Err(drawings_too_large());
@@ -650,6 +653,7 @@ impl EditSession {
                 proj,
             )?;
             let rollback_token = mutate(&mut self.wb, true);
+            totals.follow(&mut self.wb);
             if !self.drawings_fit() {
                 rollback(&mut self.wb, rollback_token);
                 return Err(drawings_too_large());
@@ -3263,7 +3267,9 @@ impl EditSession {
             })?;
         } else {
             self.push_undo_checkpoint();
+            let totals = totals::Totals::of(&self.wb);
             self.wb.sheets[sheet_idx].tables[pos] = next;
+            totals.follow(&mut self.wb);
             sort_filter::refresh_visibility(&mut self.wb, sheet_idx);
             self.recalc = self.recalculate()?;
         }
