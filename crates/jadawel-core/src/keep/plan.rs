@@ -8,6 +8,7 @@ use roxmltree::Node;
 
 use super::adjust::{self, Outcome};
 use super::package::{Archive, Link};
+use super::priorities;
 use super::steps::{Fate, Track};
 use super::xml::{child, elements, raw};
 use super::{print, Kept, Source, Special, R};
@@ -648,6 +649,7 @@ impl<'a> Plan<'a> {
                 || (name == "ext" && child(node, "conditionalFormattings").is_some())
         };
         let mut lost_rules = false;
+        let mut rules = Vec::new();
         let by_id = by_id(&links);
         for node in elements(root).chain(list) {
             let ids: Vec<&str> = node
@@ -703,6 +705,7 @@ impl<'a> Plan<'a> {
                 own.lost.add(losses::element(node));
                 unneeded.extend(ids.iter().map(|id| id.to_string()));
             } else {
+                rules.extend(is_rule(node).then(|| node.range()));
                 own.edits.extend(outcome.edits);
                 needed.extend(ids.iter().map(|id| id.to_string()));
             }
@@ -717,6 +720,10 @@ impl<'a> Plan<'a> {
             for node in elements(root).chain(list).filter(linked) {
                 own.dropped.insert(node.range().start);
             }
+            rules.retain(|rule: &std::ops::Range<usize>| !own.dropped.contains(&rule.start));
+        }
+        if !own.edits.is_empty() {
+            priorities::distinct(&kept.shell, &rules, &mut own.edits);
         }
         for link in &links {
             let kind = kind_of(link);
