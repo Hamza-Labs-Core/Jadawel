@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! What a save keeps of the opened file. The message before a save and the save itself
 //! both follow this plan, so that they cannot disagree.
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use roxmltree::Node;
@@ -139,6 +140,43 @@ fn part_points(path: &str) -> Points {
     }
 }
 
+/// The XML with every `&apos;`, `&#39;` or `&#x27;` as the character that it means.
+fn decoded(xml: &str) -> Cow<'_, str> {
+    if !xml.contains('&') {
+        return xml.into();
+    }
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let end = rest.bytes().take(12).position(|b| b == b';');
+        let found = end.and_then(|end| {
+            let found = match &rest[1..end] {
+                "apos" => '\'',
+                "quot" => '"',
+                "lt" => '<',
+                "gt" => '>',
+                "amp" => '&',
+                name => {
+                    let number = name.strip_prefix('#')?;
+                    let code = match number.strip_prefix('x') {
+                        Some(hex) => u32::from_str_radix(hex, 16),
+                        None => number.parse(),
+                    };
+                    char::from_u32(code.ok()?)?
+                }
+            };
+            Some((found, end + 1))
+        });
+        let (found, len) = found.unwrap_or(('&', 1));
+        out.push(found);
+        rest = &rest[len..];
+    }
+    out.push_str(rest);
+    out.into()
+}
+
 /// Sheets whose cells are elsewhere now, by the names they have in the file.
 #[derive(Clone)]
 pub(super) struct Changed(Vec<[String; 2]>);
@@ -155,21 +193,26 @@ impl Changed {
 
     /// Whether `text` may point to one of the sheets. It may say so for others too.
     pub fn in_text(&self, text: &str) -> bool {
-        if self.0.is_empty() || !(text.contains('!') || text.contains("sheet=")) {
+        if self.0.is_empty() {
             return false;
         }
-        let text = text
-            .replace("&apos;", "'")
-            .replace("&quot;", "\"")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&amp;", "&")
-            .to_lowercase();
+        let text = decoded(text);
+        if !text.contains('!') && !text.contains("sheet") {
+            return false;
+        }
+        let text = text.to_lowercase();
         self.0.iter().any(|[name, quoted]| {
             text.contains(&format!("{name}!"))
                 || text.contains(&format!("{quoted}'!"))
-                || text.contains(&format!("sheet=\"{name}\""))
-                || text.contains(&format!("sheet='{name}'"))
+                || text.match_indices("sheet").any(|(at, found)| {
+                    let value = text[at + found.len()..].trim_start().strip_prefix('=');
+                    let value = value.map(str::trim_start).unwrap_or_default();
+                    ['"', '\''].iter().any(|quote| {
+                        let value = value.strip_prefix(*quote);
+                        let rest = value.and_then(|value| value.strip_prefix(&**name));
+                        rest.is_some_and(|rest| rest.starts_with(*quote))
+                    })
+                })
                 // The first sheet of several, as in `Jan:Mar!A1`.
                 || text.match_indices(&format!("{quoted}:")).any(|(at, found)| {
                     let rest = &text[at + found.len()..];
@@ -301,7 +344,7 @@ impl<'a> Plan<'a> {
         if wb.omitted_names {
             plan.lost.insert(K::Names);
         }
-        Some(plan)
+        (!plan.archive.exhausted).then_some(plan)
     }
 
     /// The sheets that the model has under the same name and with all cells in place.
@@ -454,6 +497,7 @@ impl<'a> Plan<'a> {
         let Some(kept) = self.sheets[index].kept else {
             // A new sheet, or one without a part in the file.
             let mut own = std::mem::take(&mut self.sheets[index]);
+            own.lost.add(sheet.unkept.kinds());
             own.hyperlinks = hyperlinks(None, sheet, &[], &mut own, changed);
             self.sheets[index] = own;
             return Some(());
@@ -496,6 +540,7 @@ impl<'a> Plan<'a> {
                     .iter()
                     .any(|l| Some(&*l.id) == id && self.is_dropped(l))
         });
+        let by_id = by_id(&links);
         for node in elements(root).chain(list) {
             let ids: Vec<&str> = node
                 .descendants()
@@ -507,10 +552,24 @@ impl<'a> Plan<'a> {
             if matches!(name, "extLst" | "drawing" | "tableParts" | "hyperlinks") {
                 continue;
             }
-            let missing = |id: &&str| match links.iter().find(|l| l.id == **id) {
+            let missing = |id: &&str| match by_id.get(*id) {
                 Some(link) => self.is_dropped(link) || (own.copy && is_own(&kind_of(link))),
                 None => false,
             };
+            if name == "sheetViews" {
+                // Which cell of a pivot table is selected. The rest of the view stays.
+                for part in node.descendants() {
+                    let id = part.attribute((R, "id"));
+                    match id.filter(|_| part.tag_name().name() == "pivotSelection") {
+                        Some(id) if missing(&id) => {
+                            own.dropped.insert(part.range().start);
+                            unneeded.insert(id.to_owned());
+                        }
+                        _ => needed.extend(id.map(str::to_owned)),
+                    }
+                }
+                continue;
+            }
             let points = points_to_cells(node);
             if (points && (sheet.moved || elsewhere.in_text(raw(node))))
                 || (undrawn && matches!(name, "legacyDrawing" | "oleObjects" | "controls"))
@@ -549,6 +608,12 @@ impl<'a> Plan<'a> {
             }
             if old.columns != sheet.columns && !super::sheet::wide_columns(root).is_empty() {
                 own.lost.insert(K::RowsColumns);
+            }
+        } else {
+            for (place, special) in sheet.special.iter() {
+                if sheet.cells.get(place).is_some_and(|c| special.is_lost(c)) {
+                    own.lost.add(special.kinds);
+                }
             }
         }
         if !own.same_cells {
@@ -599,6 +664,11 @@ impl<'a> Plan<'a> {
     }
 }
 
+/// The links by their ids. The first one counts.
+fn by_id(links: &[Link]) -> HashMap<&str, &Link> {
+    links.iter().rev().map(|link| (&*link.id, link)).collect()
+}
+
 /// The links in cells, if they are not those in the file any more.
 fn hyperlinks(
     root: Option<Node<'_, '_>>,
@@ -619,9 +689,10 @@ fn hyperlinks(
                 && !place.contains('!')
                 && crate::model::parse_range_ref(place).is_some())
     };
+    let by_id = by_id(links);
     for node in list.into_iter().flat_map(elements) {
         let id = node.attribute((R, "id"));
-        let link = id.and_then(|id| links.iter().find(|l| l.id == id));
+        let link = id.and_then(|id| by_id.get(id).copied());
         let place = node.attribute("location");
         let range = node
             .attribute("ref")
