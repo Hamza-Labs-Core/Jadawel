@@ -835,6 +835,11 @@ fn golden_dir() -> PathBuf {
 
 fn check_or_update_golden(name: &str, png: &[u8]) {
     let path = golden_dir().join(name);
+    // CI keeps the new picture beside the failure.
+    if let Some(dir) = std::env::var_os("JADAWEL_SNAPSHOT_DIR") {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(PathBuf::from(dir).join(format!("golden-{name}")), png).unwrap();
+    }
     let update = std::env::var("JADAWEL_UPDATE_GOLDEN")
         .map(|v| {
             let t = v.trim();

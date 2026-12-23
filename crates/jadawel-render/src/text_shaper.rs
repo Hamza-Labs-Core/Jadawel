@@ -20,6 +20,8 @@ use jadawel_core::model::{
 use jadawel_core::text::{TextMeasurer, TextMetrics, TextStyleSpec};
 
 const MAX_SHAPED_CACHE_ENTRIES: usize = 2048;
+/// The largest font of Excel, 409 points, at twice the zoom on a display with twice the pixels.
+const MAX_FONT_PX: f32 = 2200.0;
 /// Matches `nosos-text`'s default byte budget (32 KiB) while also capping Excel's 32,767 char limit.
 const MAX_SHAPE_BYTES: usize = 32_767;
 
@@ -254,7 +256,7 @@ impl NososShaper {
         }
         let eff_clip = Rect::new(eff_x0, eff_y0, eff_x1 - eff_x0, eff_y1 - eff_y0);
 
-        let font_px = (style.font_size_pt * (96.0 / 72.0) * scale).clamp(4.0, 240.0);
+        let font_px = (style.font_size_pt * (96.0 / 72.0) * scale).clamp(4.0, MAX_FONT_PX);
         let pad_x = 5.0 * scale;
         let pad_y = 2.0 * scale;
         let inner_w = (rect.w * scale - 2.0 * pad_x).max(1.0);
@@ -312,7 +314,7 @@ impl NososShaper {
                         } else {
                             f.family.as_ref()
                         },
-                        (f.size_pt * (96.0 / 72.0) * scale).clamp(4.0, 240.0),
+                        (f.size_pt * (96.0 / 72.0) * scale).clamp(4.0, MAX_FONT_PX),
                         f.bold,
                         f.italic,
                         run_ink(f),
@@ -675,7 +677,7 @@ fn render_lines_direct(
 
 impl TextMeasurer for NososShaper {
     fn measure(&self, text: &str, style: &TextStyleSpec, max_width: Option<f32>) -> TextMetrics {
-        let font_px = (style.font_size_pt * (96.0 / 72.0)).clamp(4.0, 240.0);
+        let font_px = (style.font_size_pt * (96.0 / 72.0)).clamp(4.0, MAX_FONT_PX);
         let fallback_line_h = (font_px * 1.32).ceil();
         if text.is_empty() {
             return TextMetrics {

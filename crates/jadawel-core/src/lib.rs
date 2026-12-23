@@ -21,6 +21,9 @@ pub mod layout;
 #[cfg(all(feature = "logging", not(target_arch = "wasm32")))]
 pub mod logging;
 pub mod model;
+// Paste brings the callers of the rest.
+#[allow(dead_code)]
+mod number_code;
 pub mod numfmt;
 pub mod parser;
 pub mod security;
@@ -30,7 +33,7 @@ pub mod text;
 pub mod write;
 
 pub use clock::{CalcClock, CalcContext, CivilDate, ClockError, SystemClock};
-pub use edit::{EditSession, FillDirection, StylePatch};
+pub use edit::{BorderPatch, EditSession, FillDirection, StylePatch};
 pub use error::{JadawelError, Result};
 pub use formula::{
     evaluate_formula_str, evaluate_formula_str_at, evaluate_formula_str_with_clock,

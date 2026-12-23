@@ -175,9 +175,10 @@ pub enum DisplayCommand {
         y1: f32,
         x2: f32,
         y2: f32,
-        width: f32,
         color: Color,
-        dashed: bool,
+        style: BorderLineStyle,
+        /// The fill that the line is on.
+        background: Option<Color>,
     },
     StrokeRect {
         rect: Rect,
@@ -1291,6 +1292,9 @@ impl GridLayout {
         // A dense table needs space for fills, borders and text. Bound the estimate
         // for extreme zoom levels and reuse one row of cell references per pane.
         let mut row_cells = Vec::new();
+        // The lines of all cells come after all fills: a fill must not cover half of the
+        // line that its neighbour has on the shared edge.
+        let mut border_cmds = Vec::new();
         let mut text_cmds = Vec::new();
         if !visible_tables.is_empty() {
             let vis_rows = (r_end.saturating_sub(r_start).saturating_add(1) as usize).min(128);
@@ -1436,15 +1440,39 @@ impl GridLayout {
                         cmds.push(DisplayCommand::FillRect { rect, color: bg });
                     }
 
+                    // Every cell of a merged one keeps its own lines. Those on the far
+                    // sides belong to the last row and column.
+                    let mut borders = style.borders;
+                    if let Some(m) = merge {
+                        let far = |r: u32, c: u32| {
+                            let cell = sheet.get_cell(r, c);
+                            cell.map_or_else(Default::default, |cell| {
+                                wb.style(cell.style_id).borders
+                            })
+                        };
+                        let (right, bottom) = (
+                            far(m.start_row, m.end_col).right,
+                            far(m.end_row, m.start_col).bottom,
+                        );
+                        if right.style != BorderLineStyle::None {
+                            borders.right = right;
+                        }
+                        if bottom.style != BorderLineStyle::None {
+                            borders.bottom = bottom;
+                        }
+                    }
                     let (left_edge, right_edge) = if self.right_to_left {
-                        (style.borders.right, style.borders.left)
+                        (borders.right, borders.left)
                     } else {
-                        (style.borders.left, style.borders.right)
+                        (borders.left, borders.right)
                     };
-                    emit_border_edge(cmds, left_edge, rect.x, rect.y, rect.x, rect.bottom());
+                    let fill = style.fill.background;
+                    let cmds = &mut border_cmds;
+                    emit_border_edge(cmds, left_edge, fill, rect.x, rect.y, rect.x, rect.bottom());
                     emit_border_edge(
                         cmds,
                         right_edge,
+                        fill,
                         rect.right(),
                         rect.y,
                         rect.right(),
@@ -1452,7 +1480,8 @@ impl GridLayout {
                     );
                     emit_border_edge(
                         cmds,
-                        style.borders.top,
+                        borders.top,
+                        fill,
                         rect.x,
                         rect.y,
                         rect.right(),
@@ -1460,7 +1489,8 @@ impl GridLayout {
                     );
                     emit_border_edge(
                         cmds,
-                        style.borders.bottom,
+                        borders.bottom,
+                        fill,
                         rect.x,
                         rect.bottom(),
                         rect.right(),
@@ -1508,6 +1538,19 @@ impl GridLayout {
                                 rect
                             };
 
+                            // Room between the text and the side it is aligned to.
+                            let mut rect = rect;
+                            let indent = f32::from(style.alignment.indent) * INDENT_PX * zoom;
+                            let indent = indent.min((rect.w - 12.0 * zoom).max(0.0));
+                            match h_align {
+                                HorizontalAlign::Left => {
+                                    rect.x += indent;
+                                    rect.w -= indent;
+                                }
+                                HorizontalAlign::Right => rect.w -= indent,
+                                _ => {}
+                            }
+
                             text_cmds.push(DisplayCommand::DrawText {
                                 rect,
                                 clip_rect,
@@ -1554,6 +1597,7 @@ impl GridLayout {
             }
         }
 
+        cmds.extend(border_cmds);
         cmds.extend(text_cmds);
         cmds.extend(overlay_cmds);
     }
@@ -1720,9 +1764,13 @@ fn truncate_chars(s: String, max_chars: usize) -> String {
     }
 }
 
+/// One step of indent.
+const INDENT_PX: f32 = 9.0;
+
 fn emit_border_edge(
     cmds: &mut Vec<DisplayCommand>,
     edge: BorderEdge,
+    background: Option<Color>,
     x1: f32,
     y1: f32,
     x2: f32,
@@ -1731,18 +1779,14 @@ fn emit_border_edge(
     if edge.style == BorderLineStyle::None {
         return;
     }
-    let dashed = matches!(
-        edge.style,
-        BorderLineStyle::Dashed | BorderLineStyle::Dotted
-    );
     cmds.push(DisplayCommand::StrokeLine {
         x1,
         y1,
         x2,
         y2,
-        width: edge.style.width_px(),
         color: edge.color.unwrap_or(Color::rgb(64, 64, 64)),
-        dashed,
+        style: edge.style,
+        background,
     });
 }
 

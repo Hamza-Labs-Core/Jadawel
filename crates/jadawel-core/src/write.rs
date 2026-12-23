@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Deterministic OOXML `.xlsx` serializer and RFC 4180 `.csv`/`.tsv` exporter.
 
-mod excel_format;
+pub(crate) mod excel_format;
 use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::fs::{self, OpenOptions};
@@ -934,7 +934,10 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                 w.push_str("<strike/>")?;
             }
             let sz = if st.font.size_pt.is_finite() {
-                st.font.size_pt.clamp(4.0, 144.0)
+                st.font.size_pt.clamp(
+                    crate::model::MIN_FONT_SIZE_PT,
+                    crate::model::MAX_FONT_SIZE_PT,
+                )
             } else {
                 11.0
             };
@@ -1102,7 +1105,13 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                         }
                     }
                     if let Some(sz) = dxf.font_size_pt.filter(|v| v.is_finite()) {
-                        w.push_str(&format!("<sz val=\"{}\"/>", sz.clamp(4.0, 144.0)))?;
+                        w.push_str(&format!(
+                            "<sz val=\"{}\"/>",
+                            sz.clamp(
+                                crate::model::MIN_FONT_SIZE_PT,
+                                crate::model::MAX_FONT_SIZE_PT
+                            )
+                        ))?;
                     }
                     if let Some(c) = dxf.text_color {
                         w.push_str(&format!("<color rgb=\"{}\"/>", argb_hex(c)))?;

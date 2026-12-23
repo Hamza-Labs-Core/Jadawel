@@ -1,0 +1,226 @@
+// SPDX-License-Identifier: MPL-2.0
+// The format pane: number format, font, alignment, borders and colours of the selection.
+import { Tokens, IconButton, FormatIcons } from "@maktab-kit/kit.slint";
+import { IconShape } from "@maktab-kit/kit.slint";
+import { JadawelIcons } from "icons.slint";
+import { Label, DialogButton, Caption, Swatches, Field } from "widgets.slint";
+import { CellFormat } from "cell-format.slint";
+
+component Line inherits Rectangle { height: 1px; background: Tokens.border-card; }
+
+component Segments inherits Rectangle {
+    height: 28px; background: Tokens.base; border-radius: 6px; border-width: 1px; border-color: Tokens.border-card;
+}
+
+/// A field that is applied with Enter.
+component PaneField inherits Rectangle {
+    in property <string> value;
+    in property <string> name;
+    in property <bool> enabled: true;
+    in property <TextHorizontalAlignment> align: center;
+    callback accepted(string);
+    public function start() { input.focus(); }
+    height: 28px; background: Tokens.base; border-radius: 6px; clip: true;
+    border-width: input.has-focus ? 2px : 1px; border-color: input.has-focus ? Tokens.focus : Tokens.border-control;
+    changed value => { input.text = root.value; }
+    input := Field {
+        x: 6px; width: parent.width - 12px; height: 100%;
+        init => { self.text = root.value; }
+        enabled: root.enabled; horizontal-alignment: root.align;
+        accessible-label: root.name;
+        changed has-focus => {
+            CellFormat.typing = self.has-focus;
+            if (self.has-focus) { self.select-all(); } else { self.text = root.value; }
+        }
+        accepted => { root.accepted(self.text); }
+    }
+}
+
+/// A heading with a button for any colour, and the current colour when it is not in the row.
+component ColourCaption inherits Rectangle {
+    in property <string> title;
+    in property <string> button;
+    in property <bool> enabled;
+    in property <bool> custom;
+    in property <color> colour;
+    callback more();
+    height: 28px;
+    Caption { width: 100%; text: root.title; }
+    if root.custom: Rectangle {
+        x: Tokens.rtl ? 32px : parent.width - 50px; y: 1px; width: 18px; height: 18px;
+        border-radius: 9px; border-width: 2px; border-color: Tokens.accent-ink; background: root.colour;
+        accessible-role: image; accessible-label: CellFormat.hex(root.colour);
+    }
+    IconButton {
+        x: Tokens.rtl ? 0px : parent.width - 26px; y: -4px; size: 26px; icon: JadawelIcons.palette;
+        text: root.button; enabled: root.enabled; clicked => { root.more(); }
+    }
+}
+
+export component FormatPane inherits VerticalLayout {
+    in property <bool> enabled: true;
+    in property <int> format-index;
+    in property <string> font-name;
+    in property <[string]> families;
+    in property <int> font-points;
+    in property <int> alignment;
+    in property <bool> bold;
+    in property <bool> italic;
+    /// Indexes in the row of colours, or -1.
+    in property <int> fill;
+    in property <int> ink;
+    in-out property <bool> formats-open;
+    in-out property <bool> fonts-open;
+    callback run(string, string);
+    /// Open the dialog for a number format or for a colour ("fill", "ink", "line").
+    callback more-formats();
+    callback more-colours(string);
+
+    public function start() { format-button.focus(); }
+
+    VerticalLayout {
+        padding: 14px;
+        Caption { text: Tokens.rtl ? "تنسيق الرقم" : "Number format"; }
+        format-button := DialogButton {
+            width: 216px; ghost: true; available: root.enabled;
+            label: CellFormat.names[root.format-index] + "   ⌄";
+            description: (Tokens.rtl ? "تنسيق الرقم: " : "Number format: ") + CellFormat.names[root.format-index];
+            clicked => { root.formats-open = !root.formats-open; }
+        }
+        if root.formats-open: VerticalLayout {
+            for sample[i] in CellFormat.samples: DialogButton {
+                width: 216px; list-item: true; active: i == root.format-index; available: root.enabled;
+                label: CellFormat.names[i]; description: self.label + (sample == "" ? "" : ": " + sample);
+                clicked => { root.formats-open = false; root.run("format", i); }
+                Label {
+                    x: Tokens.rtl ? 9px : parent.width - 104px; width: 95px; height: 100%;
+                    horizontal-alignment: Tokens.rtl ? left : right; color: Tokens.ink-body; font-size: 11px;
+                    text: sample; accessible-role: none;
+                }
+            }
+            DialogButton {
+                width: 216px; list-item: true; active: root.format-index == CellFormat.samples.length;
+                available: root.enabled; label: Tokens.rtl ? "تنسيق مخصص…" : "Custom format…";
+                clicked => { root.formats-open = false; root.more-formats(); }
+            }
+        }
+    }
+    Line { }
+    VerticalLayout {
+        padding: 14px;
+        Caption { text: Tokens.rtl ? "الخط والنمط" : "Font & style"; }
+        DialogButton {
+            width: 216px; ghost: true; available: root.enabled;
+            label: root.font-name + "   ⌄";
+            description: (Tokens.rtl ? "الخط: " : "Font: ") + root.font-name;
+            clicked => { root.fonts-open = !root.fonts-open; CellFormat.typing = false; }
+        }
+        if root.fonts-open: VerticalLayout {
+            padding-top: 6px;
+            PaneField {
+                value: root.font-name; name: Tokens.rtl ? "اسم الخط" : "Font name"; enabled: root.enabled;
+                align: Tokens.rtl ? right : left;
+                accepted(name) => { root.fonts-open = false; CellFormat.typing = false; root.run("font", name); }
+            }
+            for family in root.families: DialogButton {
+                width: 216px; list-item: true; label: family;
+                active: root.font-name == family; available: root.enabled;
+                clicked => { root.fonts-open = false; root.run("font", family); }
+            }
+        }
+        Rectangle { height: 8px; }
+        HorizontalLayout {
+            spacing: 2px;
+            IconButton { icon: JadawelIcons.font-smaller; enabled: root.enabled;
+                text: Tokens.rtl ? "تصغير الخط" : "Smaller text";
+                clicked => { root.run("size", root.font-points - 1); } }
+            PaneField { width: 44px; value: CellFormat.size; name: Tokens.rtl ? "حجم الخط" : "Font size"; enabled: root.enabled;
+                accepted(size) => { root.run("size", size); } }
+            IconButton { icon: JadawelIcons.font-larger; enabled: root.enabled;
+                text: Tokens.rtl ? "تكبير الخط" : "Larger text";
+                clicked => { root.run("size", root.font-points + 1); } }
+            for kind[i] in ["bold", "italic", "underline", "strikethrough"]: IconButton {
+                width: 26px; enabled: root.enabled;
+                icon: [FormatIcons.bold, FormatIcons.italic, FormatIcons.underline, FormatIcons.strikethrough][i];
+                checked: i == 0 ? root.bold : i == 1 ? root.italic : i == 2 ? CellFormat.underline : CellFormat.strikethrough;
+                text: Tokens.rtl ? ["غامق", "مائل", "تسطير", "يتوسطه خط"][i] : ["Bold", "Italic", "Underline", "Strikethrough"][i];
+                clicked => { root.run(kind, ""); }
+            }
+        }
+    }
+    Line { }
+    VerticalLayout {
+        padding: 14px;
+        spacing: 6px;
+        Caption { height: 18px; text: Tokens.rtl ? "المحاذاة" : "Alignment"; }
+        Segments {
+            for pos[i] in 4: IconButton { x: 2px + i * 53px; y: 2px; width: 53px; height: 24px; checked: root.alignment == i; enabled: root.enabled;
+                icon: [JadawelIcons.align-auto, FormatIcons.align-start, FormatIcons.align-center, FormatIcons.align-end][i];
+                text: Tokens.rtl ? ["محاذاة تلقائية","محاذاة إلى اليسار","توسيط","محاذاة إلى اليمين"][i] : ["Automatic alignment","Align left","Align center","Align right"][i];
+                clicked => { root.run("align", i); } }
+        }
+        Segments {
+            for pos[i] in 3: IconButton { x: 2px + i * 42.4px; y: 2px; width: 42.4px; height: 24px; checked: CellFormat.vertical == i; enabled: root.enabled;
+                icon: [JadawelIcons.align-top, JadawelIcons.align-middle, JadawelIcons.align-bottom][i];
+                text: Tokens.rtl ? ["محاذاة إلى الأعلى","توسيط عمودي","محاذاة إلى الأسفل"][i] : ["Align top","Align middle","Align bottom"][i];
+                clicked => { root.run("vertical", i); } }
+            for step[i] in [-1, 1]: IconButton { x: 2px + (i + 3) * 42.4px; y: 2px; width: 42.4px; height: 24px;
+                enabled: root.enabled && (step > 0 || CellFormat.indent > 0); directional: true;
+                icon: step < 0 ? JadawelIcons.indent-less : JadawelIcons.indent-more;
+                text: Tokens.rtl ? ["إنقاص المسافة البادئة","زيادة المسافة البادئة"][i] : ["Decrease indent","Increase indent"][i];
+                clicked => { root.run("indent", CellFormat.indent + step); } }
+        }
+    }
+    Line { }
+    VerticalLayout {
+        padding: 14px;
+        spacing: 6px;
+        Caption { height: 18px; text: Tokens.rtl ? "الحدود" : "Borders"; }
+        Segments {
+            for kind[i] in ["none", "all", "outside", "inside", "left", "right", "top", "bottom"]: IconButton {
+                x: 2px + i * 26.5px; y: 2px; width: 26.5px; height: 24px; enabled: root.enabled;
+                icon: [JadawelIcons.borders-none, JadawelIcons.borders-all, JadawelIcons.borders-outside, JadawelIcons.borders-inside,
+                    JadawelIcons.border-left, JadawelIcons.border-right, JadawelIcons.border-top, JadawelIcons.border-bottom][i];
+                text: Tokens.rtl
+                    ? ["بلا حدود", "كل الحدود", "حدود خارجية", "حدود داخلية", "حد أيسر", "حد أيمن", "حد علوي", "حد سفلي"][i]
+                    : ["No borders", "All borders", "Outside borders", "Inside borders", "Left border", "Right border", "Top border", "Bottom border"][i];
+                clicked => { root.run("borders", kind); }
+            }
+        }
+        Segments {
+            for name[i] in Tokens.rtl
+                ? ["خط رفيع", "خط متوسط", "خط سميك", "خط دقيق", "خط منقّط", "خط متقطّع", "خط مزدوج"]
+                : ["Thin line", "Medium line", "Thick line", "Hairline", "Dotted line", "Dashed line", "Double line"]: IconButton {
+                x: 2px + i * 26.5px; y: 2px; width: 26.5px; height: 24px; checked: CellFormat.line == i; enabled: root.enabled;
+                icon: [JadawelIcons.line-thin, JadawelIcons.line-medium, JadawelIcons.line-thick, JadawelIcons.line-hair,
+                    JadawelIcons.line-dotted, JadawelIcons.line-dashed, JadawelIcons.line-double][i];
+                text: name;
+                clicked => { CellFormat.line = i; }
+            }
+            IconButton {
+                x: 2px + 7 * 26.5px; y: 2px; width: 26.5px; height: 24px; enabled: root.enabled;
+                icon: JadawelIcons.palette; text: Tokens.rtl ? "لون الحدود" : "Border colour";
+                clicked => { root.more-colours("line"); }
+                Rectangle { x: 6px; y: parent.height - 4px; width: parent.width - 12px; height: 3px; background: CellFormat.line-colour; }
+            }
+        }
+    }
+    Line { }
+    VerticalLayout {
+        padding: 14px;
+        ColourCaption {
+            title: Tokens.rtl ? "التعبئة" : "Fill"; button: Tokens.rtl ? "لون تعبئة آخر" : "More fill colours"; enabled: root.enabled;
+            custom: CellFormat.has-fill && root.fill < 0; colour: CellFormat.fill;
+            more => { root.more-colours("fill"); }
+        }
+        Swatches { selected: root.fill; enabled: root.enabled; pick(i) => { root.run("fill-swatch", i); } }
+        Rectangle { height: 12px; }
+        ColourCaption {
+            title: Tokens.rtl ? "لون النص" : "Ink"; button: Tokens.rtl ? "لون نص آخر" : "More text colours"; enabled: root.enabled;
+            custom: CellFormat.has-ink && root.ink < 0; colour: CellFormat.ink;
+            more => { root.more-colours("ink"); }
+        }
+        Swatches { selected: root.ink; enabled: root.enabled; pick(i) => { root.run("ink-swatch", i); } }
+    }
+    Line { }
+}

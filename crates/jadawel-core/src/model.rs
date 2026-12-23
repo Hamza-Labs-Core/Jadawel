@@ -408,6 +408,12 @@ pub struct Borders {
     pub bottom: BorderEdge,
 }
 
+/// The font sizes that Excel takes, in points.
+pub const MIN_FONT_SIZE_PT: f32 = 1.0;
+pub const MAX_FONT_SIZE_PT: f32 = 409.0;
+/// The largest indent that Excel's dialog takes.
+pub const MAX_INDENT: u8 = 250;
+
 /// Horizontal text alignment within a cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HorizontalAlign {

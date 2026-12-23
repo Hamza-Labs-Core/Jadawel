@@ -148,7 +148,12 @@ jobs:
       - name: Run debug test suite (overflow & assertion checks)
         env:
           JADAWEL_SNAPSHOT_DIR: ${{ runner.temp }}/editor
-        run: cargo test --workspace --locked -j 4
+          JADAWEL_XLSX_DIR: ${{ runner.temp }}/xlsx
+        run: cargo test --workspace --locked --no-fail-fast -j 4
+
+      - name: Check saved workbooks against the schema of Excel
+        if: always()
+        run: dotnet run --project tools/validate-xlsx -- "${{ runner.temp }}/xlsx"
 
       - name: Upload editor snapshots
         if: always()

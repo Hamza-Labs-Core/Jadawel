@@ -296,8 +296,11 @@ fn desktop_shell_and_pointer_input() {
     // The English UI puts the app rail on the left, independently of sheet order.
     click(251., 68.);
     assert!(w.get_bold());
-    click(1204., 457.);
-    assert_eq!(w.get_fill(), 2);
+    if jadawel_slint::ui_has_debug_info() {
+        // The first row of colours is the fill.
+        click_label(&w, "Blue");
+        assert_eq!(w.get_fill(), 2);
+    }
     click(24., 67.);
     assert!(!w.get_rail_open());
     click(24., 151.);
@@ -1846,6 +1849,21 @@ fn toolbar_preserves_quick_commands() {
         (40, "Find in sheet"),
         (41, "Copy selected cells"),
         (42, "About Jadawel"),
+        (50, "Underline"),
+        (51, "Strikethrough"),
+        (52, "Custom number format"),
+        (53, "Fill colour"),
+        (54, "Text colour"),
+        (55, "Align top"),
+        (56, "Align middle"),
+        (57, "Align bottom"),
+        (58, "Increase indent"),
+        (59, "Decrease indent"),
+        (60, "All borders"),
+        (61, "Outside borders"),
+        (62, "Inside borders"),
+        (63, "No borders"),
+        (64, "Go to the format pane"),
     ];
     for rtl in [false, true] {
         w.set_ui_rtl(rtl);
