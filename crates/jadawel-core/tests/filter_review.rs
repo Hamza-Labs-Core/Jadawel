@@ -203,3 +203,27 @@ fn unsupported_formula_stops_sort() {
         .to_string()
         .contains("formula"));
 }
+
+#[test]
+fn fill_down_uses_previous_visible_source() {
+    let mut s = filtered();
+    s.fill_range(0, 3, 1, 3, 1, FillDirection::Down).unwrap();
+    assert_eq!(number(&s, 3, 1), Some(30.));
+}
+#[test]
+fn merges_cannot_cross_a_filtered_row() {
+    let mut s = filtered();
+    assert!(s.merge_cells(0, 1, 1, 3, 1).is_err());
+}
+#[test]
+fn horizontal_fill_and_batched_search_skip_hidden_records() {
+    let mut s = filtered();
+    s.fill_range(0, 1, 1, 3, 2, FillDirection::Right).unwrap();
+    assert_eq!(number(&s, 2, 2), None);
+    assert_eq!(number(&s, 3, 2), Some(10.));
+    let b = s.workbook();
+    assert!(b.sheets[0]
+        .find_cells_batch("200", b, None, 100)
+        .0
+        .is_empty());
+}

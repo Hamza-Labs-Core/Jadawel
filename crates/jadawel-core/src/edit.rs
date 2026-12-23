@@ -908,7 +908,13 @@ impl EditSession {
                     if r_lo == 0 {
                         return Ok(self.recalc.clone());
                     }
-                    (r_lo, r_lo, c_lo, c_hi, r_lo - 1)
+                    let Some(previous) = (0..r_lo)
+                        .rev()
+                        .find(|&r| !self.wb.sheets[sheet_idx].filtered_out(r))
+                    else {
+                        return Ok(self.recalc.clone());
+                    };
+                    (r_lo, r_lo, c_lo, c_hi, previous)
                 } else {
                     (r_lo + 1, r_hi, c_lo, c_hi, r_lo)
                 }
@@ -2274,6 +2280,12 @@ impl EditSession {
         self.check_coords(sheet_idx, r1, c1)?;
         self.check_coords(sheet_idx, r2, c2)?;
         let mr = MergedRange::clamped(r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2));
+        let sh = &self.wb.sheets[sheet_idx];
+        if sh.auto_filter.is_some() && (mr.start_row..=mr.end_row).any(|r| sh.is_row_hidden(r)) {
+            return Err(JadawelError::MalformedContent(
+                "Select a visible row.".into(),
+            ));
+        }
         if mr.start_row == mr.end_row && mr.start_col == mr.end_col {
             return Ok(());
         }
@@ -2322,6 +2334,20 @@ impl EditSession {
         self.check_coords(sheet_idx, r2, c2)?;
         let (r_lo, r_hi) = (r1.min(r2), r1.max(r2));
         let (c_lo, c_hi) = (c1.min(c2), c1.max(c2));
+        let sh = &self.wb.sheets[sheet_idx];
+        if sh.auto_filter.is_some()
+            && sh.merged_cells.iter().any(|m| {
+                m.start_row <= r_hi
+                    && m.end_row >= r_lo
+                    && m.start_col <= c_hi
+                    && m.end_col >= c_lo
+                    && (m.start_row..=m.end_row).any(|r| sh.is_row_hidden(r))
+            })
+        {
+            return Err(JadawelError::MalformedContent(
+                "Select a visible row.".into(),
+            ));
+        }
         self.push_undo_checkpoint();
         self.wb.sheets[sheet_idx].merged_cells.retain(|m| {
             !(m.start_row <= r_hi && m.end_row >= r_lo && m.start_col <= c_hi && m.end_col >= c_lo)
