@@ -1,0 +1,164 @@
+<?xml version="1.0"?>
+<?mso-application progid="Excel.Sheet"?>
+<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet"
+ xmlns:o="urn:schemas-microsoft-com:office:office"
+ xmlns:x="urn:schemas-microsoft-com:office:excel"
+ xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet"
+ xmlns:html="http://www.w3.org/TR/REC-html40">
+ <OfficeDocumentSettings xmlns="urn:schemas-microsoft-com:office:office">
+  <AllowPNG/>
+ </OfficeDocumentSettings>
+ <ExcelWorkbook xmlns="urn:schemas-microsoft-com:office:excel">
+  <WindowHeight>17780</WindowHeight>
+  <WindowWidth>28580</WindowWidth>
+  <WindowTopX>32767</WindowTopX>
+  <WindowTopY>32767</WindowTopY>
+  <ProtectStructure>False</ProtectStructure>
+  <ProtectWindows>False</ProtectWindows>
+ </ExcelWorkbook>
+ <Styles>
+  <Style ss:ID="Default" ss:Name="Normal">
+   <Alignment ss:Vertical="Bottom"/>
+   <Borders/>
+   <Font ss:FontName="Aptos Narrow" x:CharSet="178" x:Family="Swiss" ss:Size="11"
+    ss:Color="#000000"/>
+   <Interior/>
+   <NumberFormat/>
+   <Protection/>
+  </Style>
+  <Style ss:ID="s76" ss:Name="Hyperlink">
+   <Font ss:FontName="Aptos Narrow" x:CharSet="178" x:Family="Swiss" ss:Size="11"
+    ss:Color="#467886" ss:Underline="Single"/>
+  </Style>
+  <Style ss:ID="s65">
+   <Alignment ss:Horizontal="Center" ss:Vertical="Bottom"/>
+   <Font ss:FontName="Aptos Narrow" x:Family="Swiss" ss:Size="11"
+    ss:Color="#FFFFFF" ss:Bold="1"/>
+   <Interior ss:Color="#00B050" ss:Pattern="Solid"/>
+  </Style>
+  <Style ss:ID="s67">
+   <NumberFormat ss:Format="#,##0.00\ &quot;SAR&quot;"/>
+  </Style>
+  <Style ss:ID="s69">
+   <NumberFormat ss:Format="yyyy\-mm\-dd"/>
+  </Style>
+  <Style ss:ID="s70">
+   <Alignment ss:Vertical="Bottom" ss:WrapText="1"/>
+  </Style>
+  <Style ss:ID="s71">
+   <NumberFormat ss:Format="@"/>
+  </Style>
+  <Style ss:ID="s72">
+   <Borders/>
+   <NumberFormat ss:Format="0.0%"/>
+  </Style>
+  <Style ss:ID="s74">
+   <Borders>
+    <Border ss:Position="Bottom" ss:LineStyle="Continuous" ss:Weight="2"/>
+   </Borders>
+   <NumberFormat ss:Format="0.0%"/>
+  </Style>
+ </Styles>
+ <Worksheet ss:Name="Sales">
+  <Names>
+   <NamedRange ss:Name="_FilterDatabase" ss:RefersTo="=Sales!R3C2:R7C6"
+    ss:Hidden="1"/>
+  </Names>
+  <Table ss:ExpandedColumnCount="6" ss:ExpandedRowCount="10" x:FullColumns="1"
+   x:FullRows="1" ss:DefaultColumnWidth="52" ss:DefaultRowHeight="14">
+   <Column ss:Index="3" ss:Width="72.5"/>
+   <Column ss:Index="5" ss:Width="59.5" ss:Span="1"/>
+   <Row ss:Index="3" ss:Height="14.5">
+    <Cell ss:Index="2" ss:StyleID="s65"><Data ss:Type="String">فرع &lt;A&gt; &amp; &quot;B&quot;</Data><NamedCell
+      ss:Name="_FilterDatabase"/></Cell>
+    <Cell ss:StyleID="s65"><Data ss:Type="String">Price</Data><NamedCell
+      ss:Name="_FilterDatabase"/></Cell>
+    <Cell ss:StyleID="s65"><Data ss:Type="String">Qty</Data><NamedCell
+      ss:Name="_FilterDatabase"/></Cell>
+    <Cell ss:StyleID="s65"><Data ss:Type="String">Total</Data><NamedCell
+      ss:Name="_FilterDatabase"/></Cell>
+    <Cell ss:StyleID="s65"><Data ss:Type="String">When</Data><NamedCell
+      ss:Name="_FilterDatabase"/></Cell>
+   </Row>
+   <Row ss:Height="28">
+    <Cell ss:Index="2" ss:StyleID="s70"><Data ss:Type="String">two&#10;lines</Data><NamedCell
+      ss:Name="_FilterDatabase"/></Cell>
+    <Cell ss:StyleID="s67"><Data ss:Type="Number">1004.5</Data><NamedCell
+      ss:Name="_FilterDatabase"/></Cell>
+    <Cell><Data ss:Type="Number">4</Data><NamedCell ss:Name="_FilterDatabase"/></Cell>
+    <Cell ss:StyleID="s72" ss:Formula="=RC[-2]*RC[-1]+R1C7"><Data ss:Type="Number">4018</Data><NamedCell
+      ss:Name="_FilterDatabase"/></Cell>
+    <Cell ss:StyleID="s69" ss:Formula="=DATE(2026,12,4)"><Data ss:Type="DateTime">2026-12-04T00:00:00.000</Data><NamedCell
+      ss:Name="_FilterDatabase"/></Cell>
+   </Row>
+   <Row>
+    <Cell ss:Index="2" ss:StyleID="s71"><Data ss:Type="String">00123</Data><NamedCell
+      ss:Name="_FilterDatabase"/></Cell>
+    <Cell ss:StyleID="s67"><Data ss:Type="Number">1005.5</Data><NamedCell
+      ss:Name="_FilterDatabase"/></Cell>
+    <Cell><Data ss:Type="Number">5</Data><NamedCell ss:Name="_FilterDatabase"/></Cell>
+    <Cell ss:StyleID="s72" ss:Formula="=RC[-2]*RC[-1]+R1C7"><Data ss:Type="Number">5027.5</Data><NamedCell
+      ss:Name="_FilterDatabase"/></Cell>
+    <Cell ss:StyleID="s69" ss:Formula="=DATE(2026,12,5)"><Data ss:Type="DateTime">2026-12-05T00:00:00.000</Data><NamedCell
+      ss:Name="_FilterDatabase"/></Cell>
+   </Row>
+   <Row ss:Hidden="1">
+    <Cell ss:Index="2"><Data ss:Type="String">item 6</Data><NamedCell
+      ss:Name="_FilterDatabase"/></Cell>
+    <Cell ss:StyleID="s67"><Data ss:Type="Number">1006.5</Data><NamedCell
+      ss:Name="_FilterDatabase"/></Cell>
+    <Cell><Data ss:Type="Number">6</Data><NamedCell ss:Name="_FilterDatabase"/></Cell>
+    <Cell ss:StyleID="s72" ss:Formula="=RC[-2]*RC[-1]+R1C7"><Data ss:Type="Number">6039</Data><NamedCell
+      ss:Name="_FilterDatabase"/></Cell>
+    <Cell ss:StyleID="s69" ss:Formula="=DATE(2026,12,6)"><Data ss:Type="DateTime">2026-12-06T00:00:00.000</Data><NamedCell
+      ss:Name="_FilterDatabase"/></Cell>
+   </Row>
+   <Row ss:Height="14.5">
+    <Cell ss:Index="2"><Data ss:Type="String">item 7</Data><NamedCell
+      ss:Name="_FilterDatabase"/></Cell>
+    <Cell ss:StyleID="s67"><Data ss:Type="Number">1007.5</Data><NamedCell
+      ss:Name="_FilterDatabase"/></Cell>
+    <Cell><Data ss:Type="Number">7</Data><NamedCell ss:Name="_FilterDatabase"/></Cell>
+    <Cell ss:StyleID="s74" ss:Formula="=RC[-2]*RC[-1]+R1C7"><Data ss:Type="Number">7052.5</Data><NamedCell
+      ss:Name="_FilterDatabase"/></Cell>
+    <Cell ss:StyleID="s69" ss:Formula="=DATE(2026,12,7)"><Data ss:Type="DateTime">2026-12-07T00:00:00.000</Data><NamedCell
+      ss:Name="_FilterDatabase"/></Cell>
+   </Row>
+   <Row>
+    <Cell ss:Index="2" ss:MergeAcross="1"><Data ss:Type="String">merged</Data></Cell>
+    <Cell ss:Formula="=SUM(R[-4]C:R[-1]C)"><Data ss:Type="Number">22</Data></Cell>
+    <Cell ss:Formula="=1/0"><Data ss:Type="Error">#DIV/0!</Data></Cell>
+    <Cell><Data ss:Type="Boolean">1</Data></Cell>
+   </Row>
+   <Row>
+    <Cell ss:Index="2" ss:ArrayRange="RC:R[1]C" ss:Formula="=R[-5]C[2]:R[-4]C[2]*2"><Data
+      ss:Type="Number">8</Data></Cell>
+    <Cell ss:Formula="=IF(R[-5]C[1]&gt;3,&quot;R1C1&quot;,&quot;x&quot;)&amp;&quot;R[1]&quot;"><Data
+      ss:Type="String">R1C1R[1]</Data></Cell>
+    <Cell ss:Formula="=SUM(C,R[-5])-SUM(C,R[-5])"><Data ss:Type="Number">0</Data></Cell>
+    <Cell ss:Index="6" ss:StyleID="s76" ss:HRef="https://example.com/a?b=1&amp;c=2"><Data
+      ss:Type="String">link</Data></Cell>
+   </Row>
+   <Row>
+    <Cell ss:Index="2"><Data ss:Type="Number">10</Data></Cell>
+   </Row>
+  </Table>
+  <WorksheetOptions xmlns="urn:schemas-microsoft-com:office:excel">
+   <PageSetup>
+    <Header x:Margin="0.3"/>
+    <Footer x:Margin="0.3"/>
+    <PageMargins x:Bottom="0.75" x:Left="0.7" x:Right="0.7" x:Top="0.75"/>
+   </PageSetup>
+   <Selected/>
+   <FilterOn/>
+   <ProtectObjects>False</ProtectObjects>
+   <ProtectScenarios>False</ProtectScenarios>
+  </WorksheetOptions>
+  <AutoFilter x:Range="R3C2:R10C6"
+   xmlns="urn:schemas-microsoft-com:office:excel">
+   <AutoFilterColumn x:Index="3" x:Type="Custom">
+    <AutoFilterCondition x:Operator="DoesNotEqual" x:Value="6"/>
+   </AutoFilterColumn>
+  </AutoFilter>
+ </Worksheet>
+</Workbook>

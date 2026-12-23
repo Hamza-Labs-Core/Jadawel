@@ -149,6 +149,7 @@ impl EditSession {
                         "cell text exceeds maximum character limit".to_string(),
                     ));
                 }
+                check_length(&change)?;
                 let header = sheet
                     .tables
                     .iter()

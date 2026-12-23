@@ -6,7 +6,9 @@ use jadawel_core::layout::{HeaderHit, Viewport};
 use jadawel_core::model::{MergedRange, Sheet, MAX_EXCEL_COLS, MAX_EXCEL_ROWS};
 use jadawel_core::text::MetricTextMeasurer;
 use jadawel_core::write::write_xlsx;
-use jadawel_core::{parse_bytes, EditSession, GridLayout, SecurityLimits, Workbook};
+use jadawel_core::{
+    parse_bytes, Clip, EditSession, GridLayout, PasteMode, SecurityLimits, Workbook,
+};
 use std::io::{Cursor, Read, Write};
 use std::sync::Arc;
 
@@ -421,4 +423,23 @@ fn the_headers_are_found_from_both_sides() {
             assert_eq!(at(left + 50.0, top + 20.0), None);
         }
     }
+}
+
+#[test]
+fn pasted_cells_fit_their_column_and_row() {
+    let mut s = session();
+    let patch = StylePatch {
+        bold: Some(true),
+        ..wrap()
+    };
+    s.set_range_style(0, 0, 1, LAST_ROW, 1, &patch).unwrap();
+    let usual = sheet(&s).row_height_px(0);
+    let clip = Clip::from_text("\"one\ntwo\nthree\"").unwrap();
+    let at = MergedRange::clamped(3, 1, 3, 1);
+    s.paste(0, at, &clip, PasteMode::Values).unwrap();
+    let cell = sheet(&s).get_cell(3, 1).unwrap();
+    assert!(s.workbook().style(cell.style_id).font.bold);
+    assert!(sheet(&s).row_height_px(3) > 2.0 * usual);
+    assert!(s.undo());
+    assert_eq!(sheet(&s).row_height_px(3), usual);
 }

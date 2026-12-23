@@ -1,0 +1,425 @@
+// SPDX-License-Identifier: MPL-2.0
+use super::*;
+use crate::model::Cell;
+
+/// Shown when cells that a filter hides would be moved or written over.
+pub const MOVE_FILTER_MESSAGE: &str = "Clear the filter before moving cells across its rows.";
+/// Shown when the headers or totals of a table, or the headers of a filter, would move.
+pub const MOVE_HEADER_MESSAGE: &str =
+    "The headers and totals of a table or filter cannot be moved or replaced.";
+/// Shown when the cut cells reach past the last row or column.
+pub const MOVE_SPACE_MESSAGE: &str = "The cut cells do not fit here.";
+
+/// Cut cells on their way to another place.
+struct Move<'a> {
+    from: &'a str,
+    to: &'a str,
+    source: MergedRange,
+    target: MergedRange,
+}
+
+fn same_name(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
+fn holds(outer: MergedRange, inner: MergedRange) -> bool {
+    outer.contains(inner.start_row, inner.start_col) && outer.contains(inner.end_row, inner.end_col)
+}
+
+fn refuse<T>(message: &str) -> Result<T> {
+    Err(JadawelError::MalformedContent(message.into()))
+}
+
+/// Where a reference points once the cells have moved.
+enum Moved {
+    Stays(MergedRange),
+    Follows(MergedRange),
+    /// Other cells took the place of all that it pointed to.
+    Lost,
+}
+
+impl Move<'_> {
+    fn within_sheet(&self) -> bool {
+        same_name(self.from, self.to)
+    }
+
+    fn shifted(&self, r: MergedRange) -> MergedRange {
+        let row = |row: u32| row - self.source.start_row + self.target.start_row;
+        let col = |col: u32| col - self.source.start_col + self.target.start_col;
+        MergedRange {
+            start_row: row(r.start_row),
+            start_col: col(r.start_col),
+            end_row: row(r.end_row),
+            end_col: col(r.end_col),
+        }
+    }
+
+    fn range(&self, sheet: &str, range: MergedRange) -> Moved {
+        let at_source = same_name(sheet, self.from);
+        if at_source && holds(self.source, range) {
+            return Moved::Follows(self.shifted(range));
+        }
+        if same_name(sheet, self.to) && holds(self.target, range) {
+            return Moved::Lost;
+        }
+        Moved::Stays(if at_source { self.edge(range) } else { range })
+    }
+
+    /// A range that loses a whole edge, as in Excel: it grows with an edge that moves
+    /// further out, and gives up one that goes to another sheet.
+    fn edge(&self, mut r: MergedRange) -> MergedRange {
+        let (s, t) = (self.source, self.target);
+        let all_cols = s.start_col <= r.start_col && s.end_col >= r.end_col;
+        let all_rows = s.start_row <= r.start_row && s.end_row >= r.end_row;
+        if !ranges_intersect(s, r) || !(all_cols || all_rows) {
+            return r;
+        }
+        let first =
+            (all_cols && s.start_row <= r.start_row) || (all_rows && s.start_col <= r.start_col);
+        let last = (all_cols && s.end_row >= r.end_row) || (all_rows && s.end_col >= r.end_col);
+        if !self.within_sheet() {
+            match (all_cols, first, last) {
+                (true, true, _) => r.start_row = s.end_row + 1,
+                (true, _, true) => r.end_row = s.start_row - 1,
+                (false, true, _) => r.start_col = s.end_col + 1,
+                (false, _, true) => r.end_col = s.start_col - 1,
+                _ => {}
+            }
+            return r;
+        }
+        let moved = self.shifted(MergedRange {
+            start_row: r.start_row.max(s.start_row),
+            start_col: r.start_col.max(s.start_col),
+            end_row: r.end_row.min(s.end_row),
+            end_col: r.end_col.min(s.end_col),
+        });
+        if all_cols && s.start_col == t.start_col {
+            if first {
+                r.start_row = r.start_row.min(moved.start_row);
+            } else if last {
+                r.end_row = r.end_row.max(moved.end_row);
+            }
+        } else if all_rows && s.start_row == t.start_row {
+            if first {
+                r.start_col = r.start_col.min(moved.start_col);
+            } else if last {
+                r.end_col = r.end_col.max(moved.end_col);
+            }
+        }
+        r
+    }
+
+    /// `formula` of a cell on `home` as it reads on `new_home` after the move. The two
+    /// differ only for cells that move to another sheet.
+    fn formula(&self, formula: &str, home: &str, new_home: &str) -> String {
+        let mut out = String::with_capacity(formula.len() + 8);
+        let mut i = 0;
+        while i < formula.len() {
+            let kept = quoted_len(&formula[i..])
+                .or_else(|| external_ref_len(formula, i))
+                .or_else(|| skip_structured_ref_brackets(formula, i).map(|end| end - i));
+            if let Some(len) = kept {
+                out.push_str(&formula[i..i + len]);
+                i += len;
+                continue;
+            }
+            let before = formula[..i].chars().next_back();
+            let starts =
+                before.is_none_or(|c| !(c.is_alphanumeric() || matches!(c, '_' | '!' | '.' | '$')));
+            if starts {
+                let prefix = parse_sheet_prefix(&formula[i..]);
+                // `Jan:Mar!A1` spans several sheets, and stays as it is.
+                let spans = prefix.is_some() && before == Some(':');
+                let at = i + prefix.as_ref().map_or(0, |(len, _)| *len);
+                if let Some((len, reference)) = Reference::read(&formula[at..]) {
+                    let sheet = prefix.as_ref().map_or(home, |(_, name)| name);
+                    if spans {
+                        out.push_str(&formula[i..at + len]);
+                    } else {
+                        let (range, now) = match self.range(sheet, reference.range()) {
+                            Moved::Lost => {
+                                out.push_str("#REF!");
+                                i = at + len;
+                                continue;
+                            }
+                            Moved::Follows(range) => (range, self.to),
+                            Moved::Stays(range) => (range, sheet),
+                        };
+                        if prefix.is_some() && same_name(now, sheet) {
+                            out.push_str(&formula[i..at]);
+                        } else if prefix.is_some() || !same_name(now, new_home) {
+                            out.push_str(&format_sheet_qualifier(now));
+                        }
+                        if range == reference.range() {
+                            out.push_str(&formula[at..at + len]);
+                        } else {
+                            out.push_str(&reference.at(range));
+                        }
+                    }
+                    i = at + len;
+                    continue;
+                }
+                if at > i {
+                    out.push_str(&formula[i..at]);
+                    i = at;
+                    continue;
+                }
+            }
+            let ch = formula[i..].chars().next().expect("not at the end");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    }
+}
+
+/// The length of a text in double quotes at the start.
+fn quoted_len(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return None;
+    }
+    let mut i = 1;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            if bytes.get(i + 1) != Some(&b'"') {
+                return Some(i + 1);
+            }
+            i += 1;
+        }
+        i += 1;
+    }
+    Some(bytes.len())
+}
+
+/// A cell, a range, or whole rows or columns, as written in a formula.
+enum Reference {
+    Cells(ParsedA1, Option<ParsedA1>),
+    Cols(AxisEndpoint, AxisEndpoint),
+    Rows(AxisEndpoint, AxisEndpoint),
+}
+
+impl Reference {
+    fn read(text: &str) -> Option<(usize, Self)> {
+        if let Some((len, (a, b))) = parse_a1_cell_or_range(text) {
+            return Some((len, Self::Cells(a, b)));
+        }
+        if let Some((len, a, b)) = parse_whole_col_range(text) {
+            return Some((len, Self::Cols(a, b)));
+        }
+        parse_whole_row_range(text).map(|(len, a, b)| (len, Self::Rows(a, b)))
+    }
+
+    fn range(&self) -> MergedRange {
+        let (r1, c1, r2, c2) = match self {
+            Self::Cells(a, b) => {
+                let b = b.unwrap_or(*a);
+                (a.row, a.col, b.row, b.col)
+            }
+            Self::Cols(a, b) => (0, a.index, MAX_EXCEL_ROWS - 1, b.index),
+            Self::Rows(a, b) => (a.index, 0, b.index, MAX_EXCEL_COLS - 1),
+        };
+        MergedRange {
+            start_row: r1.min(r2),
+            start_col: c1.min(c2),
+            end_row: r1.max(r2),
+            end_col: c1.max(c2),
+        }
+    }
+
+    /// The same way of writing, for other cells.
+    fn at(&self, r: MergedRange) -> String {
+        let order =
+            |a: u32, b: u32, low: u32, high: u32| if a <= b { (low, high) } else { (high, low) };
+        match *self {
+            Self::Cells(mut a, None) => {
+                (a.row, a.col) = (r.start_row, r.start_col);
+                a.format()
+            }
+            Self::Cells(mut a, Some(mut b)) => {
+                (a.row, b.row) = order(a.row, b.row, r.start_row, r.end_row);
+                (a.col, b.col) = order(a.col, b.col, r.start_col, r.end_col);
+                format!("{}:{}", a.format(), b.format())
+            }
+            Self::Cols(a, b) => {
+                let (low, high) = order(a.index, b.index, r.start_col, r.end_col);
+                let name = |e: AxisEndpoint, col| {
+                    let sign = if e.abs { "$" } else { "" };
+                    format!("{sign}{}", crate::write::col_index_to_letters(col))
+                };
+                format!("{}:{}", name(a, low), name(b, high))
+            }
+            Self::Rows(a, b) => {
+                let (low, high) = order(a.index, b.index, r.start_row, r.end_row);
+                let name = |e: AxisEndpoint, row: u32| {
+                    format!("{}{}", if e.abs { "$" } else { "" }, row + 1)
+                };
+                format!("{}:{}", name(a, low), name(b, high))
+            }
+        }
+    }
+}
+
+impl EditSession {
+    /// Move cells, as cutting and pasting them does, in one undo step. Their values,
+    /// formulas, formats, links and merges go along, and so does every reference to
+    /// them in formulas, names and charts. A reference to a cell that they replace
+    /// becomes `#REF!`.
+    ///
+    /// Nothing changes at all if that would split a merged cell or an array formula,
+    /// touch rows that a filter hides, or move the headers of a table or filter.
+    pub fn move_range(
+        &mut self,
+        from: usize,
+        source: MergedRange,
+        to: usize,
+        at: (u32, u32),
+    ) -> Result<MergedRange> {
+        self.ensure_editable()?;
+        self.check_coords(from, source.end_row, source.end_col)?;
+        self.check_coords(to, at.0, at.1)?;
+        let target = MergedRange {
+            start_row: at.0,
+            start_col: at.1,
+            end_row: at.0 + (source.end_row - source.start_row),
+            end_col: at.1 + (source.end_col - source.start_col),
+        };
+        if target.end_row >= MAX_EXCEL_ROWS || target.end_col >= MAX_EXCEL_COLS {
+            return refuse(MOVE_SPACE_MESSAGE);
+        }
+        if (from, source) == (to, target) {
+            return Ok(target);
+        }
+        let along = |range| from == to && holds(source, range);
+        self.check_move(from, source, |_| false)?;
+        self.check_move(to, target, along)?;
+        let landing: Vec<MergedRange> = self.wb.sheets[from]
+            .merged_cells
+            .iter()
+            .filter(|&&m| holds(source, m))
+            .copied()
+            .collect();
+        let (from_name, to_name) = (
+            self.wb.sheets[from].name.clone(),
+            self.wb.sheets[to].name.clone(),
+        );
+        let mv = Move {
+            from: &from_name,
+            to: &to_name,
+            source,
+            target,
+        };
+        let tables = &self.wb.sheets[to].tables;
+        if landing.iter().any(|&m| {
+            let m = mv.shifted(m);
+            tables.iter().any(|t| ranges_intersect(t.range, m))
+        }) {
+            return refuse(MERGE_IN_TABLE_MESSAGE);
+        }
+
+        let arrays: Vec<MergedRange> = cells_in(&self.wb.sheets[from], source)
+            .filter(|(_, cell)| cell.formula.is_some())
+            .filter_map(|(_, cell)| Some(mv.shifted(cell.array_range?)))
+            .collect();
+        paste::check_arrays_in_tables(&self.wb.sheets[to], &arrays)?;
+
+        let mut cells = Vec::new();
+        for (&(r, c), cell) in cells_in(&self.wb.sheets[from], source) {
+            let mut cell = cell.clone();
+            let place = mv.shifted(MergedRange::clamped(r, c, r, c));
+            if let Some(f) = &cell.formula {
+                let mut text = mv.formula(f, &from_name, &to_name);
+                let table_at = |sheet: usize, r, c| {
+                    let mut tables = self.wb.sheets[sheet].tables.iter();
+                    tables.find(|t| t.range.contains(r, c))
+                };
+                if let Some(table) = table_at(from, r, c) {
+                    let now = table_at(to, place.start_row, place.start_col);
+                    if now.is_none_or(|t| t.display_name != table.display_name) {
+                        text = paste::name_table(&text, &table.display_name);
+                    }
+                }
+                check_formula_length(&text)?;
+                cell.formula = Some(text.into());
+            }
+            cell.array_range = cell.array_range.map(|a| mv.shifted(a));
+            cells.push(((place.start_row, place.start_col), cell));
+        }
+
+        self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
+            for (idx, range) in [(from, source), (to, target)] {
+                let sheet = &mut wb.sheets[idx];
+                let gone: Vec<_> = cells_in(sheet, range).map(|(&key, _)| key).collect();
+                for key in gone {
+                    sheet.cells.remove(&key);
+                }
+                sheet.merged_cells.retain(|&m| !ranges_intersect(m, range));
+            }
+            // The cells on their way have their new formulas already.
+            rewrite_every_formula(wb, |f, home| mv.formula(f, home, home));
+            let sheet = &mut wb.sheets[to];
+            for ((r, c), cell) in cells {
+                sheet.set_cell(r, c, cell);
+            }
+            sheet
+                .merged_cells
+                .extend(landing.iter().map(|&m| mv.shifted(m)));
+            for idx in [from, to] {
+                recompute_sheet_extents(&mut wb.sheets[idx]);
+            }
+        })?;
+        Ok(target)
+    }
+
+    /// Whether all in `range` can go, except for what moves `along` with the cut cells.
+    fn check_move(
+        &self,
+        idx: usize,
+        range: MergedRange,
+        along: impl Fn(MergedRange) -> bool,
+    ) -> Result<()> {
+        let sheet = &self.wb.sheets[idx];
+        if (range.start_row..=range.end_row).any(|r| sheet.filtered_out(r)) {
+            return refuse(MOVE_FILTER_MESSAGE);
+        }
+        let torn = |r: MergedRange| ranges_intersect(r, range) && !holds(range, r) && !along(r);
+        if sheet.merged_cells.iter().any(|&m| torn(m)) {
+            return refuse(paste::PASTE_MERGE_MESSAGE);
+        }
+        let arrays = sheet.cells.values().filter(|cell| cell.formula.is_some());
+        if arrays.filter_map(|cell| cell.array_range).any(torn) {
+            return refuse("Cannot change part of an array formula. Select the entire array.");
+        }
+        let row = |r: MergedRange, row| MergedRange {
+            start_row: row,
+            end_row: row,
+            ..r
+        };
+        let headers = sheet
+            .auto_filter
+            .iter()
+            .map(|f| row(f.range, f.range.start_row));
+        let tables = sheet.tables.iter().flat_map(|t| {
+            let first = t.header_row.then_some(t.range.start_row);
+            let last = t.total_row.then_some(t.range.end_row);
+            first.into_iter().chain(last).map(|r| row(t.range, r))
+        });
+        if headers.chain(tables).any(|r| ranges_intersect(r, range)) {
+            return refuse(MOVE_HEADER_MESSAGE);
+        }
+        // A table without a header row would lose its place just the same.
+        if sheet.tables.iter().any(|t| holds(range, t.range)) {
+            return refuse(MOVE_HEADER_MESSAGE);
+        }
+        check_opaque_table_collision(sheet, |table| {
+            table.range_hint.is_none_or(|r| ranges_intersect(r, range))
+        })
+    }
+}
+
+fn cells_in(sheet: &Sheet, range: MergedRange) -> impl Iterator<Item = (&(u32, u32), &Cell)> {
+    sheet
+        .cells
+        .range((range.start_row, range.start_col)..=(range.end_row, range.end_col))
+        .filter(move |((r, c), _)| range.contains(*r, *c))
+}
