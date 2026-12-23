@@ -284,7 +284,9 @@ impl Package<'_, '_> {
 
     /// Copy a part of the file with its links.
     fn copy(&mut self, path: &str) {
-        self.add(path, Body::Source);
+        let edited = self.plan.edited.get(&path.to_ascii_lowercase());
+        let body = edited.map_or(Body::Source, |xml| Body::New(xml.clone().into_bytes()));
+        self.add(path, body);
         let links = links_path(path);
         if self.plan.archive.has(&links) {
             self.add(&links, Body::Source);

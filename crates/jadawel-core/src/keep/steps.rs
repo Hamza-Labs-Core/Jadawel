@@ -1,0 +1,824 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Where cells went since the file was opened, and what that means for references which
+//! the model does not hold.
+//!
+//! A rule applies to many cells, and its formula is written for the first of them. After a
+//! change the same formula may not be right for all of them any more. So a new rule is
+//! tried for the cells at every edge where something changes. If it is wrong for one of
+//! them, there is no answer, and the caller leaves the rule out and names it.
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+
+use crate::edit::{
+    holds, map_references, ranges_intersect, replace_sheet_refs_in_formula, same_name,
+    shift_formula_relative, Move, Moved,
+};
+use crate::model::{MergedRange, MAX_EXCEL_COLS, MAX_EXCEL_ROWS};
+
+/// The most cells that a rule is tried for.
+const MOST_SAMPLES: usize = 4096;
+
+/// One change of the places of cells or the names of sheets.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Step {
+    /// Rows or columns were inserted, or deleted if `delta` is negative.
+    Shift {
+        sheet: String,
+        at: u32,
+        delta: i64,
+        rows: bool,
+    },
+    Move {
+        from: String,
+        to: String,
+        source: MergedRange,
+        target: MergedRange,
+    },
+    /// The new places of the rows from `first` on.
+    Sort {
+        sheet: String,
+        first: u32,
+        order: Vec<u32>,
+    },
+    Rename {
+        old: String,
+        new: String,
+    },
+    Delete(String),
+}
+
+/// Where a cell went.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Place {
+    Here(u32, u32),
+    /// The cell is gone, or another one took its place.
+    Gone,
+    OtherSheet,
+}
+
+/// Cells and formulas that belong together, as in a rule.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Rule {
+    pub areas: Vec<MergedRange>,
+    pub formulas: Vec<String>,
+}
+
+/// What becomes of something that belongs to cells.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Fate<T> {
+    Stays(T),
+    /// All its cells are gone, and it goes with them.
+    Gone,
+    /// There is no right answer.
+    Lost,
+}
+
+fn cell(row: u32, col: u32) -> MergedRange {
+    MergedRange {
+        start_row: row,
+        start_col: col,
+        end_row: row,
+        end_col: col,
+    }
+}
+
+/// The part of `lo..=hi` that is left, and where.
+fn shift_span(lo: u32, hi: u32, at: u32, delta: i64, limit: u32) -> Option<(u32, u32)> {
+    let count = u32::try_from(delta.unsigned_abs()).ok()?;
+    if delta >= 0 {
+        let to = |i: u32| if i >= at { i.saturating_add(count) } else { i };
+        return (to(lo) < limit).then(|| (to(lo), to(hi).min(limit - 1)));
+    }
+    let end = at.saturating_add(count);
+    let lo = match lo {
+        lo if lo < at => lo,
+        lo if lo >= end => lo - count,
+        _ => at,
+    };
+    let hi = match hi {
+        hi if hi >= end => hi - count,
+        hi if hi >= at => at.checked_sub(1)?,
+        hi => hi,
+    };
+    (lo <= hi).then_some((lo, hi))
+}
+
+pub(super) fn shift_range(r: MergedRange, at: u32, delta: i64, rows: bool) -> Option<MergedRange> {
+    let mut new = r;
+    if rows {
+        if r.start_row > 0 || r.end_row < MAX_EXCEL_ROWS - 1 {
+            (new.start_row, new.end_row) =
+                shift_span(r.start_row, r.end_row, at, delta, MAX_EXCEL_ROWS)?;
+        }
+    } else if r.start_col > 0 || r.end_col < MAX_EXCEL_COLS - 1 {
+        (new.start_col, new.end_col) =
+            shift_span(r.start_col, r.end_col, at, delta, MAX_EXCEL_COLS)?;
+    }
+    Some(new)
+}
+
+/// What is left of `r` without `hole`.
+fn without(r: MergedRange, hole: MergedRange) -> Vec<MergedRange> {
+    if !ranges_intersect(r, hole) {
+        return vec![r];
+    }
+    let mut left = Vec::new();
+    if r.start_row < hole.start_row {
+        left.push(MergedRange {
+            end_row: hole.start_row - 1,
+            ..r
+        });
+    }
+    let middle = MergedRange {
+        start_row: r.start_row.max(hole.start_row),
+        end_row: r.end_row.min(hole.end_row),
+        ..r
+    };
+    if r.start_col < hole.start_col {
+        left.push(MergedRange {
+            end_col: hole.start_col - 1,
+            ..middle
+        });
+    }
+    if r.end_col > hole.end_col {
+        left.push(MergedRange {
+            start_col: hole.end_col + 1,
+            ..middle
+        });
+    }
+    if r.end_row > hole.end_row {
+        left.push(MergedRange {
+            start_row: hole.end_row + 1,
+            ..r
+        });
+    }
+    left
+}
+
+fn common(a: MergedRange, b: MergedRange) -> Option<MergedRange> {
+    ranges_intersect(a, b).then(|| MergedRange {
+        start_row: a.start_row.max(b.start_row),
+        start_col: a.start_col.max(b.start_col),
+        end_row: a.end_row.min(b.end_row),
+        end_col: a.end_col.min(b.end_col),
+    })
+}
+
+/// Whether a reference such as `Jan:Mar!A1` is in the formula. Nothing here follows those.
+fn spans_sheets(formula: &str) -> bool {
+    formula.match_indices('!').any(|(at, _)| {
+        let before = &formula[..at];
+        if let Some(name) = before.strip_suffix('\'') {
+            let start = name.rfind('\'').unwrap_or(0);
+            return name[start..].contains(':') || name[..start].ends_with(':');
+        }
+        let name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '.');
+        before.trim_end_matches(name).ends_with(':')
+    })
+}
+
+fn broken(formula: &str) -> usize {
+    formula.matches("#REF!").count()
+}
+
+fn is_relative(formula: &str) -> bool {
+    !shift_formula_relative(formula, 1, 1).eq_ignore_ascii_case(formula)
+}
+
+/// The first cell of the smallest range around all areas, if an area starts there. The
+/// formulas of a rule are written for it. Otherwise programs do not agree on the cell.
+fn anchor(areas: &[MergedRange]) -> Option<(u32, u32)> {
+    let row = areas.iter().map(|a| a.start_row).min()?;
+    let col = areas.iter().map(|a| a.start_col).min()?;
+    let first = areas.first()?;
+    (first.start_row == row && first.start_col == col).then_some((row, col))
+}
+
+fn relative(formula: &str, from: (u32, u32), to: (u32, u32)) -> String {
+    let distance = |a: u32, b: u32| i64::from(b) - i64::from(a);
+    shift_formula_relative(formula, distance(from.0, to.0), distance(from.1, to.1))
+}
+
+impl Step {
+    /// Whether cells of this sheet change their places.
+    fn moves(&self, sheet: &str) -> bool {
+        match self {
+            Self::Shift { sheet: name, .. } | Self::Sort { sheet: name, .. } => {
+                same_name(name, sheet)
+            }
+            Self::Move { from, to, .. } => same_name(from, sheet) || same_name(to, sheet),
+            Self::Rename { .. } | Self::Delete(_) => false,
+        }
+    }
+
+    /// The name of a sheet after this. `None` if the sheet is gone.
+    fn name(&self, sheet: &str) -> Option<String> {
+        match self {
+            Self::Rename { old, new } if same_name(old, sheet) => Some(new.clone()),
+            Self::Delete(name) if same_name(name, sheet) => None,
+            _ => Some(sheet.to_owned()),
+        }
+    }
+
+    /// Where a reference to cells of a sheet points now.
+    fn reference(&self, sheet: &str, range: MergedRange) -> Moved {
+        match self {
+            Self::Shift {
+                sheet: name,
+                at,
+                delta,
+                rows,
+            } if same_name(name, sheet) => {
+                shift_range(range, *at, *delta, *rows).map_or(Moved::Lost, Moved::Stays)
+            }
+            Self::Move {
+                from,
+                to,
+                source,
+                target,
+            } => Move {
+                from,
+                to,
+                source: *source,
+                target: *target,
+            }
+            .range(sheet, range),
+            _ => Moved::Stays(range),
+        }
+    }
+
+    /// The formula after this, or `None` if it needs cells that are gone.
+    fn formula(&self, formula: &str, home: &str) -> Option<String> {
+        if formula.contains('!') && spans_sheets(formula) && !matches!(self, Self::Sort { .. }) {
+            return None;
+        }
+        let new = match self {
+            Self::Rename { old, new } => replace_sheet_refs_in_formula(formula, old, Some(new)),
+            Self::Delete(name) => {
+                let used = sheets_in(formula, home);
+                if used.iter().any(|sheet| same_name(sheet, name)) {
+                    return None;
+                }
+                formula.to_owned()
+            }
+            Self::Sort { .. } => formula.to_owned(),
+            Self::Shift { sheet: to, .. } | Self::Move { to, .. } => {
+                map_references(formula, [home, home], to, &|sheet, range| {
+                    self.reference(sheet, range)
+                })
+            }
+        };
+        (broken(&new) <= broken(formula)).then_some(new)
+    }
+
+    fn cell(&self, home: &str, row: u32, col: u32) -> Place {
+        match self {
+            Self::Shift {
+                sheet,
+                at,
+                delta,
+                rows,
+            } if same_name(sheet, home) => match shift_range(cell(row, col), *at, *delta, *rows) {
+                Some(r) => Place::Here(r.start_row, r.start_col),
+                None => Place::Gone,
+            },
+            Self::Move {
+                from,
+                to,
+                source,
+                target,
+            } => {
+                if same_name(from, home) && source.contains(row, col) {
+                    if !same_name(to, home) {
+                        return Place::OtherSheet;
+                    }
+                    let row = row - source.start_row + target.start_row;
+                    let col = col - source.start_col + target.start_col;
+                    return Place::Here(row, col);
+                }
+                match same_name(to, home) && target.contains(row, col) {
+                    true => Place::Gone,
+                    false => Place::Here(row, col),
+                }
+            }
+            Self::Sort {
+                sheet,
+                first,
+                order,
+            } if same_name(sheet, home) => {
+                let to = row
+                    .checked_sub(*first)
+                    .and_then(|i| order.get(i as usize).copied());
+                Place::Here(to.unwrap_or(row), col)
+            }
+            _ => Place::Here(row, col),
+        }
+    }
+
+    /// Where the areas of a rule are after this.
+    fn areas(&self, home: &str, areas: &[MergedRange]) -> Fate<Vec<MergedRange>> {
+        if !self.moves(home) {
+            return Fate::Stays(areas.to_vec());
+        }
+        let mut new: Vec<MergedRange> = match self {
+            Self::Shift {
+                at, delta, rows, ..
+            } => areas
+                .iter()
+                .filter_map(|r| shift_range(*r, *at, *delta, *rows))
+                .collect(),
+            Self::Move {
+                from,
+                to,
+                source,
+                target,
+            } => {
+                let leaves = same_name(from, home);
+                let arrives = same_name(to, home);
+                if leaves && !arrives && areas.iter().any(|r| ranges_intersect(*r, *source)) {
+                    return Fate::Lost;
+                }
+                let step = Move {
+                    from,
+                    to,
+                    source: *source,
+                    target: *target,
+                };
+                let mut left = areas.to_vec();
+                if leaves {
+                    left = left.iter().flat_map(|r| without(*r, *source)).collect();
+                }
+                if arrives {
+                    left = left.iter().flat_map(|r| without(*r, *target)).collect();
+                }
+                if leaves && arrives {
+                    let along = areas.iter().filter_map(|r| common(*r, *source));
+                    left.extend(along.map(|r| step.shifted(r)));
+                }
+                left
+            }
+            Self::Sort { first, order, .. } => {
+                let sorted = MergedRange {
+                    start_row: *first,
+                    start_col: 0,
+                    end_row: *first + (order.len() as u32).saturating_sub(1),
+                    end_col: MAX_EXCEL_COLS - 1,
+                };
+                // A rule for all of the rows is still one for all of them.
+                let partly = |r: &MergedRange| {
+                    ranges_intersect(*r, sorted)
+                        && !(r.start_row <= sorted.start_row && r.end_row >= sorted.end_row)
+                };
+                if areas.iter().any(partly) {
+                    return Fate::Lost;
+                }
+                areas.to_vec()
+            }
+            Self::Rename { .. } | Self::Delete(_) => areas.to_vec(),
+        };
+        if new.is_empty() {
+            return Fate::Gone;
+        }
+        if new != areas && anchor(&new).is_none() {
+            new.sort_by_key(|r| (r.start_row, r.start_col));
+        }
+        Fate::Stays(new)
+    }
+
+    /// The first rows and columns behind each edge where something changes.
+    fn edges(&self) -> (Vec<u32>, Vec<u32>) {
+        match self {
+            Self::Shift {
+                at, delta, rows, ..
+            } => {
+                let count = u32::try_from(delta.unsigned_abs()).unwrap_or(u32::MAX);
+                let edges = vec![*at, at.saturating_add(count)];
+                match rows {
+                    true => (edges, Vec::new()),
+                    false => (Vec::new(), edges),
+                }
+            }
+            Self::Move { source, target, .. } => (
+                [source, target]
+                    .iter()
+                    .flat_map(|r| [r.start_row, r.end_row + 1])
+                    .collect(),
+                [source, target]
+                    .iter()
+                    .flat_map(|r| [r.start_col, r.end_col + 1])
+                    .collect(),
+            ),
+            _ => (Vec::new(), Vec::new()),
+        }
+    }
+
+    pub(super) fn rule(&self, home: &str, rule: Rule) -> Fate<Rule> {
+        let areas = match self.areas(home, &rule.areas) {
+            Fate::Stays(areas) => areas,
+            Fate::Gone => return Fate::Gone,
+            Fate::Lost => return Fate::Lost,
+        };
+        if matches!(self, Self::Sort { .. }) {
+            return Fate::Stays(rule);
+        }
+        let mut formulas = Vec::new();
+        for formula in &rule.formulas {
+            let new = match is_relative(formula) {
+                false => self.formula(formula, home),
+                true => self.relative_formula(home, formula, &rule.areas, &areas),
+            };
+            match new {
+                Some(new) => formulas.push(new),
+                None => return Fate::Lost,
+            }
+        }
+        Fate::Stays(Rule { areas, formulas })
+    }
+
+    /// The formula for the first cell of `areas` that means the same for every cell as
+    /// `formula` did for those of `old`.
+    fn relative_formula(
+        &self,
+        home: &str,
+        formula: &str,
+        old: &[MergedRange],
+        areas: &[MergedRange],
+    ) -> Option<String> {
+        let used = sheets_in(formula, home);
+        if !self.moves(home) && !used.iter().any(|sheet| self.moves(sheet)) {
+            // At most the name of a sheet changes.
+            return self.formula(formula, home);
+        }
+        let from = anchor(old)?;
+        let to = anchor(areas)?;
+        // Where the references of a cell are, seen from there.
+        let offsets = RefCell::new(vec![(0i64, 0i64)]);
+        map_references(formula, [home, home], home, &|_, r| {
+            let row = |row: u32| i64::from(row) - i64::from(from.0);
+            let col = |col: u32| i64::from(col) - i64::from(from.1);
+            let mut offsets = offsets.borrow_mut();
+            offsets.push((row(r.start_row), col(r.start_col)));
+            offsets.push((row(r.end_row), col(r.end_col)));
+            Moved::Stays(r)
+        });
+        let offsets = offsets.into_inner();
+        let (rows, cols) = self.edges();
+        let samples = |lo: u32, hi: u32, edges: &[u32], offsets: &mut dyn Iterator<Item = i64>| {
+            let mut list = BTreeSet::from([lo, hi]);
+            for offset in offsets {
+                for edge in edges {
+                    let edge = i64::from(*edge) - offset;
+                    let near = [edge - 1, edge].into_iter();
+                    let near = near.filter(|i| (i64::from(lo)..=i64::from(hi)).contains(i));
+                    list.extend(near.map(|i| i as u32));
+                }
+            }
+            list
+        };
+        let mut new: Option<String> = None;
+        let mut tried = 0;
+        for area in old {
+            let rows = samples(
+                area.start_row,
+                area.end_row,
+                &rows,
+                &mut offsets.iter().map(|o| o.0),
+            );
+            let cols = samples(
+                area.start_col,
+                area.end_col,
+                &cols,
+                &mut offsets.iter().map(|o| o.1),
+            );
+            tried += rows.len() * cols.len();
+            if tried > MOST_SAMPLES {
+                return None;
+            }
+            for &row in &rows {
+                for &col in &cols {
+                    let place = match self.cell(home, row, col) {
+                        Place::Here(row, col) => (row, col),
+                        _ => continue,
+                    };
+                    let here = self.formula(&relative(formula, from, (row, col)), home)?;
+                    let new = new.get_or_insert_with(|| relative(&here, place, to));
+                    if !relative(new, to, place).eq_ignore_ascii_case(&here) {
+                        return None;
+                    }
+                }
+            }
+        }
+        new.filter(|new| broken(new) <= broken(formula))
+    }
+
+    /// The row or column in front of which a page starts.
+    fn page_break(&self, home: &str, index: u32, is_row: bool) -> Option<u32> {
+        match self {
+            Self::Shift {
+                sheet,
+                at,
+                delta,
+                rows,
+            } if same_name(sheet, home) && *rows == is_row => {
+                shift_span(index, index, *at, *delta, MAX_EXCEL_ROWS).map(|(index, _)| index)
+            }
+            _ => Some(index),
+        }
+    }
+}
+
+/// The sheets that the references of a formula are on.
+fn sheets_in(formula: &str, home: &str) -> Vec<String> {
+    let found = RefCell::new(Vec::new());
+    map_references(formula, [home, home], home, &|sheet, range| {
+        found.borrow_mut().push(sheet.to_owned());
+        Moved::Stays(range)
+    });
+    found.into_inner()
+}
+
+/// The steps from the opened file to now, for something on one of its sheets.
+#[derive(Clone, Copy)]
+pub(super) struct Track<'a> {
+    pub steps: &'a [std::sync::Arc<Step>],
+    /// The name of the sheet in the file.
+    pub home: &'a str,
+}
+
+impl Track<'_> {
+    /// Go through all steps, with the name that the sheet has at each of them.
+    fn follow<T>(&self, start: T, mut next: impl FnMut(&Step, &str, T) -> Fate<T>) -> Fate<T> {
+        let mut home = self.home.to_owned();
+        let mut state = start;
+        for step in self.steps {
+            state = match next(step, &home, state) {
+                Fate::Stays(state) => state,
+                other => return other,
+            };
+            match step.name(&home) {
+                Some(name) => home = name,
+                None => return Fate::Gone,
+            }
+        }
+        Fate::Stays(state)
+    }
+
+    /// The name of the sheet now.
+    pub fn name(&self) -> Option<String> {
+        let mut home = self.home.to_owned();
+        for step in self.steps {
+            home = step.name(&home)?;
+        }
+        Some(home)
+    }
+
+    pub fn rule(&self, rule: Rule) -> Fate<Rule> {
+        self.follow(rule, |step, home, rule| step.rule(home, rule))
+    }
+
+    pub fn formula(&self, formula: &str) -> Option<String> {
+        let new = self.follow(formula.to_owned(), |step, home, formula| {
+            step.formula(&formula, home).map_or(Fate::Lost, Fate::Stays)
+        });
+        match new {
+            Fate::Stays(new) => Some(new),
+            _ => None,
+        }
+    }
+
+    pub fn cell(&self, row: u32, col: u32) -> Fate<(u32, u32)> {
+        self.follow((row, col), |step, home, (row, col)| {
+            match step.cell(home, row, col) {
+                Place::Here(row, col) => Fate::Stays((row, col)),
+                Place::Gone => Fate::Gone,
+                Place::OtherSheet => Fate::Lost,
+            }
+        })
+    }
+
+    pub fn page_break(&self, index: u32, is_row: bool) -> Fate<u32> {
+        self.follow(index, |step, home, index| {
+            step.page_break(home, index, is_row)
+                .map_or(Fate::Gone, Fate::Stays)
+        })
+    }
+
+    /// Where a range on this sheet is, and the name of its sheet. `None` if it is gone.
+    pub fn range(&self, range: MergedRange) -> Option<(String, MergedRange)> {
+        let mut home = self.home.to_owned();
+        let mut range = range;
+        for step in self.steps {
+            range = match step.reference(&home, range) {
+                Moved::Stays(range) => range,
+                Moved::Follows(range) => {
+                    if let Step::Move { to, .. } = &**step {
+                        home = to.clone();
+                    }
+                    range
+                }
+                Moved::Lost => return None,
+            };
+            home = step.name(&home)?;
+        }
+        Some((home, range))
+    }
+
+    /// A range of whole rows or columns after rows or columns were inserted or deleted.
+    pub fn across(&self, range: MergedRange) -> Option<MergedRange> {
+        let state = self.follow(range, |step, home, range| match step {
+            Step::Shift {
+                sheet,
+                at,
+                delta,
+                rows,
+            } if same_name(sheet, home) => {
+                shift_range(range, *at, *delta, *rows).map_or(Fate::Gone, Fate::Stays)
+            }
+            _ => Fate::Stays(range),
+        });
+        match state {
+            Fate::Stays(range) => Some(range),
+            _ => None,
+        }
+    }
+
+    /// Whether the range is still in one piece, and all its cells came along.
+    pub fn block(&self, range: MergedRange) -> Option<MergedRange> {
+        let state = self.follow(range, |step, home, range| {
+            let Fate::Stays(areas) = step.areas(home, &[range]) else {
+                return Fate::Lost;
+            };
+            let size = |r: &MergedRange| (r.end_row - r.start_row, r.end_col - r.start_col);
+            match areas.as_slice() {
+                [one] if size(one) == size(&range) => Fate::Stays(*one),
+                _ => Fate::Lost,
+            }
+        });
+        match state {
+            Fate::Stays(range) => Some(range),
+            _ => None,
+        }
+    }
+}
+
+/// Read a list of ranges, as in `A1:B3 D4`.
+pub(super) fn read_areas(text: &str) -> Option<Vec<MergedRange>> {
+    let areas: Option<Vec<_>> = text
+        .split_ascii_whitespace()
+        .map(crate::model::parse_range_ref)
+        .collect();
+    areas.filter(|areas| !areas.is_empty())
+}
+
+pub(super) fn area_name(r: MergedRange) -> String {
+    let first = crate::write::cell_ref_a1(r.start_row, r.start_col);
+    if holds(cell(r.start_row, r.start_col), r) {
+        return first;
+    }
+    format!(
+        "{first}:{}",
+        crate::write::cell_ref_a1(r.end_row, r.end_col)
+    )
+}
+
+pub(super) fn write_areas(areas: &[MergedRange]) -> String {
+    let names: Vec<String> = areas.iter().map(|r| area_name(*r)).collect();
+    names.join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn rows(at: u32, delta: i64) -> Step {
+        Step::Shift {
+            sheet: "S".into(),
+            at,
+            delta,
+            rows: true,
+        }
+    }
+
+    fn cut(source: &str, target: &str) -> Step {
+        let area = |text| read_areas(text).unwrap()[0];
+        Step::Move {
+            from: "S".into(),
+            to: "S".into(),
+            source: area(source),
+            target: area(target),
+        }
+    }
+
+    /// The areas and formula of a rule after some steps.
+    fn rule(steps: Vec<Step>, areas: &str, formula: &str) -> String {
+        let steps: Vec<_> = steps.into_iter().map(Arc::new).collect();
+        let track = Track {
+            steps: &steps,
+            home: "S",
+        };
+        let rule = Rule {
+            areas: read_areas(areas).unwrap(),
+            formulas: vec![formula.into()],
+        };
+        match track.rule(rule) {
+            Fate::Stays(rule) => format!("{} {}", write_areas(&rule.areas), rule.formulas[0]),
+            Fate::Gone => "gone".into(),
+            Fate::Lost => "lost".into(),
+        }
+    }
+
+    #[test]
+    fn rules_follow_their_cells() {
+        // Inserted in front, inside and behind.
+        assert_eq!(
+            rule(vec![rows(0, 2)], "A1:A10", "B1>$D$1"),
+            "A3:A12 B3>$D$3"
+        );
+        assert_eq!(
+            rule(vec![rows(4, 1)], "A1:A10", "B1>$D$9"),
+            "A1:A11 B1>$D$10"
+        );
+        assert_eq!(rule(vec![rows(10, 1)], "A1:A10", "B1>5"), "A1:A10 B1>5");
+        // The first cell is gone, and the next one takes its place.
+        assert_eq!(rule(vec![rows(0, -1)], "A1:A10", "B1>5"), "A1:A9 B1>5");
+        assert_eq!(
+            rule(vec![rows(0, -1)], "A1:A10", "$B1>$D$5"),
+            "A1:A9 $B1>$D$4"
+        );
+        assert_eq!(rule(vec![rows(0, -10)], "A1:A10", "B1>5"), "gone");
+        assert_eq!(rule(vec![rows(4, -1)], "A1:A3", "$D$5>1"), "lost");
+        // Each cell is compared with the one below it, which is no longer so.
+        assert_eq!(rule(vec![rows(4, 1)], "A1:A10", "A1>A2"), "lost");
+        assert_eq!(rule(vec![rows(0, 1)], "A1:A10", "A1>A2"), "A2:A11 A2>A3");
+        // All rules are above the new row, and all they look at is below it.
+        assert_eq!(rule(vec![rows(4, 1)], "A1:A3", "A1>A9"), "A1:A3 A1>A10");
+    }
+
+    #[test]
+    fn rules_are_split_when_cells_are_cut() {
+        assert_eq!(
+            rule(vec![cut("A1:A2", "D1:D2")], "A1:A5", "5"),
+            "A3:A5 D1:D2 5"
+        );
+        assert_eq!(
+            rule(vec![cut("A2", "A9")], "A1:A3", "A1>5"),
+            "A1 A3 A9 A1>5"
+        );
+        // Column B stays, so the formula cannot be the same for both parts.
+        assert_eq!(rule(vec![cut("A2", "D2")], "A1:A3", "B1>5"), "lost");
+        assert_eq!(rule(vec![cut("C1", "A1:A1")], "A1", "5"), "gone");
+    }
+
+    #[test]
+    fn names_of_sheets_are_followed() {
+        let steps = || {
+            vec![
+                Step::Rename {
+                    old: "Other".into(),
+                    new: "My 'data'".into(),
+                },
+                Step::Shift {
+                    sheet: "My 'data'".into(),
+                    at: 0,
+                    delta: 1,
+                    rows: false,
+                },
+            ]
+        };
+        assert_eq!(
+            rule(steps(), "A1:A2", "Other!$A$1:$A$3"),
+            "A1:A2 'My ''data'''!$B$1:$B$3"
+        );
+        assert_eq!(rule(steps(), "A1:A2", "Jan:Mar!$A$1"), "lost");
+        assert_eq!(
+            rule(steps(), "A1:A2", r#""Other!A1""#),
+            r#"A1:A2 "Other!A1""#
+        );
+        let gone = vec![Step::Delete("Other".into())];
+        assert_eq!(rule(gone.clone(), "A1", "Other!$A$1"), "lost");
+        assert_eq!(rule(gone, "A1", "Third!$A$1"), "A1 Third!$A$1");
+    }
+
+    #[test]
+    fn sorting_keeps_rules_for_all_sorted_rows() {
+        let sort = || {
+            vec![Step::Sort {
+                sheet: "S".into(),
+                first: 1,
+                order: vec![3, 2, 1],
+            }]
+        };
+        assert_eq!(rule(sort(), "A2:A4", "A2>5"), "A2:A4 A2>5");
+        assert_eq!(rule(sort(), "A3", "5"), "lost");
+        assert_eq!(rule(sort(), "A9", "5"), "A9 5");
+    }
+
+    #[test]
+    fn whole_columns_stay_whole() {
+        assert_eq!(
+            rule(vec![rows(3, 2)], "A1:A1048576", "COUNTIF($A:$A,A1)>1"),
+            "A1:A1048576 COUNTIF($A:$A,A1)>1"
+        );
+    }
+}

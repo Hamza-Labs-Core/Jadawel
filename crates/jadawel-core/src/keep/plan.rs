@@ -5,9 +5,11 @@ use std::collections::{HashMap, HashSet};
 
 use roxmltree::Node;
 
+use super::adjust::{self, Outcome};
 use super::package::{Archive, Link};
+use super::steps::{Fate, Track};
 use super::xml::{child, elements, raw};
-use super::{print, Kept, Source, R};
+use super::{print, Kept, Source, Special, R};
 use crate::losses::{self, KindSet, LossKind as K};
 use crate::model::{Hyperlink, Sheet, Workbook};
 
@@ -18,6 +20,8 @@ pub(super) struct Plan<'a> {
     pub sheets: Vec<SheetPlan<'a>>,
     /// Lower-case names of parts that are left out.
     pub dropped: HashSet<String>,
+    /// Parts by their lower-case names that point to other cells now.
+    pub edited: HashMap<String, String>,
     /// Saved views name every sheet, so they go when one of the sheets does.
     pub views_dropped: bool,
     /// What is lost outside the sheets.
@@ -39,6 +43,10 @@ pub(super) struct SheetPlan<'a> {
     pub same_drawing: bool,
     /// Positions of elements in the sheet that are left out, and of extensions.
     pub dropped: HashSet<usize>,
+    /// Changes to the elements that stay.
+    pub edits: Vec<(std::ops::Range<usize>, String)>,
+    /// What cells have besides the model, in their new places. Only if cells moved.
+    pub special: Option<Special>,
     /// Links to other parts that are written, without tables and the drawing.
     pub links: Vec<Link>,
     /// The links in cells, or `None` if they are the ones in the file.
@@ -257,6 +265,7 @@ impl<'a> Plan<'a> {
             archive: Archive::open(&source.bytes)?,
             sheets: Vec::new(),
             dropped: HashSet::new(),
+            edited: HashMap::new(),
             views_dropped: false,
             lost: KindSet::default(),
         };
@@ -337,7 +346,23 @@ impl<'a> Plan<'a> {
                 _ if forbidden => true,
                 Points::Nowhere => false,
                 Points::Anywhere => !changed.is_empty(),
-                Points::Named => !changed.is_empty() && changed.in_text(&self.archive.text(name)?),
+                Points::Named if changed.is_empty() => false,
+                Points::Named => {
+                    let xml = self.archive.text(name)?;
+                    let is_source = name.starts_with("xl/pivotcache/");
+                    let new = (is_source && changed.in_text(&xml))
+                        .then(|| adjust::pivot_source(&self.wb.steps, changed, &xml))
+                        .flatten();
+                    match new {
+                        Some(new) => {
+                            if new != xml {
+                                self.edited.insert(name.clone(), new);
+                            }
+                            false
+                        }
+                        None => changed.in_text(&xml),
+                    }
+                }
             };
             if wrong {
                 gone.insert(name.clone());
@@ -345,22 +370,23 @@ impl<'a> Plan<'a> {
         }
         // What belongs to cells goes with them.
         let mut unnamed = HashSet::new();
-        let paths: Vec<(String, bool)> = {
+        let paths: Vec<(String, Option<usize>)> = {
             let mut left = HashMap::new();
-            for (sheet, own) in self.wb.sheets.iter().zip(&self.sheets) {
+            for (index, own) in self.sheets.iter().enumerate() {
                 if let Some(kept) = own.kept.filter(|_| !own.copy) {
-                    left.insert(kept.path.to_ascii_lowercase(), sheet.moved);
+                    let moved = self.wb.sheets[index].moved.then_some(index);
+                    left.insert(kept.path.to_ascii_lowercase(), moved);
                 }
             }
             names
                 .iter()
                 .filter(|n| n.starts_with("xl/worksheets/") && n.ends_with(".xml"))
                 .map(|name| (name.clone(), left.get(name).copied()))
-                .filter(|(_, moved)| *moved != Some(false))
-                .map(|(name, moved)| (name, moved.is_none()))
+                .filter(|(_, moved)| *moved != Some(None))
+                .map(|(name, moved)| (name, moved.flatten()))
                 .collect()
         };
-        for (path, deleted) in paths {
+        for (path, moved) in paths {
             for link in self.archive.links(&path) {
                 let kind = kind_of(&link);
                 if let Some(part) = link
@@ -368,9 +394,19 @@ impl<'a> Plan<'a> {
                     .filter(|_| is_own(&kind) && belongs_to_cells(&kind))
                 {
                     let part = part.to_ascii_lowercase();
+                    let track = moved.and_then(|index| self.track(index));
+                    if let Some(track) = track.filter(|_| kind == "pivottable") {
+                        let xml = self.archive.text(&part)?;
+                        if let Some(new) = adjust::pivot_table(track, &xml) {
+                            if new != xml {
+                                self.edited.insert(part, new);
+                            }
+                            continue;
+                        }
+                    }
                     // The sheet itself reports what it loses.
                     unnamed.insert(part.clone());
-                    if deleted || kind == "pivottable" {
+                    if moved.is_none() || kind == "pivottable" {
                         gone.insert(part);
                     }
                 }
@@ -442,6 +478,45 @@ impl<'a> Plan<'a> {
         sheets.count() < self.source.names.len() || !known.is_subset(&here)
     }
 
+    /// How to follow what is on a sheet, if it is the one of the file.
+    fn track(&self, index: usize) -> Option<Track<'a>> {
+        let own = &self.sheets[index];
+        let kept = own.kept.filter(|_| !own.copy)?;
+        let track = Track {
+            steps: &self.wb.steps,
+            home: self.source.names.get(&kept.position)?,
+        };
+        (track.name()? == self.wb.sheets[index].name).then_some(track)
+    }
+
+    /// The parts with the notes of a sheet, for their new cells. `None` if there is
+    /// something else among them.
+    fn notes(
+        &mut self,
+        track: Track<'_>,
+        links: &[Link],
+        drawing: Option<&str>,
+    ) -> Option<HashMap<String, String>> {
+        let mut edited = HashMap::new();
+        for link in links {
+            let kind = kind_of(link);
+            let is_drawing = kind == "vmldrawing" && Some(&*link.id) == drawing;
+            if !is_drawing && !matches!(kind.as_str(), "comments" | "threadedcomment") {
+                continue;
+            }
+            let part = link.part.as_ref()?.to_ascii_lowercase();
+            let xml = self.archive.text(&part)?;
+            let new = match is_drawing {
+                true => adjust::notes(track, &xml)?,
+                false => adjust::comments(track, &xml)?,
+            };
+            if new != xml {
+                edited.insert(part, new);
+            }
+        }
+        Some(edited)
+    }
+
     fn is_dropped(&self, link: &Link) -> bool {
         link.part
             .as_ref()
@@ -460,6 +535,7 @@ impl<'a> Plan<'a> {
         };
         let old = kept.model.as_deref()?;
         let links = self.archive.links(&kept.path);
+        let track = self.track(index);
         let mut own = std::mem::take(&mut self.sheets[index]);
         if kept.shell.is_empty() {
             // A chart sheet, for example. It is kept whole or not at all.
@@ -488,14 +564,23 @@ impl<'a> Plan<'a> {
         let mut unneeded = HashSet::new();
         let list = child(root, "extLst").into_iter().flat_map(elements);
         // Notes and controls are drawn by an old kind of drawing, and go with it.
-        let undrawn = child(root, "legacyDrawing").is_some_and(|node| {
-            let id = node.attribute((R, "id"));
-            sheet.moved
-                || own.copy
-                || links
-                    .iter()
-                    .any(|l| Some(&*l.id) == id && self.is_dropped(l))
-        });
+        let drawing = child(root, "legacyDrawing").and_then(|node| node.attribute((R, "id")));
+        let mut undrawn = drawing
+            .is_some_and(|id| own.copy || links.iter().any(|l| l.id == id && self.is_dropped(l)));
+        if sheet.moved {
+            let notes = track.filter(|_| !undrawn);
+            match notes.and_then(|track| self.notes(track, &links, drawing)) {
+                Some(edited) => self.edited.extend(edited),
+                None => undrawn = true,
+            }
+        }
+        // Rules in the newer form that belong to those in the older one.
+        let is_rule = |node: Node<'_, '_>| {
+            let name = node.tag_name().name();
+            name == "conditionalFormatting"
+                || (name == "ext" && child(node, "conditionalFormattings").is_some())
+        };
+        let mut lost_rules = false;
         for node in elements(root).chain(list) {
             let ids: Vec<&str> = node
                 .descendants()
@@ -511,8 +596,18 @@ impl<'a> Plan<'a> {
                 Some(link) => self.is_dropped(link) || (own.copy && is_own(&kind_of(link))),
                 None => false,
             };
-            let points = points_to_cells(node);
-            if (points && (sheet.moved || elsewhere.in_text(raw(node))))
+            let mut outcome = Outcome::default();
+            if points_to_cells(node) && (sheet.moved || elsewhere.in_text(raw(node))) {
+                outcome = track.map_or_else(Outcome::lost, |track| adjust::element(track, node));
+            }
+            if outcome.lost {
+                own.lost.add(losses::element(node));
+                lost_rules |= is_rule(node);
+            }
+            if outcome.gone && !outcome.lost {
+                // It went with its cells.
+                own.dropped.insert(node.range().start);
+            } else if outcome.gone
                 || (undrawn && matches!(name, "legacyDrawing" | "oleObjects" | "controls"))
                 || (self.views_dropped && name == "customSheetViews")
                 || ids.iter().any(missing)
@@ -521,7 +616,19 @@ impl<'a> Plan<'a> {
                 own.lost.add(losses::element(node));
                 unneeded.extend(ids.iter().map(|id| id.to_string()));
             } else {
+                own.edits.extend(outcome.edits);
                 needed.extend(ids.iter().map(|id| id.to_string()));
+            }
+        }
+        if lost_rules {
+            let linked = |node: &Node<'_, '_>| {
+                is_rule(*node)
+                    && (node.tag_name().name() == "ext"
+                        || node.descendants().any(|n| n.tag_name().name() == "id"))
+            };
+            let list = child(root, "extLst").into_iter().flat_map(elements);
+            for node in elements(root).chain(list).filter(linked) {
+                own.dropped.insert(node.range().start);
             }
         }
         for link in &links {
@@ -530,7 +637,9 @@ impl<'a> Plan<'a> {
                 continue;
             }
             let homeless = (own.copy && is_own(&kind))
-                || (sheet.moved && belongs_to_cells(&kind))
+                || (sheet.moved
+                    && belongs_to_cells(&kind)
+                    && !matches!(kind.as_str(), "comments" | "threadedcomment" | "pivottable"))
                 || (undrawn && matches!(kind.as_str(), "comments" | "threadedcomment"))
                 || self.is_dropped(link);
             let wanted = needed.contains(&link.id) || !unneeded.contains(&link.id);
@@ -544,9 +653,31 @@ impl<'a> Plan<'a> {
 
         let same_shell = same_shell(old, sheet);
         if sheet.moved {
-            for special in sheet.special.values() {
-                own.lost.add(special.kinds);
+            let mut moved = Special::new();
+            for (&(row, col), special) in sheet.special.iter() {
+                let mut special = special.clone();
+                let place = track.filter(|_| special.table.is_none());
+                let place = place.map_or(Fate::Lost, |track| track.cell(row, col));
+                let place = match place {
+                    Fate::Stays(place) => place,
+                    Fate::Gone => continue,
+                    Fate::Lost => {
+                        own.lost.add(special.kinds);
+                        continue;
+                    }
+                };
+                if let Some(formula) = &special.formula {
+                    let new = track.and_then(|track| track.formula(formula));
+                    let now = sheet.cells.get(&place).and_then(|c| c.formula.as_deref());
+                    if now.is_some() && now != new.as_deref() {
+                        own.lost.add(special.kinds);
+                        continue;
+                    }
+                    special.formula = new.map(Into::into);
+                }
+                moved.insert(place, special);
             }
+            own.special = Some(moved);
             if old.columns != sheet.columns && !super::sheet::wide_columns(root).is_empty() {
                 own.lost.insert(K::RowsColumns);
             }
@@ -593,6 +724,7 @@ impl<'a> Plan<'a> {
             && !own.copy
             && !sheet.moved
             && own.dropped.is_empty()
+            && own.edits.is_empty()
             && own.hyperlinks.is_none();
         self.sheets[index] = own;
         Some(())
@@ -614,10 +746,13 @@ fn hyperlinks(
     let mut used = Vec::new();
     // A place in this workbook is right as long as its cells are where they were.
     let misses = |place: &str| {
-        changed.in_text(place)
-            || (sheet.moved
-                && !place.contains('!')
-                && crate::model::parse_range_ref(place).is_some())
+        if crate::edit::is_place(place) {
+            // The model has brought it up to date.
+            return false;
+        }
+        place.contains("#REF!")
+            || changed.in_text(place)
+            || (sheet.moved && !place.contains('!') && place.contains(':'))
     };
     for node in list.into_iter().flat_map(elements) {
         let id = node.attribute((R, "id"));

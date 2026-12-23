@@ -1236,6 +1236,9 @@ pub struct Workbook {
     pub(crate) unkept: crate::losses::Unkept,
     /// The opened file, which a save starts from.
     pub(crate) source: Option<Arc<crate::keep::Source>>,
+    /// Where cells and sheets went since the file was opened, so that a save can bring
+    /// along what the model does not hold.
+    pub(crate) steps: Vec<Arc<crate::keep::Step>>,
     /// Set while an edit rewrites drawings, for the check that they still fit.
     pub(crate) drawing_change: DrawingChange,
     /// Which state the references to cells and sheets are in, and those to tables.
@@ -1282,8 +1285,15 @@ impl Workbook {
             omitted_names: false,
             unkept: Default::default(),
             source: None,
+            steps: Vec::new(),
             drawing_change: DrawingChange::None,
             references: (0, 0),
+        }
+    }
+
+    pub(crate) fn record(&mut self, step: crate::keep::Step) {
+        if self.source.is_some() {
+            self.steps.push(Arc::new(step));
         }
     }
 
@@ -1291,6 +1301,7 @@ impl Workbook {
     #[doc(hidden)]
     pub fn forget_source(&mut self) {
         self.source = None;
+        self.steps.clear();
     }
 
     pub fn style(&self, style_id: usize) -> &CellStyle {

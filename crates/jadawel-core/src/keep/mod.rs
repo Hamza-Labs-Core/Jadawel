@@ -10,9 +10,11 @@
 //! What is kept may point to cells. Once cells of a sheet have moved, or the sheet has
 //! another name or is gone, whatever points there would be wrong. It is left out, and
 //! [`losses`] names it.
+mod adjust;
 mod package;
 mod plan;
 mod sheet;
+mod steps;
 mod strings;
 mod styles;
 mod workbook;
@@ -28,6 +30,7 @@ use roxmltree::Node;
 use crate::losses::{KindSet, LossKind};
 use crate::model::{Cell, CellValue, Sheet, Workbook};
 use package::Archive;
+pub(crate) use steps::Step;
 use xml::{child, elements, is_on, raw};
 
 const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
