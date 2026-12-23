@@ -195,6 +195,23 @@ pub fn resolve_ooxml_target(base_dir: &str, target: &str) -> Result<String> {
     Ok(stack.join("/"))
 }
 
+/// A part name without its `%20` and the like. `None` if it has none, or cannot be read.
+/// Use it only to look for a part, because it may have any character.
+pub(crate) fn percent_decoded(path: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(path.len());
+    let mut rest = path.bytes();
+    while let Some(byte) = rest.next() {
+        if byte != b'%' {
+            bytes.push(byte);
+            continue;
+        }
+        let mut digit = || char::from(rest.next()?).to_digit(16);
+        bytes.push((digit()? * 16 + digit()?) as u8);
+    }
+    let decoded = String::from_utf8(bytes).ok()?;
+    (decoded != path).then_some(decoded)
+}
+
 /// Whether a drawing may bring this part along when the workbook is saved.
 /// Parts that the workbook writes itself are not taken from a drawing.
 pub(crate) fn is_drawing_part_name(path: &str) -> bool {
@@ -331,15 +348,24 @@ impl SafeZip {
     }
 
     fn find(&self, key: &str) -> Option<usize> {
-        self.index_by_path
-            .get(key)
-            .or_else(|| self.index_by_lower.get(&key.to_ascii_lowercase()))
-            .copied()
+        let find = |key: &str| {
+            self.index_by_path
+                .get(key)
+                .or_else(|| self.index_by_lower.get(&key.to_ascii_lowercase()))
+                .copied()
+        };
+        // Some programs write the names of links with `%20`, and those of parts without.
+        find(key).or_else(|| find(&percent_decoded(key)?))
     }
 
     pub fn contains(&self, path: &str) -> bool {
         let key = path.trim_start_matches('/');
         self.find(key).is_some()
+    }
+
+    /// Whether there is a part with this name, as it is.
+    pub(crate) fn has_exactly(&self, path: &str) -> bool {
+        self.index_by_lower.contains_key(&path.to_ascii_lowercase())
     }
 
     pub fn entry_names(&self) -> Vec<String> {

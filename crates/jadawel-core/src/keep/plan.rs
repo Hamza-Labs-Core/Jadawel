@@ -1,0 +1,817 @@
+// SPDX-License-Identifier: MPL-2.0
+//! What a save keeps of the opened file. The message before a save and the save itself
+//! both follow this plan, so that they cannot disagree.
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+
+use roxmltree::Node;
+
+use super::package::{Archive, Link};
+use super::xml::{child, elements, raw};
+use super::{print, Kept, Source, R};
+use crate::losses::{self, KindSet, LossKind as K};
+use crate::model::{Hyperlink, Sheet, Workbook};
+
+pub(super) struct Plan<'a> {
+    pub wb: &'a Workbook,
+    pub source: &'a Source,
+    pub archive: Archive<'a>,
+    pub sheets: Vec<SheetPlan<'a>>,
+    /// Lower-case names of parts that are left out.
+    pub dropped: HashSet<String>,
+    /// Saved views name every sheet, so they go when one of the sheets does.
+    pub views_dropped: bool,
+    /// What is lost outside the sheets.
+    pub lost: KindSet,
+}
+
+/// One sheet of the model.
+#[derive(Default)]
+pub(super) struct SheetPlan<'a> {
+    /// The sheet of the file that this one starts from.
+    pub kept: Option<&'a Kept>,
+    /// Another sheet has the part of the file already.
+    pub copy: bool,
+    /// The cells and rows are the ones in the file.
+    pub same_cells: bool,
+    /// Nothing about the sheet has changed.
+    pub same: bool,
+    /// The drawing is written as it was, because the model could not read all of it.
+    pub same_drawing: bool,
+    /// Positions of elements in the sheet that are left out, and of extensions.
+    pub dropped: HashSet<usize>,
+    /// Links to other parts that are written, without tables and the drawing.
+    pub links: Vec<Link>,
+    /// The links in cells, or `None` if they are the ones in the file.
+    pub hyperlinks: Option<String>,
+    pub lost: KindSet,
+}
+
+impl SheetPlan<'_> {
+    /// Whether this is not an ordinary sheet, but one with a single chart, for example.
+    pub fn is_foreign(&self) -> bool {
+        self.kept.is_some_and(|kept| kept.shell.is_empty())
+    }
+}
+
+/// Whether an element of a sheet can point to cells.
+fn points_to_cells(node: Node<'_, '_>) -> bool {
+    match node.tag_name().name() {
+        "ext" => !elements(node).all(|content| {
+            matches!(
+                content.tag_name().name(),
+                "slicerList" | "timelineRefs" | "calcFeatures"
+            )
+        }),
+        "sheetPr" | "dimension" | "sheetViews" | "sheetFormatPr" | "cols" | "sheetData"
+        | "sheetCalcPr" | "sheetProtection" | "autoFilter" | "sortState" | "mergeCells"
+        | "phoneticPr" | "hyperlinks" | "printOptions" | "pageMargins" | "pageSetup"
+        | "headerFooter" | "customProperties" | "drawing" | "legacyDrawingHF" | "drawingHF"
+        | "picture" | "tableParts" | "extLst" => false,
+        _ => true,
+    }
+}
+
+enum Points {
+    Nowhere,
+    /// To cells of sheets that it names.
+    Named,
+    /// Nobody knows.
+    Anywhere,
+}
+
+fn part_points(path: &str) -> Points {
+    let starts = |prefixes: &[&str]| prefixes.iter().any(|p| path.starts_with(p));
+    if starts(&[
+        "xl/pivotcache/pivotcachedefinition",
+        "xl/pivottables/",
+        "xl/slicercaches/",
+        "xl/timelinecaches/",
+        "xl/ctrlprops/",
+        "xl/drawings/vmldrawing",
+    ]) {
+        Points::Named
+    } else if path.ends_with(".rels")
+        || path == "[content_types].xml"
+        || starts(&[
+            "docprops/",
+            "customxml/",
+            "customui/",
+            "_xmlsignatures/",
+            "xl/activex/",
+            "xl/calcchain",
+            "xl/charts/",
+            "xl/chartsheets/",
+            "xl/comments",
+            "xl/connections",
+            "xl/customdata/",
+            "xl/customproperty/",
+            "xl/diagrams/",
+            "xl/dialogsheets/",
+            "xl/drawings/",
+            "xl/embeddings/",
+            "xl/externallinks/",
+            "xl/featurepropertybag/",
+            "xl/ink/",
+            "xl/macrosheets/",
+            "xl/media/",
+            "xl/metadata.xml",
+            "xl/model/",
+            "xl/persons/",
+            "xl/pivotcache/",
+            "xl/printersettings/",
+            "xl/querytables/",
+            "xl/richdata/",
+            "xl/sharedstrings.xml",
+            "xl/slicers/",
+            "xl/styles.xml",
+            "xl/tables/",
+            "xl/theme/",
+            "xl/threadedcomments/",
+            "xl/timelines/",
+            "xl/vba",
+            "xl/workbook.xml",
+            "xl/worksheets/",
+        ])
+    {
+        Points::Nowhere
+    } else {
+        Points::Anywhere
+    }
+}
+
+/// The XML with every `&apos;`, `&#39;` or `&#x27;` as the character that it means.
+fn decoded(xml: &str) -> Cow<'_, str> {
+    if !xml.contains('&') {
+        return xml.into();
+    }
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let end = rest.bytes().take(12).position(|b| b == b';');
+        let found = end.and_then(|end| {
+            let found = match &rest[1..end] {
+                "apos" => '\'',
+                "quot" => '"',
+                "lt" => '<',
+                "gt" => '>',
+                "amp" => '&',
+                name => {
+                    let number = name.strip_prefix('#')?;
+                    let code = match number.strip_prefix('x') {
+                        Some(hex) => u32::from_str_radix(hex, 16),
+                        None => number.parse(),
+                    };
+                    char::from_u32(code.ok()?)?
+                }
+            };
+            Some((found, end + 1))
+        });
+        let (found, len) = found.unwrap_or(('&', 1));
+        out.push(found);
+        rest = &rest[len..];
+    }
+    out.push_str(rest);
+    out.into()
+}
+
+/// Sheets whose cells are elsewhere now, by the names they have in the file.
+#[derive(Clone)]
+pub(super) struct Changed(Vec<[String; 2]>);
+
+impl Changed {
+    fn add(&mut self, name: &str) {
+        let name = name.to_lowercase();
+        self.0.push([name.clone(), name.replace('\'', "''")]);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether `text` may point to one of the sheets. It may say so for others too.
+    pub fn in_text(&self, text: &str) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        let text = decoded(text);
+        if !text.contains('!') && !text.contains("sheet") {
+            return false;
+        }
+        let text = text.to_lowercase();
+        self.0.iter().any(|[name, quoted]| {
+            text.contains(&format!("{name}!"))
+                || text.contains(&format!("{quoted}'!"))
+                || text.match_indices("sheet").any(|(at, found)| {
+                    let value = text[at + found.len()..].trim_start().strip_prefix('=');
+                    let value = value.map(str::trim_start).unwrap_or_default();
+                    ['"', '\''].iter().any(|quote| {
+                        let value = value.strip_prefix(*quote);
+                        let rest = value.and_then(|value| value.strip_prefix(&**name));
+                        rest.is_some_and(|rest| rest.starts_with(*quote))
+                    })
+                })
+                // The first sheet of several, as in `Jan:Mar!A1`.
+                || text.match_indices(&format!("{quoted}:")).any(|(at, found)| {
+                    let rest = &text[at + found.len()..];
+                    rest.chars()
+                        .take_while(|c| !matches!(c, '<' | '>' | '(' | ',' | ';'))
+                        .any(|c| c == '!')
+                })
+        })
+    }
+}
+
+fn kind_of(link: &Link) -> String {
+    let kind = link.kind.rsplit('/').next().unwrap_or_default();
+    kind.to_ascii_lowercase()
+}
+
+/// Links that the XML of a sheet does not mention, to parts that belong to one sheet only.
+fn is_own(kind: &str) -> bool {
+    matches!(
+        kind,
+        "comments"
+            | "threadedcomment"
+            | "vmldrawing"
+            | "pivottable"
+            | "slicer"
+            | "timeline"
+            | "control"
+            | "ctrlprop"
+            | "oleobject"
+            | "package"
+            | "querytable"
+    )
+}
+
+/// Links to parts that point to cells of the sheet itself.
+fn belongs_to_cells(kind: &str) -> bool {
+    !matches!(
+        kind,
+        "slicer"
+            | "timeline"
+            | "printersettings"
+            | "customproperty"
+            | "image"
+            | "hyperlink"
+            | "vmldrawing"
+    )
+}
+
+fn same_links(old: &Sheet, sheet: &Sheet) -> bool {
+    old.charts == sheet.charts
+        && old.drawing_parts == sheet.drawing_parts
+        && old.chart_parts == sheet.chart_parts
+}
+
+/// Everything about a sheet that its XML holds, except for cells and links in them.
+fn same_shell(old: &Sheet, sheet: &Sheet) -> bool {
+    old.right_to_left == sheet.right_to_left
+        && old.show_gridlines == sheet.show_gridlines
+        && old.protection == sheet.protection
+        && old.protected == sheet.protected
+        && old.tab_color == sheet.tab_color
+        && old.merged_cells == sheet.merged_cells
+        && old.columns == sheet.columns
+        && old.auto_filter == sheet.auto_filter
+        && old.filter_parts == sheet.filter_parts
+        && old.default_col_width_px == sheet.default_col_width_px
+        && old.default_row_height_px == sheet.default_row_height_px
+        && old.freeze_panes == sheet.freeze_panes
+        && old.charts.is_empty() == sheet.charts.is_empty()
+        && old.drawing_parts.is_some() == sheet.drawing_parts.is_some()
+}
+
+fn same_tables(old: &Sheet, sheet: &Sheet) -> bool {
+    old.tables == sheet.tables
+        && old.opaque_tables == sheet.opaque_tables
+        // A damaged table is repaired, and its headers with it.
+        && !sheet.tables.iter().any(|t| t.dirty)
+}
+
+impl<'a> Plan<'a> {
+    pub fn new(wb: &'a Workbook, source: &'a Source) -> Option<Self> {
+        let mut plan = Self {
+            wb,
+            source,
+            archive: Archive::open(&source.bytes)?,
+            sheets: Vec::new(),
+            dropped: HashSet::new(),
+            views_dropped: false,
+            lost: KindSet::default(),
+        };
+        let mut claimed = HashSet::new();
+        for sheet in &wb.sheets {
+            let mut own = SheetPlan {
+                kept: sheet.kept.as_deref().filter(|k| k.model.is_some()),
+                ..Default::default()
+            };
+            if let Some(kept) = own.kept {
+                own.copy = !claimed.insert(kept.path.to_ascii_lowercase());
+                let old = kept.model.as_ref()?;
+                own.same_cells = kept.print == print(sheet)
+                    && old.rows == sheet.rows
+                    && old.hidden_row_ranges == sheet.hidden_row_ranges
+                    && same_tables(old, sheet);
+                own.same_drawing = !own.copy && same_links(old, sheet);
+            }
+            plan.sheets.push(own);
+        }
+        let here = plan.sheets.iter().filter(|s| s.kept.is_some() && !s.copy);
+        let deleted = here.count() < source.names.len();
+        // Charts show values of cells on any sheet. Otherwise the model knows better, except
+        // where it does not have everything.
+        let still = !deleted && plan.sheets.iter().all(|s| s.same_cells);
+        for (sheet, own) in wb.sheets.iter().zip(&mut plan.sheets) {
+            let nothing = sheet.charts.is_empty() && sheet.drawing_parts.is_none();
+            own.same_drawing &= still || nothing || (sheet.lost_drawings && !sheet.moved);
+        }
+        if deleted {
+            let book = plan.archive.text("xl/workbook.xml")?;
+            plan.views_dropped = book.contains("customWorkbookViews");
+            if plan.views_dropped {
+                plan.lost.insert(K::CustomViews);
+            }
+        }
+        let changed = plan.changed();
+        plan.drop_parts(&changed)?;
+        for index in 0..plan.sheets.len() {
+            plan.sheet(index, &changed)?;
+        }
+        if wb.omitted_names {
+            plan.lost.insert(K::Names);
+        }
+        (!plan.archive.exhausted).then_some(plan)
+    }
+
+    /// The sheets that the model has under the same name and with all cells in place.
+    fn changed(&self) -> Changed {
+        let mut names = self.source.names.clone();
+        for (sheet, own) in self.wb.sheets.iter().zip(&self.sheets) {
+            if let Some(kept) = own.kept.filter(|_| !own.copy && !sheet.moved) {
+                if names.get(&kept.position) == Some(&sheet.name) {
+                    names.remove(&kept.position);
+                }
+            }
+        }
+        let names = names.into_values().map(|name| name.to_lowercase());
+        Changed(
+            names
+                .map(|name| [name.clone(), name.replace('\'', "''")])
+                .collect(),
+        )
+    }
+
+    /// Decide which parts cannot be written.
+    fn drop_parts(&mut self, changed: &Changed) -> Option<()> {
+        let names: Vec<String> = self.source.parts.clone();
+        let mut gone = HashSet::new();
+        let macros = names.iter().any(|name| {
+            losses::part_kind(name) == Some(K::Macros) && !name.starts_with("customui")
+        });
+        for name in &names {
+            let kind = losses::part_kind(name);
+            // An `.xlsx` file must not have macros, and a signature is for the old content.
+            let forbidden = kind == Some(K::Signature) || (kind == Some(K::Macros) && macros);
+            let wrong = match part_points(name) {
+                _ if forbidden => true,
+                Points::Nowhere => false,
+                Points::Anywhere => !changed.is_empty(),
+                Points::Named => !changed.is_empty() && changed.in_text(&self.archive.text(name)?),
+            };
+            if wrong {
+                gone.insert(name.clone());
+            }
+        }
+        // What belongs to cells goes with them.
+        let mut unnamed = HashSet::new();
+        let paths: Vec<(String, bool)> = {
+            let mut left = HashMap::new();
+            for (sheet, own) in self.wb.sheets.iter().zip(&self.sheets) {
+                if let Some(kept) = own.kept.filter(|_| !own.copy) {
+                    left.insert(kept.path.to_ascii_lowercase(), sheet.moved);
+                }
+            }
+            names
+                .iter()
+                .filter(|n| n.starts_with("xl/worksheets/") && n.ends_with(".xml"))
+                .map(|name| (name.clone(), left.get(name).copied()))
+                .filter(|(_, moved)| *moved != Some(false))
+                .map(|(name, moved)| (name, moved.is_none()))
+                .collect()
+        };
+        for (path, deleted) in paths {
+            for link in self.archive.links(&path) {
+                let kind = kind_of(&link);
+                if let Some(part) = link
+                    .part
+                    .filter(|_| is_own(&kind) && belongs_to_cells(&kind))
+                {
+                    let part = part.to_ascii_lowercase();
+                    // The sheet itself reports what it loses.
+                    unnamed.insert(part.clone());
+                    if deleted || kind == "pivottable" {
+                        gone.insert(part);
+                    }
+                }
+            }
+        }
+        // A part cannot be written without the ones it needs.
+        loop {
+            let before = gone.len();
+            for name in &names {
+                if gone.contains(name)
+                    || name.ends_with(".rels")
+                    || name.starts_with("xl/worksheets/")
+                    || name.starts_with("xl/chartsheets/")
+                    || name == "xl/workbook.xml"
+                {
+                    continue;
+                }
+                let links = self.archive.links(name);
+                if links
+                    .iter()
+                    .filter_map(|l| l.part.as_ref())
+                    .any(|part| gone.contains(&part.to_ascii_lowercase()))
+                {
+                    gone.insert(name.clone());
+                }
+            }
+            // Slicers name their tables and pivot tables without a link.
+            let sliced = |name: &String| {
+                ["xl/slicer", "xl/timeline"]
+                    .iter()
+                    .any(|p| name.starts_with(p))
+            };
+            let broken = gone.iter().any(|n| n.starts_with("xl/pivot") || sliced(n))
+                || self.a_table_is_gone();
+            if broken {
+                gone.extend(names.iter().filter(|n| sliced(n)).cloned());
+            }
+            if gone.len() == before {
+                break;
+            }
+        }
+        for name in &gone {
+            if !unnamed.contains(name) && !name.ends_with(".rels") {
+                if let Some(kind) = losses::part_kind(name) {
+                    self.lost.insert(kind);
+                }
+            }
+        }
+        self.dropped = gone;
+        Some(())
+    }
+
+    fn a_table_is_gone(&self) -> bool {
+        let here: HashSet<u32> = self
+            .wb
+            .sheets
+            .iter()
+            .flat_map(|s| s.tables.iter().map(|t| t.id))
+            .collect();
+        // A sheet that was deleted took its tables along. Its model is gone too, so count.
+        let known: HashSet<u32> = self
+            .sheets
+            .iter()
+            .filter(|own| !own.copy)
+            .filter_map(|own| own.kept?.model.as_ref())
+            .flat_map(|old| old.tables.iter().map(|t| t.id))
+            .collect();
+        let sheets = self.sheets.iter().filter(|s| s.kept.is_some() && !s.copy);
+        sheets.count() < self.source.names.len() || !known.is_subset(&here)
+    }
+
+    fn is_dropped(&self, link: &Link) -> bool {
+        link.part
+            .as_ref()
+            .is_some_and(|part| self.dropped.contains(&part.to_ascii_lowercase()))
+    }
+
+    fn sheet(&mut self, index: usize, changed: &Changed) -> Option<()> {
+        let wb = self.wb;
+        let sheet = &wb.sheets[index];
+        let Some(kept) = self.sheets[index].kept else {
+            // A new sheet, or one without a part in the file.
+            let mut own = std::mem::take(&mut self.sheets[index]);
+            own.lost.add(sheet.unkept.kinds());
+            own.hyperlinks = hyperlinks(None, sheet, &[], &mut own, changed);
+            self.sheets[index] = own;
+            return Some(());
+        };
+        let old = kept.model.as_deref()?;
+        let links = self.archive.links(&kept.path);
+        let mut own = std::mem::take(&mut self.sheets[index]);
+        if kept.shell.is_empty() {
+            // A chart sheet, for example. It is kept whole or not at all.
+            own.same = own.same_cells && !own.copy && !sheet.moved && same_shell(old, sheet);
+            own.same &= !links.iter().any(|link| self.is_dropped(link));
+            // A sheet of old macros has no place in every file.
+            let path = kept.path.to_ascii_lowercase();
+            own.same &= !self.dropped.contains(&path);
+            if own.same {
+                own.links = links;
+                own.links.retain(|link| !link.is("drawing"));
+            } else {
+                own.lost
+                    .insert(losses::part_kind(&path).unwrap_or(K::OtherSheets));
+                own.kept = None;
+                own.hyperlinks = hyperlinks(None, sheet, &[], &mut own, changed);
+            }
+            self.sheets[index] = own;
+            return Some(());
+        }
+
+        let doc = roxmltree::Document::parse(&kept.shell).ok()?;
+        let root = doc.root_element();
+        // What names its own sheet still means the first one in a copy.
+        let mut elsewhere = changed.clone();
+        if own.copy {
+            elsewhere.add(self.source.names.get(&kept.position)?);
+        }
+        let mut needed = HashSet::new();
+        let mut unneeded = HashSet::new();
+        let list = child(root, "extLst").into_iter().flat_map(elements);
+        // Notes and controls are drawn by an old kind of drawing, and go with it.
+        let undrawn = child(root, "legacyDrawing").is_some_and(|node| {
+            let id = node.attribute((R, "id"));
+            sheet.moved
+                || own.copy
+                || links
+                    .iter()
+                    .any(|l| Some(&*l.id) == id && self.is_dropped(l))
+        });
+        let by_id = by_id(&links);
+        for node in elements(root).chain(list) {
+            let ids: Vec<&str> = node
+                .descendants()
+                .flat_map(|n| n.attributes())
+                .filter(|a| a.namespace() == Some(R))
+                .map(|a| a.value())
+                .collect();
+            let name = node.tag_name().name();
+            if matches!(name, "extLst" | "drawing" | "tableParts" | "hyperlinks") {
+                continue;
+            }
+            let missing = |id: &&str| match by_id.get(*id) {
+                Some(link) => self.is_dropped(link) || (own.copy && is_own(&kind_of(link))),
+                None => false,
+            };
+            if name == "sheetViews" {
+                // Which cell of a pivot table is selected. The rest of the view stays.
+                for part in node.descendants() {
+                    let id = part.attribute((R, "id"));
+                    match id.filter(|_| part.tag_name().name() == "pivotSelection") {
+                        Some(id) if missing(&id) => {
+                            own.dropped.insert(part.range().start);
+                            unneeded.insert(id.to_owned());
+                        }
+                        _ => needed.extend(id.map(str::to_owned)),
+                    }
+                }
+                continue;
+            }
+            let points = points_to_cells(node);
+            if (points && (sheet.moved || elsewhere.in_text(raw(node))))
+                || (undrawn && matches!(name, "legacyDrawing" | "oleObjects" | "controls"))
+                || (self.views_dropped && name == "customSheetViews")
+                || ids.iter().any(missing)
+            {
+                own.dropped.insert(node.range().start);
+                own.lost.add(losses::element(node));
+                unneeded.extend(ids.iter().map(|id| id.to_string()));
+            } else {
+                needed.extend(ids.iter().map(|id| id.to_string()));
+            }
+        }
+        for link in &links {
+            let kind = kind_of(link);
+            if matches!(kind.as_str(), "table" | "drawing" | "hyperlink") {
+                continue;
+            }
+            let homeless = (own.copy && is_own(&kind))
+                || (sheet.moved && belongs_to_cells(&kind))
+                || (undrawn && matches!(kind.as_str(), "comments" | "threadedcomment"))
+                || self.is_dropped(link);
+            let wanted = needed.contains(&link.id) || !unneeded.contains(&link.id);
+            if wanted && !homeless {
+                own.links.push(link.clone());
+            } else {
+                own.lost.add(losses::relationship(&link.kind));
+            }
+        }
+        own.hyperlinks = hyperlinks(Some(root), sheet, &links, &mut own, changed);
+
+        let same_shell = same_shell(old, sheet);
+        if sheet.moved {
+            for special in sheet.special.values() {
+                own.lost.add(special.kinds);
+            }
+            if old.columns != sheet.columns && !super::sheet::wide_columns(root).is_empty() {
+                own.lost.insert(K::RowsColumns);
+            }
+        } else {
+            for (place, special) in sheet.special.iter() {
+                if sheet.cells.get(place).is_some_and(|c| special.is_lost(c)) {
+                    own.lost.add(special.kinds);
+                }
+            }
+        }
+        if !own.same_cells {
+            own.lost.add(sheet.unkept.rows);
+        }
+        let drawings = links.iter().filter(|link| link.is("drawing"));
+        let drawings: Vec<&Link> = drawings.collect();
+        own.same_drawing &= !drawings.iter().any(|link| self.is_dropped(link));
+        if sheet.lost_drawings && own.same_drawing {
+            // What the reader does not know stays. What is damaged does not.
+            let start: Vec<_> = drawings.iter().filter_map(|l| l.part.clone()).collect();
+            let archive = &mut self.archive;
+            own.same_drawing = start
+                .iter()
+                .all(|part| super::package::is_whole(archive, part))
+                && !super::package::reachable(archive, start)
+                    .iter()
+                    .filter(|path| path.ends_with(".xml"))
+                    .any(|path| changed.in_text(&archive.text(path).unwrap_or_default()));
+        }
+        if !own.same_drawing {
+            if sheet.lost_drawings {
+                own.lost.insert(K::Drawings);
+            }
+            // What the drawing leads to and the model does not have, such as the workbook
+            // with the values of a chart that was copied from Word.
+            let start = drawings.iter().filter_map(|link| link.part.clone());
+            let mut parts = super::package::reachable(&mut self.archive, start.collect());
+            for part in drawings.iter().filter_map(|link| link.part.as_ref()) {
+                parts.remove(&part.to_ascii_lowercase());
+            }
+            let files = old.drawing_parts.iter().flat_map(|d| d.files.keys());
+            for path in files.chain(&old.chart_paths) {
+                parts.remove(&path.trim_start_matches('/').to_ascii_lowercase());
+            }
+            for kind in parts.iter().filter_map(|path| losses::part_kind(path)) {
+                own.lost.insert(kind);
+            }
+        }
+        own.same = own.same_cells
+            && same_shell
+            && !own.copy
+            && !sheet.moved
+            && own.dropped.is_empty()
+            && own.hyperlinks.is_none();
+        self.sheets[index] = own;
+        Some(())
+    }
+}
+
+/// The links by their ids. The first one counts.
+fn by_id(links: &[Link]) -> HashMap<&str, &Link> {
+    links.iter().rev().map(|link| (&*link.id, link)).collect()
+}
+
+/// The links in cells, if they are not those in the file any more.
+fn hyperlinks(
+    root: Option<Node<'_, '_>>,
+    sheet: &Sheet,
+    links: &[Link],
+    own: &mut SheetPlan<'_>,
+    changed: &Changed,
+) -> Option<String> {
+    let list = root.and_then(|root| child(root, "hyperlinks"));
+    let mut done = HashSet::new();
+    let mut xml = String::new();
+    let mut same = true;
+    let mut used = Vec::new();
+    // A place in this workbook is right as long as its cells are where they were.
+    let misses = |place: &str| {
+        changed.in_text(place)
+            || (sheet.moved
+                && !place.contains('!')
+                && crate::model::parse_range_ref(place).is_some())
+    };
+    let by_id = by_id(links);
+    for node in list.into_iter().flat_map(elements) {
+        let id = node.attribute((R, "id"));
+        let link = id.and_then(|id| by_id.get(id).copied());
+        let place = node.attribute("location");
+        let range = node
+            .attribute("ref")
+            .and_then(crate::model::parse_range_ref);
+        let target = match link {
+            Some(link) if link.external => Some(super::link_target(&link.target, place)),
+            Some(link) => Some(link.target.clone()),
+            None => place.map(str::to_owned),
+        };
+        let (Some(range), Some(target), false) = (range, target, sheet.moved) else {
+            same = false;
+            continue;
+        };
+        // The reader stops there too, so the rest of such a link is not known.
+        let rows = u64::from(range.end_row - range.start_row) + 1;
+        let cols = u64::from(range.end_col - range.start_col) + 1;
+        if rows * cols > crate::parser::xlsx::MAX_HYPERLINK_RANGE_CELLS as u64 {
+            same = false;
+            own.lost.insert(K::Links);
+            continue;
+        }
+        let cells: Vec<_> = (range.start_row..=range.end_row)
+            .flat_map(|r| (range.start_col..=range.end_col).map(move |c| (r, c)))
+            .collect();
+        let whole = cells.iter().all(|&(r, c)| {
+            let now = sheet
+                .get_cell(r, c)
+                .and_then(|cell| cell.hyperlink.as_deref());
+            now.is_some_and(|now| {
+                *now.target == *target
+                    && now.is_external == link.is_some_and(|l| l.external)
+                    && now.display.as_deref() == node.attribute("display")
+                    && now.tooltip.as_deref() == node.attribute("tooltip")
+            })
+        });
+        if !whole {
+            same = false;
+            continue;
+        }
+        done.extend(cells);
+        if link.is_none_or(|l| !l.external) && misses(&target) {
+            same = false;
+            own.lost.insert(K::Links);
+            continue;
+        }
+        used.extend(link.cloned());
+        xml += raw(node);
+    }
+    let mut ids: HashSet<String> = links.iter().map(|l| l.id.to_ascii_lowercase()).collect();
+    let mut made: HashMap<String, String> = HashMap::new();
+    for (&(r, c), cell) in &sheet.cells {
+        let Some(link) = cell
+            .hyperlink
+            .as_deref()
+            .filter(|_| !done.contains(&(r, c)))
+        else {
+            continue;
+        };
+        same = false;
+        if !link.is_external && misses(&link.target) {
+            own.lost.insert(K::Links);
+            continue;
+        }
+        xml += &hyperlink(r, c, link, &mut |address| {
+            let id = made.entry(address.to_owned()).or_insert_with(|| {
+                let id = super::package::new_id(&mut ids);
+                used.push(Link {
+                    id: id.clone(),
+                    kind: format!("{R}/hyperlink"),
+                    target: address.to_owned(),
+                    external: true,
+                    part: None,
+                });
+                id
+            });
+            id.clone()
+        });
+    }
+    own.links.extend(used);
+    (!same).then(|| {
+        if xml.is_empty() {
+            return xml;
+        }
+        // The fragments may use the prefixes of the root, which the new sheet has too.
+        let name = list.map_or("hyperlinks", |n| super::xml::tag_name(&raw(n)[1..]));
+        let own_names = match name {
+            "hyperlinks" => format!(r#" xmlns="{}""#, super::MAIN),
+            _ => String::new(),
+        };
+        format!("<{name}{own_names}>{xml}</{name}>")
+    })
+}
+
+fn hyperlink(row: u32, col: u32, link: &Hyperlink, id: &mut dyn FnMut(&str) -> String) -> String {
+    use super::xml::escape;
+    let cell = crate::write::cell_ref_a1(row, col);
+    let mut xml = format!(r#"<hyperlink xmlns="{}" ref="{cell}""#, super::MAIN);
+    let place = if link.is_external {
+        let (address, place) = match link.target.split_once('#') {
+            Some((address, place)) if !address.is_empty() => (address, place),
+            _ => (&*link.target, ""),
+        };
+        xml += &format!(r#" xmlns:r="{R}" r:id="{}""#, escape(&id(address)));
+        place
+    } else {
+        link.target.trim_start_matches('#')
+    };
+    for (name, value) in [
+        ("location", place),
+        ("tooltip", link.tooltip.as_deref().unwrap_or_default()),
+        ("display", link.display.as_deref().unwrap_or_default()),
+    ] {
+        if !value.is_empty() {
+            xml += &format!(" {name}=\"{}\"", escape(value));
+        }
+    }
+    xml + "/>"
+}

@@ -220,6 +220,7 @@ impl EditSession {
             return Err(invalid("This operation is too large to undo."));
         }
         permute(sheet, first, &order);
+        sheet.moved |= !order.is_empty();
         apply(sheet);
         if order.is_empty() {
             refresh_visibility(&mut self.wb, index);
@@ -262,6 +263,7 @@ pub(super) struct RowChange {
     filter: Option<AutoFilter>,
     parts: crate::filter::FilterParts,
     hidden: Vec<u32>,
+    moved: bool,
 }
 impl RowChange {
     fn capture(sh: &Sheet, index: usize, first: u32, order: &[u32]) -> Self {
@@ -285,6 +287,7 @@ impl RowChange {
             filter: sh.auto_filter.clone(),
             parts: sh.filter_parts.clone(),
             hidden: sh.filter_hidden_rows.iter().copied().collect(),
+            moved: sh.moved,
         }
     }
     pub(super) fn size(&self) -> usize {
@@ -314,6 +317,7 @@ impl RowChange {
         }
         sh.auto_filter = self.filter.take();
         sh.filter_parts = std::mem::take(&mut self.parts);
+        sh.moved = self.moved;
         *self = inverse;
     }
 }
