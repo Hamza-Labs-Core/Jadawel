@@ -917,16 +917,28 @@ fn reading_takes_time_in_proportion_to_the_size() {
     let mut slow = Vec::new();
     for (kind, cases, read) in kinds {
         for (what, make) in cases {
-            let (small, large) = (make(10_000), make(40_000));
-            let best = |input: &str| {
-                let runs = (0..3).map(|_| {
-                    let start = Instant::now();
-                    read(input);
-                    start.elapsed()
-                });
-                runs.min().unwrap().as_secs_f64()
+            let time = |input: &str| {
+                let start = Instant::now();
+                read(input);
+                start.elapsed().as_secs_f64()
             };
-            let (a, b) = (best(&small), best(&large));
+            // So much that a run takes far longer than a pause of the machine does.
+            let mut size = 10_000;
+            let mut small = make(size);
+            while size < 40_000 && time(&small) < 0.02 {
+                size *= 2;
+                small = make(size);
+            }
+            let large = make(4 * size);
+            // The best of three runs, and of more if they say that it is slow.
+            let (mut a, mut b) = (f64::INFINITY, f64::INFINITY);
+            for run in 0..9 {
+                a = a.min(time(&small));
+                b = b.min(time(&large));
+                if run >= 2 && b / a <= 9.0 {
+                    break;
+                }
+            }
             println!("{kind} {what}: {:.1} ms, {:.1} ms", a * 1e3, b * 1e3);
             // Very short times say little.
             if b > 0.05 && b / a > 9.0 {
