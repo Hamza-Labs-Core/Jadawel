@@ -1656,6 +1656,7 @@ fn assert_uncached_pass2_wrapped_unsupported_flags_incomplete(is_array: bool) {
     assert_eq!(w.get_address(), "C1");
     // The -1 is no result: Excel can work the formula out.
     assert_eq!(w.get_display_value(), "#UNKNOWN!");
+    w.set_ui_rtl(false);
     assert!(w.get_cell_note().contains("cannot work out"));
     w.set_cell_error("#LIMIT!".into());
     assert!(w.get_cell_note().contains("too large"));
