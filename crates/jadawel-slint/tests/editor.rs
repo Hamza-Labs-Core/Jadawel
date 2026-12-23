@@ -1259,34 +1259,42 @@ fn saved_elsewhere(s: &EditSession) -> EditSession {
     EditSession::from_workbook(book)
 }
 
-/// What a cell shows whose saved result was 5 once it reads a formula that is too large.
-fn kept_or_not(s: EditSession) -> [(&'static str, JadawelEditor); 2] {
-    [("5", editor(saved_elsewhere(&s))), ("#LIMIT!", editor(s))]
-}
-
-#[test]
-fn genuine_limit_error_preserves_dependent_cached_values() {
+fn a_limit_behind_a_reference_book() -> EditSession {
     let mut s = EditSession::new_blank(false);
     s.set_cell_input(0, 0, 3, "5").unwrap();
     s.set_cell_input(0, 0, 0, "=D1").unwrap();
     s.set_cell_input(0, 0, 1, "=A1").unwrap();
     s.set_cell_input(0, 0, 2, "=IFERROR(A1,0)").unwrap();
-    for (expected, w) in kept_or_not(s) {
-        assert_eq!(w.get_address(), "A1");
-        input(&w, "=SUMPRODUCT(D1:D200001)");
-        assert!(w.get_recalc_incomplete() && w.get_unsupported_formulas());
-        // Dependent B1 (=A1) and C1 (=IFERROR(A1,0)) must both preserve their cached 5.
-        assert!(w.invoke_navigate(0, 1, false));
-        assert_eq!(w.get_address(), "B1");
-        assert_eq!(w.get_display_value(), expected);
-        assert!(w.invoke_navigate(0, 1, false));
-        assert_eq!(w.get_address(), "C1");
-        assert_eq!(w.get_display_value(), expected);
-    }
+    s
+}
+
+fn a_limit_behind_a_reference(expected: &str, w: JadawelEditor) {
+    assert_eq!(w.get_address(), "A1");
+    input(&w, "=SUMPRODUCT(D1:D200001)");
+    assert!(w.get_recalc_incomplete() && w.get_unsupported_formulas());
+    // Dependent B1 (=A1) and C1 (=IFERROR(A1,0)) must both preserve their cached 5.
+    assert!(w.invoke_navigate(0, 1, false));
+    assert_eq!(w.get_address(), "B1");
+    assert_eq!(w.get_display_value(), expected);
+    assert!(w.invoke_navigate(0, 1, false));
+    assert_eq!(w.get_address(), "C1");
+    assert_eq!(w.get_display_value(), expected);
 }
 
 #[test]
-fn lookup_and_aggregate_dependents_preserve_cached_values_on_limit() {
+fn genuine_limit_error_preserves_dependent_cached_values() {
+    a_limit_behind_a_reference(
+        "5",
+        editor(saved_elsewhere(&a_limit_behind_a_reference_book())),
+    );
+}
+
+#[test]
+fn a_limit_behind_a_reference_does_not_keep_a_result_of_our_own() {
+    a_limit_behind_a_reference("#LIMIT!", editor(a_limit_behind_a_reference_book()));
+}
+
+fn a_limit_behind_a_lookup_book() -> EditSession {
     let mut s = EditSession::new_blank(false);
     s.set_cell_input(0, 0, 3, "5").unwrap();
     s.set_cell_input(0, 0, 0, "=D1").unwrap();
@@ -1296,22 +1304,37 @@ fn lookup_and_aggregate_dependents_preserve_cached_values_on_limit() {
     // E1 (col 4) is blank; F1 (col 5) uses blank-matching SUMIF against A1:A1.
     s.set_cell_input(0, 0, 5, r#"=SUMIF(E1:E1,"",A1:A1)"#)
         .unwrap();
-    for (expected, w) in kept_or_not(s) {
-        assert_eq!(w.get_address(), "A1");
-        input(&w, "=SUMPRODUCT(D1:D200001)");
-        assert!(w.get_recalc_incomplete() && w.get_unsupported_formulas());
-        for (col_step, addr) in [(1, "B1"), (1, "C1"), (3, "F1")] {
-            for _ in 0..col_step {
-                assert!(w.invoke_navigate(0, 1, false));
-            }
-            assert_eq!(w.get_address(), addr);
-            assert_eq!(
-                w.get_display_value(),
-                expected,
-                "{addr} must only preserve a 5 of the file when A1 hits range limit"
-            );
+    s
+}
+
+fn a_limit_behind_a_lookup(expected: &str, w: JadawelEditor) {
+    assert_eq!(w.get_address(), "A1");
+    input(&w, "=SUMPRODUCT(D1:D200001)");
+    assert!(w.get_recalc_incomplete() && w.get_unsupported_formulas());
+    for (col_step, addr) in [(1, "B1"), (1, "C1"), (3, "F1")] {
+        for _ in 0..col_step {
+            assert!(w.invoke_navigate(0, 1, false));
         }
+        assert_eq!(w.get_address(), addr);
+        assert_eq!(
+            w.get_display_value(),
+            expected,
+            "{addr} must only preserve a 5 of the file when A1 hits range limit"
+        );
     }
+}
+
+#[test]
+fn lookup_and_aggregate_dependents_preserve_cached_values_on_limit() {
+    a_limit_behind_a_lookup(
+        "5",
+        editor(saved_elsewhere(&a_limit_behind_a_lookup_book())),
+    );
+}
+
+#[test]
+fn a_limit_behind_a_lookup_does_not_keep_a_result_of_our_own() {
+    a_limit_behind_a_lookup("#LIMIT!", editor(a_limit_behind_a_lookup_book()));
 }
 
 #[test]
