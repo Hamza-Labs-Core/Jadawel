@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 //! UI integration tests for the in-app update banner, bilingual "Check for updates"
-//! command palette entry, and dirty/mid-edit install handoff guard across
-//! `JadawelEditor` and `JadawelWindow`.
+//! command palette entry, and dirty/mid-edit install handoff guard in
+//! `JadawelEditor`.
 
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::Duration;
 
 use i_slint_backend_testing::ElementHandle;
@@ -15,8 +14,7 @@ use jadawel_slint::update::{
     parse_release_public_key, HandoffDecision, ManualCheckAction, UpdateModel, RELEASE_PUB_HEX,
 };
 use jadawel_slint::{
-    bind_editor, demo_workbook, Accents, EditAction, JadawelController, JadawelEditor,
-    JadawelWindow, KitText, MemoryClipboard, Tokens, UpdatePhase,
+    bind_editor, Accents, EditAction, JadawelEditor, KitText, Tokens, UpdatePhase,
 };
 use maktab_kit::update::{AuthenticodePolicy, Lang, ReleaseAsset, StagedUpdate, UpdateConfig};
 use slint::platform::{Key, PointerEventButton, WindowEvent};
@@ -302,81 +300,4 @@ fn editor_handoff_guard_blocks_inline_cell_edit_formula_bar_and_dirty_workbook()
         model.begin_handoff(ui.get_dirty(), ui.get_editing_active(), false),
         HandoffDecision::Proceed(_)
     ));
-}
-
-#[test]
-fn viewer_window_wires_update_banner_in_ltr_and_rtl() {
-    if !has_debug_info() {
-        return;
-    }
-    i_slint_backend_testing::init_no_event_loop();
-    let ctrl = JadawelController::with_clipboard(demo_workbook(), Arc::new(MemoryClipboard::new()));
-    let ui = JadawelWindow::new().unwrap();
-    ui.window().set_size(LogicalSize::new(1100., 700.));
-    ctrl.bind_window(&ui);
-    ui.show().unwrap();
-
-    assert_eq!(
-        ui.global::<Tokens>().get_accent(),
-        ui.global::<Accents>().get_jadawel()
-    );
-    assert_eq!(ui.get_update_phase(), UpdatePhase::Idle);
-    assert_eq!(ui.get_update_banner_height(), 0.0);
-
-    let checks = Rc::new(Cell::new(0usize));
-    let installs = Rc::new(Cell::new(0usize));
-    let dismisses = Rc::new(Cell::new(0usize));
-
-    let c = checks.clone();
-    ui.on_check_updates(move || c.set(c.get() + 1));
-    let i = installs.clone();
-    ui.on_install_update(move || i.set(i.get() + 1));
-    let d = dismisses.clone();
-    ui.on_dismiss_update(move || d.set(d.get() + 1));
-
-    for (rtl, dark) in [(false, false), (true, true)] {
-        ui.set_ui_rtl(rtl);
-        ui.set_dark_theme(dark);
-        ui.set_update_phase(UpdatePhase::Available);
-        ui.set_update_version("0.2.0".into());
-        ui.set_update_message("Jadawel 0.2.0 is available.".into());
-        assert_eq!(ui.get_update_banner_height(), 42.0);
-
-        let t = ui.global::<KitText>();
-        let before_i = installs.get();
-        click_label(&ui, &t.get_update_now());
-        assert_eq!(installs.get(), before_i + 1);
-
-        let before_d = dismisses.get();
-        click_label(&ui, &t.get_update_dismiss());
-        assert_eq!(dismisses.get(), before_d + 1);
-    }
-
-    ui.set_update_phase(UpdatePhase::Failed);
-    ui.set_update_message("Update failed.".into());
-    let t = ui.global::<KitText>();
-    let before_c = checks.get();
-    click_label(&ui, &t.get_update_retry());
-    assert_eq!(checks.get(), before_c + 1);
-
-    // About dialog exposes a reachable bilingual "Check for updates" button in JadawelWindow.
-    for (rtl, label) in [
-        (false, "Check for updates"),
-        (true, "التحقق من وجود تحديثات"),
-    ] {
-        ui.set_ui_rtl(rtl);
-        ui.invoke_open_about();
-        assert!(ui.get_show_about());
-        let before = checks.get();
-        click_label(&ui, label);
-        assert_eq!(
-            checks.get(),
-            before + 1,
-            "About dialog manual check should trigger check-updates (rtl={rtl})"
-        );
-        assert!(
-            !ui.get_show_about(),
-            "clicking Check for updates should close the About dialog"
-        );
-    }
 }

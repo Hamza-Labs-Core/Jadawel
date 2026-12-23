@@ -9,11 +9,12 @@ use std::time::Duration;
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 use jadawel_core::model::{Sheet, SourceFormat, Workbook};
 use jadawel_core::EditSession;
-use jadawel_slint::{
-    bind_editor, JadawelController, JadawelEditor, JadawelWindow, MemoryClipboard, TooltipState,
-};
+use jadawel_slint::{bind_editor, JadawelEditor, MemoryClipboard, TooltipState};
 use slint::platform::{Key, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize};
+
+mod viewer_host;
+use viewer_host::{ViewerDriver, ViewerWindow};
 
 fn wait(ms: u64) {
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(ms));
@@ -259,12 +260,17 @@ fn a_click_on_a_rail_icon_runs_its_command() {
     assert!(!w.get_inspector_open());
 }
 
-fn viewer() -> (JadawelController, JadawelWindow) {
+fn viewer_tip(win: &ViewerWindow) -> Option<String> {
+    let state = win.global::<viewer_host::TooltipState>();
+    state.get_visible().then(|| state.get_text().to_string())
+}
+
+fn viewer() -> (ViewerDriver, ViewerWindow) {
     i_slint_backend_testing::init_no_event_loop();
     let mut wb = Workbook::new("example.test", SourceFormat::Xlsx);
     wb.sheets.push(Sheet::new("S"));
-    let ctrl = JadawelController::with_clipboard(wb, Arc::new(MemoryClipboard::new()));
-    let win = JadawelWindow::new().unwrap();
+    let ctrl = ViewerDriver::with_clipboard(wb, Arc::new(MemoryClipboard::new()));
+    let win = ViewerWindow::new().unwrap();
     win.window().set_size(LogicalSize::new(1100., 700.));
     ctrl.bind_window(&win);
     win.show().unwrap();
@@ -312,20 +318,20 @@ fn viewer_buttons_are_icons_with_tooltips() {
             button(&win, label);
         }
     }
-    let delay = win.global::<TooltipState>().get_delay() as u64;
+    let delay = win.global::<viewer_host::TooltipState>().get_delay() as u64;
     hover(&win, "Zoom in");
     wait(delay + 50);
-    assert_eq!(tip(&win).as_deref(), Some("Zoom in"));
+    assert_eq!(viewer_tip(&win).as_deref(), Some("Zoom in"));
     leave(&win);
     // The zoom button shows a value; its tooltip says what it does.
     hover(&win, "Reset zoom");
     wait(delay + 50);
-    assert_eq!(tip(&win).as_deref(), Some("Reset zoom"));
+    assert_eq!(viewer_tip(&win).as_deref(), Some("Reset zoom"));
     leave(&win);
     // Keyboard focus shows the tooltip at once.
     win.invoke_focus_about_button();
     wait(1);
-    assert_eq!(tip(&win).as_deref(), Some("About"));
+    assert_eq!(viewer_tip(&win).as_deref(), Some("About"));
     // In Arabic, the theme button names the other theme in Arabic.
     win.set_ui_rtl(true);
     win.set_dark_theme(true);
