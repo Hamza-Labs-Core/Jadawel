@@ -21,6 +21,7 @@ To leave a cell without keeping what you typed, press <kbd>Esc</kbd>. <kbd>Ctrl+
 - A number such as `42` or `3.5` becomes a number.
 - `TRUE` or `FALSE` becomes a true or false value.
 - Text that starts with `=` becomes a formula, for example `=A1*3`.
+- A formula can use whole columns and rows: `=SUM(A:A)` adds up column A, and `=SUM(4:4)` row 4. Only the cells that are filled are read.
 - Text that starts with `'` stays text, for example `'00123`. The apostrophe is not shown in the cell.
 - A number with a leading zero, such as `00123`, stays text.
 - Anything else stays text.

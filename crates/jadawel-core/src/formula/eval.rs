@@ -10,7 +10,9 @@ use crate::error::Result;
 use crate::formula::ast::{BinaryOp, CellCoord, DependencyGraph, Expr, UnaryOp};
 use crate::formula::parser::parse_formula;
 use crate::hijri::{self, HijriDate, HijriLang};
-use crate::model::{Cell, CellError, CellValue, Workbook, MAX_CELL_TEXT_CHARS};
+use crate::model::{
+    Cell, CellError, CellValue, Workbook, MAX_CELL_TEXT_CHARS, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
+};
 use crate::numfmt;
 
 /// Strict safety bounds for formula evaluation on untrusted spreadsheets.
@@ -266,6 +268,7 @@ fn recalculate_workbook_inner(
         &parsed,
         &mut deadline,
         limits.max_steps.saturating_sub(preflight_steps),
+        true,
     )?;
     if graph_timed_out {
         let mut unsupported_coords: BTreeSet<CellCoord> = BTreeSet::new();
@@ -351,6 +354,7 @@ fn recalculate_workbook_inner(
         unsupported: false,
         limit_hit: false,
         limit_coords: BTreeSet::new(),
+        totals: Some(HashMap::new()),
         circular: &circular,
     };
 
@@ -466,6 +470,8 @@ fn recalculate_workbook_inner(
     // Evaluate CSE / dynamic array follower cells and converge array-to-array and
     // array-to-ordinary dependency chains in a bounded topological fixed-point loop.
     if !array_anchors.is_empty() {
+        // From here on cells change after they were read.
+        ctx.totals = None;
         if ctx.is_exhausted() {
             ctx.timed_out = true;
         } else {
@@ -837,6 +843,7 @@ pub fn evaluate_formula_str_at(
         unsupported: false,
         limit_hit: false,
         limit_coords: BTreeSet::new(),
+        totals: Some(HashMap::new()),
         circular: &empty,
     };
     ctx.eval_expr(wb, sheet_idx, row, col, &expr)
@@ -881,6 +888,7 @@ pub fn evaluate_formula_str_with_clock(
         unsupported: false,
         limit_hit: false,
         limit_coords: BTreeSet::new(),
+        totals: Some(HashMap::new()),
         circular: &empty,
     };
     let value = ctx.eval_expr(wb, sheet_idx, row, col, &expr);
@@ -919,7 +927,21 @@ struct EvalCtx<'a, 'c> {
     /// or missing wall-clock error (as opposed to a user-entered error literal),
     /// so dependent formulas preserve their cached values instead of overwriting them.
     limit_coords: BTreeSet<CellCoord>,
+    /// What the ranges that were read add up to. Every cell of a range is worked out
+    /// before the first formula that reads it, so the next one can use the same totals.
+    totals: Option<HashMap<(usize, u32, u32, u32, u32), RangeTotals>>,
     circular: &'a HashSet<CellCoord>,
+}
+
+/// What `SUM`, `AVERAGE`, `MIN`, `MAX`, `COUNT` and `COUNTA` need of a range.
+#[derive(Clone, Copy)]
+struct RangeTotals {
+    error: Option<CellError>,
+    sum: f64,
+    numbers: usize,
+    filled: usize,
+    min: Option<f64>,
+    max: Option<f64>,
 }
 
 impl<'a, 'c> EvalCtx<'a, 'c> {
@@ -1125,6 +1147,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                     .unwrap_or(CellValue::Empty)
             }
             Expr::RangeRef { .. } => {
+                if let Some(cell) = same_row_or_column(expr, cur_row, cur_col) {
+                    return self.eval_expr(wb, sheet_idx, cur_row, cur_col, &cell);
+                }
                 let vals = self.collect_range_values(wb, sheet_idx, expr, false);
                 vals.into_iter().next().unwrap_or(CellValue::Empty)
             }
@@ -1313,6 +1338,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 }
             }
         } else {
+            let (end_row, end_col) = &used_end(wb, *end_row, *end_col);
             let rows = (end_row.saturating_sub(*start_row)).saturating_add(1) as usize;
             let cols = (end_col.saturating_sub(*start_col)).saturating_add(1) as usize;
             if rows.saturating_mul(cols) > self.limits.max_range_elements {
@@ -1335,6 +1361,48 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             }
         }
         out
+    }
+
+    /// The totals of a function with one range for its argument.
+    fn range_totals(
+        &mut self,
+        wb: &Workbook,
+        sheet_idx: usize,
+        args: &[Expr],
+    ) -> Option<RangeTotals> {
+        let [arg @ Expr::RangeRef { .. }] = args else {
+            return None;
+        };
+        let key = self.resolve_range_bounds(wb, sheet_idx, arg)?;
+        if let Some(totals) = self.totals.as_ref()?.get(&key) {
+            return Some(*totals);
+        }
+        let values = self.collect_range_values(wb, sheet_idx, arg, false);
+        let numbers: Vec<f64> = values
+            .iter()
+            .filter_map(|v| match v {
+                CellValue::Number(n) => Some(*n),
+                _ => None,
+            })
+            .collect();
+        let totals = RangeTotals {
+            error: values.iter().find_map(|v| match v {
+                CellValue::Error(e) => Some(*e),
+                _ => None,
+            }),
+            sum: numbers.iter().sum(),
+            numbers: numbers.len(),
+            filled: values.iter().filter(|v| !v.is_empty()).count(),
+            min: numbers.iter().copied().reduce(f64::min),
+            max: numbers.iter().copied().reduce(f64::max),
+        };
+        // A limit has to be met again by each formula that reads the range.
+        if !self.limit_hit {
+            if let Some(known) = &mut self.totals {
+                known.insert(key, totals);
+            }
+        }
+        Some(totals)
     }
 
     fn resolve_range_bounds(
@@ -1549,6 +1617,21 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         name: &str,
         args: &[Expr],
     ) -> CellValue {
+        if matches!(name, "SUM" | "AVERAGE" | "MIN" | "MAX" | "COUNT" | "COUNTA") {
+            if let Some(totals) = self.range_totals(wb, sheet_idx, args) {
+                let number = match (name, totals.error) {
+                    ("COUNT", _) => totals.numbers as f64,
+                    ("COUNTA", _) => totals.filled as f64,
+                    (_, Some(error)) => return CellValue::Error(error),
+                    ("SUM", _) => totals.sum,
+                    ("MIN", _) => totals.min.unwrap_or(0.),
+                    ("MAX", _) => totals.max.unwrap_or(0.),
+                    _ if totals.numbers == 0 => return CellValue::Error(CellError::Div0),
+                    _ => totals.sum / totals.numbers as f64,
+                };
+                return CellValue::Number(number);
+            }
+        }
         match name {
             "SUBTOTAL" => self.subtotal(wb, sheet_idx, cur_row, cur_col, args),
             // === Aggregation ===
@@ -2417,7 +2500,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 };
                 let target_col = c1.saturating_add(col_idx as u32 - 1);
                 let mut best_row: Option<u32> = None;
-                for r in r1..=r2 {
+                for r in r1..=used_end(wb, r2, c2).0 {
                     if let Some(err) = self.tick() {
                         return CellValue::Error(err);
                     }
@@ -3315,6 +3398,52 @@ impl Criteria {
             }
         })
     }
+}
+
+/// Where to stop reading a range that reaches the edge of the sheet: one after the last
+/// cell of the whole workbook. Two such ranges stay the same size on any sheets.
+fn used_end(wb: &Workbook, end_row: u32, end_col: u32) -> (u32, u32) {
+    let end = |end: u32, limit: u32, used: fn(&crate::model::Sheet) -> u32| {
+        if end + 1 < limit {
+            return end;
+        }
+        let used = wb.sheets.iter().map(used).max().unwrap_or(0);
+        end.min(used.saturating_add(1))
+    };
+    (
+        end(end_row, MAX_EXCEL_ROWS, |sheet| sheet.max_row),
+        end(end_col, MAX_EXCEL_COLS, |sheet| sheet.max_col),
+    )
+}
+
+/// Whole columns or rows where one value is expected, such as `=A:A*2`: the cell in the
+/// row or column of the formula.
+fn same_row_or_column(expr: &Expr, cur_row: u32, cur_col: u32) -> Option<Expr> {
+    let Expr::RangeRef {
+        sheet,
+        start_row,
+        start_col,
+        end_row,
+        end_col,
+    } = expr
+    else {
+        return None;
+    };
+    let (row, col, one) = if (*start_row, *end_row) == (0, MAX_EXCEL_ROWS - 1) {
+        (cur_row, *start_col, start_col == end_col)
+    } else if (*start_col, *end_col) == (0, MAX_EXCEL_COLS - 1) {
+        (*start_row, cur_col, start_row == end_row)
+    } else {
+        return None;
+    };
+    if !one {
+        return Some(Expr::Error(CellError::Value));
+    }
+    Some(Expr::CellRef {
+        sheet: sheet.clone(),
+        row,
+        col,
+    })
 }
 
 /// Projects an array-formula AST to element offset `(dr, dc)` inside its target array range.

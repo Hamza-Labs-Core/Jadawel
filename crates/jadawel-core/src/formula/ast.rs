@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use crate::clock::{CalcClock, MonotonicDeadline};
 use crate::error::Result;
+use crate::formula::cells::{is_shared, FormulaCells, RangeKey, SharedRanges};
 use crate::formula::parser::parse_formula;
 use crate::formula::EvalStart;
 use crate::model::{CellError, Workbook};
@@ -78,6 +79,8 @@ pub struct DependencyGraph {
     pub deps: HashMap<CellCoord, Vec<CellCoord>>,
     /// `dependents[target]` = cells that depend on `target`.
     pub dependents: HashMap<CellCoord, Vec<CellCoord>>,
+    /// Ranges that stand for all the formulas in them.
+    shared: SharedRanges,
 }
 
 impl DependencyGraph {
@@ -133,15 +136,7 @@ impl DependencyGraph {
 
         // Only formula cells participate in topological ordering / cycles, so
         // pre-index formula coordinates per sheet for fast sparse range scans.
-        let mut formula_coords_by_sheet: Vec<Vec<(u32, u32)>> = vec![Vec::new(); wb.sheets.len()];
-        for &(s, r, c) in parsed.keys() {
-            if let Some(list) = formula_coords_by_sheet.get_mut(s) {
-                list.push((r, c));
-            }
-        }
-        for list in &mut formula_coords_by_sheet {
-            list.sort_unstable();
-        }
+        let formula_cells = FormulaCells::new(wb.sheets.len(), parsed);
 
         for (&coord, expr) in parsed {
             steps += 1;
@@ -152,7 +147,7 @@ impl DependencyGraph {
             let mut cell_deps = Vec::new();
             if collect_expr_deps_budgeted(
                 wb,
-                &formula_coords_by_sheet,
+                &formula_cells,
                 coord.0,
                 expr,
                 &mut cell_deps,
@@ -187,7 +182,7 @@ impl DependencyGraph {
         max_steps: usize,
     ) -> Result<(Self, usize, bool)> {
         let mut deadline = MonotonicDeadline::start(clock, max_duration)?;
-        Self::build_with_deadline(wb, parsed, &mut deadline, max_steps)
+        Self::build_with_deadline(wb, parsed, &mut deadline, max_steps, false)
     }
 
     pub(crate) fn build_with_deadline(
@@ -195,19 +190,13 @@ impl DependencyGraph {
         parsed: &HashMap<CellCoord, Expr>,
         deadline: &mut MonotonicDeadline<'_>,
         max_steps: usize,
+        share_ranges: bool,
     ) -> Result<(Self, usize, bool)> {
         let mut graph = Self::default();
+        let mut shared = SharedRanges::new(share_ranges);
         let mut steps: usize = 0;
 
-        let mut formula_coords_by_sheet: Vec<Vec<(u32, u32)>> = vec![Vec::new(); wb.sheets.len()];
-        for &(s, r, c) in parsed.keys() {
-            if let Some(list) = formula_coords_by_sheet.get_mut(s) {
-                list.push((r, c));
-            }
-        }
-        for list in &mut formula_coords_by_sheet {
-            list.sort_unstable();
-        }
+        let formula_cells = FormulaCells::new(wb.sheets.len(), parsed);
 
         for (&coord, expr) in parsed {
             steps += 1;
@@ -218,10 +207,11 @@ impl DependencyGraph {
             let mut cell_deps = Vec::new();
             if collect_expr_deps_with_deadline(
                 wb,
-                &formula_coords_by_sheet,
+                &formula_cells,
                 coord.0,
                 expr,
                 &mut cell_deps,
+                &mut shared,
                 &mut steps,
                 max_steps,
                 deadline,
@@ -236,6 +226,13 @@ impl DependencyGraph {
             }
             graph.deps.insert(coord, cell_deps);
         }
+        for (node, hits) in &shared.hits {
+            for &hit in hits {
+                graph.dependents.entry(hit).or_default().push(*node);
+            }
+            graph.deps.insert(*node, hits.clone());
+        }
+        graph.shared = shared;
 
         Ok((graph, steps, false))
     }
@@ -243,10 +240,11 @@ impl DependencyGraph {
     /// Computes topological evaluation order for `nodes`. Returns
     /// `(ordered_cells, circular_cells)`.
     pub fn topo_sort(&self, nodes: &[CellCoord]) -> (Vec<CellCoord>, HashSet<CellCoord>) {
+        let nodes: Vec<CellCoord> = nodes.iter().copied().chain(self.shared.nodes()).collect();
         let node_set: HashSet<CellCoord> = nodes.iter().copied().collect();
         let mut in_degree: HashMap<CellCoord, usize> = HashMap::with_capacity(nodes.len());
 
-        for &n in nodes {
+        for &n in &nodes {
             let deg = self
                 .deps
                 .get(&n)
@@ -281,8 +279,9 @@ impl DependencyGraph {
         let circular: HashSet<CellCoord> = nodes
             .iter()
             .copied()
-            .filter(|n| !ordered_set.contains(n))
+            .filter(|&n| !ordered_set.contains(&n) && !is_shared(n))
             .collect();
+        order.retain(|&n| !is_shared(n));
 
         (order, circular)
     }
@@ -297,7 +296,7 @@ const NAME_PARSE_DEPTH: usize = 64;
 #[allow(clippy::too_many_arguments)]
 fn collect_expr_deps_budgeted(
     wb: &Workbook,
-    formula_coords_by_sheet: &[Vec<(u32, u32)>],
+    formula_cells: &FormulaCells,
     current_sheet: usize,
     expr: &Expr,
     out: &mut Vec<CellCoord>,
@@ -338,30 +337,26 @@ fn collect_expr_deps_budgeted(
                 },
                 None => current_sheet,
             };
-            if let Some(list) = formula_coords_by_sheet.get(s_idx) {
-                // Only formula cells inside the range can create formula-to-formula
-                // edges or cycles; binary-search directly into the sorted formula list!
-                let lo = list.partition_point(|&(r, _)| r < *start_row);
-                for &(r, c) in &list[lo..] {
-                    if r > *end_row {
-                        break;
-                    }
+            // Only formula cells inside the range can create formula-to-formula
+            // edges or cycles.
+            let range: RangeKey = (s_idx, *start_row, *start_col, *end_row, *end_col);
+            for (col, rows) in formula_cells.within(range) {
+                *steps += 1;
+                for &row in rows {
                     *steps += 1;
                     if *steps > max_steps
                         || (steps.is_multiple_of(512) && start.elapsed() > max_duration)
                     {
                         return true;
                     }
-                    if c >= *start_col && c <= *end_col {
-                        out.push((s_idx, r, c));
-                    }
+                    out.push((s_idx, row, col));
                 }
             }
             false
         }
         Expr::Unary { expr, .. } => collect_expr_deps_budgeted(
             wb,
-            formula_coords_by_sheet,
+            formula_cells,
             current_sheet,
             expr,
             out,
@@ -374,7 +369,7 @@ fn collect_expr_deps_budgeted(
         Expr::Binary { left, right, .. } => {
             collect_expr_deps_budgeted(
                 wb,
-                formula_coords_by_sheet,
+                formula_cells,
                 current_sheet,
                 left,
                 out,
@@ -385,7 +380,7 @@ fn collect_expr_deps_budgeted(
                 name_depth,
             ) || collect_expr_deps_budgeted(
                 wb,
-                formula_coords_by_sheet,
+                formula_cells,
                 current_sheet,
                 right,
                 out,
@@ -400,7 +395,7 @@ fn collect_expr_deps_budgeted(
             for a in args {
                 if collect_expr_deps_budgeted(
                     wb,
-                    formula_coords_by_sheet,
+                    formula_cells,
                     current_sheet,
                     a,
                     out,
@@ -429,7 +424,7 @@ fn collect_expr_deps_budgeted(
             };
             collect_expr_deps_budgeted(
                 wb,
-                formula_coords_by_sheet,
+                formula_cells,
                 scope,
                 &sub,
                 out,
@@ -447,10 +442,11 @@ fn collect_expr_deps_budgeted(
 #[allow(clippy::too_many_arguments)]
 fn collect_expr_deps_with_deadline(
     wb: &Workbook,
-    formula_coords_by_sheet: &[Vec<(u32, u32)>],
+    formula_cells: &FormulaCells,
     current_sheet: usize,
     expr: &Expr,
     out: &mut Vec<CellCoord>,
+    shared: &mut SharedRanges,
     steps: &mut usize,
     max_steps: usize,
     deadline: &mut MonotonicDeadline<'_>,
@@ -487,31 +483,34 @@ fn collect_expr_deps_with_deadline(
                 },
                 None => current_sheet,
             };
-            if let Some(list) = formula_coords_by_sheet.get(s_idx) {
-                let lo = list.partition_point(|&(r, _)| r < *start_row);
-                for &(r, c) in &list[lo..] {
-                    if r > *end_row {
-                        break;
-                    }
+            let range: RangeKey = (s_idx, *start_row, *start_col, *end_row, *end_col);
+            if let Some(node) = shared.get(&range) {
+                out.push(node);
+                return Ok(false);
+            }
+            let from = out.len();
+            for (col, rows) in formula_cells.within(range) {
+                *steps += 1;
+                for &row in rows {
                     *steps += 1;
                     if *steps > max_steps
                         || (steps.is_multiple_of(256) && deadline.check_expired()?)
                     {
                         return Ok(true);
                     }
-                    if c >= *start_col && c <= *end_col {
-                        out.push((s_idx, r, c));
-                    }
+                    out.push((s_idx, row, col));
                 }
             }
+            shared.share(range, out, from);
             Ok(false)
         }
         Expr::Unary { expr, .. } => collect_expr_deps_with_deadline(
             wb,
-            formula_coords_by_sheet,
+            formula_cells,
             current_sheet,
             expr,
             out,
+            shared,
             steps,
             max_steps,
             deadline,
@@ -520,10 +519,11 @@ fn collect_expr_deps_with_deadline(
         Expr::Binary { left, right, .. } => {
             if collect_expr_deps_with_deadline(
                 wb,
-                formula_coords_by_sheet,
+                formula_cells,
                 current_sheet,
                 left,
                 out,
+                shared,
                 steps,
                 max_steps,
                 deadline,
@@ -533,10 +533,11 @@ fn collect_expr_deps_with_deadline(
             }
             collect_expr_deps_with_deadline(
                 wb,
-                formula_coords_by_sheet,
+                formula_cells,
                 current_sheet,
                 right,
                 out,
+                shared,
                 steps,
                 max_steps,
                 deadline,
@@ -547,10 +548,11 @@ fn collect_expr_deps_with_deadline(
             for a in args {
                 if collect_expr_deps_with_deadline(
                     wb,
-                    formula_coords_by_sheet,
+                    formula_cells,
                     current_sheet,
                     a,
                     out,
+                    shared,
                     steps,
                     max_steps,
                     deadline,
@@ -573,10 +575,11 @@ fn collect_expr_deps_with_deadline(
             };
             collect_expr_deps_with_deadline(
                 wb,
-                formula_coords_by_sheet,
+                formula_cells,
                 scope,
                 &sub,
                 out,
+                shared,
                 steps,
                 max_steps,
                 deadline,

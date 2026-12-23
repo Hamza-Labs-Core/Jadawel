@@ -2,6 +2,7 @@
 //! Reversible spreadsheet editing session (`EditSession`), live formula recalculation,
 //! structural row/column shifting with A1 reference rewriting, and bounded undo/redo.
 
+mod axis;
 mod format;
 mod replace;
 mod size;
@@ -4477,7 +4478,7 @@ fn external_ref_len(formula: &str, start: usize) -> Option<usize> {
     if formula[name..].starts_with(':') || !formula[end..].starts_with('!') {
         return None;
     }
-    let cells = parse_a1_cell_or_range(&formula[end + 1..]).map_or(0, |(len, _)| len);
+    let cells = axis::reference_len(&formula[end + 1..]).unwrap_or(0);
     Some(end + 1 + cells - start)
 }
 
@@ -4528,7 +4529,7 @@ fn replace_sheet_refs_in_formula(formula: &str, old_name: &str, new_name: Option
                     } else {
                         // Deleted sheet: invalidate the entire qualified ref/range to `#REF!`.
                         let rest = &formula[i + prefix_len..];
-                        if let Some((ref_len, _)) = parse_a1_cell_or_range(rest) {
+                        if let Some(ref_len) = axis::reference_len(rest) {
                             out.push_str("#REF!");
                             i += prefix_len + ref_len;
                             continue;
@@ -4687,27 +4688,7 @@ fn shift_a1_or_range(
             (a.col, b.col)
         };
         let (lo, hi) = (c1.min(c2), c1.max(c2));
-        let (new_lo, new_hi) = if delta > 0 {
-            (shift_single(lo)?, shift_single(hi)?)
-        } else {
-            let del = (-delta) as u32;
-            let del_end = at.saturating_add(del);
-            if lo >= at && hi < del_end {
-                return None;
-            } else if hi < at {
-                (lo, hi)
-            } else if lo >= del_end {
-                (lo - del, hi - del)
-            } else {
-                // Partial overlap: shrink range instead of turning endpoint into #REF!.
-                let nlo = if lo < at { lo } else { at };
-                let nhi = if hi >= del_end { hi - del } else { at - 1 };
-                if nlo > nhi {
-                    return None;
-                }
-                (nlo, nhi)
-            }
-        };
+        let (new_lo, new_hi) = axis::shift_span(lo, hi, at, delta, limit)?;
         let (mut na, mut nb) = (a, b);
         if is_row {
             if a.row <= b.row {
@@ -4802,6 +4783,27 @@ fn shift_formula_refs_scoped(
                         out.push_str(&formula[i..i + prefix_len + ref_len]);
                     }
                     i += prefix_len + ref_len;
+                    continue;
+                }
+                if let Some((ref_len, shifted)) = axis::shift_whole_axis(rest, at, delta, is_row) {
+                    if qual_sheet.to_lowercase() != target_sheet.to_lowercase() {
+                        out.push_str(&formula[i..i + prefix_len + ref_len]);
+                    } else if let Some(shifted) = shifted {
+                        out.push_str(&formula[i..i + prefix_len]);
+                        out.push_str(&shifted);
+                    } else {
+                        out.push_str("#REF!");
+                    }
+                    i += prefix_len + ref_len;
+                    continue;
+                }
+            }
+            if same_sheet {
+                if let Some((ref_len, shifted)) =
+                    axis::shift_whole_axis(&formula[i..], at, delta, is_row)
+                {
+                    out.push_str(shifted.as_deref().unwrap_or("#REF!"));
+                    i += ref_len;
                     continue;
                 }
             }
@@ -5190,7 +5192,7 @@ struct AxisEndpoint {
 /// Parse and shift whole-column (`A:A`, `$A:B`) or whole-row (`1:1`, `$1:5`) range references.
 /// Returns `Some((consumed_len, Some(shifted)))` on valid shift, `Some((consumed_len, None))`
 /// when shifted out of Excel bounds (`#REF!`), or `None` if `slice` does not start with one.
-fn parse_and_shift_whole_axis_range(
+pub(crate) fn parse_and_shift_whole_axis_range(
     slice: &str,
     d_row: i64,
     d_col: i64,

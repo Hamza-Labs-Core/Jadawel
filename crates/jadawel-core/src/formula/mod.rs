@@ -1,4 +1,5 @@
 pub mod ast;
+mod cells;
 pub mod eval;
 pub mod lexer;
 pub mod parser;
