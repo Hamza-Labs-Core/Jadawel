@@ -40,6 +40,7 @@ fn session(cells: &[(u32, u32, &str)]) -> EditSession {
     s
 }
 
+#[track_caller]
 fn select(w: &JadawelEditor, from: (i32, i32), to: (i32, i32)) {
     w.invoke_jump("first".into(), false);
     if from != (0, 0) {
@@ -50,12 +51,14 @@ fn select(w: &JadawelEditor, from: (i32, i32), to: (i32, i32)) {
     }
 }
 
+#[track_caller]
 fn cell(w: &JadawelEditor, row: i32, col: i32) -> String {
     select(w, (row, col), (row, col));
     w.get_draft().to_string()
 }
 
 /// Paste, which has to end in reasonable time whatever the clipboard does.
+#[track_caller]
 fn paste(w: &JadawelEditor, at: (i32, i32)) -> (bool, String) {
     select(w, at, at);
     let started = Instant::now();
@@ -65,8 +68,31 @@ fn paste(w: &JadawelEditor, at: (i32, i32)) -> (bool, String) {
     (done, w.get_message().to_string())
 }
 
+#[track_caller]
 fn pasted(w: &JadawelEditor, at: (i32, i32)) {
-    assert_eq!(paste(w, at), (true, String::new()));
+    let got = paste(w, at);
+    if got != (true, String::new()) {
+        panic!("paste gave {got:?}; {}", clipboard_now());
+    }
+}
+
+/// What the clipboard holds, for the message of a failed test.
+fn clipboard_now() -> String {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let types = std::process::Command::new("timeout")
+        .args([
+            "5",
+            "xclip",
+            "-selection",
+            "clipboard",
+            "-o",
+            "-t",
+            "TARGETS",
+        ])
+        .output();
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    let types = "";
+    format!("then: {:?}, offered: {types:?}", SystemClipboard.read())
 }
 
 fn put_text(text: &str) {
@@ -435,17 +461,28 @@ fn plain_text_of_another_app() {
     };
     let w = window(session(&[]));
     for round in 0..20 {
-        let mut owner = copy(&[], format!("دفتر\t{round}\n00123\tx").as_bytes());
+        let copied = format!("دفتر\t{round}\n00123\tx");
+        let mut owner = copy(&[], copied.as_bytes());
         // No read fails while the clipboard changes hands.
         let started = Instant::now();
-        while !matches!(SystemClipboard.read().unwrap().text, Some(text) if text.contains("00123"))
-        {
-            assert!(started.elapsed() < Duration::from_secs(20));
+        loop {
+            let content = SystemClipboard.read();
+            match &content {
+                Ok(content) if content.text.as_deref() == Some(&copied) => break,
+                Ok(_) => {}
+                Err(error) => panic!("round {round}: {error}; {}", clipboard_now()),
+            }
+            let waited = started.elapsed();
+            assert!(
+                waited < Duration::from_secs(20),
+                "round {round}: {content:?}"
+            );
         }
-        pasted(&w, (0, 0));
-        assert_eq!(cell(&w, 0, 0), "دفتر");
-        assert_eq!(cell(&w, 0, 1), round.to_string());
-        assert_eq!(cell(&w, 1, 1), "x");
+        let got = paste(&w, (0, 0));
+        let ok = got == (true, String::new());
+        assert!(ok, "round {round}: {got:?}; {}", clipboard_now());
+        let cells = [(0, 0), (0, 1), (1, 1)].map(|(row, col)| cell(&w, row, col));
+        assert_eq!(cells, ["دفتر", &round.to_string(), "x"], "round {round}");
         owner.kill().unwrap();
         owner.wait().unwrap();
     }
@@ -458,24 +495,23 @@ fn plain_text_of_another_app() {
     owner.wait().unwrap();
 }
 
-/// On X11 the text stays with the app it was copied in, which may be stuck or gone.
+/// On X11 a copy stays with the app it was made in, which may be stuck or gone.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn another_app_does_not_answer() {
-    use std::io::Write;
+    use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
-    let mut owner = Command::new("xclip")
-        .args(["-selection", "clipboard", "-i", "-quiet"])
+    // Not `xclip`: it ends when it answers a program that has stopped waiting.
+    let mut owner = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "copies_and_leaves", "--nocapture"])
+        .env("JADAWEL_COPY_AND_LEAVE", "1")
         .stdin(Stdio::piped())
-        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    owner.stdin.take().unwrap().write_all(b"5").unwrap();
+    let mut lines = BufReader::new(owner.stdout.take().unwrap()).lines();
+    assert!(lines.any(|line| line.unwrap().contains("copied")));
     let w = window(session(&[]));
-    let started = Instant::now();
-    while SystemClipboard.read().unwrap().text.as_deref() != Some("5") {
-        assert!(started.elapsed() < Duration::from_secs(20));
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    pasted(&w, (0, 0));
     let signal = |name: &str| {
         let id = owner.id().to_string();
         assert!(Command::new("kill")
@@ -495,7 +531,7 @@ fn another_app_does_not_answer() {
         std::thread::sleep(Duration::from_millis(100));
     }
     pasted(&w, (2, 2));
-    assert_eq!(cell(&w, 2, 2), "5");
+    assert_eq!(cell(&w, 2, 3), "=C3*2");
     owner.kill().unwrap();
     owner.wait().unwrap();
     assert_eq!(paste(&w, (3, 3)), (false, "Nothing to paste.".into()));

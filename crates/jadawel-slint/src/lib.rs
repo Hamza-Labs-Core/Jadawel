@@ -199,12 +199,17 @@ enum Form {
 /// The same happens to a form that they do have if they copy while text is being read, as
 /// `arboard` asks for text under several names. So the whole read is tried again before
 /// such a form counts as missing. Other errors stay errors.
+///
+/// An app that was stuck first answers the requests that nobody waits for any more, and
+/// the next read may take those answers for its own. So a read that finds nothing is tried
+/// again too, unless the app is slow to answer.
 #[cfg(any(test, not(windows)))]
 fn html_and_text(
     mut get: impl FnMut(Form) -> std::result::Result<String, arboard::Error>,
 ) -> std::result::Result<ClipboardContent, String> {
     use arboard::Error;
     const TRIES: usize = 5;
+    let started = std::time::Instant::now();
     let other_type = |error: &Error| matches!(error, Error::Unknown { description } if description.contains("incorrect type"));
     let mut tries = 0;
     loop {
@@ -215,15 +220,14 @@ fn html_and_text(
             // A table will do.
             Err(_) if html.is_some() => None,
             Err(Error::ContentNotAvailable | Error::ConversionFailure) => None,
-            Err(error) if other_type(&error) => {
-                if tries < TRIES {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                    continue;
-                }
-                None
-            }
+            Err(error) if other_type(&error) => None,
             Err(error) => return Err(format!("clipboard: {error}")),
         };
+        let again = tries < TRIES && started.elapsed() < std::time::Duration::from_secs(1);
+        if html.is_none() && text.is_none() && again {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            continue;
+        }
         let small = |form: &String| form.len() <= MAX_CLIPBOARD_BYTES;
         return Ok(ClipboardContent {
             html: html.filter(small),
@@ -1805,6 +1809,27 @@ mod clipboard_tests {
         });
         assert_eq!(got.unwrap().text.as_deref(), Some("5"));
         assert_eq!(reads, 4);
+    }
+
+    #[test]
+    fn an_app_that_was_stuck_is_asked_again() {
+        let mut reads = 0;
+        let got = html_and_text(|_| {
+            reads += 1;
+            if reads < 5 {
+                return Err(Error::ContentNotAvailable);
+            }
+            Ok("<table>".into())
+        });
+        assert_eq!(got.unwrap().html.as_deref(), Some("<table>"));
+        // One that takes long is not asked over and over.
+        let mut reads = 0;
+        let got = html_and_text(|_| {
+            reads += 1;
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            Err(Error::ContentNotAvailable)
+        });
+        assert_eq!((got, reads), (Ok(Default::default()), 4));
     }
 
     #[test]

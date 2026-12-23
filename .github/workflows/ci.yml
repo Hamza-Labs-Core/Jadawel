@@ -108,6 +108,7 @@ jobs:
         env:
           SLINT_EMIT_DEBUG_INFO: "1"
           JADAWEL_TEST_SYSTEM_CLIPBOARD: "1"
+          RUST_BACKTRACE: "1"
         run: |
           run=()
           if [ "$RUNNER_OS" = Linux ]; then
