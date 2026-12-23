@@ -440,12 +440,9 @@ fn a_copy_from_excel_for_windows_brings_its_formulas() {
     assert_eq!(formula(&s, "E4"), "C4*D4+$G$1");
     assert_eq!(formula(&s, "D8"), "SUM(D4:D7)");
     assert_eq!(formula(&s, "C9"), "IF(D4>3,\"R1C1\",\"x\")&\"R[1]\"");
-    // Whole rows such as 4:4 cannot be worked out here, so the result stays.
-    assert_eq!(report.formulas_as_values, 1);
-    assert_eq!(
-        (formula(&s, "D9"), shown(&s, "D9")),
-        (String::new(), "0".into())
-    );
+    // Whole columns and rows are formulas here, too.
+    assert_eq!(report.formulas_as_values, 0);
+    assert_eq!(formula(&s, "D9"), "SUM(D:D,4:4)-SUM(D:D,4:4)");
     assert_eq!(shown(&s, "B6"), "item 6");
     // Somewhere else, relative references follow and absolute ones do not.
     paste(&mut s, "K21", &clip);
