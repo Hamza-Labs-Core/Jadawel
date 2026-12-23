@@ -42,7 +42,9 @@ pub fn parse_bytes(
         let mut zip = SafeZip::open(bytes, limits.clone())?;
         if zip.contains("xl/workbook.xml") {
             info!(title_len = title.chars().count(), "detected XLSX workbook");
-            return xlsx::parse_xlsx_from_zip(&mut zip, &title, limits);
+            let mut wb = xlsx::parse_xlsx_from_zip(&mut zip, &title, limits)?;
+            crate::keep::remember(&mut wb, bytes);
+            return Ok(wb);
         }
         if zip.contains("content.xml") {
             info!(title_len = title.chars().count(), "detected ODS workbook");
