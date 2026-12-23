@@ -474,6 +474,7 @@ export component JadawelEditor inherits Window {
         if (kind == "discard" || root.action(EditAction.commit,0)) {
             root.confirming-stale = false;
             root.omissions = kind == "save" || kind == "export" ? root.xlsx-omissions(root.ui-rtl) : "";
+            losses.content-y = 0px;
             root.dialog = kind;
             root.parameter = value;
             root.formats-open = false;
@@ -495,6 +496,13 @@ export component JadawelEditor inherits Window {
         } else if (backwards) { confirm-button.focus(); }
         else { cancel-button.focus-button(); }
     }
+    // Page Up and Page Down read a long list without leaving the name.
+    function scroll-losses(down: bool) {
+        losses.content-y = min(0px, max(losses.height - losses.content-height,
+            losses.content-y + (down ? -120px : 120px)));
+    }
+    /// How far down the list of losses is.
+    out property <length> losses-scrolled: -losses.content-y;
     function dismiss() {
         root.confirming-stale = false;
         root.omissions = "";
@@ -799,6 +807,10 @@ export component JadawelEditor inherits Window {
                 if (ev.text == Key.Return && parameter-field.has-focus && !root.buttons-only) { root.confirm(); return accept; }
                 if (ev.text == Key.Tab || ev.text == Key.Backtab) {
                     root.cycle-dialog(ev.modifiers.shift || ev.text == Key.Backtab);
+                    return accept;
+                }
+                if root.omissions != "" && (ev.text == Key.PageDown || ev.text == Key.PageUp) {
+                    root.scroll-losses(ev.text == Key.PageDown);
                     return accept;
                 }
                 return reject;
@@ -1497,7 +1509,8 @@ export component JadawelEditor inherits Window {
             visible: root.dialog != "" && root.dialog != "filter" && root.dialog != "chart" && root.dialog != "about"; width: 100%; height: 100%; background: Tokens.scrim;
             TouchArea { scroll-event(ev) => { accept } }
             Rectangle {
-                property <length> loss-height: root.omissions != "" ? 46px : 0px;
+                // Up to eight lines at a time. Longer lists scroll.
+                property <length> loss-height: root.omissions != "" ? min(152px, loss-text.preferred-height + 12px) : 0px;
                 property <length> stale-height: root.file-dialog && root.recalc-incomplete ? 46px : 0px;
                 width: 480px; height: 218px + self.loss-height + self.stale-height; x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
                 background: Tokens.popover; border-color: Tokens.border-control; border-width: 1px; border-radius: 10px;
@@ -1527,8 +1540,19 @@ export component JadawelEditor inherits Window {
                         ? (root.ui-rtl ? "قد تكون نتائج الصيغ المحفوظة قديمة. هل تريد استخدامها؟" : "Continue with potentially stale formula results?")
                         : root.file-dialog
                         ? (root.ui-rtl ? "أدخل مسار ملف جديد. لن يُستبدل أي ملف موجود." : "Enter a new file path. Existing files are never replaced.") : ""; }
-                Label { x: 20px; y: 164px; width: 440px; height: parent.loss-height; visible: self.height > 0px;
-                    wrap: word-wrap; color: Tokens.warn-ink; text: root.omissions; }
+                losses := Flickable {
+                    x: 20px; y: 164px; width: 440px; height: parent.loss-height; visible: root.omissions != "";
+                    content-width: self.width; content-height: max(self.height, loss-text.preferred-height + 12px);
+                    loss-text := Text { y: 4px; width: 430px; x: root.ui-rtl ? 10px : 0px; wrap: word-wrap;
+                        font-size: 12px; horizontal-alignment: root.ui-rtl ? right : left;
+                        color: Tokens.warn-ink; text: root.omissions; }
+                }
+                // A part of the list is out of sight.
+                if root.omissions != "" && losses.content-height > losses.height: Rectangle {
+                    property <float> shown: losses.height / losses.content-height;
+                    x: root.ui-rtl ? 20px : 456px; width: 4px; border-radius: 2px; background: Tokens.border-control;
+                    y: 164px - losses.content-y * self.shown; height: losses.height * self.shown;
+                }
                 Label { x: 20px; y: 164px + parent.loss-height; width: 440px; height: parent.stale-height; visible: self.height > 0px;
                     wrap: word-wrap; color: Tokens.warn-ink; text: root.recalc-warning; }
                 // Cancel is an icon; the main action keeps its label.

@@ -5,6 +5,9 @@ use jadawel_slint::{bind_editor, EditAction as A, JadawelEditor};
 use slint::platform::{Key, WindowEvent};
 use slint::{ComponentHandle, LogicalSize, Model, SharedString};
 
+#[path = "../../jadawel-core/tests/package/mod.rs"]
+mod package;
+
 fn editor(session: EditSession) -> JadawelEditor {
     i_slint_backend_testing::init_no_event_loop();
     let w = JadawelEditor::new().unwrap();
@@ -598,7 +601,7 @@ fn save_lists_only_features_present_across_the_workbook() {
     let w = editor(EditSession::from_workbook(wb));
     w.set_ui_rtl(false);
     ctrl(&w, "s");
-    for feature in ["hyperlinks", "pictures"] {
+    for feature in ["Links in cells: \u{2068}Other", "Pictures"] {
         assert!(w.get_omissions().contains(feature));
     }
     press(&w, Key::Escape);
@@ -622,8 +625,10 @@ fn save_does_not_warn_about_pictures_that_are_kept() {
     .unwrap();
     assert!(!session.workbook().sheets[0].images.is_empty());
     let w = editor(session);
+    w.set_ui_rtl(false);
     ctrl(&w, "s");
-    assert!(w.get_omissions().is_empty());
+    // The file has a theme and margins, which are not written yet.
+    assert!(!w.get_omissions().is_empty() && !w.get_omissions().contains("Pictures"));
 }
 
 #[test]
@@ -641,10 +646,89 @@ fn save_warns_about_pictures_that_could_not_be_read() {
     press(&w, Key::Escape);
     w.set_ui_rtl(false);
     ctrl(&w, "s");
-    assert_eq!(
-        w.get_omissions(),
-        "The XLSX copy will omit pictures or charts that could not be read from the file."
-    );
+    assert!(w
+        .get_omissions()
+        .contains("• Pictures or charts that could not be read from the file: \u{2068}"));
+}
+
+/// Sheets in both languages that lose much more than the dialog can show at once.
+fn losing_book() -> EditSession {
+    let everything = r#"<protectedRanges/><scenarios/><conditionalFormatting/><dataValidations/><pageMargins/><headerFooter><oddHeader/></headerFooter><rowBreaks><brk id="1"/></rowBreaks><ignoredErrors/><oleObjects/><controls/>"#;
+    let mut book = package::Package::new();
+    for sheet in [package::SALES, package::ARABIC] {
+        book = book.after(sheet, "</sheetData>", everything);
+    }
+    for path in ["xl/vbaProject.bin", "xl/theme/theme1.xml", "xl/new.xml"] {
+        book = book.part(path, "application/octet-stream", "<x/>");
+    }
+    EditSession::open(&book.bytes(), Some("losses.xlsx"), &Default::default()).unwrap()
+}
+
+#[test]
+fn a_long_list_of_losses_scrolls_by_keyboard_and_leaves_the_buttons_in_reach() {
+    let w = editor(losing_book());
+    w.window().set_size(LogicalSize::new(860., 540.));
+    for (rtl, dark) in [(false, true), (true, true), (true, false)] {
+        w.set_ui_rtl(rtl);
+        w.set_dark_theme(dark);
+        ctrl(&w, "s");
+        let text = w.get_omissions();
+        assert!(text.lines().count() > 12, "{text}");
+        assert!(text.contains("\u{2068}Sales\u{2069}"));
+        assert!(text.contains("\u{2068}المبيعات\u{2069}"));
+        assert_eq!(w.get_losses_scrolled(), 0.);
+        for size in [(860., 540.), (1360., 840.)] {
+            w.window().set_size(LogicalSize::new(size.0, size.1));
+            if let Some(dir) = std::env::var_os("JADAWEL_SNAPSHOT_DIR") {
+                let dir = std::path::PathBuf::from(dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                let scale = |scale_factor| {
+                    w.window()
+                        .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
+                    w.window().set_size(LogicalSize::new(size.0, size.1));
+                };
+                scale(2.);
+                let image = w.window().take_snapshot().unwrap();
+                scale(1.);
+                let mut pixmap = tiny_skia::Pixmap::new(image.width(), image.height()).unwrap();
+                pixmap.data_mut().copy_from_slice(image.as_bytes());
+                let name = format!(
+                    "losses-{}-{}-{}-2x.png",
+                    if rtl { "ar" } else { "en" },
+                    if dark { "dark" } else { "light" },
+                    size.0
+                );
+                pixmap.save_png(dir.join(name)).unwrap();
+            }
+        }
+        press(&w, Key::PageDown);
+        let first = w.get_losses_scrolled();
+        assert!(first > 0.);
+        for _ in 0..20 {
+            press(&w, Key::PageDown);
+        }
+        let end = w.get_losses_scrolled();
+        press(&w, Key::PageDown);
+        assert!(end >= first && w.get_losses_scrolled() == end);
+        press(&w, Key::PageUp);
+        assert!(w.get_losses_scrolled() < end);
+        // The file name still has the keyboard.
+        assert_eq!(w.get_dialog(), "save");
+        press(&w, Key::Escape);
+        assert!(w.get_dialog().is_empty() && w.get_omissions().is_empty());
+    }
+}
+
+#[test]
+fn a_screen_reader_can_read_what_would_be_lost() {
+    let w = editor(losing_book());
+    w.set_ui_rtl(false);
+    ctrl(&w, "s");
+    let text = w.get_omissions();
+    let label = i_slint_backend_testing::ElementQuery::from_root(&w)
+        .match_predicate(move |e| e.accessible_label().is_some_and(|l| l == text))
+        .find_first();
+    assert!(label.is_some());
 }
 
 #[test]
