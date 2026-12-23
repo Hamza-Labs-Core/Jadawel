@@ -1,0 +1,304 @@
+// SPDX-License-Identifier: MPL-2.0
+//! What saving leaves out, in words.
+use jadawel_core::losses::{losses_on_save, Loss, LossKind};
+use jadawel_core::Workbook;
+
+/// Sheets named one by one. The others are counted.
+const NAMED_SHEETS: usize = 3;
+
+/// The message above a file name. Empty if nothing is lost.
+pub(crate) fn for_copy(book: &Workbook, arabic: bool) -> String {
+    let list = list(book, arabic);
+    if list.is_empty() {
+        return list;
+    }
+    let head = if arabic {
+        "لا يستطيع جداول حفظ كل ما في هذا المصنف. لن يحتوي ملف \u{2066}XLSX\u{2069} الجديد على:"
+    } else {
+        "Jadawel cannot save everything in this workbook. The new XLSX file will not have:"
+    };
+    format!("{head}\n{list}")
+}
+
+/// A line for each kind of content that saving leaves out, with its sheets.
+pub(crate) fn list(book: &Workbook, arabic: bool) -> String {
+    let lines: Vec<_> = losses_on_save(book)
+        .iter()
+        .map(|loss| line(loss, book, arabic))
+        .collect();
+    lines.join("\n")
+}
+
+fn line(loss: &Loss, book: &Workbook, arabic: bool) -> String {
+    let (en, ar) = name(loss.kind);
+    let kind = if arabic { ar } else { en };
+    if loss.sheets.is_empty() {
+        return format!("• {kind}");
+    }
+    let count = loss.sheets.len();
+    let sheets = if count == book.sheets.len() && count > NAMED_SHEETS {
+        if arabic {
+            "كل الأوراق"
+        } else {
+            "all sheets"
+        }
+        .to_owned()
+    } else {
+        // One more is as short as saying so.
+        let named = if count == NAMED_SHEETS + 1 {
+            count
+        } else {
+            count.min(NAMED_SHEETS)
+        };
+        let names: Vec<_> = loss.sheets[..named]
+            .iter()
+            .map(|&index| sheet_name(&book.sheets[index].name))
+            .collect();
+        let mut text = names.join(if arabic { "، " } else { ", " });
+        if count > named {
+            text.push_str(&more_sheets(count - named, arabic));
+        }
+        text
+    };
+    format!("• {kind}: {sheets}")
+}
+
+/// A name from the file, which must not change the order or the lines of the message.
+fn sheet_name(name: &str) -> String {
+    let clean: String = name
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c, '\u{200e}' | '\u{200f}' | '\u{061c}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .take(31)
+        .collect();
+    format!("\u{2068}{clean}\u{2069}")
+}
+
+fn more_sheets(count: usize, arabic: bool) -> String {
+    if !arabic {
+        let s = if count == 1 { "" } else { "s" };
+        return format!(" and {count} more sheet{s}");
+    }
+    // Arabic counts one and two without a number, then changes the noun.
+    match (count, count % 100) {
+        (1, _) => " وورقة أخرى".into(),
+        (2, _) => " وورقتين أخريين".into(),
+        (_, 3..=10) => format!(" و{count} أوراق أخرى"),
+        _ => format!(" و{count} ورقة أخرى"),
+    }
+}
+
+fn name(kind: LossKind) -> (&'static str, &'static str) {
+    use LossKind::*;
+    match kind {
+        Macros => ("Macros", "وحدات الماكرو"),
+        Signature => ("The digital signature", "التوقيع الرقمي"),
+        Comments => ("Notes and comments", "الملاحظات والتعليقات"),
+        ConditionalFormatting => (
+            "Colours and icons by rule (conditional formatting)",
+            "الألوان والأيقونات حسب القواعد (التنسيق الشرطي)",
+        ),
+        DataValidation => (
+            "Drop-down lists and typing rules (data validation)",
+            "القوائم المنسدلة وقواعد الإدخال (التحقق من البيانات)",
+        ),
+        Links => ("Links in cells", "الروابط في الخلايا"),
+        PivotTables => (
+            "Pivot tables (their numbers stay)",
+            "الجداول المحورية (تبقى أرقامها)",
+        ),
+        Slicers => ("Slicers and timelines", "مقسّمات العرض والمخططات الزمنية"),
+        Sparklines => (
+            "Small charts in cells (sparklines)",
+            "المخططات الصغيرة داخل الخلايا (خطوط المؤشر)",
+        ),
+        Controls => (
+            "Buttons and other form controls",
+            "الأزرار وعناصر النماذج الأخرى",
+        ),
+        EmbeddedObjects => (
+            "Files and objects from other programs",
+            "ملفات وكائنات من برامج أخرى",
+        ),
+        Drawings => (
+            "Pictures, charts or shapes that cannot be kept",
+            "صور أو مخططات أو أشكال لا يمكن الاحتفاظ بها",
+        ),
+        ExternalLinks => ("Links to other workbooks", "الارتباطات بمصنفات أخرى"),
+        DataConnections => ("Data connections and queries", "اتصالات البيانات والاستعلامات"),
+        WhatIfTables => (
+            "What-if data tables (their numbers stay)",
+            "جداول بيانات تحليل الاحتمالات (تبقى أرقامها)",
+        ),
+        SpilledFormulas => (
+            "Formulas that fill neighbouring cells by themselves",
+            "الصيغ التي تملأ الخلايا المجاورة تلقائيًا",
+        ),
+        RichValues => (
+            "Pictures inside cells and linked data types",
+            "الصور داخل الخلايا وأنواع البيانات المرتبطة",
+        ),
+        Scenarios => ("Scenarios", "السيناريوهات"),
+        Consolidation => (
+            "Settings for combining data",
+            "إعدادات دمج البيانات من عدة نطاقات",
+        ),
+        OtherSheets => (
+            "Chart sheets and other special sheets",
+            "أوراق المخططات والأوراق الخاصة الأخرى",
+        ),
+        PrinterSettings => ("Settings of one printer", "الإعدادات الخاصة بطابعة معينة"),
+        HeaderPictures => (
+            "Pictures in headers and footers",
+            "الصور في رؤوس الصفحات وتذييلاتها",
+        ),
+        Background => ("Background pictures", "صور الخلفية"),
+        CellProtection => (
+            "Which cells are unlocked and which formulas are hidden",
+            "تحديد الخلايا غير المقفلة والصيغ المخفية",
+        ),
+        ProtectedRanges => (
+            "Ranges that some people may edit",
+            "النطاقات المسموح لبعض الأشخاص بتعديلها",
+        ),
+        WorkbookProtection => ("Protection of the workbook", "حماية المصنف"),
+        Groups => ("Groups of rows and columns", "مجموعات الصفوف والأعمدة"),
+        TabColours => ("Colours of sheet tabs", "ألوان ألسنة الأوراق"),
+        View => (
+            "Zoom, split windows and other view settings",
+            "التكبير وتقسيم النافذة وإعدادات العرض الأخرى",
+        ),
+        CustomViews => ("Custom views", "طرق العرض المخصصة"),
+        RowsColumns => (
+            "Some default sizes of rows and columns",
+            "بعض المقاسات الافتراضية للصفوف والأعمدة",
+        ),
+        Theme => (
+            "The workbook theme (colours stay as they look now)",
+            "نسق المصنف (تبقى الألوان كما تظهر الآن)",
+        ),
+        NamedStyles => ("Named styles", "الأنماط المسماة"),
+        TextEffects => (
+            "Double underlines, superscript and other text effects",
+            "التسطير المزدوج والنص المرتفع وتأثيرات النص الأخرى",
+        ),
+        Fills => (
+            "Pattern and gradient fills",
+            "التعبئة بالنقوش والتدرّجات اللونية",
+        ),
+        Borders => (
+            "Diagonal borders and some line styles",
+            "الحدود المائلة وبعض أنماط الخطوط",
+        ),
+        Alignment => (
+            "Shrink to fit and some other alignments",
+            "الاحتواء ضمن عرض الخلية وبعض أنواع المحاذاة الأخرى",
+        ),
+        CellCheckboxes => ("Check boxes in cells", "مربعات الاختيار في الخلايا"),
+        CalcSettings => ("Calculation settings", "إعدادات الحساب"),
+        Names => (
+            "Details of defined names, such as notes and hidden names",
+            "تفاصيل الأسماء المعرّفة مثل الملاحظات والأسماء المخفية",
+        ),
+        IgnoredErrors => (
+            "Error warnings that were turned off",
+            "تحذيرات الأخطاء التي أُوقفت",
+        ),
+        Watches => ("Watched cells", "الخلايا المراقَبة"),
+        Phonetic => (
+            "Reading aids above East Asian text",
+            "علامات النطق فوق النصوص الآسيوية",
+        ),
+        CustomXml => (
+            "Data that other programs added",
+            "بيانات أضافتها برامج أخرى",
+        ),
+        ChangeHistory => ("The history of changes", "سجل التغييرات"),
+        Other => (
+            "Other content that Jadawel does not know",
+            "محتوى آخر لا يعرفه جداول",
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jadawel_core::{model::Hyperlink, Cell, Sheet, SourceFormat};
+
+    fn book(names: &[&str], linked: usize) -> Workbook {
+        let mut book = Workbook::new("b.xlsx", SourceFormat::Xlsx);
+        for (index, name) in names.iter().enumerate() {
+            let mut sheet = Sheet::new(*name);
+            let link = Hyperlink {
+                target: "https://example.com".into(),
+                display: None,
+                tooltip: None,
+                is_external: true,
+            };
+            let hyperlink = (index < linked).then(|| link.into());
+            sheet.set_cell(
+                0,
+                0,
+                Cell {
+                    hyperlink,
+                    ..Default::default()
+                },
+            );
+            book.sheets.push(sheet);
+        }
+        book
+    }
+
+    #[test]
+    fn every_kind_has_words_of_its_own_in_both_languages() {
+        let mut seen = std::collections::HashSet::new();
+        for &kind in LossKind::ALL {
+            let (en, ar) = name(kind);
+            assert!(en.is_ascii() && seen.insert(en), "{en}");
+            assert!(ar.chars().any(|c| ('\u{0621}'..='\u{064a}').contains(&c)));
+            assert!(seen.insert(ar), "{ar}");
+        }
+    }
+
+    #[test]
+    fn sheets_are_named_and_the_rest_are_counted() {
+        let names: Vec<_> = (1..=9).map(|n| format!("ورقة{n}")).collect();
+        let names: Vec<_> = names.iter().map(String::as_str).collect();
+        let text = |linked, arabic| list(&book(&names, linked), arabic);
+        assert_eq!(text(0, false), "");
+        assert_eq!(text(1, false), "• Links in cells: \u{2068}ورقة1\u{2069}");
+        assert!(!text(4, false).contains("more"));
+        assert!(text(5, false).ends_with(" and 2 more sheets"));
+        assert!(text(5, true).ends_with(" وورقتين أخريين"));
+        assert!(text(8, true).ends_with(" و5 أوراق أخرى"));
+        assert_eq!(text(9, false), "• Links in cells: all sheets");
+        assert_eq!(text(9, true), "• الروابط في الخلايا: كل الأوراق");
+    }
+
+    #[test]
+    fn arabic_counts_change_the_noun() {
+        for (count, expected) in [
+            (1, " وورقة أخرى"),
+            (2, " وورقتين أخريين"),
+            (3, " و3 أوراق أخرى"),
+            (10, " و10 أوراق أخرى"),
+            (11, " و11 ورقة أخرى"),
+            (99, " و99 ورقة أخرى"),
+            (100, " و100 ورقة أخرى"),
+            (103, " و103 أوراق أخرى"),
+            (111, " و111 ورقة أخرى"),
+        ] {
+            assert_eq!(more_sheets(count, true), expected);
+        }
+        assert_eq!(more_sheets(1, false), " and 1 more sheet");
+    }
+
+    #[test]
+    fn a_sheet_name_cannot_rearrange_the_message() {
+        let text = list(&book(&["a\n\u{202e}b\u{2069}"], 1), false);
+        assert_eq!(text, "• Links in cells: \u{2068}ab\u{2069}");
+    }
+}

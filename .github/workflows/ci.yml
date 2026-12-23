@@ -59,7 +59,7 @@ jobs:
         run: |
           manifest=$(cargo metadata --locked --format-version 1 --filter-platform wasm32-unknown-unknown | jq -er '.packages[] | select(.name == "nosos-text") | .manifest_path')
           export JADAWEL_TEST_FONT_DIR="$(dirname "$manifest")/fonts"
-          cargo test -p jadawel-core -p jadawel-render --no-default-features --locked
+          cargo test --no-fail-fast -p jadawel-core -p jadawel-render --no-default-features --locked
 
   build-and-test:
     name: ${{ matrix.platform }}
@@ -193,7 +193,7 @@ jobs:
       - name: Run debug test suite (overflow & assertion checks)
         env:
           JADAWEL_SNAPSHOT_DIR: ${{ runner.temp }}/editor
-        run: cargo test --workspace --locked -j 4 --no-fail-fast
+        run: cargo test --workspace --no-fail-fast --locked -j 4
 
       - name: Upload editor snapshots
         if: always()

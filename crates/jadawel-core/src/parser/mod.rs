@@ -11,7 +11,7 @@ use crate::security::{SafeZip, SecurityLimits};
 
 /// Parses a spreadsheet from raw bytes with automatic format detection
 /// (`.xlsx`, `.ods`, `.csv`, `.tsv`).
-#[tracing::instrument(skip(bytes, limits), fields(bytes_len = bytes.len()))]
+#[tracing::instrument(skip(bytes, filename_hint, limits), fields(bytes_len = bytes.len()))]
 pub fn parse_bytes(
     bytes: &[u8],
     filename_hint: Option<&str>,
@@ -93,8 +93,7 @@ pub fn parse_file(path: &Path, limits: &SecurityLimits) -> Result<Workbook> {
     let meta = std::fs::metadata(path)?;
     if meta.len() > limits.max_package_bytes() {
         return Err(JadawelError::SecurityLimit(format!(
-            "file '{}' size {} exceeds max {} bytes",
-            path.display(),
+            "file size {} exceeds max {} bytes",
             meta.len(),
             limits.max_package_bytes()
         )));
