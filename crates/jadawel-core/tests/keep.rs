@@ -9,7 +9,7 @@ use jadawel_core::losses::{
     losses_on_save, losses_on_save_as, sheets_macros_may_miss, LossKind as K,
 };
 use jadawel_core::model::{Color, MergedRange};
-use jadawel_core::{write_excel, EditSession, ExcelKind, StylePatch, Workbook};
+use jadawel_core::{write_excel, write_xlsx, EditSession, ExcelKind, StylePatch, Workbook};
 use package::{Package, ARABIC, ARABIC_NAME, MAIN, REL, SALES};
 
 const BOOK: &str = "xl/workbook.xml";
@@ -895,6 +895,31 @@ fn a_sheet_of_old_macros_is_an_ordinary_one_in_an_xlsx_file() {
     });
     assert!(!has_macros, "{:?}", saved.parts.keys());
     assert_eq!(saved.text(ARABIC), package.text(ARABIC));
+}
+
+#[test]
+fn a_sheet_of_old_macros_stays_in_a_file_with_macros() {
+    let package = with_macro_sheet().replace(
+        "[Content_Types].xml",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+        "application/vnd.ms-excel.sheet.macroEnabled.main+xml",
+    );
+    let mut session = open(&package);
+    assert_eq!(losses_as(&session, ExcelKind::Xlsm), []);
+    let saved = save_as("same-macro-sheet", &package, &session, ExcelKind::Xlsm);
+    assert_eq!(differences(&package, &saved), [""; 0]);
+
+    // Rows move on another sheet.
+    session.insert_rows(0, 0, 1).unwrap();
+    assert_eq!(losses_as(&session, ExcelKind::Xlsm), []);
+    let saved = save_as("macro-sheet-moved", &package, &session, ExcelKind::Xlsm);
+    assert_eq!(saved.text(MACRO_SHEET), package.text(MACRO_SHEET));
+
+    // Its own cells change, so it cannot be kept, and that is said.
+    session.set_cell_input(2, 0, 0, "8").unwrap();
+    assert_eq!(losses_as(&session, ExcelKind::Xlsm), [(K::Macros, vec![2])]);
+    let saved = save_as("macro-sheet-typed", &package, &session, ExcelKind::Xlsm);
+    assert!(!saved.parts.contains_key(MACRO_SHEET));
 }
 
 /// A pivot table of `Sales` with a slicer on the Arabic sheet. `drawing` adds its frame,
