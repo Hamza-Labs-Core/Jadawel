@@ -1801,21 +1801,17 @@ fn every_title_bar_control_answers_a_click() {
         assert_eq!(*launched.borrow(), [1]);
 
         click_label(&w, t("ملف", "File"));
-        assert!(has_label(&w, t("حفظ باسم", "Save as")));
         assert!(has_label(
+            &w,
+            t("حفظ باسم (Ctrl+Shift+S)", "Save as (Ctrl+Shift+S)")
+        ));
+        click_label(
             &w,
             t(
                 "تصدير المصنف أو الورقة النشطة",
-                "Export workbook or active sheet"
-            )
-        ));
-        // The fourth file-menu row is Export, below the File button.
-        let file =
-            i_slint_backend_testing::ElementHandle::find_by_accessible_label(&w, t("ملف", "File"))
-                .next()
-                .unwrap();
-        let pos = file.absolute_position();
-        click_at(&w, pos.x + 20., pos.y + 30. + 4. + 126.);
+                "Export workbook or active sheet",
+            ),
+        );
         assert_eq!(w.get_dialog(), "export");
         w.set_dialog("".into());
         w.invoke_focus_grid();
@@ -1828,7 +1824,7 @@ fn every_title_bar_control_answers_a_click() {
             true
         });
         click_label(&w, t("ملف", "File"));
-        click_at(&w, pos.x + 20., pos.y + 30. + 4. + 18.);
+        click_label(&w, t("مصنف جديد (Ctrl+N)", "New workbook (Ctrl+N)"));
         assert_eq!(started.get(), 1);
         assert!(w.get_dialog().is_empty() && w.get_message().is_empty());
         for key in ["n", "ى"] {
@@ -1842,6 +1838,17 @@ fn every_title_bar_control_answers_a_click() {
             t("تعذّر فتح نافذة جديدة.", "Could not open a new window.")
         );
         w.set_message("".into());
+
+        // The next row asks for a file, as does Ctrl+O.
+        let asked = Rc::new(std::cell::Cell::new(0));
+        let count = asked.clone();
+        w.on_open_files(move || count.set(count.get() + 1));
+        click_label(&w, t("ملف", "File"));
+        click_label(&w, t("فتح… (Ctrl+O)", "Open… (Ctrl+O)"));
+        for key in ["o", "خ"] {
+            ctrl(&w, key);
+        }
+        assert_eq!(asked.get(), 3);
 
         // Quick save opens the save dialog.
         click_label(&w, t("حفظ", "Save"));
@@ -2127,6 +2134,7 @@ fn toolbar_preserves_quick_commands() {
         (33, "Check for updates"),
         (34, "Sort and filter"),
         (35, "Insert chart"),
+        (50, "Open a file"),
         (40, "Find in sheet"),
         (47, "Cut selected cells"),
         (41, "Copy selected cells"),

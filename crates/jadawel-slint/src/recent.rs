@@ -1,0 +1,454 @@
+// SPDX-License-Identifier: MPL-2.0
+//! The system's own windows for opening and saving, and the workbooks opened
+//! last. The Kit keeps the list and shows it; here each file gets a window of
+//! its own.
+use std::path::{Path, PathBuf};
+
+use jadawel_core::ExcelKind;
+use maktab_kit::files::{self, Answer, Ask, Save};
+use maktab_kit::recent::Shown;
+use slint::ComponentHandle;
+
+use crate::JadawelEditor;
+
+/// The endings of the files Jadawel opens.
+const ENDINGS: [&str; 7] = ["xlsx", "xlsm", "xltx", "xltm", "ods", "csv", "tsv"];
+
+/// Join the window to the list of the workbooks opened last, and put its own
+/// workbook first there.
+pub fn remember(win: &JadawelEditor) {
+    remember_in(win, crate::page::settings_folder());
+}
+
+fn remember_in(win: &JadawelEditor, folder: Option<PathBuf>) {
+    let recent = maktab_kit::install_recent_files!(
+        win,
+        crate,
+        folder,
+        |win: &JadawelEditor, path: PathBuf| open(win, &[path])
+    );
+    let own = win.get_workbook_path();
+    if !own.is_empty() {
+        recent.opened(Path::new(own.as_str()));
+    }
+    let list = recent.clone();
+    win.on_saved_as(move |path| list.opened(Path::new(path.as_str())));
+    let weak = win.as_weak();
+    win.on_open_files(move || {
+        if let Some(win) = weak.upgrade() {
+            ask(&win, &recent);
+        }
+    });
+    let weak = win.as_weak();
+    win.on_ask_save(move || {
+        let Some(win) = weak.upgrade() else {
+            return false;
+        };
+        ask_save(&win);
+        true
+    });
+    win.on_is_file(|path| Path::new(path.as_str()).is_file());
+    let weak = win.as_weak();
+    win.on_open_path(move |path| {
+        if let Some(win) = weak.upgrade() {
+            open(&win, &[PathBuf::from(path.as_str())]);
+        }
+    });
+}
+
+/// Ask for files with the system's window, or for a path where there is none.
+fn ask(win: &JadawelEditor, recent: &Shown) {
+    let rtl = win.get_ui_rtl();
+    let t = |ar: &str, en: &str| if rtl { ar } else { en }.to_owned();
+    recent.refresh();
+    let folder = recent.folder();
+    let start = folder.clone();
+    let question = Ask {
+        title: t("فتح", "Open"),
+        kinds: vec![(
+            t("المصنفات والجداول", "Workbooks and tables"),
+            ENDINGS.map(String::from).to_vec(),
+        )],
+        folder,
+        many: true,
+    };
+    let weak = win.as_weak();
+    files::open(win.window(), question, move |answer| {
+        let Some(win) = weak.upgrade() else { return };
+        match answer {
+            Answer::Files(paths) => open(&win, &paths),
+            Answer::Cancelled => {}
+            Answer::Unavailable => {
+                // Ready for the name of the file.
+                let start =
+                    start.map_or_else(String::new, |f| f.join("").to_string_lossy().into_owned());
+                win.invoke_open_dialog("open".into(), start.into());
+            }
+        }
+    });
+}
+
+/// Ask where to save with the system's window, or for a path where there is none.
+fn ask_save(win: &JadawelEditor) {
+    let rtl = win.get_ui_rtl();
+    let suggested = PathBuf::from(win.get_save_path().as_str());
+    // The kind of the workbook comes first.
+    let own = ExcelKind::of(&suggested).unwrap_or_default();
+    let mut kinds = ExcelKind::ALL.to_vec();
+    kinds.sort_by_key(|kind| *kind != own);
+    let question = Save {
+        title: if rtl { "حفظ باسم" } else { "Save as" }.into(),
+        kinds: kinds
+            .into_iter()
+            .map(|kind| (kind_name(kind, rtl).into(), vec![kind.extension().into()]))
+            .collect(),
+        folder: suggested.parent().map(Path::to_owned),
+        name: suggested
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+    };
+    let weak = win.as_weak();
+    files::save(win.window(), question, move |answer| {
+        let Some(win) = weak.upgrade() else { return };
+        match answer {
+            Answer::Files(paths) => {
+                if let Some(path) = paths.first() {
+                    save_to(&win, path);
+                }
+            }
+            Answer::Cancelled => {}
+            Answer::Unavailable => {
+                win.invoke_open_dialog("save".into(), win.get_save_path());
+            }
+        }
+    });
+}
+
+fn kind_name(kind: ExcelKind, rtl: bool) -> &'static str {
+    match (kind, rtl) {
+        (ExcelKind::Xlsx, false) => "Excel workbook",
+        (ExcelKind::Xlsm, false) => "Excel workbook with macros",
+        (ExcelKind::Xltx, false) => "Excel template",
+        (ExcelKind::Xltm, false) => "Excel template with macros",
+        (ExcelKind::Xlsx, true) => "مصنف Excel",
+        (ExcelKind::Xlsm, true) => "مصنف Excel مع وحدات الماكرو",
+        (ExcelKind::Xltx, true) => "قالب Excel",
+        (ExcelKind::Xltm, true) => "قالب Excel مع وحدات الماكرو",
+    }
+}
+
+fn save_to(win: &JadawelEditor, path: &Path) {
+    if win.get_can_replace() && is_own(win, path) {
+        // The open file: the same questions as Save, and the same way back.
+        win.invoke_quick_save(false);
+        return;
+    }
+    let name = path.to_string_lossy();
+    // A file that appears only after the answer is not replaced.
+    let replaces = path.exists();
+    win.set_replace_path(if replaces { &*name } else { "" }.into());
+    win.invoke_save_to((&*name).into());
+}
+
+/// Whether this is the file that is open in the window.
+fn is_own(win: &JadawelEditor, path: &Path) -> bool {
+    std::fs::canonicalize(win.get_workbook_path().as_str())
+        .is_ok_and(|own| std::fs::canonicalize(path).is_ok_and(|path| path == own))
+}
+
+/// Open each file in a window of its own. A blank window that was not used
+/// gives way to them.
+fn open(win: &JadawelEditor, paths: &[PathBuf]) {
+    // An update that began meanwhile closes this window.
+    if win.get_update_installing() || win.get_update_asking() {
+        return;
+    }
+    for path in paths {
+        if is_own(win, path) {
+            continue;
+        }
+        if !win.invoke_open_file(path.to_string_lossy().as_ref().into()) {
+            let text = if win.get_ui_rtl() {
+                "تعذّر فتح نافذة جديدة."
+            } else {
+                "Could not open a new window."
+            };
+            win.set_message(text.into());
+            return;
+        }
+    }
+    let unused = win.get_workbook_path().is_empty() && !win.get_dirty() && !win.get_pending_edit();
+    if unused && !paths.is_empty() {
+        win.invoke_discard();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use super::*;
+    use crate::reopen::Opening;
+    use crate::{EditAction, RecentFiles};
+    use slint::Model;
+
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Self {
+            i_slint_backend_testing::init_no_event_loop();
+            let name = format!("jadawel-recent-{name}-{}", std::process::id());
+            let folder = std::env::temp_dir().join(name);
+            let _ = std::fs::remove_dir_all(&folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            Self(folder)
+        }
+        fn file(&self, name: &str) -> PathBuf {
+            let path = self.0.join(name);
+            std::fs::write(&path, "a,1\n").unwrap();
+            path
+        }
+        /// A window on `file`, or a blank one, and the files it opened.
+        fn window(&self, file: Option<&Path>) -> (JadawelEditor, Rc<RefCell<Vec<String>>>) {
+            let opening = Opening {
+                file: file.map(Path::to_owned),
+                rtl: Some(false),
+                ..Default::default()
+            };
+            let win = opening.window().unwrap();
+            let opened = Rc::new(RefCell::new(vec![]));
+            let log = opened.clone();
+            win.on_open_file(move |path| {
+                let name = Path::new(path.as_str()).file_name().unwrap();
+                log.borrow_mut().push(name.to_string_lossy().into_owned());
+                true
+            });
+            remember_in(&win, Some(self.0.join("data")));
+            win.show().unwrap();
+            (win, opened)
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn names(win: &JadawelEditor) -> Vec<String> {
+        let recent = win.global::<RecentFiles>();
+        recent.invoke_refresh();
+        recent.get_files().iter().map(|f| f.name.into()).collect()
+    }
+
+    #[test]
+    fn opened_and_saved_workbooks_are_listed() {
+        let folder = Folder::new("list");
+        let (first, second) = (folder.file("first.csv"), folder.file("second.csv"));
+        let (win, opened) = folder.window(Some(&first));
+        folder.window(Some(&second));
+        assert_eq!(names(&win), ["second.csv", "first.csv"]);
+
+        // Save as puts the new file first. An export is not a workbook opened.
+        win.set_parameter(folder.0.join("copy.csv").to_string_lossy().as_ref().into());
+        assert!(
+            win.invoke_action(EditAction::Export, 0),
+            "{}",
+            win.get_message()
+        );
+        assert_eq!(names(&win).len(), 2);
+        win.set_parameter(folder.0.join("new.xlsx").to_string_lossy().as_ref().into());
+        assert!(
+            win.invoke_action(EditAction::Save, 0),
+            "{}",
+            win.get_message()
+        );
+        assert_eq!(names(&win), ["new.xlsx", "second.csv", "first.csv"]);
+
+        // A listed file opens beside this one, which stays.
+        win.global::<RecentFiles>().invoke_open(1);
+        assert_eq!(*opened.borrow(), ["second.csv"]);
+        assert!(win.window().is_visible());
+
+        // One that is gone is asked about, and nothing opens.
+        std::fs::remove_file(&second).unwrap();
+        win.global::<RecentFiles>().invoke_open(1);
+        assert_eq!(win.global::<RecentFiles>().get_missing(), "second.csv");
+        assert!(win.get_editing_active());
+        win.invoke_close_dialogs();
+        assert_eq!(win.global::<RecentFiles>().get_missing(), "");
+        assert_eq!(names(&win).len(), 3, "it stays until the user removes it");
+        assert_eq!(opened.borrow().len(), 1);
+    }
+
+    #[test]
+    fn the_systems_window_opens_files_beside_the_workbook() {
+        let folder = Folder::new("ask");
+        let (a, b) = (folder.file("a.csv"), folder.file("ب.csv"));
+        let answers = Rc::new(RefCell::new(vec![
+            Answer::Files(vec![a.clone(), b.clone()]),
+            Answer::Cancelled,
+            Answer::Files(vec![a.clone(), b.clone()]),
+        ]));
+        let asked = Rc::new(RefCell::new(vec![]));
+        let (next, seen) = (answers.clone(), asked.clone());
+        files::stand_in(move |ask| {
+            seen.borrow_mut().push(ask.clone());
+            next.borrow_mut().remove(0)
+        });
+
+        // The open file does not open twice.
+        let (win, opened) = folder.window(Some(&a));
+        win.invoke_open_files();
+        assert_eq!(*opened.borrow(), ["ب.csv"]);
+        assert!(win.window().is_visible());
+        let ask = asked.borrow()[0].clone();
+        assert!(ask.many);
+        assert_eq!(ask.folder.as_deref(), a.parent());
+        assert_eq!(ask.kinds[0].1, ENDINGS);
+
+        // Cancelling changes nothing. A blank window gives way to the files.
+        let (blank, opened) = folder.window(None);
+        blank.invoke_open_files();
+        assert!(opened.borrow().is_empty() && blank.window().is_visible());
+        blank.invoke_open_files();
+        assert_eq!(*opened.borrow(), ["a.csv", "ب.csv"]);
+        assert!(!blank.window().is_visible());
+        assert!(answers.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_used_blank_workbook_stays_and_a_failure_is_told() {
+        let folder = Folder::new("stay");
+        let file = folder.file("a.csv");
+        files::stand_in(move |_| Answer::Files(vec![file.clone()]));
+        let (win, opened) = folder.window(None);
+        win.set_draft("typed".into());
+        win.invoke_open_files();
+        assert_eq!(opened.borrow().len(), 1);
+        assert!(win.window().is_visible(), "what was typed is not lost");
+
+        let (win, _) = folder.window(None);
+        win.on_open_file(|_| false);
+        win.invoke_open_files();
+        assert_eq!(win.get_message(), "Could not open a new window.");
+        assert!(win.window().is_visible());
+    }
+
+    #[test]
+    fn save_as_asks_with_the_systems_window() {
+        let folder = Folder::new("save");
+        let (new, old) = (folder.0.join("new.xlsx"), folder.0.join("old.xlsx"));
+        std::fs::write(&old, "another file").unwrap();
+        let answers = Rc::new(RefCell::new(vec![
+            Answer::Cancelled,
+            Answer::Files(vec![new.clone()]),
+            Answer::Files(vec![new.clone()]),
+            Answer::Files(vec![old.clone()]),
+        ]));
+        let asked = Rc::new(RefCell::new(vec![]));
+        let (next, seen) = (answers.clone(), asked.clone());
+        files::stand_in_save(move |save| {
+            seen.borrow_mut().push(save.clone());
+            next.borrow_mut().remove(0)
+        });
+        let (win, _) = folder.window(None);
+        let path = |win: &JadawelEditor| PathBuf::from(win.get_workbook_path().as_str());
+        let same = |a: &Path, b: &Path| a.canonicalize().unwrap() == b.canonicalize().unwrap();
+
+        // A blank workbook has no file, so Save asks too. Cancel saves nothing.
+        win.invoke_quick_save(false);
+        assert!(win.get_workbook_path().is_empty() && win.get_dialog().is_empty());
+        let save = asked.borrow()[0].clone();
+        assert!(save.name.ends_with(".xlsx"), "{}", save.name);
+        assert_eq!(save.kinds[0].1, ["xlsx"]);
+        assert_eq!(save.kinds.len(), 4);
+
+        win.invoke_quick_save(false);
+        assert!(same(&path(&win), &new), "{}", win.get_message());
+        assert_eq!(names(&win), ["new.xlsx"]);
+
+        // The open file itself is saved in place.
+        win.set_draft("typed".into());
+        win.invoke_save_as();
+        assert!(!win.get_dirty() && win.get_message().is_empty());
+        assert!(same(&path(&win), &new));
+        let book = jadawel_core::parse_file(&new, &Default::default()).unwrap();
+        let value = &book.sheets[0].get_cell(0, 0).unwrap().value;
+        assert!(format!("{value:?}").contains("typed"));
+
+        // The system asked before replacing another file.
+        win.invoke_save_as();
+        assert!(same(&path(&win), &old), "{}", win.get_message());
+        assert!(jadawel_core::parse_file(&old, &Default::default()).is_ok());
+        assert!(win.get_replace_path().is_empty(), "good for one time");
+        assert!(answers.borrow().is_empty());
+    }
+
+    #[test]
+    fn save_as_shows_old_results_before_it_replaces_a_file() {
+        let folder = Folder::new("stale");
+        let old = folder.0.join("old.xlsx");
+        std::fs::write(&old, "another file").unwrap();
+        let answer = old.clone();
+        files::stand_in_save(move |_| Answer::Files(vec![answer.clone()]));
+        let (win, _) = folder.window(None);
+        win.set_draft("=NOSUCHFUNCTION(1)".into());
+        win.invoke_save_as();
+        assert!(win.get_recalc_incomplete());
+        assert_eq!(win.get_dialog(), "save");
+        assert_eq!(win.get_parameter(), win.get_replace_path());
+        assert_eq!(std::fs::read(&old).unwrap(), b"another file");
+
+        // Cancel takes the permission back.
+        win.invoke_close_dialogs();
+        assert!(win.get_replace_path().is_empty());
+
+        win.invoke_save_as();
+        win.invoke_confirm();
+        assert_eq!(std::fs::read(&old).unwrap(), b"another file");
+        win.invoke_confirm();
+        assert!(win.get_dialog().is_empty(), "{}", win.get_message());
+        assert!(jadawel_core::parse_file(&old, &Default::default()).is_ok());
+    }
+
+    #[test]
+    fn without_a_system_window_the_path_is_typed() {
+        let folder = Folder::new("path");
+        let file = folder.file("a.csv");
+        files::stand_in(|_| Answer::Unavailable);
+        let (win, opened) = folder.window(Some(&file));
+        win.invoke_open_files();
+        assert_eq!(win.get_dialog(), "open");
+        let start = win.get_parameter();
+        assert_eq!(Path::new(start.as_str()), folder.0);
+
+        win.set_parameter(folder.0.join("no.csv").to_string_lossy().as_ref().into());
+        win.invoke_confirm();
+        assert_eq!(win.get_message(), "There is no file with this path.");
+        assert_eq!(win.get_dialog(), "open");
+        assert!(opened.borrow().is_empty());
+
+        let other = folder.file("b.csv");
+        win.set_parameter(other.to_string_lossy().as_ref().into());
+        win.invoke_confirm();
+        assert_eq!(*opened.borrow(), ["b.csv"]);
+        assert!(win.get_dialog().is_empty() && win.get_message().is_empty());
+
+        // A typed path replaces nothing.
+        files::stand_in_save(|_| Answer::Unavailable);
+        win.invoke_save_as();
+        assert_eq!(win.get_dialog(), "save");
+        assert!(win.get_parameter().ends_with(".xlsx"));
+        let taken = folder.0.join("taken.xlsx");
+        std::fs::write(&taken, "another file").unwrap();
+        win.set_parameter(taken.to_string_lossy().as_ref().into());
+        win.invoke_confirm();
+        assert_eq!(win.get_dialog(), "save");
+        assert!(!win.get_message().is_empty());
+        assert_eq!(std::fs::read(&taken).unwrap(), b"another file");
+    }
+}

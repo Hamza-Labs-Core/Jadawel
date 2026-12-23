@@ -2,8 +2,7 @@
 // Adapted from the Shara2e7 editor caption and Maktab-Kit 7061336. Keep the shared command,
 // accessibility, suite and native window protocols while the kit is frozen.
 import { Tokens, KitText, Suite, SuiteApp, PaletteItem, IconPaths, Glyph, Tooltip,
-    Icon, IconButton, AppIcons, } from "@maktab-kit/kit.slint";
-import { JadawelIcons } from "icons.slint";
+    Icon, IconButton, AppIcons, FileMenu, RecentFiles, } from "@maktab-kit/kit.slint";
 
 component Row inherits Rectangle {
     in property <length> gap: 6px;
@@ -109,6 +108,8 @@ export component TitleBar inherits Rectangle {
     in property <bool> unsaved;
     /// Show the quick-save button (only for apps that save documents).
     in property <bool> show-save;
+    /// An update is being installed: nothing is opened or saved.
+    in property <bool> busy;
     /// Show the language button (only for apps that switch Arabic and English).
     in property <bool> show-language;
     /// Let the user rename the document by clicking its title.
@@ -136,6 +137,8 @@ export component TitleBar inherits Rectangle {
     /// on empty bar space), `drag`, `minimize`, `maximize` or `close`.
     callback chrome(string);
     callback save();
+    /// The File menu closed without running anything.
+    callback menu-closed();
     callback rename(string);
     callback toggle-theme();
     callback toggle-language();
@@ -148,7 +151,10 @@ export component TitleBar inherits Rectangle {
 
     private property <string> query;
     private property <int> chosen;
-    private property <[PaletteItem]> results: root.filter(root.commands, root.query);
+    private property <[PaletteItem]> found: root.filter(root.commands, root.query);
+    // The files opened last come after the commands.
+    private property <[PaletteItem]> results: RecentFiles.files.length > 0
+        ? RecentFiles.commands(root.found, root.query, RecentFiles.first-command) : root.found;
     private property <bool> show-field: root.width >= 900px;
     // Preserve space for the workbook name before expanding search.
     private property <length> center-width: root.show-field ? clamp(min(root.width * 0.34, root.width - 816px), 192px, 540px) : 0px;
@@ -158,6 +164,7 @@ export component TitleBar inherits Rectangle {
 
     /// Open the command palette with an empty query (the field and Ctrl+K).
     public function open-palette() {
+        RecentFiles.refresh();
         root.query = "";
         root.chosen = 0;
         palette.show();
@@ -223,30 +230,23 @@ export component TitleBar inherits Rectangle {
             }
         }
         Rectangle { width: 1px; height: 16px; background: Tokens.border-card; }
-        if root.show-save: Button {
-            enabled: root.commands.length > 3;
-            width: 28px; label: Tokens.rtl ? "ملف" : "File";
-            trigger => { file-menu.show(); }
-            Icon { x: 6px; y: 6px; width: 16px; height: 16px; icon: JadawelIcons.file; color: Tokens.ink; }
-            file-menu := PopupWindow {
-                x: Tokens.rtl ? -232px : 0px; y: 30px; width: 260px; height: 188px;
-                Rectangle { background: Tokens.panel; border-color: Tokens.border-card; border-width: 1px; }
-                VerticalLayout {
-                    padding: 4px;
-                    for id in [0,1,2,3]: Button {
-                        height: 36px; width: 252px;
-                        label: Tokens.rtl ? root.commands[id].ar : root.commands[id].en;
-                        trigger => { root.command(root.commands[id].id); file-menu.close(); }
-                        Text { text: parent.label; color: Tokens.ink; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; }
-                    }
-                    Button {
-                        height: 36px; width: 252px;
-                        label: Tokens.rtl ? "حول جداول" : "About Jadawel";
-                        // The editor's About command.
-                        trigger => { root.command(42); file-menu.close(); }
-                        Text { text: parent.label; color: Tokens.ink; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; }
-                    }
-                }
+        IconButton {
+            icon: AppIcons.file;
+            text: KitText.file-menu;
+            enabled: !root.busy;
+            clicked => { file-menu.show(); }
+            file-menu := FileMenu {
+                y: 32px;
+                commands: [
+                    { id: 49, ar: "مصنف جديد", en: "New workbook", keys: "Ctrl+N", enabled: true },
+                    { id: 50, ar: "فتح…", en: "Open…", keys: "Ctrl+O", enabled: true },
+                    { id: 0, ar: "حفظ", en: "Save", keys: "Ctrl+S", enabled: root.show-save },
+                    { id: 101, ar: "حفظ باسم", en: "Save as", keys: "Ctrl+Shift+S", enabled: root.show-save },
+                    { id: 1, ar: "تصدير المصنف أو الورقة النشطة", en: "Export workbook or active sheet", keys: "", enabled: root.show-save },
+                    { id: 42, ar: "حول جداول", en: "About Jadawel", keys: "", enabled: true },
+                ];
+                command(id) => { root.command(id); }
+                closed => { root.menu-closed(); }
             }
         }
         if root.show-save: IconButton {
@@ -257,7 +257,7 @@ export component TitleBar inherits Rectangle {
         title := Rectangle {
             visible: root.document != "" || root.editing;
             width: self.visible ? min(title-text.preferred-width + 12px,
-                max(40px, start.width - switcher.width - (root.show-save ? 104px : 30px) - badge.width)) : 0px;
+                max(40px, start.width - switcher.width - (root.show-save ? 104px : 68px) - badge.width)) : 0px;
             height: 24px;
             border-radius: 4px;
             border-width: 1px;
@@ -644,7 +644,7 @@ export component TitleBar inherits Rectangle {
 
     function run(id: int) {
         palette.close();
-        root.command(id);
+        if !RecentFiles.run(id) { root.command(id); }
     }
 
 }

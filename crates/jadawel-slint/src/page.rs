@@ -5,9 +5,8 @@ use std::path::PathBuf;
 
 use crate::JadawelEditor;
 
-/// The same place and format as the page choice of the other Maktab apps: a
-/// palette number, negative for the white page.
-fn choice_file() -> Option<PathBuf> {
+/// Where Jadawel keeps the user's choices and the list of recent files.
+pub(crate) fn settings_folder() -> Option<PathBuf> {
     let root = if cfg!(windows) {
         std::env::var_os("APPDATA").map(PathBuf::from)
     } else {
@@ -15,13 +14,15 @@ fn choice_file() -> Option<PathBuf> {
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
     }?;
-    Some(root.join("Maktab").join("Jadawel").join("page-view"))
+    Some(root.join("Maktab").join("Jadawel"))
 }
 
 /// Open with the page the user chose last, and remember the next choice.
 pub fn remember(win: &JadawelEditor) {
-    if let Some(file) = choice_file() {
-        remember_in(win, file);
+    // The same place and format as the page choice of the other Maktab apps: a
+    // palette number, negative for the white page.
+    if let Some(folder) = settings_folder() {
+        remember_in(win, folder.join("page-view"));
     }
 }
 

@@ -8,6 +8,7 @@ On a Mac, use <kbd>Cmd</kbd> instead of <kbd>Ctrl</kbd>.
 | --- | --- |
 | <kbd>Ctrl+K</kbd> | Open the command field |
 | <kbd>Ctrl+N</kbd> | New workbook |
+| <kbd>Ctrl+O</kbd> | Open files |
 | <kbd>Ctrl+S</kbd> | Save |
 | <kbd>Ctrl+Shift+S</kbd>, <kbd>F12</kbd> | Save as |
 | <kbd>Ctrl+F</kbd> | Find in sheet |

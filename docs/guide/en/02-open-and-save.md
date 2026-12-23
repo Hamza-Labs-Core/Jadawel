@@ -6,9 +6,21 @@ Press <kbd>Ctrl+N</kbd>, or choose **File** > **New workbook**. A blank workbook
 
 ## Open a file
 
-Double-click the file, or drop it on the Jadawel shortcut. Jadawel reads `.xlsx`, `.xlsm`, `.xltx`, `.xltm`, `.ods`, `.csv` and `.tsv` files.
+Press <kbd>Ctrl+O</kbd>, or choose **File** > **Open**, and pick one file or several. You can also double-click a file, or drop it on the Jadawel shortcut. Jadawel reads `.xlsx`, `.xlsm`, `.xltx`, `.xltm`, `.ods`, `.csv` and `.tsv` files.
+
+Each file you open from Jadawel gets a window of its own, in the language and appearance of the window you started from. A blank workbook you did not use closes.
 
 Opening a file does not change it. It changes only when you save.
+
+## Open a recent file
+
+The **File** menu lists the last ten files you opened or saved under a new name. Click one to open it. The command field (<kbd>Ctrl+K</kbd>) finds them by name or folder too.
+
+- **Keep a file in the list.** Click the pin beside it. Pinned files come first.
+- **Take a file off the list.** Go to it with the arrow keys and press <kbd>Delete</kbd>. The file itself stays where it is.
+- **Empty the list.** Choose **Clear list**. This removes pinned files from the list too.
+
+If a file was moved or deleted, Jadawel says so and offers to remove it from the list. The list holds only the paths of the files, and it stays on your computer.
 
 ## Read only
 
@@ -27,7 +39,7 @@ When a workbook has hidden sheets, the sheets pane lists **Show hidden sheets…
 
 Press <kbd>Ctrl+S</kbd>, or click **Save** in the title bar. Jadawel writes to the open Excel file. It writes the new version beside the file, checks it, and only then puts it in place of the old one. The status bar then says **Saved on this device**.
 
-A new workbook, a `.csv` file and a `.tsv` file have no Excel file yet, so the **Save as a new XLSX file** dialog opens.
+A new workbook, a `.csv` file and a `.tsv` file have no Excel file yet, so Jadawel asks where to save it.
 
 A question opens first in these cases:
 
@@ -48,10 +60,10 @@ Cells that use a function from the macros keep their last result. Jadawel cannot
 ## Save as
 
 1. Press <kbd>Ctrl+Shift+S</kbd> or <kbd>F12</kbd>, or choose **File** > **Save as**.
-2. The **Save as a new XLSX file** dialog shows a suggested path. Keep it or type another path that ends in `.xlsx`, `.xlsm` (with macros), `.xltx` (template) or `.xltm` (template with macros). The name of the dialog shows the type.
+2. The save window of your system opens with a suggested name. Choose the folder, the name and the type: `.xlsx`, `.xlsm` (with macros), `.xltx` (template) or `.xltm` (template with macros).
 3. Choose **Save**.
 
-**Save as** never replaces a file. After the save, the title bar shows the new file, and <kbd>Ctrl+S</kbd> saves there.
+If you choose a file that is already there, the system asks before you replace it. Some Linux desktops have no save window. There Jadawel asks for a path, and a path you type never replaces a file. After the save, the title bar shows the new file, and <kbd>Ctrl+S</kbd> saves there.
 
 - If something would be left out, the dialog lists it with the names of its sheets. Scroll a long list with the mouse or with <kbd>Page Down</kbd> and <kbd>Page Up</kbd>.
 - If some formulas could not be recalculated, Jadawel asks you to continue with the saved results. Choose **Use cached results** to go on, or **Cancel**.
