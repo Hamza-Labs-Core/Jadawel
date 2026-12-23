@@ -597,18 +597,53 @@ fn save_lists_only_features_present_across_the_workbook() {
     let w = editor(EditSession::from_workbook(wb));
     w.set_ui_rtl(false);
     ctrl(&w, "s");
-    for feature in ["hyperlinks", "charts", "image placeholders"] {
+    for feature in ["hyperlinks", "pictures"] {
         assert!(w.get_omissions().contains(feature));
     }
     press(&w, Key::Escape);
     w.set_ui_rtl(true);
     ctrl(&w, "s");
-    assert!(w.get_omissions().contains("المخططات"));
+    assert!(!w.get_omissions().contains("المخططات"));
     press(&w, Key::Escape);
     act(&w, A::SelectSheet, 1);
     act(&w, A::DeleteSheet, 0);
     ctrl(&w, "s");
     assert!(w.get_omissions().is_empty());
+}
+
+#[test]
+fn save_does_not_warn_about_pictures_that_are_kept() {
+    let session = EditSession::open(
+        include_bytes!("../../jadawel-core/tests/fixtures/mixed.xlsx"),
+        Some("mixed.xlsx"),
+        &Default::default(),
+    )
+    .unwrap();
+    assert!(!session.workbook().sheets[0].images.is_empty());
+    let w = editor(session);
+    ctrl(&w, "s");
+    assert!(w.get_omissions().is_empty());
+}
+
+#[test]
+fn save_warns_about_pictures_that_could_not_be_read() {
+    // Change one byte of the only picture, which breaks its checksum.
+    let mut bytes = include_bytes!("../../jadawel-core/tests/fixtures/mixed.xlsx").to_vec();
+    let name = b"xl/media/image1.png";
+    let entry = bytes.windows(name.len()).position(|w| w == name).unwrap();
+    bytes[entry + name.len() + 20] ^= 0xff;
+    let session = EditSession::open(&bytes, Some("mixed.xlsx"), &Default::default()).unwrap();
+    let w = editor(session);
+    w.set_ui_rtl(true);
+    ctrl(&w, "s");
+    assert!(w.get_omissions().contains("صور أو مخططات"));
+    press(&w, Key::Escape);
+    w.set_ui_rtl(false);
+    ctrl(&w, "s");
+    assert_eq!(
+        w.get_omissions(),
+        "The XLSX copy will omit pictures or charts that could not be read from the file."
+    );
 }
 
 #[test]
@@ -1807,6 +1842,7 @@ fn toolbar_preserves_quick_commands() {
         (32, "Move to the title bar"),
         (33, "Check for updates"),
         (34, "Sort and filter"),
+        (35, "Insert chart"),
         (40, "Find in sheet"),
         (41, "Copy selected cells"),
         (42, "About Jadawel"),
@@ -1977,4 +2013,68 @@ fn filtered_selection_totals_only_visible_rows() {
     assert!(w.invoke_navigate(2, 0, true));
     assert_eq!(w.get_selection_sum(), "40");
     assert_eq!(w.get_selection_average(), "20");
+}
+
+#[test]
+fn insert_chart_from_keyboard_in_both_languages() {
+    let mut session = EditSession::new_blank(true);
+    for (row, label, n) in [(0, "Month", "Sales"), (1, "Jan", "15"), (2, "Feb", "18")] {
+        session.set_cell_input(0, row, 0, label).unwrap();
+        session.set_cell_input(0, row, 1, n).unwrap();
+    }
+    use i_slint_backend_testing::{TestingBackend, TestingBackendOptions};
+    slint::platform::set_platform(Box::new(TestingBackend::new(TestingBackendOptions {
+        mock_time: true,
+        threading: false,
+        renderer_name: Some("software".into()),
+    })))
+    .unwrap();
+    let w = JadawelEditor::new().unwrap();
+    bind_editor(&w, session, None).unwrap();
+    w.window().set_size(LogicalSize::new(1360., 840.));
+    w.show().unwrap();
+    w.invoke_focus_grid();
+    for rtl in [true, false] {
+        w.set_ui_rtl(rtl);
+        assert!(w.invoke_navigate(2, 1, true));
+        w.window().dispatch_event(WindowEvent::KeyPressed {
+            text: Key::Alt.into(),
+        });
+        press(&w, Key::F1);
+        w.window().dispatch_event(WindowEvent::KeyReleased {
+            text: Key::Alt.into(),
+        });
+        assert_eq!(w.get_dialog(), "chart");
+        w.set_dark_theme(rtl);
+        w.invoke_redraw(0., 0.);
+        let dialog = w.window().take_snapshot().unwrap();
+        press(&w, Key::Tab);
+        let focused = w.window().take_snapshot().unwrap();
+        assert!(dialog.as_bytes() != focused.as_bytes());
+        if let Some(dir) = std::env::var_os("JADAWEL_CHART_SAMPLES") {
+            let mut pixmap = tiny_skia::Pixmap::new(focused.width(), focused.height()).unwrap();
+            pixmap.data_mut().copy_from_slice(focused.as_bytes());
+            pixmap
+                .save_png(std::path::Path::new(&dir).join(format!("keyboard-{rtl}.png")))
+                .unwrap();
+        }
+        press(&w, Key::Return);
+        assert_eq!(w.get_dialog(), "", "{}", w.get_message());
+        assert!(w.get_chart_summary().contains("Sales"));
+        let path =
+            std::env::temp_dir().join(format!("jadawel-chart-{}-{rtl}.xlsx", std::process::id()));
+        w.set_parameter(path.to_string_lossy().as_ref().into());
+        act(&w, A::Export, 0);
+        assert_eq!(
+            parse_file(&path, &SecurityLimits::default())
+                .unwrap()
+                .sheets[0]
+                .charts
+                .len(),
+            1
+        );
+        std::fs::remove_file(path).unwrap();
+        act(&w, A::Undo, 0);
+        assert!(w.invoke_navigate(-100, -100, false));
+    }
 }

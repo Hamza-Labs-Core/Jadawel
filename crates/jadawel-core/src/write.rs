@@ -1207,7 +1207,19 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         w.push_str("</styleSheet>")?;
     }
 
-    let mut written_extra_parts: HashSet<String> = HashSet::new();
+    let chart_paths = crate::chart_parts::paths(wb);
+    let drawing_names = crate::chart_parts::drawing_names(wb);
+    // Part names are case-insensitive. Start with those that sheets own.
+    let mut written_extra_parts: HashSet<String> = chart_paths
+        .iter()
+        .flatten()
+        .map(|path| path.to_ascii_lowercase())
+        .collect();
+    let mut written_charts: HashSet<String> = HashSet::new();
+    // Drawings have their own budget, the one they were opened with, so that every
+    // workbook that opens can be saved.
+    let mut spare_drawing_bytes =
+        crate::chart_parts::MAX_STORED_BYTES.saturating_sub(crate::chart_parts::stored_bytes(wb));
     let mut extra_content_types: BTreeMap<String, String> = BTreeMap::new();
     let is_safe_extra_part = |path: &str| -> bool {
         let p = path.trim_start_matches('/');
@@ -1265,6 +1277,18 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         let sheet_opaque = &prepared_opaque_by_sheet[idx];
         let sheet_renames = &sheet_table_renames[idx];
         let total_sheet_table_parts = sheet_tables.len() + sheet_opaque.len();
+        let mut drawing_id = sheet
+            .drawing_parts
+            .as_ref()
+            .map(|p| p.rel_id.clone())
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| "rDrawing".into());
+        while sheet_tables.iter().any(|t| t.rel_id == drawing_id)
+            || sheet_opaque.iter().any(|t| t.rel_id == drawing_id)
+        {
+            drawing_id.push('_');
+        }
+        let drawing_id = crate::table_xml::escape_xml_attr(&drawing_id);
         // Collect header cell text overrides so Excel always sees header cells matching `<tableColumn name="..."/>`.
         let mut header_overrides: BTreeMap<(u32, u32), &str> = BTreeMap::new();
         for tbl in sheet_tables {
@@ -1290,7 +1314,11 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         w.push_str(&format!(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="{SS_NS}""#
         ))?;
-        if total_sheet_table_parts > 0 || sheet.filter_parts.headers.contains_key("xmlns:r") {
+        if total_sheet_table_parts > 0
+            || sheet.drawing_parts.is_some()
+            || !sheet.charts.is_empty()
+            || sheet.filter_parts.headers.contains_key("xmlns:r")
+        {
             w.push_str(&format!(r#" xmlns:r="{R_NS}""#))?;
         }
         for (name, value) in &sheet.filter_parts.headers {
@@ -1640,6 +1668,10 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             }
             w.push_str("</mergeCells>")?;
         }
+        if sheet.drawing_parts.is_some() || !sheet.charts.is_empty() {
+            w.charge_nodes(1)?;
+            w.push_str(&format!(r#"<drawing r:id="{drawing_id}"/>"#))?;
+        }
         if total_sheet_table_parts > 0 {
             w.charge_nodes(1)?;
             w.push_str(&format!("<tableParts count=\"{total_sheet_table_parts}\">"))?;
@@ -1663,8 +1695,8 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         }
         w.push_str("</worksheet>")?;
 
-        // Emit worksheet rels and table parts when this sheet has tables or opaque table parts.
-        if total_sheet_table_parts > 0 {
+        if total_sheet_table_parts > 0 || sheet.drawing_parts.is_some() || !sheet.charts.is_empty()
+        {
             let rels_name = format!("xl/worksheets/_rels/sheet{}.xml.rels", idx + 1);
             zip.start_file(rels_name, opts)
                 .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
@@ -1688,7 +1720,41 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                 rw.write_escaped_attr(&op.rel_target)?;
                 rw.push_str("\"/>")?;
             }
+            if sheet.drawing_parts.is_some() || !sheet.charts.is_empty() {
+                rw.charge_nodes(1)?;
+                rw.push_str(&format!(r#"<Relationship Id="{drawing_id}" Type="{R_NS}/drawing" Target="../drawings/{}"/>"#, drawing_names[idx]))?;
+            }
             rw.push_str("</Relationships>")?;
+            if sheet.drawing_parts.is_some() || !sheet.charts.is_empty() {
+                let name = &drawing_names[idx];
+                let (drawing, rels) = crate::chart_parts::drawing(sheet, &chart_paths[idx])?;
+                write_drawing_part(&mut zip, &format!("xl/drawings/{name}"), drawing.as_bytes())?;
+                if !rels.is_empty() {
+                    let path = format!("xl/drawings/_rels/{name}.rels");
+                    write_drawing_part(&mut zip, &path, rels.as_bytes())?;
+                }
+                for (i, path) in chart_paths[idx].iter().enumerate() {
+                    if written_charts.insert(path.to_ascii_lowercase()) {
+                        let xml = crate::chart_parts::part(wb, sheet, i, &mut spare_drawing_bytes)?;
+                        write_drawing_part(&mut zip, path, xml.as_bytes())?;
+                    }
+                }
+                if let Some(parts) = &sheet.drawing_parts {
+                    for (path, data) in &parts.files {
+                        let lower = path.to_ascii_lowercase();
+                        if crate::security::is_drawing_part_name(path)
+                            && !claimed_table_paths.contains(&lower)
+                            && !all_table_rels_paths.contains(&lower)
+                            && written_extra_parts.insert(lower)
+                        {
+                            write_drawing_part(&mut zip, path, data)?;
+                            if let Some(ct) = parts.types.get(&format!("/{path}")) {
+                                extra_content_types.insert(format!("/{path}"), ct.clone());
+                            }
+                        }
+                    }
+                }
+            }
 
             for tbl in sheet_tables {
                 zip.start_file(&tbl.part_path, opts)
@@ -2144,6 +2210,23 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                 "<Override PartName=\"/xl/worksheets/sheet{sid}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
             ))?;
         }
+        for (idx, sheet) in wb
+            .sheets
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.drawing_parts.is_some() || !s.charts.is_empty())
+        {
+            let name = &drawing_names[idx];
+            w.charge_nodes(1 + sheet.charts.len())?;
+            w.push_str(&format!(r#"<Override PartName="/xl/drawings/{name}" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>"#))?;
+            for path in &chart_paths[idx] {
+                if !written_charts.remove(&path.to_ascii_lowercase()) {
+                    continue;
+                }
+                let chart_path = crate::table_xml::escape_xml_attr(path);
+                w.push_str(&format!(r#"<Override PartName="/{chart_path}" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>"#))?;
+            }
+        }
         for part_path in &all_table_part_paths {
             w.push_str("<Override PartName=\"/")?;
             w.write_escaped_attr(part_path)?;
@@ -2206,6 +2289,34 @@ impl Default for CsvExportOptions {
             allow_partial: false,
         }
     }
+}
+
+/// Write a chart, picture or other drawing part. Opening refuses a part that is
+/// compressed more than 100 times, so such a part is compressed less.
+fn write_drawing_part(zip: &mut ZipWriter<Cursor<Vec<u8>>>, path: &str, data: &[u8]) -> Result<()> {
+    let failed = |e: zip::result::ZipError| JadawelError::MalformedArchive(e.to_string());
+    let limits = crate::security::SecurityLimits::default();
+    let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    if (data.len() as u64) < limits.min_bytes_for_ratio_check {
+        zip.start_file(path, deflated).map_err(failed)?;
+        zip.write_all(data)?;
+        return Ok(());
+    }
+    for options in [deflated, deflated.compression_level(Some(1))] {
+        let mut single = ZipWriter::new(Cursor::new(Vec::new()));
+        single.start_file(path, options).map_err(failed)?;
+        single.write_all(data)?;
+        let mut single = single.finish_into_readable().map_err(failed)?;
+        let entry = single.by_index_raw(0).map_err(failed)?;
+        let ratio = data.len() as f64 / entry.compressed_size().max(1) as f64;
+        if ratio <= limits.max_compression_ratio {
+            return zip.raw_copy_file(entry).map_err(failed);
+        }
+    }
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    zip.start_file(path, stored).map_err(failed)?;
+    zip.write_all(data)?;
+    Ok(())
 }
 
 /// Export worksheet `sheet_idx` as RFC 4180 CSV or TSV bytes.

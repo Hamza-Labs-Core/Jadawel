@@ -19,7 +19,7 @@ export enum EditAction {
     bold, italic, align, format, ink, fill, font-size, font-family,
     insert-row, delete-row, insert-col, delete-col, merge, unmerge,
     select-sheet, show-sheet, add-sheet, delete-sheet, rename, direction, freeze,
-    prepare-filter, apply-filter, clear-filter, sort-rows,
+    prepare-filter, apply-filter, clear-filter, sort-rows, insert-chart,
 }
 
 
@@ -321,6 +321,7 @@ export component JadawelEditor inherits Window {
     in property <int> fill;
     in property <int> ink;
     in property <int> alignment;
+    in property <string> chart-summary;
     in property <bool> filter-active;
     in property <bool> filter-preserved;
     in property <bool> previous-column;
@@ -332,6 +333,11 @@ export component JadawelEditor inherits Window {
     callback toggle-filter-value(int);
     private property <int> value-index;
     private property <int> page-start: floor(root.value-index / 6) * 6;
+    function show-chart() {
+        root.message = "";
+        root.dialog = "chart";
+        columns-chart.focus();
+    }
     function show-filter(offset: int) {
         if root.action(EditAction.prepare-filter,offset) {
             root.dialog = "filter";
@@ -401,6 +407,8 @@ export component JadawelEditor inherits Window {
     callback navigate(int, int, bool) -> bool;
     callback pick(float, float, bool) -> bool;
     callback redraw(float, float);
+    callback chart-tip(float,float) -> string;
+    in-out property <string> chart-hover;
     callback printable(string) -> bool;
     callback discard();
 
@@ -553,11 +561,13 @@ export component JadawelEditor inherits Window {
         { id: 32, ar: "الانتقال إلى شريط العنوان", en: "Move to the title bar", keys: "F6" },
         { id: 33, ar: Tokens.rtl ? KitText.check-for-updates : "التحقق من وجود تحديثات", en: Tokens.rtl ? "Check for updates" : KitText.check-for-updates, keys: "" },
         { id: 34, ar: "فرز وتصفية", en: "Sort and filter", keys: "Ctrl+Shift+L" },
+        { id: 35, ar: "إدراج مخطط", en: "Insert chart", keys: "Alt+F1" },
         { id: 40, ar: "بحث في الورقة", en: "Find in sheet", keys: "Ctrl+F" },
         { id: 41, ar: "نسخ الخلايا المحددة", en: "Copy selected cells", keys: "Ctrl+C" },
         { id: 42, ar: "حول جداول", en: "About Jadawel", keys: "" },
     ];
     function run-command(id: int) {
+        if id == 35 { root.show-chart(); return; }
         if id == 34 { root.show-filter(0); return; }
         if (id == 33) {
             root.check-updates();
@@ -730,6 +740,16 @@ export component JadawelEditor inherits Window {
             if (root.update-installing) {
                 return accept;
             }
+            if root.dialog == "chart" {
+                if ev.text == Key.Escape {root.dismiss(); return accept;}
+                if ev.text == Key.Tab || ev.text == Key.Backtab {
+                    if ev.modifiers.shift || ev.text == Key.Backtab {
+                        if columns-chart.has-focus { cancel-chart.focus(); return accept; }
+                    } else if cancel-chart.has-focus {columns-chart.focus(); return accept;}
+                }
+                return reject;
+            }
+            if root.dialog == "" && ev.modifiers.alt && ev.text == Key.F1 {root.show-chart();return accept;}
             if root.dialog == "filter" {
                 if ev.text == Key.Escape { root.dismiss(); return accept; }
                 if ev.text == Key.Tab || ev.text == Key.Backtab {
@@ -871,8 +891,15 @@ export component JadawelEditor inherits Window {
                     text: root.sheet-rtl ? (root.ui-rtl ? "اتجاه الورقة: من اليمين إلى اليسار" : "Sheet direction: right to left")
                         : (root.ui-rtl ? "اتجاه الورقة: من اليسار إلى اليمين" : "Sheet direction: left to right");
                     clicked => { root.run-action(EditAction.direction,0); } }
+                if tools.width >= 1000px: DialogButton {
+                    x: tools.start(530px,76px); y: 7px; width: 76px; ghost: true;
+                    available: !root.update-installing && !root.read-only;
+                    label: root.ui-rtl ? "مخطط" : "Chart";
+                    tip: root.ui-rtl ? "إدراج مخطط (Alt+F1)" : "Insert chart (Alt+F1)";
+                    clicked => { root.show-chart(); }
+                }
                 if tools.width >= 920px: DialogButton {
-                    x: tools.start(530px,96px); y: 7px; width: 96px;
+                    x: tools.start(tools.width >= 1000px ? 612px : 530px,96px); y: 7px; width: 96px;
                     active: root.filter-active; ghost: true; available: !root.update-installing && !root.read-only;
                     label: root.filter-active ? (root.ui-rtl ? "تصفية نشطة" : "Filtered") : (root.ui-rtl ? "تصفية" : "Filter");
                     tip: root.ui-rtl ? "فرز وتصفية (Ctrl+Shift+L)" : "Sort and filter (Ctrl+Shift+L)";
@@ -1100,6 +1127,8 @@ export component JadawelEditor inherits Window {
                 background: Tokens.canvas; clip: true;
                 Image { source: root.grid-image; width: 100%; height: 100%; image-fit: ImageFit.fill; }
                 grid-keys := FocusScope {
+                    accessible-role: groupbox;
+                    accessible-label: root.address + " " + root.chart-summary;
                     width: 100%; height: 100%;
                     key-pressed(ev) => {
                         if (root.update-installing) { return accept; }
@@ -1142,7 +1171,7 @@ export component JadawelEditor inherits Window {
                         reject
                     }
                 }
-                TouchArea {
+                grid-pointer := TouchArea {
                     pointer-event(ev) => {
                         if (root.update-installing) { return; }
                         if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
@@ -1152,6 +1181,7 @@ export component JadawelEditor inherits Window {
                         } else if (ev.kind == PointerEventKind.up) { root.selecting = false; }
                     }
                     moved => {
+                        root.chart-hover = self.pressed ? "" : root.chart-tip(self.mouse-x / 1px, self.mouse-y / 1px);
                         if (!root.update-installing && self.pressed && root.selecting) { root.pick(self.mouse-x / 1px,self.mouse-y / 1px,true); }
                     }
                     double-clicked => { if (!root.update-installing) { root.start-inline(root.draft); } }
@@ -1166,6 +1196,7 @@ export component JadawelEditor inherits Window {
                         accept
                     }
                 }
+                Tooltip { width: 100%; height: 100%; hovered: grid-pointer.has-hover && root.chart-hover != "" && root.dialog == ""; text: root.chart-hover; }
                 Rectangle {
                     visible: root.inline-edit;
                     x: root.cell-x; y: root.cell-y; width: root.cell-width; height: root.cell-height;
@@ -1258,6 +1289,40 @@ export component JadawelEditor inherits Window {
             }
         }
 
+        Rectangle {
+            visible: root.dialog == "chart"; width: 100%; height: 100%; background: Tokens.scrim;
+            TouchArea { scroll-event(ev) => {accept} }
+            Rectangle {
+                width: 480px; height: 260px; x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
+                background: Tokens.popover; border-width: 1px; border-color: Tokens.border-control; border-radius: 10px;
+                accessible-role: groupbox; accessible-label: root.ui-rtl ? "إدراج مخطط" : "Insert chart";
+                Label { x: 18px; y: 10px; width: 444px; height: 32px; font-weight: 600; text: root.ui-rtl ? "إدراج مخطط" : "Insert chart"; }
+                Label { x: 18px; y: 42px; width: 444px; height: 72px; wrap: word-wrap;
+                    text: root.ui-rtl ? "حدّد صف العناوين وعمود التسميات ثم أعمدة القيم. يقبل المخطط الدائري عمود قيم واحدًا دون أعداد سالبة." : "Select a header row, a column of labels and numeric columns. Pie charts use one column of non-negative values."; }
+                columns-chart := DialogButton {
+                    x: root.ui-rtl ? 354px : 18px; y: 118px; width: 108px; ghost: true;
+                    label: root.ui-rtl ? "أعمدة" : "Column";
+                    clicked => { root.apply-data(EditAction.insert-chart,0); }
+                }
+                line-chart := DialogButton {
+                    x: root.ui-rtl ? 242px : 130px; y: 118px; width: 108px; ghost: true;
+                    label: root.ui-rtl ? "خطي" : "Line";
+                    clicked => { root.apply-data(EditAction.insert-chart,1); }
+                }
+                pie-chart := DialogButton {
+                    x: root.ui-rtl ? 130px : 242px; y: 118px; width: 108px; ghost: true;
+                    label: root.ui-rtl ? "دائري" : "Pie";
+                    clicked => { root.apply-data(EditAction.insert-chart,2); }
+                }
+                area-chart := DialogButton {
+                    x: root.ui-rtl ? 18px : 354px; y: 118px; width: 108px; ghost: true;
+                    label: root.ui-rtl ? "مساحي" : "Area";
+                    clicked => { root.apply-data(EditAction.insert-chart,3); }
+                }
+                Label { x: 18px; y: 152px; height: 58px; width: 444px; wrap: word-wrap; color: Tokens.err-ink; text: root.message; }
+                cancel-chart := DialogButton { x: root.ui-rtl ? 18px : 352px; y: 212px; width: 110px; label: root.ui-rtl ? "إلغاء" : "Cancel"; clicked => {root.dismiss();} }
+            }
+        }
         Rectangle {
             visible: root.dialog == "filter"; width: 100%; height: 100%; background: Tokens.scrim;
             TouchArea { scroll-event(ev) => { accept } }
@@ -1361,7 +1426,7 @@ export component JadawelEditor inherits Window {
             }
         }
         Rectangle {
-            visible: root.dialog != "" && root.dialog != "filter" && root.dialog != "about"; width: 100%; height: 100%; background: Tokens.scrim;
+            visible: root.dialog != "" && root.dialog != "filter" && root.dialog != "chart" && root.dialog != "about"; width: 100%; height: 100%; background: Tokens.scrim;
             TouchArea { scroll-event(ev) => { accept } }
             Rectangle {
                 property <length> loss-height: root.omissions != "" ? 46px : 0px;

@@ -229,6 +229,10 @@ pub enum DisplayCommand {
     DrawChartPlaceholder {
         rect: Rect,
         chart: ChartModel,
+        colors: Vec<Option<Color>>,
+        number_format: Option<String>,
+        date_1904: bool,
+        rtl: bool,
     },
     DrawFreezeDivider {
         x1: f32,
@@ -1023,7 +1027,7 @@ impl GridLayout {
                 (vp.height - hdr_h).max(0.0),
             );
             cmds.push(DisplayCommand::PushClip(full_grid_clip));
-            self.emit_drawings(sheet, vp, scroll_x, scroll_y, full_grid_clip, &mut cmds);
+            self.emit_drawings(wb, sheet, vp, scroll_x, scroll_y, full_grid_clip, &mut cmds);
             cmds.push(DisplayCommand::PopClip);
         }
 
@@ -1645,8 +1649,10 @@ impl GridLayout {
         Rect::new(x0, cell_rect.y, (x1 - x0).max(cell_rect.w), cell_rect.h)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_drawings(
         &self,
+        wb: &Workbook,
         sheet: &Sheet,
         vp: &Viewport,
         scroll_x: f64,
@@ -1688,12 +1694,16 @@ impl GridLayout {
                 });
             }
         }
-        for ch in &sheet.charts {
+        for (ordinal, ch) in sheet.charts.iter().enumerate() {
             let rect = anchor_to_rect(&ch.anchor);
             if rect.intersects(clip) {
                 cmds.push(DisplayCommand::DrawChartPlaceholder {
                     rect,
-                    chart: ch.clone(),
+                    chart: ch.resolved(wb, sheet),
+                    colors: sheet.chart_colors.get(ordinal).cloned().unwrap_or_default(),
+                    date_1904: wb.date_1904,
+                    number_format: ch.number_format(wb, sheet).map(str::to_owned),
+                    rtl: sheet.right_to_left,
                 });
             }
         }

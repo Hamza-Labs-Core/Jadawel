@@ -702,9 +702,22 @@ impl ChartKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum ChartBlanks {
+    #[default]
+    Gap,
+    Zero,
+    Span,
+}
+
 /// A single data series inside a modeled chart.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ChartSeries {
+    pub name_formula: Option<String>,
+    pub plot_hidden: bool,
+    pub blanks: ChartBlanks,
+    pub missing: std::collections::BTreeSet<usize>,
+    pub too_large: bool,
     pub name: Option<String>,
     pub categories_formula: Option<String>,
     pub values_formula: Option<String>,
@@ -737,6 +750,25 @@ pub struct TsvExport {
     pub truncated: bool,
     pub rows_exported: usize,
     pub cols_exported: usize,
+}
+
+/// What an edit did to the drawing parts of the workbook.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) enum DrawingChange {
+    #[default]
+    None,
+    Rewritten,
+    TooLarge,
+}
+
+/// Original DrawingML containers and dependent parts, shared by undo snapshots.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DrawingParts {
+    pub rel_id: String,
+    pub xml: Arc<str>,
+    pub rels: Arc<str>,
+    pub files: BTreeMap<String, Arc<[u8]>>,
+    pub types: BTreeMap<String, String>,
 }
 
 /// A single worksheet inside a [`Workbook`].
@@ -779,6 +811,16 @@ pub struct Sheet {
     pub freeze_panes: FreezePanes,
     pub images: Vec<ImagePlaceholder>,
     pub charts: Vec<ChartModel>,
+    /// Original chart parts, indexed by imported chart ordinal.
+    pub(crate) drawing_parts: Option<Arc<DrawingParts>>,
+    /// A picture, chart or shape could not be read, or did not fit the limits.
+    pub(crate) lost_drawings: bool,
+    pub(crate) chart_paths: Vec<String>,
+    pub(crate) chart_parts: Vec<Arc<str>>,
+    pub(crate) chart_colors: Vec<Vec<Option<Color>>>,
+    /// If Excel saved a stale or missing cache, compare edits to the source
+    /// values present on open, keeping an untouched chart byte-identical.
+    pub(crate) chart_baselines: Vec<Option<Arc<ChartModel>>>,
     /// Structured tables (`xl/tables/*.xml` / ODS database ranges) on this sheet.
     pub tables: Vec<Table>,
     /// Unreadable, overlapping, or out-of-bounds table parts preserved verbatim so
@@ -829,6 +871,12 @@ impl Sheet {
             freeze_panes: FreezePanes::default(),
             images: Vec::new(),
             charts: Vec::new(),
+            drawing_parts: None,
+            lost_drawings: false,
+            chart_paths: Vec::new(),
+            chart_parts: Vec::new(),
+            chart_colors: Vec::new(),
+            chart_baselines: Vec::new(),
             tables: Vec::new(),
             opaque_tables: Vec::new(),
             max_row: 0,
@@ -855,6 +903,17 @@ impl Sheet {
 
     pub fn get_cell_mut(&mut self, row: u32, col: u32) -> Option<&mut Cell> {
         self.cells.get_mut(&(row, col))
+    }
+
+    /// Whether saving as XLSX keeps the pictures and shapes on this sheet.
+    pub fn keeps_pictures(&self) -> bool {
+        self.drawing_parts.is_some()
+    }
+
+    /// Whether the file has pictures, charts or shapes that could not be read,
+    /// so saving leaves them out.
+    pub fn loses_drawings(&self) -> bool {
+        self.lost_drawings
     }
 
     pub fn local_names(&self) -> &BTreeMap<String, String> {
@@ -1150,6 +1209,8 @@ pub struct Workbook {
     pub ignored_active_parts: Vec<String>,
     pub truncation_warnings: Vec<String>,
     pub omitted_names: bool,
+    /// Set while an edit rewrites drawings, for the check that they still fit.
+    pub(crate) drawing_change: DrawingChange,
 }
 
 impl Workbook {
@@ -1182,6 +1243,7 @@ impl Workbook {
             ignored_active_parts: Vec::new(),
             truncation_warnings: Vec::new(),
             omitted_names: false,
+            drawing_change: DrawingChange::None,
         }
     }
 

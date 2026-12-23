@@ -1,0 +1,852 @@
+// SPDX-License-Identifier: MPL-2.0
+//! DrawingML parts for native spreadsheet charts.
+use crate::{
+    model::*,
+    security::{parse_xml_safe, SecurityLimits},
+    JadawelError, Result,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write,
+    sync::Arc,
+};
+
+/// Largest single part that this app opens again.
+pub(crate) const MAX_PART_BYTES: usize = 32 * 1024 * 1024;
+/// All drawing parts of a workbook. Opening keeps up to 128 MiB of them; the rest
+/// is room for references that get longer and for new charts and values.
+pub(crate) const MAX_STORED_BYTES: usize = 192 * 1024 * 1024;
+
+const C: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
+const A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const X: &str = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing";
+
+fn escape(text: &str) -> String {
+    text.chars()
+        .filter(|&c| c >= ' ' || matches!(c, '\n' | '\t' | '\r'))
+        .collect::<String>()
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Reserve every imported path before allocating any new part. Sheet ordinals
+/// change on deletion, while relationships in preserved drawings stay intact.
+fn reserved(wb: &Workbook) -> std::collections::HashSet<String> {
+    let mut used = std::collections::HashSet::new();
+    for sheet in &wb.sheets {
+        let related = sheet
+            .tables
+            .iter()
+            .filter_map(|t| t.raw_part.as_ref())
+            .flat_map(|p| &p.related_parts)
+            .chain(sheet.opaque_tables.iter().flat_map(|p| &p.related_parts));
+        let table_paths = sheet
+            .tables
+            .iter()
+            .filter_map(|t| t.raw_part.as_ref()?.part_path.as_ref())
+            .chain(
+                sheet
+                    .opaque_tables
+                    .iter()
+                    .filter_map(|p| p.part_path.as_ref()),
+            );
+        for path in sheet
+            .chart_paths
+            .iter()
+            .chain(sheet.drawing_parts.iter().flat_map(|d| d.files.keys()))
+            .chain(related.map(|(p, _)| p))
+            .chain(table_paths)
+        {
+            used.insert(path.trim_start_matches('/').to_ascii_lowercase());
+        }
+    }
+    used
+}
+
+fn allocate(
+    used: &mut std::collections::HashSet<String>,
+    prefix: &str,
+    next: &mut usize,
+) -> String {
+    loop {
+        let file = format!("{prefix}_{next}.xml");
+        *next += 1;
+        if !used.contains(&format!("xl/charts/_rels/{file}.rels"))
+            && used.insert(format!("xl/charts/{file}"))
+        {
+            return file;
+        }
+    }
+}
+
+pub(crate) fn paths(wb: &Workbook) -> Vec<Vec<String>> {
+    let mut used = reserved(wb);
+    wb.sheets
+        .iter()
+        .enumerate()
+        .map(|(idx, sheet)| {
+            let mut names = sheet.chart_paths.clone();
+            names.truncate(sheet.charts.len());
+            let mut next = names.len() + 1;
+            while names.len() < sheet.charts.len() {
+                let file = allocate(&mut used, &format!("chart{}", idx + 1), &mut next);
+                names.push(format!("xl/charts/{file}"));
+            }
+            names
+        })
+        .collect()
+}
+
+/// One drawing file name per sheet. Excel numbers chart text boxes and sheet
+/// drawings in one series, so a preserved part may already own the usual name.
+pub(crate) fn drawing_names(wb: &Workbook) -> Vec<String> {
+    let used = reserved(wb);
+    let mut next = wb.sheets.len();
+    (1..=wb.sheets.len())
+        .map(|mut number| loop {
+            let file = format!("drawing{number}.xml");
+            if !used.contains(&format!("xl/drawings/{file}"))
+                && !used.contains(&format!("xl/drawings/_rels/{file}.rels"))
+            {
+                break file;
+            }
+            next += 1;
+            number = next;
+        })
+        .collect()
+}
+
+/// Split before the closing tag of the root, opening a self-closing root.
+/// Also returns the namespace prefix of the root, including its colon.
+fn open_root(xml: &str) -> Option<(String, String, String)> {
+    let doc = roxmltree::Document::parse(xml).ok()?;
+    let range = doc.root_element().range();
+    let root = &xml[range.clone()];
+    let name = root[1..]
+        .split(|c: char| c.is_whitespace() || matches!(c, '/' | '>'))
+        .next()?;
+    let prefix = name.rfind(':').map_or("", |i| &name[..=i]).to_owned();
+    let rest = &xml[range.end..];
+    if let Some(open) = root.strip_suffix("/>") {
+        let head = format!("{}{open}>", &xml[..range.start]);
+        Some((head, format!("</{name}>{rest}"), prefix))
+    } else {
+        let end = range.start + root.rfind("</")?;
+        Some((xml[..end].to_owned(), xml[end..].to_owned(), prefix))
+    }
+}
+
+pub(crate) fn drawing(sheet: &Sheet, paths: &[String]) -> Result<(String, String)> {
+    let raw = sheet.drawing_parts.as_deref();
+    let without_lost = raw
+        .filter(|_| sheet.lost_drawings)
+        .and_then(|p| without_lost(&p.xml, &p.rels));
+    let mut xml = without_lost
+        .or_else(|| raw.map(|p| p.xml.to_string()))
+        .unwrap_or_else(|| format!(r#"<xdr:wsDr xmlns:xdr="{X}"></xdr:wsDr>"#));
+    let mut rels=raw.filter(|p|!p.rels.is_empty()).map(|p|p.rels.to_string()).unwrap_or_else(||r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#.into());
+    if sheet.charts.len() == sheet.chart_paths.len() {
+        return Ok((xml, rels));
+    }
+    let invalid = || {
+        JadawelError::MalformedContent(
+            "Cannot append to this drawing without losing existing objects".into(),
+        )
+    };
+    let used: HashSet<u32> = roxmltree::Document::parse(&xml)
+        .map_err(|_| invalid())?
+        .descendants()
+        .filter(|n| n.has_tag_name("cNvPr"))
+        .filter_map(|n| n.attribute("id")?.parse().ok())
+        .collect();
+    let rel_ids: HashSet<String> = roxmltree::Document::parse(&rels)
+        .map_err(|_| invalid())?
+        .descendants()
+        .filter_map(|n| n.attribute("Id").map(str::to_ascii_lowercase))
+        .collect();
+    // Continue after the highest number, unless that leaves no room.
+    let highest = used.iter().max().copied().unwrap_or(0);
+    let mut id = if highest < i32::MAX as u32 / 2 {
+        highest
+    } else {
+        0
+    };
+    let (head, xml_tail, _) = open_root(&xml).ok_or_else(invalid)?;
+    xml = head;
+    let (head, rel_tail, prefix) = open_root(&rels).ok_or_else(invalid)?;
+    rels = head;
+    for (i, chart) in sheet
+        .charts
+        .iter()
+        .enumerate()
+        .skip(sheet.chart_paths.len())
+    {
+        id += 1;
+        while used.contains(&id) || rel_ids.contains(&format!("rid{id}")) {
+            id += 1;
+        }
+        let a = chart.anchor.clone().clamped();
+        write!(
+            xml,
+            r#"<xdr:twoCellAnchor xmlns:xdr="{X}" xmlns:a="{A}" xmlns:r="{R}" xmlns:c="{C}">"#
+        )
+        .unwrap();
+        for (tag, row, col) in [("from", a.from_row, a.from_col), ("to", a.to_row, a.to_col)] {
+            write!(xml,"<xdr:{tag}><xdr:col>{col}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{row}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:{tag}>").unwrap();
+        }
+        write!(xml,r#"<xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="{id}" name="Chart {id}"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="{C}"><c:chart r:id="rId{id}"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor>"#).unwrap();
+        write!(
+            rels,
+            r#"<{prefix}Relationship Id="rId{id}" Type="{R}/chart" Target="../{}"/>"#,
+            paths[i].trim_start_matches("xl/")
+        )
+        .unwrap();
+    }
+    xml.push_str(&xml_tail);
+    rels.push_str(&rel_tail);
+    Ok((xml, rels))
+}
+
+fn points(series: &ChartSeries, numeric: bool, format: &str) -> String {
+    let mut body = String::new();
+    if numeric {
+        write!(body, "<c:formatCode>{}</c:formatCode>", escape(format)).unwrap();
+    }
+    let n = if numeric {
+        series.cached_values.len()
+    } else {
+        series.cached_categories.len()
+    };
+    write!(body, r#"<c:ptCount val="{n}"/>"#).unwrap();
+    for i in 0..n {
+        if numeric && series.missing.contains(&i) {
+            continue;
+        }
+        let value = if numeric {
+            series.cached_values[i].to_string()
+        } else {
+            escape(&series.cached_categories[i])
+        };
+        write!(body, r#"<c:pt idx="{i}"><c:v>{value}</c:v></c:pt>"#).unwrap();
+    }
+    body
+}
+
+fn reference(series: &ChartSeries, numeric: bool, format: &str) -> String {
+    let (tag, kind, f) = if numeric {
+        ("val", "num", &series.values_formula)
+    } else {
+        ("cat", "str", &series.categories_formula)
+    };
+    let data = points(series, numeric, format);
+    if let Some(f) = f {
+        format!("<c:{tag}><c:{kind}Ref><c:f>{}</c:f><c:{kind}Cache>{data}</c:{kind}Cache></c:{kind}Ref></c:{tag}>",escape(f))
+    } else {
+        format!("<c:{tag}><c:{kind}Lit>{data}</c:{kind}Lit></c:{tag}>")
+    }
+}
+
+fn original(xml: &str, chart: &ChartModel, stored: &ChartModel) -> Result<String> {
+    let doc = roxmltree::Document::parse(xml)
+        .map_err(|e| JadawelError::MalformedContent(e.to_string()))?;
+    let mut edits = Vec::new();
+    if chart.title != stored.title {
+        if let Some(text) = doc
+            .descendants()
+            .find(|n| n.has_tag_name((C, "title")))
+            .and_then(|n| n.descendants().find(|t| t.has_tag_name((A, "t"))))
+            .and_then(|t| t.first_child())
+        {
+            edits.push((
+                text.range(),
+                escape(chart.title.as_deref().unwrap_or_default()),
+            ));
+        }
+    }
+    for (node, (series, prev)) in doc
+        .descendants()
+        .filter(|n| n.has_tag_name("ser"))
+        .zip(chart.series.iter().zip(&stored.series))
+    {
+        if series.name != prev.name {
+            if let Some(tx) = node.children().find(|c| c.has_tag_name("tx")) {
+                if let Some(v) = tx
+                    .descendants()
+                    .find(|n| n.has_tag_name("v"))
+                    .and_then(|n| n.first_child())
+                {
+                    edits.push((
+                        v.range(),
+                        escape(series.name.as_deref().unwrap_or_default()),
+                    ));
+                }
+            }
+        }
+        for (numeric, formula) in [
+            (true, &series.values_formula),
+            (false, &series.categories_formula),
+        ] {
+            let Some(child) = node
+                .children()
+                .find(|c| c.has_tag_name(if numeric { "val" } else { "cat" }))
+            else {
+                continue;
+            };
+            {
+                if let (Some(f), Some(text)) = (
+                    formula,
+                    child
+                        .descendants()
+                        .find(|n| n.has_tag_name("f"))
+                        .and_then(|n| n.first_child()),
+                ) {
+                    if text.text() != Some(f.as_str()) {
+                        edits.push((text.range(), escape(f)));
+                    }
+                }
+            }
+            let changed = if numeric {
+                series.cached_values != prev.cached_values || series.missing != prev.missing
+            } else {
+                series.cached_categories != prev.cached_categories
+            };
+            if changed {
+                let tag = if numeric { "numCache" } else { "strCache" };
+                if let Some(cache) = child.descendants().find(|n| n.has_tag_name(tag)) {
+                    edits.push((
+                        cache.range(),
+                        format!(
+                            r#"<c:{tag} xmlns:c="{C}">{}</c:{tag}>"#,
+                            points(
+                                series,
+                                numeric,
+                                cache
+                                    .children()
+                                    .find(|n| n.has_tag_name("formatCode"))
+                                    .and_then(|n| n.text())
+                                    .unwrap_or("General")
+                            )
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    edits.sort_by_key(|e| e.0.start);
+    let mut result = String::new();
+    let mut pos = 0;
+    for (range, data) in edits {
+        if range.start < pos {
+            continue;
+        }
+        result.push_str(&xml[pos..range.start]);
+        result.push_str(&data);
+        pos = range.end;
+    }
+    result.push_str(&xml[pos..]);
+    Ok(result)
+}
+
+/// The chart as it is saved. Values that are refreshed from the cells use up
+/// `spare` bytes; if they do not fit, Excel reads them from the cells instead.
+pub(crate) fn part(
+    book: &Workbook,
+    sheet: &Sheet,
+    i: usize,
+    spare: &mut usize,
+) -> Result<Arc<str>> {
+    let raw = sheet.chart_parts.get(i);
+    let stored = raw.map_or(0, |raw| raw.len());
+    let current = generate(book, sheet, i, true).ok().filter(|xml| {
+        xml.len() <= MAX_PART_BYTES
+            && xml.len() <= stored.saturating_add(*spare)
+            && xml.matches('<').count() <= SecurityLimits::default().max_xml_nodes
+    });
+    if let Some(xml) = current {
+        *spare -= xml.len().saturating_sub(stored);
+        return Ok(xml.into());
+    }
+    match raw {
+        Some(raw) => Ok(raw.clone()),
+        None => generate(book, sheet, i, false).map(Into::into),
+    }
+}
+
+/// Bytes that the drawing parts of this workbook take when it is saved.
+pub(crate) fn stored_bytes(wb: &Workbook) -> usize {
+    let mut seen = HashSet::new();
+    let mut total = 0usize;
+    for sheet in &wb.sheets {
+        for (path, len) in sheet
+            .chart_paths
+            .iter()
+            .zip(sheet.chart_parts.iter().map(|p| p.len()))
+        {
+            if seen.insert(path.to_ascii_lowercase()) {
+                total += len;
+            }
+        }
+        if let Some(drawing) = &sheet.drawing_parts {
+            total += drawing.xml.len() + drawing.rels.len();
+            for (path, bytes) in &drawing.files {
+                if seen.insert(path.to_ascii_lowercase()) {
+                    total += bytes.len();
+                }
+            }
+        }
+    }
+    total
+}
+
+fn generate(book: &Workbook, sheet: &Sheet, i: usize, with_values: bool) -> Result<String> {
+    let stored = &sheet.charts[i];
+    let mut chart = stored.workbook_cache(book, sheet);
+    if !with_values {
+        for series in &mut chart.series {
+            series.cached_values.clear();
+            series.cached_categories.clear();
+            series.missing.clear();
+        }
+    }
+    if let Some(raw) = sheet.chart_parts.get(i) {
+        let original_chart = sheet
+            .chart_baselines
+            .get(i)
+            .and_then(|e| e.as_deref())
+            .unwrap_or(stored);
+        return original(raw, &chart, original_chart);
+    }
+    let fmt = chart.number_format(book, sheet).unwrap_or("#,##0.##");
+    let (tag, options) = match chart.kind {
+        ChartKind::Line => ("lineChart", r#"<c:grouping val="standard"/>"#),
+        ChartKind::Area => ("areaChart", r#"<c:grouping val="standard"/>"#),
+        ChartKind::Pie => ("pieChart", r#"<c:varyColors val="1"/>"#),
+        ChartKind::Bar => (
+            "barChart",
+            r#"<c:barDir val="bar"/><c:grouping val="clustered"/>"#,
+        ),
+        _ => (
+            "barChart",
+            r#"<c:barDir val="col"/><c:grouping val="clustered"/>"#,
+        ),
+    };
+    let mut xml = format!(r#"<c:chartSpace xmlns:c="{C}" xmlns:a="{A}"><c:chart>"#);
+    if let Some(title) = &chart.title {
+        write!(xml,"<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>{}</a:t></a:r></a:p></c:rich></c:tx></c:title>",escape(title)).unwrap();
+    }
+    write!(xml, "<c:plotArea><c:layout/><c:{tag}>{options}").unwrap();
+    for (id, s) in chart.series.iter().enumerate() {
+        write!(xml, r#"<c:ser><c:idx val="{id}"/><c:order val="{id}"/>"#).unwrap();
+        if let Some(name) = &s.name {
+            if let Some(f) = &s.name_formula {
+                write!(xml,r#"<c:tx><c:strRef><c:f>{}</c:f><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>{}</c:v></c:pt></c:strCache></c:strRef></c:tx>"#,escape(f),escape(name)).unwrap();
+            } else {
+                write!(xml, "<c:tx><c:v>{}</c:v></c:tx>", escape(name)).unwrap();
+            }
+        }
+        let rgb = |i, pie| {
+            let c = crate::chart::series_color(i, pie);
+            format!("{:02X}{:02X}{:02X}", c.r, c.g, c.b)
+        };
+        if chart.kind == ChartKind::Pie {
+            for i in 0..s.cached_values.len() {
+                write!(xml,r#"<c:dPt><c:idx val="{i}"/><c:spPr><a:solidFill><a:srgbClr val="{}"/></a:solidFill><a:ln w="12700"><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill></a:ln></c:spPr></c:dPt>"#,rgb(i,true)).unwrap();
+            }
+        } else {
+            let color = rgb(id, false);
+            let fill = format!(r#"<a:solidFill><a:srgbClr val="{color}"/></a:solidFill>"#);
+            if chart.kind == ChartKind::Line {
+                write!(xml,r#"<c:spPr><a:ln w="21431">{fill}<a:round/></a:ln></c:spPr><c:marker><c:symbol val="circle"/><c:size val="5"/><c:spPr>{fill}<a:ln><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill></a:ln></c:spPr></c:marker>"#).unwrap();
+            } else if chart.kind == ChartKind::Area {
+                write!(xml,r#"<c:spPr><a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="{color}"><a:alpha val="72000"/></a:srgbClr></a:gs><a:gs pos="100000"><a:srgbClr val="{color}"><a:alpha val="8000"/></a:srgbClr></a:gs></a:gsLst><a:lin ang="5400000" scaled="0"/></a:gradFill><a:ln w="21431">{fill}</a:ln></c:spPr>"#).unwrap();
+            } else {
+                write!(xml, "<c:spPr>{fill}</c:spPr>").unwrap();
+            }
+        }
+        xml.push_str(&reference(s, false, fmt));
+        xml.push_str(&reference(s, true, fmt));
+        xml.push_str("</c:ser>");
+        if xml.len() > MAX_PART_BYTES {
+            return Err(JadawelError::SecurityLimit(
+                "Chart exceeds part budget".into(),
+            ));
+        }
+    }
+    if chart.kind == ChartKind::Pie {
+        xml.push_str(r#"<c:dLbls><c:showVal val="0"/><c:showPercent val="1"/></c:dLbls>"#);
+    }
+    if chart.kind == ChartKind::Column {
+        if chart.series.len() == 1 && chart.series[0].cached_values.len() <= 6 {
+            xml.push_str(r#"<c:dLbls><c:dLblPos val="outEnd"/><c:showVal val="1"/></c:dLbls>"#);
+        }
+        xml.push_str(r#"<c:gapWidth val="67"/>"#);
+    }
+    if chart.kind != ChartKind::Pie {
+        xml.push_str(r#"<c:axId val="1"/><c:axId val="2"/>"#);
+    }
+    write!(xml, "</c:{tag}>").unwrap();
+    if chart.kind != ChartKind::Pie {
+        let dir = if sheet.right_to_left {
+            "maxMin"
+        } else {
+            "minMax"
+        };
+        let code = escape(fmt).replace('"', "&quot;");
+        let axis = if sheet.right_to_left { "r" } else { "l" };
+        write!(xml,r#"<c:catAx><c:axId val="1"/><c:scaling><c:orientation val="{dir}"/></c:scaling><c:axPos val="b"/><c:crossAx val="2"/></c:catAx><c:valAx><c:axId val="2"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:axPos val="{axis}"/><c:majorGridlines/><c:numFmt formatCode="{code}" sourceLinked="0"/><c:crossAx val="1"/><c:crosses val="autoZero"/></c:valAx>"#).unwrap();
+    }
+    xml.push_str("</c:plotArea>");
+    if chart.show_legend {
+        xml.push_str(r#"<c:legend><c:legendPos val="b"/></c:legend>"#);
+    }
+    if let Some(s) = chart.series.first() {
+        let blanks = match s.blanks {
+            ChartBlanks::Gap => "gap",
+            ChartBlanks::Span => "span",
+            ChartBlanks::Zero => "zero",
+        };
+        write!(
+            xml,
+            r#"<c:plotVisOnly val="{}"/><c:dispBlanksAs val="{blanks}"/>"#,
+            u8::from(!s.plot_hidden)
+        )
+        .unwrap();
+    }
+    xml.push_str("</c:chart></c:chartSpace>");
+    Ok(xml)
+}
+
+/// Whether edits rewrite this part, going by its content type and not its name.
+pub(crate) fn is_rewritten(drawing: &DrawingParts, path: &str) -> bool {
+    drawing
+        .types
+        .get(&format!("/{path}"))
+        .is_some_and(|ty| ty.contains("drawingml.chart") || ty.contains("ms-office.chartex"))
+}
+
+/// A part before an edit, and its new text if that differs.
+type RewrittenPart = (Arc<[u8]>, Option<Arc<str>>);
+
+/// Rewrites the drawing parts of all sheets for one edit. A part that sheets share
+/// is one part in the file too, so it is rewritten once and stays shared.
+#[derive(Default)]
+pub(crate) struct Rewriter {
+    /// By address. The original is kept so that its address is not used again.
+    parts: HashMap<*const u8, RewrittenPart>,
+    drawings: HashMap<*const u8, (Arc<str>, Vec<Arc<str>>)>,
+    bytes: usize,
+    too_large: bool,
+}
+
+impl Rewriter {
+    fn new_text(&mut self, xml: String) -> Option<Arc<str>> {
+        self.bytes = self.bytes.saturating_add(xml.len());
+        self.too_large |= xml.len() > MAX_PART_BYTES || self.bytes > MAX_STORED_BYTES;
+        (!self.too_large).then(|| xml.into())
+    }
+
+    fn part(&mut self, bytes: &Arc<[u8]>, transform: &impl Fn(&str) -> String) -> Option<Arc<str>> {
+        if let Some((_, new)) = self.parts.get(&bytes.as_ptr()) {
+            return new.clone();
+        }
+        let new = std::str::from_utf8(bytes)
+            .ok()
+            .filter(|_| !self.too_large)
+            .and_then(|xml| rewrite_xml(xml, transform))
+            .and_then(|xml| self.new_text(xml));
+        self.parts
+            .insert(bytes.as_ptr(), (bytes.clone(), new.clone()));
+        new
+    }
+
+    /// Sheets may start with the same drawing but have their own from then on.
+    fn drawing(&mut self, old: &Arc<str>, transform: &impl Fn(&str) -> String) -> Option<Arc<str>> {
+        if self.too_large {
+            return None;
+        }
+        let xml = rewrite_xml(old, transform)?;
+        let same = self
+            .drawings
+            .get(&old.as_ptr())
+            .and_then(|(_, made)| made.iter().find(|m| ***m == *xml));
+        if let Some(same) = same {
+            return Some(same.clone());
+        }
+        let new = self.new_text(xml)?;
+        self.drawings
+            .entry(old.as_ptr())
+            .or_insert_with(|| (old.clone(), Vec::new()))
+            .1
+            .push(new.clone());
+        Some(new)
+    }
+
+    /// Include series titles, nested references and additional series types
+    /// from imported chart parts that the native preview does not interpret.
+    pub(crate) fn sheet(&mut self, sheet: &mut Sheet, transform: impl Fn(&str) -> String) {
+        for series in sheet.charts.iter_mut().flat_map(|c| &mut c.series) {
+            for f in [
+                &mut series.categories_formula,
+                &mut series.values_formula,
+                &mut series.name_formula,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                *f = transform(f);
+            }
+        }
+        for raw in &mut sheet.chart_parts {
+            if let Some(xml) = self.part(&raw.clone().into(), &transform) {
+                *raw = xml;
+            }
+        }
+        let Some(drawing) = sheet.drawing_parts.as_mut() else {
+            return;
+        };
+        // Linked shapes, and charts inside a group, which are kept as files.
+        let xml = self.drawing(&drawing.xml, &transform);
+        let files: Vec<(String, Arc<[u8]>)> = drawing
+            .files
+            .iter()
+            .filter(|(path, _)| is_rewritten(drawing, path))
+            .filter_map(|(path, bytes)| Some((path.clone(), self.part(bytes, &transform)?.into())))
+            .collect();
+        if xml.is_none() && files.is_empty() {
+            return;
+        }
+        let drawing = Arc::make_mut(drawing);
+        if let Some(xml) = xml {
+            drawing.xml = xml;
+        }
+        drawing.files.extend(files);
+    }
+
+    /// Tell the edit that drawings changed, and whether they became too large.
+    pub(crate) fn finish(self, wb: &mut Workbook) {
+        if self.too_large {
+            wb.drawing_change = DrawingChange::TooLarge;
+        } else if self.bytes > 0 && wb.drawing_change == DrawingChange::None {
+            wb.drawing_change = DrawingChange::Rewritten;
+        }
+    }
+}
+
+/// Remove objects whose relationship is gone, because Excel refuses a drawing
+/// that refers to a missing part. `None` if there is nothing to remove.
+pub(crate) fn without_lost(xml: &str, rels: &str) -> Option<String> {
+    let limits = SecurityLimits::default();
+    let kept = roxmltree::Document::parse(rels).ok();
+    let kept: HashSet<&str> = kept
+        .iter()
+        .flat_map(|d| d.descendants().filter_map(|n| n.attribute("Id")))
+        .collect();
+    let doc = parse_xml_safe("drawing", xml, &limits).ok()?;
+    let mut edits = Vec::new();
+    for node in doc.descendants().filter(|n| n.is_element()) {
+        for attribute in node.attributes().filter(|a| {
+            a.namespace().is_some_and(|n| n.ends_with("/relationships"))
+                && !a.value().is_empty()
+                && !kept.contains(a.value())
+        }) {
+            // A link, an extension or a whole object can go. Anything else, such as
+            // the picture that fills a shape, loses only the reference.
+            let object = node.ancestors().find(|n| {
+                matches!(
+                    n.tag_name().name(),
+                    "hlinkClick"
+                        | "hlinkHover"
+                        | "hlinkMouseOver"
+                        | "externalData"
+                        | "userShapes"
+                        | "pic"
+                        | "graphicFrame"
+                        | "contentPart"
+                ) || (n.tag_name().name() == "ext" && n.has_attribute("uri"))
+            });
+            // The root of a text box part is called `userShapes` too.
+            let Some(mut object) = object.filter(|n| *n != doc.root_element()) else {
+                edits.push((attribute.range(), String::new()));
+                continue;
+            };
+            while let Some(parent) = object.parent() {
+                let name = parent.tag_name().name();
+                if !(name.ends_with("Anchor") || matches!(name, "Choice" | "AlternateContent")) {
+                    break;
+                }
+                object = parent;
+            }
+            edits.push((object.range(), String::new()));
+        }
+    }
+    (!edits.is_empty()).then(|| crate::drawing_shift::apply_edits(doc.input_text(), edits))
+}
+
+/// Rewrite chart references and the cell links of shapes. `None` if nothing changed.
+fn rewrite_xml(raw: &str, transform: &impl Fn(&str) -> String) -> Option<String> {
+    let doc = roxmltree::Document::parse(raw).ok()?;
+    let mut edits = Vec::new();
+    for node in doc.descendants().filter(|n| n.is_element()) {
+        if let Some(link) = node.attribute_node("textlink") {
+            let new = transform(link.value());
+            if new != link.value() {
+                edits.push((link.range_value(), crate::table_xml::escape_xml_attr(&new)));
+            }
+        }
+        let tag = node.tag_name();
+        // Covers the chart namespace, its 2012 extension and the 2014 chart types.
+        let is_chart = tag
+            .namespace()
+            .is_some_and(|n| n.ends_with("/chart") || n.ends_with("/chartex"));
+        if !is_chart || !matches!(tag.name(), "f" | "sqref") {
+            continue;
+        }
+        let Some(text) = node.first_child().filter(|c| c.is_text()) else {
+            continue;
+        };
+        let old = text.text().unwrap_or_default();
+        let new = transform(old);
+        if new != old {
+            edits.push((text.range(), escape(&new)));
+        }
+    }
+    (!edits.is_empty()).then(|| crate::drawing_shift::apply_edits(raw, edits))
+}
+
+/// A copied sheet gets its own chart parts. Other parts can be shared only if
+/// they are pictures: Excel refuses two charts with one style part, for example.
+pub(crate) fn can_copy(sheet: &Sheet) -> bool {
+    sheet.drawing_parts.as_ref().is_none_or(|drawing| {
+        drawing.files.keys().all(|path| {
+            path.ends_with(".rels")
+                || drawing
+                    .types
+                    .get(&format!("/{path}"))
+                    .is_some_and(|ty| ty.starts_with("image/"))
+        })
+    })
+}
+
+/// A copied worksheet needs independent chart parts. Keep all other drawing
+/// targets and the original anchor XML, including image and shape IDs.
+pub(crate) fn copy_targets(sheet: &mut Sheet, wb: &Workbook) {
+    let Some(raw) = sheet.drawing_parts.as_mut() else {
+        return;
+    };
+    let drawing = std::sync::Arc::make_mut(raw);
+    let Ok(doc) = roxmltree::Document::parse(&drawing.rels) else {
+        return;
+    };
+    let mut used = reserved(wb);
+    let mut next = 1;
+    let mut rels = drawing.rels.to_string();
+    let mut edits = Vec::new();
+    for node in doc.root_element().children().filter(|n| n.is_element()) {
+        let Some(target) = node.attribute_node("Target") else {
+            continue;
+        };
+        let Ok(path) = crate::security::resolve_ooxml_target("xl/drawings", target.value()) else {
+            continue;
+        };
+        let Some(i) = sheet.chart_paths.iter().position(|p| p == &path) else {
+            continue;
+        };
+        let file = allocate(
+            &mut used,
+            &format!("copy{}", wb.sheets.len() + 1),
+            &mut next,
+        );
+        if let Some(old) = path.rsplit('/').next() {
+            if let Some(bytes) = drawing.files.remove(&format!("xl/charts/_rels/{old}.rels")) {
+                drawing
+                    .files
+                    .insert(format!("xl/charts/_rels/{file}.rels"), bytes);
+            }
+        }
+        sheet.chart_paths[i] = format!("xl/charts/{file}");
+        edits.push((target.range_value(), format!("../charts/{file}")));
+    }
+    for (range, value) in edits.into_iter().rev() {
+        rels.replace_range(range, &value);
+    }
+    drawing.rels = rels.into();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_preserved_part_on_a_later_sheet_reserves_its_name() {
+        let mut session = crate::EditSession::new_blank(false);
+        session.set_cell_input(0, 1, 1, "7").unwrap();
+        session
+            .insert_chart(0, MergedRange::clamped(0, 0, 1, 1), ChartKind::Column)
+            .unwrap();
+        session.add_sheet("Other", false).unwrap();
+        let mut book = session.workbook().clone();
+        let mut drawing = DrawingParts::default();
+        drawing.files.insert(
+            "xl/charts/chart1_1.xml".into(),
+            std::sync::Arc::from(&b"preserved"[..]),
+        );
+        book.sheets[1].drawing_parts = Some(drawing.into());
+        assert_eq!(paths(&book)[0], ["xl/charts/chart1_2.xml"]);
+    }
+
+    fn sheets_sharing(xml: &str, sheets: usize) -> Workbook {
+        let mut session = crate::EditSession::new_blank(false);
+        for n in 1..sheets {
+            session.add_sheet(&format!("Other{n}"), false).unwrap();
+        }
+        let mut book = session.workbook().clone();
+        let part: Arc<[u8]> = Arc::from(xml.as_bytes());
+        for sheet in &mut book.sheets {
+            let mut drawing = DrawingParts::default();
+            let path = "xl/charts/chart1.bin";
+            drawing.files.insert(path.into(), part.clone());
+            let ty = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
+            drawing.types.insert(format!("/{path}"), ty.into());
+            sheet.drawing_parts = Some(drawing.into());
+        }
+        book
+    }
+
+    #[test]
+    fn a_chart_shared_by_sheets_is_rewritten_once_and_stays_shared() {
+        let xml = format!(r#"<c:f xmlns:c="{C}">Old!A1</c:f>"#);
+        let mut book = sheets_sharing(&xml, 30);
+        let mut drawings = Rewriter::default();
+        let calls = std::cell::Cell::new(0);
+        for sheet in &mut book.sheets {
+            drawings.sheet(sheet, |f| {
+                calls.set(calls.get() + 1);
+                f.replace("Old!", "New!")
+            });
+        }
+        drawings.finish(&mut book);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(book.drawing_change, DrawingChange::Rewritten);
+        let part = |i: usize| {
+            let drawing = book.sheets[i].drawing_parts.as_ref().unwrap();
+            &drawing.files["xl/charts/chart1.bin"]
+        };
+        assert!(part(0).ends_with(b"New!A1</c:f>"));
+        assert!((1..30).all(|i| Arc::ptr_eq(part(0), part(i))));
+        assert_eq!(stored_bytes(&book), part(0).len());
+    }
+
+    #[test]
+    fn references_that_would_outgrow_a_file_stop_the_edit() {
+        let xml = format!(r#"<c:f xmlns:c="{C}">Old!A1</c:f>"#);
+        let mut book = sheets_sharing(&xml, 1);
+        let mut drawings = Rewriter {
+            bytes: MAX_STORED_BYTES - 1,
+            ..Default::default()
+        };
+        drawings.sheet(&mut book.sheets[0], |f| f.replace("Old!", "New!"));
+        drawings.finish(&mut book);
+        assert_eq!(book.drawing_change, DrawingChange::TooLarge);
+    }
+}

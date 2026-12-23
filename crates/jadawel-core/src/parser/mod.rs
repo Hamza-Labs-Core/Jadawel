@@ -17,11 +17,18 @@ pub fn parse_bytes(
     filename_hint: Option<&str>,
     limits: &SecurityLimits,
 ) -> Result<Workbook> {
-    if bytes.len() as u64 > limits.max_input_bytes {
+    // ZIP magic bytes (`PK\x03\x04` or `PK\x05\x06` for empty zip).
+    let is_zip = matches!(bytes, [b'P', b'K', 3 | 5, _, ..]);
+    // Only a package can hold drawings, which have their own allowance.
+    let max_bytes = if is_zip {
+        limits.max_package_bytes()
+    } else {
+        limits.max_input_bytes
+    };
+    if bytes.len() as u64 > max_bytes {
         return Err(JadawelError::SecurityLimit(format!(
-            "input size {} exceeds max {} bytes",
-            bytes.len(),
-            limits.max_input_bytes
+            "input size {} exceeds max {max_bytes} bytes",
+            bytes.len()
         )));
     }
 
@@ -31,9 +38,7 @@ pub fn parse_bytes(
         .unwrap_or("Workbook")
         .to_string();
 
-    // Check ZIP magic bytes (`PK\x03\x04` or `PK\x05\x06` for empty zip).
-    if bytes.len() >= 4 && bytes[0] == b'P' && bytes[1] == b'K' && (bytes[2] == 3 || bytes[2] == 5)
-    {
+    if is_zip {
         let mut zip = SafeZip::open(bytes, limits.clone())?;
         if zip.contains("xl/workbook.xml") {
             info!(title_len = title.chars().count(), "detected XLSX workbook");
@@ -86,12 +91,12 @@ pub fn parse_bytes(
 #[cfg(not(target_arch = "wasm32"))]
 pub fn parse_file(path: &Path, limits: &SecurityLimits) -> Result<Workbook> {
     let meta = std::fs::metadata(path)?;
-    if meta.len() > limits.max_input_bytes {
+    if meta.len() > limits.max_package_bytes() {
         return Err(JadawelError::SecurityLimit(format!(
             "file '{}' size {} exceeds max {} bytes",
             path.display(),
             meta.len(),
-            limits.max_input_bytes
+            limits.max_package_bytes()
         )));
     }
     let bytes = std::fs::read(path)?;
