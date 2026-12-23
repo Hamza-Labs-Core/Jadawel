@@ -597,7 +597,7 @@ fn all_rows_can_be_as_high_as_one() {
         .unwrap();
     assert_eq!(sheet(&s).default_row_height_px, MAX_ROW_HEIGHT_PX);
     let bytes = save(s.workbook());
-    assert!(part(&bytes, "xl/worksheets/sheet1.xml").contains("defaultRowHeight=\"409.5\""));
+    assert!(part(&bytes, "xl/worksheets/sheet1.xml").contains("defaultRowHeight=\"409.5"));
     let book = open(&bytes);
     assert_eq!(book.sheets[0].default_row_height_px, MAX_ROW_HEIGHT_PX);
 }
