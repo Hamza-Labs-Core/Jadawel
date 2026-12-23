@@ -1,0 +1,418 @@
+// SPDX-License-Identifier: MPL-2.0
+//! The XML of a sheet: the one in the file, with what changed in the model.
+use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
+
+use roxmltree::{Document, Node};
+
+use super::plan::SheetPlan;
+use super::strings::Strings;
+use super::xml::{adopt, child, elements, escape, place, raw, Edits};
+use super::{MAIN, R};
+use crate::model::Sheet;
+
+/// The order of the parts of a sheet.
+const ORDER: [&str; 39] = [
+    "sheetPr",
+    "dimension",
+    "sheetViews",
+    "sheetFormatPr",
+    "cols",
+    "sheetData",
+    "sheetCalcPr",
+    "sheetProtection",
+    "protectedRanges",
+    "scenarios",
+    "autoFilter",
+    "sortState",
+    "dataConsolidate",
+    "customSheetViews",
+    "mergeCells",
+    "phoneticPr",
+    "conditionalFormatting",
+    "dataValidations",
+    "hyperlinks",
+    "printOptions",
+    "pageMargins",
+    "pageSetup",
+    "headerFooter",
+    "rowBreaks",
+    "colBreaks",
+    "customProperties",
+    "cellWatches",
+    "ignoredErrors",
+    "smartTags",
+    "drawing",
+    "legacyDrawing",
+    "legacyDrawingHF",
+    "drawingHF",
+    "picture",
+    "oleObjects",
+    "controls",
+    "webPublishItems",
+    "tableParts",
+    "extLst",
+];
+
+/// The reader gives up on the rest of a range of columns that is wider than this.
+const WIDEST: u32 = 1024;
+
+fn columns<'a, 'i>(root: Node<'a, 'i>) -> Vec<(Node<'a, 'i>, RangeInclusive<u32>)> {
+    let list = child(root, "cols").into_iter().flat_map(elements);
+    let list = list.filter(|n| n.tag_name().name() == "col");
+    list.map(|node| {
+        let number = |name| node.attribute(name).and_then(|v| v.parse::<u32>().ok());
+        let first = number("min").unwrap_or(1).saturating_sub(1);
+        let last = number("max").unwrap_or(first.saturating_add(1));
+        (node, first..=last.saturating_sub(1).min(16_383))
+    })
+    .collect()
+}
+
+/// Ranges of columns in the file that the model holds only the start of.
+pub(super) fn wide_columns(root: Node<'_, '_>) -> Vec<RangeInclusive<u32>> {
+    let ranges = columns(root).into_iter().map(|(_, range)| range);
+    ranges
+        .filter(|range| range.end().saturating_sub(*range.start()) > WIDEST)
+        .map(|range| range.start() + WIDEST + 1..=*range.end())
+        .collect()
+}
+
+/// The widths of the columns. Those that nobody changed stay as they were written.
+fn new_columns(root: Node<'_, '_>, new_root: Node<'_, '_>, old: &Sheet, sheet: &Sheet) -> String {
+    let attributes = |node: Node<'_, '_>| -> String {
+        let kept = node.attributes().filter(|a| a.namespace().is_none());
+        kept.filter(|a| !matches!(a.name(), "min" | "max"))
+            .map(|a| format!(" {}=\"{}\"", a.name(), escape(a.value())))
+            .collect()
+    };
+    let mut all: BTreeMap<u32, String> = BTreeMap::new();
+    let mut tails = Vec::new();
+    for (node, range) in columns(root) {
+        let text = attributes(node);
+        let read = (*range.end()).min(range.start().saturating_add(WIDEST));
+        for column in *range.start()..=read {
+            if sheet.columns.contains_key(&column)
+                && !sheet.moved
+                && old.columns.get(&column) == sheet.columns.get(&column)
+            {
+                all.insert(column, text.clone());
+            }
+        }
+        if read < *range.end() && !sheet.moved {
+            tails.push((read + 1..=*range.end(), text));
+        }
+    }
+    for (node, range) in columns(new_root) {
+        for column in range {
+            all.entry(column).or_insert_with(|| attributes(node));
+        }
+    }
+    for (range, text) in tails {
+        for column in range {
+            all.entry(column).or_insert_with(|| text.clone());
+        }
+    }
+    let mut xml = String::new();
+    let mut all = all.into_iter().peekable();
+    while let Some((first, text)) = all.next() {
+        let mut last = first;
+        while all
+            .next_if(|(column, other)| *column == last + 1 && *other == text)
+            .is_some()
+        {
+            last += 1;
+        }
+        xml += &format!("<col min=\"{}\" max=\"{}\"{text}/>", first + 1, last + 1);
+    }
+    match xml.is_empty() {
+        true => xml,
+        false => format!("<cols>{xml}</cols>"),
+    }
+}
+
+/// Changes to a sheet, element by element.
+struct Changes<'a, 'i> {
+    root: Node<'a, 'i>,
+    edits: Edits<'a>,
+}
+
+impl Changes<'_, '_> {
+    /// Put an element in its place, or remove it if there is none.
+    fn set(&mut self, name: &str, xml: &str) {
+        let xml = adopt(xml, self.root);
+        match child(self.root, name) {
+            Some(node) => self.edits.replace(node.range(), xml),
+            None if xml.is_empty() => {}
+            None => {
+                let at = place(self.root, &ORDER, name);
+                self.edits.replace(at..at, xml);
+            }
+        }
+    }
+
+    /// The names that a new element needs for its links.
+    fn link_names(&self) -> &'static str {
+        match self.root.lookup_namespace_uri(Some("r")) {
+            Some(R) => "",
+            _ => {
+                r#" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#
+            }
+        }
+    }
+
+    fn view(&mut self, old: &Sheet, sheet: &Sheet, copy: bool, new: Node<'_, '_>) {
+        let on = |on: bool| Some(if on { "1" } else { "0" });
+        let view = child(self.root, "sheetViews").and_then(|views| child(views, "sheetView"));
+        let Some(view) = view else {
+            if old.right_to_left != sheet.right_to_left
+                || old.show_gridlines != sheet.show_gridlines
+                || old.freeze_panes != sheet.freeze_panes
+            {
+                self.set("sheetViews", child(new, "sheetViews").map_or("", raw));
+            }
+            return;
+        };
+        if old.right_to_left != sheet.right_to_left {
+            self.edits
+                .attribute(view, "rightToLeft", on(sheet.right_to_left));
+        }
+        if old.show_gridlines != sheet.show_gridlines {
+            self.edits
+                .attribute(view, "showGridLines", on(sheet.show_gridlines));
+        }
+        if copy {
+            // Two selected sheets are a group, and typing in one changes both.
+            self.edits.attribute(view, "tabSelected", None);
+        }
+        if old.freeze_panes == sheet.freeze_panes {
+            return;
+        }
+        let of_pane = |node: &Node<'_, '_>| {
+            matches!(node.tag_name().name(), "pane" | "pivotSelection")
+                || (node.tag_name().name() == "selection" && node.has_attribute("pane"))
+        };
+        for node in elements(view).filter(of_pane) {
+            self.edits.remove(node);
+        }
+        let new_view = child(new, "sheetViews").and_then(|views| child(views, "sheetView"));
+        let Some(pane) = new_view.and_then(|view| child(view, "pane")) else {
+            return;
+        };
+        let active = match (pane.has_attribute("xSplit"), pane.has_attribute("ySplit")) {
+            (true, true) => "bottomRight",
+            (true, false) => "topRight",
+            _ => "bottomLeft",
+        };
+        let pane = raw(pane).replacen("<pane", &format!("<pane activePane=\"{active}\""), 1);
+        let pane = adopt(&pane, self.root);
+        match elements(view).find(|n| !of_pane(n)) {
+            Some(first) => {
+                let at = first.range().start;
+                self.edits.replace(at..at, pane);
+            }
+            None => self.edits.append(view, &pane),
+        }
+    }
+
+    fn sizes(&mut self, old: &Sheet, sheet: &Sheet, new: Node<'_, '_>) {
+        let Some(new) = child(new, "sheetFormatPr") else {
+            return;
+        };
+        let height = old.default_row_height_px != sheet.default_row_height_px;
+        let width = old.default_col_width_px != sheet.default_col_width_px;
+        let rows = old.rows != sheet.rows;
+        let columns = old.columns != sheet.columns;
+        let levels = new.has_attribute("outlineLevelRow") || new.has_attribute("outlineLevelCol");
+        let Some(node) = child(self.root, "sheetFormatPr") else {
+            if height || width || levels {
+                self.set("sheetFormatPr", raw(new));
+            }
+            return;
+        };
+        for (name, changed) in [
+            ("defaultRowHeight", height),
+            ("defaultColWidth", width),
+            ("outlineLevelRow", rows),
+            ("outlineLevelCol", columns),
+        ] {
+            if changed {
+                self.edits.attribute(node, name, new.attribute(name));
+            }
+        }
+        if height {
+            self.edits.attribute(node, "customHeight", Some("1"));
+            self.edits.attribute(node, "zeroHeight", None);
+        }
+        if width {
+            self.edits.attribute(node, "baseColWidth", None);
+        }
+    }
+
+    /// The colour of the tab, and the note that rows are hidden by a filter.
+    fn properties(&mut self, old_color: Option<crate::model::Color>, sheet: &Sheet) {
+        let node = child(self.root, "sheetPr");
+        if old_color != sheet.tab_color {
+            let color = sheet.tab_color.map_or(String::new(), |c| {
+                let hex = format!("{:02X}{:02X}{:02X}{:02X}", c.a, c.r, c.g, c.b);
+                format!("<tabColor rgb=\"{hex}\"/>")
+            });
+            let color = adopt(&color, self.root);
+            let known = node.and_then(|node| child(node, "tabColor"));
+            let first = node.and_then(|node| elements(node).next());
+            match (node, known, first) {
+                (_, Some(known), _) => self.edits.replace(known.range(), color),
+                (_, None, Some(first)) => {
+                    let at = first.range().start;
+                    self.edits.replace(at..at, color);
+                }
+                (Some(node), None, None) => self.edits.append(node, &color),
+                (None, _, _) if color.is_empty() => {}
+                (None, _, _) => self.set("sheetPr", &format!("<sheetPr>{color}</sheetPr>")),
+            }
+        }
+        if let Some(node) = node.filter(|_| sheet.auto_filter.is_none()) {
+            self.edits.attribute(node, "filterMode", None);
+        }
+    }
+}
+
+fn dimension(sheet: &Sheet) -> String {
+    let mut cells = sheet.cells.keys().copied();
+    let first = cells.next().unwrap_or((0, 0));
+    let mut area = (first, first);
+    for (row, column) in cells {
+        area.0 = (area.0 .0.min(row), area.0 .1.min(column));
+        area.1 = (area.1 .0.max(row), area.1 .1.max(column));
+    }
+    let name = |(row, column)| crate::write::cell_ref_a1(row, column);
+    let (first, last) = (name(area.0), name(area.1));
+    match first == last {
+        true => format!("<dimension ref=\"{first}\"/>"),
+        false => format!("<dimension ref=\"{first}:{last}\"/>"),
+    }
+}
+
+/// The drawing and the tables of a sheet by the ids of their links.
+pub(super) struct Ids {
+    pub drawing: Option<String>,
+    pub tables: Vec<String>,
+}
+
+/// Write one sheet. `cells` is the XML of the cells in the file, if they are the same, and
+/// `rebuilt` the sheet as the model alone would write it.
+pub(super) fn write(
+    sheet: &Sheet,
+    own: &SheetPlan<'_>,
+    cells: Option<&str>,
+    rebuilt: &str,
+    ids: &Ids,
+    strings: &mut Strings,
+) -> Option<String> {
+    let new_doc = Document::parse(rebuilt).ok()?;
+    let new = new_doc.root_element();
+    let kept = own
+        .kept
+        .and_then(|kept| Some((kept, kept.model.as_deref()?)));
+    let shell = kept.map_or(rebuilt, |(kept, _)| &kept.shell);
+    let doc = Document::parse(shell).ok()?;
+    let root = doc.root_element();
+    let mut changes = Changes {
+        root,
+        edits: Edits::new(shell),
+    };
+
+    let data = child(root, "sheetData")?;
+    match cells {
+        Some(cells) => changes.edits.replace(data.range(), cells),
+        None => {
+            let new_cells = raw(child(new, "sheetData")?);
+            let new_cells = strings.translate(new_cells, sheet, kept.is_some() && !sheet.moved)?;
+            changes.edits.replace(data.range(), adopt(&new_cells, root));
+        }
+    }
+    let links = changes.link_names();
+    let drawing = ids.drawing.as_ref().map(|id| {
+        let id = escape(id);
+        format!("<drawing{links} r:id=\"{id}\"/>")
+    });
+    let tables: String = ids
+        .tables
+        .iter()
+        .map(|id| format!("<tablePart r:id=\"{}\"/>", escape(id)))
+        .collect();
+    let tables = match ids.tables.len() {
+        0 => String::new(),
+        count => format!("<tableParts{links} count=\"{count}\">{tables}</tableParts>"),
+    };
+    // In the order of the parts, because several may go to the same place.
+    let Some((_, old)) = kept else {
+        changes.properties(None, sheet);
+        if let Some(hyperlinks) = &own.hyperlinks {
+            changes.set("hyperlinks", hyperlinks);
+        }
+        changes.set("drawing", &drawing.unwrap_or_default());
+        changes.set("tableParts", &tables);
+        return Some(changes.edits.finish());
+    };
+    let rebuilt_part = |name: &str| child(new, name).map_or("", raw);
+    changes.properties(old.tab_color, sheet);
+    if cells.is_none() && child(root, "dimension").is_some() {
+        changes.set("dimension", &dimension(sheet));
+    }
+    changes.view(old, sheet, own.copy, new);
+    changes.sizes(old, sheet, new);
+    if old.columns != sheet.columns {
+        changes.set("cols", &new_columns(root, new, old, sheet));
+    }
+    if old.protection != sheet.protection || old.protected != sheet.protected {
+        changes.set("sheetProtection", rebuilt_part("sheetProtection"));
+    }
+    if old.auto_filter != sheet.auto_filter || old.filter_parts != sheet.filter_parts {
+        changes.set("autoFilter", rebuilt_part("autoFilter"));
+        changes.set("sortState", rebuilt_part("sortState"));
+    }
+    if old.merged_cells != sheet.merged_cells {
+        changes.set("mergeCells", rebuilt_part("mergeCells"));
+    }
+    if let Some(hyperlinks) = &own.hyperlinks {
+        // It has the names it needs, whatever the prefixes of the file are.
+        match child(root, "hyperlinks") {
+            Some(node) => changes.edits.replace(node.range(), hyperlinks.clone()),
+            None => {
+                let at = place(root, &ORDER, "hyperlinks");
+                changes.edits.replace(at..at, hyperlinks.clone());
+            }
+        }
+    }
+    let named = |name: &str| child(root, name).and_then(|n| n.attribute((R, "id")));
+    if named("drawing") != ids.drawing.as_deref() {
+        changes.set("drawing", &drawing.unwrap_or_default());
+    }
+    let old_tables: Vec<&str> = child(root, "tableParts")
+        .into_iter()
+        .flat_map(elements)
+        .filter_map(|n| n.attribute((R, "id")))
+        .collect();
+    if old_tables != ids.tables {
+        changes.set("tableParts", &tables);
+    }
+
+    // What cannot be kept.
+    for node in elements(root).filter(|n| own.dropped.contains(&n.range().start)) {
+        changes.edits.remove(node);
+    }
+    if let Some(list) = child(root, "extLst") {
+        let is_dropped = |n: &Node<'_, '_>| own.dropped.contains(&n.range().start);
+        let count = elements(list).filter(is_dropped).count();
+        if count > 0 && count == elements(list).count() {
+            changes.edits.remove(list);
+        } else {
+            for node in elements(list).filter(is_dropped) {
+                changes.edits.remove(node);
+            }
+        }
+    }
+    debug_assert_eq!(root.tag_name().namespace(), Some(MAIN));
+    Some(changes.edits.finish())
+}

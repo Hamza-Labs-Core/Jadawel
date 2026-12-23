@@ -5,6 +5,9 @@ use jadawel_slint::{bind_editor, EditAction as A, JadawelEditor};
 use slint::platform::{Key, WindowEvent};
 use slint::{ComponentHandle, LogicalSize, Model, SharedString};
 
+#[path = "../../jadawel-core/tests/package/mod.rs"]
+mod package;
+
 fn editor(session: EditSession) -> JadawelEditor {
     i_slint_backend_testing::init_no_event_loop();
     let w = JadawelEditor::new().unwrap();
@@ -557,7 +560,8 @@ fn selection_avoids_hidden_axes_on_open_switch_and_structural_edits() {
     assert_eq!(w.get_display_value(), "visible");
     act(&w, A::Undo, 0);
     act(&w, A::Undo, 0);
-    assert_eq!(w.get_address(), "D3");
+    // The column was deleted from there.
+    assert_eq!(w.get_address(), "B3");
 }
 
 #[test]
@@ -632,7 +636,7 @@ fn save_lists_only_features_present_across_the_workbook() {
     let w = editor(EditSession::from_workbook(wb));
     w.set_ui_rtl(false);
     ctrl(&w, "s");
-    for feature in ["hyperlinks", "pictures"] {
+    for feature in ["Links in cells: \u{2068}Other", "Pictures"] {
         assert!(w.get_omissions().contains(feature));
     }
     press(&w, Key::Escape);
@@ -656,8 +660,10 @@ fn save_does_not_warn_about_pictures_that_are_kept() {
     .unwrap();
     assert!(!session.workbook().sheets[0].images.is_empty());
     let w = editor(session);
+    w.set_ui_rtl(false);
     ctrl(&w, "s");
-    assert!(w.get_omissions().is_empty());
+    // The theme and margins stay too, although the model does not have them.
+    assert_eq!(w.get_omissions(), "");
 }
 
 #[test]
@@ -675,10 +681,106 @@ fn save_warns_about_pictures_that_could_not_be_read() {
     press(&w, Key::Escape);
     w.set_ui_rtl(false);
     ctrl(&w, "s");
-    assert_eq!(
-        w.get_omissions(),
-        "The XLSX copy will omit pictures or charts that could not be read from the file."
-    );
+    assert!(w
+        .get_omissions()
+        .contains("• Pictures, charts or shapes that cannot be kept: \u{2068}"));
+}
+
+/// Sheets in both languages that lose much more than the dialog can show at once.
+fn losing_book() -> EditSession {
+    let everything = r#"<protectedRanges/><scenarios/><conditionalFormatting/><dataValidations/><pageMargins/><headerFooter><oddHeader/></headerFooter><rowBreaks><brk id="1"/></rowBreaks><ignoredErrors/><oleObjects/><controls/>"#;
+    let mut book = package::Package::new();
+    for sheet in [package::SALES, package::ARABIC] {
+        book = book.after(sheet, "</sheetData>", everything);
+    }
+    for path in ["xl/vbaProject.bin", "xl/theme/theme1.xml", "xl/new.xml"] {
+        book = book.part(path, "application/octet-stream", "<x/>");
+    }
+    let name = Some("losses.xlsx");
+    let mut wb = jadawel_core::parse_bytes(&book.bytes(), name, &Default::default()).unwrap();
+    // A save that starts from the file keeps most of this.
+    wb.forget_source();
+    EditSession::from_workbook(wb)
+}
+
+#[test]
+fn a_long_list_of_losses_scrolls_by_keyboard_and_leaves_the_buttons_in_reach() {
+    use i_slint_backend_testing::{TestingBackend, TestingBackendOptions};
+    slint::platform::set_platform(Box::new(TestingBackend::new(TestingBackendOptions {
+        mock_time: true,
+        threading: false,
+        renderer_name: Some("software".into()),
+    })))
+    .unwrap();
+    let w = JadawelEditor::new().unwrap();
+    bind_editor(&w, losing_book(), None).unwrap();
+    w.show().unwrap();
+    w.invoke_focus_grid();
+    // The test window keeps its size in pixels, so set both sizes.
+    let resize = |(width, height), scale_factor| {
+        let size = LogicalSize::new(width, height);
+        let window = w.window();
+        window.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
+        window.set_size(size.to_physical(scale_factor));
+        window.dispatch_event(WindowEvent::Resized { size });
+    };
+    resize((860., 540.), 1.);
+    for (rtl, dark) in [(false, true), (true, true), (true, false)] {
+        w.set_ui_rtl(rtl);
+        w.set_dark_theme(dark);
+        ctrl(&w, "s");
+        let text = w.get_omissions();
+        assert!(text.lines().count() > 12, "{text}");
+        assert!(text.contains("\u{2068}Sales\u{2069}"));
+        assert!(text.contains("\u{2068}المبيعات\u{2069}"));
+        assert_eq!(w.get_losses_scrolled(), 0.);
+        for size in [(860., 540.), (1360., 840.)] {
+            if let Some(dir) = std::env::var_os("JADAWEL_SNAPSHOT_DIR") {
+                let dir = std::path::PathBuf::from(dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                resize(size, 2.);
+                w.invoke_redraw(0., 0.);
+                let image = w.window().take_snapshot().unwrap();
+                let mut pixmap = tiny_skia::Pixmap::new(image.width(), image.height()).unwrap();
+                pixmap.data_mut().copy_from_slice(image.as_bytes());
+                let name = format!(
+                    "losses-{}-{}-{}-2x.png",
+                    if rtl { "ar" } else { "en" },
+                    if dark { "dark" } else { "light" },
+                    size.0
+                );
+                pixmap.save_png(dir.join(name)).unwrap();
+            }
+            resize(size, 1.);
+        }
+        press(&w, Key::PageDown);
+        let first = w.get_losses_scrolled();
+        assert!(first > 0.);
+        for _ in 0..20 {
+            press(&w, Key::PageDown);
+        }
+        let end = w.get_losses_scrolled();
+        press(&w, Key::PageDown);
+        assert!(end >= first && w.get_losses_scrolled() == end);
+        press(&w, Key::PageUp);
+        assert!(w.get_losses_scrolled() < end);
+        // The file name still has the keyboard.
+        assert_eq!(w.get_dialog(), "save");
+        press(&w, Key::Escape);
+        assert!(w.get_dialog().is_empty() && w.get_omissions().is_empty());
+    }
+}
+
+#[test]
+fn a_screen_reader_can_read_what_would_be_lost() {
+    let w = editor(losing_book());
+    w.set_ui_rtl(false);
+    ctrl(&w, "s");
+    let text = w.get_omissions();
+    let label = i_slint_backend_testing::ElementQuery::from_root(&w)
+        .match_predicate(move |e| e.accessible_label().is_some_and(|l| l == text))
+        .find_first();
+    assert!(label.is_some());
 }
 
 #[test]
@@ -1823,25 +1925,12 @@ fn save_corpus_round_trip_or_warning() {
             let output = std::fs::read(&path).unwrap();
             if warning.is_empty() {
                 assert!(ui.get_message().is_empty(), "{name}: {}", ui.get_message());
-                assert!(
-                    maktab_kit::ooxml::Loss::inspect(&bytes, Some(&output))
-                        .warning(false)
-                        .is_empty(),
-                    "{name}"
-                );
+                let book = parse_file(&src, &SecurityLimits::default()).unwrap();
+                assert_eq!(jadawel_core::losses::losses_on_save(&book), [], "{name}");
                 println!("retained {name}");
             } else {
                 assert_eq!(output, bytes, "{name}");
                 println!("warned {name}: {warning}");
-                if name.to_ascii_lowercase().contains("comment") {
-                    assert!(warning.contains("comments"));
-                }
-                if name.to_ascii_lowercase().contains("pivot") {
-                    assert!(warning.contains("pivot"));
-                }
-                if name == "WithConditionalFormatting.xlsx" {
-                    assert!(warning.contains("conditional formatting"));
-                }
                 ui.invoke_quick_save(true);
                 assert!(ui.get_message().is_empty(), "{name}: {}", ui.get_message());
                 assert!(ui.get_save_warning().is_empty(), "{name}");
@@ -1851,19 +1940,10 @@ fn save_corpus_round_trip_or_warning() {
             // Reopen the writer's output as a new document and make a real edit.
             let second = JadawelEditor::new().unwrap();
             jadawel_slint::open_editor_file(&second, path.clone()).unwrap();
-            // A structural change may need the full writer even after a
-            // lossless save. Only expect silence for native packages.
-            let rebuild =
-                jadawel_core::write_xlsx(parse_file(&path, &Default::default()).as_ref().unwrap())
-                    .unwrap();
-            let native =
-                maktab_kit::ooxml::Loss::inspect(&std::fs::read(&path).unwrap(), Some(&rebuild))
-                    .warning(false)
-                    .is_empty();
             act(&second, A::AddSheet, 0);
             assert!(second.get_dirty(), "{name}");
             second.invoke_quick_save(false);
-            if !native && !second.get_save_warning().is_empty() {
+            if !second.get_save_warning().is_empty() {
                 second.invoke_quick_save(true);
             }
             assert!(
@@ -1963,7 +2043,12 @@ fn toolbar_preserves_quick_commands() {
         (34, "Sort and filter"),
         (35, "Insert chart"),
         (40, "Find in sheet"),
+        (47, "Cut selected cells"),
         (41, "Copy selected cells"),
+        (43, "Paste"),
+        (44, "Paste values only"),
+        (45, "Fill down"),
+        (46, "Fill left"),
         (42, "About Jadawel"),
     ];
     for rtl in [false, true] {
@@ -2093,40 +2178,6 @@ fn an_interrupted_save_is_offered_once() {
         press(&again, Key::Escape);
         again.invoke_quick_save(false);
         assert!(!again.get_dirty(), "{}", again.get_save_warning());
-    }
-}
-
-#[test]
-fn unknown_part_prompts_again_only_after_reopening() {
-    use std::io::{Cursor, Write};
-    i_slint_backend_testing::init_no_event_loop();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("book.xlsx");
-    let bytes = jadawel_core::write_xlsx(EditSession::new_blank(false).workbook()).unwrap();
-    let mut zip = zip::ZipWriter::new_append(Cursor::new(bytes)).unwrap();
-    zip.start_file(
-        "xl/threadedComments/threadedComment1.xml",
-        zip::write::SimpleFileOptions::default(),
-    )
-    .unwrap();
-    zip.write_all(b"<threadedComments/>").unwrap();
-    let input = zip.finish().unwrap().into_inner();
-    for _ in 0..2 {
-        std::fs::write(&path, &input).unwrap();
-        let ui = JadawelEditor::new().unwrap();
-        jadawel_slint::open_editor_file(&ui, path.clone()).unwrap();
-        ui.set_ui_rtl(false);
-        ui.invoke_quick_save(false);
-        assert!(ui.get_save_warning().is_empty());
-        assert_eq!(std::fs::read(&path).unwrap(), input);
-        act(&ui, A::AddSheet, 0);
-        ui.invoke_quick_save(false);
-        assert!(ui.get_save_warning().contains("comments"));
-        assert_eq!(std::fs::read(&path).unwrap(), input);
-        ui.invoke_quick_save(true);
-        assert!(!ui.get_dirty());
-        ui.invoke_quick_save(false);
-        assert!(ui.get_save_warning().is_empty());
     }
 }
 

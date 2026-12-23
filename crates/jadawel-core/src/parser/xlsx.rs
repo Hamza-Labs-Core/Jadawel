@@ -7,6 +7,7 @@ use tracing::{debug, trace, warn};
 
 use crate::error::{JadawelError, Result};
 use crate::hijri;
+use crate::losses::{CellContent, Unkept};
 use crate::model::{
     col_index_to_name, col_name_to_index, parse_cell_ref, parse_range_ref, Alignment, BorderEdge,
     BorderLineStyle, Borders, Cell, CellError, CellStyle, CellValue, ChartBlanks, ChartKind,
@@ -19,9 +20,10 @@ use crate::security::{
     is_ignored_active_part, parse_xml_safe, resolve_ooxml_target, SafeZip, SecurityLimits,
 };
 use crate::table::{
-    unique_column_name_against, DxfStyle, OpaqueTablePart, Table, TableAutoFilter, TableBorders,
-    TableColumn, TableRawPart, TableStyleDef, TableStyleElement, TableStyleElementType,
-    MAX_TABLE_AUTOFILTER_XML_BYTES, MAX_TABLE_NAME_CHARS, MAX_TABLE_STYLE_ELEMENTS,
+    column_text, unique_column_name_against, DxfStyle, OpaqueTablePart, Table, TableAutoFilter,
+    TableBorders, TableColumn, TableRawPart, TableStyleDef, TableStyleElement,
+    TableStyleElementType, MAX_TABLE_AUTOFILTER_XML_BYTES, MAX_TABLE_NAME_CHARS,
+    MAX_TABLE_STYLE_ELEMENTS,
 };
 
 /// Most cells a single `<hyperlink ref="A1:Z99">` range is applied to.
@@ -120,29 +122,41 @@ pub fn parse_xlsx_from_zip(
         });
     }
 
+    // What cells lose by their format or their shared string.
+    let mut lost_content = CellContent::default();
+
     // 3. Styles (`xl/styles.xml`).
     if let Some(styles_xml) = zip.read_utf8("xl/styles.xml")? {
-        parse_styles(&styles_xml, &mut wb, &mut total_bytes, limits)?;
+        parse_styles(
+            &styles_xml,
+            &mut wb,
+            &mut lost_content,
+            &mut total_bytes,
+            limits,
+        )?;
     }
 
     // 4. Shared strings (`xl/sharedStrings.xml`).
-    let shared_strings = if let Some(ss_xml) = zip.read_utf8("xl/sharedStrings.xml")? {
-        parse_shared_strings(
-            &ss_xml,
-            &wb.theme_colors,
-            &wb.indexed_colors,
-            &mut total_bytes,
-            limits,
-        )?
-    } else {
-        Vec::new()
-    };
+    let shared_strings: Vec<CellValue> =
+        if let Some(ss_xml) = zip.read_utf8("xl/sharedStrings.xml")? {
+            parse_shared_strings(
+                &ss_xml,
+                &wb.theme_colors,
+                &wb.indexed_colors,
+                &mut lost_content,
+                &mut total_bytes,
+                limits,
+            )?
+        } else {
+            Vec::new()
+        };
 
     // 5. Workbook manifest (`xl/workbook.xml`).
     let wb_xml = zip
         .read_utf8("xl/workbook.xml")?
         .ok_or_else(|| JadawelError::MalformedArchive("missing xl/workbook.xml".into()))?;
     let wb_doc = parse_xml_safe("xl/workbook.xml", &wb_xml, limits)?;
+    wb.unkept.workbook(wb_doc.root_element());
 
     let mut sheet_entries = Vec::new();
     let mut local_names = HashMap::<usize, std::collections::BTreeMap<String, String>>::new();
@@ -237,6 +251,7 @@ pub fn parse_xlsx_from_zip(
     let theme_colors = wb.theme_colors.clone();
     let indexed_colors = wb.indexed_colors.clone();
     let mut preserved = PreservedParts::default();
+    let mut read_sheets = HashSet::new();
 
     for (sheet_name, sheet_path, index, visibility) in sheet_entries {
         let names = local_names.remove(&index).unwrap_or_default();
@@ -249,6 +264,7 @@ pub fn parse_xlsx_from_zip(
             continue;
         };
 
+        read_sheets.insert(sheet_path.to_ascii_lowercase());
         let sheet_rels = load_part_rels(zip, &sheet_path, limits)?;
         let mut sheet = parse_worksheet(
             zip,
@@ -263,12 +279,16 @@ pub fn parse_xlsx_from_zip(
             &mut total_cells,
             &mut link_visits,
             &mut total_bytes,
+            &lost_content,
             &mut preserved,
             limits,
         )?;
         crate::filter::visibility(&wb, &sheet, crate::filter::Visibility::Open).apply(&mut sheet);
         sheet.visibility = visibility;
         sheet.local_names = names;
+        if let Some(kept) = sheet.kept.as_mut().and_then(Arc::get_mut) {
+            kept.position = index;
+        }
         if sheet.truncated {
             wb.truncation_warnings.push(format!(
                 "worksheet '{}' reached a safety cap and was truncated",
@@ -289,6 +309,8 @@ pub fn parse_xlsx_from_zip(
     }
 
     normalize_parsed_tables(&mut wb);
+    wb.source = Some(Arc::new(crate::keep::Source::new(shared_strings)));
+    note_unkept_parts(zip, &mut wb, read_sheets, &preserved);
 
     for index in 0..wb.sheets.len() {
         for ordinal in 0..wb.sheets[index].charts.len() {
@@ -315,6 +337,46 @@ pub fn parse_xlsx_from_zip(
         }
     }
     Ok(wb)
+}
+
+/// Note the parts that nothing in the workbook holds.
+fn note_unkept_parts(
+    zip: &SafeZip,
+    wb: &mut Workbook,
+    mut held: HashSet<String>,
+    preserved: &PreservedParts,
+) {
+    let own = [
+        "xl/workbook.xml",
+        "xl/styles.xml",
+        "xl/sharedstrings.xml",
+        "docprops/core.xml",
+        "docprops/app.xml",
+        "docprops/custom.xml",
+    ];
+    held.extend(own.map(str::to_owned));
+    let mut hold = |path: &str| {
+        held.insert(path.trim_start_matches('/').to_ascii_lowercase());
+    };
+    preserved.drawings.keys().for_each(|path| hold(path));
+    for sheet in &wb.sheets {
+        sheet.chart_paths.iter().for_each(|path| hold(path));
+        let drawing = sheet.drawing_parts.iter();
+        drawing
+            .flat_map(|d| d.files.keys())
+            .for_each(|path| hold(path));
+        let raw = sheet.tables.iter().filter_map(|t| t.raw_part.as_ref());
+        let tables = raw.map(|t| (&t.part_path, &t.related_parts));
+        let opaque = sheet.opaque_tables.iter();
+        for (path, related) in tables.chain(opaque.map(|t| (&t.part_path, &t.related_parts))) {
+            path.iter().for_each(|path| hold(path));
+            related.iter().for_each(|(path, _)| hold(path));
+        }
+    }
+    let mut names = zip.entry_names();
+    names.extend(zip.ignored_active_parts.iter().cloned());
+    names.retain(|name| !held.contains(&name.to_ascii_lowercase()));
+    crate::losses::parts(wb, names.iter().map(String::as_str));
 }
 
 /// Repairs duplicate/zero table IDs or duplicate/empty table names across sheets
@@ -480,10 +542,12 @@ fn parse_shared_strings(
     xml: &str,
     theme_colors: &[Color],
     indexed_colors: &[Color],
+    lost_content: &mut CellContent,
     total_bytes: &mut usize,
     limits: &SecurityLimits,
 ) -> Result<Vec<CellValue>> {
     let doc = parse_xml_safe("xl/sharedStrings.xml", xml, limits)?;
+    lost_content.strings(doc.root_element());
     let mut list = Vec::new();
     for node in doc.root_element().children() {
         if node.tag_name().name() != "si" {
@@ -567,11 +631,13 @@ fn parse_si_or_is(
 fn parse_styles(
     xml: &str,
     wb: &mut Workbook,
+    lost_content: &mut CellContent,
     total_bytes: &mut usize,
     limits: &SecurityLimits,
 ) -> Result<()> {
     let doc = parse_xml_safe("xl/styles.xml", xml, limits)?;
     let root = doc.root_element();
+    wb.unkept.styles(root, lost_content);
 
     // Parse optional custom workbook indexed color palette first so fonts/fills/borders can resolve it.
     if let Some(colors_node) = root
@@ -847,6 +913,7 @@ fn parse_styles(
                 num_fmt_id,
                 num_fmt_code: wb.number_formats.get(&num_fmt_id).cloned(),
                 quote_prefix,
+                origin: Default::default(),
             };
             parsed_styles.push(style);
         }
@@ -1205,12 +1272,17 @@ fn parse_worksheet(
     total_cells: &mut usize,
     link_visits: &mut usize,
     total_bytes: &mut usize,
+    lost_content: &CellContent,
     preserved: &mut PreservedParts,
     limits: &SecurityLimits,
 ) -> Result<Sheet> {
     let doc = parse_xml_safe(part_path, xml, limits)?;
     let root = doc.root_element();
     let mut sheet = Sheet::new(name);
+    let links = rels.values().map(|r| r.rel_type.as_str());
+    sheet.unkept.sheet(root, links, lost_content);
+    sheet.kept = Some(Arc::new(crate::keep::Kept::new(part_path, root)));
+    let mut special = crate::keep::Special::new();
     sheet.has_comments = rels
         .values()
         .any(|r| r.rel_type.to_ascii_lowercase().contains("comments"));
@@ -1340,6 +1412,8 @@ fn parse_worksheet(
                                 width_px,
                                 hidden,
                                 default_style_id: style,
+                                outline: outline_level(col_node),
+                                collapsed: is_xml_true(col_node.attribute("collapsed")),
                             },
                         );
                     }
@@ -1370,13 +1444,22 @@ fn parse_worksheet(
                     let row_style = row_node
                         .attribute("s")
                         .and_then(|s| s.parse::<usize>().ok());
-                    if height_px.is_some() || hidden || row_style.is_some() {
+                    let outline = outline_level(row_node);
+                    let collapsed = is_xml_true(row_node.attribute("collapsed"));
+                    if height_px.is_some()
+                        || hidden
+                        || row_style.is_some()
+                        || outline > 0
+                        || collapsed
+                    {
                         sheet.rows.insert(
                             row_idx,
                             RowSpec {
                                 height_px,
                                 hidden,
                                 default_style_id: row_style,
+                                outline,
+                                collapsed,
                             },
                         );
                     }
@@ -1412,6 +1495,9 @@ fn parse_worksheet(
                             total_bytes,
                             limits,
                         )?;
+                        if let Some(extra) = crate::keep::SpecialCell::read(c_node, &cell) {
+                            special.insert((r_idx, c_idx), extra);
+                        }
                         if let Some(si) = pending_si {
                             pending_followers.push((r_idx, c_idx, si));
                         }
@@ -1441,7 +1527,7 @@ fn parse_worksheet(
                 account_bytes(total_bytes, section.range().len(), limits)?;
                 sheet.filter_parts.capture(section);
             }
-            "extLst" if sheet.auto_filter.is_some() => {
+            "extLst" if sheet.auto_filter.is_some() && Unkept::can_copy_extensions(section) => {
                 account_bytes(total_bytes, section.range().len(), limits)?;
                 sheet.filter_parts.capture(section);
             }
@@ -1487,6 +1573,15 @@ fn parse_worksheet(
                                     let a: Arc<str> = Arc::from(rel.target.as_str());
                                     rel_target_arcs.insert(id.to_string(), a.clone());
                                     a
+                                };
+                                // Excel stores the part after `#` apart from the address.
+                                let arc = match location.filter(|_| rel.external) {
+                                    Some(place) => {
+                                        let whole = crate::keep::link_target(&arc, Some(place));
+                                        account_bytes(total_bytes, whole.len(), limits)?;
+                                        whole.into()
+                                    }
+                                    None => arc,
                                 };
                                 (arc, rel.external)
                             } else {
@@ -1587,6 +1682,8 @@ fn parse_worksheet(
             _ => {}
         }
     }
+
+    sheet.special = Arc::new(special);
 
     // Second pass: resolve shared-formula followers that appeared before their anchor.
     for (r, c, si) in pending_followers {
@@ -2343,6 +2440,11 @@ fn child_u32(node: Node<'_, '_>, name: &str) -> Option<u32> {
         .and_then(|t| t.trim().parse::<u32>().ok())
 }
 
+fn outline_level(node: Node<'_, '_>) -> u8 {
+    let level = node.attribute("outlineLevel");
+    level.and_then(|v| v.parse().ok()).unwrap_or(0u8).min(7)
+}
+
 fn is_xml_true(val: Option<&str>) -> bool {
     matches!(val, Some("1") | Some("true") | Some("TRUE"))
 }
@@ -2712,8 +2814,9 @@ fn parse_table_xml(
         );
         used_col_names.insert(unique.to_lowercase());
         if col.name != unique {
+            // Another way to write the same name is no repair.
+            dirty |= column_text(&col.name) != column_text(&unique);
             col.name = unique;
-            dirty = true;
         }
     }
     while columns.len() < width {

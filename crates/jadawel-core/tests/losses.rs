@@ -1,0 +1,635 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Whatever a save leaves out is named before saving. These saves do not start from the
+//! opened file, so that they lose everything that Jadawel does not understand. See
+//! `keep.rs` for the others.
+mod package;
+
+use jadawel_core::losses::{losses_on_save, LossKind as K};
+use jadawel_core::{parse_bytes, write_xlsx, EditSession};
+use package::{Package, ARABIC, SALES};
+
+const PLAIN_FONT: &str = r#"<sz val="11"/><name val="Calibri"/>"#;
+const PLAIN_FILL: &str = r#"<patternFill patternType="none"/>"#;
+const PLAIN_BORDER: &str = "<border><left/><right/><top/><bottom/><diagonal/></border>";
+
+fn open(package: &Package) -> EditSession {
+    reopen(&package.bytes())
+}
+
+fn reopen(bytes: &[u8]) -> EditSession {
+    let mut wb = parse_bytes(bytes, Some("book.xlsx"), &Default::default()).unwrap();
+    wb.forget_source();
+    EditSession::from_workbook(wb)
+}
+
+fn losses(session: &EditSession) -> Vec<(K, Vec<usize>)> {
+    losses_on_save(session.workbook())
+        .into_iter()
+        .map(|loss| (loss.kind, loss.sheets))
+        .collect()
+}
+
+/// What the workbook loses, as `Kind` or `Kind on sheets`.
+fn check(package: Package, expected: &[(K, &[usize])], what: &str) {
+    let session = open(&package);
+    let expected: Vec<_> = expected.iter().map(|(k, s)| (*k, s.to_vec())).collect();
+    assert_eq!(losses(&session), expected, "{what}");
+    // What opens can be saved, and the new file has nothing left to lose.
+    let saved = write_xlsx(session.workbook()).expect(what);
+    let again = reopen(&saved);
+    assert_eq!(losses(&again), [], "after saving: {what}");
+}
+
+/// `xml` in the Arabic sheet, right after the element that ends with `at`.
+fn in_sheet(at: &str, xml: &str) -> Package {
+    Package::new().after(ARABIC, at, xml)
+}
+
+fn after_cells(xml: &str) -> Package {
+    in_sheet("</sheetData>", xml)
+}
+
+fn extension(content: &str) -> String {
+    format!(
+        r#"<extLst><ext uri="{{0}}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main">{content}</ext></extLst>"#
+    )
+}
+
+const SPARKLINES: &str = "<x14:sparklineGroups><x14:sparklineGroup><x14:sparklines><x14:sparkline><xm:f>Sales!A1:B1</xm:f><xm:sqref>D1</xm:sqref></x14:sparkline></x14:sparklines></x14:sparklineGroup></x14:sparklineGroups>";
+
+#[test]
+fn a_plain_workbook_loses_nothing() {
+    check(Package::new(), &[], "plain");
+}
+
+#[test]
+fn each_element_of_a_sheet_that_is_lost_is_named_with_its_sheet() {
+    let rule = r#"<conditionalFormatting sqref="A1"><cfRule type="expression" priority="1"><formula>A1&gt;0</formula></cfRule></conditionalFormatting>"#;
+    for (xml, kind) in [
+        (r#"<sheetCalcPr fullCalcOnLoad="1"/>"#, None),
+        (r#"<sheetProtection sheet="1"/>"#, None),
+        (
+            r#"<protectedRanges><protectedRange sqref="A1" name="Team"/></protectedRanges>"#,
+            Some(K::ProtectedRanges),
+        ),
+        (
+            r#"<scenarios><scenario name="Best"/></scenarios>"#,
+            Some(K::Scenarios),
+        ),
+        (
+            r#"<dataConsolidate function="sum"/>"#,
+            Some(K::Consolidation),
+        ),
+        (
+            r#"<customSheetViews><customSheetView guid="{0}"/></customSheetViews>"#,
+            Some(K::CustomViews),
+        ),
+        (r#"<phoneticPr fontId="0"/>"#, None),
+        (rule, Some(K::ConditionalFormatting)),
+        (
+            r#"<dataValidations count="1"><dataValidation type="list" sqref="A1"><formula1>"a,b"</formula1></dataValidation></dataValidations>"#,
+            Some(K::DataValidation),
+        ),
+        (
+            r#"<hyperlinks><hyperlink ref="A1" location="Sales!A1"/></hyperlinks>"#,
+            Some(K::Links),
+        ),
+        (r#"<printOptions gridLines="1"/>"#, Some(K::PageSetup)),
+        (
+            r#"<pageMargins left="1" right="1" top="1" bottom="1" header="0.3" footer="0.3"/>"#,
+            Some(K::PageSetup),
+        ),
+        (r#"<pageSetup paperSize="9"/>"#, Some(K::PageSetup)),
+        ("<headerFooter/>", None),
+        (
+            "<headerFooter><oddHeader>&amp;Cتقرير</oddHeader></headerFooter>",
+            Some(K::HeadersFooters),
+        ),
+        (
+            r#"<rowBreaks count="1"><brk id="4" man="1"/></rowBreaks>"#,
+            Some(K::PageBreaks),
+        ),
+        (
+            r#"<colBreaks count="1"><brk id="1" man="1"/></colBreaks>"#,
+            Some(K::PageBreaks),
+        ),
+        (
+            r#"<cellWatches><cellWatch r="A1"/></cellWatches>"#,
+            Some(K::Watches),
+        ),
+        (
+            r#"<ignoredErrors><ignoredError sqref="A1" numberStoredAsText="1"/></ignoredErrors>"#,
+            Some(K::IgnoredErrors),
+        ),
+        (r#"<somethingNew/>"#, Some(K::Other)),
+        (
+            r#"<x:pageMargins xmlns:x="urn:elsewhere"/>"#,
+            Some(K::Other),
+        ),
+    ] {
+        let expected: Vec<(K, &[usize])> = kind.into_iter().map(|k| (k, &[1][..])).collect();
+        check(after_cells(xml), &expected, xml);
+    }
+}
+
+#[test]
+fn extensions_of_a_sheet_are_named() {
+    for (content, kind) in [
+        (SPARKLINES, K::Sparklines),
+        (
+            r#"<x14:conditionalFormattings><x14:conditionalFormatting/></x14:conditionalFormattings>"#,
+            K::ConditionalFormatting,
+        ),
+        (
+            r#"<x14:dataValidations count="1"><x14:dataValidation/></x14:dataValidations>"#,
+            K::DataValidation,
+        ),
+        ("<x14:slicerList/>", K::Slicers),
+        ("<x14:invented/>", K::Other),
+        ("", K::Other),
+    ] {
+        check(after_cells(&extension(content)), &[(kind, &[1])], content);
+    }
+}
+
+#[test]
+fn extensions_beside_a_filter_are_kept_until_the_cells_move() {
+    let filter = r#"<autoFilter ref="A1:B10"/>"#;
+    let package = after_cells(&format!("{filter}{}", extension(SPARKLINES)));
+    check(package.clone(), &[], "filter");
+    let saved = write_xlsx(open(&package).workbook()).unwrap();
+    assert!(Package::read(&saved)
+        .text(ARABIC)
+        .contains("sparklineGroups"));
+
+    // The small chart would show the wrong cells after this.
+    let mut session = open(&package);
+    session.insert_rows(1, 0, 1).unwrap();
+    assert_eq!(losses(&session), [(K::Sparklines, vec![1])]);
+    let saved = write_xlsx(session.workbook()).unwrap();
+    assert!(!Package::read(&saved)
+        .text(ARABIC)
+        .contains("sparklineGroups"));
+    assert!(session.undo());
+    assert_eq!(losses(&session), []);
+
+    // This one leads to a part that is not written.
+    let list = r#"<x14:slicerList><x14:slicer r:id="rId1"/></x14:slicerList>"#;
+    check(
+        after_cells(&format!("{filter}{}", extension(list))),
+        &[(K::Slicers, &[1])],
+        "slicer",
+    );
+}
+
+#[test]
+fn settings_of_sheets_rows_and_columns_are_named() {
+    let start = "<sheetViews>";
+    let properties = |xml: &str| Package::new().before(ARABIC, start, xml);
+    let views: &[(&str, Option<K>)] = &[
+        (r#"zoomScale="100" zoomScaleNormal="100""#, None),
+        (r#"tabSelected="1" topLeftCell="C5""#, None),
+        (r#"zoomScale="85" zoomScaleNormal="85""#, Some(K::View)),
+        (r#"view="pageLayout""#, Some(K::View)),
+        (r#"showZeros="0""#, Some(K::View)),
+        (r#"showRowColHeaders="false""#, Some(K::View)),
+        (r#"invented="1""#, Some(K::Other)),
+    ];
+    for (attributes, kind) in views {
+        let package =
+            Package::new().replace(ARABIC, "<sheetView ", &format!("<sheetView {attributes} "));
+        let expected: Vec<(K, &[usize])> = kind.iter().map(|k| (*k, &[1][..])).collect();
+        check(package, &expected, attributes);
+    }
+    for (xml, kind) in [
+        (
+            r#"<sheetPr><tabColor rgb="FF00FF00"/></sheetPr>"#,
+            Some(K::TabColours),
+        ),
+        (
+            r#"<sheetPr codeName="Sheet2"><outlinePr summaryBelow="1"/><pageSetUpPr/></sheetPr>"#,
+            None,
+        ),
+        (
+            r#"<sheetPr><outlinePr summaryBelow="0"/></sheetPr>"#,
+            Some(K::Groups),
+        ),
+        (
+            r#"<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>"#,
+            Some(K::PageSetup),
+        ),
+        (r#"<dimension ref="A1:B10"/>"#, None),
+    ] {
+        let expected: Vec<(K, &[usize])> = kind.into_iter().map(|k| (k, &[1][..])).collect();
+        check(properties(xml), &expected, xml);
+    }
+    for (pane, kind) in [
+        (
+            r#"<pane xSplit="1" topLeftCell="B1" state="frozen"/>"#,
+            None,
+        ),
+        (r#"<pane xSplit="2000" topLeftCell="B1"/>"#, Some(K::View)),
+    ] {
+        let package = Package::new().replace(
+            ARABIC,
+            r#"workbookViewId="0"/>"#,
+            &format!(
+                r#"workbookViewId="0">{pane}<selection activeCell="B2" sqref="B2"/></sheetView>"#
+            ),
+        );
+        let expected: Vec<(K, &[usize])> = kind.into_iter().map(|k| (k, &[1][..])).collect();
+        check(package, &expected, pane);
+    }
+    for (xml, kind) in [
+        (r#"<col min="1" max="2" width="12" customWidth="1"/>"#, None),
+        (
+            r#"<col min="1" max="2" width="12" outlineLevel="1"/>"#,
+            None,
+        ),
+        (
+            r#"<col min="3" max="16384" width="9" hidden="1"/>"#,
+            Some(K::RowsColumns),
+        ),
+    ] {
+        let package = Package::new().before(ARABIC, "<sheetData>", &format!("<cols>{xml}</cols>"));
+        let expected: Vec<(K, &[usize])> = kind.into_iter().map(|k| (k, &[1][..])).collect();
+        check(package, &expected, xml);
+    }
+    check(
+        Package::new().replace(
+            ARABIC,
+            r#"defaultRowHeight="15""#,
+            r#"defaultRowHeight="15" zeroHeight="1""#,
+        ),
+        &[(K::RowsColumns, &[1])],
+        "rows hidden by default",
+    );
+    check(
+        Package::new().replace(ARABIC, r#"<row r="3">"#, r#"<row r="3" outlineLevel="1">"#),
+        &[],
+        "grouped row",
+    );
+}
+
+#[test]
+fn what_cells_lose_is_named() {
+    let cell = r#"<c r="A2"><v>2</v></c>"#;
+    for (xml, kind) in [
+        (
+            r#"<c r="A2" cm="1"><f t="array" ref="A2:A3">B2:B3</f><v>2</v></c>"#,
+            K::SpilledFormulas,
+        ),
+        (
+            r#"<c r="A2" t="e" vm="1"><v>#VALUE!</v></c>"#,
+            K::RichValues,
+        ),
+        (
+            r#"<c r="A2"><f t="dataTable" ref="A2:A3" dt2D="0" dtr="0" r1="B1"/><v>2</v></c>"#,
+            K::WhatIfTables,
+        ),
+        (
+            r#"<c r="A2" t="inlineStr"><is><t>東京</t><rPh sb="0" eb="2"><t>とうきょう</t></rPh></is></c>"#,
+            K::Phonetic,
+        ),
+        (
+            r#"<c r="A2" t="inlineStr"><is><r><t>m</t></r><r><rPr><vertAlign val="superscript"/><sz val="11"/><rFont val="Calibri"/></rPr><t>2</t></r></is></c>"#,
+            K::TextEffects,
+        ),
+        (r#"<c r="A2"><v>2</v><extLst/></c>"#, K::Other),
+    ] {
+        check(
+            Package::new().replace(SALES, cell, xml),
+            &[(kind, &[0])],
+            xml,
+        );
+    }
+}
+
+#[test]
+fn formats_are_named_for_the_sheets_that_use_them() {
+    let protect = |rest| Package::new().format(ARABIC, PLAIN_FONT, PLAIN_FILL, PLAIN_BORDER, rest);
+    let font = |xml: &str| {
+        let xml = format!("{xml}{PLAIN_FONT}");
+        Package::new().format(ARABIC, &xml, PLAIN_FILL, PLAIN_BORDER, "")
+    };
+    let fill = |xml| Package::new().format(ARABIC, PLAIN_FONT, xml, PLAIN_BORDER, "");
+    let border = |xml| Package::new().format(ARABIC, PLAIN_FONT, PLAIN_FILL, xml, "");
+    for (package, kind, what) in [
+        (protect(""), None, "plain"),
+        (
+            protect(r#"<protection locked="0"/>"#),
+            Some(K::CellProtection),
+            "unlocked",
+        ),
+        (
+            protect(r#"<protection hidden="1"/>"#),
+            Some(K::CellProtection),
+            "hidden formula",
+        ),
+        (
+            protect(r#"<alignment horizontal="center" wrapText="1"/>"#),
+            None,
+            "centre",
+        ),
+        (
+            protect(r#"<alignment shrinkToFit="1"/>"#),
+            Some(K::Alignment),
+            "shrink",
+        ),
+        (
+            protect(r#"<alignment horizontal="centerContinuous"/>"#),
+            Some(K::Alignment),
+            "centre across",
+        ),
+        (font("<b/><u/>"), None, "underline"),
+        (
+            font(r#"<u val="double"/>"#),
+            Some(K::TextEffects),
+            "double underline",
+        ),
+        (
+            font(r#"<vertAlign val="subscript"/>"#),
+            Some(K::TextEffects),
+            "subscript",
+        ),
+        (font("<shadow/>"), Some(K::TextEffects), "shadow"),
+        (font(r#"<shadow val="0"/>"#), None, "no shadow"),
+        (font("<invented/>"), Some(K::Other), "unknown font element"),
+        (
+            fill(r#"<patternFill patternType="solid"><fgColor rgb="FFFF0000"/></patternFill>"#),
+            None,
+            "solid",
+        ),
+        (
+            fill(r#"<patternFill patternType="darkGrid"/>"#),
+            Some(K::Fills),
+            "pattern",
+        ),
+        (
+            fill(r#"<gradientFill degree="90"/>"#),
+            Some(K::Fills),
+            "gradient",
+        ),
+        (
+            border(r#"<border><left style="thin"/><diagonal style="thin"/></border>"#),
+            None,
+            "diagonal that is not shown",
+        ),
+        (
+            border(r#"<border diagonalUp="1"><left/><diagonal style="thin"/></border>"#),
+            Some(K::Borders),
+            "diagonal",
+        ),
+        (
+            border(r#"<border><left style="mediumDashDot"/></border>"#),
+            Some(K::Borders),
+            "dash dot",
+        ),
+    ] {
+        let expected: Vec<(K, &[usize])> = kind.into_iter().map(|k| (k, &[1][..])).collect();
+        check(package, &expected, what);
+    }
+    check(
+        Package::new().before(
+            "xl/styles.xml",
+            "</cellStyles>",
+            r#"<cellStyle name="Good" xfId="0" builtinId="26"/>"#,
+        ),
+        &[(K::NamedStyles, &[])],
+        "named style",
+    );
+}
+
+#[test]
+fn settings_of_the_workbook_are_named() {
+    let names = |attributes: &str, name: &str| {
+        format!(
+            r#"<definedNames><definedName name="{name}" {attributes}>Sales!$A$1</definedName></definedNames>"#
+        )
+    };
+    let before = |xml: &str| Package::new().before("xl/workbook.xml", "<sheets>", xml);
+    let after = |xml: &str| Package::new().after("xl/workbook.xml", "</sheets>", xml);
+    for (package, kind, what) in [
+        (
+            before(
+                r#"<fileVersion appName="xl"/><workbookPr/><workbookProtection/><bookViews><workbookView xWindow="0" activeTab="1"/></bookViews>"#,
+            ),
+            None,
+            "ordinary",
+        ),
+        (
+            before(r#"<workbookProtection lockStructure="1"/>"#),
+            Some(K::WorkbookProtection),
+            "protection",
+        ),
+        (
+            before(r#"<fileSharing readOnlyRecommended="1"/>"#),
+            Some(K::WorkbookProtection),
+            "read only",
+        ),
+        (
+            before(r#"<bookViews><workbookView showSheetTabs="0"/></bookViews>"#),
+            Some(K::View),
+            "no tabs",
+        ),
+        (
+            after(r#"<calcPr calcId="191029" fullCalcOnLoad="1"/>"#),
+            None,
+            "calculation as usual",
+        ),
+        (
+            after(r#"<calcPr calcMode="manual"/>"#),
+            Some(K::CalcSettings),
+            "manual calculation",
+        ),
+        (
+            after(r#"<calcPr iterate="1"/>"#),
+            Some(K::CalcSettings),
+            "repeated calculation",
+        ),
+        (after(&names("", "Total")), None, "name"),
+        (
+            after(&names(r#"hidden="1""#, "_xlnm._FilterDatabase")),
+            None,
+            "Excel's own name",
+        ),
+        (
+            after(&names(r#"hidden="1""#, "Total")),
+            Some(K::Names),
+            "hidden name",
+        ),
+        (
+            after(&names(r#"comment="Net""#, "Total")),
+            Some(K::Names),
+            "name with a note",
+        ),
+        (after("<invented/>"), Some(K::Other), "unknown"),
+    ] {
+        let expected: Vec<(K, &[usize])> = kind.into_iter().map(|k| (k, &[][..])).collect();
+        check(package, &expected, what);
+    }
+}
+
+#[test]
+fn parts_of_a_sheet_are_named_with_the_sheet() {
+    for (kind, target, loss) in [
+        ("comments", "comments1.xml", K::Comments),
+        (
+            "http://schemas.microsoft.com/office/2017/10/relationships/threadedComment",
+            "threadedComments/threadedComment1.xml",
+            K::Comments,
+        ),
+        ("pivotTable", "pivotTables/pivotTable1.xml", K::PivotTables),
+        (
+            "http://schemas.microsoft.com/office/2007/relationships/slicer",
+            "slicers/slicer1.xml",
+            K::Slicers,
+        ),
+        (
+            "printerSettings",
+            "printerSettings/printerSettings1.bin",
+            K::PageSetup,
+        ),
+        ("oleObject", "embeddings/oleObject1.bin", K::EmbeddedObjects),
+        ("ctrlProp", "ctrlProps/ctrlProp1.xml", K::Controls),
+        ("invented", "invented/part1.xml", K::Other),
+    ] {
+        let package = Package::new()
+            .part(&format!("xl/{target}"), "application/octet-stream", "<x/>")
+            .link(ARABIC, "rId1", kind, &format!("../{target}"));
+        check(package, &[(loss, &[1])], target);
+    }
+}
+
+#[test]
+fn a_note_and_its_old_drawing_are_one_loss() {
+    let package = after_cells(r#"<legacyDrawing r:id="rId1"/>"#)
+        .part("xl/comments1.xml", "comments", "<comments/>")
+        .part(
+            "xl/drawings/vmlDrawing1.vml",
+            "application/vnd.openxmlformats-officedocument.vmlDrawing",
+            "<xml/>",
+        )
+        .link(ARABIC, "rId1", "vmlDrawing", "../drawings/vmlDrawing1.vml")
+        .link(ARABIC, "rId2", "comments", "../comments1.xml");
+    check(package, &[(K::Comments, &[1])], "note");
+}
+
+#[test]
+fn parts_of_the_workbook_are_named() {
+    for (path, loss) in [
+        ("xl/calcChain.xml", None),
+        ("docProps/thumbnail.jpeg", None),
+        ("xl/vbaProject.bin", Some(K::Macros)),
+        ("_xmlsignatures/sig1.xml", Some(K::Signature)),
+        ("customXml/item1.xml", Some(K::CustomXml)),
+        ("xl/theme/theme1.xml", Some(K::Theme)),
+        ("xl/externalLinks/externalLink1.xml", Some(K::ExternalLinks)),
+        ("xl/connections.xml", Some(K::DataConnections)),
+        ("xl/richData/rdrichvalue.xml", Some(K::RichValues)),
+        ("xl/revisions/revisionLog1.xml", Some(K::ChangeHistory)),
+        ("xl/activeX/activeX1.xml", Some(K::Controls)),
+        ("xl/media/image1.png", Some(K::Drawings)),
+        ("xl/invented.xml", Some(K::Other)),
+        ("somewhere/else.bin", Some(K::Other)),
+    ] {
+        let package = Package::new().part(path, "application/octet-stream", "<x/>");
+        let expected: Vec<(K, &[usize])> = loss.into_iter().map(|k| (k, &[][..])).collect();
+        check(package, &expected, path);
+    }
+}
+
+#[test]
+fn a_deleted_sheet_takes_its_losses_along() {
+    let mut session = open(&after_cells(r#"<pageSetup paperSize="9"/>"#));
+    session.rename_sheet(1, "تقرير").unwrap();
+    assert_eq!(losses(&session), [(K::PageSetup, vec![1])]);
+    session.delete_sheet(1).unwrap();
+    assert_eq!(losses(&session), []);
+    assert!(session.undo());
+    assert_eq!(losses(&session), [(K::PageSetup, vec![1])]);
+}
+
+/// The rules in `losses.rs` say what the writer keeps. Compare them with what it does:
+/// whatever is in a file and not in its copy has to be named, or be known not to matter.
+#[test]
+fn every_element_the_writer_drops_is_named_or_does_not_matter() {
+    // Made again, without a meaning of their own, or written in another way.
+    let fine = [
+        "dimension",
+        "selection",
+        "family",
+        "scheme",
+        "cellStyleXfs",
+        "cellStyles",
+        "cellStyle",
+        "calcPr",
+        "fileVersion",
+        "bookViews",
+        "workbookView",
+        "workbookPr",
+        "workbookProtection",
+        "colors",
+        "indexedColors",
+        "rgbColor",
+        "outlinePr",
+        "pageSetUpPr",
+        "sheetPr",
+        "definedNames",
+        "numFmts",
+        "charset",
+        // An empty list.
+        "dxfs",
+        // Text inside a cell moves to the shared strings.
+        "is",
+        "t",
+    ];
+    let named = |kind: K| -> &[&str] {
+        match kind {
+            K::PageSetup => &["pageMargins", "pageSetup", "printOptions"],
+            K::ConditionalFormatting => &["conditionalFormatting", "cfRule", "formula"],
+            K::Links => &["hyperlinks", "hyperlink"],
+            K::Comments => &["legacyDrawing"],
+            _ => &[],
+        }
+    };
+    let elements = |package: &Package| {
+        let mut found = std::collections::BTreeSet::new();
+        for (path, data) in &package.parts {
+            let own = ["xl/workbook.xml", "xl/styles.xml"].contains(&path.as_str())
+                || path.starts_with("xl/worksheets/sheet");
+            if own {
+                let doc = roxmltree::Document::parse(std::str::from_utf8(data).unwrap()).unwrap();
+                let names = doc.descendants().filter(|n| n.is_element());
+                found.extend(names.map(|n| n.tag_name().name().to_owned()));
+            }
+        }
+        found
+    };
+    let tests = concat!(env!("CARGO_MANIFEST_DIR"), "/tests");
+    let mut files = 0;
+    let mut unnamed = Vec::new();
+    for folder in ["fixtures", "filters"] {
+        for entry in std::fs::read_dir(format!("{tests}/{folder}")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "xlsx") {
+                continue;
+            }
+            files += 1;
+            let source = std::fs::read(&path).unwrap();
+            let session = reopen(&source);
+            let saved = write_xlsx(session.workbook()).unwrap();
+            let mut dropped = elements(&Package::read(&source));
+            let kept = elements(&Package::read(&saved));
+            dropped.retain(|name| !kept.contains(name) && !fine.contains(&name.as_str()));
+            for (kind, _) in losses(&session) {
+                dropped.retain(|name| !named(kind).contains(&name.as_str()));
+            }
+            if !dropped.is_empty() {
+                unnamed.push(format!("{}: {dropped:?}", path.display()));
+            }
+        }
+    }
+    assert!(files > 10);
+    assert!(unnamed.is_empty(), "{}", unnamed.join("\n"));
+}

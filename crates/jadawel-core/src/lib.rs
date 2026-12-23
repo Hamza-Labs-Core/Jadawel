@@ -8,8 +8,10 @@
 //!   and first-class Hijri functions
 //! - Virtualized grid layout emitting renderer-agnostic display lists
 
+mod accepted;
 pub mod chart;
 mod chart_parts;
+pub mod clipboard;
 pub mod clock;
 mod drawing_shift;
 pub mod edit;
@@ -17,20 +19,26 @@ pub mod error;
 pub mod filter;
 pub mod formula;
 pub mod hijri;
+mod keep;
 pub mod layout;
 #[cfg(all(feature = "logging", not(target_arch = "wasm32")))]
 pub mod logging;
+pub mod losses;
 pub mod model;
+mod number_code;
 pub mod numfmt;
 pub mod parser;
 pub mod security;
+mod shown;
 pub mod table;
 pub mod table_xml;
 pub mod text;
 pub mod write;
 
+pub use accepted::AcceptedLosses;
+pub use clipboard::Clip;
 pub use clock::{CalcClock, CalcContext, CivilDate, ClockError, SystemClock};
-pub use edit::{EditSession, FillDirection, StylePatch};
+pub use edit::{EditSession, FillDirection, PasteMode, PasteReport, StylePatch};
 pub use error::{JadawelError, Result};
 pub use formula::{
     evaluate_formula_str, evaluate_formula_str_at, evaluate_formula_str_with_clock,
@@ -51,5 +59,3 @@ pub use table::{
 };
 pub use text::{MetricTextMeasurer, TextMeasurer, TextMetrics, TextStyleSpec};
 pub use write::{col_index_to_letters, write_delimited, write_xlsx, CsvExportOptions};
-
-pub mod preserve;

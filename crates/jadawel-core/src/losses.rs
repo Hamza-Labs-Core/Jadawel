@@ -1,0 +1,1362 @@
+// SPDX-License-Identifier: MPL-2.0
+//! What a workbook would lose when it is saved.
+//!
+//! [`crate::write_xlsx`] builds a new file from the model, so everything the model does
+//! not hold is gone. While a file is read, this module goes through every part, element
+//! and attribute of it. The tables below say what is written back, what means nothing to
+//! people, and what a loss is called. Whatever they do not mention is reported as
+//! [`LossKind::Other`], so that something new can never disappear without a word.
+use std::collections::HashMap;
+
+use roxmltree::Node;
+
+use crate::model::{SourceFormat, Workbook};
+
+macro_rules! kinds {
+    ($($(#[$doc:meta])* $name:ident,)*) => {
+        /// A kind of content that a save leaves out. The order is that of a message.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub enum LossKind { $($(#[$doc])* $name,)* }
+        impl LossKind {
+            pub const ALL: &'static [Self] = &[$(Self::$name,)*];
+        }
+    };
+}
+kinds! {
+    Macros,
+    Signature,
+    /// Notes and threaded comments.
+    Comments,
+    ConditionalFormatting,
+    DataValidation,
+    Links,
+    PivotTables,
+    /// Slicers and timelines.
+    Slicers,
+    Sparklines,
+    /// Buttons, check boxes and other form controls.
+    Controls,
+    EmbeddedObjects,
+    /// Pictures, charts and shapes that could not be read.
+    Drawings,
+    ExternalLinks,
+    DataConnections,
+    WhatIfTables,
+    /// Formulas whose results spill into other cells.
+    SpilledFormulas,
+    /// Pictures in cells and linked data types.
+    RichValues,
+    Scenarios,
+    Consolidation,
+    /// Chart sheets, dialog sheets and the like.
+    OtherSheets,
+    PageSetup,
+    HeadersFooters,
+    PageBreaks,
+    Background,
+    /// Unlocked cells and hidden formulas.
+    CellProtection,
+    /// Ranges of a protected sheet that some people may edit.
+    ProtectedRanges,
+    WorkbookProtection,
+    /// Outline groups of rows and columns.
+    Groups,
+    TabColours,
+    /// Zoom, split windows, page view, hidden headings and zeros.
+    View,
+    CustomViews,
+    /// Default sizes and settings of very wide column ranges.
+    RowsColumns,
+    Theme,
+    NamedStyles,
+    /// Double underlines, superscript, sizes the editor cannot use.
+    TextEffects,
+    Fills,
+    Borders,
+    Alignment,
+    /// Check boxes that are a cell format.
+    CellCheckboxes,
+    CalcSettings,
+    /// Names that are hidden, have a note, or point nowhere.
+    Names,
+    IgnoredErrors,
+    Watches,
+    /// Reading aids above East Asian text.
+    Phonetic,
+    CustomXml,
+    ChangeHistory,
+    /// Something that no rule in this module names.
+    Other,
+}
+
+/// A set of [`LossKind`]s.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct KindSet(u64);
+
+// Every kind has a bit of its own.
+const _: () = assert!(LossKind::ALL.len() <= 64);
+
+impl KindSet {
+    pub(crate) fn insert(&mut self, kind: LossKind) {
+        self.0 |= 1 << kind as u32;
+    }
+    pub(crate) fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+    pub(crate) fn contains(self, kind: LossKind) -> bool {
+        self.0 & (1 << kind as u32) != 0
+    }
+    pub(crate) fn add(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+    pub(crate) fn iter(self) -> impl Iterator<Item = LossKind> {
+        LossKind::ALL
+            .iter()
+            .copied()
+            .filter(move |k| self.contains(*k))
+    }
+}
+
+impl std::fmt::Debug for KindSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_set().entries(self.iter()).finish()
+    }
+}
+
+/// What the file had on one sheet, or outside all sheets, that the model does not hold.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct Unkept {
+    kinds: KindSet,
+    /// Found in the extensions of the sheet, which are kept in one case.
+    extensions: KindSet,
+    /// What rows and cells lose when they are written again.
+    pub(crate) rows: KindSet,
+}
+
+/// One kind of content that a save leaves out, and where it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Loss {
+    pub kind: LossKind,
+    /// Indexes of the sheets that have it. Empty if it belongs to the whole workbook.
+    pub sheets: Vec<usize>,
+}
+
+/// Everything that saving `wb` as `.xlsx` leaves out, in the order of a message.
+/// Call it when saving: it leaves out what was on a sheet that has been deleted since.
+pub fn losses_on_save(wb: &Workbook) -> Vec<Loss> {
+    let mut found: Vec<Loss> = LossKind::ALL
+        .iter()
+        .map(|&kind| Loss {
+            kind,
+            sheets: Vec::new(),
+        })
+        .collect();
+    if let Some((sheets, book)) = crate::keep::losses(wb) {
+        for (index, kinds) in sheets.iter().enumerate() {
+            for kind in kinds.iter() {
+                found[kind as usize].sheets.push(index);
+            }
+        }
+        found.retain(|loss| !loss.sheets.is_empty() || book.contains(loss.kind));
+        return found;
+    }
+    for (index, sheet) in wb.sheets.iter().enumerate() {
+        let mut kinds = sheet.unkept.kinds;
+        if sheet.filter_parts.extensions.is_none() {
+            kinds.add(sheet.unkept.extensions);
+        }
+        let mut also = |present: bool, kind| {
+            if present {
+                kinds.insert(kind);
+            }
+        };
+        also(sheet.has_comments, LossKind::Comments);
+        also(
+            sheet.has_conditional_formats,
+            LossKind::ConditionalFormatting,
+        );
+        // Links can be pasted and removed, so the cells know best.
+        also(
+            sheet.cells.values().any(|c| c.hyperlink.is_some()),
+            LossKind::Links,
+        );
+        also(
+            sheet.loses_drawings() || (!sheet.images.is_empty() && !sheet.keeps_pictures()),
+            LossKind::Drawings,
+        );
+        for kind in kinds.iter() {
+            found[kind as usize].sheets.push(index);
+        }
+    }
+    let mut book = wb.unkept.kinds;
+    if wb.omitted_names && wb.source_format == SourceFormat::Xlsx {
+        book.insert(LossKind::Names);
+    }
+    found.retain(|loss| !loss.sheets.is_empty() || book.contains(loss.kind));
+    found
+}
+
+// ---------------------------------------------------------------------------
+// Rules for elements
+// ---------------------------------------------------------------------------
+
+/// Attributes that may have a value which means the same as leaving them out.
+type LostAttribute = (&'static str, LossKind, &'static [&'static str]);
+
+/// An element that is written back, at least in part.
+struct Known {
+    /// Written back, or of no consequence.
+    attributes: &'static [&'static str],
+    lost: &'static [LostAttribute],
+    children: &'static [(&'static str, Child)],
+}
+
+#[derive(Clone, Copy)]
+enum Child {
+    Known(&'static Known),
+    /// Written back as it is, or reported somewhere else in this module.
+    Fine,
+    Lost(LossKind),
+    /// Lost, unless it is empty.
+    LostContent(LossKind),
+}
+use Child::{Fine, Lost, LostContent};
+use LossKind as K;
+
+const OFF: &[&str] = &["0", "false"];
+const ON: &[&str] = &["1", "true"];
+const NO_ATTRIBUTES: &[LostAttribute] = &[];
+
+const SHEET: Known = Known {
+    attributes: &[],
+    lost: NO_ATTRIBUTES,
+    children: &[
+        ("sheetPr", Child::Known(&SHEET_PR)),
+        // The used area. It is found again from the cells.
+        ("dimension", Fine),
+        ("sheetViews", Child::Known(&SHEET_VIEWS)),
+        ("sheetFormatPr", Child::Known(&SHEET_FORMAT)),
+        ("cols", Child::Known(&COLS)),
+        ("sheetData", Fine),
+        ("sheetCalcPr", Child::Known(&SHEET_CALC)),
+        ("sheetProtection", Fine),
+        ("protectedRanges", Lost(K::ProtectedRanges)),
+        ("scenarios", Lost(K::Scenarios)),
+        ("autoFilter", Fine),
+        ("sortState", Fine),
+        ("dataConsolidate", Lost(K::Consolidation)),
+        ("customSheetViews", Lost(K::CustomViews)),
+        ("mergeCells", Fine),
+        // The font of phonetic text, which is reported with the text itself.
+        ("phoneticPr", Fine),
+        ("conditionalFormatting", Lost(K::ConditionalFormatting)),
+        ("dataValidations", Lost(K::DataValidation)),
+        // See `losses_on_save`.
+        ("hyperlinks", Fine),
+        ("printOptions", Lost(K::PageSetup)),
+        ("pageMargins", Lost(K::PageSetup)),
+        ("pageSetup", Lost(K::PageSetup)),
+        ("headerFooter", LostContent(K::HeadersFooters)),
+        ("rowBreaks", LostContent(K::PageBreaks)),
+        ("colBreaks", LostContent(K::PageBreaks)),
+        ("customProperties", Lost(K::CustomXml)),
+        ("cellWatches", Lost(K::Watches)),
+        ("ignoredErrors", Lost(K::IgnoredErrors)),
+        ("drawing", Fine),
+        // The old drawing of notes and controls. Its part is looked at below.
+        ("legacyDrawing", Fine),
+        ("legacyDrawingHF", Lost(K::HeadersFooters)),
+        ("drawingHF", Lost(K::HeadersFooters)),
+        ("picture", Lost(K::Background)),
+        ("oleObjects", Lost(K::EmbeddedObjects)),
+        ("controls", Lost(K::Controls)),
+        ("tableParts", Fine),
+        // Handled by `sheet`, because some of it can be kept.
+        ("extLst", Fine),
+    ],
+};
+const SHEET_PR: Known = Known {
+    // Macros use the code name. The filter is applied again when the file is opened.
+    attributes: &["codeName", "filterMode", "published"],
+    lost: &[
+        (
+            "enableFormatConditionsCalculation",
+            K::ConditionalFormatting,
+            ON,
+        ),
+        ("syncHorizontal", K::View, OFF),
+        ("syncVertical", K::View, OFF),
+        ("syncRef", K::View, &[]),
+        ("transitionEvaluation", K::CalcSettings, OFF),
+        ("transitionEntry", K::CalcSettings, OFF),
+    ],
+    children: &[
+        ("tabColor", Lost(K::TabColours)),
+        ("outlinePr", Child::Known(&OUTLINE)),
+        ("pageSetUpPr", Child::Known(&FIT_TO_PAGE)),
+    ],
+};
+const OUTLINE: Known = Known {
+    attributes: &[],
+    lost: &[
+        ("applyStyles", K::Groups, OFF),
+        ("summaryBelow", K::Groups, ON),
+        ("summaryRight", K::Groups, ON),
+        ("showOutlineSymbols", K::Groups, ON),
+    ],
+    children: &[],
+};
+const FIT_TO_PAGE: Known = Known {
+    attributes: &[],
+    lost: &[
+        ("autoPageBreaks", K::PageSetup, ON),
+        ("fitToPage", K::PageSetup, OFF),
+    ],
+    children: &[],
+};
+const SHEET_VIEWS: Known = Known {
+    attributes: &[],
+    lost: NO_ATTRIBUTES,
+    children: &[("sheetView", Child::Known(&SHEET_VIEW))],
+};
+const SHEET_VIEW: Known = Known {
+    // The scroll position and the selected cell are not worth a question.
+    attributes: &[
+        "rightToLeft",
+        "showGridLines",
+        "workbookViewId",
+        "tabSelected",
+        "topLeftCell",
+        "colorId",
+    ],
+    lost: &[
+        ("showFormulas", K::View, OFF),
+        ("showRowColHeaders", K::View, ON),
+        ("showZeros", K::View, ON),
+        ("showRuler", K::View, ON),
+        ("showOutlineSymbols", K::View, ON),
+        ("showWhiteSpace", K::View, ON),
+        ("defaultGridColor", K::View, ON),
+        ("windowProtection", K::WorkbookProtection, OFF),
+        ("view", K::View, &["normal"]),
+        ("zoomScale", K::View, &["100"]),
+        ("zoomScaleNormal", K::View, &["100", "0"]),
+        ("zoomScaleSheetLayoutView", K::View, &["100", "0"]),
+        ("zoomScalePageLayoutView", K::View, &["100", "0"]),
+    ],
+    children: &[
+        // `sheet` looks at the state.
+        ("pane", Child::Known(&PANE)),
+        ("selection", Fine),
+        ("pivotSelection", Fine),
+    ],
+};
+const PANE: Known = Known {
+    attributes: &["xSplit", "ySplit", "topLeftCell", "activePane", "state"],
+    lost: NO_ATTRIBUTES,
+    children: &[],
+};
+const SHEET_FORMAT: Known = Known {
+    attributes: &[
+        "defaultRowHeight",
+        "defaultColWidth",
+        "customHeight",
+        "thickTop",
+        "thickBottom",
+        "outlineLevelRow",
+        "outlineLevelCol",
+    ],
+    lost: &[
+        ("baseColWidth", K::RowsColumns, &["8"]),
+        ("zeroHeight", K::RowsColumns, OFF),
+    ],
+    children: &[],
+};
+const COLS: Known = Known {
+    attributes: &[],
+    lost: NO_ATTRIBUTES,
+    children: &[("col", Child::Known(&COL))],
+};
+const COL: Known = Known {
+    attributes: &[
+        "min",
+        "max",
+        "width",
+        "hidden",
+        "style",
+        "customWidth",
+        "bestFit",
+        "outlineLevel",
+        "collapsed",
+    ],
+    lost: &[("phonetic", K::Phonetic, OFF)],
+    children: &[],
+};
+const SHEET_CALC: Known = Known {
+    // Jadawel and Excel both calculate a saved file again.
+    attributes: &["fullCalcOnLoad"],
+    lost: NO_ATTRIBUTES,
+    children: &[],
+};
+const ROW: Known = Known {
+    attributes: &[
+        "r",
+        "ht",
+        "hidden",
+        "s",
+        "customFormat",
+        "customHeight",
+        "spans",
+        "thickTop",
+        "thickBot",
+        "outlineLevel",
+        "collapsed",
+    ],
+    lost: &[("ph", K::Phonetic, OFF)],
+    children: &[("c", Fine)],
+};
+const CELL: Known = Known {
+    attributes: &["r", "s", "t"],
+    lost: &[
+        ("cm", K::SpilledFormulas, &["0"]),
+        ("vm", K::RichValues, &["0"]),
+        ("ph", K::Phonetic, OFF),
+    ],
+    children: &[
+        ("v", Fine),
+        ("f", Child::Known(&FORMULA)),
+        // `CellContent::cell` looks inside.
+        ("is", Fine),
+    ],
+};
+const FORMULA: Known = Known {
+    // Shared formulas are written one by one. The others only say when to calculate.
+    attributes: &["ref", "si", "ca", "aca", "bx", "t", "space"],
+    lost: &[
+        ("dt2D", K::WhatIfTables, OFF),
+        ("dtr", K::WhatIfTables, OFF),
+        ("del1", K::WhatIfTables, OFF),
+        ("del2", K::WhatIfTables, OFF),
+        ("r1", K::WhatIfTables, &[]),
+        ("r2", K::WhatIfTables, &[]),
+    ],
+    children: &[],
+};
+const STRING: Known = Known {
+    attributes: &[],
+    lost: NO_ATTRIBUTES,
+    children: &[
+        ("t", Fine),
+        ("r", Child::Known(&RUN)),
+        ("rPh", Lost(K::Phonetic)),
+        ("phoneticPr", Fine),
+    ],
+};
+const RUN: Known = Known {
+    attributes: &[],
+    lost: NO_ATTRIBUTES,
+    children: &[("t", Fine), ("rPr", Child::Known(&FONT))],
+};
+const FONT: Known = Known {
+    attributes: &[],
+    lost: NO_ATTRIBUTES,
+    children: &[
+        ("b", Fine),
+        ("i", Fine),
+        ("strike", Fine),
+        ("name", Fine),
+        ("rFont", Fine),
+        ("color", Fine),
+        ("u", Child::Known(&UNDERLINE)),
+        // `font` looks at the size.
+        ("sz", Fine),
+        ("vertAlign", Child::Known(&RAISED)),
+        ("outline", Child::Known(&FONT_SWITCH)),
+        ("shadow", Child::Known(&FONT_SWITCH)),
+        ("condense", Child::Known(&FONT_SWITCH)),
+        ("extend", Child::Known(&FONT_SWITCH)),
+        // Hints for finding a font of that name.
+        ("family", Fine),
+        ("charset", Fine),
+        // Reported as the theme.
+        ("scheme", Fine),
+    ],
+};
+const UNDERLINE: Known = Known {
+    attributes: &[],
+    lost: &[("val", K::TextEffects, &["single", "none"])],
+    children: &[],
+};
+const RAISED: Known = Known {
+    attributes: &[],
+    lost: &[("val", K::TextEffects, &["baseline"])],
+    children: &[],
+};
+/// On without a value, so `font` looks at it.
+const FONT_SWITCH: Known = Known {
+    attributes: &["val"],
+    lost: NO_ATTRIBUTES,
+    children: &[],
+};
+
+const STYLES: Known = Known {
+    attributes: &[],
+    lost: NO_ATTRIBUTES,
+    children: &[
+        ("numFmts", Fine),
+        // Reported for the cells that use them.
+        ("fonts", Fine),
+        ("fills", Fine),
+        ("borders", Fine),
+        ("cellXfs", Fine),
+        ("dxfs", Fine),
+        // Named styles have formats of their own. `styles` looks at the names.
+        ("cellStyleXfs", Fine),
+        ("cellStyles", Fine),
+        ("tableStyles", Fine),
+        // The palette is used to work out the colours of cells.
+        ("colors", Fine),
+        ("extLst", Fine),
+    ],
+};
+const XF: Known = Known {
+    attributes: &[
+        "numFmtId",
+        "fontId",
+        "fillId",
+        "borderId",
+        "xfId",
+        "quotePrefix",
+        "pivotButton",
+        "applyNumberFormat",
+        "applyFont",
+        "applyFill",
+        "applyBorder",
+        "applyAlignment",
+        "applyProtection",
+    ],
+    lost: NO_ATTRIBUTES,
+    children: &[
+        ("alignment", Child::Known(&ALIGNMENT)),
+        ("protection", Child::Known(&PROTECTION)),
+        // `styles` looks inside.
+        ("extLst", Fine),
+    ],
+};
+const ALIGNMENT: Known = Known {
+    attributes: &["wrapText", "textRotation", "readingOrder", "indent"],
+    lost: &[
+        (
+            "horizontal",
+            K::Alignment,
+            &["general", "left", "center", "right", "justify", "fill"],
+        ),
+        ("vertical", K::Alignment, &["top", "center", "bottom"]),
+        ("shrinkToFit", K::Alignment, OFF),
+        ("justifyLastLine", K::Alignment, OFF),
+        ("relativeIndent", K::Alignment, &["0"]),
+        ("mergeCell", K::Alignment, &[]),
+    ],
+    children: &[],
+};
+const PROTECTION: Known = Known {
+    attributes: &[],
+    lost: &[
+        ("locked", K::CellProtection, ON),
+        ("hidden", K::CellProtection, OFF),
+    ],
+    children: &[],
+};
+
+const WORKBOOK: Known = Known {
+    attributes: &["conformance"],
+    lost: NO_ATTRIBUTES,
+    children: &[
+        // Which program and version wrote the file last.
+        ("fileVersion", Fine),
+        ("fileSharing", Lost(K::WorkbookProtection)),
+        ("workbookPr", Child::Known(&WORKBOOK_PR)),
+        ("workbookProtection", Child::Known(&BOOK_PROTECTION)),
+        ("bookViews", Child::Known(&BOOK_VIEWS)),
+        ("sheets", Child::Known(&SHEETS)),
+        ("externalReferences", Lost(K::ExternalLinks)),
+        ("definedNames", Child::Known(&NAMES)),
+        ("calcPr", Child::Known(&CALC)),
+        ("customWorkbookViews", Lost(K::CustomViews)),
+        ("pivotCaches", Lost(K::PivotTables)),
+        // Advice for repairing a damaged file.
+        ("fileRecoveryPr", Fine),
+        ("extLst", Fine),
+    ],
+};
+const WORKBOOK_PR: Known = Known {
+    attributes: &[
+        "date1904",
+        "dateCompatibility",
+        "codeName",
+        "defaultThemeVersion",
+        "filterPrivacy",
+        "autoCompressPictures",
+        "saveExternalLinkValues",
+        "showInkAnnotation",
+        "showBorderUnselectedTables",
+        "promptedSolutions",
+        "publishItems",
+        "checkCompatibility",
+        "backupFile",
+        "allowRefreshQuery",
+        "showPivotChartFilter",
+        "hidePivotFieldList",
+        "refreshAllConnections",
+        "updateLinks",
+        "chartTrackingRefBase",
+    ],
+    lost: &[("showObjects", K::View, &["all"])],
+    children: &[],
+};
+const BOOK_PROTECTION: Known = Known {
+    attributes: &[],
+    lost: &[
+        ("lockStructure", K::WorkbookProtection, OFF),
+        ("lockWindows", K::WorkbookProtection, OFF),
+        ("lockRevision", K::WorkbookProtection, OFF),
+        ("workbookPassword", K::WorkbookProtection, &[]),
+        ("workbookPasswordCharacterSet", K::WorkbookProtection, &[]),
+        ("workbookAlgorithmName", K::WorkbookProtection, &[]),
+        ("workbookHashValue", K::WorkbookProtection, &[]),
+        ("workbookSaltValue", K::WorkbookProtection, &[]),
+        ("workbookSpinCount", K::WorkbookProtection, &[]),
+        ("revisionsPassword", K::WorkbookProtection, &[]),
+        ("revisionsPasswordCharacterSet", K::WorkbookProtection, &[]),
+        ("revisionsAlgorithmName", K::WorkbookProtection, &[]),
+        ("revisionsHashValue", K::WorkbookProtection, &[]),
+        ("revisionsSaltValue", K::WorkbookProtection, &[]),
+        ("revisionsSpinCount", K::WorkbookProtection, &[]),
+    ],
+    children: &[],
+};
+const BOOK_VIEWS: Known = Known {
+    attributes: &[],
+    lost: NO_ATTRIBUTES,
+    children: &[("workbookView", Child::Known(&BOOK_VIEW))],
+};
+const BOOK_VIEW: Known = Known {
+    // Where the window was and which sheet was open.
+    attributes: &[
+        "xWindow",
+        "yWindow",
+        "windowWidth",
+        "windowHeight",
+        "activeTab",
+        "firstSheet",
+        "tabRatio",
+        "minimized",
+        "autoFilterDateGrouping",
+    ],
+    lost: &[
+        ("visibility", K::View, &["visible"]),
+        ("showHorizontalScroll", K::View, ON),
+        ("showVerticalScroll", K::View, ON),
+        ("showSheetTabs", K::View, ON),
+    ],
+    children: &[],
+};
+const SHEETS: Known = Known {
+    attributes: &[],
+    lost: NO_ATTRIBUTES,
+    children: &[("sheet", Child::Known(&SHEET_ENTRY))],
+};
+const SHEET_ENTRY: Known = Known {
+    attributes: &["name", "sheetId", "state", "id"],
+    lost: NO_ATTRIBUTES,
+    children: &[],
+};
+const NAMES: Known = Known {
+    attributes: &[],
+    lost: NO_ATTRIBUTES,
+    children: &[("definedName", Child::Known(&NAME))],
+};
+const NAME: Known = Known {
+    // `workbook` looks at hidden names.
+    attributes: &["name", "localSheetId", "hidden", "space"],
+    lost: &[
+        ("comment", K::Names, &[""]),
+        ("customMenu", K::Names, &[""]),
+        ("description", K::Names, &[""]),
+        ("help", K::Names, &[""]),
+        ("statusBar", K::Names, &[""]),
+        ("publishToServer", K::Names, OFF),
+        ("workbookParameter", K::Names, OFF),
+        ("function", K::Macros, OFF),
+        ("vbProcedure", K::Macros, OFF),
+        ("xlm", K::Macros, OFF),
+        ("functionGroupId", K::Macros, &[]),
+        ("shortcutKey", K::Macros, &[]),
+    ],
+    children: &[],
+};
+const CALC: Known = Known {
+    attributes: &[
+        "calcId",
+        "fullCalcOnLoad",
+        "calcCompleted",
+        "concurrentCalc",
+        "concurrentManualCount",
+        "forceFullCalc",
+    ],
+    lost: &[
+        ("calcMode", K::CalcSettings, &["auto"]),
+        ("refMode", K::CalcSettings, &["A1"]),
+        ("iterate", K::CalcSettings, OFF),
+        ("iterateCount", K::CalcSettings, &["100"]),
+        ("iterateDelta", K::CalcSettings, &["1E-3", "0.001"]),
+        ("fullPrecision", K::CalcSettings, ON),
+        ("calcOnSave", K::CalcSettings, ON),
+    ],
+    children: &[],
+};
+
+/// Extensions that Excel puts in ordinary files and that change nothing a person sees.
+const IDLE_EXTENSIONS: &[&str] = &[
+    // The newest calculation features the file was made with.
+    "calcFeatures",
+    // How charts follow their cells.
+    "workbookPr",
+];
+const EXTENSIONS: &[(&str, LossKind)] = &[
+    ("conditionalFormattings", K::ConditionalFormatting),
+    ("conditionalFormatting", K::ConditionalFormatting),
+    ("dataValidations", K::DataValidation),
+    ("sparklineGroups", K::Sparklines),
+    ("slicerList", K::Slicers),
+    ("slicerCaches", K::Slicers),
+    ("slicerStyles", K::Slicers),
+    ("timelineRefs", K::Slicers),
+    ("timelineCacheRefs", K::Slicers),
+    ("timelineStyles", K::Slicers),
+    ("protectedRanges", K::ProtectedRanges),
+    ("ignoredErrors", K::IgnoredErrors),
+    ("dataModel", K::DataConnections),
+    ("connection", K::DataConnections),
+    ("pivotCaches", K::PivotTables),
+    ("pivotTableReferences", K::PivotTables),
+    ("definedNames", K::Names),
+    // Styles of slicers.
+    ("dxfs", K::Slicers),
+];
+
+const MARKUP: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+const MAIN: [&str; 2] = [
+    "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+    "http://purl.oclc.org/ooxml/spreadsheetml/main",
+];
+
+fn is_markup(node: Node<'_, '_>) -> bool {
+    node.tag_name().namespace() == Some(MARKUP)
+}
+
+/// Whether the element is in the namespace of workbooks. Some programs leave it out.
+fn is_main(node: Node<'_, '_>) -> bool {
+    node.tag_name()
+        .namespace()
+        .is_none_or(|ns| MAIN.contains(&ns))
+}
+
+/// Attributes of other namespaces that only programs need: identities for editing
+/// together, the distance of a baseline, and which prefixes may be ignored.
+fn is_idle_attribute(namespace: &str, name: &str) -> bool {
+    namespace == MARKUP
+        || namespace == "http://www.w3.org/XML/1998/namespace"
+        || name == "dyDescent"
+        || name == "knownFonts"
+        || (namespace.starts_with("http://schemas.microsoft.com/office/spreadsheetml/")
+            && namespace.contains("/revision"))
+        || (name == "id" && namespace.ends_with("/relationships"))
+}
+
+fn elements<'a, 'i>(node: Node<'a, 'i>) -> impl Iterator<Item = Node<'a, 'i>> {
+    node.children().filter(|n| n.is_element())
+}
+
+fn child<'a, 'i>(node: Node<'a, 'i>, name: &str) -> Option<Node<'a, 'i>> {
+    elements(node).find(|n| n.tag_name().name() == name)
+}
+
+fn is_on(value: Option<&str>) -> bool {
+    value.is_none_or(|v| !OFF.contains(&v))
+}
+
+fn attributes(node: Node<'_, '_>, known: &Known, found: &mut KindSet) {
+    for attribute in node.attributes() {
+        let name = attribute.name();
+        if attribute
+            .namespace()
+            .is_some_and(|ns| !MAIN.contains(&ns) && is_idle_attribute(ns, name))
+        {
+            continue;
+        }
+        if attribute.namespace().is_some() {
+            found.insert(K::Other);
+        } else if let Some((_, kind, same)) = known.lost.iter().find(|(n, ..)| *n == name) {
+            if !same.contains(&attribute.value()) {
+                found.insert(*kind);
+            }
+        } else if !known.attributes.contains(&name) {
+            found.insert(K::Other);
+        }
+    }
+}
+
+/// Go through an element that is written back, and note what of it is not.
+fn walk(node: Node<'_, '_>, known: &Known, found: &mut KindSet) {
+    attributes(node, known, found);
+    for element in elements(node) {
+        let name = element.tag_name().name();
+        if is_markup(element) {
+            alternatives(element, known, found);
+            continue;
+        }
+        let rule = known.children.iter().find(|(n, _)| *n == name);
+        match rule.map(|(_, rule)| *rule) {
+            _ if !is_main(element) => found.insert(K::Other),
+            Some(Fine) => {}
+            Some(Child::Known(known)) => walk(element, known, found),
+            Some(Lost(kind)) => found.insert(kind),
+            Some(LostContent(kind)) => {
+                if elements(element).next().is_some() {
+                    found.insert(kind);
+                }
+            }
+            None => found.insert(K::Other),
+        }
+    }
+}
+
+/// Content for newer programs, with a replacement for older ones. None of it is read.
+fn alternatives(node: Node<'_, '_>, known: &Known, found: &mut KindSet) {
+    for choice in elements(node) {
+        if is_markup(choice) {
+            alternatives(choice, known, found);
+            continue;
+        }
+        let name = choice.tag_name().name();
+        // Where the file was saved the last time.
+        if name == "absPath" {
+            continue;
+        }
+        let rule = known.children.iter().find(|(n, _)| *n == name);
+        found.insert(match rule {
+            Some((_, Lost(kind) | LostContent(kind))) => *kind,
+            _ => K::Other,
+        });
+    }
+}
+
+fn extensions(list: Node<'_, '_>, found: &mut KindSet) {
+    elements(list).for_each(|ext| extension(ext, found));
+}
+
+fn extension(ext: Node<'_, '_>, found: &mut KindSet) {
+    let mut empty = true;
+    for content in elements(ext) {
+        empty = false;
+        let name = content.tag_name().name();
+        if IDLE_EXTENSIONS.contains(&name) {
+            continue;
+        }
+        // Excel names its default styles in every file.
+        if name.ends_with("Styles") && elements(content).next().is_none() {
+            continue;
+        }
+        let kind = EXTENSIONS.iter().find(|(n, _)| *n == name);
+        found.insert(kind.map_or(K::Other, |(_, kind)| *kind));
+    }
+    if empty {
+        found.insert(K::Other);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parts
+// ---------------------------------------------------------------------------
+
+/// What cells lose by the style or the shared string they use.
+#[derive(Default)]
+pub(crate) struct CellContent {
+    /// Indexes of formats and strings that lose something. Most lose nothing.
+    styles: HashMap<usize, KindSet>,
+    strings: HashMap<usize, KindSet>,
+}
+
+fn font(node: Node<'_, '_>) -> KindSet {
+    let mut found = KindSet::default();
+    walk(node, &FONT, &mut found);
+    for part in elements(node) {
+        let value = part.attribute("val");
+        let lost = match part.tag_name().name() {
+            "outline" | "shadow" | "condense" | "extend" => is_on(value),
+            // The range `parse_font_node` accepts.
+            "sz" => value
+                .and_then(|v| v.parse::<f32>().ok())
+                .is_some_and(|v| !(4.0..=144.0).contains(&v)),
+            _ => false,
+        };
+        if lost {
+            found.insert(K::TextEffects);
+        }
+    }
+    found
+}
+
+fn fill(node: Node<'_, '_>) -> KindSet {
+    let mut found = KindSet::default();
+    for part in elements(node) {
+        let plain = part.tag_name().name() == "patternFill"
+            && matches!(part.attribute("patternType"), None | Some("none" | "solid"));
+        if !plain {
+            found.insert(K::Fills);
+        }
+    }
+    found
+}
+
+fn border(node: Node<'_, '_>) -> KindSet {
+    let mut found = KindSet::default();
+    let diagonal = ["diagonalUp", "diagonalDown"]
+        .iter()
+        .any(|name| node.attribute(*name).is_some_and(|v| !OFF.contains(&v)));
+    for edge in elements(node) {
+        let style = edge.attribute("style").unwrap_or("none");
+        let kept = match edge.tag_name().name() {
+            "diagonal" => style == "none" || !diagonal,
+            "left" | "right" | "start" | "end" | "top" | "bottom" | "vertical" | "horizontal" => {
+                matches!(
+                    style,
+                    "none" | "hair" | "thin" | "medium" | "thick" | "dashed" | "dotted" | "double"
+                )
+            }
+            _ => false,
+        };
+        if !kept {
+            found.insert(K::Borders);
+        }
+    }
+    found
+}
+
+impl Unkept {
+    /// Go through `xl/styles.xml`.
+    pub(crate) fn styles(&mut self, root: Node<'_, '_>, cells: &mut CellContent) {
+        let book = &mut self.kinds;
+        walk(root, &STYLES, book);
+        let list = |name: &str, item: fn(Node<'_, '_>) -> KindSet| -> Vec<KindSet> {
+            child(root, name)
+                .into_iter()
+                .flat_map(elements)
+                .map(item)
+                .collect()
+        };
+        let (fonts, fills, borders) = (
+            list("fonts", font),
+            list("fills", fill),
+            list("borders", border),
+        );
+        for (index, xf) in child(root, "cellXfs")
+            .into_iter()
+            .flat_map(elements)
+            .enumerate()
+        {
+            let mut found = KindSet::default();
+            walk(xf, &XF, &mut found);
+            for ext in child(xf, "extLst").into_iter().flat_map(elements) {
+                let boxes = child(ext, "xfComplement").is_some();
+                found.insert(if boxes { K::CellCheckboxes } else { K::Other });
+            }
+            for (attribute, list) in [
+                ("fontId", &fonts),
+                ("fillId", &fills),
+                ("borderId", &borders),
+            ] {
+                let id = xf.attribute(attribute).and_then(|v| v.parse().ok());
+                let part = list.get(id.unwrap_or(0usize)).copied();
+                found.add(part.unwrap_or_default());
+            }
+            if found != KindSet::default() {
+                cells.styles.insert(index, found);
+            }
+        }
+        for dxf in child(root, "dxfs").into_iter().flat_map(elements) {
+            for part in elements(dxf) {
+                book.add(match part.tag_name().name() {
+                    "font" => font(part),
+                    "fill" => fill(part),
+                    "border" => border(part),
+                    "numFmt" => KindSet::default(),
+                    name => {
+                        let mut found = KindSet::default();
+                        found.insert(match name {
+                            "alignment" => K::Alignment,
+                            "protection" => K::CellProtection,
+                            _ => K::Other,
+                        });
+                        found
+                    }
+                });
+            }
+        }
+        if child(root, "cellStyles")
+            .into_iter()
+            .flat_map(elements)
+            .any(|style| style.attribute("builtinId") != Some("0"))
+        {
+            book.insert(K::NamedStyles);
+        }
+        for style in child(root, "tableStyles").into_iter().flat_map(elements) {
+            if elements(style).any(|part| {
+                part.attribute("type")
+                    .and_then(crate::table::TableStyleElementType::from_ooxml)
+                    .is_none()
+            }) {
+                book.insert(K::NamedStyles);
+            }
+        }
+        if let Some(list) = child(root, "extLst") {
+            extensions(list, book);
+        }
+    }
+
+    /// Go through `xl/workbook.xml`.
+    pub(crate) fn workbook(&mut self, root: Node<'_, '_>) {
+        walk(root, &WORKBOOK, &mut self.kinds);
+        for name in child(root, "definedNames").into_iter().flat_map(elements) {
+            // Excel hides the names it makes itself again.
+            let own = name
+                .attribute("name")
+                .is_some_and(|n| n.to_ascii_lowercase().starts_with("_xlnm."));
+            let hidden = name.attribute("hidden").is_some_and(|v| !OFF.contains(&v));
+            if (hidden && !own) || name.text().is_none() {
+                self.kinds.insert(K::Names);
+            }
+        }
+        if let Some(list) = child(root, "extLst") {
+            extensions(list, &mut self.kinds);
+        }
+    }
+
+    /// Go through a sheet and the types of its relationships.
+    pub(crate) fn sheet<'t>(
+        &mut self,
+        root: Node<'_, '_>,
+        links: impl Iterator<Item = &'t str>,
+        cells: &CellContent,
+    ) {
+        for link in links {
+            self.kinds.add(relationship(link));
+        }
+        let found = &mut self.kinds;
+        if root.tag_name().name() != "worksheet" {
+            found.insert(K::OtherSheets);
+            return;
+        }
+        walk(root, &SHEET, found);
+        let mut views = child(root, "sheetViews").into_iter().flat_map(elements);
+        let split = views
+            .next()
+            .and_then(|v| child(v, "pane"))
+            .is_some_and(|p| {
+                // A split at zero is no split.
+                let moved = |name| {
+                    p.attribute(name)
+                        .and_then(|v| v.parse::<f64>().ok())
+                        .is_some_and(|v| v > 0.0)
+                };
+                !matches!(p.attribute("state"), Some("frozen" | "frozenSplit"))
+                    && (moved("xSplit") || moved("ySplit"))
+            });
+        if split || views.next().is_some() {
+            found.insert(K::View);
+        }
+        for col in child(root, "cols").into_iter().flat_map(elements) {
+            let number = |name| col.attribute(name).and_then(|v| v.parse::<u32>().ok());
+            if let (Some(min), Some(max)) = (number("min"), number("max")) {
+                // `parse_worksheet` reads this many columns of a range.
+                if max.saturating_sub(min) > 1024 {
+                    found.insert(K::RowsColumns);
+                }
+            }
+            cells.style(col.attribute("style"), found);
+        }
+        for row in child(root, "sheetData").into_iter().flat_map(elements) {
+            walk(row, &ROW, found);
+            walk(row, &ROW, &mut self.rows);
+            cells.style(row.attribute("s"), found);
+            for cell in elements(row) {
+                // `keep::SpecialCell` holds the rest.
+                let mut lost = KindSet::default();
+                walk(cell, &CELL, &mut lost);
+                if lost.contains(K::Other) {
+                    self.rows.insert(K::Other);
+                }
+                cells.cell(cell, found);
+            }
+        }
+        if let Some(list) = child(root, "extLst") {
+            extensions(list, &mut self.extensions);
+        }
+    }
+
+    /// Whether the extensions of the sheet can be written as they are. Those with a link
+    /// to a part cannot, because the part is not written.
+    pub(crate) fn can_copy_extensions(list: Node<'_, '_>) -> bool {
+        !list.descendants().any(|n| {
+            n.attributes().any(|a| {
+                a.namespace()
+                    .is_some_and(|ns| ns.ends_with("/relationships"))
+            })
+        })
+    }
+}
+
+impl CellContent {
+    /// Go through `xl/sharedStrings.xml`.
+    pub(crate) fn strings(&mut self, root: Node<'_, '_>) {
+        let items = root.children().filter(|n| n.tag_name().name() == "si");
+        for (index, item) in items.enumerate() {
+            let found = string(item);
+            if found != KindSet::default() {
+                self.strings.insert(index, found);
+            }
+        }
+    }
+
+    fn style(&self, id: Option<&str>, found: &mut KindSet) {
+        if self.styles.is_empty() {
+            return;
+        }
+        // A cell without a format uses the first one.
+        let id = id.and_then(|v| v.parse().ok()).unwrap_or(0);
+        if let Some(lost) = self.styles.get(&id) {
+            found.add(*lost);
+        }
+    }
+
+    fn cell(&self, cell: Node<'_, '_>, found: &mut KindSet) {
+        walk(cell, &CELL, found);
+        self.style(cell.attribute("s"), found);
+        let shared = cell.attribute("t") == Some("s") && !self.strings.is_empty();
+        for part in elements(cell) {
+            match part.tag_name().name() {
+                "f" if part.attribute("t") == Some("dataTable") => found.insert(K::WhatIfTables),
+                "is" => found.add(string(part)),
+                "v" if shared => {
+                    let index = part.text().and_then(|v| v.trim().parse::<usize>().ok());
+                    if let Some(lost) = index.and_then(|i| self.strings.get(&i)) {
+                        found.add(*lost);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn string(node: Node<'_, '_>) -> KindSet {
+    let mut found = KindSet::default();
+    walk(node, &STRING, &mut found);
+    for run in elements(node).filter(|n| n.tag_name().name() == "r") {
+        if let Some(format) = child(run, "rPr") {
+            found.add(font(format));
+        }
+    }
+    found
+}
+
+/// What a sheet loses by a link of this type.
+pub(crate) fn relationship(kind: &str) -> KindSet {
+    let mut found = KindSet::default();
+    let kind = kind.rsplit('/').next().unwrap_or_default();
+    found.insert(match kind.to_ascii_lowercase().as_str() {
+        "drawing" | "table" | "hyperlink" | "vmldrawing" => return found,
+        "comments" | "threadedcomment" => K::Comments,
+        "printersettings" => K::PageSetup,
+        "pivottable" => K::PivotTables,
+        "slicer" | "timeline" => K::Slicers,
+        "oleobject" | "package" => K::EmbeddedObjects,
+        "control" | "ctrlprop" | "activexcontrolbinary" => K::Controls,
+        "customproperty" => K::CustomXml,
+        "image" => K::Background,
+        "querytable" => K::DataConnections,
+        _ => K::Other,
+    });
+    found
+}
+
+enum Part {
+    Fine,
+    Lost(LossKind),
+    /// Belongs to something else, and is reported alone only if none of that was found.
+    With(&'static [LossKind], LossKind),
+}
+
+fn part(path: &str) -> Part {
+    let path = path.to_ascii_lowercase();
+    let starts = |prefixes: &[&str]| prefixes.iter().any(|p| path.starts_with(p));
+    if path == "[content_types].xml"
+        || path.ends_with(".rels")
+        // The order of calculation, which is made again.
+        || path == "xl/calcchain.xml"
+        // A small picture of the first page, for lists of files.
+        || starts(&["docprops/thumbnail"])
+    {
+        return Part::Fine;
+    }
+    if starts(&["xl/drawings/vmldrawing"]) {
+        return Part::With(
+            &[
+                K::Comments,
+                K::Controls,
+                K::HeadersFooters,
+                K::EmbeddedObjects,
+            ],
+            K::Drawings,
+        );
+    }
+    if starts(&[
+        "xl/media/",
+        "xl/drawings/",
+        "xl/charts/",
+        "xl/diagrams/",
+        "xl/ink/",
+    ]) {
+        return Part::With(
+            &[
+                K::Drawings,
+                K::HeadersFooters,
+                K::Background,
+                K::OtherSheets,
+                K::EmbeddedObjects,
+                K::Controls,
+                K::RichValues,
+                K::Theme,
+            ],
+            K::Drawings,
+        );
+    }
+    if path == "xl/metadata.xml" {
+        return Part::With(&[K::SpilledFormulas, K::RichValues], K::Other);
+    }
+    let rules: &[(&[&str], LossKind)] = &[
+        (&["_xmlsignatures/"], K::Signature),
+        (&["customxml/"], K::CustomXml),
+        (&["xl/theme/"], K::Theme),
+        (
+            &["xl/comments", "xl/threadedcomments", "xl/persons/"],
+            K::Comments,
+        ),
+        (&["xl/pivottables/", "xl/pivotcache/"], K::PivotTables),
+        (&["xl/slicer", "xl/timeline"], K::Slicers),
+        (&["xl/externallinks/"], K::ExternalLinks),
+        (
+            &[
+                "xl/connections",
+                "xl/querytables/",
+                "xl/model/",
+                "xl/xmlmaps",
+                "xl/volatiledependencies",
+                "xl/customdata/",
+            ],
+            K::DataConnections,
+        ),
+        (&["xl/printersettings/"], K::PageSetup),
+        (
+            &[
+                "xl/vba",
+                "xl/macrosheets/",
+                "xl/intlmacrosheets/",
+                "xl/macros/",
+                "customui/",
+            ],
+            K::Macros,
+        ),
+        (&["xl/activex/", "xl/ctrlprops/"], K::Controls),
+        (&["xl/embeddings/"], K::EmbeddedObjects),
+        (&["xl/richdata/"], K::RichValues),
+        (&["xl/featurepropertybag/"], K::CellCheckboxes),
+        (&["xl/chartsheets/", "xl/dialogsheets/"], K::OtherSheets),
+        (&["xl/revisions/", "xl/usernames"], K::ChangeHistory),
+    ];
+    let rule = rules.iter().find(|(prefixes, _)| starts(prefixes));
+    // Macros may be anywhere in the file.
+    let macros = path.contains("vbaproject") || path.ends_with(".vba");
+    Part::Lost(match rule {
+        _ if macros => K::Macros,
+        Some((_, kind)) => *kind,
+        None => K::Other,
+    })
+}
+
+/// What a file loses without this part.
+pub(crate) fn part_kind(path: &str) -> Option<LossKind> {
+    match part(path) {
+        Part::Fine => None,
+        Part::Lost(kind) | Part::With(_, kind) => Some(kind),
+    }
+}
+
+/// What a sheet loses without this element.
+pub(crate) fn element(node: Node<'_, '_>) -> KindSet {
+    let mut found = KindSet::default();
+    let name = node.tag_name().name();
+    if is_markup(node) {
+        alternatives(node, &SHEET, &mut found);
+    } else if name == "ext" {
+        extension(node, &mut found);
+    } else {
+        let rule = SHEET.children.iter().find(|(n, _)| *n == name);
+        match rule.map(|(_, rule)| *rule) {
+            _ if !is_main(node) => found.insert(K::Other),
+            Some(Lost(kind)) => found.insert(kind),
+            Some(LostContent(kind)) if elements(node).next().is_some() => found.insert(kind),
+            Some(_) => {}
+            None => found.insert(K::Other),
+        }
+    }
+    found
+}
+
+/// What the phonetic text and the runs of an inline string lose.
+pub(crate) fn inline(node: Node<'_, '_>) -> KindSet {
+    string(node)
+}
+
+/// Add what `wb` loses with the parts in `names`, which are all parts of the file that
+/// `written` does not accept. Call it once all sheets were read.
+pub(crate) fn parts<'n>(wb: &mut Workbook, names: impl Iterator<Item = &'n str>) {
+    let mut lost = wb.unkept.kinds;
+    let mut on_sheets = KindSet::default();
+    for sheet in &wb.sheets {
+        on_sheets.add(sheet.unkept.kinds);
+        if sheet.loses_drawings() {
+            on_sheets.insert(K::Drawings);
+        }
+    }
+    let mut dependent = Vec::new();
+    for name in names {
+        match part(name) {
+            Part::Fine => {}
+            // A sheet that is named says more than the workbook alone.
+            Part::Lost(kind) if on_sheets.contains(kind) => {}
+            Part::Lost(kind) => lost.insert(kind),
+            Part::With(owners, kind) => dependent.push((owners, kind)),
+        }
+    }
+    for (owners, kind) in dependent {
+        if !owners
+            .iter()
+            .any(|k| lost.contains(*k) || on_sheets.contains(*k))
+        {
+            lost.insert(kind);
+        }
+    }
+    wb.unkept.kinds = lost;
+}

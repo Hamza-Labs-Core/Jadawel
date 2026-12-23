@@ -453,6 +453,9 @@ pub struct CellStyle {
     pub num_fmt_code: Option<Arc<str>>,
     /// Excel OOXML `xf/@quotePrefix`: leading apostrophe text marker (prefix hidden in grid).
     pub quote_prefix: bool,
+    /// The format of the opened file that this one was made from.
+    #[doc(hidden)]
+    pub origin: crate::keep::Origin,
 }
 
 /// A styled segment inside a rich-text cell.
@@ -622,6 +625,10 @@ pub struct ColumnSpec {
     pub width_px: Option<f32>,
     pub hidden: bool,
     pub default_style_id: Option<usize>,
+    /// Depth in the outline, from 1 to 7 in a group.
+    pub outline: u8,
+    /// The group that ends here is closed.
+    pub collapsed: bool,
 }
 
 /// Row height / visibility override.
@@ -630,6 +637,10 @@ pub struct RowSpec {
     pub height_px: Option<f32>,
     pub hidden: bool,
     pub default_style_id: Option<usize>,
+    /// Depth in the outline, from 1 to 7 in a group.
+    pub outline: u8,
+    /// The group that ends here is closed.
+    pub collapsed: bool,
 }
 
 /// Frozen header rows and columns at the leading edges of the sheet.
@@ -775,7 +786,7 @@ pub(crate) struct DrawingParts {
 ///
 /// Cells are stored sparsely in a `BTreeMap<(row, col), Cell>` so a sheet with
 /// cells at row 1,000,000 uses O(populated cells) memory.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Sheet {
     pub name: String,
     pub right_to_left: bool,
@@ -800,6 +811,14 @@ pub struct Sheet {
     pub hidden_row_ranges: Vec<(u32, u32)>,
     pub has_comments: bool,
     pub has_conditional_formats: bool,
+    /// What the file had here that saving leaves out.
+    pub(crate) unkept: crate::losses::Unkept,
+    /// The sheet as it was in the opened file.
+    pub(crate) kept: Option<Arc<crate::keep::Kept>>,
+    /// What cells of the opened file had besides a value, a formula and a format.
+    pub(crate) special: Arc<crate::keep::Special>,
+    /// Cells have changed places, so what is kept may point to the wrong ones.
+    pub(crate) moved: bool,
     pub auto_filter: Option<crate::filter::AutoFilter>,
     pub(crate) filter_parts: crate::filter::FilterParts,
     /// Union of records hidden by worksheet and table criteria, excluding manual hides.
@@ -862,6 +881,10 @@ impl Sheet {
             hidden_row_ranges: Vec::new(),
             has_comments: false,
             has_conditional_formats: false,
+            unkept: Default::default(),
+            kept: None,
+            special: Default::default(),
+            moved: false,
             auto_filter: None,
             filter_parts: Default::default(),
             table_filter_active: false,
@@ -1185,7 +1208,7 @@ impl Sheet {
 }
 
 /// Complete in-memory spreadsheet workbook.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Workbook {
     pub title: String,
     pub source_format: SourceFormat,
@@ -1209,8 +1232,22 @@ pub struct Workbook {
     pub ignored_active_parts: Vec<String>,
     pub truncation_warnings: Vec<String>,
     pub omitted_names: bool,
+    /// What the file had outside its sheets that saving leaves out.
+    pub(crate) unkept: crate::losses::Unkept,
+    /// The opened file, which a save starts from.
+    pub(crate) source: Option<Arc<crate::keep::Source>>,
     /// Set while an edit rewrites drawings, for the check that they still fit.
     pub(crate) drawing_change: DrawingChange,
+    /// Which state the references to cells and sheets are in, and those to tables.
+    /// Undo brings back the state from before.
+    pub(crate) references: (u64, u64),
+}
+
+/// A number for a new state of references that no other state has.
+pub(crate) fn new_reference_state() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl Workbook {
@@ -1243,8 +1280,17 @@ impl Workbook {
             ignored_active_parts: Vec::new(),
             truncation_warnings: Vec::new(),
             omitted_names: false,
+            unkept: Default::default(),
+            source: None,
             drawing_change: DrawingChange::None,
+            references: (0, 0),
         }
+    }
+
+    /// Forget the opened file, so that a save writes only what Jadawel understands.
+    #[doc(hidden)]
+    pub fn forget_source(&mut self) {
+        self.source = None;
     }
 
     pub fn style(&self, style_id: usize) -> &CellStyle {

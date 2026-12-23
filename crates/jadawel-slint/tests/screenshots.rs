@@ -190,11 +190,11 @@ fn screenshots() {
     for (rtl, lost) in [
         (
             true,
-            "قد تفقد عند الحفظ التعليقات والردود، التنسيق الشرطي. ",
+            "سيؤدي استبدال الملف إلى فقدان ما يلي منه:\n• الملاحظات والتعليقات: \u{2068}الزيارات\u{2069}\n• الألوان والأيقونات حسب القواعد (التنسيق الشرطي): \u{2068}الزيارات\u{2069}، \u{2068}الفروع\u{2069}",
         ),
         (
             false,
-            "Saving may remove comments and replies, conditional formatting. ",
+            "Replacing the file will remove this from it:\n• Notes and comments: \u{2068}Visits\u{2069}\n• Colours and icons by rule (conditional formatting): \u{2068}Visits\u{2069}, \u{2068}Branches\u{2069}",
         ),
     ] {
         editor.set_ui_rtl(rtl);

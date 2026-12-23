@@ -16,9 +16,13 @@ winit = ["slint/backend-winit", "slint/unstable-winit-030", "maktab-kit/winit"]
 arboard.workspace = true
 jadawel-core.workspace = true
 jadawel-render.workspace = true
-maktab-kit = { workspace = true, features = ["slint", "update","save","ooxml"] }
+maktab-kit = { workspace = true, features = ["slint", "update","save"] }
 slint.workspace = true
 tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# Reads the spreadsheet format that Excel puts on the clipboard. arboard uses it too.
+clipboard-win = "5"
 
 [build-dependencies]
 slint-build.workspace = true

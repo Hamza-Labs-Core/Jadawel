@@ -1,12 +1,31 @@
+// SPDX-License-Identifier: MPL-2.0
 //! What saving over the open file tells people.
-use jadawel_core::{write::write_xlsx, EditSession};
 
-/// What the file loses when it is written again from the workbook. It compares
-/// the file with a rebuilt one before any edit, so an edit is no loss.
-pub(crate) fn lost_by_rebuilding(input: &[u8], arabic: bool) -> String {
-    let rebuilt = EditSession::open(input, Some("book.xlsx"), &Default::default())
-        .and_then(|session| write_xlsx(session.workbook()));
-    maktab_kit::ooxml::Loss::inspect(input, rebuilt.ok().as_deref()).warning(arabic)
+/// The question before the file loses what `list` names.
+pub(crate) fn replacing(list: &str, arabic: bool) -> String {
+    let head = if arabic {
+        "سيؤدي استبدال الملف إلى فقدان ما يلي منه:"
+    } else {
+        "Replacing the file will remove this from it:"
+    };
+    format!("{head}\n{list}")
+}
+
+pub(crate) fn stale(arabic: bool) -> &'static str {
+    if arabic {
+        "قد تكون نتائج الصيغ قديمة."
+    } else {
+        "Formula results may be out of date."
+    }
+}
+
+/// Why a file with this extension is never written over.
+pub(crate) fn other_format(extension: &str, arabic: bool) -> String {
+    if arabic {
+        format!("لا يحفظ جداول إلا ملفات \u{2066}.xlsx\u{2069}، لذلك يبقى ملف \u{2066}.{extension}\u{2069} هذا كما هو.")
+    } else {
+        format!("Jadawel can only save .xlsx files, so this .{extension} file stays as it is.")
+    }
 }
 
 pub(crate) fn recovered_failed(opening: bool, arabic: bool) -> &'static str {

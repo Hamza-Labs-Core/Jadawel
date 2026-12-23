@@ -201,6 +201,8 @@ impl EditSession {
         }
         self.change_rows(index, first, destinations, |sheet| {
             sheet.filter_parts.sort = None;
+            // Small charts and rules in them belong to rows that move now.
+            sheet.filter_parts.extensions = None;
             sheet.filter_parts.remove_nested_sort();
         })
     }
@@ -218,6 +220,7 @@ impl EditSession {
             return Err(invalid("This operation is too large to undo."));
         }
         permute(sheet, first, &order);
+        sheet.moved |= !order.is_empty();
         apply(sheet);
         if order.is_empty() {
             refresh_visibility(&mut self.wb, index);
@@ -260,6 +263,7 @@ pub(super) struct RowChange {
     filter: Option<AutoFilter>,
     parts: crate::filter::FilterParts,
     hidden: Vec<u32>,
+    moved: bool,
 }
 impl RowChange {
     fn capture(sh: &Sheet, index: usize, first: u32, order: &[u32]) -> Self {
@@ -283,6 +287,7 @@ impl RowChange {
             filter: sh.auto_filter.clone(),
             parts: sh.filter_parts.clone(),
             hidden: sh.filter_hidden_rows.iter().copied().collect(),
+            moved: sh.moved,
         }
     }
     pub(super) fn size(&self) -> usize {
@@ -312,6 +317,7 @@ impl RowChange {
         }
         sh.auto_filter = self.filter.take();
         sh.filter_parts = std::mem::take(&mut self.parts);
+        sh.moved = self.moved;
         *self = inverse;
     }
 }
@@ -423,6 +429,8 @@ pub(super) fn shift_filter(sheet: &mut Sheet, at: u32, count: u32, rows: bool, d
     let axis = if rows { ShiftAxis::Row } else { ShiftAxis::Col };
     let delta = i64::from(count) * if delete { -1 } else { 1 };
     let parts = &mut sheet.filter_parts;
+    // The cells they name have moved. Without them, saving says what is missing.
+    parts.extensions = None;
     if parts.filter.is_none() && parts.sort.is_none() {
         return;
     }

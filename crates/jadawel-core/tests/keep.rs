@@ -1,0 +1,758 @@
+// SPDX-License-Identifier: MPL-2.0
+//! A save starts from the opened file: what nobody touched stays as it was, byte for byte,
+//! and what cannot stay right is left out and named.
+mod package;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use jadawel_core::losses::{losses_on_save, LossKind as K};
+use jadawel_core::model::{Color, MergedRange};
+use jadawel_core::{write_xlsx, EditSession, StylePatch, Workbook};
+use package::{Package, ARABIC, ARABIC_NAME, MAIN, REL, SALES};
+
+const BOOK: &str = "xl/workbook.xml";
+const STYLES: &str = "xl/styles.xml";
+const STRINGS: &str = "xl/sharedStrings.xml";
+const X14: &str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main";
+const XM: &str = "http://schemas.microsoft.com/office/excel/2006/main";
+
+fn open_bytes(bytes: &[u8]) -> EditSession {
+    EditSession::open(bytes, Some("book.xlsx"), &Default::default()).unwrap()
+}
+
+fn open(package: &Package) -> EditSession {
+    open_bytes(&package.bytes())
+}
+
+/// Save and check that the new file is whole. `name` is the name of the pair of files that
+/// the Open XML SDK checks in CI.
+fn save(name: &str, before: &Package, session: &EditSession) -> Package {
+    let bytes = write_xlsx(session.workbook()).unwrap();
+    if let Some(folder) = std::env::var_os("JADAWEL_KEEP_DIR") {
+        let folder = std::path::PathBuf::from(folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(format!("{name}.before.xlsx")), before.bytes()).unwrap();
+        std::fs::write(folder.join(format!("{name}.after.xlsx")), &bytes).unwrap();
+    }
+    let after = Package::read(&bytes);
+    let old = broken(before);
+    let new: Vec<_> = broken(&after)
+        .into_iter()
+        .filter(|problem| !old.contains(problem))
+        .collect();
+    assert!(new.is_empty(), "{name}: {new:#?}");
+    let again = open_bytes(&bytes);
+    assert_eq!(
+        cells(session.workbook()),
+        cells(again.workbook()),
+        "{name}: cells"
+    );
+    assert_eq!(losses(&again), [], "{name}: nothing is left to lose");
+    after
+}
+
+fn losses(session: &EditSession) -> Vec<(K, Vec<usize>)> {
+    losses_on_save(session.workbook())
+        .into_iter()
+        .map(|loss| (loss.kind, loss.sheets))
+        .collect()
+}
+
+/// Everything in the cells that a user can see.
+fn cells(wb: &Workbook) -> Vec<String> {
+    let mut found = Vec::new();
+    for sheet in &wb.sheets {
+        found.push(format!("{} {:?}", sheet.name, sheet.merged_cells));
+        for (at, cell) in &sheet.cells {
+            if cell.value.is_empty() && cell.formula.is_none() && cell.style_id == 0 {
+                continue;
+            }
+            let style = wb.style(cell.style_id);
+            found.push(format!(
+                "{at:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+                cell.value,
+                cell.formula,
+                style.font,
+                style.fill,
+                style.borders,
+                style.alignment,
+                style.num_fmt_code
+            ));
+        }
+    }
+    found
+}
+
+/// Links to parts that are not there, parts without a type, ids without a link and XML
+/// that cannot be read.
+fn broken(package: &Package) -> BTreeSet<String> {
+    let mut problems = BTreeSet::new();
+    let names: BTreeSet<String> = package.parts.keys().map(|p| p.to_lowercase()).collect();
+    let types = roxmltree::Document::parse(package.text("[Content_Types].xml")).unwrap();
+    let mut known = BTreeSet::new();
+    let mut extensions = BTreeSet::new();
+    for node in types.root_element().children().filter(|n| n.is_element()) {
+        if let Some(part) = node.attribute("PartName") {
+            let part = part.trim_start_matches('/').to_lowercase();
+            if !names.contains(&part) {
+                problems.insert(format!("type for missing {part}"));
+            }
+            if !known.insert(part.clone()) {
+                problems.insert(format!("two types for {part}"));
+            }
+        } else if let Some(extension) = node.attribute("Extension") {
+            extensions.insert(extension.to_lowercase());
+        }
+    }
+    for (path, data) in &package.parts {
+        let lower = path.to_lowercase();
+        let extension = lower.rsplit('.').next().unwrap();
+        if path != "[Content_Types].xml"
+            && !known.contains(&lower)
+            && !extensions.contains(extension)
+        {
+            problems.insert(format!("no type for {path}"));
+        }
+        if !matches!(extension, "xml" | "rels" | "vml") {
+            continue;
+        }
+        let text = String::from_utf8_lossy(data);
+        let text = text.trim_start_matches('\u{feff}');
+        let Ok(doc) = roxmltree::Document::parse(text) else {
+            problems.insert(format!("{path} is not XML"));
+            continue;
+        };
+        if extension == "rels" {
+            let owner = path.replace("_rels/", "").replace(".rels", "");
+            if !owner.is_empty() && !names.contains(&owner.to_lowercase()) {
+                problems.insert(format!("links of missing {owner}"));
+            }
+            let folder = owner.rsplit_once('/').map_or("", |(folder, _)| folder);
+            let mut ids = BTreeSet::new();
+            for node in doc.root_element().children().filter(|n| n.is_element()) {
+                let id = node.attribute("Id").unwrap();
+                if !ids.insert(id.to_owned()) {
+                    problems.insert(format!("{path} has two {id}"));
+                }
+                if node.attribute("TargetMode") == Some("External") {
+                    continue;
+                }
+                let target = node.attribute("Target").unwrap();
+                let target = jadawel_core::security::resolve_ooxml_target(folder, target).unwrap();
+                if !names.contains(&target.to_lowercase()) {
+                    problems.insert(format!("{path} leads to missing {target}"));
+                }
+            }
+            continue;
+        }
+        let (folder, file) = path.rsplit_once('/').unwrap_or(("", path));
+        let links = package.parts.get(&format!("{folder}/_rels/{file}.rels"));
+        let links = links.map_or(String::new(), |l| String::from_utf8_lossy(l).into_owned());
+        for attribute in doc.descendants().flat_map(|n| n.attributes()) {
+            let id = attribute.value();
+            if attribute.namespace() == Some(REL)
+                && !id.is_empty()
+                && !links.contains(&format!("\"{id}\""))
+            {
+                problems.insert(format!("{path} uses missing {id}"));
+            }
+        }
+    }
+    problems
+}
+
+/// Names of the parts that differ, with `-` or `+` if they are in one file only.
+fn differences(before: &Package, after: &Package) -> Vec<String> {
+    let mut found = Vec::new();
+    for (path, data) in &before.parts {
+        match after.parts.get(path) {
+            None => found.push(format!("-{path}")),
+            Some(new) if new != data => found.push(path.clone()),
+            Some(_) => {}
+        }
+    }
+    let new = after
+        .parts
+        .keys()
+        .filter(|p| !before.parts.contains_key(*p));
+    found.extend(new.map(|path| format!("+{path}")));
+    found.sort();
+    found
+}
+
+/// The elements of a part from the first to the last, without those in the cells.
+fn elements(package: &Package, path: &str) -> Vec<String> {
+    let doc = roxmltree::Document::parse(package.text(path)).unwrap();
+    doc.descendants()
+        .filter(|n| n.is_element())
+        .filter(|n| {
+            !n.ancestors()
+                .skip(1)
+                .any(|a| a.has_tag_name((MAIN, "sheetData")))
+        })
+        .map(|n| {
+            let mut attributes: Vec<_> = n
+                .attributes()
+                .map(|a| format!("{}={}", a.name(), a.value()))
+                .collect();
+            attributes.sort();
+            format!("{} {}", n.tag_name().name(), attributes.join(" "))
+        })
+        .collect()
+}
+
+/// Every kind of element that a sheet can have, in the order of the schema.
+fn full() -> Package {
+    let start = r#"<sheetPr codeName="Blad"><tabColor theme="4" tint="0.4"/><outlinePr summaryBelow="0"/><pageSetUpPr fitToPage="1"/></sheetPr><dimension ref="A1:B10"/>"#;
+    let end = format!(
+        r##"<sheetCalcPr fullCalcOnLoad="1"/><sheetProtection sheet="1" formatCells="0"/><protectedRanges><protectedRange sqref="A1:A2" name="Team"/></protectedRanges><scenarios current="0"><scenario name="Best" count="1"><inputCells r="A1" val="5"/></scenario></scenarios><customSheetViews><customSheetView guid="{{11111111-1111-1111-1111-111111111111}}"><selection activeCell="A1" sqref="A1"/></customSheetView></customSheetViews><mergeCells count="1"><mergeCell ref="D1:E1"/></mergeCells><phoneticPr fontId="0" type="noConversion"/><conditionalFormatting sqref="A1:A10"><cfRule type="cellIs" dxfId="1" priority="1" operator="greaterThan"><formula>5</formula></cfRule></conditionalFormatting><conditionalFormatting sqref="B1:B10"><cfRule type="colorScale" priority="2"><colorScale><cfvo type="min"/><cfvo type="max"/><color rgb="FFFFFFFF"/><color rgb="FFFF0000"/></colorScale></cfRule></conditionalFormatting><dataValidations count="1"><dataValidation type="list" allowBlank="1" sqref="A1"><formula1>"نعم,لا"</formula1></dataValidation></dataValidations><hyperlinks><hyperlink ref="A3" r:id="rId9" tooltip="Go"/><hyperlink ref="A4" location="Sales!A1" display="x"/></hyperlinks><printOptions gridLines="1"/><pageMargins left="1" right="1" top="1" bottom="1" header="0.3" footer="0.3"/><pageSetup paperSize="9" orientation="landscape" r:id="rId1"/><headerFooter><oddHeader>&amp;Cتقرير</oddHeader></headerFooter><rowBreaks count="1" manualBreakCount="1"><brk id="4" max="16383" man="1"/></rowBreaks><colBreaks count="1" manualBreakCount="1"><brk id="1" max="1048575" man="1"/></colBreaks><cellWatches><cellWatch r="A1"/></cellWatches><ignoredErrors><ignoredError sqref="A1" numberStoredAsText="1"/></ignoredErrors><legacyDrawing r:id="rId2"/><extLst><ext uri="{{05C60535-1F16-4fd2-B633-F4F36F0B64E0}}" xmlns:x14="{X14}"><x14:sparklineGroups xmlns:xm="{XM}"><x14:sparklineGroup><x14:colorSeries rgb="FF376092"/><x14:sparklines><x14:sparkline><xm:f>'{ARABIC_NAME}'!A1:B1</xm:f><xm:sqref>F1</xm:sqref></x14:sparkline></x14:sparklines></x14:sparklineGroup></x14:sparklineGroups></ext></extLst>"##
+    );
+    let vml = r##"<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel"><v:shape id="_x0000_s1025" type="#_x0000_t202"><x:ClientData ObjectType="Note"><x:Row>0</x:Row><x:Column>0</x:Column></x:ClientData></v:shape></xml>"##;
+    Package::new()
+        .before(ARABIC, "<sheetViews>", start)
+        .after(ARABIC, "</sheetData>", &end)
+        .part(
+            "xl/printerSettings/printerSettings1.bin",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.printerSettings",
+            vec![1, 2, 3, 0],
+        )
+        .part(
+            "xl/drawings/vmlDrawing1.vml",
+            "application/vnd.openxmlformats-officedocument.vmlDrawing",
+            vml,
+        )
+        .part(
+            "xl/comments1.xml",
+            "comments",
+            format!(
+                r#"<comments xmlns="{MAIN}"><authors><author>Team</author></authors><commentList><comment ref="A1" authorId="0"><text><t>ملاحظة</t></text></comment></commentList></comments>"#
+            ),
+        )
+        .link(
+            ARABIC,
+            "rId1",
+            "printerSettings",
+            "../printerSettings/printerSettings1.bin",
+        )
+        .link(ARABIC, "rId2", "vmlDrawing", "../drawings/vmlDrawing1.vml")
+        .link(ARABIC, "rId3", "comments", "../comments1.xml")
+        .link(ARABIC, "rId9", "hyperlink", "https://example.com/a")
+        .replace(
+            STYLES,
+            r#"<dxfs count="0"/>"#,
+            r#"<dxfs count="2"><dxf><font><b/></font></dxf><dxf><font><color rgb="FF9C0006"/></font></dxf></dxfs>"#,
+        )
+}
+
+/// The full workbook with parts that belong to all of it.
+fn everything() -> Package {
+    full()
+        .part(
+            "xl/theme/theme1.xml",
+            "application/vnd.openxmlformats-officedocument.theme+xml",
+            r#"<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="X"/>"#,
+        )
+        .link(BOOK, "rId8", "theme", "theme/theme1.xml")
+        .part(
+            "customXml/item1.xml",
+            "application/xml",
+            "<project xmlns=\"urn:x\">مشروع</project>",
+        )
+        .part("somewhere/else.bin", "application/octet-stream", vec![7, 8])
+        .after(BOOK, "</sheets>", &format!(r#"<definedNames><definedName name="_xlnm.Print_Area" localSheetId="1">'{ARABIC_NAME}'!$A$1:$B$5</definedName><definedName name="Net" comment="After tax" hidden="1">Sales!$B$2</definedName></definedNames><calcPr calcId="191029" calcMode="manual"/>"#))
+        .before(BOOK, "<sheets>", r#"<fileVersion appName="xl" lastEdited="7"/><workbookPr defaultThemeVersion="1"/><bookViews><workbookView xWindow="10" yWindow="20" windowWidth="300" windowHeight="200" activeTab="1"/></bookViews>"#)
+}
+
+#[test]
+fn an_unedited_file_is_saved_byte_for_byte() {
+    for (name, package) in [
+        ("plain", Package::new()),
+        ("full", full()),
+        ("everything", everything()),
+    ] {
+        let session = open(&package);
+        assert_eq!(losses(&session), [], "{name}");
+        let saved = save(name, &package, &session);
+        assert_eq!(differences(&package, &saved), [""; 0], "{name}");
+    }
+}
+
+#[test]
+fn an_edit_changes_its_own_sheet_only_and_keeps_every_element_in_its_place() {
+    let package = everything();
+    let mut session = open(&package);
+    session.set_cell_input(1, 1, 1, "77").unwrap();
+    assert_eq!(losses(&session), []);
+    let saved = save("edited", &package, &session);
+    assert_eq!(differences(&package, &saved), [BOOK, ARABIC]);
+    assert_eq!(elements(&package, ARABIC), elements(&saved, ARABIC));
+    assert!(saved.text(ARABIC).contains("<v>77</v>"));
+    assert!(saved.text(BOOK).contains(r#"calcMode="manual""#));
+    assert!(saved.text(BOOK).contains(r#"fullCalcOnLoad="1""#));
+
+    assert!(session.undo());
+    let saved = save("undone", &package, &session);
+    assert_eq!(differences(&package, &saved), [""; 0]);
+}
+
+#[test]
+fn a_new_format_keeps_what_the_old_one_had_besides() {
+    let package = Package::new()
+        .format(
+            ARABIC,
+            r#"<u val="double"/><vertAlign val="superscript"/><sz val="11"/><color theme="1"/><name val="Calibri"/><family val="2"/><scheme val="minor"/>"#,
+            r#"<patternFill patternType="darkGrid"><fgColor rgb="FF00FF00"/></patternFill>"#,
+            r#"<border diagonalUp="1"><left style="mediumDashDot"><color auto="1"/></left><right/><top/><bottom/><diagonal style="thin"/></border>"#,
+            r#"<alignment horizontal="centerContinuous" shrinkToFit="1"/><protection locked="0" hidden="1"/>"#,
+        );
+    let mut session = open(&package);
+    let bold = StylePatch {
+        bold: Some(true),
+        wrap_text: Some(true),
+        ..Default::default()
+    };
+    session.set_range_style(1, 0, 0, 0, 0, &bold).unwrap();
+    assert_eq!(losses(&session), []);
+    let saved = save("format", &package, &session);
+    let styles = saved.text(STYLES);
+    let doc = roxmltree::Document::parse(styles).unwrap();
+    let list = |name| {
+        let node = doc.descendants().find(|n| n.has_tag_name((MAIN, name)));
+        let node = node.unwrap();
+        let items: Vec<_> = node.children().filter(|n| n.is_element()).collect();
+        assert_eq!(node.attribute("count"), Some(&*items.len().to_string()));
+        items
+    };
+    let format = *list("cellXfs").last().unwrap();
+    let at = |name: &str| format.attribute(name).unwrap().parse::<usize>().unwrap();
+    // The fill and the border are the same ones, so nothing is added there.
+    assert_eq!((at("fillId"), at("borderId")), (2, 1));
+    assert_eq!((list("fills").len(), list("borders").len()), (3, 2));
+    let font = list("fonts")[at("fontId")];
+    let names: Vec<_> = font.children().map(|n| n.tag_name().name()).collect();
+    assert_eq!(
+        names,
+        [
+            "b",
+            "u",
+            "vertAlign",
+            "sz",
+            "color",
+            "name",
+            "family",
+            "scheme"
+        ]
+    );
+    let xml = &styles[format.range()];
+    for part in [
+        r#"horizontal="centerContinuous""#,
+        r#"shrinkToFit="1""#,
+        r#"wrapText="1""#,
+        r#"<protection locked="0" hidden="1"/>"#,
+        r#"xfId="0""#,
+    ] {
+        assert!(xml.contains(part), "{part} in {xml}");
+    }
+    assert_eq!(
+        differences(&package, &saved),
+        [STYLES, BOOK, ARABIC],
+        "only what changed"
+    );
+}
+
+#[test]
+fn new_colours_and_number_formats_are_added_after_the_old_ones() {
+    let package = Package::new().before(
+        STYLES,
+        "<fonts ",
+        r#"<numFmts count="1"><numFmt numFmtId="170" formatCode="0.000"/></numFmts>"#,
+    );
+    let mut session = open(&package);
+    let patch = StylePatch {
+        fill_color: Some(Some(Color::from_hex("FF112233").unwrap())),
+        num_fmt_id: Some(164),
+        num_fmt_code: Some(Some("#,##0.0".into())),
+        ..Default::default()
+    };
+    session.set_range_style(0, 0, 0, 1, 1, &patch).unwrap();
+    let saved = save("number-format", &package, &session);
+    let styles = saved.text(STYLES);
+    assert!(styles.contains(r#"numFmtId="170" formatCode="0.000""#));
+    assert!(styles.contains(r##"numFmtId="171" formatCode="#,##0.0""##));
+    assert!(styles.contains("FF112233"));
+}
+
+fn with_strings() -> Package {
+    let strings = format!(
+        r#"<sst xmlns="{MAIN}" count="3" uniqueCount="3"><si><t>secret</t></si><si><r><t>m</t></r><r><rPr><vertAlign val="superscript"/></rPr><t>2</t></r></si><si><t>東京</t><rPh sb="0" eb="2"><t>とうきょう</t></rPh></si></sst>"#
+    );
+    let cell = |at: &str, index: u8| format!(r#"<c r="{at}" t="s"><v>{index}</v></c>"#);
+    Package::new()
+        .part(STRINGS, "sharedStrings", strings)
+        .link(BOOK, "rId7", "sharedStrings", "sharedStrings.xml")
+        .replace(ARABIC, r#"<c r="A1"><v>1</v></c>"#, &cell("A1", 0))
+        .replace(ARABIC, r#"<c r="A2"><v>2</v></c>"#, &cell("A2", 1))
+        .replace(ARABIC, r#"<c r="A3"><v>3</v></c>"#, &cell("A3", 2))
+}
+
+#[test]
+fn text_effects_stay_and_deleted_text_does_not() {
+    let package = with_strings();
+    let mut session = open(&package);
+    session.set_cell_input(1, 0, 0, "عام").unwrap();
+    assert_eq!(losses(&session), []);
+    let saved = save("strings", &package, &session);
+    let strings = saved.text(STRINGS);
+    assert!(!strings.contains("secret"), "{strings}");
+    assert!(strings.contains("عام"));
+    assert!(strings.contains("vertAlign") && strings.contains("とうきょう"));
+}
+
+#[test]
+fn what_points_to_cells_goes_when_they_move_and_comes_back() {
+    let package = everything();
+    let original = losses(&open(&package));
+    type Edit = fn(&mut EditSession);
+    let edits: [(&str, Edit); 4] = [
+        ("row", |s| {
+            s.insert_rows(1, 0, 1).unwrap();
+        }),
+        ("no-row", |s| {
+            s.delete_rows(1, 1, 1).unwrap();
+        }),
+        ("column", |s| {
+            s.insert_cols(1, 0, 1).unwrap();
+        }),
+        ("cut", |s| {
+            let first = MergedRange {
+                start_row: 0,
+                start_col: 0,
+                end_row: 0,
+                end_col: 0,
+            };
+            s.move_range(1, first, 1, (30, 6)).unwrap();
+        }),
+    ];
+    for (name, edit) in edits {
+        let mut session = open(&package);
+        edit(&mut session);
+        let lost = losses(&session);
+        for kind in [
+            K::ConditionalFormatting,
+            K::DataValidation,
+            K::Sparklines,
+            K::Comments,
+            K::PageBreaks,
+            K::ProtectedRanges,
+            K::Scenarios,
+            K::IgnoredErrors,
+        ] {
+            assert!(lost.contains(&(kind, vec![1])), "{name}: {kind:?} {lost:?}");
+        }
+        assert!(
+            !lost.iter().any(|(kind, _)| *kind == K::PageSetup),
+            "{lost:?}"
+        );
+        let saved = save(&format!("moved-{name}"), &package, &session);
+        let sheet = saved.text(ARABIC);
+        for gone in ["conditionalFormatting", "sparkline", "legacyDrawing", "brk"] {
+            assert!(!sheet.contains(gone), "{name}: {gone}");
+        }
+        for kept in ["pageMargins", "headerFooter", "printOptions", "tabColor"] {
+            assert!(sheet.contains(kept), "{name}: {kept}");
+        }
+        assert!(!saved.parts.contains_key("xl/comments1.xml"));
+        assert!(!saved.parts.contains_key("xl/drawings/vmlDrawing1.vml"));
+        assert_eq!(saved.text(SALES), package.text(SALES), "{name}");
+
+        assert!(session.undo());
+        assert_eq!(losses(&session), original);
+        let saved = save(&format!("moved-back-{name}"), &package, &session);
+        assert_eq!(differences(&package, &saved), [""; 0], "{name}");
+    }
+}
+
+#[test]
+fn sorting_moves_cells_too() {
+    let end = r#"<protectedRanges><protectedRange sqref="A3" name="Team"/></protectedRanges><dataValidations count="1"><dataValidation type="whole" sqref="B2"><formula1>5</formula1></dataValidation></dataValidations>"#;
+    let package = Package::new().after(ARABIC, "</sheetData>", end);
+    let mut session = open(&package);
+    session.sort_rows(1, 0, 9, 0, true).unwrap();
+    assert_eq!(
+        losses(&session),
+        [(K::DataValidation, vec![1]), (K::ProtectedRanges, vec![1])]
+    );
+    let saved = save("sorted", &package, &session);
+    assert!(!saved.text(ARABIC).contains("sqref"));
+    assert!(session.undo());
+    let saved = save("unsorted", &package, &session);
+    assert_eq!(differences(&package, &saved), [""; 0]);
+}
+
+#[test]
+fn a_rule_that_names_another_sheet_goes_when_that_one_changes() {
+    let rule = r#"<dataValidations count="1"><dataValidation type="list" sqref="A1"><formula1>Sales!$A$1:$A$3</formula1></dataValidation></dataValidations>"#;
+    let package = Package::new().after(ARABIC, "</sheetData>", rule);
+    let mut session = open(&package);
+    session.set_cell_input(0, 0, 0, "5").unwrap();
+    assert_eq!(losses(&session), []);
+    session.rename_sheet(0, "Income").unwrap();
+    assert_eq!(losses(&session), [(K::DataValidation, vec![1])]);
+    let saved = save("renamed", &package, &session);
+    assert!(!saved.text(ARABIC).contains("dataValidation"));
+    assert!(saved.text(BOOK).contains(r#"name="Income" sheetId="1""#));
+    assert!(session.undo());
+    assert_eq!(losses(&session), []);
+    session.insert_rows(0, 0, 1).unwrap();
+    assert_eq!(losses(&session), [(K::DataValidation, vec![1])]);
+}
+
+#[test]
+fn sheets_can_be_deleted_added_and_copied() {
+    let package = everything();
+    let mut session = open(&package);
+    session.delete_sheet(0).unwrap();
+    let saved = save("deleted", &package, &session);
+    assert!(!saved.parts.contains_key(SALES));
+    let book = saved.text(BOOK);
+    assert!(book.contains(r#"localSheetId="0""#), "{book}");
+    assert!(book.contains(r#"activeTab="0""#), "{book}");
+    assert!(saved.text(ARABIC).contains("<conditionalFormatting"));
+
+    let mut session = open(&package);
+    session.add_sheet("ورقة", true).unwrap();
+    session.set_cell_input(2, 0, 0, "جديد").unwrap();
+    assert_eq!(losses(&session), []);
+    let saved = save("added", &package, &session);
+    let changed = differences(&package, &saved);
+    assert_eq!(saved.text(ARABIC), package.text(ARABIC));
+    assert!(changed.contains(&format!("+{STRINGS}")), "{changed:?}");
+    assert!(saved.text(BOOK).contains(r#"sheetId="3""#));
+
+    let mut session = open(&package);
+    session.copy_sheet(1, None).unwrap();
+    // The notes belong to the first of the two, and the small charts name it.
+    assert_eq!(
+        losses(&session),
+        [(K::Comments, vec![2]), (K::Sparklines, vec![2])]
+    );
+    let saved = save("copied", &package, &session);
+    let copy = saved
+        .parts
+        .keys()
+        .find(|p| p.starts_with("xl/worksheets/sheet") && *p != SALES && *p != ARABIC);
+    let copy = saved.text(copy.unwrap());
+    assert!(copy.contains("<conditionalFormatting") && copy.contains("rightToLeft"));
+    assert!(!copy.contains("legacyDrawing") && !copy.contains("sparkline"));
+    assert_eq!(saved.text(ARABIC), package.text(ARABIC));
+}
+
+#[test]
+fn links_in_cells_stay_and_follow_the_cells() {
+    let package = full();
+    let mut session = open(&package);
+    session.set_cell_input(1, 9, 1, "1").unwrap();
+    let saved = save("links", &package, &session);
+    assert!(saved
+        .text(ARABIC)
+        .contains(r#"<hyperlink ref="A3" r:id="rId9" tooltip="Go"/>"#));
+
+    let mut session = open(&package);
+    session.insert_rows(1, 0, 1).unwrap();
+    let saved = save("moved-links", &package, &session);
+    let sheet = saved.text(ARABIC);
+    assert!(sheet.contains(r#"ref="A4""#) && sheet.contains(r#"tooltip="Go""#));
+    assert!(sheet.contains(r#"location="Sales!A1""#));
+    assert!(!sheet.contains(r#"ref="A3""#));
+}
+
+#[test]
+fn macros_and_signatures_are_left_out_of_an_xlsx_file() {
+    let package = everything()
+        .part(
+            "xl/vbaProject.bin",
+            "application/vnd.ms-office.vbaProject",
+            vec![1],
+        )
+        .link(
+            BOOK,
+            "rId20",
+            "http://schemas.microsoft.com/office/2006/relationships/vbaProject",
+            "vbaProject.bin",
+        )
+        .part("_xmlsignatures/sig1.xml", "application/xml", "<x/>")
+        .replace(
+            "[Content_Types].xml",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+            "application/vnd.ms-excel.sheet.macroEnabled.main+xml",
+        );
+    let session = open(&package);
+    assert_eq!(
+        losses(&session),
+        [(K::Macros, vec![]), (K::Signature, vec![])]
+    );
+    let saved = save("macros", &package, &session);
+    let types = saved.text("[Content_Types].xml");
+    assert!(!types.contains("macroEnabled") && !types.contains("vbaProject"));
+    assert_eq!(saved.text(ARABIC), package.text(ARABIC));
+}
+
+#[test]
+fn slicers_go_with_their_pivot_table() {
+    let slicers = "http://schemas.microsoft.com/office/2007/relationships/slicer";
+    let caches = "http://schemas.microsoft.com/office/2007/relationships/slicerCache";
+    let package = Package::new()
+        .part(
+            "xl/pivotTables/pivotTable1.xml",
+            "pivotTable",
+            format!(r#"<pivotTableDefinition xmlns="{MAIN}" name="P" cacheId="1"><location ref="D1:E3" firstHeaderRow="1" firstDataRow="1" firstDataCol="1"/></pivotTableDefinition>"#),
+        )
+        .link(ARABIC, "rId1", "pivotTable", "../pivotTables/pivotTable1.xml")
+        .part(
+            "xl/pivotCache/pivotCacheDefinition1.xml",
+            "pivotCacheDefinition",
+            format!(r#"<pivotCacheDefinition xmlns="{MAIN}"><cacheSource type="worksheet"><worksheetSource ref="A1:B10" sheet="Sales"/></cacheSource></pivotCacheDefinition>"#),
+        )
+        .link(
+            "xl/pivotTables/pivotTable1.xml",
+            "rId1",
+            "pivotCacheDefinition",
+            "../pivotCache/pivotCacheDefinition1.xml",
+        )
+        .link(BOOK, "rId5", "pivotCacheDefinition", "pivotCache/pivotCacheDefinition1.xml")
+        .part("xl/slicers/slicer1.xml", "application/vnd.ms-excel.slicer+xml", "<x/>")
+        .link(ARABIC, "rId2", slicers, "../slicers/slicer1.xml")
+        .part("xl/slicerCaches/slicerCache1.xml", "application/vnd.ms-excel.slicerCache+xml", "<x/>")
+        .link(BOOK, "rId6", caches, "slicerCaches/slicerCache1.xml")
+        .after(ARABIC, "</sheetData>", &format!(r#"<extLst><ext uri="{{A8765BA9-456A-4dab-B4F3-ACF838C121DE}}" xmlns:x14="{X14}"><x14:slicerList><x14:slicer r:id="rId2"/></x14:slicerList></ext></extLst>"#))
+        .after(BOOK, "</sheets>", &format!(r#"<pivotCaches><pivotCache cacheId="1" r:id="rId5"/></pivotCaches><extLst><ext uri="{{BBE1A952-AA13-448e-AADC-164F8A28A991}}" xmlns:x14="{X14}"><x14:slicerCaches><x14:slicerCache r:id="rId6"/></x14:slicerCaches></ext></extLst>"#));
+    let mut session = open(&package);
+    session.set_cell_input(0, 0, 0, "4").unwrap();
+    assert_eq!(losses(&session), []);
+    let saved = save("pivot", &package, &session);
+    assert_eq!(differences(&package, &saved), [BOOK, SALES]);
+
+    // The cells that the pivot table counts are elsewhere now.
+    session.insert_rows(0, 0, 1).unwrap();
+    let lost: Vec<K> = losses(&session).into_iter().map(|(kind, _)| kind).collect();
+    assert_eq!(lost, [K::PivotTables, K::Slicers]);
+    let saved = save("moved-pivot", &package, &session);
+    for path in saved.parts.keys() {
+        assert!(
+            !path.contains("pivot") && !path.contains("slicer"),
+            "{path}"
+        );
+    }
+    let book = saved.text(BOOK);
+    assert!(
+        !book.contains("pivotCache") && !book.contains("extLst"),
+        "{book}"
+    );
+}
+
+#[test]
+fn a_file_with_prefixes_stays_one() {
+    let prefixed = |xml: &str| {
+        xml.replace("</", "</x:")
+            .replace("<", "<x:")
+            .replace("<x:/x:", "</x:")
+            .replace(r#"xmlns=""#, r#"xmlns:x=""#)
+    };
+    let mut package = full();
+    for path in [SALES, STYLES, BOOK] {
+        let xml = prefixed(package.text(path));
+        package.parts.insert(path.into(), xml.into());
+    }
+    let mut session = open(&package);
+    assert_eq!(cells(session.workbook()), cells(open(&full()).workbook()));
+    session.set_cell_input(0, 0, 0, "نص").unwrap();
+    let bold = StylePatch {
+        bold: Some(true),
+        ..Default::default()
+    };
+    session.set_range_style(0, 0, 0, 0, 1, &bold).unwrap();
+    session.merge_cells(0, 4, 0, 4, 1).unwrap();
+    session.set_freeze_panes(0, 1, 1).unwrap();
+    session.set_col_width(0, 1, 200.).unwrap();
+    session.add_sheet("New", false).unwrap();
+    let saved = save("prefixed", &package, &session);
+    let again = open_bytes(&saved.bytes());
+    let sheet = &again.workbook().sheets[0];
+    assert_eq!(sheet.freeze_panes.frozen_rows, 1);
+    assert_eq!(sheet.merged_cells.len(), 1);
+    assert!((sheet.columns[&1].width_px.unwrap() - 200.).abs() < 1.);
+}
+
+#[test]
+fn columns_that_were_not_read_stay() {
+    let columns = r#"<cols><col min="1" max="1" width="9.140625" style="0" bestFit="1"/><col min="3" max="16384" width="0" hidden="1" customWidth="1"/></cols>"#;
+    let package = Package::new().before(ARABIC, "<sheetData>", columns);
+    let mut session = open(&package);
+    session.set_col_width(1, 1, 100.).unwrap();
+    assert_eq!(losses(&session), []);
+    let saved = save("columns", &package, &session);
+    let sheet = saved.text(ARABIC);
+    assert!(sheet.contains(r#"<col min="1" max="1" width="9.140625" style="0" bestFit="1"/>"#));
+    assert!(sheet.contains(r#"<col min="3" max="16384" width="0" hidden="1" customWidth="1"/>"#));
+}
+
+#[test]
+fn a_strict_file_is_written_new_and_the_losses_are_named() {
+    let mut package = full();
+    for path in [BOOK, SALES, ARABIC, STYLES] {
+        let xml = package
+            .text(path)
+            .replace(MAIN, "http://purl.oclc.org/ooxml/spreadsheetml/main");
+        package.parts.insert(path.into(), xml.into());
+    }
+    let session = open(&package);
+    assert!(!losses(&session).is_empty());
+    let saved = Package::read(&write_xlsx(session.workbook()).unwrap());
+    assert!(saved.text(BOOK).contains(MAIN));
+}
+
+/// Every sample file: unedited it stays the same, and after an edit nothing else changes.
+#[test]
+fn sample_files_keep_everything() {
+    let tests = concat!(env!("CARGO_MANIFEST_DIR"), "/tests");
+    let mut problems = BTreeMap::new();
+    let mut files = 0;
+    for folder in ["fixtures", "filters"] {
+        for entry in std::fs::read_dir(format!("{tests}/{folder}")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "xlsx") {
+                continue;
+            }
+            files += 1;
+            let name = path.file_stem().unwrap().to_str().unwrap().to_owned();
+            let source = std::fs::read(&path).unwrap();
+            let package = Package::read(&source);
+            let mut session = open_bytes(&source);
+            let mut changed = differences(&package, &save(&name, &package, &session));
+            if !losses(&session).is_empty() {
+                changed.push(format!("{:?}", losses(&session)));
+            }
+            if session.workbook().sheets[0].protected {
+                continue;
+            }
+            session.set_cell_input(0, 40, 9, "7").unwrap();
+            let saved = save(&format!("{name}-edited"), &package, &session);
+            for path in differences(&package, &saved) {
+                let fine = path.starts_with("xl/worksheets/")
+                    || path == BOOK
+                    || path == "xl/_rels/workbook.xml.rels"
+                    || path == "-xl/calcChain.xml"
+                    || path == "[Content_Types].xml"
+                    || path.trim_start_matches('+') == STRINGS;
+                if !fine {
+                    changed.push(format!("edited: {path}"));
+                }
+            }
+            if !changed.is_empty() {
+                problems.insert(name, changed);
+            }
+        }
+    }
+    assert!(files > 10);
+    assert!(problems.is_empty(), "{problems:#?}");
+}
