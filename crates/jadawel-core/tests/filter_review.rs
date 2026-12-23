@@ -307,3 +307,124 @@ fn subtotal_distinguishes_table_filter_from_manually_hidden_rows() {
         assert_eq!(number(&s, 0, col), Some(11.));
     }
 }
+
+#[test]
+fn overlapping_filters_keep_independent_ownership() {
+    let mut s = open(include_bytes!("fixtures/both.xlsx"));
+    s.clear_filter(0).unwrap();
+    let sh = &s.workbook().sheets[0];
+    assert!(sh.is_row_hidden(2) && !sh.is_row_hidden(3) && sh.is_row_hidden(4));
+    for col in 5..=8 {
+        assert_eq!(number(&s, 0, col), Some(90.));
+    }
+    s.clear_range(0, 1, 1, 5, 1).unwrap();
+    assert_eq!(number(&s, 2, 1), Some(200.));
+    assert_eq!(number(&s, 4, 1), Some(400.));
+    assert!(s.undo() && s.undo());
+    assert!(s.workbook().sheets[0].is_row_hidden(3));
+    assert!(s.redo());
+    assert!(!s.workbook().sheets[0].is_row_hidden(3));
+}
+
+#[test]
+fn all_matching_table_still_skips_manually_hidden_records() {
+    let make = || open(include_bytes!("fixtures/allmatch.xlsx"));
+    let mut s = make();
+    let b = s.workbook();
+    assert_eq!(b.sheets[0].range_to_tsv(1, 1, 5, 1, b), "10\n200\n400\n50");
+    s.clear_range(0, 1, 1, 5, 1).unwrap();
+    assert_eq!(number(&s, 3, 1), Some(30.));
+    let mut s = make();
+    s.fill_range(0, 1, 1, 5, 1, FillDirection::Down).unwrap();
+    assert_eq!(number(&s, 3, 1), Some(30.));
+    let mut s = make();
+    s.delete_rows(0, 1, 4).unwrap();
+    assert_eq!(number(&s, 1, 1), Some(30.));
+    assert!(s.workbook().sheets[0].is_row_hidden(1));
+}
+
+#[test]
+fn deleting_filter_column_releases_only_its_records() {
+    for (bytes, manual) in [
+        (include_bytes!("fixtures/list.xlsx").as_slice(), false),
+        (include_bytes!("fixtures/manual.xlsx").as_slice(), true),
+    ] {
+        let mut s = open(bytes);
+        s.delete_cols(0, 0, 1).unwrap();
+        for r in 1..=5 {
+            assert_eq!(s.workbook().sheets[0].is_row_hidden(r), manual && r == 3);
+        }
+        assert!(s.undo());
+        assert!(s.workbook().sheets[0].is_row_hidden(2));
+        assert!(s.redo());
+        assert!(!s.workbook().sheets[0].is_row_hidden(2));
+    }
+}
+
+#[test]
+fn matching_edits_do_not_become_manual_hides_on_reopen() {
+    let mut s = open(include_bytes!("fixtures/both.xlsx"));
+    s.set_cell_input(0, 2, 0, "keep").unwrap();
+    assert!(s.workbook().sheets[0].is_row_hidden(2));
+    s.set_cell_input(0, 2, 4, "keep").unwrap();
+    let mut s = open(&write_xlsx(s.workbook()).unwrap());
+    s.clear_filter(0).unwrap();
+    assert!(!s.workbook().sheets[0].is_row_hidden(2));
+    assert!(s.workbook().sheets[0].is_row_hidden(4));
+}
+
+#[test]
+fn mixed_filter_edits_match_fresh_evaluation() {
+    // Fixed seed makes any failing history reproducible. Evaluate from source
+    // cell values, independently of the saved hidden flags and cached row sets.
+    let mut seed = 2917u32;
+    let mut s = open(include_bytes!("fixtures/both.xlsx"));
+    for step in 0..128 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let sh = &s.workbook().sheets[0];
+        let top = sh.tables[0].range.start_row;
+        let left = sh.tables[0].range.start_col;
+        let col = left + 4;
+        match seed >> 29 {
+            0 => s.clear_filter(0).unwrap(),
+            1 => s
+                .filter_values(
+                    0,
+                    MergedRange::clamped(top, col, top + 5, col),
+                    col,
+                    ["keep".into()].into_iter().collect(),
+                )
+                .unwrap(),
+            2 => {
+                s.insert_rows(0, 0, 1).unwrap();
+            }
+            3 if top > 0 => {
+                s.delete_rows(0, 0, 1).unwrap();
+            }
+            4 => {
+                s.insert_cols(0, 0, 1).unwrap();
+            }
+            5 if left > 0 => {
+                s.delete_cols(0, 0, 1).unwrap();
+            }
+            6 => {
+                s.undo();
+            }
+            _ => {
+                s.redo();
+            }
+        }
+        let b = s.workbook();
+        let sh = &b.sheets[0];
+        let table = &sh.tables[0];
+        let (first, last) = table.data_row_bounds().unwrap();
+        for r in first..=last {
+            let excluded = sh.formatted_cell_text(r, table.range.start_col, b) == "drop"
+                || sh
+                    .auto_filter
+                    .as_ref()
+                    .is_some_and(|f| sh.formatted_cell_text(r, f.range.start_col, b) == "drop");
+            assert_eq!(sh.is_row_hidden(r), excluded, "step {step}, row {r}");
+        }
+    }
+}

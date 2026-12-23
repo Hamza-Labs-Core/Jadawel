@@ -63,20 +63,9 @@ impl EditSession {
                 "Filter exceeds the range limit.".into(),
             ));
         }
-        let folded = filter.folded();
-        let hidden = (range.start_row + 1..=range.end_row)
-            .filter(|&row| !folded.matches_folded(&self.wb, sheet, row))
-            .collect::<Vec<_>>();
         self.change_rows(index, 0, vec![], |sheet| {
-            restore_rows(sheet);
             sheet.filter_parts.filter = updated;
             sheet.auto_filter = Some(filter);
-            for row in hidden {
-                if !sheet.is_row_hidden(row) {
-                    sheet.rows.entry(row).or_default().hidden = true;
-                    sheet.filter_hidden_rows.insert(row);
-                }
-            }
         })?;
         Ok(())
     }
@@ -86,7 +75,6 @@ impl EditSession {
         self.check_coords(index, 0, 0)?;
         if self.wb.sheets[index].auto_filter.is_some() {
             self.change_rows(index, 0, vec![], |sheet| {
-                restore_rows(sheet);
                 sheet.filter_parts.filter = None;
                 sheet.auto_filter = None;
             })?;
@@ -231,6 +219,9 @@ impl EditSession {
         }
         permute(sheet, first, &order);
         apply(sheet);
+        if order.is_empty() {
+            refresh_visibility(&mut self.wb, index);
+        }
         let result = self.recalculate();
         let report = match result {
             Ok(r) if self.total_cells() <= MAX_EDIT_WORKBOOK_CELLS => r,
@@ -352,24 +343,8 @@ fn permute(sheet: &mut Sheet, first: u32, order: &[u32]) {
 }
 
 pub(super) fn refresh_visibility(wb: &mut Workbook, index: usize) {
-    let sheet = &wb.sheets[index];
-    let Some(filter) = sheet.auto_filter.as_ref().filter(|f| !f.is_preserved()) else {
-        return;
-    };
-    let folded = filter.folded();
-    let show: Vec<_> = sheet
-        .filter_hidden_rows
-        .iter()
-        .filter(|&&r| folded.matches_folded(wb, sheet, r))
-        .copied()
-        .collect();
-    let sheet = &mut wb.sheets[index];
-    for r in show {
-        sheet.filter_hidden_rows.remove(&r);
-        if let Some(spec) = sheet.rows.get_mut(&r) {
-            spec.hidden = false;
-        }
-    }
+    crate::filter::visibility(wb, &wb.sheets[index], crate::filter::Visibility::Reapply)
+        .apply(&mut wb.sheets[index]);
 }
 
 enum Key {
@@ -427,14 +402,7 @@ pub(super) fn shift_filter(sheet: &mut Sheet, at: u32, count: u32, rows: bool, d
         }
         shifted(old?.start_col.checked_add(id)?)?.checked_sub(new?.start_col)
     };
-    if old.is_some() && new.is_none() {
-        restore_rows(sheet);
-    }
     if rows {
-        sheet.table_hidden_rows = std::mem::take(&mut sheet.table_hidden_rows)
-            .into_iter()
-            .filter_map(shifted)
-            .collect();
         sheet.filter_hidden_rows = std::mem::take(&mut sheet.filter_hidden_rows)
             .into_iter()
             .filter_map(shifted)

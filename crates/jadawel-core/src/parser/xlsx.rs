@@ -261,54 +261,7 @@ pub fn parse_xlsx_from_zip(
             &mut total_bytes,
             limits,
         )?;
-        // Preserve saved visibility. Classify only hidden rows, once at load,
-        // without reparsing table XML on each cell or SUBTOTAL evaluation.
-        let mut remaining = crate::edit::MAX_RANGE_EDIT_CELLS;
-        let mut hidden_by = |filter: &crate::filter::AutoFilter| {
-            let mut hidden = std::collections::BTreeSet::new();
-            let range = filter.range;
-            if range.start_row >= range.end_row {
-                return hidden;
-            }
-            let preserved = filter.is_preserved() || filter.columns.is_empty();
-            let mut folded = None;
-            for (&row, spec) in sheet.rows.range(range.start_row + 1..=range.end_row) {
-                if !spec.hidden {
-                    continue;
-                }
-                let cost = filter.columns.len().max(1);
-                if preserved
-                    || remaining < cost
-                    || !folded
-                        .get_or_insert_with(|| filter.folded())
-                        .matches_folded(&wb, &sheet, row)
-                {
-                    hidden.insert(row);
-                }
-                remaining = remaining.saturating_sub(cost);
-            }
-            hidden
-        };
-        let worksheet = sheet
-            .auto_filter
-            .as_ref()
-            .map(&mut hidden_by)
-            .unwrap_or_default();
-        let mut tables = std::collections::BTreeSet::new();
-        for filter in sheet
-            .tables
-            .iter()
-            .filter_map(|t| t.autofilter.as_ref())
-            .filter(|f| f.raw_inner_xml.is_some())
-        {
-            if let Some(rule) = filter.criteria() {
-                if !rule.columns.is_empty() {
-                    tables.extend(hidden_by(&rule));
-                }
-            }
-        }
-        sheet.filter_hidden_rows = worksheet;
-        sheet.table_hidden_rows = tables;
+        crate::filter::visibility(&wb, &sheet, crate::filter::Visibility::Open).apply(&mut sheet);
         sheet.visibility = visibility;
         sheet.local_names = names;
         if sheet.truncated {

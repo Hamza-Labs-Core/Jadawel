@@ -414,6 +414,16 @@ impl EditSession {
                 entry.approx_bytes = change.size();
             }
         }
+        // Restore the exact visibility snapshot, including filters that have
+        // not been reapplied since a visible cell was edited.
+        for i in 0..self.wb.sheets.len() {
+            crate::filter::visibility(
+                &self.wb,
+                &self.wb.sheets[i],
+                crate::filter::Visibility::Restore,
+            )
+            .apply(&mut self.wb.sheets[i]);
+        }
         std::mem::swap(&mut entry.recalc, &mut self.recalc);
         std::mem::swap(&mut entry.revision, &mut self.revision);
         let target = if redo {
@@ -766,15 +776,22 @@ impl EditSession {
                 adds_cell,
             },
             |wb, needs_rollback| {
-                let backup = needs_rollback.then(|| CellDeltaBackup {
-                    sheet: sheet_idx,
-                    prev_cells: vec![(
-                        (row, col),
-                        wb.sheets[sheet_idx].get_cell(row, col).cloned(),
-                    )],
-                    prev_tables: wb.sheets[sheet_idx].tables.clone(),
-                    prev_max_row: wb.sheets[sheet_idx].max_row,
-                    prev_max_col: wb.sheets[sheet_idx].max_col,
+                let was_filtered = wb.sheets[sheet_idx].filter_hidden_rows.contains(&row);
+                let backup = needs_rollback.then(|| {
+                    (
+                        was_filtered,
+                        wb.sheets[sheet_idx].rows.get(&row).cloned(),
+                        CellDeltaBackup {
+                            sheet: sheet_idx,
+                            prev_cells: vec![(
+                                (row, col),
+                                wb.sheets[sheet_idx].get_cell(row, col).cloned(),
+                            )],
+                            prev_tables: wb.sheets[sheet_idx].tables.clone(),
+                            prev_max_row: wb.sheets[sheet_idx].max_row,
+                            prev_max_col: wb.sheets[sheet_idx].max_col,
+                        },
+                    )
                 });
                 let target_style = if wb.style(existing_style).quote_prefix != want_quote_prefix {
                     let mut next = wb.style(existing_style).clone();
@@ -862,11 +879,28 @@ impl EditSession {
                 if header_table_idx.is_none() && !raw.is_empty() {
                     maybe_extend_table_for_cell(&mut wb.sheets[sheet_idx], row, col);
                 }
+                // A direct edit of a filtered-out key may make the row visible.
+                // Resolve it before saving so reopening cannot turn it into a manual hide.
+                if was_filtered {
+                    crate::filter::visibility(
+                        wb,
+                        &wb.sheets[sheet_idx],
+                        crate::filter::Visibility::Edited(row),
+                    )
+                    .apply(&mut wb.sheets[sheet_idx]);
+                }
                 backup
             },
             |wb, backup| {
-                if let Some(delta) = backup {
+                if let Some((was_filtered, spec, delta)) = backup {
                     delta.restore(wb);
+                    if was_filtered {
+                        let sheet = &mut wb.sheets[sheet_idx];
+                        sheet.filter_hidden_rows.insert(row);
+                        if let Some(spec) = spec {
+                            sheet.rows.insert(row, spec);
+                        }
+                    }
                 }
             },
         )
@@ -1690,6 +1724,7 @@ impl EditSession {
                     }
                 }
                 rewrite_all_sheet_formulas(wb, &target_sheet_name, at_row, count as i64, true);
+                sort_filter::refresh_visibility(wb, sheet_idx);
             },
         )
     }
@@ -1874,6 +1909,7 @@ impl EditSession {
                     }
                 }
                 rewrite_all_sheet_formulas(wb, &target_sheet_name, at_row, -(count as i64), true);
+                sort_filter::refresh_visibility(wb, sheet_idx);
             },
         )
     }
@@ -2049,6 +2085,7 @@ impl EditSession {
                     }
                 }
                 rewrite_all_sheet_formulas(wb, &target_sheet_name, at_col, count as i64, false);
+                sort_filter::refresh_visibility(wb, sheet_idx);
             },
         )
     }
@@ -2894,6 +2931,8 @@ impl EditSession {
             .ok_or_else(|| JadawelError::MalformedContent("Table not found.".to_string()))?;
         self.push_undo_checkpoint();
         self.wb.sheets[sheet_idx].tables.remove(pos);
+        sort_filter::refresh_visibility(&mut self.wb, sheet_idx);
+        self.recalc = self.recalculate()?;
         Ok(())
     }
 
@@ -3095,10 +3134,13 @@ impl EditSession {
                     );
                 }
                 wb.sheets[sheet_idx].tables[pos] = next;
+                sort_filter::refresh_visibility(wb, sheet_idx);
             })?;
         } else {
             self.push_undo_checkpoint();
             self.wb.sheets[sheet_idx].tables[pos] = next;
+            sort_filter::refresh_visibility(&mut self.wb, sheet_idx);
+            self.recalc = self.recalculate()?;
         }
         Ok(())
     }
@@ -3859,7 +3901,6 @@ fn approx_workbook_bytes(wb: &Workbook) -> usize {
             .saturating_add(s.rows.len().saturating_mul(32))
             .saturating_add(s.filter_parts.size())
             .saturating_add(s.filter_hidden_rows.len().saturating_mul(32))
-            .saturating_add(s.table_hidden_rows.len().saturating_mul(32))
             .saturating_add(s.auto_filter.as_ref().map_or(0, |f| f.approx_bytes()))
             .saturating_add(s.columns.len().saturating_mul(32))
             .saturating_add(s.merged_cells.len().saturating_mul(24))
