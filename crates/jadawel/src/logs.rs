@@ -10,7 +10,7 @@ pub fn folder() -> Option<PathBuf> {
     Some(jadawel_slint::page::data_folder()?.join("logs"))
 }
 
-/// Removes the logs that versions before 0.1.43 left in the temporary folder.
+/// Removes the logs that versions before 0.1.45 left in the temporary folder.
 pub fn remove_old() {
     remove_in(&std::env::temp_dir().join("jadawel-logs"));
 }

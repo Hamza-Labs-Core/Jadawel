@@ -31,7 +31,7 @@ fn data_folder_in(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     Some(root.join("Jadawel"))
 }
 
-/// Where versions before 0.1.43 kept the page choice.
+/// Where versions before 0.1.45 kept the page choice.
 fn old_folder() -> Option<PathBuf> {
     let root = if cfg!(windows) {
         std::env::var_os("APPDATA").map(PathBuf::from)
