@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
 use crate::error::{JadawelError, Result};
-use crate::formula::excel_names::to_file;
+use crate::excel_kind::ExcelKind;
+use crate::formula::excel_names::{to_file, OwnFunctions};
 use crate::model::{
     BorderLineStyle, CellError, CellValue, Color, HorizontalAlign, VerticalAlign, Workbook,
     MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
@@ -109,12 +110,18 @@ fn border_style_str(s: BorderLineStyle) -> Option<&'static str> {
 
 /// Serialize `wb` into a valid, self-contained OOXML `.xlsx` ZIP package.
 pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
-    let rebuilt = rebuild(wb)?;
-    crate::keep::save(wb, rebuilt)
+    write_excel(wb, ExcelKind::Xlsx)
+}
+
+/// Serialize `wb` into an Excel file of this kind. Macros of the opened file stay as they
+/// are if the new file may have them. They are never run or read.
+pub fn write_excel(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
+    let rebuilt = rebuild(wb, kind)?;
+    crate::keep::save(wb, kind, rebuilt)
 }
 
 /// A new file with everything the model holds and nothing else.
-fn rebuild(wb: &Workbook) -> Result<Vec<u8>> {
+fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
     if !wb.truncation_warnings.is_empty() || wb.sheets.iter().any(|s| s.truncated) {
         return Err(JadawelError::SecurityLimit(
             "refusing to serialize truncated workbook".to_string(),
@@ -1324,10 +1331,11 @@ fn rebuild(wb: &Workbook) -> Result<Vec<u8>> {
         formula: &'a str,
         table_names: &HashSet<String>,
         sheet: Option<&crate::model::Sheet>,
+        own: &OwnFunctions,
     ) -> std::borrow::Cow<'a, str> {
         let repaired = match excel_format::formula(formula) {
-            std::borrow::Cow::Borrowed(same) => to_file(same),
-            std::borrow::Cow::Owned(new) => to_file(&new).into_owned().into(),
+            std::borrow::Cow::Borrowed(same) => to_file(same, own),
+            std::borrow::Cow::Owned(new) => to_file(&new, own).into_owned().into(),
         };
         if table_names.is_empty() {
             return repaired;
@@ -1573,7 +1581,12 @@ fn rebuild(wb: &Workbook) -> Result<Vec<u8>> {
                     };
                     w.push_str(&format!("<c r=\"{aref}\"{style_attr}{t_attr}><f{f_attrs}>"))?;
                     if sheet_renames.is_empty() {
-                        w.write_escaped_text(&encode_formula(formula, &table_names, Some(sheet)))?;
+                        w.write_escaped_text(&encode_formula(
+                            formula,
+                            &table_names,
+                            Some(sheet),
+                            &wb.own_functions,
+                        ))?;
                     } else {
                         let mut rewritten = formula.to_string();
                         for (old_t, new_t) in sheet_renames {
@@ -1589,6 +1602,7 @@ fn rebuild(wb: &Workbook) -> Result<Vec<u8>> {
                             &rewritten,
                             &table_names,
                             Some(sheet),
+                            &wb.own_functions,
                         ))?;
                     }
                     w.push_str("</f>")?;
@@ -1860,6 +1874,7 @@ fn rebuild(wb: &Workbook) -> Result<Vec<u8>> {
                                     &tbl.columns,
                                     dxf_count,
                                     tbl.strip_uids,
+                                    &wb.own_functions,
                                 )
                             } else {
                                 let mut adjusted = src_tbl.clone();
@@ -1874,6 +1889,7 @@ fn rebuild(wb: &Workbook) -> Result<Vec<u8>> {
                                     &tbl.columns,
                                     dxf_count,
                                     tbl.strip_uids,
+                                    &wb.own_functions,
                                 )
                             };
                         if let Some(patched) = patched_opt {
@@ -1988,12 +2004,12 @@ fn rebuild(wb: &Workbook) -> Result<Vec<u8>> {
                             tw.push_str(">")?;
                             if let Some(ref f) = col.calculated_column_formula {
                                 tw.push_str("<calculatedColumnFormula>")?;
-                                tw.write_escaped_text(&to_file(f))?;
+                                tw.write_escaped_text(&to_file(f, &wb.own_functions))?;
                                 tw.push_str("</calculatedColumnFormula>")?;
                             }
                             if let Some(ref f) = col.totals_row_formula {
                                 tw.push_str("<totalsRowFormula>")?;
-                                tw.write_escaped_text(&to_file(f))?;
+                                tw.write_escaped_text(&to_file(f, &wb.own_functions))?;
                                 tw.push_str("</totalsRowFormula>")?;
                             }
                             tw.push_str("</tableColumn>")?;
@@ -2208,7 +2224,7 @@ fn rebuild(wb: &Workbook) -> Result<Vec<u8>> {
                 w.push_str("<definedName name=\"")?;
                 w.write_escaped_attr(name)?;
                 w.push_str("\">")?;
-                w.write_escaped_text(&encode_formula(expr, &table_names, None))?;
+                w.write_escaped_text(&encode_formula(expr, &table_names, None, &wb.own_functions))?;
                 w.push_str("</definedName>")?;
             }
             for (index, sheet) in wb.sheets.iter().enumerate() {
@@ -2219,7 +2235,12 @@ fn rebuild(wb: &Workbook) -> Result<Vec<u8>> {
                     w.write_escaped_attr(name)?;
                     w.push_str("\">")?;
                     if renames.is_empty() {
-                        w.write_escaped_text(&encode_formula(expr, &table_names, Some(sheet)))?;
+                        w.write_escaped_text(&encode_formula(
+                            expr,
+                            &table_names,
+                            Some(sheet),
+                            &wb.own_functions,
+                        ))?;
                     } else {
                         let mut rewritten = expr.clone();
                         for (old_t, new_t) in renames {
@@ -2235,6 +2256,7 @@ fn rebuild(wb: &Workbook) -> Result<Vec<u8>> {
                             &rewritten,
                             &table_names,
                             Some(sheet),
+                            &wb.own_functions,
                         ))?;
                     }
                     w.push_str("</definedName>")?;
@@ -2279,9 +2301,10 @@ fn rebuild(wb: &Workbook) -> Result<Vec<u8>> {
              <Types xmlns=\"{CT_NS}\">\
              <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
              <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
-             <Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>\
+             <Override PartName=\"/xl/workbook.xml\" ContentType=\"{}\"/>\
              <Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>\
-             <Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/>"
+             <Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/>",
+            kind.content_type()
         ))?;
         for idx in 0..wb.sheets.len() {
             let sid = idx + 1;
@@ -2562,6 +2585,10 @@ pub fn write_bytes_atomic(
         return Err(err.into());
     }
     drop(file);
+    #[cfg(windows)]
+    if let Some(source) = protected_input.filter(|_| ExcelKind::of(target).is_some()) {
+        copy_download_mark(source, &temp);
+    }
     if allow_overwrite {
         if let Err(err) = fs::rename(&temp, target) {
             let _ = fs::remove_file(&temp);
@@ -2587,7 +2614,30 @@ pub fn write_bytes_atomic(
     Ok(())
 }
 
-/// Atomically save a [`Workbook`] as `.xlsx` to `target`, refusing to silently clobber
+/// Windows marks files from the internet, and Excel does not run the macros of those. A copy
+/// must not get around that. Some disks have no marks, so this may have nothing to do.
+#[cfg(windows)]
+fn copy_download_mark(source: &Path, copy: &Path) {
+    use std::io::Read;
+    let mark = |path: &Path| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(":Zone.Identifier");
+        name
+    };
+    let mut text = Vec::new();
+    let read = fs::File::open(mark(source)).and_then(|file| {
+        // It has a few lines.
+        file.take(64 * 1024).read_to_end(&mut text)
+    });
+    if read.is_ok() {
+        if let Err(error) = fs::write(mark(copy), &text) {
+            tracing::warn!(kind = ?error.kind(), "the download mark was not copied");
+        }
+    }
+}
+
+/// Atomically save a [`Workbook`] to `target`, as the kind of Excel file that its extension
+/// names and otherwise as `.xlsx`, refusing to silently clobber
 /// `protected_input` when provided and refusing to overwrite an existing file unless
 /// `allow_overwrite` is `true`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -2597,7 +2647,7 @@ pub fn save_xlsx_atomic(
     protected_input: Option<&Path>,
     allow_overwrite: bool,
 ) -> Result<()> {
-    let bytes = write_xlsx(wb)?;
+    let bytes = write_excel(wb, ExcelKind::of(target).unwrap_or_default())?;
     write_bytes_atomic(&bytes, target, protected_input, allow_overwrite)
 }
 

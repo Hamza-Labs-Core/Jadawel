@@ -16,11 +16,11 @@ use jadawel_core::logging::{init_file_logging, WorkerGuard};
 use jadawel_core::write::{
     save_xlsx_atomic, write_bytes_atomic, write_delimited, CsvExportOptions,
 };
-use jadawel_core::{parse_file, SecurityLimits, Workbook};
+use jadawel_core::{parse_file, SecurityLimits};
 use jadawel_render::{RenderTheme, Renderer};
-use jadawel_slint::{
-    bind_editor, bind_opened, demo_workbook, EditAction, JadawelEditor, OpenedFile,
-};
+use jadawel_slint::demo_workbook;
+use jadawel_slint::reopen::{start_window, Opening};
+use jadawel_slint::update::default_update_config;
 
 /// The name of the app, for the title of a message box.
 const APP: &str = "Jadawel · جداول";
@@ -196,12 +196,8 @@ Without a file, Jadawel opens a blank workbook. `jadawel edit [FILE]` does the s
 /// opened from the desktop comes as its path.
 #[derive(Default)]
 struct Start {
-    file: Option<PathBuf>,
+    opening: Opening,
     render_out: Option<PathBuf>,
-    sheet: Option<usize>,
-    dark: bool,
-    /// The language of the window. Without a flag it follows the file.
-    rtl: Option<bool>,
 }
 
 impl Start {
@@ -214,13 +210,13 @@ impl Start {
         while let Some(arg) = args.next() {
             let mut value = args.clone();
             match arg.as_str() {
-                "--dark" => start.dark = true,
-                "--rtl" => start.rtl = Some(true),
-                "--ltr" => start.rtl = Some(false),
+                "--dark" => start.opening.dark = true,
+                "--rtl" => start.opening.rtl = Some(true),
+                "--ltr" => start.opening.rtl = Some(false),
                 "--help" | "-h" => return Ok(None),
                 "--sheet" => {
                     if let Some(index) = value.next().and_then(|v| v.parse().ok()) {
-                        start.sheet = Some(index);
+                        start.opening.sheet = Some(index);
                         args = value;
                     } else if strict {
                         return Err(EDIT_USAGE.into());
@@ -232,103 +228,35 @@ impl Start {
                         args = value;
                     }
                 }
-                name if strict && (name.starts_with('-') || start.file.is_some()) => {
+                name if strict && (name.starts_with('-') || start.opening.file.is_some()) => {
                     return Err(EDIT_USAGE.into())
                 }
-                name => start.file = Some(name.into()),
+                name => start.opening.file = Some(name.into()),
             }
         }
         Ok(Some(start))
     }
 
-    fn load(&self) -> Result<Option<Workbook>, String> {
-        let Some(path) = &self.file else {
-            return Ok(None);
-        };
-        info!(
-            kind = file_kind(path),
-            size = std::fs::metadata(path).ok().map(|file| file.len()),
-            "opening spreadsheet file"
-        );
-        parse_file(path, &SecurityLimits::default())
-            .map(Some)
-            .map_err(|e| format!("Error opening {}: {e}", path.display()))
-    }
-
-    /// The app's one window: the editor, on the file or on a blank workbook.
-    fn editor(&self) -> Result<JadawelEditor, String> {
-        let opened = match &self.file {
-            Some(path) => {
-                info!(path = %path.display(), "opening spreadsheet file");
-                let opened = OpenedFile::read(path)
-                    .map_err(|e| format!("Error opening {}: {e}", path.display()))?;
-                Some(opened)
-            }
-            None => None,
-        };
-        let sheets = opened
-            .as_ref()
-            .map_or(&[][..], |o| &o.session().workbook().sheets);
-        let first = sheets.iter().find(|s| s.is_visible());
-        let rtl = self.rtl.unwrap_or(match &opened {
-            Some(_) => first.is_some_and(|s| s.right_to_left),
-            None => true,
-        });
-        // `--sheet` counts every sheet of the file; the window lists the visible ones.
-        let sheet = self
-            .sheet
-            .filter(|&i| sheets.get(i).is_some_and(|s| s.is_visible()))
-            .map(|i| sheets[..i].iter().filter(|s| s.is_visible()).count());
-        let win = JadawelEditor::new().map_err(|e| format!("Failed to open the window: {e}"))?;
-        win.set_ui_rtl(rtl);
-        win.set_dark_theme(self.dark);
-        match opened {
-            Some(opened) => bind_opened(&win, opened),
-            None => bind_editor(&win, EditSession::new_blank(rtl), None),
-        }
-        .map_err(|e| e.to_string())?;
-        // Another file gets another window, as when it is opened on the desktop.
-        win.on_open_file(|path| {
-            std::env::current_exe()
-                .and_then(|app| std::process::Command::new(app).arg(path.as_str()).spawn())
-                .is_ok()
-        });
-        if let Some(index) = sheet {
-            win.invoke_action(EditAction::SelectSheet, index as i32);
-        }
-        win.invoke_focus_grid();
-        Ok(win)
-    }
-
     /// Headless PNG export (for quick thumbnail / screenshot generation).
     fn render(&self, out: &Path) -> Result<(), String> {
-        let workbook = self.load()?.unwrap_or_else(demo_workbook);
+        let workbook = self.opening.load()?.unwrap_or_else(demo_workbook);
         let vp = Viewport {
             width: 1024.0,
             height: 600.0,
             ..Default::default()
         };
-        let theme = if self.dark {
+        let theme = if self.opening.dark {
             RenderTheme::dark()
         } else {
             RenderTheme::light()
         };
         let png = Renderer::new()
-            .render_sheet_png(&workbook, self.sheet.unwrap_or(0), &vp, &theme, 1.5)
+            .render_sheet_png(&workbook, self.opening.sheet.unwrap_or(0), &vp, &theme, 1.5)
             .map_err(|e| format!("Render error: {e}"))?;
         std::fs::write(out, png).map_err(|e| format!("Failed to write {}: {e}", out.display()))?;
         info!("rendered PNG successfully");
         Ok(())
     }
-}
-
-/// The type of a file for the log, which gets neither its name nor its folder.
-fn file_kind(path: &Path) -> &'static str {
-    let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    ["xlsx", "xlsm", "xltx", "ods", "csv", "tsv"]
-        .into_iter()
-        .find(|kind| extension.eq_ignore_ascii_case(kind))
-        .unwrap_or("other")
 }
 
 /// Writes what is left of the log to its file when it is dropped.
@@ -395,7 +323,8 @@ fn main() {
         }
         return;
     }
-    let window = start.editor().unwrap_or_else(|e| fail_window(&e));
+    let window = start_window(&start.opening, args.is_empty(), default_update_config, None)
+        .unwrap_or_else(|e| fail_window(&e));
     // The window outlives the terminal the app was started from.
     console::detach();
     if let Err(e) = window.run() {
@@ -443,8 +372,8 @@ mod tests {
         let _ = std::fs::remove_dir(&dir);
     }
 
-    use jadawel_core::{Cell, CellValue, Sheet, SourceFormat};
-    use jadawel_slint::UpdatePhase;
+    use jadawel_core::{Cell, CellValue, Sheet, SourceFormat, Workbook};
+    use jadawel_slint::{EditAction, JadawelEditor, UpdatePhase};
     use slint::platform::WindowEvent;
     use slint::{ComponentHandle, LogicalSize, Model};
 
@@ -461,7 +390,8 @@ mod tests {
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         let win = Start::parse(&args)?
             .expect("not a call for help")
-            .editor()?;
+            .opening
+            .window()?;
         win.window().set_size(LogicalSize::new(1360., 840.));
         win.show().unwrap();
         Ok(win)
@@ -712,7 +642,12 @@ mod tests {
                 if theme == "dark" {
                     args.push("--dark".into());
                 }
-                let win = Start::parse(&args).unwrap().unwrap().editor().unwrap();
+                let win = Start::parse(&args)
+                    .unwrap()
+                    .unwrap()
+                    .opening
+                    .window()
+                    .unwrap();
                 let scale_factor = 2.;
                 win.window()
                     .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });

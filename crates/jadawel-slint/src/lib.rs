@@ -14,6 +14,7 @@ pub mod chrome;
 mod editor;
 mod loss_text;
 pub mod print;
+pub mod reopen;
 mod save_text;
 use maktab_kit::store;
 pub mod update;
@@ -1103,7 +1104,7 @@ impl ViewerState {
             if let Some(formula) = &cell.formula {
                 return (
                     cell_ref,
-                    format!("={}", jadawel_core::formula::shown_formula(formula)),
+                    format!("={}", self.workbook.shown_formula(formula)),
                     true,
                 );
             }

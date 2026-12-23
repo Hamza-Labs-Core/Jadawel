@@ -85,6 +85,21 @@ pub fn focus_title_bar(ui: &JadawelEditor) {
     });
 }
 
+/// Another window asks this one to save. It may be minimized or covered.
+pub(crate) fn raise(window: &slint::Window) {
+    #[cfg(feature = "winit")]
+    {
+        use slint::winit_030::{winit::window::UserAttentionType, WinitWindowAccessor};
+        window.with_winit_window(|w| {
+            w.set_minimized(false);
+            w.focus_window();
+            w.request_user_attention(Some(UserAttentionType::Informational));
+        });
+    }
+    #[cfg(not(feature = "winit"))]
+    let _ = window;
+}
+
 /// Put the keyboard focus directly on the update banner's actionable control
 /// without stealing spreadsheet Tab navigation or depending on modifier release.
 pub fn focus_update_banner(ui: &JadawelEditor) {

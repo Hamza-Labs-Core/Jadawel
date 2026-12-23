@@ -4,6 +4,8 @@
 //! shows `#NAME?`.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
 /// Functions that Excel saves with `_xlfn.`, in order. Taken from a workbook that Excel
 /// saved. Newer looking ones that are not here, such as `NETWORKDAYS.INTL`, have none.
@@ -181,6 +183,8 @@ const FUNCTION: &str = "_xlfn.";
 const WORKSHEET: &str = "_xlws.";
 /// Names that `LET` and `LAMBDA` give to their values.
 const PARAMETER: &str = "_xlpm.";
+/// What Excel itself puts before a function that it does not have.
+const USER_DEFINED: &str = "_xludf.";
 /// A parameter that may be left out, shown as `[name]`.
 const OPTIONAL: &str = "_xlop.";
 /// A function that is handed over by its name, as in `BYROW(A1:C3,SUM)`.
@@ -260,8 +264,79 @@ struct Open {
     names: usize,
 }
 
-/// A formula as Excel files have it. One that has the prefixes already stays the same.
-pub(crate) fn to_file(formula: &str) -> Cow<'_, str> {
+/// Functions of the macros in a workbook that have the name of a newer function of Excel,
+/// such as `TextJoin`. A file has them without a prefix, and so `TEXTJOIN(...)` is the one
+/// of the macros there and `_xlfn.TEXTJOIN(...)` that of Excel. Both can be in one workbook.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OwnFunctions(Option<Arc<BTreeSet<String>>>);
+
+impl OwnFunctions {
+    /// Those that the formulas of an opened file call.
+    pub(crate) fn in_formulas<'a>(formulas: impl Iterator<Item = &'a str>) -> Self {
+        let mut names = BTreeSet::new();
+        for formula in formulas {
+            for_each_plain_call(formula, |_, name| {
+                if is_prefixed(name) {
+                    names.insert(name.to_ascii_uppercase());
+                }
+            });
+        }
+        Self((!names.is_empty()).then(|| names.into()))
+    }
+
+    fn has(&self, name: &str) -> bool {
+        let names = self.0.as_deref();
+        names.is_some_and(|names| names.contains(&name.to_ascii_uppercase()))
+    }
+
+    /// The formula with a name for these functions that no function of Excel has.
+    pub(crate) fn marked<'a>(&self, formula: &'a str) -> Cow<'a, str> {
+        if self.0.is_none() {
+            return formula.into();
+        }
+        let mut out = String::new();
+        let mut done = 0;
+        for_each_plain_call(formula, |at, name| {
+            if self.has(name) {
+                out.push_str(&formula[done..at]);
+                out.push_str(USER_DEFINED);
+                out.push_str(name);
+                done = at + name.len();
+            }
+        });
+        finish(formula, out, done)
+    }
+}
+
+/// Find the functions that are called without a prefix, and where their names are.
+fn for_each_plain_call(formula: &str, mut found: impl FnMut(usize, &str)) {
+    if !formula.contains('(') {
+        return;
+    }
+    let mut i = 0;
+    let mut before = None;
+    while let Some((piece, len)) = piece(&formula[i..]) {
+        if let Piece::Name(name) = piece {
+            let called = formula[i + len..].starts_with('(');
+            if called && before != Some('!') && plain_function(name) == name {
+                found(i, name);
+            }
+        }
+        before = formula[i..i + len].chars().next_back();
+        i += len;
+    }
+}
+
+/// A formula as Excel files have it. One that is like that already stays the same.
+pub(crate) fn to_file<'a>(formula: &'a str, own: &OwnFunctions) -> Cow<'a, str> {
+    match crate::edit::quote_sheet_names(formula) {
+        Cow::Borrowed(same) => prefixed(same, own),
+        Cow::Owned(new) => prefixed(&new, own).into_owned().into(),
+    }
+}
+
+/// A formula with the prefixes that newer functions have in files.
+fn prefixed<'a>(formula: &'a str, own: &OwnFunctions) -> Cow<'a, str> {
     if !formula.contains('(') {
         return formula.into();
     }
@@ -286,6 +361,8 @@ pub(crate) fn to_file(formula: &str) -> Cow<'_, str> {
                     // A name of a sheet, or the sheet itself.
                 } else if names.iter().any(|n| same(n, name)) {
                     change = Some((PARAMETER, name));
+                } else if called && plain == name && own.has(name) {
+                    // The function of the macros.
                 } else if called {
                     call = match () {
                         _ if same(plain, "LET") => Call::Let,
@@ -294,8 +371,8 @@ pub(crate) fn to_file(formula: &str) -> Cow<'_, str> {
                         _ => Call::Other,
                     };
                     if plain == name && is_prefixed(name) {
-                        let own = same(name, "FILTER") || same(name, "SORT");
-                        change = Some((if own { "_xlfn._xlws." } else { FUNCTION }, name));
+                        let two = same(name, "FILTER") || same(name, "SORT");
+                        change = Some((if two { "_xlfn._xlws." } else { FUNCTION }, name));
                     }
                 } else if let Some(open) = open.last().filter(|_| whole(before)) {
                     let gives_name = after == Some(',')
@@ -352,6 +429,12 @@ pub(crate) fn to_file(formula: &str) -> Cow<'_, str> {
 
 /// A formula as people read and type it.
 pub fn to_shown(formula: &str) -> Cow<'_, str> {
+    shown(formula, &OwnFunctions::default())
+}
+
+/// The same for a workbook with functions of its own. Those of Excel with such a name keep
+/// their prefix, because without it they would be the other ones.
+pub(crate) fn shown<'a>(formula: &'a str, own: &OwnFunctions) -> Cow<'a, str> {
     if !formula.contains("_xl") && !formula.contains("_XL") {
         return formula.into();
     }
@@ -361,7 +444,9 @@ pub fn to_shown(formula: &str) -> Cow<'_, str> {
         if let Piece::Name(name) = piece {
             let called = formula[i + len..].starts_with('(');
             let plain = plain_function(name);
-            let (open, shown, close) = if called && plain != name && is_prefixed(plain) {
+            let (open, shown, close) = if called && plain != name && own.has(plain) {
+                ("", name, "")
+            } else if called && plain != name && is_prefixed(plain) {
                 ("", plain, "")
             } else if let Some(name) = without(name, PARAMETER) {
                 ("", name, "")
@@ -432,6 +517,35 @@ const PLAIN: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn to_file(formula: &str) -> Cow<'_, str> {
+        super::to_file(formula, &OwnFunctions::default())
+    }
+
+    #[test]
+    fn functions_of_the_macros_are_told_from_those_of_excel() {
+        let formulas = [
+            "SUM(1)+TextJoin(A1)",
+            "_xlfn.CONCAT(A1)+\"IFS(1)\"+T!XOR(1)+Days",
+            "IF(1,unique(A1:A3))",
+        ];
+        let own = OwnFunctions::in_formulas(formulas.into_iter());
+        assert!(own.has("textjoin") && own.has("UNIQUE"));
+        assert!(!["CONCAT", "IFS", "XOR", "DAYS", "SUM"]
+            .iter()
+            .any(|n| own.has(n)));
+
+        let text = "TEXTJOIN(XLOOKUP(1),_xlfn.TEXTJOIN(2),\"TEXTJOIN(\")+Unique(B1)";
+        let file = "TEXTJOIN(_xlfn.XLOOKUP(1),_xlfn.TEXTJOIN(2),\"TEXTJOIN(\")+Unique(B1)";
+        assert_eq!(super::to_file(text, &own), file);
+        assert_eq!(super::to_file(file, &own), file);
+        assert_eq!(shown(file, &own), text);
+        assert_eq!(
+            own.marked(text),
+            "_xludf.TEXTJOIN(XLOOKUP(1),_xlfn.TEXTJOIN(2),\"TEXTJOIN(\")+_xludf.Unique(B1)"
+        );
+        assert_eq!(OwnFunctions::default().marked(text), text);
+    }
 
     #[test]
     fn only_what_excel_prefixes_is_prefixed_and_shown_plain_again() {

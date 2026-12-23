@@ -27,6 +27,11 @@ clipboard-win = "5"
 [build-dependencies]
 slint-build.workspace = true
 
+# Starts copies of itself, as the windows of the app.
+[[test]]
+name = "windows"
+harness = false
+
 [dev-dependencies]
 tempfile = "3"
 i-slint-backend-testing = { workspace = true, features = ["renderer-software"] }

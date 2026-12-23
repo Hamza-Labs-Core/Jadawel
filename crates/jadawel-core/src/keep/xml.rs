@@ -43,6 +43,18 @@ impl<'a> Edits<'a> {
         }
     }
 
+    /// Replace the text of an element that has some and no other elements.
+    pub fn text(&mut self, node: Node<'_, '_>, text: &str) {
+        if let (Some(first), Some(last)) = (node.first_child(), node.last_child()) {
+            let text = crate::table_xml::escape_xml_text(text);
+            self.replace(first.range().start..last.range().end, text);
+        }
+    }
+
+    pub fn into_list(self) -> Vec<(Range<usize>, String)> {
+        self.list
+    }
+
     /// Add to the end of an element. Call it once for each element.
     pub fn append(&mut self, node: Node<'_, '_>, xml: &str) {
         if xml.is_empty() {
