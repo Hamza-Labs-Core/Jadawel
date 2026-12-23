@@ -793,10 +793,10 @@ pub struct Sheet {
     pub has_conditional_formats: bool,
     pub auto_filter: Option<crate::filter::AutoFilter>,
     pub(crate) filter_parts: crate::filter::FilterParts,
-    /// Rows hidden by the worksheet filter, excluding manually hidden rows.
+    /// Union of records hidden by worksheet and table criteria, excluding manual hides.
     pub filter_hidden_rows: std::collections::BTreeSet<u32>,
-    /// Separate ownership so clearing a worksheet filter cannot reveal a table record.
-    pub(crate) table_hidden_rows: std::collections::BTreeSet<u32>,
+    /// A filter may match every row and still restrict commands to visible records.
+    pub(crate) table_filter_active: bool,
     pub default_col_width_px: f32,
     pub default_row_height_px: f32,
     pub freeze_panes: FreezePanes,
@@ -853,7 +853,7 @@ impl Sheet {
             has_conditional_formats: false,
             auto_filter: None,
             filter_parts: Default::default(),
-            table_hidden_rows: Default::default(),
+            table_filter_active: false,
             filter_hidden_rows: Default::default(),
             default_col_width_px: DEFAULT_COL_WIDTH_PX,
             default_row_height_px: DEFAULT_ROW_HEIGHT_PX,
@@ -933,7 +933,7 @@ impl Sheet {
     /// Normal rectangular selections include manually hidden rows. With an
     /// active filter only visible records participate in selection commands.
     pub fn filtered_out(&self, row: u32) -> bool {
-        let visible_only = self.auto_filter.is_some() || !self.table_hidden_rows.is_empty();
+        let visible_only = self.auto_filter.is_some() || self.table_filter_active;
         self.skip_row(row, visible_only)
     }
 
@@ -943,7 +943,7 @@ impl Sheet {
         if ignore_manual {
             return self.is_row_hidden(row);
         }
-        self.filter_hidden_rows.contains(&row) || self.table_hidden_rows.contains(&row)
+        self.filter_hidden_rows.contains(&row)
     }
 
     pub fn is_row_hidden(&self, row: u32) -> bool {

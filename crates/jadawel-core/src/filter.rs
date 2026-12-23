@@ -62,11 +62,20 @@ impl AutoFilter {
             return !sheet.is_row_hidden(row);
         }
         self.columns.iter().all(|(&offset, rule)| match rule {
-            FilterRule::Values(choices) => choices.contains(
-                &sheet
-                    .formatted_cell_text(row, self.range.start_col.saturating_add(offset), book)
-                    .to_lowercase(),
-            ),
+            FilterRule::Values(choices) => {
+                let col = self.range.start_col.saturating_add(offset);
+                // Shared strings in general-format cells already hold the display text.
+                if let Some(cell) = sheet.get_cell(row, col) {
+                    if let crate::model::CellValue::Text(text) = &cell.value {
+                        if book.text_passes_through_format(cell.style_id) {
+                            return choices.contains(text.as_ref())
+                                || (text.chars().any(char::is_uppercase)
+                                    && choices.contains(&text.to_lowercase()));
+                        }
+                    }
+                }
+                choices.contains(&sheet.formatted_cell_text(row, col, book).to_lowercase())
+            }
             FilterRule::Preserved(_) => unreachable!(),
         })
     }
@@ -315,5 +324,125 @@ fn value_changes_retain_filter_metadata_and_nested_sort() {
         assert_eq!(xml.contains("sortState"), raw.contains("sortState"));
         assert_eq!(xml.matches("<filterColumn").count(), 1);
         assert!(xml.contains("new &amp; updated"));
+    }
+}
+
+/// Opening honours Excel's saved visibility. Edits reapply all remaining rules,
+/// including any table filters sharing rows with the worksheet filter.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Visibility {
+    Open,
+    Reapply,
+    Restore,
+    Edited(u32),
+}
+
+pub(crate) struct RowVisibility {
+    filtered: BTreeSet<u32>,
+    table_active: bool,
+    mode: Visibility,
+}
+
+impl RowVisibility {
+    pub(crate) fn apply(self, sheet: &mut Sheet) {
+        sheet.table_filter_active = self.table_active;
+        if self.mode != Visibility::Open {
+            for r in sheet.filter_hidden_rows.difference(&self.filtered) {
+                if let Some(spec) = sheet.rows.get_mut(r) {
+                    spec.hidden = false;
+                    if *spec == Default::default() {
+                        sheet.rows.remove(r);
+                    }
+                }
+            }
+            for &r in &self.filtered {
+                if !sheet.is_row_hidden(r) {
+                    sheet.rows.entry(r).or_default().hidden = true;
+                }
+            }
+        }
+        sheet.filter_hidden_rows = self.filtered;
+    }
+}
+
+pub(crate) fn visibility(book: &Workbook, sheet: &Sheet, mode: Visibility) -> RowVisibility {
+    let mut filtered = match mode {
+        Visibility::Edited(row) => {
+            let mut rows = sheet.filter_hidden_rows.clone();
+            rows.remove(&row);
+            rows
+        }
+        _ => BTreeSet::new(),
+    };
+    let mut table_active = false;
+    let mut remaining = crate::edit::MAX_RANGE_EDIT_CELLS;
+    let mut add = |filter: &AutoFilter| {
+        let range = filter.range;
+        if range.start_row >= range.end_row {
+            return;
+        }
+        let preserved =
+            filter.is_preserved() || (mode == Visibility::Open && filter.columns.is_empty());
+        let mut folded = None;
+        let cost = filter.columns.len().max(1);
+        let mut excludes = |row| {
+            if preserved || remaining < cost {
+                return if mode == Visibility::Open {
+                    sheet.is_row_hidden(row)
+                } else {
+                    sheet.filter_hidden_rows.contains(&row)
+                };
+            }
+            remaining -= cost;
+            !folded
+                .get_or_insert_with(|| filter.folded())
+                .matches_folded(book, sheet, row)
+        };
+        let rows = range.start_row + 1..=range.end_row;
+        if mode == Visibility::Open {
+            // Examine only saved hidden records, without scanning blank Excel rows.
+            filtered.extend(
+                sheet
+                    .rows
+                    .range(rows)
+                    .filter_map(|(&r, s)| (s.hidden && excludes(r)).then_some(r)),
+            );
+        } else if let Visibility::Edited(row) = mode {
+            if rows.contains(&row) && excludes(row) {
+                filtered.insert(row);
+            }
+        } else if mode == Visibility::Reapply {
+            for row in rows {
+                if sheet.is_row_hidden(row) && !sheet.filter_hidden_rows.contains(&row) {
+                    continue;
+                }
+                if excludes(row) {
+                    filtered.insert(row);
+                }
+            }
+        }
+    };
+    if let Some(f) = &sheet.auto_filter {
+        add(f);
+    }
+    for f in sheet
+        .tables
+        .iter()
+        .filter_map(|t| t.autofilter.as_ref())
+        .filter(|f| f.raw_inner_xml.is_some())
+    {
+        let Some(rule) = f.criteria() else { continue };
+        if !rule.columns.is_empty() {
+            table_active = true;
+            add(&rule);
+        }
+    }
+    if mode == Visibility::Restore {
+        filtered.clone_from(&sheet.filter_hidden_rows);
+    }
+    RowVisibility {
+        filtered,
+        table_active,
+        mode,
     }
 }
