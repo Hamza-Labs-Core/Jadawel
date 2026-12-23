@@ -618,6 +618,8 @@ type RewrittenPart = (Arc<[u8]>, Option<Arc<str>>);
 /// is one part in the file too, so it is rewritten once and stays shared.
 #[derive(Default)]
 pub(crate) struct Rewriter {
+    /// The sheet is a copy, which refers to itself now.
+    is_copy: bool,
     /// By address. The original is kept so that its address is not used again.
     parts: HashMap<*const u8, RewrittenPart>,
     drawings: HashMap<*const u8, (Arc<str>, Vec<Arc<str>>)>,
@@ -626,6 +628,13 @@ pub(crate) struct Rewriter {
 }
 
 impl Rewriter {
+    pub fn for_a_copy() -> Self {
+        Self {
+            is_copy: true,
+            ..Self::default()
+        }
+    }
+
     fn new_text(&mut self, xml: String) -> Option<Arc<str>> {
         self.bytes = self.bytes.saturating_add(xml.len());
         self.too_large |= xml.len() > MAX_PART_BYTES || self.bytes > MAX_STORED_BYTES;
@@ -639,7 +648,7 @@ impl Rewriter {
         let new = std::str::from_utf8(bytes)
             .ok()
             .filter(|_| !self.too_large)
-            .and_then(|xml| rewrite_xml(xml, transform))
+            .and_then(|xml| rewrite_xml(xml, self.is_copy, transform))
             .and_then(|xml| self.new_text(xml));
         self.parts
             .insert(bytes.as_ptr(), (bytes.clone(), new.clone()));
@@ -651,7 +660,7 @@ impl Rewriter {
         if self.too_large {
             return None;
         }
-        let xml = rewrite_xml(old, transform)?;
+        let xml = rewrite_xml(old, self.is_copy, transform)?;
         let same = self
             .drawings
             .get(&old.as_ptr())
@@ -770,7 +779,35 @@ pub(crate) fn without_lost(xml: &str, rels: &str) -> Option<String> {
 }
 
 /// Rewrite chart references and the cell links of shapes. `None` if nothing changed.
-fn rewrite_xml(raw: &str, transform: &impl Fn(&str) -> String) -> Option<String> {
+/// `[Book.xlsx]Sheet!Table` after an edit, or `None` if the sheet is deleted.
+fn pivot_table_name(old: &str, transform: &impl Fn(&str) -> String) -> Option<String> {
+    const ALL: &str = "!$A:$XFD";
+    let Some((place, table)) = old.rsplit_once('!') else {
+        return Some(old.to_owned());
+    };
+    let inner = place.strip_prefix('\'').and_then(|p| p.strip_suffix('\''));
+    let plain = inner.map_or(place.to_owned(), |inner| inner.replace("''", "'"));
+    let at = plain.rfind(']').map_or(0, |end| end + 1);
+    let (book, sheet) = plain.split_at(at);
+    // Only a new name or the end of the sheet changes all of its cells.
+    let quoted = format!("'{}'{ALL}", sheet.replace('\'', "''"));
+    let new = transform(&quoted);
+    if new == quoted {
+        return Some(old.to_owned());
+    }
+    let new = new.strip_suffix(ALL)?;
+    let new = match new.strip_prefix('\'').and_then(|n| n.strip_suffix('\'')) {
+        Some(inner) => inner.replace("''", "'"),
+        None => new.to_owned(),
+    };
+    let place = format!("{book}{new}");
+    Some(match inner {
+        Some(_) => format!("'{}'!{table}", place.replace('\'', "''")),
+        None => format!("{place}!{table}"),
+    })
+}
+
+fn rewrite_xml(raw: &str, is_copy: bool, transform: &impl Fn(&str) -> String) -> Option<String> {
     let doc = roxmltree::Document::parse(raw).ok()?;
     let mut edits = Vec::new();
     for node in doc.descendants().filter(|n| n.is_element()) {
@@ -785,6 +822,19 @@ fn rewrite_xml(raw: &str, transform: &impl Fn(&str) -> String) -> Option<String>
         let is_chart = tag
             .namespace()
             .is_some_and(|n| n.ends_with("/chart") || n.ends_with("/chartex"));
+        // A copied sheet has no pivot tables, so its charts show those of the original.
+        let source = node.parent_element().filter(|_| is_chart && !is_copy);
+        let source = source.filter(|p| p.tag_name().name() == "pivotSource");
+        if let Some(source) = source.filter(|_| tag.name() == "name") {
+            // The pivot table that the chart shows.
+            let old = node.text().unwrap_or_default();
+            match pivot_table_name(old, transform) {
+                Some(new) if new == old => {}
+                Some(new) => edits.extend(node.first_child().map(|t| (t.range(), escape(&new)))),
+                None => edits.push((source.range(), String::new())),
+            }
+            continue;
+        }
         if !is_chart || !matches!(tag.name(), "f" | "sqref") {
             continue;
         }
@@ -920,6 +970,31 @@ mod tests {
         assert!(part(0).ends_with(b"New!A1</c:f>"));
         assert!((1..30).all(|i| Arc::ptr_eq(part(0), part(i))));
         assert_eq!(stored_bytes(&book), part(0).len());
+    }
+
+    #[test]
+    fn pivot_charts_follow_the_sheet_of_their_table() {
+        let after = |name: &str, new: Option<&str>, is_copy| {
+            let xml = format!(
+                r#"<c:chartSpace xmlns:c="{C}"><c:pivotSource><c:name>{name}</c:name><c:fmtId val="0"/></c:pivotSource></c:chartSpace>"#
+            );
+            let transform = |f: &str| match (f, new) {
+                ("'My ''A'''!$A:$XFD", Some(new)) => format!("{new}!$A:$XFD"),
+                ("'My ''A'''!$A:$XFD", None) => "#REF!".to_owned(),
+                _ => f.to_owned(),
+            };
+            let new = rewrite_xml(&xml, is_copy, &transform)?;
+            let name = new.split_once("<c:name>").map(|(_, rest)| rest);
+            Some(name.map_or("", |n| n.split_once('<').unwrap().0).to_owned())
+        };
+        let (plain, quoted) = ("[a.xlsx]My 'A'!P", "'[a.xlsx]My ''A'''!P");
+        let name = |text: &str| Some(text.to_owned());
+        assert_eq!(after(plain, Some("B"), false), name("[a.xlsx]B!P"));
+        assert_eq!(after(quoted, Some("'ب ج'"), false), name("'[a.xlsx]ب ج'!P"));
+        assert_eq!(after("My 'A'!P", Some("B"), false), name("B!P"));
+        assert_eq!(after(plain, None, false), name(""));
+        assert_eq!(after("[a.xlsx]Other!P", None, false), None);
+        assert_eq!(after(plain, Some("B"), true), None);
     }
 
     #[test]

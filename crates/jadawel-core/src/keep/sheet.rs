@@ -311,7 +311,10 @@ pub(super) fn write(
         Some(cells) => changes.edits.replace(data.range(), cells),
         None => {
             let new_cells = raw(child(new, "sheetData")?);
-            let new_cells = strings.translate(new_cells, sheet, kept.is_some() && !sheet.moved)?;
+            let same_places = kept.is_some() && !sheet.moved;
+            let special = own.special.as_ref();
+            let special = special.or(same_places.then_some(&*sheet.special));
+            let new_cells = strings.translate(new_cells, sheet, special)?;
             changes.edits.replace(data.range(), adopt(&new_cells, root));
         }
     }
@@ -382,7 +385,14 @@ pub(super) fn write(
         changes.set("tableParts", &tables);
     }
 
-    // What cannot be kept.
+    // What points to cells that are elsewhere now, and what cannot be kept.
+    if let Some(node) = child(root, "sheetPr").filter(|_| own.copy) {
+        // Macros know a sheet by this name, so there must not be two.
+        changes.edits.attribute(node, "codeName", None);
+    }
+    for (range, xml) in &own.edits {
+        changes.edits.replace(range.clone(), xml.as_str());
+    }
     let is_dropped = |n: &Node<'_, '_>| own.dropped.contains(&n.range().start);
     let views = child(root, "sheetViews").into_iter().flat_map(elements);
     for node in elements(root)

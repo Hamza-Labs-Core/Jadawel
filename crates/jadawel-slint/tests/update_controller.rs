@@ -11,11 +11,13 @@
 //! 2. Handoff failure cleanly unfreezing editing, preserving user session, and
 //!    restoring normal `WindowEvent::CloseRequested` behavior
 //! 3. Safe default Documents save path, rejecting save/export inside the managed
-//!    installation directory (bilingual error), and blocking update handoff when
-//!    the open workbook resides inside the installation directory
+//!    installation directory (bilingual error); a workbook that is open there
+//!    does not stop the update
 //! 4. Dirty/dialog/IME workbook -> save -> palette "Check for updates" restoring
 //!    `Available` (never auto-installing/exiting) until explicit "Update now"
-//! 5. UI-thread revalidation right before exit aborting exit if mutated
+//! 5. The question about unsaved changes: Save (in the open file, or through the
+//!    save dialog; both name what the file would lose), Don't save and Cancel, and
+//!    what each leaves for the new version to open
 //! 6. Cooperative cancellation on dismiss, racing completion queued right before
 //!    dismissal staying dismissed, live `Checking -> Downloading` progress +
 //!    user-reachable cancel button / Escape, and real `WindowEvent::CloseRequested`
@@ -28,21 +30,27 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use i_slint_backend_testing::ElementHandle;
+use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 use jadawel_core::EditSession;
+use jadawel_slint::reopen::{start_window, Opening};
 use jadawel_slint::update::{
     install_dir_blocked_error, is_path_inside_dir, parse_release_public_key, UpdateBackend,
-    RELEASE_PUB_HEX,
+    UpdateInjection, RELEASE_PUB_HEX,
 };
 use jadawel_slint::{
     bind_editor_with_update_backend, EditAction, JadawelEditor, KitText, UpdatePhase,
 };
 use maktab_kit::update::{
+    peers::{Handoff, Initiator, Progress, Stopped},
     AuthenticodePolicy, Lang, ReleaseAsset, StagedUpdate, TransferCause, TransferError,
     UpdateConfig, UpdateError,
 };
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model, SharedString};
+
+#[path = "../../jadawel-core/tests/package/mod.rs"]
+mod package;
+use package::{Package, SALES};
 
 const PATIENCE: Duration = Duration::from_secs(30);
 
@@ -98,6 +106,22 @@ fn click_label(component: &impl ComponentHandle, label: &str) {
     );
 }
 
+/// The button, not the text on it or another element of that name.
+fn click_button(component: &impl ComponentHandle, label: &str) {
+    let button = ElementHandle::find_by_accessible_label(component, label)
+        .filter(|e| e.size().width > 0.)
+        .filter(|e| e.accessible_role() == Some(AccessibleRole::Button))
+        // A dialog is above the toolbar.
+        .last()
+        .unwrap_or_else(|| panic!("no button labelled {label:?}"));
+    let (at, size) = (button.absolute_position(), button.size());
+    tap(
+        component.window(),
+        at.x + size.width / 2.,
+        at.y + size.height / 2.,
+    );
+}
+
 fn press_key(window: &slint::Window, text: impl Into<SharedString>) {
     let text = text.into();
     window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
@@ -131,7 +155,16 @@ fn sample_staged(version: &str) -> StagedUpdate {
     }
 }
 
+/// The folders of one test of this program, removed at its end.
+fn test_root() -> PathBuf {
+    std::env::temp_dir().join(format!("jadawel-controller-{}", std::process::id()))
+}
+
 fn test_config_with_install_dir(install_dir: PathBuf) -> UpdateConfig {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let staging = test_root().join(format!("staging-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
+    std::fs::create_dir_all(&install_dir).unwrap();
+    std::fs::create_dir_all(&staging).unwrap();
     let key = parse_release_public_key(RELEASE_PUB_HEX).unwrap();
     let mut cfg = UpdateConfig::with_dirs(
         "Jadawel",
@@ -140,16 +173,26 @@ fn test_config_with_install_dir(install_dir: PathBuf) -> UpdateConfig {
         "https://github.com/Hamza-Labs-Core/Jadawel/releases/latest/download/release.json",
         key,
         install_dir,
-        std::env::temp_dir().join(format!("jadawel-test-staging-{}", std::process::id())),
+        staging,
     );
     cfg.authenticode_policy = AuthenticodePolicy::RequireValid;
     cfg
 }
 
 fn default_test_config() -> UpdateConfig {
-    test_config_with_install_dir(
-        std::env::temp_dir().join(format!("jadawel-test-install-{}", std::process::id())),
-    )
+    test_config_with_install_dir(test_root().join("install"))
+}
+
+/// The workbooks the new version would open: their files and views.
+fn records(staging: &Path) -> Vec<String> {
+    let Ok(files) = std::fs::read_dir(staging.join("reopen")) else {
+        return vec![];
+    };
+    files
+        .map(|f| f.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        .map(|p| std::fs::read_to_string(p).unwrap())
+        .collect()
 }
 
 enum CheckMode {
@@ -214,16 +257,13 @@ impl MockBackend {
         g.outcome = outcome;
     }
 
+    /// The Kit asks this window on its event loop, so that has to run.
     fn wait_for_handoff_entered(&self) {
-        let (lock, cvar) = &self.handoff_gate;
-        let mut g = lock.lock().unwrap();
-        let deadline = Instant::now() + PATIENCE;
-        while !g.entered {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            assert!(!rem.is_zero(), "timed out waiting for handoff to start");
-            let (guard, _) = cvar.wait_timeout(g, rem).unwrap();
-            g = guard;
-        }
+        pump_until("the installation to start", || {
+            self.handoff_gate.0.lock().unwrap().entered
+        });
+        // The banner is told on the same loop.
+        pump();
     }
 
     fn release_handoff(&self, outcome: Result<(), UpdateError>) {
@@ -282,34 +322,48 @@ impl UpdateBackend for MockBackend {
         })
     }
 
-    fn handoff(
+    fn install(
         &self,
+        initiator: &Initiator,
         _config: &UpdateConfig,
-        _staged: &StagedUpdate,
+        staged: &StagedUpdate,
         _lang: Lang,
-        _relaunch_args: &[&str],
-    ) -> Result<(), UpdateError> {
-        self.handoff_calls.fetch_add(1, Ordering::SeqCst);
-        let (lock, cvar) = &self.handoff_gate;
-        let mut g = lock.lock().unwrap();
-        g.entered = true;
-        cvar.notify_all();
-        let deadline = Instant::now() + PATIENCE;
-        while !g.released {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            assert!(!rem.is_zero(), "timed out waiting for handoff release");
-            let (guard, _) = cvar.wait_timeout(g, rem).unwrap();
-            g = guard;
-        }
-        g.outcome.clone()
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<Handoff<()>, Stopped> {
+        let replace = || {
+            self.handoff_calls.fetch_add(1, Ordering::SeqCst);
+            let (lock, cvar) = &self.handoff_gate;
+            let mut g = lock.lock().unwrap();
+            g.entered = true;
+            cvar.notify_all();
+            let deadline = Instant::now() + PATIENCE;
+            while !g.released {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for handoff release");
+                let (guard, _) = cvar.wait_timeout(g, rem).unwrap();
+                g = guard;
+            }
+            g.outcome.clone()
+        };
+        initiator.update(&staged.version, cancel, progress, replace, |()| Ok(()))
     }
 
-    fn handoff_replaces_in_place(&self) -> bool {
+    fn replaces_in_place(&self) -> bool {
         self.replaces_in_place
     }
 }
 
 fn new_editor_with_backend_and_config(
+    backend: Arc<MockBackend>,
+    config: UpdateConfig,
+    source: Option<PathBuf>,
+) -> (JadawelEditor, Arc<AtomicUsize>) {
+    editor_on(EditSession::new_blank(false), backend, config, source)
+}
+
+fn editor_on(
+    session: EditSession,
     backend: Arc<MockBackend>,
     config: UpdateConfig,
     source: Option<PathBuf>,
@@ -321,7 +375,7 @@ fn new_editor_with_backend_and_config(
     // Single production binding path: NO second updater attached.
     let _handle = bind_editor_with_update_backend(
         &ui,
-        EditSession::new_blank(false),
+        session,
         source,
         config,
         false,
@@ -366,21 +420,15 @@ fn delayed_handoff_freezes_edits_ime_clipboard_dialogs_and_window_close() {
     assert_eq!(backend.check_calls.load(Ordering::SeqCst), 1);
     assert!(!ui.get_update_installing());
 
-    // 2. Open dialog (Save / Rename) BEFORE install blocks handoff safely.
+    // 2. Open dialog (Save / Rename) is open: it closes, as its Cancel does.
     ui.invoke_open_dialog("rename".into(), "Sheet1".into());
     assert_eq!(ui.get_dialog(), "rename");
     assert!(ui.get_editing_active());
-    ui.invoke_install_update();
-    pump();
-    assert_eq!(ui.get_update_phase(), UpdatePhase::Blocked);
-    assert!(!ui.get_update_installing());
-    assert_eq!(backend.handoff_calls.load(Ordering::SeqCst), 0);
-    press_key(ui.window(), Key::Escape);
-    assert!(ui.get_dialog().is_empty());
 
-    // 3. Trigger Update now -> enters delayed handoff and freezes ALL edits immediately.
+    // 3. Trigger Update now -> enters delayed handoff and freezes ALL edits.
     ui.invoke_install_update();
     backend.wait_for_handoff_entered();
+    assert!(ui.get_dialog().is_empty());
     assert_eq!(ui.get_update_phase(), UpdatePhase::Closing);
     assert!(ui.get_update_busy());
     assert!(ui.get_update_installing());
@@ -442,7 +490,7 @@ fn delayed_handoff_freezes_edits_ime_clipboard_dialogs_and_window_close() {
     assert_eq!(ui.get_update_phase(), UpdatePhase::Closing);
     assert!(ui.get_update_installing());
 
-    // 5. Release handoff with Ok(()) -> clean revalidation passes, exit hook fires and hides window.
+    // 5. Release handoff with Ok(()) -> the exit hook fires and hides window.
     backend.release_handoff(Ok(()));
     pump_until("exit hook fired", || exits.load(Ordering::SeqCst) == 1);
     assert_eq!(backend.handoff_calls.load(Ordering::SeqCst), 1);
@@ -566,8 +614,7 @@ fn default_save_path_and_install_dir_save_and_handoff_guards() {
 
     // 3. Opening an existing workbook inside install_dir:
     //    - suggested save path redirects OUTSIDE install_dir
-    //    - update handoff is BLOCKED with bilingual warning while the file exists inside install_dir
-    //    - saving elsewhere releases the open path. Setup keeps the original.
+    //    - the update goes on: setup keeps files that are not its own
     let dangerous_source = install_dir.join("legacy-in-install.xlsx");
     std::fs::write(&dangerous_source, b"legacy workbook").unwrap();
     let backend2 = MockBackend::new(CheckMode::Immediate(Ok(Some(sample_staged("0.2.0")))));
@@ -588,39 +635,7 @@ fn default_save_path_and_install_dir_save_and_handoff_guards() {
     assert!(!ui2.get_dirty());
     assert!(!ui2.get_editing_active());
 
-    // Clean workbook inside install_dir MUST block handoff in English and Arabic!
-    ui2.invoke_install_update();
-    pump();
-    assert_eq!(ui2.get_update_phase(), UpdatePhase::Blocked);
-    assert!(!ui2.get_update_installing());
-    assert!(ui2
-        .get_update_message()
-        .as_str()
-        .contains("inside the installation folder"));
-    assert!(ui2.get_update_message().contains("legacy-in-install.xlsx"));
-    assert_eq!(backend2.handoff_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(exits2.load(Ordering::SeqCst), 0);
-
-    ui2.set_ui_rtl(true);
-    pump();
-    assert!(ui2
-        .get_update_message()
-        .as_str()
-        .contains("داخل مجلد التثبيت"));
-    ui2.set_ui_rtl(false);
-
-    // Save a copy elsewhere and leave the original for setup.
-    let safe_copy = safe_dir.join("safe-copy.xlsx");
-    ui2.set_parameter(safe_copy.to_string_lossy().as_ref().into());
-    assert!(ui2.invoke_action(EditAction::Save, 0));
-    assert!(!is_path_inside_dir(
-        Path::new(ui2.get_workbook_path().as_str()),
-        &install_dir
-    ));
-    assert!(dangerous_source.exists());
-
     // A separate backend refusal still unfreezes the editor and permits retry.
-
     backend2.reset_handoff_gate(Err(install_dir_blocked_error("workbook appeared")));
     ui2.invoke_install_update();
     backend2.wait_for_handoff_entered();
@@ -633,7 +648,7 @@ fn default_save_path_and_install_dir_save_and_handoff_guards() {
     assert!(ui2
         .get_update_message()
         .as_str()
-        .contains("inside the installation folder"));
+        .contains("installation folder has changed"));
     assert_eq!(exits2.load(Ordering::SeqCst), 0);
     assert_eq!(backend2.handoff_calls.load(Ordering::SeqCst), 1);
 
@@ -649,39 +664,34 @@ fn default_save_path_and_install_dir_save_and_handoff_guards() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
-fn dirty_save_palette_check_stays_available_until_explicit_update_now() {
+/// 0.2.0 is ready, and the workbook has unsaved work.
+fn unsaved_editor(
+    session: EditSession,
+    source: Option<PathBuf>,
+) -> (JadawelEditor, Arc<AtomicUsize>, Arc<MockBackend>, PathBuf) {
     let backend = MockBackend::new(CheckMode::Immediate(Ok(Some(sample_staged("0.2.0")))));
-    let (ui, exits) = new_editor_with_backend(backend.clone());
-
+    let config = default_test_config();
+    let staging = config.staging_dir.clone();
+    let (ui, exits) = editor_on(session, backend.clone(), config, source);
     ui.invoke_check_updates();
     pump_until("Available banner", || {
         ui.get_update_phase() == UpdatePhase::Available
     });
-
-    // Make workbook dirty.
     ui.set_draft("42".into());
     assert!(ui.invoke_action(EditAction::Commit, 0));
     ui.invoke_focus_grid();
     assert!(ui.get_dirty());
+    (ui, exits, backend, staging)
+}
 
-    // Attempting Update now while dirty blocks safely without launching handoff.
-    ui.invoke_install_update();
-    pump();
-    assert_eq!(ui.get_update_phase(), UpdatePhase::Blocked);
-    assert!(!ui.get_update_installing());
-    assert_eq!(backend.handoff_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(exits.load(Ordering::SeqCst), 0);
+fn dirty_save_palette_check_stays_available_until_explicit_update_now() {
+    let (ui, exits, backend, _) = unsaved_editor(EditSession::new_blank(false), None);
 
     // Save workbook to a temporary .xlsx file so dirty becomes false.
-    let save_file = std::env::temp_dir().join(format!(
-        "jadawel-update-save-test-{}.xlsx",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&save_file);
+    let save_file = test_root().join("saved-first.xlsx");
     ui.set_parameter(save_file.to_string_lossy().as_ref().into());
     assert!(ui.invoke_action(EditAction::Save, 0));
     assert!(!ui.get_dirty());
-    let _ = std::fs::remove_file(&save_file);
 
     // Selecting "Check for updates" from palette MUST restore Available and NEVER
     // auto-install or exit!
@@ -693,7 +703,6 @@ fn dirty_save_palette_check_stays_available_until_explicit_update_now() {
     assert_eq!(exits.load(Ordering::SeqCst), 0);
 
     // Only an explicit "Update now" launches the handoff.
-    backend.reset_handoff_gate(Ok(()));
     backend.release_handoff(Ok(()));
     ui.invoke_install_update();
     pump_until("explicit Update now exits", || {
@@ -702,27 +711,281 @@ fn dirty_save_palette_check_stays_available_until_explicit_update_now() {
     assert_eq!(backend.handoff_calls.load(Ordering::SeqCst), 1);
 }
 
-fn post_handoff_revalidation_aborts_exit_if_workbook_mutated() {
-    let backend = MockBackend::new(CheckMode::Immediate(Ok(Some(sample_staged("0.2.0")))));
-    let (ui, exits) = new_editor_with_backend(backend.clone());
+fn cancelling_the_question_keeps_everything_as_it_was() {
+    let (ui, exits, backend, staging) = unsaved_editor(EditSession::new_blank(false), None);
+    // Another dialog does not hide the question.
+    ui.invoke_open_about();
+    ui.invoke_install_update();
+    pump_until("the question", || ui.get_update_asking());
+    assert_eq!(ui.get_dialog(), "update");
+    assert_eq!(ui.get_update_phase(), UpdatePhase::Waiting);
+    assert!(!ui.get_update_installing());
+    press_key(ui.window(), Key::Escape);
+    pump_until("the update is offered again", || {
+        ui.get_update_phase() == UpdatePhase::Available
+    });
+    assert!(!ui.get_update_asking() && ui.get_dialog().is_empty());
 
+    // The banner's Cancel does the same, also from the save dialog.
+    ui.set_ui_rtl(true);
+    ui.invoke_install_update();
+    pump_until("the question again", || ui.get_update_asking());
+    press_key(ui.window(), Key::Return);
+    assert_eq!(ui.get_dialog(), "save");
+    ui.invoke_dismiss_update();
+    pump_until("the update is offered once more", || {
+        ui.get_update_phase() == UpdatePhase::Available && !ui.get_update_asking()
+    });
+    assert!(ui.get_dialog().is_empty());
+
+    assert_eq!(backend.handoff_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(exits.load(Ordering::SeqCst), 0);
+    assert!(records(&staging).is_empty());
+    assert!(ui.get_dirty() && ui.window().is_visible());
+    assert!(ui.invoke_action(EditAction::Undo, 0));
+    assert!(!ui.get_dirty());
+}
+
+/// A workbook with a defined name that Jadawel cannot keep.
+fn workbook_with_losses() -> EditSession {
+    use std::io::Write;
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, text) in [
+        (
+            "xl/workbook.xml",
+            r#"<workbook><sheets><sheet name="One"/></sheets><definedNames><definedName name="Bad" localSheetId="x">A1</definedName></definedNames></workbook>"#,
+        ),
+        (
+            "xl/worksheets/sheet1.xml",
+            "<worksheet><sheetData/></worksheet>",
+        ),
+    ] {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(text.as_bytes()).unwrap();
+    }
+    let data = zip.finish().unwrap().into_inner();
+    EditSession::open(&data, Some("losses.xlsx"), &Default::default()).unwrap()
+}
+
+fn saving_shows_the_losses_and_brings_the_new_file_back() {
+    let (ui, exits, backend, staging) = unsaved_editor(workbook_with_losses(), None);
+    ui.invoke_open_dialog("save".into(), ui.get_save_path());
+    let losses = ui.get_omissions();
+    assert!(!losses.is_empty(), "the usual save dialog lists losses");
+    press_key(ui.window(), Key::Escape);
+    assert!(ui.invoke_navigate(4, 1, false));
+
+    ui.invoke_install_update();
+    pump_until("the question", || ui.get_update_asking());
+    if jadawel_slint::ui_has_debug_info() {
+        click_button(&ui, "Save");
+    } else {
+        press_key(ui.window(), Key::Return);
+    }
+    assert_eq!(ui.get_dialog(), "save");
+    assert_eq!(ui.get_omissions(), losses);
+    let file = test_root().join("saved.xlsx");
+    type_text(ui.window(), &file.to_string_lossy());
+    press_key(ui.window(), Key::Return);
+    backend.wait_for_handoff_entered();
+    assert!(file.is_file() && !ui.get_update_asking() && ui.get_update_installing());
+    let saved = records(&staging);
+    assert_eq!(saved.len(), 1);
+    assert!(saved[0].contains("saved.xlsx"), "{saved:?}");
+    assert!(
+        saved[0].contains(ui.invoke_view_state().as_str()),
+        "{saved:?}"
+    );
+    backend.release_handoff(Ok(()));
+    pump_until("exit", || exits.load(Ordering::SeqCst) == 1);
+    // The new version reads the record after this process.
+    assert_eq!(records(&staging).len(), 1);
+}
+
+/// A window on `file` as the app opens it, with unsaved work and the question.
+fn asked_about(
+    file: &Path,
+    config: UpdateConfig,
+    installed: bool,
+    change: EditAction,
+) -> (JadawelEditor, Arc<AtomicUsize>, Arc<MockBackend>) {
+    let backend = MockBackend::new(CheckMode::Immediate(Ok(Some(sample_staged("0.2.0")))));
+    let exits = Arc::new(AtomicUsize::new(0));
+    let exits_cb = exits.clone();
+    let updates = UpdateInjection {
+        config: config.clone(),
+        installed,
+        backend: backend.clone(),
+        on_exit: Arc::new(move |win: &JadawelEditor| {
+            exits_cb.fetch_add(1, Ordering::SeqCst);
+            let _ = win.hide();
+        }),
+    };
+    let opening = Opening {
+        file: Some(file.into()),
+        rtl: Some(false),
+        ..Default::default()
+    };
+    let ui = start_window(&opening, false, || Ok(config), Some(updates)).unwrap();
+    ui.window().set_size(LogicalSize::new(1360., 840.));
+    ui.show().unwrap();
+    pump();
     ui.invoke_check_updates();
     pump_until("Available banner", || {
         ui.get_update_phase() == UpdatePhase::Available
     });
-
+    assert!(ui.invoke_action(change, 0));
+    ui.invoke_focus_grid();
+    assert!(ui.get_dirty());
     ui.invoke_install_update();
-    backend.wait_for_handoff_entered();
-    assert!(ui.get_update_installing());
+    pump_until("the question", || ui.get_update_asking());
+    assert_eq!(ui.get_dialog(), "update");
+    (ui, exits, backend)
+}
 
-    // Simulate an unexpected mutation bypassing UI guards right before handoff finishes.
-    ui.set_dirty(true);
+fn save_writes_the_open_file_and_updates() {
+    let file = test_root().join("open.xlsx");
+    let before = Package::new().bytes();
+    std::fs::write(&file, &before).unwrap();
+    let config = default_test_config();
+    let staging = config.staging_dir.clone();
+    let (ui, exits, backend) = asked_about(&file, config, false, EditAction::Bold);
+    // Save asks nothing more: there is nothing to lose.
+    press_key(ui.window(), Key::Return);
+    backend.wait_for_handoff_entered();
+    assert!(!ui.get_update_asking() && !ui.get_dirty());
+    assert!(ui.get_dialog().is_empty() && ui.get_save_warning().is_empty());
+    assert_ne!(std::fs::read(&file).unwrap(), before);
+    let saved = records(&staging);
+    assert_eq!(saved.len(), 1);
+    assert!(saved[0].contains("open.xlsx"), "{saved:?}");
     backend.release_handoff(Ok(()));
-    pump_until("revalidation aborts to Blocked", || {
-        ui.get_update_phase() == UpdatePhase::Blocked
+    pump_until("exit", || exits.load(Ordering::SeqCst) == 1);
+}
+
+fn save_names_what_the_open_file_would_lose_before_the_update() {
+    const RULE: &str = r#"<conditionalFormatting sqref="A2:A3"><cfRule type="expression" priority="1"><formula>$A$1&gt;1</formula></cfRule></conditionalFormatting>"#;
+    let file = test_root().join("rule.xlsx");
+    let before = Package::new().after(SALES, "</sheetData>", RULE).bytes();
+    std::fs::write(&file, &before).unwrap();
+    // The rule is lost with the cell that it uses.
+    let (ui, exits, backend) =
+        asked_about(&file, default_test_config(), false, EditAction::DeleteRow);
+    press_key(ui.window(), Key::Return);
+    let lost = ui.get_save_warning();
+    assert!(lost.contains("conditional formatting"), "{lost}");
+    assert!(ui.get_update_asking() && ui.get_dialog().is_empty());
+
+    // Cancel goes back to the question, also from the dialog for a copy.
+    press_key(ui.window(), Key::Escape);
+    assert!(ui.get_save_warning().is_empty() && ui.get_update_asking());
+    assert_eq!(ui.get_dialog(), "update");
+    press_key(ui.window(), Key::Return);
+    assert_eq!(ui.get_save_warning(), lost);
+    press_key(ui.window(), Key::Return);
+    assert_eq!(ui.get_dialog(), "save");
+    assert!(!ui.get_omissions().is_empty());
+    press_key(ui.window(), Key::Escape);
+    assert_eq!(ui.get_dialog(), "update");
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    assert_eq!(backend.handoff_calls.load(Ordering::SeqCst), 0);
+
+    // When the update is called off, the list of losses goes with the question.
+    press_key(ui.window(), Key::Return);
+    assert_eq!(ui.get_save_warning(), lost);
+    ui.invoke_dismiss_update();
+    pump_until("the update is offered again", || {
+        ui.get_update_phase() == UpdatePhase::Available && !ui.get_update_asking()
     });
+    assert!(ui.get_save_warning().is_empty() && ui.get_dialog().is_empty());
+    assert!(ui.get_dirty());
+
+    // "Replace anyway" is the second button. It saves, and the update goes on.
+    ui.invoke_install_update();
+    pump_until("the question again", || ui.get_update_asking());
+    press_key(ui.window(), Key::Return);
+    press_key(ui.window(), Key::Tab);
+    press_key(ui.window(), Key::Return);
+    backend.wait_for_handoff_entered();
+    assert!(!ui.get_dirty() && ui.get_save_warning().is_empty());
+    assert_ne!(std::fs::read(&file).unwrap(), before);
+    backend.release_handoff(Ok(()));
+    pump_until("exit", || exits.load(Ordering::SeqCst) == 1);
+}
+
+fn a_save_that_fails_keeps_the_question_and_says_why() {
+    let config = default_test_config();
+    std::fs::create_dir_all(&config.install_dir).unwrap();
+    // Nothing is ever saved in the folder of the app.
+    let file = config.install_dir.join("inside.xlsx");
+    let before = Package::new().bytes();
+    std::fs::write(&file, &before).unwrap();
+    let (ui, exits, backend) = asked_about(&file, config, true, EditAction::Bold);
+    press_key(ui.window(), Key::Return);
+    assert!(ui.get_update_asking() && ui.get_dirty());
+    assert_eq!(ui.get_dialog(), "update");
+    assert!(!ui.get_message().is_empty());
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    std::fs::remove_file(&file).unwrap();
+    press_key(ui.window(), Key::Escape);
+    pump_until("the update is offered again", || {
+        ui.get_update_phase() == UpdatePhase::Available && !ui.get_update_asking()
+    });
+    assert_eq!(backend.handoff_calls.load(Ordering::SeqCst), 0);
     assert_eq!(exits.load(Ordering::SeqCst), 0);
-    assert!(!ui.get_update_installing());
+}
+
+fn not_saving_brings_back_only_what_was_saved() {
+    for source in [None, Some(test_root().join("before.xlsx"))] {
+        let named = source.is_some();
+        let (ui, exits, backend, staging) = unsaved_editor(EditSession::new_blank(false), source);
+        ui.invoke_install_update();
+        pump_until("the question", || ui.get_update_asking());
+        if jadawel_slint::ui_has_debug_info() {
+            click_button(&ui, "Don’t save");
+        } else {
+            ui.invoke_update_answer(true);
+        }
+        backend.wait_for_handoff_entered();
+        let saved = records(&staging);
+        assert_eq!(saved.len(), usize::from(named));
+        assert!(saved.iter().all(|r| r.contains("before.xlsx")), "{saved:?}");
+        // A failed installation gives the window back with its changes.
+        backend.release_handoff(Err(UpdateError::Io("disk full".into())));
+        pump_until("the failure", || {
+            ui.get_update_phase() == UpdatePhase::Failed && !ui.get_update_installing()
+        });
+        assert!(ui.get_dirty() && records(&staging).is_empty());
+        assert_eq!(exits.load(Ordering::SeqCst), 0);
+    }
+}
+
+fn what_is_being_typed_is_entered_before_the_question() {
+    let backend = MockBackend::new(CheckMode::Immediate(Ok(Some(sample_staged("0.2.0")))));
+    let (ui, _) = new_editor_with_backend(backend.clone());
+    ui.invoke_check_updates();
+    pump_until("Available banner", || {
+        ui.get_update_phase() == UpdatePhase::Available
+    });
+    // What cannot be entered stays as it was typed, and is not lost.
+    // No cell holds this many characters.
+    let long = "a".repeat(32768);
+    for (typed, entered) in [("12", true), (long.as_str(), false)] {
+        ui.invoke_focus_formula();
+        ui.set_draft(typed.into());
+        ui.invoke_install_update();
+        pump_until("the question", || ui.get_update_asking());
+        assert!(ui.get_dirty());
+        assert_eq!(ui.get_draft(), typed);
+        assert_eq!(ui.get_message().is_empty(), entered);
+        assert_eq!(backend.handoff_calls.load(Ordering::SeqCst), 0);
+        press_key(ui.window(), Key::Escape);
+        pump_until("the update is offered again", || {
+            ui.get_update_phase() == UpdatePhase::Available
+        });
+        assert_eq!(ui.get_draft(), typed);
+    }
 }
 
 fn cooperative_cancellation_queued_completion_race_and_close_shutdown() {
@@ -922,32 +1185,6 @@ fn unix_in_place_replacement_supersedes_process_and_hides_dead_retry() {
     ui.invoke_check_updates();
     pump();
     assert_eq!(backend.check_calls.load(Ordering::SeqCst), 1);
-
-    // 2. Unix successful in-place replacement when workbook becomes dirty before exit:
-    //    keeps window open without restoring Blocked or allowing retries/checks.
-    let backend2 = MockBackend::with_replaces_in_place(
-        CheckMode::Immediate(Ok(Some(sample_staged("0.2.0")))),
-        true,
-    );
-    let (ui2, exits2) = new_editor_with_backend(backend2.clone());
-    ui2.invoke_check_updates();
-    pump_until("Unix dirty-post-replace Available", || {
-        ui2.get_update_phase() == UpdatePhase::Available
-    });
-    ui2.invoke_install_update();
-    backend2.wait_for_handoff_entered();
-    ui2.set_dirty(true);
-    backend2.release_handoff(Ok(()));
-    pump_until("Unix dirty-post-replace unfrozen to Idle", || {
-        !ui2.get_update_installing() && ui2.get_update_phase() == UpdatePhase::Idle
-    });
-    assert_eq!(exits2.load(Ordering::SeqCst), 0);
-    assert!(ui2.window().is_visible());
-    ui2.invoke_check_updates();
-    ui2.invoke_install_update();
-    pump();
-    assert_eq!(backend2.check_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(backend2.handoff_calls.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -958,8 +1195,15 @@ fn production_update_controller_hardening_guarantees() {
     handoff_failure_unfreezes_editing_and_restores_window_close();
     default_save_path_and_install_dir_save_and_handoff_guards();
     dirty_save_palette_check_stays_available_until_explicit_update_now();
-    post_handoff_revalidation_aborts_exit_if_workbook_mutated();
+    cancelling_the_question_keeps_everything_as_it_was();
+    saving_shows_the_losses_and_brings_the_new_file_back();
+    save_writes_the_open_file_and_updates();
+    save_names_what_the_open_file_would_lose_before_the_update();
+    a_save_that_fails_keeps_the_question_and_says_why();
+    not_saving_brings_back_only_what_was_saved();
+    what_is_being_typed_is_entered_before_the_question();
     cooperative_cancellation_queued_completion_race_and_close_shutdown();
     update_banner_keyboard_shortcuts_survive_held_modifiers();
     unix_in_place_replacement_supersedes_process_and_hides_dead_retry();
+    let _ = std::fs::remove_dir_all(test_root());
 }

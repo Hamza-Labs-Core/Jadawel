@@ -4,7 +4,6 @@ use std::time::Duration;
 use crate::clock::{CalcClock, MonotonicDeadline};
 use crate::error::Result;
 use crate::formula::cells::{is_shared, FormulaCells, RangeKey, SharedRanges};
-use crate::formula::parser::parse_formula;
 use crate::formula::tables;
 use crate::formula::EvalStart;
 use crate::model::{CellError, Workbook};
@@ -294,6 +293,16 @@ const MAX_NAME_DEPTH: usize = 8;
 /// Parser nesting allowed inside a defined name's definition.
 const NAME_PARSE_DEPTH: usize = 64;
 
+/// Whether a function only asks where these cells are, as `COLUMN(B:B)` does. It can be
+/// in one of them.
+fn is_only_located(function: &str, arg: &Expr) -> bool {
+    matches!(function, "ROW" | "COLUMN" | "ROWS" | "COLUMNS")
+        && matches!(
+            arg,
+            Expr::CellRef { .. } | Expr::RangeRef { .. } | Expr::Name(_)
+        )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_expr_deps_budgeted(
     wb: &Workbook,
@@ -392,8 +401,8 @@ fn collect_expr_deps_budgeted(
                 name_depth,
             )
         }
-        Expr::Call { args, .. } => {
-            for a in args {
+        Expr::Call { name, args } => {
+            for a in args.iter().filter(|arg| !is_only_located(name, arg)) {
                 if collect_expr_deps_budgeted(
                     wb,
                     formula_cells,
@@ -420,7 +429,7 @@ fn collect_expr_deps_budgeted(
             let Some((scope, def)) = wb.resolve_name(current_sheet, name) else {
                 return false;
             };
-            let Ok(mut sub) = parse_formula(def, NAME_PARSE_DEPTH) else {
+            let Ok(mut sub) = wb.parse_formula(def, NAME_PARSE_DEPTH) else {
                 return false;
             };
             tables::resolve(wb, (scope, u32::MAX, u32::MAX), &mut sub);
@@ -546,8 +555,8 @@ fn collect_expr_deps_with_deadline(
                 name_depth,
             )
         }
-        Expr::Call { args, .. } => {
-            for a in args {
+        Expr::Call { name, args } => {
+            for a in args.iter().filter(|arg| !is_only_located(name, arg)) {
                 if collect_expr_deps_with_deadline(
                     wb,
                     formula_cells,
@@ -572,7 +581,7 @@ fn collect_expr_deps_with_deadline(
             let Some((scope, def)) = wb.resolve_name(current_sheet, name) else {
                 return Ok(false);
             };
-            let Ok(mut sub) = parse_formula(def, NAME_PARSE_DEPTH) else {
+            let Ok(mut sub) = wb.parse_formula(def, NAME_PARSE_DEPTH) else {
                 return Ok(false);
             };
             tables::resolve(wb, (scope, u32::MAX, u32::MAX), &mut sub);

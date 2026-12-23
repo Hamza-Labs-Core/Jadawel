@@ -30,10 +30,11 @@ The second row of the box has five options:
 2. Type what you look for, then what to put in its place. Leave the second field empty to remove the text.
 3. Press **Replace** to change the selected match and go to the next one, or **Replace all** to change every match.
 
-**Replace all** is one step: one <kbd>Ctrl+Z</kbd> brings everything back.
+**Replace all** is one step: one <kbd>Ctrl+Z</kbd> brings everything back. If a change is too large to be undone, Jadawel says so and does not make it.
 
 - To change formulas, turn on **Look in formulas**. A formula that would no longer be valid stays as it was.
 - The result of a formula cannot be replaced. The box says how many cells stayed as they were.
+- A number, percentage or date changes only if it then shows exactly what you asked for. Otherwise it stays as it was.
 - Rows hidden by a filter and hidden sheets are not changed.
 - A cell keeps its format, and a text with several fonts keeps them.
 
