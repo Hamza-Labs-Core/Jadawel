@@ -2,6 +2,7 @@
 //! Reversible spreadsheet editing session (`EditSession`), live formula recalculation,
 //! structural row/column shifting with A1 reference rewriting, and bounded undo/redo.
 
+mod axis;
 mod cut;
 mod paste;
 mod sort_filter;
@@ -2438,14 +2439,19 @@ impl EditSession {
             if sheet_idx == 0 {
                 // Invalidate unqualified references in workbook-scoped defined names that targeted sheet 0.
                 for expr in wb.defined_names.values_mut() {
-                    let updated = shift_formula_refs_scoped(
-                        expr,
-                        &removed_name,
-                        &removed_name,
-                        0,
-                        -(MAX_EXCEL_ROWS as i64),
-                        true,
-                    );
+                    // All rows go, and then the columns, for names of whole ones.
+                    let mut updated = expr.clone();
+                    for (count, is_row) in [(MAX_EXCEL_ROWS, true), (MAX_EXCEL_COLS, false)] {
+                        let count = -i64::from(count);
+                        updated = shift_formula_refs_scoped(
+                            &updated,
+                            &removed_name,
+                            &removed_name,
+                            0,
+                            count,
+                            is_row,
+                        );
+                    }
                     if updated != *expr {
                         *expr = updated;
                     }
@@ -4253,10 +4259,65 @@ fn rewrite_every_formula(wb: &mut Workbook, rewrite: impl Fn(&str, &str) -> Stri
     }
 }
 
+/// Whether Excel would take the name of a sheet for a cell or a value: `Q1`, `R1C1`, `TRUE`.
+fn looks_like_a_cell(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    let digits = |text: &str| text.bytes().take_while(u8::is_ascii_digit).count();
+    let letters = name.bytes().take_while(u8::is_ascii_uppercase).count();
+    let is_a1 = (1..=3).contains(&letters)
+        && letters < name.len()
+        && letters + digits(&name[letters..]) == name.len();
+    // A row, a column, or both: `R`, `C2`, `R1C1`, and whatever starts like the last.
+    let rest = name.strip_prefix('R').map(|rest| &rest[digits(rest)..]);
+    let is_r1c1 = rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('C'));
+    is_a1 || is_r1c1 || matches!(&*name, "C" | "TRUE" | "FALSE")
+}
+
+/// A formula in which names of sheets that look like cells are in quotes. Excel does not
+/// read them otherwise.
+pub(crate) fn quote_sheet_names(formula: &str) -> std::borrow::Cow<'_, str> {
+    if !formula.contains('!') {
+        return formula.into();
+    }
+    let mut out = String::new();
+    // What is in `out`. Nothing is copied until something changes.
+    let mut done = 0;
+    let mut i = 0;
+    while let Some(ch) = formula[i..].chars().next() {
+        let skipped = cut::quoted_len(&formula[i..])
+            .or_else(|| external_ref_len(formula, i))
+            .or_else(|| skip_structured_ref_brackets(formula, i).map(|end| end - i));
+        if let Some(len) = skipped {
+            i += len;
+            continue;
+        }
+        let before = formula[..i].chars().next_back();
+        // The last sheet of `Jan:Q1!A1` cannot be in quotes alone.
+        let starts = before
+            .is_none_or(|c| !(c.is_alphanumeric() || matches!(c, '_' | '!' | '.' | '$' | ':')));
+        if let Some((len, name)) = parse_sheet_prefix(&formula[i..]).filter(|_| starts) {
+            if ch != '\'' && looks_like_a_cell(&name) {
+                out.push_str(&formula[done..i]);
+                out.push_str(&format_sheet_qualifier(&name));
+                done = i + len;
+            }
+            i += len;
+            continue;
+        }
+        i += ch.len_utf8();
+    }
+    if done == 0 {
+        return formula.into();
+    }
+    out.push_str(&formula[done..]);
+    out.into()
+}
+
 fn format_sheet_qualifier(name: &str) -> String {
     let simple = !name.is_empty()
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        && !name.as_bytes()[0].is_ascii_digit();
+        && !name.as_bytes()[0].is_ascii_digit()
+        && !looks_like_a_cell(name);
     if simple {
         format!("{name}!")
     } else {
@@ -4392,7 +4453,7 @@ fn external_ref_len(formula: &str, start: usize) -> Option<usize> {
     if formula[name..].starts_with(':') || !formula[end..].starts_with('!') {
         return None;
     }
-    let cells = parse_a1_cell_or_range(&formula[end + 1..]).map_or(0, |(len, _)| len);
+    let cells = axis::reference_len(&formula[end + 1..]).unwrap_or(0);
     Some(end + 1 + cells - start)
 }
 
@@ -4443,7 +4504,7 @@ fn replace_sheet_refs_in_formula(formula: &str, old_name: &str, new_name: Option
                     } else {
                         // Deleted sheet: invalidate the entire qualified ref/range to `#REF!`.
                         let rest = &formula[i + prefix_len..];
-                        if let Some((ref_len, _)) = parse_a1_cell_or_range(rest) {
+                        if let Some(ref_len) = axis::reference_len(rest) {
                             out.push_str("#REF!");
                             i += prefix_len + ref_len;
                             continue;
@@ -4602,27 +4663,7 @@ fn shift_a1_or_range(
             (a.col, b.col)
         };
         let (lo, hi) = (c1.min(c2), c1.max(c2));
-        let (new_lo, new_hi) = if delta > 0 {
-            (shift_single(lo)?, shift_single(hi)?)
-        } else {
-            let del = (-delta) as u32;
-            let del_end = at.saturating_add(del);
-            if lo >= at && hi < del_end {
-                return None;
-            } else if hi < at {
-                (lo, hi)
-            } else if lo >= del_end {
-                (lo - del, hi - del)
-            } else {
-                // Partial overlap: shrink range instead of turning endpoint into #REF!.
-                let nlo = if lo < at { lo } else { at };
-                let nhi = if hi >= del_end { hi - del } else { at - 1 };
-                if nlo > nhi {
-                    return None;
-                }
-                (nlo, nhi)
-            }
-        };
+        let (new_lo, new_hi) = axis::shift_span(lo, hi, at, delta, limit)?;
         let (mut na, mut nb) = (a, b);
         if is_row {
             if a.row <= b.row {
@@ -4717,6 +4758,27 @@ fn shift_formula_refs_scoped(
                         out.push_str(&formula[i..i + prefix_len + ref_len]);
                     }
                     i += prefix_len + ref_len;
+                    continue;
+                }
+                if let Some((ref_len, shifted)) = axis::shift_whole_axis(rest, at, delta, is_row) {
+                    if qual_sheet.to_lowercase() != target_sheet.to_lowercase() {
+                        out.push_str(&formula[i..i + prefix_len + ref_len]);
+                    } else if let Some(shifted) = shifted {
+                        out.push_str(&formula[i..i + prefix_len]);
+                        out.push_str(&shifted);
+                    } else {
+                        out.push_str("#REF!");
+                    }
+                    i += prefix_len + ref_len;
+                    continue;
+                }
+            }
+            if same_sheet {
+                if let Some((ref_len, shifted)) =
+                    axis::shift_whole_axis(&formula[i..], at, delta, is_row)
+                {
+                    out.push_str(shifted.as_deref().unwrap_or("#REF!"));
+                    i += ref_len;
                     continue;
                 }
             }
