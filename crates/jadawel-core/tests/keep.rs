@@ -430,9 +430,10 @@ fn what_points_to_cells_follows_them_and_comes_back() {
     let package = everything();
     let original = losses(&open(&package));
     type Edit = fn(&mut EditSession);
+    type Case = (&'static str, Edit, [&'static str; 9], (u32, u32));
     // The places of: both rules, the list of answers, the breaks between rows and columns,
     // the cells of the small chart, itself, the protected cells and the note.
-    let edits: [(&str, Edit, [&str; 9], (u32, u32)); 4] = [
+    let edits: [Case; 4] = [
         (
             "row",
             |s| {
