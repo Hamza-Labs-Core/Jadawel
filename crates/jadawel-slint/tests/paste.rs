@@ -641,7 +641,7 @@ fn a_selection_has_the_whole_of_each_merged_cell() {
     for way in ways {
         let (w, clipboard) = editor(session());
         way(&w);
-        assert_eq!(w.get_count(), "8");
+        assert_eq!(w.get_count(), "3", "filled cells");
         ctrl(&w, "c");
         assert!(clipboard.last().unwrap().starts_with("4\t8"));
         select(&w, (5, 2), (5, 2));
