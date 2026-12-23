@@ -556,7 +556,7 @@ fn row_key(row: &[CellValue]) -> String {
     for value in row {
         let _ = match value {
             CellValue::Empty => write!(out, "e;"),
-            CellValue::Number(n) => write!(out, "n{};", snap_to_15_significant_digits(*n) + 0.),
+            CellValue::Number(n) => write!(out, "n{};", crate::decimal::to_15_digits(*n) + 0.),
             CellValue::Bool(b) => write!(out, "b{b};"),
             CellValue::Error(e) => write!(out, "x{e};"),
             text => {
