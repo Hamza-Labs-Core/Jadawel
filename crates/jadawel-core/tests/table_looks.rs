@@ -1,10 +1,10 @@
 //! Tables from a range and back, their totals, their looks, and references to them.
 use jadawel_core::edit::{TableSetup, TABLE_ROWS_MESSAGE};
-use jadawel_core::model::MergedRange;
+use jadawel_core::model::{Color, MergedRange};
 use jadawel_core::table_looks::{Layout, Look, HUES, LAYOUTS};
 use jadawel_core::{
-    effective_cell_style, parse_bytes, wcag_contrast_ratio, write_xlsx, CellValue, Color,
-    EditSession, SecurityLimits, StylePatch, Workbook,
+    effective_cell_style, parse_bytes, wcag_contrast_ratio, write_xlsx, CellValue, EditSession,
+    SecurityLimits, StylePatch, Workbook,
 };
 
 fn sheet(rows: &[&[&str]]) -> EditSession {

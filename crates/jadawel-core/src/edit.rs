@@ -911,10 +911,11 @@ impl EditSession {
                 }
                 // Typing directly under a table (without a total row) extends the table
                 // and its autofilter, unless the new row would overlap another table or a merge.
-                if header_table_idx.is_none() && !raw.is_empty() {
-                    if maybe_extend_table_for_cell(&mut wb.sheets[sheet_idx], row, col) {
-                        tables::dress_row(wb, sheet_idx, row);
-                    }
+                if header_table_idx.is_none()
+                    && !raw.is_empty()
+                    && maybe_extend_table_for_cell(&mut wb.sheets[sheet_idx], row, col)
+                {
+                    tables::dress_row(wb, sheet_idx, row);
                 }
                 backup
             },
