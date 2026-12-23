@@ -34,6 +34,8 @@ pub(crate) enum Step {
         to: String,
         source: MergedRange,
         target: MergedRange,
+        /// See [`Move::makes_room`].
+        makes_room: bool,
     },
     /// The new places of the rows from `first` on.
     Sort {
@@ -237,11 +239,13 @@ impl Step {
                 to,
                 source,
                 target,
+                makes_room,
             } => Move {
                 from,
                 to,
                 source: *source,
                 target: *target,
+                makes_room: *makes_room,
             }
             .range(sheet, range),
             _ => Moved::Stays(range),
@@ -288,6 +292,7 @@ impl Step {
                 to,
                 source,
                 target,
+                ..
             } => {
                 if same_name(from, home) && source.contains(row, col) {
                     if !same_name(to, home) {
@@ -333,6 +338,7 @@ impl Step {
                 to,
                 source,
                 target,
+                makes_room,
             } => {
                 let leaves = same_name(from, home);
                 let arrives = same_name(to, home);
@@ -344,8 +350,13 @@ impl Step {
                     to,
                     source: *source,
                     target: *target,
+                    makes_room: *makes_room,
                 };
-                let mut left = areas.to_vec();
+                // Those that lie in its columns grow with the new row, others are split.
+                let (whole, areas): (Vec<_>, Vec<_>) = areas.iter().partition(|r| {
+                    *makes_room && r.start_col >= source.start_col && r.end_col <= source.end_col
+                });
+                let mut left = areas.clone();
                 if leaves {
                     left = left.iter().flat_map(|r| without(*r, *source)).collect();
                 }
@@ -356,6 +367,7 @@ impl Step {
                     let along = areas.iter().filter_map(|r| common(*r, *source));
                     left.extend(along.map(|r| step.shifted(r)));
                 }
+                left.extend(whole.into_iter().filter_map(|r| step.room_in(r)));
                 left
             }
             Self::Sort { first, order, .. } => {
@@ -776,6 +788,31 @@ mod tests {
             to: "S".into(),
             source: area(source),
             target: area(target),
+            makes_room: false,
+        }
+    }
+
+    #[test]
+    fn rules_grow_with_a_row_of_new_cells() {
+        let room = || {
+            vec![Step::Move {
+                from: "S".into(),
+                to: "S".into(),
+                source: read_areas("A5:C1048575").unwrap()[0],
+                target: read_areas("A6:C1048576").unwrap()[0],
+                makes_room: true,
+            }]
+        };
+        for (areas, formula, wanted) in [
+            ("C5:C20", "SUM($C$5:$C$20)>1", "C6:C21 SUM($C$6:$C$21)>1"),
+            ("C2:C20", "SUM($C$2:$C$9)>1", "C2:C21 SUM($C$2:$C$10)>1"),
+            ("C2:C4", "$E$9>1", "C2:C4 $E$9>1"),
+            ("E2:E20", "SUM($C$5:$E$20)>1", "E2:E20 SUM($C$5:$E$20)>1"),
+            ("C:C", "$C$1048575>1", "C:C $C$1048576>1"),
+        ] {
+            let areas = areas.replace("C:C", "C1:C1048576");
+            let wanted = wanted.replace("C:C", "C1:C1048576");
+            assert_eq!(rule(room(), &areas, formula), wanted);
         }
     }
 
