@@ -913,6 +913,9 @@ impl EvalCtx<'_, '_> {
                 || (first.more_cols > 0 && col + 1 == first.cols);
             total += product;
         }
+        if total.is_infinite() {
+            return Err(CellError::Num);
+        }
         Ok(CellValue::Number(total))
     }
 
@@ -1211,10 +1214,12 @@ impl EvalCtx<'_, '_> {
             return Err(CellError::Value);
         }
         let (rows, cols) = (rows as usize, cols as usize);
-        if rows * cols == 0 {
+        // A whole sheet is more than 32 bits can count.
+        let size = rows.saturating_mul(cols);
+        if size == 0 {
             return Err(CellError::Calc);
         }
-        if rows * cols > self.limits.max_range_elements {
+        if size > self.limits.max_range_elements {
             return Err(self.hit_limit());
         }
         Ok((rows, cols))
@@ -1250,6 +1255,9 @@ impl EvalCtx<'_, '_> {
         let from = self.setting(wb, at, args, 2, 0.)?;
         let to = self.setting(wb, at, args, 3, 1.)?;
         let whole = self.setting(wb, at, args, 4, 0.)? != 0.;
+        if !(to - from).is_finite() {
+            return Err(CellError::Num);
+        }
         if from > to || whole && (from.fract() != 0. || to.fract() != 0.) {
             return Err(CellError::Value);
         }
