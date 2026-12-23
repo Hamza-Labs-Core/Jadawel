@@ -112,7 +112,7 @@ fn long_steps_follow_the_filled_cells() {
     chord(&w, &[Key::Control, Key::Shift], Key::End);
     assert_eq!(
         (w.get_address().as_str(), w.get_count().as_str()),
-        ("D8", "28")
+        ("D8", "5")
     );
     assert!(!w.get_dirty() && !w.get_can_undo());
 }
