@@ -264,9 +264,31 @@ fn assert_valid_ooxml_table_package(xlsx_bytes: &[u8]) {
     let mut table_cols_map: HashMap<String, HashSet<String>> = HashMap::new();
     let mut table_by_sheet_range: Vec<(usize, MergedRange, HashSet<String>)> = Vec::new();
 
-    for s_idx in 0..wb.sheets.len() {
-        let sheet_path = format!("xl/worksheets/sheet{}.xml", s_idx + 1);
-        let sheet_text = std::str::from_utf8(parts.get(&sheet_path).unwrap()).unwrap();
+    // The parts of the sheets in the order of the workbook.
+    let sheet_paths: Vec<String> = {
+        let xml = |path: &str| std::str::from_utf8(&parts[path]).unwrap();
+        let book = roxmltree::Document::parse(xml("xl/workbook.xml")).unwrap();
+        let links = roxmltree::Document::parse(xml("xl/_rels/workbook.xml.rels")).unwrap();
+        let sheets = book
+            .descendants()
+            .filter(|n| n.tag_name().name() == "sheet");
+        sheets
+            .map(|sheet| {
+                let id = sheet.attributes().find(|a| a.name() == "id").unwrap();
+                let link = links
+                    .descendants()
+                    .find(|n| n.attribute("Id") == Some(id.value()))
+                    .unwrap();
+                let target = link.attribute("Target").unwrap();
+                match target.strip_prefix('/') {
+                    Some(path) => path.to_owned(),
+                    None => format!("xl/{target}"),
+                }
+            })
+            .collect()
+    };
+    for (s_idx, sheet_path) in sheet_paths.iter().enumerate() {
+        let sheet_text = std::str::from_utf8(parts.get(sheet_path).unwrap()).unwrap();
         let sheet_doc = roxmltree::Document::parse(sheet_text).unwrap();
         let tp_rids: Vec<String> = sheet_doc
             .descendants()
@@ -281,7 +303,7 @@ fn assert_valid_ooxml_table_package(xlsx_bytes: &[u8]) {
         if tp_rids.is_empty() {
             continue;
         }
-        let rels_path = format!("xl/worksheets/_rels/sheet{}.xml.rels", s_idx + 1);
+        let rels_path = sheet_path.replace("worksheets/", "worksheets/_rels/") + ".rels";
         let rels_text = std::str::from_utf8(
             parts
                 .get(&rels_path)

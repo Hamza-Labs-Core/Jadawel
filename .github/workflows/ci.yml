@@ -166,12 +166,13 @@ jobs:
       - name: Run debug test suite (overflow & assertion checks)
         env:
           JADAWEL_SNAPSHOT_DIR: ${{ runner.temp }}/editor
-          JADAWEL_XLSX_DIR: ${{ runner.temp }}/xlsx
-        run: cargo test --workspace --locked --no-fail-fast -j 4
+          JADAWEL_KEEP_DIR: ${{ runner.temp }}/saved
+          JADAWEL_XLSX_DIR: ${{ runner.temp }}/saved
+        run: cargo test --workspace --no-fail-fast --locked -j 4
 
-      - name: Check saved workbooks against the schema of Excel
+      - name: Check saved workbooks with the Open XML SDK
         if: always()
-        run: dotnet run --project tools/validate-xlsx -- "${{ runner.temp }}/xlsx"
+        run: dotnet run --project tools/validate-xlsx -- "$RUNNER_TEMP/saved"
 
       - name: Upload editor snapshots
         if: always()

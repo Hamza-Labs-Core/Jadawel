@@ -43,6 +43,8 @@ fn escape(text: &str) -> String {
 /// change on deletion, while relationships in preserved drawings stay intact.
 fn reserved(wb: &Workbook) -> std::collections::HashSet<String> {
     let mut used = std::collections::HashSet::new();
+    // The opened file may have parts that no sheet here knows about.
+    used.extend(wb.source.iter().flat_map(|s| s.part_names()).cloned());
     for sheet in &wb.sheets {
         let related = sheet
             .tables

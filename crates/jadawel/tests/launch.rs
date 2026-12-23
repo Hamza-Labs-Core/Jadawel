@@ -16,8 +16,11 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let mut child = Command::new(EXE)
-        .args(args)
+    finish(Command::new(EXE).args(args))
+}
+
+fn finish(command: &mut Command) -> Output {
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -92,4 +95,72 @@ fn an_error_reaches_standard_error_and_ends_the_app() {
     let editor = run(["edit", "--no-such-option"]);
     assert!(!editor.status.success());
     assert!(String::from_utf8_lossy(&editor.stderr).contains("usage: jadawel edit"));
+}
+
+/// The log says what happened to a file, but not where it is.
+#[test]
+fn the_log_has_no_folders() {
+    let root = std::env::temp_dir().join(format!("jadawel-no-folders-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let temp = root.join("temp");
+    // One without a space and one with, as both are common.
+    let folder = root.join("Zubayda").join("Secret plan خاص");
+    std::fs::create_dir_all(&temp).unwrap();
+    std::fs::create_dir_all(&folder).unwrap();
+    let run = |args: &[&OsStr], level: &str| {
+        let mut app = Command::new(EXE);
+        app.args(args).env("RUST_LOG", level);
+        for name in ["TMPDIR", "TEMP", "TMP"] {
+            app.env(name, &temp);
+        }
+        finish(&mut app)
+    };
+    let logged = || -> String {
+        let files = std::fs::read_dir(temp.join("jadawel-logs")).unwrap();
+        files
+            .map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap())
+            .collect()
+    };
+    let (sheet, csv, png) = (
+        folder.join("pay.xlsx"),
+        folder.join("pay.csv"),
+        folder.join("pay.png"),
+    );
+    let not_a_sheet = folder.join("broken.xlsx");
+    std::fs::write(&not_a_sheet, "no").unwrap();
+    let missing = folder.join("missing.xlsx");
+    let word = OsStr::new;
+    for level in ["info", "trace"] {
+        // Save, open and export.
+        let new = [word("new"), word("--force"), sheet.as_os_str()];
+        assert!(run(&new, level).status.success());
+        let render = [sheet.as_os_str(), word("--render-png"), png.as_os_str()];
+        assert!(run(&render, level).status.success());
+        let export = [
+            word("export"),
+            word("--force"),
+            sheet.as_os_str(),
+            word("-o"),
+            csv.as_os_str(),
+        ];
+        assert!(run(&export, level).status.success());
+        // Saving over a file, and opening what is not there or not a sheet.
+        assert!(!run(&[word("new"), sheet.as_os_str()], level)
+            .status
+            .success());
+        for file in [&missing, &not_a_sheet] {
+            let failed = run(&[file.as_os_str()], level);
+            assert!(!failed.status.success());
+            // The person who opened it still sees where it is.
+            let shown = String::from_utf8_lossy(&failed.stderr).into_owned();
+            assert!(shown.contains("Zubayda"), "{shown}");
+        }
+    }
+    let log = logged();
+    assert!(log.contains("opening spreadsheet file"), "{log}");
+    assert!(log.contains("could not open the window"), "{log}");
+    for name in ["Zubayda", "Secret", "خاص", "jadawel-no-folders"] {
+        assert!(!log.contains(name), "{name} is in the log: {log}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }
