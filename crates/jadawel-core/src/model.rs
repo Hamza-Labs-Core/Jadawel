@@ -806,6 +806,8 @@ pub struct Sheet {
     pub hidden_row_ranges: Vec<(u32, u32)>,
     pub has_comments: bool,
     pub has_conditional_formats: bool,
+    /// What the file had here that saving leaves out.
+    pub(crate) unkept: crate::losses::Unkept,
     pub auto_filter: Option<crate::filter::AutoFilter>,
     pub(crate) filter_parts: crate::filter::FilterParts,
     /// Union of records hidden by worksheet and table criteria, excluding manual hides.
@@ -868,6 +870,7 @@ impl Sheet {
             hidden_row_ranges: Vec::new(),
             has_comments: false,
             has_conditional_formats: false,
+            unkept: Default::default(),
             auto_filter: None,
             filter_parts: Default::default(),
             table_filter_active: false,
@@ -1215,6 +1218,8 @@ pub struct Workbook {
     pub ignored_active_parts: Vec<String>,
     pub truncation_warnings: Vec<String>,
     pub omitted_names: bool,
+    /// What the file had outside its sheets that saving leaves out.
+    pub(crate) unkept: crate::losses::Unkept,
     /// Set while an edit rewrites drawings, for the check that they still fit.
     pub(crate) drawing_change: DrawingChange,
     /// Which state the references to cells and sheets are in, and those to tables.
@@ -1259,6 +1264,7 @@ impl Workbook {
             ignored_active_parts: Vec::new(),
             truncation_warnings: Vec::new(),
             omitted_names: false,
+            unkept: Default::default(),
             drawing_change: DrawingChange::None,
             references: (0, 0),
         }
