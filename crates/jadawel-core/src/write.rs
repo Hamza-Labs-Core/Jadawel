@@ -127,7 +127,11 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
 /// are if the new file may have them. They are never run or read.
 pub fn write_excel(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
     let rebuilt = rebuild(wb, kind)?;
-    crate::keep::save(wb, kind, rebuilt)
+    let saved = crate::keep::save(wb, kind, rebuilt)?;
+    if crate::keep::is_opened(wb, &saved) {
+        return Ok(saved);
+    }
+    Ok(crate::keep::add_results(wb, saved))
 }
 
 /// A new file with everything the model holds and nothing else.

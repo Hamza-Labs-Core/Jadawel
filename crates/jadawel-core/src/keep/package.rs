@@ -13,7 +13,7 @@ use super::xml::{child, elements, escape, raw, Edits};
 use super::{metadata, styles, workbook, MAIN, R};
 use crate::security::{percent_decoded, resolve_ooxml_target, sanitize_zip_path, SecurityLimits};
 
-const TYPES: &str = "[Content_Types].xml";
+pub(super) const TYPES: &str = "[Content_Types].xml";
 const BOOK: &str = "xl/workbook.xml";
 const STYLES: &str = "xl/styles.xml";
 const STRINGS: &str = "xl/sharedStrings.xml";

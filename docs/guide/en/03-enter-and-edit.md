@@ -107,7 +107,7 @@ Jadawel never shows a number that it is not sure of. The cell says so instead:
 - `#LIMIT!`: The formula is too large, for example because it reads more than 200,000 filled cells.
 - `#NAME?`: Jadawel does not know a function or a name in the formula. Check the spelling.
 
-Select the cell to read why at the bottom of the grid. The formula stays in the file you save, and Excel works it out when you open the file there. If Excel opens the file in Protected View, the cell shows `#VALUE!` until you click **Enable Editing**.
+Select the cell to read why at the bottom of the grid. The formula stays in the file you save, and Excel works it out when you open the file there. If Excel opens the file in Protected View, the cell shows `#VALUE!` until you click **Enable Editing**. In Jadawel the cell shows the same error again when you reopen the file.
 
 A result that Excel saved in the file stays in its cell. It goes when you change something and Jadawel works out a new one.
 

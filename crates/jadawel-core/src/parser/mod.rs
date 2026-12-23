@@ -43,6 +43,7 @@ pub fn parse_bytes(
         if zip.contains("xl/workbook.xml") {
             info!(title_len = title.chars().count(), "detected XLSX workbook");
             let mut wb = xlsx::parse_xlsx_from_zip(&mut zip, &title, limits)?;
+            crate::keep::read_results(&mut wb, &mut zip, limits);
             crate::keep::remember(&mut wb, bytes);
             return Ok(wb);
         }

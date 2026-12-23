@@ -124,6 +124,7 @@ fn part_points(path: &str) -> Points {
             "xl/externallinks/",
             "xl/featurepropertybag/",
             "xl/ink/",
+            "xl/jadawelresults.xml",
             "xl/macrosheets/",
             "xl/media/",
             "xl/metadata.xml",

@@ -164,8 +164,14 @@ fn the_saved_file_has_an_error_that_excel_knows() {
     let bytes = write_xlsx(s.workbook()).unwrap();
     let wb = parse_bytes(&bytes, Some("a.xlsx"), &SecurityLimits::default()).unwrap();
     let s = EditSession::from_workbook(wb);
-    assert_eq!(shown(&s, "E1"), "#VALUE!");
+    assert_eq!(shown(&s, "E1"), UNKNOWN);
     assert_eq!(formula(&s, "E1"), SUM.trim_start_matches('='));
+    let parts = parts(&s);
+    let (_, sheet) = parts
+        .iter()
+        .find(|(name, _)| name == "xl/worksheets/sheet1.xml")
+        .unwrap();
+    assert!(sheet.contains("<v>#VALUE!</v>"), "{sheet}");
 }
 
 fn parts(s: &EditSession) -> Vec<(String, String)> {

@@ -1257,6 +1257,7 @@ fn part(path: &str) -> Part {
         || path.ends_with(".rels")
         // The order of calculation, which is made again.
         || path == "xl/calcchain.xml"
+        || path.eq_ignore_ascii_case(crate::keep::RESULTS)
         // A small picture of the first page, for lists of files.
         || starts(&["docprops/thumbnail"])
     {
