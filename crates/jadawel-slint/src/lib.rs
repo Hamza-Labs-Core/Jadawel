@@ -14,6 +14,8 @@ mod editor;
 pub mod update;
 pub use editor::{bind_editor, bind_editor_with_clipboard, bind_editor_with_update_backend};
 
+#[cfg(not(target_os = "macos"))]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -107,49 +109,81 @@ impl ClipboardProvider for SystemClipboard {
         Self::with(|cb| cb.set_html(html, Some(text)))
     }
 
-    #[cfg(windows)]
     fn read(&self) -> std::result::Result<ClipboardContent, String> {
-        use clipboard_win::{formats::CF_UNICODETEXT, raw, register_format, Clipboard};
-        let _open = Clipboard::new_attempts(10).map_err(|e| format!("clipboard open: {e}"))?;
-        let bytes = |name: &str| {
-            let format = register_format(name)?.get();
-            raw::size(format).filter(|size| size.get() <= MAX_CLIPBOARD_BYTES)?;
-            let mut bytes = Vec::new();
-            raw::get_vec(format, &mut bytes).ok()?;
-            let text = String::from_utf8_lossy(&bytes);
-            Some(text.trim_end_matches('\0').to_owned())
-        };
-        let text = raw::size(CF_UNICODETEXT)
-            .filter(|size| size.get() <= MAX_CLIPBOARD_BYTES)
-            .and_then(|_| {
-                let mut text = Vec::new();
-                raw::get_string(&mut text).ok()?;
-                String::from_utf8(text).ok()
-            });
-        Ok(ClipboardContent {
-            text,
-            html: bytes("HTML Format").map(|raw| html_page(&raw).to_owned()),
-            spreadsheet: bytes("XML Spreadsheet"),
-        })
-    }
-
-    #[cfg(not(windows))]
-    fn read(&self) -> std::result::Result<ClipboardContent, String> {
-        let some = |got: std::result::Result<String, arboard::Error>| match got {
-            Ok(text) => Ok(Some(text).filter(|t| t.len() <= MAX_CLIPBOARD_BYTES)),
-            Err(arboard::Error::ContentNotAvailable | arboard::Error::ConversionFailure) => {
-                Ok(None)
+        #[cfg(target_os = "macos")]
+        return read_clipboard();
+        #[cfg(not(target_os = "macos"))]
+        {
+            // Reading asks the app that copied, which may have stopped answering. The
+            // window must not wait for it, nor start another read on top of that one.
+            static READING: AtomicBool = AtomicBool::new(false);
+            #[cfg(unix)]
+            Self::with(|_| Ok(()))?;
+            if READING.swap(true, Ordering::AcqRel) {
+                return Err("clipboard: the last read has not ended".into());
             }
-            Err(error) => Err(error),
-        };
-        Self::with(|cb| {
-            Ok(ClipboardContent {
-                html: some(cb.get().html()).unwrap_or_default(),
-                text: some(cb.get_text())?,
-                spreadsheet: None,
-            })
-        })
+            let (send, receive) = std::sync::mpsc::channel();
+            let reader = std::thread::Builder::new()
+                .name("clipboard".into())
+                .spawn(move || {
+                    let content = read_clipboard();
+                    READING.store(false, Ordering::Release);
+                    let _ = send.send(content);
+                });
+            if let Err(error) = reader {
+                READING.store(false, Ordering::Release);
+                return Err(format!("clipboard: {error}"));
+            }
+            receive
+                .recv_timeout(CLIPBOARD_WAIT)
+                .unwrap_or_else(|_| Err("clipboard: no answer from the other app".into()))
+        }
     }
+}
+
+/// How long a paste waits for the app that the copy comes from.
+#[cfg(not(target_os = "macos"))]
+const CLIPBOARD_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(windows)]
+fn read_clipboard() -> std::result::Result<ClipboardContent, String> {
+    use clipboard_win::{formats::CF_UNICODETEXT, raw, register_format, Clipboard};
+    let _open = Clipboard::new_attempts(10).map_err(|e| format!("clipboard open: {e}"))?;
+    let bytes = |name: &str| {
+        let format = register_format(name)?.get();
+        raw::size(format).filter(|size| size.get() <= MAX_CLIPBOARD_BYTES)?;
+        let mut bytes = Vec::new();
+        raw::get_vec(format, &mut bytes).ok()?;
+        let text = String::from_utf8_lossy(&bytes);
+        Some(text.trim_end_matches('\0').to_owned())
+    };
+    let text = raw::size(CF_UNICODETEXT)
+        .filter(|size| size.get() <= MAX_CLIPBOARD_BYTES)
+        .and_then(|_| {
+            let mut text = Vec::new();
+            raw::get_string(&mut text).ok()?;
+            String::from_utf8(text).ok()
+        });
+    Ok(ClipboardContent {
+        text,
+        html: bytes("HTML Format").map(|raw| html_page(&raw).to_owned()),
+        spreadsheet: bytes("XML Spreadsheet"),
+    })
+}
+
+#[cfg(not(windows))]
+fn read_clipboard() -> std::result::Result<ClipboardContent, String> {
+    let some = |got: std::result::Result<String, arboard::Error>| match got {
+        Ok(text) => Ok(Some(text).filter(|t| t.len() <= MAX_CLIPBOARD_BYTES)),
+        Err(arboard::Error::ContentNotAvailable | arboard::Error::ConversionFailure) => Ok(None),
+        Err(error) => Err(format!("clipboard: {error}")),
+    };
+    let mut clipboard = arboard::Clipboard::new().map_err(|e| format!("clipboard init: {e}"))?;
+    Ok(ClipboardContent {
+        html: some(clipboard.get().html()).unwrap_or_default(),
+        text: some(clipboard.get_text())?,
+        spreadsheet: None,
+    })
 }
 
 /// The page itself, with its styles, from the format that Windows apps share. The lines
