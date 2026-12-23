@@ -2,7 +2,10 @@
 //! The system's own windows for opening and saving, and the workbooks opened
 //! last. The Kit keeps the list and shows it; here each file gets a window of
 //! its own.
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use jadawel_core::ExcelKind;
 use maktab_kit::files::{self, Answer, Ask, Save};
@@ -14,10 +17,29 @@ use crate::JadawelEditor;
 /// The endings of the files Jadawel opens.
 const ENDINGS: [&str; 7] = ["xlsx", "xlsm", "xltx", "xltm", "ods", "csv", "tsv"];
 
+/// How long the window waits for a disk before it opens a file, or saves one.
+/// A network folder that is away can take a minute to say so.
+const OPENING: Duration = Duration::from_millis(300);
+const SAVING: Duration = Duration::from_secs(2);
+
+/// The app's own data folder: the one that "Delete my data" in Maktab Setup
+/// removes on macOS and Linux.
+fn data_folder(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let var = |name: &str| var(name).map(PathBuf::from).filter(|p| p.is_absolute());
+    let root = if cfg!(windows) {
+        var("LOCALAPPDATA")
+    } else if cfg!(target_os = "macos") {
+        var("HOME").map(|home| home.join("Library/Application Support"))
+    } else {
+        var("XDG_DATA_HOME").or_else(|| var("HOME").map(|home| home.join(".local/share")))
+    }?;
+    Some(root.join("Jadawel"))
+}
+
 /// Join the window to the list of the workbooks opened last, and put its own
 /// workbook first there.
 pub fn remember(win: &JadawelEditor) {
-    remember_in(win, crate::page::settings_folder());
+    remember_in(win, data_folder(|name| std::env::var_os(name)));
 }
 
 fn remember_in(win: &JadawelEditor, folder: Option<PathBuf>) {
@@ -161,22 +183,64 @@ fn kind_name(kind: ExcelKind, rtl: bool) -> &'static str {
 }
 
 fn save_to(win: &JadawelEditor, path: &Path, export: bool) {
-    if !export && win.get_can_replace() && is_own(win, path) {
+    let Some(place) = look(win, &[path.to_owned()], SAVING).and_then(|mut all| all.pop()) else {
+        // Without an answer nothing is known about the file there.
+        win.set_message(
+            if win.get_ui_rtl() {
+                "هذا المكان لا يستجيب، ولم يُحفظ شيء. أعد المحاولة أو اختر مكانًا آخر."
+            } else {
+                "This place does not answer, and nothing was saved. Try again or choose another place."
+            }
+            .into(),
+        );
+        return;
+    };
+    if !export && win.get_can_replace() && place.own {
         // The open file: the same questions as Save, and the same way back.
         win.invoke_quick_save(false);
         return;
     }
     let name = path.to_string_lossy();
     // A file that appears only after the answer is not replaced.
-    let replaces = path.exists();
-    win.set_replace_path(if replaces { &*name } else { "" }.into());
+    win.set_replace_path(if place.there { &*name } else { "" }.into());
     win.invoke_save_to((&*name).into(), export);
 }
 
-/// Whether this is the file that is open in the window.
-fn is_own(win: &JadawelEditor, path: &Path) -> bool {
-    std::fs::canonicalize(win.get_workbook_path().as_str())
-        .is_ok_and(|own| std::fs::canonicalize(path).is_ok_and(|path| path == own))
+/// What the disk says about a path.
+struct Place {
+    /// It is the file that is open in the window.
+    own: bool,
+    there: bool,
+}
+
+/// Look at each path, away from the window's thread. `None`: no answer in time.
+/// The open file itself is not looked for, since its own disk may be away.
+fn look(win: &JadawelEditor, paths: &[PathBuf], limit: Duration) -> Option<Vec<Place>> {
+    let own = win.get_real_path().to_string();
+    let paths = paths.to_vec();
+    let resolve = resolver();
+    let (answer, answered) = mpsc::channel();
+    let look = move || {
+        let places = paths.iter().map(|path| Place {
+            own: resolve(path).is_ok_and(|real| real.to_string_lossy() == own),
+            there: path.exists(),
+        });
+        let _ = answer.send(places.collect());
+    };
+    std::thread::Builder::new().spawn(look).ok()?;
+    answered.recv_timeout(limit).ok()
+}
+
+type Resolve = fn(&Path) -> std::io::Result<PathBuf>;
+
+#[cfg(not(test))]
+fn resolver() -> Resolve {
+    |path| path.canonicalize()
+}
+
+#[cfg(test)]
+fn resolver() -> Resolve {
+    tests::RESOLVE.get()
 }
 
 /// Open each file in a window of its own. A blank window that was not used
@@ -186,8 +250,11 @@ fn open(win: &JadawelEditor, paths: &[PathBuf]) {
     if win.get_update_installing() || win.get_update_asking() {
         return;
     }
-    for path in paths {
-        if is_own(win, path) {
+    // Without an answer, only the same path is known to be the open file.
+    let places = look(win, paths, OPENING);
+    let own = crate::reopen::plain_path(&win.get_workbook_path());
+    for (i, path) in paths.iter().enumerate() {
+        if places.as_ref().map_or(*path == own, |all| all[i].own) {
             continue;
         }
         if !win.invoke_open_file(path.to_string_lossy().as_ref().into()) {
@@ -208,8 +275,9 @@ fn open(win: &JadawelEditor, paths: &[PathBuf]) {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell as Slot, RefCell};
     use std::rc::Rc;
+    use std::time::Instant;
 
     use super::*;
     use crate::reopen::Opening;
@@ -217,11 +285,26 @@ mod tests {
     use jadawel_core::{Cell, CellValue};
     use slint::Model;
 
+    thread_local! {
+        /// Finds the real path of a file. A test can put a slow one here.
+        pub(super) static RESOLVE: Slot<Resolve> = const { Slot::new(|path| path.canonicalize()) };
+    }
+
+    /// The disk of every file named "away…" does not answer.
+    fn away(path: &Path) -> std::io::Result<PathBuf> {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if name.starts_with("away") {
+            std::thread::sleep(Duration::from_secs(600));
+        }
+        path.canonicalize()
+    }
+
     struct Folder(PathBuf);
 
     impl Folder {
         fn new(name: &str) -> Self {
             i_slint_backend_testing::init_no_event_loop();
+            RESOLVE.set(|path| path.canonicalize());
             let name = format!("jadawel-recent-{name}-{}", std::process::id());
             let folder = std::env::temp_dir().join(name);
             let _ = std::fs::remove_dir_all(&folder);
@@ -340,6 +423,69 @@ mod tests {
         assert_eq!(*opened.borrow(), ["a.csv", "ب.csv"]);
         assert!(!blank.window().is_visible());
         assert!(answers.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_disk_that_is_away_does_not_hold_the_window() {
+        let folder = Folder::new("away");
+        let (own, near) = (folder.file("away.csv"), folder.file("near.csv"));
+        let (win, opened) = folder.window(Some(&own));
+        RESOLVE.set(away);
+        // Far less than the disk takes, and enough for a busy computer.
+        let start = Instant::now();
+        let quick = || assert!(start.elapsed() < Duration::from_secs(120));
+
+        // The open workbook's disk is away: another file opens, and the
+        // workbook can be saved in another place.
+        open(&win, std::slice::from_ref(&near));
+        assert_eq!(*opened.borrow(), ["near.csv"]);
+        quick();
+        let place = look(&win, std::slice::from_ref(&near), Duration::from_secs(60)).unwrap();
+        assert!(!place[0].own && place[0].there);
+
+        // So is that of the chosen file. It opens all the same, but the file
+        // that is open here does not open twice.
+        let other = folder.file("away-other.csv");
+        open(&win, &[own.clone(), other.clone()]);
+        assert_eq!(*opened.borrow(), ["near.csv", "away-other.csv"]);
+        quick();
+
+        // Nothing is replaced, and the user is told.
+        let book = folder.0.join("away.xlsx");
+        for (path, export) in [(&book, false), (&other, true), (&own, false)] {
+            let before = std::fs::read(path).ok();
+            win.set_message("".into());
+            win.set_draft("typed".into());
+            save_to(&win, path, export);
+            assert!(win.get_message().contains("nothing was saved"));
+            assert!(win.get_replace_path().is_empty() && win.get_dialog().is_empty());
+            assert_eq!(std::fs::read(path).ok(), before);
+        }
+        quick();
+    }
+
+    #[test]
+    fn the_list_is_in_the_folder_that_delete_my_data_removes() {
+        let home = std::env::temp_dir();
+        let only = |name: &'static str| {
+            let home = home.clone();
+            move |var: &str| (var == name).then(|| home.clone().into_os_string())
+        };
+        // As in Maktab Setup: `profile` in its `unix.rs`.
+        let (name, inside) = if cfg!(windows) {
+            ("LOCALAPPDATA", "Jadawel")
+        } else if cfg!(target_os = "macos") {
+            ("HOME", "Library/Application Support/Jadawel")
+        } else {
+            assert_eq!(
+                data_folder(only("XDG_DATA_HOME")),
+                Some(home.join("Jadawel"))
+            );
+            ("HOME", ".local/share/Jadawel")
+        };
+        assert_eq!(data_folder(only(name)), Some(home.join(inside)));
+        assert_eq!(data_folder(|_| Some("relative".into())), None);
+        assert_eq!(data_folder(|_| None), None);
     }
 
     #[test]

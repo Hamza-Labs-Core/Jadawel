@@ -267,6 +267,10 @@ pub(crate) fn bind_editor_inner(
             .unwrap_or_default()
             .into(),
     );
+    // The file was read just now, so its disk answers.
+    let real = state.source.as_deref().map(std::fs::canonicalize);
+    let real = real.and_then(|path| path.ok()).unwrap_or_default();
+    win.set_real_path(real.to_string_lossy().as_ref().into());
     crate::chrome::bind_chrome(win);
     win.set_save_path(state.suggested_path("edited").into());
     win.set_export_path(state.suggested_path("export").into());
@@ -1139,6 +1143,7 @@ impl Editor {
                 }
             });
             w.set_workbook_path(saved_path.to_string_lossy().as_ref().into());
+            w.set_real_path(w.get_workbook_path());
             w.invoke_saved_as(w.get_workbook_path());
             w.set_workbook_title(
                 path.file_name()

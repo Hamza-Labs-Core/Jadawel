@@ -99,6 +99,9 @@ export component JadawelEditor inherits Window {
     out property <length> titlebar-height: titlebar.height;
     /// Signed in-app self-update banner state and callbacks.
     in-out property <string> workbook-path;
+    /// That path with its links resolved, as it was when the workbook was opened
+    /// or saved. Its disk may be away by now. Empty: not known.
+    in-out property <string> real-path;
     in property <UpdatePhase> update-phase: UpdatePhase.idle;
     in property <string> update-message;
     in property <string> update-version;

@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use crate::JadawelEditor;
 
-/// Where Jadawel keeps the user's choices and the list of recent files.
-pub(crate) fn settings_folder() -> Option<PathBuf> {
+/// Where Jadawel keeps the user's choices.
+fn settings_folder() -> Option<PathBuf> {
     let root = if cfg!(windows) {
         std::env::var_os("APPDATA").map(PathBuf::from)
     } else {
