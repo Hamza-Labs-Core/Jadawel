@@ -59,7 +59,7 @@ jobs:
         run: |
           manifest=$(cargo metadata --locked --format-version 1 --filter-platform wasm32-unknown-unknown | jq -er '.packages[] | select(.name == "nosos-text") | .manifest_path')
           export JADAWEL_TEST_FONT_DIR="$(dirname "$manifest")/fonts"
-          cargo test -p jadawel-core -p jadawel-render --no-default-features --locked
+          cargo test --no-fail-fast -p jadawel-core -p jadawel-render --no-default-features --locked
 
   build-and-test:
     name: ${{ matrix.platform }}
@@ -105,7 +105,7 @@ jobs:
         env:
           SLINT_EMIT_DEBUG_INFO: "1"
           JADAWEL_CELL_SHOTS: ${{ runner.temp }}/website
-        run: cargo test --release --locked -j 4
+        run: cargo test --release --no-fail-fast --locked -j 4
       # Replaces what is on the clipboard, so it is never part of a normal test run.
       - name: Copy and paste through the system clipboard
         shell: bash
