@@ -1414,6 +1414,7 @@ pub fn demo_workbook() -> Workbook {
             width_px: Some(150.0),
             hidden: false,
             default_style_id: None,
+            ..Default::default()
         },
     );
     ar.columns.insert(
@@ -1422,6 +1423,7 @@ pub fn demo_workbook() -> Workbook {
             width_px: Some(140.0),
             hidden: false,
             default_style_id: None,
+            ..Default::default()
         },
     );
     ar.columns.insert(
@@ -1430,6 +1432,7 @@ pub fn demo_workbook() -> Workbook {
             width_px: Some(135.0),
             hidden: false,
             default_style_id: None,
+            ..Default::default()
         },
     );
     ar.columns.insert(
@@ -1438,6 +1441,7 @@ pub fn demo_workbook() -> Workbook {
             width_px: Some(135.0),
             hidden: false,
             default_style_id: None,
+            ..Default::default()
         },
     );
     ar.columns.insert(
@@ -1446,6 +1450,7 @@ pub fn demo_workbook() -> Workbook {
             width_px: Some(100.0),
             hidden: false,
             default_style_id: None,
+            ..Default::default()
         },
     );
     ar.rows.insert(
@@ -1454,6 +1459,7 @@ pub fn demo_workbook() -> Workbook {
             height_px: Some(36.0),
             hidden: false,
             default_style_id: None,
+            ..Default::default()
         },
     );
     ar.rows.insert(
@@ -1462,6 +1468,7 @@ pub fn demo_workbook() -> Workbook {
             height_px: Some(28.0),
             hidden: false,
             default_style_id: None,
+            ..Default::default()
         },
     );
     ar.merged_cells.push(MergedRange {
@@ -1651,6 +1658,7 @@ pub fn demo_workbook() -> Workbook {
             width_px: Some(140.0),
             hidden: false,
             default_style_id: None,
+            ..Default::default()
         },
     );
     en.columns.insert(
@@ -1659,6 +1667,7 @@ pub fn demo_workbook() -> Workbook {
             width_px: Some(125.0),
             hidden: false,
             default_style_id: None,
+            ..Default::default()
         },
     );
     en.columns.insert(
@@ -1667,6 +1676,7 @@ pub fn demo_workbook() -> Workbook {
             width_px: Some(125.0),
             hidden: false,
             default_style_id: None,
+            ..Default::default()
         },
     );
     en.columns.insert(
@@ -1675,6 +1685,7 @@ pub fn demo_workbook() -> Workbook {
             width_px: Some(125.0),
             hidden: false,
             default_style_id: None,
+            ..Default::default()
         },
     );
     en.rows.insert(
@@ -1683,6 +1694,7 @@ pub fn demo_workbook() -> Workbook {
             height_px: Some(36.0),
             hidden: false,
             default_style_id: None,
+            ..Default::default()
         },
     );
     en.merged_cells.push(MergedRange {

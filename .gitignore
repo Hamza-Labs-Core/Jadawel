@@ -6,3 +6,6 @@
 *.log
 .DS_Store
 Thumbs.db
+
+tools/validate-xlsx/bin/
+tools/validate-xlsx/obj/

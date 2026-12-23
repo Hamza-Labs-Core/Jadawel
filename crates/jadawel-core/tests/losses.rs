@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Whatever a save leaves out is named before saving.
+//! Whatever a save leaves out is named before saving. These saves do not start from the
+//! opened file, so that they lose everything that Jadawel does not understand. See
+//! `keep.rs` for the others.
 mod package;
 
 use jadawel_core::losses::{losses_on_save, LossKind as K};
-use jadawel_core::{write_xlsx, EditSession};
+use jadawel_core::{parse_bytes, write_xlsx, EditSession};
 use package::{Package, ARABIC, SALES};
 
 const PLAIN_FONT: &str = r#"<sz val="11"/><name val="Calibri"/>"#;
@@ -11,7 +13,13 @@ const PLAIN_FILL: &str = r#"<patternFill patternType="none"/>"#;
 const PLAIN_BORDER: &str = "<border><left/><right/><top/><bottom/><diagonal/></border>";
 
 fn open(package: &Package) -> EditSession {
-    EditSession::open(&package.bytes(), Some("book.xlsx"), &Default::default()).unwrap()
+    reopen(&package.bytes())
+}
+
+fn reopen(bytes: &[u8]) -> EditSession {
+    let mut wb = parse_bytes(bytes, Some("book.xlsx"), &Default::default()).unwrap();
+    wb.forget_source();
+    EditSession::from_workbook(wb)
 }
 
 fn losses(session: &EditSession) -> Vec<(K, Vec<usize>)> {
@@ -28,7 +36,7 @@ fn check(package: Package, expected: &[(K, &[usize])], what: &str) {
     assert_eq!(losses(&session), expected, "{what}");
     // What opens can be saved, and the new file has nothing left to lose.
     let saved = write_xlsx(session.workbook()).expect(what);
-    let again = EditSession::open(&saved, Some("book.xlsx"), &Default::default()).expect(what);
+    let again = reopen(&saved);
     assert_eq!(losses(&again), [], "after saving: {what}");
 }
 
@@ -237,7 +245,7 @@ fn settings_of_sheets_rows_and_columns_are_named() {
         (r#"<col min="1" max="2" width="12" customWidth="1"/>"#, None),
         (
             r#"<col min="1" max="2" width="12" outlineLevel="1"/>"#,
-            Some(K::Groups),
+            None,
         ),
         (
             r#"<col min="3" max="16384" width="9" hidden="1"/>"#,
@@ -259,7 +267,7 @@ fn settings_of_sheets_rows_and_columns_are_named() {
     );
     check(
         Package::new().replace(ARABIC, r#"<row r="3">"#, r#"<row r="3" outlineLevel="1">"#),
-        &[(K::Groups, &[1])],
+        &[],
         "grouped row",
     );
 }
@@ -611,7 +619,7 @@ fn every_element_the_writer_drops_is_named_or_does_not_matter() {
             }
             files += 1;
             let source = std::fs::read(&path).unwrap();
-            let session = EditSession::open(&source, None, &Default::default()).unwrap();
+            let session = reopen(&source);
             let saved = write_xlsx(session.workbook()).unwrap();
             let mut dropped = elements(&Package::read(&source));
             let kept = elements(&Package::read(&saved));

@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Small changes to XML that leave everything else as it was written.
+use std::ops::Range;
+
+use roxmltree::Node;
+
+pub(super) use crate::table_xml::escape_xml_attr as escape;
+
+/// Changes to one text, applied together.
+pub(super) struct Edits<'a> {
+    xml: &'a str,
+    list: Vec<(Range<usize>, String)>,
+}
+
+impl<'a> Edits<'a> {
+    pub fn new(xml: &'a str) -> Self {
+        Self {
+            xml,
+            list: Vec::new(),
+        }
+    }
+
+    pub fn replace(&mut self, range: Range<usize>, with: impl Into<String>) {
+        self.list.push((range, with.into()));
+    }
+
+    pub fn remove(&mut self, node: Node<'_, '_>) {
+        self.replace(node.range(), "");
+    }
+
+    /// Set or remove an attribute without a namespace.
+    pub fn attribute(&mut self, node: Node<'_, '_>, name: &str, value: Option<&str>) {
+        match (node.attribute_node(name), value) {
+            (Some(old), Some(new)) if old.value() == new => {}
+            (Some(old), Some(new)) => self.replace(old.range_value(), escape(new)),
+            (Some(old), None) => self.replace(old.range(), ""),
+            (None, Some(new)) => {
+                let start = node.range().start + 1;
+                let at = start + tag_name(&self.xml[start..]).len();
+                self.replace(at..at, format!(" {name}=\"{}\"", escape(new)));
+            }
+            (None, None) => {}
+        }
+    }
+
+    /// Add to the end of an element. Call it once for each element.
+    pub fn append(&mut self, node: Node<'_, '_>, xml: &str) {
+        if xml.is_empty() {
+            return;
+        }
+        let range = node.range();
+        let text = &self.xml[range.clone()];
+        if text.ends_with("/>") {
+            let name = tag_name(&text[1..]);
+            self.replace(range.end - 2..range.end, format!(">{xml}</{name}>"));
+        } else {
+            let at = range.start + text.rfind("</").unwrap_or(text.len());
+            self.replace(at..at, xml);
+        }
+    }
+
+    pub fn finish(mut self) -> String {
+        // What is added in front of an element comes before a change to the element.
+        self.list.sort_by_key(|(range, _)| (range.start, range.end));
+        let mut out = String::with_capacity(self.xml.len());
+        let mut at = 0;
+        for (range, with) in self.list {
+            // Something inside an element that is already gone.
+            if range.start < at {
+                continue;
+            }
+            out.push_str(&self.xml[at..range.start]);
+            out.push_str(&with);
+            at = range.end;
+        }
+        out.push_str(&self.xml[at..]);
+        out
+    }
+}
+
+/// The name at the start, with its prefix.
+pub(super) fn tag_name(xml: &str) -> &str {
+    let end = xml.find(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '>'));
+    &xml[..end.unwrap_or(xml.len())]
+}
+
+/// The length of the tag at the start.
+pub(super) fn tag_len(xml: &str) -> usize {
+    let mut quote = None;
+    for (at, byte) in xml.bytes().enumerate() {
+        match (quote, byte) {
+            (Some(q), b) if q == b => quote = None,
+            (None, b'"' | b'\'') => quote = Some(byte),
+            (None, b'>') => return at + 1,
+            _ => {}
+        }
+    }
+    xml.len()
+}
+
+/// Make an element without a prefix right for a place inside `root`.
+pub(super) fn adopt(xml: &str, root: Node<'_, '_>) -> String {
+    if root.default_namespace() == Some(super::MAIN) || xml.is_empty() {
+        return xml.to_owned();
+    }
+    let at = 1 + tag_name(&xml[1..]).len();
+    format!(r#"{} xmlns="{}"{}"#, &xml[..at], super::MAIN, &xml[at..])
+}
+
+/// Where an element belongs among the children of `root`, which are in the order of
+/// `names`. What is not in the list stays behind the element in front of it.
+pub(super) fn place(root: Node<'_, '_>, names: &[&str], name: &str) -> usize {
+    let rank = |name: &str| names.iter().position(|n| *n == name);
+    let own = rank(name);
+    let known = |node: Node<'_, '_>| {
+        let mut inside = node.descendants().filter(|n| n.is_element());
+        inside.find_map(|n| rank(n.tag_name().name()))
+    };
+    let next = elements(root).find(|node| known(*node).is_some_and(|other| Some(other) > own));
+    match next {
+        Some(node) => node.range().start,
+        None => {
+            let range = root.range();
+            let text = raw(root);
+            range.start + text.rfind("</").unwrap_or(text.len())
+        }
+    }
+}
+
+pub(super) fn raw<'a>(node: Node<'a, '_>) -> &'a str {
+    &node.document().input_text()[node.range()]
+}
+
+pub(super) fn elements<'a, 'i>(node: Node<'a, 'i>) -> impl Iterator<Item = Node<'a, 'i>> {
+    node.children().filter(|n| n.is_element())
+}
+
+pub(super) fn child<'a, 'i>(node: Node<'a, 'i>, name: &str) -> Option<Node<'a, 'i>> {
+    elements(node).find(|n| n.tag_name().name() == name)
+}
+
+pub(super) fn is_on(value: Option<&str>) -> bool {
+    matches!(value, Some("1" | "true"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changes_leave_the_rest_alone() {
+        let xml = r#"<a:x  one = '1' two="2"><b/><c>t</c></a:x>"#;
+        let xml = xml.replace("<a:x ", r#"<a:x xmlns:a="urn:a" "#);
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let root = doc.root_element();
+        let mut edits = Edits::new(&xml);
+        edits.attribute(root, "one", Some("<"));
+        edits.attribute(root, "two", None);
+        edits.attribute(root, "three", Some("3"));
+        edits.append(child(root, "b").unwrap(), "<d/>");
+        edits.append(root, "<e/>");
+        edits.remove(child(root, "c").unwrap());
+        assert_eq!(
+            edits.finish(),
+            r#"<a:x three="3" xmlns:a="urn:a"  one = '&lt;' ><b><d/></b><e/></a:x>"#
+        );
+        assert_eq!(tag_len("<a b='>' c=\">\"/>x"), 16);
+    }
+}

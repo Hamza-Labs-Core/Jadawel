@@ -55,7 +55,19 @@ pub fn col_index_to_letters(mut col: u32) -> String {
     chars.into_iter().rev().collect()
 }
 
-fn cell_ref_a1(row: u32, col: u32) -> String {
+/// The attributes of a row or column in an outline.
+fn outline(level: u8, collapsed: bool) -> String {
+    let mut attributes = String::new();
+    if level > 0 {
+        attributes = format!(" outlineLevel=\"{}\"", level.min(7));
+    }
+    if collapsed {
+        attributes.push_str(" collapsed=\"1\"");
+    }
+    attributes
+}
+
+pub(crate) fn cell_ref_a1(row: u32, col: u32) -> String {
     format!("{}{}", col_index_to_letters(col), row + 1)
 }
 
@@ -97,6 +109,12 @@ fn border_style_str(s: BorderLineStyle) -> Option<&'static str> {
 
 /// Serialize `wb` into a valid, self-contained OOXML `.xlsx` ZIP package.
 pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
+    let rebuilt = rebuild(wb)?;
+    crate::keep::save(wb, rebuilt)
+}
+
+/// A new file with everything the model holds and nothing else.
+fn rebuild(wb: &Workbook) -> Result<Vec<u8>> {
     if !wb.truncation_warnings.is_empty() || wb.sheets.iter().any(|s| s.truncated) {
         return Err(JadawelError::SecurityLimit(
             "refusing to serialize truncated workbook".to_string(),
@@ -310,7 +328,14 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
 
     // Reserve existing valid table paths across all sheets so newly created or cloned tables
     // never collide with an untouched table's preserved part name (e.g. `xl/tables/table77.xml`).
-    let mut reserved_table_paths: HashSet<String> = HashSet::new();
+    // The opened file may have tables that no sheet has.
+    let mut reserved_table_paths: HashSet<String> = wb
+        .source
+        .iter()
+        .flat_map(|source| source.part_names())
+        .filter(|path| path.starts_with("xl/tables/"))
+        .cloned()
+        .collect();
     for s in &wb.sheets {
         for tbl in &s.tables {
             if let Some(raw) = &tbl.raw_part {
@@ -1395,8 +1420,18 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         };
         w.charge_nodes(1)?;
         w.push_str(&format!(
-            "<sheetFormatPr defaultRowHeight=\"{def_rh_pt:.2}\" defaultColWidth=\"{def_cw_chars:.2}\"/>"
+            "<sheetFormatPr defaultRowHeight=\"{def_rh_pt:.2}\" defaultColWidth=\"{def_cw_chars:.2}\""
         ))?;
+        // Excel makes room for the outline according to these.
+        let row_levels = sheet.rows.values().map(|s| s.outline).max().unwrap_or(0);
+        let col_levels = sheet.columns.values().map(|s| s.outline).max().unwrap_or(0);
+        if row_levels > 0 {
+            w.push_str(&format!(" outlineLevelRow=\"{row_levels}\""))?;
+        }
+        if col_levels > 0 {
+            w.push_str(&format!(" outlineLevelCol=\"{col_levels}\""))?;
+        }
+        w.push_str("/>")?;
 
         if !sheet.columns.is_empty() {
             w.charge_nodes(1)?;
@@ -1419,6 +1454,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                 if let Some(sid) = spec.default_style_id.filter(|&id| id < wb.styles.len()) {
                     w.push_str(&format!(" style=\"{sid}\""))?;
                 }
+                w.push_str(&outline(spec.outline, spec.collapsed))?;
                 w.push_str("/>")?;
             }
             w.push_str("</cols>")?;
@@ -1438,7 +1474,11 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             .iter()
             .filter(|&(&r, spec)| {
                 r < MAX_EXCEL_ROWS
-                    && (spec.height_px.is_some() || spec.hidden || spec.default_style_id.is_some())
+                    && (spec.height_px.is_some()
+                        || spec.hidden
+                        || spec.default_style_id.is_some()
+                        || spec.outline > 0
+                        || spec.collapsed)
             })
             .peekable();
         loop {
@@ -1472,6 +1512,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                 if let Some(sid) = spec.default_style_id.filter(|&id| id < wb.styles.len()) {
                     w.push_str(&format!(" s=\"{sid}\" customFormat=\"1\""))?;
                 }
+                w.push_str(&outline(spec.outline, spec.collapsed))?;
             }
             w.push_str(">")?;
             loop {
@@ -2331,7 +2372,11 @@ impl Default for CsvExportOptions {
 
 /// Write a chart, picture or other drawing part. Opening refuses a part that is
 /// compressed more than 100 times, so such a part is compressed less.
-fn write_drawing_part(zip: &mut ZipWriter<Cursor<Vec<u8>>>, path: &str, data: &[u8]) -> Result<()> {
+pub(crate) fn write_drawing_part(
+    zip: &mut ZipWriter<Cursor<Vec<u8>>>,
+    path: &str,
+    data: &[u8],
+) -> Result<()> {
     let failed = |e: zip::result::ZipError| JadawelError::MalformedArchive(e.to_string());
     let limits = crate::security::SecurityLimits::default();
     let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
@@ -2945,6 +2990,7 @@ mod tests {
                 height_px: Some(40.0),
                 hidden: false,
                 default_style_id: Some(rot_sid),
+                ..Default::default()
             },
         );
         ush.columns.insert(
@@ -2953,6 +2999,7 @@ mod tests {
                 width_px: Some(120.0),
                 hidden: false,
                 default_style_id: Some(rot_sid),
+                ..Default::default()
             },
         );
         uwb.sheets.push(ush);
