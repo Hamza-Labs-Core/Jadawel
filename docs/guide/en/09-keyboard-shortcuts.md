@@ -9,6 +9,7 @@ On a Mac, use <kbd>Cmd</kbd> instead of <kbd>Ctrl</kbd>.
 | <kbd>Ctrl+K</kbd> | Open the command field |
 | <kbd>Ctrl+S</kbd> | Save a new copy |
 | <kbd>Ctrl+F</kbd> | Find in sheet |
+| <kbd>Ctrl+H</kbd> | Find and replace |
 | <kbd>Ctrl+Shift+L</kbd> | Sort and filter |
 | <kbd>Alt+F1</kbd> | Insert chart |
 | <kbd>Ctrl+B</kbd> | Bold |
@@ -68,6 +69,7 @@ On a Mac, use <kbd>Cmd</kbd> instead of <kbd>Ctrl</kbd>.
 | --- | --- |
 | <kbd>F3</kbd> or <kbd>Enter</kbd> | Next match |
 | <kbd>Shift+F3</kbd> or <kbd>Shift+Enter</kbd> | Previous match |
+| <kbd>Enter</kbd> in **Replace with** | Replace this match and go to the next one |
 | <kbd>Esc</kbd> | Close the find box |
 | <kbd>Tab</kbd>, <kbd>Shift+Tab</kbd> | Move between the box and its buttons |
 

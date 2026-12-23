@@ -9,6 +9,7 @@
 | <kbd>Ctrl+K</kbd> | فتح حقل الأوامر |
 | <kbd>Ctrl+S</kbd> | حفظ نسخة جديدة |
 | <kbd>Ctrl+F</kbd> | بحث في الورقة |
+| <kbd>Ctrl+H</kbd> | بحث واستبدال |
 | <kbd>Ctrl+Shift+L</kbd> | فرز وتصفية |
 | <kbd>Alt+F1</kbd> | إدراج مخطط |
 | <kbd>Ctrl+B</kbd> | غامق |
@@ -68,6 +69,7 @@
 | --- | --- |
 | <kbd>F3</kbd> أو <kbd>Enter</kbd> | النتيجة التالية |
 | <kbd>Shift+F3</kbd> أو <kbd>Shift+Enter</kbd> | النتيجة السابقة |
+| <kbd>Enter</kbd> في **استبدال بـ** | استبدال هذه النتيجة والانتقال إلى التالية |
 | <kbd>Esc</kbd> | إغلاق مربع البحث |
 | <kbd>Tab</kbd>، <kbd>Shift+Tab</kbd> | التنقل بين المربع وأزراره |
 
