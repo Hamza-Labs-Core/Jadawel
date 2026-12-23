@@ -293,6 +293,16 @@ const MAX_NAME_DEPTH: usize = 8;
 /// Parser nesting allowed inside a defined name's definition.
 const NAME_PARSE_DEPTH: usize = 64;
 
+/// Whether a function only asks where these cells are, as `COLUMN(B:B)` does. It can be
+/// in one of them.
+fn is_only_located(function: &str, arg: &Expr) -> bool {
+    matches!(function, "ROW" | "COLUMN" | "ROWS" | "COLUMNS")
+        && matches!(
+            arg,
+            Expr::CellRef { .. } | Expr::RangeRef { .. } | Expr::Name(_)
+        )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_expr_deps_budgeted(
     wb: &Workbook,
@@ -391,8 +401,8 @@ fn collect_expr_deps_budgeted(
                 name_depth,
             )
         }
-        Expr::Call { args, .. } => {
-            for a in args {
+        Expr::Call { name, args } => {
+            for a in args.iter().filter(|arg| !is_only_located(name, arg)) {
                 if collect_expr_deps_budgeted(
                     wb,
                     formula_cells,
@@ -544,8 +554,8 @@ fn collect_expr_deps_with_deadline(
                 name_depth,
             )
         }
-        Expr::Call { args, .. } => {
-            for a in args {
+        Expr::Call { name, args } => {
+            for a in args.iter().filter(|arg| !is_only_located(name, arg)) {
                 if collect_expr_deps_with_deadline(
                     wb,
                     formula_cells,
