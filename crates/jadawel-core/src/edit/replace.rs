@@ -154,10 +154,14 @@ impl EditSession {
                 } else {
                     self.replace_in(cell, &matcher, with, options)?
                 };
-                let Some(change) = change else {
+                let Some(mut change) = change else {
                     report.left += 1;
                     continue;
                 };
+                if change.fixed_array().is_none() {
+                    change.array_range = None;
+                    change.spill = self.spill_of((index, row, col), change.formula.as_deref());
+                }
                 let text = match (&change.formula, &change.value) {
                     (Some(formula), _) => formula.len(),
                     (None, CellValue::Text(text)) => text.len(),
@@ -378,7 +382,7 @@ impl EditSession {
                     ..cell.clone()
                 });
             }
-            if cell.formula.is_some() && cell.array_range.is_some() {
+            if cell.formula.is_some() && cell.fixed_array().is_some() {
                 // The other cells of the array would be left without their formula.
                 return None;
             }

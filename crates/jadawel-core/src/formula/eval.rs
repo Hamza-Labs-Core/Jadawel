@@ -8,7 +8,7 @@ use tracing::{debug, warn};
 use crate::clock::{CalcClock, CivilDate, ClockError, MonotonicDeadline, SystemClock};
 use crate::decimal::{self, Rounding};
 use crate::error::Result;
-use crate::formula::ast::{BinaryOp, CellCoord, DependencyGraph, Expr, UnaryOp};
+use crate::formula::ast::{BinaryOp, CellCoord, DependencyGraph, Expr, Grid, UnaryOp};
 use crate::formula::cells::RangeKey;
 use crate::formula::tables;
 use crate::hijri::{self, HijriDate, HijriLang};
@@ -17,9 +17,14 @@ use crate::model::{
 };
 use crate::numfmt;
 
+mod arrays;
 mod lines;
 mod lookup;
+pub(crate) mod spill;
+pub(crate) use arrays::{gives_block, is_newer};
+use arrays::{has_blocks, known_gaps, literal, unknown};
 use lines::{array_cells, settle_lines};
+use spill::Spills;
 
 /// Strict safety bounds for formula evaluation on untrusted spreadsheets.
 #[derive(Debug, Clone)]
@@ -219,6 +224,28 @@ fn recalculate_workbook_inner(
     clock: &dyn CalcClock,
 ) -> Result<RecalcReport> {
     let mut deadline = MonotonicDeadline::start(clock, limits.max_duration)?;
+    let seed = random_seed();
+    spill::settle(wb, limits, &mut deadline, |wb, limits, deadline, spills| {
+        recalculate_once(wb, limits, now, seed, deadline, spills)
+    })
+}
+
+/// Where the numbers of `RANDARRAY` start, another place each time.
+fn random_seed() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let clock = local_now().map_or(0, |now| now.and_utc().timestamp_micros() as u64);
+    let hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.finish() ^ clock.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+fn recalculate_once(
+    wb: &mut Workbook,
+    limits: &EvalLimits,
+    now: Option<NaiveDateTime>,
+    seed: u64,
+    deadline: &mut MonotonicDeadline<'_>,
+    spills: &mut Spills,
+) -> Result<RecalcReport> {
     let mut parsed: HashMap<CellCoord, Expr> = HashMap::new();
     let mut parse_errors: Vec<(CellCoord, CellError)> = Vec::new();
     let mut array_anchors: Vec<(CellCoord, crate::model::MergedRange, Arc<str>)> = Vec::new();
@@ -234,7 +261,10 @@ fn recalculate_workbook_inner(
                 match wb.parse_formula(formula, limits.max_depth) {
                     Ok(mut expr) => {
                         tables::resolve(wb, (s_idx, r, c), &mut expr);
-                        settle_lines(wb, (s_idx, r, c), &mut expr, array_cells(cell));
+                        // One that fills other cells works with blocks as it is.
+                        if !spills.holds((s_idx, r, c)) {
+                            settle_lines(wb, (s_idx, r, c), &mut expr, array_cells(cell));
+                        }
                         parsed.insert((s_idx, r, c), expr);
                     }
                     Err(_) => {
@@ -249,13 +279,7 @@ fn recalculate_workbook_inner(
 
     // Run bounded array-follower preflight BEFORE mutating any cell in `wb`.
     let mut preflight_steps = 0usize;
-    if !preflight_array_cell_budget(
-        wb,
-        &array_anchors,
-        limits,
-        &mut deadline,
-        &mut preflight_steps,
-    )? {
+    if !preflight_array_cell_budget(wb, &array_anchors, limits, deadline, &mut preflight_steps)? {
         let report = RecalcReport {
             evaluated_cells: 0,
             circular_cells: 0,
@@ -278,7 +302,8 @@ fn recalculate_workbook_inner(
     let (graph, graph_steps, graph_timed_out) = DependencyGraph::build_with_deadline(
         wb,
         &parsed,
-        &mut deadline,
+        spills.expected(),
+        deadline,
         limits.max_steps.saturating_sub(preflight_steps),
         true,
     )?;
@@ -350,6 +375,7 @@ fn recalculate_workbook_inner(
     let (order, circular) = graph.topo_sort(&nodes);
 
     for &(s, r, c) in &circular {
+        spills.is_circular((s, r, c));
         if let Some(cell) = wb.sheets.get_mut(s).and_then(|sh| sh.get_cell_mut(r, c)) {
             cell.value = CellValue::Error(CellError::Circular);
         }
@@ -358,7 +384,7 @@ fn recalculate_workbook_inner(
     let mut ctx = EvalCtx {
         limits,
         now,
-        deadline: &mut deadline,
+        deadline,
         steps: preflight_steps.saturating_add(graph_steps),
         skips: 0,
         work_carry: 0,
@@ -369,6 +395,7 @@ fn recalculate_workbook_inner(
         limit_coords: BTreeSet::new(),
         totals: Some(HashMap::new()),
         circular: &circular,
+        seed,
     };
 
     // Snapshot original cached values of formula and array cells before Pass 1 when arrays
@@ -439,7 +466,11 @@ fn recalculate_workbook_inner(
         };
         ctx.unsupported = false;
         ctx.limit_hit = false;
-        let val = ctx.eval_cell(wb, coord, expr);
+        let val = if spills.holds(coord) {
+            ctx.eval_spill(wb, coord, expr, spills)
+        } else {
+            ctx.eval_cell(wb, coord, expr)
+        };
         if ctx.deadline.clock_error().is_some() {
             break;
         }
@@ -557,6 +588,12 @@ fn recalculate_workbook_inner(
                             ctx.timed_out = true;
                             break;
                         }
+                        // The older way to enter such a function: a range with its result.
+                        ctx.unsupported = false;
+                        ctx.limit_hit = false;
+                        let whole =
+                            has_blocks(base_expr).then(|| ctx.grid(wb, (s, ar_r, ar_c), base_expr));
+                        let whole_missing = (ctx.unsupported, ctx.limit_hit);
                         for r in range.start_row..=range.end_row {
                             for c in range.start_col..=range.end_col {
                                 if ctx.is_exhausted() {
@@ -576,11 +613,18 @@ fn recalculate_workbook_inner(
                                         continue;
                                     }
                                 }
-                                let elem_expr = project_array_expr(base_expr, dr, dc);
+                                let elem_expr = match &whole {
+                                    Some(grid) => literal(&grid.repeated(dr as usize, dc as usize)),
+                                    None => project_array_expr(base_expr, dr, dc),
+                                };
                                 let was_limited = ctx.limit_coords.contains(&(s, r, c));
                                 ctx.unsupported = false;
                                 ctx.limit_hit = false;
                                 let val = ctx.eval_cell(wb, (s, r, c), &elem_expr);
+                                if whole.is_some() {
+                                    ctx.unsupported |= whole_missing.0;
+                                    ctx.limit_hit |= whole_missing.1;
+                                }
                                 if ctx.deadline.clock_error().is_some() {
                                     break;
                                 }
@@ -689,7 +733,13 @@ fn recalculate_workbook_inner(
                         let was_limited = ctx.limit_coords.contains(&coord);
                         ctx.unsupported = false;
                         ctx.limit_hit = false;
-                        let val = ctx.eval_cell(wb, coord, expr);
+                        let val = if spills.holds(coord) {
+                            let val = ctx.eval_spill(wb, coord, expr, spills);
+                            any_ordinary_changed |= spills.touched;
+                            val
+                        } else {
+                            ctx.eval_cell(wb, coord, expr)
+                        };
                         if ctx.deadline.clock_error().is_some() {
                             break;
                         }
@@ -863,6 +913,7 @@ pub fn evaluate_formula_str_at(
         limit_coords: BTreeSet::new(),
         totals: Some(HashMap::new()),
         circular: &empty,
+        seed: random_seed(),
     };
     ctx.eval_expr(wb, sheet_idx, row, col, &expr)
 }
@@ -910,6 +961,7 @@ pub fn evaluate_formula_str_with_clock(
         limit_coords: BTreeSet::new(),
         totals: Some(HashMap::new()),
         circular: &empty,
+        seed: random_seed(),
     };
     let value = ctx.eval_expr(wb, sheet_idx, row, col, &expr);
     if let Some(err) = ctx.deadline.clock_error() {
@@ -951,6 +1003,8 @@ struct EvalCtx<'a, 'c> {
     /// before the first formula that reads it, so the next one can use the same totals.
     totals: Option<HashMap<RangeKey, RangeTotals>>,
     circular: &'a HashSet<CellCoord>,
+    /// See [`random_seed`].
+    seed: u64,
 }
 
 /// What `SUM`, `AVERAGE`, `MIN`, `MAX`, `COUNT` and `COUNTA` need of a range.
@@ -1097,7 +1151,10 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
     fn eval_cell(&mut self, wb: &Workbook, at: CellCoord, expr: &Expr) -> CellValue {
         match self.eval_expr(wb, at.0, at.1, at.2, expr) {
             CellValue::Empty => CellValue::Number(0.),
-            value => value,
+            value => {
+                self.unsupported |= unknown(&value);
+                value
+            }
         }
     }
 
@@ -1136,6 +1193,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             Expr::Bool(b) => CellValue::Bool(*b),
             Expr::Error(e) => CellValue::Error(*e),
             Expr::ExternalInert(_) => CellValue::Error(CellError::Ref),
+            Expr::Missing => CellValue::Empty,
+            Expr::Array(grid) => grid.first(),
+            Expr::Spilled(_) => self.grid(wb, (sheet_idx, cur_row, cur_col), expr).first(),
             Expr::StructuredRef(_) => {
                 self.unsupported = true;
                 CellValue::Error(CellError::Name)
@@ -1193,17 +1253,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             }
             Expr::Unary { op, expr } => {
                 let v = self.eval_expr(wb, sheet_idx, cur_row, cur_col, expr);
-                if let CellValue::Error(e) = v {
-                    return CellValue::Error(e);
-                }
-                let Ok(n) = coerce_number(&v) else {
-                    return CellValue::Error(CellError::Value);
-                };
-                match op {
-                    UnaryOp::Neg => CellValue::Number(-n),
-                    UnaryOp::Pos => CellValue::Number(n),
-                    UnaryOp::Percent => CellValue::Number(n / 100.0),
-                }
+                eval_unary(*op, &v)
             }
             Expr::Binary { op, left, right } => {
                 let lv = self.eval_expr(wb, sheet_idx, cur_row, cur_col, left);
@@ -1216,7 +1266,11 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 }
                 eval_binary(*op, lv, rv)
             }
+            Expr::Call { .. } if has_blocks(expr) => {
+                self.one_of(wb, (sheet_idx, cur_row, cur_col), expr)
+            }
             Expr::Call { name, args } => {
+                self.unsupported |= !known_gaps(name, args);
                 self.eval_function(wb, sheet_idx, cur_row, cur_col, name, args)
             }
         }
@@ -1248,6 +1302,13 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         expr: &Expr,
         include_empty: bool,
     ) -> (Vec<CellValue>, bool) {
+        if has_blocks(expr) {
+            let mut cells = self.grid(wb, (sheet_idx, cur_row, cur_col), expr).cells;
+            if !include_empty {
+                cells.retain(|value| !value.is_empty());
+            }
+            return (cells, true);
+        }
         match expr {
             Expr::RangeRef { .. } => (
                 self.collect_range_values(wb, sheet_idx, expr, include_empty),
@@ -1474,12 +1535,21 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 };
                 Some((s, *row, *col, *row, *col))
             }
+            Expr::Spilled(cell) => {
+                let (s, row, col, _, _) = self.resolve_range_bounds(wb, sheet_idx, cell)?;
+                let cell = wb.sheets.get(s)?.get_cell(row, col)?;
+                cell.spill.as_ref()?;
+                let (end_row, end_col) = cell
+                    .array_range
+                    .map_or((row, col), |range| (range.end_row, range.end_col));
+                Some((s, row, col, end_row, end_col))
+            }
             Expr::Name(name) => {
                 let (scope, def) = wb.resolve_name(sheet_idx, name)?;
                 let mut def = wb.parse_formula(def, self.limits.max_depth).ok()?;
                 tables::resolve(wb, (scope, u32::MAX, u32::MAX), &mut def);
                 match def {
-                    def @ (Expr::RangeRef { .. } | Expr::CellRef { .. }) => {
+                    def @ (Expr::RangeRef { .. } | Expr::CellRef { .. } | Expr::Spilled(_)) => {
                         self.resolve_range_bounds(wb, scope, &def)
                     }
                     _ => None,
@@ -1992,41 +2062,6 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                     CellValue::Number(sum)
                 }
             }
-            "SUMPRODUCT" => {
-                if args.is_empty() {
-                    return CellValue::Error(CellError::Value);
-                }
-                let sizes: Vec<(u32, u32)> = args
-                    .iter()
-                    .filter_map(|arg| self.resolve_range_bounds(wb, sheet_idx, arg))
-                    .map(|(_, r1, c1, r2, c2)| (r2 - r1, c2 - c1))
-                    .collect();
-                if sizes.windows(2).any(|pair| pair[0] != pair[1]) {
-                    return CellValue::Error(CellError::Value);
-                }
-                let mut arrays: Vec<Vec<CellValue>> = Vec::with_capacity(args.len());
-                for a in args {
-                    arrays.push(self.collect_arg_values(wb, sheet_idx, cur_row, cur_col, a, true));
-                }
-                let len = arrays[0].len();
-                if arrays.iter().any(|a| a.len() != len) {
-                    return CellValue::Error(CellError::Value);
-                }
-                let mut total = 0.0;
-                for idx in 0..len {
-                    let mut p = 1.0;
-                    for arr in &arrays {
-                        match &arr[idx] {
-                            CellValue::Error(e) => return CellValue::Error(*e),
-                            CellValue::Number(n) => p *= n,
-                            _ => p *= 0.0,
-                        }
-                    }
-                    total += p;
-                }
-                CellValue::Number(total)
-            }
-
             // === Math ===
             "ABS" => self.unary_num(wb, sheet_idx, cur_row, cur_col, args, f64::abs),
             "INT" => self.unary_num(wb, sheet_idx, cur_row, cur_col, args, f64::floor),
@@ -2172,6 +2207,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                     return CellValue::Error(e);
                 }
                 match coerce_bool(&cond) {
+                    // A result that is left out is zero.
+                    Ok(true) if args[1] == Expr::Missing => CellValue::Number(0.),
+                    Ok(false) if args.get(2) == Some(&Expr::Missing) => CellValue::Number(0.),
                     Ok(true) => self.eval_expr(wb, sheet_idx, cur_row, cur_col, &args[1]),
                     Ok(false) => {
                         if args.len() == 3 {
@@ -2472,16 +2510,41 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             }
 
             // === Lookup & Reference ===
-            "VLOOKUP" | "INDEX" | "MATCH" | "XLOOKUP" => {
+            "VLOOKUP" | "INDEX" | "MATCH" => {
                 let at = (sheet_idx, cur_row, cur_col);
                 let result = match name {
                     "VLOOKUP" => self.vlookup(wb, at, args),
-                    "INDEX" => self.index(wb, at, args),
                     "MATCH" => self.match_position(wb, at, args),
-                    _ => self.xlookup(wb, at, args),
+                    _ => self.index(wb, at, args).map(|grid| {
+                        self.unsupported |= !grid.is_one();
+                        grid.first()
+                    }),
                 };
                 result.unwrap_or_else(CellValue::Error)
             }
+            "SINGLE" => match args {
+                [arg @ (Expr::RangeRef { .. } | Expr::Spilled(_) | Expr::Name(_))]
+                    if self.resolve_range_bounds(wb, sheet_idx, arg).is_some() =>
+                {
+                    let Some((s, r1, c1, r2, c2)) = self.resolve_range_bounds(wb, sheet_idx, arg)
+                    else {
+                        return CellValue::Error(CellError::Ref);
+                    };
+                    let row = if r1 == r2 { r1 } else { cur_row };
+                    let col = if c1 == c2 { c1 } else { cur_col };
+                    if !(r1..=r2).contains(&row) || !(c1..=c2).contains(&col) {
+                        return CellValue::Error(CellError::Value);
+                    }
+                    let cell = Expr::CellRef {
+                        sheet: None,
+                        row,
+                        col,
+                    };
+                    self.eval_expr(wb, s, cur_row, cur_col, &cell)
+                }
+                [arg] => self.eval_expr(wb, sheet_idx, cur_row, cur_col, arg),
+                _ => CellValue::Error(CellError::Value),
+            },
             "CHOOSE" => {
                 if args.len() < 2 {
                     return CellValue::Error(CellError::Value);
@@ -2492,6 +2555,8 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 let i = idx.trunc() as usize;
                 if i == 0 || i >= args.len() {
                     CellValue::Error(CellError::Value)
+                } else if args[i] == Expr::Missing {
+                    CellValue::Number(0.)
                 } else {
                     self.eval_expr(wb, sheet_idx, cur_row, cur_col, &args[i])
                 }
@@ -2864,6 +2929,20 @@ fn coerce_bool(v: &CellValue) -> std::result::Result<bool, CellError> {
         }
         CellValue::Error(e) => Err(*e),
         _ => Err(CellError::Value),
+    }
+}
+
+fn eval_unary(op: UnaryOp, v: &CellValue) -> CellValue {
+    if let CellValue::Error(e) = v {
+        return CellValue::Error(*e);
+    }
+    let Ok(n) = coerce_number(v) else {
+        return CellValue::Error(CellError::Value);
+    };
+    match op {
+        UnaryOp::Neg => CellValue::Number(-n),
+        UnaryOp::Pos => CellValue::Number(n),
+        UnaryOp::Percent => CellValue::Number(n / 100.0),
     }
 }
 

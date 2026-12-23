@@ -83,7 +83,9 @@ fn cells(wb: &Workbook) -> Vec<String> {
             found.push(format!(
                 "{at:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
                 cell.value,
-                cell.formula,
+                cell.formula
+                    .as_deref()
+                    .map(jadawel_core::formula::shown_formula),
                 style.font,
                 style.fill,
                 style.borders,
@@ -391,6 +393,17 @@ fn a_table_and_its_style_are_saved_without_a_question() {
     assert!(elements(&saved, ARABIC)
         .iter()
         .any(|element| element.starts_with("tablePart ")));
+}
+
+#[test]
+fn a_result_in_many_cells_is_saved_without_a_question() {
+    let saved = saved_without_a_question("result", |session| {
+        session
+            .set_cell_input(1, 11, 6, "=SORT(A1:B10,1,-1)")
+            .unwrap();
+    });
+    let cell = r#"cm="1"><f t="array" ref="G12:H21">_xlfn._xlws.SORT("#;
+    assert!(saved.text(ARABIC).contains(cell));
 }
 
 #[test]
@@ -979,7 +992,7 @@ fn rules_that_call_the_macros_count_too() {
     let macros = plain.clone().part(VBA, types, vec![1]);
     for (package, file) in [
         (macros, "<f>UNIQUE(A1)</f>"),
-        (plain, "<f>_xlfn.UNIQUE(A1)</f>"),
+        (plain, " ref=\"D1\">_xlfn.UNIQUE(A1)</f>"),
     ] {
         let mut session = open(&package);
         session.set_cell_input(0, 0, 3, "=UNIQUE(A1)").unwrap();

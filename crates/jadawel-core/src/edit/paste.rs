@@ -3,7 +3,7 @@ use super::*;
 use crate::clipboard::{
     shown_value, Clip, ClipCell, ClipContent, ClipFormula, Lost, StyleIndex, DAYS_1904, NO_DAY,
 };
-use crate::formula::{parse_formula, Expr};
+use crate::formula::{is_newer, parse_formula, Expr};
 use crate::model::Hyperlink;
 use crate::numfmt::format_value;
 use std::collections::BTreeSet;
@@ -112,6 +112,7 @@ fn header_text(copied: &ClipCell, style: &CellStyle, wb: &Workbook) -> ClipCell 
         }),
         formula: None,
         array: None,
+        spilled: false,
         ..copied.clone()
     }
 }
@@ -214,6 +215,13 @@ impl EditSession {
                     header_text(copied, &clip.styles[copied.style], &self.wb)
                 });
                 let copied = as_header.as_ref().or(copied);
+                let filled_again = copied
+                    .filter(|copied| copied.spilled && mode == PasteMode::All)
+                    .map(|copied| ClipCell {
+                        content: ClipContent::Value(CellValue::Empty),
+                        ..copied.clone()
+                    });
+                let copied = filled_again.as_ref().or(copied);
                 let blank = copied.is_none_or(ClipCell::is_blank);
                 if covered.contains(&(row, col)) {
                     if !blank {
@@ -251,7 +259,27 @@ impl EditSession {
                         let code = self.wb.format_code_for(had);
                         let own_format = formatted.then_some(copied.style);
                         let pasted = Pasted::new(copied, formula, clip.foreign);
-                        pasted.cell(own_format, (old, had), code.unwrap_or("General"), &self.wb)
+                        let code = code.unwrap_or("General");
+                        let mut next = pasted.cell(own_format, (old, had), code, &self.wb);
+                        if let Some((cell, _)) = &mut next {
+                            let known = copied.formula.as_ref().and_then(|f| f.spills);
+                            cell.spill = match known {
+                                Some(spills) => {
+                                    (spills && cell.formula.is_some()).then(Arc::default)
+                                }
+                                // Excel does not say which kind of block it is.
+                                None if copied.array.is_some() => {
+                                    let formula = cell.formula.as_deref();
+                                    formula
+                                        .is_some_and(|formula| is_newer(&self.wb, formula))
+                                        .then(Arc::default)
+                                }
+                                None => {
+                                    self.spill_of((sheet_idx, row, col), cell.formula.as_deref())
+                                }
+                            };
+                        }
+                        next
                     }
                 };
                 if let Some((cell, _)) = &next {
@@ -362,14 +390,29 @@ impl EditSession {
     /// Whether a formula from elsewhere means the same in this workbook. One that needs
     /// another sheet, a name or a table would silently read the wrong cells.
     fn understands_formula(&self, sheet: usize, formula: &str) -> bool {
-        fn check(expr: &Expr, known: &impl Fn(&str) -> bool) -> bool {
+        fn check(expr: &Expr, known: &dyn Fn(&str) -> bool) -> bool {
             match expr {
-                Expr::Number(_) | Expr::Text(_) | Expr::Bool(_) | Expr::Error(_) => true,
+                Expr::Number(_)
+                | Expr::Text(_)
+                | Expr::Bool(_)
+                | Expr::Error(_)
+                | Expr::Array(_)
+                | Expr::Missing => true,
+                Expr::Spilled(cell) => check(cell, known),
                 Expr::CellRef { sheet, .. } | Expr::RangeRef { sheet, .. } => sheet.is_none(),
                 Expr::Name(name) => known(name),
                 Expr::ExternalInert(_) | Expr::StructuredRef(_) => false,
                 Expr::Unary { expr, .. } => check(expr, known),
                 Expr::Binary { left, right, .. } => check(left, known) && check(right, known),
+                Expr::Call { name, args } if name == "LET" => {
+                    // Its names mean something in here only.
+                    let own = |name: &str| {
+                        let mut names = args.iter().step_by(2);
+                        names.any(|n| matches!(n, Expr::Name(n) if n.eq_ignore_ascii_case(name)))
+                    };
+                    args.iter()
+                        .all(|arg| check(arg, &|name: &str| own(name) || known(name)))
+                }
                 Expr::Call { args, .. } => args.iter().all(|arg| check(arg, known)),
             }
         }

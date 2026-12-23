@@ -1,43 +1,34 @@
 // SPDX-License-Identifier: MPL-2.0
-//! `VLOOKUP`, `MATCH`, `INDEX` and `XLOOKUP`.
+//! `VLOOKUP` and `MATCH`.
+use super::arrays::{unknown, Source};
 use super::*;
 
 pub(super) type Attempt<T> = std::result::Result<T, CellError>;
 
-/// The cells of one row or column.
-pub(super) struct Line {
-    sheet: usize,
-    row: u32,
-    col: u32,
+/// One row or column to look in, as far as there is something in it.
+struct Line {
+    from: Source,
     down: bool,
-    len: u32,
+    len: usize,
 }
 
 impl Line {
-    /// A range of one row or column, as far as the workbook has cells.
-    fn of(wb: &Workbook, range: RangeKey) -> Option<Self> {
-        let (sheet, row, col, r2, c2) = range;
-        let down = col == c2;
-        if !down && row != r2 {
+    fn of(wb: &Workbook, from: Source) -> Option<Self> {
+        let (rows, cols) = from.size();
+        let down = cols == 1;
+        if !down && rows != 1 {
             return None;
         }
-        let (r2, c2) = used_end(wb, r2, c2);
-        let end = if down { r2 + 1 } else { c2 + 1 };
-        Some(Self {
-            sheet,
-            row,
-            col,
-            down,
-            len: end.saturating_sub(if down { row } else { col }),
-        })
-    }
-
-    fn at(&self, index: u32) -> (u32, u32) {
-        if self.down {
-            (self.row + index, self.col)
-        } else {
-            (self.row, self.col + index)
-        }
+        let len = match &from {
+            Source::Cells((_, r1, c1, r2, c2)) => {
+                let (r2, c2) = used_end(wb, *r2, *c2);
+                let (first, last) = if down { (*r1, r2) } else { (*c1, c2) };
+                (last + 1).saturating_sub(first) as usize
+            }
+            Source::Block(grid) if down => grid.rows,
+            Source::Block(grid) => grid.cols,
+        };
+        Some(Self { from, down, len })
     }
 }
 
@@ -63,7 +54,12 @@ impl EvalCtx<'_, '_> {
         coerce_number(&self.value(wb, at, arg)?)
     }
 
-    fn cell(&mut self, wb: &Workbook, sheet: usize, (row, col): (u32, u32)) -> CellValue {
+    pub(super) fn cell(
+        &mut self,
+        wb: &Workbook,
+        sheet: usize,
+        (row, col): (u32, u32),
+    ) -> CellValue {
         if self.circular.contains(&(sheet, row, col)) {
             return CellValue::Error(CellError::Circular);
         }
@@ -88,10 +84,39 @@ impl EvalCtx<'_, '_> {
         let range = self.resolve_range_bounds(wb, sheet, arg);
         let known = matches!(
             arg,
-            Expr::RangeRef { .. } | Expr::CellRef { .. } | Expr::Error(_) | Expr::ExternalInert(_)
+            Expr::RangeRef { .. }
+                | Expr::CellRef { .. }
+                | Expr::Spilled(_)
+                | Expr::Error(_)
+                | Expr::ExternalInert(_)
         );
         self.unsupported |= range.is_none() && !known;
         range
+    }
+
+    /// The cells or the block that a function looks in.
+    fn table_arg(&mut self, wb: &Workbook, at: CellCoord, arg: &Expr) -> Attempt<Source> {
+        if let Expr::Array(grid) = arg {
+            if let [CellValue::Error(error)] = grid.cells.as_slice() {
+                return Err(*error);
+            }
+            return Ok(Source::Block((**grid).clone()));
+        }
+        if let Expr::Error(error) = arg {
+            return Err(*error);
+        }
+        let range = self.range_arg(wb, at.0, arg).ok_or(CellError::Ref)?;
+        Ok(Source::Cells(range))
+    }
+
+    /// One value of a list, a table or a block.
+    fn entry(&mut self, wb: &Workbook, from: &Source, (row, col): (usize, usize)) -> CellValue {
+        match from {
+            Source::Cells((sheet, r1, c1, _, _)) => {
+                self.cell(wb, *sheet, (r1 + row as u32, c1 + col as u32))
+            }
+            Source::Block(grid) => grid.repeated(row, col),
+        }
     }
 
     /// Where a value is in a list, as `VLOOKUP` and `MATCH` look for it.
@@ -101,7 +126,10 @@ impl EvalCtx<'_, '_> {
         value: CellValue,
         line: &Line,
         near: Near,
-    ) -> Attempt<Option<u32>> {
+    ) -> Attempt<Option<usize>> {
+        let is_block = matches!(line.from, Source::Block(_));
+        let is_cut = matches!(&line.from, Source::Block(grid) if grid.is_cut());
+        self.unsupported |= unknown(&value);
         // A blank cell is looked for as 0, and is never found itself.
         let value = if value.is_empty() {
             CellValue::Number(0.)
@@ -121,17 +149,23 @@ impl EvalCtx<'_, '_> {
             }
             _ => None,
         };
-        let mut best: Option<(u32, CellValue)> = None;
+        let mut best: Option<(usize, CellValue)> = None;
         let mut passed = false;
         let mut sorted = true;
         for index in 0..line.len {
             if let Some(error) = self.tick() {
                 return Err(error);
             }
-            let key = self.cell(wb, line.sheet, line.at(index));
+            let place = if line.down { (index, 0) } else { (0, index) };
+            let key = self.entry(wb, &line.from, place);
+            self.unsupported |= unknown(&key);
             if key.is_empty() {
+                // In a block it can be a zero.
+                self.unsupported |= is_block && values_equal(&key, &value);
                 continue;
             }
+            // Which one of many like it is not known.
+            self.unsupported |= is_cut && index + 1 == line.len && near != Near::Exact;
             if near == Near::Exact {
                 let found = match &pattern {
                     Some(pattern) => type_rank(&key) == 2 && self.is_like(pattern, &key)?,
@@ -165,7 +199,7 @@ impl EvalCtx<'_, '_> {
         Ok(best.map(|(index, _)| index))
     }
 
-    fn is_like(&mut self, pattern: &[PatternToken], value: &CellValue) -> Attempt<bool> {
+    pub(super) fn is_like(&mut self, pattern: &[PatternToken], value: &CellValue) -> Attempt<bool> {
         let text = lower_chars(&value.to_plain_string());
         let mut work = text.len() as u64;
         let hit = wildcard_match(pattern, &text, &mut work, self.work_allowance());
@@ -188,22 +222,33 @@ impl EvalCtx<'_, '_> {
             return Err(CellError::Value);
         };
         let value = self.value(wb, at, value)?;
-        let (sheet, r1, c1, r2, c2) = self.range_arg(wb, at.0, from).ok_or(CellError::Ref)?;
+        let table = self.table_arg(wb, at, from)?;
+        let (_, width) = table.size();
         let column = self.number(wb, at, column)?.trunc();
         if column < 1. {
             return Err(CellError::Value);
         }
-        if column > f64::from(c2 - c1) + 1. {
+        if column > width as f64 {
             return Err(CellError::Ref);
         }
         let near = match args.get(3) {
             Some(arg) if !coerce_bool(&self.value(wb, at, arg)?)? => Near::Exact,
             _ => Near::Below,
         };
-        let line = Line::of(wb, (sheet, r1, c1, r2, c1)).ok_or(CellError::Ref)?;
+        let keys = match &table {
+            Source::Cells((sheet, r1, c1, r2, _)) => Source::Cells((*sheet, *r1, *c1, *r2, *c1)),
+            Source::Block(grid) => {
+                let keys = (0..grid.rows).map(|row| grid.at(row, 0).clone()).collect();
+                Source::Block(Grid {
+                    more_rows: grid.more_rows,
+                    ..Grid::new(grid.rows, 1, keys)
+                })
+            }
+        };
+        let line = Line::of(wb, keys).ok_or(CellError::Ref)?;
         let row = self.position(wb, value, &line, near)?;
-        let row = r1 + row.ok_or(CellError::Na)?;
-        Ok(self.cell(wb, sheet, (row, c1 + column as u32 - 1)))
+        let row = row.ok_or(CellError::Na)?;
+        Ok(self.entry(wb, &table, (row, column as usize - 1)))
     }
 
     pub(super) fn match_position(
@@ -224,94 +269,9 @@ impl EvalCtx<'_, '_> {
             },
             None => Near::Below,
         };
-        let list = self.range_arg(wb, at.0, list).ok_or(CellError::Na)?;
+        let list = self.table_arg(wb, at, list)?;
         let line = Line::of(wb, list).ok_or(CellError::Na)?;
         let index = self.position(wb, value, &line, near)?;
-        Ok(CellValue::Number(
-            f64::from(index.ok_or(CellError::Na)?) + 1.,
-        ))
-    }
-
-    pub(super) fn index(
-        &mut self,
-        wb: &Workbook,
-        at: CellCoord,
-        args: &[Expr],
-    ) -> Attempt<CellValue> {
-        let ([from, row] | [from, row, _]) = args else {
-            self.unsupported = true;
-            return Err(CellError::Value);
-        };
-        let (sheet, r1, c1, r2, c2) = self.range_arg(wb, at.0, from).ok_or(CellError::Ref)?;
-        let mut row = self.number(wb, at, row)?;
-        let col = match args.get(2) {
-            Some(col) => self.number(wb, at, col)?,
-            // One number for a single row counts its columns.
-            None if r1 == r2 => std::mem::replace(&mut row, 1.),
-            None if c1 == c2 => 1.,
-            None => 0.,
-        };
-        let mut place = |number: f64, last: u32| {
-            let number = number.trunc();
-            if number < 0. {
-                return Err(CellError::Value);
-            }
-            if number > f64::from(last) + 1. {
-                return Err(CellError::Ref);
-            }
-            // Zero is a whole row or column, of which only the first cell is shown.
-            self.unsupported |= number == 0.;
-            Ok((number as u32).max(1) - 1)
-        };
-        let row = place(row, r2 - r1)?;
-        let col = place(col, c2 - c1)?;
-        Ok(self.cell(wb, sheet, (r1 + row, c1 + col)))
-    }
-
-    pub(super) fn xlookup(
-        &mut self,
-        wb: &Workbook,
-        at: CellCoord,
-        args: &[Expr],
-    ) -> Attempt<CellValue> {
-        let ([value, list, results] | [value, list, results, _]) = args else {
-            // Other ways to search are not supported.
-            self.unsupported = true;
-            return Err(CellError::Value);
-        };
-        let value = self.value(wb, at, value)?;
-        let list = self.range_arg(wb, at.0, list).ok_or(CellError::Value)?;
-        let results = self.range_arg(wb, at.0, results).ok_or(CellError::Value)?;
-        let size = |(_, r1, c1, r2, c2): RangeKey| (r2 - r1, c2 - c1);
-        if size(list) != size(results) {
-            // It can be right with more than one row or column, and gives all of them.
-            self.unsupported = true;
-            return Err(CellError::Value);
-        }
-        let line = Line::of(wb, list).ok_or(CellError::Value)?;
-        let mut unsure = false;
-        for index in 0..line.len {
-            if let Some(error) = self.tick() {
-                return Err(error);
-            }
-            let key = self.cell(wb, line.sheet, line.at(index));
-            let found = if key.is_empty() || value.is_empty() {
-                unsure |= key.is_empty() && matches!(&value, CellValue::Text(t) if t.is_empty());
-                key.is_empty() && value.is_empty()
-            } else {
-                values_equal(&key, &value)
-            };
-            if found {
-                self.unsupported |= unsure;
-                let (_, row, col, _, _) = results;
-                let (down, right) = if line.down { (index, 0) } else { (0, index) };
-                return Ok(self.cell(wb, results.0, (row + down, col + right)));
-            }
-        }
-        self.unsupported |= unsure;
-        match args.get(3) {
-            Some(missing) => self.value(wb, at, missing),
-            None => Err(CellError::Na),
-        }
+        Ok(CellValue::Number(index.ok_or(CellError::Na)? as f64 + 1.))
     }
 }

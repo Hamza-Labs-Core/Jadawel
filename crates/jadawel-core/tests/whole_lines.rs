@@ -21,6 +21,10 @@ const SUMIF: &str = "sumif-function-169b8c99-c05c-4483-a712-1697a653039b";
 const SUMPRODUCT: &str = "sumproduct-function-16753e75-9f68-4874-94ac-4d2145a2fd2e";
 const COUNTBLANK: &str = "countblank-function-6a92d772-675c-4bee-b346-24af6bd3ac22";
 const ONE_CELL: &str = "implicit-intersection-operator-ce3be07b-0101-4450-a24e-c1c999be2b34";
+const COUNTA: &str = "counta-function-7dc98875-d5c1-46f1-9a82-53f3219e2509";
+const IF: &str = "if-function-69aed7c9-4e8a-4755-a9bc-aa8bbff73be2";
+const CHOOSE: &str = "choose-function-fc5c184f-cb62-4ec7-a46e-38653b98f5bc";
+const LET: &str = "let-function-34842dd8-b92b-4d3f-b325-b8b8f9908999";
 const ARRAYS: &str =
     "guidelines-and-examples-of-array-formulas-7d94a64e-3ff3-4686-9372-ecfd5caa57c7";
 
@@ -70,14 +74,25 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("INDEX(C:C,H2)", "#N/A", INDEX),
     ("INDEX(A:C,3,4)", "#REF!", INDEX),
     ("INDEX(A:C,3)", KEPT, INDEX),
-    ("SUM(INDEX(A:C,0,3))", KEPT, INDEX),
+    ("INDEX(A:C,0,3)", KEPT, INDEX),
+    // A row or column of zero, or none, is all of them.
+    ("SUM(INDEX(A:C,0,3))", "60", INDEX),
+    ("SUM(INDEX(A:C,,3))", "60", INDEX),
+    ("SUM(INDEX(A1:C3,2,))", "13", INDEX),
+    ("COUNTA(INDEX(A:C,0,3))", "4", INDEX),
     ("INDEX(B:B,MATCH(1,(A:A=\"Fig\")*(B:B>1),0))", KEPT, INDEX),
     ("XLOOKUP(\"Date\",A:A,C:C)", "20", XLOOKUP),
     ("XLOOKUP(\"D*\",A:A,C:C,\"none\")", "none", XLOOKUP),
     ("XLOOKUP(0,C:C,A:A,\"none\")", "none", XLOOKUP),
     ("XLOOKUP(J1,C2:C4,A2:A4,\"none\")", "0", XLOOKUP),
     ("XLOOKUP(\"Date\",A:A,B:C)", KEPT, XLOOKUP),
-    ("XLOOKUP(\"D*\",A:A,C:C,\"none\",2)", KEPT, XLOOKUP),
+    ("XLOOKUP(\"D*\",A:A,C:C,\"none\",2)", "20", XLOOKUP),
+    ("XLOOKUP(3,D:D,E:E,,-1)", "b", XLOOKUP),
+    ("XLOOKUP(3,D:D,E:E,,1)", "d", XLOOKUP),
+    ("XLOOKUP(2,D:D,E:E,,0,-1)", "c", XLOOKUP),
+    ("SUM(XLOOKUP(\"Date\",A:A,B:C))", "24", XLOOKUP),
+    // Where a search by halves looks first is not described.
+    ("XLOOKUP(7,G:G,G:G,,0,2)", KEPT, XLOOKUP),
     ("SUMIF(A:A,\"Date\",B:B)", "4", SUMIF),
     ("SUMIF(A:A,\"Date\",H:H)", "1", SUMIF),
     ("SUMIF(A:A,\"Fig\",H:H)", "#N/A", SUMIF),
@@ -88,8 +103,17 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("SUMPRODUCT(B2:B1048576,C2:C1048576)", "260", SUMPRODUCT),
     ("SUMPRODUCT(D:D,G:G)", "21", SUMPRODUCT),
     ("SUMPRODUCT(D:D,G1:G6)", "#VALUE!", SUMPRODUCT),
-    ("SUMPRODUCT((A:A=\"Fig\")*D:D)", KEPT, SUMPRODUCT),
-    ("SUMPRODUCT(--(A:A=\"Fig\"),D:D)", KEPT, SUMPRODUCT),
+    ("SUMPRODUCT((A:A=\"Fig\")*D:D)", "2", SUMPRODUCT),
+    ("SUMPRODUCT(--(A:A=\"Fig\"),D:D)", "2", SUMPRODUCT),
+    (
+        "SUMPRODUCT(--ISNUMBER(MATCH(A:A,{\"Fig\",\"Date\"},0)),D:D)",
+        "4",
+        SUMPRODUCT,
+    ),
+    ("SUMPRODUCT((A:A=\"\")*1)", KEPT, SUMPRODUCT),
+    ("SUMPRODUCT(IF(A1:A3=\"Fig\",D1:D3))", KEPT, SUMPRODUCT),
+    ("SUMPRODUCT(LEN(A1:A3))", "11", SUMPRODUCT),
+    ("SUM(SUMIF(A:A,{\"Fig\",\"Date\"},B:B))", "7", ARRAYS),
     ("SUM((A:A=\"Fig\")*D:D)", KEPT, ARRAYS),
     ("SUM(IF(A:A=\"Fig\",D:D))", KEPT, ARRAYS),
     ("MAX(LEN(A:A))", KEPT, ARRAYS),
@@ -105,7 +129,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("B1:C3*2", "#VALUE!", ONE_CELL),
     ("A5:L5&\"\"", "", ONE_CELL),
     ("SUM(IF(1,C2:C3,B2:B3))", KEPT, ARRAYS),
-    ("SUMPRODUCT((A1:A3=\"Fig\")*D1:D3)", KEPT, SUMPRODUCT),
+    ("SUMPRODUCT((A1:A3=\"Fig\")*D1:D3)", "2", SUMPRODUCT),
 ];
 
 fn book() -> Workbook {
@@ -181,13 +205,107 @@ fn results_are_those_of_excel_or_of_the_file() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Typed with Ctrl+Shift+Enter, a formula works with all of the cells.
+/// With Ctrl+Shift+Enter in the file, or typed into a workbook now, a formula works with all
+/// of the cells one by one.
+const BLOCKS: &[(&str, &str, &str)] = &[
+    ("SUM(D:D)", "10", ARRAYS),
+    ("SUM((A:A=\"Fig\")*D:D)", "2", ARRAYS),
+    ("SUM(IF(A:A=\"Fig\",D:D))", "2", ARRAYS),
+    ("SUM((fruits=\"Fig\")*D:D)", "2", ARRAYS),
+    ("MAX(LEN(A:A))", "8", ARRAYS),
+    ("MAX((A:A<>\"\")*ROW(A:A))", "5", ARRAYS),
+    ("INDEX(B:B,MATCH(1,(A:A=\"Fig\")*(B:B>1),0))", "3", ARRAYS),
+    // A blank cell is a zero once something was worked out with it, and none is lost.
+    ("MIN(IF(E1:E5<>\"x\",D1:D5))", "0", ARRAYS),
+    ("AVERAGE(IF(D1:D3>1,D1:D3))", "2", ARRAYS),
+    ("COUNT(IF(D:D>1,D:D))", "3", ARRAYS),
+    // Text and TRUE do not count in a block.
+    ("SUM(D1:D3>1)", "0", ARRAYS),
+    ("SUM(--(D1:D3>1))", "2", ARRAYS),
+    // Braces, and results that are put next to each other.
+    ("SUM({1,2,3}*{1;10})", "66", ARRAYS),
+    ("VLOOKUP(\"b\",{\"a\",1;\"b\",2},2,FALSE)", "2", VLOOKUP),
+    ("VLOOKUP(4,CHOOSE({1,2},B:B,A:A),2,FALSE)", "Date", CHOOSE),
+    (
+        "VLOOKUP(\"Date\",IF({1,0},A1:A5,D1:D5),2,FALSE)",
+        "2",
+        VLOOKUP,
+    ),
+    ("MATCH(4,{1,3,5})", "2", MATCH),
+    ("SUM(VLOOKUP(\"Date\",A:C,{2,3},FALSE))", "24", VLOOKUP),
+    // An argument that is left out.
+    ("IF(D1>0,,5)", "0", IF),
+    ("IF(D1>5,1,)", "0", IF),
+    ("CHOOSE(1,,2)", "0", CHOOSE),
+    ("MATCH(4,B:B,)", "3", MATCH),
+    ("SUM(1,,2)", "3", ARRAYS),
+    // As in the file: whether these count what is not there is not described.
+    ("AVERAGE(1,,2)", KEPT, ARRAYS),
+    ("SUM((A:A=\"\")*1)", KEPT, ARRAYS),
+    ("SUM(ROW(A:A))", KEPT, ROW),
+    ("SUM(ROW(D1:D4))", "10", ROW),
+    ("COUNTA(IF(D1:D5>0,D1:D5,E1:E5))", "5", COUNTA),
+    ("ROWS(IF(A:A=\"\",1))", "1048576", ROWS),
+    ("LET(x,D1:D4,SUM(x)/COUNT(x))", "2.5", LET),
+    ("LET(x,A:A,y,D:D,SUM((x=\"Fig\")*y))", "2", LET),
+];
+
 #[test]
-fn an_array_formula_in_one_cell_does_not_take_the_same_row() {
-    for formula in ["A:A&\"\"", "SUM((A:A=\"Fig\")*D:D)", "fruits&\"\""] {
-        assert_eq!(result(formula, true), KEPT, "{formula}");
+fn an_array_formula_in_a_file_works_with_all_of_the_cells() {
+    let mut wrong = Vec::new();
+    for (formula, expected, source) in BLOCKS {
+        let found = result(formula, true);
+        if found != *expected {
+            wrong.push(format!(
+                "{formula}: {found}, not {expected} ({HELP}{source})"
+            ));
+        }
     }
-    assert_eq!(result("SUM(D:D)", true), "10");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // The first of several results.
+    for formula in ["A:A&\"\"", "fruits&\"\""] {
+        assert_eq!(result(formula, true), "Item", "{formula}");
+    }
+}
+
+#[test]
+fn a_formula_that_is_typed_works_with_all_of_the_cells() {
+    let mut wrong = Vec::new();
+    for (formula, expected, source) in BLOCKS {
+        if *expected == KEPT {
+            continue;
+        }
+        let mut s = EditSession::from_workbook(book());
+        put(&mut s, "L9", &format!("={formula}"));
+        let found = shown(&s, "L9");
+        if found != *expected || s.recalc_report().unsupported_cells != 0 {
+            wrong.push(format!(
+                "{formula}: {found}, not {expected} ({HELP}{source})"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn whole_columns_inside_a_total_are_read_whole() {
+    let mut s = session(&[
+        ("A1", "x"),
+        ("B1", "1"),
+        ("A2", "y"),
+        ("B2", "10"),
+        ("A3", "x"),
+        ("B3", "100"),
+    ]);
+    for (cell, input, expected) in [
+        ("E1", "=SUMPRODUCT((A:A=\"x\")*B:B)", "101"),
+        ("E2", "=SUM((A:A=\"x\")*B:B)", "101"),
+        ("E3", "=SUM(IF(A:A=\"x\",B:B))", "101"),
+        ("E4", "=INDEX(B:B,MATCH(1,(A:A=\"x\")*(B:B>5),0))", "100"),
+    ] {
+        put(&mut s, cell, input);
+        assert_eq!(shown(&s, cell), expected, "{input}");
+    }
 }
 
 /// A formula in a column can ask where the column is, and read one cell of it.

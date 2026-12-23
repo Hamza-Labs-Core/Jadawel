@@ -2534,6 +2534,13 @@ impl Editor {
         }
         let (r, c) = self.active();
         w.set_merged(self.layout.merged_range_at(r, c).is_some());
+        let filled = self.viewport.selection.and_then(|_| sheet.filled_by(r, c));
+        let from = filled.filter(|area| (area.start_row, area.start_col) != (r, c));
+        w.set_filled_from(
+            from.map(|area| format_cell_ref(area.start_row, area.start_col))
+                .unwrap_or_default()
+                .into(),
+        );
         w.set_address(if self.viewport.selection.is_some() {
             format_cell_ref(r, c).into()
         } else {
@@ -2609,6 +2616,7 @@ impl Editor {
         self.sync_format(w);
         self.sync_sizes(w);
         self.sync_table(w);
+        self.viewport.filled = filled;
         self.paint(w);
     }
 

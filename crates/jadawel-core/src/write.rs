@@ -37,6 +37,12 @@ const WORKSHEET_REL_TYPE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet";
 const STYLES_REL_TYPE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles";
+const METADATA_REL_TYPE: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sheetMetadata";
+/// What `cm="1"` on a cell means: its formula fills as many cells as it needs. Excel
+/// writes the same. Without it, Excel would show a fixed array formula in braces.
+const SPILL_METADATA: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<metadata xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:xda="http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray"><metadataTypes count="1"><metadataType name="XLDAPR" minSupportedVersion="120000" copy="1" pasteAll="1" pasteValues="1" merge="1" splitFirst="1" rowColShift="1" clearFormats="1" clearComments="1" assign="1" coerce="1" cellMeta="1"/></metadataTypes><futureMetadata name="XLDAPR" count="1"><bk><extLst><ext uri="{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}"><xda:dynamicArrayProperties fDynamic="1" fCollapsed="0"/></ext></extLst></bk></futureMetadata><cellMetadata count="1"><bk><rc t="1" v="0"/></bk></cellMetadata></metadata>"#;
 const SST_REL_TYPE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings";
 const TABLE_REL_TYPE: &str =
@@ -76,7 +82,9 @@ pub(crate) fn cell_ref_a1(row: u32, col: u32) -> String {
 /// and works out the formula itself when it opens the file.
 fn saved_error(error: CellError) -> &'static str {
     match error {
-        CellError::Circular | CellError::Limit => CellError::Value.as_str(),
+        CellError::Circular | CellError::Limit | CellError::Spill | CellError::Calc => {
+            CellError::Value.as_str()
+        }
         known => known.as_str(),
     }
 }
@@ -1318,6 +1326,7 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
             || p.eq_ignore_ascii_case("xl/_rels/workbook.xml.rels")
             || p.eq_ignore_ascii_case("xl/styles.xml")
             || p.eq_ignore_ascii_case("xl/sharedStrings.xml")
+            || p.eq_ignore_ascii_case("xl/metadata.xml")
             || p.to_ascii_lowercase().starts_with("xl/worksheets/")
             || p.to_ascii_lowercase().starts_with("docprops/")
         {
@@ -1634,10 +1643,19 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
                         let a = cell_ref_a1(ar.start_row, ar.start_col);
                         let b = cell_ref_a1(ar.end_row, ar.end_col);
                         format!(" t=\"array\" ref=\"{a}:{b}\"")
+                    } else if cell.spill.is_some() {
+                        format!(" t=\"array\" ref=\"{aref}\"")
                     } else {
                         String::new()
                     };
-                    w.push_str(&format!("<c r=\"{aref}\"{style_attr}{t_attr}><f{f_attrs}>"))?;
+                    let cm = if cell.spill.is_some() {
+                        " cm=\"1\""
+                    } else {
+                        ""
+                    };
+                    w.push_str(&format!(
+                        "<c r=\"{aref}\"{style_attr}{t_attr}{cm}><f{f_attrs}>"
+                    ))?;
                     if sheet_renames.is_empty() {
                         w.write_escaped_text(&encode_formula(
                             formula,
@@ -2164,6 +2182,17 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
         }
     }
 
+    let cells = wb.sheets.iter().flat_map(|sheet| sheet.cells.values());
+    let spills = cells
+        .into_iter()
+        .any(|cell| cell.spill.is_some() && cell.formula.is_some());
+    if spills {
+        zip.start_file("xl/metadata.xml", opts)
+            .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
+        let mut w = BudgetZipWriter::new(&mut zip, &mut total_uncompressed);
+        w.push_str(SPILL_METADATA)?;
+    }
+
     // 6. Stream `xl/sharedStrings.xml` directly into ZIP under byte budget.
     {
         zip.start_file("xl/sharedStrings.xml", opts)
@@ -2339,6 +2368,12 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
                 "<Relationship Id=\"rId{rid}\" Type=\"{WORKSHEET_REL_TYPE}\" Target=\"worksheets/sheet{sid}.xml\"/>"
             ))?;
         }
+        if spills {
+            let rid = wb.sheets.len() + 3;
+            w.push_str(&format!(
+                "<Relationship Id=\"rId{rid}\" Type=\"{METADATA_REL_TYPE}\" Target=\"metadata.xml\"/>"
+            ))?;
+        }
         w.push_str("</Relationships>")?;
     }
     {
@@ -2361,6 +2396,9 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
              <Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/>",
             kind.content_type()
         ))?;
+        if spills {
+            w.push_str(r#"<Override PartName="/xl/metadata.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml"/>"#)?;
+        }
         for idx in 0..wb.sheets.len() {
             let sid = idx + 1;
             w.push_str(&format!(

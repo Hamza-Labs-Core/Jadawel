@@ -413,6 +413,7 @@ impl ViewerState {
                 selection: Some(SelectionRange::single(0, 0)),
                 find_matches: Vec::new(),
                 current_find_match: None,
+                filled: None,
             },
             dark_theme: false,
             ui_rtl: first_rtl,

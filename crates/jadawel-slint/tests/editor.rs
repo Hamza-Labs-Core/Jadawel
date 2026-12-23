@@ -1142,7 +1142,7 @@ fn unparseable_array_with_empty_anchor_marks_recalc_incomplete() {
         1,
         Cell {
             value: CellValue::Empty,
-            formula: Some("A1*{1;2}".into()),
+            formula: Some("A1*{1;2".into()),
             array_range: Some(MergedRange::clamped(0, 1, 1, 1)),
             ..Default::default()
         },

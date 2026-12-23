@@ -53,8 +53,7 @@ fn million_row_sparse_sheet_opens_and_layouts_instantly() {
         zoom: 1.0,
         show_headers: true,
         selection: Some(SelectionRange::single(999_999, 0)),
-        find_matches: Vec::new(),
-        current_find_match: None,
+        ..Viewport::default()
     };
     let dl = layout.build_display_list(&wb, &wb.sheets[0], &vp, &MetricTextMeasurer);
     #[cfg(not(target_arch = "wasm32"))]

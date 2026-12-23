@@ -6,12 +6,13 @@ pub mod lexer;
 pub mod parser;
 pub(crate) mod tables;
 
-pub use ast::{CellCoord, DependencyGraph, Expr};
+pub use ast::{CellCoord, DependencyGraph, Expr, Grid};
 pub use eval::{
     evaluate_formula_str, evaluate_formula_str_at, evaluate_formula_str_with_clock,
     recalculate_workbook, recalculate_workbook_at, recalculate_workbook_with_clock,
     recalculate_workbook_with_date_and_clock, EvalLimits, RecalcReport,
 };
+pub(crate) use eval::{gives_block, is_newer, spill};
 pub use excel_names::to_shown as shown_formula;
 pub use parser::parse_formula;
 

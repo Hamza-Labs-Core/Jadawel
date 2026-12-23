@@ -163,6 +163,8 @@ pub struct Viewport {
     pub selection: Option<SelectionRange>,
     pub find_matches: Vec<(u32, u32)>,
     pub current_find_match: Option<(u32, u32)>,
+    /// The cells that one formula fills, if the active cell is among them.
+    pub filled: Option<MergedRange>,
 }
 
 impl Default for Viewport {
@@ -177,6 +179,7 @@ impl Default for Viewport {
             selection: Some(SelectionRange::single(0, 0)),
             find_matches: Vec::new(),
             current_find_match: None,
+            filled: None,
         }
     }
 }
@@ -1703,6 +1706,28 @@ impl GridLayout {
                     }
                 }
             }
+        }
+
+        if let Some(area) = vp.filled.filter(|area| {
+            area.start_row <= r_end
+                && area.end_row >= r_start
+                && area.start_col <= c_end
+                && area.end_col >= c_start
+        }) {
+            // A side that is not in this pane is drawn beyond its edge.
+            let beyond = |inside: bool| if inside { 0.0 } else { 8.0 };
+            let y = |row: u32| hdr_h + ((self.rows.offset_of(row) - scroll_y) as f32) * zoom;
+            let x = |col: u32| ((self.cols.offset_of(col) - scroll_x) as f32) * zoom;
+            let top = y(area.start_row.max(r_start)) - beyond(area.start_row >= r_start);
+            let bottom =
+                y(area.end_row.min(r_end).saturating_add(1)) + beyond(area.end_row <= r_end);
+            let start = x(area.start_col.max(c_start)) - beyond(area.start_col >= c_start);
+            let end = x(area.end_col.min(c_end).saturating_add(1)) + beyond(area.end_col <= c_end);
+            let (a, b) = (self.map_x(start, 0.0, vp), self.map_x(end, 0.0, vp));
+            overlay_cmds.push(DisplayCommand::DrawSelectionBorder {
+                rect: Rect::new(a.min(b), top, (a - b).abs(), bottom - top),
+                is_active: false,
+            });
         }
 
         cmds.extend(border_cmds);

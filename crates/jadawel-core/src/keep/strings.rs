@@ -19,6 +19,8 @@ pub(super) struct Strings {
     /// New strings by their place, as XML.
     added: HashMap<usize, String>,
     rebuilt: Vec<Rebuilt>,
+    /// What the file calls a formula that fills the cells it needs.
+    pub spills: usize,
 }
 
 /// A string of the rebuilt file.
@@ -40,6 +42,7 @@ impl Strings {
             free: Vec::new(),
             count: 0,
             added: HashMap::new(),
+            spills: 1,
             rebuilt: elements(doc.root_element())
                 .map(|si| Rebuilt {
                     xml: raw(si).to_owned(),
@@ -206,6 +209,11 @@ impl Strings {
                     let place = self.place(index, model.map(|m| &m.value))?;
                     cell.replace_range(range, &place.to_string());
                 }
+            }
+            if self.spills != 1 && model.is_some_and(|cell| cell.spill.is_some()) {
+                let tag = super::xml::tag_len(&cell);
+                let mark = format!(" cm=\"{}\"", self.spills);
+                cell = cell[..tag].replacen(" cm=\"1\"", &mark, 1) + &cell[tag..];
             }
             if let Some(extra) = extra {
                 if let Some(table) = &extra.table {

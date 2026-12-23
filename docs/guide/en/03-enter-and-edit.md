@@ -22,9 +22,33 @@ To leave a cell without keeping what you typed, press <kbd>Esc</kbd>. <kbd>Ctrl+
 - `TRUE` or `FALSE` becomes a true or false value.
 - Text that starts with `=` becomes a formula, for example `=A1*3`.
 - A formula can use whole columns and rows: `=SUM(A:A)` adds up column A, and `=SUM(4:4)` row 4. Only the cells that are filled are read.
+- Whole columns also work with a condition: `=SUM((A:A="Fig")*B:B)` adds up column B where column A says Fig. Outside a function they mean one cell: `=A:A*2` doubles the cell of column A in the same row.
 - Text that starts with `'` stays text, for example `'00123`. The apostrophe is not shown in the cell.
 - A number with a leading zero, such as `00123`, stays text.
 - Anything else stays text.
+
+## Formulas that fill more than one cell
+
+Some formulas give a list or a small table. Type the formula in one cell and Jadawel fills the cells beside and below it.
+
+- `=FILTER(A2:C20,B2:B20>10)`: the rows where column B is more than 10.
+- `=SORT(A2:C20,2,-1)`: the rows, sorted by the second column, largest first.
+- `=SORTBY(A2:A20,B2:B20)`: the names in column A, in the order of column B.
+- `=UNIQUE(A2:A20)`: every value once.
+- `=SEQUENCE(12)`: the numbers 1 to 12.
+- `=XLOOKUP("Fig",A2:A20,B2:C20)`: both cells of the row that has Fig in column A.
+- `=LET(x,SUM(B2:B20),x+x*15%)`: a total with 15% on top. `x` is a name you choose.
+
+How the result behaves:
+
+- When the source changes, the result grows or shrinks with it.
+- `C1#` means the whole result of the formula in C1, for example `=SUM(C1#)`.
+- Select any cell of the result to see a frame around all of it. The status bar names the cell with the formula.
+- To change or delete the result, change or delete the formula in its first cell.
+- If something is in the way, the formula shows `#SPILL!` and nothing is overwritten. Clear the cells or move the formula, and the result appears. Merged cells and tables are in the way too.
+- `FILTER` shows `#CALC!` when no row fits. Add a text for that case: `=FILTER(A2:A20,B2:B20>10,"none")`.
+
+Excel 2021 and later, and Excel for Microsoft 365, open these formulas the same way.
 
 ## Select cells
 

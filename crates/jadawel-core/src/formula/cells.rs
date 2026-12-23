@@ -4,7 +4,11 @@ use super::ast::{CellCoord, Expr};
 use std::collections::{BTreeMap, HashMap};
 
 /// The rows with a formula, for each column of each sheet.
-pub(super) struct FormulaCells(Vec<BTreeMap<u32, Vec<u32>>>);
+pub(super) struct FormulaCells {
+    sheets: Vec<BTreeMap<u32, Vec<u32>>>,
+    /// The ranges that formulas fill with their results.
+    spilled: Vec<(RangeKey, CellCoord)>,
+}
 
 impl FormulaCells {
     pub(super) fn new(sheets: usize, parsed: &HashMap<CellCoord, Expr>) -> Self {
@@ -17,13 +21,35 @@ impl FormulaCells {
         for rows in out.iter_mut().flat_map(BTreeMap::values_mut) {
             rows.sort_unstable();
         }
-        Self(out)
+        Self {
+            sheets: out,
+            spilled: Vec::new(),
+        }
+    }
+
+    pub(super) fn with_spilled(mut self, spilled: Vec<(RangeKey, CellCoord)>) -> Self {
+        self.spilled = spilled;
+        self
+    }
+
+    /// The formulas whose results are in a range.
+    pub(super) fn spilling_into(&self, range: RangeKey) -> impl Iterator<Item = CellCoord> + '_ {
+        let (sheet, r1, c1, r2, c2) = range;
+        let hits = self.spilled.iter().filter(move |((s, t, l, b, r), _)| {
+            *s == sheet && *t <= r2 && *b >= r1 && *l <= c2 && *r >= c1
+        });
+        hits.map(|&(_, at)| at)
+    }
+
+    /// What it costs to ask [`Self::spilling_into`].
+    pub(super) fn spilled_steps(&self) -> usize {
+        self.spilled.len() / 64
     }
 
     /// The formula cells in a range, column by column.
     pub(super) fn within(&self, range: RangeKey) -> impl Iterator<Item = (u32, &[u32])> {
         let (sheet, r1, c1, r2, c2) = range;
-        self.0
+        self.sheets
             .get(sheet)
             .into_iter()
             // `range` panics on a start after its end.

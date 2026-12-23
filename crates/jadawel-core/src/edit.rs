@@ -22,13 +22,13 @@ use crate::clock::{CalcClock, CivilDate, MonotonicDeadline, SystemClock};
 use crate::drawing_shift;
 use crate::error::{JadawelError, Result};
 use crate::formula::{
-    recalculate_workbook_with_clock, recalculate_workbook_with_date_and_clock, EvalLimits,
-    RecalcReport,
+    gives_block, recalculate_workbook_with_clock, recalculate_workbook_with_date_and_clock, spill,
+    CellCoord, EvalLimits, RecalcReport,
 };
 use crate::keep::Step;
 use crate::model::{
     new_reference_state, Cell, CellError, CellStyle, CellValue, Color, DrawingChange, FreezePanes,
-    HorizontalAlign, MergedRange, Sheet, SourceFormat, VerticalAlign, Workbook,
+    HorizontalAlign, MergedRange, Sheet, SourceFormat, Spill, VerticalAlign, Workbook,
     MAX_CELL_TEXT_CHARS, MAX_EXCEL_COLS, MAX_EXCEL_ROWS, MAX_FONT_SIZE_PT, MAX_INDENT,
     MIN_CELL_SIZE_PX, MIN_FONT_SIZE_PT,
 };
@@ -651,6 +651,8 @@ impl EditSession {
         let totals = totals::Totals::of(&self.wb);
         if cur_bytes <= MAX_HISTORY_BYTES {
             let prev_wb = self.wb.clone();
+            // An edit sees what somebody typed, and no results in cells of their own.
+            spill::retract(&mut self.wb);
             let _ = mutate(&mut self.wb, false);
             totals.follow(&mut self.wb);
             if !self.drawings_fit() {
@@ -695,10 +697,12 @@ impl EditSession {
                 self.clock.as_ref(),
                 proj,
             )?;
+            spill::retract(&mut self.wb);
             let rollback_token = mutate(&mut self.wb, true);
             totals.follow(&mut self.wb);
             if !self.drawings_fit() {
                 rollback(&mut self.wb, rollback_token);
+                spill::put_back(&mut self.wb);
                 return Err(drawings_too_large());
             }
             match self.recalculate() {
@@ -712,16 +716,24 @@ impl EditSession {
                 }
                 Ok(_) => {
                     rollback(&mut self.wb, rollback_token);
+                    spill::put_back(&mut self.wb);
                     Err(JadawelError::SecurityLimit(
                         "recalculation exceeded session cell budget".to_string(),
                     ))
                 }
                 Err(e) => {
                     rollback(&mut self.wb, rollback_token);
+                    spill::put_back(&mut self.wb);
                     Err(e)
                 }
             }
         }
+    }
+
+    /// The mark of a formula that fills more than its own cell at `at`.
+    fn spill_of(&self, at: CellCoord, formula: Option<&str>) -> Option<Arc<Spill>> {
+        let spills = formula.is_some_and(|formula| gives_block(&self.wb, at, formula));
+        spills.then(Arc::default)
     }
 
     fn total_cells(&self) -> usize {
@@ -750,7 +762,8 @@ impl EditSession {
     // before taking a checkpoint, including on the no-history transaction path.
     fn check_array_edit(&self, sheet: usize, target: MergedRange) -> Result<()> {
         for cell in self.wb.sheets[sheet].cells.values() {
-            let Some(array) = cell.array_range else {
+            // Something typed over a spilled result shows `#SPILL!` at its formula.
+            let Some(array) = cell.fixed_array() else {
                 continue;
             };
             if cell.formula.is_some()
@@ -900,12 +913,14 @@ impl EditSession {
                             },
                         );
                     } else {
+                        let spills = gives_block(wb, (sheet_idx, row, col), trimmed);
                         wb.sheets[sheet_idx].set_cell(
                             row,
                             col,
                             Cell {
                                 value: CellValue::Empty,
                                 formula: Some(Arc::from(trimmed)),
+                                spill: spills.then(Arc::default),
                                 style_id: target_style,
                                 ..Cell::default()
                             },
@@ -1115,6 +1130,7 @@ impl EditSession {
                             style_id: src.style_id,
                             hyperlink: src.hyperlink.clone(),
                             array_range: None,
+                            spill: src.spill.as_ref().map(|_| Arc::default()),
                         })
                     }
                 };
@@ -1283,6 +1299,7 @@ impl EditSession {
                             cell.value = CellValue::text(unique_name);
                             cell.formula = None;
                             cell.array_range = None;
+                            cell.spill = None;
                         }
                         continue;
                     }
@@ -1294,6 +1311,7 @@ impl EditSession {
                             cell.value = CellValue::Empty;
                             cell.formula = None;
                             cell.array_range = None;
+                            cell.spill = None;
                         }
                     }
                 }
@@ -1375,6 +1393,7 @@ impl EditSession {
                             cell.value = CellValue::text(unique_name);
                             cell.formula = None;
                             cell.array_range = None;
+                            cell.spill = None;
                         }
                         continue;
                     }
@@ -1386,6 +1405,7 @@ impl EditSession {
                             cell.value = CellValue::Empty;
                             cell.formula = None;
                             cell.array_range = None;
+                            cell.spill = None;
                         }
                     }
                 }
@@ -3643,7 +3663,8 @@ fn preflight_projected_array_budget(
             if cell.formula.is_none() {
                 continue;
             }
-            let Some(orig_ar) = cell.array_range else {
+            // A result that spills has its cells already.
+            let Some(orig_ar) = cell.fixed_array() else {
                 continue;
             };
             steps = steps.saturating_add(1);
