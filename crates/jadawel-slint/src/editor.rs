@@ -137,11 +137,12 @@ fn bind_editor_inner(
 ) -> Result<Option<Rc<UpdateHandle>>> {
     crate::register_document_font();
     let all_hidden = !session.workbook().sheets.iter().any(Sheet::is_visible);
-    let session = if all_hidden {
+    let mut session = if all_hidden {
         nothing_to_show(session)
     } else {
         session
     };
+    session.set_text_measurer(Arc::new(jadawel_render::NososShaper::new()));
     win.set_all_sheets_hidden(all_hidden);
     win.set_app_version(env!("CARGO_PKG_VERSION").into());
     let (first, sheet) = session
@@ -172,8 +173,6 @@ fn bind_editor_inner(
         }
         None => crate::update::attach_editor(win),
     };
-    let mut session = session;
-    session.set_text_measurer(Arc::new(jadawel_render::NososShaper::new()));
     let mut state = Editor {
         layout: GridLayout::for_editor(sheet),
         session,
