@@ -1686,8 +1686,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         args: &[Expr],
     ) -> CellValue {
         match self.function_value(wb, sheet_idx, cur_row, cur_col, name, args) {
-            // Too large for a number. No file can hold it.
-            CellValue::Number(n) if !n.is_finite() => CellValue::Error(CellError::Num),
+            // Too large for a number. No file can hold it. What is not a number at all
+            // stands for a value that is not known, and keeps the saved result.
+            CellValue::Number(n) if n.is_infinite() => CellValue::Error(CellError::Num),
             value => value,
         }
     }

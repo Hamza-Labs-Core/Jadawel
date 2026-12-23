@@ -159,7 +159,7 @@ fn limits() -> EvalLimits {
 
 fn check(book: &Workbook, formula: &str) {
     if let CellValue::Number(n) = evaluate_formula_str(book, 0, 9, 9, formula, &limits()) {
-        assert!(n.is_finite(), "{formula} is {n}");
+        assert!(!n.is_infinite(), "{formula} is {n}");
     }
 }
 
@@ -206,6 +206,17 @@ fn every_format_takes_every_number() {
                 check(&book, &format!("LEN(TEXT({n},\"{format}\"))"));
             }
         }
+    }
+}
+
+#[test]
+fn a_format_can_have_any_length() {
+    let zeros = "0".repeat(70_000);
+    let book = book(false);
+    for code in [format!("0E+{zeros}"), format!("0.{zeros}"), zeros] {
+        let value = CellValue::Number(1234.5);
+        let shown = jadawel_core::numfmt::format_value(&value, Some(&code), book.date_1904);
+        assert!(shown.text.contains('1'), "{}", shown.text.len());
     }
 }
 
