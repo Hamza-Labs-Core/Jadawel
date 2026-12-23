@@ -2887,6 +2887,8 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
     ) -> Option<f64> {
         let arg = args.get(idx)?;
         let val = self.eval_expr(wb, sheet_idx, cur_row, cur_col, arg);
+        // It may come from a name. No function may take it for a number out of range.
+        self.unsupported |= unknown(&val);
         coerce_number(&val).ok()
     }
 
@@ -2901,8 +2903,9 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
     ) -> String {
         args.get(idx)
             .map(|a| {
-                self.eval_expr(wb, sheet_idx, cur_row, cur_col, a)
-                    .to_plain_string()
+                let val = self.eval_expr(wb, sheet_idx, cur_row, cur_col, a);
+                self.unsupported |= unknown(&val);
+                val.to_plain_string()
             })
             .unwrap_or_default()
     }

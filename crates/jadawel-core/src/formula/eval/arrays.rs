@@ -754,6 +754,7 @@ impl EvalCtx<'_, '_> {
                     return self.one_by_one(wb, at, name, args);
                 }
                 match coerce_bool(&test.first()) {
+                    _ if unknown(&test.first()) => Ok(test),
                     Ok(true) => Ok(self.chosen(wb, at, &args[1])),
                     Ok(false) => Ok(match args.get(2) {
                         Some(arg) => self.chosen(wb, at, arg),
@@ -768,6 +769,7 @@ impl EvalCtx<'_, '_> {
                     return self.one_by_one(wb, at, name, args);
                 }
                 match coerce_number(&which.first()) {
+                    _ if unknown(&which.first()) => Ok(which),
                     Ok(n) if n >= 1. && n < args.len() as f64 => {
                         Ok(self.chosen(wb, at, &args[n as usize]))
                     }
@@ -1020,7 +1022,11 @@ impl EvalCtx<'_, '_> {
                 grids.push(grid);
             }
         }
+        let not_known = |arg: &Expr| matches!(arg, Expr::Number(n) if n.is_nan());
         if grids.is_empty() {
+            if given.iter().any(not_known) {
+                return Grid::one(CellValue::Number(f64::NAN));
+            }
             return Grid::one(self.eval_function(wb, at.0, at.1, at.2, name, &given));
         }
         let grids: Vec<&Grid> = grids.iter().collect();
@@ -1047,7 +1053,11 @@ impl EvalCtx<'_, '_> {
     ) -> Attempt<f64> {
         match args.get(index) {
             None | Some(Expr::Missing) => Ok(default),
-            Some(arg) => coerce_number(&self.grid(wb, at, arg).first()),
+            Some(arg) => {
+                let value = self.grid(wb, at, arg).first();
+                self.unsupported |= unknown(&value);
+                coerce_number(&value)
+            }
         }
     }
 
@@ -1102,6 +1112,7 @@ impl EvalCtx<'_, '_> {
             None | Some(Expr::Missing) => Ok(vec![1.]),
             Some(arg) => {
                 let grid = ctx.grid(wb, at, arg);
+                ctx.unsupported |= grid.cells.iter().any(unknown);
                 grid.cells.iter().map(coerce_number).collect::<Attempt<_>>()
             }
         };
