@@ -608,6 +608,10 @@ fn invalid(message: &str) -> JadawelError {
     JadawelError::MalformedContent(message.into())
 }
 
+/// Formats that Jadawel opens and cannot write. Ctrl+S offers a copy for them. Take a
+/// format out once it can be saved as itself, and let `overwrite` write that kind.
+const NOT_WRITTEN: [&str; 4] = ["xlsm", "xltx", "xltm", "ods"];
+
 /// When formulas could not stay formulas, in English and Arabic.
 const FORMULAS_AS_RESULTS: (&str, &str) = (
     "Some formulas became their results, because they cannot work in their new place.",
@@ -909,7 +913,7 @@ impl Editor {
         let ods = self.session.workbook().source_format == jadawel_core::SourceFormat::Ods;
         let format = path.extension()?.to_str()?.to_ascii_lowercase();
         match format.as_str() {
-            "xlsm" | "xltx" | "xltm" | "ods" => Some(format),
+            other if NOT_WRITTEN.contains(&other) => Some(format),
             _ if ods && self.document.imported() => Some("ods".into()),
             _ => None,
         }
