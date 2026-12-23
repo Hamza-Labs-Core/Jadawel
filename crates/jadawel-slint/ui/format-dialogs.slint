@@ -230,7 +230,7 @@ export component NumberFormatDialog inherits Rectangle {
             Label {
                 x: 12px; width: parent.width - 24px; height: 100%; font-size: root.sample.valid ? 16px : 12.5px;
                 horizontal-alignment: center; color: root.sample.valid ? Tokens.ink : Tokens.err-ink;
-                text: root.sample.valid ? root.sample.text : (Tokens.rtl ? "هذا الرمز غير صالح في Excel." : "Excel does not accept this code.");
+                text: root.sample.valid ? root.sample.text : (Tokens.rtl ? "لا يمكن استخدام هذا الرمز." : "This code cannot be used.");
                 accessible-live-region: polite;
             }
         }
