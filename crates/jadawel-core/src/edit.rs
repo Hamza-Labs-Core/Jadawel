@@ -3942,6 +3942,10 @@ fn rename_table_header(
 
 /// The value of what is typed in a cell with this style. A date is typed by its digits.
 fn typed_value(wb: &Workbook, style_id: usize, raw: &str) -> CellValue {
+    if wb.format_code_for(style_id) == Some("@") {
+        // A cell for text keeps what is typed, such as 007.
+        return CellValue::text(raw);
+    }
     let date = raw.contains('-')
         && wb
             .format_code_for(style_id)
