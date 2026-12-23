@@ -831,6 +831,7 @@ fn parse_ods_row(
                                 hyperlink: hyperlink.clone(),
                                 array_range: None,
                                 spill: None,
+                                worked_out: Default::default(),
                             },
                         );
                     }

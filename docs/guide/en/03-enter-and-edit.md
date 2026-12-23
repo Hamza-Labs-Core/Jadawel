@@ -99,6 +99,17 @@ Good to know:
 - As in Excel, day 60 is February 29, 1900, a day that never existed.
 - `DATEDIF` with `"md"` can give a wrong or negative number, as it does in Excel. Use the other units.
 
+## When Jadawel cannot work out a formula
+
+Jadawel never shows a number that it is not sure of. The cell says so instead:
+
+- `#UNKNOWN!`: Jadawel cannot say for sure what Excel would show, for example because a text can be a date in one country and not in another.
+- `#NAME?`: Jadawel does not know a function or a name in the formula. Check the spelling.
+
+Select the cell to read why at the bottom of the grid. The formula stays in the file you save, and Excel works it out when you open the file there.
+
+A result that Excel saved in the file stays in its cell. It goes when you change something and Jadawel works out a new one.
+
 ## Select cells
 
 - Drag across cells.

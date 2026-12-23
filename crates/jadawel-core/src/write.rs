@@ -82,9 +82,11 @@ pub(crate) fn cell_ref_a1(row: u32, col: u32) -> String {
 /// and works out the formula itself when it opens the file.
 fn saved_error(error: CellError) -> &'static str {
     match error {
-        CellError::Circular | CellError::Limit | CellError::Spill | CellError::Calc => {
-            CellError::Value.as_str()
-        }
+        CellError::Circular
+        | CellError::Limit
+        | CellError::Spill
+        | CellError::Calc
+        | CellError::Unknown => CellError::Value.as_str(),
         known => known.as_str(),
     }
 }

@@ -157,6 +157,8 @@ struct Held {
     now: Option<MergedRange>,
     /// What it was before, for a formula that cannot be worked out here.
     saved: Arc<Spill>,
+    /// `saved` was worked out here and is not the result of the file.
+    worked_out: bool,
     /// Nothing but this can come out.
     forced: Option<CellError>,
     /// Whether `saved` is still needed after this.
@@ -196,6 +198,7 @@ impl Spills {
                                 found: None,
                                 now: None,
                                 saved: saved.clone(),
+                                worked_out: cell.worked_out.0,
                                 forced: None,
                                 unseen: false,
                             },
@@ -322,7 +325,7 @@ pub(super) fn settle(
     if spills.held.is_empty() {
         return pass(wb, limits, deadline, &mut spills);
     }
-    let formulas: Vec<(CellCoord, CellValue)> = wb
+    let formulas: Vec<(CellCoord, Original)> = wb
         .sheets
         .iter()
         .enumerate()
@@ -330,13 +333,13 @@ pub(super) fn settle(
             let cells = sheet.cells.iter();
             cells
                 .filter(|(_, cell)| cell.formula.is_some())
-                .map(move |(&(row, col), cell)| ((index, row, col), cell.value.clone()))
+                .map(move |(&(row, col), cell)| ((index, row, col), Original::of(cell)))
         })
         .collect();
     let restore = |wb: &mut Workbook| {
-        for ((sheet, row, col), value) in &formulas {
+        for ((sheet, row, col), original) in &formulas {
             if let Some(cell) = wb.sheets[*sheet].get_cell_mut(*row, *col) {
-                cell.value = value.clone();
+                original.put_back(cell);
             }
         }
     };
@@ -533,8 +536,12 @@ impl EvalCtx<'_, '_> {
             return CellValue::Empty;
         };
         let saved = held.saved.clone();
-        let is_saved = (self.limit_hit || self.unsupported) && !saved.values.is_empty();
-        if is_saved {
+        let has_none = self.limit_hit || self.unsupported;
+        let is_saved = !saved.values.is_empty() && has_none && (self.limit_hit || !held.worked_out);
+        if has_none && !is_saved {
+            let first = without_result(grid.first(), self.limit_hit, self.unsupported);
+            grid = Grid::one(first);
+        } else if is_saved {
             let (rows, cols) = (saved.rows as usize, saved.cols as usize);
             grid = Grid::new(rows, cols, saved.values.clone());
         } else {
@@ -542,6 +549,12 @@ impl EvalCtx<'_, '_> {
             for value in &mut grid.cells {
                 if value.is_empty() {
                     *value = CellValue::Number(0.);
+                }
+            }
+            if grid.cells != saved.values {
+                let sheet = wb.sheets.get_mut(at.0);
+                if let Some(cell) = sheet.and_then(|sheet| sheet.get_cell_mut(at.1, at.2)) {
+                    cell.worked_out = WorkedOut(true);
                 }
             }
         }

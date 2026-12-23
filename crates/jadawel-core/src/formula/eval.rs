@@ -13,7 +13,8 @@ use crate::formula::cells::RangeKey;
 use crate::formula::tables;
 use crate::hijri::{self, HijriDate, HijriLang};
 use crate::model::{
-    Cell, CellError, CellValue, Workbook, MAX_CELL_TEXT_CHARS, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
+    Cell, CellError, CellValue, Workbook, WorkedOut, MAX_CELL_TEXT_CHARS, MAX_EXCEL_COLS,
+    MAX_EXCEL_ROWS,
 };
 use crate::numfmt;
 
@@ -379,7 +380,7 @@ fn recalculate_once(
     for &(s, r, c) in &circular {
         spills.is_circular((s, r, c));
         if let Some(cell) = wb.sheets.get_mut(s).and_then(|sh| sh.get_cell_mut(r, c)) {
-            cell.value = CellValue::Error(CellError::Circular);
+            cell.set_result(CellValue::Error(CellError::Circular));
         }
     }
 
@@ -405,18 +406,18 @@ fn recalculate_once(
     // Snapshot original cached values of formula and array cells before Pass 1 when arrays
     // exist so Pass 2 and array projection can restore the true pre-recalc cache if an
     // array follower later acquires a limit (instead of keeping a provisional Pass-1 overwrite).
-    let original_values: HashMap<CellCoord, CellValue> = if array_anchors.is_empty() {
+    let original_values: HashMap<CellCoord, Original> = if array_anchors.is_empty() {
         HashMap::new()
     } else {
-        let mut snap: HashMap<CellCoord, CellValue> = order
+        let mut snap: HashMap<CellCoord, Original> = order
             .iter()
             .filter_map(|&coord| {
-                let val = wb
+                let original = wb
                     .sheets
                     .get(coord.0)
                     .and_then(|sh| sh.get_cell(coord.1, coord.2))
-                    .map(|c| c.value.clone())?;
-                (!val.is_empty()).then_some((coord, val))
+                    .map(Original::of)?;
+                (!original.value.is_empty()).then_some((coord, original))
             })
             .collect();
         for &((s, _, _), range, _) in &array_anchors {
@@ -436,7 +437,7 @@ fn recalculate_once(
                     for c in range.start_col..=range.end_col {
                         if let Some(cell) = sh.get_cell(r, c) {
                             if !cell.value.is_empty() {
-                                snap.entry((s, r, c)).or_insert_with(|| cell.value.clone());
+                                snap.entry((s, r, c)).or_insert_with(|| Original::of(cell));
                             }
                         }
                     }
@@ -460,7 +461,7 @@ fn recalculate_once(
                 .and_then(|sh| sh.get_cell_mut(coord.1, coord.2))
             {
                 if cell.value.is_empty() {
-                    cell.value = CellValue::Error(CellError::Limit);
+                    cell.set_result(CellValue::Error(CellError::Limit));
                 }
             }
             continue;
@@ -485,6 +486,7 @@ fn recalculate_once(
             .get_mut(coord.0)
             .and_then(|sh| sh.get_cell_mut(coord.1, coord.2))
         {
+            let stays = Original::of(cell).stays(hit_limit);
             if hit_limit {
                 // Keep valid cached value when evaluation budget or range limit runs out,
                 // and record incompleteness even when IFERROR/ISERROR swallowed `#LIMIT!`.
@@ -493,10 +495,10 @@ fn recalculate_once(
                 if ctx.timed_out {
                     timed_out_coords.insert(coord);
                 }
-                if !cell.value.is_empty() {
+                if stays {
                     continue;
                 }
-            } else if used_unsupported && !cell.value.is_empty() {
+            } else if used_unsupported && stays {
                 // The formula needs something this engine cannot compute: whatever the
                 // authoring application cached is the only trustworthy result.
                 unsupported_coords.insert(coord);
@@ -505,7 +507,7 @@ fn recalculate_once(
                 ctx.limit_coords.remove(&coord);
                 evaluated_coords.insert(coord);
             }
-            cell.value = val;
+            cell.set_result(without_result(val, hit_limit, used_unsupported));
         }
         evaluated += 1;
     }
@@ -633,7 +635,11 @@ fn recalculate_once(
                                     break;
                                 }
                                 let hit_limit = ctx.limit_hit;
-                                let keep_cached = hit_limit || ctx.unsupported;
+                                let val = without_result(val, hit_limit, ctx.unsupported);
+                                let original = original_values
+                                    .get(&(s, r, c))
+                                    .filter(|_| hit_limit || ctx.unsupported)
+                                    .filter(|original| original.stays(hit_limit));
                                 if let Some(sh) = wb.sheets.get_mut(s) {
                                     if hit_limit && materialized_followers.remove(&(s, r, c)) {
                                         sh.cells.remove(&(r, c));
@@ -643,39 +649,22 @@ fn recalculate_once(
                                         unsupported_coords.insert((s, r, c));
                                         any_array_changed = true;
                                     } else if let Some(existing) = sh.get_cell_mut(r, c) {
-                                        if !keep_cached || !original_values.contains_key(&(s, r, c))
-                                        {
-                                            if hit_limit {
-                                                ctx.limit_coords.insert((s, r, c));
-                                                unsupported_coords.insert((s, r, c));
-                                            } else {
-                                                ctx.limit_coords.remove(&(s, r, c));
-                                                if ctx.unsupported {
-                                                    unsupported_coords.insert((s, r, c));
-                                                } else {
-                                                    unsupported_coords.remove(&(s, r, c));
-                                                }
-                                            }
-                                            if existing.value != val || hit_limit != was_limited {
-                                                any_array_changed = true;
-                                            }
-                                            existing.value = val;
+                                        if hit_limit {
+                                            ctx.limit_coords.insert((s, r, c));
                                         } else {
-                                            if hit_limit {
-                                                ctx.limit_coords.insert((s, r, c));
-                                            } else {
-                                                ctx.limit_coords.remove(&(s, r, c));
-                                            }
-                                            if let Some(orig) = original_values.get(&(s, r, c)) {
-                                                if existing.value != *orig {
-                                                    existing.value = orig.clone();
-                                                    any_array_changed = true;
-                                                }
-                                            }
-                                            if hit_limit != was_limited {
-                                                any_array_changed = true;
-                                            }
+                                            ctx.limit_coords.remove(&(s, r, c));
+                                        }
+                                        if hit_limit || ctx.unsupported {
                                             unsupported_coords.insert((s, r, c));
+                                        } else {
+                                            unsupported_coords.remove(&(s, r, c));
+                                        }
+                                        any_array_changed |= hit_limit != was_limited;
+                                        if let Some(original) = original {
+                                            any_array_changed |= original.put_back(existing);
+                                        } else {
+                                            any_array_changed |= existing.value != val;
+                                            existing.set_result(val);
                                         }
                                     } else if hit_limit {
                                         ctx.limit_coords.insert((s, r, c));
@@ -697,6 +686,7 @@ fn recalculate_once(
                                             c,
                                             Cell {
                                                 value: val,
+                                                worked_out: WorkedOut(true),
                                                 ..Default::default()
                                             },
                                         );
@@ -754,17 +744,17 @@ fn recalculate_once(
                             .get_mut(coord.0)
                             .and_then(|sh| sh.get_cell_mut(coord.1, coord.2))
                         {
+                            let original = original_values
+                                .get(&coord)
+                                .filter(|original| original.stays(hit_limit));
                             if hit_limit {
                                 ctx.limit_coords.insert(coord);
                                 unsupported_coords.insert(coord);
                                 if !was_limited {
                                     any_ordinary_changed = true;
                                 }
-                                if let Some(orig) = original_values.get(&coord) {
-                                    if cell.value != *orig {
-                                        cell.value = orig.clone();
-                                        any_ordinary_changed = true;
-                                    }
+                                if let Some(original) = original {
+                                    any_ordinary_changed |= original.put_back(cell);
                                     continue;
                                 }
                             } else if used_unsupported {
@@ -773,11 +763,8 @@ fn recalculate_once(
                                     any_ordinary_changed = true;
                                 }
                                 unsupported_coords.insert(coord);
-                                if let Some(orig) = original_values.get(&coord) {
-                                    if cell.value != *orig {
-                                        cell.value = orig.clone();
-                                        any_ordinary_changed = true;
-                                    }
+                                if let Some(original) = original {
+                                    any_ordinary_changed |= original.put_back(cell);
                                     continue;
                                 }
                             } else {
@@ -787,10 +774,11 @@ fn recalculate_once(
                                 }
                                 unsupported_coords.remove(&coord);
                             }
+                            let val = without_result(val, hit_limit, used_unsupported);
                             if cell.value != val {
                                 any_ordinary_changed = true;
                             }
-                            cell.value = val;
+                            cell.set_result(val);
                         }
                         evaluated += 1;
                     }
@@ -976,6 +964,49 @@ pub fn evaluate_formula_str_with_clock(
         return Err(err.into());
     }
     Ok(value)
+}
+
+/// What a cell shows for a formula that has no saved result and cannot be worked out for
+/// sure. A number would look right, and nothing would ever change it.
+fn without_result(value: CellValue, hit_limit: bool, unsupported: bool) -> CellValue {
+    match value {
+        CellValue::Error(_) => value,
+        _ if hit_limit => CellValue::Error(CellError::Limit),
+        _ if unsupported => CellValue::Error(CellError::Unknown),
+        _ => value,
+    }
+}
+
+/// What a cell had before anything was worked out.
+#[derive(Clone)]
+struct Original {
+    value: CellValue,
+    worked_out: WorkedOut,
+}
+
+impl Original {
+    fn of(cell: &Cell) -> Self {
+        Self {
+            value: cell.value.clone(),
+            worked_out: cell.worked_out,
+        }
+    }
+
+    /// Whether the formula keeps this if it has no new result. What was worked out here
+    /// belongs to other cells than there are now, unless only the time was too short.
+    fn stays(&self, hit_limit: bool) -> bool {
+        !self.value.is_empty() && (hit_limit || !self.worked_out.0)
+    }
+
+    /// Put it back in the cell, and say whether there was something else.
+    fn put_back(&self, cell: &mut Cell) -> bool {
+        cell.worked_out = self.worked_out;
+        let changed = cell.value != self.value;
+        if changed {
+            cell.value = self.value.clone();
+        }
+        changed
+    }
 }
 
 fn bounded_text(s: String) -> CellValue {

@@ -694,6 +694,32 @@ fn a_number_beside_a_month_is_its_day_or_year() {
     }
 }
 
+/// Excel may find a day that another cell says in another way.
+#[test]
+fn a_day_can_be_written_in_two_ways() {
+    let s = session(&[&["May 5"], &["5 May"], &["May 6"], &["item 5"], &["x"]]);
+    let mut book = s.workbook().clone();
+    let cell = Cell {
+        value: CellValue::text("2026-05-07"),
+        ..Cell::default()
+    };
+    book.sheets[0].set_cell(5, 0, cell);
+    for (rows, asked, left) in [
+        ("A1:A2", "May 5", true),
+        ("A1:A2", "<>May 5", true),
+        ("A1:A1", "May 5", false),
+        ("A3:A5", "May 6", false),
+        ("A5:A5", "May 7", false),
+        ("A5:A6", "May 7", true),
+        ("A5:A6", "May 8", false),
+        ("A5:A5", ">May 7", true),
+        ("A3:A5", "item 5", false),
+    ] {
+        let formula = format!("COUNTIFS({rows},\"{asked}\")");
+        assert_eq!(is_left(&book, &formula), left, "{formula}");
+    }
+}
+
 #[test]
 fn a_word_for_no_number_is_not_equal_to_numbers() {
     let mut book = session(&[&["", "", "10"], &["y", "5", "20"]])

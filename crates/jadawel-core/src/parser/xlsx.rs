@@ -2057,6 +2057,7 @@ fn parse_cell_node(
             hyperlink: None,
             array_range,
             spill: None,
+            worked_out: Default::default(),
         },
         pending_si,
     ))

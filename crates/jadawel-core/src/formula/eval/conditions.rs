@@ -2,7 +2,7 @@
 //! `SUMIFS`, `COUNTIFS`, `AVERAGEIFS`, `MAXIFS` and `MINIFS`. The cells of each range are
 //! put in order once, so that thousands of formulas can ask for them.
 use super::dates::{
-    can_be_date, date_bounds, date_numbers, numbers_of_date, plain_digits, read, Meant,
+    can_be_date, date_bounds, date_numbers, names_month, numbers_of_date, plain_digits, read, Meant,
 };
 use super::lookup::Attempt;
 use super::*;
@@ -427,6 +427,9 @@ impl EvalCtx<'_, '_> {
                         let numbers = plain_text(&test).and_then(|text| date_numbers(&text));
                         if let Some(numbers) = numbers {
                             self.look_for_date(wb, &numbers, test.op, block, rows)?;
+                            if names_month(lower) {
+                                self.look_for_text(wb, (lower, &numbers), test.op, block, rows);
+                            }
                         }
                     }
                 }
@@ -444,6 +447,26 @@ impl EvalCtx<'_, '_> {
             }
         }
         Ok(test)
+    }
+
+    /// A condition such as `may 5` is a date of this year, which Excel also finds in a text
+    /// that says it in another way.
+    fn look_for_text(
+        &mut self,
+        wb: &Workbook,
+        (text, numbers): (&str, &[u32]),
+        op: CriteriaOp,
+        block: &Block,
+        rows: Rows,
+    ) {
+        let count = |places: Option<&Places>| places.map_or(0, |all| part(all, rows).len());
+        let (low, high) = date_bounds(numbers, wb.date_1904);
+        self.unsupported |= !matches!(op, CriteriaOp::Eq | CriteriaOp::Ne)
+            || count(Some(&block.unsure)) > 0
+            || count(block.dated.get(numbers)) > count(block.texts.get(text))
+            || block.written.range(key(low)..=key(high)).any(|(&at, all)| {
+                can_be_date(numbers, number(at), wb.date_1904) && count(Some(all)) > 0
+            });
     }
 
     /// A condition may be a date with a month in a language that is not known here. It makes
