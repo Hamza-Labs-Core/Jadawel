@@ -55,21 +55,21 @@ In the inspector, under **Font & style**:
 
 In the inspector, under **Borders**:
 
-1. In the second row, choose the kind of line. The last button is **Border colour**.
+1. In the second row, choose the kind of line. The last button is **Border color**.
 2. In the first row, choose where the lines go: on all sides, around the selection, inside it, or on one side. The first button removes the lines.
 
 Press <kbd>Ctrl+Shift+7</kbd> for a line around the selection, and <kbd>Ctrl+Shift+-</kbd> to remove its lines.
 
-## Colours
+## Colors
 
 In the inspector:
 
-- Under **Fill**, choose a colour for the cell background.
-- Under **Ink**, choose a colour for the text.
+- Under **Fill**, choose a color for the cell background.
+- Under **Ink**, choose a color for the text.
 
-The swatches are **No colour**, **Black**, **Blue**, **Green**, **Orange**, **Light blue** and **Light green**. **No colour** removes the fill, or returns the text to its automatic colour.
+The swatches are **No color**, **Black**, **Blue**, **Green**, **Orange**, **Light blue** and **Light green**. **No color** removes the fill, or returns the text to its automatic color.
 
-For another colour, choose **More fill colours** or **More text colours**. In the dialog, pick a colour, or type its code, such as `#1D4ED8`.
+For another color, choose **More fill colors** or **More text colors**. In the dialog, pick a color, or type its code, such as `#1D4ED8`.
 
 ## With the keyboard
 
@@ -79,7 +79,7 @@ Run **Go to the format pane** from the command field. Press <kbd>Tab</kbd> to mo
 
 When a filter is on, a format changes only the rows that you see.
 
-In the dark appearance, text and fills are shown in other shades. The colours stored in the file do not change.
+In the dark appearance, text and fills are shown in other shades. The colors stored in the file do not change.
 
 ## Undo a format
 
