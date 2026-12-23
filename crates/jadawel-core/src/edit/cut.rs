@@ -20,7 +20,7 @@ pub(crate) struct Move<'a> {
 }
 
 pub(crate) fn same_name(a: &str, b: &str) -> bool {
-    a.to_lowercase() == b.to_lowercase()
+    a == b || a.to_lowercase() == b.to_lowercase()
 }
 
 pub(crate) fn holds(outer: MergedRange, inner: MergedRange) -> bool {

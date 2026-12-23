@@ -9,6 +9,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 
+use super::carry::Carried;
 use crate::edit::{
     holds, map_references, ranges_intersect, replace_sheet_refs_in_formula, same_name,
     shift_formula_relative, Move, Moved,
@@ -165,7 +166,7 @@ fn common(a: MergedRange, b: MergedRange) -> Option<MergedRange> {
 }
 
 /// Whether a reference such as `Jan:Mar!A1` is in the formula. Nothing here follows those.
-fn spans_sheets(formula: &str) -> bool {
+pub(super) fn spans_sheets(formula: &str) -> bool {
     formula.match_indices('!').any(|(at, _)| {
         let before = &formula[..at];
         if let Some(name) = before.strip_suffix('\'') {
@@ -187,7 +188,7 @@ fn is_relative(formula: &str) -> bool {
 
 /// The first cell of the smallest range around all areas, if an area starts there. The
 /// formulas of a rule are written for it. Otherwise programs do not agree on the cell.
-fn anchor(areas: &[MergedRange]) -> Option<(u32, u32)> {
+pub(super) fn anchor(areas: &[MergedRange]) -> Option<(u32, u32)> {
     let row = areas.iter().map(|a| a.start_row).min()?;
     let col = areas.iter().map(|a| a.start_col).min()?;
     let first = areas.first()?;
@@ -447,81 +448,7 @@ impl Step {
         })
     }
 
-    /// The rule after rows or columns are inserted or deleted, if all of its cells and all
-    /// that it looks at are on one side of them. `None` if it takes a closer look.
-    fn beside(&self, home: &str, rule: &Rule) -> Option<Fate<Rule>> {
-        let Self::Shift {
-            sheet,
-            at,
-            delta,
-            rows,
-        } = self
-        else {
-            return None;
-        };
-        let line = |r: &MergedRange| match rows {
-            true => (i64::from(r.start_row), i64::from(r.end_row)),
-            false => (i64::from(r.start_col), i64::from(r.end_col)),
-        };
-        let from = anchor(&rule.areas).filter(|_| same_name(sheet, home))?;
-        let from = i64::from(if *rows { from.0 } else { from.1 });
-        let span = std::cell::Cell::new((i64::MAX, i64::MIN));
-        let add = |(first, last): (i64, i64)| {
-            let (low, high) = span.get();
-            span.set((low.min(first), high.max(last)));
-        };
-        rule.areas.iter().for_each(|area| add(line(area)));
-        let elsewhere = std::cell::Cell::new(false);
-        for formula in &rule.formulas {
-            if formula.contains('!') && spans_sheets(formula) {
-                return None;
-            }
-            map_references(formula, [home, home], home, &|sheet, range| {
-                if !same_name(sheet, home) {
-                    elsewhere.set(true);
-                }
-                let (first, last) = line(&range);
-                add((first, last));
-                // The last cell of the rule may look further than the first.
-                for area in &rule.areas {
-                    let (low, high) = line(area);
-                    add((low + first - from, high + last - from));
-                }
-                Moved::Stays(range)
-            });
-        }
-        let (low, high) = span.get();
-        let at = i64::from(*at);
-        if high < at {
-            return Some(Fate::Stays(rule.clone()));
-        }
-        let limit = i64::from(if *rows {
-            MAX_EXCEL_ROWS
-        } else {
-            MAX_EXCEL_COLS
-        });
-        let behind = low >= at - (*delta).min(0) && high + delta < limit;
-        if !behind || elsewhere.get() {
-            return None;
-        }
-        let Fate::Stays(areas) = self.areas(home, &rule.areas) else {
-            return None;
-        };
-        let formulas = rule.formulas.iter().map(|text| self.formula(text, home));
-        Some(Fate::Stays(Rule {
-            areas,
-            formulas: formulas.collect::<Option<_>>()?,
-        }))
-    }
-
-    pub(super) fn rule(&self, home: &str, rule: Rule) -> Fate<Rule> {
-        if let Some(fate) = self.beside(home, &rule) {
-            return fate;
-        }
-        self.closely(home, rule)
-    }
-
-    fn closely(&self, home: &str, rule: Rule) -> Fate<Rule> {
+    fn rule(&self, home: &str, rule: Rule) -> Fate<Rule> {
         let areas = match self.areas(home, &rule.areas) {
             Fate::Stays(areas) => areas,
             Fate::Gone => return Fate::Gone,
@@ -646,6 +573,12 @@ fn sheets_in(formula: &str, home: &str) -> Vec<String> {
     found.into_inner()
 }
 
+/// A rule between two steps.
+enum Way {
+    Carried(Carried),
+    Closely(Rule),
+}
+
 /// The steps from the opened file to now, for something on one of its sheets.
 #[derive(Clone, Copy)]
 pub(super) struct Track<'a> {
@@ -664,9 +597,11 @@ impl Track<'_> {
                 Fate::Stays(state) => state,
                 other => return other,
             };
-            match step.name(&home) {
-                Some(name) => home = name,
-                None => return Fate::Gone,
+            if let Step::Rename { .. } | Step::Delete(_) = &**step {
+                match step.name(&home) {
+                    Some(name) => home = name,
+                    None => return Fate::Gone,
+                }
             }
         }
         Fate::Stays(state)
@@ -682,7 +617,32 @@ impl Track<'_> {
     }
 
     pub fn rule(&self, rule: Rule) -> Fate<Rule> {
-        self.follow(rule, |step, home, rule| step.rule(home, rule))
+        let end = self.follow(Way::Closely(rule), |step, home, way| {
+            let start = match way {
+                Way::Closely(rule) if matches!(step, Step::Shift { .. }) => {
+                    Carried::new(home, rule).map_or_else(Way::Closely, Way::Carried)
+                }
+                way => way,
+            };
+            let rule = match start {
+                Way::Carried(mut carried) => match carried.follow(step) {
+                    true => return Fate::Stays(Way::Carried(carried)),
+                    false => carried.finish(),
+                },
+                Way::Closely(rule) => rule,
+            };
+            match step.rule(home, rule) {
+                Fate::Stays(rule) => Fate::Stays(Way::Closely(rule)),
+                Fate::Gone => Fate::Gone,
+                Fate::Lost => Fate::Lost,
+            }
+        });
+        match end {
+            Fate::Stays(Way::Carried(carried)) => Fate::Stays(carried.finish()),
+            Fate::Stays(Way::Closely(rule)) => Fate::Stays(rule),
+            Fate::Gone => Fate::Gone,
+            Fate::Lost => Fate::Lost,
+        }
     }
 
     pub fn formula(&self, formula: &str) -> Option<String> {
@@ -872,27 +832,51 @@ mod tests {
             "$B1>$D$5",
             "SUM(A$1:A1)>5",
             "T!A1>B9",
+            "SUM($A:$A)>T!$B$3",
+            "SUM(B:B)>SUM($2:$4)",
             "5",
         ];
-        for areas in ["A1:A10", "B4:C6", "B4:B5 D8:D9", "A7"] {
+        let shift = |sheet: &str, at, delta, rows| {
+            Arc::new(Step::Shift {
+                sheet: sheet.into(),
+                at,
+                delta,
+                rows,
+            })
+        };
+        let next = [
+            shift("s", 2, 1, true),
+            shift("S", 9, -2, true),
+            shift("T", 1, 3, true),
+            shift("S", 1, 1, false),
+        ];
+        for areas in ["A1:A10", "B4:C6", "B4:B5 D8:D9", "A7", "A1:A1048576"] {
             for formula in formulas {
+                let rule = Rule {
+                    areas: read_areas(areas).unwrap(),
+                    formulas: vec![formula.into()],
+                };
                 for at in 0..14 {
-                    for (delta, rows) in
-                        [(1, true), (-1, true), (-3, true), (2, false), (-1, false)]
-                    {
-                        let step = Step::Shift {
-                            sheet: "S".into(),
-                            at,
-                            delta,
-                            rows,
-                        };
-                        let rule = Rule {
-                            areas: read_areas(areas).unwrap(),
-                            formulas: vec![formula.into()],
-                        };
-                        if let Some(short) = step.beside("S", &rule) {
-                            let long = step.closely("S", rule);
-                            assert_eq!(short, long, "{areas} {formula} {step:?}");
+                    for (sheet, delta, rows) in [
+                        ("S", 1, true),
+                        ("S", -1, true),
+                        ("S", -3, true),
+                        ("S", 2, false),
+                        ("S", -1, false),
+                        ("T", 1, true),
+                        ("T", -1, true),
+                    ] {
+                        let first = shift(sheet, at, delta, rows);
+                        for next in &next {
+                            let steps = [first.clone(), next.clone()];
+                            let track = Track {
+                                steps: &steps,
+                                home: "S",
+                            };
+                            let long =
+                                track.follow(rule.clone(), |step, _, rule| step.rule("S", rule));
+                            let short = track.rule(rule.clone());
+                            assert_eq!(short, long, "{areas} {formula} {steps:?}");
                         }
                     }
                 }

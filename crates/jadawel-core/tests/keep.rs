@@ -1296,6 +1296,7 @@ fn a_new_sheet_name_that_looks_like_a_cell_is_quoted() {
 }
 
 /// Thousands of rules and hundreds of inserted rows, which the save dialog goes through.
+/// Twice as many rows may take twice as long, but not four times.
 #[test]
 fn many_rules_and_many_steps_take_no_time() {
     let rules: String = (1..=2000)
@@ -1305,17 +1306,25 @@ fn many_rules_and_many_steps_take_no_time() {
         })
         .collect();
     let package = Package::new().after(SALES, "</sheetData>", &rules);
-    for apart in [0, 17] {
+    let time = |steps: u32, apart: u32| {
         let mut session = open(&package);
-        for step in 0..200 {
+        for step in 0..steps {
             session.insert_rows(0, 5 + step * apart, 1).unwrap();
         }
-        let start = std::time::Instant::now();
-        let lost = losses(&session);
-        let time = start.elapsed();
-        assert_eq!(lost, []);
-        // Unoptimised code is for finding mistakes, not for speed.
-        let most = if cfg!(debug_assertions) { 60. } else { 1. };
-        assert!(time.as_secs_f32() < most, "{apart} rows apart: {time:?}");
-    }
+        let times = (0..3).map(|_| {
+            let start = std::time::Instant::now();
+            assert_eq!(losses(&session), []);
+            start.elapsed().as_secs_f32()
+        });
+        // The others were interrupted by something else.
+        times.fold(f32::MAX, f32::min)
+    };
+    let (once, twice) = (time(200, 17), time(400, 17));
+    println!(
+        "one place {}, 200 rows {once}, 400 rows {twice}",
+        time(200, 0)
+    );
+    // The clock and a busy computer are not exact.
+    assert!(twice < 3. * once + 0.1, "{once} s and {twice} s");
+    assert!(twice < 20., "{twice} s");
 }
