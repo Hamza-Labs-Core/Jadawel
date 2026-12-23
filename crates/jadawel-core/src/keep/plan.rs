@@ -612,6 +612,14 @@ fn hyperlinks(
             same = false;
             continue;
         };
+        // The reader stops there too, so the rest of such a link is not known.
+        let rows = u64::from(range.end_row - range.start_row) + 1;
+        let cols = u64::from(range.end_col - range.start_col) + 1;
+        if rows * cols > crate::parser::xlsx::MAX_HYPERLINK_RANGE_CELLS as u64 {
+            same = false;
+            own.lost.insert(K::Links);
+            continue;
+        }
         let cells: Vec<_> = (range.start_row..=range.end_row)
             .flat_map(|r| (range.start_col..=range.end_col).map(move |c| (r, c)))
             .collect();
