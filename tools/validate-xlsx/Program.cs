@@ -10,7 +10,13 @@ var files = Directory.GetFiles(args[0], "*.after.xlsx").Order().ToList();
 foreach (var after in files)
 {
     var before = after.Replace(".after.xlsx", ".before.xlsx");
-    var known = Problems(before).Select(problem => problem.Description).ToHashSet();
+    var old = Problems(before);
+    if (old.Any(problem => problem.Where == "package"))
+    {
+        // The SDK gives up on such files, so it says nothing about their other parts.
+        Console.WriteLine($"{Path.GetFileName(before)}: not checked in full: {old[0].Description}");
+    }
+    var known = old.Select(problem => problem.Description).ToHashSet();
     foreach (var (where, description) in Problems(after))
     {
         if (!known.Contains(description))
@@ -34,7 +40,7 @@ static List<(string Where, string Description)> Problems(string path)
             .Select(error => ($"{error.Part?.Uri} {error.Path?.XPath}", error.Description))
             .ToList();
     }
-    catch (Exception error) when (error is OpenXmlPackageException or InvalidDataException or System.Xml.XmlException)
+    catch (Exception error) when (error is OpenXmlPackageException or InvalidDataException or InvalidOperationException or System.Xml.XmlException)
     {
         return [("package", error.Message)];
     }
