@@ -35,6 +35,10 @@ A line at the bottom of the grid says why. See [Open and save](02-open-and-save.
 
 Excel may refuse a workbook that an older Jadawel saved after the **Hijri date** button was used. Open the workbook in Jadawel, change any cell, and save a new copy. The dates are kept in the copy.
 
+## A cell shows #SPILL!
+
+The formula needs more than one cell, and something is in the way: text, a merged cell, a table or the edge of the sheet. Clear those cells or move the formula. See [Formulas that fill more than one cell](03-enter-and-edit.md#formulas-that-fill-more-than-one-cell).
+
 ## Undo does not work
 
 Jadawel keeps up to 128 steps or 16 MiB of history. When the limit is passed, the line *Undo unavailable* appears at the bottom of the grid.

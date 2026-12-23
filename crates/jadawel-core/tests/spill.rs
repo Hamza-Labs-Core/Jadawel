@@ -1,0 +1,474 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Formulas that fill the cells they need: `FILTER`, `SORT`, `UNIQUE`, `SEQUENCE`, `LET`,
+//! `XLOOKUP` and what is worked out with their results.
+use jadawel_core::{
+    model::{CellError, CellValue},
+    parse_bytes, write_xlsx, EditSession, FillDirection, SecurityLimits,
+};
+use std::io::{Cursor, Read, Write};
+
+mod cells;
+use cells::*;
+
+/// Fruit, sold, price in A1:C6, with a heading.
+const FRUIT: &[(&str, &str)] = &[
+    ("A1", "Fruit"),
+    ("B1", "Sold"),
+    ("C1", "Price"),
+    ("A2", "Fig"),
+    ("B2", "3"),
+    ("C2", "10"),
+    ("A3", "Date"),
+    ("B3", "9"),
+    ("C3", "20"),
+    ("A4", "Fig"),
+    ("B4", "5"),
+    ("C4", "30"),
+    ("A5", "Apple"),
+    ("B5", "1"),
+    ("C5", "40"),
+    ("A6", "date"),
+    ("B6", "7"),
+    ("C6", "50"),
+];
+
+/// What a formula in E1 shows in E1:H8, as rows of text, without the empty edges.
+fn block(input: &str) -> String {
+    let mut s = session(FRUIT);
+    put(&mut s, "E1", input);
+    region(&s, "E1:H8")
+}
+
+fn region(s: &EditSession, range: &str) -> String {
+    let r = at(range);
+    let mut rows: Vec<String> = (r.start_row..=r.end_row)
+        .map(|row| {
+            let cells: Vec<String> = (r.start_col..=r.end_col)
+                .map(|col| {
+                    let letter = char::from(b'A' + col as u8);
+                    shown(s, &format!("{letter}{}", row + 1))
+                })
+                .collect();
+            cells.join(",").trim_end_matches(',').to_owned()
+        })
+        .collect();
+    while rows.last().is_some_and(String::is_empty) {
+        rows.pop();
+    }
+    rows.join("|")
+}
+
+fn insert_rows(s: &mut EditSession, before: u32, count: u32) {
+    s.insert_rows(0, before, count).unwrap();
+}
+
+#[test]
+fn every_function_fills_the_cells_it_needs() {
+    for (input, expected) in [
+        ("=SEQUENCE(3)", "1|2|3"),
+        ("=SEQUENCE(2,3)", "1,2,3|4,5,6"),
+        ("=SEQUENCE(2,2,10,-5)", "10,5|0,-5"),
+        ("=SEQUENCE(,3)", "1,2,3"),
+        ("=SEQUENCE(3)*2", "2|4|6"),
+        ("=-SEQUENCE(2)", "-1|-2"),
+        ("=A2:A4", "Fig|Date|Fig"),
+        ("=B2:B4*C2:C4", "30|180|150"),
+        ("=FILTER(A2:C6,A2:A6=\"Fig\")", "Fig,3,10|Fig,5,30"),
+        ("=FILTER(A2:A6,(B2:B6>2)*(C2:C6<45))", "Fig|Date|Fig"),
+        ("=FILTER(A1:C2,{1,0,1})", "Fruit,Price|Fig,10"),
+        ("=FILTER(A2:A6,B2:B6>99,\"none\")", "none"),
+        ("=FILTER(A2:A6,B2:B6>99)", "#CALC!"),
+        ("=FILTER(A2:A6,B2:B3>1)", "#VALUE!"),
+        ("=SORT(A2:B6)", "Apple,1|Date,9|date,7|Fig,3|Fig,5"),
+        ("=SORT(A2:B6,2,-1)", "Date,9|date,7|Fig,5|Fig,3|Apple,1"),
+        (
+            "=SORT(A2:B6,{1,2},{1,-1})",
+            "Apple,1|Date,9|date,7|Fig,5|Fig,3",
+        ),
+        ("=SORT({3,1,2},,,TRUE)", "1,2,3"),
+        ("=SORT(A2:B6,3)", "#VALUE!"),
+        ("=SORT(A2:B6,1,2)", "#VALUE!"),
+        ("=SORTBY(A2:A6,B2:B6)", "Apple|Fig|Fig|date|Date"),
+        ("=SORTBY(A2:A6,C2:C6,-1)", "date|Apple|Fig|Date|Fig"),
+        ("=UNIQUE(A2:A6)", "Fig|Date|Apple"),
+        ("=UNIQUE(A2:A6,,TRUE)", "Apple"),
+        ("=UNIQUE({1,1,2},TRUE)", "1,2"),
+        ("=SORT(UNIQUE(A2:A6))", "Apple|Date|Fig"),
+        ("=TRANSPOSE(A2:B3)", "Fig,Date|3,9"),
+        ("=XLOOKUP(\"date\",A2:A6,B2:C6)", "9,20"),
+        ("=XLOOKUP({\"Apple\";\"Fig\"},A2:A6,C2:C6)", "40|10"),
+        ("=XLOOKUP(\"Kiwi\",A2:A6,C2:C6,\"none\")", "none"),
+        ("=XLOOKUP(\"Kiwi\",A2:A6,C2:C6)", "#N/A"),
+        ("=XLOOKUP(\"Fig\",A2:A6,C2:C6,,0,-1)", "30"),
+        ("=XLOOKUP(8,B2:B6,A2:A6,,-1)", "date"),
+        ("=XLOOKUP(8,B2:B6,A2:A6,,1)", "Date"),
+        ("=XLOOKUP(\"A*\",A2:A6,C2:C6,,2)", "40"),
+        ("=XMATCH({\"Apple\";\"Date\"},A2:A6)", "4|2"),
+        ("=LET(x,B2:B4,y,2,x*y)", "6|18|10"),
+        ("=LET(x,2,x,3,x)", "#VALUE!"),
+        ("={1,2;3,4}", "1,2|3,4"),
+        ("=IF(B2:B4>4,\"many\",\"few\")", "few|many|many"),
+        ("=ROWS(RANDARRAY(4,2))*COLUMNS(RANDARRAY(4,2))", "8"),
+        ("=SUM(FILTER(C2:C6,A2:A6=\"Fig\"))", "40"),
+        ("=ROWS(UNIQUE(A2:A6))", "3"),
+        ("=INDEX(SORT(A2:B6,2),1,1)", "Apple"),
+    ] {
+        assert_eq!(block(input), expected, "{input}");
+    }
+}
+
+#[test]
+fn a_formula_with_one_result_stays_in_its_cell() {
+    for input in ["=SUM(B2:B6)", "=B2*2", "=VLOOKUP(\"Date\",A2:C6,3,FALSE)"] {
+        let mut s = session(FRUIT);
+        put(&mut s, "E1", input);
+        let sheet = &s.workbook().sheets[0];
+        let cell = sheet.get_cell(0, 4).unwrap();
+        assert!(cell.spill.is_none(), "{input}");
+        assert_eq!(cell.array_range, None);
+        assert_eq!(sheet.get_cell(1, 4), None);
+    }
+}
+
+#[test]
+fn random_numbers_stay_between_their_limits() {
+    let mut s = session(&[("A1", "=RANDARRAY(5,2,10,20,TRUE)")]);
+    for col in ["A", "B"] {
+        for text in column(&s, col, 1..=5) {
+            let number: u32 = text.parse().unwrap();
+            assert!((10..=20).contains(&number));
+        }
+    }
+    put(&mut s, "D1", "=RANDARRAY(2,2,5,1)");
+    assert_eq!(shown(&s, "D1"), "#VALUE!");
+}
+
+#[test]
+fn a_result_follows_its_source() {
+    let mut s = session(&[
+        ("A1", "2"),
+        ("C1", "=SEQUENCE(A1)"),
+        ("E1", "=C1#*10"),
+        ("G1", "=SUM(C1#)"),
+        ("H1", "=COUNT(C1:C9)"),
+    ]);
+    assert_eq!(column(&s, "C", 1..=4), ["1", "2", "", ""]);
+    assert_eq!(column(&s, "E", 1..=4), ["10", "20", "", ""]);
+    let two = saved(&s);
+    put(&mut s, "A1", "4");
+    assert_eq!(column(&s, "C", 1..=5), ["1", "2", "3", "4", ""]);
+    assert_eq!(column(&s, "E", 1..=5), ["10", "20", "30", "40", ""]);
+    assert_eq!(
+        (shown(&s, "G1"), shown(&s, "H1")),
+        ("10".into(), "4".into())
+    );
+    let four = saved(&s);
+    assert!(s.undo());
+    assert!(two == saved(&s));
+    assert!(s.redo());
+    assert!(four == saved(&s));
+    put(&mut s, "A1", "1");
+    assert_eq!(column(&s, "C", 1..=3), ["1", "", ""]);
+    assert_eq!(column(&s, "E", 1..=3), ["10", "", ""]);
+    assert_eq!(s.workbook().sheets[0].get_cell(3, 2), None);
+    put(&mut s, "C1", "x");
+    assert_eq!(shown(&s, "E1"), "#REF!");
+}
+
+#[test]
+fn nothing_that_is_in_the_way_is_overwritten() {
+    let mut s = session(&[("A3", "mine"), ("B1", "=SUM(A1:A2)")]);
+    put(&mut s, "A1", "=SEQUENCE(4)");
+    assert_eq!(column(&s, "A", 1..=4), ["#SPILL!", "", "mine", ""]);
+    assert_eq!(value(&s, "A1"), CellValue::Error(CellError::Spill));
+    // Take it away and the result comes.
+    let cell = at("A3");
+    s.clear_range(0, cell.start_row, 0, cell.end_row, 0)
+        .unwrap();
+    assert_eq!(column(&s, "A", 1..=5), ["1", "2", "3", "4", ""]);
+    assert_eq!(shown(&s, "B1"), "3");
+    assert!(s.undo());
+    assert_eq!(column(&s, "A", 1..=4), ["#SPILL!", "", "mine", ""]);
+    assert!(s.redo());
+    // Typing into the result does the opposite.
+    put(&mut s, "A2", "here");
+    assert_eq!(column(&s, "A", 1..=4), ["#SPILL!", "here", "", ""]);
+    assert!(s.undo());
+    assert_eq!(column(&s, "A", 1..=4), ["1", "2", "3", "4"]);
+}
+
+#[test]
+fn merged_cells_and_the_edge_of_the_sheet_are_in_the_way() {
+    let mut s = session(&[]);
+    merge(&mut s, "A3:B3");
+    put(&mut s, "A1", "=SEQUENCE(4)");
+    assert_eq!(shown(&s, "A1"), "#SPILL!");
+    put(&mut s, "D1048575", "=SEQUENCE(3)");
+    assert_eq!(shown(&s, "D1048575"), "#SPILL!");
+    put(&mut s, "D1048575", "=SEQUENCE(2)");
+    assert_eq!(shown(&s, "D1048576"), "2");
+}
+
+#[test]
+fn of_two_results_over_each_other_the_upper_one_is_shown() {
+    for order in [["B1", "A2"], ["A2", "B1"]] {
+        let mut s = session(&[]);
+        for cell in order {
+            let formula = if cell == "B1" {
+                "=SEQUENCE(3)"
+            } else {
+                "=SEQUENCE(1,3)"
+            };
+            put(&mut s, cell, formula);
+        }
+        assert_eq!(region(&s, "A1:C3"), ",1|#SPILL!,2|,3", "{order:?}");
+        put(&mut s, "B1", "");
+        assert_eq!(region(&s, "A1:C3"), "|1,2,3");
+    }
+}
+
+#[test]
+fn a_result_that_needs_its_own_cells_is_circular() {
+    let mut s = session(&[("A1", "=SEQUENCE(3)+A3")]);
+    assert_eq!(value(&s, "A1"), CellValue::Error(CellError::Circular));
+    assert_eq!(shown(&s, "A2"), "");
+    put(&mut s, "A1", "=SEQUENCE(3)+B3");
+    assert_eq!(column(&s, "A", 1..=3), ["1", "2", "3"]);
+    // One that never comes to rest ends too.
+    put(&mut s, "C1", "=SEQUENCE(IF(COUNT(C1:C9)>2,1,3))");
+    assert!(matches!(value(&s, "C1"), CellValue::Error(_)));
+}
+
+#[test]
+fn rows_and_columns_can_be_inserted_and_deleted_inside() {
+    let mut s = session(&[("A1", "=SEQUENCE(4)"), ("C1", "=SUM(A1#)")]);
+    insert_rows(&mut s, 2, 1);
+    assert_eq!(column(&s, "A", 1..=6), ["1", "2", "3", "4", "", ""]);
+    assert_eq!(shown(&s, "C1"), "10");
+    s.delete_rows(0, 1, 1).unwrap();
+    assert_eq!(column(&s, "A", 1..=5), ["1", "2", "3", "4", ""]);
+    insert_rows(&mut s, 0, 2);
+    assert_eq!(column(&s, "A", 1..=7), ["", "", "1", "2", "3", "4", ""]);
+    assert_eq!(formula(&s, "C3"), "SUM(A3#)");
+    assert!(s.undo() && s.undo() && s.undo());
+    assert_eq!(column(&s, "A", 1..=5), ["1", "2", "3", "4", ""]);
+}
+
+#[test]
+fn copies_fill_and_cut_take_the_formula_along() {
+    let mut s = session(&[("A1", "2"), ("B1", "3"), ("A3", "=SEQUENCE(A1)")]);
+    s.fill_range(0, 2, 0, 2, 1, FillDirection::Right).unwrap();
+    assert_eq!(region(&s, "A3:B6"), "1,1|2,2|,3");
+    let clip = copy(&s, "A3:A4");
+    paste(&mut s, "B8", &clip);
+    assert_eq!(formula(&s, "B8"), "SEQUENCE(B6)");
+    // A copy of a cell that was only filled is a value.
+    let clip = copy(&s, "A4");
+    paste(&mut s, "D1", &clip);
+    assert_eq!(
+        (formula(&s, "D1"), shown(&s, "D1")),
+        ("".into(), "2".into())
+    );
+
+    let mut s = session(&[("A1", "=SEQUENCE(3)"), ("C1", "=SUM(A1#)")]);
+    s.move_range(0, at("A1"), 0, (0, 4)).unwrap();
+    assert_eq!(region(&s, "A1:E3"), ",,6,,1|,,,,2|,,,,3");
+    assert_eq!(formula(&s, "C1"), "SUM(E1#)");
+    assert!(s.undo());
+    assert_eq!(region(&s, "A1:E3"), "1,,6|2|3");
+}
+
+#[test]
+fn clearing_the_formula_clears_its_result() {
+    let mut s = session(&[("A1", "=SEQUENCE(3)")]);
+    s.clear_range(0, 1, 0, 2, 0).unwrap();
+    assert_eq!(column(&s, "A", 1..=3), ["1", "2", "3"]);
+    s.clear_range(0, 0, 0, 0, 0).unwrap();
+    assert_eq!(column(&s, "A", 1..=3), ["", "", ""]);
+    assert!(s.undo());
+    assert_eq!(column(&s, "A", 1..=3), ["1", "2", "3"]);
+}
+
+fn part(bytes: &[u8], name: &str) -> String {
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+    let mut text = String::new();
+    zip.by_name(name)
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
+    text
+}
+
+/// The same package with one part changed.
+fn with_part(bytes: &[u8], name: &str, change: impl Fn(String) -> String) -> Vec<u8> {
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+    let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for i in 0..zip.len() {
+        let mut file = zip.by_index(i).unwrap();
+        let mut data = Vec::new();
+        file.read_to_end(&mut data).unwrap();
+        if file.name() == name {
+            data = change(String::from_utf8(data).unwrap()).into_bytes();
+        }
+        out.start_file(file.name(), zip::write::SimpleFileOptions::default())
+            .unwrap();
+        out.write_all(&data).unwrap();
+    }
+    out.finish().unwrap().into_inner()
+}
+
+#[test]
+fn the_file_says_what_excel_needs_to_spill() {
+    let mut s = session(FRUIT);
+    put(&mut s, "E1", "=SORT(FILTER(A2:C6,B2:B6>2),2)");
+    put(&mut s, "I1", "=SUM(E1#)");
+    put(&mut s, "J1", "=LET(الكمية,B2:B4,الكمية*2)");
+    put(&mut s, "K1", "=XLOOKUP(\"Fig\",A2:A6,C2:C6)");
+    let bytes = saved(&s);
+    if let Some(dir) = std::env::var_os("JADAWEL_XLSX_DIR") {
+        std::fs::write(std::path::Path::new(&dir).join("spill.xlsx"), &bytes).unwrap();
+    }
+    let sheet = part(&bytes, "xl/worksheets/sheet1.xml");
+    for text in [
+        "cm=\"1\"",
+        "t=\"array\" ref=\"E1:G4\"",
+        "_xlfn._xlws.SORT(_xlfn._xlws.FILTER(A2:C6,B2:B6&gt;2),2)",
+        "SUM(_xlfn.ANCHORARRAY(E1))",
+        "_xlfn.LET(_xlpm.الكمية,B2:B4,_xlpm.الكمية*2)",
+        "_xlfn.XLOOKUP(",
+    ] {
+        assert!(sheet.contains(text), "{text} in {sheet}");
+    }
+    let metadata = part(&bytes, "xl/metadata.xml");
+    assert!(metadata.contains("XLDAPR") && metadata.contains("fDynamic=\"1\""));
+    assert!(part(&bytes, "[Content_Types].xml").contains("/xl/metadata.xml"));
+    assert!(part(&bytes, "xl/_rels/workbook.xml.rels").contains("metadata.xml"));
+
+    let wb = parse_bytes(&bytes, Some("a.xlsx"), &SecurityLimits::default()).unwrap();
+    assert!(wb.sheets[0].get_cell(0, 4).unwrap().spill.is_some());
+    assert!(
+        bytes == write_xlsx(&wb).unwrap(),
+        "saving again changes nothing"
+    );
+    let mut again = EditSession::from_workbook(wb);
+    assert_eq!(region(&again, "E1:G5"), region(&s, "E1:G5"));
+    assert_eq!(formula(&again, "J1"), "LET(الكمية,B2:B4,الكمية*2)");
+    // It still grows and shrinks.
+    put(&mut again, "B5", "4");
+    assert_eq!(
+        column(&again, "E", 1..=6),
+        ["Fig", "Apple", "Fig", "date", "Date", ""]
+    );
+    put(&mut again, "B5", "0");
+    put(&mut again, "B2", "0");
+    assert_eq!(column(&again, "E", 1..=4), ["Fig", "date", "Date", ""]);
+}
+
+#[test]
+fn a_workbook_without_such_formulas_is_saved_without_the_extra_part() {
+    let s = session(FRUIT);
+    let bytes = saved(&s);
+    let mut zip = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+    assert!(zip.by_name("xl/metadata.xml").is_err());
+}
+
+#[test]
+fn a_blocked_result_is_saved_as_an_error_that_every_app_knows() {
+    let mut s = session(&[("A2", "x"), ("A1", "=SEQUENCE(3)")]);
+    let bytes = saved(&s);
+    let sheet = part(&bytes, "xl/worksheets/sheet1.xml");
+    assert!(
+        sheet.contains("ref=\"A1\"") && sheet.contains("#VALUE!"),
+        "{sheet}"
+    );
+    let wb = parse_bytes(&bytes, Some("a.xlsx"), &SecurityLimits::default()).unwrap();
+    s = EditSession::from_workbook(wb);
+    put(&mut s, "A2", "");
+    assert_eq!(column(&s, "A", 1..=3), ["1", "2", "3"]);
+}
+
+#[test]
+fn functions_that_are_not_worked_out_here_keep_the_result_of_the_file() {
+    let s = session(&[
+        ("C1", "=SEQUENCE(1,3)"),
+        ("A1", "a b c"),
+        ("F1", "=SUM(C1#)"),
+    ]);
+    let name = "xl/worksheets/sheet1.xml";
+    let bytes = with_part(&saved(&s), name, |xml| {
+        assert!(xml.contains("_xlfn.SEQUENCE(1,3)"));
+        xml.replace("_xlfn.SEQUENCE(1,3)", "_xlfn.TEXTSPLIT(A1,\" \")")
+    });
+    let wb = parse_bytes(&bytes, Some("a.xlsx"), &SecurityLimits::default()).unwrap();
+    let mut s = EditSession::from_workbook(wb);
+    put(&mut s, "H1", "=1+1");
+    assert_eq!(region(&s, "A1:H1"), "a b c,,1,2,3,6,,2");
+    let again = saved(&s);
+    let sheet = part(&again, name);
+    assert!(sheet.contains("ref=\"C1:E1\"") && sheet.contains("_xlfn.TEXTSPLIT("));
+    assert!(s.undo());
+    assert_eq!(region(&s, "A1:H1"), "a b c,,1,2,3,6");
+}
+
+#[test]
+fn damaged_files_open_and_stay_editable() {
+    let bytes = saved(&session(&[("A1", "=SEQUENCE(3)"), ("C2", "keep")]));
+    let sheet = "xl/worksheets/sheet1.xml";
+    let limits = SecurityLimits::default();
+    for reference in ["A1:XFD1048576", "C2:D9", "A1:C9", "A1", "nonsense", ""] {
+        let damaged = with_part(&bytes, sheet, |xml| {
+            xml.replace("ref=\"A1:A3\"", &format!("ref=\"{reference}\""))
+        });
+        let Ok(wb) = parse_bytes(&damaged, Some("a.xlsx"), &limits) else {
+            continue;
+        };
+        let mut s = EditSession::from_workbook(wb);
+        let _ = s.set_cell_input(0, 8, 5, "5");
+        assert_eq!(shown(&s, "C2"), "keep", "{reference}");
+        let _ = s.undo();
+        assert_eq!(shown(&s, "C2"), "keep", "{reference}");
+        write_xlsx(s.workbook()).unwrap();
+    }
+    for metadata in ["", "<metadata/>", "<metadata><cellMetadata count=\"9\">"] {
+        let damaged = with_part(&bytes, "xl/metadata.xml", |_| metadata.to_owned());
+        if let Ok(wb) = parse_bytes(&damaged, Some("a.xlsx"), &limits) {
+            let s = EditSession::from_workbook(wb);
+            assert_eq!(column(&s, "A", 1..=3), ["1", "2", "3"], "{metadata}");
+        }
+    }
+}
+
+#[test]
+fn large_results_come_or_say_that_they_are_too_large() {
+    let mut s = session(&[("A1", "=SEQUENCE(20000)"), ("B1", "=SUM(A1#)")]);
+    assert_eq!(shown(&s, "A20000"), "20000");
+    assert_eq!(shown(&s, "B1"), "200010000");
+    put(&mut s, "D1", "=SORT(A1#,,-1)");
+    assert_eq!(shown(&s, "D20000"), "1");
+    for input in [
+        "=SEQUENCE(1048576,16384)",
+        "=SEQUENCE(1E+300)",
+        "=SEQUENCE(-1)",
+    ] {
+        put(&mut s, "F1", input);
+        assert!(matches!(value(&s, "F1"), CellValue::Error(_)), "{input}");
+        assert_eq!(shown(&s, "F2"), "");
+    }
+}
+
+#[test]
+fn arabic_text_is_filtered_and_sorted() {
+    let mut s = session(&[
+        ("A1", "تمر"),
+        ("A2", "تفاح"),
+        ("A3", "تمر"),
+        ("A4", "برتقال"),
+        ("C1", "=SORT(UNIQUE(A1:A4))"),
+        ("E1", "=FILTER(A1:A4,A1:A4<>\"تمر\",\"لا شيء\")"),
+    ]);
+    assert_eq!(column(&s, "C", 1..=4), ["برتقال", "تفاح", "تمر", ""]);
+    assert_eq!(column(&s, "E", 1..=3), ["تفاح", "برتقال", ""]);
+    put(&mut s, "A2", "تمر");
+    put(&mut s, "A4", "تمر");
+    assert_eq!(shown(&s, "E1"), "لا شيء");
+}
