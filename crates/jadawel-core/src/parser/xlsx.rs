@@ -261,33 +261,54 @@ pub fn parse_xlsx_from_zip(
             &mut total_bytes,
             limits,
         )?;
-        // Never recompute a file's saved visibility on open. Track which
-        // hidden rows Clear should restore, without hiding additional rows.
-        if let Some(filter) = &sheet.auto_filter {
-            let preserved = filter.is_preserved() || filter.columns.is_empty();
-            let folded = filter.folded();
-            let mut remaining = crate::edit::MAX_RANGE_EDIT_CELLS;
+        // Preserve saved visibility. Classify only hidden rows, once at load,
+        // without reparsing table XML on each cell or SUBTOTAL evaluation.
+        let mut remaining = crate::edit::MAX_RANGE_EDIT_CELLS;
+        let mut hidden_by = |filter: &crate::filter::AutoFilter| {
+            let mut hidden = std::collections::BTreeSet::new();
             let range = filter.range;
-            if range.start_row < range.end_row {
-                sheet.filter_hidden_rows = sheet
-                    .rows
-                    .range(range.start_row + 1..=range.end_row)
-                    .filter_map(|(&row, spec)| {
-                        if !spec.hidden {
-                            return None;
-                        }
-                        if preserved {
-                            return Some(row);
-                        }
-                        let Some(left) = remaining.checked_sub(filter.columns.len()) else {
-                            return Some(row);
-                        };
-                        remaining = left;
-                        (!folded.matches_folded(&wb, &sheet, row)).then_some(row)
-                    })
-                    .collect();
+            if range.start_row >= range.end_row {
+                return hidden;
+            }
+            let preserved = filter.is_preserved() || filter.columns.is_empty();
+            let mut folded = None;
+            for (&row, spec) in sheet.rows.range(range.start_row + 1..=range.end_row) {
+                if !spec.hidden {
+                    continue;
+                }
+                let cost = filter.columns.len().max(1);
+                if preserved
+                    || remaining < cost
+                    || !folded
+                        .get_or_insert_with(|| filter.folded())
+                        .matches_folded(&wb, &sheet, row)
+                {
+                    hidden.insert(row);
+                }
+                remaining = remaining.saturating_sub(cost);
+            }
+            hidden
+        };
+        let worksheet = sheet
+            .auto_filter
+            .as_ref()
+            .map(&mut hidden_by)
+            .unwrap_or_default();
+        let mut tables = std::collections::BTreeSet::new();
+        for filter in sheet
+            .tables
+            .iter()
+            .filter_map(|t| t.autofilter.as_ref())
+            .filter(|f| f.raw_inner_xml.is_some())
+        {
+            if let Some(rule) = filter.criteria() {
+                if !rule.columns.is_empty() {
+                    tables.extend(hidden_by(&rule));
+                }
             }
         }
+        sheet.filter_hidden_rows = worksheet;
+        sheet.table_hidden_rows = tables;
         sheet.visibility = visibility;
         sheet.local_names = names;
         if sheet.truncated {

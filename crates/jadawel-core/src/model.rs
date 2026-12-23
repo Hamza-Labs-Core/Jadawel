@@ -772,6 +772,8 @@ pub struct Sheet {
     pub(crate) filter_parts: crate::filter::FilterParts,
     /// Rows hidden by the worksheet filter, excluding manually hidden rows.
     pub filter_hidden_rows: std::collections::BTreeSet<u32>,
+    /// Separate ownership so clearing a worksheet filter cannot reveal a table record.
+    pub(crate) table_hidden_rows: std::collections::BTreeSet<u32>,
     pub default_col_width_px: f32,
     pub default_row_height_px: f32,
     pub freeze_panes: FreezePanes,
@@ -820,6 +822,7 @@ impl Sheet {
             has_conditional_formats: false,
             auto_filter: None,
             filter_parts: Default::default(),
+            table_hidden_rows: Default::default(),
             filter_hidden_rows: Default::default(),
             default_col_width_px: DEFAULT_COL_WIDTH_PX,
             default_row_height_px: DEFAULT_ROW_HEIGHT_PX,
@@ -891,8 +894,20 @@ impl Sheet {
             .any(|&(s, e)| row >= s && row <= e)
     }
 
+    /// Normal rectangular selections include manually hidden rows. With an
+    /// active filter only visible records participate in selection commands.
     pub fn filtered_out(&self, row: u32) -> bool {
-        self.auto_filter.is_some() && self.is_row_hidden(row)
+        let visible_only = self.auto_filter.is_some() || !self.table_hidden_rows.is_empty();
+        self.skip_row(row, visible_only)
+    }
+
+    /// Both selection commands and SUBTOTAL exclude rows hidden by criteria.
+    /// SUBTOTAL 1–11 includes manually hidden rows, 101–111 excludes them.
+    pub(crate) fn skip_row(&self, row: u32, ignore_manual: bool) -> bool {
+        if ignore_manual {
+            return self.is_row_hidden(row);
+        }
+        self.filter_hidden_rows.contains(&row) || self.table_hidden_rows.contains(&row)
     }
 
     pub fn is_row_hidden(&self, row: u32) -> bool {

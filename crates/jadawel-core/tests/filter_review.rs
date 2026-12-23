@@ -227,3 +227,83 @@ fn horizontal_fill_and_batched_search_skip_hidden_records() {
         .0
         .is_empty());
 }
+
+const TABLE: &[u8] = include_bytes!("fixtures/filtered-table.xlsx");
+
+#[test]
+fn selection_commands_respect_both_filter_kinds() {
+    for table in [false, true] {
+        let make = || if table { open(TABLE) } else { filtered() };
+        let mut s = make();
+        let source = number(&s, 1, 1).unwrap();
+        let b = s.workbook();
+        let sh = &b.sheets[0];
+        assert_eq!(
+            sh.range_to_tsv(1, 1, 3, 1, b),
+            if table { "10\n30" } else { "30\n10" }
+        );
+        assert!(sh.find_cells("200", b).is_empty());
+        assert!(sh.find_cells_batch("200", b, None, 100).0.is_empty());
+        assert!(s.insert_rows(0, 2, 1).is_err());
+        assert!(s.merge_cells(0, 1, 4, 3, 4).is_err());
+        s.clear_range(0, 1, 1, 3, 1).unwrap();
+        assert_eq!(number(&s, 2, 1), Some(200.));
+        assert_eq!(number(&s, 3, 1), None);
+        let mut s = make();
+        s.fill_range(0, 1, 1, 3, 1, FillDirection::Down).unwrap();
+        assert_eq!(number(&s, 2, 1), Some(200.));
+        assert_eq!(number(&s, 3, 1), Some(source));
+        let mut s = make();
+        s.fill_range(0, 1, 1, 3, 2, FillDirection::Right).unwrap();
+        assert_eq!(number(&s, 3, 2), number(&s, 3, 1));
+        assert_ne!(number(&s, 2, 2), Some(200.));
+        let mut s = make();
+        s.set_range_style(
+            0,
+            1,
+            1,
+            3,
+            1,
+            &StylePatch {
+                bold: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(s.workbook().sheets[0].get_cell(2, 1).unwrap().style_id, 0);
+        assert_ne!(s.workbook().sheets[0].get_cell(3, 1).unwrap().style_id, 0);
+        let mut s = make();
+        if table {
+            assert!(s.sort_rows(0, 1, 3, 1, false).is_err())
+        } else {
+            s.sort_rows(0, 1, 3, 1, false).unwrap();
+        }
+        assert_eq!(number(&s, 2, 1), Some(200.));
+        let mut s = make();
+        s.delete_rows(0, 1, 3).unwrap();
+        assert_eq!(number(&s, 1, 1), Some(200.));
+        assert!(s.workbook().sheets[0].is_row_hidden(1));
+        assert!(s.undo());
+        assert_eq!(number(&s, 2, 1), Some(200.));
+        assert_eq!(number(&s, 1, 1), Some(source));
+    }
+}
+
+#[test]
+fn subtotal_distinguishes_table_filter_from_manually_hidden_rows() {
+    let mut s = open(TABLE);
+    s.set_cell_input(0, 1, 1, "12").unwrap();
+    for col in [3, 4, 5, 7] {
+        assert_eq!(number(&s, 0, col), Some(42.), "column {col}");
+    }
+    let mut book = s.workbook().clone();
+    book.sheets[0].rows.entry(3).or_default().hidden = true;
+    let mut s = open(&write_xlsx(&book).unwrap());
+    s.set_cell_input(0, 1, 1, "11").unwrap();
+    for col in [3, 5] {
+        assert_eq!(number(&s, 0, col), Some(41.));
+    }
+    for col in [4, 7] {
+        assert_eq!(number(&s, 0, col), Some(11.));
+    }
+}

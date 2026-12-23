@@ -916,7 +916,12 @@ impl EditSession {
                     };
                     (r_lo, r_lo, c_lo, c_hi, previous)
                 } else {
-                    (r_lo + 1, r_hi, c_lo, c_hi, r_lo)
+                    let Some(first) =
+                        (r_lo..r_hi).find(|&r| !self.wb.sheets[sheet_idx].filtered_out(r))
+                    else {
+                        return Ok(self.recalc.clone());
+                    };
+                    (first + 1, r_hi, c_lo, c_hi, first)
                 }
             }
             FillDirection::Right => {
@@ -1704,12 +1709,12 @@ impl EditSession {
         }
         let del_end = at_row.saturating_add(count);
         let sheet = &self.wb.sheets[sheet_idx];
-        if sheet.auto_filter.is_some() {
+        if (at_row..del_end.min(MAX_EXCEL_ROWS)).any(|r| sheet.filtered_out(r)) {
             let end = del_end.min(MAX_EXCEL_ROWS);
             let mut runs = Vec::new();
             let mut start = None;
             for row in at_row..=end {
-                if row == end || sheet.is_row_hidden(row) {
+                if row == end || sheet.filtered_out(row) {
                     if let Some(first) = start.take() {
                         runs.push((first, row - first));
                     }
@@ -2281,7 +2286,7 @@ impl EditSession {
         self.check_coords(sheet_idx, r2, c2)?;
         let mr = MergedRange::clamped(r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2));
         let sh = &self.wb.sheets[sheet_idx];
-        if sh.auto_filter.is_some() && (mr.start_row..=mr.end_row).any(|r| sh.is_row_hidden(r)) {
+        if (mr.start_row..=mr.end_row).any(|r| sh.filtered_out(r)) {
             return Err(JadawelError::MalformedContent(
                 "Select a visible row.".into(),
             ));
@@ -2335,15 +2340,13 @@ impl EditSession {
         let (r_lo, r_hi) = (r1.min(r2), r1.max(r2));
         let (c_lo, c_hi) = (c1.min(c2), c1.max(c2));
         let sh = &self.wb.sheets[sheet_idx];
-        if sh.auto_filter.is_some()
-            && sh.merged_cells.iter().any(|m| {
-                m.start_row <= r_hi
-                    && m.end_row >= r_lo
-                    && m.start_col <= c_hi
-                    && m.end_col >= c_lo
-                    && (m.start_row..=m.end_row).any(|r| sh.is_row_hidden(r))
-            })
-        {
+        if sh.merged_cells.iter().any(|m| {
+            m.start_row <= r_hi
+                && m.end_row >= r_lo
+                && m.start_col <= c_hi
+                && m.end_col >= c_lo
+                && (m.start_row..=m.end_row).any(|r| sh.filtered_out(r))
+        }) {
             return Err(JadawelError::MalformedContent(
                 "Select a visible row.".into(),
             ));
@@ -3856,6 +3859,7 @@ fn approx_workbook_bytes(wb: &Workbook) -> usize {
             .saturating_add(s.rows.len().saturating_mul(32))
             .saturating_add(s.filter_parts.size())
             .saturating_add(s.filter_hidden_rows.len().saturating_mul(32))
+            .saturating_add(s.table_hidden_rows.len().saturating_mul(32))
             .saturating_add(s.auto_filter.as_ref().map_or(0, |f| f.approx_bytes()))
             .saturating_add(s.columns.len().saturating_mul(32))
             .saturating_add(s.merged_cells.len().saturating_mul(24))

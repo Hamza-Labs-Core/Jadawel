@@ -156,13 +156,13 @@ impl EditSession {
             ));
         }
         let has_formulas = (first..=last).any(|r| {
-            !sheet.is_row_hidden(r) && sheet.get_cell(r, key).is_some_and(|c| c.formula.is_some())
+            !sheet.skip_row(r, true) && sheet.get_cell(r, key).is_some_and(|c| c.formula.is_some())
         });
         if has_formulas {
             let report = self.recalculate()?;
             let sh = &self.wb.sheets[index];
             if (first..=last).any(|r| {
-                !sh.is_row_hidden(r)
+                !sh.skip_row(r, true)
                     && sh.get_cell(r, key).is_some_and(|c| {
                         c.formula.is_some()
                             && (!report.evaluated_coords.contains(&(index, r, key))
@@ -179,7 +179,7 @@ impl EditSession {
         let collator = Collator::try_new(locale!("ar").into(), Default::default())
             .map_err(|_| invalid("Arabic collation is unavailable."))?;
         let mut order = (first..=last)
-            .filter(|&r| !sheet.is_row_hidden(r))
+            .filter(|&r| !sheet.skip_row(r, true))
             .map(|row| {
                 let key = match sheet.get_cell(row, key).map(|c| &c.value) {
                     None | Some(CellValue::Empty) => Key::Blank,
@@ -207,7 +207,7 @@ impl EditSession {
             }
         });
         let mut destinations: Vec<_> = (first..=last).collect();
-        let visible = (first..=last).filter(|&r| !sheet.is_row_hidden(r));
+        let visible = (first..=last).filter(|&r| !sheet.skip_row(r, true));
         for ((old, _), to) in order.into_iter().zip(visible) {
             destinations[(old - first) as usize] = to;
         }
@@ -431,6 +431,10 @@ pub(super) fn shift_filter(sheet: &mut Sheet, at: u32, count: u32, rows: bool, d
         restore_rows(sheet);
     }
     if rows {
+        sheet.table_hidden_rows = std::mem::take(&mut sheet.table_hidden_rows)
+            .into_iter()
+            .filter_map(shifted)
+            .collect();
         sheet.filter_hidden_rows = std::mem::take(&mut sheet.filter_hidden_rows)
             .into_iter()
             .filter_map(shifted)

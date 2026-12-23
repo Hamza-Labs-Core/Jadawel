@@ -99,7 +99,10 @@ impl AutoFilter {
                     })
             });
             let rule = if let Some(list) = values.filter(|_| {
-                children.next().is_none() && column.attributes().all(|a| a.name() == "colId")
+                children.next().is_none()
+                    && column
+                        .attributes()
+                        .all(|a| matches!(a.name(), "colId" | "hiddenButton" | "showButton"))
             }) {
                 let mut values: BTreeSet<_> = list
                     .children()
