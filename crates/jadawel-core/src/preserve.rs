@@ -178,10 +178,16 @@ fn patch(xml: &str, mut rows: Rows<'_>, sheet: &Sheet) -> Option<String> {
         return None;
     }
     let mut replacements: Vec<(Range<usize>, String)> = Vec::new();
-    let closing = |node: roxmltree::Node<'_, '_>| {
+    // What is added goes last in the element, which may be written `<row/>`.
+    let append = |node: roxmltree::Node<'_, '_>, added: String| {
         let span = node.range();
         let text = &xml[span.clone()];
-        Some(span.start + text.rfind("</")?)
+        if text.ends_with("/>") {
+            let name = &text[1..text.find([' ', '\t', '\r', '\n', '/'])?];
+            return Some((span.end - 2..span.end, format!(">{added}</{name}>")));
+        }
+        let at = span.start + text.rfind("</")?;
+        Some((at..at, added))
     };
     if let Some(dim) = root.children().find(|n| n.has_tag_name("dimension")) {
         let attr = dim.attribute_node("ref")?;
@@ -199,22 +205,23 @@ fn patch(xml: &str, mut rows: Rows<'_>, sheet: &Sheet) -> Option<String> {
             ));
         }
     }
-    let mut insert_rows = |rows: &mut Rows<'_>, limit: u32, pos: usize| -> Option<()> {
+    let new_rows = |rows: &mut Rows<'_>, limit: u32| -> Option<String> {
+        let mut s = String::new();
         while rows.first_key_value().is_some_and(|(&r, _)| r < limit) {
             let (r, cols) = rows.pop_first()?;
-            let mut s = format!("<row r=\"{}\">", r + 1);
+            s.push_str(&format!("<row r=\"{}\">", r + 1));
             for (c, change) in cols {
                 s.push_str(&encode(r, c, &change, None)?);
             }
             s.push_str("</row>");
-            replacements.push((pos..pos, s));
         }
-        Some(())
+        Some(s)
     };
     let mut cell_changes = Vec::new();
     for row in data.children().filter(|n| n.has_tag_name("row")) {
         let r = row.attribute("r")?.parse::<u32>().ok()?.checked_sub(1)?;
-        insert_rows(&mut rows, r, row.range().start)?;
+        let start = row.range().start;
+        cell_changes.push((start..start, new_rows(&mut rows, r)?));
         let Some(mut cols) = rows.remove(&r) else {
             continue;
         };
@@ -231,13 +238,16 @@ fn patch(xml: &str, mut rows: Rows<'_>, sheet: &Sheet) -> Option<String> {
                 cell_changes.push((span, encode(r, c, &new, formula)?));
             }
         }
+        let mut added = String::new();
         for (c, new) in cols {
-            let pos = closing(row)?;
-            cell_changes.push((pos..pos, encode(r, c, &new, None)?));
+            added.push_str(&encode(r, c, &new, None)?);
+        }
+        if !added.is_empty() {
+            cell_changes.push(append(row, added)?);
         }
     }
     if !rows.is_empty() {
-        insert_rows(&mut rows, u32::MAX, closing(data)?)?;
+        cell_changes.push(append(data, new_rows(&mut rows, u32::MAX)?)?);
     }
     replacements.extend(cell_changes);
     replacements.sort_by_key(|(range, _)| range.start);
@@ -470,6 +480,46 @@ mod tests {
         }
         for same in [CALC_CHAIN, TYPES, RELS, "xl/worksheets/sheet1.xml"] {
             assert_eq!(part(&out, same), part(&input, same), "{same}");
+        }
+    }
+
+    /// Excel writes the empty sheet of a new workbook as `<sheetData/>`, and a
+    /// row that only has a height as `<row/>`.
+    #[test]
+    fn typing_in_an_empty_sheet_or_row_keeps_the_file() {
+        let input = excel_like();
+        let sheet = "xl/worksheets/sheet1.xml";
+        for (empty, expected) in [
+            ("<sheetData/>", r#"<sheetData><row r="1"><c r="A1""#),
+            (
+                r#"<sheetData><row r="1" ht="30" customHeight="1" /><row r="5"/></sheetData>"#,
+                r#"<row r="1" ht="30" customHeight="1" ><c r="A1""#,
+            ),
+        ] {
+            let mut src = zip::ZipArchive::new(Cursor::new(&input)).unwrap();
+            let mut dst = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            for i in 0..src.len() {
+                let file = src.by_index(i).unwrap();
+                if file.name().unwrap() != sheet {
+                    dst.raw_copy_file(file).unwrap();
+                }
+            }
+            let xml = part(&input, sheet).unwrap();
+            let (before, rest) = xml.split_once("<sheetData>").unwrap();
+            let (_, after) = rest.split_once("</sheetData>").unwrap();
+            dst.start_file(sheet, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            dst.write_all(format!("{before}{empty}{after}").as_bytes())
+                .unwrap();
+            let file = dst.finish().unwrap().into_inner();
+            let mut session = EditSession::open(&file, None, &Default::default()).unwrap();
+            session.set_cell_input(1, 0, 0, "first").unwrap();
+            session.set_cell_input(1, 0, 2, "same row").unwrap();
+            session.set_cell_input(1, 7, 0, "below").unwrap();
+            let out = edited_package(&file, session.workbook()).expect("kept");
+            let saved = part(&out, sheet).unwrap();
+            assert!(saved.contains(expected), "{saved}");
+            assert!(saved.contains("same row") && saved.contains(r#"<row r="8">"#));
         }
     }
 
