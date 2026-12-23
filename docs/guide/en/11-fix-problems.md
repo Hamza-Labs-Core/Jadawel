@@ -14,9 +14,13 @@ If the update fails, the bar says **Update failed.** Choose **Try again**.
 
 ## Remove Jadawel
 
-On Windows, open **Settings** > **Apps** > **Installed apps**, choose Jadawel and uninstall it. Your workbooks are not touched.
+On Windows, open **Settings** > **Apps** > **Installed apps**, choose Jadawel and uninstall it. On macOS and Linux, you can remove it with Maktab Setup. Your workbooks are not touched.
 
-The list of recent files stays on your computer. To delete it too, delete the folder `%LOCALAPPDATA%\Jadawel` after you uninstall. On macOS and Linux, if you remove Jadawel with Maktab Setup, **Delete my data** deletes the list.
+Your settings and the list of recent files stay on your computer. To delete them too, tick **Delete my data** before you uninstall. It is off at first. It deletes the whole Jadawel data folder and everything in it, and you cannot undo that. The folder is:
+
+- Windows: `%LOCALAPPDATA%\Jadawel`
+- macOS: `~/Library/Application Support/Jadawel`
+- Linux: `~/.local/share/Jadawel`
 
 ## The app warns before it opens
 
