@@ -301,6 +301,10 @@ fn part(bytes: &[u8], name: &str) -> String {
 
 /// The same package with one part changed.
 fn with_part(bytes: &[u8], name: &str, change: impl Fn(String) -> String) -> Vec<u8> {
+    with_bytes(bytes, name, |xml| change(xml).into_bytes())
+}
+
+fn with_bytes(bytes: &[u8], name: &str, change: impl Fn(String) -> Vec<u8>) -> Vec<u8> {
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
     let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
     for i in 0..zip.len() {
@@ -309,7 +313,7 @@ fn with_part(bytes: &[u8], name: &str, change: impl Fn(String) -> String) -> Vec
         file.read_to_end(&mut data).unwrap();
         let own = file.name().unwrap().into_owned();
         if own == name {
-            data = change(String::from_utf8(data).unwrap()).into_bytes();
+            data = change(String::from_utf8(data).unwrap());
         }
         out.start_file(own, zip::write::SimpleFileOptions::default())
             .unwrap();
@@ -478,12 +482,22 @@ fn damaged_files_open_and_stay_editable() {
         assert_eq!(shown(&s, "C2"), "keep", "{reference}");
         write_xlsx(s.workbook()).unwrap();
     }
-    for metadata in ["", "<metadata/>", "<metadata><cellMetadata count=\"9\">"] {
-        let damaged = with_part(&bytes, "xl/metadata.xml", |_| metadata.to_owned());
-        if let Ok(wb) = parse_bytes(&damaged, Some("a.xlsx"), &limits) {
-            let s = EditSession::from_workbook(wb);
-            assert_eq!(column(&s, "A", 1..=3), ["1", "2", "3"], "{metadata}");
-        }
+    let metadata: [&[u8]; 4] = [
+        b"",
+        b"<metadata/>",
+        b"<metadata><cellMetadata count=\"9\">",
+        b"\xff\xfe\x00",
+    ];
+    for metadata in metadata {
+        let damaged = with_bytes(&bytes, "xl/metadata.xml", |_| metadata.to_vec());
+        let wb = parse_bytes(&damaged, Some("a.xlsx"), &limits).unwrap();
+        let mut s = EditSession::from_workbook(wb);
+        assert_eq!(column(&s, "A", 1..=3), ["1", "2", "3"], "{metadata:?}");
+        put(&mut s, "F1", "=SEQUENCE(2)");
+        let wb = parse_bytes(&saved(&s), Some("a.xlsx"), &limits).unwrap();
+        let s = EditSession::from_workbook(wb);
+        assert_eq!(column(&s, "A", 1..=3), ["1", "2", "3"], "{metadata:?}");
+        assert_eq!(column(&s, "F", 1..=2), ["1", "2"], "{metadata:?}");
     }
 }
 

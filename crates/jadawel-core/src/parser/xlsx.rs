@@ -150,8 +150,8 @@ pub fn parse_xlsx_from_zip(
         } else {
             Vec::new()
         };
-    if let Some(metadata) = zip.read_utf8("xl/metadata.xml")? {
-        // Without it, the formulas keep the cells that they fill now.
+    if let Ok(Some(metadata)) = zip.read_utf8("xl/metadata.xml") {
+        // Without it, or when it is damaged, the formulas keep the cells that they fill now.
         if let Ok(doc) = parse_xml_safe("xl/metadata.xml", &metadata, limits) {
             lost_content.metadata(doc.root_element());
         }
