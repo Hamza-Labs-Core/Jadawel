@@ -2095,7 +2095,7 @@ impl Editor {
             .and_then(|_| sheet.get_cell(r, c))
             .map(|cell| {
                 if let Some(formula) = &cell.formula {
-                    format!("={formula}")
+                    format!("={}", jadawel_core::formula::shown_formula(formula))
                 } else if let CellValue::Number(n) = &cell.value {
                     if n.fract() == 0.
                         && book

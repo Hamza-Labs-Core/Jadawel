@@ -231,12 +231,8 @@ impl Parser {
                             "expected ')' after arguments to {ident}"
                         )));
                     }
-                    // Strip Excel `_xlfn.` prefix if present.
-                    let clean_name = ident
-                        .strip_prefix("_xlfn.")
-                        .or_else(|| ident.strip_prefix("_XLFN."))
-                        .unwrap_or(&ident)
-                        .to_ascii_uppercase();
+                    let clean_name =
+                        super::excel_names::plain_function(&ident).to_ascii_uppercase();
                     Ok(Expr::Call {
                         name: clean_name,
                         args,

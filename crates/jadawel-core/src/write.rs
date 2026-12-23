@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Deterministic OOXML `.xlsx` serializer and RFC 4180 `.csv`/`.tsv` exporter.
 
-mod excel_format;
+pub(crate) mod excel_format;
 use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::fs::{self, OpenOptions};
@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
 use crate::error::{JadawelError, Result};
+use crate::formula::excel_names::to_file;
 use crate::model::{
     BorderLineStyle, CellValue, Color, HorizontalAlign, VerticalAlign, Workbook, MAX_EXCEL_COLS,
     MAX_EXCEL_ROWS,
@@ -1255,7 +1256,10 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         table_names: &HashSet<String>,
         sheet: Option<&crate::model::Sheet>,
     ) -> std::borrow::Cow<'a, str> {
-        let repaired = excel_format::formula(formula);
+        let repaired = match excel_format::formula(formula) {
+            std::borrow::Cow::Borrowed(same) => to_file(same),
+            std::borrow::Cow::Owned(new) => to_file(&new).into_owned().into(),
+        };
         if table_names.is_empty() {
             return repaired;
         }
@@ -1908,12 +1912,12 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                             tw.push_str(">")?;
                             if let Some(ref f) = col.calculated_column_formula {
                                 tw.push_str("<calculatedColumnFormula>")?;
-                                tw.write_escaped_text(f)?;
+                                tw.write_escaped_text(&to_file(f))?;
                                 tw.push_str("</calculatedColumnFormula>")?;
                             }
                             if let Some(ref f) = col.totals_row_formula {
                                 tw.push_str("<totalsRowFormula>")?;
-                                tw.write_escaped_text(f)?;
+                                tw.write_escaped_text(&to_file(f))?;
                                 tw.push_str("</totalsRowFormula>")?;
                             }
                             tw.push_str("</tableColumn>")?;

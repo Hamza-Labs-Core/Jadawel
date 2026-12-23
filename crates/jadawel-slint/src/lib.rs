@@ -1041,7 +1041,11 @@ impl ViewerState {
         let sheet = self.current_sheet();
         if let Some(cell) = sheet.get_cell(r, c) {
             if let Some(formula) = &cell.formula {
-                return (cell_ref, format!("={formula}"), true);
+                return (
+                    cell_ref,
+                    format!("={}", jadawel_core::formula::shown_formula(formula)),
+                    true,
+                );
             }
             return (
                 cell_ref,
