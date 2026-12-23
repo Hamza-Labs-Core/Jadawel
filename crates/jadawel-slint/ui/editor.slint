@@ -1337,7 +1337,7 @@ export component JadawelEditor inherits Window {
                     x: root.ui-rtl ? 300px : 14px; width: parent.width - 314px; height: 100%;
                     horizontal-alignment: root.ui-rtl ? right : left;
                     color: Tokens.ink-body; font-size: 12px; overflow: elide;
-                    text: root.cut-note != "" ? root.cut-note : root.sheet-name + (root.count == "1" ? "" :
+                    text: root.cut-note != "" ? root.cut-note : root.sheet-name + (root.count == "" ? "" :
                         (root.ui-rtl ? "   ·   العدد: " : "   ·   Count: ") + root.count)
                         + (root.selection-sum == "" ? "" :
                         (root.ui-rtl ? "   ·   المجموع: " : "   ·   Sum: ") + root.selection-sum
