@@ -1,6 +1,6 @@
 # Keyboard shortcuts
 
-On a Mac, read <kbd>Ctrl</kbd> as <kbd>Cmd</kbd>.
+On a Mac, use <kbd>Cmd</kbd> instead of <kbd>Ctrl</kbd>.
 
 ## Anywhere in the window
 
@@ -23,7 +23,7 @@ On a Mac, read <kbd>Ctrl</kbd> as <kbd>Cmd</kbd>.
 | Keys | What it does |
 | --- | --- |
 | Arrow keys | Move one cell |
-| <kbd>Shift</kbd> + arrow keys | Select more cells |
+| <kbd>Shift</kbd> + arrow keys | Select more cells. <kbd>Shift</kbd> also works with <kbd>Home</kbd>, <kbd>End</kbd> and the <kbd>Ctrl</kbd> keys below |
 | <kbd>Enter</kbd> | Move down one row |
 | <kbd>Shift+Enter</kbd> | Move up one row |
 | <kbd>Tab</kbd> | Move to the next column |
@@ -49,7 +49,7 @@ On a Mac, read <kbd>Ctrl</kbd> as <kbd>Cmd</kbd>.
 | <kbd>Enter</kbd> | Keep the change and move down |
 | <kbd>Tab</kbd> | Keep the change and move to the next column |
 | <kbd>Esc</kbd> | Cancel the change |
-| <kbd>Ctrl+Z</kbd> | Undo the typing in the cell |
+| <kbd>Ctrl+Z</kbd> | Cancel the change |
 
 ## In the find box
 

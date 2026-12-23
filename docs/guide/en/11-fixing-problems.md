@@ -14,7 +14,7 @@ If the update fails, the bar says **Update failed.** Choose **Try again**.
 
 ## Remove Jadawel
 
-- **Windows.** Open **Settings** > **Apps** > **Installed apps**, choose Jadawel and uninstall it. Your workbooks are not touched.
+On Windows, open **Settings** > **Apps** > **Installed apps**, choose Jadawel and uninstall it. Your workbooks are not touched.
 
 ## The app warns before it opens
 
@@ -22,10 +22,10 @@ On macOS, the system may warn before the first launch. The archive is not signed
 
 ## A file does not open
 
-Jadawel shows **Error opening** with the file name and the reason, then closes.
+A message box shows **Error opening**, the path of the file and the reason, in English. Jadawel does not open a window.
 
 - Check that the file is a `.xlsx`, `.ods`, `.csv` or `.tsv` file.
-- A very large file or a damaged file is refused. Open it in the program that made it and save a new copy.
+- A damaged file, or a file larger than 64 MB without its pictures, does not open. Open it in the program that made it and save a new copy.
 
 ## A file opens read only
 
@@ -33,11 +33,15 @@ A line at the bottom of the grid says why. See [Open and save](02-open-and-save.
 
 ## A sheet with Hijri dates does not open in Excel
 
-Sheets saved with an older Jadawel, after the **Hijri date** button was used, may be refused by Excel. Open the sheet in Jadawel, change any cell, and save a new copy. The dates are kept in the copy.
+Excel may refuse a workbook that an older Jadawel saved after the **Hijri date** button was used. Open the workbook in Jadawel, change any cell, and save a new copy. The dates are kept in the copy.
 
 ## Undo does not work
 
 Jadawel keeps up to 128 steps or 16 MiB of history. When the limit is passed, the line *Undo unavailable* appears at the bottom of the grid.
+
+## Something is missing in the saved copy
+
+Jadawel does not keep everything of an Excel file. Go back to the original file, and read [What the saved copy leaves out](02-open-and-save.md#what-the-saved-copy-leaves-out).
 
 ## The sheet is cut off
 
@@ -45,4 +49,4 @@ The line **Incomplete grid · zoom in** means that the grid is too large to draw
 
 ## Nothing helps
 
-Jadawel writes a log file with sizes and cell positions only. It has no file names, sheet names or formulas. When you report a problem, add the version from **About Jadawel**.
+When you report a problem, add the version from **About Jadawel**. Jadawel writes a log in the `jadawel-logs` folder inside the temporary folder of your system. The log can hold the names and folders of files you opened, so read it before you send it.

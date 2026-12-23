@@ -24,7 +24,7 @@ There is no replace.
 
 The text has a tab between two columns and a new line between two rows.
 
-A selection of more than 250,000 cells or 16 MiB is cut short. Jadawel says: *The selection is too large. Only … cells were copied.*
+A selection of more than 250,000 cells or 16 MiB is cut short. Jadawel says: *The selection is too large. Only … cells were copied.* The numbers are rows × columns.
 
 If the clipboard cannot be used, Jadawel says: *Could not copy. The clipboard is not available right now.*
 

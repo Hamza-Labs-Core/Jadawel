@@ -6,17 +6,17 @@ Jadawel (جداول) is a spreadsheet app. It opens `.xlsx`, `.ods`, `.csv` and 
 
 Start Jadawel from its shortcut. A blank workbook opens. Double-click a spreadsheet file to open that file instead.
 
-A blank workbook starts in Arabic. When you open a file, the window follows the direction of the first sheet that is shown: an Arabic sheet gives an Arabic window, an English sheet gives an English window.
+A blank workbook starts in Arabic. When you open a file, the window follows the direction of the first sheet that is shown: a right-to-left sheet gives an Arabic window, a left-to-right sheet gives an English window.
 
 ## The window
 
-- **Title bar.** **File** opens a menu with **Save a new copy**, **Export workbook or active sheet** and **About Jadawel**. Next to it are **Save**, the command field, the **Appearance** button, the language button (**English** or **عربي**) and the window buttons.
+- **Title bar.** **File** opens a menu with **Save a new copy**, **Export workbook or active sheet** and **About Jadawel**. The next button shows the app name and lists the Maktab apps. After it come **Save**, the command field, the **Appearance** button, the language button (**English** or **عربي**) and the window buttons.
 - **Toolbar.** **Formula**, **Undo**, **Redo**, **Bold**, **Italic**, the three alignment buttons, **Insert row**, **Insert column**, **Merge cells**, the sheet direction button, **Number format**, **Hijri date** and **SAR**. In a wide window, **Chart** and **Filter** are on the toolbar too.
 - **Formula bar.** The name box shows the selected cell, such as `A1`. Next to it, the formula bar shows what the cell holds.
 - **Side rail.** **Sheets** shows or hides the sheets pane. **Inspector** shows or hides the format pane. **Focus grid** closes both panes, or opens both again. **Export** opens the export dialog.
 - **Sheets pane.** The list of sheets, and the **Sheets** and **Structure** tabs.
-- **Inspector.** **Number format**, **Font & style**, **Alignment**, **Fill**, **Ink** and **Sheet** settings for the selected cells.
-- **Status bar.** The sheet name, the **Count** of selected cells, their **Sum** and **Average**, **Saved on this device** or **Not saved**, and the zoom buttons.
+- **Inspector.** **Number format**, **Font & style**, **Alignment**, **Fill** and **Ink** for the selected cells, and **Sheet** for the whole sheet.
+- **Status bar.** The sheet name, the **Count** of selected cells when more than one is selected, their **Sum** and **Average**, **Saved on this device** or **Not saved**, and the zoom buttons.
 
 The window opens in the light appearance. See [Appearance and language](08-settings-and-themes.md).
 

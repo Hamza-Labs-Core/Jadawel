@@ -6,8 +6,10 @@ Jadawel has no settings page. Change the appearance, the language and the panes 
 
 Choose **Appearance** in the title bar. In a narrow window the button reads **Theme**.
 
-- **Light** is the default.
-- **Dark** shows a soft grey sheet with brighter text.
+- **Light** is what Jadawel starts with.
+- **Dark** shows a grey sheet with light text.
+
+Jadawel does not remember this choice. The next time you start it, it is light again.
 
 The colours you gave your cells stay in the file. Exported files do not change with the appearance.
 
@@ -17,7 +19,7 @@ You can also run **Switch dark / light appearance** from the command field.
 
 Choose the language button in the title bar. In English it reads **English**, and in Arabic it reads **عربي**.
 
-The language of the window changes. The direction of each sheet does not change. To change a sheet's direction, see [Sheets, rows and columns](05-sheets-rows-and-columns.md).
+The language of the window changes. The direction of each sheet does not change. Jadawel does not remember this choice: when it starts, the language follows the file you open, and a blank workbook is in Arabic. To change a sheet's direction, see [Sheets, rows and columns](05-sheets-rows-and-columns.md).
 
 ## Show or hide the panes
 
@@ -35,7 +37,7 @@ The commands **Show or hide the sheets pane** and **Show or hide the format pane
 
 ## Run a command by name
 
-Press <kbd>Ctrl+K</kbd>. The command field lists every command with its shortcut, such as **Sort and filter** `Ctrl+Shift+L`. It works in Arabic and English.
+Press <kbd>Ctrl+K</kbd>. The command field lists the commands, with a shortcut where there is one, such as **Sort and filter** `Ctrl+Shift+L`. You can type the name in Arabic or English.
 
 ## Update Jadawel
 

@@ -6,9 +6,9 @@
 2. Start typing. The text appears in the cell.
 3. Press <kbd>Enter</kbd>.
 
-Pressing <kbd>Enter</kbd> moves down one row. Press <kbd>Tab</kbd> moves to the next column. Hold <kbd>Shift</kbd> to go the other way.
+Pressing <kbd>Enter</kbd> moves down one row. Pressing <kbd>Tab</kbd> moves to the next column. Hold <kbd>Shift</kbd> to go the other way.
 
-To leave a cell without keeping what you typed, press <kbd>Esc</kbd>.
+To leave a cell without keeping what you typed, press <kbd>Esc</kbd>. <kbd>Ctrl+Z</kbd> does the same: it drops everything you typed since you opened the cell.
 
 ## Edit a cell
 
@@ -35,7 +35,7 @@ On a right-to-left sheet, the left and right arrow keys follow the columns as th
 
 ## Clear cells
 
-Select the cells and press <kbd>Delete</kbd> or <kbd>Backspace</kbd>. You can also choose **Structure** > **Clear contents**. The values and formulas go. The formatting stays.
+Select the cells and press <kbd>Delete</kbd> or <kbd>Backspace</kbd>. You can also choose **Clear contents** in the **Structure** tab of the sheets pane. The values and formulas go. The formatting stays.
 
 ## Undo and redo
 
@@ -48,7 +48,7 @@ Jadawel keeps up to 128 steps or 16 MiB of history, whichever comes first. When 
 
 Select the cells and press <kbd>Ctrl+C</kbd>. The cells go to the clipboard as text, with tabs between columns and a new line between rows. Paste them into another program.
 
-A very large selection is cut short. Jadawel then says how many cells were copied.
+A very large selection is cut short. Jadawel then says how many rows and columns were copied.
 
 ## A cell cannot be changed
 

@@ -12,11 +12,13 @@ The **Sort and filter** dialog opens. Its title shows the column and the rows it
 - Choose **Ascending** or **Descending** for the column in the title.
 - Choose **Previous column** or **Next column** to pick another column.
 
-The first row stays in place. Sorting moves whole rows, with every column of each row.
+The first row stays in place. Sorting moves whole rows, with every column of each row, also the columns you did not select.
+
+Jadawel does not sort rows that hold merged cells, array formulas or hidden rows. It also does not sort a sheet with comments, hyperlinks or conditional formatting.
 
 ### Show only some values
 
-The dialog lists the values of the column. A tick shows the values that are shown.
+The dialog lists the values of the column. The ticked values stay visible.
 
 - Click a value to tick or untick it.
 - Choose **Select all** or **Select none**.
@@ -42,6 +44,7 @@ A pie chart takes one column of numbers, and none of them may be negative.
 
 - A new chart takes up to 12 columns of numbers and up to 4,096 rows.
 - The chart changes when you change the numbers it reads.
+- You cannot move, resize, edit or delete a chart. If it is not what you want, press <kbd>Ctrl+Z</kbd> right after you insert it.
 - Save as XLSX to keep the chart in the file. See [Open and save](02-open-and-save.md).
 
 If the selection does not fit, the dialog says: *Select headings, labels and numeric values for the chart.*

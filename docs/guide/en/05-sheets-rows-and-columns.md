@@ -29,19 +29,21 @@ One sheet must stay visible. Jadawel does not delete the last visible sheet.
 
 ### Sheet direction
 
-- Choose the sheet direction button on the toolbar. Its name shows the current direction: **Sheet direction: left to right** or **Sheet direction: right to left**.
+- Choose the sheet direction button on the toolbar. Its tooltip shows the current direction: **Sheet direction: left to right** or **Sheet direction: right to left**.
 - In the inspector, under **Sheet**, choose **Sheet left to right** or **Sheet right to left**.
 
 The direction changes the sheet only. The language of the window does not change. See [Appearance and language](08-settings-and-themes.md).
 
 ## Rows and columns
 
-Open the **Structure** tab in the sheets pane. The same commands are on the toolbar.
+Open the **Structure** tab in the sheets pane. **Insert row**, **Insert column** and **Merge cells** are on the toolbar too. All of these commands are in the command field.
 
-- **Insert row** adds one row above the active cell.
-- **Delete row** removes the row of the active cell.
-- **Insert column** adds one column before the active cell.
-- **Delete column** removes the column of the active cell.
+Each command works on one row or one column. When you select more, it uses the first.
+
+- **Insert row** adds a row above the selected cell.
+- **Delete row** removes the row of the selected cell, with everything in it.
+- **Insert column** adds a column before the selected cell.
+- **Delete column** removes the column of the selected cell, with everything in it.
 - **Clear contents** empties the selected cells and keeps their formatting.
 
 Formulas follow the cells they point at when rows or columns move. A formula that pointed at a deleted cell shows `#REF!`.
@@ -51,6 +53,8 @@ Formulas follow the cells they point at when rows or columns move. A formula tha
 1. Select two cells or more.
 2. Choose **Merge cells** on the toolbar or in **Structure**.
 3. To take the merge away, select the merged cell and choose **Unmerge**.
+
+Only the content of the first cell is shown. What the other cells hold is hidden, not deleted, and it shows again when you unmerge.
 
 The button on the toolbar shows **Merge cells** or **Unmerge**, depending on the selected cell.
 
