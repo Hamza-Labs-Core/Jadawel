@@ -1062,7 +1062,8 @@ fn format_numeric_pattern(raw_val: f64, pattern: &str, prepend_minus: bool) -> S
                 }
                 i += 1;
             }
-            exp_min_digits = zeros.max(1);
+            // A code in Excel has 255 characters. More than 65,535 cannot be written.
+            exp_min_digits = zeros.clamp(1, 255);
             continue;
         }
         if seen_digit_token {
@@ -1128,8 +1129,8 @@ fn format_numeric_pattern(raw_val: f64, pattern: &str, prepend_minus: bool) -> S
         } else {
             int_part.to_string()
         };
-        while int_str.len() < min_int_digits {
-            int_str.insert(0, '0');
+        if int_str.len() < min_int_digits {
+            int_str.insert_str(0, &"0".repeat(min_int_digits - int_str.len()));
         }
         if use_grouping && int_str.len() > 3 {
             int_str = insert_thousands_sep(&int_str, ',');

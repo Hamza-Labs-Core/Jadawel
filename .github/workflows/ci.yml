@@ -218,6 +218,9 @@ jobs:
       - name: Run parse_spreadsheet fuzz smoke test
         run: cargo fuzz run parse_spreadsheet -- -runs=2000 -max_total_time=20
 
+      - name: Run evaluate_formula fuzz smoke test
+        run: cargo fuzz run evaluate_formula -- -runs=200000 -max_total_time=40 -max_len=64
+
   quality:
     name: format and clippy
     runs-on: ubuntu-24.04

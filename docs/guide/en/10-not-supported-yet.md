@@ -3,7 +3,7 @@
 Jadawel does not have these features in this version.
 
 - **Drag to fill, or fill a series.** <kbd>Ctrl+D</kbd> and <kbd>Ctrl+R</kbd> repeat cells. They do not continue 1, 2, 3 or a list of days. See [Fill down or across](07-find-and-copy.md#fill-down-or-across).
-- **Paste everything of a cell.** Column widths, conditional formatting, comments and data validation are not pasted. A pasted link is shown, but it is not in the file you save.
+- **Paste everything of a cell.** Column widths, conditional formatting, comments and data validation are not pasted.
 - **Print.**
 - **Save as `.ods`.** Saving writes `.xlsx` only. To get CSV or TSV, use export. See [Open and save](02-open-and-save.md).
 - **Show a very hidden sheet.** A sheet marked very hidden in the file stays hidden.

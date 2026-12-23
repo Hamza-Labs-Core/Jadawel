@@ -282,13 +282,14 @@ fn is_paint(fill: Color) -> bool {
 type Paint = (Color, Option<Color>);
 
 /// Put the colours of the columns on the cells in `rows`, or take them off. A cell with a
-/// fill of its own keeps it.
+/// fill of its own keeps it, and one that has none gets one only if it is `new`.
 pub(crate) fn paint(
     wb: &mut Workbook,
     sheet: usize,
     table: &Table,
     look: Option<Look>,
     rows: std::ops::RangeInclusive<u32>,
+    new: impl Fn(u32, u32) -> bool,
 ) {
     let mut known: HashMap<(usize, Option<Paint>), usize> = HashMap::new();
     for row in rows {
@@ -316,6 +317,9 @@ pub(crate) fn paint(
             let from = old
                 .or_else(|| wb.sheets[sheet].empty_style(row, col))
                 .unwrap_or(0);
+            if shade.is_some() && wb.style(from).fill.background.is_none() && !new(row, col) {
+                continue;
+            }
             let to = match known.get(&(from, shade)) {
                 Some(&id) => id,
                 None => {
