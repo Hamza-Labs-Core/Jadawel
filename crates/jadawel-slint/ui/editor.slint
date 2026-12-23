@@ -1512,7 +1512,11 @@ export component JadawelEditor inherits Window {
                 // Up to eight lines at a time. Longer lists scroll.
                 property <length> loss-height: root.omissions != "" ? min(152px, loss-text.preferred-height + 12px) : 0px;
                 property <length> stale-height: root.file-dialog && root.recalc-incomplete ? 46px : 0px;
-                width: 480px; height: 218px + self.loss-height + self.stale-height; x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
+                // The formats of an export need a row, and a message needs room only when there is one.
+                property <length> message-y: root.dialog == "export" ? 122px : root.dialog == "discard" ? 46px : 86px;
+                property <length> message-height: message-label.text != "" ? message-label.preferred-height + 8px : 0px;
+                property <length> below-message: self.message-y + self.message-height;
+                width: 480px; height: self.below-message + self.loss-height + self.stale-height + 58px; x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
                 background: Tokens.popover; border-color: Tokens.border-control; border-width: 1px; border-radius: 10px;
                 drop-shadow-blur: 32px; drop-shadow-offset-y: 12px; drop-shadow-color: Tokens.dark ? #00000073 : #1118271f;
                 Label { x: 20px; y: 16px; width: 440px; height: 24px; font-weight: 600; font-size: 13.5px;
@@ -1534,14 +1538,14 @@ export component JadawelEditor inherits Window {
                         label: ext == "xlsx" ? "XLSX" : ext == "csv" ? "CSV" : "TSV";
                         clicked => { root.change-extension(ext); } }
                 }
-                Label { x: 20px; y: 118px; width: 440px; height: 46px; wrap: word-wrap;
+                message-label := Label { x: 20px; y: parent.message-y; width: 440px; height: parent.message-height; wrap: word-wrap;
                     color: root.message != "" ? Tokens.err-ink : root.confirming-stale ? Tokens.warn-ink : Tokens.ink-body;
                     text: root.message != "" ? root.message : root.confirming-stale
                         ? (root.ui-rtl ? "قد تكون نتائج الصيغ المحفوظة قديمة. هل تريد استخدامها؟" : "Continue with potentially stale formula results?")
                         : root.file-dialog
                         ? (root.ui-rtl ? "أدخل مسار ملف جديد. لن يُستبدل أي ملف موجود." : "Enter a new file path. Existing files are never replaced.") : ""; }
                 losses := Flickable {
-                    x: 20px; y: 164px; width: 440px; height: parent.loss-height; visible: root.omissions != "";
+                    x: 20px; y: parent.below-message; width: 440px; height: parent.loss-height; visible: root.omissions != "";
                     content-width: self.width; content-height: max(self.height, loss-text.preferred-height + 12px);
                     loss-text := Text { y: 4px; width: 430px; x: root.ui-rtl ? 10px : 0px; wrap: word-wrap;
                         font-size: 12px; horizontal-alignment: root.ui-rtl ? right : left;
@@ -1551,9 +1555,9 @@ export component JadawelEditor inherits Window {
                 if root.omissions != "" && losses.content-height > losses.height: Rectangle {
                     property <float> shown: losses.height / losses.content-height;
                     x: root.ui-rtl ? 20px : 456px; width: 4px; border-radius: 2px; background: Tokens.border-control;
-                    y: 164px - losses.content-y * self.shown; height: losses.height * self.shown;
+                    y: parent.below-message - losses.content-y * self.shown; height: losses.height * self.shown;
                 }
-                Label { x: 20px; y: 164px + parent.loss-height; width: 440px; height: parent.stale-height; visible: self.height > 0px;
+                Label { x: 20px; y: parent.below-message + parent.loss-height; width: 440px; height: parent.stale-height; visible: self.height > 0px;
                     wrap: word-wrap; color: Tokens.warn-ink; text: root.recalc-warning; }
                 // Cancel is an icon; the main action keeps its label.
                 cancel-button := IconButton { x: root.ui-rtl ? 180px : 268px; y: parent.height - 49px; size: 32px;
