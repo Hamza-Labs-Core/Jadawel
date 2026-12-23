@@ -271,6 +271,8 @@ fn an_update_that_waits_can_be_called_off_from_the_banner() {
     let calls = Rc::new(Cell::new(0));
     let told = calls.clone();
     ui.on_dismiss_update(move || told.set(told.get() + 1));
+    // The updater would put its own state, which is idle, back on the banner.
+    ui.on_ui_rtl_changed(|_| {});
     ui.set_update_phase(UpdatePhase::Waiting);
     ui.set_update_busy(true);
     ui.set_update_installing(true);

@@ -539,6 +539,14 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             .into();
         }
     }
+    if matches!(err, SecurityLimit(reason) if reason.contains("too large to open again")) {
+        return if arabic {
+            "هذا المصنف كبير جدًا، ولن يستطيع جداول فتحه بعد حفظه. لذلك لم يُحفظ شيء، ولم يتغيّر أي ملف."
+        } else {
+            "This workbook is too large. Jadawel could not open it again after saving, so nothing was saved and no file was changed."
+        }
+        .into();
+    }
     if !arabic {
         return match err {
             MalformedContent(reason) => reason.clone(),
