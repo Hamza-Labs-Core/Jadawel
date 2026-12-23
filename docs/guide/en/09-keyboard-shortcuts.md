@@ -13,6 +13,11 @@ On a Mac, use <kbd>Cmd</kbd> instead of <kbd>Ctrl</kbd>.
 | <kbd>Alt+F1</kbd> | Insert chart |
 | <kbd>Ctrl+B</kbd> | Bold |
 | <kbd>Ctrl+I</kbd> | Italic |
+| <kbd>Ctrl+U</kbd> | Underline |
+| <kbd>Ctrl+5</kbd> | Strikethrough |
+| <kbd>Ctrl+1</kbd> | Custom number format |
+| <kbd>Ctrl+Shift+7</kbd> | Outside borders |
+| <kbd>Ctrl+Shift+-</kbd> | No borders |
 | <kbd>Ctrl+Z</kbd> | Undo |
 | <kbd>Ctrl+Y</kbd> or <kbd>Ctrl+Shift+Z</kbd> | Redo |
 | <kbd>F6</kbd> | Move the keyboard focus to the title bar |

@@ -13,6 +13,11 @@
 | <kbd>Alt+F1</kbd> | إدراج مخطط |
 | <kbd>Ctrl+B</kbd> | غامق |
 | <kbd>Ctrl+I</kbd> | مائل |
+| <kbd>Ctrl+U</kbd> | تسطير |
+| <kbd>Ctrl+5</kbd> | يتوسطه خط |
+| <kbd>Ctrl+1</kbd> | تنسيق رقم مخصص |
+| <kbd>Ctrl+Shift+7</kbd> | حدود خارجية |
+| <kbd>Ctrl+Shift+-</kbd> | بلا حدود |
 | <kbd>Ctrl+Z</kbd> | تراجع |
 | <kbd>Ctrl+Y</kbd> أو <kbd>Ctrl+Shift+Z</kbd> | إعادة |
 | <kbd>F6</kbd> | نقل تركيز لوحة المفاتيح إلى شريط العنوان |
