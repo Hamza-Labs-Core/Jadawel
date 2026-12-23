@@ -72,7 +72,7 @@ A table cannot hold merged cells or lie over another table.
 
 ## Colors, bars and icons from rules
 
-A file can have rules that format cells by their values. Excel calls this *conditional formatting*. Jadawel shows it: colors for high and low values, bars, icons, duplicates, dates and formulas. When you change a value, the colors change with it.
+An Excel file can have rules that format cells by their values. Excel calls this *conditional formatting*. Jadawel shows it: colors for high and low values, bars, icons, duplicates, dates and formulas. When you change a value, the colors change with it.
 
 - You cannot add or change a rule in Jadawel yet. A save keeps the rules of the file.
 - If Jadawel does not know a rule for sure, or it takes too long to work out, the rule shows nothing. The same is true of the rules after it in that cell. A missing color therefore does not mean that no rule applies.
