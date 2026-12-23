@@ -638,6 +638,11 @@ impl<'a> Pasted<'a> {
             code
         };
         let value = match self.content {
+            // Without its formula nothing would ever come in its place.
+            ClipContent::Value(CellValue::Error(error)) if error.is_ours() => match formula {
+                Some(_) => CellValue::Empty,
+                None => CellValue::Error(CellError::Value),
+            },
             ClipContent::Value(value) => value.clone(),
             ClipContent::Serial(n) => serial_value(*n, wb),
             ClipContent::Date(iso) => match date_value(iso, wb) {

@@ -423,7 +423,7 @@ fn from_block(expr: &Expr) -> bool {
 }
 
 /// Functions that make one value out of all that they are given.
-fn is_total(name: &str) -> bool {
+pub(super) fn is_total(name: &str) -> bool {
     takes_whole(name, 0) && !needs_one(name)
 }
 

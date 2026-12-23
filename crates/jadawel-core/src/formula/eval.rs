@@ -648,7 +648,9 @@ fn recalculate_once(
                                     .filter(|_| hit_limit || ctx.unsupported)
                                     .filter(|original| original.stays(ctx.ran_out()));
                                 let is_unknown = ctx.unsupported && original.is_none();
-                                ctx.mark_unknown((s, r, c), is_unknown);
+                                // What read the cell before took its old value for one
+                                // that is known.
+                                any_array_changed |= ctx.mark_unknown((s, r, c), is_unknown);
                                 if let Some(sh) = wb.sheets.get_mut(s) {
                                     if hit_limit && materialized_followers.remove(&(s, r, c)) {
                                         sh.cells.remove(&(r, c));
@@ -756,7 +758,8 @@ fn recalculate_once(
                             let original = original_values
                                 .get(&coord)
                                 .filter(|original| original.stays(ctx.ran_out()));
-                            ctx.mark_unknown(coord, used_unsupported && original.is_none());
+                            any_ordinary_changed |=
+                                ctx.mark_unknown(coord, used_unsupported && original.is_none());
                             if hit_limit {
                                 ctx.limit_coords.insert(coord);
                                 unsupported_coords.insert(coord);
@@ -1100,11 +1103,12 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         }
     }
 
-    fn mark_unknown(&mut self, at: CellCoord, is_unknown: bool) {
+    /// Returns whether that is new.
+    fn mark_unknown(&mut self, at: CellCoord, is_unknown: bool) -> bool {
         if is_unknown {
-            self.unknown_coords.insert(at);
+            self.unknown_coords.insert(at)
         } else {
-            self.unknown_coords.remove(&at);
+            self.unknown_coords.remove(&at)
         }
     }
 

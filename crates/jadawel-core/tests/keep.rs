@@ -1587,6 +1587,43 @@ fn a_rule_that_compares_with_cells_beside_a_table_is_split() {
     assert_eq!(differences(&package, &saved), [""; 0]);
 }
 
+/// A pivot table names its rules by their priorities.
+#[test]
+fn a_pivot_table_follows_the_new_priority_of_its_rule() {
+    const PIVOT: &str = "xl/pivotTables/pivotTable1.xml";
+    let format = |priority: u32| {
+        format!(
+            r#"<conditionalFormat priority="{priority}"><pivotAreas count="1"><pivotArea/></pivotAreas></conditionalFormat>"#
+        )
+    };
+    let package = Package::new()
+        .after(
+            SALES,
+            "</sheetData>",
+            r#"<conditionalFormatting sqref="B2:B10"><cfRule type="expression" priority="1"><formula>$B2&gt;$E2</formula></cfRule></conditionalFormatting><conditionalFormatting pivot="1" sqref="H20:H22"><cfRule type="cellIs" priority="2" operator="lessThan"><formula>5</formula></cfRule></conditionalFormatting><conditionalFormatting sqref="J20"><cfRule type="cellIs" priority="7" operator="lessThan"><formula>5</formula></cfRule></conditionalFormatting>"#,
+        )
+        .part(
+            PIVOT,
+            "pivotTable",
+            format!(r#"<pivotTableDefinition xmlns="{MAIN}" name="P" cacheId="1"><location ref="H20:I22" firstHeaderRow="1" firstDataRow="1" firstDataCol="1"/><conditionalFormats count="2">{}{}</conditionalFormats></pivotTableDefinition>"#, format(2), format(9)),
+        )
+        .link(SALES, "rId1", "pivotTable", "../pivotTables/pivotTable1.xml");
+    let session = with_total(&package);
+    let saved = Package::read(&write_excel(session.workbook(), ExcelKind::Xlsx).unwrap());
+    let sheet = saved.text(SALES);
+    let find = |text: &str| sheet.find(text).unwrap_or_else(|| panic!("no {text}"));
+    assert_eq!(sheet.matches("<cfRule ").count(), 4);
+    assert!(find(r#"priority="1""#) < find(r#"priority="2""#));
+    let pivot = &sheet[find("pivot=\"1\"")..];
+    assert!(
+        pivot.contains(r#"<cfRule type="cellIs" priority="3""#),
+        "{pivot}"
+    );
+    assert!(sheet.contains(r#"priority="7""#));
+    let table = saved.text(PIVOT);
+    assert!(table.contains(&(format(3) + &format(9))), "{table}");
+}
+
 /// A color scale needs all of its cells together, so its rules are not split.
 #[test]
 fn a_rule_that_cannot_be_split_is_named_before_saving() {

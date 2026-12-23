@@ -383,6 +383,11 @@ impl CellError {
         }
     }
 
+    /// Whether this only says that there is no result here. Excel does not know it.
+    pub(crate) fn is_ours(self) -> bool {
+        matches!(self, Self::Unknown | Self::Limit | Self::Circular)
+    }
+
     pub fn from_code(s: &str) -> Option<Self> {
         match s.trim().to_ascii_uppercase().as_str() {
             "#DIV/0!" => Some(Self::Div0),
