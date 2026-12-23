@@ -290,7 +290,7 @@ fn an_opened_file_gets_new_looks_next_to_its_own() {
     let mut s = sales();
     let blue = Look {
         hue: 0,
-        layout: LAYOUTS[0],
+        layout: Layout::Strong,
     };
     s.format_as_table(0, SALES, &setup(Some(blue))).unwrap();
     let mut s = EditSession::from_workbook(saved(&s, "look-first"));
@@ -301,7 +301,7 @@ fn an_opened_file_gets_new_looks_next_to_its_own() {
     }
     let green = Look {
         hue: 3,
-        layout: LAYOUTS[1],
+        layout: Layout::Titles,
     };
     let second = TableSetup {
         name: "Second".into(),
