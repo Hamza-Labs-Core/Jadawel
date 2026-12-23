@@ -880,6 +880,17 @@ impl Sheet {
         }
     }
 
+    /// The cells that a formula fills with its result, if this cell is one of them.
+    pub fn filled_by(&self, row: u32, col: u32) -> Option<MergedRange> {
+        self.get_cell(row, col)?;
+        let mut before = self.cells.range(..=(row, u32::MAX)).rev();
+        before.find_map(|(_, cell)| {
+            let range = cell.array_range.filter(|_| cell.spill.is_some())?;
+            let one = (range.start_row, range.start_col) == (range.end_row, range.end_col);
+            (range.contains(row, col) && !one).then_some(range)
+        })
+    }
+
     /// The style that an empty cell has from its row, or else from its column.
     pub fn empty_style(&self, row: u32, col: u32) -> Option<usize> {
         let row = self.rows.get(&row).and_then(|spec| spec.default_style_id);

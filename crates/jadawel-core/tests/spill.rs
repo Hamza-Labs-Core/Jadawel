@@ -307,10 +307,11 @@ fn with_part(bytes: &[u8], name: &str, change: impl Fn(String) -> String) -> Vec
         let mut file = zip.by_index(i).unwrap();
         let mut data = Vec::new();
         file.read_to_end(&mut data).unwrap();
-        if file.name() == name {
+        let own = file.name().unwrap().into_owned();
+        if own == name {
             data = change(String::from_utf8(data).unwrap()).into_bytes();
         }
-        out.start_file(file.name(), zip::write::SimpleFileOptions::default())
+        out.start_file(own, zip::write::SimpleFileOptions::default())
             .unwrap();
         out.write_all(&data).unwrap();
     }

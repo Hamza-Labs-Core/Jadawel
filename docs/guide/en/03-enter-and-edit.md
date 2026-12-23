@@ -42,6 +42,7 @@ How the result behaves:
 
 - When the source changes, the result grows or shrinks with it.
 - `C1#` means the whole result of the formula in C1, for example `=SUM(C1#)`.
+- Select any cell of the result to see a frame around all of it. The status bar names the cell with the formula.
 - To change or delete the result, change or delete the formula in its first cell.
 - If something is in the way, the formula shows `#SPILL!` and nothing is overwritten. Clear the cells or move the formula, and the result appears. Merged cells and tables are in the way too.
 - `FILTER` shows `#CALC!` when no row fits. Add a text for that case: `=FILTER(A2:A20,B2:B20>10,"none")`.

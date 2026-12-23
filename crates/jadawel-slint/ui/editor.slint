@@ -230,6 +230,10 @@ export component JadawelEditor inherits Window {
     in property <string> sheet-name;
     in property <string> workbook-title;
     in property <string> address;
+    // The cell whose formula fills the active one, if that is another cell.
+    in property <string> filled-from;
+    property <string> filled-note: root.filled-from == "" ? "" :
+        root.ui-rtl ? "تملؤها صيغة " + root.filled-from : "Filled by the formula in " + root.filled-from;
     in property <string> count;
     in property <string> display-value;
     in property <string> save-path;
@@ -1161,7 +1165,7 @@ export component JadawelEditor inherits Window {
                 Image { source: root.grid-image; width: 100%; height: 100%; image-fit: ImageFit.fill; }
                 grid-keys := FocusScope {
                     accessible-role: groupbox;
-                    accessible-label: root.address + " " + root.chart-summary;
+                    accessible-label: root.address + " " + (root.filled-note == "" ? "" : root.filled-note + " ") + root.chart-summary;
                     width: 100%; height: 100%;
                     changed has-focus => { if (self.has-focus) { root.in-pane = false; } }
                     key-pressed(ev) => {
@@ -1337,7 +1341,8 @@ export component JadawelEditor inherits Window {
                     x: root.ui-rtl ? 300px : 14px; width: parent.width - 314px; height: 100%;
                     horizontal-alignment: root.ui-rtl ? right : left;
                     color: Tokens.ink-body; font-size: 12px; overflow: elide;
-                    text: root.cut-note != "" ? root.cut-note : root.sheet-name + (root.count == "1" ? "" :
+                    text: root.cut-note != "" ? root.cut-note : root.sheet-name + (root.filled-note == "" ? "" : "   ·   " + root.filled-note)
+                        + (root.count == "1" ? "" :
                         (root.ui-rtl ? "   ·   العدد: " : "   ·   Count: ") + root.count)
                         + (root.selection-sum == "" ? "" :
                         (root.ui-rtl ? "   ·   المجموع: " : "   ·   Sum: ") + root.selection-sum
