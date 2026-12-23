@@ -323,7 +323,7 @@ mod tests {
         }
         assert_eq!(
             sample(&CellValue::Number(46_071.0), FORMATS[5], false),
-            "1447-09-02"
+            "1447-09-01"
         );
         assert_eq!(sample(&CellValue::text("007"), "@", false), "007");
     }

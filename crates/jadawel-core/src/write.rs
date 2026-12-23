@@ -927,11 +927,11 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             if st.font.italic {
                 w.push_str("<i/>")?;
             }
-            if st.font.underline {
-                w.push_str("<u/>")?;
-            }
             if st.font.strikethrough {
                 w.push_str("<strike/>")?;
+            }
+            if st.font.underline {
+                w.push_str("<u/>")?;
             }
             let sz = if st.font.size_pt.is_finite() {
                 st.font.size_pt.clamp(
@@ -1090,18 +1090,18 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                             w.push_str("<i val=\"0\"/>")?;
                         }
                     }
-                    if let Some(u) = dxf.underline {
-                        if u {
-                            w.push_str("<u/>")?;
-                        } else {
-                            w.push_str("<u val=\"none\"/>")?;
-                        }
-                    }
                     if let Some(s) = dxf.strikethrough {
                         if s {
                             w.push_str("<strike/>")?;
                         } else {
                             w.push_str("<strike val=\"0\"/>")?;
+                        }
+                    }
+                    if let Some(u) = dxf.underline {
+                        if u {
+                            w.push_str("<u/>")?;
+                        } else {
+                            w.push_str("<u val=\"none\"/>")?;
                         }
                     }
                     if let Some(sz) = dxf.font_size_pt.filter(|v| v.is_finite()) {
@@ -2115,11 +2115,11 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                             if f.italic {
                                 w.push_str("<i/>")?;
                             }
-                            if f.underline {
-                                w.push_str("<u/>")?;
-                            }
                             if f.strikethrough {
                                 w.push_str("<strike/>")?;
+                            }
+                            if f.underline {
+                                w.push_str("<u/>")?;
                             }
                             if f.size_pt.is_finite() && f.size_pt > 0.0 {
                                 w.push_str(&format!("<sz val=\"{:.1}\"/>", f.size_pt))?;

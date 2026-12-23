@@ -839,7 +839,8 @@ fn golden_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden")
 }
 
-fn check_or_update_golden(name: &str, png: &[u8]) {
+/// The name of the picture when it is another one than before.
+fn check_or_update_golden<'a>(name: &'a str, png: &[u8]) -> Option<&'a str> {
     let path = golden_dir().join(name);
     // CI keeps the new picture beside the failure.
     if let Some(dir) = std::env::var_os("JADAWEL_SNAPSHOT_DIR") {
@@ -855,17 +856,14 @@ fn check_or_update_golden(name: &str, png: &[u8]) {
     if update {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, png).unwrap();
+        None
     } else {
         assert!(
             path.exists(),
             "missing golden PNG {} (run with JADAWEL_UPDATE_GOLDEN=1 to create)",
             path.display()
         );
-        let expected = std::fs::read(&path).unwrap();
-        assert_eq!(
-            png, expected,
-            "golden PNG mismatch for {name} (run with JADAWEL_UPDATE_GOLDEN=1 to refresh)"
-        );
+        (std::fs::read(&path).unwrap() != png).then_some(name)
     }
 }
 
@@ -885,7 +883,7 @@ fn golden_arabic_rtl_and_english_ltr_and_dark_theme() {
         .render_sheet_png(&wb_ar, 0, &vp_ar, &RenderTheme::light(), 1.0)
         .unwrap();
     assert!(png_ar.starts_with(b"\x89PNG\r\n\x1a\n"));
-    check_or_update_golden("arabic_rtl_light.png", &png_ar);
+    let ar = check_or_update_golden("arabic_rtl_light.png", &png_ar);
 
     // 2. English LTR Light
     let wb_en = build_english_ltr_workbook();
@@ -899,14 +897,19 @@ fn golden_arabic_rtl_and_english_ltr_and_dark_theme() {
         .render_sheet_png(&wb_en, 0, &vp_en, &RenderTheme::light(), 1.0)
         .unwrap();
     assert!(png_en.starts_with(b"\x89PNG\r\n\x1a\n"));
-    check_or_update_golden("english_ltr_light.png", &png_en);
+    let en = check_or_update_golden("english_ltr_light.png", &png_en);
 
     // 3. Arabic RTL Dark
     let png_dark = renderer
         .render_sheet_png(&wb_ar, 0, &vp_ar, &RenderTheme::dark(), 1.0)
         .unwrap();
     assert!(png_dark.starts_with(b"\x89PNG\r\n\x1a\n"));
-    check_or_update_golden("arabic_rtl_dark.png", &png_dark);
+    let dark = check_or_update_golden("arabic_rtl_dark.png", &png_dark);
+    let changed: Vec<&str> = [ar, en, dark].into_iter().flatten().collect();
+    assert!(
+        changed.is_empty(),
+        "golden PNG mismatch for {changed:?} (run with JADAWEL_UPDATE_GOLDEN=1 to refresh)"
+    );
 
     // Also emit docs screenshots when JADAWEL_UPDATE_GOLDEN=1 is set!
     if std::env::var("JADAWEL_UPDATE_GOLDEN").is_ok() {
