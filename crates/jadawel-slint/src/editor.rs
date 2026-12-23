@@ -445,6 +445,10 @@ struct Search {
     landed: Option<SelectionRange>,
 }
 
+fn corners(area: jadawel_core::model::MergedRange) -> (u32, u32, u32, u32) {
+    (area.start_row, area.start_col, area.end_row, area.end_col)
+}
+
 // Walk populated cells only. A selection can span the entire worksheet.
 fn statistics(
     book: &jadawel_core::Workbook,
@@ -454,7 +458,7 @@ fn statistics(
     let Some(selection) = selection else {
         return Default::default();
     };
-    let (top, left, bottom, right) = selection.normalized();
+    let (top, left, bottom, right) = corners(selection.area_on(sheet));
     if top == bottom && left == right {
         return Default::default();
     }
@@ -910,6 +914,11 @@ impl Editor {
             .unwrap_or(SelectionRange::single(0, 0))
     }
 
+    /// The first and last row and column that an action is for.
+    fn selected_cells(&self) -> (u32, u32, u32, u32) {
+        corners(self.selection().area_on(self.current()))
+    }
+
     fn style(&self) -> &CellStyle {
         let s = self.selection();
         let id = self
@@ -984,7 +993,7 @@ impl Editor {
             }
             return Ok(filter.range);
         }
-        let (mut top, mut left, mut bottom, mut right) = self.selection().normalized();
+        let (mut top, mut left, mut bottom, mut right) = self.selected_cells();
         if top == bottom {
             // A single cell uses the contiguous block in the active column.
             let key = self.selection().focus_col;
@@ -1097,7 +1106,7 @@ impl Editor {
         }
         let sheet = self.sheet;
         let before = self.place();
-        let (r, c, r2, c2) = self.selection().normalized();
+        let (r, c, r2, c2) = self.selected_cells();
         let rtl = self.current().right_to_left;
         match action {
             Commit | Cancel => return Ok(()),
@@ -1809,7 +1818,7 @@ impl Editor {
     /// is to say about it.
     fn copy(&mut self, arabic: bool, cut: bool) -> Option<String> {
         self.viewport.selection?;
-        let (r1, c1, mut r2, mut c2) = self.selection().normalized();
+        let (r1, c1, mut r2, mut c2) = self.selected_cells();
         let whole = jadawel_core::model::MergedRange::clamped(r1, c1, r2, c2);
         let area = |r2: u32, c2: u32| u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1);
         if area(r2, c2) > COPY_CELLS as u64 {
@@ -2190,7 +2199,7 @@ impl Editor {
         } else {
             "".into()
         });
-        let (r1, c1, r2, c2) = s.normalized();
+        let (r1, c1, r2, c2) = self.selected_cells();
         let (sum, average) = statistics(book, sheet, self.viewport.selection);
         w.set_selection_sum(sum);
         w.set_selection_average(average);

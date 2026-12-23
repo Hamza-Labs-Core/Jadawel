@@ -2,7 +2,7 @@
 //! Copy, paste and fill in the editor window: keys, buttons, messages and history.
 use i_slint_backend_testing::{AccessibleLiveness, AccessibleRole, ElementHandle};
 use jadawel_core::model::MergedRange;
-use jadawel_core::EditSession;
+use jadawel_core::{EditSession, GridLayout};
 use jadawel_slint::{
     bind_editor_with_clipboard, ClipboardContent, ClipboardProvider, EditAction as A,
     JadawelEditor, MemoryClipboard,
@@ -600,6 +600,67 @@ fn undo_and_redo_go_back_to_what_was_selected() {
 fn the_formula_bar_shows_newer_functions_without_their_prefix() {
     let (w, _) = editor(session(&[(0, 0, "=_xlfn.XLOOKUP(1,B1:B2,B1:B2)")]));
     assert_eq!(cell(&w, 0, 0), "=XLOOKUP(1,B1:B2,B1:B2)");
+}
+
+#[test]
+fn a_selection_has_the_whole_of_each_merged_cell() {
+    let session = || {
+        let mut s = session(&[
+            (0, 0, "4"),
+            (0, 1, "=A1*2"),
+            (2, 0, "m"),
+            (0, 4, "1"),
+            (0, 5, "2"),
+        ]);
+        s.merge_cells(0, 2, 0, 3, 1).unwrap();
+        s.mark_saved();
+        s
+    };
+    // With the keyboard and with the mouse, from both ends.
+    let ways: [&dyn Fn(&JadawelEditor); 3] = [
+        &|w| select(w, (0, 0), (3, 1)),
+        &|w| {
+            select(w, (0, 0), (0, 0));
+            assert!(w.invoke_navigate(2, 0, true));
+        },
+        &|w| {
+            let layout = GridLayout::for_editor(&session().workbook().sheets[0]);
+            let at = |r: u32, c: u32| {
+                let x = layout.header_col_width() + layout.col_offset(c) as f32 + 5.;
+                (
+                    x,
+                    layout.header_row_height() + layout.row_offset(r) as f32 + 5.,
+                )
+            };
+            let (x, y) = at(3, 1);
+            assert!(w.invoke_pick(x, y, false));
+            let (x, y) = at(0, 0);
+            assert!(w.invoke_pick(x, y, true));
+        },
+    ];
+    for way in ways {
+        let (w, clipboard) = editor(session());
+        way(&w);
+        assert_eq!(w.get_count(), "8");
+        ctrl(&w, "c");
+        assert!(clipboard.last().unwrap().starts_with("4\t8"));
+        select(&w, (5, 2), (5, 2));
+        ctrl(&w, "v");
+        assert_eq!(cell(&w, 5, 3), "=C6*2");
+        assert_eq!(cell(&w, 7, 2), "m");
+        assert!(w.get_merged());
+        way(&w);
+        press(&w, Key::Delete);
+        assert_eq!((cell(&w, 0, 1), cell(&w, 2, 0)), Default::default());
+        ctrl(&w, "z");
+        way(&w);
+        assert!(w.invoke_action(A::Bold, 0));
+        select(&w, (0, 1), (0, 1));
+        assert!(w.get_bold());
+        way(&w);
+        ctrl(&w, "x");
+        assert_eq!(w.get_cut_cells(), "A1:B4");
+    }
 }
 
 fn buttons(w: &JadawelEditor, label: &str) -> Vec<ElementHandle> {

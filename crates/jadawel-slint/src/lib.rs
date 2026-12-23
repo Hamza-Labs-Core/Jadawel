@@ -870,7 +870,8 @@ impl ViewerState {
             .viewport
             .selection
             .unwrap_or_else(|| SelectionRange::single(0, 0));
-        let (r1, c1, r2, c2) = sel.normalized();
+        let area = sel.area_on(self.current_sheet());
+        let (r1, c1, r2, c2) = (area.start_row, area.start_col, area.end_row, area.end_col);
         let export = self.current_sheet().range_to_tsv_ex(
             r1,
             c1,
@@ -1076,7 +1077,8 @@ impl ViewerState {
             .viewport
             .selection
             .unwrap_or_else(|| SelectionRange::single(0, 0));
-        let (r1, c1, r2, c2) = sel.normalized();
+        let area = sel.area_on(self.current_sheet());
+        let (r1, c1, r2, c2) = (area.start_row, area.start_col, area.end_row, area.end_col);
         let mut base = if r1 == r2 && c1 == c2 {
             format!("{} • {} cells", dir, sheet.cells.len())
         } else {
