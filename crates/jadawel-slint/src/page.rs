@@ -59,9 +59,14 @@ fn kept(old: Option<&Path>, file: &Path) -> Option<String> {
     let Some(before) = before.filter(|before| before.is_file()) else {
         return read(file);
     };
+    let choice = |text: &String| text.trim().parse::<i32>().is_ok();
+    if let Some(now) = read(file).filter(choice) {
+        clear(&before);
+        return Some(now);
+    }
     // Without a text, another window has just moved it.
-    let text = if file.exists() { None } else { read(&before) };
-    if let Some(text) = &text {
+    let text = read(&before);
+    if let Some(text) = text.as_ref().filter(|_| !file.exists()) {
         // Another window may be first. Its file stays, as a newer choice may be in it.
         if let Err(error) = put(file, text, false) {
             if !file.exists() {
@@ -69,13 +74,18 @@ fn kept(old: Option<&Path>, file: &Path) -> Option<String> {
             }
         }
     }
-    let now = read(file);
+    // A damaged file is no choice, so the old one still counts.
+    let now = read(file).filter(choice);
     if now.is_some() {
-        let _ = std::fs::remove_file(&before);
-        // Only when nothing else is in it.
-        let _ = old.map(std::fs::remove_dir);
+        clear(&before);
     }
     now.or(text)
+}
+
+/// Removes the old file, and its folder when nothing else is in it.
+fn clear(before: &Path) {
+    let _ = std::fs::remove_file(before);
+    let _ = before.parent().map(std::fs::remove_dir);
 }
 
 /// Writes the whole file or nothing, so a full disk loses no choice.
@@ -153,6 +163,13 @@ mod tests {
         assert_eq!(kept(Some(&old), &file).as_deref(), Some("-1"));
         assert!(!old.join(FILE).exists());
         assert_eq!(read(&old.join("other")), "kept");
+        // A damaged file in the new folder is no choice: the old one counts and stays.
+        let damaged = dir.join("damaged").join(FILE);
+        std::fs::create_dir_all(dir.join("damaged")).unwrap();
+        std::fs::write(&damaged, "").unwrap();
+        before("-1");
+        assert_eq!(kept(Some(&old), &damaged).as_deref(), Some("-1"));
+        assert_eq!(read(&old.join(FILE)), "-1");
         // A file is where the new folder should be: the old choice counts and stays.
         before("-1");
         let blocked = file.join(FILE);

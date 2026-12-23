@@ -8,7 +8,7 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{fmt, EnvFilter};
 
-/// The logs that are kept, one for each day the app ran. Older ones are removed.
+/// The logs that are kept, one for each day. Each start removes the older ones.
 const MOST_LOGS: usize = 14;
 
 /// Initializes structured tracing to both stderr and a rolling log file.
@@ -22,9 +22,9 @@ pub fn init_file_logging(log_dir: &Path, file_prefix: &str) -> io::Result<Worker
     let file_appender = RollingFileAppender::builder()
         .rotation(Rotation::DAILY)
         .filename_prefix(file_prefix)
-        .max_log_files(MOST_LOGS)
         .build(log_dir)
         .map_err(io::Error::other)?;
+    remove_older(log_dir, file_prefix);
     let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
 
     let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
@@ -46,6 +46,37 @@ pub fn init_file_logging(log_dir: &Path, file_prefix: &str) -> io::Result<Worker
         .try_init();
 
     Ok(guard)
+}
+
+/// A log of one day, such as `jadawel.log.2026-12-23`.
+pub fn is_log(name: &str, file_prefix: &str) -> bool {
+    let day = name
+        .strip_prefix(file_prefix)
+        .and_then(|n| n.strip_prefix('.'));
+    day.is_some_and(|day| {
+        day.len() == 10
+            && day.bytes().enumerate().all(|(i, b)| match i {
+                4 | 7 => b == b'-',
+                _ => b.is_ascii_digit(),
+            })
+    })
+}
+
+/// Keeps the last [`MOST_LOGS`] logs in `folder`. Other files are not counted and stay.
+fn remove_older(folder: &Path, file_prefix: &str) {
+    let mut logs: Vec<_> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| is_log(name, file_prefix))
+        .collect();
+    // The date in the name puts the latest first.
+    logs.sort_unstable_by(|a, b| b.cmp(a));
+    for name in logs.iter().skip(MOST_LOGS) {
+        let _ = std::fs::remove_file(folder.join(name));
+    }
 }
 
 /// Writes each record without the folders in it.
@@ -141,6 +172,25 @@ fn path_end(text: &str, start: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_oldest_logs_go() {
+        let dir = std::env::temp_dir().join(format!("jadawel-most-logs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = |day: usize| dir.join(format!("a.log.2026-12-{day:02}"));
+        let others = ["a.log.2026-12-01.bak", "a.log", "b.log.2026-12-01"];
+        for name in others {
+            std::fs::write(dir.join(name), "kept").unwrap();
+        }
+        for day in 1..=MOST_LOGS + 2 {
+            std::fs::write(log(day), "log").unwrap();
+        }
+        remove_older(&dir, "a.log");
+        assert!(!log(1).exists() && !log(2).exists());
+        assert!((3..=MOST_LOGS + 2).all(|day| log(day).exists()));
+        assert!(others.iter().all(|name| dir.join(name).exists()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn no_folder_is_left_in_a_record() {

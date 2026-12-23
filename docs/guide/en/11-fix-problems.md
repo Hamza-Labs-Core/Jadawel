@@ -59,4 +59,4 @@ The line **Incomplete grid · zoom in** means that the grid is too large to draw
 
 ## Nothing helps
 
-When you report a problem, add the version from **About Jadawel**. Jadawel writes a log for each day in the `logs` folder inside its data folder, and keeps the last 14. The place of the data folder is under **Remove Jadawel** on this page. The log can hold the names of your files and sheets, but not the folders they are in. Read it before you send it.
+When you report a problem, add the version from **About Jadawel**. Jadawel writes a log for each day in the `logs` folder inside its data folder, and each time it starts it removes all but the last 14. The place of the data folder is under **Remove Jadawel** on this page. The log can hold the names of your files and sheets, but not the folders they are in. Read it before you send it.

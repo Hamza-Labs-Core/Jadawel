@@ -2,6 +2,8 @@
 //! folder that "Delete my data" deletes.
 use std::path::{Path, PathBuf};
 
+use jadawel_core::logging::is_log;
+
 pub const FILE: &str = "jadawel.log";
 
 pub fn folder() -> Option<PathBuf> {
@@ -21,24 +23,15 @@ fn remove_in(folder: &Path) {
         return;
     }
     for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-        let ours = entry.file_name().to_str().is_some_and(is_log);
+        let ours = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| is_log(name, FILE));
         if ours && entry.file_type().is_ok_and(|kind| kind.is_file()) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
     let _ = std::fs::remove_dir(folder);
-}
-
-/// A log of one day, such as `jadawel.log.2026-12-23`.
-fn is_log(name: &str) -> bool {
-    let day = name.strip_prefix(FILE).and_then(|n| n.strip_prefix('.'));
-    day.is_some_and(|day| {
-        day.len() == 10
-            && day.bytes().enumerate().all(|(i, b)| match i {
-                4 | 7 => b == b'-',
-                _ => b.is_ascii_digit(),
-            })
-    })
 }
 
 #[cfg(test)]
