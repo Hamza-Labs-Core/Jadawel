@@ -106,8 +106,8 @@ fn fade(
     }
 }
 
-struct Plot<'a> {
-    target: Target<'a>,
+struct Plot<'a, 't> {
+    target: Target<'t>,
     renderer: &'a Renderer,
     clip: Rect,
     theme: &'a RenderTheme,
@@ -117,7 +117,7 @@ struct Plot<'a> {
     muted: Color,
     colors: &'a [Option<Color>],
 }
-impl Plot<'_> {
+impl Plot<'_, '_> {
     fn color(&self, index: usize, pie: bool) -> Color {
         self.colors
             .get(index)
