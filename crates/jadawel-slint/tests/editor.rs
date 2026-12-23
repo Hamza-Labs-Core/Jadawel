@@ -653,7 +653,7 @@ fn save_warns_about_pictures_that_could_not_be_read() {
 
 /// Sheets in both languages that lose much more than the dialog can show at once.
 fn losing_book() -> EditSession {
-    let everything = r#"<protectedRanges/><scenarios/><conditionalFormatting/><dataValidations/><pageMargins/><headerFooter><oddHeader/></headerFooter><rowBreaks><brk id="1"/></rowBreaks><ignoredErrors/><oleObjects/><controls/>"#;
+    let everything = r#"<protectedRanges/><scenarios/><conditionalFormatting/><dataValidations/><dataConsolidate/><customSheetViews/><cellWatches/><ignoredErrors/><oleObjects/><controls/>"#;
     let mut book = package::Package::new();
     for sheet in [package::SALES, package::ARABIC] {
         book = book.after(sheet, "</sheetData>", everything);

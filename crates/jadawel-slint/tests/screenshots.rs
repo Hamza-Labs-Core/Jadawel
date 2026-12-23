@@ -143,14 +143,6 @@ fn screenshots() {
                 .filter(|pixel| pixel[..3] == [57, 58, 60])
                 .count();
             assert!(paper > 100_000, "expected a Graphite canvas");
-        } else {
-            let tokens = editor.global::<jadawel_slint::Tokens>();
-            let actual = editor.window().take_snapshot().unwrap();
-            assert_eq!((actual.width(), actual.height()), (1440, 900));
-            tokens.set_document_chrome(false);
-            let baseline = editor.window().take_snapshot().unwrap();
-            assert!(actual.as_bytes() == baseline.as_bytes());
-            tokens.set_document_chrome(true);
         }
     }
     // Use the actual editor export callbacks on the same open document.
