@@ -648,7 +648,12 @@ fn default_save_path_and_install_dir_save_and_handoff_guards() {
     let install_dir = base.join("InstallApp");
     let safe_dir = base.join("UserDocs");
     let _ = std::fs::remove_dir_all(&base);
+    use maktab_kit::update::owned_tree::{write_manifest, DEFAULT_MAX_MANIFEST_BYTES};
     std::fs::create_dir_all(&install_dir).unwrap();
+    std::fs::write(install_dir.join("Jadawel.exe"), b"bin").unwrap();
+    std::fs::write(install_dir.join("Jadawel.ico"), b"icon").unwrap();
+    std::fs::write(install_dir.join("uninstall.exe"), b"uninst").unwrap();
+    write_manifest(&install_dir, DEFAULT_MAX_MANIFEST_BYTES).unwrap();
     std::fs::create_dir_all(&safe_dir).unwrap();
 
     // 1. Blank workbook defaults to an absolute safe path outside install_dir.
@@ -708,8 +713,7 @@ fn default_save_path_and_install_dir_save_and_handoff_guards() {
     // 3. Opening an existing workbook inside install_dir:
     //    - suggested save path redirects OUTSIDE install_dir
     //    - update handoff is BLOCKED with bilingual warning while the file exists inside install_dir
-    //    - saving a copy elsewhere STILL blocks while the original file remains inside install_dir
-    //    - handoff succeeds once that original file is removed/moved out!
+    //    - saving elsewhere releases the open path. Setup keeps the original.
     let dangerous_source = install_dir.join("legacy-in-install.xlsx");
     std::fs::write(&dangerous_source, b"legacy workbook").unwrap();
     let backend2 = MockBackend::new(CheckMode::Immediate(Ok(Some(sample_staged("0.2.0")))));
@@ -739,6 +743,7 @@ fn default_save_path_and_install_dir_save_and_handoff_guards() {
         .get_update_message()
         .as_str()
         .contains("inside the installation folder"));
+    assert!(ui2.get_update_message().contains("legacy-in-install.xlsx"));
     assert_eq!(backend2.handoff_calls.load(Ordering::SeqCst), 0);
     assert_eq!(exits2.load(Ordering::SeqCst), 0);
 
@@ -750,8 +755,7 @@ fn default_save_path_and_install_dir_save_and_handoff_guards() {
         .contains("داخل مجلد التثبيت"));
     ui2.set_ui_rtl(false);
 
-    // Saving a copy outside install_dir moves workbook_path to safe_dir, but handoff MUST STILL
-    // block while the original workbook file remains on disk inside install_dir!
+    // Save a copy elsewhere and leave the original for setup.
     let safe_copy = safe_dir.join("safe-copy.xlsx");
     ui2.set_parameter(safe_copy.to_string_lossy().as_ref().into());
     assert!(ui2.invoke_action(EditAction::Save, 0));
@@ -761,20 +765,7 @@ fn default_save_path_and_install_dir_save_and_handoff_guards() {
     ));
     assert!(dangerous_source.exists());
 
-    ui2.invoke_install_update();
-    pump();
-    assert_eq!(
-        ui2.get_update_phase(),
-        UpdatePhase::Blocked,
-        "saving a copy elsewhere must STILL block while original file remains inside install_dir"
-    );
-    assert!(!ui2.get_update_installing());
-    assert_eq!(backend2.handoff_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(exits2.load(Ordering::SeqCst), 0);
-
-    // Once the original file is removed/moved out of install_dir, replacement-boundary abort
-    // maps cleanly back to Blocked + unfrozen, and a subsequent clean handoff exits!
-    std::fs::remove_file(&dangerous_source).unwrap();
+    // A separate backend refusal still unfreezes the editor and permits retry.
 
     backend2.reset_handoff_gate(Err(install_dir_blocked_error("workbook appeared")));
     ui2.invoke_install_update();
@@ -799,6 +790,7 @@ fn default_save_path_and_install_dir_save_and_handoff_guards() {
         exits2.load(Ordering::SeqCst) == 1
     });
     assert_eq!(backend2.handoff_calls.load(Ordering::SeqCst), 2);
+    assert!(dangerous_source.exists());
 
     let _ = std::fs::remove_dir_all(&base);
 }
