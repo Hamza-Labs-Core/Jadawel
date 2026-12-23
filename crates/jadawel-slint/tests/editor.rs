@@ -2085,6 +2085,12 @@ fn an_interrupted_save_is_offered_once() {
         assert!(again.get_save_warning().is_empty());
         // It does not stand in the way of a save.
         input(&again, "next");
+        // Closing takes the place of an open question.
+        again.show().unwrap();
+        again.set_save_warning("a question".into());
+        again.window().dispatch_event(WindowEvent::CloseRequested);
+        assert!(again.get_save_warning().is_empty() && again.get_dialog() == "discard");
+        press(&again, Key::Escape);
         again.invoke_quick_save(false);
         assert!(!again.get_dirty(), "{}", again.get_save_warning());
     }
