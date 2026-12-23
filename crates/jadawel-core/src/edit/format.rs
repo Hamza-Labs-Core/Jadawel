@@ -365,6 +365,8 @@ impl EditSession {
             }
             keep.retain(|&(row, col)| sheet.get_cell(row, col).is_none());
         } else {
+            // Each of the rows gets a record.
+            check_new_cells(rows.clone().count())?;
             styled_rows = rows
                 .clone()
                 .filter(|&row| !sheet.filtered_out(row))

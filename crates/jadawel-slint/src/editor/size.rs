@@ -500,38 +500,8 @@ impl Editor {
         from..=to
     }
 
-    /// What Ctrl+Shift+9 (rows) or Ctrl+Shift+0 (columns) shows. An Arabic keyboard has the
-    /// two brackets the other way round, so the selection has a say: whole rows or columns
-    /// mean themselves, and where nothing is hidden the other key was meant.
-    fn shown_by_key(&self, column: bool) -> bool {
-        let (r1, c1, r2, c2) = self.selection().normalized();
-        let rows = (c1, c2) == (0, MAX_EXCEL_COLS - 1);
-        let columns = (r1, r2) == (0, MAX_EXCEL_ROWS - 1);
-        if rows != columns {
-            return columns;
-        }
-        let sheet = self.current();
-        let any = |column: bool| {
-            let mut lines = self.hidden_lines(column).take(100_000);
-            lines.any(|i| match column {
-                true => sheet.is_col_hidden(i),
-                false => sheet.is_row_hidden(i),
-            })
-        };
-        if any(column) || !any(!column) {
-            column
-        } else {
-            !column
-        }
-    }
-
     fn size_cells(&mut self, w: &Window, kind: &str, value: &str) -> Result<()> {
         self.commit(w)?;
-        let kind = match kind {
-            "show-9" | "show-0" if self.shown_by_key(kind == "show-0") => "show-cols",
-            "show-9" | "show-0" => "show-rows",
-            kind => kind,
-        };
         let sheet = self.sheet;
         let none = self.viewport.selection.is_none();
         if none && !matches!(kind, "show-cols" | "show-rows") {

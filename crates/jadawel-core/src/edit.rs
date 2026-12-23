@@ -519,17 +519,23 @@ impl EditSession {
         rev
     }
 
-    /// Drawing parts held only by the history, each counted once.
-    fn history_drawing_bytes(&self) -> usize {
+    /// Drawing parts and columns held only by the history, each counted once.
+    fn history_shared_bytes(&self) -> usize {
         let mut seen = HashSet::new();
-        count_drawing_parts(&self.wb, &mut seen);
+        let mut columns = HashSet::new();
+        let mut count = |wb: &Workbook| {
+            let sheets = wb.sheets.iter();
+            let columns = sheets.map(|s| s.columns.unshared_bytes(&mut columns));
+            columns.sum::<usize>() + count_drawing_parts(wb, &mut seen)
+        };
+        count(&self.wb);
         let steps = self.undo_stack.iter().chain(&self.redo_stack);
         steps
             .filter_map(|entry| match &entry.state {
                 UndoState::Full(wb) => Some(wb),
                 UndoState::Rows(_) => None,
             })
-            .map(|wb| count_drawing_parts(wb, &mut seen))
+            .map(|wb| count(wb))
             .sum()
     }
 
@@ -557,7 +563,7 @@ impl EditSession {
         }
         while self
             .history_bytes
-            .saturating_add(self.history_drawing_bytes())
+            .saturating_add(self.history_shared_bytes())
             > MAX_HISTORY_BYTES
         {
             if let Some(ev) = self.redo_stack.pop_front() {
@@ -1489,6 +1495,7 @@ impl EditSession {
         self.check_coords(sheet_idx, r1, c1)?;
         self.check_coords(sheet_idx, r2, c2)?;
         let range = MergedRange::clamped(r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2));
+        let range = size::over_hidden_edges(&self.wb.sheets[sheet_idx], range);
         let whole = size::is_all_rows(&(range.start_row..=range.end_row))
             || size::is_all_cols(&(range.start_col..=range.end_col));
         if !whole {
@@ -4001,7 +4008,7 @@ fn count_drawing_parts(wb: &Workbook, seen: &mut HashSet<*const u8>) -> usize {
     total
 }
 
-/// Size of a workbook without the drawing parts it shares with other undo steps.
+/// Size of a workbook without the drawing parts and columns it shares with other undo steps.
 fn approx_workbook_bytes(wb: &Workbook) -> usize {
     let mut total = 1024usize.saturating_add(wb.title.len());
     for st in &wb.styles {
@@ -4063,7 +4070,6 @@ fn approx_workbook_bytes(wb: &Workbook) -> usize {
             .saturating_add(s.filter_parts.size())
             .saturating_add(s.filter_hidden_rows.len().saturating_mul(32))
             .saturating_add(s.auto_filter.as_ref().map_or(0, |f| f.approx_bytes()))
-            .saturating_add(s.columns.len().saturating_mul(32))
             .saturating_add(s.merged_cells.len().saturating_mul(24))
             .saturating_add(s.hidden_row_ranges.len().saturating_mul(8));
         for (key, value) in &s.local_names {

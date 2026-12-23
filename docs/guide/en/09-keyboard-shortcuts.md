@@ -51,8 +51,8 @@ On a Mac, use <kbd>Cmd</kbd> instead of <kbd>Ctrl</kbd>.
 | <kbd>Ctrl+A</kbd> | Select the whole sheet |
 | <kbd>Ctrl+Space</kbd> | Select the column |
 | <kbd>Shift+Space</kbd> | Select the row |
-| <kbd>Ctrl+9</kbd>, <kbd>Ctrl+Shift+9</kbd> | Hide rows, unhide rows |
-| <kbd>Ctrl+0</kbd>, <kbd>Ctrl+Shift+0</kbd> | Hide columns, unhide columns |
+| <kbd>Ctrl+9</kbd> | Hide rows |
+| <kbd>Ctrl+0</kbd> | Hide columns |
 | Menu key or <kbd>Shift+F10</kbd> | Open the menu of the selected columns or rows |
 | <kbd>F2</kbd> | Edit the cell |
 | Any character | Start typing in the cell |

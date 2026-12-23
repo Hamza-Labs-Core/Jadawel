@@ -572,11 +572,11 @@ export component JadawelEditor inherits Window {
         { id: 66, ar: "عرض العمود", en: "Column width", keys: "" },
         { id: 67, ar: "ملاءمة عرض الأعمدة", en: "Best fit columns", keys: "" },
         { id: 68, ar: "إخفاء الأعمدة", en: "Hide columns", keys: "Ctrl+0" },
-        { id: 69, ar: "إظهار الأعمدة", en: "Unhide columns", keys: "Ctrl+Shift+0" },
+        { id: 69, ar: "إظهار الأعمدة", en: "Unhide columns", keys: "" },
         { id: 70, ar: "ارتفاع الصف", en: "Row height", keys: "" },
         { id: 71, ar: "ملاءمة ارتفاع الصفوف", en: "Best fit rows", keys: "" },
         { id: 72, ar: "إخفاء الصفوف", en: "Hide rows", keys: "Ctrl+9" },
-        { id: 73, ar: "إظهار الصفوف", en: "Unhide rows", keys: "Ctrl+Shift+9" },
+        { id: 73, ar: "إظهار الصفوف", en: "Unhide rows", keys: "" },
         { id: 74, ar: "تحديد العمود", en: "Select column", keys: "Ctrl+Space" },
         { id: 75, ar: "تحديد الصف", en: "Select row", keys: "Shift+Space" },
         { id: 76, ar: "تحديد الكل", en: "Select all", keys: "Ctrl+A" },
@@ -880,8 +880,9 @@ export component JadawelEditor inherits Window {
                 if (ev.text == "1" || ev.text == "١") { root.open-number-format(); return accept; }
                 if (ev.modifiers.shift && (ev.text == "&" || ev.text == "7" || ev.text == "٧")) { root.run-format("borders","outside"); return accept; }
                 if (ev.modifiers.shift && (ev.text == "_" || ev.text == "-")) { root.run-format("borders","none"); return accept; }
-                if (ev.text == "9" || ev.text == "٩" || ev.text == "(") { root.run-size(ev.modifiers.shift ? "show-9" : "hide-rows",""); return accept; }
-                if (ev.text == "0" || ev.text == "٠" || ev.text == ")") { root.run-size(ev.modifiers.shift ? "show-0" : "hide-cols",""); return accept; }
+                // Not with Shift, which is the white page in all the apps of Maktab.
+                if (!ev.modifiers.shift && (ev.text == "9" || ev.text == "٩")) { root.run-size("hide-rows",""); return accept; }
+                if (!ev.modifiers.shift && (ev.text == "0" || ev.text == "٠")) { root.run-size("hide-cols",""); return accept; }
                 if (Keyboard.is(ev.text,"y","غ")) { root.run-action(EditAction.redo,0); return accept; }
                 if (Keyboard.is(ev.text,"k","ن")) { titlebar.open-palette(); return accept; }
                 return reject;

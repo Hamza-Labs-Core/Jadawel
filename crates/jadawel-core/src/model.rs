@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Arc;
 
+use crate::columns::Columns;
 use crate::numfmt;
 use crate::table::{self, DxfStyle, OpaqueTablePart, Table, TableStyleDef};
 
@@ -813,7 +814,7 @@ pub struct Sheet {
     pub tab_color: Option<Color>,
     pub cells: BTreeMap<(u32, u32), Cell>,
     pub merged_cells: Vec<MergedRange>,
-    pub columns: BTreeMap<u32, ColumnSpec>,
+    pub columns: Columns,
     pub rows: BTreeMap<u32, RowSpec>,
     /// Compact inclusive `(start_row, end_row)` hidden empty-row runs (e.g. from ODS repeats).
     pub hidden_row_ranges: Vec<(u32, u32)>,
@@ -886,7 +887,7 @@ impl Sheet {
             tab_color: None,
             cells: BTreeMap::new(),
             merged_cells: Vec::new(),
-            columns: BTreeMap::new(),
+            columns: Columns::default(),
             rows: BTreeMap::new(),
             hidden_row_ranges: Vec::new(),
             has_comments: false,
