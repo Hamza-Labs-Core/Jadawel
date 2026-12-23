@@ -23,9 +23,6 @@ const TYPE: &str = "application/vnd.jadawel.results+xml";
 /// The kind of the link from the workbook, and the namespace of the list.
 const KIND: &str = "https://github.com/Hamza-Labs-Core/Jadawel/relationships/results";
 
-/// Errors that the file has as `#VALUE!`.
-const OURS: [CellError; 3] = [CellError::Unknown, CellError::Limit, CellError::Circular];
-
 /// Put the list into a file that was just written.
 pub(crate) fn add(wb: &Workbook, saved: Vec<u8>) -> Vec<u8> {
     let sheets = sheets(wb);
@@ -40,7 +37,7 @@ fn sheets(wb: &Workbook) -> String {
         let mut runs = BTreeMap::<(Option<&str>, u32), Vec<(u32, u32)>>::new();
         for (&(row, col), cell) in sheet.cells.iter().filter(|(_, cell)| cell.worked_out.0) {
             let error = match cell.value {
-                CellValue::Error(error) if OURS.contains(&error) => Some(error.as_str()),
+                CellValue::Error(error) if error.is_ours() => Some(error.as_str()),
                 _ => None,
             };
             let runs = runs.entry((error, col)).or_default();
@@ -56,7 +53,8 @@ fn sheets(wb: &Workbook) -> String {
         for ((error, col), runs) in runs {
             out += "<cells";
             if let Some(error) = error {
-                out += &format!(" error=\"{error}\"");
+                // The file has `#VALUE!` in the cell.
+                out += &format!(" error=\"{}\"", error.trim_matches(['#', '!']));
             }
             out += " ref=\"";
             for (index, (first, last)) in runs.into_iter().enumerate() {
@@ -233,8 +231,9 @@ pub(crate) fn read(wb: &mut Workbook, zip: &mut SafeZip, limits: &SecurityLimits
         // No cell is in the list twice.
         let mut left = sheet.cells.len();
         for cells in elements(node) {
-            let error = cells.attribute("error").and_then(CellError::from_code);
-            let error = error.filter(|error| OURS.contains(error));
+            let error = cells.attribute("error").map(|name| format!("#{name}!"));
+            let error = error.and_then(|code| CellError::from_code(&code));
+            let error = error.filter(|error| error.is_ours());
             let places = cells.attribute("ref").unwrap_or_default();
             for run in places.split_ascii_whitespace() {
                 let Some(run) = crate::model::parse_range_ref(run) else {

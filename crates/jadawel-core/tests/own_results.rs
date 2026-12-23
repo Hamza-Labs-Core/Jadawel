@@ -82,7 +82,7 @@ fn a_file_has_one_list_and_keeps_it_as_it_is() {
     put(&mut s, "E3", "=A1+A2");
     let second = Package::read_all(&bytes(&s));
     let list = second.text(LIST);
-    let cells = "<cells ref=\"E3\"/><cells error=\"#UNKNOWN!\" ref=\"E1\"/>";
+    let cells = "<cells ref=\"E3\"/><cells error=\"UNKNOWN\" ref=\"E1\"/>";
     assert!(list.contains(cells), "{list}");
     for path in ["[Content_Types].xml", "xl/_rels/workbook.xml.rels"] {
         let count = second.text(path).matches("jadawelResults.xml").count();
