@@ -3,6 +3,7 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use maktab_kit::console;
 
@@ -11,7 +12,7 @@ use tracing::{error, info};
 
 use jadawel_core::edit::EditSession;
 use jadawel_core::layout::Viewport;
-use jadawel_core::logging::init_file_logging;
+use jadawel_core::logging::{init_file_logging, WorkerGuard};
 use jadawel_core::write::{
     save_xlsx_atomic, write_bytes_atomic, write_delimited, CsvExportOptions,
 };
@@ -231,7 +232,11 @@ impl Start {
         let Some(path) = &self.file else {
             return Ok(None);
         };
-        info!(path = %path.display(), "opening spreadsheet file");
+        info!(
+            kind = file_kind(path),
+            size = std::fs::metadata(path).ok().map(|file| file.len()),
+            "opening spreadsheet file"
+        );
         parse_file(path, &SecurityLimits::default())
             .map(Some)
             .map_err(|e| format!("Error opening {}: {e}", path.display()))
@@ -299,28 +304,57 @@ impl Start {
             .render_sheet_png(&workbook, self.sheet.unwrap_or(0), &vp, &theme, 1.5)
             .map_err(|e| format!("Render error: {e}"))?;
         std::fs::write(out, png).map_err(|e| format!("Failed to write {}: {e}", out.display()))?;
-        info!(out = %out.display(), "rendered PNG successfully");
+        info!("rendered PNG successfully");
         Ok(())
     }
+}
+
+/// The type of a file for the log, which gets neither its name nor its folder.
+fn file_kind(path: &Path) -> &'static str {
+    let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    ["xlsx", "xlsm", "xltx", "ods", "csv", "tsv"]
+        .into_iter()
+        .find(|kind| extension.eq_ignore_ascii_case(kind))
+        .unwrap_or("other")
+}
+
+/// Writes what is left of the log to its file when it is dropped.
+static LOG: Mutex<Option<WorkerGuard>> = Mutex::new(None);
+
+/// Closes the log at the end of `main`.
+struct Log;
+
+impl Drop for Log {
+    fn drop(&mut self) {
+        drop(LOG.lock().unwrap_or_else(|e| e.into_inner()).take());
+    }
+}
+
+/// Ends the app with an error, once the reason is in the log.
+fn fail() -> ! {
+    drop(Log);
+    std::process::exit(1);
 }
 
 /// Ends the app with an error of a terminal command: no window, no message box.
 fn fail_command(message: &str) -> ! {
     eprintln!("{message}");
-    std::process::exit(1);
+    fail();
 }
 
 /// Ends the app with an error of its window.
 fn fail_window(message: &str) -> ! {
     error!(message, "could not open the window");
     console::fail(APP, message);
-    std::process::exit(1);
+    fail();
 }
 
 fn main() {
     console::attach();
     let log_dir = std::env::temp_dir().join("jadawel-logs");
-    let _log_guard = init_file_logging(&log_dir, "jadawel.log").ok();
+    *LOG.lock().unwrap_or_else(|e| e.into_inner()) =
+        init_file_logging(&log_dir, "jadawel.log").ok();
+    let _log = Log;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let command = match args.first().map(String::as_str) {
