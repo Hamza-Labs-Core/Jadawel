@@ -2,6 +2,7 @@
 //! Structured-reference rewriting, OOXML `<autoFilter>` / `<sortState>` remapping,
 //! and surgical in-place patching of preserved `xl/tables/table*.xml` parts.
 
+use crate::formula::excel_names::to_file;
 use crate::model::{col_index_to_name, parse_cell_ref, MAX_EXCEL_COLS, MAX_EXCEL_ROWS};
 use crate::table::{Table, TableAutoFilter, TableColumn};
 
@@ -1276,12 +1277,12 @@ fn render_table_column_xml(col: &TableColumn, valid_dxf_count: usize, elem_prefi
         out.push('>');
         if let Some(ref f) = col.calculated_column_formula {
             out.push_str(&format!("<{elem_prefix}calculatedColumnFormula>"));
-            out.push_str(&escape_xml_text(f));
+            out.push_str(&escape_xml_text(&to_file(f)));
             out.push_str(&format!("</{elem_prefix}calculatedColumnFormula>"));
         }
         if let Some(ref f) = col.totals_row_formula {
             out.push_str(&format!("<{elem_prefix}totalsRowFormula>"));
-            out.push_str(&escape_xml_text(f));
+            out.push_str(&escape_xml_text(&to_file(f)));
             out.push_str(&format!("</{elem_prefix}totalsRowFormula>"));
         }
         out.push_str(&format!("</{elem_prefix}tableColumn>"));
@@ -1348,12 +1349,12 @@ fn patch_existing_table_column(
         out.push('>');
         if let Some(ref f) = col.calculated_column_formula {
             out.push_str(&format!("<{elem_prefix}calculatedColumnFormula>"));
-            out.push_str(&escape_xml_text(f));
+            out.push_str(&escape_xml_text(&to_file(f)));
             out.push_str(&format!("</{elem_prefix}calculatedColumnFormula>"));
         }
         if let Some(ref f) = col.totals_row_formula {
             out.push_str(&format!("<{elem_prefix}totalsRowFormula>"));
-            out.push_str(&escape_xml_text(f));
+            out.push_str(&escape_xml_text(&to_file(f)));
             out.push_str(&format!("</{elem_prefix}totalsRowFormula>"));
         }
         out.push_str(&format!("</{elem_prefix}tableColumn>"));
@@ -1383,10 +1384,10 @@ fn patch_existing_table_column(
                         if c_open.ends_with("/>") {
                             format!(
                                 "<{elem_prefix}calculatedColumnFormula>{}</{elem_prefix}calculatedColumnFormula>",
-                                escape_xml_text(f)
+                                escape_xml_text(&to_file(f))
                             )
                         } else {
-                            format!("{c_open}{}{close_tag}", escape_xml_text(f))
+                            format!("{c_open}{}{close_tag}", escape_xml_text(&to_file(f)))
                         }
                     }
                     None => String::new(),
@@ -1408,10 +1409,10 @@ fn patch_existing_table_column(
                         if c_open.ends_with("/>") {
                             format!(
                                 "<{elem_prefix}totalsRowFormula>{}</{elem_prefix}totalsRowFormula>",
-                                escape_xml_text(f)
+                                escape_xml_text(&to_file(f))
                             )
                         } else {
-                            format!("{c_open}{}{close_tag}", escape_xml_text(f))
+                            format!("{c_open}{}{close_tag}", escape_xml_text(&to_file(f)))
                         }
                     }
                     None => String::new(),
@@ -1428,14 +1429,14 @@ fn patch_existing_table_column(
     if !saw_calc {
         if let Some(ref f) = col.calculated_column_formula {
             tail_insert.push_str(&format!("<{elem_prefix}calculatedColumnFormula>"));
-            tail_insert.push_str(&escape_xml_text(f));
+            tail_insert.push_str(&escape_xml_text(&to_file(f)));
             tail_insert.push_str(&format!("</{elem_prefix}calculatedColumnFormula>"));
         }
     }
     if !saw_tot {
         if let Some(ref f) = col.totals_row_formula {
             tail_insert.push_str(&format!("<{elem_prefix}totalsRowFormula>"));
-            tail_insert.push_str(&escape_xml_text(f));
+            tail_insert.push_str(&escape_xml_text(&to_file(f)));
             tail_insert.push_str(&format!("</{elem_prefix}totalsRowFormula>"));
         }
     }

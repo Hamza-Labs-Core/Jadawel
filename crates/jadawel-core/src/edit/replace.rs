@@ -149,6 +149,7 @@ impl EditSession {
                         "cell text exceeds maximum character limit".to_string(),
                     ));
                 }
+                check_length(&change)?;
                 let header = sheet
                     .tables
                     .iter()
@@ -183,7 +184,6 @@ impl EditSession {
                 match change {
                     Change::Cell(cell) => {
                         wb.sheets[sheet].set_cell(row, col, cell);
-                        tables::note_total(wb, sheet, row, col);
                     }
                     Change::Header(table, text) => headers.push((sheet, table, row, col, text)),
                 }

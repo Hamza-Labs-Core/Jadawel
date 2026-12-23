@@ -13,9 +13,17 @@ use std::{
 
 /// Largest single part that this app opens again.
 pub(crate) const MAX_PART_BYTES: usize = 32 * 1024 * 1024;
-/// All drawing parts of a workbook. Opening keeps up to 128 MiB of them; the rest
-/// is room for references that get longer and for new charts and values.
-pub(crate) const MAX_STORED_BYTES: usize = 192 * 1024 * 1024;
+/// All drawing parts of a workbook, as many as opening keeps.
+pub(crate) const MAX_STORED_BYTES: usize = crate::security::MAX_DRAWING_BYTES as usize;
+/// More than a new chart takes without its names and values.
+const NEW_CHART_BYTES: usize = 16 * 1024;
+
+/// More than a new chart takes without its values, its place in the drawing included.
+fn new_chart_bytes(chart: &ChartModel) -> usize {
+    let names = chart.series.iter().map(|s| &s.name).chain([&chart.title]);
+    // One character may be saved as `&quot;`.
+    NEW_CHART_BYTES + names.flatten().map(|name| name.len() * 6).sum::<usize>()
+}
 
 const C: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
 const A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
@@ -349,32 +357,100 @@ fn original(xml: &str, chart: &ChartModel, stored: &ChartModel) -> Result<String
     Ok(result)
 }
 
+/// What a chart takes in the file without refreshed values.
+fn least_bytes(sheet: &Sheet, i: usize) -> usize {
+    sheet
+        .chart_parts
+        .get(i)
+        .map_or_else(|| new_chart_bytes(&sheet.charts[i]), |raw| raw.len())
+}
+
+/// Room for refreshed chart values in a saved file. Everything that has to be
+/// saved is taken off first, so that opening the file again drops no drawing.
+pub(crate) struct SaveRoom {
+    bytes: usize,
+    /// Opening also limits the charts it shows, counting one for every sheet it is on.
+    shown: usize,
+    /// Room in the compressed file.
+    packed: usize,
+    /// How many sheets show a chart, by its path in lower case.
+    uses: HashMap<String, usize>,
+}
+
+/// Text of a chart takes at most a third of its size in the file. Tags alone
+/// take up more than half of it, and compress to almost nothing.
+const CHART_COMPRESSION: usize = 3;
+
+impl SaveRoom {
+    pub(crate) fn new(wb: &Workbook, paths: &[Vec<String>]) -> Self {
+        let mut uses: HashMap<String, usize> = HashMap::new();
+        let mut shown = 0usize;
+        for (sheet, paths) in wb.sheets.iter().zip(paths) {
+            for (i, path) in paths.iter().enumerate() {
+                *uses.entry(path.to_ascii_lowercase()).or_default() += 1;
+                shown += least_bytes(sheet, i);
+            }
+        }
+        let stored = stored_bytes(wb);
+        let mut seen = HashSet::new();
+        let binary: usize = wb
+            .sheets
+            .iter()
+            .filter_map(|sheet| sheet.drawing_parts.as_deref())
+            .flat_map(|drawing| &drawing.files)
+            .filter(|(path, _)| !(path.ends_with(".xml") || path.ends_with(".rels")))
+            .filter(|(path, _)| seen.insert(path.to_ascii_lowercase()))
+            .map(|(_, bytes)| bytes.len())
+            .sum();
+        let packed = binary + stored.saturating_sub(binary) / CHART_COMPRESSION;
+        Self {
+            bytes: MAX_STORED_BYTES.saturating_sub(stored),
+            shown: MAX_STORED_BYTES.saturating_sub(shown),
+            packed: (crate::security::MAX_DRAWING_INPUT_BYTES as usize).saturating_sub(packed),
+            uses,
+        }
+    }
+
+    /// Take the room for a part that grows, unless there is not enough left.
+    fn take(&mut self, path: &str, grown: usize) -> bool {
+        let uses = self.uses.get(&path.to_ascii_lowercase()).copied();
+        let shown = grown.saturating_mul(uses.unwrap_or(1));
+        let packed = grown.div_ceil(CHART_COMPRESSION);
+        if grown > self.bytes || shown > self.shown || packed > self.packed {
+            return false;
+        }
+        self.bytes -= grown;
+        self.shown -= shown;
+        self.packed -= packed;
+        true
+    }
+}
+
 /// The chart as it is saved. Values that are refreshed from the cells use up
-/// `spare` bytes; if they do not fit, Excel reads them from the cells instead.
+/// `room`; if they do not fit, Excel reads them from the cells instead.
 pub(crate) fn part(
     book: &Workbook,
     sheet: &Sheet,
     i: usize,
-    spare: &mut usize,
+    path: &str,
+    room: &mut SaveRoom,
 ) -> Result<Arc<str>> {
     let raw = sheet.chart_parts.get(i);
-    let stored = raw.map_or(0, |raw| raw.len());
+    let stored = least_bytes(sheet, i);
     let current = generate(book, sheet, i, true).ok().filter(|xml| {
         xml.len() <= MAX_PART_BYTES
-            && xml.len() <= stored.saturating_add(*spare)
             && xml.matches('<').count() <= SecurityLimits::default().max_xml_nodes
+            && room.take(path, xml.len().saturating_sub(stored))
     });
-    if let Some(xml) = current {
-        *spare -= xml.len().saturating_sub(stored);
-        return Ok(xml.into());
-    }
-    match raw {
-        Some(raw) => Ok(raw.clone()),
-        None => generate(book, sheet, i, false).map(Into::into),
+    match (current, raw) {
+        (Some(xml), _) => Ok(xml.into()),
+        (None, Some(raw)) => Ok(raw.clone()),
+        (None, None) => generate(book, sheet, i, false).map(Into::into),
     }
 }
 
-/// Bytes that the drawing parts of this workbook take when it is saved.
+/// Bytes that the drawing parts of this workbook take when it is saved, apart
+/// from refreshed chart values.
 pub(crate) fn stored_bytes(wb: &Workbook) -> usize {
     let mut seen = HashSet::new();
     let mut total = 0usize;
@@ -388,6 +464,8 @@ pub(crate) fn stored_bytes(wb: &Workbook) -> usize {
                 total += len;
             }
         }
+        let new = sheet.charts.iter().skip(sheet.chart_paths.len());
+        total += new.map(new_chart_bytes).sum::<usize>();
         if let Some(drawing) = &sheet.drawing_parts {
             total += drawing.xml.len() + drawing.rels.len();
             for (path, bytes) in &drawing.files {
@@ -398,6 +476,11 @@ pub(crate) fn stored_bytes(wb: &Workbook) -> usize {
         }
     }
     total
+}
+
+/// Whether one more chart still fits in the file.
+pub(crate) fn has_room_for_chart(wb: &Workbook) -> bool {
+    stored_bytes(wb) + NEW_CHART_BYTES <= MAX_STORED_BYTES
 }
 
 fn generate(book: &Workbook, sheet: &Sheet, i: usize, with_values: bool) -> Result<String> {

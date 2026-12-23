@@ -3,7 +3,7 @@
 //! keeps its text. Only what is worked out reads cells, so every function takes a table.
 use crate::formula::ast::{CellCoord, Expr};
 use crate::model::Workbook;
-use crate::table::Table;
+use crate::table::{column_text, Table};
 use crate::table_xml::{parse_sref_items, SrefItem};
 
 fn same(a: &str, b: &str) -> bool {
@@ -23,7 +23,9 @@ pub(crate) fn cells(table: &Table, row: u32, spec: &str) -> Option<(u32, u32, u3
     for item in parse_sref_items(spec)? {
         match item {
             SrefItem::Column(name) => {
-                let index = table.columns.iter().position(|c| same(&c.name, &name))?;
+                let name = column_text(&name);
+                let mut names = table.columns.iter().map(|c| column_text(&c.name));
+                let index = names.position(|c| same(&c, &name))?;
                 columns.push(table.range.start_col + index as u32);
             }
             SrefItem::Special(part) => {

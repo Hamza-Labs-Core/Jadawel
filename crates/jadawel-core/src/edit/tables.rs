@@ -64,6 +64,7 @@ fn not_found() -> JadawelError {
 /// The formula of a total, as Excel saves it.
 fn total_formula(table: &Table, column: &str, code: u32) -> String {
     let name = &table.display_name;
+    let column = &column_text(column);
     let item = escape_sref_item(column);
     if column_name_needs_brackets(column) {
         format!("SUBTOTAL({code},{name}[[{item}]])")
@@ -72,80 +73,15 @@ fn total_formula(table: &Table, column: &str, code: u32) -> String {
     }
 }
 
-/// Remember what the total row holds in one column, which the file says twice.
-pub(super) fn note_total(wb: &mut Workbook, sheet: usize, row: u32, col: u32) {
-    let sheet = &mut wb.sheets[sheet];
-    let Some(at) = sheet
-        .tables
-        .iter()
-        .position(|t| t.is_total_row(row) && t.column_index_for_col(col).is_some())
-    else {
-        return;
-    };
-    let index = (col - sheet.tables[at].range.start_col) as usize;
-    let Some(column) = sheet.tables[at].columns.get(index) else {
-        return;
-    };
-    let cell = sheet.cells.get(&(row, col));
-    let (mut label, mut function, mut formula) = (None, None, None);
-    if let Some(text) = cell.and_then(|cell| cell.formula.as_deref()) {
-        let plain = |f: &str| f.replace(char::is_whitespace, "").to_lowercase();
-        let typed = plain(text);
-        let table = &sheet.tables[at];
-        let known = TOTALS.iter().find(|(_, code)| {
-            let full = plain(&total_formula(table, &column.name, *code));
-            typed == full || typed == full.replacen(&plain(&table.display_name), "", 1)
-        });
-        match known {
-            Some((name, _)) => function = Some((*name).to_string()),
-            None => {
-                function = Some("custom".to_string());
-                formula = Some(text.to_string());
-            }
-        }
-    } else if let Some(CellValue::Text(text)) = cell.map(|cell| &cell.value) {
-        label = Some(text.to_string());
-    }
-    if (
-        &column.totals_row_label,
-        &column.totals_row_function,
-        &column.totals_row_formula,
-    ) != (&label, &function, &formula)
-    {
-        let table = &mut sheet.tables[at];
-        table.dirty = true;
-        let column = &mut table.columns[index];
-        column.totals_row_label = label;
-        column.totals_row_function = function;
-        column.totals_row_formula = formula;
-    }
-}
-
-/// [`note_total`] for every column of the total rows in a range.
-pub(super) fn note_totals(wb: &mut Workbook, sheet: usize, range: MergedRange) {
-    let totals: Vec<(u32, u32)> = wb.sheets[sheet]
-        .tables
-        .iter()
-        .filter(|t| t.total_row && (range.start_row..=range.end_row).contains(&t.range.end_row))
-        .flat_map(|t| {
-            let (first, last) = (
-                t.range.start_col.max(range.start_col),
-                t.range.end_col.min(range.end_col),
-            );
-            (first..=last).map(|col| (t.range.end_row, col))
-        })
-        .collect();
-    for (row, col) in totals {
-        note_total(wb, sheet, row, col);
-    }
-}
-
 /// The cells of a row that has just become part of a table look like those above them.
 pub(super) fn dress_row(wb: &mut Workbook, sheet: usize, row: u32) {
     let Some(table) = wb.sheets[sheet]
         .tables
         .iter()
-        .find(|t| t.range.end_row == row && t.data_row_bounds().is_some_and(|(top, _)| top < row))
+        .find(|t| {
+            t.data_row_bounds()
+                .is_some_and(|(top, last)| top < row && row <= last)
+        })
         .cloned()
     else {
         return;
@@ -523,7 +459,7 @@ impl EditSession {
                         row,
                         col,
                         Cell {
-                            value: CellValue::text(name),
+                            value: CellValue::text(column_text(&name)),
                             style_id,
                             ..Cell::default()
                         },
@@ -637,7 +573,6 @@ impl EditSession {
                         ..Cell::default()
                     },
                 );
-                note_total(wb, sheet, row, col);
             }
         })?;
         Ok(())

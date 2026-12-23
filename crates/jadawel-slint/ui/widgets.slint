@@ -7,6 +7,13 @@ import { JadawelIcons } from "icons.slint";
 export global AppInk {
     out property <color> on-accent: #04241a;
 }
+/// Letters of shortcuts. An Arabic keyboard has another letter on the same key.
+export global Keyboard {
+    pure public function is(text: string, latin: string, arabic: string) -> bool {
+        return text == latin || text == latin.to-uppercase() || text == arabic;
+    }
+}
+
 export component Label inherits Text {
     color: Tokens.ink;
     font-size: 12px;

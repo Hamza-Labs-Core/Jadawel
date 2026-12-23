@@ -525,7 +525,8 @@ fn selection_avoids_hidden_axes_on_open_switch_and_structural_edits() {
     assert_eq!(w.get_display_value(), "visible");
     act(&w, A::Undo, 0);
     act(&w, A::Undo, 0);
-    assert_eq!(w.get_address(), "D3");
+    // The column was deleted from there.
+    assert_eq!(w.get_address(), "B3");
 }
 
 #[test]
@@ -1847,7 +1848,12 @@ fn toolbar_preserves_quick_commands() {
         (34, "Sort and filter"),
         (35, "Insert chart"),
         (40, "Find in sheet"),
+        (47, "Cut selected cells"),
         (41, "Copy selected cells"),
+        (43, "Paste"),
+        (44, "Paste values only"),
+        (45, "Fill down"),
+        (46, "Fill left"),
         (42, "About Jadawel"),
         (50, "Underline"),
         (51, "Strikethrough"),
