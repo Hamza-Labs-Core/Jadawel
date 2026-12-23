@@ -8,7 +8,12 @@ pub(super) struct CellInk<'a> {
     pub theme: &'a RenderTheme,
     pub fill: Option<Color>,
     pub hyperlink: bool,
+    /// A rule chose the color of the text or of the fill.
+    pub by_rule: bool,
 }
+
+/// The contrast that text needs to be easy to read.
+pub(super) const READABLE: f32 = 4.5;
 
 // Relative luminance in linear sRGB. Initialize the 256 channel values once.
 fn luminance(c: Color) -> f32 {
@@ -28,10 +33,32 @@ fn luminance(c: Color) -> f32 {
         + 0.0722 * channels[c.b as usize]
 }
 
-fn readable(ink: Color, background: Color) -> bool {
+pub(super) fn contrast(ink: Color, background: Color) -> f32 {
     let a = luminance(ink) + 0.05;
     let b = luminance(background) + 0.05;
-    a.max(b) >= 3.0 * a.min(b)
+    a.max(b) / a.min(b)
+}
+
+fn readable(ink: Color, background: Color) -> bool {
+    contrast(ink, background) >= 3.0
+}
+
+/// The same color, only as much lighter or darker as text on this background needs.
+fn clear_on(ink: Color, background: Color) -> Color {
+    let ends = [Color::rgb(255, 255, 255), Color::rgb(0, 0, 0)];
+    let better = contrast(ends[0], background) >= contrast(ends[1], background);
+    let end = ends[usize::from(!better)];
+    let mixed = (0..=20u32).map(|step| {
+        let part = |a: u8, b: u8| ((u32::from(a) * (20 - step) + u32::from(b) * step) / 20) as u8;
+        Color::rgba(
+            part(ink.r, end.r),
+            part(ink.g, end.g),
+            part(ink.b, end.b),
+            ink.a,
+        )
+    });
+    let mut mixed = mixed.filter(|c| contrast(*c, background) >= READABLE);
+    mixed.next().unwrap_or(end)
 }
 
 impl CellInk<'_> {
@@ -46,6 +73,9 @@ impl CellInk<'_> {
             return color.unwrap_or(default);
         }
         if let Some(c) = color.filter(|_| !theme_text) {
+            if self.by_rule {
+                return clear_on(c, self.fill.unwrap_or(theme.paper));
+            }
             if self.fill.is_some() || readable(c, theme.paper) {
                 return c;
             }
@@ -84,6 +114,7 @@ mod tests {
             theme: &theme,
             fill: None,
             hyperlink: false,
+            by_rule: false,
         };
         for i in 0..=255 {
             let c = Color::rgb(i, i, i);
@@ -101,5 +132,39 @@ mod tests {
         ink.hyperlink = true;
         assert!(readable(ink.resolve(None, false), ink.fill.unwrap()));
         assert_eq!(ink.resolve(Some(navy), false), navy);
+    }
+
+    #[test]
+    fn the_colors_of_a_rule_can_be_read_on_a_dark_page() {
+        let theme = RenderTheme::dark();
+        let shades = [0u8, 51, 102, 153, 204, 255];
+        for fill in [
+            None,
+            Some(Color::rgb(99, 190, 123)),
+            Some(Color::rgb(255, 199, 206)),
+        ] {
+            let ink = CellInk {
+                theme: &theme,
+                fill,
+                hyperlink: false,
+                by_rule: true,
+            };
+            let behind = fill.unwrap_or(theme.paper);
+            for r in shades {
+                for g in shades {
+                    for b in shades {
+                        let color = Color::rgb(r, g, b);
+                        let shown = ink.resolve(Some(color), false);
+                        assert!(
+                            contrast(shown, behind) >= READABLE,
+                            "{color:?} on {behind:?}"
+                        );
+                        if contrast(color, behind) >= READABLE {
+                            assert_eq!(shown, color);
+                        }
+                    }
+                }
+            }
+        }
     }
 }

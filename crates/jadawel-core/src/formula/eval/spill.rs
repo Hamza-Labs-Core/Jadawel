@@ -625,7 +625,7 @@ impl Spills {
 }
 
 /// The cells of a range, without the one `at` its start.
-fn cells(at: CellCoord, range: MergedRange) -> impl Iterator<Item = CellCoord> {
+pub(super) fn cells(at: CellCoord, range: MergedRange) -> impl Iterator<Item = CellCoord> {
     let rows = range.start_row..=range.end_row;
     let cells = rows
         .flat_map(move |row| (range.start_col..=range.end_col).map(move |col| (at.0, row, col)));
@@ -634,7 +634,7 @@ fn cells(at: CellCoord, range: MergedRange) -> impl Iterator<Item = CellCoord> {
 
 /// The cells that a result of at most this size can fill. It has no place over anything
 /// that is there already, so only cells count that are part of a free rectangle.
-fn free_cells(
+pub(super) fn free_cells(
     wb: &Workbook,
     at: CellCoord,
     (rows, cols): (u32, u32),

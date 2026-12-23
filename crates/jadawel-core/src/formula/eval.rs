@@ -25,10 +25,12 @@ mod info;
 mod lines;
 mod lookup;
 mod moving;
+mod rules;
 pub(crate) mod spill;
 pub(crate) use arrays::{gives_block, is_newer};
 use arrays::{has_blocks, known_gaps, literal, unknown};
 use lines::{array_cells, settle_lines};
+pub(crate) use rules::{holds, Checks, Shared};
 use spill::Spills;
 
 /// Strict safety bounds for formula evaluation on untrusted spreadsheets.

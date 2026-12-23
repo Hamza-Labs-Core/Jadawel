@@ -33,6 +33,7 @@ use crate::model::{
     MIN_CELL_SIZE_PX, MIN_FONT_SIZE_PT,
 };
 use crate::parser::parse_bytes;
+use crate::rules::SheetRules;
 use crate::security::SecurityLimits;
 use crate::table::{
     column_text, unique_column_name_against, validate_table_name, OpaqueTablePart, Table,
@@ -199,6 +200,8 @@ pub struct EditSession {
     redo_stack: VecDeque<UndoEntry>,
     history_bytes: usize,
     measurer: Option<Arc<dyn crate::text::TextMeasurer>>,
+    /// The formatting rules that were shown last, with the state and sheet they are for.
+    shown_rules: Option<(u64, usize, Option<Arc<SheetRules>>)>,
 }
 
 impl std::fmt::Debug for EditSession {
@@ -252,6 +255,7 @@ impl EditSession {
             redo_stack: VecDeque::new(),
             history_bytes: 0,
             measurer: None,
+            shown_rules: None,
         }
     }
 
@@ -273,6 +277,24 @@ impl EditSession {
     /// Supply a local timestamp for subsequent edits. Clear it to use the platform clock.
     pub fn set_eval_time(&mut self, now: Option<NaiveDateTime>) {
         self.eval_time = now;
+    }
+
+    /// The formatting rules of a sheet for the workbook as it is now, if it has any.
+    pub fn rules(&mut self, sheet: usize) -> Option<Arc<SheetRules>> {
+        if let Some((revision, index, rules)) = &self.shown_rules {
+            if (*revision, *index) == (self.revision, sheet) {
+                return rules.clone();
+            }
+        }
+        let now = match (self.civil_date, self.eval_time) {
+            (Some(date), _) => date.to_naive_datetime(),
+            (None, Some(now)) => Some(now),
+            (None, None) => self.clock.local_datetime().ok(),
+        };
+        let before = self.shown_rules.take().and_then(|(_, _, rules)| rules);
+        let rules = SheetRules::for_sheet(&self.wb, sheet, now, before.as_deref());
+        self.shown_rules = Some((self.revision, sheet, rules.clone()));
+        rules
     }
 
     fn recalculate(&mut self) -> Result<RecalcReport> {
@@ -308,6 +330,10 @@ impl EditSession {
     }
 
     fn calculate_values(&mut self) -> Result<RecalcReport> {
+        if let Some((revision, ..)) = &mut self.shown_rules {
+            // The values may change without a new state.
+            *revision = u64::MAX;
+        }
         if let Some(date) = self.civil_date {
             recalculate_workbook_with_date_and_clock(
                 &mut self.wb,
