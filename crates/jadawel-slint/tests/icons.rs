@@ -89,10 +89,20 @@ fn editor_buttons_are_named_by_their_tooltips_in_both_languages() {
                 "تركيز",
                 "تنسيق",
                 "تصدير",
-                "تراجع (Ctrl+Z)",
-                "إعادة (Ctrl+Y)",
-                "غامق (Ctrl+B)",
-                "مائل (Ctrl+I)",
+                "صيغة",
+                "إدراج مخطط",
+                "فرز وتصفية",
+                "تنسيق الرقم",
+                "تاريخ هجري",
+                "ريال سعودي",
+                "ملف",
+                "حفظ",
+                "المظهر",
+                "اللغة",
+                "تراجع",
+                "إعادة",
+                "غامق",
+                "مائل",
                 "محاذاة إلى اليسار",
                 "توسيط",
                 "محاذاة إلى اليمين",
@@ -123,10 +133,20 @@ fn editor_buttons_are_named_by_their_tooltips_in_both_languages() {
                 "Focus grid",
                 "Inspector",
                 "Export",
-                "Undo (Ctrl+Z)",
-                "Redo (Ctrl+Y)",
-                "Bold (Ctrl+B)",
-                "Italic (Ctrl+I)",
+                "Formula",
+                "Insert chart",
+                "Sort and filter",
+                "Number format",
+                "Hijri date",
+                "Saudi riyal",
+                "File",
+                "Save",
+                "Appearance",
+                "Language",
+                "Undo",
+                "Redo",
+                "Bold",
+                "Italic",
                 "Align left",
                 "Align center",
                 "Align right",
@@ -146,7 +166,7 @@ fn editor_buttons_are_named_by_their_tooltips_in_both_languages() {
                 "Zoom out",
                 "Zoom in",
                 "Reset zoom to 100%",
-                "No colour",
+                "No color",
                 "Orange",
             ],
         ),
@@ -180,13 +200,13 @@ fn editor_buttons_are_named_by_their_tooltips_in_both_languages() {
         "Delete column",
         "Merge cells",
         "Unmerge",
-        "Clear contents (Delete)",
+        "Clear contents",
     ] {
         button(&w, label);
     }
     // A dialog: Cancel is an icon, the main action keeps its label.
     w.invoke_open_dialog("discard".into(), "".into());
-    button(&w, "Cancel (Esc)");
+    button(&w, "Cancel");
     button(&w, "Discard changes");
 }
 
@@ -199,18 +219,18 @@ fn editor_tooltips_show_on_hover_after_the_delay_and_on_focus() {
     w.set_ui_rtl(false);
     let delay = w.global::<TooltipState>().get_delay() as u64;
 
-    hover(&w, "Bold (Ctrl+B)");
+    hover(&w, "Bold");
     wait(delay / 2);
     assert_eq!(tip(&w), None, "no tooltip before the delay");
     wait(delay);
-    assert_eq!(tip(&w).as_deref(), Some("Bold (Ctrl+B)"));
+    assert_eq!(tip(&w).as_deref(), Some("Bold"));
     leave(&w);
     assert_eq!(tip(&w), None, "the tooltip leaves with the pointer");
 
     // A disabled button still explains itself.
-    hover(&w, "Redo (Ctrl+Y)");
+    hover(&w, "Redo");
     wait(delay + 50);
-    assert_eq!(tip(&w).as_deref(), Some("Redo (Ctrl+Y)"));
+    assert_eq!(tip(&w).as_deref(), Some("Redo"));
     leave(&w);
 
     // A colour swatch says which colour it is.
@@ -223,7 +243,7 @@ fn editor_tooltips_show_on_hover_after_the_delay_and_on_focus() {
     w.set_ui_rtl(true);
     w.invoke_open_dialog("discard".into(), "".into());
     wait(1);
-    assert_eq!(tip(&w).as_deref(), Some("إلغاء (Esc)"));
+    assert_eq!(tip(&w).as_deref(), Some("إلغاء"));
     // Esc closes the dialog, and the tooltip with it.
     w.window().dispatch_event(WindowEvent::KeyPressed {
         text: Key::Escape.into(),

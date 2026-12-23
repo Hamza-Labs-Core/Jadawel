@@ -10,6 +10,7 @@ use std::sync::Arc;
 use jadawel_core::edit::EditSession;
 use jadawel_core::{parse_file, SecurityLimits, Workbook};
 use maktab_kit::update::{reopen, UpdateConfig, UpdateError};
+use slint::ComponentHandle;
 
 use crate::update::UpdateInjection;
 use crate::{EditAction, JadawelEditor, OpenedFile, SystemClipboard};
@@ -79,13 +80,22 @@ impl Opening {
         win.set_ui_rtl(rtl);
         win.set_dark_theme(self.dark);
         let clipboard = Arc::new(SystemClipboard);
-        crate::editor::bind_editor_inner(&win, session, source, document, updates, clipboard)
-            .map_err(|e| e.to_string())?;
+        crate::editor::bind_editor_inner(
+            &win,
+            session,
+            source,
+            document,
+            updates,
+            clipboard,
+            Default::default(),
+        )
+        .map_err(|e| e.to_string())?;
         // Another file gets another window, as when it is opened on the desktop.
-        win.on_open_file(|path| {
-            std::env::current_exe()
-                .and_then(|app| std::process::Command::new(app).arg(path.as_str()).spawn())
-                .is_ok()
+        win.on_open_file(|path| start_app(&[path.as_str()]));
+        let weak = win.as_weak();
+        win.on_new_workbook(move || {
+            weak.upgrade()
+                .is_some_and(|win| start_app(&new_workbook_args(&win)))
         });
         if let Some(index) = sheet {
             win.invoke_action(EditAction::SelectSheet, index as i32);
@@ -93,6 +103,23 @@ impl Opening {
         win.invoke_focus_grid();
         Ok(win)
     }
+}
+
+fn start_app(args: &[&str]) -> bool {
+    std::env::current_exe()
+        .and_then(|app| std::process::Command::new(app).args(args).spawn())
+        .map_err(|error| tracing::warn!(%error, "could not start another window"))
+        .is_ok()
+}
+
+/// The arguments that start the app on a blank workbook in the language and
+/// the look of `win`. There is always one, so nothing else is brought back.
+pub fn new_workbook_args(win: &JadawelEditor) -> Vec<&'static str> {
+    let mut args = vec![if win.get_ui_rtl() { "--rtl" } else { "--ltr" }];
+    if win.get_dark_theme() {
+        args.push("--dark");
+    }
+    args
 }
 
 /// The window of a start of the app: on the file of `opening`, on a workbook
@@ -249,7 +276,6 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use slint::ComponentHandle;
     use std::io::Write;
 
     fn window() -> JadawelEditor {

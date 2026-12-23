@@ -1004,14 +1004,17 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
             if st.font.italic {
                 w.push_str("<i/>")?;
             }
-            if st.font.underline {
-                w.push_str("<u/>")?;
-            }
             if st.font.strikethrough {
                 w.push_str("<strike/>")?;
             }
+            if st.font.underline {
+                w.push_str("<u/>")?;
+            }
             let sz = if st.font.size_pt.is_finite() {
-                st.font.size_pt.clamp(4.0, 144.0)
+                st.font.size_pt.clamp(
+                    crate::model::MIN_FONT_SIZE_PT,
+                    crate::model::MAX_FONT_SIZE_PT,
+                )
             } else {
                 11.0
             };
@@ -1164,13 +1167,6 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
                             w.push_str("<i val=\"0\"/>")?;
                         }
                     }
-                    if let Some(u) = dxf.underline {
-                        if u {
-                            w.push_str("<u/>")?;
-                        } else {
-                            w.push_str("<u val=\"none\"/>")?;
-                        }
-                    }
                     if let Some(s) = dxf.strikethrough {
                         if s {
                             w.push_str("<strike/>")?;
@@ -1178,8 +1174,21 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
                             w.push_str("<strike val=\"0\"/>")?;
                         }
                     }
+                    if let Some(u) = dxf.underline {
+                        if u {
+                            w.push_str("<u/>")?;
+                        } else {
+                            w.push_str("<u val=\"none\"/>")?;
+                        }
+                    }
                     if let Some(sz) = dxf.font_size_pt.filter(|v| v.is_finite()) {
-                        w.push_str(&format!("<sz val=\"{}\"/>", sz.clamp(4.0, 144.0)))?;
+                        w.push_str(&format!(
+                            "<sz val=\"{}\"/>",
+                            sz.clamp(
+                                crate::model::MIN_FONT_SIZE_PT,
+                                crate::model::MAX_FONT_SIZE_PT
+                            )
+                        ))?;
                     }
                     if let Some(c) = dxf.text_color {
                         w.push_str(&format!("<color rgb=\"{}\"/>", argb_hex(c)))?;
@@ -2143,11 +2152,11 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
                             if f.italic {
                                 w.push_str("<i/>")?;
                             }
-                            if f.underline {
-                                w.push_str("<u/>")?;
-                            }
                             if f.strikethrough {
                                 w.push_str("<strike/>")?;
+                            }
+                            if f.underline {
+                                w.push_str("<u/>")?;
                             }
                             if f.size_pt.is_finite() && f.size_pt > 0.0 {
                                 w.push_str(&format!("<sz val=\"{:.1}\"/>", f.size_pt))?;

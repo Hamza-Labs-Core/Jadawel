@@ -7,6 +7,7 @@
 | المفاتيح | ما تفعله |
 | --- | --- |
 | <kbd>Ctrl+K</kbd> | فتح حقل الأوامر |
+| <kbd>Ctrl+N</kbd> | مصنف جديد |
 | <kbd>Ctrl+S</kbd> | حفظ |
 | <kbd>Ctrl+Shift+S</kbd>، <kbd>F12</kbd> | حفظ باسم |
 | <kbd>Ctrl+P</kbd> | طباعة أو حفظ بصيغة PDF |
@@ -15,8 +16,14 @@
 | <kbd>Alt+F1</kbd> | إدراج مخطط |
 | <kbd>Ctrl+B</kbd> | غامق |
 | <kbd>Ctrl+I</kbd> | مائل |
+| <kbd>Ctrl+U</kbd> | تسطير |
+| <kbd>Ctrl+5</kbd> | يتوسطه خط |
+| <kbd>Ctrl+1</kbd> | تنسيق رقم مخصص |
+| <kbd>Ctrl+Shift+7</kbd> | حدود خارجية |
+| <kbd>Ctrl+Shift+-</kbd> | بلا حدود |
 | <kbd>Ctrl+Z</kbd> | تراجع |
 | <kbd>Ctrl+Y</kbd> أو <kbd>Ctrl+Shift+Z</kbd> | إعادة |
+| <kbd>Ctrl+Shift+9</kbd> | صفحة بيضاء أو داكنة في المظهر الداكن |
 | <kbd>F6</kbd> | نقل تركيز لوحة المفاتيح إلى شريط العنوان |
 | <kbd>Shift+F6</kbd> أو <kbd>Ctrl+Shift+U</kbd> | نقل التركيز إلى شريط التحديث، عندما يكون ظاهرًا |
 

@@ -325,6 +325,7 @@ fn main() {
     }
     let window = start_window(&start.opening, args.is_empty(), default_update_config, None)
         .unwrap_or_else(|e| fail_window(&e));
+    jadawel_slint::page::remember(&window);
     // The window outlives the terminal the app was started from.
     console::detach();
     if let Err(e) = window.run() {
@@ -505,6 +506,21 @@ mod tests {
     }
 
     /// A double-click, Open with, and a file dropped on the icon pass its path.
+    #[test]
+    fn a_new_workbook_follows_the_window_and_brings_nothing_back() {
+        for (rtl, dark) in [(false, false), (true, true)] {
+            let win = start(&[]).unwrap();
+            win.set_ui_rtl(rtl);
+            win.set_dark_theme(dark);
+            let args = jadawel_slint::reopen::new_workbook_args(&win);
+            assert!(!args.is_empty(), "a start without arguments is a plain one");
+            let new = start(&args).unwrap();
+            assert_eq!((new.get_ui_rtl(), new.get_dark_theme()), (rtl, dark));
+            assert_eq!(new.get_sheet_rtl(), rtl);
+            assert!(new.get_workbook_path().is_empty() && !new.get_dirty());
+        }
+    }
+
     #[test]
     fn an_opened_file_opens_in_the_editor_and_stays_as_it_was() {
         let folder = Folder::new("open");

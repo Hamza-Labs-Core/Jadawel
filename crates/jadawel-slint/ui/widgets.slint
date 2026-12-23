@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: MPL-2.0
+// Small controls that the editor window, its format pane and its dialogs share.
+import { Tokens, Icon, Tooltip } from "@maktab-kit/kit.slint";
+import { JadawelIcons } from "icons.slint";
+
+/// Jadawel's own ink on its accent fill (primary buttons, the selected sheet).
+export global AppInk {
+    out property <color> on-accent: #04241a;
+}
+/// Letters of shortcuts. An Arabic keyboard has another letter on the same key.
+export global Keyboard {
+    pure public function is(text: string, latin: string, arabic: string) -> bool {
+        return text == latin || text == latin.to-uppercase() || text == arabic;
+    }
+}
+
+export component Label inherits Text {
+    color: Tokens.ink;
+    font-size: 12px;
+    vertical-alignment: center;
+    horizontal-alignment: Tokens.rtl ? right : left;
+    overflow: elide;
+}
+
+export component DownloadIcon inherits Rectangle {
+    in property <color> ink;
+    width: 14px; height: 14px;
+    Path {
+        width: 100%; height: 100%; viewbox-width: 16; viewbox-height: 16;
+        stroke: root.ink; stroke-width: 1.2px;
+        commands: "M8 1V10 M4 6L8 10L12 6 M2 10V13Q2 14 3 14H13Q14 14 14 13V10";
+    }
+}
+
+export component Tool inherits Rectangle {
+    in property <string> label;
+    in property <string> description: label;
+    in property <bool> active;
+    in property <bool> available: true;
+    in property <bool> ghost;
+    in property <bool> primary;
+    in property <bool> segment;
+    in property <bool> rail;
+    in property <bool> list-item;
+    in property <bool> file-icon;
+    in property <length> size: rail ? 18px : 12.5px;
+    in property <int> weight: primary || active ? 600 : 500;
+    /// A tooltip, for a button whose label is a value (the zoom).
+    in property <string> tip;
+    callback clicked();
+    accessible-role: button;
+    accessible-label: description;
+    accessible-action-default => { if (root.available) { root.clicked(); } }
+    width: rail ? 34px : 30px;
+    height: rail ? 34px : segment ? 24px : 30px;
+    opacity: available ? 1 : 0.38;
+    border-radius: segment ? 4px : ghost || primary || list-item ? 6px : 8px;
+    border-width: ghost ? 1px : 0px;
+    border-color: Tokens.border-card;
+    background: rail ? (active ? Tokens.accent-soft : touch.has-hover ? Tokens.surface : transparent)
+        : primary ? (touch.has-hover ? Tokens.accent-hover : Tokens.accent)
+        : segment && active ? Tokens.panel : active ? Tokens.control
+        : touch.has-hover ? Tokens.surface : ghost ? Tokens.base : transparent;
+    if root.rail && root.active: Rectangle {
+        x: Tokens.rtl ? parent.width + 4px : -7px;
+        y: 8px; width: 3px; height: 18px; background: Tokens.accent-ink;
+    }
+    Label {
+        x: root.file-icon ? (Tokens.rtl ? 4px : 22px) : root.list-item ? 9px : 2px;
+        width: parent.width - (root.file-icon ? 26px : 2 * self.x); height: 100%;
+        text: root.label;
+        font-size: root.segment ? 11.5px : root.size;
+        font-weight: root.weight;
+        font-italic: root.label == "I";
+        horizontal-alignment: root.list-item ? (Tokens.rtl ? right : left) : center;
+        color: root.rail ? (root.active ? Tokens.accent-ink : Tokens.ink-body)
+            : root.primary ? AppInk.on-accent
+            : root.segment || root.list-item ? (root.active ? Tokens.ink : Tokens.ink-body)
+            : root.active ? Tokens.accent-ink : Tokens.ink-secondary;
+    }
+    if root.file-icon && root.primary: DownloadIcon {
+        x: Tokens.rtl ? parent.width - 24px : 10px; y: 8px; ink: AppInk.on-accent;
+    }
+    if root.file-icon && !root.primary: Path {
+        x: Tokens.rtl ? parent.width - 22px : 8px; y: 8px; width: 14px; height: 14px;
+        viewbox-width: 16; viewbox-height: 16; stroke: Tokens.ink-secondary; stroke-width: 1.2px;
+        commands: "M2 2H11L14 5V14H2Z M5 2V6H10V2 M5 14V9H11V14";
+    }
+    touch := TouchArea {
+        enabled: root.available;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    if root.tip != "": Tooltip { width: 100%; height: 100%; text: root.tip; hovered: touch.has-hover; }
+}
+
+export component DialogButton inherits Tool {
+    forward-focus: scope;
+    out property <bool> has-focus: scope.has-focus;
+    border-width: scope.has-focus ? 2px : root.ghost ? 1px : 0px;
+    border-color: scope.has-focus ? Tokens.focus : Tokens.border-card;
+    scope := FocusScope {
+        focus-on-click: false;
+        key-pressed(ev) => {
+            if (root.available && (ev.text == Key.Return || ev.text == " ")) {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+}
+
+export component Caption inherits Text {
+    height: 24px;
+    color: Tokens.ink-muted;
+    font-size: 11px;
+    font-weight: 600;
+    horizontal-alignment: Tokens.rtl ? right : left;
+    vertical-alignment: top;
+}
+
+export component Swatches inherits Rectangle {
+    in property <int> selected;
+    in property <bool> enabled: true;
+    callback pick(int);
+    height: 28px;
+    for shade[i] in [#00000000, #080808, #2686eb, #3f8f52, #e37435, #e7f0fd, #e8f4e8]: Rectangle {
+        private property <string> colour-name: Tokens.rtl
+            ? ["بلا لون","أسود","أزرق","أخضر","برتقالي","أزرق فاتح","أخضر فاتح"][i]
+            : ["No color","Black","Blue","Green","Orange","Light blue","Light green"][i];
+        x: Tokens.rtl ? root.width - 28px - i * 30px : i * 30px;
+        y: 0px; width: 28px; height: 28px;
+        border-radius: 14px; border-width: 2px;
+        border-color: root.selected == i ? Tokens.accent-ink : transparent;
+        opacity: root.enabled ? 1 : 0.4;
+        accessible-role: button;
+        accessible-label: self.colour-name;
+        accessible-enabled: root.enabled;
+        accessible-checked: root.selected == i;
+        accessible-action-default => { if (root.enabled) { root.pick(i); } }
+        Rectangle {
+            x: 4px; y: 4px; width: 20px; height: 20px;
+            background: shade;
+            border-radius: 10px; border-width: 1.5px; border-color: Tokens.border-control;
+            if i == 0: Icon { icon: JadawelIcons.no-colour; color: Tokens.ink-body; }
+        }
+        swatch-keys := FocusScope {
+            enabled: root.enabled; focus-on-click: false;
+            key-pressed(ev) => {
+                if (ev.text == Key.Return || ev.text == " ") { root.pick(i); return accept; }
+                reject
+            }
+        }
+        if swatch-keys.has-focus: Rectangle { border-radius: 14px; border-width: 2px; border-color: Tokens.focus; }
+        swatch := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.pick(i); } }
+        Tooltip { width: 100%; height: 100%; text: parent.colour-name; hovered: swatch.has-hover; }
+    }
+}
+
+export component Field inherits TextInput {
+    font-size: 12.5px;
+    color: Tokens.ink;
+    single-line: true;
+    vertical-alignment: center;
+    selection-background-color: #3558c8;
+    selection-foreground-color: white;
+}

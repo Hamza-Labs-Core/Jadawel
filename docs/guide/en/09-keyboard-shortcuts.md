@@ -7,6 +7,7 @@ On a Mac, use <kbd>Cmd</kbd> instead of <kbd>Ctrl</kbd>.
 | Keys | What it does |
 | --- | --- |
 | <kbd>Ctrl+K</kbd> | Open the command field |
+| <kbd>Ctrl+N</kbd> | New workbook |
 | <kbd>Ctrl+S</kbd> | Save |
 | <kbd>Ctrl+Shift+S</kbd>, <kbd>F12</kbd> | Save as |
 | <kbd>Ctrl+P</kbd> | Print or save as PDF |
@@ -15,8 +16,14 @@ On a Mac, use <kbd>Cmd</kbd> instead of <kbd>Ctrl</kbd>.
 | <kbd>Alt+F1</kbd> | Insert chart |
 | <kbd>Ctrl+B</kbd> | Bold |
 | <kbd>Ctrl+I</kbd> | Italic |
+| <kbd>Ctrl+U</kbd> | Underline |
+| <kbd>Ctrl+5</kbd> | Strikethrough |
+| <kbd>Ctrl+1</kbd> | Custom number format |
+| <kbd>Ctrl+Shift+7</kbd> | Outside borders |
+| <kbd>Ctrl+Shift+-</kbd> | No borders |
 | <kbd>Ctrl+Z</kbd> | Undo |
 | <kbd>Ctrl+Y</kbd> or <kbd>Ctrl+Shift+Z</kbd> | Redo |
+| <kbd>Ctrl+Shift+9</kbd> | White page or dark page, in the dark appearance |
 | <kbd>F6</kbd> | Move the keyboard focus to the title bar |
 | <kbd>Shift+F6</kbd> or <kbd>Ctrl+Shift+U</kbd> | Move the keyboard focus to the update bar, when it is shown |
 

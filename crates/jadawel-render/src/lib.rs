@@ -3,6 +3,7 @@
 //! Produces deterministic RGBA pixel buffers and PNGs for golden tests,
 //! attachment thumbnails, and the virtualized Slint viewport.
 
+mod borders;
 mod charts;
 pub use charts::{category_hints, CategoryHint};
 mod page;
@@ -194,23 +195,20 @@ impl Renderer {
                     y1,
                     x2,
                     y2,
-                    width,
                     color,
-                    dashed,
+                    style,
+                    background,
                 } => {
                     let mask = clip_mask(cur_clip, full_clip, pw, ph, scale, &mut mask_cache);
-                    stroke_line(
-                        &mut pixmap,
-                        *x1,
-                        *y1,
-                        *x2,
-                        *y2,
-                        *width,
-                        *color,
-                        *dashed,
-                        scale,
-                        mask,
-                    );
+                    // A dark line is lighter on dark paper, as dark text is.
+                    let ink = cell_ink::CellInk {
+                        theme,
+                        fill: *background,
+                        hyperlink: false,
+                    }
+                    .resolve(Some(*color), false);
+                    let ends = [*x1, *y1, *x2, *y2];
+                    borders::draw(&mut pixmap, ends, *style, ink, scale, mask);
                 }
                 DisplayCommand::StrokeRect {
                     rect,

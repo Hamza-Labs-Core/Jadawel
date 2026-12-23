@@ -63,7 +63,7 @@ impl Target<'_> {
             Self::Pixels(pixmap, mask) => stroke_line(
                 pixmap, a.0, a.1, b.0, b.1, width, color, false, scale, *mask,
             ),
-            Self::Page(page) => page_line(*page, a, b, width, color, false),
+            Self::Page(page) => page_line(*page, a, b, width, color),
         }
     }
 
@@ -102,19 +102,12 @@ fn rectangle(r: Rect) -> Option<Path> {
     SkiaRect::from_xywh(r.x, r.y, r.w, r.h).map(PathBuilder::from_rect)
 }
 
-fn page_line(
-    page: &mut dyn Page,
-    a: (f32, f32),
-    b: (f32, f32),
-    width: f32,
-    color: Color,
-    dashed: bool,
-) {
+fn page_line(page: &mut dyn Page, a: (f32, f32), b: (f32, f32), width: f32, color: Color) {
     let mut path = PathBuilder::new();
     path.move_to(a.0, a.1);
     path.line_to(b.0, b.1);
     if let Some(path) = path.finish() {
-        page.stroke(&path, color, width, false, dashed)
+        page.stroke(&path, color, width, false, false)
     }
 }
 
@@ -183,7 +176,7 @@ impl Renderer {
         for command in &dl.commands {
             if let Command::DrawGridLine { x1, y1, x2, y2 } = command {
                 if let Some((a, b)) = on_page(size, (*x1, *y1), (*x2, *y2)) {
-                    page_line(page, a, b, 0.5, theme.gridline, false);
+                    page_line(page, a, b, 0.5, theme.gridline);
                 }
             }
         }
@@ -204,12 +197,21 @@ impl Renderer {
                     y1,
                     x2,
                     y2,
-                    width,
                     color,
-                    dashed,
+                    style,
+                    background,
                 } => {
-                    if let Some((a, b)) = on_page(size, (*x1, *y1), (*x2, *y2)) {
-                        page_line(page, a, b, *width, *color, *dashed);
+                    let ink = cell_ink::CellInk {
+                        theme,
+                        fill: *background,
+                        hyperlink: false,
+                    }
+                    .resolve(Some(*color), false);
+                    let cut = on_page(size, (*x1, *y1), (*x2, *y2));
+                    let path =
+                        cut.and_then(|(a, b)| borders::shape([a.0, a.1, b.0, b.1], *style, size));
+                    if let Some(path) = path {
+                        page.fill(&path, ink);
                     }
                 }
                 Command::StrokeRect {
@@ -372,6 +374,25 @@ mod tests {
             joined(fills.into_iter()),
             [(Rect::new(0., 0., 20., 10.), a), (cell(0., 10.), b)]
         );
+    }
+
+    #[test]
+    fn borders_keep_their_pattern_and_width() {
+        use jadawel_core::model::BorderLineStyle as Style;
+        let bounds = |style| {
+            let path = borders::shape([10., 20., 50., 20.], style, (100., 100.)).unwrap();
+            let r = path.bounds();
+            (path.verbs().len() / 5, r.top(), r.height())
+        };
+        assert_eq!(bounds(Style::Thin), (1, 20., 1.));
+        assert_eq!(bounds(Style::Medium), (1, 19., 2.));
+        assert_eq!(bounds(Style::Thick), (1, 19., 3.));
+        assert_eq!(bounds(Style::Double), (2, 19., 3.));
+        // From 8 to 48 in steps of 8, and the start of the dash at 48.
+        assert_eq!(bounds(Style::Dashed), (6, 20., 1.));
+        // What is off the page has no shapes.
+        let far = borders::shape([0., 5., 1e6, 5.], Style::Dotted, (40., 40.)).unwrap();
+        assert_eq!(far.verbs().len() / 5, 10);
     }
 
     #[test]

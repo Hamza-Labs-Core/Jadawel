@@ -367,7 +367,7 @@ pub struct FillStyle {
 }
 
 /// Line weight / dash pattern for a cell border edge.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum BorderLineStyle {
     #[default]
     None,
@@ -393,7 +393,7 @@ impl BorderLineStyle {
 }
 
 /// Single border edge specification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct BorderEdge {
     pub style: BorderLineStyle,
     pub color: Option<Color>,
@@ -407,6 +407,12 @@ pub struct Borders {
     pub top: BorderEdge,
     pub bottom: BorderEdge,
 }
+
+/// The font sizes that Excel takes, in points.
+pub const MIN_FONT_SIZE_PT: f32 = 1.0;
+pub const MAX_FONT_SIZE_PT: f32 = 409.0;
+/// The largest indent that Excel's dialog takes.
+pub const MAX_INDENT: u8 = 250;
 
 /// Horizontal text alignment within a cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -544,7 +550,7 @@ impl CellValue {
     pub fn to_plain_string(&self) -> String {
         match self {
             Self::Empty => String::new(),
-            Self::Number(n) => numfmt::format_general_number(*n),
+            Self::Number(n) => numfmt::plain_number(*n),
             Self::Text(s) => s.to_string(),
             Self::RichText(runs) => runs.iter().map(|r| r.text.as_ref()).collect(),
             Self::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),

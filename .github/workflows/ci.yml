@@ -196,6 +196,7 @@ jobs:
         env:
           JADAWEL_SNAPSHOT_DIR: ${{ runner.temp }}/editor
           JADAWEL_KEEP_DIR: ${{ runner.temp }}/saved
+          JADAWEL_XLSX_DIR: ${{ runner.temp }}/saved
         run: cargo test --workspace --no-fail-fast --locked -j 4
 
       - name: Check saved workbooks with the Open XML SDK

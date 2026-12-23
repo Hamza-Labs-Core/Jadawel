@@ -2,7 +2,8 @@
 // Adapted from the Shara2e7 editor caption and Maktab-Kit 7061336. Keep the shared command,
 // accessibility, suite and native window protocols while the kit is frozen.
 import { Tokens, KitText, Suite, SuiteApp, PaletteItem, IconPaths, Glyph, Tooltip,
-    IconButton, AppIcons, } from "@maktab-kit/kit.slint";
+    Icon, IconButton, AppIcons, } from "@maktab-kit/kit.slint";
+import { JadawelIcons } from "icons.slint";
 
 component Row inherits Rectangle {
     in property <length> gap: 6px;
@@ -223,16 +224,16 @@ export component TitleBar inherits Rectangle {
         }
         Rectangle { width: 1px; height: 16px; background: Tokens.border-card; }
         if root.show-save: Button {
-            enabled: root.commands.length > 2;
-            width: 42px; label: Tokens.rtl ? "ملف" : "File";
+            enabled: root.commands.length > 3;
+            width: 28px; label: Tokens.rtl ? "ملف" : "File";
             trigger => { file-menu.show(); }
-            Text { text: parent.label; color: Tokens.ink; font-size: 14px; horizontal-alignment: center; vertical-alignment: center; }
+            Icon { x: 6px; y: 6px; width: 16px; height: 16px; icon: JadawelIcons.file; color: Tokens.ink; }
             file-menu := PopupWindow {
-                x: Tokens.rtl ? -218px : 0px; y: 30px; width: 260px; height: 152px;
+                x: Tokens.rtl ? -232px : 0px; y: 30px; width: 260px; height: 188px;
                 Rectangle { background: Tokens.panel; border-color: Tokens.border-card; border-width: 1px; }
                 VerticalLayout {
                     padding: 4px;
-                    for id in [0,1,2]: Button {
+                    for id in [0,1,2,3]: Button {
                         height: 36px; width: 252px;
                         label: Tokens.rtl ? root.commands[id].ar : root.commands[id].en;
                         trigger => { root.command(root.commands[id].id); file-menu.close(); }
@@ -251,13 +252,12 @@ export component TitleBar inherits Rectangle {
         if root.show-save: IconButton {
             icon: AppIcons.save;
             text: KitText.save;
-            shortcut: "Ctrl+S";
             clicked => { root.save(); }
         }
         title := Rectangle {
             visible: root.document != "" || root.editing;
             width: self.visible ? min(title-text.preferred-width + 12px,
-                max(40px, start.width - switcher.width - (root.show-save ? 118px : 30px) - badge.width)) : 0px;
+                max(40px, start.width - switcher.width - (root.show-save ? 104px : 30px) - badge.width)) : 0px;
             height: 24px;
             border-radius: 4px;
             border-width: 1px;
@@ -377,19 +377,15 @@ export component TitleBar inherits Rectangle {
         height: parent.height;
         gap: 4px;
         pack: end;
-        Button {
-            label: KitText.theme-hint; pill: true;
-            width: root.width < 1200px ? 62px : 102px; height: 28px;
-            trigger => { root.toggle-theme(); }
-            Text { text: Tokens.rtl ? "المظهر" : root.width < 1200px ? "Theme" : "Appearance";
-                font-size: 13px; color: Tokens.ink; horizontal-alignment: center; vertical-alignment: center; }
+        IconButton {
+            icon: Tokens.dark ? AppIcons.sun : AppIcons.moon;
+            text: Tokens.rtl ? "المظهر" : "Appearance";
+            clicked => { root.toggle-theme(); }
         }
-        if root.show-language: Button {
-            label: KitText.language-hint; pill: true;
-            width: 58px; height: 28px;
-            trigger => { root.toggle-language(); }
-            Text { text: Tokens.rtl ? "عربي" : "English"; font-size: 13px; color: Tokens.ink;
-                horizontal-alignment: center; vertical-alignment: center; }
+        if root.show-language: IconButton {
+            icon: AppIcons.language;
+            text: Tokens.rtl ? "اللغة" : "Language";
+            clicked => { root.toggle-language(); }
         }
         // The window buttons, 32×28 with 2px between them.
         Row {

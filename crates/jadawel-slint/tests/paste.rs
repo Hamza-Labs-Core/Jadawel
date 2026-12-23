@@ -681,24 +681,9 @@ fn toolbar_and_structure_buttons_have_names_and_work() {
     let both: [(bool, [&str; 5]); 2] = [
         (
             true,
-            [
-                "قص (Ctrl+X)",
-                "نسخ (Ctrl+C)",
-                "لصق (Ctrl+V)",
-                "تعبئة إلى الأسفل (Ctrl+D)",
-                "تعبئة إلى اليسار (Ctrl+R)",
-            ],
+            ["قص", "نسخ", "لصق", "تعبئة إلى الأسفل", "تعبئة إلى اليسار"],
         ),
-        (
-            false,
-            [
-                "Cut (Ctrl+X)",
-                "Copy (Ctrl+C)",
-                "Paste (Ctrl+V)",
-                "Fill down (Ctrl+D)",
-                "Fill left (Ctrl+R)",
-            ],
-        ),
+        (false, ["Cut", "Copy", "Paste", "Fill down", "Fill left"]),
     ];
     for (rtl, labels) in both {
         w.set_ui_rtl(rtl);
@@ -707,40 +692,40 @@ fn toolbar_and_structure_buttons_have_names_and_work() {
         }
     }
     select(&w, (0, 1), (0, 1));
-    buttons(&w, "Copy (Ctrl+C)")[0].invoke_accessible_default_action();
+    buttons(&w, "Copy")[0].invoke_accessible_default_action();
     select(&w, (1, 1), (1, 1));
-    buttons(&w, "Paste (Ctrl+V)")[0].invoke_accessible_default_action();
+    buttons(&w, "Paste")[0].invoke_accessible_default_action();
     assert_eq!(cell(&w, 1, 1), "=A2*2");
     select(&w, (1, 1), (2, 1));
-    buttons(&w, "Fill down (Ctrl+D)")[0].invoke_accessible_default_action();
+    buttons(&w, "Fill down")[0].invoke_accessible_default_action();
     assert_eq!(cell(&w, 2, 1), "=A3*2");
 
     select(&w, (2, 1), (2, 1));
-    buttons(&w, "Cut (Ctrl+X)")[0].invoke_accessible_default_action();
+    buttons(&w, "Cut")[0].invoke_accessible_default_action();
     assert_eq!(w.get_cut_cells(), "B3");
     press(&w, Key::Escape);
 
     // The name follows the side that the next columns are on.
     assert!(w.invoke_action(A::Direction, 0));
-    assert_eq!(buttons(&w, "Fill right (Ctrl+R)").len(), 1);
+    assert_eq!(buttons(&w, "Fill right").len(), 1);
 
     // In a narrow window the structure pane still has all six.
-    w.window().set_size(LogicalSize::new(1000., 700.));
-    assert!(buttons(&w, "Paste (Ctrl+V)").is_empty());
+    w.window().set_size(LogicalSize::new(960., 700.));
+    assert!(buttons(&w, "Paste").is_empty());
     buttons(&w, "Structure")[0].invoke_accessible_default_action();
     for label in [
-        "Cut (Ctrl+X)",
-        "Copy (Ctrl+C)",
-        "Paste (Ctrl+V)",
-        "Paste values only (Ctrl+Shift+V)",
-        "Fill down (Ctrl+D)",
-        "Fill right (Ctrl+R)",
+        "Cut",
+        "Copy",
+        "Paste",
+        "Paste values only",
+        "Fill down",
+        "Fill right",
     ] {
         assert_eq!(buttons(&w, label).len(), 1, "{label}");
     }
     select(&w, (0, 1), (0, 1));
-    buttons(&w, "Copy (Ctrl+C)")[0].invoke_accessible_default_action();
+    buttons(&w, "Copy")[0].invoke_accessible_default_action();
     select(&w, (5, 1), (5, 1));
-    buttons(&w, "Paste values only (Ctrl+Shift+V)")[0].invoke_accessible_default_action();
+    buttons(&w, "Paste values only")[0].invoke_accessible_default_action();
     assert_eq!(cell(&w, 5, 1), "8");
 }

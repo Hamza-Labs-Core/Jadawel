@@ -179,11 +179,11 @@ fn screenshots() {
             "{extension} changed with the theme"
         );
     }
-    hover(&editor, &["Bold (Ctrl+B)", "B"]);
+    hover(&editor, &["Bold", "B"]);
     save(&editor, &folder.join("editor-en-light-tooltip.png"));
     editor.window().dispatch_event(WindowEvent::PointerExited);
     editor.set_ui_rtl(true);
-    hover(&editor, &["تراجع (Ctrl+Z)", "تراجع"]);
+    hover(&editor, &["تراجع", "تراجع"]);
     save(&editor, &folder.join("editor-ar-light-tooltip.png"));
     editor.window().dispatch_event(WindowEvent::PointerExited);
     editor.set_update_phase(jadawel_slint::UpdatePhase::Waiting);
@@ -214,7 +214,7 @@ fn screenshots() {
         ),
         (
             false,
-            "Replacing the file will remove this from it:\n• Notes and comments: \u{2068}Visits\u{2069}\n• Colours and icons by rule (conditional formatting): \u{2068}Visits\u{2069}, \u{2068}Branches\u{2069}",
+            "Replacing the file will remove this from it:\n• Notes and comments: \u{2068}Visits\u{2069}\n• Colors and icons by rule (conditional formatting): \u{2068}Visits\u{2069}, \u{2068}Branches\u{2069}",
         ),
     ] {
         editor.set_ui_rtl(rtl);
