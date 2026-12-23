@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Whole columns and rows in formulas: where a function reads them, and where a formula
-//! means the cell of them in its own row or column.
+//! Ranges in formulas: where a function reads all of the cells, and where a formula means
+//! the one cell of them in its own row or column.
 use super::*;
 
 /// What a part of a formula is asked for.
@@ -23,10 +23,10 @@ pub(super) fn array_cells(cell: &Cell) -> Option<u64> {
     })
 }
 
-/// Put the cell that is meant in the place of whole columns and rows, so that a formula
-/// only depends on what it reads. A formula that has to work with all of the cells one
-/// by one, such as `SUM((A:A="x")*B:B)`, is not worked out here: it becomes one that is
-/// not supported, which keeps the result of the file.
+/// Put the cell that is meant in the place of ranges where one value is expected, as in
+/// `=A:A*2`, so that a formula only depends on what it reads. A formula that has to work
+/// with all of the cells one by one, such as `SUM((A:A="x")*B:B)`, is not worked out here:
+/// it becomes one that is not supported, which keeps the result of the file.
 pub(super) fn settle_lines(
     wb: &Workbook,
     at: CellCoord,
@@ -48,9 +48,9 @@ pub(super) fn settle_lines(
 
 fn settle(wb: &Workbook, at: CellCoord, expr: &mut Expr, asked: Asked, names: usize) -> bool {
     match expr {
-        Expr::RangeRef { .. } if lines(expr).is_some() => match asked {
+        Expr::RangeRef { .. } if size(expr).is_some() => match asked {
             Asked::Result => {
-                if let Some(cell) = same_row_or_column(expr, at.1, at.2) {
+                if let Some(cell) = own_cell(expr, at.1, at.2) {
                     *expr = cell;
                 }
                 true
@@ -66,7 +66,7 @@ fn settle(wb: &Workbook, at: CellCoord, expr: &mut Expr, asked: Asked, names: us
             let Some((scope, mut def)) = definition(wb, at.0, name) else {
                 return true;
             };
-            if lines(&def).is_none() {
+            if size(&def).is_none() {
                 return settle(wb, (scope, at.1, at.2), &mut def, Asked::Inside, names + 1);
             }
             if asked != Asked::Result {
@@ -77,7 +77,7 @@ fn settle(wb: &Workbook, at: CellCoord, expr: &mut Expr, asked: Asked, names: us
                     *sheet = wb.sheets.get(scope).map(|sheet| sheet.name.clone());
                 }
             }
-            if let Some(cell) = same_row_or_column(&def, at.1, at.2) {
+            if let Some(cell) = own_cell(&def, at.1, at.2) {
                 *expr = cell;
             }
             true
@@ -87,8 +87,8 @@ fn settle(wb: &Workbook, at: CellCoord, expr: &mut Expr, asked: Asked, names: us
                 matches!(args.get(1), Some(Expr::Bool(true)) | Some(Expr::Number(1.)));
             args.iter_mut().enumerate().all(|(index, arg)| {
                 let read = match arg {
-                    Expr::RangeRef { .. } => lines(arg),
-                    Expr::Name(name) => definition(wb, at.0, name).and_then(|(_, def)| lines(&def)),
+                    Expr::RangeRef { .. } => size(arg),
+                    Expr::Name(name) => definition(wb, at.0, name).and_then(|(_, def)| size(&def)),
                     _ => None,
                 };
                 let Some((rows, cols)) = read else {
@@ -107,7 +107,9 @@ fn settle(wb: &Workbook, at: CellCoord, expr: &mut Expr, asked: Asked, names: us
                     | ("VLOOKUP" | "MATCH", 1)
                     | ("XLOOKUP", 1 | 2) => true,
                     // A text for each of a million blank cells is not one that is wanted.
-                    ("TEXTJOIN", 2..) => ignores_blanks,
+                    ("TEXTJOIN", 2..) => {
+                        ignores_blanks || (rows < MAX_EXCEL_ROWS && cols < MAX_EXCEL_COLS)
+                    }
                     // The number of each row, unless there is only one.
                     ("ROW", 0) => rows == 1 || asked == Asked::Result,
                     ("COLUMN", 0) => cols == 1 || asked == Asked::Result,
@@ -119,8 +121,8 @@ fn settle(wb: &Workbook, at: CellCoord, expr: &mut Expr, asked: Asked, names: us
     }
 }
 
-/// The rows and columns of a reference to whole columns or rows.
-fn lines(expr: &Expr) -> Option<(u32, u32)> {
+/// The rows and columns of a range of more than one cell.
+fn size(expr: &Expr) -> Option<(u32, u32)> {
     let Expr::RangeRef {
         start_row,
         start_col,
@@ -132,7 +134,34 @@ fn lines(expr: &Expr) -> Option<(u32, u32)> {
         return None;
     };
     let size = (end_row - start_row + 1, end_col - start_col + 1);
-    (size.0 == MAX_EXCEL_ROWS || size.1 == MAX_EXCEL_COLS).then_some(size)
+    (size != (1, 1)).then_some(size)
+}
+
+/// The cell of a range in the row or column of the formula.
+fn own_cell(expr: &Expr, row: u32, col: u32) -> Option<Expr> {
+    let Expr::RangeRef {
+        sheet,
+        start_row,
+        start_col,
+        end_row,
+        end_col,
+    } = expr
+    else {
+        return None;
+    };
+    let (rows, cols) = (*start_row..=*end_row, *start_col..=*end_col);
+    let (row, col) = if start_col == end_col && rows.contains(&row) {
+        (row, *start_col)
+    } else if start_row == end_row && cols.contains(&col) {
+        (*start_row, col)
+    } else {
+        return Some(Expr::Error(CellError::Value));
+    };
+    Some(Expr::CellRef {
+        sheet: sheet.clone(),
+        row,
+        col,
+    })
 }
 
 fn definition(wb: &Workbook, sheet: usize, name: &str) -> Option<(usize, Expr)> {

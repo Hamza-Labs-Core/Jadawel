@@ -1168,12 +1168,19 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                     .map(|c| c.value.clone())
                     .unwrap_or(CellValue::Empty)
             }
-            Expr::RangeRef { .. } => {
-                if let Some(cell) = same_row_or_column(expr, cur_row, cur_col) {
-                    return self.eval_expr(wb, sheet_idx, cur_row, cur_col, &cell);
-                }
-                let vals = self.collect_range_values(wb, sheet_idx, expr, false);
-                vals.into_iter().next().unwrap_or(CellValue::Empty)
+            // Only an array formula still has one here. This is for its first cell.
+            Expr::RangeRef {
+                sheet,
+                start_row,
+                start_col,
+                ..
+            } => {
+                let first = Expr::CellRef {
+                    sheet: sheet.clone(),
+                    row: *start_row,
+                    col: *start_col,
+                };
+                self.eval_expr(wb, sheet_idx, cur_row, cur_col, &first)
             }
             Expr::Unary { op, expr } => {
                 let v = self.eval_expr(wb, sheet_idx, cur_row, cur_col, expr);
@@ -3320,36 +3327,6 @@ fn used_end(wb: &Workbook, end_row: u32, end_col: u32) -> (u32, u32) {
         end(end_row, MAX_EXCEL_ROWS, |sheet| sheet.max_row),
         end(end_col, MAX_EXCEL_COLS, |sheet| sheet.max_col),
     )
-}
-
-/// Whole columns or rows where one value is expected, such as `=A:A*2`: the cell in the
-/// row or column of the formula.
-fn same_row_or_column(expr: &Expr, cur_row: u32, cur_col: u32) -> Option<Expr> {
-    let Expr::RangeRef {
-        sheet,
-        start_row,
-        start_col,
-        end_row,
-        end_col,
-    } = expr
-    else {
-        return None;
-    };
-    let (row, col, one) = if (*start_row, *end_row) == (0, MAX_EXCEL_ROWS - 1) {
-        (cur_row, *start_col, start_col == end_col)
-    } else if (*start_col, *end_col) == (0, MAX_EXCEL_COLS - 1) {
-        (*start_row, cur_col, start_row == end_row)
-    } else {
-        return None;
-    };
-    if !one {
-        return Some(Expr::Error(CellError::Value));
-    }
-    Some(Expr::CellRef {
-        sheet: sheet.clone(),
-        row,
-        col,
-    })
 }
 
 /// Projects an array-formula AST to element offset `(dr, dc)` inside its target array range.
