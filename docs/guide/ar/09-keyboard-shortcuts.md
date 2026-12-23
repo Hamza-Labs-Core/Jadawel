@@ -8,6 +8,7 @@
 | --- | --- |
 | <kbd>Ctrl+K</kbd> | فتح حقل الأوامر |
 | <kbd>Ctrl+N</kbd> | مصنف جديد |
+| <kbd>Ctrl+O</kbd> | فتح ملفات |
 | <kbd>Ctrl+S</kbd> | حفظ |
 | <kbd>Ctrl+Shift+S</kbd>، <kbd>F12</kbd> | حفظ باسم |
 | <kbd>Ctrl+F</kbd> | بحث في الورقة |

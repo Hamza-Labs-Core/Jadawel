@@ -4,7 +4,7 @@
 import {
     ResizeFrame, Tokens, Accents, KitText, PaletteItem, TooltipLayer, TooltipState,
     IconButton, StateIcon, StateKind, Icon, Tooltip, FormatIcons, InsertIcons, AppIcons, EditIcons,
-    UpdateBanner, UpdatePhase, SaveDialog, SaveQuestion,
+    UpdateBanner, UpdatePhase, SaveDialog, SaveQuestion, RecentFile, RecentFiles, MissingFile,
 } from "@maktab-kit/kit.slint";
 import { TitleBar } from "editor-caption.slint";
 import { JadawelIcons } from "icons.slint";
@@ -15,7 +15,7 @@ import { FormatPane } from "format-pane.slint";
 import { FindBar, FindCard } from "find-card.slint";
 import { TableForm, TableDialog } from "table-dialog.slint";
 import { ColourDialog, NumberFormatDialog } from "format-dialogs.slint";
-export { Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase }
+export { Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, RecentFile, RecentFiles }
 
 export enum EditAction {
     commit, cancel, undo, redo, save, export, zoom, clear,
@@ -99,6 +99,9 @@ export component JadawelEditor inherits Window {
     out property <length> titlebar-height: titlebar.height;
     /// Signed in-app self-update banner state and callbacks.
     in-out property <string> workbook-path;
+    /// That path with its links resolved, as it was when the workbook was opened
+    /// or saved. Its disk may be away by now. Empty: not known.
+    in-out property <string> real-path;
     in property <UpdatePhase> update-phase: UpdatePhase.idle;
     in property <string> update-message;
     in property <string> update-version;
@@ -136,6 +139,7 @@ export component JadawelEditor inherits Window {
     }
     /// Close what is open, as its Cancel does.
     public function close-dialogs() {
+        if (RecentFiles.missing != "") { RecentFiles.answer(false); }
         if (root.save-warning != "") { root.end-warning(); }
         if (root.dialog != "") { root.dismiss(); }
     }
@@ -285,7 +289,7 @@ export component JadawelEditor inherits Window {
     out property <bool> grid-has-focus: grid-keys.has-focus;
     out property <bool> formula-has-focus: formula.has-focus;
     out property <bool> entry-has-focus: entry.has-focus;
-    out property <bool> editing-active: root.inline-edit || root.pending || formula.has-focus || entry.has-focus || root.dialog != "" || root.menu != 0 || root.save-warning != "";
+    out property <bool> editing-active: root.inline-edit || root.pending || formula.has-focus || entry.has-focus || root.dialog != "" || root.menu != 0 || root.save-warning != "" || RecentFiles.missing != "";
     private property <bool> pending: root.draft != root.original;
     private property <bool> structure;
     private property <bool> formats-open;
@@ -488,11 +492,12 @@ export component JadawelEditor inherits Window {
         }
         root.confirming-stale = false;
         root.omissions = "";
+        root.replace-path = "";
         root.dialog = "";
         root.message = "";
         root.focus-grid();
     }
-    function confirm() {
+    public function confirm() {
         if (root.update-installing) { return; }
         if (root.file-dialog && root.recalc-incomplete && !root.confirming-stale) {
             root.confirming-stale = true;
@@ -500,6 +505,10 @@ export component JadawelEditor inherits Window {
             cancel-button.focus-button();
         } else if (root.dialog == "discard") { root.discard(); }
         else if (root.dialog == "update") { root.quick-save(false); }
+        else if (root.dialog == "open") {
+            if (root.is-file(root.parameter)) { root.dismiss(); root.open-path(root.parameter); }
+            else { root.message = root.ui-rtl ? "لا يوجد ملف بهذا المسار." : "There is no file with this path."; }
+        }
         else if (root.action(root.dialog == "export" ? EditAction.export :
                      root.dialog == "save" ? EditAction.save :
                      root.dialog == "delete" ? EditAction.delete-sheet : EditAction.rename,0)) {
@@ -547,6 +556,7 @@ export component JadawelEditor inherits Window {
     // The editor's existing commands, as the command field lists them.
     out property <[PaletteItem]> commands: [
         { id: 49, ar: "مصنف جديد", en: "New workbook", keys: "Ctrl+N" },
+        { id: 200, ar: "فتح ملف", en: "Open a file", keys: "Ctrl+O" },
         { id: 0, ar: "حفظ", en: "Save", keys: "Ctrl+S" },
         { id: 101, ar: "حفظ باسم", en: "Save as", keys: "Ctrl+Shift+S" },
         { id: 1, ar: "تصدير المصنف أو الورقة النشطة", en: "Export workbook or active sheet", keys: "" },
@@ -656,8 +666,9 @@ export component JadawelEditor inherits Window {
         }
         if (id == 0) { root.quick-save(false); }
         else if (id == 49) { root.start-new(); }
-        else if id == 101 { root.open-dialog("save",root.save-path); }
-        else if (id == 1) { root.open-dialog("export",root.export-path); }
+        else if (id == 200) { root.start-open(); }
+        else if id == 101 { root.save-as(); }
+        else if (id == 1) { root.export(); }
         else if (id == 2) { root.run-action(EditAction.undo,0); }
         else if (id == 3) { root.run-action(EditAction.redo,0); }
         else if (id == 4) { root.run-action(EditAction.bold,0); }
@@ -708,6 +719,8 @@ export component JadawelEditor inherits Window {
         saved: root.on-disk && !root.dirty && !root.pending;
         unsaved: root.dirty || root.pending;
         show-save: !root.read-only && !root.update-installing;
+        busy: root.update-installing;
+        menu-closed => { root.focus-grid(); }
         show-language: true;
         can-rename: false;
         maximized: root.maximized;
@@ -894,8 +907,9 @@ export component JadawelEditor inherits Window {
                 }
                 return reject;
             }
-            if ev.text == Key.F12 { root.open-dialog("save",root.save-path); return accept; }
+            if ev.text == Key.F12 { root.save-as(); return accept; }
             if ((ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.shift && !ev.modifiers.alt && Keyboard.is(ev.text,"n","ى")) { root.start-new(); return accept; }
+            if ((ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.shift && !ev.modifiers.alt && Keyboard.is(ev.text,"o","خ")) { root.start-open(); return accept; }
             // The font and size fields keep their own editing keys.
             if (CellFormat.typing && ev.text != Key.F6 && !((ev.modifiers.control || ev.modifiers.meta) && Keyboard.is(ev.text,"s","س"))) {
                 if (ev.text == Key.Escape) { root.focus-grid(); return accept; }
@@ -931,7 +945,7 @@ export component JadawelEditor inherits Window {
                     root.toggle-page();
                     return accept;
                 }
-                if (Keyboard.is(ev.text,"s","س")) { if ev.modifiers.shift { root.open-dialog("save",root.save-path); } else { root.quick-save(false); } return accept; }
+                if (Keyboard.is(ev.text,"s","س")) { if ev.modifiers.shift { root.save-as(); } else { root.quick-save(false); } return accept; }
                 if (Keyboard.is(ev.text,"b","لا")) { root.run-action(EditAction.bold,0); return accept; }
                 if (Keyboard.is(ev.text,"i","ه")) { root.run-action(EditAction.italic,0); return accept; }
                 if (Keyboard.is(ev.text,"z","ئ")) {
@@ -981,7 +995,7 @@ export component JadawelEditor inherits Window {
             Rectangle { x: 14px; y: parent.height - 60px; width: 20px; height: 1px; background: Tokens.border-card; }
             IconButton { x: 8px; y: parent.height - 47px; size: 32px; icon: AppIcons.export;
                 text: root.ui-rtl ? "تصدير" : "Export"; enabled: !root.update-installing;
-                clicked => { root.open-dialog("export",root.export-path); } }
+                clicked => { root.export(); } }
         }
 
         main := Rectangle {
@@ -1061,7 +1075,7 @@ export component JadawelEditor inherits Window {
                     text: root.ui-rtl ? root.fill-across-ar : root.fill-across-en;
                     clicked => { root.run-action(EditAction.fill-right,0); } }
                 // The page and the quick formats are at the opposite end.
-                if root.dark-theme: IconButton { x: tools.start(parent.width - 168px,28px); y: 8px; icon: root.page-dark ? JadawelIcons.white-page : JadawelIcons.dark-page; checked: root.page-dark; enabled: !root.update-installing;
+                if root.dark-theme: IconButton { x: tools.start(parent.width - 168px,28px); y: 8px; icon: root.page-dark ? AppIcons.white-page : AppIcons.dark-page; checked: root.page-dark; enabled: !root.update-installing;
                     text: root.page-dark ? (root.ui-rtl ? "صفحة بيضاء" : "White page") : (root.ui-rtl ? "صفحة داكنة" : "Dark page");
                     clicked => { root.toggle-page(); root.focus-grid(); } }
                 if root.dark-theme: Rectangle {
@@ -1628,6 +1642,7 @@ export component JadawelEditor inherits Window {
                 Label { x: 20px; y: 16px; width: 440px; height: 24px; font-weight: 600; font-size: 13.5px;
                     text: root.dialog == "save" ? (root.ui-rtl ? "حفظ باسم جديد بصيغة ⁦" + root.file-kind + "⁩" : "Save as a new " + root.file-kind + " file")
                         : root.dialog == "export" ? (root.ui-rtl ? "تصدير المصنف أو الورقة النشطة" : "Export workbook or active sheet")
+                        : root.dialog == "open" ? (root.ui-rtl ? "اكتب مسار الملف الذي تريد فتحه" : "Type the path of the file to open")
                         : root.dialog == "rename" ? (root.ui-rtl ? "تسمية الورقة" : "Rename sheet")
                         : root.dialog == "delete" ? (root.ui-rtl ? "حذف الورقة؟" : "Delete sheet?")
                         : root.dialog == "update" ? (root.ui-rtl ? "هل تريد حفظ تغييراتك قبل التحديث؟" : "Save your changes before updating?")
@@ -1649,6 +1664,8 @@ export component JadawelEditor inherits Window {
                     color: root.message != "" ? Tokens.err-ink : root.confirming-stale ? Tokens.warn-ink : Tokens.ink-body;
                     text: root.message != "" ? root.message : root.confirming-stale
                         ? (root.ui-rtl ? "قد تكون نتائج الصيغ المحفوظة قديمة. هل تريد استخدامها؟" : "Continue with potentially stale formula results?")
+                        : root.file-dialog && root.replace-path != "" && root.parameter == root.replace-path
+                        ? (root.ui-rtl ? "سيُستبدل الملف الذي اخترته." : "This replaces the file you chose.")
                         : root.file-dialog
                         ? (root.ui-rtl ? "أدخل مسار ملف جديد. لن يُستبدل أي ملف موجود." : "Enter a new file path. Existing files are never replaced.") : ""; }
                 losses := Flickable {
@@ -1679,6 +1696,7 @@ export component JadawelEditor inherits Window {
                         : root.dialog == "discard" ? (root.ui-rtl ? "تجاهل التغييرات" : "Discard changes")
                         : root.dialog == "delete" ? (root.ui-rtl ? "حذف الورقة" : "Delete sheet")
                         : root.dialog == "export" ? (root.ui-rtl ? "تصدير" : "Export")
+                        : root.dialog == "open" ? (root.ui-rtl ? "فتح" : "Open")
                         : root.dialog == "save" || root.dialog == "update" ? (root.ui-rtl ? "حفظ" : "Save") : (root.ui-rtl ? "تطبيق" : "Apply");
                     clicked => { root.confirm(); } }
             }
@@ -1708,15 +1726,57 @@ export component JadawelEditor inherits Window {
     callback open-file(string) -> bool;
     /// Open a blank workbook in a window of its own. False when it could not start.
     callback new-workbook() -> bool;
+    /// Ask for files with the system's own window, and open them.
+    callback open-files();
+    /// Open the file with this path.
+    callback open-path(string);
+    callback is-file(string) -> bool;
+    /// The workbook was saved as this new file.
+    callback saved-as(string);
+    function start-open() {
+        if root.update-installing || root.update-asking { return; }
+        root.open-files();
+    }
     function start-new() {
+        if root.update-installing || root.update-asking { return; }
         if !root.new-workbook() {
             root.message = root.ui-rtl ? "تعذّر فتح نافذة جديدة." : "Could not open a new window.";
         }
         root.focus-grid();
     }
+    /// Ask with the system's window where to save, or to export (true). False
+    /// where nothing can ask.
+    callback ask-save(bool) -> bool;
+    /// The file that the user chose to replace, in the system's window.
+    in-out property <string> replace-path;
+    public function save-as() {
+        if root.update-installing || !root.action(EditAction.commit,0) { return; }
+        if !root.ask-save(false) { root.open-dialog("save",root.save-path); }
+    }
+    public function export() {
+        if root.update-installing || root.update-asking || !root.action(EditAction.commit,0) { return; }
+        if !root.ask-save(true) { root.open-dialog("export",root.export-path); }
+    }
+    /// Save as, or export to, the file chosen in the system's window. What it
+    /// would lose, and results that may be old, are shown first.
+    public function save-to(path: string, exporting: bool) {
+        // Something may have been typed while the system's window was open.
+        if root.update-installing || !root.action(EditAction.commit,0) { return; }
+        if root.recalc-incomplete || root.file-omissions(path,root.ui-rtl) != "" {
+            root.open-dialog(exporting ? "export" : "save",path);
+            return;
+        }
+        root.parameter = path;
+        let saved = root.action(exporting ? EditAction.export : EditAction.save,0);
+        root.replace-path = "";
+        if !root.update-asking { root.focus-grid(); }
+        else if saved { root.update-answer(true); }
+        // The question stays open, with the reason.
+        else { root.show-update-question(); }
+    }
     public function quick-save(confirmed: bool) {
         if root.update-installing { return; }
-        if !root.can-replace && !root.other-format { root.open-dialog("save",root.save-path); return; }
+        if !root.can-replace && !root.other-format { root.save-as(); return; }
         root.save-warning = "";
         root.recovery = false;
         root.copy-only = false;
@@ -1743,10 +1803,14 @@ export component JadawelEditor inherits Window {
         visible: root.save-warning != "";
         question: root.recovery ? SaveQuestion.recovered : root.copy-only ? SaveQuestion.copy : SaveQuestion.replace;
         text: root.save-warning;
-        copy => { root.end-warning(); root.open-dialog("save",root.save-path); }
+        copy => { root.end-warning(); root.save-as(); }
         replace => { root.quick-save(true); }
         open-recovered => { root.end-warning(); root.answer-recovered(true); }
         delete-recovered => { root.end-warning(); root.answer-recovered(false); }
         dismissed => { root.end-warning(); }
+    }
+    if RecentFiles.missing != "": MissingFile {
+        width: 100%; height: 100%;
+        answered => { root.focus-grid(); }
     }
 }
