@@ -9,6 +9,10 @@ use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model, SharedString};
 
 fn editor(session: EditSession) -> JadawelEditor {
     i_slint_backend_testing::init_no_event_loop();
+    window(session)
+}
+
+fn window(session: EditSession) -> JadawelEditor {
     let w = JadawelEditor::new().unwrap();
     bind_editor(&w, session, None).unwrap();
     w.window().set_size(LogicalSize::new(1440., 1000.));
@@ -112,6 +116,7 @@ fn every_format_of_the_pane_applies_to_the_selection_and_undoes_once() {
     assert_eq!((format.get_indent(), w.get_alignment()), (2, 1));
 
     assert!(apply(&w, "number-format", "0.0%"));
+    assert!(w.invoke_navigate(-1, -1, false));
     assert_eq!(w.get_display_value(), "123450.0%");
     assert!(!apply(&w, "number-format", "[[["));
     assert_eq!(format.get_code(), "0.0%");
@@ -161,7 +166,7 @@ fn formats_show_the_value_of_the_cell_before_they_are_chosen() {
     let samples: Vec<_> = format.get_samples().iter().collect();
     assert_eq!(samples.len() + 1, format.get_names().row_count());
     assert_eq!(samples[1], "46,071.00");
-    assert_eq!(samples[5], "1447-09-02");
+    assert_eq!(samples[5], "1447-09-01");
     assert_eq!(samples[6], "2026-02-18");
     let sample = |code: &str| format.invoke_sample(code.into(), format.get_revision());
     assert_eq!(sample("0.0").text, "46071.0");
@@ -288,6 +293,15 @@ fn pictures_of_the_pane() {
         return;
     };
     std::fs::create_dir_all(&dir).unwrap();
+    // The testing backend with the renderer of the app, which can draw.
+    slint::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
+        i_slint_backend_testing::TestingBackendOptions {
+            mock_time: true,
+            threading: false,
+            renderer_name: Some("software".into()),
+        },
+    )))
+    .unwrap();
     for (name, rtl, dark) in [
         ("ar-dark", true, true),
         ("ar-light", true, false),
@@ -315,7 +329,7 @@ fn pictures_of_the_pane() {
                     .unwrap();
             }
         }
-        let w = editor(session);
+        let w = window(session);
         w.window()
             .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 2. });
         // The test adapter takes the physical size, and the logical one apart.

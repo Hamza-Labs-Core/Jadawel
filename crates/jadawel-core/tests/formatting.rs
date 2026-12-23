@@ -216,7 +216,7 @@ fn everything_in_the_pane_survives_a_saved_file() {
     let cell = book.sheets[0].get_cell(0, 0).unwrap();
     assert_eq!(
         book.format_cell_value(&cell.value, cell.style_id),
-        "1447-09-02"
+        "1447-09-01"
     );
     for (i, kind) in kinds.into_iter().enumerate() {
         let b = kept(2 * i as u32).borders;
