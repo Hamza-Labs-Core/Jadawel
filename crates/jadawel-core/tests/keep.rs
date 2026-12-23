@@ -5,11 +5,12 @@ mod package;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use jadawel_core::edit::BorderPatch;
+use jadawel_core::edit::{BorderPatch, TableSetup};
 use jadawel_core::losses::{
     losses_on_save, losses_on_save_as, sheets_macros_may_miss, LossKind as K,
 };
 use jadawel_core::model::{BorderEdge, BorderLineStyle, CellValue, Color, MergedRange};
+use jadawel_core::table_looks::{Layout, Look};
 use jadawel_core::{write_excel, write_xlsx, EditSession, ExcelKind, StylePatch, Workbook};
 use package::{Package, ARABIC, ARABIC_NAME, MAIN, REL, SALES};
 
@@ -82,7 +83,9 @@ fn cells(wb: &Workbook) -> Vec<String> {
             found.push(format!(
                 "{at:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
                 cell.value,
-                cell.formula,
+                cell.formula
+                    .as_deref()
+                    .map(jadawel_core::formula::shown_formula),
                 style.font,
                 style.fill,
                 style.borders,
@@ -316,6 +319,11 @@ fn saved_without_a_question(name: &str, edit: impl FnOnce(&mut EditSession)) -> 
     let saved = save(name, &package, &session);
     let gone: Vec<String> = elements(&package, ARABIC)
         .into_iter()
+        // These have the sizes and the used area.
+        .filter(|element| {
+            let name = element.split(' ').next().unwrap_or_default();
+            !matches!(name, "sheetFormatPr" | "col" | "dimension")
+        })
         .filter(|element| !elements(&saved, ARABIC).contains(element))
         .collect();
     assert_eq!(gone, [""; 0], "{name}");
@@ -346,6 +354,56 @@ fn formats_are_saved_without_a_question() {
     for xml in ["FF010203", "FF040506", "0.000", "double"] {
         assert!(saved.text(STYLES).contains(xml), "{xml}");
     }
+}
+
+#[test]
+fn sizes_and_hidden_rows_are_saved_without_a_question() {
+    let saved = saved_without_a_question("sizes", |session| {
+        session.set_col_widths(1, 0..=2, 200.0).unwrap();
+        session.set_row_heights(1, 0..=1, 60.0).unwrap();
+        session.hide_rows(1, 20..=1_048_575).unwrap();
+        session.hide_cols(1, 5..=5).unwrap();
+    });
+    assert!(saved.text(ARABIC).contains("customHeight=\"1\""));
+    assert!(saved.text(ARABIC).contains("zeroHeight=\"1\""));
+}
+
+#[test]
+fn a_table_and_its_style_are_saved_without_a_question() {
+    let look = Look {
+        hue: 2,
+        layout: Layout::Strong,
+    };
+    let saved = saved_without_a_question("table", |session| {
+        let setup = TableSetup {
+            name: "Branches".into(),
+            header_row: true,
+            total_row: true,
+            banded_rows: true,
+            banded_columns: false,
+            first_column: false,
+            last_column: false,
+            style: Some(look.style_name()),
+            total_label: "الإجمالي".into(),
+        };
+        let cells = MergedRange::clamped(11, 6, 14, 8);
+        session.format_as_table(1, cells, &setup).unwrap();
+    });
+    assert!(saved.text(STYLES).contains(&look.style_name()));
+    assert!(elements(&saved, ARABIC)
+        .iter()
+        .any(|element| element.starts_with("tablePart ")));
+}
+
+#[test]
+fn a_result_in_many_cells_is_saved_without_a_question() {
+    let saved = saved_without_a_question("result", |session| {
+        session
+            .set_cell_input(1, 11, 6, "=SORT(A1:B10,1,-1)")
+            .unwrap();
+    });
+    let cell = r#"cm="1"><f t="array" ref="G12:H21">_xlfn._xlws.SORT("#;
+    assert!(saved.text(ARABIC).contains(cell));
 }
 
 #[test]
@@ -934,7 +992,7 @@ fn rules_that_call_the_macros_count_too() {
     let macros = plain.clone().part(VBA, types, vec![1]);
     for (package, file) in [
         (macros, "<f>UNIQUE(A1)</f>"),
-        (plain, "<f>_xlfn.UNIQUE(A1)</f>"),
+        (plain, " ref=\"D1\">_xlfn.UNIQUE(A1)</f>"),
     ] {
         let mut session = open(&package);
         session.set_cell_input(0, 0, 3, "=UNIQUE(A1)").unwrap();

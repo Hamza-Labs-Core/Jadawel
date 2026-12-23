@@ -66,7 +66,7 @@ kinds! {
     /// Zoom, split windows, page view, hidden headings and zeros.
     View,
     CustomViews,
-    /// Default sizes and settings of very wide column ranges.
+    /// The default width of columns, in characters.
     RowsColumns,
     Theme,
     NamedStyles,
@@ -376,15 +376,13 @@ const SHEET_FORMAT: Known = Known {
         "defaultRowHeight",
         "defaultColWidth",
         "customHeight",
+        "zeroHeight",
         "thickTop",
         "thickBottom",
         "outlineLevelRow",
         "outlineLevelCol",
     ],
-    lost: &[
-        ("baseColWidth", K::RowsColumns, &["8"]),
-        ("zeroHeight", K::RowsColumns, OFF),
-    ],
+    lost: &[("baseColWidth", K::RowsColumns, &["8"])],
     children: &[],
 };
 const COLS: Known = Known {
@@ -431,12 +429,9 @@ const ROW: Known = Known {
     children: &[("c", Fine)],
 };
 const CELL: Known = Known {
-    attributes: &["r", "s", "t"],
-    lost: &[
-        ("cm", K::SpilledFormulas, &["0"]),
-        ("vm", K::RichValues, &["0"]),
-        ("ph", K::Phonetic, OFF),
-    ],
+    // `CellContent::cell` looks at `cm`.
+    attributes: &["r", "s", "t", "cm"],
+    lost: &[("vm", K::RichValues, &["0"]), ("ph", K::Phonetic, OFF)],
     children: &[
         ("v", Fine),
         ("f", Child::Known(&FORMULA)),
@@ -901,6 +896,10 @@ pub(crate) struct CellContent {
     /// Indexes of formats and strings that lose something. Most lose nothing.
     styles: HashMap<usize, KindSet>,
     strings: HashMap<usize, KindSet>,
+    /// For each `cm` from 1 on, whether the formula fills as many cells as it needs.
+    spilling: Vec<bool>,
+    /// The metadata of the file has no other use.
+    pub(crate) only_spills: bool,
 }
 
 fn font(node: Node<'_, '_>) -> KindSet {
@@ -1104,13 +1103,6 @@ impl Unkept {
             found.insert(K::View);
         }
         for col in child(root, "cols").into_iter().flat_map(elements) {
-            let number = |name| col.attribute(name).and_then(|v| v.parse::<u32>().ok());
-            if let (Some(min), Some(max)) = (number("min"), number("max")) {
-                // `parse_worksheet` reads this many columns of a range.
-                if max.saturating_sub(min) > 1024 {
-                    found.insert(K::RowsColumns);
-                }
-            }
             cells.style(col.attribute("style"), found);
         }
         for row in child(root, "sheetData").into_iter().flat_map(elements) {
@@ -1145,6 +1137,34 @@ impl Unkept {
 }
 
 impl CellContent {
+    /// Go through `xl/metadata.xml`, which says what the `cm` of a cell means. The one
+    /// meaning that is known is that its formula fills as many cells as it needs.
+    pub(crate) fn metadata(&mut self, root: Node<'_, '_>) {
+        let types: Vec<bool> = child(root, "metadataTypes")
+            .into_iter()
+            .flat_map(elements)
+            .map(|n| n.attribute("name") == Some("XLDAPR"))
+            .collect();
+        let of_cells = child(root, "cellMetadata").into_iter().flat_map(elements);
+        self.spilling = of_cells
+            .map(|block| {
+                let mut records = elements(block).map(|record| {
+                    let kind = record.attribute("t").and_then(|t| t.parse::<usize>().ok());
+                    let kind = kind.and_then(|t| types.get(t.checked_sub(1)?));
+                    kind.copied().unwrap_or(false)
+                });
+                records.next() == Some(true) && records.next().is_none()
+            })
+            .collect();
+        self.only_spills = !types.is_empty() && types.iter().all(|spills| *spills);
+    }
+
+    pub(crate) fn spills(&self, cell: Node<'_, '_>) -> bool {
+        let index = cell.attribute("cm").and_then(|cm| cm.parse::<usize>().ok());
+        let index = index.and_then(|index| index.checked_sub(1));
+        index.is_some_and(|index| self.spilling.get(index) == Some(&true))
+    }
+
     /// Go through `xl/sharedStrings.xml`.
     pub(crate) fn strings(&mut self, root: Node<'_, '_>) {
         let items = root.children().filter(|n| n.tag_name().name() == "si");
@@ -1169,6 +1189,11 @@ impl CellContent {
 
     fn cell(&self, cell: Node<'_, '_>, found: &mut KindSet) {
         walk(cell, &CELL, found);
+        let is_array = |f: Node<'_, '_>| f.attribute("t") == Some("array");
+        let kept = self.spills(cell) && child(cell, "f").is_some_and(is_array);
+        if !kept && cell.attribute("cm").is_some_and(|cm| cm != "0") {
+            found.insert(K::SpilledFormulas);
+        }
         self.style(cell.attribute("s"), found);
         let shared = cell.attribute("t") == Some("s") && !self.strings.is_empty();
         for part in elements(cell) {

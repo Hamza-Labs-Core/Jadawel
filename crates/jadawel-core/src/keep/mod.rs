@@ -12,6 +12,7 @@
 //! names it.
 mod adjust;
 mod carry;
+mod metadata;
 mod package;
 mod plan;
 mod sheet;
@@ -193,6 +194,10 @@ impl SpecialCell {
             ("cm", LossKind::SpilledFormulas),
             ("vm", LossKind::RichValues),
         ] {
+            // A formula that fills the cells it needs says so in the model.
+            if name == "cm" && cell.spill.is_some() {
+                continue;
+            }
             let value = node.attribute(name).and_then(|v| v.parse::<u32>().ok());
             if let Some(value) = value.filter(|v| *v > 0) {
                 special.attributes += &format!(" {name}=\"{value}\"");
@@ -259,6 +264,7 @@ fn print(sheet: &Sheet) -> u64 {
         cell.style_id.hash(&mut state);
         cell.formula.hash(&mut state);
         cell.array_range.hash(&mut state);
+        cell.spill.is_some().hash(&mut state);
         std::mem::discriminant(&cell.value).hash(&mut state);
         match &cell.value {
             CellValue::Empty => {}

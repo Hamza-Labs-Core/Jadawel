@@ -87,8 +87,10 @@ fn typing_formula_navigation_recalc_cancel_and_history() {
 fn ranges_styles_and_structure() {
     let w = editor(EditSession::new_blank(false));
     input(&w, "0.5");
+    assert_eq!(w.get_count(), "");
     assert!(w.invoke_navigate(0, 1, true));
-    assert_eq!(w.get_count(), "2");
+    // The empty cell is not counted.
+    assert_eq!(w.get_count(), "1");
     ctrl(&w, "b");
     ctrl(&w, "i");
     act(&w, A::Fill, 2);
@@ -1140,7 +1142,7 @@ fn unparseable_array_with_empty_anchor_marks_recalc_incomplete() {
         1,
         Cell {
             value: CellValue::Empty,
-            formula: Some("A1*{1;2}".into()),
+            formula: Some("A1*{1;2".into()),
             array_range: Some(MergedRange::clamped(0, 1, 1, 1)),
             ..Default::default()
         },
@@ -2183,6 +2185,21 @@ fn toolbar_preserves_quick_commands() {
         (62, "Inside borders"),
         (63, "No borders"),
         (64, "Go to the format pane"),
+        (65, "Wrap text"),
+        (66, "Column width"),
+        (67, "Best fit columns"),
+        (68, "Hide columns"),
+        (69, "Unhide columns"),
+        (70, "Row height"),
+        (71, "Best fit rows"),
+        (72, "Hide rows"),
+        (73, "Unhide rows"),
+        (74, "Select column"),
+        (75, "Select row"),
+        (76, "Select all"),
+        (77, "Find and replace"),
+        (78, "Format as table"),
+        (79, "Convert table to range"),
     ];
     for rtl in [false, true] {
         w.set_ui_rtl(rtl);

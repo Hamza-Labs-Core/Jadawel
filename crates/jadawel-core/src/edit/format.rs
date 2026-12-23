@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Borders of a range, number formats, and the row height that a larger font needs.
 use super::*;
-use crate::model::{BorderEdge, BorderLineStyle, Borders, MAX_FONT_SIZE_PT, MIN_FONT_SIZE_PT};
+use crate::model::{
+    BorderEdge, BorderLineStyle, Borders, RowSpec, MAX_FONT_SIZE_PT, MIN_FONT_SIZE_PT,
+};
 use std::collections::HashMap;
 
 /// Shown for a number format that Excel would refuse.
@@ -68,7 +70,7 @@ pub fn number_format_is_valid(code: &str) -> bool {
 }
 
 /// The row height that shows one line of this size, in logical pixels.
-fn line_height(points: f32) -> f32 {
+pub(super) fn line_height(points: f32) -> f32 {
     ((points * 1.7).ceil() + 1.0).min(MAX_ROW_PX)
 }
 
@@ -77,27 +79,39 @@ pub(super) fn base_style(wb: &Workbook, sheet: &Sheet, row: u32, col: u32) -> us
     sheet
         .get_cell(row, col)
         .map(|cell| cell.style_id)
-        .or_else(|| sheet.rows.get(&row).and_then(|spec| spec.default_style_id))
-        .or_else(|| {
-            let spec = sheet.columns.get(&col);
-            spec.and_then(|spec| spec.default_style_id)
-        })
+        .or_else(|| sheet.empty_style(row, col))
         .filter(|&id| id < wb.styles.len())
         .unwrap_or(0)
 }
 
-/// Rows without room for text of this size grow, as in Excel. No row gets smaller.
+/// Rows without room for text of this size grow, as in Excel, unless they have a height
+/// of their own. No row gets smaller.
 pub(super) fn grow_rows(sheet: &mut Sheet, rows: std::ops::RangeInclusive<u32>, points: f32) {
     let needed = line_height(points);
     if needed <= sheet.default_row_height_px && sheet.rows.is_empty() {
         return;
     }
     for row in rows {
-        if sheet.is_row_hidden(row) || sheet.row_height_px(row) >= needed {
+        let own = |spec: &RowSpec| spec.height_px.is_some() && !spec.fitted;
+        if sheet.is_row_hidden(row)
+            || sheet.rows.get(&row).is_some_and(own)
+            || sheet.row_height_px(row) >= needed
+        {
             continue;
         }
-        sheet.rows.entry(row).or_default().height_px = Some(needed);
+        let spec = sheet.rows.entry(row).or_default();
+        spec.height_px = Some(needed);
+        spec.fitted = true;
     }
+}
+
+fn check_new_cells(count: usize) -> Result<()> {
+    if count > MAX_RANGE_EDIT_CELLS {
+        return Err(JadawelError::SecurityLimit(
+            "styled range exceeds maximum cell count".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// What a range command does to the lines of one cell.
@@ -306,6 +320,127 @@ impl EditSession {
                 id
             };
             self.set_style_id(sheet_idx, r, c, id);
+        }
+        Ok(())
+    }
+
+    /// Format whole rows or columns: the cells they have, and the style that the empty
+    /// ones get. A filter leaves the rows that it hides as they are.
+    pub(super) fn set_axis_style(
+        &mut self,
+        sheet_idx: usize,
+        range: MergedRange,
+        patch: &StylePatch,
+    ) -> Result<()> {
+        self.ensure_editable()?;
+        let sheet = &self.wb.sheets[sheet_idx];
+        let rows = range.start_row..=range.end_row;
+        let cols = range.start_col..=range.end_col;
+        let by_col = size::is_all_rows(&rows);
+        let every = by_col && size::is_all_cols(&cols);
+
+        let mut cells: Vec<(u32, u32)> = sheet
+            .cells
+            .range((range.start_row, 0)..=(range.end_row, u32::MAX))
+            .map(|(&at, _)| at)
+            .filter(|(row, col)| cols.contains(col) && !sheet.filtered_out(*row))
+            .collect();
+        // Cells that are not there yet, and need a style that differs from their line's.
+        let mut keep: Vec<(u32, u32)> = Vec::new();
+        let mut styled_rows: Vec<u32> = Vec::new();
+        if by_col {
+            for (&row, spec) in &sheet.rows {
+                if sheet.filtered_out(row) {
+                    keep.extend(cols.clone().map(|col| (row, col)));
+                } else if spec.default_style_id.is_some() {
+                    styled_rows.push(row);
+                    if !every {
+                        cells.extend(cols.clone().map(|col| (row, col)));
+                    }
+                }
+                check_new_cells(keep.len() + cells.len())?;
+            }
+            if !every {
+                styled_rows.clear();
+            }
+            keep.retain(|&(row, col)| sheet.get_cell(row, col).is_none());
+        } else {
+            // Each of the rows gets a record.
+            check_new_cells(rows.clone().count())?;
+            styled_rows = rows
+                .clone()
+                .filter(|&row| !sheet.filtered_out(row))
+                .collect();
+            for (&col, _) in sheet
+                .columns
+                .iter()
+                .filter(|(_, s)| s.default_style_id.is_some())
+            {
+                cells.extend(styled_rows.iter().map(|&row| (row, col)));
+                check_new_cells(cells.len())?;
+            }
+        }
+        cells.sort_unstable();
+        cells.dedup();
+        let new = cells
+            .iter()
+            .filter(|(r, c)| sheet.get_cell(*r, *c).is_none());
+        if self.total_cells() + new.count() + keep.len() > MAX_EDIT_WORKBOOK_CELLS {
+            return Err(JadawelError::SecurityLimit(
+                "workbook cell budget exceeded".to_string(),
+            ));
+        }
+
+        self.push_undo_checkpoint();
+        let mut known: HashMap<usize, usize> = HashMap::new();
+        let mut patched = |session: &mut Self, old: usize| {
+            *known.entry(old).or_insert_with(|| {
+                let mut style = session.wb.style(old).clone();
+                patch.apply_to(&mut style);
+                session.intern_style(style)
+            })
+        };
+        for (row, col) in keep {
+            let style_id = base_style(&self.wb, &self.wb.sheets[sheet_idx], row, col);
+            let cell = Cell {
+                style_id,
+                ..Cell::default()
+            };
+            self.wb.sheets[sheet_idx].set_cell(row, col, cell);
+        }
+        for (row, col) in cells {
+            let old = base_style(&self.wb, &self.wb.sheets[sheet_idx], row, col);
+            let id = patched(self, old);
+            let sheet = &mut self.wb.sheets[sheet_idx];
+            if let Some(cell) = sheet.get_cell_mut(row, col) {
+                cell.style_id = id;
+            } else {
+                let cell = Cell {
+                    style_id: id,
+                    ..Cell::default()
+                };
+                sheet.set_cell(row, col, cell);
+            }
+        }
+        for row in styled_rows {
+            let old = self.wb.sheets[sheet_idx].rows.get(&row);
+            let id = patched(
+                self,
+                old.and_then(|spec| spec.default_style_id).unwrap_or(0),
+            );
+            let sheet = &mut self.wb.sheets[sheet_idx];
+            sheet.rows.entry(row).or_default().default_style_id = Some(id);
+        }
+        if by_col {
+            for col in cols {
+                let old = self.wb.sheets[sheet_idx].columns.get(&col);
+                let id = patched(
+                    self,
+                    old.and_then(|spec| spec.default_style_id).unwrap_or(0),
+                );
+                let sheet = &mut self.wb.sheets[sheet_idx];
+                sheet.columns.entry(col).or_default().default_style_id = Some(id);
+            }
         }
         Ok(())
     }

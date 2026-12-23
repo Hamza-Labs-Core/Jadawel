@@ -12,8 +12,10 @@ On a Mac, use <kbd>Cmd</kbd> instead of <kbd>Ctrl</kbd>.
 | <kbd>Ctrl+S</kbd> | Save |
 | <kbd>Ctrl+Shift+S</kbd>, <kbd>F12</kbd> | Save as |
 | <kbd>Ctrl+F</kbd> | Find in sheet |
+| <kbd>Ctrl+H</kbd> | Find and replace |
 | <kbd>Ctrl+Shift+L</kbd> | Sort and filter |
 | <kbd>Alt+F1</kbd> | Insert chart |
+| <kbd>Ctrl+T</kbd> or <kbd>Ctrl+L</kbd> | Format as table, or change the table |
 | <kbd>Ctrl+B</kbd> | Bold |
 | <kbd>Ctrl+I</kbd> | Italic |
 | <kbd>Ctrl+U</kbd> | Underline |
@@ -51,6 +53,12 @@ On a Mac, use <kbd>Cmd</kbd> instead of <kbd>Ctrl</kbd>.
 | <kbd>Ctrl+D</kbd> | Fill down |
 | <kbd>Ctrl+R</kbd> | Fill right, or left in a right-to-left sheet |
 | <kbd>Delete</kbd> or <kbd>Backspace</kbd> | Clear contents |
+| <kbd>Ctrl+A</kbd> | Select the whole sheet |
+| <kbd>Ctrl+Space</kbd> | Select the column |
+| <kbd>Shift+Space</kbd> | Select the row |
+| <kbd>Ctrl+9</kbd> | Hide rows |
+| <kbd>Ctrl+0</kbd> | Hide columns |
+| Menu key or <kbd>Shift+F10</kbd> | Open the menu of the selected columns or rows |
 | <kbd>F2</kbd> | Edit the cell |
 | Any character | Start typing in the cell |
 | <kbd>Esc</kbd> | Cancel what you typed, or cancel a cut |
@@ -71,6 +79,7 @@ On a Mac, use <kbd>Cmd</kbd> instead of <kbd>Ctrl</kbd>.
 | --- | --- |
 | <kbd>F3</kbd> or <kbd>Enter</kbd> | Next match |
 | <kbd>Shift+F3</kbd> or <kbd>Shift+Enter</kbd> | Previous match |
+| <kbd>Enter</kbd> in **Replace with** | Replace this match and go to the next one |
 | <kbd>Esc</kbd> | Close the find box |
 | <kbd>Tab</kbd>, <kbd>Shift+Tab</kbd> | Move between the box and its buttons |
 

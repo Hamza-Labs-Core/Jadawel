@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -150,6 +150,12 @@ pub fn parse_xlsx_from_zip(
         } else {
             Vec::new()
         };
+    if let Ok(Some(metadata)) = zip.read_utf8("xl/metadata.xml") {
+        // Without it, or when it is damaged, the formulas keep the cells that they fill now.
+        if let Ok(doc) = parse_xml_safe("xl/metadata.xml", &metadata, limits) {
+            lost_content.metadata(doc.root_element());
+        }
+    }
 
     // 5. Workbook manifest (`xl/workbook.xml`).
     let wb_xml = zip
@@ -320,6 +326,9 @@ pub fn parse_xlsx_from_zip(
     }
 
     normalize_parsed_tables(&mut wb);
+    if lost_content.only_spills {
+        read_sheets.insert("xl/metadata.xml".into());
+    }
     wb.source = Some(Arc::new(crate::keep::Source::new(shared_strings)));
     note_unkept_parts(zip, &mut wb, read_sheets, &preserved);
 
@@ -349,6 +358,9 @@ pub fn parse_xlsx_from_zip(
     }
     Ok(wb)
 }
+
+/// Hidden runs that are kept of a sheet whose missing rows are hidden.
+const MAX_HIDDEN_RUNS: usize = 1_000;
 
 /// Note the parts that nothing in the workbook holds.
 fn note_unkept_parts(
@@ -1308,6 +1320,8 @@ fn parse_worksheet(
         .descendants()
         .any(|n| n.has_tag_name("conditionalFormatting"));
     let mut shared_formulas: HashMap<u32, SharedFormulaDef> = HashMap::new();
+    let mut zero_height = false;
+    let mut shown_rows = BTreeSet::new();
     // Shared-formula followers that appeared before their anchor `<f t="shared" si="..."/>`.
     let mut pending_followers: Vec<(u32, u32, u32)> = Vec::new();
     let mut drawing_rids: Vec<String> = Vec::new();
@@ -1390,16 +1404,20 @@ fn parse_worksheet(
                         sheet.default_row_height_px = (ht * (96.0 / 72.0)).clamp(12.0, 400.0);
                     }
                 }
+                sheet.custom_default_height = is_xml_true(section.attribute("customHeight"));
+                zero_height = is_xml_true(section.attribute("zeroHeight"));
                 if let Some(cw) = section
                     .attribute("defaultColWidth")
                     .and_then(|s| s.parse::<f32>().ok())
                 {
                     if cw > 0.0 {
-                        sheet.default_col_width_px = excel_col_chars_to_px(cw);
+                        sheet.default_col_width_px = crate::columns::file_width_to_px(cw);
                     }
                 }
             }
             "cols" => {
+                // Valid entries do not overlap. A damaged file must not take longer.
+                let mut room = 4 * crate::model::MAX_EXCEL_COLS;
                 for col_node in section.children().filter(|n| n.tag_name().name() == "col") {
                     let min_c = col_node
                         .attribute("min")
@@ -1414,7 +1432,7 @@ fn parse_worksheet(
                     let width_px = col_node
                         .attribute("width")
                         .and_then(|s| s.parse::<f32>().ok())
-                        .map(excel_col_chars_to_px);
+                        .map(crate::columns::file_width_to_px);
                     let hidden = is_xml_true(col_node.attribute("hidden"));
                     let style = col_node
                         .attribute("style")
@@ -1422,7 +1440,8 @@ fn parse_worksheet(
 
                     let capped_max = max_c
                         .min(limits.max_col_index)
-                        .min(min_c.saturating_add(1024));
+                        .min(min_c.saturating_add(room));
+                    room -= (capped_max + 1).saturating_sub(min_c).min(room);
                     for c in min_c..=capped_max {
                         sheet.columns.insert(
                             c,
@@ -1462,6 +1481,11 @@ fn parse_worksheet(
                     let row_style = row_node
                         .attribute("s")
                         .and_then(|s| s.parse::<usize>().ok());
+                    if zero_height {
+                        shown_rows.insert(row_idx);
+                    }
+                    let fitted =
+                        height_px.is_some() && !is_xml_true(row_node.attribute("customHeight"));
                     let outline = outline_level(row_node);
                     let collapsed = is_xml_true(row_node.attribute("collapsed"));
                     if height_px.is_some()
@@ -1476,6 +1500,7 @@ fn parse_worksheet(
                                 height_px,
                                 hidden,
                                 default_style_id: row_style,
+                                fitted,
                                 outline,
                                 collapsed,
                             },
@@ -1501,7 +1526,7 @@ fn parse_worksheet(
                             )));
                         }
 
-                        let (cell, pending_si) = parse_cell_node(
+                        let (mut cell, pending_si) = parse_cell_node(
                             c_node,
                             r_idx,
                             c_idx,
@@ -1513,6 +1538,14 @@ fn parse_worksheet(
                             total_bytes,
                             limits,
                         )?;
+                        if lost_content.spills(c_node) {
+                            if let Some(range) = cell.array_range {
+                                cell.spill = Some(Arc::default());
+                                // In a damaged file, other cells keep what they have.
+                                let starts = (range.start_row, range.start_col) == (r_idx, c_idx);
+                                cell.array_range = starts.then_some(range);
+                            }
+                        }
                         if let Some(extra) = crate::keep::SpecialCell::read(c_node, &cell) {
                             special.insert((r_idx, c_idx), extra);
                         }
@@ -1866,6 +1899,20 @@ fn parse_worksheet(
         }
     }
 
+    if zero_height {
+        // Rows that are not in the file are hidden.
+        let mut next = 0;
+        for row in shown_rows {
+            if row > next && sheet.hidden_row_ranges.len() < MAX_HIDDEN_RUNS {
+                sheet.hidden_row_ranges.push((next, row - 1));
+            }
+            next = row + 1;
+        }
+        let last = limits.max_row_index.min(crate::model::MAX_EXCEL_ROWS - 1);
+        if next <= last {
+            sheet.hidden_row_ranges.push((next, last));
+        }
+    }
     if sheet.default_col_width_px <= 0.0 {
         sheet.default_col_width_px = DEFAULT_COL_WIDTH_PX;
     }
@@ -2008,6 +2055,7 @@ fn parse_cell_node(
             style_id,
             hyperlink: None,
             array_range,
+            spill: None,
         },
         pending_si,
     ))
@@ -2089,6 +2137,15 @@ pub fn shift_formula_refs(formula: &str, dr: i64, dc: i64) -> String {
                 .next_back()
                 .is_some_and(|p| p.is_alphanumeric() || p == '_' || p == '.');
 
+        if !prev_is_ident && (ch == '$' || ch.is_ascii_alphanumeric()) {
+            if let Some((whole, shifted)) =
+                crate::edit::parse_and_shift_whole_axis_range(&formula[i..], dr, dc)
+            {
+                out.push_str(shifted.as_deref().unwrap_or("#REF!"));
+                i += whole;
+                continue;
+            }
+        }
         if !prev_is_ident && (ch == '$' || ch.is_ascii_alphabetic()) {
             let mut j = i;
             let abs_col = bytes.get(j) == Some(&b'$');
@@ -2428,21 +2485,6 @@ fn parse_chart_series(chart_el: Node<'_, '_>, out: &mut Vec<ChartSeries>) {
         }
         out.push(s);
     }
-}
-
-/// Converts OOXML column width (in Calibri/Carlito 11pt MDW=7 characters) to
-/// Excel's exact logical pixel width: `8.43 -> 64px`, `20.0 -> 145px`.
-pub fn excel_col_chars_to_px(chars: f32) -> f32 {
-    if !chars.is_finite() || chars <= 0.0 {
-        return 0.0;
-    }
-    const MDW: f32 = 7.0;
-    let px = if chars < 1.0 {
-        (chars * (MDW + 5.0)).round()
-    } else {
-        (chars * MDW + 5.0).floor()
-    };
-    px.clamp(0.0, 2000.0)
 }
 
 fn attr_any_ns<'a>(node: Node<'a, 'a>, local_name: &str) -> Option<&'a str> {

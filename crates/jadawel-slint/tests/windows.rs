@@ -351,6 +351,13 @@ impl App {
             .count()
     }
 
+    /// Wait until no window keeps a record. One that was just saving its record
+    /// when the update was called off deletes it at its next look, and says
+    /// nothing if it does both between two lines of its log.
+    fn no_records(&self) {
+        until("the records to go", || self.records() == 0);
+    }
+
     /// Everything the starts of the new version opened, sorted.
     fn opened(&self) -> Vec<String> {
         let mut opened = lines(&self.root.join("opened"));
@@ -420,8 +427,8 @@ fn every_window_comes_back_once_and_any_cancel_keeps_them_all() {
         app.until(name, "asking=false frozen=false");
     }
     app.until("C", "dirty=true");
+    app.no_records();
     assert_eq!(app.running(), everyone);
-    assert_eq!(app.records(), 0);
 
     // The user cancels in the window that updates.
     app.order("A.update");
@@ -432,8 +439,8 @@ fn every_window_comes_back_once_and_any_cancel_keeps_them_all() {
     for name in everyone {
         app.until(name, "asking=false frozen=false");
     }
+    app.no_records();
     assert_eq!(app.running(), everyone);
-    assert_eq!(app.records(), 0);
     assert!(!app.root.join("replaced").exists());
 
     // This time the unsaved work is saved, and every window closes.

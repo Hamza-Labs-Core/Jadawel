@@ -37,6 +37,12 @@ const WORKSHEET_REL_TYPE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet";
 const STYLES_REL_TYPE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles";
+const METADATA_REL_TYPE: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sheetMetadata";
+/// What `cm="1"` on a cell means: its formula fills as many cells as it needs. Excel
+/// writes the same. Without it, Excel would show a fixed array formula in braces.
+const SPILL_METADATA: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<metadata xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:xda="http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray"><metadataTypes count="1"><metadataType name="XLDAPR" minSupportedVersion="120000" copy="1" pasteAll="1" pasteValues="1" merge="1" splitFirst="1" rowColShift="1" clearFormats="1" clearComments="1" assign="1" coerce="1" cellMeta="1"/></metadataTypes><futureMetadata name="XLDAPR" count="1"><bk><extLst><ext uri="{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}"><xda:dynamicArrayProperties fDynamic="1" fCollapsed="0"/></ext></extLst></bk></futureMetadata><cellMetadata count="1"><bk><rc t="1" v="0"/></bk></cellMetadata></metadata>"#;
 const SST_REL_TYPE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings";
 const TABLE_REL_TYPE: &str =
@@ -76,7 +82,9 @@ pub(crate) fn cell_ref_a1(row: u32, col: u32) -> String {
 /// and works out the formula itself when it opens the file.
 fn saved_error(error: CellError) -> &'static str {
     match error {
-        CellError::Circular | CellError::Limit => CellError::Value.as_str(),
+        CellError::Circular | CellError::Limit | CellError::Spill | CellError::Calc => {
+            CellError::Value.as_str()
+        }
         known => known.as_str(),
     }
 }
@@ -1318,6 +1326,7 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
             || p.eq_ignore_ascii_case("xl/_rels/workbook.xml.rels")
             || p.eq_ignore_ascii_case("xl/styles.xml")
             || p.eq_ignore_ascii_case("xl/sharedStrings.xml")
+            || p.eq_ignore_ascii_case("xl/metadata.xml")
             || p.to_ascii_lowercase().starts_with("xl/worksheets/")
             || p.to_ascii_lowercase().starts_with("docprops/")
         {
@@ -1429,14 +1438,45 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
 
         // Default row height & column width (`<sheetFormatPr>`).
         let def_rh_pt = (sheet.default_row_height_px * 0.75).clamp(9.0, 300.0);
-        let def_cw_chars = if sheet.default_col_width_px < 12.0 {
-            (sheet.default_col_width_px / 12.0).clamp(0.1, 0.99)
-        } else {
-            ((sheet.default_col_width_px - 5.0) / 7.0 + 0.005).clamp(1.0, 255.0)
+        // Rows hidden to the end of the sheet are the default, and the ones above it are
+        // written out. Whatever is shorter.
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        let mut ranges = sheet.hidden_row_ranges.clone();
+        ranges.sort_unstable();
+        for (start, end) in ranges {
+            let end = end.min(MAX_EXCEL_ROWS - 1);
+            match runs.last_mut() {
+                Some(last) if start <= last.1.saturating_add(1) => last.1 = last.1.max(end),
+                _ => runs.push((start, end)),
+            }
+        }
+        let hidden_from = runs
+            .last()
+            .filter(|&&(start, end)| end == MAX_EXCEL_ROWS - 1 && start < end - start)
+            .map(|&(start, _)| start);
+        let mut row_marks: std::iter::Peekable<Box<dyn Iterator<Item = u32>>> = match hidden_from {
+            Some(start) => (Box::new(0..start) as Box<dyn Iterator<Item = u32>>).peekable(),
+            None => {
+                let runs = runs.clone();
+                let rows = runs.into_iter().flat_map(|(start, end)| start..=end);
+                (Box::new(rows) as Box<dyn Iterator<Item = u32>>).peekable()
+            }
         };
+        let mut run = 0;
+        let zero_height = if hidden_from.is_some() {
+            " zeroHeight=\"1\""
+        } else {
+            ""
+        };
+        let custom_height = if sheet.custom_default_height {
+            " customHeight=\"1\""
+        } else {
+            ""
+        };
+        let def_cw_chars = crate::columns::px_to_file_width(sheet.default_col_width_px);
         w.charge_nodes(1)?;
         w.push_str(&format!(
-            "<sheetFormatPr defaultRowHeight=\"{def_rh_pt:.2}\" defaultColWidth=\"{def_cw_chars:.2}\""
+            "<sheetFormatPr defaultRowHeight=\"{def_rh_pt:.2}\" defaultColWidth=\"{def_cw_chars}\"{custom_height}{zero_height}"
         ))?;
         // Excel makes room for the outline according to these.
         let row_levels = sheet.rows.values().map(|s| s.outline).max().unwrap_or(0);
@@ -1452,17 +1492,22 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
         if !sheet.columns.is_empty() {
             w.charge_nodes(1)?;
             w.push_str("<cols>")?;
-            for (&col, spec) in &sheet.columns {
+            let mut specs = sheet.columns.iter().peekable();
+            while let Some((&col, spec)) = specs.next() {
                 w.charge_nodes(1)?;
-                let c1 = col + 1;
-                w.push_str(&format!("<col min=\"{c1}\" max=\"{c1}\""))?;
+                // Equal columns side by side are one entry.
+                let mut last = col;
+                while specs
+                    .next_if(|&(&next, other)| next == last + 1 && other == spec)
+                    .is_some()
+                {
+                    last += 1;
+                }
+                let (c1, c2) = (col + 1, last + 1);
+                w.push_str(&format!("<col min=\"{c1}\" max=\"{c2}\""))?;
                 if let Some(w_px) = spec.width_px.filter(|v| v.is_finite() && *v > 0.0) {
-                    let width_chars = if w_px < 12.0 {
-                        (w_px / 12.0).clamp(0.1, 0.99)
-                    } else {
-                        ((w_px - 5.0) / 7.0 + 0.005).clamp(1.0, 255.0)
-                    };
-                    w.push_str(&format!(" width=\"{width_chars:.2}\" customWidth=\"1\""))?;
+                    let width = crate::columns::px_to_file_width(w_px);
+                    w.push_str(&format!(" width=\"{width}\" customWidth=\"1\""))?;
                 }
                 if spec.hidden {
                     w.push_str(" hidden=\"1\"")?;
@@ -1501,7 +1546,8 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
             let next_cell_row = cell_iter.peek().map(|&(&(r, _), _)| r);
             let next_hdr_row = hdr_iter.peek().map(|&(&(r, _), _)| r);
             let next_spec_row = row_iter.peek().map(|&(&r, _)| r);
-            let r = match [next_cell_row, next_hdr_row, next_spec_row]
+            let next_mark = row_marks.peek().copied();
+            let r = match [next_cell_row, next_hdr_row, next_spec_row, next_mark]
                 .into_iter()
                 .flatten()
                 .min()
@@ -1514,21 +1560,34 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
             } else {
                 None
             };
+            if next_mark == Some(r) {
+                row_marks.next();
+            }
+            while runs.get(run).is_some_and(|&(_, end)| end < r) {
+                run += 1;
+            }
+            let mut hidden = runs.get(run).is_some_and(|&(start, _)| start <= r);
             w.charge_nodes(1)?;
             let r1 = r + 1;
             w.push_str(&format!("<row r=\"{r1}\""))?;
             if let Some(spec) = spec_opt {
                 if let Some(h_px) = spec.height_px.filter(|v| v.is_finite() && *v > 0.0) {
                     let h_pt = (h_px * 0.75).clamp(2.25, 409.5);
-                    w.push_str(&format!(" ht=\"{h_pt:.2}\" customHeight=\"1\""))?;
+                    let own = if spec.fitted {
+                        ""
+                    } else {
+                        " customHeight=\"1\""
+                    };
+                    w.push_str(&format!(" ht=\"{h_pt:.2}\"{own}"))?;
                 }
-                if spec.hidden {
-                    w.push_str(" hidden=\"1\"")?;
-                }
+                hidden |= spec.hidden;
                 if let Some(sid) = spec.default_style_id.filter(|&id| id < wb.styles.len()) {
                     w.push_str(&format!(" s=\"{sid}\" customFormat=\"1\""))?;
                 }
                 w.push_str(&outline(spec.outline, spec.collapsed))?;
+            }
+            if hidden {
+                w.push_str(" hidden=\"1\"")?;
             }
             w.push_str(">")?;
             loop {
@@ -1584,10 +1643,19 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
                         let a = cell_ref_a1(ar.start_row, ar.start_col);
                         let b = cell_ref_a1(ar.end_row, ar.end_col);
                         format!(" t=\"array\" ref=\"{a}:{b}\"")
+                    } else if cell.spill.is_some() {
+                        format!(" t=\"array\" ref=\"{aref}\"")
                     } else {
                         String::new()
                     };
-                    w.push_str(&format!("<c r=\"{aref}\"{style_attr}{t_attr}><f{f_attrs}>"))?;
+                    let cm = if cell.spill.is_some() {
+                        " cm=\"1\""
+                    } else {
+                        ""
+                    };
+                    w.push_str(&format!(
+                        "<c r=\"{aref}\"{style_attr}{t_attr}{cm}><f{f_attrs}>"
+                    ))?;
                     if sheet_renames.is_empty() {
                         w.write_escaped_text(&encode_formula(
                             formula,
@@ -2114,6 +2182,17 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
         }
     }
 
+    let cells = wb.sheets.iter().flat_map(|sheet| sheet.cells.values());
+    let spills = cells
+        .into_iter()
+        .any(|cell| cell.spill.is_some() && cell.formula.is_some());
+    if spills {
+        zip.start_file("xl/metadata.xml", opts)
+            .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
+        let mut w = BudgetZipWriter::new(&mut zip, &mut total_uncompressed);
+        w.push_str(SPILL_METADATA)?;
+    }
+
     // 6. Stream `xl/sharedStrings.xml` directly into ZIP under byte budget.
     {
         zip.start_file("xl/sharedStrings.xml", opts)
@@ -2289,6 +2368,12 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
                 "<Relationship Id=\"rId{rid}\" Type=\"{WORKSHEET_REL_TYPE}\" Target=\"worksheets/sheet{sid}.xml\"/>"
             ))?;
         }
+        if spills {
+            let rid = wb.sheets.len() + 3;
+            w.push_str(&format!(
+                "<Relationship Id=\"rId{rid}\" Type=\"{METADATA_REL_TYPE}\" Target=\"metadata.xml\"/>"
+            ))?;
+        }
         w.push_str("</Relationships>")?;
     }
     {
@@ -2311,6 +2396,9 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
              <Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/>",
             kind.content_type()
         ))?;
+        if spills {
+            w.push_str(r#"<Override PartName="/xl/metadata.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml"/>"#)?;
+        }
         for idx in 0..wb.sheets.len() {
             let sid = idx + 1;
             w.push_str(&format!(
