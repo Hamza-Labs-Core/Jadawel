@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use roxmltree::Node;
@@ -6,15 +7,24 @@ use tracing::{debug, trace, warn};
 
 use crate::error::{JadawelError, Result};
 use crate::hijri;
+use crate::losses::{CellContent, Unkept};
 use crate::model::{
     col_index_to_name, col_name_to_index, parse_cell_ref, parse_range_ref, Alignment, BorderEdge,
-    BorderLineStyle, Borders, Cell, CellError, CellStyle, CellValue, ChartKind, ChartModel,
-    ChartSeries, Color, ColumnSpec, DrawingAnchor, ExternalReference, FillStyle, FontStyle,
-    FreezePanes, HorizontalAlign, Hyperlink, ImagePlaceholder, MergedRange, RichTextRun, RowSpec,
-    Sheet, SourceFormat, VerticalAlign, Workbook, DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PX,
-    MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
+    BorderLineStyle, Borders, Cell, CellError, CellStyle, CellValue, ChartBlanks, ChartKind,
+    ChartModel, ChartSeries, Color, ColumnSpec, DrawingAnchor, ExternalReference, FillStyle,
+    FontStyle, FreezePanes, HorizontalAlign, Hyperlink, ImagePlaceholder, MergedRange, RichTextRun,
+    RowSpec, Sheet, SourceFormat, VerticalAlign, Workbook, DEFAULT_COL_WIDTH_PX,
+    DEFAULT_ROW_HEIGHT_PX, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
 };
-use crate::security::{parse_xml_safe, resolve_ooxml_target, SafeZip, SecurityLimits};
+use crate::security::{
+    is_ignored_active_part, parse_xml_safe, resolve_ooxml_target, SafeZip, SecurityLimits,
+};
+use crate::table::{
+    column_text, unique_column_name_against, DxfStyle, OpaqueTablePart, Table, TableAutoFilter,
+    TableBorders, TableColumn, TableRawPart, TableStyleDef, TableStyleElement,
+    TableStyleElementType, MAX_TABLE_AUTOFILTER_XML_BYTES, MAX_TABLE_NAME_CHARS,
+    MAX_TABLE_STYLE_ELEMENTS,
+};
 
 /// Most cells a single `<hyperlink ref="A1:Z99">` range is applied to.
 pub const MAX_HYPERLINK_RANGE_CELLS: usize = 4096;
@@ -112,9 +122,18 @@ pub fn parse_xlsx_from_zip(
         });
     }
 
+    // What cells lose by their format or their shared string.
+    let mut lost_content = CellContent::default();
+
     // 3. Styles (`xl/styles.xml`).
     if let Some(styles_xml) = zip.read_utf8("xl/styles.xml")? {
-        parse_styles(&styles_xml, &mut wb, &mut total_bytes, limits)?;
+        parse_styles(
+            &styles_xml,
+            &mut wb,
+            &mut lost_content,
+            &mut total_bytes,
+            limits,
+        )?;
     }
 
     // 4. Shared strings (`xl/sharedStrings.xml`).
@@ -123,6 +142,7 @@ pub fn parse_xlsx_from_zip(
             &ss_xml,
             &wb.theme_colors,
             &wb.indexed_colors,
+            &mut lost_content,
             &mut total_bytes,
             limits,
         )?
@@ -135,6 +155,7 @@ pub fn parse_xlsx_from_zip(
         .read_utf8("xl/workbook.xml")?
         .ok_or_else(|| JadawelError::MalformedArchive("missing xl/workbook.xml".into()))?;
     let wb_doc = parse_xml_safe("xl/workbook.xml", &wb_xml, limits)?;
+    wb.unkept.workbook(wb_doc.root_element());
 
     let mut sheet_entries = Vec::new();
     let mut local_names = HashMap::<usize, std::collections::BTreeMap<String, String>>::new();
@@ -150,9 +171,10 @@ pub fn parse_xlsx_from_zip(
                 if let Some(name) = node.attribute("name") {
                     if let Some(text) = node.text() {
                         if let Some(scope) = node.attribute("localSheetId") {
-                            let index = scope.parse::<usize>().map_err(|_| {
-                                JadawelError::MalformedContent("invalid localSheetId".into())
-                            })?;
+                            let Ok(index) = scope.parse::<usize>() else {
+                                wb.omitted_names = true;
+                                continue;
+                            };
                             local_names
                                 .entry(index)
                                 .or_default()
@@ -214,12 +236,21 @@ pub fn parse_xlsx_from_zip(
         ));
     }
 
+    if local_names.keys().any(|&index| index >= sheet_index) {
+        wb.omitted_names = true;
+    }
+    if wb.omitted_names {
+        warn!("skipped a defined name with an invalid sheet scope");
+    }
+
     // 6. Parse each worksheet.
     let mut total_cells: usize = 0;
     let mut link_visits: usize = 0;
     let date_1904 = wb.date_1904;
     let theme_colors = wb.theme_colors.clone();
     let indexed_colors = wb.indexed_colors.clone();
+    let mut preserved = PreservedParts::default();
+    let mut read_sheets = HashSet::new();
 
     for (sheet_name, sheet_path, index, visibility) in sheet_entries {
         let names = local_names.remove(&index).unwrap_or_default();
@@ -232,6 +263,7 @@ pub fn parse_xlsx_from_zip(
             continue;
         };
 
+        read_sheets.insert(sheet_path.to_ascii_lowercase());
         let sheet_rels = load_part_rels(zip, &sheet_path, limits)?;
         let mut sheet = parse_worksheet(
             zip,
@@ -246,8 +278,11 @@ pub fn parse_xlsx_from_zip(
             &mut total_cells,
             &mut link_visits,
             &mut total_bytes,
+            &lost_content,
+            &mut preserved,
             limits,
         )?;
+        crate::filter::visibility(&wb, &sheet, crate::filter::Visibility::Open).apply(&mut sheet);
         sheet.visibility = visibility;
         sheet.local_names = names;
         if sheet.truncated {
@@ -261,6 +296,7 @@ pub fn parse_xlsx_from_zip(
             cells = sheet.cells.len(),
             rtl = sheet.right_to_left,
             merged = sheet.merged_cells.len(),
+            tables = sheet.tables.len(),
             charts = sheet.charts.len(),
             images = sheet.images.len(),
             "parsed XLSX worksheet"
@@ -268,7 +304,134 @@ pub fn parse_xlsx_from_zip(
         wb.sheets.push(sheet);
     }
 
+    normalize_parsed_tables(&mut wb);
+    note_unkept_parts(zip, &mut wb, read_sheets, &preserved);
+
+    for index in 0..wb.sheets.len() {
+        for ordinal in 0..wb.sheets[index].charts.len() {
+            let sheet = &wb.sheets[index];
+            let stored = &sheet.charts[ordinal];
+            let resolved = stored.workbook_cache(&wb, sheet);
+            let baseline = if &resolved == stored {
+                None
+            } else {
+                let bytes = resolved
+                    .series
+                    .iter()
+                    .map(|s| {
+                        s.cached_values.len() * 8
+                            + s.cached_categories
+                                .iter()
+                                .map(|v| v.len() + 24)
+                                .sum::<usize>()
+                    })
+                    .sum();
+                account_optional(&mut preserved.extras, bytes, limits).then(|| Arc::new(resolved))
+            };
+            wb.sheets[index].chart_baselines.push(baseline);
+        }
+    }
     Ok(wb)
+}
+
+/// Note the parts that nothing in the workbook holds.
+fn note_unkept_parts(
+    zip: &SafeZip,
+    wb: &mut Workbook,
+    mut held: HashSet<String>,
+    preserved: &PreservedParts,
+) {
+    let own = [
+        "xl/workbook.xml",
+        "xl/styles.xml",
+        "xl/sharedstrings.xml",
+        "docprops/core.xml",
+        "docprops/app.xml",
+        "docprops/custom.xml",
+    ];
+    held.extend(own.map(str::to_owned));
+    let mut hold = |path: &str| {
+        held.insert(path.trim_start_matches('/').to_ascii_lowercase());
+    };
+    preserved.drawings.keys().for_each(|path| hold(path));
+    for sheet in &wb.sheets {
+        sheet.chart_paths.iter().for_each(|path| hold(path));
+        let drawing = sheet.drawing_parts.iter();
+        drawing
+            .flat_map(|d| d.files.keys())
+            .for_each(|path| hold(path));
+        let raw = sheet.tables.iter().filter_map(|t| t.raw_part.as_ref());
+        let tables = raw.map(|t| (&t.part_path, &t.related_parts));
+        let opaque = sheet.opaque_tables.iter();
+        for (path, related) in tables.chain(opaque.map(|t| (&t.part_path, &t.related_parts))) {
+            path.iter().for_each(|path| hold(path));
+            related.iter().for_each(|(path, _)| hold(path));
+        }
+    }
+    let mut names = zip.entry_names();
+    names.extend(zip.ignored_active_parts.iter().cloned());
+    names.retain(|name| !held.contains(&name.to_ascii_lowercase()));
+    crate::losses::parts(wb, names.iter().map(String::as_str));
+}
+
+/// Repairs duplicate/zero table IDs or duplicate/empty table names across sheets
+/// in damaged workbooks while leaving valid tables untouched.
+fn normalize_parsed_tables(wb: &mut Workbook) {
+    let dxf_count = wb.dxf_styles.len();
+    let mut used_ids: HashSet<u32> = HashSet::new();
+    // A defined name can shadow a bare reference without making Table[Column] ambiguous.
+    let mut used_names: HashSet<String> = HashSet::new();
+    let mut next_id: u32 = 1;
+    let mut next_name_idx: u32 = 1;
+
+    for sheet in &mut wb.sheets {
+        for table in &mut sheet.tables {
+            if table.strip_invalid_dxf_ids(dxf_count) {
+                table.dirty = true;
+            }
+            if table.id == 0 || !used_ids.insert(table.id) {
+                while used_ids.contains(&next_id) {
+                    next_id = next_id.saturating_add(1);
+                }
+                table.id = next_id;
+                used_ids.insert(next_id);
+                next_id = next_id.saturating_add(1);
+                table.dirty = true;
+            }
+            let primary = if !table.display_name.trim().is_empty() {
+                table.display_name.trim().to_string()
+            } else {
+                table.name.trim().to_string()
+            };
+            let valid_unique = !primary.is_empty()
+                && crate::table::validate_table_name(&primary).is_ok()
+                && !used_names.contains(&primary.to_lowercase());
+            if valid_unique {
+                let lower = primary.to_lowercase();
+                used_names.insert(lower);
+                if table.name.trim().is_empty() {
+                    table.name = primary.clone();
+                    table.dirty = true;
+                }
+                if table.display_name.trim().is_empty() {
+                    table.display_name = primary;
+                    table.dirty = true;
+                }
+            } else {
+                let candidate = loop {
+                    let c = format!("Table{next_name_idx}");
+                    next_name_idx = next_name_idx.saturating_add(1);
+                    if !used_names.contains(&c.to_lowercase()) {
+                        break c;
+                    }
+                };
+                used_names.insert(candidate.to_lowercase());
+                table.name = candidate.clone();
+                table.display_name = candidate;
+                table.dirty = true;
+            }
+        }
+    }
 }
 
 fn account_bytes(total_bytes: &mut usize, add: usize, limits: &SecurityLimits) -> Result<()> {
@@ -280,6 +443,17 @@ fn account_bytes(total_bytes: &mut usize, add: usize, limits: &SecurityLimits) -
         )));
     }
     Ok(())
+}
+
+/// Count bytes that the workbook can do without. False if they do not fit.
+/// They are counted apart from the text that a workbook needs.
+fn account_optional(total_bytes: &mut usize, add: usize, limits: &SecurityLimits) -> bool {
+    let total = total_bytes.saturating_add(add);
+    let fits = total <= limits.max_materialized_bytes;
+    if fits {
+        *total_bytes = total;
+    }
+    fits
 }
 
 fn load_part_rels(
@@ -363,10 +537,12 @@ fn parse_shared_strings(
     xml: &str,
     theme_colors: &[Color],
     indexed_colors: &[Color],
+    lost_content: &mut CellContent,
     total_bytes: &mut usize,
     limits: &SecurityLimits,
 ) -> Result<Vec<CellValue>> {
     let doc = parse_xml_safe("xl/sharedStrings.xml", xml, limits)?;
+    lost_content.strings(doc.root_element());
     let mut list = Vec::new();
     for node in doc.root_element().children() {
         if node.tag_name().name() != "si" {
@@ -450,11 +626,13 @@ fn parse_si_or_is(
 fn parse_styles(
     xml: &str,
     wb: &mut Workbook,
+    lost_content: &mut CellContent,
     total_bytes: &mut usize,
     limits: &SecurityLimits,
 ) -> Result<()> {
     let doc = parse_xml_safe("xl/styles.xml", xml, limits)?;
     let root = doc.root_element();
+    wb.unkept.styles(root, lost_content);
 
     // Parse optional custom workbook indexed color palette first so fonts/fills/borders can resolve it.
     if let Some(colors_node) = root
@@ -532,25 +710,44 @@ fn parse_styles(
             }
             "dxfs" => {
                 for dxf in section.children().filter(|n| n.tag_name().name() == "dxf") {
+                    if wb.dxf_styles.len() >= limits.max_dxf_records {
+                        return Err(JadawelError::SecurityLimit(format!(
+                            "dxf record count exceeds limit {}",
+                            limits.max_dxf_records
+                        )));
+                    }
                     let mut style = CellStyle::default();
+                    let mut dxf_style = DxfStyle::default();
                     for ch in dxf.children().filter(|n| n.is_element()) {
                         match ch.tag_name().name() {
                             "font" => {
-                                style.font = parse_font_node(
+                                let (font, dxf_font) = parse_dxf_font_node(
                                     ch,
                                     &wb.theme_colors,
                                     &wb.indexed_colors,
                                     total_bytes,
                                     limits,
                                 )?;
+                                style.font = font;
+                                dxf_style.font_family = dxf_font.font_family;
+                                dxf_style.font_size_pt = dxf_font.font_size_pt;
+                                dxf_style.bold = dxf_font.bold;
+                                dxf_style.italic = dxf_font.italic;
+                                dxf_style.underline = dxf_font.underline;
+                                dxf_style.strikethrough = dxf_font.strikethrough;
+                                dxf_style.text_color = dxf_font.text_color;
+                                dxf_style.theme_text = dxf_font.theme_text;
                             }
                             "fill" => {
                                 style.fill =
                                     parse_fill_node(ch, &wb.theme_colors, &wb.indexed_colors, true);
+                                dxf_style.fill_color = style.fill.background;
                             }
                             "border" => {
-                                style.borders =
-                                    parse_border_node(ch, &wb.theme_colors, &wb.indexed_colors);
+                                let (b, tb) =
+                                    parse_dxf_border_node(ch, &wb.theme_colors, &wb.indexed_colors);
+                                style.borders = b;
+                                dxf_style.borders = tb;
                             }
                             "alignment" => {
                                 style.alignment = parse_alignment_node(ch);
@@ -559,20 +756,115 @@ fn parse_styles(
                                 if let Some(id_s) = ch.attribute("numFmtId") {
                                     if let Ok(id) = id_s.parse::<u32>() {
                                         style.num_fmt_id = id;
+                                        dxf_style.num_fmt_id = Some(id);
                                     }
                                 }
                                 if let Some(code) = ch.attribute("formatCode") {
                                     account_bytes(total_bytes, code.len(), limits)?;
-                                    style.num_fmt_code = Some(Arc::from(code));
+                                    let arc: Arc<str> = Arc::from(code);
+                                    style.num_fmt_code = Some(Arc::clone(&arc));
+                                    dxf_style.num_fmt_code = Some(arc);
                                 }
                             }
                             _ => {}
                         }
                     }
                     wb.dxfs.push(style);
+                    wb.dxf_styles.push(dxf_style);
                 }
             }
             _ => {}
+        }
+    }
+
+    // Parse `<tableStyles>` after `<dxfs>` so `dxfId` lookups work regardless of section order.
+    if let Some(ts_section) = root
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "tableStyles")
+    {
+        if let Some(def_name) = ts_section
+            .attribute("defaultTableStyle")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            account_bytes(total_bytes, def_name.len(), limits)?;
+            wb.default_table_style = Some(def_name.to_string());
+        }
+        for ts_node in ts_section
+            .children()
+            .filter(|n| n.is_element() && n.tag_name().name() == "tableStyle")
+        {
+            if wb.custom_table_styles.len() >= limits.max_custom_table_styles {
+                return Err(JadawelError::SecurityLimit(format!(
+                    "custom tableStyle count exceeds limit {}",
+                    limits.max_custom_table_styles
+                )));
+            }
+            let Some(name) = ts_node
+                .attribute("name")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            account_bytes(total_bytes, name.len(), limits)?;
+            let pivot = ts_node
+                .attribute("pivot")
+                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                .unwrap_or(true);
+            let table = ts_node
+                .attribute("table")
+                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                .unwrap_or(true);
+
+            let mut elements = Vec::new();
+            for el_node in ts_node
+                .children()
+                .filter(|n| n.is_element() && n.tag_name().name() == "tableStyleElement")
+            {
+                if elements.len() >= MAX_TABLE_STYLE_ELEMENTS {
+                    break;
+                }
+                let Some(kind) = el_node
+                    .attribute("type")
+                    .and_then(TableStyleElementType::from_ooxml)
+                else {
+                    continue;
+                };
+                let size = el_node
+                    .attribute("size")
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(1)
+                    .clamp(1, 9);
+                let dxf_id = el_node
+                    .attribute("dxfId")
+                    .and_then(|s| s.parse::<usize>().ok());
+                let style = match dxf_id {
+                    Some(id) => match wb.dxf_styles.get(id) {
+                        Some(d) => d.clone(),
+                        None => {
+                            warn!(
+                                dxf_id = id,
+                                "tableStyleElement references out-of-range dxfId"
+                            );
+                            continue;
+                        }
+                    },
+                    None => DxfStyle::default(),
+                };
+                elements.push(TableStyleElement {
+                    element_type: kind,
+                    size,
+                    style,
+                    dxf_id,
+                });
+            }
+            wb.custom_table_styles.push(TableStyleDef {
+                name: name.to_string(),
+                pivot,
+                table,
+                elements,
+            });
         }
     }
 
@@ -627,6 +919,129 @@ fn parse_styles(
     Ok(())
 }
 
+fn parse_dxf_font_node(
+    node: Node<'_, '_>,
+    theme_colors: &[Color],
+    indexed_colors: &[Color],
+    total_bytes: &mut usize,
+    limits: &SecurityLimits,
+) -> Result<(FontStyle, DxfStyle)> {
+    let mut f = FontStyle::default();
+    let mut d = DxfStyle::default();
+    for ch in node.children().filter(|n| n.is_element()) {
+        match ch.tag_name().name() {
+            "name" | "rFont" => {
+                if let Some(v) = ch.attribute("val") {
+                    account_bytes(total_bytes, v.len(), limits)?;
+                    let arc: Arc<str> = Arc::from(v);
+                    f.family = Arc::clone(&arc);
+                    d.font_family = Some(arc);
+                }
+            }
+            "sz" => {
+                if let Some(v) = ch.attribute("val").and_then(|s| s.parse::<f32>().ok()) {
+                    let clamped = v.clamp(4.0, 144.0);
+                    f.size_pt = clamped;
+                    d.font_size_pt = Some(clamped);
+                }
+            }
+            "b" => {
+                let val = ch
+                    .attribute("val")
+                    .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                    .unwrap_or(true);
+                f.bold = val;
+                d.bold = Some(val);
+            }
+            "i" => {
+                let val = ch
+                    .attribute("val")
+                    .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                    .unwrap_or(true);
+                f.italic = val;
+                d.italic = Some(val);
+            }
+            "u" => {
+                let val = ch.attribute("val").map(|v| v != "none").unwrap_or(true);
+                f.underline = val;
+                d.underline = Some(val);
+            }
+            "strike" => {
+                let val = ch
+                    .attribute("val")
+                    .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                    .unwrap_or(true);
+                f.strikethrough = val;
+                d.strikethrough = Some(val);
+            }
+            "color" => {
+                let col = parse_color_node(ch, theme_colors, indexed_colors);
+                f.color = col;
+                f.theme_text = is_theme_text(ch);
+                d.theme_text = f.theme_text;
+                if col.is_some() {
+                    d.text_color = col;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((f, d))
+}
+
+fn parse_dxf_border_node(
+    node: Node<'_, '_>,
+    theme_colors: &[Color],
+    indexed_colors: &[Color],
+) -> (Borders, TableBorders) {
+    let mut b = Borders::default();
+    let mut tb = TableBorders::default();
+    for ch in node.children().filter(|n| n.is_element()) {
+        let edge = BorderEdge {
+            style: parse_border_style(ch.attribute("style")),
+            color: ch
+                .children()
+                .find(|n| n.tag_name().name() == "color")
+                .and_then(|c| parse_color_node(c, theme_colors, indexed_colors)),
+        };
+        let has_spec = ch.attribute("style").is_some() || edge.color.is_some();
+        match ch.tag_name().name() {
+            "left" | "start" => {
+                b.left = edge;
+                if has_spec {
+                    tb.left = Some(edge);
+                }
+            }
+            "right" | "end" => {
+                b.right = edge;
+                if has_spec {
+                    tb.right = Some(edge);
+                }
+            }
+            "top" => {
+                b.top = edge;
+                if has_spec {
+                    tb.top = Some(edge);
+                }
+            }
+            "bottom" => {
+                b.bottom = edge;
+                if has_spec {
+                    tb.bottom = Some(edge);
+                }
+            }
+            "horizontal" if has_spec => {
+                tb.inside_h = Some(edge);
+            }
+            "vertical" if has_spec => {
+                tb.inside_v = Some(edge);
+            }
+            _ => {}
+        }
+    }
+    (b, tb)
+}
+
 fn parse_font_node(
     node: Node<'_, '_>,
     theme_colors: &[Color],
@@ -667,7 +1082,10 @@ fn parse_font_node(
                     .map(|v| v != "0" && v != "false")
                     .unwrap_or(true)
             }
-            "color" => f.color = parse_color_node(ch, theme_colors, indexed_colors),
+            "color" => {
+                f.color = parse_color_node(ch, theme_colors, indexed_colors);
+                f.theme_text = is_theme_text(ch);
+            }
             _ => {}
         }
     }
@@ -788,6 +1206,16 @@ fn parse_alignment_node(node: Node<'_, '_>) -> Alignment {
     }
 }
 
+fn is_theme_text(node: Node<'_, '_>) -> bool {
+    node.attribute("rgb").is_none()
+        && node.attribute("theme") == Some("1")
+        && node
+            .attribute("tint")
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0)
+            == 0.0
+}
+
 fn parse_color_node(
     node: Node<'_, '_>,
     theme_colors: &[Color],
@@ -838,15 +1266,26 @@ fn parse_worksheet(
     total_cells: &mut usize,
     link_visits: &mut usize,
     total_bytes: &mut usize,
+    lost_content: &CellContent,
+    preserved: &mut PreservedParts,
     limits: &SecurityLimits,
 ) -> Result<Sheet> {
     let doc = parse_xml_safe(part_path, xml, limits)?;
     let root = doc.root_element();
     let mut sheet = Sheet::new(name);
+    let links = rels.values().map(|r| r.rel_type.as_str());
+    sheet.unkept.sheet(root, links, lost_content);
+    sheet.has_comments = rels
+        .values()
+        .any(|r| r.rel_type.to_ascii_lowercase().contains("comments"));
+    sheet.has_conditional_formats = root
+        .descendants()
+        .any(|n| n.has_tag_name("conditionalFormatting"));
     let mut shared_formulas: HashMap<u32, SharedFormulaDef> = HashMap::new();
     // Shared-formula followers that appeared before their anchor `<f t="shared" si="..."/>`.
     let mut pending_followers: Vec<(u32, u32, u32)> = Vec::new();
     let mut drawing_rids: Vec<String> = Vec::new();
+    let mut table_part_rids: Vec<String> = Vec::new();
     // Cache hyperlink targets by r:id so duplicate hyperlinks share `Arc<str>`.
     let mut rel_target_arcs: HashMap<String, Arc<str>> = HashMap::new();
 
@@ -1057,6 +1496,19 @@ fn parse_worksheet(
                     }
                 }
             }
+            "autoFilter" => {
+                account_bytes(total_bytes, section.range().len(), limits)?;
+                sheet.auto_filter = crate::filter::AutoFilter::read(section);
+                sheet.filter_parts.capture(section);
+            }
+            "sortState" => {
+                account_bytes(total_bytes, section.range().len(), limits)?;
+                sheet.filter_parts.capture(section);
+            }
+            "extLst" if sheet.auto_filter.is_some() && Unkept::can_copy_extensions(section) => {
+                account_bytes(total_bytes, section.range().len(), limits)?;
+                sheet.filter_parts.capture(section);
+            }
             "mergeCells" => {
                 let mut seen: HashSet<MergedRange> = HashSet::new();
                 for mc in section
@@ -1180,6 +1632,22 @@ fn parse_worksheet(
                     drawing_rids.push(rid.to_string());
                 }
             }
+            "tableParts" => {
+                for tp in section
+                    .children()
+                    .filter(|n| n.is_element() && n.tag_name().name() == "tablePart")
+                {
+                    if table_part_rids.len() >= limits.max_tables_per_sheet {
+                        return Err(JadawelError::SecurityLimit(format!(
+                            "worksheet table count exceeds limit {}",
+                            limits.max_tables_per_sheet
+                        )));
+                    }
+                    if let Some(rid) = attr_any_ns(tp, "id") {
+                        table_part_rids.push(rid.to_string());
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1204,17 +1672,145 @@ fn parse_worksheet(
             if rel.external {
                 continue;
             }
-            let drawing_path = resolve_ooxml_target(base_dir, &rel.target)?;
-            if let Some(drawing_xml) = zip.read_utf8(&drawing_path)? {
-                let drawing_rels = load_part_rels(zip, &drawing_path, limits)?;
-                parse_drawing(
-                    zip,
-                    &drawing_path,
-                    &drawing_xml,
-                    &drawing_rels,
-                    &mut sheet,
-                    limits,
-                )?;
+            // Damage here must not keep the cells from opening.
+            let kept = resolve_ooxml_target(base_dir, &rel.target)
+                .is_ok_and(|path| preserved.sheet_drawing(zip, &path, &mut sheet, limits));
+            sheet.lost_drawings |= !kept;
+            if let Some(parts) = &mut sheet.drawing_parts {
+                Arc::make_mut(parts).rel_id = rid;
+            }
+        }
+    }
+
+    // Parse tables (`xl/tables/table*.xml`), preserving raw XML, table relationships,
+    // related extension subparts, and unreadable/overlapping/out-of-bounds table parts.
+    let mut content_types_cache: Option<HashMap<String, String>> = None;
+    for rid in table_part_rids {
+        let Some(rel) = rels.get(&rid) else {
+            warn!(rid = %rid, "tablePart relationship missing; skipping");
+            continue;
+        };
+        if rel.external {
+            warn!(rid = %rid, "ignoring external tablePart relationship");
+            continue;
+        }
+        let table_path = resolve_ooxml_target(base_dir, &rel.target)?;
+        let raw_bytes = match zip.read_bytes(&table_path) {
+            Ok(Some(b)) => b,
+            Ok(None) => {
+                warn!(part = %table_path, "referenced table XML part missing; skipping");
+                continue;
+            }
+            Err(e @ JadawelError::SecurityLimit(_)) => return Err(e),
+            Err(e) => {
+                warn!(part = %table_path, err = %e, "damaged table ZIP entry; skipping");
+                continue;
+            }
+        };
+        account_bytes(total_bytes, raw_bytes.len(), limits)?;
+        let (rels_xml, related_parts, related_content_types) = load_table_raw_extras(
+            zip,
+            &table_path,
+            &mut content_types_cache,
+            total_bytes,
+            limits,
+        )?;
+        let part_basename = table_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&table_path)
+            .to_string();
+        let Ok(table_xml) = std::str::from_utf8(&raw_bytes) else {
+            warn!(part = %table_path, "non-UTF-8 table part; preserving as opaque");
+            sheet.opaque_tables.push(OpaqueTablePart {
+                raw_bytes,
+                part_path: Some(table_path),
+                rel_id: Some(rid),
+                rel_target: Some(rel.target.clone()),
+                name_hint: Some(part_basename),
+                rels_xml,
+                related_parts,
+                related_content_types,
+                range_hint: None,
+                reason: "table part is not valid UTF-8".to_string(),
+            });
+            continue;
+        };
+        let raw_part = TableRawPart {
+            xml: table_xml.to_string(),
+            part_path: Some(table_path.clone()),
+            rel_id: Some(rid.clone()),
+            rel_target: Some(rel.target.clone()),
+            rels_xml: rels_xml.clone(),
+            related_parts: related_parts.clone(),
+            related_content_types: related_content_types.clone(),
+        };
+        match parse_table_xml(&table_path, table_xml, raw_part, total_bytes, limits) {
+            Ok(Some(table)) => {
+                let overlaps_existing = sheet.tables.iter().any(|existing| {
+                    existing.range.start_row <= table.range.end_row
+                        && existing.range.end_row >= table.range.start_row
+                        && existing.range.start_col <= table.range.end_col
+                        && existing.range.end_col >= table.range.start_col
+                });
+                if overlaps_existing {
+                    warn!(part = %table_path, "preserving overlapping table definition as opaque");
+                    let hint = if !table.display_name.trim().is_empty() {
+                        table.display_name.clone()
+                    } else if !table.name.trim().is_empty() {
+                        table.name.clone()
+                    } else {
+                        part_basename
+                    };
+                    sheet.opaque_tables.push(OpaqueTablePart {
+                        raw_bytes,
+                        part_path: Some(table_path),
+                        rel_id: Some(rid),
+                        rel_target: Some(rel.target.clone()),
+                        name_hint: Some(hint),
+                        rels_xml,
+                        related_parts,
+                        related_content_types,
+                        range_hint: Some(table.range),
+                        reason: "table overlaps another table on the same sheet".to_string(),
+                    });
+                    continue;
+                }
+                sheet.tables.push(table);
+            }
+            Ok(None) => {
+                warn!(part = %table_path, "preserving out-of-bounds or incomplete table part as opaque");
+                let hint = extract_table_name_hint(table_xml).unwrap_or(part_basename);
+                sheet.opaque_tables.push(OpaqueTablePart {
+                    raw_bytes,
+                    part_path: Some(table_path),
+                    rel_id: Some(rid),
+                    rel_target: Some(rel.target.clone()),
+                    name_hint: Some(hint),
+                    rels_xml,
+                    related_parts,
+                    related_content_types,
+                    range_hint: None,
+                    reason: "table definition is out of bounds or missing required attributes"
+                        .to_string(),
+                });
+            }
+            Err(e @ JadawelError::SecurityLimit(_)) => return Err(e),
+            Err(e) => {
+                warn!(part = %table_path, err = %e, "preserving malformed table XML part as opaque");
+                let hint = extract_table_name_hint(table_xml).unwrap_or(part_basename);
+                sheet.opaque_tables.push(OpaqueTablePart {
+                    raw_bytes,
+                    part_path: Some(table_path),
+                    rel_id: Some(rid),
+                    rel_target: Some(rel.target.clone()),
+                    name_hint: Some(hint),
+                    rels_xml,
+                    related_parts,
+                    related_content_types,
+                    range_hint: None,
+                    reason: format!("malformed table XML: {e}"),
+                });
             }
         }
     }
@@ -1412,6 +2008,28 @@ pub fn shift_formula_refs(formula: &str, dr: i64, dc: i64) -> String {
             i += 1;
             continue;
         }
+        // Skip structured reference brackets `[...]` so column names like `[Q1]`
+        // are never shifted as A1 cell references.
+        if ch == '[' {
+            let mut j = i + 1;
+            let mut depth = 1usize;
+            while j < len && depth > 0 {
+                let b = bytes[j];
+                if b == b'\'' && j + 1 < len {
+                    j += 2;
+                    continue;
+                }
+                if b == b'[' {
+                    depth += 1;
+                } else if b == b']' {
+                    depth -= 1;
+                }
+                j += 1;
+            }
+            out.push_str(&formula[i..j]);
+            i = j;
+            continue;
+        }
 
         // Only ASCII `$` or `A..Z`/`a..z` can start an A1 cell reference.
         let prev_is_ident = i > 0
@@ -1441,7 +2059,7 @@ pub fn shift_formula_refs(formula: &str, dr: i64, dc: i64) -> String {
                     j += 1;
                 }
                 let next_blocks_ref = formula[j..].chars().next().is_some_and(|n| {
-                    n.is_alphanumeric() || n == '_' || n == '(' || n == '!' || n == '.'
+                    n.is_alphanumeric() || matches!(n, '_' | '(' | '!' | '.' | '[')
                 });
                 if j > row_start && !next_blocks_ref {
                     if let (Some(col), Ok(row1)) = (
@@ -1481,15 +2099,13 @@ pub fn shift_formula_refs(formula: &str, dr: i64, dc: i64) -> String {
 
 fn parse_drawing(
     zip: &mut SafeZip,
-    drawing_path: &str,
-    xml: &str,
+    base_dir: &str,
+    doc: &roxmltree::Document<'_>,
     rels: &HashMap<String, RelEntry>,
     sheet: &mut Sheet,
+    preserved: &mut PreservedParts,
     limits: &SecurityLimits,
-) -> Result<()> {
-    let doc = parse_xml_safe(drawing_path, xml, limits)?;
-    let base_dir = drawing_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-
+) {
     for anchor_node in doc.root_element().children().filter(|n| n.is_element()) {
         let tag = anchor_node.tag_name().name();
         if tag != "twoCellAnchor" && tag != "oneCellAnchor" && tag != "absoluteAnchor" {
@@ -1535,16 +2151,25 @@ fn parse_drawing(
                         if let Some(rid) = attr_any_ns(chart_node, "id") {
                             if let Some(rel) = rels.get(rid) {
                                 if !rel.external {
-                                    let chart_path = resolve_ooxml_target(base_dir, &rel.target)?;
-                                    if let Some(chart_xml) = zip.read_utf8(&chart_path)? {
-                                        let model = parse_chart_xml(
-                                            &chart_path,
-                                            &chart_xml,
-                                            anchor.clone(),
-                                            limits,
-                                        )?;
-                                        sheet.charts.push(model);
+                                    let Ok(chart_path) =
+                                        resolve_ooxml_target(base_dir, &rel.target)
+                                    else {
+                                        continue;
+                                    };
+                                    let Some((xml, model)) =
+                                        preserved.chart(zip, &chart_path, anchor.clone(), limits)
+                                    else {
+                                        continue;
+                                    };
+                                    let mut colors = chart_colors(&xml, model.kind);
+                                    let size = colors.len() * std::mem::size_of::<Option<Color>>();
+                                    if !account_optional(&mut preserved.extras, size, limits) {
+                                        colors.clear();
                                     }
+                                    sheet.chart_colors.push(colors);
+                                    sheet.chart_paths.push(chart_path);
+                                    sheet.chart_parts.push(xml);
+                                    sheet.charts.push(model);
                                 }
                             }
                         }
@@ -1554,7 +2179,6 @@ fn parse_drawing(
             }
         }
     }
-    Ok(())
 }
 
 fn parse_drawing_anchor(node: Node<'_, '_>) -> DrawingAnchor {
@@ -1583,6 +2207,41 @@ fn parse_drawing_anchor(node: Node<'_, '_>) -> DrawingAnchor {
         }
     }
     a.clamped()
+}
+
+fn chart_colors(xml: &str, kind: ChartKind) -> Vec<Option<Color>> {
+    let Ok(doc) = roxmltree::Document::parse(xml) else {
+        return Vec::new();
+    };
+    let mut colors = Vec::new();
+    let pie = kind == ChartKind::Pie;
+    for node in doc
+        .descendants()
+        .filter(|n| n.has_tag_name(if pie { "dPt" } else { "ser" }))
+    {
+        let Some(id) = node
+            .children()
+            .find(|c| c.has_tag_name("idx"))
+            .and_then(|n| n.attribute("val"))
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&i| i < 4096)
+        else {
+            continue;
+        };
+        if let Some(color) = node
+            .children()
+            .find(|c| c.has_tag_name("spPr"))
+            .and_then(|n| n.descendants().find(|c| c.has_tag_name("srgbClr")))
+            .and_then(|n| n.attribute("val"))
+            .and_then(Color::from_hex)
+        {
+            if id >= colors.len() {
+                colors.resize(id + 1, None);
+            }
+            colors[id] = Some(color);
+        }
+    }
+    colors
 }
 
 fn parse_chart_xml(
@@ -1653,6 +2312,19 @@ fn parse_chart_xml(
             _ => {}
         }
     }
+    let setting = |tag: &str| {
+        doc.descendants()
+            .find(|n| n.has_tag_name(tag))
+            .and_then(|n| n.attribute("val"))
+    };
+    for series in &mut model.series {
+        series.plot_hidden = matches!(setting("plotVisOnly"), Some("0" | "false"));
+        series.blanks = match setting("dispBlanksAs") {
+            Some("zero") => ChartBlanks::Zero,
+            Some("span") => ChartBlanks::Span,
+            _ => ChartBlanks::Gap,
+        };
+    }
     trace!(part = %part_path, kind = ?model.kind, series = model.series.len(), "parsed chart model");
     Ok(model)
 }
@@ -1663,6 +2335,11 @@ fn parse_chart_series(chart_el: Node<'_, '_>, out: &mut Vec<ChartSeries>) {
         for ch in ser.children().filter(|n| n.is_element()) {
             match ch.tag_name().name() {
                 "tx" => {
+                    s.name_formula = ch
+                        .descendants()
+                        .find(|n| n.has_tag_name("f"))
+                        .and_then(|n| n.text())
+                        .map(String::from);
                     if let Some(v) = ch
                         .descendants()
                         .find(|n| n.tag_name().name() == "v")
@@ -1732,4 +2409,766 @@ fn child_u32(node: Node<'_, '_>, name: &str) -> Option<u32> {
 
 fn is_xml_true(val: Option<&str>) -> bool {
     matches!(val, Some("1") | Some("true") | Some("TRUE"))
+}
+
+type TableRawExtras = (
+    Option<String>,
+    Vec<(String, Vec<u8>)>,
+    Vec<(String, String)>,
+);
+
+fn load_table_raw_extras(
+    zip: &mut SafeZip,
+    table_path: &str,
+    content_types_cache: &mut Option<HashMap<String, String>>,
+    total_bytes: &mut usize,
+    limits: &SecurityLimits,
+) -> Result<TableRawExtras> {
+    let (dir, file) = match table_path.rsplit_once('/') {
+        Some((d, f)) => (d, f),
+        None => ("", table_path),
+    };
+    let rels_path = if dir.is_empty() {
+        format!("_rels/{file}.rels")
+    } else {
+        format!("{dir}/_rels/{file}.rels")
+    };
+    let Some(rels_xml) = zip.read_utf8(&rels_path)? else {
+        return Ok((None, Vec::new(), Vec::new()));
+    };
+    account_bytes(total_bytes, rels_xml.len(), limits)?;
+
+    if content_types_cache.is_none() {
+        let mut map = HashMap::new();
+        if let Ok(Some(ct_xml)) = zip.read_utf8("[Content_Types].xml") {
+            if let Ok(ct_doc) = parse_xml_safe("[Content_Types].xml", &ct_xml, limits) {
+                for n in ct_doc
+                    .root_element()
+                    .children()
+                    .filter(|n| n.is_element() && n.tag_name().name() == "Override")
+                {
+                    if let (Some(pn), Some(ct)) =
+                        (n.attribute("PartName"), n.attribute("ContentType"))
+                    {
+                        map.insert(pn.to_string(), ct.to_string());
+                    }
+                }
+            }
+        }
+        *content_types_cache = Some(map);
+    }
+
+    let mut related_parts = Vec::new();
+    let mut related_content_types = Vec::new();
+    if let Ok(doc) = parse_xml_safe(&rels_path, &rels_xml, limits) {
+        let ct_map = content_types_cache.as_ref();
+        for n in doc
+            .root_element()
+            .children()
+            .filter(|n| n.is_element() && n.tag_name().name() == "Relationship")
+        {
+            if n.attribute("TargetMode")
+                .is_some_and(|m| m.eq_ignore_ascii_case("external"))
+            {
+                continue;
+            }
+            let Some(target) = n.attribute("Target") else {
+                continue;
+            };
+            let resolved = resolve_ooxml_target(dir, target)?;
+            if let Some(bytes) = zip.read_bytes(&resolved)? {
+                account_bytes(total_bytes, bytes.len(), limits)?;
+                if let Some(ct) = ct_map.and_then(|m| m.get(&format!("/{resolved}"))) {
+                    related_content_types.push((format!("/{resolved}"), ct.clone()));
+                }
+                related_parts.push((resolved, bytes));
+            }
+        }
+    }
+    Ok((Some(rels_xml), related_parts, related_content_types))
+}
+
+fn extract_table_name_hint(xml: &str) -> Option<String> {
+    for attr in ["displayName=\"", "name=\""] {
+        if let Some(pos) = xml.find(attr) {
+            let rest = &xml[pos + attr.len()..];
+            if let Some(end) = rest.find('"') {
+                let val = rest[..end].trim();
+                if !val.is_empty() && val.chars().count() <= 128 {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_table_xml(
+    part_path: &str,
+    xml: &str,
+    raw_part: TableRawPart,
+    total_bytes: &mut usize,
+    limits: &SecurityLimits,
+) -> Result<Option<Table>> {
+    let xml = xml.strip_prefix('\u{feff}').unwrap_or(xml);
+    let doc = parse_xml_safe(part_path, xml, limits)?;
+    let root = doc.root_element();
+    if root.tag_name().name() != "table" {
+        warn!(part = %part_path, tag = %root.tag_name().name(), "unexpected root element in table XML");
+        return Ok(None);
+    }
+
+    let Some(raw_ref) = root.attribute("ref") else {
+        warn!(part = %part_path, "table XML missing ref attribute");
+        return Ok(None);
+    };
+    let Some(range) = parse_range_ref(raw_ref) else {
+        warn!(part = %part_path, "table XML has invalid ref attribute");
+        return Ok(None);
+    };
+    if range.end_row > limits.max_row_index || range.end_col > limits.max_col_index {
+        warn!(part = %part_path, "table range exceeds sheet limits");
+        return Ok(None);
+    }
+
+    let width = range
+        .end_col
+        .saturating_sub(range.start_col)
+        .saturating_add(1) as usize;
+    if width > limits.max_table_columns {
+        return Err(JadawelError::SecurityLimit(format!(
+            "table column count {width} exceeds limit {}",
+            limits.max_table_columns
+        )));
+    }
+
+    let inherited_namespaces: Vec<(String, String)> = root
+        .namespaces()
+        .filter_map(|ns| Some((ns.name()?.to_string(), ns.uri().to_string())))
+        .collect();
+
+    let id = root
+        .attribute("id")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let raw_name = root.attribute("name").unwrap_or("").trim();
+    let raw_display = root.attribute("displayName").unwrap_or(raw_name).trim();
+    let name: String = raw_name.chars().take(MAX_TABLE_NAME_CHARS).collect();
+    let display_name: String = raw_display.chars().take(MAX_TABLE_NAME_CHARS).collect();
+    account_bytes(total_bytes, name.len() + display_name.len(), limits)?;
+
+    let header_row_count = root
+        .attribute("headerRowCount")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(1);
+    let totals_row_count = root
+        .attribute("totalsRowCount")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let header_row = header_row_count > 0;
+    let total_row = totals_row_count > 0 && !(header_row && range.start_row == range.end_row);
+    let totals_row_shown = root
+        .attribute("totalsRowShown")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
+
+    let parse_opt_usize = |attr: &str| root.attribute(attr).and_then(|s| s.parse::<usize>().ok());
+    let header_row_dxf_id = parse_opt_usize("headerRowDxfId");
+    let data_dxf_id = parse_opt_usize("dataDxfId");
+    let totals_row_dxf_id = parse_opt_usize("totalsRowDxfId");
+    let table_border_dxf_id = parse_opt_usize("tableBorderDxfId");
+    let header_row_border_dxf_id = parse_opt_usize("headerRowBorderDxfId");
+    let totals_row_border_dxf_id = parse_opt_usize("totalsRowBorderDxfId");
+
+    let mut autofilter: Option<TableAutoFilter> = None;
+    let mut sort_state_xml: Option<String> = None;
+    let mut columns: Vec<TableColumn> = Vec::new();
+    let mut style_id: Option<String> = None;
+    let mut banded_rows = false;
+    let mut banded_columns = false;
+    let mut first_column = false;
+    let mut last_column = false;
+
+    for child in root.children().filter(|n| n.is_element()) {
+        match child.tag_name().name() {
+            "autoFilter" => {
+                let af_range = child
+                    .attribute("ref")
+                    .and_then(parse_range_ref)
+                    .filter(|r| {
+                        r.end_row <= limits.max_row_index && r.end_col <= limits.max_col_index
+                    })
+                    .unwrap_or_else(|| {
+                        let end_r = if total_row {
+                            range.end_row.saturating_sub(1).max(range.start_row)
+                        } else {
+                            range.end_row
+                        };
+                        MergedRange {
+                            end_row: end_r,
+                            ..range
+                        }
+                    });
+                let raw_element_xml = if let Some(slice) = xml.get(child.range()) {
+                    if slice.len() > MAX_TABLE_AUTOFILTER_XML_BYTES {
+                        return Err(JadawelError::SecurityLimit(format!(
+                            "table autoFilter XML exceeds {MAX_TABLE_AUTOFILTER_XML_BYTES} bytes"
+                        )));
+                    }
+                    account_bytes(total_bytes, slice.len(), limits)?;
+                    Some(slice.to_string())
+                } else {
+                    None
+                };
+                let first_el = child.children().find(|n| n.is_element());
+                let last_el = child.children().rfind(|n| n.is_element());
+                let raw_inner_xml = if let (Some(f), Some(l)) = (first_el, last_el) {
+                    let start = f.range().start;
+                    let end = l.range().end;
+                    if let Some(slice) = xml.get(start..end) {
+                        if slice.len() > MAX_TABLE_AUTOFILTER_XML_BYTES {
+                            return Err(JadawelError::SecurityLimit(format!(
+                                "table autoFilter XML exceeds {MAX_TABLE_AUTOFILTER_XML_BYTES} bytes"
+                            )));
+                        }
+                        account_bytes(total_bytes, slice.len(), limits)?;
+                        Some(slice.to_string())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let af_ns: Vec<(String, String)> = child
+                    .namespaces()
+                    .filter_map(|ns| Some((ns.name()?.to_string(), ns.uri().to_string())))
+                    .collect();
+                autofilter = Some(TableAutoFilter {
+                    range: af_range,
+                    raw_inner_xml,
+                    raw_element_xml,
+                    inherited_namespaces: if af_ns.is_empty() {
+                        inherited_namespaces.clone()
+                    } else {
+                        af_ns
+                    },
+                });
+            }
+            "sortState" => {
+                if let Some(slice) = xml.get(child.range()) {
+                    if slice.len() > MAX_TABLE_AUTOFILTER_XML_BYTES {
+                        return Err(JadawelError::SecurityLimit(format!(
+                            "table sortState XML exceeds {MAX_TABLE_AUTOFILTER_XML_BYTES} bytes"
+                        )));
+                    }
+                    account_bytes(total_bytes, slice.len(), limits)?;
+                    sort_state_xml = Some(slice.to_string());
+                }
+            }
+            "tableColumns" => {
+                for tc in child
+                    .children()
+                    .filter(|n| n.is_element() && n.tag_name().name() == "tableColumn")
+                {
+                    if columns.len() >= limits.max_table_columns {
+                        return Err(JadawelError::SecurityLimit(format!(
+                            "tableColumn count exceeds limit {}",
+                            limits.max_table_columns
+                        )));
+                    }
+                    let cid = tc
+                        .attribute("id")
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(0);
+                    let cname = tc.attribute("name").unwrap_or("").to_string();
+                    account_bytes(total_bytes, cname.len(), limits)?;
+
+                    let totals_row_label = match tc.attribute("totalsRowLabel") {
+                        Some(s) => {
+                            account_bytes(total_bytes, s.len(), limits)?;
+                            Some(s.to_string())
+                        }
+                        None => None,
+                    };
+                    let totals_row_function = match tc.attribute("totalsRowFunction") {
+                        Some(s) => {
+                            account_bytes(total_bytes, s.len(), limits)?;
+                            Some(s.to_string())
+                        }
+                        None => None,
+                    };
+                    let mut calculated_column_formula = None;
+                    let mut totals_row_formula = None;
+                    for sub in tc.children().filter(|n| n.is_element()) {
+                        match sub.tag_name().name() {
+                            "calculatedColumnFormula" => {
+                                if let Some(t) = sub.text() {
+                                    account_bytes(total_bytes, t.len(), limits)?;
+                                    calculated_column_formula = Some(t.to_string());
+                                }
+                            }
+                            "totalsRowFormula" => {
+                                if let Some(t) = sub.text() {
+                                    account_bytes(total_bytes, t.len(), limits)?;
+                                    totals_row_formula = Some(t.to_string());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    columns.push(TableColumn {
+                        id: cid,
+                        name: cname,
+                        totals_row_label,
+                        totals_row_function,
+                        calculated_column_formula,
+                        totals_row_formula,
+                        header_row_dxf_id: tc
+                            .attribute("headerRowDxfId")
+                            .and_then(|s| s.parse::<usize>().ok()),
+                        data_dxf_id: tc
+                            .attribute("dataDxfId")
+                            .and_then(|s| s.parse::<usize>().ok()),
+                        totals_row_dxf_id: tc
+                            .attribute("totalsRowDxfId")
+                            .and_then(|s| s.parse::<usize>().ok()),
+                    });
+                }
+            }
+            "tableStyleInfo" => {
+                if let Some(sname) = child
+                    .attribute("name")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    account_bytes(total_bytes, sname.len(), limits)?;
+                    style_id = Some(sname.to_string());
+                }
+                first_column = is_xml_true(child.attribute("showFirstColumn"));
+                last_column = is_xml_true(child.attribute("showLastColumn"));
+                banded_rows = is_xml_true(child.attribute("showRowStripes"));
+                banded_columns = is_xml_true(child.attribute("showColumnStripes"));
+            }
+            _ => {}
+        }
+    }
+
+    // Reconcile column count and ensure unique positive IDs and non-empty unique names.
+    // Track whether any repair was required so untouched valid tables stay `dirty = false`.
+    let mut dirty = columns.len() != width;
+    columns.truncate(width);
+    let mut used_col_ids: HashSet<u32> = HashSet::new();
+    let mut used_col_names: HashSet<String> = HashSet::new();
+    let mut next_col_id = 1u32;
+    for col in &mut columns {
+        if col.id == 0 || !used_col_ids.insert(col.id) {
+            while used_col_ids.contains(&next_col_id) {
+                next_col_id = next_col_id.saturating_add(1);
+            }
+            col.id = next_col_id;
+            used_col_ids.insert(next_col_id);
+            next_col_id = next_col_id.saturating_add(1);
+            dirty = true;
+        }
+        let unique = unique_column_name_against(
+            (!col.name.trim().is_empty()).then_some(col.name.as_str()),
+            &used_col_names,
+        );
+        used_col_names.insert(unique.to_lowercase());
+        if col.name != unique {
+            // Another way to write the same name is no repair.
+            dirty |= column_text(&col.name) != column_text(&unique);
+            col.name = unique;
+        }
+    }
+    while columns.len() < width {
+        while used_col_ids.contains(&next_col_id) {
+            next_col_id = next_col_id.saturating_add(1);
+        }
+        let unique = unique_column_name_against(None, &used_col_names);
+        used_col_ids.insert(next_col_id);
+        used_col_names.insert(unique.to_lowercase());
+        columns.push(TableColumn::new(next_col_id, unique));
+        next_col_id = next_col_id.saturating_add(1);
+        dirty = true;
+    }
+
+    Ok(Some(Table {
+        id,
+        name,
+        display_name,
+        range,
+        header_row,
+        total_row,
+        totals_row_shown,
+        banded_rows,
+        banded_columns,
+        first_column,
+        last_column,
+        style_id,
+        columns,
+        autofilter,
+        sort_state_xml,
+        header_row_dxf_id,
+        data_dxf_id,
+        totals_row_dxf_id,
+        table_border_dxf_id,
+        header_row_border_dxf_id,
+        totals_row_border_dxf_id,
+        raw_part: Some(raw_part),
+        dirty,
+    }))
+}
+
+/// The XML or bytes of one part. Text and bytes share the same memory.
+#[derive(Clone)]
+struct PartContent {
+    text: Option<Arc<str>>,
+    bytes: Arc<[u8]>,
+}
+
+/// The relationships of one part, without those that lead nowhere.
+#[derive(Default)]
+struct PartLinks {
+    xml: Option<Arc<str>>,
+    names: Vec<String>,
+    /// Something was dropped, so its users have to be removed too.
+    dropped: bool,
+    /// Something readable by other programs may have been dropped.
+    lost: bool,
+}
+
+struct PreservedPart {
+    content: PartContent,
+    content_type: String,
+    links: Rc<PartLinks>,
+}
+
+/// Parts kept as they were in the file. Sheets often share a logo, so each part
+/// is read and examined once. All of them are optional: whatever is damaged,
+/// has an unusable name or does not fit the limits is left out.
+#[derive(Default)]
+struct PreservedParts {
+    /// By entry number, because names that differ in case are the same part.
+    contents: HashMap<usize, Option<PartContent>>,
+    parts: HashMap<String, Option<Rc<PreservedPart>>>,
+    drawings: HashMap<String, Rc<PartLinks>>,
+    damaged_charts: HashSet<String>,
+    /// Content types by lower-case part name or extension.
+    types: Option<HashMap<String, String>>,
+    bytes: u64,
+    packed_bytes: u64,
+    count: usize,
+    followed: usize,
+    /// Chart XML examined, counting a chart again for each use.
+    chart_bytes: u64,
+    /// Bytes of colours and refreshed values that the workbook can do without.
+    extras: usize,
+}
+
+impl PreservedParts {
+    fn read(
+        &mut self,
+        zip: &mut SafeZip,
+        path: &str,
+        limits: &SecurityLimits,
+    ) -> Option<PartContent> {
+        let index = zip.drawing_part(path)?;
+        if let Some(content) = self.contents.get(&index) {
+            return content.clone();
+        }
+        let content = self.load(zip, index, path, limits);
+        self.contents.insert(index, content.clone());
+        content
+    }
+
+    fn load(
+        &mut self,
+        zip: &mut SafeZip,
+        index: usize,
+        path: &str,
+        limits: &SecurityLimits,
+    ) -> Option<PartContent> {
+        if self.count >= limits.max_zip_entries {
+            warn!(part = %path, "too many drawing parts; skipping");
+            return None;
+        }
+        let left = limits.max_drawing_bytes.saturating_sub(self.bytes);
+        let packed_left = limits
+            .max_drawing_input_bytes
+            .saturating_sub(self.packed_bytes);
+        let (data, packed) = zip
+            .read_optional(index, path, left, packed_left)
+            .map_err(|e| warn!(part = %path, err = %e, "unreadable drawing part; skipping"))
+            .ok()?;
+        self.count += 1;
+        self.bytes += data.len() as u64;
+        self.packed_bytes += packed;
+        Some(match String::from_utf8(data) {
+            Ok(text) => {
+                let text: Arc<str> = text.into();
+                PartContent {
+                    bytes: text.clone().into(),
+                    text: Some(text),
+                }
+            }
+            Err(e) => PartContent {
+                text: None,
+                bytes: e.into_bytes().into(),
+            },
+        })
+    }
+
+    fn part(
+        &mut self,
+        zip: &mut SafeZip,
+        path: &str,
+        limits: &SecurityLimits,
+    ) -> Option<Rc<PreservedPart>> {
+        if let Some(part) = self.parts.get(path) {
+            return part.clone();
+        }
+        let part = self.read(zip, path, limits).map(|mut content| {
+            let content_type = self.content_type(zip, path, limits);
+            let links = Rc::new(self.links(zip, path, limits));
+            if links.dropped && !content_type.starts_with("image/") {
+                let rels = links.xml.as_deref().unwrap_or_default();
+                let fixed = content.text.as_ref();
+                let fixed = fixed.and_then(|xml| crate::chart_parts::without_lost(xml, rels));
+                if let Some(fixed) = fixed {
+                    let text: Arc<str> = fixed.into();
+                    content = PartContent {
+                        bytes: text.clone().into(),
+                        text: Some(text),
+                    };
+                }
+            }
+            Rc::new(PreservedPart {
+                content,
+                content_type,
+                links,
+            })
+        });
+        self.parts.insert(path.to_owned(), part.clone());
+        part
+    }
+
+    /// Read the relationships of a part and check that their targets are readable.
+    fn links(&mut self, zip: &mut SafeZip, path: &str, limits: &SecurityLimits) -> PartLinks {
+        let (dir, _) = path.rsplit_once('/').unwrap_or(("", path));
+        let rel_path = rels_path_of(path);
+        if zip.drawing_part(&rel_path).is_none() {
+            return PartLinks::default();
+        }
+        let content = self.read(zip, &rel_path, limits);
+        let text = content.and_then(|c| c.text);
+        let doc = text
+            .as_ref()
+            .and_then(|xml| parse_xml_safe(&rel_path, xml, limits).ok());
+        let (Some(text), Some(doc)) = (&text, doc) else {
+            return PartLinks {
+                dropped: true,
+                lost: true,
+                ..Default::default()
+            };
+        };
+        let mut links = PartLinks::default();
+        let mut seen = HashSet::new();
+        let (mut edits, mut moved) = (Vec::new(), Vec::new());
+        for node in doc.root_element().children().filter(|n| n.is_element()) {
+            if node
+                .attribute("TargetMode")
+                .is_some_and(|m| m.eq_ignore_ascii_case("external"))
+            {
+                continue;
+            }
+            let Some(target) = node.attribute_node("Target") else {
+                continue;
+            };
+            // A target such as `#Sheet2!A1` is a place in this workbook.
+            if target.value().starts_with('#') {
+                continue;
+            }
+            let name = resolve_ooxml_target(dir, target.value()).ok();
+            let Some(name) = name.filter(|name| {
+                !self.damaged_charts.contains(name) && self.read(zip, name, limits).is_some()
+            }) else {
+                // Macros and embedded programs are left out on purpose.
+                links.lost |= !is_ignored_active_part(&target.value().to_ascii_lowercase());
+                links.dropped = true;
+                edits.push((node.range(), String::new()));
+                continue;
+            };
+            moved.push((
+                target.range_value(),
+                crate::table_xml::escape_xml_attr(&format!("/{name}")),
+            ));
+            if seen.insert(name.clone()) {
+                links.names.push(name);
+            }
+        }
+        // The drawing of a sheet is always saved in xl/drawings.
+        if dir != "xl/drawings" && self.drawings.contains_key(path) {
+            edits.extend(moved);
+        }
+        links.xml = Some(if edits.is_empty() {
+            text.clone()
+        } else {
+            crate::drawing_shift::apply_edits(doc.input_text(), edits).into()
+        });
+        links
+    }
+
+    fn content_type(&mut self, zip: &mut SafeZip, path: &str, limits: &SecurityLimits) -> String {
+        if self.types.is_none() {
+            let mut types = HashMap::new();
+            if let Ok(Some(xml)) = zip.read_utf8("[Content_Types].xml") {
+                let doc = parse_xml_safe("[Content_Types].xml", &xml, limits).ok();
+                for node in doc.iter().flat_map(|d| d.root_element().children()) {
+                    let key = node.attribute("PartName").or(node.attribute("Extension"));
+                    if let (Some(key), Some(value)) = (key, node.attribute("ContentType")) {
+                        types.insert(key.to_ascii_lowercase(), value.to_owned());
+                    }
+                }
+            }
+            self.types = Some(types);
+        }
+        let name = format!("/{path}").to_ascii_lowercase();
+        let extension = name.rsplit('.').next().unwrap_or_default();
+        let types = self.types.as_ref();
+        if let Some(ty) = types.and_then(|t| t.get(&name).or_else(|| t.get(extension))) {
+            return ty.clone();
+        }
+        // Every part needs a type, or Excel refuses the saved workbook.
+        match extension {
+            "png" | "gif" | "bmp" | "tiff" | "jpeg" => format!("image/{extension}"),
+            "jpg" => "image/jpeg".into(),
+            "emf" | "wmf" => format!("image/x-{extension}"),
+            "svg" => "image/svg+xml".into(),
+            "xml" => "application/xml".into(),
+            _ => "application/octet-stream".into(),
+        }
+    }
+
+    /// Chart XML for one use of a chart. `None` if it is damaged or if charts
+    /// already used up the limit; in that case the part itself is still kept.
+    fn chart(
+        &mut self,
+        zip: &mut SafeZip,
+        path: &str,
+        anchor: DrawingAnchor,
+        limits: &SecurityLimits,
+    ) -> Option<(Arc<str>, ChartModel)> {
+        let xml = self.part(zip, path, limits)?.content.text.clone();
+        let Some(xml) = xml else {
+            self.damaged_charts.insert(path.to_owned());
+            return None;
+        };
+        self.chart_bytes = self.chart_bytes.saturating_add(xml.len() as u64);
+        if self.chart_bytes > limits.max_drawing_bytes {
+            warn!(part = %path, "too much chart data to show; skipping");
+            return None;
+        }
+        match parse_chart_xml(path, &xml, anchor, limits) {
+            Ok(model) => Some((xml, model)),
+            Err(e) => {
+                warn!(part = %path, err = %e, "damaged chart; skipping");
+                self.damaged_charts.insert(path.to_owned());
+                None
+            }
+        }
+    }
+
+    /// Read the drawing of a sheet and everything it refers to. Returns false if
+    /// some of it could not be read, in which case saving leaves that out.
+    fn sheet_drawing(
+        &mut self,
+        zip: &mut SafeZip,
+        path: &str,
+        sheet: &mut Sheet,
+        limits: &SecurityLimits,
+    ) -> bool {
+        let Some(xml) = self.read(zip, path, limits).and_then(|c| c.text) else {
+            return false;
+        };
+        // Each sheet is saved with its own copy of the drawing.
+        let reads = self.drawings.contains_key(path);
+        if reads {
+            let rels = self.drawings[path].xml.as_ref().map_or(0, |r| r.len());
+            let size = (xml.len() + rels) as u64;
+            if self.bytes.saturating_add(size) > limits.max_drawing_bytes {
+                warn!(part = %path, "too much drawing data; skipping");
+                return false;
+            }
+            self.bytes += size;
+        }
+        // Leave room for charts that are added later.
+        if xml.len() as u64 > limits.max_entry_uncompressed_bytes / 16 * 15 {
+            return false;
+        }
+        let Ok(doc) = parse_xml_safe(path, &xml, limits) else {
+            return false;
+        };
+        if doc.descendants().count() > limits.max_xml_nodes / 16 * 15 {
+            return false;
+        }
+        let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let rels = self.read(zip, &rels_path_of(path), limits);
+        let rels = rels
+            .and_then(|c| parse_rels(&c.text?, limits).ok())
+            .unwrap_or_default();
+        parse_drawing(zip, dir, &doc, &rels, sheet, self, limits);
+        if !reads {
+            self.drawings.insert(path.to_owned(), Rc::default());
+            let links = Rc::new(self.links(zip, path, limits));
+            self.drawings.insert(path.to_owned(), links);
+        }
+        let links = self.drawings[path].clone();
+        let mut parts = crate::model::DrawingParts {
+            rels: links.xml.clone().unwrap_or_default(),
+            xml: xml.clone(),
+            ..Default::default()
+        };
+        let mut lost = links.lost;
+        let mut visited = HashSet::from([path.to_owned()]);
+        let mut queue = links.names.clone();
+        self.followed += 1 + queue.len();
+        while let Some(name) = queue.pop() {
+            if self.followed > limits.max_drawing_links {
+                warn!(part = %path, "too many links between drawing parts; skipping");
+                // Without their parts, the charts are saved like new ones.
+                sheet.chart_paths.clear();
+                sheet.chart_parts.clear();
+                sheet.chart_colors.clear();
+                return false;
+            }
+            if !visited.insert(name.clone()) {
+                continue;
+            }
+            let Some(part) = self.part(zip, &name, limits) else {
+                continue;
+            };
+            lost |= part.links.lost;
+            self.followed += 1 + part.links.names.len();
+            queue.extend(part.links.names.iter().cloned());
+            if let Some(xml) = &part.links.xml {
+                parts.files.insert(rels_path_of(&name), xml.clone().into());
+            }
+            if !sheet.chart_paths.contains(&name) {
+                parts
+                    .types
+                    .insert(format!("/{name}"), part.content_type.clone());
+                parts.files.insert(name, part.content.bytes.clone());
+            }
+        }
+        sheet.drawing_parts = Some(Arc::new(parts));
+        !lost
+    }
+}
+
+fn rels_path_of(path: &str) -> String {
+    match path.rsplit_once('/') {
+        Some((dir, file)) => format!("{dir}/_rels/{file}.rels"),
+        None => format!("_rels/{path}.rels"),
+    }
 }

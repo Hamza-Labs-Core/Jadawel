@@ -1,18 +1,20 @@
 //! Window-owned editor state. Only the journal owns a workbook. Grid layout and
 //! the on-screen raster are derived from its current revision.
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use jadawel_core::edit::text_needs_quote_prefix;
 use jadawel_core::model::{
-    format_cell_ref, Color, HorizontalAlign, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
+    format_cell_ref, Color, FindMatcher, HorizontalAlign, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
 };
 use jadawel_core::write::{save_xlsx_atomic, write_bytes_atomic};
 use jadawel_core::{
-    write_delimited, CellStyle, CellValue, CsvExportOptions, EditSession, GridLayout, JadawelError,
-    Result, SelectionRange, Sheet, StylePatch, Viewport,
+    write_delimited, CellStyle, CellValue, Clip, CsvExportOptions, EditSession, FillDirection,
+    GridLayout, JadawelError, PasteMode, Result, SelectionRange, Sheet, StylePatch, Viewport,
 };
 use jadawel_render::{RenderTheme, Renderer};
 use slint::{
@@ -21,16 +23,37 @@ use slint::{
 };
 
 use crate::update::{UpdateBackend, UpdateHandle};
-use crate::{EditAction as Action, JadawelEditor as Window};
+use crate::{
+    ClipboardProvider, EditAction as Action, JadawelEditor as Window, SystemClipboard,
+    MAX_FIND_MATCHES,
+};
 use maktab_kit::update::UpdateConfig;
 
+// Accents.jadawel in the shared kit.
+const SELECTION: Color = Color::rgb(16, 185, 129);
+/// Cells one batch of Find examines, and how long the window waits for a turn of it.
+const FIND_BATCH_CELLS: usize = 2_000;
+const FIND_TURN: Duration = Duration::from_millis(6);
+/// Most cells and bytes one copy puts on the clipboard.
+const COPY_CELLS: usize = 250_000;
+const COPY_BYTES: usize = 16 * 1024 * 1024;
+/// Most cells that are also copied as a table with formats, for other apps.
+const COPY_TABLE_CELLS: u64 = 50_000;
+const FAMILIES: [&str; 6] = [
+    "Alexandria",
+    "Noto Naskh Arabic",
+    "Carlito",
+    "Caladea",
+    "Liberation Sans",
+    "Liberation Mono",
+];
 const FORMATS: [&str; 7] = [
     "General",
     "#,##0.00",
     "#,##0.00 \"SAR\"",
     "\"$\"#,##0.00",
     "0%",
-    "[~hijri]yyyy-mm-dd",
+    "[$-1170000]yyyy-mm-dd",
     "yyyy-mm-dd",
 ];
 const ALIGN: [HorizontalAlign; 4] = [
@@ -50,7 +73,17 @@ struct UpdateInjection {
 /// Connect a standalone editor to its journal. The original input path stays
 /// protected for the entire session, including after saving a copy.
 pub fn bind_editor(win: &Window, session: EditSession, source: Option<PathBuf>) -> Result<()> {
-    let _ = bind_editor_inner(win, session, source, None)?;
+    bind_editor_with_clipboard(win, session, source, Arc::new(SystemClipboard))
+}
+
+/// Like [`bind_editor`], copying to `clipboard` instead of the system's.
+pub fn bind_editor_with_clipboard(
+    win: &Window,
+    session: EditSession,
+    source: Option<PathBuf>,
+    clipboard: Arc<dyn ClipboardProvider>,
+) -> Result<()> {
+    let _ = bind_editor_inner(win, session, source, None, clipboard)?;
     Ok(())
 }
 
@@ -76,6 +109,7 @@ pub fn bind_editor_with_update_backend(
             backend,
             on_exit,
         }),
+        Arc::new(SystemClipboard),
     )?;
     Ok(handle.expect("injected updater always returns a handle"))
 }
@@ -85,14 +119,30 @@ fn bind_editor_inner(
     session: EditSession,
     source: Option<PathBuf>,
     injected: Option<UpdateInjection>,
+    clipboard: Arc<dyn ClipboardProvider>,
 ) -> Result<Option<Rc<UpdateHandle>>> {
-    let sheet = session.workbook().sheets.first().ok_or_else(|| {
-        invalid(if win.get_ui_rtl() {
-            "لا توجد أوراق في المصنف."
-        } else {
-            "workbook has no sheets"
-        })
-    })?;
+    crate::register_document_font();
+    let all_hidden = !session.workbook().sheets.iter().any(Sheet::is_visible);
+    let session = if all_hidden {
+        nothing_to_show(session)
+    } else {
+        session
+    };
+    win.set_all_sheets_hidden(all_hidden);
+    win.set_app_version(env!("CARGO_PKG_VERSION").into());
+    let (first, sheet) = session
+        .workbook()
+        .sheets
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s.is_visible())
+        .ok_or_else(|| {
+            invalid(if win.get_ui_rtl() {
+                "لا توجد أوراق في المصنف."
+            } else {
+                "workbook has no sheets"
+            })
+        })?;
     let (updater, protected_install_dirs) = match injected {
         Some(inj) => {
             let dirs =
@@ -113,21 +163,26 @@ fn bind_editor_inner(
         session,
         source,
         protected_install_dirs,
-        sheet: 0,
+        sheet: first,
         viewport: Viewport::default(),
-        renderer: Renderer::new(),
+        renderer: Renderer::new().with_selection_outline(SELECTION),
+        category_hints: Vec::new(),
+        clipboard,
+        search: None,
+        find_timer: slint::Timer::default(),
+        this: Weak::new(),
+        copied: None,
+        notice: None,
+        used: None,
+        places: BTreeMap::new(),
     };
-    if let Some((sheet, dark, rtl)) = crate::resume_grid(
-        win.get_restart_view().as_str(),
-        state.session.workbook().sheets.len(),
-        &mut state.viewport,
-    ) {
-        state.sheet = sheet;
-        state.layout = GridLayout::for_editor(state.current());
-        win.set_dark_theme(dark);
-        win.set_ui_rtl(rtl);
-    }
     state.normalize_selection();
+    win.set_families(ModelRc::from(Rc::new(VecModel::from(
+        FAMILIES
+            .iter()
+            .map(|name| SharedString::from(*name))
+            .collect::<Vec<_>>(),
+    ))));
     win.set_workbook_title(state.session.workbook().title.as_str().into());
     win.set_on_disk(state.source.is_some());
     win.set_workbook_path(
@@ -142,8 +197,92 @@ fn bind_editor_inner(
     win.set_save_path(state.suggested_path("edited").into());
     win.set_export_path(state.suggested_path("export").into());
     state.sync(win);
+    if state.session.workbook().omitted_names {
+        win.set_message(
+            if win.get_ui_rtl() {
+                "تجاهلنا بعض الأسماء لأن أرقام أوراقها غير صحيحة."
+            } else {
+                "Some defined names were skipped because their sheet numbers are invalid."
+            }
+            .into(),
+        );
+    }
     let editor = Rc::new(RefCell::new(state));
+    editor.borrow_mut().this = Rc::downgrade(&editor);
 
+    let weak = win.as_weak();
+    let model = editor.clone();
+    win.on_jump(move |kind, extend| {
+        let Some(w) = weak.upgrade() else {
+            return false;
+        };
+        if w.get_update_installing() {
+            return false;
+        }
+        let mut e = model.borrow_mut();
+        let result = e.commit(&w).map(|()| e.jump(kind.as_str(), extend));
+        e.finish(&w, result)
+    });
+    let weak = win.as_weak();
+    let model = editor.clone();
+    win.on_scroll_to(move |vertical, ratio| {
+        if let Some(w) = weak.upgrade() {
+            let mut e = model.borrow_mut();
+            let ((width, height), (used_w, used_h)) = (e.grid_size(), e.used_size());
+            let ratio = f64::from(ratio.clamp(0., 1.));
+            if vertical {
+                e.viewport.scroll_y = ratio * (used_h - height).max(0.);
+            } else {
+                e.viewport.scroll_x = ratio * (used_w - width).max(0.);
+            }
+            e.paint(&w);
+        }
+    });
+    let weak = win.as_weak();
+    let model = editor.clone();
+    win.on_copy_selection(move || {
+        if let Some(w) = weak.upgrade() {
+            let mut e = model.borrow_mut();
+            let result = e.commit(&w);
+            if e.finish(&w, result) {
+                if let Some(message) = e.copy(w.get_ui_rtl(), false) {
+                    w.set_message(message.into());
+                }
+                e.sync_cut(&w);
+            }
+        }
+    });
+    let weak = win.as_weak();
+    let model = editor.clone();
+    win.on_find_changed(move |query| {
+        if let Some(w) = weak.upgrade() {
+            model.borrow_mut().find(&w, &query);
+        }
+    });
+    let weak = win.as_weak();
+    let model = editor.clone();
+    win.on_find_step(move |forward| {
+        if let Some(w) = weak.upgrade() {
+            if !w.get_update_installing() {
+                model.borrow_mut().find_step(&w, forward);
+            }
+        }
+    });
+
+    let weak = win.as_weak();
+    win.on_toggle_filter_value(move |index| {
+        let Some(w) = weak.upgrade() else { return };
+        let checked = w.get_filter_checked();
+        if index < 0 {
+            w.set_filter_checked(ModelRc::from(Rc::new(VecModel::from(vec![
+                index == -1;
+                checked
+                    .row_count()
+            ]))));
+        } else if let Some(value) = checked.row_data(index as usize) {
+            checked.set_row_data(index as usize, !value);
+        }
+    });
     let weak = win.as_weak();
     let model = editor.clone();
     win.on_action(move |action, arg| {
@@ -212,9 +351,20 @@ fn bind_editor_inner(
         }
     });
     let weak = win.as_weak();
+    let hover = editor.clone();
+    win.on_chart_tip(move |x, y| {
+        hover
+            .borrow()
+            .category_hints
+            .iter()
+            .rev()
+            .find(|hint| hint.contains(x, y))
+            .map(|hint| SharedString::from(hint.text.as_str()))
+            .unwrap_or_default()
+    });
     win.on_xlsx_omissions(move |arabic| {
         let e = editor.borrow();
-        xlsx_omissions(&e.session.workbook().sheets, arabic).into()
+        crate::loss_text::for_copy(e.session.workbook(), arabic).into()
     });
     win.on_change_extension(move |ext| {
         if let Some(w) = weak.upgrade() {
@@ -266,43 +416,105 @@ fn bind_editor_inner(
     Ok(updater)
 }
 
+/// A blank page that stands in for a workbook whose sheets are all hidden. It
+/// counts as truncated, so it can be neither changed nor saved over anything.
+fn nothing_to_show(session: EditSession) -> EditSession {
+    let mut book = session.workbook().clone();
+    let mut page = Sheet::new("Sheet1");
+    page.truncated = true;
+    book.sheets = vec![page];
+    EditSession::from_workbook(book)
+}
+
+/// One search of the active sheet.
+struct Search {
+    query: String,
+    matcher: FindMatcher,
+    /// The revision and the sheet the matches belong to.
+    of: (u64, usize),
+    cursor: Option<(u32, u32)>,
+    current: usize,
+    done: bool,
+    capped: bool,
+    /// The selection the search started from. A result that comes later goes
+    /// to its cell only when this is still the selection.
+    from: Option<SelectionRange>,
+    /// The selection the last step ended on. When it is still selected, the
+    /// next step goes on from the current match, also when that match is in a
+    /// hidden row and a neighbour was selected for it.
+    landed: Option<SelectionRange>,
+}
+
+fn corners(area: jadawel_core::model::MergedRange) -> (u32, u32, u32, u32) {
+    (area.start_row, area.start_col, area.end_row, area.end_col)
+}
+
+// Walk populated cells only. A selection can span the entire worksheet.
+fn statistics(
+    book: &jadawel_core::Workbook,
+    sheet: &Sheet,
+    selection: Option<SelectionRange>,
+) -> (SharedString, SharedString) {
+    let Some(selection) = selection else {
+        return Default::default();
+    };
+    let (top, left, bottom, right) = corners(selection.area_on(sheet));
+    if top == bottom && left == right {
+        return Default::default();
+    }
+    let mut count = 0_u32;
+    let mut sum = 0.;
+    for (&(row, column), cell) in sheet.cells.range((top, left)..=(bottom, right)) {
+        if sheet.filtered_out(row) || !(left..=right).contains(&column) {
+            continue;
+        }
+        if let CellValue::Number(value) = cell.value {
+            if book
+                .format_code_for(cell.style_id)
+                .is_some_and(jadawel_core::numfmt::is_calendar_date)
+            {
+                continue;
+            }
+            sum += value;
+            count += 1;
+        }
+    }
+    if count == 0 || !sum.is_finite() {
+        return Default::default();
+    }
+    let display = |value: f64| {
+        let code = if value.fract() == 0. {
+            "#,##0"
+        } else {
+            "#,##0.00"
+        };
+        jadawel_core::numfmt::format_value(&CellValue::Number(value), Some(code), false)
+            .text
+            .into()
+    };
+    (display(sum), display(sum / f64::from(count)))
+}
+
+/// A name for one copy that no other window uses.
+fn copy_marker() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COPIES: AtomicU64 = AtomicU64::new(0);
+    let time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let copy = COPIES.fetch_add(1, Ordering::Relaxed);
+    format!("{:x}-{:x}-{copy}", std::process::id(), time.as_nanos())
+}
+
 fn invalid(message: &str) -> JadawelError {
     JadawelError::MalformedContent(message.into())
 }
 
-fn xlsx_omissions(sheets: &[Sheet], arabic: bool) -> String {
-    let mut features = Vec::new();
-    if sheets
-        .iter()
-        .any(|s| s.cells.values().any(|c| c.hyperlink.is_some()))
-    {
-        features.push(if arabic {
-            "الارتباطات التشعبية"
-        } else {
-            "hyperlinks"
-        });
-    }
-    if sheets.iter().any(|s| !s.charts.is_empty()) {
-        features.push(if arabic { "المخططات" } else { "charts" });
-    }
-    if sheets.iter().any(|s| !s.images.is_empty()) {
-        features.push(if arabic {
-            "العناصر النائبة للصور"
-        } else {
-            "image placeholders"
-        });
-    }
-    if features.is_empty() {
-        String::new()
-    } else if arabic {
-        format!(
-            "لن تتضمن نسخة XLSX العناصر التالية: {}.",
-            features.join("، ")
-        )
-    } else {
-        format!("The XLSX copy will omit {}.", features.join(", "))
-    }
-}
+/// When formulas could not stay formulas, in English and Arabic.
+const FORMULAS_AS_RESULTS: (&str, &str) = (
+    "Some formulas became their results, because they cannot work in their new place.",
+    "حلّت النتائج محل بعض الصيغ، لأنها لا تعمل في مكانها الجديد.",
+);
 
 fn editor_error(err: &JadawelError, arabic: bool) -> String {
     use JadawelError::*;
@@ -343,13 +555,98 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             "merged range overlaps an existing merge" => {
                 "يتداخل النطاق مع خلايا مدمجة. ألغِ الدمج أولًا."
             }
+            "Table range cannot overlap an existing table." => {
+                "لا يمكن أن يتداخل نطاق الجدول مع جدول موجود."
+            }
+            "Tables cannot contain merged cells." => "لا يمكن أن تحتوي الجداول على خلايا مدمجة.",
+            "Cannot merge cells inside a table." => "لا يمكن دمج الخلايا داخل جدول.",
+            r if r.starts_with(jadawel_core::edit::OPAQUE_TABLE_COLLISION_PREFIX) => {
+                if let Some(start) = r.find('(') {
+                    if let Some(end) = r[start + 1..].find(')') {
+                        let name = &r[start + 1..start + 1 + end];
+                        return format!(
+                            "لا يمكن تنفيذ هذا التعديل لأن الورقة تحتوي على جدول غير قابل للقراءة أو متداخل ({name}) ولا يمكن تحديثه بأمان."
+                        );
+                    }
+                }
+                "لا يمكن تنفيذ هذا التعديل لأن الورقة تحتوي على جدول غير قابل للقراءة أو متداخل ولا يمكن تحديثه بأمان."
+            }
             r if r.contains("part of an array formula") => {
                 "لا يمكن تغيير جزء من صيغة صفيف. حدّد الصفيف بأكمله."
+            }
+            "Keep at least one sheet visible. Show another sheet before deleting this one." => {
+                "يجب أن تبقى ورقة واحدة ظاهرة على الأقل. أظهر ورقة أخرى قبل حذف هذه الورقة."
             }
             "cannot delete the only remaining sheet" => "لا يمكن حذف الورقة الوحيدة المتبقية.",
             "Invalid sheet" | "sheet index out of bounds" => "الورقة المحددة غير موجودة.",
             "No visible cells" => "لا توجد خلايا ظاهرة في هذه الورقة.",
             "cell coordinates exceed Excel grid bounds" => "تتجاوز الخلية حدود الورقة.",
+            "Use the table filter for this range." => "استخدم تصفية الجدول لهذا النطاق.",
+            "Sorting would move a table header, total or filtered row." => {
+                "سيؤدي الفرز إلى نقل عنوان جدول أو صف إجمالي أو صف خاضع للتصفية."
+            }
+            "Select a header and data rows." => "حدّد صف العناوين وصفوف البيانات.",
+            "Select a header, at least one data row and a filter value." => {
+                "اختر قيمة واحدة على الأقل للتصفية."
+            }
+            "Sorting cannot preserve comments, hyperlinks or conditional formatting." => "يتعذر الحفاظ على التعليقات والارتباطات التشعبية والتنسيق الشرطي عند الفرز.",
+            "Cannot sort because a formula result is unavailable." => "تعذّر الفرز لأن نتيجة إحدى الصيغ غير متاحة.",
+            "Nothing to paste." => "لا يوجد ما يمكن لصقه.",
+            "Could not paste. The clipboard is not available right now." => {
+                "تعذّر اللصق. الحافظة غير متاحة الآن."
+            }
+            "Cut cells move with everything in them. Copy them to paste only their values." => {
+                "تنتقل الخلايا المقصوصة بكل ما فيها. انسخها إن أردت لصق قيمها فقط."
+            }
+            jadawel_core::edit::MOVE_FILTER_MESSAGE => {
+                "امسح عامل التصفية قبل نقل خلايا عبر صفوفه."
+            }
+            jadawel_core::edit::MOVE_HEADER_MESSAGE => {
+                "لا يمكن نقل عناوين جدول أو تصفية أو صف الإجمالي، ولا لصق خلايا مكانها."
+            }
+            jadawel_core::edit::MOVE_SPACE_MESSAGE => "لا يوجد مكان كافٍ هنا للخلايا المقصوصة.",
+            jadawel_core::edit::PASTE_MERGE_MESSAGE => "لا يمكن تنفيذ ذلك على خلية مدمجة.",
+            jadawel_core::edit::PASTE_SPACE_MESSAGE => "لا يوجد مكان كافٍ هنا للخلايا المنسوخة.",
+            jadawel_core::edit::PASTE_ARRAY_FILTER_MESSAGE => {
+                "امسح عامل التصفية قبل لصق صيغة صفيف."
+            }
+            jadawel_core::edit::PASTE_NUMBER_FORMATS_MESSAGE => {
+                "تنسيقات الأرقام في هذه الخلايا أكثر مما يتسع له مصنف Excel. الصق قيمها فقط."
+            }
+            jadawel_core::edit::PASTE_CELL_FORMATS_MESSAGE => {
+                "تنسيقات هذه الخلايا أكثر مما يتسع له مصنف Excel. الصق قيمها فقط."
+            }
+            jadawel_core::edit::FORMULA_LENGTH_MESSAGE => {
+                "هذه الصيغة طويلة جدًا. أقصى طول يسمح به Excel هو 8192 حرفًا."
+            }
+            jadawel_core::edit::ARRAY_IN_TABLE_MESSAGE => {
+                "لا يمكن وضع صيغة الصفيف هذه داخل جدول."
+            }
+            STALE_COPY_MESSAGE => {
+                "تغيّرت الورقة بعد نسخ هذه الخلايا، فلم تعد صيغها صالحة. انسخها من جديد، أو الصق قيمها فقط."
+            }
+            UNREADABLE_COPY_MESSAGE => {
+                "تعذّرت قراءة الخلايا المنسوخة. انسخ عددًا أقل من الخلايا في كل مرة."
+            }
+            jadawel_core::edit::PASTE_FILTER_MESSAGE => {
+                "امسح عامل التصفية قبل لصق الخلايا المدمجة."
+            }
+            jadawel_core::edit::MERGE_SIZE_MESSAGE => {
+                "لتنفيذ ذلك، يجب أن تكون الخلايا المدمجة كلها بالحجم نفسه."
+            }
+            "Select a visible row." => "حدّد صفًا ظاهرًا.",
+            "Clear the filter before shifting its rows."
+            | "Clear the filter before shifting its columns."
+            | "Clear the current filter first." => "امسح عامل التصفية الحالي أولًا.",
+            "Select at least two data rows within the range limit." => {
+                "حدّد صفّين من البيانات على الأقل ضمن حدود النطاق."
+            }
+            "Cannot sort merged cells, array formulas or hidden row runs." => {
+                "لا يمكن فرز خلايا مدمجة أو صيغ صفيف أو نطاق صفوف مخفية."
+            }
+            "Select headings, labels and numeric values for the chart." => {
+                "حدّد العناوين والتسميات والقيم الرقمية للمخطط."
+            }
             "Invalid alignment" => "المحاذاة المحددة غير صالحة.",
             "Invalid number format" => "تنسيق الأرقام غير صالح.",
             "Invalid swatch" => "اللون المحدد غير صالح.",
@@ -367,6 +664,10 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             r if r.contains("truncated") => "لا يمكن تعديل مصنف لم يُحمّل بالكامل أو حفظه.",
             r if r.contains("cell text") => "يتجاوز نص الخلية الحد الأقصى لعدد الأحرف.",
             r if r.contains("styled range") => "نطاق التنسيق كبير جدًا. حدّد عددًا أقل من الخلايا.",
+            r if r.contains("pasted range") => {
+                "الخلايا المنسوخة أكثر من اللازم. انسخ عددًا أقل منها."
+            }
+            r if r.contains("fill range") => "نطاق التعبئة كبير جدًا. حدّد عددًا أقل من الخلايا.",
             r if r.contains("sheet limit") => "بلغ المصنف الحد الأقصى لعدد الأوراق.",
             r if r.contains("row limit") => "سيؤدي الإدراج إلى تجاوز الحد الأقصى للصفوف.",
             r if r.contains("column limit") => "سيؤدي الإدراج إلى تجاوز الحد الأقصى للأعمدة.",
@@ -391,6 +692,48 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
     .into()
 }
 
+/// A copied formula would refer to other cells than it did when it was copied.
+const STALE_COPY_MESSAGE: &str = "The sheet changed after these cells were copied, so their formulas no longer fit. Copy them again, or paste only their values.";
+const UNREADABLE_COPY_MESSAGE: &str =
+    "The copied cells could not be read. Copy fewer cells at a time.";
+
+/// A sheet and what is selected on it.
+type Place = (usize, SelectionRange);
+
+struct Copied {
+    /// Says whether the table on the clipboard is still this one.
+    marker: String,
+    text: String,
+    clip: Rc<Clip>,
+    cut: Cut,
+    /// [`EditSession::reference_state`] at the time of the copy.
+    references: (u64, u64),
+}
+
+/// What the next paste is made from.
+struct ToPaste<'a> {
+    clip: Rc<Clip>,
+    /// Set if it is what was copied or cut here, to say which of the two.
+    cut: Option<&'a Cut>,
+    /// Its formulas refer to cells that have moved, or have another name now.
+    stale: bool,
+    /// The form that has the formulas could not be read.
+    unread: bool,
+}
+
+/// Whether the copied cells are to leave their place.
+enum Cut {
+    No,
+    /// They move with the next paste, if nothing else changes before.
+    Pending {
+        sheet: usize,
+        range: jadawel_core::model::MergedRange,
+        revision: u64,
+    },
+    /// They have moved, so there is nothing left to paste.
+    Done,
+}
+
 struct Editor {
     session: EditSession,
     source: Option<PathBuf>,
@@ -399,6 +742,20 @@ struct Editor {
     layout: GridLayout,
     viewport: Viewport,
     renderer: Renderer,
+    category_hints: Vec<jadawel_render::CategoryHint>,
+    clipboard: Arc<dyn ClipboardProvider>,
+    search: Option<Search>,
+    /// Continues a search that did not finish within one turn.
+    find_timer: slint::Timer,
+    this: Weak<RefCell<Editor>>,
+    /// What was copied here last, with more than the clipboard can hold.
+    copied: Option<Copied>,
+    /// Something to say about an action that worked.
+    notice: Option<String>,
+    /// The revision and sheet of the last used area, and its rows and columns.
+    used: Option<((u64, usize), (u32, u32))>,
+    /// The selections that undo (first) and redo (second) go back to, by revision.
+    places: BTreeMap<u64, (Option<Place>, Option<Place>)>,
 }
 
 impl Editor {
@@ -521,6 +878,11 @@ impl Editor {
             .unwrap_or(SelectionRange::single(0, 0))
     }
 
+    /// The first and last row and column that an action is for.
+    fn selected_cells(&self) -> (u32, u32, u32, u32) {
+        corners(self.selection().area_on(self.current()))
+    }
+
     fn style(&self) -> &CellStyle {
         let s = self.selection();
         let id = self
@@ -540,8 +902,10 @@ impl Editor {
             if self.viewport.selection.is_none() {
                 return Err(invalid("No visible cells"));
             }
+            let before = self.place();
             self.session
                 .set_cell_input(self.sheet, s.focus_row, s.focus_col, draft.as_str())?;
+            self.remember_place(before);
             w.set_confirming_stale(false);
             // An action after a successful commit may itself fail. Never apply
             // the same edit twice on retry.
@@ -550,17 +914,125 @@ impl Editor {
         Ok(())
     }
 
+    fn place(&self) -> (u64, Option<Place>) {
+        let place = self.viewport.selection.map(|s| (self.sheet, s));
+        (self.session.revision(), place)
+    }
+
+    /// Keep what was selected around an edit, for undo and redo.
+    fn remember_place(&mut self, before: (u64, Option<Place>)) {
+        let after = self.place();
+        if before.0 == after.0 {
+            return;
+        }
+        self.places.entry(before.0).or_default().0 = before.1;
+        self.places.entry(after.0).or_default().1 = after.1;
+        // More than the history has steps.
+        while self.places.len() > 300 {
+            self.places.pop_first();
+        }
+    }
+
     fn finish(&mut self, w: &Window, result: Result<()>) -> bool {
+        let notice = self.notice.take().unwrap_or_default();
         if let Err(err) = result {
             w.set_message(editor_error(&err, w.get_ui_rtl()).into());
             self.sync_revision(w);
             self.paint(w);
             return false;
         }
-        w.set_message("".into());
+        w.set_message(notice.into());
         w.set_inline_edit(false);
         self.sync(w);
         true
+    }
+
+    fn filter_range(&self) -> Result<jadawel_core::model::MergedRange> {
+        let sheet = self.current();
+        if let Some(filter) = &sheet.auto_filter {
+            if (filter.range.end_row - filter.range.start_row) as usize
+                > jadawel_core::edit::MAX_RANGE_EDIT_CELLS
+            {
+                return Err(invalid("Clear the current filter first."));
+            }
+            return Ok(filter.range);
+        }
+        let (mut top, mut left, mut bottom, mut right) = self.selected_cells();
+        if top == bottom {
+            // A single cell uses the contiguous block in the active column.
+            let key = self.selection().focus_col;
+            let populated = |r, c| sheet.get_cell(r, c).is_some_and(|v| !v.value.is_empty());
+            while top > 0 && populated(top - 1, key) {
+                top -= 1;
+            }
+            while bottom + 1 < MAX_EXCEL_ROWS && populated(bottom + 1, key) {
+                bottom += 1;
+            }
+            while left > 0 && populated(top, left - 1) {
+                left -= 1;
+            }
+            while right + 1 < MAX_EXCEL_COLS && populated(top, right + 1) {
+                right += 1;
+            }
+        }
+        if bottom <= top || (bottom - top) as usize > jadawel_core::edit::MAX_RANGE_EDIT_CELLS {
+            return Err(invalid("Select a header and data rows."));
+        }
+        Ok(jadawel_core::model::MergedRange::clamped(
+            top, left, bottom, right,
+        ))
+    }
+
+    fn prepare_filter(&self, w: &Window, offset: i32) -> Result<()> {
+        let sheet = self.current();
+        if w.get_filter_preserved() {
+            return Ok(());
+        }
+        let range = self.filter_range()?;
+        let col = if offset == 0 {
+            self.selection().focus_col
+        } else {
+            (w.get_filter_column() as u32).saturating_add_signed(offset)
+        }
+        .clamp(range.start_col, range.end_col);
+        let book = self.session.workbook();
+        let text = |row| sheet.formatted_cell_text(row, col, book);
+        let mut values = (range.start_row + 1..=range.end_row)
+            .map(text)
+            .collect::<std::collections::BTreeSet<_>>();
+        let existing = sheet
+            .auto_filter
+            .as_ref()
+            .and_then(|f| f.columns.get(&(col - range.start_col)));
+        let checked = if let Some(jadawel_core::filter::FilterRule::Values(selected)) = existing {
+            values.extend(selected.iter().cloned());
+            values
+                .iter()
+                .map(|v| selected.contains(v))
+                .collect::<Vec<_>>()
+        } else {
+            vec![true; values.len()]
+        };
+        w.set_filter_column(col as i32);
+        w.set_previous_column(col > range.start_col);
+        w.set_next_column(col < range.end_col);
+        w.set_filter_heading(
+            format!(
+                "{} · {}–{}",
+                text(range.start_row),
+                format_cell_ref(range.start_row, col),
+                format_cell_ref(range.end_row, col)
+            )
+            .into(),
+        );
+        w.set_filter_checked(ModelRc::from(Rc::new(VecModel::from(checked))));
+        w.set_filter_values(ModelRc::from(Rc::new(VecModel::from(
+            values
+                .into_iter()
+                .map(SharedString::from)
+                .collect::<Vec<_>>(),
+        ))));
+        Ok(())
     }
 
     fn execute(&mut self, w: &Window, action: Action, arg: i32) -> Result<()> {
@@ -571,6 +1043,9 @@ impl Editor {
         if action == Cancel
             || (action == Undo && (w.get_inline_edit() || w.get_draft() != w.get_original()))
         {
+            if action == Cancel && !w.get_inline_edit() && w.get_draft() == w.get_original() {
+                self.keep_cut_cells();
+            }
             return Ok(());
         }
         self.commit(w)?;
@@ -587,16 +1062,65 @@ impl Editor {
                     | Rename
                     | DeleteSheet
                     | AddSheet
+                    | ShowSheet
                     | SelectSheet
             )
         {
             return Err(invalid("No visible cells"));
         }
         let sheet = self.sheet;
-        let (r, c, r2, c2) = self.selection().normalized();
+        let before = self.place();
+        let (r, c, r2, c2) = self.selected_cells();
         let rtl = self.current().right_to_left;
         match action {
             Commit | Cancel => return Ok(()),
+            InsertChart => {
+                use jadawel_core::model::{ChartKind, MergedRange};
+                let kind = [
+                    ChartKind::Column,
+                    ChartKind::Line,
+                    ChartKind::Pie,
+                    ChartKind::Area,
+                ]
+                .get(arg as usize)
+                .copied()
+                .ok_or_else(|| invalid("Invalid chart type"))?;
+                self.session
+                    .insert_chart(sheet, MergedRange::clamped(r, c, r2, c2), kind)?;
+                if let Some(anchor) = self.current().charts.last().map(|ch| ch.anchor.clone()) {
+                    self.viewport.selection =
+                        Some(SelectionRange::single(anchor.to_row, anchor.from_col));
+                }
+            }
+            PrepareFilter => return self.prepare_filter(w, arg),
+            ClearFilter => self.session.clear_filter(sheet)?,
+            ApplyFilter | SortRows => {
+                let range = self.filter_range()?;
+                let col = w.get_filter_column() as u32;
+                if !(range.start_col..=range.end_col).contains(&col) {
+                    return Err(invalid("Select a header and data rows."));
+                }
+                if action == SortRows {
+                    self.session.sort_rows(
+                        sheet,
+                        range.start_row + 1,
+                        range.end_row,
+                        col,
+                        arg < 0,
+                    )?;
+                } else {
+                    let checked = w.get_filter_checked();
+                    let selected = w
+                        .get_filter_values()
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| checked.row_data(*i) == Some(true))
+                        .map(|(_, v)| v.to_string())
+                        .collect();
+                    self.session.filter_values(sheet, range, col, selected)?;
+                }
+                self.viewport.selection = Some(SelectionRange::single(range.start_row, col));
+            }
             Save | Export => return self.save(w, action == Export),
             Zoom => self.viewport.zoom = (arg as f32 / 100.).clamp(0.5, 2.),
             Undo => {
@@ -615,6 +1139,23 @@ impl Editor {
             }
             Clear => {
                 self.session.clear_range(sheet, r, c, r2, c2)?;
+            }
+            Action::Cut => {
+                self.session.ensure_editable()?;
+                self.notice = self.copy(w.get_ui_rtl(), true);
+            }
+            Paste => self.paste(w, (r, c, r2, c2), arg == 1)?,
+            FillDown | FillRight => {
+                let direction = if action == FillDown {
+                    FillDirection::Down
+                } else {
+                    FillDirection::Right
+                };
+                let report = self.session.fill_range(sheet, r, c, r2, c2, direction)?;
+                if report.formulas_as_values > 0 {
+                    let (en, ar) = FORMULAS_AS_RESULTS;
+                    self.notice = Some(if w.get_ui_rtl() { ar } else { en }.into());
+                }
             }
             InsertRow => {
                 self.session.insert_rows(sheet, r, 1)?;
@@ -670,18 +1211,36 @@ impl Editor {
                 };
                 self.sheet = self.session.add_sheet(&name, rtl)?;
             }
-            SelectSheet => {
-                if arg as usize >= self.session.workbook().sheets.len() {
-                    return Err(invalid("Invalid sheet"));
+            SelectSheet | ShowSheet => {
+                let show = action == ShowSheet;
+                let index = self
+                    .session
+                    .workbook()
+                    .sheets
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| if show { s.can_unhide() } else { s.is_visible() })
+                    .nth(arg as usize)
+                    .map(|(i, _)| i)
+                    .ok_or_else(|| invalid("Invalid sheet"))?;
+                if show {
+                    self.session.show_sheet(index)?;
                 }
-                self.sheet = arg as usize;
+                self.sheet = index;
             }
-            Bold | Italic | Align | Format | Fill | Ink | FontSize => {
+            Bold | Italic | Align | Format | Fill | Ink | FontSize | FontFamily => {
                 let mut patch = StylePatch::default();
                 let style = self.style();
                 match action {
                     Bold => patch.bold = Some(!style.font.bold),
                     Italic => patch.italic = Some(!style.font.italic),
+                    FontFamily => {
+                        patch.font_family = Some(Arc::from(
+                            *FAMILIES
+                                .get(arg as usize)
+                                .ok_or_else(|| invalid("Invalid font family"))?,
+                        ))
+                    }
                     FontSize => patch.font_size_pt = Some(arg as f32),
                     Align => {
                         patch.horizontal_align = Some(
@@ -713,23 +1272,51 @@ impl Editor {
             }
         }
         self.sheet = self.sheet.min(self.session.workbook().sheets.len() - 1);
+        if !self.current().is_visible() {
+            self.sheet = self
+                .session
+                .workbook()
+                .sheets
+                .iter()
+                .position(|s| s.is_visible())
+                .ok_or_else(|| invalid("Invalid sheet"))?;
+        }
         if self.sheet != sheet || action == DeleteSheet {
             self.viewport.selection = Some(SelectionRange::single(0, 0));
             self.viewport.scroll_x = 0.;
             self.viewport.scroll_y = 0.;
         }
+        if matches!(action, Undo | Redo) {
+            let places = self.places.get(&self.session.revision());
+            let place = places.and_then(|p| if action == Undo { p.0 } else { p.1 });
+            let sheets = &self.session.workbook().sheets;
+            if let Some((sheet, selection)) =
+                place.filter(|(i, _)| sheets.get(*i).is_some_and(Sheet::is_visible))
+            {
+                self.sheet = sheet;
+                self.viewport.selection = Some(selection);
+            }
+        }
         if matches!(
             action,
             Undo | Redo
+                | InsertChart
+                | ApplyFilter
+                | ClearFilter
+                | SortRows
                 | InsertRow
                 | DeleteRow
                 | InsertCol
                 | DeleteCol
+                | Paste
+                | FillDown
+                | FillRight
                 | Merge
                 | Unmerge
                 | Freeze
                 | Direction
                 | SelectSheet
+                | ShowSheet
                 | AddSheet
                 | DeleteSheet
         ) {
@@ -737,6 +1324,9 @@ impl Editor {
             self.normalize_selection();
         }
         self.reveal();
+        if !matches!(action, Undo | Redo) {
+            self.remember_place(before);
+        }
         Ok(())
     }
 
@@ -877,6 +1467,565 @@ impl Editor {
         self.select(r, c, extend);
     }
 
+    fn populated(&self, r: u32, c: u32) -> bool {
+        self.current()
+            .get_cell(r, c)
+            .is_some_and(|cell| !cell.value.is_empty() || cell.formula.is_some())
+    }
+
+    /// The end of the run of filled cells from `at`, or the next filled cell,
+    /// or the edge of the sheet: what Ctrl with an arrow key does.
+    fn edge(&self, at: (u32, u32), down: bool, forward: bool) -> (u32, u32) {
+        let sheet = self.current();
+        let (r, c) = at;
+        let filled = |cell: &jadawel_core::Cell| !cell.value.is_empty() || cell.formula.is_some();
+        let shown = |i: u32| {
+            if down {
+                !sheet.is_row_hidden(i)
+            } else {
+                !sheet.is_col_hidden(i)
+            }
+        };
+        let place = |i: u32| if down { (i, c) } else { (r, i) };
+        let from = if down { r } else { c };
+        let last = if down { MAX_EXCEL_ROWS } else { MAX_EXCEL_COLS } - 1;
+        // The filled cells of the line that are shown, going away from `at`.
+        let mut line: Box<dyn Iterator<Item = u32>> = match (down, forward) {
+            (true, true) => Box::new(
+                sheet
+                    .cells
+                    .range((r.saturating_add(1), 0)..)
+                    .filter(|(&(_, k), cell)| k == c && filled(cell))
+                    .map(|(&(i, _), _)| i),
+            ),
+            (true, false) => Box::new(
+                sheet
+                    .cells
+                    .range(..(r, 0))
+                    .rev()
+                    .filter(|(&(_, k), cell)| k == c && filled(cell))
+                    .map(|(&(i, _), _)| i),
+            ),
+            (false, true) => Box::new(
+                sheet
+                    .cells
+                    .range((r, c.saturating_add(1))..=(r, u32::MAX))
+                    .filter(|(_, cell)| filled(cell))
+                    .map(|(&(_, i), _)| i),
+            ),
+            (false, false) => Box::new(
+                sheet
+                    .cells
+                    .range((r, 0)..(r, c))
+                    .rev()
+                    .filter(|(_, cell)| filled(cell))
+                    .map(|(&(_, i), _)| i),
+            ),
+        };
+        let Some(first) = line.by_ref().find(|&i| shown(i)) else {
+            return place(if forward { last } else { 0 });
+        };
+        // Hidden rows and columns between two cells do not break a run.
+        let next_to = |a: u32, b: u32| {
+            a.abs_diff(b) == 1 || (a.min(b) + 1..a.max(b)).take(100_000).all(|i| !shown(i))
+        };
+        let mut end = first;
+        if self.populated(r, c) && next_to(from, first) {
+            for i in line.filter(|&i| shown(i)) {
+                if !next_to(end, i) {
+                    break;
+                }
+                end = i;
+            }
+        }
+        place(end)
+    }
+
+    fn jump(&mut self, kind: &str, extend: bool) {
+        let s = self.selection();
+        let (r, c) = (s.focus_row, s.focus_col);
+        let rtl = self.current().right_to_left;
+        let (_, height) = self.grid_size();
+        // Page down shows the row at the foot of the view, and page up undoes it.
+        let page = |down: bool| {
+            let l = &self.layout;
+            let y = l.row_offset(r);
+            if down {
+                l.row_at_y(y + height).max(r + 1).min(MAX_EXCEL_ROWS - 1)
+            } else {
+                let top = (y - height).max(0.);
+                let row = l.row_at_y(top);
+                let row = row + u32::from(l.row_offset(row) < top);
+                row.min(r.saturating_sub(1))
+            }
+        };
+        let (row, col) = match kind {
+            "home" => (r, 0),
+            "end" => {
+                let sheet = self.current();
+                let last = sheet
+                    .cells
+                    .range((r, 0)..=(r, u32::MAX))
+                    .rev()
+                    .map(|(&(_, k), _)| k)
+                    .find(|&k| self.populated(r, k) && !sheet.is_col_hidden(k));
+                (r, last.unwrap_or(c))
+            }
+            "first" => (0, 0),
+            "last" => {
+                let (rows, cols) = self.used_cells();
+                (rows.saturating_sub(1), cols.saturating_sub(1))
+            }
+            "page-up" => (page(false), c),
+            "page-down" => (page(true), c),
+            "up" => self.edge((r, c), true, false),
+            "down" => self.edge((r, c), true, true),
+            "left" => self.edge((r, c), false, rtl),
+            "right" => self.edge((r, c), false, !rtl),
+            _ => (r, c),
+        };
+        self.select(row, col, extend);
+    }
+
+    /// Rows and columns up to the last filled cell of the active sheet.
+    fn used_cells(&mut self) -> (u32, u32) {
+        let of = (self.session.revision(), self.sheet);
+        if let Some((known, size)) = self.used {
+            if known == of {
+                return size;
+            }
+        }
+        let mut size = (0, 0);
+        for (&(r, c), cell) in &self.current().cells {
+            if !cell.value.is_empty() || cell.formula.is_some() {
+                size = (r + 1, size.1.max(c + 1));
+            }
+        }
+        self.used = Some((of, size));
+        size
+    }
+
+    /// The width and height of the used area, as the grid lays it out.
+    fn used_size(&mut self) -> (f64, f64) {
+        let (mut rows, mut cols) = self.used_cells();
+        let sheet = self.current();
+        let charts = sheet.charts.iter().map(|chart| &chart.anchor);
+        for anchor in charts.chain(sheet.images.iter().map(|image| &image.anchor)) {
+            rows = rows
+                .max(anchor.to_row.saturating_add(1))
+                .min(MAX_EXCEL_ROWS);
+            cols = cols
+                .max(anchor.to_col.saturating_add(1))
+                .min(MAX_EXCEL_COLS);
+        }
+        (self.layout.col_offset(cols), self.layout.row_offset(rows))
+    }
+
+    /// Paste at the selection, then select what was pasted.
+    fn paste(&mut self, w: &Window, at: (u32, u32, u32, u32), values: bool) -> Result<()> {
+        self.session.ensure_editable()?;
+        let (r, c, r2, c2) = at;
+        let arabic = w.get_ui_rtl();
+        let say = |en: &'static str, ar: &'static str| if arabic { ar } else { en };
+        let mut notices = Vec::new();
+        let ToPaste {
+            clip,
+            cut,
+            stale,
+            unread,
+        } = self.clip_to_paste()?;
+        let mut left_in_place = false;
+        let range = match cut {
+            Some(Cut::Done) => return Err(invalid("Nothing to paste.")),
+            Some(Cut::Pending { .. }) if values => {
+                return Err(invalid(
+                    "Cut cells move with everything in them. Copy them to paste only their values.",
+                ))
+            }
+            Some(&Cut::Pending {
+                sheet,
+                range,
+                revision,
+            }) if revision == self.session.revision() => {
+                let moved = self.session.move_range(sheet, range, self.sheet, (r, c))?;
+                if let Some(copied) = &mut self.copied {
+                    copied.cut = Cut::Done;
+                }
+                moved
+            }
+            _ if stale && !values => return Err(invalid(STALE_COPY_MESSAGE)),
+            cut => {
+                left_in_place = matches!(cut, Some(Cut::Pending { .. }));
+                let mode = if values {
+                    PasteMode::Values
+                } else {
+                    PasteMode::All
+                };
+                let area = jadawel_core::model::MergedRange::clamped(r, c, r2, c2);
+                let report = self.session.paste(self.sheet, area, &clip, mode)?;
+                if report.formulas_as_values > 0 {
+                    let (en, ar) = FORMULAS_AS_RESULTS;
+                    notices.push(say(en, ar));
+                }
+                if report.arrays_as_values > 0 {
+                    notices.push(say(
+                        "Only part of an array formula was copied, so its results were pasted instead.",
+                        "نُسخ جزء فقط من صيغة صفيف، فلُصقت نتائجه بدل الصيغة.",
+                    ));
+                }
+                if unread {
+                    notices.push(say(
+                        "The full copy could not be read, so only what the cells show was pasted, without any formulas.",
+                        "تعذّرت قراءة النسخة الكاملة، فلُصق ما تعرضه الخلايا فقط، من دون أي صيغ.",
+                    ));
+                }
+                report.range
+            }
+        };
+        if left_in_place {
+            self.keep_cut_cells();
+            notices.push(say(
+                "The cells were copied and the originals stayed, because the workbook changed after the cut.",
+                "لُصقت نسخة من الخلايا وبقي الأصل في مكانه، لأن المصنف تغيّر بعد القص.",
+            ));
+        }
+        if !notices.is_empty() {
+            self.notice = Some(notices.join(" "));
+        }
+        self.viewport.selection = Some(SelectionRange {
+            anchor_row: range.end_row,
+            anchor_col: range.end_col,
+            focus_row: range.start_row,
+            focus_col: range.start_col,
+        });
+        Ok(())
+    }
+
+    /// Cut cells that have not moved yet stay where they are. They can still be pasted.
+    fn keep_cut_cells(&mut self) {
+        if let Some(copied) = &mut self.copied {
+            if matches!(copied.cut, Cut::Pending { .. }) {
+                copied.cut = Cut::No;
+            }
+        }
+    }
+
+    /// Say in the status bar which cells the next paste moves.
+    fn sync_cut(&self, w: &Window) {
+        let cells = match self.copied.as_ref().map(|copied| &copied.cut) {
+            Some(&Cut::Pending {
+                range, revision, ..
+            }) if revision == self.session.revision() => {
+                let first = format_cell_ref(range.start_row, range.start_col);
+                let last = format_cell_ref(range.end_row, range.end_col);
+                if first == last {
+                    first
+                } else {
+                    format!("{first}:{last}")
+                }
+            }
+            _ => String::new(),
+        };
+        w.set_cut_cells(cells.into());
+    }
+
+    fn clip_to_paste(&self) -> Result<ToPaste<'_>> {
+        let content = self.clipboard.read().map_err(|error| {
+            tracing::warn!(%error, "could not read the clipboard");
+            invalid("Could not paste. The clipboard is not available right now.")
+        })?;
+        let text = content.text.as_deref().filter(|text| !text.is_empty());
+        let html = content.html.as_deref();
+        if let Some(copied) = &self.copied {
+            let still_there = match html {
+                Some(html) => {
+                    jadawel_core::clipboard::marker_of(html) == Some(copied.marker.as_str())
+                }
+                None => {
+                    let plain = |text: &str| text.replace('\r', "");
+                    content.spreadsheet.is_none() && text.map(plain) == Some(plain(&copied.text))
+                }
+            };
+            if still_there {
+                let (cells, tables) = self.session.reference_state();
+                let clip = &copied.clip;
+                let stale = (cells != copied.references.0 && clip.has_formulas())
+                    || (tables != copied.references.1 && clip.has_table_references());
+                return Ok(ToPaste {
+                    clip: clip.clone(),
+                    cut: Some(&copied.cut),
+                    stale,
+                    unread: false,
+                });
+            }
+        }
+        // From the form that keeps the most to the one that keeps the least.
+        let xml = content.spreadsheet.as_deref();
+        let full = xml.and_then(|xml| Clip::from_xml_spreadsheet(xml, text));
+        let unread = full.is_none() && (xml.is_some() || content.spreadsheet_unread);
+        full.or_else(|| Clip::from_html(html?, text))
+            .or_else(|| Clip::from_text(text?))
+            .map(|clip| ToPaste {
+                clip: Rc::new(clip),
+                cut: None,
+                stale: false,
+                unread,
+            })
+            .ok_or_else(|| {
+                invalid(if unread {
+                    UNREADABLE_COPY_MESSAGE
+                } else {
+                    "Nothing to paste."
+                })
+            })
+    }
+
+    /// Copy the selection, and remember it as cut if it is to move. Returns what there
+    /// is to say about it.
+    fn copy(&mut self, arabic: bool, cut: bool) -> Option<String> {
+        self.viewport.selection?;
+        let (r1, c1, mut r2, mut c2) = self.selected_cells();
+        let whole = jadawel_core::model::MergedRange::clamped(r1, c1, r2, c2);
+        let area = |r2: u32, c2: u32| u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1);
+        if area(r2, c2) > COPY_CELLS as u64 {
+            // Whole rows and columns are mostly empty.
+            let (rows, cols) = self.used_cells();
+            r2 = r2.min(rows.saturating_sub(1).max(r1));
+            c2 = c2.min(cols.saturating_sub(1).max(c1));
+        }
+        let book = self.session.workbook();
+        let export = self
+            .current()
+            .range_to_tsv_ex(r1, c1, r2, c2, book, COPY_CELLS, COPY_BYTES);
+        if cut && export.truncated {
+            return Some(
+                if arabic {
+                    "التحديد كبير جدًا ولا يمكن قصّه. حدّد عددًا أقل من الخلايا."
+                } else {
+                    "The selection is too large to cut. Select fewer cells."
+                }
+                .into(),
+            );
+        }
+        let mut copied = None;
+        let result = if export.truncated {
+            self.clipboard.set_text(&export.text)
+        } else {
+            let range = jadawel_core::model::MergedRange::clamped(r1, c1, r2, c2);
+            // What is pasted here also clears cells next to whole rows and columns.
+            let clip = Clip::copy(book, self.current(), whole);
+            let marker = copy_marker();
+            let small = area(r2, c2) <= COPY_TABLE_CELLS;
+            let result = if small {
+                let html = if range == whole {
+                    clip.to_html(book, &marker)
+                } else {
+                    Clip::copy(book, self.current(), range).to_html(book, &marker)
+                };
+                self.clipboard.set_table(&export.text, &html)
+            } else {
+                self.clipboard.set_text(&export.text)
+            };
+            copied = Some(Copied {
+                marker,
+                text: export.text,
+                clip: Rc::new(clip),
+                references: self.session.reference_state(),
+                cut: if cut {
+                    Cut::Pending {
+                        sheet: self.sheet,
+                        range: whole,
+                        revision: self.session.revision(),
+                    }
+                } else {
+                    Cut::No
+                },
+            });
+            result
+        };
+        if result.is_ok() {
+            self.copied = copied;
+        }
+        if let Err(error) = result {
+            tracing::warn!(%error, "could not copy the selection");
+            return Some(
+                match (cut, arabic) {
+                    (true, true) => "تعذّر القص. الحافظة غير متاحة الآن.",
+                    (true, false) => "Could not cut. The clipboard is not available right now.",
+                    (false, true) => "تعذّر النسخ. الحافظة غير متاحة الآن.",
+                    (false, false) => "Could not copy. The clipboard is not available right now.",
+                }
+                .into(),
+            );
+        }
+        let (rows, cols) = (export.rows_exported, export.cols_exported);
+        export.truncated.then(|| {
+            if arabic {
+                format!("التحديد كبير جدًا، فنُسخ جزء منه فقط: {rows} × {cols}.")
+            } else {
+                format!("The selection is too large. Only {rows} × {cols} cells were copied.")
+            }
+        })
+    }
+
+    /// Search the active sheet for `query`. An empty query ends the search.
+    fn find(&mut self, w: &Window, query: &str) {
+        if let Err(error) = self.commit(w) {
+            self.finish(w, Err(error));
+            return;
+        }
+        self.begin_find(query);
+        self.continue_find(w, true);
+        self.finish(w, Ok(()));
+    }
+
+    fn begin_find(&mut self, query: &str) {
+        self.find_timer.stop();
+        self.viewport.find_matches.clear();
+        self.viewport.current_find_match = None;
+        self.search = (!query.trim().is_empty()).then(|| Search {
+            query: query.to_owned(),
+            matcher: FindMatcher::new(query),
+            of: (self.session.revision(), self.sheet),
+            cursor: None,
+            current: 0,
+            done: false,
+            capped: false,
+            from: self.viewport.selection,
+            landed: None,
+        });
+    }
+
+    /// Scan for one turn. The rest of a large sheet follows on a timer, so
+    /// typing and scrolling go on meanwhile. `select` goes to the first match.
+    fn continue_find(&mut self, w: &Window, select: bool) {
+        let Some(mut search) = self.search.take() else {
+            w.set_find_status("".into());
+            return;
+        };
+        let started = Instant::now();
+        let before = self.viewport.find_matches.len();
+        while !search.done {
+            let (hits, next) = self.current().find_cells_batch_with(
+                &mut search.matcher,
+                self.session.workbook(),
+                search.cursor,
+                FIND_BATCH_CELLS,
+            );
+            let found = &mut self.viewport.find_matches;
+            let room = MAX_FIND_MATCHES - found.len();
+            search.capped = hits.len() > room;
+            found.extend(hits.into_iter().take(room));
+            search.cursor = next;
+            search.done = search.capped || next.is_none();
+            if started.elapsed() >= FIND_TURN {
+                break;
+            }
+        }
+        let first = (before == 0)
+            .then(|| self.viewport.find_matches.first().copied())
+            .flatten();
+        if let Some((r, c)) = first {
+            self.viewport.current_find_match = Some((r, c));
+            if select && self.viewport.selection == search.from {
+                self.select(r, c, false);
+                search.landed = self.viewport.selection;
+            }
+        }
+        if search.done {
+            self.find_timer.stop();
+        } else if !self.find_timer.running() {
+            let (weak, model) = (w.as_weak(), self.this.clone());
+            let turn = move || {
+                if let (Some(w), Some(e)) = (weak.upgrade(), model.upgrade()) {
+                    let mut e = e.borrow_mut();
+                    // Never take the cell away from someone who is typing.
+                    let select =
+                        select && !w.get_inline_edit() && w.get_draft() == w.get_original();
+                    let before = e.viewport.find_matches.len();
+                    e.continue_find(&w, select);
+                    if before == 0 && select && !e.viewport.find_matches.is_empty() {
+                        e.sync(&w);
+                    } else if before != e.viewport.find_matches.len() {
+                        e.paint(&w);
+                    }
+                }
+            };
+            self.find_timer
+                .start(slint::TimerMode::Repeated, Duration::from_millis(1), turn);
+        }
+        self.search = Some(search);
+        self.show_find_status(w);
+    }
+
+    fn show_find_status(&self, w: &Window) {
+        let Some(search) = &self.search else {
+            w.set_find_status("".into());
+            return;
+        };
+        let total = self.viewport.find_matches.len();
+        let current = if total == 0 { 0 } else { search.current + 1 };
+        // More may follow while the sheet is still being read.
+        let more = if search.done && !search.capped {
+            ""
+        } else {
+            "+"
+        };
+        w.set_find_status(format!("{current} / {total}{more}").into());
+    }
+
+    fn find_step(&mut self, w: &Window, forward: bool) {
+        if let Err(error) = self.commit(w) {
+            self.finish(w, Err(error));
+            return;
+        }
+        // The edit may have changed what matches.
+        self.refresh_find(w);
+        let selected = self.selection();
+        let cell = (selected.focus_row, selected.focus_col);
+        let found = &self.viewport.find_matches;
+        let total = found.len();
+        if let Some(search) = self.search.as_mut().filter(|_| total > 0) {
+            // The place before or after the selected cell. Matches are in order.
+            let next = if search.landed == Some(selected) {
+                search.current + if forward { 1 } else { total - 1 }
+            } else if forward {
+                found.partition_point(|&at| at <= cell)
+            } else {
+                found.partition_point(|&at| at < cell) + total - 1
+            };
+            search.current = next % total;
+            let (r, c) = found[search.current];
+            self.viewport.current_find_match = Some((r, c));
+            self.select(r, c, false);
+            if let Some(search) = &mut self.search {
+                search.landed = self.viewport.selection;
+            }
+            self.show_find_status(w);
+        }
+        self.finish(w, Ok(()));
+    }
+
+    /// Search again after an edit or on another sheet, leaving the selection.
+    fn refresh_find(&mut self, w: &Window) {
+        let now = (self.session.revision(), self.sheet);
+        let Some(search) = self.search.as_ref().filter(|s| s.of != now) else {
+            return;
+        };
+        let query = search.query.clone();
+        self.begin_find(&query);
+        self.continue_find(w, false);
+        let selected = self.selection();
+        let cell = (selected.focus_row, selected.focus_col);
+        let found = &self.viewport.find_matches;
+        if let Some(search) = self.search.as_mut().filter(|_| !found.is_empty()) {
+            // The match in the selected cell, or the one the next step goes to.
+            search.current = found.partition_point(|&at| at < cell) % found.len();
+            self.viewport.current_find_match = Some(found[search.current]);
+            self.show_find_status(w);
+        }
+    }
+
     fn grid_size(&self) -> (f64, f64) {
         let v = &self.viewport;
         (
@@ -928,36 +2077,82 @@ impl Editor {
     }
 
     fn sync(&mut self, w: &Window) {
-        w.set_restart_view(crate::grid_place(
-            "editor",
-            self.sheet,
-            &self.viewport,
-            w.get_dark_theme(),
-            w.get_ui_rtl(),
-        ));
+        self.refresh_find(w);
         let sheet = self.current();
         let book = self.session.workbook();
         self.sync_revision(w);
+        self.sync_cut(w);
         w.set_no_visible_cells(self.viewport.selection.is_none());
         w.set_read_only(
             self.viewport.selection.is_none() || self.session.ensure_editable().is_err(),
         );
+        w.set_filter_active(sheet.auto_filter.is_some());
+        w.set_filter_preserved(sheet.auto_filter.as_ref().is_some_and(|f| {
+            f.is_preserved()
+                || (f.range.end_row - f.range.start_row) as usize
+                    > jadawel_core::edit::MAX_RANGE_EDIT_CELLS
+        }));
         w.set_sheet_rtl(sheet.right_to_left);
         w.set_frozen(self.frozen());
-        w.set_active_sheet(self.sheet as i32);
+        w.set_active_sheet(
+            book.sheets[..self.sheet]
+                .iter()
+                .filter(|s| s.is_visible())
+                .count() as i32,
+        );
+        w.set_very_hidden(
+            book.sheets
+                .iter()
+                .any(|s| !s.is_visible() && !s.can_unhide()),
+        );
+        w.set_hidden_sheets(ModelRc::from(Rc::new(VecModel::from(
+            book.sheets
+                .iter()
+                .filter(|s| s.can_unhide())
+                .map(|s| SharedString::from(s.name.as_str()))
+                .collect::<Vec<_>>(),
+        ))));
         w.set_sheet_name(sheet.name.as_str().into());
+        let summary = sheet
+            .charts
+            .iter()
+            .take(16)
+            .map(|ch| {
+                let kind = if w.get_ui_rtl() {
+                    use jadawel_core::model::ChartKind;
+                    match ch.kind {
+                        ChartKind::Line => "مخطط خطي",
+                        ChartKind::Pie => "مخطط دائري",
+                        ChartKind::Column => "مخطط أعمدة",
+                        ChartKind::Area => "مخطط مساحي",
+                        _ => "مخطط",
+                    }
+                } else {
+                    ch.kind.label()
+                };
+                let anchor = format_cell_ref(ch.anchor.from_row, ch.anchor.from_col);
+                format!(
+                    "{kind} {} ({anchor})",
+                    ch.display_title(book, sheet).unwrap_or_default()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
+        w.set_chart_summary(summary.into());
         // Preserve the existing sheet list and its scroll position on cell edits.
         let names = w.get_sheets();
-        if names.row_count() != book.sheets.len()
+        if names.row_count() != book.sheets.iter().filter(|s| s.is_visible()).count()
             || book
                 .sheets
                 .iter()
+                .filter(|s| s.is_visible())
                 .enumerate()
                 .any(|(i, sheet)| names.row_data(i).as_deref() != Some(sheet.name.as_str()))
         {
             w.set_sheets(ModelRc::from(Rc::new(VecModel::from(
                 book.sheets
                     .iter()
+                    .filter(|s| s.is_visible())
                     .map(|s| SharedString::from(s.name.as_str()))
                     .collect::<Vec<_>>(),
             ))));
@@ -970,7 +2165,10 @@ impl Editor {
         } else {
             "".into()
         });
-        let (r1, c1, r2, c2) = s.normalized();
+        let (r1, c1, r2, c2) = self.selected_cells();
+        let (sum, average) = statistics(book, sheet, self.viewport.selection);
+        w.set_selection_sum(sum);
+        w.set_selection_average(average);
         w.set_count(
             (u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1))
                 .to_string()
@@ -982,9 +2180,19 @@ impl Editor {
             .and_then(|_| sheet.get_cell(r, c))
             .map(|cell| {
                 if let Some(formula) = &cell.formula {
-                    format!("={formula}")
+                    format!("={}", jadawel_core::formula::shown_formula(formula))
                 } else if let CellValue::Number(n) = &cell.value {
-                    n.to_string()
+                    if n.fract() == 0.
+                        && book
+                            .format_code_for(cell.style_id)
+                            .is_some_and(jadawel_core::numfmt::is_calendar_date)
+                    {
+                        jadawel_core::hijri::excel_serial_to_date_parts(*n, book.date_1904)
+                            .map(|(year, month, day)| format!("{year:04}-{month:02}-{day:02}"))
+                            .unwrap_or_else(|| n.to_string())
+                    } else {
+                        n.to_string()
+                    }
                 } else {
                     let text = cell.value.to_plain_string();
                     let is_text = matches!(cell.value, CellValue::Text(_) | CellValue::RichText(_));
@@ -1045,11 +2253,28 @@ impl Editor {
         self.viewport.width = w.get_grid_width().clamp(1., 8192.);
         self.viewport.height = w.get_grid_height().clamp(1., 8192.);
         let (width, height) = self.grid_size();
+        let (used_w, used_h) = self.used_size();
         let s = self.selection();
         let l = &self.layout;
         let v = &mut self.viewport;
         v.scroll_x = v.scroll_x.clamp(0., (l.total_width() - width).max(0.));
         v.scroll_y = v.scroll_y.clamp(0., (l.total_height() - height).max(0.));
+        // Scrolled past the last filled cell, the bar still ends at the view.
+        let bar = |used: f64, view: f64, at: f64| {
+            let whole = used.max(at + view);
+            let ratio = if whole > view {
+                at / (whole - view)
+            } else {
+                0.
+            };
+            ((view / whole) as f32, ratio as f32)
+        };
+        let (thumb_x, ratio_x) = bar(used_w, width, v.scroll_x);
+        let (thumb_y, ratio_y) = bar(used_h, height, v.scroll_y);
+        w.set_thumb_x(thumb_x);
+        w.set_thumb_y(thumb_y);
+        w.set_scroll_x_ratio(ratio_x);
+        w.set_scroll_y_ratio(ratio_y);
         let book = self.session.workbook();
         let sheet = &book.sheets[self.sheet];
         let (raw_x, raw_y, raw_w, raw_h) =
@@ -1093,9 +2318,13 @@ impl Editor {
         });
         w.set_cell_y(y);
         let dl = l.build_display_list(book, sheet, v, self.renderer.shaper());
-        let pixmap = self
-            .renderer
-            .render(&dl, &editor_theme(w.get_dark_theme()), 1.);
+        self.category_hints = jadawel_render::category_hints(&dl);
+        w.set_chart_hover("".into());
+        let pixmap = self.renderer.render(
+            &dl,
+            &editor_theme(w.get_dark_theme()),
+            w.window().scale_factor(),
+        );
         let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(pixmap.width(), pixmap.height());
         buffer.make_mut_bytes().copy_from_slice(pixmap.data());
         w.set_grid_image(Image::from_rgba8_premultiplied(buffer));
@@ -1136,11 +2365,11 @@ fn editor_theme(dark: bool) -> RenderTheme {
         header_border: pick(Color::rgb(220, 226, 234), Color::rgb(51, 57, 67)),
         gridline: pick(Color::rgb(232, 232, 232), graphite.gridline),
         ink: pick(Color::rgb(8, 8, 8), graphite.ink),
-        header_selected_bg: pick(Color::rgb(231, 240, 253), Color::rgb(23, 39, 59)),
-        header_selected_ink: pick(Color::rgb(39, 104, 182), Color::rgb(110, 168, 247)),
+        header_selected_bg: pick(Color::rgb(214, 246, 235), Color::rgb(23, 57, 49)),
+        header_selected_ink: pick(Color::rgb(0, 99, 70), Color::rgb(121, 236, 194)),
         accent: blue,
         hyperlink: pick(blue, graphite.hyperlink),
-        selection_fill: Color::rgba(38, 134, 235, 28),
+        selection_fill: Color::rgba(SELECTION.r, SELECTION.g, SELECTION.b, 31),
         freeze_divider: gray(136, 158),
         ..if dark {
             RenderTheme::dark()
@@ -1155,16 +2384,31 @@ mod arabic_text_tests {
     use super::*;
 
     #[test]
-    fn xlsx_omissions_and_errors_keep_ascii_digits_and_parity() {
+    fn editor_format_brackets_are_excel_compatible() {
         let demo = crate::demo_workbook();
-        let en = xlsx_omissions(&demo.sheets, false);
-        let ar = xlsx_omissions(&demo.sheets, true);
+        let custom = demo
+            .styles
+            .iter()
+            .filter_map(|style| style.num_fmt_code.as_deref());
+        for code in FORMATS.into_iter().chain(custom) {
+            for token in code.split('[').skip(1) {
+                let (name, _) = token.split_once(']').expect("closed format token");
+                assert!(matches!(name, "$-1170000" | "$-1170401" | "Red"), "{code}");
+            }
+        }
+    }
+
+    #[test]
+    fn omissions_and_errors_keep_ascii_digits_and_parity() {
+        let demo = crate::demo_workbook();
+        let en = crate::loss_text::for_copy(&demo, false);
+        let ar = crate::loss_text::for_copy(&demo, true);
         assert!(
-            en.contains("XLSX") && en.contains("charts") && en.contains("hyperlinks"),
+            en.contains("XLSX") && en.contains("Pictures") && en.contains("Links in cells"),
             "en={en}"
         );
         assert!(
-            ar.contains("XLSX") && ar.contains("المخططات") && ar.contains("الارتباطات التشعبية"),
+            ar.contains("XLSX") && ar.contains("صور") && ar.contains("الروابط في الخلايا"),
             "ar={ar}"
         );
 
@@ -1180,6 +2424,18 @@ mod arabic_text_tests {
         assert!(
             ar_name.contains("1") && ar_name.contains("31"),
             "ar={ar_name}"
+        );
+
+        let opaque_err = JadawelError::MalformedContent(format!(
+            "{} (Sales_2) that cannot be updated safely.",
+            jadawel_core::edit::OPAQUE_TABLE_COLLISION_PREFIX
+        ));
+        let en_opaque = editor_error(&opaque_err, false);
+        let ar_opaque = editor_error(&opaque_err, true);
+        assert!(en_opaque.contains("Sales_2"), "en={en_opaque}");
+        assert!(
+            ar_opaque.contains("Sales_2") && ar_opaque.contains("جدول"),
+            "ar={ar_opaque}"
         );
     }
 }

@@ -5,6 +5,9 @@ use jadawel_slint::{bind_editor, EditAction as A, JadawelEditor};
 use slint::platform::{Key, WindowEvent};
 use slint::{ComponentHandle, LogicalSize, Model, SharedString};
 
+#[path = "../../jadawel-core/tests/package/mod.rs"]
+mod package;
+
 fn editor(session: EditSession) -> JadawelEditor {
     i_slint_backend_testing::init_no_event_loop();
     let w = JadawelEditor::new().unwrap();
@@ -241,6 +244,22 @@ fn desktop_shell_and_pointer_input() {
         w.set_dark_theme(dark);
         w.invoke_redraw(0., 0.);
         let image = w.window().take_snapshot().unwrap();
+        // The grid is independent of the toolbar and rail. Check the
+        // selection outline and both tinted headers in each editor theme.
+        let contains = |x: usize, y: usize, width: usize, height: usize, rgb| {
+            image
+                .as_slice()
+                .chunks_exact(image.width() as usize)
+                .skip(y)
+                .take(height)
+                .any(|row| row[x..x + width].iter().any(|p| (p.r, p.g, p.b) == rgb))
+        };
+        let x = w.get_grid_x() as usize;
+        let y = w.get_grid_y() as usize;
+        let header = if dark { (23, 57, 49) } else { (214, 246, 235) };
+        assert!(contains(x, y, 844, 24, header));
+        assert!(contains(x + 770, y + 24, 74, 100, header));
+        assert!(contains(x, y + 24, 768, 100, (16, 185, 129)));
         let rail_x = if rtl { 1340 } else { 20 };
         let p = image.as_slice()[400 * image.width() as usize + rail_x];
         // The rail sits on the Maktab base surface of the current theme.
@@ -278,7 +297,7 @@ fn desktop_shell_and_pointer_input() {
         }
     }
     // The English UI puts the app rail on the left, independently of sheet order.
-    click(295., 68.);
+    click(251., 68.);
     assert!(w.get_bold());
     click(1204., 457.);
     assert_eq!(w.get_fill(), 2);
@@ -286,10 +305,30 @@ fn desktop_shell_and_pointer_input() {
     assert!(!w.get_rail_open());
     click(24., 151.);
     assert!(!w.get_inspector_open());
-    click(1296., 62.);
+    // Export stays on the rail beside the sheet.
+    click(24., 809.);
     assert_eq!(w.get_dialog(), "export");
     press(&w, Key::Escape);
     assert!(w.get_dialog().is_empty());
+}
+
+#[test]
+fn date_edits_remain_numeric_and_date_selections_only_count() {
+    let w = editor(EditSession::new_blank(false));
+    input(&w, "46071");
+    act(&w, A::Format, 5);
+    input(&w, "2026-02-19");
+    assert_eq!(w.get_display_value(), "1447-09-02");
+    assert_eq!(w.get_draft(), "2026-02-19");
+    assert!(w.invoke_navigate(1, 0, false));
+    input(&w, "=A1+1");
+    act(&w, A::Format, 6);
+    assert_eq!(w.get_display_value(), "2026-02-20");
+    assert_eq!(w.get_draft(), "=A1+1");
+    assert!(w.invoke_navigate(-1, 0, true));
+    assert_eq!(w.get_count(), "2");
+    assert_eq!(w.get_selection_sum(), "");
+    assert_eq!(w.get_selection_average(), "");
 }
 
 #[test]
@@ -306,7 +345,15 @@ fn number_presets_preserve_raw_input_and_recalculate_after_shifts() {
     ] {
         act(&w, A::Format, preset);
         assert_eq!(w.get_display_value(), expected);
-        assert_eq!(w.get_draft(), "46071");
+        assert_eq!(
+            w.get_draft(),
+            if matches!(preset, 5 | 6) {
+                "2026-02-18"
+            } else {
+                "46071"
+            }
+        );
+        assert_eq!(w.get_selection_sum(), "");
     }
     press(&w, Key::Tab);
     input(&w, "=A1+1");
@@ -478,7 +525,8 @@ fn selection_avoids_hidden_axes_on_open_switch_and_structural_edits() {
     assert_eq!(w.get_display_value(), "visible");
     act(&w, A::Undo, 0);
     act(&w, A::Undo, 0);
-    assert_eq!(w.get_address(), "D3");
+    // The column was deleted from there.
+    assert_eq!(w.get_address(), "B3");
 }
 
 #[test]
@@ -553,18 +601,147 @@ fn save_lists_only_features_present_across_the_workbook() {
     let w = editor(EditSession::from_workbook(wb));
     w.set_ui_rtl(false);
     ctrl(&w, "s");
-    for feature in ["hyperlinks", "charts", "image placeholders"] {
+    for feature in ["Links in cells: \u{2068}Other", "Pictures"] {
         assert!(w.get_omissions().contains(feature));
     }
     press(&w, Key::Escape);
     w.set_ui_rtl(true);
     ctrl(&w, "s");
-    assert!(w.get_omissions().contains("المخططات"));
+    assert!(!w.get_omissions().contains("المخططات"));
     press(&w, Key::Escape);
     act(&w, A::SelectSheet, 1);
     act(&w, A::DeleteSheet, 0);
     ctrl(&w, "s");
     assert!(w.get_omissions().is_empty());
+}
+
+#[test]
+fn save_does_not_warn_about_pictures_that_are_kept() {
+    let session = EditSession::open(
+        include_bytes!("../../jadawel-core/tests/fixtures/mixed.xlsx"),
+        Some("mixed.xlsx"),
+        &Default::default(),
+    )
+    .unwrap();
+    assert!(!session.workbook().sheets[0].images.is_empty());
+    let w = editor(session);
+    w.set_ui_rtl(false);
+    ctrl(&w, "s");
+    // The file has a theme and margins, which are not written yet.
+    assert!(!w.get_omissions().is_empty() && !w.get_omissions().contains("Pictures"));
+}
+
+#[test]
+fn save_warns_about_pictures_that_could_not_be_read() {
+    // Change one byte of the only picture, which breaks its checksum.
+    let mut bytes = include_bytes!("../../jadawel-core/tests/fixtures/mixed.xlsx").to_vec();
+    let name = b"xl/media/image1.png";
+    let entry = bytes.windows(name.len()).position(|w| w == name).unwrap();
+    bytes[entry + name.len() + 20] ^= 0xff;
+    let session = EditSession::open(&bytes, Some("mixed.xlsx"), &Default::default()).unwrap();
+    let w = editor(session);
+    w.set_ui_rtl(true);
+    ctrl(&w, "s");
+    assert!(w.get_omissions().contains("صور أو مخططات"));
+    press(&w, Key::Escape);
+    w.set_ui_rtl(false);
+    ctrl(&w, "s");
+    assert!(w
+        .get_omissions()
+        .contains("• Pictures, charts or shapes that cannot be kept: \u{2068}"));
+}
+
+/// Sheets in both languages that lose much more than the dialog can show at once.
+fn losing_book() -> EditSession {
+    let everything = r#"<protectedRanges/><scenarios/><conditionalFormatting/><dataValidations/><pageMargins/><headerFooter><oddHeader/></headerFooter><rowBreaks><brk id="1"/></rowBreaks><ignoredErrors/><oleObjects/><controls/>"#;
+    let mut book = package::Package::new();
+    for sheet in [package::SALES, package::ARABIC] {
+        book = book.after(sheet, "</sheetData>", everything);
+    }
+    for path in ["xl/vbaProject.bin", "xl/theme/theme1.xml", "xl/new.xml"] {
+        book = book.part(path, "application/octet-stream", "<x/>");
+    }
+    EditSession::open(&book.bytes(), Some("losses.xlsx"), &Default::default()).unwrap()
+}
+
+#[test]
+fn a_long_list_of_losses_scrolls_by_keyboard_and_leaves_the_buttons_in_reach() {
+    use i_slint_backend_testing::{TestingBackend, TestingBackendOptions};
+    slint::platform::set_platform(Box::new(TestingBackend::new(TestingBackendOptions {
+        mock_time: true,
+        threading: false,
+        renderer_name: Some("software".into()),
+    })))
+    .unwrap();
+    let w = JadawelEditor::new().unwrap();
+    bind_editor(&w, losing_book(), None).unwrap();
+    w.show().unwrap();
+    w.invoke_focus_grid();
+    // The test window keeps its size in pixels, so set both sizes.
+    let resize = |(width, height), scale_factor| {
+        let size = LogicalSize::new(width, height);
+        let window = w.window();
+        window.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
+        window.set_size(size.to_physical(scale_factor));
+        window.dispatch_event(WindowEvent::Resized { size });
+    };
+    resize((860., 540.), 1.);
+    for (rtl, dark) in [(false, true), (true, true), (true, false)] {
+        w.set_ui_rtl(rtl);
+        w.set_dark_theme(dark);
+        ctrl(&w, "s");
+        let text = w.get_omissions();
+        assert!(text.lines().count() > 12, "{text}");
+        assert!(text.contains("\u{2068}Sales\u{2069}"));
+        assert!(text.contains("\u{2068}المبيعات\u{2069}"));
+        assert_eq!(w.get_losses_scrolled(), 0.);
+        for size in [(860., 540.), (1360., 840.)] {
+            if let Some(dir) = std::env::var_os("JADAWEL_SNAPSHOT_DIR") {
+                let dir = std::path::PathBuf::from(dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                resize(size, 2.);
+                w.invoke_redraw(0., 0.);
+                let image = w.window().take_snapshot().unwrap();
+                let mut pixmap = tiny_skia::Pixmap::new(image.width(), image.height()).unwrap();
+                pixmap.data_mut().copy_from_slice(image.as_bytes());
+                let name = format!(
+                    "losses-{}-{}-{}-2x.png",
+                    if rtl { "ar" } else { "en" },
+                    if dark { "dark" } else { "light" },
+                    size.0
+                );
+                pixmap.save_png(dir.join(name)).unwrap();
+            }
+            resize(size, 1.);
+        }
+        press(&w, Key::PageDown);
+        let first = w.get_losses_scrolled();
+        assert!(first > 0.);
+        for _ in 0..20 {
+            press(&w, Key::PageDown);
+        }
+        let end = w.get_losses_scrolled();
+        press(&w, Key::PageDown);
+        assert!(end >= first && w.get_losses_scrolled() == end);
+        press(&w, Key::PageUp);
+        assert!(w.get_losses_scrolled() < end);
+        // The file name still has the keyboard.
+        assert_eq!(w.get_dialog(), "save");
+        press(&w, Key::Escape);
+        assert!(w.get_dialog().is_empty() && w.get_omissions().is_empty());
+    }
+}
+
+#[test]
+fn a_screen_reader_can_read_what_would_be_lost() {
+    let w = editor(losing_book());
+    w.set_ui_rtl(false);
+    ctrl(&w, "s");
+    let text = w.get_omissions();
+    let label = i_slint_backend_testing::ElementQuery::from_root(&w)
+        .match_predicate(move |e| e.accessible_label().is_some_and(|l| l == text))
+        .find_first();
+    assert!(label.is_some());
 }
 
 #[test]
@@ -1518,6 +1695,26 @@ fn every_title_bar_control_answers_a_click() {
         );
         assert_eq!(*launched.borrow(), [1]);
 
+        click_label(&w, t("ملف", "File"));
+        assert!(has_label(&w, t("حفظ نسخة جديدة", "Save a new copy")));
+        assert!(has_label(
+            &w,
+            t(
+                "تصدير المصنف أو الورقة النشطة",
+                "Export workbook or active sheet"
+            )
+        ));
+        // The second file-menu row is Export, below the File button.
+        let file =
+            i_slint_backend_testing::ElementHandle::find_by_accessible_label(&w, t("ملف", "File"))
+                .next()
+                .unwrap();
+        let pos = file.absolute_position();
+        click_at(&w, pos.x + 20., pos.y + 30. + 4. + 54.);
+        assert_eq!(w.get_dialog(), "export");
+        w.set_dialog("".into());
+        w.invoke_focus_grid();
+
         // Quick save opens the save dialog.
         click_label(&w, t("حفظ (Ctrl+S)", "Save (Ctrl+S)"));
         assert_eq!(w.get_dialog(), "save");
@@ -1657,4 +1854,330 @@ fn text_that_looks_like_a_formula_is_edited_as_text() {
     book.sheets.push(sheet);
     let w = editor(EditSession::from_workbook(book));
     assert_eq!(w.get_draft(), "'=SUM(A1)");
+}
+
+#[test]
+fn hidden_sheet_navigation_and_exports() {
+    use std::io::{Cursor, Read, Write};
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default();
+    zip.start_file("xl/workbook.xml", opts).unwrap();
+    zip.write_all(br#"<workbook><sheets><sheet name="Deep" state="veryHidden"/><sheet name="Private" state="hidden"/><sheet name="Public"/></sheets><definedNames><definedName name="Bad" localSheetId="x">A1</definedName><definedName name="Outside" localSheetId="9">B2</definedName><definedName name="Good" localSheetId="2">C3</definedName></definedNames></workbook>"#).unwrap();
+    for i in 1..=3 {
+        zip.start_file(format!("xl/worksheets/sheet{i}.xml"), opts)
+            .unwrap();
+        zip.write_all(b"<worksheet><sheetData/></worksheet>")
+            .unwrap();
+    }
+    let data = zip.finish().unwrap().into_inner();
+    let mut session = EditSession::open(&data, Some("sheets.xlsx"), &Default::default()).unwrap();
+    assert!(session.workbook().omitted_names);
+    assert!(session.show_sheet(0).is_err());
+    assert!(session.delete_sheet(2).is_err());
+    assert!(
+        jadawel_core::write::write_delimited(session.workbook(), 1, Default::default()).is_err()
+    );
+    let saved = jadawel_core::write_xlsx(session.workbook()).unwrap();
+    let mut archive = zip::ZipArchive::new(Cursor::new(saved)).unwrap();
+    let mut xml = String::new();
+    archive
+        .by_name("xl/workbook.xml")
+        .unwrap()
+        .read_to_string(&mut xml)
+        .unwrap();
+    assert!(xml.contains("Good") && !xml.contains("Bad") && !xml.contains("Outside"));
+    assert!(xml.contains(r#"activeTab="2""#));
+    let w = editor(session);
+    assert_eq!(w.get_sheet_name(), "Public");
+    assert_eq!(w.get_sheets().row_count(), 1);
+    assert_eq!(w.get_hidden_sheets().row_count(), 1);
+    assert_eq!(w.get_hidden_sheets().row_data(0).unwrap(), "Private");
+    assert!(w.get_very_hidden());
+    assert!(!w.invoke_action(A::DeleteSheet, 0));
+    act(&w, A::ShowSheet, 0);
+    assert_eq!(w.get_sheet_name(), "Private");
+    act(&w, A::Undo, 0);
+    assert_eq!(w.get_sheet_name(), "Public");
+    assert_eq!(w.get_active_sheet(), 0);
+}
+
+#[test]
+fn toolbar_preserves_quick_commands() {
+    let w = editor(EditSession::new_blank(true));
+    let expected = [
+        (0, "Save a new copy"),
+        (1, "Export workbook or active sheet"),
+        (2, "Undo"),
+        (3, "Redo"),
+        (4, "Bold"),
+        (5, "Italic"),
+        (6, "Align left"),
+        (7, "Align center"),
+        (8, "Align right"),
+        (9, "Number format"),
+        (10, "Insert row"),
+        (11, "Delete row"),
+        (12, "Insert column"),
+        (13, "Delete column"),
+        (14, "Merge cells"),
+        (15, "Unmerge"),
+        (16, "Clear contents"),
+        (17, "Switch sheet direction (RTL ↔ LTR)"),
+        (18, "Freeze or unfreeze panes"),
+        (19, "Add sheet"),
+        (20, "Rename sheet"),
+        (21, "Delete sheet"),
+        (22, "Zoom in"),
+        (23, "Zoom out"),
+        (24, "Reset zoom to 100%"),
+        (25, "Show or hide the sheets pane"),
+        (26, "Show or hide the format pane"),
+        (27, "Focus grid"),
+        (28, "Edit cell"),
+        (29, "Formula bar"),
+        (30, "Switch dark / light appearance"),
+        (31, "Switch to Arabic · العربية"),
+        (32, "Move to the title bar"),
+        (33, "Check for updates"),
+        (34, "Sort and filter"),
+        (35, "Insert chart"),
+        (40, "Find in sheet"),
+        (47, "Cut selected cells"),
+        (41, "Copy selected cells"),
+        (43, "Paste"),
+        (44, "Paste values only"),
+        (45, "Fill down"),
+        (46, "Fill left"),
+        (42, "About Jadawel"),
+    ];
+    for rtl in [false, true] {
+        w.set_ui_rtl(rtl);
+        for width in [1024., 1440.] {
+            w.window().set_size(LogicalSize::new(width, 700.));
+            let commands = w.get_commands();
+            assert_eq!(commands.row_count(), expected.len());
+            for (row, (id, name)) in expected.into_iter().enumerate() {
+                let command = commands.row_data(row).unwrap();
+                assert_eq!(command.id, id);
+                assert_eq!(command.en.as_str(), name);
+                assert!(!command.ar.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn selection_statistics_follow_edits_and_ignore_text_and_empty_cells() {
+    let w = editor(EditSession::new_blank(false));
+    input(&w, "1000");
+    assert!(w.invoke_navigate(0, 1, false));
+    input(&w, "label");
+    assert_eq!(w.get_selection_sum(), "");
+    assert!(w.invoke_navigate(1, 0, false));
+    input(&w, "=A1+1");
+    assert!(w.invoke_navigate(-1, -1, true));
+    assert_eq!(w.get_selection_sum(), "2,001");
+    assert_eq!(w.get_selection_average(), "1,000.50");
+}
+
+#[test]
+fn toolbar_shortcuts_act_on_the_selection_at_compact_width() {
+    if !jadawel_slint::ui_has_debug_info() {
+        return;
+    }
+    let w = editor(EditSession::new_blank(false));
+    w.window().set_size(LogicalSize::new(1024., 700.));
+    input(&w, "45500");
+    for rtl in [false, true] {
+        w.set_ui_rtl(rtl);
+        w.set_inspector_open(false);
+        click_label(&w, if rtl { "صيغة" } else { "Formula" });
+        assert!(w.get_editing_active());
+        w.invoke_focus_grid();
+        click_label(
+            &w,
+            if rtl {
+                "تاريخ هجري"
+            } else {
+                "Hijri date"
+            },
+        );
+        assert_eq!(w.get_format_index(), 5);
+        click_label(&w, if rtl { "ر.س" } else { "SAR" });
+        assert_eq!(w.get_format_index(), 2);
+        click_label(
+            &w,
+            if rtl {
+                "تنسيق الرقم"
+            } else {
+                "Number format"
+            },
+        );
+        assert!(w.get_inspector_open());
+    }
+}
+
+#[test]
+fn alexandria_selection_survives_export_and_undo() {
+    let w = editor(EditSession::new_blank(true));
+    input(&w, "المبيعات");
+    let previous = w.get_font_name();
+    assert_eq!(w.get_families().row_data(0).unwrap(), "Alexandria");
+    act(&w, A::FontFamily, 0);
+    assert_eq!(w.get_font_name(), "Alexandria");
+    let file = std::env::temp_dir().join(format!("jadawel-font-{}.xlsx", std::process::id()));
+    w.set_parameter(file.to_string_lossy().as_ref().into());
+    act(&w, A::Export, 0);
+    let book = parse_file(&file, &SecurityLimits::default()).unwrap();
+    std::fs::remove_file(file).unwrap();
+    let cell = book.sheets[0].get_cell(0, 0).unwrap();
+    assert_eq!(book.style(cell.style_id).font.family.as_ref(), "Alexandria");
+    act(&w, A::Undo, 0);
+    assert_eq!(w.get_font_name(), previous);
+}
+
+#[test]
+fn filter_keyboard_and_sort_actions_keep_full_rows_in_both_directions() {
+    let mut session = EditSession::new_blank(true);
+    for (r, value) in ["Region", "West", "East", "West"].iter().enumerate() {
+        session.set_cell_input(0, r as u32, 0, value).unwrap();
+    }
+    let w = editor(session);
+    for rtl in [true, false] {
+        w.set_ui_rtl(rtl);
+        w.invoke_focus_grid();
+        filter_shortcut(&w);
+        assert_eq!(w.get_dialog(), "filter");
+        assert_eq!(w.get_filter_values().row_count(), 2);
+        press(&w, " ");
+        press(&w, Key::Return);
+        assert!(w.get_filter_active());
+        assert_eq!(w.get_dialog(), "");
+        act(&w, A::ClearFilter, 0);
+        assert!(!w.get_filter_active());
+        act(&w, A::PrepareFilter, 0);
+        act(&w, A::SortRows, 1);
+        assert!(w.invoke_navigate(1, 0, false));
+        assert_eq!(w.get_draft(), "East");
+        assert!(w.invoke_navigate(-1, 0, false));
+    }
+}
+
+fn filter_shortcut(w: &JadawelEditor) {
+    w.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Shift.into(),
+    });
+    ctrl(w, "l");
+    w.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Shift.into(),
+    });
+}
+
+#[test]
+fn preserved_filter_only_offers_clear_and_cancel() {
+    let data = include_bytes!("../../jadawel-core/tests/filters/top-ten.xlsx");
+    let w =
+        editor(EditSession::open(data, Some("top-ten.xlsx"), &SecurityLimits::default()).unwrap());
+    assert!(w.get_filter_active() && w.get_filter_preserved());
+    filter_shortcut(&w);
+    assert_eq!(w.get_dialog(), "filter");
+    assert_eq!(w.get_filter_values().row_count(), 0);
+    press(&w, Key::Escape);
+    assert!(w.get_filter_active());
+    filter_shortcut(&w);
+    press(&w, Key::Return);
+    assert_eq!(w.get_dialog(), "");
+    assert!(!w.get_filter_active());
+    act(&w, A::Undo, 0);
+    assert!(w.get_filter_preserved());
+}
+
+#[test]
+fn filtered_selection_totals_only_visible_rows() {
+    let mut s = EditSession::new_blank(false);
+    for (row, flag, number) in [
+        (0, "Flag", "Qty"),
+        (1, "keep", "10"),
+        (2, "drop", "200"),
+        (3, "keep", "30"),
+    ] {
+        s.set_cell_input(0, row, 0, flag).unwrap();
+        s.set_cell_input(0, row, 1, number).unwrap();
+    }
+    s.filter_values(
+        0,
+        jadawel_core::model::MergedRange::clamped(0, 0, 3, 1),
+        0,
+        ["keep".into()].into_iter().collect(),
+    )
+    .unwrap();
+    let w = editor(s);
+    assert!(w.invoke_navigate(1, 1, false));
+    assert!(w.invoke_navigate(2, 0, true));
+    assert_eq!(w.get_selection_sum(), "40");
+    assert_eq!(w.get_selection_average(), "20");
+}
+
+#[test]
+fn insert_chart_from_keyboard_in_both_languages() {
+    let mut session = EditSession::new_blank(true);
+    for (row, label, n) in [(0, "Month", "Sales"), (1, "Jan", "15"), (2, "Feb", "18")] {
+        session.set_cell_input(0, row, 0, label).unwrap();
+        session.set_cell_input(0, row, 1, n).unwrap();
+    }
+    use i_slint_backend_testing::{TestingBackend, TestingBackendOptions};
+    slint::platform::set_platform(Box::new(TestingBackend::new(TestingBackendOptions {
+        mock_time: true,
+        threading: false,
+        renderer_name: Some("software".into()),
+    })))
+    .unwrap();
+    let w = JadawelEditor::new().unwrap();
+    bind_editor(&w, session, None).unwrap();
+    w.window().set_size(LogicalSize::new(1360., 840.));
+    w.show().unwrap();
+    w.invoke_focus_grid();
+    for rtl in [true, false] {
+        w.set_ui_rtl(rtl);
+        assert!(w.invoke_navigate(2, 1, true));
+        w.window().dispatch_event(WindowEvent::KeyPressed {
+            text: Key::Alt.into(),
+        });
+        press(&w, Key::F1);
+        w.window().dispatch_event(WindowEvent::KeyReleased {
+            text: Key::Alt.into(),
+        });
+        assert_eq!(w.get_dialog(), "chart");
+        w.set_dark_theme(rtl);
+        w.invoke_redraw(0., 0.);
+        let dialog = w.window().take_snapshot().unwrap();
+        press(&w, Key::Tab);
+        let focused = w.window().take_snapshot().unwrap();
+        assert!(dialog.as_bytes() != focused.as_bytes());
+        if let Some(dir) = std::env::var_os("JADAWEL_CHART_SAMPLES") {
+            let mut pixmap = tiny_skia::Pixmap::new(focused.width(), focused.height()).unwrap();
+            pixmap.data_mut().copy_from_slice(focused.as_bytes());
+            pixmap
+                .save_png(std::path::Path::new(&dir).join(format!("keyboard-{rtl}.png")))
+                .unwrap();
+        }
+        press(&w, Key::Return);
+        assert_eq!(w.get_dialog(), "", "{}", w.get_message());
+        assert!(w.get_chart_summary().contains("Sales"));
+        let path =
+            std::env::temp_dir().join(format!("jadawel-chart-{}-{rtl}.xlsx", std::process::id()));
+        w.set_parameter(path.to_string_lossy().as_ref().into());
+        act(&w, A::Export, 0);
+        assert_eq!(
+            parse_file(&path, &SecurityLimits::default())
+                .unwrap()
+                .sheets[0]
+                .charts
+                .len(),
+            1
+        );
+        std::fs::remove_file(path).unwrap();
+        act(&w, A::Undo, 0);
+        assert!(w.invoke_navigate(-100, -100, false));
+    }
 }

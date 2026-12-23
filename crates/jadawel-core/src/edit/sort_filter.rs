@@ -1,0 +1,483 @@
+// SPDX-License-Identifier: MPL-2.0
+use super::*;
+use crate::filter::{AutoFilter, FilterRule};
+use icu_collator::Collator;
+use icu_locale_core::locale;
+use std::collections::BTreeSet;
+
+fn invalid(reason: &str) -> JadawelError {
+    JadawelError::MalformedContent(reason.into())
+}
+
+impl EditSession {
+    /// First row holds column titles. Applying another column refines the same filter.
+    pub fn filter_values(
+        &mut self,
+        index: usize,
+        range: MergedRange,
+        column: u32,
+        values: BTreeSet<String>,
+    ) -> Result<()> {
+        self.ensure_editable()?;
+        self.check_coords(index, range.end_row, range.end_col)?;
+        if range.start_row >= range.end_row
+            || !(range.start_col..=range.end_col).contains(&column)
+            || values.is_empty()
+        {
+            return Err(invalid(
+                "Select a header, at least one data row and a filter value.",
+            ));
+        }
+        let sheet = &self.wb.sheets[index];
+        if sheet.tables.iter().any(|table| {
+            table.range.start_row <= range.end_row
+                && table.range.end_row >= range.start_row
+                && table.range.start_col <= range.end_col
+                && table.range.end_col >= range.start_col
+        }) {
+            return Err(invalid("Use the table filter for this range."));
+        }
+        let mut filter = sheet
+            .auto_filter
+            .clone()
+            .unwrap_or_else(|| AutoFilter::new(range));
+        if filter.is_preserved() || filter.range != range {
+            return Err(invalid("Clear the current filter first."));
+        }
+        let offset = column - range.start_col;
+        let updated = sheet
+            .filter_parts
+            .filter
+            .as_ref()
+            .map(|_| {
+                sheet
+                    .filter_parts
+                    .with_values(offset, &values)
+                    .ok_or_else(|| invalid("Cannot safely update this filter."))
+            })
+            .transpose()?;
+        filter.columns.insert(offset, FilterRule::Values(values));
+        if (range.end_row - range.start_row) as usize > MAX_RANGE_EDIT_CELLS / filter.columns.len()
+        {
+            return Err(JadawelError::SecurityLimit(
+                "Filter exceeds the range limit.".into(),
+            ));
+        }
+        self.change_rows(index, 0, vec![], |sheet| {
+            sheet.filter_parts.filter = updated;
+            sheet.auto_filter = Some(filter);
+        })?;
+        Ok(())
+    }
+
+    pub fn clear_filter(&mut self, index: usize) -> Result<()> {
+        self.ensure_editable()?;
+        self.check_coords(index, 0, 0)?;
+        if self.wb.sheets[index].auto_filter.is_some() {
+            self.change_rows(index, 0, vec![], |sheet| {
+                sheet.filter_parts.filter = None;
+                sheet.auto_filter = None;
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Stable, whole-row permutation. Column bounds are intentionally absent.
+    /// Dates (including Hijri-formatted dates) are sorted by their serial value.
+    pub fn sort_rows(
+        &mut self,
+        index: usize,
+        first: u32,
+        last: u32,
+        key: u32,
+        descending: bool,
+    ) -> Result<RecalcReport> {
+        self.ensure_editable()?;
+        self.check_coords(index, first, key)?;
+        self.check_coords(index, last, key)?;
+        if first >= last || (last - first) as usize >= MAX_RANGE_EDIT_CELLS {
+            return Err(invalid(
+                "Select at least two data rows within the range limit.",
+            ));
+        }
+        let sheet = &self.wb.sheets[index];
+        let overlaps = |range: &MergedRange| range.start_row <= last && range.end_row >= first;
+        if sheet.auto_filter.as_ref().is_some_and(|f| {
+            overlaps(&f.range)
+                && (f.is_preserved() || first != f.range.start_row + 1 || last != f.range.end_row)
+        }) {
+            return Err(invalid("Clear the current filter first."));
+        }
+        if sheet.tables.iter().any(|table| {
+            overlaps(&table.range)
+                && (!table.is_data_row(first)
+                    || !table.is_data_row(last)
+                    || table
+                        .autofilter
+                        .as_ref()
+                        .is_some_and(|f| f.raw_inner_xml.is_some()))
+        }) {
+            return Err(invalid(
+                "Sorting would move a table header, total or filtered row.",
+            ));
+        }
+        if sheet.merged_cells.iter().any(overlaps)
+            || sheet
+                .cells
+                .values()
+                .any(|c| c.array_range.as_ref().is_some_and(overlaps))
+            || sheet
+                .hidden_row_ranges
+                .iter()
+                .any(|&(a, b)| a <= last && b >= first)
+        {
+            return Err(invalid(
+                "Cannot sort merged cells, array formulas or hidden row runs.",
+            ));
+        }
+        if sheet.has_comments
+            || sheet.has_conditional_formats
+            || sheet.cells.values().any(|c| c.hyperlink.is_some())
+        {
+            return Err(invalid(
+                "Sorting cannot preserve comments, hyperlinks or conditional formatting.",
+            ));
+        }
+        let has_formulas = (first..=last).any(|r| {
+            !sheet.skip_row(r, true) && sheet.get_cell(r, key).is_some_and(|c| c.formula.is_some())
+        });
+        if has_formulas {
+            let report = self.recalculate()?;
+            let sh = &self.wb.sheets[index];
+            if (first..=last).any(|r| {
+                !sh.skip_row(r, true)
+                    && sh.get_cell(r, key).is_some_and(|c| {
+                        c.formula.is_some()
+                            && (!report.evaluated_coords.contains(&(index, r, key))
+                                || matches!(c.value, CellValue::Empty | CellValue::Error(_)))
+                    })
+            }) {
+                return Err(invalid(
+                    "Cannot sort because a formula result is unavailable.",
+                ));
+            }
+            self.recalc = report;
+        }
+        let sheet = &self.wb.sheets[index];
+        let collator = Collator::try_new(locale!("ar").into(), Default::default())
+            .map_err(|_| invalid("Arabic collation is unavailable."))?;
+        let mut order = (first..=last)
+            .filter(|&r| !sheet.skip_row(r, true))
+            .map(|row| {
+                let key = match sheet.get_cell(row, key).map(|c| &c.value) {
+                    None | Some(CellValue::Empty) => Key::Blank,
+                    Some(CellValue::Number(n)) => Key::Number(*n),
+                    Some(v) => Key::Text(v.to_plain_string()),
+                };
+                (row, key)
+            })
+            .collect::<Vec<_>>();
+        use std::cmp::Ordering::*;
+        order.sort_by(|(_, a), (_, b)| {
+            let cmp = match (a, b) {
+                (Key::Blank, Key::Blank) => return Equal,
+                (Key::Blank, _) => return Greater,
+                (_, Key::Blank) => return Less,
+                (Key::Number(x), Key::Number(y)) => x.total_cmp(y),
+                (Key::Number(_), _) => Less,
+                (_, Key::Number(_)) => Greater,
+                (Key::Text(x), Key::Text(y)) => collator.compare(x, y),
+            };
+            if descending {
+                cmp.reverse()
+            } else {
+                cmp
+            }
+        });
+        let mut destinations: Vec<_> = (first..=last).collect();
+        let visible = (first..=last).filter(|&r| !sheet.skip_row(r, true));
+        for ((old, _), to) in order.into_iter().zip(visible) {
+            destinations[(old - first) as usize] = to;
+        }
+        self.change_rows(index, first, destinations, |sheet| {
+            sheet.filter_parts.sort = None;
+            // Small charts and rules in them belong to rows that move now.
+            sheet.filter_parts.extensions = None;
+            sheet.filter_parts.remove_nested_sort();
+        })
+    }
+
+    fn change_rows(
+        &mut self,
+        index: usize,
+        first: u32,
+        order: Vec<u32>,
+        apply: impl FnOnce(&mut Sheet),
+    ) -> Result<RecalcReport> {
+        let sheet = &mut self.wb.sheets[index];
+        let mut change = RowChange::capture(sheet, index, first, &order);
+        if change.size() > MAX_HISTORY_BYTES {
+            return Err(invalid("This operation is too large to undo."));
+        }
+        permute(sheet, first, &order);
+        apply(sheet);
+        if order.is_empty() {
+            refresh_visibility(&mut self.wb, index);
+        }
+        let result = self.recalculate();
+        let report = match result {
+            Ok(r) if self.total_cells() <= MAX_EDIT_WORKBOOK_CELLS => r,
+            other => {
+                change.swap(&mut self.wb);
+                return Err(other
+                    .err()
+                    .unwrap_or_else(|| invalid("Recalculation exceeded the cell limit.")));
+            }
+        };
+        for item in self.redo_stack.drain(..) {
+            self.history_bytes = self.history_bytes.saturating_sub(item.approx_bytes);
+        }
+        let approx_bytes = change.size();
+        self.history_bytes += approx_bytes;
+        self.undo_stack.push_back(UndoEntry {
+            state: UndoState::Rows(Box::new(change)),
+            revision: self.revision,
+            recalc: std::mem::replace(&mut self.recalc, report.clone()),
+            approx_bytes,
+        });
+        self.revision = self.alloc_revision();
+        self.trim_history();
+        Ok(report)
+    }
+}
+
+/// Store an inverse row permutation and only the state a row operation can change.
+/// Formula text is retained because a relative shift can produce an irreversible #REF!.
+#[derive(Debug, Clone)]
+pub(super) struct RowChange {
+    index: usize,
+    first: u32,
+    order: Vec<u32>,
+    formulas: Vec<((u32, u32), std::sync::Arc<str>)>,
+    filter: Option<AutoFilter>,
+    parts: crate::filter::FilterParts,
+    hidden: Vec<u32>,
+}
+impl RowChange {
+    fn capture(sh: &Sheet, index: usize, first: u32, order: &[u32]) -> Self {
+        let mut inverse = vec![0; order.len()];
+        for (i, &dest) in order.iter().enumerate() {
+            inverse[(dest - first) as usize] = first + i as u32;
+        }
+        let formulas = if order.is_empty() {
+            vec![]
+        } else {
+            sh.cells
+                .range((first, 0)..(first + order.len() as u32, 0))
+                .filter_map(|(&key, c)| Some((key, c.formula.clone()?)))
+                .collect()
+        };
+        Self {
+            index,
+            first,
+            order: inverse,
+            formulas,
+            filter: sh.auto_filter.clone(),
+            parts: sh.filter_parts.clone(),
+            hidden: sh.filter_hidden_rows.iter().copied().collect(),
+        }
+    }
+    pub(super) fn size(&self) -> usize {
+        128 + self.order.len() * 4
+            + self.hidden.len() * 4
+            + self.parts.size()
+            + self.filter.as_ref().map_or(0, AutoFilter::approx_bytes)
+            + self
+                .formulas
+                .iter()
+                .map(|(_, f)| 24 + f.len())
+                .sum::<usize>()
+    }
+    pub(super) fn swap(&mut self, wb: &mut Workbook) {
+        let sh = &mut wb.sheets[self.index];
+        let inverse = Self::capture(sh, self.index, self.first, &self.order);
+        permute(sh, self.first, &self.order);
+        for (k, f) in self.formulas.drain(..) {
+            if let Some(c) = sh.cells.get_mut(&k) {
+                c.formula = Some(f);
+            }
+        }
+        restore_rows(sh);
+        for r in self.hidden.drain(..) {
+            sh.rows.entry(r).or_default().hidden = true;
+            sh.filter_hidden_rows.insert(r);
+        }
+        sh.auto_filter = self.filter.take();
+        sh.filter_parts = std::mem::take(&mut self.parts);
+        *self = inverse;
+    }
+}
+fn permute(sheet: &mut Sheet, first: u32, order: &[u32]) {
+    if order.is_empty() {
+        return;
+    }
+    let map = |row: u32| {
+        row.checked_sub(first)
+            .and_then(|i| order.get(i as usize))
+            .copied()
+            .unwrap_or(row)
+    };
+    for ((row, col), mut cell) in std::mem::take(&mut sheet.cells) {
+        let to = map(row);
+        if row != to {
+            if let Some(f) = &cell.formula {
+                cell.formula =
+                    Some(shift_formula_relative(f, i64::from(to) - i64::from(row), 0).into());
+            }
+        }
+        sheet.cells.insert((to, col), cell);
+    }
+    sheet.rows = std::mem::take(&mut sheet.rows)
+        .into_iter()
+        .map(|(r, s)| (map(r), s))
+        .collect();
+    recompute_sheet_extents(sheet);
+}
+
+pub(super) fn refresh_visibility(wb: &mut Workbook, index: usize) {
+    crate::filter::visibility(wb, &wb.sheets[index], crate::filter::Visibility::Reapply)
+        .apply(&mut wb.sheets[index]);
+}
+
+enum Key {
+    Number(f64),
+    Text(String),
+    Blank,
+}
+
+fn restore_rows(sheet: &mut Sheet) {
+    for row in std::mem::take(&mut sheet.filter_hidden_rows) {
+        if let Some(spec) = sheet.rows.get_mut(&row) {
+            spec.hidden = false;
+            if *spec == Default::default() {
+                sheet.rows.remove(&row);
+            }
+        }
+    }
+}
+
+/// Map sheet coordinates and only rewrite the affected XML attribute values.
+/// roxmltree ranges always refer to UTF-8 boundaries in the parsed document.
+pub(super) fn shift_filter(sheet: &mut Sheet, at: u32, count: u32, rows: bool, delete: bool) {
+    let end = at.saturating_add(count);
+    let shifted = |value: u32| -> Option<u32> {
+        if value < at {
+            Some(value)
+        } else if !delete {
+            Some(value.saturating_add(count))
+        } else if value < end {
+            None
+        } else {
+            Some(value - count)
+        }
+    };
+    let range = |mut r: MergedRange| {
+        if delete {
+            return shift_merged_range_delete(r, at, end, count, rows);
+        }
+        let (first, last) = if rows {
+            (&mut r.start_row, &mut r.end_row)
+        } else {
+            (&mut r.start_col, &mut r.end_col)
+        };
+        *first = shifted(*first)?;
+        *last = shifted(*last)?;
+        Some(r)
+    };
+    let old = sheet.auto_filter.as_ref().map(|f| f.range);
+    let new = old
+        .filter(|r| !(rows && delete && (at..end).contains(&r.start_row)))
+        .and_then(range);
+    let column = |id: u32| {
+        if rows {
+            return Some(id);
+        }
+        shifted(old?.start_col.checked_add(id)?)?.checked_sub(new?.start_col)
+    };
+    if rows {
+        sheet.filter_hidden_rows = std::mem::take(&mut sheet.filter_hidden_rows)
+            .into_iter()
+            .filter_map(shifted)
+            .collect();
+    }
+    if let Some(mut filter) = sheet.auto_filter.take() {
+        if let Some(r) = new {
+            filter.range = r;
+            filter.columns = filter
+                .columns
+                .into_iter()
+                .filter_map(|(k, v)| Some((column(k)?, v)))
+                .collect();
+            sheet.auto_filter = Some(filter);
+        }
+    }
+    use crate::table_xml::{self, FilterColOp, ShiftAxis};
+    let axis = if rows { ShiftAxis::Row } else { ShiftAxis::Col };
+    let delta = i64::from(count) * if delete { -1 } else { 1 };
+    let parts = &mut sheet.filter_parts;
+    // The cells they name have moved. Without them, saving says what is missing.
+    parts.extensions = None;
+    if parts.filter.is_none() && parts.sort.is_none() {
+        return;
+    }
+    let bindings: Vec<_> = parts
+        .headers
+        .iter()
+        .filter_map(|(name, uri)| Some((name.strip_prefix("xmlns:")?.to_owned(), uri.clone())))
+        .collect();
+    if let Some(sort) = parts.sort.take() {
+        parts.sort = table_xml::shift_sort_state_xml(&sort, &bindings, axis, at, delta);
+    }
+    if let Some(previous) = old {
+        let Some(current) = new else {
+            parts.filter = None;
+            return;
+        };
+        let op = if rows || at > previous.end_col {
+            None
+        } else if delete && end > previous.start_col {
+            Some(FilterColOp::Delete {
+                rel_start: at.saturating_sub(previous.start_col),
+                rel_end: (end - 1).min(previous.end_col) - previous.start_col,
+            })
+        } else if !delete && at > previous.start_col {
+            Some(FilterColOp::Insert {
+                rel_col: at - previous.start_col,
+                count,
+            })
+        } else {
+            None
+        };
+        let mut af = crate::table::TableAutoFilter::simple(current);
+        af.raw_element_xml = parts.filter.take();
+        af.inherited_namespaces = bindings;
+        table_xml::remap_autofilter_xml(&mut af, op, rows.then_some((at, delta)));
+        if !rows {
+            table_xml::shift_autofilter_nested_sort(&mut af, axis, at, delta);
+        }
+        parts.filter = af.raw_element_xml;
+    }
+    let prefix = sheet.filter_parts.wrapper();
+    if let Some(fragment) = sheet.filter_parts.filter.as_deref() {
+        let input = format!("{prefix}{fragment}</worksheet>");
+        if let Ok(doc) = roxmltree::Document::parse(&input) {
+            if let Some(f) = doc
+                .root_element()
+                .first_element_child()
+                .and_then(AutoFilter::read)
+            {
+                sheet.auto_filter = Some(f);
+            }
+        }
+    }
+}

@@ -6,6 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+# A new push to a pull request replaces the run for the old one.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 permissions:
   contents: read
 
@@ -55,7 +59,7 @@ jobs:
         run: |
           manifest=$(cargo metadata --locked --format-version 1 --filter-platform wasm32-unknown-unknown | jq -er '.packages[] | select(.name == "nosos-text") | .manifest_path')
           export JADAWEL_TEST_FONT_DIR="$(dirname "$manifest")/fonts"
-          cargo test -p jadawel-core -p jadawel-render --no-default-features --locked
+          cargo test --no-fail-fast -p jadawel-core -p jadawel-render --no-default-features --locked
 
   build-and-test:
     name: ${{ matrix.platform }}
@@ -100,7 +104,22 @@ jobs:
         # none; the test build is made with it.
         env:
           SLINT_EMIT_DEBUG_INFO: "1"
-        run: cargo test --release --locked -j 4
+          JADAWEL_CELL_SHOTS: ${{ runner.temp }}/website
+        run: cargo test --release --no-fail-fast --locked -j 4
+      # Replaces what is on the clipboard, so it is never part of a normal test run.
+      - name: Copy and paste through the system clipboard
+        shell: bash
+        env:
+          SLINT_EMIT_DEBUG_INFO: "1"
+          JADAWEL_TEST_SYSTEM_CLIPBOARD: "1"
+          RUST_BACKTRACE: "1"
+        run: |
+          run=()
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get install -y xvfb xclip
+            run=(xvfb-run -a)
+          fi
+          ${run[@]+"${run[@]}"} cargo test --release --locked -j 4 -p jadawel-slint --test system_clipboard -- --ignored --nocapture
       - name: Render website samples at 1440x900
         if: runner.os == 'Linux'
         env:
@@ -112,10 +131,15 @@ jobs:
         with:
           name: jadawel-website
           path: |
+            ${{ runner.temp }}/website/cell-text-*-2x.png
             ${{ runner.temp }}/website/editor-??-dark.png
             ${{ runner.temp }}/website/editor-??-light.png
             ${{ runner.temp }}/website/sales-??-*.xlsx
             ${{ runner.temp }}/website/detail-??-*.png
+            ${{ runner.temp }}/website/retina-??-*.png
+            ${{ runner.temp }}/website/retina-hijri-??-*.png
+            ${{ runner.temp }}/website/detail-hijri-??-*.png
+            ${{ runner.temp }}/website/compact-??-*.png
           if-no-files-found: error
 
   debug-tests:
@@ -142,7 +166,7 @@ jobs:
       - name: Run debug test suite (overflow & assertion checks)
         env:
           JADAWEL_SNAPSHOT_DIR: ${{ runner.temp }}/editor
-        run: cargo test --workspace --locked -j 4
+        run: cargo test --workspace --no-fail-fast --locked -j 4
 
       - name: Upload editor snapshots
         if: always()

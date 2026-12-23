@@ -52,6 +52,9 @@ pub struct RecalcReport {
     /// Formula cells that kept a cached value because their syntax, function
     /// or name is unsupported.
     pub unsupported_cells: usize,
+    /// Formulas that an edit replaced by their results, because a table header only
+    /// holds text.
+    pub formulas_as_values: usize,
     /// Formula cells evaluated to a fresh result in this pass.
     pub evaluated_coords: BTreeSet<CellCoord>,
     /// Formula cells participating in a circular reference cycle.
@@ -248,6 +251,7 @@ fn recalculate_workbook_inner(
             circular_cells: 0,
             steps_used: preflight_steps,
             timed_out: true,
+            formulas_as_values: 0,
             unsupported_cells: 0,
             evaluated_coords: BTreeSet::new(),
             circular_coords: BTreeSet::new(),
@@ -284,6 +288,7 @@ fn recalculate_workbook_inner(
             circular_cells: 0,
             steps_used: preflight_steps.saturating_add(graph_steps),
             timed_out: true,
+            formulas_as_values: 0,
             unsupported_cells: unsupported_coords.len(),
             evaluated_coords: BTreeSet::new(),
             circular_coords: BTreeSet::new(),
@@ -761,6 +766,7 @@ fn recalculate_workbook_inner(
         circular_cells: circular.len(),
         steps_used: ctx.steps,
         timed_out: ctx.timed_out,
+        formulas_as_values: 0,
         unsupported_cells: unsupported_coords.len(),
         evaluated_coords,
         circular_coords: circular.into_iter().collect(),
@@ -1086,6 +1092,10 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             Expr::Bool(b) => CellValue::Bool(*b),
             Expr::Error(e) => CellValue::Error(*e),
             Expr::ExternalInert(_) => CellValue::Error(CellError::Ref),
+            Expr::StructuredRef(_) => {
+                self.unsupported = true;
+                CellValue::Error(CellError::Name)
+            }
             Expr::Name(name) => {
                 if let Some((scope, def)) = wb.resolve_name(sheet_idx, name) {
                     match parse_formula(def, self.limits.max_depth) {
@@ -1364,6 +1374,177 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         }
     }
 
+    fn subtotal_table_bounds(
+        wb: &Workbook,
+        index: usize,
+        row: u32,
+        col: u32,
+        raw: &str,
+    ) -> Option<(usize, u32, u32, u32, u32)> {
+        use crate::table_xml::{parse_sref_items, SrefItem};
+        let (name, spec) = raw.split_at(raw.find('[')?);
+        let items = parse_sref_items(spec)?;
+        let (si, table) = wb.sheets.iter().enumerate().find_map(|(si, sh)| {
+            sh.tables
+                .iter()
+                .find(|t| {
+                    if name.is_empty() {
+                        si == index && t.range.contains(row, col)
+                    } else {
+                        t.name.eq_ignore_ascii_case(name)
+                    }
+                })
+                .map(|t| (si, t))
+        })?;
+        let mut bounds = table.data_row_bounds();
+        let mut columns = Vec::new();
+        for item in items {
+            match item {
+                SrefItem::Column(name) => columns.push({
+                    let text = crate::table::column_text(&name);
+                    table.range.start_col
+                        + table.columns.iter().position(|c| {
+                            crate::table::column_text(&c.name).eq_ignore_ascii_case(&text)
+                        })? as u32
+                }),
+                SrefItem::Special(s) => {
+                    bounds = match s.to_ascii_lowercase().as_str() {
+                        "#data" => table.data_row_bounds(),
+                        "#all" => Some((table.range.start_row, table.range.end_row)),
+                        "#headers" if table.header_row => {
+                            Some((table.range.start_row, table.range.start_row))
+                        }
+                        "#totals" if table.total_row => {
+                            Some((table.range.end_row, table.range.end_row))
+                        }
+                        "#this row" if table.is_data_row(row) => Some((row, row)),
+                        _ => return None,
+                    }
+                }
+            }
+        }
+        if spec.starts_with("[@") {
+            bounds = table.is_data_row(row).then_some((row, row))
+        }
+        let (first, last) = bounds?;
+        let (left, right) = match columns.as_slice() {
+            [] => (table.range.start_col, table.range.end_col),
+            [c] => (*c, *c),
+            [a, b] => (*a, *b),
+            _ => return None,
+        };
+        Some((si, first, left, last, right))
+    }
+
+    fn subtotal(
+        &mut self,
+        wb: &Workbook,
+        index: usize,
+        row: u32,
+        col: u32,
+        args: &[Expr],
+    ) -> CellValue {
+        let Some((code, refs)) = args.split_first() else {
+            return CellValue::Error(CellError::Value);
+        };
+        let CellValue::Number(code) = self.eval_expr(wb, index, row, col, code) else {
+            return CellValue::Error(CellError::Value);
+        };
+        if refs.is_empty()
+            || code.fract() != 0.
+            || !((1.0..=11.).contains(&code) || (101.0..=111.).contains(&code))
+        {
+            return CellValue::Error(CellError::Value);
+        }
+        let op = code as u32 % 100;
+        let mut n = 0usize;
+        let mut nonempty = 0usize;
+        let (mut sum, mut mean, mut m2, mut product) = (0., 0., 0., 1.);
+        let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
+        for arg in refs {
+            let bounds = match arg {
+                Expr::StructuredRef(raw) => Self::subtotal_table_bounds(wb, index, row, col, raw),
+                Expr::CellRef { .. } | Expr::RangeRef { .. } => {
+                    self.resolve_range_bounds(wb, index, arg)
+                }
+                _ => {
+                    self.unsupported = true;
+                    return CellValue::Error(CellError::Value);
+                }
+            };
+            let Some((si, r1, c1, r2, c2)) = bounds else {
+                // Keep Excel's cached value for an unresolved structured source.
+                if matches!(arg, Expr::StructuredRef(_)) {
+                    self.unsupported = true;
+                }
+                return CellValue::Error(CellError::Ref);
+            };
+            let sh = &wb.sheets[si];
+            for (&(r, c), cell) in sh.cells.range((r1.min(r2), 0)..=(r1.max(r2), u32::MAX)) {
+                if let Some(e) = self.tick() {
+                    return CellValue::Error(e);
+                }
+                if !(c1.min(c2)..=c1.max(c2)).contains(&c)
+                    || sh.skip_row(r, code > 100.)
+                    || cell.formula.as_ref().is_some_and(|f| {
+                        f.trim_start()
+                            .get(..9)
+                            .is_some_and(|v| v.eq_ignore_ascii_case("SUBTOTAL("))
+                    })
+                {
+                    continue;
+                }
+                if !cell.value.is_empty() {
+                    nonempty += 1;
+                }
+                if nonempty > self.limits.max_range_elements {
+                    return CellValue::Error(self.hit_limit());
+                }
+                if let CellValue::Error(e) = cell.value {
+                    if op != 2 && op != 3 {
+                        return CellValue::Error(e);
+                    }
+                }
+                if let CellValue::Number(v) = cell.value {
+                    n += 1;
+                    sum += v;
+                    product *= v;
+                    min = min.min(v);
+                    max = max.max(v);
+                    let delta = v - mean;
+                    mean += delta / n as f64;
+                    m2 += delta * (v - mean);
+                }
+            }
+        }
+        let value = match op {
+            2 => n as f64,
+            3 => nonempty as f64,
+            9 => sum,
+            1 | 7 | 8 | 10 | 11 if n == 0 => return CellValue::Error(CellError::Div0),
+            7 | 10 if n < 2 => return CellValue::Error(CellError::Div0),
+            _ if n == 0 => 0.,
+            1 => mean,
+            4 => max,
+            5 => min,
+            6 => product,
+            7 | 8 | 10 | 11 => {
+                let v = m2 / (n - usize::from(op == 7 || op == 10)) as f64;
+                if op <= 8 {
+                    v.sqrt()
+                } else {
+                    v
+                }
+            }
+            _ => return CellValue::Error(CellError::Value),
+        };
+        if value.is_finite() {
+            CellValue::Number(value)
+        } else {
+            CellValue::Error(CellError::Num)
+        }
+    }
+
     fn eval_function(
         &mut self,
         wb: &Workbook,
@@ -1374,6 +1555,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         args: &[Expr],
     ) -> CellValue {
         match name {
+            "SUBTOTAL" => self.subtotal(wb, sheet_idx, cur_row, cur_col, args),
             // === Aggregation ===
             "SUM" => match self.numeric_args(wb, sheet_idx, cur_row, cur_col, args) {
                 Ok(nums) => CellValue::Number(nums.iter().sum()),

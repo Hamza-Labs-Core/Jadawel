@@ -18,6 +18,16 @@ pub struct SecurityLimits {
     pub max_entry_uncompressed_bytes: u64,
     /// Maximum total uncompressed size across all ZIP entries read.
     pub max_total_uncompressed_bytes: u64,
+    /// Drawings, charts and pictures are optional: past these limits they are left
+    /// out, and the workbook still opens. They come on top of the limits for the
+    /// rest of the file, so a saved workbook always fits when it is opened again.
+    ///
+    /// Maximum decompressed bytes of all drawing parts.
+    pub max_drawing_bytes: u64,
+    /// Maximum compressed bytes of all drawing parts.
+    pub max_drawing_input_bytes: u64,
+    /// Maximum number of links followed from drawings to their parts.
+    pub max_drawing_links: usize,
     /// Maximum allowed compression ratio (`uncompressed / compressed`) for
     /// entries larger than `min_bytes_for_ratio_check`.
     pub max_compression_ratio: f64,
@@ -44,7 +54,29 @@ pub struct SecurityLimits {
     pub max_col_index: u32,
     /// Maximum number of shared strings in `sharedStrings.xml`.
     pub max_shared_strings: usize,
+    /// Maximum number of tables per worksheet (`xl/tables/*.xml` / ODS database ranges).
+    pub max_tables_per_sheet: usize,
+    /// Maximum number of columns in a single worksheet table.
+    pub max_table_columns: usize,
+    /// Maximum number of custom `<tableStyle>` definitions in `xl/styles.xml`.
+    pub max_custom_table_styles: usize,
+    /// Maximum number of `<dxf>` differential style records in `xl/styles.xml`.
+    pub max_dxf_records: usize,
 }
+
+impl SecurityLimits {
+    /// Size limit of a compressed workbook, drawings included.
+    pub fn max_package_bytes(&self) -> u64 {
+        self.max_input_bytes
+            .saturating_add(self.max_drawing_input_bytes)
+    }
+}
+
+/// All drawing parts of a workbook. Saving keeps to the same limits, so that what
+/// is saved opens again in full.
+pub(crate) const MAX_DRAWING_BYTES: u64 = 128 * 1024 * 1024;
+/// The same parts as stored in the file, mostly compressed.
+pub(crate) const MAX_DRAWING_INPUT_BYTES: u64 = 64 * 1024 * 1024;
 
 impl Default for SecurityLimits {
     fn default() -> Self {
@@ -53,6 +85,9 @@ impl Default for SecurityLimits {
             max_zip_entries: 4_096,
             max_entry_uncompressed_bytes: 32 * 1024 * 1024, // 32 MiB
             max_total_uncompressed_bytes: 128 * 1024 * 1024, // 128 MiB
+            max_drawing_bytes: MAX_DRAWING_BYTES,
+            max_drawing_input_bytes: MAX_DRAWING_INPUT_BYTES,
+            max_drawing_links: 500_000,
             max_compression_ratio: 100.0,
             min_bytes_for_ratio_check: 64 * 1024, // 64 KiB
             max_xml_depth: 128,
@@ -65,6 +100,10 @@ impl Default for SecurityLimits {
             max_row_index: 1_048_575,
             max_col_index: 16_383,
             max_shared_strings: 1_000_000,
+            max_tables_per_sheet: crate::edit::MAX_TABLES_PER_SHEET,
+            max_table_columns: 4_096,
+            max_custom_table_styles: 512,
+            max_dxf_records: 10_000,
         }
     }
 }
@@ -156,11 +195,33 @@ pub fn resolve_ooxml_target(base_dir: &str, target: &str) -> Result<String> {
     Ok(stack.join("/"))
 }
 
+/// Whether a drawing may bring this part along when the workbook is saved.
+/// Parts that the workbook writes itself are not taken from a drawing.
+pub(crate) fn is_drawing_part_name(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    sanitize_zip_path(path).is_ok_and(|clean| clean == path)
+        && !matches!(
+            lower.as_str(),
+            "[content_types].xml" | "xl/workbook.xml" | "xl/styles.xml" | "xl/sharedstrings.xml"
+        )
+        && ![
+            "_rels/",
+            "docprops/",
+            "xl/_rels/",
+            "xl/worksheets/",
+            "xl/tables/",
+        ]
+        .iter()
+        .any(|own| lower.starts_with(own))
+}
+
 /// Safe in-memory view of a validated ZIP archive with zip-bomb and path
 /// traversal protections already checked.
 pub struct SafeZip {
     archive: ZipArchive<Cursor<Vec<u8>>>,
     index_by_path: HashMap<String, usize>,
+    /// OPC part names are case-insensitive, so an exact match is only preferred.
+    index_by_lower: HashMap<String, usize>,
     limits: SecurityLimits,
     total_read_bytes: u64,
     /// Names of active/dangerous payloads (macros, OLE, ActiveX) that were
@@ -171,11 +232,11 @@ pub struct SafeZip {
 impl SafeZip {
     #[tracing::instrument(skip(bytes, limits), fields(input_len = bytes.len()))]
     pub fn open(bytes: &[u8], limits: SecurityLimits) -> Result<Self> {
-        if bytes.len() as u64 > limits.max_input_bytes {
+        if bytes.len() as u64 > limits.max_package_bytes() {
             return Err(JadawelError::SecurityLimit(format!(
                 "input size {} exceeds max {} bytes",
                 bytes.len(),
-                limits.max_input_bytes
+                limits.max_package_bytes()
             )));
         }
 
@@ -184,14 +245,16 @@ impl SafeZip {
             ZipArchive::new(cursor).map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
 
         let count = archive.len();
-        if count > limits.max_zip_entries {
+        // Drawings may use as many again as the rest of the file.
+        let max_entries = limits.max_zip_entries.saturating_mul(2);
+        if count > max_entries {
             return Err(JadawelError::SecurityLimit(format!(
-                "ZIP entry count {count} exceeds limit {}",
-                limits.max_zip_entries
+                "ZIP entry count {count} exceeds limit {max_entries}"
             )));
         }
 
         let mut index_by_path = HashMap::with_capacity(count);
+        let mut index_by_lower = HashMap::with_capacity(count);
         let mut declared_total: u64 = 0;
         let mut ignored_active_parts = Vec::new();
 
@@ -219,10 +282,12 @@ impl SafeZip {
                 )));
             }
             declared_total = declared_total.saturating_add(uncomp);
-            if declared_total > limits.max_total_uncompressed_bytes {
+            let max_total = limits
+                .max_total_uncompressed_bytes
+                .saturating_add(limits.max_drawing_bytes);
+            if declared_total > max_total {
                 return Err(JadawelError::SecurityLimit(format!(
-                    "ZIP total declared uncompressed size {declared_total} exceeds max {}",
-                    limits.max_total_uncompressed_bytes
+                    "ZIP total declared uncompressed size {declared_total} exceeds max {max_total}"
                 )));
             }
 
@@ -245,6 +310,7 @@ impl SafeZip {
             }
 
             index_by_path.insert(clean, i);
+            index_by_lower.entry(lower).or_insert(i);
         }
 
         debug!(
@@ -257,15 +323,23 @@ impl SafeZip {
         Ok(Self {
             archive,
             index_by_path,
+            index_by_lower,
             limits,
             total_read_bytes: 0,
             ignored_active_parts,
         })
     }
 
+    fn find(&self, key: &str) -> Option<usize> {
+        self.index_by_path
+            .get(key)
+            .or_else(|| self.index_by_lower.get(&key.to_ascii_lowercase()))
+            .copied()
+    }
+
     pub fn contains(&self, path: &str) -> bool {
         let key = path.trim_start_matches('/');
-        self.index_by_path.contains_key(key)
+        self.find(key).is_some()
     }
 
     pub fn entry_names(&self) -> Vec<String> {
@@ -276,10 +350,51 @@ impl SafeZip {
     /// headers with tiny declared sizes cannot bypass uncompressed limits.
     pub fn read_bytes(&mut self, path: &str) -> Result<Option<Vec<u8>>> {
         let key = sanitize_zip_path(path)?;
-        let Some(&idx) = self.index_by_path.get(&key) else {
+        let Some(idx) = self.find(&key) else {
             return Ok(None);
         };
+        let remaining = self
+            .limits
+            .max_total_uncompressed_bytes
+            .saturating_sub(self.total_read_bytes);
+        let buf = self.read_entry(idx, &key, remaining)?;
+        self.total_read_bytes = self.total_read_bytes.saturating_add(buf.len() as u64);
+        trace!(part = %key, bytes = buf.len(), total_read = self.total_read_bytes, "read ZIP entry");
+        Ok(Some(buf))
+    }
 
+    /// Entry number of a part that a drawing refers to.
+    pub(crate) fn drawing_part(&self, path: &str) -> Option<usize> {
+        is_drawing_part_name(path)
+            .then(|| self.find(path))
+            .flatten()
+    }
+
+    /// Reads an entry that the workbook can do without. It does not count
+    /// towards the total for the rest of the file; the caller keeps its own.
+    /// Returns the bytes and their compressed size.
+    pub(crate) fn read_optional(
+        &mut self,
+        idx: usize,
+        path: &str,
+        remaining: u64,
+        remaining_input: u64,
+    ) -> Result<(Vec<u8>, u64)> {
+        let entry = self
+            .archive
+            .by_index_raw(idx)
+            .map_err(|e| JadawelError::MalformedArchive(format!("{path}: {e}")))?;
+        let (size, packed) = (entry.size(), entry.compressed_size());
+        drop(entry);
+        if size > remaining || packed > remaining_input {
+            return Err(JadawelError::SecurityLimit(format!(
+                "drawing part '{path}' exceeds the limits for drawings"
+            )));
+        }
+        Ok((self.read_entry(idx, path, remaining)?, packed))
+    }
+
+    fn read_entry(&mut self, idx: usize, key: &str, remaining_total: u64) -> Result<Vec<u8>> {
         let entry = self
             .archive
             .by_index(idx)
@@ -287,10 +402,6 @@ impl SafeZip {
 
         let comp = entry.compressed_size().max(1);
         let max_entry = self.limits.max_entry_uncompressed_bytes;
-        let remaining_total = self
-            .limits
-            .max_total_uncompressed_bytes
-            .saturating_sub(self.total_read_bytes);
         let cap = max_entry.min(remaining_total);
 
         let mut buf = Vec::new();
@@ -321,9 +432,7 @@ impl SafeZip {
             }
         }
 
-        self.total_read_bytes = self.total_read_bytes.saturating_add(actual);
-        trace!(part = %key, bytes = actual, total_read = self.total_read_bytes, "read ZIP entry");
-        Ok(Some(buf))
+        Ok(buf)
     }
 
     pub fn read_utf8(&mut self, path: &str) -> Result<Option<String>> {

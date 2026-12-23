@@ -3,6 +3,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::numfmt;
+use crate::table::{self, DxfStyle, OpaqueTablePart, Table, TableStyleDef};
 
 /// Default Excel column width in logical pixels (MDW=7, 8.43 chars -> 64px).
 pub const DEFAULT_COL_WIDTH_PX: f32 = 64.0;
@@ -192,6 +193,9 @@ impl Color {
     /// Parses `#RRGGBB`, `RRGGBB`, or `AARRGGBB` (Excel OOXML ARGB format).
     pub fn from_hex(hex: &str) -> Option<Self> {
         let s = hex.trim().trim_start_matches('#');
+        if !s.is_ascii() {
+            return None;
+        }
         match s.len() {
             6 => {
                 let r = u8::from_str_radix(&s[0..2], 16).ok()?;
@@ -336,6 +340,8 @@ pub struct FontStyle {
     pub italic: bool,
     pub underline: bool,
     pub strikethrough: bool,
+    /// Untinted Excel Text 1. Keep the resolved color for file output and light mode.
+    pub theme_text: bool,
     pub color: Option<Color>,
 }
 
@@ -348,6 +354,7 @@ impl Default for FontStyle {
             italic: false,
             underline: false,
             strikethrough: false,
+            theme_text: false,
             color: None,
         }
     }
@@ -695,9 +702,22 @@ impl ChartKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum ChartBlanks {
+    #[default]
+    Gap,
+    Zero,
+    Span,
+}
+
 /// A single data series inside a modeled chart.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ChartSeries {
+    pub name_formula: Option<String>,
+    pub plot_hidden: bool,
+    pub blanks: ChartBlanks,
+    pub missing: std::collections::BTreeSet<usize>,
+    pub too_large: bool,
     pub name: Option<String>,
     pub categories_formula: Option<String>,
     pub values_formula: Option<String>,
@@ -732,6 +752,25 @@ pub struct TsvExport {
     pub cols_exported: usize,
 }
 
+/// What an edit did to the drawing parts of the workbook.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) enum DrawingChange {
+    #[default]
+    None,
+    Rewritten,
+    TooLarge,
+}
+
+/// Original DrawingML containers and dependent parts, shared by undo snapshots.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DrawingParts {
+    pub rel_id: String,
+    pub xml: Arc<str>,
+    pub rels: Arc<str>,
+    pub files: BTreeMap<String, Arc<[u8]>>,
+    pub types: BTreeMap<String, String>,
+}
+
 /// A single worksheet inside a [`Workbook`].
 ///
 /// Cells are stored sparsely in a `BTreeMap<(row, col), Cell>` so a sheet with
@@ -759,11 +798,36 @@ pub struct Sheet {
     pub rows: BTreeMap<u32, RowSpec>,
     /// Compact inclusive `(start_row, end_row)` hidden empty-row runs (e.g. from ODS repeats).
     pub hidden_row_ranges: Vec<(u32, u32)>,
+    pub has_comments: bool,
+    pub has_conditional_formats: bool,
+    /// What the file had here that saving leaves out.
+    pub(crate) unkept: crate::losses::Unkept,
+    pub auto_filter: Option<crate::filter::AutoFilter>,
+    pub(crate) filter_parts: crate::filter::FilterParts,
+    /// Union of records hidden by worksheet and table criteria, excluding manual hides.
+    pub filter_hidden_rows: std::collections::BTreeSet<u32>,
+    /// A filter may match every row and still restrict commands to visible records.
+    pub(crate) table_filter_active: bool,
     pub default_col_width_px: f32,
     pub default_row_height_px: f32,
     pub freeze_panes: FreezePanes,
     pub images: Vec<ImagePlaceholder>,
     pub charts: Vec<ChartModel>,
+    /// Original chart parts, indexed by imported chart ordinal.
+    pub(crate) drawing_parts: Option<Arc<DrawingParts>>,
+    /// A picture, chart or shape could not be read, or did not fit the limits.
+    pub(crate) lost_drawings: bool,
+    pub(crate) chart_paths: Vec<String>,
+    pub(crate) chart_parts: Vec<Arc<str>>,
+    pub(crate) chart_colors: Vec<Vec<Option<Color>>>,
+    /// If Excel saved a stale or missing cache, compare edits to the source
+    /// values present on open, keeping an untouched chart byte-identical.
+    pub(crate) chart_baselines: Vec<Option<Arc<ChartModel>>>,
+    /// Structured tables (`xl/tables/*.xml` / ODS database ranges) on this sheet.
+    pub tables: Vec<Table>,
+    /// Unreadable, overlapping, or out-of-bounds table parts preserved verbatim so
+    /// untouched saves never silently drop them.
+    pub opaque_tables: Vec<OpaqueTablePart>,
     /// Highest populated row index (0-based), used to size scroll extents.
     pub max_row: u32,
     /// Highest populated column index (0-based), used to size scroll extents.
@@ -774,6 +838,13 @@ pub struct Sheet {
 pub type FindBatch = (Vec<(u32, u32)>, Option<(u32, u32)>);
 
 impl Sheet {
+    pub fn is_visible(&self) -> bool {
+        matches!(self.visibility.as_deref(), None | Some("visible"))
+    }
+    pub fn can_unhide(&self) -> bool {
+        self.visibility.as_deref() == Some("hidden")
+    }
+
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -791,11 +862,26 @@ impl Sheet {
             columns: BTreeMap::new(),
             rows: BTreeMap::new(),
             hidden_row_ranges: Vec::new(),
+            has_comments: false,
+            has_conditional_formats: false,
+            unkept: Default::default(),
+            auto_filter: None,
+            filter_parts: Default::default(),
+            table_filter_active: false,
+            filter_hidden_rows: Default::default(),
             default_col_width_px: DEFAULT_COL_WIDTH_PX,
             default_row_height_px: DEFAULT_ROW_HEIGHT_PX,
             freeze_panes: FreezePanes::default(),
             images: Vec::new(),
             charts: Vec::new(),
+            drawing_parts: None,
+            lost_drawings: false,
+            chart_paths: Vec::new(),
+            chart_parts: Vec::new(),
+            chart_colors: Vec::new(),
+            chart_baselines: Vec::new(),
+            tables: Vec::new(),
+            opaque_tables: Vec::new(),
             max_row: 0,
             max_col: 0,
         }
@@ -820,6 +906,21 @@ impl Sheet {
 
     pub fn get_cell_mut(&mut self, row: u32, col: u32) -> Option<&mut Cell> {
         self.cells.get_mut(&(row, col))
+    }
+
+    /// Whether saving as XLSX keeps the pictures and shapes on this sheet.
+    pub fn keeps_pictures(&self) -> bool {
+        self.drawing_parts.is_some()
+    }
+
+    /// Whether the file has pictures, charts or shapes that could not be read,
+    /// so saving leaves them out.
+    pub fn loses_drawings(&self) -> bool {
+        self.lost_drawings
+    }
+
+    pub fn local_names(&self) -> &BTreeMap<String, String> {
+        &self.local_names
     }
 
     /// Effective column width in logical pixels (0 if hidden, never below
@@ -855,6 +956,22 @@ impl Sheet {
             .any(|&(s, e)| row >= s && row <= e)
     }
 
+    /// Normal rectangular selections include manually hidden rows. With an
+    /// active filter only visible records participate in selection commands.
+    pub fn filtered_out(&self, row: u32) -> bool {
+        let visible_only = self.auto_filter.is_some() || self.table_filter_active;
+        self.skip_row(row, visible_only)
+    }
+
+    /// Both selection commands and SUBTOTAL exclude rows hidden by criteria.
+    /// SUBTOTAL 1–11 includes manually hidden rows, 101–111 excludes them.
+    pub(crate) fn skip_row(&self, row: u32, ignore_manual: bool) -> bool {
+        if ignore_manual {
+            return self.is_row_hidden(row);
+        }
+        self.filter_hidden_rows.contains(&row)
+    }
+
     pub fn is_row_hidden(&self, row: u32) -> bool {
         self.is_row_in_hidden_range(row) || self.rows.get(&row).map(|s| s.hidden).unwrap_or(false)
     }
@@ -865,6 +982,24 @@ impl Sheet {
             .iter()
             .copied()
             .find(|m| m.contains(row, col))
+    }
+
+    /// Returns the worksheet [`Table`] containing `(row, col)`, if any.
+    pub fn table_at(&self, row: u32, col: u32) -> Option<&Table> {
+        self.tables.iter().find(|t| t.range.contains(row, col))
+    }
+
+    /// Returns the worksheet [`Table`] with the given `id`, if any.
+    pub fn table_by_id(&self, id: u32) -> Option<&Table> {
+        self.tables.iter().find(|t| t.id == id)
+    }
+
+    /// Returns the worksheet [`Table`] matching `name` or `display_name` (case-insensitive).
+    pub fn table_by_name(&self, name: &str) -> Option<&Table> {
+        let lower = name.to_lowercase();
+        self.tables
+            .iter()
+            .find(|t| t.name.to_lowercase() == lower || t.display_name.to_lowercase() == lower)
     }
 
     /// Formats a cell's display text using its style number format and workbook settings.
@@ -897,8 +1032,11 @@ impl Sheet {
         let mut cols_exported = 0usize;
 
         'outer: for r in r_min..=r_max {
+            if self.filtered_out(r) {
+                continue;
+            }
             let mut row_cols = 0usize;
-            if r > r_min {
+            if rows_exported > 0 {
                 out.push('\n');
             }
             for c in c_min..=c_max {
@@ -953,7 +1091,7 @@ impl Sheet {
             return hits;
         }
         for (&(r, c), cell) in &self.cells {
-            if matcher.cell_matches(cell, wb) {
+            if !self.filtered_out(r) && matcher.cell_matches(cell, wb) {
                 hits.push((r, c));
             }
         }
@@ -1001,7 +1139,7 @@ impl Sheet {
         };
 
         for (&(r, c), cell) in range_iter {
-            if matcher.cell_matches(cell, wb) {
+            if !self.filtered_out(r) && matcher.cell_matches(cell, wb) {
                 hits.push((r, c));
             }
             scanned += 1;
@@ -1024,6 +1162,9 @@ impl Sheet {
         for ch in &self.charts {
             max_r = max_r.max(ch.anchor.to_row);
         }
+        for tbl in &self.tables {
+            max_r = max_r.max(tbl.range.end_row);
+        }
         max_r.saturating_add(1).clamp(50, MAX_EXCEL_ROWS)
     }
 
@@ -1039,6 +1180,9 @@ impl Sheet {
         for ch in &self.charts {
             max_c = max_c.max(ch.anchor.to_col);
         }
+        for tbl in &self.tables {
+            max_c = max_c.max(tbl.range.end_col);
+        }
         max_c.saturating_add(1).clamp(26, MAX_EXCEL_COLS)
     }
 }
@@ -1053,6 +1197,12 @@ pub struct Workbook {
     pub styles: Vec<CellStyle>,
     /// Differential formatting records (`<dxfs>` from `xl/styles.xml`).
     pub dxfs: Vec<CellStyle>,
+    /// Differential formatting records with explicit attribute presence and inside borders.
+    pub dxf_styles: Vec<DxfStyle>,
+    /// Custom `<tableStyle>` definitions from `xl/styles.xml`.
+    pub custom_table_styles: Vec<TableStyleDef>,
+    /// Workbook-level `defaultTableStyle` attribute from `xl/styles.xml`.
+    pub default_table_style: Option<String>,
     pub number_formats: HashMap<u32, Arc<str>>,
     pub theme_colors: Vec<Color>,
     pub indexed_colors: Vec<Color>,
@@ -1061,6 +1211,21 @@ pub struct Workbook {
     pub external_references: Vec<ExternalReference>,
     pub ignored_active_parts: Vec<String>,
     pub truncation_warnings: Vec<String>,
+    pub omitted_names: bool,
+    /// What the file had outside its sheets that saving leaves out.
+    pub(crate) unkept: crate::losses::Unkept,
+    /// Set while an edit rewrites drawings, for the check that they still fit.
+    pub(crate) drawing_change: DrawingChange,
+    /// Which state the references to cells and sheets are in, and those to tables.
+    /// Undo brings back the state from before.
+    pub(crate) references: (u64, u64),
+}
+
+/// A number for a new state of references that no other state has.
+pub(crate) fn new_reference_state() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl Workbook {
@@ -1081,6 +1246,9 @@ impl Workbook {
             sheets: Vec::new(),
             styles: vec![CellStyle::default()],
             dxfs: Vec::new(),
+            dxf_styles: Vec::new(),
+            custom_table_styles: Vec::new(),
+            default_table_style: None,
             number_formats: HashMap::new(),
             theme_colors: default_theme_colors(),
             indexed_colors: default_indexed_colors(),
@@ -1089,6 +1257,10 @@ impl Workbook {
             external_references: Vec::new(),
             ignored_active_parts: Vec::new(),
             truncation_warnings: Vec::new(),
+            omitted_names: false,
+            unkept: Default::default(),
+            drawing_change: DrawingChange::None,
+            references: (0, 0),
         }
     }
 
@@ -1103,7 +1275,7 @@ impl Workbook {
     }
 
     /// Excel number format code that applies to `style_id`, if any.
-    fn format_code_for(&self, style_id: usize) -> Option<&str> {
+    pub fn format_code_for(&self, style_id: usize) -> Option<&str> {
         let style = self.style(style_id);
         style
             .num_fmt_code
@@ -1143,6 +1315,68 @@ impl Workbook {
         self.sheets
             .iter()
             .position(|s| s.name.to_lowercase() == target)
+    }
+
+    /// Resolves a table style by name: checks workbook custom `<tableStyles>` first,
+    /// then falls back to Excel's built-in `TableStyleLight/Medium/Dark` styles resolved
+    /// against [`Workbook::theme_colors`].
+    pub fn resolve_table_style(&self, style_id: &str) -> Option<TableStyleDef> {
+        let lower = style_id.trim().to_lowercase();
+        if let Some(custom) = self
+            .custom_table_styles
+            .iter()
+            .find(|ts| ts.name.to_lowercase() == lower)
+        {
+            return Some(custom.clone());
+        }
+        table::resolve_builtin_excel_table_style(style_id, &self.theme_colors)
+    }
+
+    /// Computes the final visual [`CellStyle`] for `(row, col)` on `sheet`:
+    /// applies layered table style rules when inside a table, with direct cell
+    /// formatting always taking precedence over table styling.
+    pub fn effective_cell_style(&self, sheet: &Sheet, row: u32, col: u32) -> CellStyle {
+        table::effective_cell_style(self, sheet, row, col)
+    }
+
+    /// Returns the next positive table ID not currently used on any sheet.
+    pub fn next_table_id(&self) -> u32 {
+        self.sheets
+            .iter()
+            .flat_map(|s| s.tables.iter().map(|t| t.id))
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+            .max(1)
+    }
+
+    /// Returns a unique table name (`Table1`, `Table2`, ...) across all sheets and defined names.
+    pub fn next_table_name(&self) -> String {
+        let mut n = 1u32;
+        loop {
+            let candidate = format!("Table{n}");
+            if !self.table_name_in_use(&candidate, None) {
+                return candidate;
+            }
+            n = n.saturating_add(1);
+        }
+    }
+
+    /// Returns `true` if `name` is already used (case-insensitively) by a table
+    /// (excluding `skip_table_id`) or a workbook defined name.
+    pub fn table_name_in_use(&self, name: &str, skip_table_id: Option<u32>) -> bool {
+        let lower = name.to_lowercase();
+        if self.defined_names.keys().any(|k| k.to_lowercase() == lower) {
+            return true;
+        }
+        self.sheets.iter().any(|s| {
+            s.local_names.keys().any(|k| k.to_lowercase() == lower)
+                || s.tables.iter().any(|t| {
+                    skip_table_id != Some(t.id)
+                        && (t.name.to_lowercase() == lower
+                            || t.display_name.to_lowercase() == lower)
+                })
+        })
     }
 }
 

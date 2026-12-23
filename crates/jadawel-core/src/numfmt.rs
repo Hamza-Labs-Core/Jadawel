@@ -515,6 +515,28 @@ fn format_number(value: f64, code: &str, date_1904: bool) -> FormattedCell {
     FormattedCell { text, color }
 }
 
+/// Calendar dates, excluding time-only and elapsed-time formats.
+pub fn is_calendar_date(code: &str) -> bool {
+    let (clean, ..) = extract_brackets(code.split(';').next().unwrap_or_default());
+    is_date_time_format(&clean) && clean.contains(['y', 'Y', 'd', 'D'])
+}
+
+/// The part of `code` for positive numbers without its brackets, if it is for dates or
+/// times, and whether its hours go on after a day.
+pub(crate) fn date_pattern(code: &str) -> Option<(String, bool)> {
+    let first = split_sections(code).into_iter().next()?;
+    let (clean, _, _, elapsed, _) = extract_brackets(first);
+    is_date_time_format(&clean).then_some((clean, elapsed))
+}
+
+/// Whether `code` shows dates of the Hijri calendar.
+pub(crate) fn is_hijri(code: &str) -> bool {
+    split_sections(code).into_iter().any(|section| {
+        let (clean, _, hints, ..) = extract_brackets(section);
+        hints.hijri.is_some() || clean.trim().to_ascii_lowercase().starts_with("b2")
+    })
+}
+
 /// Checks if a format pattern contains date/time tokens outside quoted literals.
 pub fn is_date_time_format(pattern: &str) -> bool {
     let mut in_quotes = false;

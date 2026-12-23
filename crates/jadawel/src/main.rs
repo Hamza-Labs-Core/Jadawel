@@ -2,7 +2,8 @@
 // window. `console` keeps the command line and the errors working.
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use maktab_kit::console;
 
@@ -11,13 +12,13 @@ use tracing::{error, info};
 
 use jadawel_core::edit::EditSession;
 use jadawel_core::layout::Viewport;
-use jadawel_core::logging::init_file_logging;
+use jadawel_core::logging::{init_file_logging, WorkerGuard};
 use jadawel_core::write::{
     save_xlsx_atomic, write_bytes_atomic, write_delimited, CsvExportOptions,
 };
-use jadawel_core::{parse_file, SecurityLimits};
+use jadawel_core::{parse_file, SecurityLimits, Workbook};
 use jadawel_render::{RenderTheme, Renderer};
-use jadawel_slint::{bind_editor, demo_workbook, JadawelController, JadawelEditor, JadawelWindow};
+use jadawel_slint::{bind_editor, demo_workbook, EditAction, JadawelEditor};
 
 /// The name of the app, for the title of a message box.
 const APP: &str = "Jadawel · جداول";
@@ -165,227 +166,210 @@ fn run_cli_export(args: &[String]) -> Result<(), String> {
     }
 }
 
-fn run_editor(args: &[String], resume: Option<(PathBuf, String)>) -> Result<(), String> {
-    let mut path = None;
-    let mut rtl = true;
-    let mut dark = false;
-    const USAGE: &str = "usage: jadawel edit [FILE] [--rtl|--ltr] [--dark]";
-    for arg in args {
-        match arg.as_str() {
-            "--dark" => dark = true,
-            "--ltr" => rtl = false,
-            "--rtl" => rtl = true,
-            "--help" | "-h" => {
-                println!("{USAGE}");
-                return Ok(());
-            }
-            name if !name.starts_with('-') && path.is_none() => path = Some(PathBuf::from(name)),
-            _ => return Err(USAGE.into()),
-        }
-    }
-    if let Some((file, _)) = &resume {
-        path = Some(file.clone())
-    }
-    let session = match &path {
-        Some(file) => EditSession::from_workbook(
-            parse_file(file, &SecurityLimits::default()).map_err(|e| e.to_string())?,
-        ),
-        None => EditSession::new_blank(rtl),
-    };
-    let win = JadawelEditor::new().map_err(|e| e.to_string())?;
-    win.set_ui_rtl(rtl);
-    win.set_dark_theme(dark);
-    if let Some((_, view)) = resume {
-        win.set_restart_view(view.into())
-    }
-    bind_editor(&win, session, path).map_err(|e| e.to_string())?;
-    win.invoke_focus_grid();
-    // The window outlives the terminal the app was started from.
-    console::detach();
-    win.run().map_err(|e| e.to_string())
+const EDIT_USAGE: &str = "usage: jadawel edit [FILE] [--rtl|--ltr] [--dark] [--sheet N]";
+const HELP: &str = "Jadawel (جداول) — Arabic-native spreadsheet editor
+
+USAGE:
+  jadawel [FILE.xlsx|FILE.ods|FILE.csv|FILE.tsv] [--rtl|--ltr] [--dark] [--sheet N]
+  jadawel [FILE] --render-png OUT.png [--sheet N] [--dark]
+  jadawel new [--rtl|--ltr] [--force] <OUT.xlsx>
+  jadawel export [--format=xlsx|csv|tsv] [--sheet N] [--force] [--allow-partial] <IN> -o <OUT>
+
+Without a file, Jadawel opens a blank workbook. `jadawel edit [FILE]` does the same.";
+
+/// What the app was started with: the shortcut passes nothing, and a file
+/// opened from the desktop comes as its path.
+#[derive(Default)]
+struct Start {
+    file: Option<PathBuf>,
+    render_out: Option<PathBuf>,
+    sheet: Option<usize>,
+    dark: bool,
+    /// The language of the window. Without a flag it follows the file.
+    rtl: Option<bool>,
 }
 
-fn main() {
-    console::attach();
-    let log_dir = std::env::temp_dir().join("jadawel-logs");
-    let _log_guard = init_file_logging(&log_dir, "jadawel.log").ok();
-
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let edit = matches!(args.first().map(String::as_str), Some("edit" | "--edit"));
-    let mut resume = maktab_kit::update::reopen::plain_start(
-        &args,
-        jadawel_slint::update::default_update_config,
-    );
-    let mut failed = false;
-    if resume
-        .as_ref()
-        .is_some_and(|(_, v)| v.starts_with("editor "))
-    {
-        if run_editor(&[], resume.take()).is_ok() {
-            return;
-        }
-        failed = true;
-    }
-    if let Some(cmd) = args.first().map(String::as_str) {
-        if edit && !failed && resume.is_none() {
-            if let Err(e) = run_editor(&args[1..], None) {
-                error!(error = %e, "failed to open the editor");
-                console::fail(APP, &e);
-                std::process::exit(1);
-            }
-            return;
-        }
-        if cmd == "new" {
-            if let Err(e) = run_cli_new(&args[1..]) {
-                eprintln!("{e}");
-                std::process::exit(1);
-            }
-            return;
-        }
-        if cmd == "export" {
-            if let Err(e) = run_cli_export(&args[1..]) {
-                eprintln!("{e}");
-                std::process::exit(1);
-            }
-            return;
-        }
-    }
-    let mut input_path: Option<PathBuf> = None;
-    let mut render_out: Option<PathBuf> = None;
-    let mut sheet_idx: usize = 0;
-    let mut dark = false;
-
-    let mut i = if edit { args.len() } else { 0 };
-    while i < args.len() {
-        match args[i].as_str() {
-            "--render-png" => {
-                if let Some(p) = args.get(i + 1) {
-                    render_out = Some(PathBuf::from(p));
-                    i += 2;
-                    continue;
-                }
-            }
-            "--sheet" => {
-                if let Some(s) = args.get(i + 1).and_then(|v| v.parse::<usize>().ok()) {
-                    sheet_idx = s;
-                    i += 2;
-                    continue;
-                }
-            }
-            "--dark" => {
-                dark = true;
-                i += 1;
-                continue;
-            }
-            "--help" | "-h" => {
-                eprintln!(
-                    "Jadawel (جداول) — Arabic-native spreadsheet viewer & editor\n\n\
-                     USAGE:\n  jadawel [FILE.xlsx|FILE.ods|FILE.csv|FILE.tsv] [--render-png OUT.png] [--sheet N] [--dark]\n\
-                       jadawel edit [FILE] [--rtl|--ltr] [--dark]\n\
-                       jadawel new [--rtl|--ltr] [--force] <OUT.xlsx>\n\
-                       jadawel export [--format=xlsx|csv|tsv] [--sheet N] [--force] [--allow-partial] <IN> -o <OUT>\n\n\
-                     Running with no file opens the built-in bilingual Arabic RTL / English demo workbook."
-                );
-                return;
-            }
-            other => {
-                input_path = Some(PathBuf::from(other));
-            }
-        }
-        i += 1;
-    }
-
-    if let Some((path, _)) = &resume {
-        input_path = Some(path.clone())
-    }
-    let workbook = match &input_path {
-        Some(path) => {
-            match parse_file(path, &SecurityLimits::default()) {
-                Ok(wb) => wb,
-                Err(_) if resume.is_some() => {
-                    failed = true;
-                    input_path = None;
-                    demo_workbook()
-                }
-                Err(e) => {
-                    error!(error = %e, "failed to open spreadsheet");
-                    let message = format!("Error opening {}: {e}", path.display());
-                    if render_out.is_some() {
-                        // A command of the terminal: no window, no message box.
-                        eprintln!("{message}");
-                    } else {
-                        console::fail(APP, &message);
+impl Start {
+    /// `None` when help was asked for. Only the terminal types `edit`, so only
+    /// there a wrong argument is an error of usage; anything else is a file.
+    fn parse(args: &[String]) -> Result<Option<Self>, String> {
+        let strict = matches!(args.first().map(String::as_str), Some("edit" | "--edit"));
+        let mut start = Self::default();
+        let mut args = args.iter().skip(usize::from(strict));
+        while let Some(arg) = args.next() {
+            let mut value = args.clone();
+            match arg.as_str() {
+                "--dark" => start.dark = true,
+                "--rtl" => start.rtl = Some(true),
+                "--ltr" => start.rtl = Some(false),
+                "--help" | "-h" => return Ok(None),
+                "--sheet" => {
+                    if let Some(index) = value.next().and_then(|v| v.parse().ok()) {
+                        start.sheet = Some(index);
+                        args = value;
+                    } else if strict {
+                        return Err(EDIT_USAGE.into());
                     }
-                    std::process::exit(1);
                 }
+                "--render-png" if !strict => {
+                    if let Some(out) = value.next() {
+                        start.render_out = Some(out.into());
+                        args = value;
+                    }
+                }
+                name if strict && (name.starts_with('-') || start.file.is_some()) => {
+                    return Err(EDIT_USAGE.into())
+                }
+                name => start.file = Some(name.into()),
             }
         }
-        None => {
-            info!("no input file provided; opening built-in bilingual demo workbook");
-            demo_workbook()
-        }
-    };
+        Ok(Some(start))
+    }
 
-    // Headless PNG export mode (for quick thumbnail / screenshot generation).
-    if let Some(out_path) = render_out {
-        let renderer = Renderer::new();
+    fn load(&self) -> Result<Option<Workbook>, String> {
+        let Some(path) = &self.file else {
+            return Ok(None);
+        };
+        info!(
+            kind = file_kind(path),
+            size = std::fs::metadata(path).ok().map(|file| file.len()),
+            "opening spreadsheet file"
+        );
+        parse_file(path, &SecurityLimits::default())
+            .map(Some)
+            .map_err(|e| format!("Error opening {}: {e}", path.display()))
+    }
+
+    /// The app's one window: the editor, on the file or on a blank workbook.
+    fn editor(&self) -> Result<JadawelEditor, String> {
+        let (session, rtl) = match self.load()? {
+            Some(book) => {
+                let first = book.sheets.iter().find(|s| s.is_visible());
+                let rtl = first.is_some_and(|s| s.right_to_left);
+                (EditSession::from_workbook(book), self.rtl.unwrap_or(rtl))
+            }
+            None => {
+                let rtl = self.rtl.unwrap_or(true);
+                (EditSession::new_blank(rtl), rtl)
+            }
+        };
+        // `--sheet` counts every sheet of the file; the window lists the visible ones.
+        let sheets = &session.workbook().sheets;
+        let sheet = self
+            .sheet
+            .filter(|&i| sheets.get(i).is_some_and(|s| s.is_visible()))
+            .map(|i| sheets[..i].iter().filter(|s| s.is_visible()).count());
+        let win = JadawelEditor::new().map_err(|e| format!("Failed to open the window: {e}"))?;
+        win.set_ui_rtl(rtl);
+        win.set_dark_theme(self.dark);
+        bind_editor(&win, session, self.file.clone()).map_err(|e| e.to_string())?;
+        if let Some(index) = sheet {
+            win.invoke_action(EditAction::SelectSheet, index as i32);
+        }
+        win.invoke_focus_grid();
+        Ok(win)
+    }
+
+    /// Headless PNG export (for quick thumbnail / screenshot generation).
+    fn render(&self, out: &Path) -> Result<(), String> {
+        let workbook = self.load()?.unwrap_or_else(demo_workbook);
         let vp = Viewport {
             width: 1024.0,
             height: 600.0,
             ..Default::default()
         };
-        let theme = if dark {
+        let theme = if self.dark {
             RenderTheme::dark()
         } else {
             RenderTheme::light()
         };
-        match renderer.render_sheet_png(&workbook, sheet_idx, &vp, &theme, 1.5) {
-            Ok(png) => {
-                if let Err(e) = std::fs::write(&out_path, png) {
-                    eprintln!("Failed to write {}: {e}", out_path.display());
-                    std::process::exit(1);
-                }
-                info!(out = %out_path.display(), "rendered PNG successfully");
-            }
-            Err(e) => {
-                eprintln!("Render error: {e}");
-                std::process::exit(1);
-            }
+        let png = Renderer::new()
+            .render_sheet_png(&workbook, self.sheet.unwrap_or(0), &vp, &theme, 1.5)
+            .map_err(|e| format!("Render error: {e}"))?;
+        std::fs::write(out, png).map_err(|e| format!("Failed to write {}: {e}", out.display()))?;
+        info!("rendered PNG successfully");
+        Ok(())
+    }
+}
+
+/// The type of a file for the log, which gets neither its name nor its folder.
+fn file_kind(path: &Path) -> &'static str {
+    let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    ["xlsx", "xlsm", "xltx", "ods", "csv", "tsv"]
+        .into_iter()
+        .find(|kind| extension.eq_ignore_ascii_case(kind))
+        .unwrap_or("other")
+}
+
+/// Writes what is left of the log to its file when it is dropped.
+static LOG: Mutex<Option<WorkerGuard>> = Mutex::new(None);
+
+/// Closes the log at the end of `main`.
+struct Log;
+
+impl Drop for Log {
+    fn drop(&mut self) {
+        drop(LOG.lock().unwrap_or_else(|e| e.into_inner()).take());
+    }
+}
+
+/// Ends the app with an error, once the reason is in the log.
+fn fail() -> ! {
+    drop(Log);
+    std::process::exit(1);
+}
+
+/// Ends the app with an error of a terminal command: no window, no message box.
+fn fail_command(message: &str) -> ! {
+    eprintln!("{message}");
+    fail();
+}
+
+/// Ends the app with an error of its window.
+fn fail_window(message: &str) -> ! {
+    error!(message, "could not open the window");
+    console::fail(APP, message);
+    fail();
+}
+
+fn main() {
+    console::attach();
+    let log_dir = std::env::temp_dir().join("jadawel-logs");
+    *LOG.lock().unwrap_or_else(|e| e.into_inner()) =
+        init_file_logging(&log_dir, "jadawel.log").ok();
+    let _log = Log;
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let command = match args.first().map(String::as_str) {
+        Some("new") => Some(run_cli_new(&args[1..])),
+        Some("export") => Some(run_cli_export(&args[1..])),
+        _ => None,
+    };
+    if let Some(result) = command {
+        if let Err(e) = result {
+            fail_command(&e);
         }
         return;
     }
-
-    let controller = JadawelController::new(workbook);
-    if dark {
-        if let Ok(mut st) = controller.state().lock() {
-            st.dark_theme = true;
+    let start = match Start::parse(&args) {
+        Ok(Some(start)) => start,
+        Ok(None) => {
+            println!("{HELP}");
+            return;
         }
-    }
-    let window = match JadawelWindow::new() {
-        Ok(window) => window,
-        Err(e) => {
-            error!(error = %e, "failed to initialize Slint window");
-            console::fail(APP, &format!("Failed to open the window: {e}"));
-            std::process::exit(1);
-        }
+        Err(e) => fail_window(&e),
     };
-    if let Some(path) = &input_path {
-        window.set_workbook_path(path.to_string_lossy().as_ref().into());
-    }
-    if let Ok(mut state) = controller.state().lock() {
-        if failed {
-            state.copy_notice = Some("Could not reopen the workbook after the update.".into())
-        } else if let Some((_, view)) = resume {
-            state.resume_view(&view)
+    if let Some(out) = &start.render_out {
+        if let Err(e) = start.render(out) {
+            fail_command(&e);
         }
+        return;
     }
-    controller.bind_window(&window);
+    let window = start.editor().unwrap_or_else(|e| fail_window(&e));
     // The window outlives the terminal the app was started from.
     console::detach();
     if let Err(e) = window.run() {
-        error!(error = %e, "window event loop exited with error");
-        console::fail(APP, &format!("The window closed with an error: {e}"));
-        std::process::exit(1);
+        fail_window(&format!("The window closed with an error: {e}"));
     }
 }
 
@@ -427,5 +411,305 @@ mod tests {
         let _ = std::fs::remove_file(&xlsx);
         let _ = std::fs::remove_file(&csv);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    use jadawel_core::{Cell, CellValue, Sheet, SourceFormat};
+    use jadawel_slint::UpdatePhase;
+    use slint::platform::WindowEvent;
+    use slint::{ComponentHandle, LogicalSize, Model};
+
+    /// One testing platform per test thread, however many windows it opens.
+    fn init_platform() {
+        thread_local!(static INIT: () = i_slint_backend_testing::init_no_event_loop());
+        INIT.with(|()| ());
+    }
+
+    /// Starts the app with these arguments, up to the point where `main` runs
+    /// the event loop.
+    fn start(args: &[&str]) -> Result<JadawelEditor, String> {
+        init_platform();
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let win = Start::parse(&args)?
+            .expect("not a call for help")
+            .editor()?;
+        win.window().set_size(LogicalSize::new(1360., 840.));
+        win.show().unwrap();
+        Ok(win)
+    }
+
+    /// Asking the window to close closes it, with no question about changes.
+    fn closes_without_a_question(win: &JadawelEditor) {
+        assert!(!win.get_dirty() && !win.get_pending_edit());
+        win.window().dispatch_event(WindowEvent::CloseRequested);
+        assert_eq!(win.get_dialog(), "");
+        assert!(!win.window().is_visible());
+    }
+
+    struct Folder(PathBuf);
+    impl Folder {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("jadawel-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn file(&self, name: &str, bytes: &[u8]) -> String {
+            let path = self.0.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path.to_string_lossy().into_owned()
+        }
+        /// Every file with its bytes and the time it was written.
+        fn state(&self) -> Vec<(PathBuf, Vec<u8>, std::time::SystemTime)> {
+            let mut all: Vec<_> = std::fs::read_dir(&self.0)
+                .unwrap()
+                .map(|e| e.unwrap())
+                .map(|e| {
+                    let time = e.metadata().unwrap().modified().unwrap();
+                    (e.path(), std::fs::read(e.path()).unwrap(), time)
+                })
+                .collect();
+            all.sort();
+            all
+        }
+    }
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn xlsx(folder: &Folder, name: &str, sheets: Vec<Sheet>) -> String {
+        let mut book = Workbook::new(name, SourceFormat::Xlsx);
+        book.sheets = sheets;
+        let path = folder.0.join(name);
+        save_xlsx_atomic(&book, &path, None, true).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    fn sheet(name: &str, rtl: bool, value: &str) -> Sheet {
+        let mut sheet = Sheet::new(name);
+        sheet.right_to_left = rtl;
+        let value = CellValue::Text(value.into());
+        sheet.set_cell(
+            0,
+            0,
+            Cell {
+                value,
+                ..Default::default()
+            },
+        );
+        sheet
+    }
+
+    fn zip(files: &[(&str, &str)]) -> Vec<u8> {
+        use std::io::Write;
+        let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, content) in files {
+            out.start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            out.write_all(content.as_bytes()).unwrap();
+        }
+        out.finish().unwrap().into_inner()
+    }
+
+    /// An ODS file with one filled cell that has this attribute.
+    fn ods(attribute: &str) -> Vec<u8> {
+        let content = r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:spreadsheet><table:table table:name="S"><table:table-row><table:table-cell office:value-type="string" ATTRIBUTE><text:p>first</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"#;
+        zip(&[
+            ("mimetype", "application/vnd.oasis.opendocument.spreadsheet"),
+            ("content.xml", &content.replace("ATTRIBUTE", attribute)),
+        ])
+    }
+
+    /// The shortcut passes no argument.
+    #[test]
+    fn a_plain_start_opens_the_editor_on_a_blank_workbook() {
+        for args in [&[][..], &["edit"], &["--edit"]] {
+            let win = start(args).unwrap();
+            assert_eq!(
+                (win.get_draft().as_str(), win.get_workbook_path().as_str()),
+                ("", "")
+            );
+            assert_eq!(win.get_sheets().row_count(), 1);
+            assert!(!win.get_read_only() && !win.get_on_disk() && !win.get_dark_theme());
+            assert!(win.get_ui_rtl() && win.get_grid_has_focus());
+            assert_eq!(win.get_update_phase(), UpdatePhase::Idle);
+            closes_without_a_question(&win);
+        }
+        let win = start(&["--dark", "--ltr"]).unwrap();
+        assert!(win.get_dark_theme() && !win.get_ui_rtl());
+        // It is an editor: a value can be entered.
+        win.set_draft("12".into());
+        assert!(win.invoke_action(EditAction::Commit, 0) && win.get_dirty());
+        win.window().dispatch_event(WindowEvent::CloseRequested);
+        assert_eq!(win.get_dialog(), "discard");
+    }
+
+    /// A double-click, Open with, and a file dropped on the icon pass its path.
+    #[test]
+    fn an_opened_file_opens_in_the_editor_and_stays_as_it_was() {
+        let folder = Folder::new("open");
+        let files = [
+            xlsx(&folder, "book one.xlsx", vec![sheet("S", false, "first")]),
+            folder.file("book.ods", &ods("")),
+            folder.file("تقرير.csv", b"first,2\n3,4\n"),
+            folder.file("book.tsv", b"first\t2\n3\t4\n"),
+        ];
+        let before = folder.state();
+        for file in &files {
+            for args in [&[file.as_str()][..], &["edit", file], &["--edit", file]] {
+                let win = start(args).unwrap_or_else(|e| panic!("{file}: {e}"));
+                assert_eq!(win.get_draft(), "first", "{file}");
+                assert_eq!(win.get_workbook_path(), file.as_str());
+                assert!(win.get_on_disk() && !win.get_read_only(), "{file}");
+                assert!(!win.get_ui_rtl(), "the window follows {file}");
+                // Looking around changes nothing either.
+                assert!(win.invoke_navigate(1, 1, false));
+                closes_without_a_question(&win);
+            }
+        }
+        assert!(folder.state() == before, "opening a file wrote something");
+        assert!(start(&[&folder.0.join("none.xlsx").to_string_lossy()])
+            .is_err_and(|e| e.starts_with("Error opening")));
+    }
+
+    #[test]
+    fn the_window_follows_the_file_and_the_flags() {
+        let folder = Folder::new("flags");
+        let file = xlsx(
+            &folder,
+            "b.xlsx",
+            vec![sheet("أول", true, "واحد"), sheet("Two", false, "two")],
+        );
+        let win = start(&[&file]).unwrap();
+        assert!(win.get_ui_rtl());
+        let win = start(&[&file, "--sheet", "1", "--ltr", "--dark"]).unwrap();
+        assert_eq!(
+            (win.get_active_sheet(), win.get_draft().as_str()),
+            (1, "two")
+        );
+        assert!(!win.get_ui_rtl() && win.get_dark_theme() && !win.get_dirty());
+        // A sheet that is not there leaves the first one.
+        assert_eq!(
+            start(&[&file, "--sheet", "9"]).unwrap().get_active_sheet(),
+            0
+        );
+    }
+
+    /// What the editor cannot change still opens, read only, and says why.
+    #[test]
+    fn files_the_editor_cannot_change_open_read_only() {
+        let folder = Folder::new("readonly");
+        let hidden = folder.file(
+            "hidden.xlsx",
+            &zip(&[
+                ("xl/workbook.xml", r#"<workbook xmlns:r="r"><sheets><sheet name="A" state="veryHidden" r:id="rId1"/></sheets></workbook>"#),
+                ("xl/_rels/workbook.xml.rels", r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#),
+                ("xl/worksheets/sheet1.xml", r#"<worksheet><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData></worksheet>"#),
+            ]),
+        );
+        // More columns than the loader takes.
+        let wide = ods("table:number-columns-repeated=\"20000\"");
+        let large = folder.file("wide.ods", &wide);
+        for (file, all_hidden) in [(hidden, true), (large, false)] {
+            let win = start(&[&file]).unwrap_or_else(|e| panic!("{file}: {e}"));
+            assert!(win.get_read_only(), "{file}");
+            assert_eq!(win.get_all_sheets_hidden(), all_hidden);
+            win.set_draft("9".into());
+            assert!(!win.invoke_action(EditAction::Commit, 0));
+            win.set_draft(win.get_original());
+            assert!(!win.invoke_action(EditAction::Save, 0));
+            closes_without_a_question(&win);
+        }
+    }
+
+    /// `JADAWEL_CORPUS=<folder>`: how many of its files open, and how many of
+    /// them read only.
+    #[test]
+    #[ignore = "set JADAWEL_CORPUS"]
+    fn corpus() {
+        let Some(folder) = std::env::var_os("JADAWEL_CORPUS") else {
+            return;
+        };
+        let (mut opened, mut read_only, mut refused) = (0, 0, 0);
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.to_string_lossy().into_owned();
+            match parse_file(&path, &SecurityLimits::default()) {
+                Ok(_) => {
+                    let win = start(&[&name]).unwrap_or_else(|e| panic!("{name}: {e}"));
+                    opened += 1;
+                    if win.get_read_only() {
+                        read_only += 1;
+                        println!("read only: {name}");
+                    }
+                    closes_without_a_question(&win);
+                }
+                Err(e) => {
+                    refused += 1;
+                    println!("not a readable file: {name}: {e}");
+                }
+            }
+        }
+        println!("opened {opened}, read only {read_only}, refused by the parser {refused}");
+    }
+
+    /// `JADAWEL_START_SHOTS=<folder>`: pictures of a plain start and of an
+    /// opened file at twice the size, drawn without a window.
+    #[test]
+    #[ignore = "writes PNG files; set JADAWEL_START_SHOTS"]
+    fn start_pictures() {
+        let Some(folder) = std::env::var_os("JADAWEL_START_SHOTS").map(PathBuf::from) else {
+            return;
+        };
+        slint::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
+            i_slint_backend_testing::TestingBackendOptions {
+                mock_time: true,
+                threading: false,
+                renderer_name: Some("software".into()),
+            },
+        )))
+        .unwrap();
+        for (lang, flag, theme) in [
+            ("ar", "--rtl", "dark"),
+            ("ar", "--rtl", "light"),
+            ("en", "--ltr", "dark"),
+            ("en", "--ltr", "light"),
+        ] {
+            let file = folder.join(format!("{lang}.xlsx"));
+            let file = file.to_string_lossy().into_owned();
+            for (name, args) in [("start", &[flag][..]), ("file", &[&file, flag])] {
+                let mut args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+                if theme == "dark" {
+                    args.push("--dark".into());
+                }
+                let win = Start::parse(&args).unwrap().unwrap().editor().unwrap();
+                let scale_factor = 2.;
+                win.window()
+                    .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
+                win.window()
+                    .set_size(LogicalSize::new(1360., 840.).to_physical(scale_factor));
+                win.show().unwrap();
+                let save = |win: &JadawelEditor, view: &str| {
+                    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(5));
+                    let shot = win.window().take_snapshot().unwrap();
+                    let size = tiny_skia::IntSize::from_wh(shot.width(), shot.height()).unwrap();
+                    let picture =
+                        tiny_skia::Pixmap::from_vec(shot.as_bytes().to_vec(), size).unwrap();
+                    picture
+                        .save_png(folder.join(format!("{name}-{lang}-{theme}-2x{view}.png")))
+                        .unwrap();
+                };
+                save(&win, "");
+                if name == "file" {
+                    win.invoke_open_find();
+                    win.set_find_query("0".into());
+                    win.invoke_find_changed("0".into());
+                    save(&win, "-find");
+                    win.invoke_close_find();
+                    win.invoke_open_about();
+                    save(&win, "-about");
+                }
+            }
+        }
     }
 }

@@ -91,12 +91,24 @@ fn repro_bold_arabic_differs_from_regular() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn repro_huge_cell_text_frame_cost() {
-    let big = "word ".repeat(200_000);
-    let wb = one_cell_wb(&big, false);
-    let t = Instant::now();
-    let _ = render(&wb);
-    let el = t.elapsed();
-    assert!(el.as_millis() < 100, "1 MB cell frame took {el:?}");
+    // Both inputs exceed the visible text budget. Rendering should scale with
+    // the viewport, even when the source is much longer than an Excel cell.
+    let baseline = one_cell_wb(&"word ".repeat(6_500), false);
+    let huge = one_cell_wb(&"word ".repeat(200_000), false);
+    let frame = |wb: &Workbook| {
+        let start = Instant::now();
+        let _ = render(wb);
+        start.elapsed()
+    };
+    // Interleave samples so a single scheduling delay cannot fail the test.
+    // Each render still constructs a fresh renderer and display list.
+    let samples = [(); 5].map(|_| (frame(&baseline), frame(&huge)));
+    let normal = samples.iter().map(|s| s.0).min().unwrap();
+    let large = samples.iter().map(|s| s.1).min().unwrap();
+    assert!(
+        large.as_millis() < 100 && large <= normal * 3,
+        "1 MB frame {large:?}, 32.5 KB baseline {normal:?}, samples {samples:?}"
+    );
 }
 
 #[test]
@@ -452,6 +464,88 @@ fn row_cells_share_one_baseline_across_latin_arabic_mixed_numbers_and_bold_in_lt
                 desc_bot_diff <= 1,
                 "descender bottom mismatch between arabic-desc and mixed-desc (rtl={rtl}, v={v_align:?}): \
                  all={bounds:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn fractional_cell_edges_never_leave_a_strip_outside_the_border() {
+    use jadawel_core::model::{BorderEdge, BorderLineStyle, Borders, Color, FillStyle};
+    let renderer = Renderer::new();
+    for rtl in [false, true] {
+        for zoom in [1., 0.9375, 1.5] {
+            let mut wb = Workbook::new("Edges", SourceFormat::Xlsx);
+            let mut sheet = Sheet::new("Data");
+            sheet.right_to_left = rtl;
+            sheet.show_gridlines = false;
+            sheet.default_col_width_px = 66.;
+            sheet.default_row_height_px = 40.;
+            let edge = BorderEdge {
+                style: BorderLineStyle::Medium,
+                color: Some(Color::rgb(0, 0, 0)),
+            };
+            for col in 0..2 {
+                let fill = if col == 0 {
+                    Color::rgb(200, 0, 0)
+                } else {
+                    Color::rgb(0, 0, 200)
+                };
+                let style_id = wb.add_style(CellStyle {
+                    fill: FillStyle {
+                        background: Some(fill),
+                    },
+                    borders: Borders {
+                        left: edge,
+                        right: edge,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+                sheet.set_cell(
+                    0,
+                    col,
+                    Cell {
+                        style_id,
+                        value: CellValue::Empty,
+                        ..Default::default()
+                    },
+                );
+            }
+            wb.sheets.push(sheet);
+            let sheet = &wb.sheets[0];
+            let layout = GridLayout::for_editor(sheet);
+            let vp = Viewport {
+                width: 400.,
+                height: 140.,
+                zoom,
+                selection: None,
+                ..Default::default()
+            };
+            let dl = layout.build_display_list(&wb, sheet, &vp, renderer.shaper());
+            let image = renderer.render(&dl, &RenderTheme::light(), 1.);
+            let y = (29. * zoom) as u32;
+            // In logical column order, the scanline must be red, border,
+            // blue, border, paper. Include the outer edge of the last cell.
+            let mut runs = Vec::new();
+            for offset in 10..((140. * zoom) as u32) {
+                let x = (layout.header_col_width() * zoom) as u32 + offset;
+                let px = image.pixel(if rtl { 399 - x } else { x }, y).unwrap();
+                let rgb = (px.red(), px.green(), px.blue());
+                if runs.last() != Some(&rgb) {
+                    runs.push(rgb);
+                }
+            }
+            assert_eq!(
+                runs,
+                [
+                    (200, 0, 0),
+                    (0, 0, 0),
+                    (0, 0, 200),
+                    (0, 0, 0),
+                    (255, 255, 255)
+                ],
+                "rtl={rtl}, zoom={zoom}"
             );
         }
     }
