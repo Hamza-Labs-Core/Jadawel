@@ -295,3 +295,27 @@ fn a_result_too_large_for_a_number_is_an_error() {
         assert_eq!(value, CellValue::Error(CellError::Num), "{formula}");
     }
 }
+
+/// Rust reads these words as numbers. In a sheet they are text.
+#[test]
+fn words_for_no_number_are_text() {
+    for word in ["NaN", "inf", "-Infinity"] {
+        let mut book = book(false);
+        let text = Cell {
+            value: CellValue::text(word),
+            ..Cell::default()
+        };
+        book.sheets[0].set_cell(0, 0, text);
+        let error = CellValue::Error(CellError::Value);
+        for (formula, expected) in [
+            ("MAX(ABS(A1),5)", error.clone()),
+            ("IF(ABS(A1)>0.05,\"Check\",\"OK\")", error.clone()),
+            ("A1*2", error),
+            ("IFERROR(ABS(A1),0)", CellValue::Number(0.)),
+            ("COUNTIFS(A1:A1,\">0\")", CellValue::Number(0.)),
+        ] {
+            let found = evaluate_formula_str(&book, 0, 9, 9, formula, &limits());
+            assert_eq!(found, expected, "{word}: {formula}");
+        }
+    }
+}

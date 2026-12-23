@@ -130,7 +130,7 @@ impl Block {
             CellValue::Text(_) | CellValue::RichText(_) => {
                 let text: String = lower_chars(&value.to_plain_string()).into_iter().collect();
                 match text.trim().parse::<f64>() {
-                    Ok(n) if !n.is_nan() => add(self.numbers.entry(key(n)).or_default()),
+                    Ok(n) if n.is_finite() => add(self.numbers.entry(key(n)).or_default()),
                     Ok(_) => {}
                     Err(_) => match read(&text, date_1904) {
                         Meant::Number(n) => add(self.written.entry(key(n)).or_default()),
@@ -155,7 +155,7 @@ impl Condition {
     }
 
     /// A place in the sheet, counted from the first cell of the range.
-    fn from_first(&self, (row, col): Place) -> Place {
+    fn offset(&self, (row, col): Place) -> Place {
         (row - self.range.1, col - self.range.2)
     }
 
@@ -242,7 +242,7 @@ impl EvalCtx<'_, '_> {
             .iter()
             .flat_map(|condition| {
                 let places = part(&condition.block.filled, condition.rows());
-                places.map(move |place| condition.from_first(place))
+                places.map(move |place| condition.offset(place))
             })
             .collect();
         if let Some(error) = self.charge_work(filled.len() as u64 * 8) {
@@ -498,7 +498,7 @@ impl EvalCtx<'_, '_> {
                 None if fewest.is_none() => (filled.collect(), None),
                 None => continue,
             };
-            let places = places.into_iter().map(|at| condition.from_first(at));
+            let places = places.into_iter().map(|at| condition.offset(at));
             fewest = Some((places.collect(), sure));
         }
         if let Some((places, sure)) = fewest {

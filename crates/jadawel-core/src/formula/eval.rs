@@ -2902,13 +2902,19 @@ fn coerce_number(v: &CellValue) -> std::result::Result<f64, CellError> {
         CellValue::Empty => Ok(0.0),
         CellValue::Number(n) => Ok(*n),
         CellValue::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
-        CellValue::Text(s) => s.trim().parse::<f64>().map_err(|_| CellError::Value),
+        CellValue::Text(s) => number_in(s),
         CellValue::RichText(runs) => {
             let s: String = runs.iter().map(|r| r.text.as_ref()).collect();
-            s.trim().parse::<f64>().map_err(|_| CellError::Value)
+            number_in(&s)
         }
         CellValue::Error(e) => Err(*e),
     }
+}
+
+/// The number that a text is. Rust also reads `NaN` and `inf`, which are only text here.
+fn number_in(text: &str) -> std::result::Result<f64, CellError> {
+    let number = text.trim().parse::<f64>().ok();
+    number.filter(|n| n.is_finite()).ok_or(CellError::Value)
 }
 
 fn coerce_bool(v: &CellValue) -> std::result::Result<bool, CellError> {

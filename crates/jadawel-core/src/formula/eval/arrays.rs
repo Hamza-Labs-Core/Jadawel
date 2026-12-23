@@ -1017,6 +1017,10 @@ impl EvalCtx<'_, '_> {
                 *value = CellValue::Number(0.);
             }
         }
+        // Whatever the number is, it counts as one.
+        if !matches!(name, "COUNT" | "COUNTA") {
+            self.unsupported |= grid.cells.iter().any(unknown);
+        }
         let (rows, cols) = (grid.rows, grid.cols);
         for (index, value) in grid.cells.iter().enumerate() {
             let kept_once = (grid.more_rows > 0 && index / cols + 1 == rows)
