@@ -206,9 +206,9 @@ fn the_active_cell_says_what_a_rule_shows() {
     assert_eq!((w.get_rule_icon(), w.get_rule_icons()), (3, 3));
     let says = |note: &str| {
         let label = format!("{} {note} ", w.get_address());
-        i_slint_backend_testing::ElementHandle::find_by_accessible_label(&w, &label)
-            .next()
-            .is_some()
+        let mut found =
+            i_slint_backend_testing::ElementHandle::find_by_accessible_label(&w, &label);
+        found.next().is_some()
     };
     assert!(says("Icon 3 of 3"));
     w.set_ui_rtl(true);

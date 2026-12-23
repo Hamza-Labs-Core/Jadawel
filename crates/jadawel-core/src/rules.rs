@@ -458,9 +458,15 @@ impl SheetRules {
             if attempt > TRIES {
                 state.slow.extend(near.iter().map(|(index, _)| *index));
             }
+            let known = state.ready.iter().flatten().count();
             let Err(slowest) = self.work(wb, state, cells, &near) else {
                 break;
             };
+            // Reading whole ranges takes time only once. That is no fault of the rule that
+            // came last.
+            if attempt == 0 && state.ready.iter().flatten().count() > known {
+                continue;
+            }
             state.slow.insert(slowest);
             self.rules.fails[slowest].fetch_add(1, Ordering::Relaxed);
             // What was found with it does not go with what is found without it.
