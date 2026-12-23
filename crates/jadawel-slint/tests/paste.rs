@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Copy, paste and fill in the editor window: keys, buttons, messages and history.
-use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+use i_slint_backend_testing::{AccessibleLiveness, AccessibleRole, ElementHandle};
 use jadawel_core::model::MergedRange;
 use jadawel_core::EditSession;
 use jadawel_slint::{
@@ -307,6 +307,116 @@ fn a_filter_keeps_its_hidden_rows_through_the_window() {
     assert_eq!(cell(&w, 3, 1), "y");
 }
 
+#[test]
+fn cut_cells_move_with_the_keyboard_and_only_once() {
+    // An Arabic keyboard has «ء» on the X key.
+    for x in ["x", "ء"] {
+        let (w, clipboard) = editor(session(&[(0, 0, "4"), (0, 1, "=A1*2"), (4, 4, "y")]));
+        select(&w, (0, 0), (0, 0));
+        ctrl(&w, x);
+        assert_eq!(w.get_message(), "");
+        assert_eq!(w.get_cut_cells(), "A1");
+        assert!(!w.get_dirty(), "nothing changes before the paste");
+        assert_eq!(clipboard.last().unwrap().trim_end(), "4");
+        select(&w, (2, 2), (2, 2));
+        ctrl(&w, "v");
+        assert_eq!((w.get_message(), w.get_cut_cells()), Default::default());
+        assert_eq!(w.get_address(), "C3");
+        assert_eq!(cell(&w, 0, 0), "");
+        assert_eq!(cell(&w, 0, 1), "=C3*2");
+        select(&w, (6, 6), (6, 6));
+        ctrl(&w, "v");
+        assert_eq!(w.get_message(), "Nothing to paste.");
+        ctrl(&w, "z");
+        assert_eq!(cell(&w, 0, 0), "4");
+        assert_eq!(cell(&w, 0, 1), "=A1*2");
+        assert!(!w.get_dirty(), "one step");
+    }
+}
+
+#[test]
+fn a_cut_can_be_cancelled_and_never_loses_cells() {
+    let (w, clipboard) = editor(session(&[(0, 0, "4"), (1, 0, "5")]));
+    let cut = || {
+        select(&w, (0, 0), (1, 0));
+        ctrl(&w, "x");
+        assert_eq!(w.get_cut_cells(), "A1:A2");
+    };
+    cut();
+    press(&w, Key::Escape);
+    assert_eq!(w.get_cut_cells(), "");
+    select(&w, (0, 2), (0, 2));
+    ctrl(&w, "v");
+    assert_eq!((cell(&w, 0, 0), cell(&w, 1, 2)), ("4".into(), "5".into()));
+
+    // Values alone cannot move.
+    cut();
+    select(&w, (0, 4), (0, 4));
+    assert!(!w.invoke_action(A::Paste, 1));
+    assert!(w
+        .get_message()
+        .starts_with("Cut cells move with everything"));
+    assert_eq!(w.get_cut_cells(), "A1:A2");
+
+    // After another change the cells are copied, and the window says so.
+    assert!(w.invoke_action(A::InsertRow, 0));
+    assert_eq!(w.get_cut_cells(), "");
+    select(&w, (5, 4), (5, 4));
+    ctrl(&w, "v");
+    assert!(w.get_message().starts_with("The cells were copied"));
+    assert_eq!((cell(&w, 1, 0), cell(&w, 5, 4)), ("4".into(), "4".into()));
+
+    // Another window gets a copy.
+    select(&w, (1, 0), (1, 0));
+    ctrl(&w, "x");
+    let other = window(session(&[]), clipboard);
+    ctrl(&other, "v");
+    assert_eq!(
+        (cell(&other, 0, 0), cell(&w, 1, 0)),
+        ("4".into(), "4".into())
+    );
+}
+
+#[test]
+fn cells_can_be_cut_to_another_sheet() {
+    let (w, _) = editor(session(&[(0, 0, "4"), (0, 1, "=A1*2")]));
+    assert!(w.invoke_action(A::AddSheet, 0));
+    assert!(w.invoke_action(A::SelectSheet, 0));
+    select(&w, (0, 0), (0, 0));
+    ctrl(&w, "x");
+    assert!(w.invoke_action(A::SelectSheet, 1));
+    select(&w, (1, 1), (1, 1));
+    ctrl(&w, "v");
+    assert_eq!((w.get_message(), cell(&w, 1, 1)), ("".into(), "4".into()));
+    assert!(w.invoke_action(A::SelectSheet, 0));
+    assert!(cell(&w, 0, 1).ends_with("!B2*2"));
+}
+
+#[test]
+fn a_screen_reader_is_told_each_result() {
+    if !jadawel_slint::ui_has_debug_info() {
+        assert!(std::env::var_os("CI").is_none());
+        return;
+    }
+    let (w, _) = editor(session(&[(0, 0, "4")]));
+    let said = |text: &str| {
+        let live: Vec<_> = ElementHandle::find_by_accessible_label(&w, text)
+            .filter(|e| e.accessible_live_region() == Some(AccessibleLiveness::Polite))
+            .collect();
+        assert_eq!(live.len(), 1, "{text:?}");
+    };
+    // The place for messages is there before the first one, or it would not be said.
+    said("");
+    ctrl(&w, "v");
+    said("Nothing to paste.");
+    ctrl(&w, "x");
+    said("Cut A1. Paste to move it, or press Esc to cancel.");
+    w.set_ui_rtl(true);
+    said("قُصّت \u{2066}A1\u{2069}. الصقها لنقلها، أو اضغط Esc للإلغاء.");
+    assert!(!w.invoke_action(A::Paste, 1));
+    said("تنتقل الخلايا المقصوصة بكل ما فيها. انسخها إن أردت لصق قيمها فقط.");
+}
+
 fn buttons(w: &JadawelEditor, label: &str) -> Vec<ElementHandle> {
     ElementHandle::find_by_accessible_label(w, label)
         .filter(|e| e.accessible_role() == Some(AccessibleRole::Button) && e.size().width > 0.)
@@ -322,10 +432,11 @@ fn toolbar_and_structure_buttons_have_names_and_work() {
     let mut s = session(&[(0, 0, "4"), (0, 1, "=A1*2")]);
     s.set_sheet_rtl(0, true).unwrap();
     let (w, _) = editor(s);
-    let both: [(bool, [&str; 4]); 2] = [
+    let both: [(bool, [&str; 5]); 2] = [
         (
             true,
             [
+                "قص (Ctrl+X)",
                 "نسخ (Ctrl+C)",
                 "لصق (Ctrl+V)",
                 "تعبئة إلى الأسفل (Ctrl+D)",
@@ -335,6 +446,7 @@ fn toolbar_and_structure_buttons_have_names_and_work() {
         (
             false,
             [
+                "Cut (Ctrl+X)",
                 "Copy (Ctrl+C)",
                 "Paste (Ctrl+V)",
                 "Fill down (Ctrl+D)",
@@ -357,15 +469,21 @@ fn toolbar_and_structure_buttons_have_names_and_work() {
     buttons(&w, "Fill down (Ctrl+D)")[0].invoke_accessible_default_action();
     assert_eq!(cell(&w, 2, 1), "=A3*2");
 
+    select(&w, (2, 1), (2, 1));
+    buttons(&w, "Cut (Ctrl+X)")[0].invoke_accessible_default_action();
+    assert_eq!(w.get_cut_cells(), "B3");
+    press(&w, Key::Escape);
+
     // The name follows the side that the next columns are on.
     assert!(w.invoke_action(A::Direction, 0));
     assert_eq!(buttons(&w, "Fill right (Ctrl+R)").len(), 1);
 
-    // In a narrow window the structure pane still has all five.
+    // In a narrow window the structure pane still has all six.
     w.window().set_size(LogicalSize::new(1000., 700.));
     assert!(buttons(&w, "Paste (Ctrl+V)").is_empty());
     buttons(&w, "Structure")[0].invoke_accessible_default_action();
     for label in [
+        "Cut (Ctrl+X)",
         "Copy (Ctrl+C)",
         "Paste (Ctrl+V)",
         "Paste values only (Ctrl+Shift+V)",

@@ -1844,6 +1844,7 @@ fn toolbar_preserves_quick_commands() {
         (34, "Sort and filter"),
         (35, "Insert chart"),
         (40, "Find in sheet"),
+        (47, "Cut selected cells"),
         (41, "Copy selected cells"),
         (43, "Paste"),
         (44, "Paste values only"),

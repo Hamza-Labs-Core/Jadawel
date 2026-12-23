@@ -26,7 +26,7 @@ export enum EditAction {
     insert-row, delete-row, insert-col, delete-col, merge, unmerge,
     select-sheet, show-sheet, add-sheet, delete-sheet, rename, direction, freeze,
     prepare-filter, apply-filter, clear-filter, sort-rows, insert-chart,
-    paste, fill-down, fill-right,
+    paste, fill-down, fill-right, cut,
 }
 
 
@@ -280,6 +280,11 @@ export component JadawelEditor inherits Window {
     in-out property <string> parameter;
     in-out property <string> dialog;
     in-out property <string> message;
+    /// The cells that were cut and move with the next paste.
+    in property <string> cut-cells;
+    private property <string> cut-note: root.cut-cells == "" ? ""
+        : root.ui-rtl ? "قُصّت \u{2066}" + root.cut-cells + "\u{2069}. الصقها لنقلها، أو اضغط Esc للإلغاء."
+        : "Cut " + root.cut-cells + ". Paste to move it, or press Esc to cancel.";
     in property <string> original;
     in property <bool> dirty;
     in property <bool> read-only;
@@ -573,6 +578,7 @@ export component JadawelEditor inherits Window {
         { id: 34, ar: "فرز وتصفية", en: "Sort and filter", keys: "Ctrl+Shift+L" },
         { id: 35, ar: "إدراج مخطط", en: "Insert chart", keys: "Alt+F1" },
         { id: 40, ar: "بحث في الورقة", en: "Find in sheet", keys: "Ctrl+F" },
+        { id: 47, ar: "قص الخلايا المحددة", en: "Cut selected cells", keys: "Ctrl+X" },
         { id: 41, ar: "نسخ الخلايا المحددة", en: "Copy selected cells", keys: "Ctrl+C" },
         { id: 43, ar: "لصق", en: "Paste", keys: "Ctrl+V" },
         { id: 44, ar: "لصق القيم فقط", en: "Paste values only", keys: "Ctrl+Shift+V" },
@@ -626,6 +632,7 @@ export component JadawelEditor inherits Window {
         else if (id == 44) { root.run-action(EditAction.paste,1); }
         else if (id == 45) { root.run-action(EditAction.fill-down,0); }
         else if (id == 46) { root.run-action(EditAction.fill-right,0); }
+        else if (id == 47) { root.run-action(EditAction.cut,0); }
         else { root.focus-grid(); }
     }
 
@@ -924,19 +931,22 @@ export component JadawelEditor inherits Window {
                     clicked => { root.show-filter(0); }
                 }
                 // Where there is no room for these, the structure pane has them.
-                if tools.width >= 1160px: Rectangle {
+                if tools.width >= 1194px: Rectangle {
                     x: tools.start(719px,1px); y: 12px; width: 1px; height: 20px; background: Tokens.border-control;
                 }
-                if tools.width >= 1160px: IconButton { x: tools.start(727px,28px); y: 8px; icon: EditIcons.copy; enabled: !root.update-installing;
+                if tools.width >= 1194px: IconButton { x: tools.start(727px,28px); y: 8px; icon: JadawelIcons.cut; enabled: !root.update-installing && !root.read-only;
+                    text: root.ui-rtl ? "قص" : "Cut"; shortcut: "Ctrl+X";
+                    clicked => { root.run-action(EditAction.cut,0); } }
+                if tools.width >= 1194px: IconButton { x: tools.start(761px,28px); y: 8px; icon: EditIcons.copy; enabled: !root.update-installing;
                     text: root.ui-rtl ? "نسخ" : "Copy"; shortcut: "Ctrl+C";
                     clicked => { root.copy-selection(); root.focus-grid(); } }
-                if tools.width >= 1160px: IconButton { x: tools.start(761px,28px); y: 8px; icon: JadawelIcons.paste; enabled: !root.update-installing && !root.read-only;
+                if tools.width >= 1194px: IconButton { x: tools.start(795px,28px); y: 8px; icon: JadawelIcons.paste; enabled: !root.update-installing && !root.read-only;
                     text: root.ui-rtl ? "لصق" : "Paste"; shortcut: "Ctrl+V";
                     clicked => { root.run-action(EditAction.paste,0); } }
-                if tools.width >= 1160px: IconButton { x: tools.start(795px,28px); y: 8px; icon: JadawelIcons.fill-down; enabled: !root.update-installing && !root.read-only;
+                if tools.width >= 1194px: IconButton { x: tools.start(829px,28px); y: 8px; icon: JadawelIcons.fill-down; enabled: !root.update-installing && !root.read-only;
                     text: root.ui-rtl ? "تعبئة إلى الأسفل" : "Fill down"; shortcut: "Ctrl+D";
                     clicked => { root.run-action(EditAction.fill-down,0); } }
-                if tools.width >= 1160px: IconButton { x: tools.start(829px,28px); y: 8px; icon: root.sheet-rtl ? JadawelIcons.fill-left : JadawelIcons.fill-right; enabled: !root.update-installing && !root.read-only;
+                if tools.width >= 1194px: IconButton { x: tools.start(863px,28px); y: 8px; icon: root.sheet-rtl ? JadawelIcons.fill-left : JadawelIcons.fill-right; enabled: !root.update-installing && !root.read-only;
                     text: root.ui-rtl ? root.fill-across-ar : root.fill-across-en; shortcut: "Ctrl+R";
                     clicked => { root.run-action(EditAction.fill-right,0); } }
                 // File and the rail also expose Export. Keep the format shortcuts
@@ -1052,16 +1062,17 @@ export component JadawelEditor inherits Window {
                         shortcut: op == EditAction.clear ? "Delete" : "";
                         clicked => { root.run-action(op,0); }
                     }
-                    // Copy, paste, paste values, fill down and fill across.
-                    for id[i] in [41,43,44,45,46]: IconButton {
-                        x: root.ui-rtl ? 204px - 32px - i * 38px : i * 38px;
-                        y: 120px; size: 32px;
-                        enabled: !root.update-installing && (i == 0 || !root.read-only);
-                        icon: [EditIcons.copy,JadawelIcons.paste,JadawelIcons.paste-values,JadawelIcons.fill-down,
+                    // Cut, copy, paste and paste values, then fill down and fill across.
+                    for id[i] in [47,41,43,44,45,46]: IconButton {
+                        private property <int> column: mod(i, 4);
+                        x: root.ui-rtl ? 204px - 32px - self.column * 38px : self.column * 38px;
+                        y: i < 4 ? 120px : 160px; size: 32px;
+                        enabled: !root.update-installing && (id == 41 || !root.read-only);
+                        icon: [JadawelIcons.cut,EditIcons.copy,JadawelIcons.paste,JadawelIcons.paste-values,JadawelIcons.fill-down,
                             root.sheet-rtl ? JadawelIcons.fill-left : JadawelIcons.fill-right][i];
-                        text: root.ui-rtl ? ["نسخ","لصق","لصق القيم فقط","تعبئة إلى الأسفل",root.fill-across-ar][i]
-                            : ["Copy","Paste","Paste values only","Fill down",root.fill-across-en][i];
-                        shortcut: ["Ctrl+C","Ctrl+V","Ctrl+Shift+V","Ctrl+D","Ctrl+R"][i];
+                        text: root.ui-rtl ? ["قص","نسخ","لصق","لصق القيم فقط","تعبئة إلى الأسفل",root.fill-across-ar][i]
+                            : ["Cut","Copy","Paste","Paste values only","Fill down",root.fill-across-en][i];
+                        shortcut: ["Ctrl+X","Ctrl+C","Ctrl+V","Ctrl+Shift+V","Ctrl+D","Ctrl+R"][i];
                         clicked => { root.run-command(id); }
                     }
                 }
@@ -1181,6 +1192,7 @@ export component JadawelEditor inherits Window {
                         if (root.dialog != "" || ev.modifiers.alt) { return reject; }
                         if (ev.modifiers.control || ev.modifiers.meta) {
                             if (Keyboard.is(ev.text,"c","ؤ")) { root.copy-selection(); return accept; }
+                            if (Keyboard.is(ev.text,"x","ء")) { root.run-action(EditAction.cut,0); return accept; }
                             if (Keyboard.is(ev.text,"v","ر")) { root.run-action(EditAction.paste,ev.modifiers.shift ? 1 : 0); return accept; }
                             if (Keyboard.is(ev.text,"d","ي")) { root.run-action(EditAction.fill-down,0); return accept; }
                             if (Keyboard.is(ev.text,"r","ق")) { root.run-action(EditAction.fill-right,0); return accept; }
@@ -1293,6 +1305,13 @@ export component JadawelEditor inherits Window {
                     find-close := IconButton { x: find-card.start(326px,28px); y: 6px; icon: AppIcons.close; enabled: root.find-open;
                         text: root.ui-rtl ? "إغلاق البحث" : "Close find"; shortcut: "Esc"; clicked => { root.close-find(); } }
                 }
+                // Always here, so that a screen reader says each message as it appears.
+                Rectangle {
+                    width: 1px; height: 1px;
+                    accessible-role: text;
+                    accessible-label: root.warning != "" ? root.warning : root.cut-note;
+                    accessible-live-region: AccessibleLiveness.polite;
+                }
                 if root.warning != "" && root.dialog == "": Rectangle {
                     x: 12px; y: parent.height - 46px; width: parent.width - 24px; height: 36px;
                     background: Tokens.warn-bg; border-radius: 6px;
@@ -1310,7 +1329,7 @@ export component JadawelEditor inherits Window {
                     x: root.ui-rtl ? 300px : 14px; width: parent.width - 314px; height: 100%;
                     horizontal-alignment: root.ui-rtl ? right : left;
                     color: Tokens.ink-body; font-size: 12px; overflow: elide;
-                    text: root.sheet-name + (root.count == "1" ? "" :
+                    text: root.cut-note != "" ? root.cut-note : root.sheet-name + (root.count == "1" ? "" :
                         (root.ui-rtl ? "   ·   العدد: " : "   ·   Count: ") + root.count)
                         + (root.selection-sum == "" ? "" :
                         (root.ui-rtl ? "   ·   المجموع: " : "   ·   Sum: ") + root.selection-sum
