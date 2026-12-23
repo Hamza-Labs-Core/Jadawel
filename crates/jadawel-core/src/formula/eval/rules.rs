@@ -2,6 +2,7 @@
 //! The formulas of formatting rules, which are worked out for the cells on the screen. As
 //! Excel does, they work with all cells of a range one by one.
 use super::*;
+use crate::model::MergedRange;
 
 /// How long the rules of one screen may take.
 const TIME: Duration = Duration::from_millis(500);
