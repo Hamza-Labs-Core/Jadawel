@@ -215,7 +215,7 @@ pub(super) fn takes_whole(name: &str, index: usize) -> bool {
         "SUBTOTAL" => index > 0,
         "COUNTIF" | "INDEX" => index == 0,
         "SUMIF" | "AVERAGEIF" => index != 1,
-        "COUNTIFS" => index % 2 == 0,
+        "COUNTIFS" => index.is_multiple_of(2),
         "SUMIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => index == 0 || index % 2 == 1,
         "NETWORKDAYS" | "WORKDAY" => index == 2,
         "NETWORKDAYS.INTL" | "WORKDAY.INTL" => index == 3,

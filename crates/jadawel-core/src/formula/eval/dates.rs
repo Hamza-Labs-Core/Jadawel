@@ -4,6 +4,7 @@
 //! from 1904 are moved to it and back.
 use super::lookup::Attempt;
 use super::*;
+use chrono::Datelike;
 
 /// 31 December 9999.
 const LAST_DAY: i64 = 2_958_465;

@@ -208,20 +208,20 @@ impl EvalCtx<'_, '_> {
         args: &[Expr],
         like: Option<RangeKey>,
     ) -> Attempt<Vec<Condition>> {
-        if args.is_empty() || args.len() % 2 != 0 || args.len() > 2 * MAX_CONDITIONS {
+        if args.is_empty() || !args.len().is_multiple_of(2) || args.len() > 2 * MAX_CONDITIONS {
             return Err(CellError::Value);
         }
         let size = |(_, r1, c1, r2, c2): RangeKey| (r2 - r1, c2 - c1);
         let mut like = like.map(size);
         let mut conditions = Vec::with_capacity(args.len() / 2);
-        for pair in args.chunks_exact(2) {
-            let range = self.cells_arg(wb, at, &pair[0])?;
+        for [cells, asked] in args.as_chunks::<2>().0 {
+            let range = self.cells_arg(wb, at, cells)?;
             if *like.get_or_insert(size(range)) != size(range) {
                 return Err(CellError::Value);
             }
             let (sheet, r1, c1, r2, c2) = range;
             self.limit_hit |= self.range_has_limited(sheet, r1, c1, r2, c2);
-            let asked = self.eval_expr(wb, at.0, at.1, at.2, &pair[1]);
+            let asked = self.eval_expr(wb, at.0, at.1, at.2, asked);
             let cells = self.cells_of(wb, range)?;
             let test = self.test_of(wb, &asked, &cells)?;
             let blank = self.criteria_matches(&test, &CellValue::Empty)?;
