@@ -21,6 +21,7 @@ pub mod hijri;
 pub mod layout;
 #[cfg(all(feature = "logging", not(target_arch = "wasm32")))]
 pub mod logging;
+pub mod losses;
 pub mod model;
 mod number_code;
 pub mod numfmt;
