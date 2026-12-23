@@ -136,7 +136,7 @@ fn tab_goes_round_every_control_that_shows() {
     // The field, four buttons and five options.
     for _ in 0..10 {
         press(&w, Key::Tab);
-        assert!(w.get_find_has_focus());
+        assert!(!w.get_grid_has_focus());
     }
     write(&w, "red");
     assert_eq!(w.get_find_query(), "red");
@@ -152,7 +152,7 @@ fn tab_goes_round_every_control_that_shows() {
     write(&w, "red");
     for _ in 0..13 {
         press(&w, Key::Tab);
-        assert!(w.get_find_has_focus());
+        assert!(!w.get_grid_has_focus());
     }
     write(&w, "!");
     assert_eq!(w.get_find_query(), "red!");

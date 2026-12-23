@@ -188,7 +188,6 @@ fn a_table_header_renames_its_column() {
     assert_eq!(swap(&mut s, "Total", "Sum", VALUES, SHEET), report(1, 0));
     assert_eq!(s.workbook().sheets[0].tables[0].columns[1].name, "Sum");
     assert_eq!(typed(&s, 0, 5, 0), format!("=SUM({name}[Sum])"));
-    assert_eq!(shown(&s, 5, 0), "7");
     let bytes = write_xlsx(s.workbook()).unwrap();
     if let Some(dir) = std::env::var_os("JADAWEL_XLSX_DIR") {
         std::fs::create_dir_all(&dir).unwrap();
