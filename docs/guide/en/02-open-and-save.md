@@ -2,13 +2,13 @@
 
 ## Start a new workbook
 
-Press <kbd>Ctrl+N</kbd>, or choose **File** > **New workbook**. A blank workbook opens in a window of its own, in the language and appearance of the window you started from. In Arabic, its sheet runs from right to left. The workbook you were in stays open as it was.
+Press <kbd>Ctrl+N</kbd>, or choose **File** > **New workbook**. A blank workbook opens in a window of its own. In Arabic, its sheet runs from right to left. The workbook you were in stays open as it was.
 
 ## Open a file
 
 Press <kbd>Ctrl+O</kbd>, or choose **File** > **Open**, and pick one file or several. You can also double-click a file, or drop it on the Jadawel shortcut. Jadawel reads `.xlsx`, `.xlsm`, `.xltx`, `.xltm`, `.ods`, `.csv` and `.tsv` files.
 
-Each file you open from Jadawel gets a window of its own, in the language and appearance of the window you started from. A blank workbook you did not use closes.
+Each file you open from Jadawel gets a window of its own. A blank workbook you did not use closes.
 
 Opening a file does not change it. It changes only when you save.
 

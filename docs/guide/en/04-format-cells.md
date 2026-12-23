@@ -79,7 +79,7 @@ Run **Go to the format pane** from the command field. Press <kbd>Tab</kbd> to mo
 
 When a filter is on, a format changes only the rows that you see.
 
-In the dark appearance, text and fills are shown in other shades. The colors stored in the file do not change.
+In the dark theme, text and fills are shown in other shades. The colors stored in the file do not change.
 
 ## Undo a format
 

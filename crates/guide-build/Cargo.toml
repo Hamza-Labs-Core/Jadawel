@@ -1,0 +1,13 @@
+[package]
+name = "guide-build"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Checks the user guide and puts it into Jadawel, for the build script of jadawel-slint."
+
+[dependencies]
+# No features: the build script needs no Slint.
+maktab-kit.workspace = true

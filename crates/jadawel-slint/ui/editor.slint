@@ -5,6 +5,7 @@ import {
     ResizeFrame, Tokens, Accents, KitText, PaletteItem, TooltipLayer, TooltipState,
     IconButton, StateIcon, StateKind, Icon, Tooltip, FormatIcons, InsertIcons, AppIcons, EditIcons,
     UpdateBanner, UpdatePhase, SaveDialog, SaveQuestion, RecentFile, RecentFiles, MissingFile,
+    MaktabSettings, MaktabHelp,
 } from "@maktab-kit/kit.slint";
 import { TitleBar } from "editor-caption.slint";
 import { JadawelIcons } from "icons.slint";
@@ -70,7 +71,7 @@ export component JadawelEditor inherits Window {
 
     init => {
         Tokens.document-chrome = true; Tokens.accent = Accents.jadawel;
-        // The editor opens light unless the app asks for dark.
+        // Until the app joins the window to the shared Settings.
         Tokens.dark = false;
     }
     /// True when the workbook on screen came from, or was saved to, a file on this device.
@@ -203,7 +204,7 @@ export component JadawelEditor inherits Window {
     in property <float> scroll-y-ratio;
     callback scroll-to(bool, float);
     private property <bool> file-dialog: root.dialog == "save" || root.dialog == "export";
-    private property <bool> buttons-only: root.dialog == "discard" || root.dialog == "update" || root.dialog == "delete" || root.confirming-stale;
+    private property <bool> buttons-only: root.dialog == "discard" || root.dialog == "update" || root.dialog == "delete" || root.dialog == "online" || root.confirming-stale;
     out property <string> recalc-warning: !root.recalc-incomplete ? ""
         : root.unsupported-formulas ? (root.ui-rtl ? "صيغ غير مدعومة · قد تكون النتائج المحفوظة قديمة" : "Unsupported formulas · cached results may be stale")
         : (root.ui-rtl ? "لم تكتمل إعادة الحساب · قد تكون بعض النتائج قديمة" : "Recalculation incomplete · some results may be stale");
@@ -460,6 +461,20 @@ export component JadawelEditor inherits Window {
             }
         }
     }
+    /// The page of the website that help wants to show.
+    in-out property <string> online-address;
+    /// The user agreed to open this address in the browser.
+    callback open-online(string);
+    /// Ask before a page of the website opens. Another question comes first.
+    public function ask-online(address: string) {
+        if (root.update-installing || root.update-asking || root.save-warning != ""
+            || (root.dialog != "" && root.dialog != "online")) { return; }
+        root.formats-open = false;
+        root.message = "";
+        root.online-address = address;
+        root.dialog = "online";
+        cancel-button.focus-button();
+    }
     function cycle-dialog(backwards: bool) {
         if (root.dialog == "update") {
             if (cancel-button.has-focus) { if (backwards) { confirm-button.focus(); } else { skip-button.focus(); } }
@@ -505,6 +520,7 @@ export component JadawelEditor inherits Window {
             cancel-button.focus-button();
         } else if (root.dialog == "discard") { root.discard(); }
         else if (root.dialog == "update") { root.quick-save(false); }
+        else if (root.dialog == "online") { root.dismiss(); root.open-online(root.online-address); }
         else if (root.dialog == "open") {
             if (root.is-file(root.parameter)) { root.dismiss(); root.open-path(root.parameter); }
             else { root.message = root.ui-rtl ? "لا يوجد ملف بهذا المسار." : "There is no file with this path."; }
@@ -532,6 +548,14 @@ export component JadawelEditor inherits Window {
     /// Files, exports and print never use it.
     out property <bool> page-dark: root.dark-theme && !root.white-page;
     changed page-dark => { root.redraw(0,0); }
+    /// Which dark page: 1 Graphite, 2 Slate, 3 Warm charcoal.
+    in-out property <int> page-shade: 1;
+    changed page-shade => { root.redraw(0,0); }
+    /// The commands for theme and language. The shared Settings keep the choice.
+    callback switch-theme();
+    switch-theme => { root.dark-theme = !root.dark-theme; }
+    callback switch-language();
+    switch-language => { root.ui-rtl = !root.ui-rtl; }
     /// The user chose the page; `true` for white.
     callback page-chosen(bool);
     public function toggle-page() {
@@ -694,9 +718,9 @@ export component JadawelEditor inherits Window {
         else if (id == 26) { root.toggle-inspector(); root.focus-grid(); }
         else if (id == 28) { root.focus-grid(); root.start-inline(root.draft); }
         else if (id == 29) { root.focus-formula(); }
-        else if (id == 30) { root.dark-theme = !root.dark-theme; root.focus-grid(); }
+        else if (id == 30) { root.switch-theme(); root.focus-grid(); }
         else if (id == 48) { root.toggle-page(); root.focus-grid(); }
-        else if (id == 31) { root.ui-rtl = !root.ui-rtl; root.focus-grid(); }
+        else if (id == 31) { root.switch-language(); root.focus-grid(); }
         else if (id == 32) { root.focus-title-bar(); }
         else if (id == 43) { root.run-action(EditAction.paste,0); }
         else if (id == 44) { root.run-action(EditAction.paste,1); }
@@ -721,7 +745,6 @@ export component JadawelEditor inherits Window {
         show-save: !root.read-only && !root.update-installing;
         busy: root.update-installing;
         menu-closed => { root.focus-grid(); }
-        show-language: true;
         can-rename: false;
         maximized: root.maximized;
         installed: root.installed;
@@ -732,8 +755,6 @@ export component JadawelEditor inherits Window {
         chrome(action) => { root.chrome(action); }
         launch(index) => { root.launch(index); }
         save => { if (!root.update-installing) { root.quick-save(false); } }
-        toggle-theme => { root.dark-theme = !root.dark-theme; }
-        toggle-language => { root.ui-rtl = !root.ui-rtl; }
         command(id) => { root.run-command(id); }
     }
     // Not a Tab stop: Shift+F6 / Ctrl+Shift+U focuses the banner directly
@@ -840,6 +861,11 @@ export component JadawelEditor inherits Window {
                 if (ev.text == Key.F6 && root.update-cancellable) { root.focus-update-banner(); }
                 return accept;
             }
+            // Alt+F1 inserts a chart.
+            if (MaktabHelp.ready && ev.text == Key.F1 && !ev.modifiers.alt) { MaktabHelp.open(""); return accept; }
+            // The comma, and what the same key types in Arabic.
+            if (MaktabSettings.ready && (ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.alt && !ev.modifiers.shift
+                && (ev.text == "," || ev.text == "،" || ev.text == "و")) { MaktabSettings.open(); return accept; }
             if root.dialog == "chart" {
                 if ev.text == Key.Escape {root.dismiss(); return accept;}
                 if ev.text == Key.Tab || ev.text == Key.Backtab {
@@ -1615,7 +1641,7 @@ export component JadawelEditor inherits Window {
                     text: root.ui-rtl ? "جداول حسابية بالعربية والإنجليزية" : "Spreadsheets in Arabic and English"; }
                 Label { x: 20px; y: 128px; width: 360px; height: 20px; horizontal-alignment: center; color: Tokens.ink-body;
                     text: root.ui-rtl ? "مفتوح المصدر برخصة MPL-2.0" : "Open source under the MPL-2.0 license"; }
-                // Plain text on purpose: nothing in the app opens a browser.
+                // Plain text on purpose: a link would need the question that help asks.
                 Label { x: 20px; y: 156px; width: 360px; height: 20px; horizontal-alignment: center;
                     text: (root.ui-rtl ? "صُنع باستخدام Slint" : "Made with Slint") + " · slint.dev"; }
                 about-update := DialogButton { x: root.ui-rtl ? 116px : 20px; y: parent.height - 50px; width: 264px; ghost: true;
@@ -1645,15 +1671,17 @@ export component JadawelEditor inherits Window {
                         : root.dialog == "open" ? (root.ui-rtl ? "اكتب مسار الملف الذي تريد فتحه" : "Type the path of the file to open")
                         : root.dialog == "rename" ? (root.ui-rtl ? "تسمية الورقة" : "Rename sheet")
                         : root.dialog == "delete" ? (root.ui-rtl ? "حذف الورقة؟" : "Delete sheet?")
+                        : root.dialog == "online" ? (root.ui-rtl ? "هل تريد فتح هذه الصفحة في المتصفح؟" : "Open this page in your browser?")
                         : root.dialog == "update" ? (root.ui-rtl ? "هل تريد حفظ تغييراتك قبل التحديث؟" : "Save your changes before updating?")
                         : (root.ui-rtl ? "تجاهل التغييرات غير المحفوظة؟" : "Discard unsaved changes?"); }
                 Rectangle {
                     x: 20px; y: 50px; width: 440px; height: 30px;
-                    visible: root.dialog != "delete" && root.dialog != "discard" && root.dialog != "update";
+                    visible: root.dialog != "delete" && root.dialog != "discard" && root.dialog != "update" && root.dialog != "online";
                     border-radius: 6px; background: Tokens.base; border-width: 1px; border-color: Tokens.border-control; clip: true;
                     parameter-field := Field { x: 8px; width: 424px; height: 100%; text <=> root.parameter; read-only: root.confirming-stale || root.update-installing; enabled: !root.update-installing; }
                 }
                 if root.dialog == "delete": Label { x: 20px; y: 50px; width: 440px; height: 30px; text: root.sheet-name; }
+                if root.dialog == "online": Label { x: 20px; y: 50px; width: 440px; height: 30px; text: "\u{2066}" + root.online-address + "\u{2069}"; }
                 if root.dialog == "export": HorizontalLayout {
                     x: 20px; y: 86px; width: 440px; height: 30px; spacing: 4px;
                     for ext in ["xlsx","csv","tsv"]: Tool { width: 144px; ghost: true; available: !root.confirming-stale;
@@ -1696,7 +1724,7 @@ export component JadawelEditor inherits Window {
                         : root.dialog == "discard" ? (root.ui-rtl ? "تجاهل التغييرات" : "Discard changes")
                         : root.dialog == "delete" ? (root.ui-rtl ? "حذف الورقة" : "Delete sheet")
                         : root.dialog == "export" ? (root.ui-rtl ? "تصدير" : "Export")
-                        : root.dialog == "open" ? (root.ui-rtl ? "فتح" : "Open")
+                        : root.dialog == "open" || root.dialog == "online" ? (root.ui-rtl ? "فتح" : "Open")
                         : root.dialog == "save" || root.dialog == "update" ? (root.ui-rtl ? "حفظ" : "Save") : (root.ui-rtl ? "تطبيق" : "Apply");
                     clicked => { root.confirm(); } }
             }

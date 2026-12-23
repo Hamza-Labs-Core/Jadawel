@@ -1913,10 +1913,10 @@ fn every_title_bar_control_answers_a_click() {
         assert_eq!(w.get_rail_open(), !rail);
         assert!(!has_label(&w, t("اكتب أمرًا…", "Type a command…")));
 
-        // The appearance button switches the whole chrome.
-        let dark = w.get_dark_theme();
-        click_label(&w, t("المظهر", "Appearance"));
-        assert_eq!(w.get_dark_theme(), !dark);
+        // Language and theme are in Settings.
+        for old in ["Appearance", "Language", "المظهر", "اللغة"] {
+            assert!(!has_label(&w, old), "no button {old:?} left");
+        }
 
         // The window buttons.
         click_label(&w, t("تصغير", "Minimize"));
@@ -1929,10 +1929,6 @@ fn every_title_bar_control_answers_a_click() {
             *chrome.borrow(),
             ["minimize", "maximize", "close", "click", "click"]
         );
-
-        // The language button switches the chrome language (last: it changes the labels).
-        click_label(&w, t("اللغة", "Language"));
-        assert_eq!(w.get_ui_rtl(), !rtl);
     }
 }
 

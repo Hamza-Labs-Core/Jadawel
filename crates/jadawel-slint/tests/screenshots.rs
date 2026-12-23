@@ -126,6 +126,8 @@ fn screenshots() {
     wb.sheets.push(sheet);
     let editor = JadawelEditor::new().unwrap();
     bind_editor(&editor, EditSession::from_workbook(wb.clone()), None).unwrap();
+    maktab_kit::settings::start_in(None, Default::default());
+    jadawel_slint::shared::install(&editor);
     editor.window().set_size(LogicalSize::new(WIDTH, HEIGHT));
     editor.show().unwrap();
     editor.invoke_focus_grid();

@@ -2,7 +2,8 @@
 // Adapted from the Shara2e7 editor caption and Maktab-Kit 7061336. Keep the shared command,
 // accessibility, suite and native window protocols while the kit is frozen.
 import { Tokens, KitText, Suite, SuiteApp, PaletteItem, IconPaths, Glyph, Tooltip,
-    Icon, IconButton, AppIcons, FileMenu, RecentFiles, } from "@maktab-kit/kit.slint";
+    Icon, IconButton, AppIcons, FileMenu, RecentFiles,
+    MaktabSettings, SettingsButton, MaktabHelp, HelpButton, } from "@maktab-kit/kit.slint";
 
 component Row inherits Rectangle {
     in property <length> gap: 6px;
@@ -110,8 +111,6 @@ export component TitleBar inherits Rectangle {
     in property <bool> show-save;
     /// An update is being installed: nothing is opened or saved.
     in property <bool> busy;
-    /// Show the language button (only for apps that switch Arabic and English).
-    in property <bool> show-language;
     /// Let the user rename the document by clicking its title.
     in property <bool> can-rename;
     /// The window is maximized: the maximize button shows restore. Bind it
@@ -140,8 +139,6 @@ export component TitleBar inherits Rectangle {
     /// The File menu closed without running anything.
     callback menu-closed();
     callback rename(string);
-    callback toggle-theme();
-    callback toggle-language();
     /// Run the app command with this id.
     callback command(int);
     /// The user picked this suite app; launch it or open the suite website.
@@ -151,7 +148,11 @@ export component TitleBar inherits Rectangle {
 
     private property <string> query;
     private property <int> chosen;
-    private property <[PaletteItem]> found: root.filter(root.commands, root.query);
+    private property <[PaletteItem]> own-found: root.filter(root.commands, root.query);
+    private property <[PaletteItem]> with-settings: MaktabSettings.ready
+        ? MaktabSettings.commands(root.own-found, root.query) : root.own-found;
+    private property <[PaletteItem]> found: MaktabHelp.ready
+        ? MaktabHelp.commands(root.with-settings, root.query) : root.with-settings;
     // The files opened last come after the commands.
     private property <[PaletteItem]> results: RecentFiles.files.length > 0
         ? RecentFiles.commands(root.found, root.query, RecentFiles.first-command) : root.found;
@@ -377,16 +378,9 @@ export component TitleBar inherits Rectangle {
         height: parent.height;
         gap: 4px;
         pack: end;
-        IconButton {
-            icon: Tokens.dark ? AppIcons.sun : AppIcons.moon;
-            text: Tokens.rtl ? "المظهر" : "Appearance";
-            clicked => { root.toggle-theme(); }
-        }
-        if root.show-language: IconButton {
-            icon: AppIcons.language;
-            text: Tokens.rtl ? "اللغة" : "Language";
-            clicked => { root.toggle-language(); }
-        }
+        if MaktabHelp.ready: HelpButton { }
+        // Language and theme are in Settings, one choice for all Maktab apps.
+        if MaktabSettings.ready: SettingsButton { }
         // The window buttons, 32×28 with 2px between them.
         Row {
             width: 4px + 3 * 32px + 2 * 2px;
@@ -644,7 +638,10 @@ export component TitleBar inherits Rectangle {
 
     function run(id: int) {
         palette.close();
-        if !RecentFiles.run(id) { root.command(id); }
+        // The Kit's own rows: Settings, Help and the files opened last.
+        if MaktabSettings.ready && id == 9200 { MaktabSettings.open(); }
+        else if MaktabHelp.ready && id == 9201 { MaktabHelp.open(""); }
+        else if !RecentFiles.run(id) { root.command(id); }
     }
 
 }
