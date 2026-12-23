@@ -244,6 +244,8 @@ pub struct SafeZip {
     /// Names of active/dangerous payloads (macros, OLE, ActiveX) that were
     /// detected and deliberately skipped.
     pub ignored_active_parts: Vec<String>,
+    /// The lists of results of Jadawel, once somebody looked for them.
+    pub(crate) lists: Option<Vec<crate::keep::List>>,
 }
 
 impl SafeZip {
@@ -344,6 +346,7 @@ impl SafeZip {
             limits,
             total_read_bytes: 0,
             ignored_active_parts,
+            lists: None,
         })
     }
 
