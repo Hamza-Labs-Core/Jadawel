@@ -188,7 +188,7 @@ pub(crate) fn map_references(
 }
 
 /// The length of a text in double quotes at the start.
-fn quoted_len(text: &str) -> Option<usize> {
+pub(super) fn quoted_len(text: &str) -> Option<usize> {
     let bytes = text.as_bytes();
     if bytes.first() != Some(&b'"') {
         return None;
