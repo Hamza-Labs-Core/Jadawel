@@ -15,7 +15,7 @@
 //!   negative numbers keeps the signs that are written in it: `write_num_flt` in SSF.
 
 use jadawel_core::formula::{evaluate_formula_str, EvalLimits};
-use jadawel_core::model::{CellValue, Workbook};
+use jadawel_core::model::{CellValue, Sheet, SourceFormat, Workbook};
 use jadawel_core::numfmt::{format_general_number, format_value};
 
 fn shown(value: f64, code: &str) -> String {
@@ -262,7 +262,8 @@ fn seconds_are_rounded_and_minutes_are_not() {
 
 #[test]
 fn functions_round_the_same_way() {
-    let wb = Workbook::default();
+    let mut wb = Workbook::new("Rounding", SourceFormat::Xlsx);
+    wb.sheets.push(Sheet::new("Sheet1"));
     let evaluate =
         |formula: &str| evaluate_formula_str(&wb, 0, 50, 50, formula, &EvalLimits::default());
     let number = |formula: &str| match evaluate(formula) {
