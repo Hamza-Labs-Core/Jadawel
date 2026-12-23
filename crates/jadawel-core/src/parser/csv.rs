@@ -274,6 +274,7 @@ pub fn parse_delimited(
                 hyperlink: None,
                 array_range: None,
                 spill: None,
+                worked_out: Default::default(),
             },
         );
         Ok(())

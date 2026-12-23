@@ -43,7 +43,7 @@ pub(super) enum Near {
 }
 
 impl EvalCtx<'_, '_> {
-    fn value(&mut self, wb: &Workbook, at: CellCoord, arg: &Expr) -> Attempt<CellValue> {
+    pub(super) fn value(&mut self, wb: &Workbook, at: CellCoord, arg: &Expr) -> Attempt<CellValue> {
         match self.eval_expr(wb, at.0, at.1, at.2, arg) {
             CellValue::Error(error) => Err(error),
             value => Ok(value),
@@ -63,9 +63,7 @@ impl EvalCtx<'_, '_> {
         if self.circular.contains(&(sheet, row, col)) {
             return CellValue::Error(CellError::Circular);
         }
-        if self.limit_coords.contains(&(sheet, row, col)) {
-            self.limit_hit = true;
-        }
+        self.reads((sheet, row, col));
         wb.sheets
             .get(sheet)
             .and_then(|sheet| sheet.get_cell(row, col))

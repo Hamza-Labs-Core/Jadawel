@@ -364,7 +364,7 @@ const MAX_HIDDEN_RUNS: usize = 1_000;
 
 /// Note the parts that nothing in the workbook holds.
 fn note_unkept_parts(
-    zip: &SafeZip,
+    zip: &mut SafeZip,
     wb: &mut Workbook,
     mut held: HashSet<String>,
     preserved: &PreservedParts,
@@ -378,6 +378,7 @@ fn note_unkept_parts(
         "docprops/custom.xml",
     ];
     held.extend(own.map(str::to_owned));
+    held.extend(crate::keep::own_parts(zip));
     let mut hold = |path: &str| {
         held.insert(path.trim_start_matches('/').to_ascii_lowercase());
     };
@@ -2057,6 +2058,7 @@ fn parse_cell_node(
             hyperlink: None,
             array_range,
             spill: None,
+            worked_out: Default::default(),
         },
         pending_si,
     ))

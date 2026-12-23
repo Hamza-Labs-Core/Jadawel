@@ -18,6 +18,8 @@ use crate::model::{MergedRange, MAX_EXCEL_COLS, MAX_EXCEL_ROWS};
 
 /// The most cells that a rule is tried for.
 const MOST_SAMPLES: usize = 4096;
+/// The most rules that one is split into.
+const MOST_PARTS: usize = 64;
 
 /// One change of the places of cells or the names of sheets.
 #[derive(Debug, Clone, PartialEq)]
@@ -499,17 +501,7 @@ impl Step {
         }
         let from = anchor(old)?;
         let to = anchor(areas)?;
-        // Where the references of a cell are, seen from there.
-        let offsets = RefCell::new(vec![(0i64, 0i64)]);
-        map_references(formula, [home, home], home, &|_, r| {
-            let row = |row: u32| i64::from(row) - i64::from(from.0);
-            let col = |col: u32| i64::from(col) - i64::from(from.1);
-            let mut offsets = offsets.borrow_mut();
-            offsets.push((row(r.start_row), col(r.start_col)));
-            offsets.push((row(r.end_row), col(r.end_col)));
-            Moved::Stays(r)
-        });
-        let offsets = offsets.into_inner();
+        let offsets = offsets_in(formula, home, from);
         let (rows, cols) = self.edges();
         let samples = |lo: u32, hi: u32, edges: &[u32], offsets: &mut dyn Iterator<Item = i64>| {
             let mut list = BTreeSet::from([lo, hi]);
@@ -559,6 +551,108 @@ impl Step {
         new.filter(|new| broken(new) <= broken(formula))
     }
 
+    /// The rules that together mean what `rule` did, if one is not enough because a row of
+    /// new cells pushed only some of the cells down that it compares. The new cells get the
+    /// rule as it was written.
+    fn split(&self, home: &str, rule: &Rule) -> Option<Vec<Rule>> {
+        let Self::Move {
+            from,
+            source,
+            makes_room: true,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let first = anchor(&rule.areas)?;
+        let mut offsets = vec![(0, 0)];
+        for formula in rule.formulas.iter().filter(|f| is_relative(f)) {
+            offsets.extend(offsets_in(formula, home, first));
+        }
+        let (rows, cols) = self.edges();
+        let rows = |r: &MergedRange| {
+            let offsets = offsets.iter().map(|o| o.0);
+            spans(r.start_row, r.end_row, &rows, offsets)
+        };
+        let cols = |r: &MergedRange| {
+            let offsets = offsets.iter().map(|o| o.1);
+            spans(r.start_col, r.end_col, &cols, offsets)
+        };
+        let written = |area: MergedRange| {
+            let to = (area.start_row, area.start_col);
+            let formulas = rule.formulas.iter().map(|f| relative(f, first, to));
+            Rule {
+                areas: vec![area],
+                formulas: formulas.collect(),
+            }
+        };
+        let at = |area| self.rule(home, written(area));
+        let mut parts = Vec::new();
+        for area in &rule.areas {
+            for (start_col, end_col) in cols(area) {
+                let grows = same_name(from, home)
+                    && start_col >= source.start_col
+                    && end_col <= source.end_col
+                    && area.end_row >= source.start_row;
+                // As many rows in one rule as possible.
+                let mut open: Option<(u32, Fate<Rule>)> = None;
+                let start = parts.len();
+                let mut above = None;
+                for (start_row, end_row) in rows(area) {
+                    let part = |start_row| MergedRange {
+                        start_row,
+                        start_col,
+                        end_row,
+                        end_col,
+                    };
+                    let joined = open
+                        .as_ref()
+                        .map(|(start, _)| (*start, at(part(*start))))
+                        .filter(|(_, fate)| matches!(fate, Fate::Stays(_)));
+                    if let Some(joined) = joined {
+                        open = Some(joined);
+                        continue;
+                    }
+                    parts.extend(open.take().map(|(_, fate)| fate));
+                    if grows && start_row == source.start_row {
+                        above = parts.len().checked_sub(1).filter(|i| *i >= start);
+                    }
+                    open = Some((start_row, at(part(start_row))));
+                }
+                parts.extend(open.map(|(_, fate)| fate));
+                if let Some(above) = above {
+                    let as_written = |part: &Fate<Rule>| {
+                        matches!(part, Fate::Stays(rule)
+                            if rule.areas.first().is_some_and(|a| written(*a).formulas == rule.formulas))
+                    };
+                    if !as_written(&parts[above]) && parts[start..].iter().any(as_written) {
+                        let new = MergedRange {
+                            start_row: source.start_row,
+                            start_col,
+                            end_row: source.start_row,
+                            end_col,
+                        };
+                        parts.insert(above + 1, Fate::Stays(written(new)));
+                    } else if let Fate::Stays(rule) = &mut parts[above] {
+                        rule.areas.iter_mut().for_each(|area| area.end_row += 1);
+                    }
+                }
+                if parts.len() > MOST_PARTS {
+                    return None;
+                }
+            }
+        }
+        let mut left = Vec::new();
+        for part in parts {
+            match part {
+                Fate::Stays(rule) => left.push(rule),
+                Fate::Gone => {}
+                Fate::Lost => return None,
+            }
+        }
+        Some(left)
+    }
+
     /// The row or column in front of which a page starts.
     fn page_break(&self, home: &str, index: u32, is_row: bool) -> Option<u32> {
         match self {
@@ -573,6 +667,32 @@ impl Step {
             _ => Some(index),
         }
     }
+}
+
+/// Where the references of a cell are, seen from there.
+fn offsets_in(formula: &str, home: &str, from: (u32, u32)) -> Vec<(i64, i64)> {
+    let offsets = RefCell::new(vec![(0i64, 0i64)]);
+    map_references(formula, [home, home], home, &|_, r| {
+        let row = |row: u32| i64::from(row) - i64::from(from.0);
+        let col = |col: u32| i64::from(col) - i64::from(from.1);
+        let mut offsets = offsets.borrow_mut();
+        offsets.push((row(r.start_row), col(r.start_col)));
+        offsets.push((row(r.end_row), col(r.end_col)));
+        Moved::Stays(r)
+    });
+    offsets.into_inner()
+}
+
+/// The parts of `lo..=hi` between the places from which an edge can be seen.
+fn spans(lo: u32, hi: u32, edges: &[u32], offsets: impl Iterator<Item = i64>) -> Vec<(u32, u32)> {
+    let mut starts = BTreeSet::from([lo]);
+    for offset in offsets {
+        let near = edges.iter().map(|edge| i64::from(*edge) - offset);
+        let near = near.filter(|i| (i64::from(lo)..=i64::from(hi)).contains(i));
+        starts.extend(near.map(|i| i as u32));
+    }
+    let ends = starts.iter().skip(1).map(|start| start - 1).chain([hi]);
+    starts.iter().copied().zip(ends).collect()
 }
 
 /// The sheets that the references of a formula are on.
@@ -626,6 +746,47 @@ impl Track<'_> {
             home = step.name(&home)?;
         }
         Some(home)
+    }
+
+    /// The rules that a rule has become. There are several if one no longer means the same
+    /// for all cells. Only a rule that looks at each cell alone can be split.
+    pub fn parts(&self, rule: Rule) -> Fate<Vec<Rule>> {
+        let one = self.rule(rule.clone());
+        let splits = |step: &std::sync::Arc<Step>| {
+            matches!(
+                **step,
+                Step::Move {
+                    makes_room: true,
+                    ..
+                }
+            )
+        };
+        match one {
+            Fate::Stays(rule) => return Fate::Stays(vec![rule]),
+            Fate::Gone => return Fate::Gone,
+            Fate::Lost if !self.steps.iter().any(splits) => return Fate::Lost,
+            Fate::Lost => {}
+        }
+        self.follow(vec![rule], |step, home, rules| {
+            let mut next = Vec::new();
+            for rule in rules {
+                match step.rule(home, rule.clone()) {
+                    Fate::Stays(rule) => next.push(rule),
+                    Fate::Gone => {}
+                    Fate::Lost => match step.split(home, &rule) {
+                        Some(parts) => next.extend(parts),
+                        None => return Fate::Lost,
+                    },
+                }
+                if next.len() > MOST_PARTS {
+                    return Fate::Lost;
+                }
+            }
+            match next.is_empty() {
+                true => Fate::Gone,
+                false => Fate::Stays(next),
+            }
+        })
     }
 
     pub fn rule(&self, rule: Rule) -> Fate<Rule> {
@@ -814,6 +975,65 @@ mod tests {
             let wanted = wanted.replace("C:C", "C1:C1048576");
             assert_eq!(rule(room(), &areas, formula), wanted);
         }
+    }
+
+    #[test]
+    fn rules_are_split_at_a_row_of_new_cells() {
+        // One more row of cells in A to C above row `at`.
+        let room = |at: u32| {
+            Arc::new(Step::Move {
+                from: "S".into(),
+                to: "S".into(),
+                source: read_areas(&format!("A{at}:C1048575")).unwrap()[0],
+                target: read_areas(&format!("A{}:C1048576", at + 1)).unwrap()[0],
+                makes_room: true,
+            })
+        };
+        let parts = |steps: &[Arc<Step>], home: &str, areas: &str, formula: &str| {
+            let rule = Rule {
+                areas: read_areas(areas).unwrap(),
+                formulas: vec![formula.into()],
+            };
+            match (Track { steps, home }).parts(rule) {
+                Fate::Stays(rules) => rules
+                    .iter()
+                    .map(|rule| format!("{} {}", write_areas(&rule.areas), rule.formulas[0]))
+                    .collect(),
+                Fate::Gone => vec!["gone".to_owned()],
+                Fate::Lost => vec!["lost".to_owned()],
+            }
+        };
+        let one = [room(5)];
+        assert_eq!(
+            parts(&one, "S", "C2:C20", "$C2>$E2"),
+            ["C2:C5 $C2>$E2", "C6:C21 $C6>$E5"]
+        );
+        // What it looks at goes down, and its own cells do not.
+        assert_eq!(
+            parts(&one, "S", "E2:E20", "$C2>$E2"),
+            ["E2:E4 $C2>$E2", "E5:E20 $C6>$E5"]
+        );
+        assert_eq!(
+            parts(&one, "T", "A2:A20", "A2>S!C2"),
+            ["A2:A4 A2>S!C2", "A5:A20 A5>S!C6"]
+        );
+        // The cell above the new one is compared with the one below it.
+        assert_eq!(
+            parts(&one, "S", "C2:C20", "C2>C3"),
+            ["C2:C3 C2>C3", "C4 C4>C6", "C5 C5>C6", "C6:C21 C6>C7"]
+        );
+        assert_eq!(
+            parts(&one, "S", "C2:C20", "C2>C1"),
+            ["C2:C5 C2>C1", "C6 C6>C4", "C7:C21 C7>C6"]
+        );
+        assert_eq!(parts(&one, "S", "C2:C20", "C2>5"), ["C2:C21 C2>5"]);
+        assert_eq!(
+            parts(&[room(5), room(9)], "S", "C2:C20", "$C2>$E2"),
+            ["C2:C5 $C2>$E2", "C6:C9 $C6>$E5", "C10:C22 $C10>$E8"]
+        );
+        // A cell that is gone cannot be compared with.
+        let gone = [room(5), Arc::new(rows(8, -1))];
+        assert_eq!(parts(&gone, "S", "C2:C20", "$C2>$E$9"), ["lost"]);
     }
 
     /// The areas and formula of a rule after some steps.

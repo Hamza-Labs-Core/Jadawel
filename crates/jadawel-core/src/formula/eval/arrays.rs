@@ -67,17 +67,23 @@ const OLDER: &[&str] = &[
 const EACH: &[&str] = &[
     "ABS",
     "AVERAGEIF",
+    "AVERAGEIFS",
     "CEILING",
     "CHOOSE",
     "CONCATENATE",
     "COUNTIF",
+    "COUNTIFS",
     "DATE",
+    "DATEDIF",
+    "DATEVALUE",
     "DAY",
     "DAYS",
+    "DAYS360",
     "EXACT",
     "EXP",
     "FIND",
     "FLOOR",
+    "HOUR",
     "IF",
     "IFERROR",
     "IFNA",
@@ -87,6 +93,7 @@ const EACH: &[&str] = &[
     "ISERROR",
     "ISNA",
     "ISNUMBER",
+    "ISOWEEKNUM",
     "ISTEXT",
     "LEFT",
     "LEN",
@@ -95,7 +102,10 @@ const EACH: &[&str] = &[
     "LOG10",
     "LOWER",
     "MATCH",
+    "MAXIFS",
     "MID",
+    "MINIFS",
+    "MINUTE",
     "MOD",
     "MONTH",
     "NOT",
@@ -106,17 +116,22 @@ const EACH: &[&str] = &[
     "ROUNDDOWN",
     "ROUNDUP",
     "SEARCH",
+    "SECOND",
     "SIGN",
     "SQRT",
     "SUBSTITUTE",
     "SUMIF",
+    "SUMIFS",
     "SWITCH",
     "TEXT",
+    "TIME",
+    "TIMEVALUE",
     "TRIM",
     "TRUNC",
     "UPPER",
     "VALUE",
     "VLOOKUP",
+    "WEEKDAY",
     "YEAR",
 ];
 
@@ -124,11 +139,15 @@ const EACH: &[&str] = &[
 /// `IF` and what is like it do.
 const NOT_IN_PRODUCTS: &[&str] = &[
     "AVERAGEIF",
+    "AVERAGEIFS",
     "CHOOSE",
     "IF",
     "IFERROR",
     "IFNA",
     "IFS",
+    "ISOWEEKNUM",
+    "MAXIFS",
+    "MINIFS",
     "REPT",
     "SWITCH",
     "VLOOKUP",
@@ -144,6 +163,7 @@ const WITH_GAPS: &[&str] = &[
     "IFNA",
     "INDEX",
     "MATCH",
+    "NETWORKDAYS.INTL",
     "RANDARRAY",
     "ROUND",
     "ROUNDDOWN",
@@ -155,6 +175,7 @@ const WITH_GAPS: &[&str] = &[
     "SUM",
     "UNIQUE",
     "VLOOKUP",
+    "WORKDAY.INTL",
     "XLOOKUP",
     "XMATCH",
 ];
@@ -194,6 +215,10 @@ pub(super) fn takes_whole(name: &str, index: usize) -> bool {
         "SUBTOTAL" => index > 0,
         "COUNTIF" | "INDEX" => index == 0,
         "SUMIF" | "AVERAGEIF" => index != 1,
+        "COUNTIFS" => index.is_multiple_of(2),
+        "SUMIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => index == 0 || index % 2 == 1,
+        "NETWORKDAYS" | "WORKDAY" => index == 2,
+        "NETWORKDAYS.INTL" | "WORKDAY.INTL" => index == 3,
         "VLOOKUP" | "MATCH" => index == 1,
         _ => false,
     }
@@ -203,7 +228,16 @@ pub(super) fn takes_whole(name: &str, index: usize) -> bool {
 fn needs_cells(name: &str) -> bool {
     matches!(
         name,
-        "COUNTBLANK" | "SUBTOTAL" | "COUNTIF" | "SUMIF" | "AVERAGEIF"
+        "COUNTBLANK"
+            | "SUBTOTAL"
+            | "COUNTIF"
+            | "SUMIF"
+            | "AVERAGEIF"
+            | "COUNTIFS"
+            | "SUMIFS"
+            | "AVERAGEIFS"
+            | "MAXIFS"
+            | "MINIFS"
     )
 }
 
@@ -389,8 +423,25 @@ fn from_block(expr: &Expr) -> bool {
 }
 
 /// Functions that make one value out of all that they are given.
-fn is_total(name: &str) -> bool {
-    takes_whole(name, 0) && !matches!(name, "INDEX" | "COUNTIF" | "SUMIF" | "AVERAGEIF" | "SINGLE")
+pub(super) fn is_total(name: &str) -> bool {
+    takes_whole(name, 0) && !needs_one(name)
+}
+
+/// Functions that have a value for each one that they are asked for.
+fn needs_one(name: &str) -> bool {
+    matches!(
+        name,
+        "INDEX"
+            | "SINGLE"
+            | "COUNTIF"
+            | "SUMIF"
+            | "AVERAGEIF"
+            | "COUNTIFS"
+            | "SUMIFS"
+            | "AVERAGEIFS"
+            | "MAXIFS"
+            | "MINIFS"
+    )
 }
 
 fn has_spilling_call(expr: &Expr) -> bool {
@@ -965,6 +1016,10 @@ impl EvalCtx<'_, '_> {
                 self.unsupported |= text || matches!(name, "AND" | "OR" | "XOR");
                 *value = CellValue::Number(0.);
             }
+        }
+        // Whatever the number is, it counts as one.
+        if !matches!(name, "COUNT" | "COUNTA") {
+            self.unsupported |= grid.cells.iter().any(unknown);
         }
         let (rows, cols) = (grid.rows, grid.cols);
         for (index, value) in grid.cells.iter().enumerate() {

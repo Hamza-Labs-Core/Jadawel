@@ -917,16 +917,36 @@ fn reading_takes_time_in_proportion_to_the_size() {
     let mut slow = Vec::new();
     for (kind, cases, read) in kinds {
         for (what, make) in cases {
-            let (small, large) = (make(10_000), make(40_000));
-            let best = |input: &str| {
-                let runs = (0..3).map(|_| {
-                    let start = Instant::now();
-                    read(input);
-                    start.elapsed()
-                });
-                runs.min().unwrap().as_secs_f64()
+            let time = |input: &str| {
+                let start = Instant::now();
+                read(input);
+                start.elapsed().as_secs_f64()
             };
-            let (a, b) = (best(&small), best(&large));
+            let best = |input: &str| (0..3).map(|_| time(input)).fold(f64::INFINITY, f64::min);
+            // So much that a run takes far longer than a pause of the machine does, and that
+            // neither size fits in the cache of the processor. Above the first sizes only as
+            // long as more input takes more time: a limit would hide what is slow below it.
+            let mut size = 10_000;
+            let mut small = make(size);
+            let mut taken = best(&small);
+            while taken < 0.05 && size < 5_000_000 {
+                let next = make(2 * size);
+                let longer = best(&next);
+                if size >= 40_000 && longer < 1.5 * taken {
+                    break;
+                }
+                (size, small, taken) = (2 * size, next, longer);
+            }
+            let large = make(4 * size);
+            // The best of three runs, and of more if they say that it is slow.
+            let (mut a, mut b) = (f64::INFINITY, f64::INFINITY);
+            for run in 0..9 {
+                a = a.min(time(&small));
+                b = b.min(time(&large));
+                if run >= 2 && b / a <= 9.0 {
+                    break;
+                }
+            }
             println!("{kind} {what}: {:.1} ms, {:.1} ms", a * 1e3, b * 1e3);
             // Very short times say little.
             if b > 0.05 && b / a > 9.0 {
@@ -1037,8 +1057,25 @@ fn errors_of_our_own_are_saved_as_one_that_excel_knows() {
         jadawel_core::parse_bytes(&bytes, Some("a.xlsx"), &Default::default()).unwrap(),
     );
     assert_eq!(formula(&again, "A1"), long[1..]);
+    // Jadawel knows what they were. For every other program there is an error of Excel.
     let saved = ["A1", "A2", "A3"].map(|c| shown(&again, c));
-    assert_eq!(saved, ["#VALUE!", "#VALUE!", "#DIV/0!"]);
+    assert_eq!(saved, ["#LIMIT!", "#CIRC!", "#DIV/0!"]);
+    let mut sheet = String::new();
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+    let mut part = zip.by_name("xl/worksheets/sheet1.xml").unwrap();
+    part.read_to_string(&mut sheet).unwrap();
+    let errors = sheet.matches("<v>#").count();
+    assert_eq!(
+        sheet.matches("<v>#VALUE!</v>").count(),
+        errors - 1,
+        "{sheet}"
+    );
+    assert_eq!(sheet.matches("<v>#DIV/0!</v>").count(), 1, "{sheet}");
+    for cell in ["A1", "A2"] {
+        let start = sheet.find(&format!("<c r=\"{cell}\"")).unwrap();
+        let end = start + sheet[start..].find("</c>").unwrap();
+        assert!(sheet[start..end].contains("<v>#VALUE!</v>"), "{sheet}");
+    }
     for cell in ["B1", "B2"] {
         assert_ne!(value(&again, cell), CellValue::Error(CellError::Limit));
         assert_ne!(value(&again, cell), CellValue::Error(CellError::Circular));

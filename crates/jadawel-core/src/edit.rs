@@ -1129,6 +1129,7 @@ impl EditSession {
                             hyperlink: src.hyperlink.clone(),
                             array_range: None,
                             spill: src.spill.as_ref().map(|_| Arc::default()),
+                            worked_out: Default::default(),
                         })
                     }
                 };
