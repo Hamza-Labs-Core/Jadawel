@@ -415,6 +415,13 @@ struct Search {
     current: usize,
     done: bool,
     capped: bool,
+    /// The selection the search started from. A result that comes later goes
+    /// to its cell only when this is still the selection.
+    from: Option<SelectionRange>,
+    /// The selection the last step ended on. When it is still selected, the
+    /// next step goes on from the current match, also when that match is in a
+    /// hidden row and a neighbour was selected for it.
+    landed: Option<SelectionRange>,
 }
 
 // Walk populated cells only. A selection can span the entire worksheet.
@@ -1494,6 +1501,8 @@ impl Editor {
             current: 0,
             done: false,
             capped: false,
+            from: self.viewport.selection,
+            landed: None,
         });
     }
 
@@ -1528,8 +1537,9 @@ impl Editor {
             .flatten();
         if let Some((r, c)) = first {
             self.viewport.current_find_match = Some((r, c));
-            if select {
+            if select && self.viewport.selection == search.from {
                 self.select(r, c, false);
+                search.landed = self.viewport.selection;
             }
         }
         if search.done {
@@ -1581,16 +1591,26 @@ impl Editor {
         }
         // The edit may have changed what matches.
         self.refresh_find(w);
-        let total = self.viewport.find_matches.len();
+        let selected = self.selection();
+        let cell = (selected.focus_row, selected.focus_col);
+        let found = &self.viewport.find_matches;
+        let total = found.len();
         if let Some(search) = self.search.as_mut().filter(|_| total > 0) {
-            search.current = if forward {
-                (search.current + 1) % total
+            // The place before or after the selected cell. Matches are in order.
+            let next = if search.landed == Some(selected) {
+                search.current + if forward { 1 } else { total - 1 }
+            } else if forward {
+                found.partition_point(|&at| at <= cell)
             } else {
-                (search.current + total - 1) % total
+                found.partition_point(|&at| at < cell) + total - 1
             };
-            let (r, c) = self.viewport.find_matches[search.current];
+            search.current = next % total;
+            let (r, c) = found[search.current];
             self.viewport.current_find_match = Some((r, c));
             self.select(r, c, false);
+            if let Some(search) = &mut self.search {
+                search.landed = self.viewport.selection;
+            }
             self.show_find_status(w);
         }
         self.finish(w, Ok(()));
@@ -1602,14 +1622,16 @@ impl Editor {
         let Some(search) = self.search.as_ref().filter(|s| s.of != now) else {
             return;
         };
-        let (query, current) = (search.query.clone(), search.current);
-        let same_sheet = search.of.1 == now.1;
+        let query = search.query.clone();
         self.begin_find(&query);
         self.continue_find(w, false);
-        let total = self.viewport.find_matches.len();
-        if let Some(search) = self.search.as_mut().filter(|_| same_sheet && total > 0) {
-            search.current = current.min(total - 1);
-            self.viewport.current_find_match = Some(self.viewport.find_matches[search.current]);
+        let selected = self.selection();
+        let cell = (selected.focus_row, selected.focus_col);
+        let found = &self.viewport.find_matches;
+        if let Some(search) = self.search.as_mut().filter(|_| !found.is_empty()) {
+            // The match in the selected cell, or the one the next step goes to.
+            search.current = found.partition_point(|&at| at < cell) % found.len();
+            self.viewport.current_find_match = Some(found[search.current]);
             self.show_find_status(w);
         }
     }
