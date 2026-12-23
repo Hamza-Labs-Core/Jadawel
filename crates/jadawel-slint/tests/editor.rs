@@ -331,9 +331,19 @@ fn desktop_shell_and_pointer_input() {
             w.invoke_redraw(0., 0.);
         }
     }
+    if jadawel_slint::ui_has_debug_info() {
+        // Bold answers a click where it is drawn, in both languages.
+        for (rtl, bold) in [(true, "غامق"), (false, "Bold")] {
+            w.set_ui_rtl(rtl);
+            for on in [true, false] {
+                click_label(&w, bold);
+                assert_eq!(w.get_bold(), on, "{bold}");
+            }
+        }
+    } else {
+        assert!(std::env::var_os("CI").is_none());
+    }
     // The English UI puts the app rail on the left, independently of sheet order.
-    click(251., 68.);
-    assert!(w.get_bold());
     click(1204., 457.);
     assert_eq!(w.get_fill(), 2);
     click(24., 67.);
