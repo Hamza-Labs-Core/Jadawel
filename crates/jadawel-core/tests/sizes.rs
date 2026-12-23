@@ -126,11 +126,21 @@ fn the_whole_sheet_takes_one_height() {
 fn best_fit_follows_the_longest_text() {
     let mut s = session();
     s.set_cell_input(0, 0, 0, "short").unwrap();
-    s.set_cell_input(0, 0, 1, "a text that is much longer than the column is wide")
-        .unwrap();
+    s.set_cell_input(
+        0,
+        0,
+        1,
+        "a text that is much longer than the column is wide",
+    )
+    .unwrap();
     s.set_cell_input(0, 1, 1, "tiny").unwrap();
-    s.set_cell_input(0, 0, 2, "a text that is much longer than the column is wide")
-        .unwrap();
+    s.set_cell_input(
+        0,
+        0,
+        2,
+        "a text that is much longer than the column is wide",
+    )
+    .unwrap();
     s.set_cell_input(0, 5, 2, "=1+1").unwrap();
     let usual = sheet(&s).col_width_px(3);
     s.fit_cols(0, 0..=3).unwrap();
