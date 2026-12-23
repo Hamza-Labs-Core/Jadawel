@@ -1,6 +1,9 @@
 //! Window-owned editor state. Only the journal owns a workbook. Grid layout and
 //! the on-screen raster are derived from its current revision.
 mod format;
+mod replace;
+mod size;
+mod table;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -207,11 +210,12 @@ pub(crate) fn bind_editor_inner(
 ) -> Result<Option<Rc<UpdateHandle>>> {
     crate::register_document_font();
     let all_hidden = !session.workbook().sheets.iter().any(Sheet::is_visible);
-    let session = if all_hidden {
+    let mut session = if all_hidden {
         nothing_to_show(session)
     } else {
         session
     };
+    session.set_text_measurer(Arc::new(jadawel_render::NososShaper::new()));
     win.set_all_sheets_hidden(all_hidden);
     win.set_app_version(env!("CARGO_PKG_VERSION").into());
     let (first, sheet) = session
@@ -256,6 +260,7 @@ pub(crate) fn bind_editor_inner(
         copied: None,
         notice: None,
         used: None,
+        held: None,
         places: BTreeMap::new(),
     };
     state.normalize_selection();
@@ -301,6 +306,9 @@ pub(crate) fn bind_editor_inner(
     let editor = Rc::new(RefCell::new(state));
     editor.borrow_mut().this = Rc::downgrade(&editor);
     format::bind(win, &editor);
+    size::bind(win, &editor);
+    replace::bind(win, &editor);
+    table::bind(win, &editor);
 
     let weak = win.as_weak();
     let model = editor.clone();
@@ -594,6 +602,7 @@ fn nothing_to_show(session: EditSession) -> EditSession {
 /// One search of the active sheet.
 struct Search {
     query: String,
+    options: jadawel_core::model::FindOptions,
     matcher: FindMatcher,
     /// The revision and the sheet the matches belong to.
     of: (u64, usize),
@@ -615,11 +624,13 @@ fn corners(area: jadawel_core::model::MergedRange) -> (u32, u32, u32, u32) {
 }
 
 // Walk populated cells only. A selection can span the entire worksheet.
+/// Count, sum and average for the status bar. The count is that of the filled cells, and
+/// rows that a filter hides are left out.
 fn statistics(
     book: &jadawel_core::Workbook,
     sheet: &Sheet,
     selection: Option<SelectionRange>,
-) -> (SharedString, SharedString) {
+) -> (SharedString, SharedString, SharedString) {
     let Some(selection) = selection else {
         return Default::default();
     };
@@ -627,11 +638,15 @@ fn statistics(
     if top == bottom && left == right {
         return Default::default();
     }
+    let mut filled = 0_u32;
     let mut count = 0_u32;
     let mut sum = 0.;
     for (&(row, column), cell) in sheet.cells.range((top, left)..=(bottom, right)) {
         if sheet.filtered_out(row) || !(left..=right).contains(&column) {
             continue;
+        }
+        if !cell.value.is_empty() || cell.formula.is_some() {
+            filled += 1;
         }
         if let CellValue::Number(value) = cell.value {
             if book
@@ -644,8 +659,13 @@ fn statistics(
             count += 1;
         }
     }
+    let filled = if filled == 0 {
+        SharedString::default()
+    } else {
+        slint::format!("{filled}")
+    };
     if count == 0 || !sum.is_finite() {
-        return Default::default();
+        return (filled, Default::default(), Default::default());
     }
     let display = |value: f64| {
         let code = if value.fract() == 0. {
@@ -657,7 +677,7 @@ fn statistics(
             .text
             .into()
     };
-    (display(sum), display(sum / f64::from(count)))
+    (filled, display(sum), display(sum / f64::from(count)))
 }
 
 /// A name for one copy that no other window uses.
@@ -837,9 +857,26 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             "Invalid number format" => "تنسيق الأرقام غير صالح.",
             "Invalid swatch" => "اللون المحدد غير صالح.",
             jadawel_core::edit::NUMBER_FORMAT_MESSAGE => "تنسيق الأرقام غير صالح.",
+            jadawel_core::edit::HIDE_ALL_MESSAGE => "اترك صفًا واحدًا وعمودًا واحدًا ظاهرين على الأقل.",
+            size::WIDTH_MESSAGE => "اكتب عرض عمود بين 0 و255.",
+            size::HEIGHT_MESSAGE => "اكتب ارتفاع صف بين 0 و409.5.",
             format::SIZE_MESSAGE => "اكتب حجم خط بين 1 و409.",
             format::FONT_MESSAGE => "اكتب اسم خط من 1 إلى 31 حرفًا.",
             format::COLOUR_MESSAGE => "اكتب لونًا مثل ‎#1D4ED8‎.",
+            jadawel_core::edit::TABLE_ROWS_MESSAGE => "يحتاج الجدول إلى صف تحت صف العناوين.",
+            table::NO_TABLE_MESSAGE => "حدّد خلية داخل جدول.",
+            "Table name already exists." => "يوجد جدول أو اسم آخر بهذا الاسم.",
+            "Table name must be 1 to 255 characters." => "اكتب اسمًا للجدول من 1 إلى 255 حرفًا.",
+            "Table name must start with a letter, underscore, or backslash." => {
+                "ابدأ اسم الجدول بحرف أو شرطة سفلية."
+            }
+            "Table name contains invalid characters or spaces." => {
+                "اكتب اسم الجدول بلا مسافات أو رموز."
+            }
+            "Table name cannot be 'C' or 'R'." | "Table name cannot match a cell reference." => {
+                "اختر للجدول اسمًا لا يشبه عنوان خلية."
+            }
+            "This operation is too large to undo." => "هذه العملية أكبر من أن يمكن التراجع عنها.",
             "Nothing to undo" => "لا يوجد إجراء للتراجع عنه.",
             "Nothing to redo" => "لا يوجد إجراء لإعادته.",
             r if r.starts_with("Undo unavailable") => {
@@ -955,6 +992,8 @@ struct Editor {
     notice: Option<String>,
     /// The revision and sheet of the last used area, and its rows and columns.
     used: Option<((u64, usize), (u32, u32))>,
+    /// The header, or its edge, that the pointer holds.
+    held: Option<size::Held>,
     /// The selections that undo (first) and redo (second) go back to, by revision.
     places: BTreeMap<u64, (Option<Place>, Option<Place>)>,
 }
@@ -1191,12 +1230,22 @@ impl Editor {
         corners(self.selection().area_on(self.current()))
     }
 
-    fn style(&self) -> &CellStyle {
+    /// The cell that typing goes to: of a merged cell, the one that holds its value.
+    fn active(&self) -> (u32, u32) {
         let s = self.selection();
-        let id = self
-            .current()
-            .get_cell(s.focus_row, s.focus_col)
-            .map_or(0, |c| c.style_id);
+        let (row, col) = (s.focus_row, s.focus_col);
+        let merged = self.layout.merged_range_at(row, col);
+        merged.map_or((row, col), |m| (m.start_row, m.start_col))
+    }
+
+    fn style(&self) -> &CellStyle {
+        let (row, col) = self.active();
+        let sheet = self.current();
+        let id = sheet
+            .get_cell(row, col)
+            .map(|c| c.style_id)
+            .or_else(|| sheet.empty_style(row, col))
+            .unwrap_or(0);
         self.session.workbook().style(id)
     }
 
@@ -1246,14 +1295,18 @@ impl Editor {
         }
         let draft = w.get_draft();
         if draft != w.get_original() {
-            let s = self.selection();
             if self.viewport.selection.is_none() {
                 return Err(invalid("No visible cells"));
             }
             let before = self.place();
+            let (row, col) = self.active();
+            let height = self.current().row_height_px(row);
             self.session
-                .set_cell_input(self.sheet, s.focus_row, s.focus_col, draft.as_str())?;
+                .set_cell_input(self.sheet, row, col, draft.as_str())?;
             self.remember_place(before);
+            if self.current().row_height_px(row) != height {
+                self.lay_out();
+            }
             w.set_confirming_stale(false);
             // An action after a successful commit may itself fail. Never apply
             // the same edit twice on retry.
@@ -1420,6 +1473,12 @@ impl Editor {
         let sheet = self.sheet;
         let before = self.place();
         let (r, c, r2, c2) = self.selected_cells();
+        // Whole rows and columns come and go as many as are selected.
+        let lines = |lines: Option<std::ops::RangeInclusive<u32>>, one: u32| {
+            lines.map_or((one, 1), |l| (*l.start(), l.end() - l.start() + 1))
+        };
+        let (row, rows) = lines(self.whole(false), r);
+        let (col, cols) = lines(self.whole(true), c);
         let rtl = self.current().right_to_left;
         match action {
             Commit | Cancel => return Ok(()),
@@ -1507,16 +1566,16 @@ impl Editor {
                 }
             }
             InsertRow => {
-                self.session.insert_rows(sheet, r, 1)?;
+                self.session.insert_rows(sheet, row, rows)?;
             }
             DeleteRow => {
-                self.session.delete_rows(sheet, r, 1)?;
+                self.session.delete_rows(sheet, row, rows)?;
             }
             InsertCol => {
-                self.session.insert_cols(sheet, c, 1)?;
+                self.session.insert_cols(sheet, col, cols)?;
             }
             DeleteCol => {
-                self.session.delete_cols(sheet, c, 1)?;
+                self.session.delete_cols(sheet, col, cols)?;
             }
             Merge => {
                 if (r, c) == (r2, c2) {
@@ -1656,6 +1715,8 @@ impl Editor {
             action,
             Undo | Redo
                 | FontSize
+                | FontFamily
+                | Format
                 | InsertChart
                 | ApplyFilter
                 | ClearFilter
@@ -1726,7 +1787,12 @@ impl Editor {
                 |i| sheet.is_col_hidden(i),
             )
         };
+        // Whole rows and columns go through merged cells.
+        let whole = self.whole(true).is_some() || self.whole(false).is_some();
         let normalize_point = |r: u32, c: u32| -> Option<(u32, u32)> {
+            if whole {
+                return row(r).zip(col(c));
+            }
             if let Some(m) = l.merged_range_at(r, c) {
                 let visible_h =
                     l.row_offset(m.end_row.saturating_add(1)) - l.row_offset(m.start_row);
@@ -2150,6 +2216,14 @@ impl Editor {
             c2 = c2.min(cols.saturating_sub(1).max(c1));
         }
         let book = self.session.workbook();
+        // Whole rows and columns end with the last filled cell.
+        let sheet = self.current();
+        if self.whole(true).is_some() {
+            r2 = r2.min(sheet.max_row.max(r1));
+        }
+        if self.whole(false).is_some() {
+            c2 = c2.min(sheet.max_col.max(c1));
+        }
         let export = self
             .current()
             .range_to_tsv_ex(r1, c1, r2, c2, book, COPY_CELLS, COPY_BYTES);
@@ -2230,18 +2304,20 @@ impl Editor {
             self.finish(w, Err(error));
             return;
         }
-        self.begin_find(query);
+        w.global::<crate::FindBar>().set_result("".into());
+        self.begin_find(query, replace::options(w));
         self.continue_find(w, true);
         self.finish(w, Ok(()));
     }
 
-    fn begin_find(&mut self, query: &str) {
+    fn begin_find(&mut self, query: &str, options: jadawel_core::model::FindOptions) {
         self.find_timer.stop();
         self.viewport.find_matches.clear();
         self.viewport.current_find_match = None;
-        self.search = (!query.trim().is_empty()).then(|| Search {
+        self.search = (!query.is_empty()).then(|| Search {
             query: query.to_owned(),
-            matcher: FindMatcher::new(query),
+            options,
+            matcher: FindMatcher::with(query, options),
             of: (self.session.revision(), self.sheet),
             cursor: None,
             current: 0,
@@ -2339,6 +2415,22 @@ impl Editor {
         self.refresh_find(w);
         let selected = self.selection();
         let cell = (selected.focus_row, selected.focus_col);
+        // At either end, the search goes on in the other sheets.
+        let landed = self.search.as_ref().filter(|s| s.landed == Some(selected));
+        let landed = landed.map(|search| search.current);
+        let before = |found: &[(u32, u32)]| match (landed, forward) {
+            (Some(at), true) => found.len().saturating_sub(at + 1),
+            (Some(at), false) => at,
+            (None, true) => found.len() - found.partition_point(|&at| at <= cell),
+            (None, false) => found.partition_point(|&at| at < cell),
+        };
+        if self.search.as_ref().is_some_and(|search| search.done)
+            && before(&self.viewport.find_matches) == 0
+            && self.find_in_other_sheets(w, forward)
+        {
+            self.finish(w, Ok(()));
+            return;
+        }
         let found = &self.viewport.find_matches;
         let total = found.len();
         if let Some(search) = self.search.as_mut().filter(|_| total > 0) {
@@ -2368,8 +2460,8 @@ impl Editor {
         let Some(search) = self.search.as_ref().filter(|s| s.of != now) else {
             return;
         };
-        let query = search.query.clone();
-        self.begin_find(&query);
+        let (query, options) = (search.query.clone(), search.options);
+        self.begin_find(&query, options);
         self.continue_find(w, false);
         let selected = self.selection();
         let cell = (selected.focus_row, selected.focus_col);
@@ -2513,23 +2605,24 @@ impl Editor {
                     .collect::<Vec<_>>(),
             ))));
         }
-        let s = self.selection();
-        let (r, c) = (s.focus_row, s.focus_col);
+        let (r, c) = self.active();
         w.set_merged(self.layout.merged_range_at(r, c).is_some());
+        let filled = self.viewport.selection.and_then(|_| sheet.filled_by(r, c));
+        let from = filled.filter(|area| (area.start_row, area.start_col) != (r, c));
+        w.set_filled_from(
+            from.map(|area| format_cell_ref(area.start_row, area.start_col))
+                .unwrap_or_default()
+                .into(),
+        );
         w.set_address(if self.viewport.selection.is_some() {
             format_cell_ref(r, c).into()
         } else {
             "".into()
         });
-        let (r1, c1, r2, c2) = self.selected_cells();
-        let (sum, average) = statistics(book, sheet, self.viewport.selection);
+        let (count, sum, average) = statistics(book, sheet, self.viewport.selection);
         w.set_selection_sum(sum);
         w.set_selection_average(average);
-        w.set_count(
-            (u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1))
-                .to_string()
-                .into(),
-        );
+        w.set_count(count);
         let raw = self
             .viewport
             .selection
@@ -2594,6 +2687,9 @@ impl Editor {
                 .unwrap_or(FORMATS.len()) as i32,
         );
         self.sync_format(w);
+        self.sync_sizes(w);
+        self.sync_table(w);
+        self.viewport.filled = filled;
         self.paint(w);
     }
 

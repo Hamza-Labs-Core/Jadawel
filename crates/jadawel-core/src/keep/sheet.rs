@@ -9,7 +9,7 @@ use super::plan::SheetPlan;
 use super::strings::Strings;
 use super::xml::{adopt, child, elements, escape, place, raw, Edits};
 use super::{MAIN, R};
-use crate::model::Sheet;
+use crate::model::{Sheet, MAX_EXCEL_COLS};
 
 /// The order of the parts of a sheet.
 const ORDER: [&str; 39] = [
@@ -54,9 +54,6 @@ const ORDER: [&str; 39] = [
     "extLst",
 ];
 
-/// The reader gives up on the rest of a range of columns that is wider than this.
-const WIDEST: u32 = 1024;
-
 fn columns<'a, 'i>(root: Node<'a, 'i>) -> Vec<(Node<'a, 'i>, RangeInclusive<u32>)> {
     let list = child(root, "cols").into_iter().flat_map(elements);
     let list = list.filter(|n| n.tag_name().name() == "col");
@@ -69,15 +66,6 @@ fn columns<'a, 'i>(root: Node<'a, 'i>) -> Vec<(Node<'a, 'i>, RangeInclusive<u32>
     .collect()
 }
 
-/// Ranges of columns in the file that the model holds only the start of.
-pub(super) fn wide_columns(root: Node<'_, '_>) -> Vec<RangeInclusive<u32>> {
-    let ranges = columns(root).into_iter().map(|(_, range)| range);
-    ranges
-        .filter(|range| range.end().saturating_sub(*range.start()) > WIDEST)
-        .map(|range| range.start() + WIDEST + 1..=*range.end())
-        .collect()
-}
-
 /// The widths of the columns. Those that nobody changed stay as they were written.
 fn new_columns(root: Node<'_, '_>, new_root: Node<'_, '_>, old: &Sheet, sheet: &Sheet) -> String {
     let attributes = |node: Node<'_, '_>| -> String {
@@ -87,11 +75,13 @@ fn new_columns(root: Node<'_, '_>, new_root: Node<'_, '_>, old: &Sheet, sheet: &
             .collect()
     };
     let mut all: BTreeMap<u32, String> = BTreeMap::new();
-    let mut tails = Vec::new();
+    // As much as the reader takes of a damaged file.
+    let mut room = 4 * MAX_EXCEL_COLS;
     for (node, range) in columns(root) {
         let text = attributes(node);
-        let read = (*range.end()).min(range.start().saturating_add(WIDEST));
-        for column in *range.start()..=read {
+        let last = (*range.end()).min(range.start().saturating_add(room));
+        room -= (last + 1).saturating_sub(*range.start()).min(room);
+        for column in *range.start()..=last {
             if sheet.columns.contains_key(&column)
                 && !sheet.moved
                 && old.columns.get(&column) == sheet.columns.get(&column)
@@ -99,18 +89,10 @@ fn new_columns(root: Node<'_, '_>, new_root: Node<'_, '_>, old: &Sheet, sheet: &
                 all.insert(column, text.clone());
             }
         }
-        if read < *range.end() && !sheet.moved {
-            tails.push((read + 1..=*range.end(), text));
-        }
     }
     for (node, range) in columns(new_root) {
         for column in range {
             all.entry(column).or_insert_with(|| attributes(node));
-        }
-    }
-    for (range, text) in tails {
-        for column in range {
-            all.entry(column).or_insert_with(|| text.clone());
         }
     }
     let mut xml = String::new();
@@ -215,7 +197,8 @@ impl Changes<'_, '_> {
         }
     }
 
-    fn sizes(&mut self, old: &Sheet, sheet: &Sheet, new: Node<'_, '_>) {
+    /// `cells` says whether the rows are written again.
+    fn sizes(&mut self, old: &Sheet, sheet: &Sheet, cells: bool, new: Node<'_, '_>) {
         let Some(new) = child(new, "sheetFormatPr") else {
             return;
         };
@@ -223,9 +206,12 @@ impl Changes<'_, '_> {
         let width = old.default_col_width_px != sheet.default_col_width_px;
         let rows = old.rows != sheet.rows;
         let columns = old.columns != sheet.columns;
+        let own = height || old.custom_default_height != sheet.custom_default_height;
+        // Rows without cells are hidden, unless they say something else.
+        let hidden = cells && new.has_attribute("zeroHeight");
         let levels = new.has_attribute("outlineLevelRow") || new.has_attribute("outlineLevelCol");
         let Some(node) = child(self.root, "sheetFormatPr") else {
-            if height || width || levels {
+            if own || width || hidden || levels {
                 self.set("sheetFormatPr", raw(new));
             }
             return;
@@ -235,14 +221,12 @@ impl Changes<'_, '_> {
             ("defaultColWidth", width),
             ("outlineLevelRow", rows),
             ("outlineLevelCol", columns),
+            ("customHeight", own),
+            ("zeroHeight", cells),
         ] {
             if changed {
                 self.edits.attribute(node, name, new.attribute(name));
             }
-        }
-        if height {
-            self.edits.attribute(node, "customHeight", Some("1"));
-            self.edits.attribute(node, "zeroHeight", None);
         }
         if width {
             self.edits.attribute(node, "baseColWidth", None);
@@ -364,7 +348,7 @@ pub(super) fn write(
         changes.set("dimension", &dimension(sheet));
     }
     changes.view(old, sheet, own.copy, new);
-    changes.sizes(old, sheet, new);
+    changes.sizes(old, sheet, cells.is_none(), new);
     if old.columns != sheet.columns {
         changes.set("cols", &new_columns(root, new, old, sheet));
     }

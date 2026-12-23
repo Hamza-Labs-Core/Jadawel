@@ -3,13 +3,17 @@
 //! structural row/column shifting with A1 reference rewriting, and bounded undo/redo.
 
 mod axis;
+mod cell_change;
 mod cut;
 mod format;
 mod paste;
+mod replace;
+mod size;
 mod sort_filter;
+mod tables;
 mod totals;
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use chrono::NaiveDateTime;
@@ -18,13 +22,13 @@ use crate::clock::{CalcClock, CivilDate, MonotonicDeadline, SystemClock};
 use crate::drawing_shift;
 use crate::error::{JadawelError, Result};
 use crate::formula::{
-    recalculate_workbook_with_clock, recalculate_workbook_with_date_and_clock, EvalLimits,
-    RecalcReport,
+    gives_block, recalculate_workbook_with_clock, recalculate_workbook_with_date_and_clock, spill,
+    CellCoord, EvalLimits, RecalcReport,
 };
 use crate::keep::Step;
 use crate::model::{
     new_reference_state, Cell, CellError, CellStyle, CellValue, Color, DrawingChange, FreezePanes,
-    HorizontalAlign, MergedRange, Sheet, SourceFormat, VerticalAlign, Workbook,
+    HorizontalAlign, MergedRange, Sheet, SourceFormat, Spill, VerticalAlign, Workbook,
     MAX_CELL_TEXT_CHARS, MAX_EXCEL_COLS, MAX_EXCEL_ROWS, MAX_FONT_SIZE_PT, MAX_INDENT,
     MIN_CELL_SIZE_PX, MIN_FONT_SIZE_PT,
 };
@@ -49,6 +53,10 @@ pub use paste::{
     PASTE_CELL_FORMATS_MESSAGE, PASTE_FILTER_MESSAGE, PASTE_MERGE_MESSAGE,
     PASTE_NUMBER_FORMATS_MESSAGE, PASTE_SPACE_MESSAGE,
 };
+
+pub use replace::{ReplaceIn, ReplaceReport};
+pub use size::{HIDE_ALL_MESSAGE, MAX_COL_WIDTH_PX, MAX_ROW_HEIGHT_PX};
+pub use tables::{TableSetup, TABLE_ROWS_MESSAGE};
 
 /// Shown when merged cells make a fill impossible. Same wording as Excel.
 pub const MERGE_SIZE_MESSAGE: &str = "To do this, all the merged cells need to be the same size.";
@@ -163,6 +171,7 @@ impl StylePatch {
 enum UndoState {
     Full(Box<Workbook>),
     Rows(Box<sort_filter::RowChange>),
+    Cells(Box<cell_change::CellChange>),
 }
 
 #[derive(Debug, Clone)]
@@ -188,6 +197,7 @@ pub struct EditSession {
     undo_stack: VecDeque<UndoEntry>,
     redo_stack: VecDeque<UndoEntry>,
     history_bytes: usize,
+    measurer: Option<Arc<dyn crate::text::TextMeasurer>>,
 }
 
 impl std::fmt::Debug for EditSession {
@@ -240,6 +250,7 @@ impl EditSession {
             undo_stack: VecDeque::new(),
             redo_stack: VecDeque::new(),
             history_bytes: 0,
+            measurer: None,
         }
     }
 
@@ -480,6 +491,10 @@ impl EditSession {
                 }
                 entry.approx_bytes = change.size();
             }
+            UndoState::Cells(change) => {
+                change.swap(&mut self.wb);
+                entry.approx_bytes = change.size();
+            }
         }
         // Restore the exact visibility snapshot, including filters that have
         // not been reapplied since a visible cell was edited.
@@ -516,17 +531,24 @@ impl EditSession {
         rev
     }
 
-    /// Drawing parts held only by the history, each counted once.
-    fn history_drawing_bytes(&self) -> usize {
+    /// Drawing parts and columns held only by the history, each counted once.
+    fn history_shared_bytes(&self) -> usize {
         let mut seen = HashSet::new();
-        count_drawing_parts(&self.wb, &mut seen);
+        let mut columns = HashSet::new();
+        let mut count = |wb: &Workbook| {
+            let sheets = wb.sheets.iter();
+            let columns = sheets.map(|s| s.columns.unshared_bytes(&mut columns));
+            columns.sum::<usize>() + count_drawing_parts(wb, &mut seen)
+        };
+        count(&self.wb);
         let steps = self.undo_stack.iter().chain(&self.redo_stack);
         steps
             .filter_map(|entry| match &entry.state {
-                UndoState::Full(wb) => Some(wb),
+                UndoState::Full(wb) => Some(wb.as_ref()),
+                UndoState::Cells(change) => Some(&change.shell),
                 UndoState::Rows(_) => None,
             })
-            .map(|wb| count_drawing_parts(wb, &mut seen))
+            .map(count)
             .sum()
     }
 
@@ -554,7 +576,7 @@ impl EditSession {
         }
         while self
             .history_bytes
-            .saturating_add(self.history_drawing_bytes())
+            .saturating_add(self.history_shared_bytes())
             > MAX_HISTORY_BYTES
         {
             if let Some(ev) = self.redo_stack.pop_front() {
@@ -629,6 +651,8 @@ impl EditSession {
         let totals = totals::Totals::of(&self.wb);
         if cur_bytes <= MAX_HISTORY_BYTES {
             let prev_wb = self.wb.clone();
+            // An edit sees what somebody typed, and no results in cells of their own.
+            spill::retract(&mut self.wb);
             let _ = mutate(&mut self.wb, false);
             totals.follow(&mut self.wb);
             if !self.drawings_fit() {
@@ -673,10 +697,12 @@ impl EditSession {
                 self.clock.as_ref(),
                 proj,
             )?;
+            spill::retract(&mut self.wb);
             let rollback_token = mutate(&mut self.wb, true);
             totals.follow(&mut self.wb);
             if !self.drawings_fit() {
                 rollback(&mut self.wb, rollback_token);
+                spill::put_back(&mut self.wb);
                 return Err(drawings_too_large());
             }
             match self.recalculate() {
@@ -690,16 +716,24 @@ impl EditSession {
                 }
                 Ok(_) => {
                     rollback(&mut self.wb, rollback_token);
+                    spill::put_back(&mut self.wb);
                     Err(JadawelError::SecurityLimit(
                         "recalculation exceeded session cell budget".to_string(),
                     ))
                 }
                 Err(e) => {
                     rollback(&mut self.wb, rollback_token);
+                    spill::put_back(&mut self.wb);
                     Err(e)
                 }
             }
         }
+    }
+
+    /// The mark of a formula that fills more than its own cell at `at`.
+    fn spill_of(&self, at: CellCoord, formula: Option<&str>) -> Option<Arc<Spill>> {
+        let spills = formula.is_some_and(|formula| gives_block(&self.wb, at, formula));
+        spills.then(Arc::default)
     }
 
     fn total_cells(&self) -> usize {
@@ -728,7 +762,8 @@ impl EditSession {
     // before taking a checkpoint, including on the no-history transaction path.
     fn check_array_edit(&self, sheet: usize, target: MergedRange) -> Result<()> {
         for cell in self.wb.sheets[sheet].cells.values() {
-            let Some(array) = cell.array_range else {
+            // Something typed over a spilled result shows `#SPILL!` at its formula.
+            let Some(array) = cell.fixed_array() else {
                 continue;
             };
             if cell.formula.is_some()
@@ -774,10 +809,9 @@ impl EditSession {
                 "workbook cell budget exceeded".to_string(),
             ));
         }
-        let existing_style = self.wb.sheets[sheet_idx]
-            .get_cell(row, col)
-            .map(|c| c.style_id)
-            .unwrap_or(0);
+        let existing_style = format::base_style(&self.wb, &self.wb.sheets[sheet_idx], row, col);
+        // Without a cell, the style of the row or column would show again.
+        let inherits = self.wb.sheets[sheet_idx].empty_style(row, col).is_some();
         let want_quote_prefix = header_table_idx.is_none() && raw.starts_with('\'');
         let clear_qp_style_is_default =
             if !want_quote_prefix && self.wb.style(existing_style).quote_prefix {
@@ -790,6 +824,7 @@ impl EditSession {
         let removes_cell = header_table_idx.is_none()
             && raw.is_empty()
             && already_exists
+            && !inherits
             && clear_qp_style_is_default;
         let adds_cell = will_materialize && !already_exists;
 
@@ -805,75 +840,11 @@ impl EditSession {
                     removes_cell,
                     adds_cell,
                 },
-                |wb| {
-                    let target_style = if wb.style(existing_style).quote_prefix != want_quote_prefix
-                    {
-                        let mut next = wb.style(existing_style).clone();
-                        next.quote_prefix = want_quote_prefix;
-                        intern_style_in(wb, next)
-                    } else {
-                        existing_style
-                    };
-                    let raw_text = raw.strip_prefix('\'').unwrap_or(raw);
-                    let tbl = &mut wb.sheets[sheet_idx].tables[t_idx];
-                    let col_idx = tbl
-                        .column_index_for_col(col)
-                        .expect("header_table_idx checked column bounds");
-                    let old_col_name = tbl
-                        .columns
-                        .get(col_idx)
-                        .map(|c| c.name.clone())
-                        .unwrap_or_default();
-                    let tbl_display_name = tbl.display_name.clone();
-                    let tbl_internal_name = tbl.name.clone();
-                    let tbl_range = tbl.range;
-                    let preferred = (!raw_text.trim().is_empty()).then_some(raw_text);
-                    let unique_name = tbl.unique_column_name(preferred, Some(col_idx));
-                    if let Some(tc) = tbl.columns.get_mut(col_idx) {
-                        if tc.name != unique_name {
-                            tc.name = unique_name.clone();
-                            tbl.dirty = true;
-                        }
-                    }
-                    wb.sheets[sheet_idx].set_cell(
-                        row,
-                        col,
-                        Cell {
-                            value: CellValue::text(column_text(&unique_name)),
-                            formula: None,
-                            style_id: target_style,
-                            ..Cell::default()
-                        },
-                    );
-                    if !old_col_name.is_empty() && old_col_name != unique_name {
-                        rewrite_workbook_structured_refs(
-                            wb,
-                            Some((sheet_idx, tbl_range)),
-                            &StructuredRefRewrite::RenameColumn {
-                                table_name: &tbl_display_name,
-                                old_col: &old_col_name,
-                                new_col: &unique_name,
-                                rewrite_unqualified: true,
-                            },
-                        );
-                        if !tbl_internal_name.eq_ignore_ascii_case(&tbl_display_name) {
-                            rewrite_workbook_structured_refs(
-                                wb,
-                                None,
-                                &StructuredRefRewrite::RenameColumn {
-                                    table_name: &tbl_internal_name,
-                                    old_col: &old_col_name,
-                                    new_col: &unique_name,
-                                    rewrite_unqualified: false,
-                                },
-                            );
-                        }
-                    }
-                },
+                |wb| rename_table_header(wb, sheet_idx, t_idx, row, col, raw),
             );
         }
 
-        self.run_recalc_transaction_with_rollback(
+        let report = self.run_recalc_transaction_with_rollback(
             ArrayBudgetProjection::SetCell {
                 sheet: sheet_idx,
                 row,
@@ -884,10 +855,13 @@ impl EditSession {
             |wb, needs_rollback| {
                 let backup = needs_rollback.then(|| CellDeltaBackup {
                     sheet: sheet_idx,
-                    prev_cells: vec![(
-                        (row, col),
-                        wb.sheets[sheet_idx].get_cell(row, col).cloned(),
-                    )],
+                    prev_cells: next_row_of_table(&wb.sheets[sheet_idx], row, col)
+                        .chain([col])
+                        .map(|col| {
+                            let cell = wb.sheets[sheet_idx].get_cell(row, col).cloned();
+                            ((row, col), cell)
+                        })
+                        .collect(),
                     prev_tables: wb.sheets[sheet_idx].tables.clone(),
                     prev_max_row: wb.sheets[sheet_idx].max_row,
                     prev_max_col: wb.sheets[sheet_idx].max_col,
@@ -900,7 +874,7 @@ impl EditSession {
                     existing_style
                 };
                 if raw.is_empty() {
-                    if target_style == 0 {
+                    if target_style == 0 && !inherits {
                         wb.sheets[sheet_idx].cells.remove(&(row, col));
                         recompute_sheet_extents(&mut wb.sheets[sheet_idx]);
                     } else {
@@ -939,32 +913,21 @@ impl EditSession {
                             },
                         );
                     } else {
+                        let spills = gives_block(wb, (sheet_idx, row, col), trimmed);
                         wb.sheets[sheet_idx].set_cell(
                             row,
                             col,
                             Cell {
                                 value: CellValue::Empty,
                                 formula: Some(Arc::from(trimmed)),
+                                spill: spills.then(Arc::default),
                                 style_id: target_style,
                                 ..Cell::default()
                             },
                         );
                     }
                 } else {
-                    let val = if raw.contains('-')
-                        && wb
-                            .format_code_for(target_style)
-                            .is_some_and(crate::numfmt::is_calendar_date)
-                    {
-                        crate::hijri::parse_iso_datetime_to_serial(raw, wb.date_1904)
-                            .map(CellValue::Number)
-                            .unwrap_or_else(|| parse_literal_input(raw))
-                    } else if wb.format_code_for(target_style) == Some("@") {
-                        // A cell for text keeps what is typed, such as 007.
-                        CellValue::text(raw)
-                    } else {
-                        parse_literal_input(raw)
-                    };
+                    let val = typed_value(wb, target_style, raw);
                     wb.sheets[sheet_idx].set_cell(
                         row,
                         col,
@@ -978,8 +941,11 @@ impl EditSession {
                 }
                 // Typing directly under a table (without a total row) extends the table
                 // and its autofilter, unless the new row would overlap another table or a merge.
-                if header_table_idx.is_none() && !raw.is_empty() {
-                    maybe_extend_table_for_cell(&mut wb.sheets[sheet_idx], row, col);
+                if header_table_idx.is_none()
+                    && !raw.is_empty()
+                    && maybe_extend_table_for_cell(&mut wb.sheets[sheet_idx], row, col)
+                {
+                    tables::dress_row(wb, sheet_idx, row);
                 }
                 backup
             },
@@ -988,7 +954,15 @@ impl EditSession {
                     delta.restore(wb);
                 }
             },
-        )
+        )?;
+        let sheet = &self.wb.sheets[sheet_idx];
+        let wraps = sheet
+            .get_cell(row, col)
+            .is_some_and(|cell| self.wb.style(cell.style_id).alignment.wrap_text);
+        if wraps || sheet.rows.get(&row).is_some_and(|spec| spec.fitted) {
+            self.refit_rows(sheet_idx, row..=row);
+        }
+        Ok(report)
     }
 
     /// Fill an inclusive rectangular range down (`Ctrl+D`) or right (`Ctrl+R`) matching Excel
@@ -1156,6 +1130,7 @@ impl EditSession {
                             style_id: src.style_id,
                             hyperlink: src.hyperlink.clone(),
                             array_range: None,
+                            spill: src.spill.as_ref().map(|_| Arc::default()),
                         })
                     }
                 };
@@ -1324,16 +1299,19 @@ impl EditSession {
                             cell.value = CellValue::text(unique_name);
                             cell.formula = None;
                             cell.array_range = None;
+                            cell.spill = None;
                         }
                         continue;
                     }
+                    let inherits = sheet.empty_style(key.0, key.1).is_some();
                     if let Some(cell) = sheet.cells.get_mut(&key) {
-                        if cell.style_id == 0 {
+                        if cell.style_id == 0 && !inherits {
                             sheet.cells.remove(&key);
                         } else {
                             cell.value = CellValue::Empty;
                             cell.formula = None;
                             cell.array_range = None;
+                            cell.spill = None;
                         }
                     }
                 }
@@ -1415,16 +1393,19 @@ impl EditSession {
                             cell.value = CellValue::text(unique_name);
                             cell.formula = None;
                             cell.array_range = None;
+                            cell.spill = None;
                         }
                         continue;
                     }
+                    let inherits = sheet.empty_style(key.0, key.1).is_some();
                     if let Some(cell) = sheet.cells.get_mut(&key) {
-                        if cell.style_id == 0 {
+                        if cell.style_id == 0 && !inherits {
                             sheet.cells.remove(&key);
                         } else {
                             cell.value = CellValue::Empty;
                             cell.formula = None;
                             cell.array_range = None;
+                            cell.spill = None;
                         }
                     }
                 }
@@ -1476,7 +1457,12 @@ impl EditSession {
         self.check_coords(sheet_idx, r1, c1)?;
         self.check_coords(sheet_idx, r2, c2)?;
         let range = MergedRange::clamped(r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2));
-        self.check_style_range(sheet_idx, range)?;
+        let range = size::over_hidden_edges(&self.wb.sheets[sheet_idx], range);
+        let whole = size::is_all_rows(&(range.start_row..=range.end_row))
+            || size::is_all_cols(&(range.start_col..=range.end_col));
+        if !whole {
+            self.check_style_range(sheet_idx, range)?;
+        }
         if let Some(Some(code)) = &patch.num_fmt_code {
             if !number_format_is_valid(code) {
                 return Err(JadawelError::MalformedContent(
@@ -1485,9 +1471,22 @@ impl EditSession {
             }
         }
 
+        let points = patch.font_size_pt.filter(|p| p.is_finite());
+        let resizes = points.is_some()
+            || patch.wrap_text.is_some()
+            || patch.font_family.is_some()
+            || patch.indent.is_some()
+            || patch.num_fmt_code.is_some();
+        let rows = range.start_row..=range.end_row;
+        if whole {
+            self.set_axis_style(sheet_idx, range, patch)?;
+            if resizes {
+                self.refit_rows(sheet_idx, rows);
+            }
+            return Ok(());
+        }
         self.push_undo_checkpoint();
         let mut style_cache: BTreeMap<usize, usize> = BTreeMap::new();
-        let points = patch.font_size_pt.filter(|p| p.is_finite());
         let mut larger = false;
         for r in range.start_row..=range.end_row {
             if self.wb.sheets[sheet_idx].filtered_out(r) {
@@ -1509,8 +1508,10 @@ impl EditSession {
             }
         }
         if let Some(points) = points.filter(|_| larger) {
-            let rows = range.start_row..=range.end_row;
-            format::grow_rows(&mut self.wb.sheets[sheet_idx], rows, points);
+            format::grow_rows(&mut self.wb.sheets[sheet_idx], rows.clone(), points);
+        }
+        if resizes {
+            self.refit_rows(sheet_idx, rows);
         }
         Ok(())
     }
@@ -1591,7 +1592,7 @@ impl EditSession {
                             *start += count;
                         }
                         if *end >= at_row {
-                            *end += count;
+                            *end = (*end + count).min(MAX_EXCEL_ROWS - 1);
                         }
                     }
                     for m in &mut sheet.merged_cells {
@@ -1667,6 +1668,7 @@ impl EditSession {
                         delete: false,
                     },
                 );
+                tables::repaint(wb, sheet_idx);
             },
         )
     }
@@ -1765,7 +1767,10 @@ impl EditSession {
                         else {
                             return false;
                         };
-                        (*start, *end) = (range.start_row, range.end_row);
+                        // A run to the end of the sheet stays one.
+                        let to_end = *end >= MAX_EXCEL_ROWS - 1;
+                        *start = range.start_row;
+                        *end = if to_end { *end } else { range.end_row };
                         true
                     });
                     shrink_merges(&mut sheet.merged_cells, at_row, del_end, count, true);
@@ -1941,7 +1946,9 @@ impl EditSession {
                     let old_cols = std::mem::take(&mut sheet.columns);
                     for (c, spec) in old_cols {
                         let nc = if c >= at_col { c + count } else { c };
-                        sheet.columns.insert(nc, spec);
+                        if nc < MAX_EXCEL_COLS {
+                            sheet.columns.insert(nc, spec);
+                        }
                     }
                     for m in &mut sheet.merged_cells {
                         if m.start_col >= at_col {
@@ -2052,6 +2059,7 @@ impl EditSession {
                         delete: false,
                     },
                 );
+                tables::repaint(wb, sheet_idx);
             },
         )
     }
@@ -2101,6 +2109,7 @@ impl EditSession {
                     }
                     recompute_sheet_extents(sheet);
 
+                    let last_col = sheet.columns.get(&(MAX_EXCEL_COLS - 1)).cloned();
                     let old_cols = std::mem::take(&mut sheet.columns);
                     for (c, spec) in old_cols {
                         if c >= at_col && c < del_end {
@@ -2108,6 +2117,12 @@ impl EditSession {
                         }
                         let nc = if c >= del_end { c - count } else { c };
                         sheet.columns.insert(nc, spec);
+                    }
+                    if let Some(spec) = last_col {
+                        // Columns that are alike to the end of the sheet stay so.
+                        for c in MAX_EXCEL_COLS - count.min(MAX_EXCEL_COLS)..MAX_EXCEL_COLS {
+                            sheet.columns.insert(c, spec);
+                        }
                     }
                     shrink_merges(&mut sheet.merged_cells, at_col, del_end, count, false);
                     let mut deleted_tables: Vec<(String, String)> = Vec::new();
@@ -2262,6 +2277,7 @@ impl EditSession {
             entry.hidden = false;
             entry.height_px = Some(height_px.clamp(MIN_CELL_SIZE_PX, 2000.0));
         }
+        entry.fitted = false;
         Ok(())
     }
 
@@ -3377,14 +3393,28 @@ fn rewrite_workbook_structured_refs(
     drawings.finish(wb);
 }
 
-fn maybe_extend_table_for_cell(sheet: &mut Sheet, row: u32, col: u32) {
+/// The columns that typing in this cell adds a row to, when a table ends right above it.
+fn next_row_of_table(sheet: &Sheet, row: u32, col: u32) -> impl Iterator<Item = u32> {
+    sheet
+        .tables
+        .iter()
+        .find(|t| {
+            t.range.end_row.checked_add(1) == Some(row) && t.column_index_for_col(col).is_some()
+        })
+        .map(|t| t.range.start_col..=t.range.end_col)
+        .into_iter()
+        .flatten()
+}
+
+/// Whether the table got the row.
+fn maybe_extend_table_for_cell(sheet: &mut Sheet, row: u32, col: u32) -> bool {
     let Some(t_idx) = sheet.tables.iter().position(|t| {
         !t.total_row
             && t.range.end_row.checked_add(1) == Some(row)
             && col >= t.range.start_col
             && col <= t.range.end_col
     }) else {
-        return;
+        return false;
     };
     let candidate = MergedRange::clamped(
         row,
@@ -3402,9 +3432,10 @@ fn maybe_extend_table_for_cell(sheet: &mut Sheet, row: u32, col: u32) {
         .iter()
         .any(|&m| ranges_intersect(m, candidate));
     if overlaps_other_table || overlaps_merge || touches_array(sheet, candidate) {
-        return;
+        return false;
     }
     extend_table(&mut sheet.tables[t_idx], row);
+    true
 }
 
 /// Whether an array formula of several cells is in a range. Excel refuses a file that has
@@ -3649,7 +3680,8 @@ fn preflight_projected_array_budget(
             if cell.formula.is_none() {
                 continue;
             }
-            let Some(orig_ar) = cell.array_range else {
+            // A result that spills has its cells already.
+            let Some(orig_ar) = cell.fixed_array() else {
                 continue;
             };
             steps = steps.saturating_add(1);
@@ -3898,6 +3930,95 @@ fn validate_sheet_name(raw: &str, existing: &[Sheet], skip_idx: Option<usize>) -
     Ok(trimmed.to_string())
 }
 
+/// Type in the header cell of a table column, which renames the column in every formula.
+fn rename_table_header(
+    wb: &mut Workbook,
+    sheet_idx: usize,
+    t_idx: usize,
+    row: u32,
+    col: u32,
+    raw: &str,
+) {
+    let existing_style = format::base_style(wb, &wb.sheets[sheet_idx], row, col);
+    let target_style = if wb.style(existing_style).quote_prefix {
+        let mut next = wb.style(existing_style).clone();
+        next.quote_prefix = false;
+        intern_style_in(wb, next)
+    } else {
+        existing_style
+    };
+    let raw_text = raw.strip_prefix('\'').unwrap_or(raw);
+    let tbl = &mut wb.sheets[sheet_idx].tables[t_idx];
+    let col_idx = tbl
+        .column_index_for_col(col)
+        .expect("header_table_idx checked column bounds");
+    let old_col_name = tbl
+        .columns
+        .get(col_idx)
+        .map(|c| c.name.clone())
+        .unwrap_or_default();
+    let tbl_display_name = tbl.display_name.clone();
+    let tbl_internal_name = tbl.name.clone();
+    let tbl_range = tbl.range;
+    let preferred = (!raw_text.trim().is_empty()).then_some(raw_text);
+    let unique_name = tbl.unique_column_name(preferred, Some(col_idx));
+    if let Some(tc) = tbl.columns.get_mut(col_idx) {
+        if tc.name != unique_name {
+            tc.name = unique_name.clone();
+            tbl.dirty = true;
+        }
+    }
+    wb.sheets[sheet_idx].set_cell(
+        row,
+        col,
+        Cell {
+            value: CellValue::text(column_text(&unique_name)),
+            formula: None,
+            style_id: target_style,
+            ..Cell::default()
+        },
+    );
+    if !old_col_name.is_empty() && old_col_name != unique_name {
+        rewrite_workbook_structured_refs(
+            wb,
+            Some((sheet_idx, tbl_range)),
+            &StructuredRefRewrite::RenameColumn {
+                table_name: &tbl_display_name,
+                old_col: &old_col_name,
+                new_col: &unique_name,
+                rewrite_unqualified: true,
+            },
+        );
+        if !tbl_internal_name.eq_ignore_ascii_case(&tbl_display_name) {
+            rewrite_workbook_structured_refs(
+                wb,
+                None,
+                &StructuredRefRewrite::RenameColumn {
+                    table_name: &tbl_internal_name,
+                    old_col: &old_col_name,
+                    new_col: &unique_name,
+                    rewrite_unqualified: false,
+                },
+            );
+        }
+    }
+}
+
+/// The value of what is typed in a cell with this style. A date is typed by its digits.
+fn typed_value(wb: &Workbook, style_id: usize, raw: &str) -> CellValue {
+    if wb.format_code_for(style_id) == Some("@") {
+        // A cell for text keeps what is typed, such as 007.
+        return CellValue::text(raw);
+    }
+    let date = raw.contains('-')
+        && wb
+            .format_code_for(style_id)
+            .is_some_and(crate::numfmt::is_calendar_date);
+    date.then(|| crate::hijri::parse_iso_datetime_to_serial(raw, wb.date_1904))
+        .flatten()
+        .map_or_else(|| parse_literal_input(raw), CellValue::Number)
+}
+
 fn parse_literal_input(raw: &str) -> CellValue {
     let trimmed = raw.trim();
     if trimmed.eq_ignore_ascii_case("TRUE") {
@@ -3977,7 +4098,7 @@ fn count_drawing_parts(wb: &Workbook, seen: &mut HashSet<*const u8>) -> usize {
     total
 }
 
-/// Size of a workbook without the drawing parts it shares with other undo steps.
+/// Size of a workbook without the drawing parts and columns it shares with other undo steps.
 fn approx_workbook_bytes(wb: &Workbook) -> usize {
     let mut total = 1024usize.saturating_add(wb.title.len());
     for st in &wb.styles {
@@ -4039,7 +4160,6 @@ fn approx_workbook_bytes(wb: &Workbook) -> usize {
             .saturating_add(s.filter_parts.size())
             .saturating_add(s.filter_hidden_rows.len().saturating_mul(32))
             .saturating_add(s.auto_filter.as_ref().map_or(0, |f| f.approx_bytes()))
-            .saturating_add(s.columns.len().saturating_mul(32))
             .saturating_add(s.merged_cells.len().saturating_mul(24))
             .saturating_add(s.hidden_row_ranges.len().saturating_mul(8));
         for (key, value) in &s.local_names {
@@ -4142,8 +4262,13 @@ fn recompute_sheet_extents(sheet: &mut Sheet) {
 
 fn sheet_max_row_extent(sheet: &Sheet) -> u32 {
     let mut m = sheet.max_row;
-    for &(_, end) in &sheet.hidden_row_ranges {
-        m = m.max(end);
+    for &(start, end) in &sheet.hidden_row_ranges {
+        // The hidden rest of a sheet has nothing to lose.
+        m = m.max(if end >= MAX_EXCEL_ROWS - 1 {
+            start
+        } else {
+            end
+        });
     }
     if let Some(&r) = sheet.rows.keys().next_back() {
         m = m.max(r);
@@ -4164,7 +4289,12 @@ fn sheet_max_row_extent(sheet: &Sheet) -> u32 {
 
 fn sheet_max_col_extent(sheet: &Sheet) -> u32 {
     let mut m = sheet.max_col;
-    if let Some(&c) = sheet.columns.keys().next_back() {
+    // Columns that are hidden or formatted to the end of the sheet have nothing to lose.
+    let mut tail = MAX_EXCEL_COLS;
+    while tail > 0 && sheet.columns.contains_key(&(tail - 1)) {
+        tail -= 1;
+    }
+    if let Some((&c, _)) = sheet.columns.range(..tail).next_back() {
         m = m.max(c);
     }
     for mr in &sheet.merged_cells {
@@ -5228,7 +5358,7 @@ struct AxisEndpoint {
 /// Parse and shift whole-column (`A:A`, `$A:B`) or whole-row (`1:1`, `$1:5`) range references.
 /// Returns `Some((consumed_len, Some(shifted)))` on valid shift, `Some((consumed_len, None))`
 /// when shifted out of Excel bounds (`#REF!`), or `None` if `slice` does not start with one.
-fn parse_and_shift_whole_axis_range(
+pub(crate) fn parse_and_shift_whole_axis_range(
     slice: &str,
     d_row: i64,
     d_col: i64,

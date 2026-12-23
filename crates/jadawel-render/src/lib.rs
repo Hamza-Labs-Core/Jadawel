@@ -19,6 +19,7 @@ use tracing::trace;
 
 use jadawel_core::layout::{DisplayCommand, DisplayList, GridLayout, Rect, Viewport};
 use jadawel_core::model::{ChartKind, ChartModel, Color, HorizontalAlign, VerticalAlign, Workbook};
+use jadawel_core::table_looks;
 use jadawel_core::text::TextStyleSpec;
 
 /// Register runtime font bytes before rendering when bundled fonts are disabled.
@@ -146,6 +147,11 @@ impl Renderer {
         let mut clip_stack: Vec<Rect> = vec![full_clip];
         let mut mask_cache: Option<(Rect, Mask)> = None;
 
+        // Tables in one of our own looks are dark on a dark page.
+        let screen = |color: Color| {
+            let dark = theme.dark.then(|| table_looks::on_dark(color)).flatten();
+            dark.unwrap_or(color)
+        };
         for cmd in &dl.commands {
             let cur_clip = *clip_stack.last().unwrap_or(&full_clip);
             match cmd {
@@ -170,7 +176,7 @@ impl Renderer {
                     fill_rect(
                         &mut pixmap,
                         Rect::new(x, y, right - x, bottom - y),
-                        *color,
+                        screen(*color),
                         1.,
                         mask,
                     );
@@ -203,10 +209,19 @@ impl Renderer {
                     // A dark line is lighter on dark paper, as dark text is.
                     let ink = cell_ink::CellInk {
                         theme,
-                        fill: *background,
+                        fill: background.map(screen),
                         hyperlink: false,
                     }
-                    .resolve(Some(*color), false);
+                    .resolve(Some(screen(*color)), false);
+                    let parts = theme.dark && table_looks::parts_cells(*color, *background);
+                    let ink = if parts {
+                        theme.paper
+                    } else if theme.dark && table_looks::on_dark(*color).is_some() {
+                        // The thin lines of one table look the same on every row of it.
+                        screen(*color)
+                    } else {
+                        ink
+                    };
                     let ends = [*x1, *y1, *x2, *y2];
                     borders::draw(&mut pixmap, ends, *style, ink, scale, mask);
                 }
@@ -238,10 +253,10 @@ impl Renderer {
                 } => {
                     let ink = CellInk {
                         theme,
-                        fill: *background,
+                        fill: background.map(screen),
                         hyperlink: *is_hyperlink,
                     };
-                    let eff_color = ink.resolve(*color, *theme_text);
+                    let eff_color = ink.resolve(color.map(screen), *theme_text);
                     self.shaper.draw_cell_text(
                         |font| match font.color {
                             Some(c) => ink.resolve(Some(c), font.theme_text),

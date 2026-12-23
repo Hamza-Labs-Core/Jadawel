@@ -273,6 +273,7 @@ pub fn parse_delimited(
                 style_id: 0,
                 hyperlink: None,
                 array_range: None,
+                spill: None,
             },
         );
         Ok(())

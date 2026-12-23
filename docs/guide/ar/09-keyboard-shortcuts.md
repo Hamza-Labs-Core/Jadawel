@@ -12,8 +12,10 @@
 | <kbd>Ctrl+Shift+S</kbd>، <kbd>F12</kbd> | حفظ باسم |
 | <kbd>Ctrl+P</kbd> | طباعة أو حفظ بصيغة PDF |
 | <kbd>Ctrl+F</kbd> | بحث في الورقة |
+| <kbd>Ctrl+H</kbd> | بحث واستبدال |
 | <kbd>Ctrl+Shift+L</kbd> | فرز وتصفية |
 | <kbd>Alt+F1</kbd> | إدراج مخطط |
+| <kbd>Ctrl+T</kbd> أو <kbd>Ctrl+L</kbd> | تنسيق كجدول، أو تغيير الجدول |
 | <kbd>Ctrl+B</kbd> | غامق |
 | <kbd>Ctrl+I</kbd> | مائل |
 | <kbd>Ctrl+U</kbd> | تسطير |
@@ -51,6 +53,12 @@
 | <kbd>Ctrl+D</kbd> | تعبئة إلى الأسفل |
 | <kbd>Ctrl+R</kbd> | تعبئة إلى اليسار، أو إلى اليمين في الورقة التي تبدأ من اليسار |
 | <kbd>Delete</kbd> أو <kbd>Backspace</kbd> | مسح المحتوى |
+| <kbd>Ctrl+A</kbd> | تحديد الورقة كلها |
+| <kbd>Ctrl+Space</kbd> | تحديد العمود |
+| <kbd>Shift+Space</kbd> | تحديد الصف |
+| <kbd>Ctrl+9</kbd> | إخفاء الصفوف |
+| <kbd>Ctrl+0</kbd> | إخفاء الأعمدة |
+| مفتاح القائمة أو <kbd>Shift+F10</kbd> | فتح قائمة الأعمدة أو الصفوف المحددة |
 | <kbd>F2</kbd> | تحرير الخلية |
 | أي حرف | بدء الكتابة في الخلية |
 | <kbd>Esc</kbd> | إلغاء ما كتبته، أو إلغاء القص |
@@ -71,6 +79,7 @@
 | --- | --- |
 | <kbd>F3</kbd> أو <kbd>Enter</kbd> | النتيجة التالية |
 | <kbd>Shift+F3</kbd> أو <kbd>Shift+Enter</kbd> | النتيجة السابقة |
+| <kbd>Enter</kbd> في **استبدال بـ** | استبدال هذه النتيجة والانتقال إلى التالية |
 | <kbd>Esc</kbd> | إغلاق مربع البحث |
 | <kbd>Tab</kbd>، <kbd>Shift+Tab</kbd> | التنقل بين المربع وأزراره |
 

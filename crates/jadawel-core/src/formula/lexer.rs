@@ -1,5 +1,5 @@
 use crate::error::{JadawelError, Result};
-use crate::model::CellError;
+use crate::model::{CellError, CellValue};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Token {
@@ -7,6 +7,10 @@ pub enum Token {
     String(String),
     Bool(bool),
     Error(CellError),
+    /// `{1,2;3,4}`: how many columns, and the values row by row.
+    Array(usize, Vec<CellValue>),
+    /// All results of the cell before it, as in `A1#`.
+    Hash,
     Ident(String),
     SheetPrefix(String),
     ExternalRef(String),
@@ -178,6 +182,24 @@ pub(crate) fn tokenize_with_strings(
             continue;
         }
 
+        if ch == '#'
+            && i > 0
+            && !chars[i - 1].is_whitespace()
+            && matches!(tokens.last(), Some(Token::Ident(_)))
+        {
+            i += 1;
+            tokens.push(Token::Hash);
+            continue;
+        }
+
+        if ch == '{' {
+            let (cols, values, end) = array(&chars, i)?;
+            record_texts(&chars, i, end, offset, &mut record);
+            i = end;
+            tokens.push(Token::Array(cols, values));
+            continue;
+        }
+
         // Error literal (`#DIV/0!`, `#N/A`, `#NAME?`, `#REF!`, `#VALUE!`, `#NUM!`, `#NULL!`)
         if ch == '#' {
             let start = i;
@@ -193,6 +215,10 @@ pub(crate) fn tokenize_with_strings(
             }
             let raw: String = chars[start..i].iter().collect();
             let err = CellError::from_code(&raw).unwrap_or(CellError::Value);
+            // The results of a cell that is gone.
+            if i < len && chars[i] == '#' && err == CellError::Ref {
+                i += 1;
+            }
             tokens.push(Token::Error(err));
             continue;
         }
@@ -303,4 +329,73 @@ pub(crate) fn tokenize_with_strings(
 
     tokens.push(Token::Eof);
     Ok(tokens)
+}
+
+/// The constants in braces that start at `start`, and where they end. Excel allows no
+/// references or sums in there.
+fn array(chars: &[char], start: usize) -> Result<(usize, Vec<CellValue>, usize)> {
+    let wrong = || JadawelError::FormulaParse("malformed array constant".into());
+    let mut values = Vec::new();
+    let mut cols = None;
+    let mut in_row = 0;
+    let mut i = start + 1;
+    loop {
+        let mut quoted = false;
+        let from = i;
+        while let Some(&c) = chars.get(i) {
+            quoted ^= c == '"';
+            if !quoted && matches!(c, ',' | ';' | '}') {
+                break;
+            }
+            i += 1;
+        }
+        let end = *chars.get(i).ok_or_else(wrong)?;
+        let text: String = chars[from..i].iter().collect();
+        let text = text.trim();
+        let value = if let Some(text) = text.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
+            if text.replace("\"\"", "").contains('"') {
+                return Err(wrong());
+            }
+            CellValue::text(text.replace("\"\"", "\""))
+        } else if text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("false") {
+            CellValue::Bool(text.eq_ignore_ascii_case("true"))
+        } else if let Some(error) = CellError::from_code(text) {
+            CellValue::Error(error)
+        } else {
+            let number = text.parse::<f64>().ok().filter(|n| n.is_finite());
+            CellValue::Number(number.ok_or_else(wrong)?)
+        };
+        values.push(value);
+        in_row += 1;
+        i += 1;
+        if end != ',' {
+            if cols.is_some_and(|cols| cols != in_row) {
+                return Err(wrong());
+            }
+            cols = Some(std::mem::take(&mut in_row));
+        }
+        if end == '}' {
+            return Ok((cols.unwrap_or(1), values, i));
+        }
+    }
+}
+
+fn record_texts(
+    chars: &[char],
+    start: usize,
+    end: usize,
+    offset: usize,
+    record: &mut impl FnMut(std::ops::Range<usize>),
+) {
+    let mut open = None;
+    for (i, _) in chars[start..end]
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| **c == '"')
+    {
+        match open.take() {
+            Some(from) => record(from + offset..start + i + 1 + offset),
+            None => open = Some(start + i),
+        }
+    }
 }

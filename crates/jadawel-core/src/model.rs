@@ -2,7 +2,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Arc;
 
+use crate::columns::Columns;
 use crate::numfmt;
+pub use crate::search::{FindMatcher, FindOptions};
 use crate::table::{self, DxfStyle, OpaqueTablePart, Table, TableStyleDef};
 
 /// Default Excel column width in logical pixels (MDW=7, 8.43 chars -> 64px).
@@ -24,10 +26,6 @@ pub const MIN_CELL_SIZE_PX: f32 = 3.0;
 /// Number of leading characters of a cell's text that Find inspects (the same cap the
 /// layout applies before a cell is drawn).
 pub const FIND_SCAN_CHARS: usize = MAX_CELL_TEXT_CHARS;
-/// Upper bound on memoized per-string Find results kept by one [`FindMatcher`].
-const FIND_MEMO_MAX_ENTRIES: usize = 65_536;
-/// Longest Find needle, in characters, after trimming.
-const FIND_MAX_NEEDLE_CHARS: usize = 1_024;
 
 /// Effective size of a visible row or column: an explicit size of zero (or less) means
 /// "hidden", anything else is clamped up to [`MIN_CELL_SIZE_PX`]. `NaN` becomes the floor.
@@ -36,130 +34,6 @@ pub fn visible_size_px(explicit: Option<f32>, default_px: f32) -> f32 {
         Some(px) if px <= 0.0 => 0.0,
         Some(px) => px.max(MIN_CELL_SIZE_PX),
         None => default_px.max(MIN_CELL_SIZE_PX),
-    }
-}
-
-/// Case-insensitive substring test that allocates nothing and looks at no more than
-/// the first `max_chars` characters of `hay` as match starting points.
-fn contains_case_insensitive(hay: &str, needle: &[char], max_chars: usize) -> bool {
-    let Some(&first) = needle.first() else {
-        return false;
-    };
-    for (scanned, (idx, ch)) in hay.char_indices().enumerate() {
-        if scanned >= max_chars {
-            break;
-        }
-        if ch.to_lowercase().next() != Some(first) {
-            continue;
-        }
-        let mut lowered = hay[idx..].chars().flat_map(char::to_lowercase);
-        if needle.iter().all(|&n| lowered.next() == Some(n)) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Reusable matcher for Find.
-///
-/// The needle is lowercased once. Cell text is compared without building a lowercase
-/// copy, only its first [`FIND_SCAN_CHARS`] characters are inspected, and the result for
-/// each distinct shared string (`Arc` pointer, length and style) is memoized, so a
-/// workbook that references one huge shared string from many cells costs one scan.
-///
-/// The memo is keyed by pointer: use one matcher against one workbook snapshot only.
-#[derive(Debug, Clone)]
-pub struct FindMatcher {
-    needle: Vec<char>,
-    memo: HashMap<(usize, usize, usize), bool>,
-    scans: u64,
-}
-
-impl FindMatcher {
-    pub fn new(query: &str) -> Self {
-        Self {
-            needle: query
-                .trim()
-                .chars()
-                .flat_map(char::to_lowercase)
-                .take(FIND_MAX_NEEDLE_CHARS)
-                .collect(),
-            memo: HashMap::new(),
-            scans: 0,
-        }
-    }
-
-    /// How many texts this matcher really scanned: memoized answers are not counted.
-    /// A deterministic measure of Find work, for tests and diagnostics.
-    pub fn scans(&self) -> u64 {
-        self.scans
-    }
-
-    /// `true` when the query was blank, in which case nothing ever matches.
-    pub fn is_empty(&self) -> bool {
-        self.needle.is_empty()
-    }
-
-    /// Case-insensitive, allocation-free match against the leading part of `hay`.
-    pub fn matches_str(&self, hay: &str) -> bool {
-        contains_case_insensitive(hay, &self.needle, FIND_SCAN_CHARS)
-    }
-
-    fn memoized(
-        &mut self,
-        key: (usize, usize, usize),
-        compute: impl FnOnce(&[char]) -> bool,
-    ) -> bool {
-        if let Some(&hit) = self.memo.get(&key) {
-            return hit;
-        }
-        self.scans += 1;
-        let hit = compute(&self.needle);
-        if self.memo.len() < FIND_MEMO_MAX_ENTRIES {
-            self.memo.insert(key, hit);
-        }
-        hit
-    }
-
-    /// Whether `cell`'s displayed text or its formula contains the needle.
-    pub fn cell_matches(&mut self, cell: &Cell, wb: &Workbook) -> bool {
-        if self.needle.is_empty() {
-            return false;
-        }
-        if let Some(formula) = &cell.formula {
-            let key = (formula.as_ptr() as usize, formula.len(), usize::MAX);
-            if self.memoized(key, |needle| {
-                contains_case_insensitive(formula, needle, FIND_SCAN_CHARS)
-            }) {
-                return true;
-            }
-        }
-        let style_id = cell.style_id;
-        match &cell.value {
-            CellValue::Empty => false,
-            CellValue::Text(text) => {
-                let key = (text.as_ptr() as usize, text.len(), style_id);
-                self.memoized(key, |needle| {
-                    if wb.text_passes_through_format(style_id) {
-                        contains_case_insensitive(text, needle, FIND_SCAN_CHARS)
-                    } else {
-                        let shown = wb.format_cell_value(&cell.value, style_id);
-                        contains_case_insensitive(&shown, needle, FIND_SCAN_CHARS)
-                    }
-                })
-            }
-            CellValue::RichText(runs) => {
-                let key = (runs.as_ptr() as usize, runs.len(), style_id);
-                self.memoized(key, |needle| {
-                    let shown = wb.format_cell_value(&cell.value, style_id);
-                    contains_case_insensitive(&shown, needle, FIND_SCAN_CHARS)
-                })
-            }
-            other => {
-                let shown = wb.format_cell_value(other, style_id);
-                contains_case_insensitive(&shown, &self.needle, FIND_SCAN_CHARS)
-            }
-        }
     }
 }
 
@@ -483,6 +357,10 @@ pub enum CellError {
     Value,
     Circular,
     Limit,
+    /// Something is in the way of a result with several cells.
+    Spill,
+    /// There is nothing to show, as when `FILTER` finds nothing.
+    Calc,
 }
 
 impl CellError {
@@ -497,6 +375,8 @@ impl CellError {
             Self::Value => "#VALUE!",
             Self::Circular => "#CIRC!",
             Self::Limit => "#LIMIT!",
+            Self::Spill => "#SPILL!",
+            Self::Calc => "#CALC!",
         }
     }
 
@@ -511,6 +391,8 @@ impl CellError {
             "#VALUE!" => Some(Self::Value),
             "#CIRC!" => Some(Self::Circular),
             "#LIMIT!" => Some(Self::Limit),
+            "#SPILL!" => Some(Self::Spill),
+            "#CALC!" => Some(Self::Calc),
             _ => None,
         }
     }
@@ -586,8 +468,50 @@ pub struct Cell {
     /// Index into `Workbook::styles`.
     pub style_id: usize,
     pub hyperlink: Option<Arc<Hyperlink>>,
-    /// If this cell is the anchor of an array formula, stores the array range.
+    /// The cells that hold the results of this formula, if there are several.
     pub array_range: Option<MergedRange>,
+    /// The formula fills as many cells as its result needs (Excel calls it a dynamic
+    /// array). Without this, `array_range` was chosen by somebody and stays as it is.
+    pub spill: Option<Arc<Spill>>,
+}
+
+impl Cell {
+    /// The cells of an array formula that can only be changed together.
+    pub fn fixed_array(&self) -> Option<MergedRange> {
+        self.array_range.filter(|_| self.spill.is_none())
+    }
+
+    /// The same formula on its way to another place, where it fills other cells.
+    pub(crate) fn alone(mut self) -> Self {
+        if self.spill.is_some() {
+            self.spill = Some(Arc::default());
+            self.array_range = None;
+        }
+        self
+    }
+}
+
+/// What a formula that spills keeps with it. Between recalculations its results are in
+/// the cells, so this is only a mark.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Spill {
+    pub(crate) rows: u32,
+    pub(crate) cols: u32,
+    /// The last results, row by row, while they are not in the cells.
+    pub(crate) values: Vec<CellValue>,
+    /// They were in the cells until an edit began.
+    pub(crate) out: bool,
+}
+
+impl Spill {
+    pub(crate) fn range(&self, (row, col): (u32, u32)) -> MergedRange {
+        MergedRange::clamped(
+            row,
+            col,
+            row + self.rows.max(1) - 1,
+            col + self.cols.max(1) - 1,
+        )
+    }
 }
 
 /// Inclusive rectangular range of merged cells (0-based coordinates).
@@ -643,6 +567,8 @@ pub struct RowSpec {
     pub height_px: Option<f32>,
     pub hidden: bool,
     pub default_style_id: Option<usize>,
+    /// The height came from the content, not from the user, and follows the content.
+    pub fitted: bool,
     /// Depth in the outline, from 1 to 7 in a group.
     pub outline: u8,
     /// The group that ends here is closed.
@@ -812,7 +738,7 @@ pub struct Sheet {
     pub tab_color: Option<Color>,
     pub cells: BTreeMap<(u32, u32), Cell>,
     pub merged_cells: Vec<MergedRange>,
-    pub columns: BTreeMap<u32, ColumnSpec>,
+    pub columns: Columns,
     pub rows: BTreeMap<u32, RowSpec>,
     /// Compact inclusive `(start_row, end_row)` hidden empty-row runs (e.g. from ODS repeats).
     pub hidden_row_ranges: Vec<(u32, u32)>,
@@ -834,6 +760,8 @@ pub struct Sheet {
     pub(crate) table_filter_active: bool,
     pub default_col_width_px: f32,
     pub default_row_height_px: f32,
+    /// The user chose the height of all rows. Otherwise it comes from the font.
+    pub(crate) custom_default_height: bool,
     pub freeze_panes: FreezePanes,
     pub images: Vec<ImagePlaceholder>,
     pub charts: Vec<ChartModel>,
@@ -884,7 +812,7 @@ impl Sheet {
             tab_color: None,
             cells: BTreeMap::new(),
             merged_cells: Vec::new(),
-            columns: BTreeMap::new(),
+            columns: Columns::default(),
             rows: BTreeMap::new(),
             hidden_row_ranges: Vec::new(),
             has_comments: false,
@@ -899,6 +827,7 @@ impl Sheet {
             filter_hidden_rows: Default::default(),
             default_col_width_px: DEFAULT_COL_WIDTH_PX,
             default_row_height_px: DEFAULT_ROW_HEIGHT_PX,
+            custom_default_height: false,
             freeze_panes: FreezePanes::default(),
             images: Vec::new(),
             charts: Vec::new(),
@@ -972,6 +901,27 @@ impl Sheet {
             Some(spec) => visible_size_px(spec.height_px, self.default_row_height_px),
             None => visible_size_px(None, self.default_row_height_px),
         }
+    }
+
+    /// The cells that a formula fills with its result, if this cell is one of them.
+    pub fn filled_by(&self, row: u32, col: u32) -> Option<MergedRange> {
+        self.get_cell(row, col)?;
+        let mut before = self.cells.range(..=(row, u32::MAX)).rev();
+        before.find_map(|(_, cell)| {
+            let range = cell.array_range.filter(|_| cell.spill.is_some())?;
+            let one = (range.start_row, range.start_col) == (range.end_row, range.end_col);
+            (range.contains(row, col) && !one).then_some(range)
+        })
+    }
+
+    /// The style that an empty cell has from its row, or else from its column.
+    pub fn empty_style(&self, row: u32, col: u32) -> Option<usize> {
+        let row = self.rows.get(&row).and_then(|spec| spec.default_style_id);
+        row.or_else(|| {
+            let spec = self.columns.get(&col);
+            spec.and_then(|spec| spec.default_style_id)
+        })
+        .filter(|&id| id != 0)
     }
 
     pub fn is_col_hidden(&self, col: u32) -> bool {

@@ -247,10 +247,7 @@ fn settings_of_sheets_rows_and_columns_are_named() {
             r#"<col min="1" max="2" width="12" outlineLevel="1"/>"#,
             None,
         ),
-        (
-            r#"<col min="3" max="16384" width="9" hidden="1"/>"#,
-            Some(K::RowsColumns),
-        ),
+        (r#"<col min="3" max="16384" width="9" hidden="1"/>"#, None),
     ] {
         let package = Package::new().before(ARABIC, "<sheetData>", &format!("<cols>{xml}</cols>"));
         let expected: Vec<(K, &[usize])> = kind.into_iter().map(|k| (k, &[1][..])).collect();
@@ -262,7 +259,7 @@ fn settings_of_sheets_rows_and_columns_are_named() {
             r#"defaultRowHeight="15""#,
             r#"defaultRowHeight="15" zeroHeight="1""#,
         ),
-        &[(K::RowsColumns, &[1])],
+        &[],
         "rows hidden by default",
     );
     check(

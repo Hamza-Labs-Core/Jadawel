@@ -10,13 +10,14 @@ use super::plan::Plan;
 use super::sheet::Ids;
 use super::strings::Strings;
 use super::xml::{child, elements, escape, raw, Edits};
-use super::{styles, workbook, MAIN, R};
+use super::{metadata, styles, workbook, MAIN, R};
 use crate::security::{percent_decoded, resolve_ooxml_target, sanitize_zip_path, SecurityLimits};
 
 const TYPES: &str = "[Content_Types].xml";
 const BOOK: &str = "xl/workbook.xml";
 const STYLES: &str = "xl/styles.xml";
 const STRINGS: &str = "xl/sharedStrings.xml";
+const METADATA: &str = "xl/metadata.xml";
 const PACKAGE: &str = "http://schemas.openxmlformats.org/package/2006";
 const SHEET_TYPE: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml";
 
@@ -440,6 +441,21 @@ pub(super) fn write(mut plan: Plan<'_>, rebuilt: &[u8]) -> Option<Vec<u8>> {
     };
     let new_strings = rebuilt.text(STRINGS)?;
     let mut strings = Strings::new(&plan, old_strings.as_deref(), &new_strings)?;
+    let old_link = old_book.iter().find(|link| link.is("sheetMetadata"));
+    let metadata_path = old_link
+        .and_then(|link| link.part.clone())
+        .unwrap_or_else(|| METADATA.to_owned());
+    let mut cells = wb.sheets.iter().flat_map(|sheet| sheet.cells.values());
+    let new_metadata = match cells.any(|cell| cell.spill.is_some()) {
+        true => {
+            let old = plan.archive.text(&metadata_path);
+            let found = old.and_then(|xml| metadata::extend(&xml));
+            let (xml, mark) = found.unwrap_or((rebuilt.text(METADATA), 1));
+            strings.spills = mark;
+            xml
+        }
+        false => None,
+    };
 
     // The sheets, with the links that the model has for them.
     let mut names: HashSet<String> = plan.source.part_names().iter().cloned().collect();
@@ -609,6 +625,7 @@ pub(super) fn write(mut plan: Plan<'_>, rebuilt: &[u8]) -> Option<Vec<u8>> {
     // The workbook, and the links from there.
     let changed = strings.is_some()
         || styles.is_some()
+        || new_metadata.is_some()
         || sheets.iter().any(|s| matches!(s.body, Body::New(_)));
     let sheet_kinds = ["worksheet", "chartsheet", "dialogsheet", "macrosheet"];
     let mut book_links: Vec<Link> = Vec::new();
@@ -646,6 +663,7 @@ pub(super) fn write(mut plan: Plan<'_>, rebuilt: &[u8]) -> Option<Vec<u8>> {
     for (path, kind, there) in [
         (STYLES, "styles", styles.is_some()),
         (STRINGS, "sharedStrings", strings.is_some()),
+        (&*metadata_path, "sheetMetadata", new_metadata.is_some()),
     ] {
         if there && !book_links.iter().any(|link| link.is(kind)) {
             book_links.push(Link {
@@ -674,6 +692,16 @@ pub(super) fn write(mut plan: Plan<'_>, rebuilt: &[u8]) -> Option<Vec<u8>> {
         } else if package.plan.archive.has(path) {
             package.copy(path);
         }
+    }
+    if let Some(xml) = new_metadata {
+        package.add(&metadata_path, Body::New(xml.into_bytes()));
+        package.types.insert(
+            metadata_path.to_ascii_lowercase(),
+            format!("{SHEET_TYPE}.sheetMetadata+xml"),
+        );
+    } else if package.plan.archive.has(&metadata_path) {
+        // The rebuilt file may have one too, which knows less.
+        package.copy(&metadata_path);
     }
     for sheet in &mut sheets {
         let body = std::mem::replace(&mut sheet.body, Body::Source);

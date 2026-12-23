@@ -331,7 +331,7 @@ mod tests {
         assert_eq!(back.invoke_view_state(), saved);
         assert_eq!((back.get_active_sheet(), back.get_zoom()), (1, 150));
         assert_eq!(back.get_address(), win.get_address());
-        assert_eq!(back.get_count(), "12");
+        assert_eq!(back.get_count(), win.get_count());
         assert!(!back.get_dirty() && !back.get_pending_edit());
         // What is typed goes to the cell that is shown.
         back.set_draft("7".into());
