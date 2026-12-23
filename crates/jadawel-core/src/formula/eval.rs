@@ -8,6 +8,7 @@ use tracing::{debug, warn};
 use crate::clock::{CalcClock, CivilDate, ClockError, MonotonicDeadline, SystemClock};
 use crate::error::Result;
 use crate::formula::ast::{BinaryOp, CellCoord, DependencyGraph, Expr, UnaryOp};
+use crate::formula::cells::RangeKey;
 use crate::formula::parser::parse_formula;
 use crate::hijri::{self, HijriDate, HijriLang};
 use crate::model::{
@@ -929,7 +930,7 @@ struct EvalCtx<'a, 'c> {
     limit_coords: BTreeSet<CellCoord>,
     /// What the ranges that were read add up to. Every cell of a range is worked out
     /// before the first formula that reads it, so the next one can use the same totals.
-    totals: Option<HashMap<(usize, u32, u32, u32, u32), RangeTotals>>,
+    totals: Option<HashMap<RangeKey, RangeTotals>>,
     circular: &'a HashSet<CellCoord>,
 }
 
