@@ -19,13 +19,15 @@ use maktab_kit::print::{
     session::{Config, Extra, Outcome, Printers, System},
     setup::{Orientation, Paper as Sized, Scale},
     tiny_skia_path::{Path as Shape, PathBuilder, Transform},
-    Cancel, Info, Pages, Printout, Result, Setup, Source,
+    Cancel, Error, Info, Pages, Printout, Result, Setup, Source,
 };
 
 /// Points in one pixel of a sheet at 100%.
 const POINTS: f64 = 0.75;
 /// As small as a sheet is made to fit, like Excel.
 const SMALLEST: f64 = 0.1;
+/// More pages than this come from a forgotten cell far away.
+const PAGES: usize = 20_000;
 
 /// What the desktop does for the print window. Tests bring their own, so that
 /// nothing reaches a real printer.
@@ -192,7 +194,7 @@ impl Source for Paper {
             };
             let part = Part::new(&self.book, index, &areas, setup);
             for area in &areas {
-                part.cut(area, parts.len(), &mut leaves);
+                part.cut(area, parts.len(), &mut leaves)?;
             }
             parts.push(part);
         }
@@ -200,7 +202,7 @@ impl Source for Paper {
             // An empty sheet is an empty page.
             let nothing = [MergedRange::clamped(0, 0, 0, 0)];
             let part = Part::new(&self.book, self.sheet, &nothing, setup);
-            part.cut(&nothing[0], 0, &mut leaves);
+            part.cut(&nothing[0], 0, &mut leaves)?;
             parts.push(part);
         }
         let rtl = self.book.sheets[self.sheet].right_to_left;
@@ -490,7 +492,7 @@ impl Part {
     }
 
     /// The pages of a range.
-    fn cut(&self, area: &MergedRange, part: usize, leaves: &mut Vec<Leaf>) {
+    fn cut(&self, area: &MergedRange, part: usize, leaves: &mut Vec<Leaf>) -> Result<()> {
         let grid = &self.grid;
         let (w, h) = self.paper();
         let rows = cut(
@@ -513,6 +515,9 @@ impl Part {
             |x| grid.col_offset(grid.col_at_x(x)),
             &self.col_breaks,
         );
+        if leaves.len() + rows.len().saturating_mul(cols.len()) > PAGES {
+            return Err(Error::TooManyPages);
+        }
         let leaf = |rows: &Span, cols: &Span| Leaf {
             part,
             rows: *rows,
@@ -529,11 +534,12 @@ impl Part {
                     .flat_map(|c| rows.iter().map(move |r| leaf(r, c))),
             );
         }
+        Ok(())
     }
 }
 
 /// Cuts a length into pages between the rows or columns. One that is longer
-/// than a page goes on over the next.
+/// than a page goes on over the next. It stops when there are too many.
 fn cut(
     (from, to): Span,
     room: f64,
@@ -560,7 +566,7 @@ fn cut(
         }
         out.push((at, end));
         at = end;
-        if at >= to - 0.01 {
+        if at >= to - 0.01 || out.len() > PAGES {
             return out;
         }
     }

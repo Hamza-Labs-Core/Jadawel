@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use jadawel_core::model::{FreezePanes, MergedRange, SourceFormat};
+use jadawel_core::model::{FreezePanes, MergedRange, SourceFormat, MAX_EXCEL_COLS, MAX_EXCEL_ROWS};
 use jadawel_core::{Cell, CellValue, EditSession, GridLayout, Sheet, Viewport, Workbook};
 use jadawel_render::{RenderTheme, Renderer};
 use jadawel_slint::print::{Desktop, Paper};
@@ -251,6 +251,14 @@ fn empty_and_strange_sheets_print() {
             assert!(!build(&paper, &setup).sheets.is_empty());
         }
     }
+
+    // A forgotten cell in the last corner is not worth millions of pages.
+    session
+        .set_cell_input(0, MAX_EXCEL_ROWS - 1, MAX_EXCEL_COLS - 1, "x")
+        .unwrap();
+    let paper = Paper::new(session.workbook().clone(), 0, None, "Far");
+    let result = paper.build(&first(&paper), &Cancel::default());
+    assert_eq!(result.err(), Some(Error::TooManyPages));
 }
 
 static JOBS: Mutex<Vec<(usize, JobOptions)>> = Mutex::new(vec![]);
