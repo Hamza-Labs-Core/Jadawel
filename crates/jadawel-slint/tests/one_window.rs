@@ -225,8 +225,8 @@ fn find_keeps_a_cell_that_is_being_typed() {
     assert_eq!(w.get_draft(), "new");
 }
 
-#[test]
-fn a_large_sheet_is_searched_in_turns() {
+/// 150,000 numbers in column A and "needle" below them.
+fn needle_at_the_end() -> Sheet {
     let mut sheet = Sheet::new("Large");
     for row in 0..150_000 {
         sheet.set_cell(
@@ -239,7 +239,21 @@ fn a_large_sheet_is_searched_in_turns() {
         );
     }
     sheet.set_cell(150_000, 0, text("needle"));
-    let (w, _) = open(vec![sheet]);
+    sheet
+}
+
+fn finish_searching(w: &JadawelEditor) {
+    for _ in 0..5_000 {
+        if !w.get_find_status().ends_with('+') {
+            break;
+        }
+        mock_elapsed_time(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn a_large_sheet_is_searched_in_turns() {
+    let (w, _) = open(vec![needle_at_the_end()]);
     chord(&w, &[Key::Control], "f");
     w.set_find_query("needle".into());
     let started = std::time::Instant::now();
@@ -250,16 +264,112 @@ fn a_large_sheet_is_searched_in_turns() {
         "0 / 0+",
         "typing waited {typed:?} for the whole sheet"
     );
-    for _ in 0..5_000 {
-        if !w.get_find_status().ends_with('+') {
-            break;
-        }
-        mock_elapsed_time(Duration::from_millis(2));
-    }
+    finish_searching(&w);
     assert_eq!(
         (w.get_find_status().as_str(), w.get_address().as_str()),
         ("1 / 1", "A150001")
     );
+}
+
+#[test]
+fn a_late_result_leaves_a_selection_that_moved() {
+    let (w, _) = open(vec![needle_at_the_end()]);
+    chord(&w, &[Key::Control], "f");
+    w.set_find_query("needle".into());
+    w.invoke_find_changed("needle".into());
+    assert_eq!(w.get_find_status(), "0 / 0+");
+    w.invoke_focus_grid();
+    press(&w, Key::RightArrow);
+    assert_eq!(w.get_address(), "B1");
+    finish_searching(&w);
+    assert_eq!(
+        (w.get_find_status().as_str(), w.get_address().as_str()),
+        ("1 / 1", "B1")
+    );
+    // What is typed next goes where the person is, not over the match.
+    press(&w, "5");
+    press(&w, Key::Return);
+    assert_eq!(w.get_address(), "B2");
+    finish_searching(&w);
+    press(&w, Key::F3);
+    assert_eq!(
+        (w.get_address().as_str(), w.get_draft().as_str()),
+        ("A150001", "needle")
+    );
+}
+
+#[test]
+fn a_step_after_an_edit_goes_on_from_the_selected_cell() {
+    for (keys, cell) in [(&[][..], "B2"), (&[Key::Shift][..], "B8")] {
+        let (w, _) = open(vec![blocks(false)]);
+        chord(&w, &[Key::Control], "f");
+        type_text(&w, "item");
+        assert_eq!(w.get_address(), "B1");
+        w.invoke_focus_grid();
+        type_text(&w, "done");
+        chord(&w, keys, Key::F3);
+        assert_eq!(w.get_address(), cell);
+        assert!(w.get_find_status().ends_with(" / 4"));
+    }
+    // The selection moved off the matches: the same rule.
+    let (w, _) = open(vec![blocks(false)]);
+    chord(&w, &[Key::Control], "f");
+    type_text(&w, "item");
+    w.invoke_focus_grid();
+    for _ in 0..4 {
+        press(&w, Key::DownArrow);
+    }
+    assert_eq!(w.get_address(), "B5");
+    press(&w, Key::F3);
+    assert_eq!(w.get_address(), "B7");
+}
+
+#[test]
+fn a_step_on_another_sheet_starts_from_its_selected_cell() {
+    for (keys, cells) in [
+        (&[][..], ["A5", "A7", "A5"]),
+        (&[Key::Shift][..], ["A7", "A5", "A7"]),
+    ] {
+        let mut second = Sheet::new("Second");
+        second.set_cell(4, 0, text("item"));
+        second.set_cell(6, 0, text("item"));
+        let (w, _) = open(vec![blocks(false), second]);
+        chord(&w, &[Key::Control], "f");
+        type_text(&w, "item");
+        press(&w, Key::Return);
+        assert!(w.invoke_action(EditAction::SelectSheet, 1));
+        for cell in cells {
+            chord(&w, keys, Key::F3);
+            assert_eq!(w.get_address(), cell);
+        }
+    }
+}
+
+#[test]
+fn steps_pass_a_match_in_a_hidden_row() {
+    let mut sheet = blocks(false);
+    sheet.hidden_row_ranges = vec![(1, 1)];
+    let (w, _) = open(vec![sheet]);
+    chord(&w, &[Key::Control], "f");
+    type_text(&w, "item");
+    for status in ["2 / 5", "3 / 5", "4 / 5", "5 / 5", "1 / 5"] {
+        press(&w, Key::F3);
+        assert_eq!(w.get_find_status(), status);
+    }
+}
+
+#[test]
+fn save_works_from_the_find_box_and_undo_stays_in_it() {
+    let (w, _) = open(vec![blocks(false)]);
+    press(&w, "x");
+    press(&w, Key::Return);
+    chord(&w, &[Key::Control], "f");
+    type_text(&w, "item");
+    chord(&w, &[Key::Control], "z");
+    assert!(w.get_can_undo(), "the edit in the sheet stays");
+    assert!(w.get_find_open() && w.get_dialog().is_empty());
+    chord(&w, &[Key::Control], "s");
+    assert_eq!(w.get_dialog(), "save");
 }
 
 #[test]
