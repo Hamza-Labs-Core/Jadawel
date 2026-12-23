@@ -1401,7 +1401,8 @@ fn parse_worksheet(
                     .and_then(|s| s.parse::<f32>().ok())
                 {
                     if ht > 0.0 {
-                        sheet.default_row_height_px = (ht * (96.0 / 72.0)).clamp(12.0, 400.0);
+                        sheet.default_row_height_px =
+                            (ht * (96.0 / 72.0)).clamp(12.0, crate::edit::MAX_ROW_HEIGHT_PX);
                     }
                 }
                 sheet.custom_default_height = is_xml_true(section.attribute("customHeight"));

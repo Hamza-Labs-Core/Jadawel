@@ -80,6 +80,8 @@ Formulas, names and charts that use the cells follow them. Press <kbd>Esc</kbd> 
 
 If you select only one row, <kbd>Ctrl+D</kbd> fills it from the row above. If you select only one column, <kbd>Ctrl+R</kbd> fills it from the column before it.
 
+If you select a whole column, it is filled down to the last row that has something in it.
+
 ## When nothing is pasted
 
 - *Nothing to paste.* The clipboard is empty, or holds something that is not cells or text, such as a picture.

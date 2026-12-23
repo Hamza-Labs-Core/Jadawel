@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Turning a range into a table, changing it, and back into a range. Each is one step of
 //! the history, however much it takes.
+use super::format::{too_many_formats, MAX_CELL_FORMATS};
 use super::*;
-use crate::formula::tables::cells;
+use crate::formula::parse_formula;
+use crate::formula::tables::{cells, let_names};
 use crate::model::col_index_to_name;
 use crate::table_looks::{install, paint, painted};
 use crate::table_xml::{
@@ -12,6 +14,9 @@ use crate::table_xml::{
 
 /// Shown for a table that has only a header.
 pub const TABLE_ROWS_MESSAGE: &str = "A table needs a row under its header.";
+/// Shown when a header or total row would split the cells beside a table.
+pub const TABLE_ROOM_MESSAGE: &str =
+    "There is no room for this row. Make an empty row next to the table first.";
 
 /// The totals that a column can have, as files name them, with their code in `SUBTOTAL`.
 const TOTALS: [(&str, u32); 8] = [
@@ -108,12 +113,13 @@ pub(super) fn dress_row(wb: &mut Workbook, sheet: usize, row: u32) {
         }
     }
     if let Some(look) = painted(&table) {
-        paint(wb, sheet, &table, Some(look), row..=row);
+        paint(wb, sheet, &table, Some(look), row..=row, |_, _| true);
     }
 }
 
-/// Give columns and rows that came into painted tables their colours.
-pub(super) fn repaint(wb: &mut Workbook, sheet: usize) {
+/// Give columns and rows that came into painted tables their colours. Of the cells without
+/// a fill only the `new` ones get one: somebody took it from the others.
+pub(super) fn repaint(wb: &mut Workbook, sheet: usize, new: impl Fn(u32, u32) -> bool) {
     let tables: Vec<Table> = wb.sheets[sheet]
         .tables
         .iter()
@@ -122,7 +128,7 @@ pub(super) fn repaint(wb: &mut Workbook, sheet: usize) {
         .collect();
     for table in tables {
         let rows = table.range.start_row..=table.range.end_row;
-        paint(wb, sheet, &table, painted(&table), rows);
+        paint(wb, sheet, &table, painted(&table), rows, &new);
     }
 }
 
@@ -133,6 +139,13 @@ fn paintable(table: &Table) -> bool {
 
 /// `formula` with every reference to a table that `range` knows as cells instead.
 fn without_table(formula: &str, range: impl Fn(&str, &str) -> Option<String>) -> String {
+    let mut own = Vec::new();
+    if formula.to_ascii_uppercase().contains("LET(") {
+        if let Ok(expr) = parse_formula(formula, EvalLimits::default().max_depth) {
+            let_names(&expr, &mut own);
+        }
+    }
+    let is_own = |name: &str| own.iter().any(|n| cut::same_name(n, name));
     let mut out = String::with_capacity(formula.len());
     let mut i = 0;
     while let Some(ch) = formula[i..].chars().next() {
@@ -173,7 +186,7 @@ fn without_table(formula: &str, range: impl Fn(&str, &str) -> Option<String>) ->
             i += ch.len_utf8();
             continue;
         }
-        let bare = !formula[name_end..].starts_with(['(', '!']);
+        let bare = !formula[name_end..].starts_with(['(', '!']) && !is_own(name);
         match bare.then(|| range(name, "[]")).flatten() {
             Some(cells) => out.push_str(&cells),
             None => out.push_str(name),
@@ -264,7 +277,7 @@ fn release(wb: &mut Workbook, home: usize, table: &Table) {
 
 impl EditSession {
     /// Run several edits as one step. Nothing changes when one of them fails.
-    fn as_one_step<T>(&mut self, run: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+    pub(super) fn as_one_step<T>(&mut self, run: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let before = (self.wb.clone(), self.recalc.clone(), self.revision);
         let undo = std::mem::take(&mut self.undo_stack);
         let redo = std::mem::take(&mut self.redo_stack);
@@ -367,6 +380,7 @@ impl EditSession {
         if same && (name.is_empty() || name == now.name) {
             return Ok(());
         }
+        let formats = self.wb.styles.len();
         if !name.is_empty() && name != now.name {
             self.rename_table(sheet, id, name)?;
         }
@@ -411,7 +425,10 @@ impl EditSession {
         install(&mut self.wb, setup.style.as_deref());
         if look.is_some() || (was_painted.is_some() && paintable(&table)) {
             let rows = table.range.start_row..=table.range.end_row;
-            paint(&mut self.wb, sheet, &table, look, rows);
+            paint(&mut self.wb, sheet, &table, look, rows, |_, _| true);
+        }
+        if self.wb.styles.len() > formats && self.wb.styles.len() > MAX_CELL_FORMATS {
+            return Err(too_many_formats());
         }
         if self.total_cells() > MAX_EDIT_WORKBOOK_CELLS {
             return Err(JadawelError::SecurityLimit(
@@ -443,6 +460,54 @@ impl EditSession {
             && !sheet.is_row_hidden(row)
     }
 
+    /// Make `row` free for a header or a total. Cells under the table move down alone when
+    /// there are others beside them. Nothing beside the table is split.
+    fn make_room(&mut self, sheet: usize, row: u32, table: &Table, under: bool) -> Result<()> {
+        let page = &self.wb.sheets[sheet];
+        let cols = table.range.start_col..=table.range.end_col;
+        let filled = |cell: &Cell| !cell.value.is_empty() || cell.formula.is_some();
+        let beside = |row: u32| {
+            page.cells
+                .range((row, 0)..=(row, u32::MAX))
+                .filter(|((_, col), cell)| !cols.contains(col) && filled(cell))
+                .map(|((_, col), _)| *col)
+        };
+        let split = row.checked_sub(1).is_some_and(|above| {
+            beside(above).any(|col| page.get_cell(row, col).is_some_and(filled))
+        });
+        let shown = !page.filtered_out(row) && !page.is_row_hidden(row);
+        if under && shown {
+            let below = || page.cells.range((row, 0)..);
+            let others = below().any(|((_, col), cell)| !cols.contains(col) && filled(cell));
+            let last = below()
+                .filter(|((_, col), _)| cols.contains(col))
+                .map(|((row, _), _)| *row)
+                .max();
+            let last = page
+                .merged_cells
+                .iter()
+                .filter(|m| m.start_row >= row && cols.contains(&m.start_col))
+                .map(|m| m.end_row)
+                .chain(last)
+                .max();
+            if let Some(end_row) = last.filter(|_| others) {
+                let source = MergedRange {
+                    start_row: row,
+                    end_row,
+                    ..table.range
+                };
+                let at = (row + 1, table.range.start_col);
+                if self.move_range(sheet, source, sheet, at).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        if split {
+            return Err(JadawelError::MalformedContent(TABLE_ROOM_MESSAGE.into()));
+        }
+        self.insert_rows(sheet, row, 1).map(|_| ())
+    }
+
     /// Without its header a table keeps the names of its columns, so the header can come
     /// back. No row of data is taken for one.
     fn set_header_row(&mut self, sheet: usize, id: u32, on: bool) -> Result<()> {
@@ -450,7 +515,7 @@ impl EditSession {
         if on {
             let above = table.range.start_row.checked_sub(1);
             if !above.is_some_and(|row| self.is_free(sheet, row, &table)) {
-                self.insert_rows(sheet, table.range.start_row, 1)?;
+                self.make_room(sheet, table.range.start_row, &table, false)?;
             }
         } else if table.data_row_bounds().is_none() {
             return Err(JadawelError::MalformedContent(TABLE_ROWS_MESSAGE.into()));
@@ -509,7 +574,7 @@ impl EditSession {
         let row = if on {
             let row = table.range.end_row + 1;
             if row < MAX_EXCEL_ROWS && !self.is_free(sheet, row, &table) {
-                self.insert_rows(sheet, row, 1)?;
+                self.make_room(sheet, row, &table, true)?;
             }
             row
         } else {

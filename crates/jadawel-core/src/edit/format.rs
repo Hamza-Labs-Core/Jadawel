@@ -57,6 +57,16 @@ impl BorderPatch {
     }
 }
 
+/// Excel's limit for a workbook.
+pub(super) const MAX_CELL_FORMATS: usize = 64_000;
+/// Shown when a change would bring the workbook over it.
+pub const CELL_FORMATS_MESSAGE: &str =
+    "This workbook would have more cell formats than Excel can keep. Use formats that it already has.";
+
+pub(super) fn too_many_formats() -> JadawelError {
+    JadawelError::MalformedContent(CELL_FORMATS_MESSAGE.into())
+}
+
 /// A size that Excel takes: from 1 to 409 points, in halves.
 pub fn font_size(points: f32) -> Option<f32> {
     let rounded = (points * 2.0).round() / 2.0;
@@ -139,9 +149,39 @@ impl Sides {
 }
 
 impl EditSession {
+    /// Run a command that gives cells other formats. Nothing changes when the workbook would
+    /// get more of them than Excel can keep.
+    pub(super) fn within_formats(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        let before = self.wb.styles.len();
+        // A command makes less than 30 formats out of each that there is.
+        if before < MAX_CELL_FORMATS / 32 {
+            return run(self);
+        }
+        self.as_one_step(|edit| {
+            run(edit)?;
+            let after = edit.wb.styles.len();
+            if after > before && after > MAX_CELL_FORMATS {
+                return Err(too_many_formats());
+            }
+            Ok(())
+        })
+    }
+
     /// Set the lines around and between the cells of a range, in one undo step. Rows
     /// that a filter hides stay as they are, and a merged cell is one cell.
     pub fn set_range_borders(
+        &mut self,
+        sheet_idx: usize,
+        range: MergedRange,
+        patch: &BorderPatch,
+    ) -> Result<()> {
+        self.within_formats(|edit| edit.draw_borders(sheet_idx, range, patch))
+    }
+
+    fn draw_borders(
         &mut self,
         sheet_idx: usize,
         range: MergedRange,

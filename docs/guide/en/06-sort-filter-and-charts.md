@@ -58,7 +58,7 @@ Choose **Excel** above the colors for the 60 styles of Excel, and for the styles
 ### Parts of a table
 
 - **Header row** holds the names of the columns.
-- **Total row** adds up the last column, or counts it when it holds no numbers. It leaves out rows that a filter hides.
+- **Total row** adds up the last column, or counts it when it holds no numbers. It leaves out rows that a filter hides. If something is under the table, only those cells move down.
 - **Banded rows** and **Banded columns** color every other one.
 - **First column** and **Last column** make that column stand out.
 

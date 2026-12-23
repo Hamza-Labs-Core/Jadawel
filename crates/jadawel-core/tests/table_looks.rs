@@ -1,5 +1,5 @@
 //! Tables from a range and back, their totals, their looks, and references to them.
-use jadawel_core::edit::{TableSetup, TABLE_ROWS_MESSAGE};
+use jadawel_core::edit::{TableSetup, TABLE_ROOM_MESSAGE, TABLE_ROWS_MESSAGE};
 use jadawel_core::model::{Color, MergedRange};
 use jadawel_core::table_looks::{Layout, Look, HUES, LAYOUTS};
 use jadawel_core::{
@@ -505,4 +505,116 @@ fn results_of_a_file_are_replaced_by_right_ones() {
         s.set_cell_input(0, 20, 10, "1").unwrap();
         assert_eq!(text(&s, row, 8), expected, "{typed} ({source})");
     }
+}
+
+/// Two lists next to each other, with a note under the first one and numbers beside it.
+fn neighbors() -> EditSession {
+    let mut s = sales();
+    for (row, col, text) in [
+        (4, 0, "A note"),
+        (6, 1, "7"),
+        (2, 4, "one"),
+        (3, 4, "two"),
+        (4, 4, "three"),
+        (5, 4, "four"),
+        (0, 6, "=B7*2"),
+        (1, 6, "=SUM(B7:B8)"),
+    ] {
+        s.set_cell_input(0, row, col, text).unwrap();
+    }
+    s
+}
+
+#[test]
+fn a_total_moves_only_the_cells_under_the_table() {
+    let mut s = neighbors();
+    let before = s.workbook().clone();
+    let mut wanted = setup(None);
+    wanted.total_row = true;
+    s.format_as_table(0, SALES, &wanted).unwrap();
+    assert_eq!(text(&s, 4, 0), "Total");
+    assert_eq!(text(&s, 5, 0), "A note");
+    assert_eq!(text(&s, 7, 1), "7");
+    for (row, word) in [(2, "one"), (3, "two"), (4, "three"), (5, "four")] {
+        assert_eq!(text(&s, row, 4), word);
+    }
+    assert_eq!(formula(&s, 0, 6), "B8*2");
+    assert_eq!(text(&s, 0, 6), "14");
+    let book = saved(&s, "table-total-beside");
+    assert_eq!(book.sheets[0].tables[0].range.end_row, 4);
+    assert!(s.undo());
+    assert_eq!(s.workbook().sheets[0].cells, before.sheets[0].cells);
+}
+
+#[test]
+fn a_row_that_would_split_the_cells_beside_a_table_is_refused() {
+    // The second table is under the first, and cannot move without its header.
+    let mut s = neighbors();
+    for (col, name) in ["X", "Y", "Z"].iter().enumerate() {
+        s.set_cell_input(0, 4, col as u32, name).unwrap();
+        s.set_cell_input(0, 5, col as u32, "1").unwrap();
+    }
+    let id = s.format_as_table(0, SALES, &setup(None)).unwrap();
+    let mut other = setup(None);
+    other.name = "Other".into();
+    let under = MergedRange {
+        start_row: 4,
+        end_row: 5,
+        ..SALES
+    };
+    s.format_as_table(0, under, &other).unwrap();
+    let before = s.workbook().clone();
+    let mut on = setup(None);
+    on.total_row = true;
+    let error = s.change_table(0, id, &on).unwrap_err();
+    assert!(error.to_string().contains(TABLE_ROOM_MESSAGE));
+    assert_eq!(s.workbook().sheets[0].cells, before.sheets[0].cells);
+    // Without the cells beside it, the sheet gets a row.
+    s.clear_range(0, 2, 4, 5, 4).unwrap();
+    s.change_table(0, id, &on).unwrap();
+    assert_eq!(text(&s, 4, 0), "Total");
+    assert_eq!(text(&s, 5, 0), "X");
+}
+
+#[test]
+fn a_cell_without_a_fill_stays_without_one() {
+    let mut s = sales();
+    s.format_as_table(0, SALES, &setup(look(Layout::Columns)))
+        .unwrap();
+    let band = fill(s.workbook(), 3, 1);
+    assert!(band.is_some());
+    let none = StylePatch {
+        fill_color: Some(None),
+        ..StylePatch::default()
+    };
+    s.set_range_style(0, 2, 1, 2, 1, &none).unwrap();
+    s.insert_rows(0, 3, 1).unwrap();
+    assert_eq!(fill(s.workbook(), 2, 1), None);
+    assert_eq!(fill(s.workbook(), 3, 1), band);
+    assert_eq!(fill(s.workbook(), 4, 1), band);
+    s.insert_cols(0, 1, 1).unwrap();
+    assert_eq!(fill(s.workbook(), 2, 2), None);
+    assert!(fill(s.workbook(), 2, 1).is_some());
+}
+
+#[test]
+fn a_name_in_let_wins_over_a_table() {
+    let mut s = sales();
+    let id = s.format_as_table(0, SALES, &setup(None)).unwrap();
+    for (row, text, result) in [
+        (0, "=LET(sales,5,sales*2)", "10"),
+        (1, "=LET(x,2,Sales,x+1,SUM(Sales))", "3"),
+        (2, "=LET(sales,SUM(Sales[Units]),sales+1)", "13"),
+        // The value of a name does not know it yet.
+        (3, "=LET(sales,ROWS(Sales),sales)", "3"),
+        (4, "=LET(x,1,ROWS(Sales)+x)", "4"),
+    ] {
+        s.set_cell_input(0, row, 5, text).unwrap();
+        assert_eq!(self::text(&s, row, 5), result, "{text}");
+    }
+    s.table_to_range(0, id).unwrap();
+    assert_eq!(formula(&s, 0, 5), "LET(sales,5,sales*2)");
+    assert_eq!(formula(&s, 2, 5), "LET(sales,SUM($B$2:$B$4),sales+1)");
+    assert_eq!(text(&s, 0, 5), "10");
+    assert_eq!(text(&s, 2, 5), "13");
 }

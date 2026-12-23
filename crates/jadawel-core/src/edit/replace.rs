@@ -134,7 +134,7 @@ impl EditSession {
                 ReplaceIn::Cell(_, row, col) => sheet.cells.range((row, col)..=(row, col)),
                 _ => sheet.cells.range(..),
             };
-            let arrays: Vec<MergedRange> = sheet
+            let arrays = sheet
                 .cells
                 .values()
                 .filter(|cell| cell.formula.is_some())
@@ -143,12 +143,12 @@ impl EditSession {
                     (range.start_row, range.start_col) != (range.end_row, range.end_col)
                 })
                 .collect();
+            let arrays = size::Merges::new(arrays);
             for (&(row, col), cell) in cells {
                 if sheet.filtered_out(row) || !matcher.cell_matches(cell, &self.wb) {
                     continue;
                 }
-                let is_result =
-                    cell.formula.is_none() && arrays.iter().any(|range| range.contains(row, col));
+                let is_result = cell.formula.is_none() && arrays.at(row, col).is_some();
                 let change = if is_result {
                     None
                 } else {

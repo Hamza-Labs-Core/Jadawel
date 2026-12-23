@@ -23,7 +23,6 @@ pub const ARRAY_IN_TABLE_MESSAGE: &str = "This array formula cannot be placed in
 /// Excel refuses a file with 250 custom number formats, and opens one with this many.
 const MAX_NUMBER_FORMATS: usize = 200;
 /// The most cell formats that Excel says it can have in a workbook.
-const MAX_CELL_FORMATS: usize = 64_000;
 /// Shown when pasted cells would bring the workbook over one of these.
 pub const PASTE_NUMBER_FORMATS_MESSAGE: &str =
     "These cells have more number formats than Excel can keep in a workbook. Paste only their values.";
@@ -370,7 +369,9 @@ impl EditSession {
                     }
                 }
             }
-            tables::repaint(wb, sheet_idx);
+            tables::repaint(wb, sheet_idx, |row, col| {
+                formatted && target.contains(row, col)
+            });
             recompute_sheet_extents(&mut wb.sheets[sheet_idx]);
         })?;
         self.refit_rows(sheet_idx, target.start_row..=target.end_row);
@@ -799,7 +800,7 @@ fn plan_styles(
     if after > before && after > MAX_NUMBER_FORMATS {
         return refuse(PASTE_NUMBER_FORMATS_MESSAGE);
     }
-    if all.len() > wb.styles.len() && all.len() > MAX_CELL_FORMATS {
+    if all.len() > wb.styles.len() && all.len() > format::MAX_CELL_FORMATS {
         return refuse(PASTE_CELL_FORMATS_MESSAGE);
     }
     Ok((styles, all))

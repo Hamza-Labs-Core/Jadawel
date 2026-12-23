@@ -7,7 +7,7 @@ use jadawel_core::model::{MergedRange, Sheet, MAX_EXCEL_COLS, MAX_EXCEL_ROWS};
 use jadawel_core::text::MetricTextMeasurer;
 use jadawel_core::write::write_xlsx;
 use jadawel_core::{
-    parse_bytes, Clip, EditSession, GridLayout, PasteMode, SecurityLimits, Workbook,
+    parse_bytes, Clip, EditSession, FillDirection, GridLayout, PasteMode, SecurityLimits, Workbook,
 };
 use std::io::{Cursor, Read, Write};
 use std::sync::Arc;
@@ -587,4 +587,37 @@ fn undo_steps_share_the_columns_that_they_have_in_common() {
     assert_eq!(sheet(&s).col_width_px(5), 90.0);
     assert!(s.undo());
     assert_eq!(sheet(&s).col_width_px(5), 64.0);
+}
+
+#[test]
+fn all_rows_can_be_as_high_as_one() {
+    let mut s = session();
+    s.set_cell_input(0, 0, 0, "x").unwrap();
+    s.set_row_heights(0, 0..=LAST_ROW, MAX_ROW_HEIGHT_PX)
+        .unwrap();
+    assert_eq!(sheet(&s).default_row_height_px, MAX_ROW_HEIGHT_PX);
+    let bytes = save(s.workbook());
+    assert!(part(&bytes, "xl/worksheets/sheet1.xml").contains("defaultRowHeight=\"409.5\""));
+    let book = open(&bytes);
+    assert_eq!(book.sheets[0].default_row_height_px, MAX_ROW_HEIGHT_PX);
+}
+
+#[test]
+fn a_whole_column_is_filled_down_to_the_last_used_row() {
+    let mut s = session();
+    s.set_cell_input(0, 0, 0, "=B1*2").unwrap();
+    for row in 0..5 {
+        s.set_cell_input(0, row, 1, "4").unwrap();
+    }
+    s.fill_range(0, 0, 0, LAST_ROW, 0, FillDirection::Down)
+        .unwrap();
+    let book = s.workbook();
+    assert_eq!(book.sheets[0].formatted_cell_text(4, 0, book), "8");
+    assert_eq!(book.sheets[0].cells.len(), 10);
+    // A whole row goes to the last used column.
+    s.fill_range(0, 0, 0, 0, LAST_COL, FillDirection::Right)
+        .unwrap();
+    let cell = sheet(&s).get_cell(0, 1).unwrap();
+    assert_eq!(cell.formula.as_deref(), Some("C1*2"));
+    assert_eq!(sheet(&s).cells.len(), 10);
 }
