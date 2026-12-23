@@ -353,6 +353,10 @@ pub enum CellError {
     Value,
     Circular,
     Limit,
+    /// Something is in the way of a result with several cells.
+    Spill,
+    /// There is nothing to show, as when `FILTER` finds nothing.
+    Calc,
 }
 
 impl CellError {
@@ -367,6 +371,8 @@ impl CellError {
             Self::Value => "#VALUE!",
             Self::Circular => "#CIRC!",
             Self::Limit => "#LIMIT!",
+            Self::Spill => "#SPILL!",
+            Self::Calc => "#CALC!",
         }
     }
 
@@ -381,6 +387,8 @@ impl CellError {
             "#VALUE!" => Some(Self::Value),
             "#CIRC!" => Some(Self::Circular),
             "#LIMIT!" => Some(Self::Limit),
+            "#SPILL!" => Some(Self::Spill),
+            "#CALC!" => Some(Self::Calc),
             _ => None,
         }
     }
@@ -456,8 +464,50 @@ pub struct Cell {
     /// Index into `Workbook::styles`.
     pub style_id: usize,
     pub hyperlink: Option<Arc<Hyperlink>>,
-    /// If this cell is the anchor of an array formula, stores the array range.
+    /// The cells that hold the results of this formula, if there are several.
     pub array_range: Option<MergedRange>,
+    /// The formula fills as many cells as its result needs (Excel calls it a dynamic
+    /// array). Without this, `array_range` was chosen by somebody and stays as it is.
+    pub spill: Option<Arc<Spill>>,
+}
+
+impl Cell {
+    /// The cells of an array formula that can only be changed together.
+    pub fn fixed_array(&self) -> Option<MergedRange> {
+        self.array_range.filter(|_| self.spill.is_none())
+    }
+
+    /// The same formula on its way to another place, where it fills other cells.
+    pub(crate) fn alone(mut self) -> Self {
+        if self.spill.is_some() {
+            self.spill = Some(Arc::default());
+            self.array_range = None;
+        }
+        self
+    }
+}
+
+/// What a formula that spills keeps with it. Between recalculations its results are in
+/// the cells, so this is only a mark.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Spill {
+    pub(crate) rows: u32,
+    pub(crate) cols: u32,
+    /// The last results, row by row, while they are not in the cells.
+    pub(crate) values: Vec<CellValue>,
+    /// They were in the cells until an edit began.
+    pub(crate) out: bool,
+}
+
+impl Spill {
+    pub(crate) fn range(&self, (row, col): (u32, u32)) -> MergedRange {
+        MergedRange::clamped(
+            row,
+            col,
+            row + self.rows.max(1) - 1,
+            col + self.cols.max(1) - 1,
+        )
+    }
 }
 
 /// Inclusive rectangular range of merged cells (0-based coordinates).

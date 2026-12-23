@@ -262,6 +262,71 @@ struct Open {
 
 /// A formula as Excel files have it. One that has the prefixes already stays the same.
 pub(crate) fn to_file(formula: &str) -> Cow<'_, str> {
+    if formula.contains('#') {
+        if let Some(formula) = results_to_file(formula) {
+            return prefixed(&formula).into_owned().into();
+        }
+    }
+    prefixed(formula)
+}
+
+/// `A1#` as `_xlfn.ANCHORARRAY(A1)`, or nothing if there is none in the formula.
+fn results_to_file(formula: &str) -> Option<String> {
+    let mut out = String::new();
+    let (mut i, mut done) = (0, 0);
+    // Where the name of the sheet before a cell starts.
+    let mut sheet: Option<usize> = None;
+    while let Some((piece, len)) = piece(&formula[i..]) {
+        let rest = &formula[i + len..];
+        let gone = piece == Piece::Other('#') && formula[i..].starts_with("#REF!#");
+        let end = if gone { i + "#REF!".len() } else { i + len };
+        let is_cell =
+            matches!(piece, Piece::Name(name) if crate::model::parse_cell_ref(name).is_some());
+        if gone || is_cell && rest.starts_with('#') {
+            out.push_str(&formula[done..sheet.unwrap_or(i)]);
+            out.push_str("_xlfn.ANCHORARRAY(");
+            out.push_str(&formula[sheet.unwrap_or(i)..end]);
+            out.push(')');
+            done = end + 1;
+            i = done;
+            sheet = None;
+            continue;
+        }
+        sheet = match piece {
+            Piece::Name(_) | Piece::Closed(_) if rest.starts_with('!') => sheet.or(Some(i)),
+            // The number of another workbook, as in `[1]Sheet1!A1`.
+            Piece::Closed(text) if text.starts_with('[') => Some(i),
+            Piece::Other('!') => sheet,
+            _ => None,
+        };
+        i += len;
+    }
+    (done > 0).then(|| {
+        out.push_str(&formula[done..]);
+        out
+    })
+}
+
+/// The cell in `(Sheet1!A1)` at the start of `rest`, and how long all that is.
+fn only_cell(rest: &str) -> Option<(&str, usize)> {
+    let mut i = 1;
+    let mut last = None;
+    while let Some((piece, len)) = piece(rest.get(i..)?) {
+        match piece {
+            Piece::Other(')') => {
+                let cell = rest.get(1..i)?;
+                let found = matches!(last, Some(Piece::Name(name)) if crate::model::parse_cell_ref(name).is_some());
+                return (found || cell == "#REF!").then_some((cell, i + 1));
+            }
+            Piece::Name(_) | Piece::Closed(_) | Piece::Other('!' | '#') => last = Some(piece),
+            Piece::Other(_) => return None,
+        }
+        i += len;
+    }
+    None
+}
+
+fn prefixed(formula: &str) -> Cow<'_, str> {
     if !formula.contains('(') {
         return formula.into();
     }
@@ -361,6 +426,16 @@ pub fn to_shown(formula: &str) -> Cow<'_, str> {
         if let Piece::Name(name) = piece {
             let called = formula[i + len..].starts_with('(');
             let plain = plain_function(name);
+            if called && plain != name && same(plain, "ANCHORARRAY") {
+                if let Some((cell, all)) = only_cell(&formula[i + len..]) {
+                    out.push_str(&formula[done..i]);
+                    out.push_str(cell);
+                    out.push('#');
+                    i += len + all;
+                    done = i;
+                    continue;
+                }
+            }
             let (open, shown, close) = if called && plain != name && is_prefixed(plain) {
                 ("", plain, "")
             } else if let Some(name) = without(name, PARAMETER) {
@@ -462,6 +537,13 @@ mod tests {
                 "GROUPBY(A1:A2,B1:B2,SUM,,0)",
                 "_xlfn.GROUPBY(A1:A2,B1:B2,_xleta.SUM,,0)",
             ),
+            ("SUM(A1#)", "SUM(_xlfn.ANCHORARRAY(A1))"),
+            (
+                "SORT('My \"sheet\"'!$B$2#)&A1#&\"A1#\"",
+                "_xlfn._xlws.SORT(_xlfn.ANCHORARRAY('My \"sheet\"'!$B$2))&_xlfn.ANCHORARRAY(A1)&\"A1#\"",
+            ),
+            ("Data!C3#", "_xlfn.ANCHORARRAY(Data!C3)"),
+            ("SUM(#REF!#)", "SUM(_xlfn.ANCHORARRAY(#REF!))"),
             ("IFNA(Days[IFS],{1,2;\"}\",3})", "_xlfn.IFNA(Days[IFS],{1,2;\"}\",3})"),
         ] {
             assert_eq!(to_file(shown), file);

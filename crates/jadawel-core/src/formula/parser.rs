@@ -1,5 +1,5 @@
 use crate::error::{JadawelError, Result};
-use crate::formula::ast::{BinaryOp, Expr, UnaryOp};
+use crate::formula::ast::{BinaryOp, Expr, Grid, UnaryOp};
 use crate::formula::lexer::{tokenize, Token};
 use crate::model::{col_name_to_index, parse_cell_ref, MAX_EXCEL_COLS, MAX_EXCEL_ROWS};
 
@@ -127,6 +127,15 @@ impl Parser {
             end_row: rows.1,
             end_col: cols.1,
         })
+    }
+
+    /// `A1`, or all that the formula in it gives if a `#` follows.
+    fn one_or_all(&mut self, cell: Expr) -> Expr {
+        if matches!(self.peek(), Token::Hash) {
+            self.pos += 1;
+            return Expr::Spilled(Box::new(cell));
+        }
+        cell
     }
 
     fn parse_comparison(&mut self) -> Result<Expr> {
@@ -270,6 +279,11 @@ impl Parser {
             Token::String(s) => Ok(Expr::Text(s)),
             Token::Bool(b) => Ok(Expr::Bool(b)),
             Token::Error(e) => Ok(Expr::Error(e)),
+            Token::Array(cols, cells) => Ok(Expr::Array(std::sync::Arc::new(Grid {
+                rows: cells.len() / cols,
+                cols,
+                cells,
+            }))),
             Token::ExternalRef(raw) => {
                 // Consume optional trailing cell/range reference after external prefix.
                 if matches!(self.peek(), Token::Ident(_) | Token::Number(_)) {
@@ -298,7 +312,11 @@ impl Parser {
                     let mut args = Vec::new();
                     if !matches!(self.peek(), Token::RParen) {
                         loop {
-                            args.push(self.parse_comparison()?);
+                            args.push(if matches!(self.peek(), Token::Comma | Token::RParen) {
+                                Expr::Missing
+                            } else {
+                                self.parse_comparison()?
+                            });
                             if matches!(self.peek(), Token::Comma) {
                                 self.advance();
                             } else {
@@ -313,10 +331,15 @@ impl Parser {
                     }
                     let clean_name =
                         super::excel_names::plain_function(&ident).to_ascii_uppercase();
-                    Ok(Expr::Call {
-                        name: clean_name,
-                        args,
-                    })
+                    // What a file has for `A1#`.
+                    if clean_name == "ANCHORARRAY" && matches!(args[..], [Expr::CellRef { .. }]) {
+                        Ok(Expr::Spilled(Box::new(args.remove(0))))
+                    } else {
+                        Ok(Expr::Call {
+                            name: clean_name,
+                            args,
+                        })
+                    }
                 } else if matches!(self.peek(), Token::StructuredRef(_)) {
                     let Token::StructuredRef(spec) = self.advance() else {
                         unreachable!();
@@ -345,11 +368,11 @@ impl Parser {
                             ))),
                         }
                     } else {
-                        Ok(Expr::CellRef {
+                        Ok(self.one_or_all(Expr::CellRef {
                             sheet: None,
                             row: r1,
                             col: c1,
-                        })
+                        }))
                     }
                 } else {
                     let ident = Token::Ident(ident);
@@ -402,11 +425,11 @@ impl Parser {
                 end_col: c1.max(c2),
             })
         } else {
-            Ok(Expr::CellRef {
+            Ok(self.one_or_all(Expr::CellRef {
                 sheet,
                 row: r1,
                 col: c1,
-            })
+            }))
         }
     }
 }

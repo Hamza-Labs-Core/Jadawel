@@ -116,7 +116,7 @@ pub(super) fn resolve(wb: &Workbook, at: CellCoord, expr: &mut Expr) {
                 }
             }
         }
-        Expr::Unary { expr, .. } => resolve(wb, at, expr),
+        Expr::Unary { expr, .. } | Expr::Spilled(expr) => resolve(wb, at, expr),
         Expr::Binary { left, right, .. } => {
             resolve(wb, at, left);
             resolve(wb, at, right);

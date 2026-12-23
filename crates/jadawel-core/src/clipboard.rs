@@ -56,6 +56,8 @@ pub(crate) struct ClipCell {
     pub array: Option<(u32, u32)>,
     /// The formula behind the value, if the copy could not keep it.
     pub lost: Option<Lost>,
+    /// A result of a copied formula in another cell, which fills this one again.
+    pub spilled: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -100,6 +102,8 @@ pub(crate) struct ClipFormula {
     pub col: u32,
     /// The table around that cell, which references such as `[@Price]` leave out.
     pub table: Option<Arc<str>>,
+    /// Whether it fills as many cells as it needs. Unknown for one from elsewhere.
+    pub spills: Option<bool>,
 }
 
 impl Clip {
@@ -209,7 +213,7 @@ impl Clip {
                 clip.source_styles.push(cell.style_id);
                 clip.styles.len() - 1
             });
-            let array = cell.array_range.filter(|_| cell.formula.is_some());
+            let array = cell.fixed_array().filter(|_| cell.formula.is_some());
             let formula = cell
                 .formula
                 .as_ref()
@@ -223,6 +227,7 @@ impl Clip {
                         .iter()
                         .find(|t| t.range.contains(r, c))
                         .map(|t| t.display_name.as_str().into()),
+                    spills: Some(cell.spill.is_some()),
                 });
             clip.cells.insert(
                 (row, c - range.start_col),
@@ -235,11 +240,25 @@ impl Clip {
                     style,
                     hyperlink: cell.hyperlink.clone(),
                     lost: None,
+                    spilled: false,
                 },
             );
         }
+        for (&(row, col), cell) in &sheet.cells {
+            // The formula has to come along to fill the cells again.
+            let Some(results) = cell.array_range.filter(|_| cell.spill.is_some()) else {
+                continue;
+            };
+            if !range.contains(row, col) || place(row).is_none() {
+                continue;
+            }
+            for ((r, c), copied) in &mut clip.cells {
+                let (r, c) = (rows[*r as usize], range.start_col + c);
+                copied.spilled |= (r, c) != (row, col) && results.contains(r, c);
+            }
+        }
         let arrays = sheet.cells.values().filter(|cell| cell.formula.is_some());
-        for array in arrays.filter_map(|cell| cell.array_range) {
+        for array in arrays.filter_map(Cell::fixed_array) {
             let first = (
                 array.start_row.max(range.start_row),
                 array.start_col.max(range.start_col),
@@ -392,6 +411,9 @@ impl Clip {
                         f.col
                     );
                 }
+                if cell.spilled {
+                    let _ = write!(out, r#" {SPILLED}="1""#);
+                }
                 out.push('>');
                 let shown = wb.format_cell_value(value, self.source_styles[cell.style]);
                 let shown = escape_xml_text(&shown).replace('\n', LINE_BREAK);
@@ -422,6 +444,8 @@ const LINE_BREAK: &str = r#"<br style="mso-data-placement:same-cell">"#;
 const MARKER: &str = "data-jadawel";
 const FORMULA: &str = "data-jadawel-formula";
 const FORMULA_AT: &str = "data-jadawel-at";
+/// On a cell that is filled by the formula in another one.
+const SPILLED: &str = "data-jadawel-spilled";
 /// The year that dates count from.
 const DATES: &str = "data-jadawel-dates";
 /// How much later dates begin to count in a workbook of old versions of Excel for Mac.
@@ -715,6 +739,7 @@ fn foreign_formula(raw: &str, r: u32, c: u32) -> Option<ClipFormula> {
         row: at.0,
         col: at.1,
         table: None,
+        spills: None,
     })
 }
 
@@ -2089,6 +2114,7 @@ impl HtmlTable {
                 hyperlink: cell.link,
                 array: None,
                 lost,
+                spilled: attribute(&cell.attrs, SPILLED).is_some(),
             },
         );
     }
@@ -2209,6 +2235,7 @@ fn html_formula(cell: &HtmlCell) -> (Option<ClipFormula>, Option<Lost>) {
             row,
             col,
             table: None,
+            spills: None,
         });
         let lost = formula.is_none().then_some(Lost::Formula);
         return (formula, lost);

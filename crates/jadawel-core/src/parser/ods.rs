@@ -829,6 +829,7 @@ fn parse_ods_row(
                                 style_id: *style_id,
                                 hyperlink: hyperlink.clone(),
                                 array_range: None,
+                                spill: None,
                             },
                         );
                     }

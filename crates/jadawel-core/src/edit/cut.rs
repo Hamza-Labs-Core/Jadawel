@@ -319,13 +319,24 @@ impl EditSession {
 
         let arrays: Vec<MergedRange> = cells_in(&self.wb.sheets[from], source)
             .filter(|(_, cell)| cell.formula.is_some())
-            .filter_map(|(_, cell)| Some(mv.shifted(cell.array_range?)))
+            .filter_map(|(_, cell)| Some(mv.shifted(cell.fixed_array()?)))
             .collect();
         paste::check_arrays_in_tables(&self.wb.sheets[to], &arrays)?;
 
+        // They come out of their formulas again at the new place.
+        let results: Vec<MergedRange> = cells_in(&self.wb.sheets[from], source)
+            .filter(|(_, cell)| cell.spill.is_some())
+            .filter_map(|(_, cell)| cell.array_range)
+            .collect();
         let mut cells = Vec::new();
         for (&(r, c), cell) in cells_in(&self.wb.sheets[from], source) {
-            let mut cell = cell.clone();
+            let mut cell = cell.clone().alone();
+            if cell.formula.is_none() && results.iter().any(|range| range.contains(r, c)) {
+                cell.value = CellValue::Empty;
+                if cell == Cell::default() {
+                    continue;
+                }
+            }
             let place = mv.shifted(MergedRange::clamped(r, c, r, c));
             if let Some(f) = &cell.formula {
                 let mut text = mv.formula(f, &from_name, &to_name);
@@ -387,7 +398,7 @@ impl EditSession {
             return refuse(paste::PASTE_MERGE_MESSAGE);
         }
         let arrays = sheet.cells.values().filter(|cell| cell.formula.is_some());
-        if arrays.filter_map(|cell| cell.array_range).any(torn) {
+        if arrays.filter_map(Cell::fixed_array).any(torn) {
             return refuse("Cannot change part of an array formula. Select the entire array.");
         }
         let row = |r: MergedRange, row| MergedRange {

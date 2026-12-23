@@ -149,6 +149,12 @@ pub fn parse_xlsx_from_zip(
     } else {
         Vec::new()
     };
+    if let Some(metadata) = zip.read_utf8("xl/metadata.xml")? {
+        // Without it, the formulas keep the cells that they fill now.
+        if let Ok(doc) = parse_xml_safe("xl/metadata.xml", &metadata, limits) {
+            lost_content.metadata(doc.root_element());
+        }
+    }
 
     // 5. Workbook manifest (`xl/workbook.xml`).
     let wb_xml = zip
@@ -305,6 +311,9 @@ pub fn parse_xlsx_from_zip(
     }
 
     normalize_parsed_tables(&mut wb);
+    if lost_content.only_spills {
+        read_sheets.insert("xl/metadata.xml".into());
+    }
     note_unkept_parts(zip, &mut wb, read_sheets, &preserved);
 
     for index in 0..wb.sheets.len() {
@@ -1486,7 +1495,7 @@ fn parse_worksheet(
                             )));
                         }
 
-                        let (cell, pending_si) = parse_cell_node(
+                        let (mut cell, pending_si) = parse_cell_node(
                             c_node,
                             r_idx,
                             c_idx,
@@ -1498,6 +1507,9 @@ fn parse_worksheet(
                             total_bytes,
                             limits,
                         )?;
+                        if cell.array_range.is_some() && lost_content.spills(c_node) {
+                            cell.spill = Some(Arc::default());
+                        }
                         if let Some(si) = pending_si {
                             pending_followers.push((r_idx, c_idx, si));
                         }
@@ -1993,6 +2005,7 @@ fn parse_cell_node(
             style_id,
             hyperlink: None,
             array_range,
+            spill: None,
         },
         pending_si,
     ))
