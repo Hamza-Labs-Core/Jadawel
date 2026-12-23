@@ -214,6 +214,16 @@ fn render_text_pattern(pattern: &str, text: &str) -> String {
 
 fn format_text_section(text: &str, code: &str) -> FormattedCell {
     let sections = split_sections(code);
+    if sections.len() >= 4 && !contains_unquoted_at(sections[3]) {
+        // The section for text says what to show in its place, which is nothing in `;;;`.
+        let (section, color, ..) = extract_brackets(sections[3]);
+        if !section.trim().eq_ignore_ascii_case("General") {
+            return FormattedCell {
+                text: render_text_pattern(&section, text),
+                color,
+            };
+        }
+    }
     let candidate = if sections.len() >= 4 {
         Some(sections[3])
     } else if sections.len() == 1 && contains_unquoted_at(sections[0]) {
@@ -495,6 +505,13 @@ fn format_number(value: f64, code: &str, date_1904: bool) -> FormattedCell {
         (0, false)
     };
 
+    if sections.len() > 1 && sections[chosen_idx].trim().is_empty() {
+        // `0;;` hides negative numbers and zero.
+        return FormattedCell {
+            text: String::new(),
+            color: None,
+        };
+    }
     let (clean, color, mut hints, is_elapsed_hour, _) = extract_brackets(sections[chosen_idx]);
 
     // Excel's `B2` prefix selects the Kuwaiti / Islamic tabular Hijri calendar.
@@ -964,6 +981,7 @@ fn format_numeric_pattern(raw_val: f64, pattern: &str, prepend_minus: bool) -> S
     let mut escaped = false;
     let mut is_percent = false;
     let mut is_scientific = false;
+    let mut as_it_is = false;
     // `E+00` always shows the exponent's sign; `E-00` only shows a minus.
     let mut exp_always_signed = true;
     let mut exp_min_digits = 1usize;
@@ -1003,6 +1021,19 @@ fn format_numeric_pattern(raw_val: f64, pattern: &str, prepend_minus: bool) -> S
         }
         if ch == '_' || ch == '*' {
             i += 2;
+            continue;
+        }
+        // `General" kg"` and `"No. "@` show the number as it is.
+        let general = matches!(ch, 'G' | 'g')
+            && chars[i..]
+                .iter()
+                .take(7)
+                .collect::<String>()
+                .eq_ignore_ascii_case("General");
+        if (general || ch == '@') && !seen_digit_token {
+            seen_digit_token = true;
+            as_it_is = true;
+            i += if general { 7 } else { 1 };
             continue;
         }
         if matches!(ch, '0' | '#' | '?' | '.' | ',') {
@@ -1064,7 +1095,13 @@ fn format_numeric_pattern(raw_val: f64, pattern: &str, prepend_minus: bool) -> S
         .count();
     let min_frac_digits = frac_pat.chars().filter(|&c| c == '0').count();
 
-    let formatted_num = if is_scientific {
+    let has_digits = core.contains(is_digit_placeholder);
+    let formatted_num = if as_it_is {
+        format_general_number(raw_val.abs())
+    } else if !has_digits {
+        // Only text, such as `"none"`.
+        String::new()
+    } else if is_scientific {
         let int_slots = int_pat
             .chars()
             .filter(|&c| matches!(c, '0' | '#' | '?'))
@@ -1085,7 +1122,8 @@ fn format_numeric_pattern(raw_val: f64, pattern: &str, prepend_minus: bool) -> S
             None => (rounded.as_str(), ""),
         };
 
-        let mut int_str = if int_part == "0" && min_int_digits == 0 && !frac_part.is_empty() {
+        // Only a `0` shows a zero: `"-"??` is a dash for it.
+        let mut int_str = if int_part == "0" && min_int_digits == 0 {
             String::new()
         } else {
             int_part.to_string()
@@ -1103,7 +1141,7 @@ fn format_numeric_pattern(raw_val: f64, pattern: &str, prepend_minus: bool) -> S
         }
 
         if frac_str.is_empty() {
-            if int_str.is_empty() {
+            if int_str.is_empty() && max_frac_digits > 0 {
                 "0".to_string()
             } else {
                 int_str
@@ -1115,6 +1153,7 @@ fn format_numeric_pattern(raw_val: f64, pattern: &str, prepend_minus: bool) -> S
 
     // What was rounded to zero has no minus.
     let is_zero = !formatted_num.contains(|c| matches!(c, '1'..='9'));
+    let is_zero = is_zero && (has_digits || as_it_is);
     let sign = if prepend_minus && !is_zero { "-" } else { "" };
     format!("{sign}{prefix}{formatted_num}{suffix}")
 }

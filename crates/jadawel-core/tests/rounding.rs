@@ -171,6 +171,60 @@ fn the_section_is_chosen_before_rounding() {
     ]);
 }
 
+/// Only `0`, `#` and `?` stand for digits, and `#` and `?` show no extra zeros. Text comes
+/// from quotes, `\` and `@`, and "if the @ character is omitted from the text section, text
+/// that you type will not be displayed": Microsoft, "Review guidelines for customizing a
+/// number format". `0;-0;;@` hides zeros: Microsoft, "Display or hide zero values".
+#[test]
+fn a_section_without_digits_shows_none() {
+    let text_only = "\"up\";\"down\";\"none\"";
+    let accounting = "_(* #,##0.00_);_(* \\(#,##0.00\\);_(* \"-\"??_);_(@_)";
+    check(&[
+        (5.0, text_only, "up"),
+        (-5.0, text_only, "down"),
+        (0.0, text_only, "none"),
+        (12.5, "\\x\\y", "xy"),
+        (-5.0, "\"abc\"", "-abc"),
+        (7.0, "[Red]\"abc\"", "abc"),
+        (0.0, accounting, "-"),
+        (1234.5, accounting, "1,234.50"),
+        (-1234.5, accounting, "(1,234.50)"),
+        (0.0, "#", ""),
+        (0.0, "#,###", ""),
+        (400.0, "#,", ""),
+        (5.0, "#", "5"),
+        (0.0, "#,##0", "0"),
+        (5.0, ";;;", ""),
+        (-5.0, ";;;", ""),
+        (0.0, ";;;", ""),
+        (0.0, "0;-0;;@", ""),
+        (-5.0, "0;-0;;@", "-5"),
+        (-5.0, "0;;", ""),
+        // General and text sections show the number.
+        (12.5, "General", "12.5"),
+        (-12.5, "General;-General", "-12.5"),
+        (12.5, "General\" kg\"", "12.5 kg"),
+        (-12.5, "General\" kg\"", "-12.5 kg"),
+        (12.5, "@", "12.5"),
+        (-12.5, "\"No. \"@", "-No. 12.5"),
+    ]);
+    let text = |code: &str| format_value(&CellValue::text("abc"), Some(code), false).text;
+    for (code, expected) in [
+        ("General", "abc"),
+        ("0.00", "abc"),
+        ("@", "abc"),
+        ("\"ID-\"@", "ID-abc"),
+        ("0;-0;;@", "abc"),
+        ("0;-0;0;General", "abc"),
+        ("0;-0;0;\"text\"", "text"),
+        (accounting, "abc"),
+        (";;;", ""),
+        (";;", "abc"),
+    ] {
+        assert_eq!(text(code), expected, "{code}");
+    }
+}
+
 #[test]
 fn general_has_room_for_11_characters() {
     let rows = [
