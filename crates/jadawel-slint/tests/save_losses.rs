@@ -10,15 +10,15 @@ use std::path::{Path, PathBuf};
 mod package;
 use package::{Package, ARABIC, SALES};
 
-const RULE: &str = r#"<conditionalFormatting sqref="A1:A3"><cfRule type="expression" priority="1"><formula>A1&gt;1</formula></cfRule></conditionalFormatting>"#;
-const BREAK: &str =
-    r#"<rowBreaks count="1" manualBreakCount="1"><brk id="4" max="16383" man="1"/></rowBreaks>"#;
+/// Both use the first cell, so they are lost with it.
+const RULE: &str = r#"<conditionalFormatting sqref="A2:A3"><cfRule type="expression" priority="1"><formula>$A$1&gt;1</formula></cfRule></conditionalFormatting>"#;
+const LIMIT: &str = r#"<dataValidations count="1"><dataValidation type="whole" operator="lessThan" allowBlank="1" sqref="B2:B3"><formula1>$A$1</formula1></dataValidation></dataValidations>"#;
 
-/// A rule on the first sheet, and a page break on the second one.
+/// A rule on the first sheet, and a limit for input on the second one.
 fn book() -> Vec<u8> {
     Package::new()
         .after(SALES, "</sheetData>", RULE)
-        .after(ARABIC, "</sheetData>", BREAK)
+        .after(ARABIC, "</sheetData>", LIMIT)
         .bytes()
 }
 
@@ -68,9 +68,9 @@ fn saved_silently(ui: &JadawelEditor) {
     assert!(!ui.get_dirty());
 }
 
-/// Insert a row, so that the rule no longer knows its cells.
-fn insert_row(ui: &JadawelEditor) {
-    act(ui, A::InsertRow, 0);
+/// Delete the first row, and with it the cell that the rules use.
+fn delete_row(ui: &JadawelEditor) {
+    act(ui, A::DeleteRow, 0);
     assert!(ui.get_dirty());
 }
 
@@ -81,11 +81,11 @@ fn the_save_starts_from_the_opened_file() {
     let (ui, path) = open(dir.path(), "book.xlsx", &book());
     act(&ui, A::Bold, 0);
     saved_silently(&ui);
-    assert!(has(&path, SALES, RULE) && has(&path, ARABIC, BREAK));
+    assert!(has(&path, SALES, RULE) && has(&path, ARABIC, LIMIT));
     // The second save too, although the file is another one by now.
     act(&ui, A::Italic, 0);
     saved_silently(&ui);
-    assert!(has(&path, SALES, RULE) && has(&path, ARABIC, BREAK));
+    assert!(has(&path, SALES, RULE) && has(&path, ARABIC, LIMIT));
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
@@ -97,7 +97,7 @@ fn a_loss_is_named_with_its_sheet_before_it_happens() {
     for (rtl, name) in [(false, "conditional formatting"), (true, "التنسيق الشرطي")] {
         let (ui, path) = open(dir.path(), "book.xlsx", &before);
         ui.set_ui_rtl(rtl);
-        insert_row(&ui);
+        delete_row(&ui);
         ctrl_s(&ui);
         let text = ui.get_save_warning();
         assert!(text.contains(name) && text.contains("Sales"), "{text}");
@@ -118,40 +118,40 @@ fn only_a_new_loss_is_asked_about_again() {
     i_slint_backend_testing::init_no_event_loop();
     let dir = tempfile::tempdir().unwrap();
     let (ui, path) = open(dir.path(), "book.xlsx", &book());
-    insert_row(&ui);
+    delete_row(&ui);
     ctrl_s(&ui);
     assert!(ui.get_save_warning().contains("conditional formatting"));
     // "Replace anyway" is the second button.
     press(&ui, Key::Tab);
     press(&ui, Key::Return);
     assert!(ui.get_save_warning().is_empty() && !ui.get_dirty());
-    assert!(!has(&path, SALES, "conditionalFormatting") && has(&path, ARABIC, BREAK));
+    assert!(!has(&path, SALES, "conditionalFormatting") && has(&path, ARABIC, LIMIT));
 
     // The same list again: no question.
     act(&ui, A::Bold, 0);
     saved_silently(&ui);
-    insert_row(&ui);
+    delete_row(&ui);
     saved_silently(&ui);
 
     // Another sheet loses something of its own.
     act(&ui, A::SelectSheet, 1);
-    insert_row(&ui);
+    delete_row(&ui);
     ctrl_s(&ui);
     let text = ui.get_save_warning();
-    assert!(text.to_lowercase().contains("page breaks"), "{text}");
+    assert!(text.to_lowercase().contains("data validation"), "{text}");
     ui.invoke_quick_save(true);
     assert!(ui.get_save_warning().is_empty() && !ui.get_dirty());
-    assert!(!has(&path, ARABIC, "rowBreaks"));
+    assert!(!has(&path, ARABIC, "dataValidation"));
 
     // Undo and a save bring it back to the file. Losing it again is new.
     act(&ui, A::Undo, 0);
     saved_silently(&ui);
-    assert!(has(&path, ARABIC, BREAK));
+    assert!(has(&path, ARABIC, LIMIT));
     act(&ui, A::Redo, 0);
     ctrl_s(&ui);
     let text = ui.get_save_warning();
-    assert!(text.to_lowercase().contains("page breaks"), "{text}");
-    assert!(ui.get_dirty() && has(&path, ARABIC, BREAK));
+    assert!(text.to_lowercase().contains("data validation"), "{text}");
+    assert!(ui.get_dirty() && has(&path, ARABIC, LIMIT));
 }
 
 #[test]
