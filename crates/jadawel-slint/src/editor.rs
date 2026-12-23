@@ -84,8 +84,19 @@ pub fn bind_editor_with_clipboard(
     source: Option<PathBuf>,
     clipboard: Arc<dyn ClipboardProvider>,
 ) -> Result<()> {
+    bind_editor_with_desktop(win, session, source, clipboard, Default::default())
+}
+
+/// Like [`bind_editor_with_clipboard`], with these printers and this file picker.
+pub fn bind_editor_with_desktop(
+    win: &Window,
+    session: EditSession,
+    source: Option<PathBuf>,
+    clipboard: Arc<dyn ClipboardProvider>,
+    desktop: crate::print::Desktop,
+) -> Result<()> {
     let document = crate::store::Document::default();
-    let _ = bind_editor_inner(win, session, source, document, None, clipboard)?;
+    let _ = bind_editor_inner(win, session, source, document, None, clipboard, desktop)?;
     Ok(())
 }
 
@@ -129,7 +140,15 @@ impl OpenedFile {
 pub fn bind_opened(win: &Window, file: OpenedFile) -> Result<()> {
     let clipboard = Arc::new(SystemClipboard);
     let path = Some(file.path);
-    let _ = bind_editor_inner(win, file.session, path, file.document, None, clipboard)?;
+    let _ = bind_editor_inner(
+        win,
+        file.session,
+        path,
+        file.document,
+        None,
+        clipboard,
+        Default::default(),
+    )?;
     Ok(())
 }
 
