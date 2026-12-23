@@ -88,7 +88,7 @@ impl RenderTheme {
             selection_fill: Color::rgba(179, 162, 255, 44),
             freeze_divider: Color::rgb(149, 131, 232),
             find_fill: Color::rgba(255, 193, 7, 92),
-            find_current_fill: Color::rgba(255, 160, 0, 180),
+            find_current_fill: Color::rgba(255, 120, 0, 100),
             placeholder_bg: Color::rgb(33, 31, 40),
             placeholder_border: Color::rgb(85, 80, 95),
         }

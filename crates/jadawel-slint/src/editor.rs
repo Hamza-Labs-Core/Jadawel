@@ -2,12 +2,13 @@
 //! the on-screen raster are derived from its current revision.
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use jadawel_core::edit::text_needs_quote_prefix;
 use jadawel_core::model::{
-    format_cell_ref, Color, HorizontalAlign, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
+    format_cell_ref, Color, FindMatcher, HorizontalAlign, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
 };
 use jadawel_core::write::{save_xlsx_atomic, write_bytes_atomic};
 use jadawel_core::{
@@ -21,11 +22,20 @@ use slint::{
 };
 
 use crate::update::{UpdateBackend, UpdateHandle};
-use crate::{EditAction as Action, JadawelEditor as Window};
+use crate::{
+    ClipboardProvider, EditAction as Action, JadawelEditor as Window, SystemClipboard,
+    MAX_FIND_MATCHES,
+};
 use maktab_kit::update::UpdateConfig;
 
 // Accents.jadawel in the shared kit.
 const SELECTION: Color = Color::rgb(16, 185, 129);
+/// Cells one batch of Find examines, and how long the window waits for a turn of it.
+const FIND_BATCH_CELLS: usize = 2_000;
+const FIND_TURN: Duration = Duration::from_millis(6);
+/// Most cells and bytes one copy puts on the clipboard.
+const COPY_CELLS: usize = 250_000;
+const COPY_BYTES: usize = 16 * 1024 * 1024;
 const FAMILIES: [&str; 6] = [
     "Alexandria",
     "Noto Naskh Arabic",
@@ -60,7 +70,17 @@ struct UpdateInjection {
 /// Connect a standalone editor to its journal. The original input path stays
 /// protected for the entire session, including after saving a copy.
 pub fn bind_editor(win: &Window, session: EditSession, source: Option<PathBuf>) -> Result<()> {
-    let _ = bind_editor_inner(win, session, source, None)?;
+    bind_editor_with_clipboard(win, session, source, Arc::new(SystemClipboard))
+}
+
+/// Like [`bind_editor`], copying to `clipboard` instead of the system's.
+pub fn bind_editor_with_clipboard(
+    win: &Window,
+    session: EditSession,
+    source: Option<PathBuf>,
+    clipboard: Arc<dyn ClipboardProvider>,
+) -> Result<()> {
+    let _ = bind_editor_inner(win, session, source, None, clipboard)?;
     Ok(())
 }
 
@@ -86,6 +106,7 @@ pub fn bind_editor_with_update_backend(
             backend,
             on_exit,
         }),
+        Arc::new(SystemClipboard),
     )?;
     Ok(handle.expect("injected updater always returns a handle"))
 }
@@ -95,8 +116,17 @@ fn bind_editor_inner(
     session: EditSession,
     source: Option<PathBuf>,
     injected: Option<UpdateInjection>,
+    clipboard: Arc<dyn ClipboardProvider>,
 ) -> Result<Option<Rc<UpdateHandle>>> {
     crate::register_document_font();
+    let all_hidden = !session.workbook().sheets.iter().any(Sheet::is_visible);
+    let session = if all_hidden {
+        nothing_to_show(session)
+    } else {
+        session
+    };
+    win.set_all_sheets_hidden(all_hidden);
+    win.set_app_version(env!("CARGO_PKG_VERSION").into());
     let (first, sheet) = session
         .workbook()
         .sheets
@@ -133,6 +163,11 @@ fn bind_editor_inner(
         sheet: first,
         viewport: Viewport::default(),
         renderer: Renderer::new().with_selection_outline(SELECTION),
+        clipboard,
+        search: None,
+        find_timer: slint::Timer::default(),
+        this: Weak::new(),
+        used: None,
     };
     state.normalize_selection();
     win.set_families(ModelRc::from(Rc::new(VecModel::from(
@@ -166,6 +201,63 @@ fn bind_editor_inner(
         );
     }
     let editor = Rc::new(RefCell::new(state));
+    editor.borrow_mut().this = Rc::downgrade(&editor);
+
+    let weak = win.as_weak();
+    let model = editor.clone();
+    win.on_jump(move |kind, extend| {
+        let Some(w) = weak.upgrade() else {
+            return false;
+        };
+        if w.get_update_installing() {
+            return false;
+        }
+        let mut e = model.borrow_mut();
+        let result = e.commit(&w).map(|()| e.jump(kind.as_str(), extend));
+        e.finish(&w, result)
+    });
+    let weak = win.as_weak();
+    let model = editor.clone();
+    win.on_scroll_to(move |vertical, ratio| {
+        if let Some(w) = weak.upgrade() {
+            let mut e = model.borrow_mut();
+            let ((width, height), (used_w, used_h)) = (e.grid_size(), e.used_size());
+            let ratio = f64::from(ratio.clamp(0., 1.));
+            if vertical {
+                e.viewport.scroll_y = ratio * (used_h - height).max(0.);
+            } else {
+                e.viewport.scroll_x = ratio * (used_w - width).max(0.);
+            }
+            e.paint(&w);
+        }
+    });
+    let weak = win.as_weak();
+    let model = editor.clone();
+    win.on_copy_selection(move || {
+        if let Some(w) = weak.upgrade() {
+            let mut e = model.borrow_mut();
+            let result = e.commit(&w);
+            if e.finish(&w, result) {
+                e.copy(&w);
+            }
+        }
+    });
+    let weak = win.as_weak();
+    let model = editor.clone();
+    win.on_find_changed(move |query| {
+        if let Some(w) = weak.upgrade() {
+            model.borrow_mut().find(&w, &query);
+        }
+    });
+    let weak = win.as_weak();
+    let model = editor.clone();
+    win.on_find_step(move |forward| {
+        if let Some(w) = weak.upgrade() {
+            if !w.get_update_installing() {
+                model.borrow_mut().find_step(&w, forward);
+            }
+        }
+    });
 
     let weak = win.as_weak();
     let model = editor.clone();
@@ -287,6 +379,28 @@ fn bind_editor_inner(
         }
     });
     Ok(updater)
+}
+
+/// A blank page that stands in for a workbook whose sheets are all hidden. It
+/// counts as truncated, so it can be neither changed nor saved over anything.
+fn nothing_to_show(session: EditSession) -> EditSession {
+    let mut book = session.workbook().clone();
+    let mut page = Sheet::new("Sheet1");
+    page.truncated = true;
+    book.sheets = vec![page];
+    EditSession::from_workbook(book)
+}
+
+/// One search of the active sheet.
+struct Search {
+    query: String,
+    matcher: FindMatcher,
+    /// The revision and the sheet the matches belong to.
+    of: (u64, usize),
+    cursor: Option<(u32, u32)>,
+    current: usize,
+    done: bool,
+    capped: bool,
 }
 
 // Walk populated cells only. A selection can span the entire worksheet.
@@ -487,6 +601,13 @@ struct Editor {
     layout: GridLayout,
     viewport: Viewport,
     renderer: Renderer,
+    clipboard: Arc<dyn ClipboardProvider>,
+    search: Option<Search>,
+    /// Continues a search that did not finish within one turn.
+    find_timer: slint::Timer,
+    this: Weak<RefCell<Editor>>,
+    /// The revision and sheet of the last used area, and its rows and columns.
+    used: Option<((u64, usize), (u32, u32))>,
 }
 
 impl Editor {
@@ -995,6 +1116,336 @@ impl Editor {
         self.select(r, c, extend);
     }
 
+    fn populated(&self, r: u32, c: u32) -> bool {
+        self.current()
+            .get_cell(r, c)
+            .is_some_and(|cell| !cell.value.is_empty() || cell.formula.is_some())
+    }
+
+    /// The end of the run of filled cells from `at`, or the next filled cell,
+    /// or the edge of the sheet: what Ctrl with an arrow key does.
+    fn edge(&self, at: (u32, u32), down: bool, forward: bool) -> (u32, u32) {
+        let sheet = self.current();
+        let (r, c) = at;
+        let filled = |cell: &jadawel_core::Cell| !cell.value.is_empty() || cell.formula.is_some();
+        let shown = |i: u32| {
+            if down {
+                !sheet.is_row_hidden(i)
+            } else {
+                !sheet.is_col_hidden(i)
+            }
+        };
+        let place = |i: u32| if down { (i, c) } else { (r, i) };
+        let from = if down { r } else { c };
+        let last = if down { MAX_EXCEL_ROWS } else { MAX_EXCEL_COLS } - 1;
+        // The filled cells of the line that are shown, going away from `at`.
+        let mut line: Box<dyn Iterator<Item = u32>> = match (down, forward) {
+            (true, true) => Box::new(
+                sheet
+                    .cells
+                    .range((r.saturating_add(1), 0)..)
+                    .filter(|(&(_, k), cell)| k == c && filled(cell))
+                    .map(|(&(i, _), _)| i),
+            ),
+            (true, false) => Box::new(
+                sheet
+                    .cells
+                    .range(..(r, 0))
+                    .rev()
+                    .filter(|(&(_, k), cell)| k == c && filled(cell))
+                    .map(|(&(i, _), _)| i),
+            ),
+            (false, true) => Box::new(
+                sheet
+                    .cells
+                    .range((r, c.saturating_add(1))..=(r, u32::MAX))
+                    .filter(|(_, cell)| filled(cell))
+                    .map(|(&(_, i), _)| i),
+            ),
+            (false, false) => Box::new(
+                sheet
+                    .cells
+                    .range((r, 0)..(r, c))
+                    .rev()
+                    .filter(|(_, cell)| filled(cell))
+                    .map(|(&(_, i), _)| i),
+            ),
+        };
+        let Some(first) = line.by_ref().find(|&i| shown(i)) else {
+            return place(if forward { last } else { 0 });
+        };
+        // Hidden rows and columns between two cells do not break a run.
+        let next_to = |a: u32, b: u32| {
+            a.abs_diff(b) == 1 || (a.min(b) + 1..a.max(b)).take(100_000).all(|i| !shown(i))
+        };
+        let mut end = first;
+        if self.populated(r, c) && next_to(from, first) {
+            for i in line.filter(|&i| shown(i)) {
+                if !next_to(end, i) {
+                    break;
+                }
+                end = i;
+            }
+        }
+        place(end)
+    }
+
+    fn jump(&mut self, kind: &str, extend: bool) {
+        let s = self.selection();
+        let (r, c) = (s.focus_row, s.focus_col);
+        let rtl = self.current().right_to_left;
+        let (_, height) = self.grid_size();
+        // Page down shows the row at the foot of the view, and page up undoes it.
+        let page = |down: bool| {
+            let l = &self.layout;
+            let y = l.row_offset(r);
+            if down {
+                l.row_at_y(y + height).max(r + 1).min(MAX_EXCEL_ROWS - 1)
+            } else {
+                let top = (y - height).max(0.);
+                let row = l.row_at_y(top);
+                let row = row + u32::from(l.row_offset(row) < top);
+                row.min(r.saturating_sub(1))
+            }
+        };
+        let (row, col) = match kind {
+            "home" => (r, 0),
+            "end" => {
+                let sheet = self.current();
+                let last = sheet
+                    .cells
+                    .range((r, 0)..=(r, u32::MAX))
+                    .rev()
+                    .map(|(&(_, k), _)| k)
+                    .find(|&k| self.populated(r, k) && !sheet.is_col_hidden(k));
+                (r, last.unwrap_or(c))
+            }
+            "first" => (0, 0),
+            "last" => {
+                let (rows, cols) = self.used_cells();
+                (rows.saturating_sub(1), cols.saturating_sub(1))
+            }
+            "page-up" => (page(false), c),
+            "page-down" => (page(true), c),
+            "up" => self.edge((r, c), true, false),
+            "down" => self.edge((r, c), true, true),
+            "left" => self.edge((r, c), false, rtl),
+            "right" => self.edge((r, c), false, !rtl),
+            _ => (r, c),
+        };
+        self.select(row, col, extend);
+    }
+
+    /// Rows and columns up to the last filled cell of the active sheet.
+    fn used_cells(&mut self) -> (u32, u32) {
+        let of = (self.session.revision(), self.sheet);
+        if let Some((known, size)) = self.used {
+            if known == of {
+                return size;
+            }
+        }
+        let mut size = (0, 0);
+        for (&(r, c), cell) in &self.current().cells {
+            if !cell.value.is_empty() || cell.formula.is_some() {
+                size = (r + 1, size.1.max(c + 1));
+            }
+        }
+        self.used = Some((of, size));
+        size
+    }
+
+    /// The width and height of the used area, as the grid lays it out.
+    fn used_size(&mut self) -> (f64, f64) {
+        let (mut rows, mut cols) = self.used_cells();
+        let sheet = self.current();
+        let charts = sheet.charts.iter().map(|chart| &chart.anchor);
+        for anchor in charts.chain(sheet.images.iter().map(|image| &image.anchor)) {
+            rows = rows
+                .max(anchor.to_row.saturating_add(1))
+                .min(MAX_EXCEL_ROWS);
+            cols = cols
+                .max(anchor.to_col.saturating_add(1))
+                .min(MAX_EXCEL_COLS);
+        }
+        (self.layout.col_offset(cols), self.layout.row_offset(rows))
+    }
+
+    fn copy(&self, w: &Window) {
+        if self.viewport.selection.is_none() {
+            return;
+        }
+        let (r1, c1, r2, c2) = self.selection().normalized();
+        let book = self.session.workbook();
+        let export = self
+            .current()
+            .range_to_tsv_ex(r1, c1, r2, c2, book, COPY_CELLS, COPY_BYTES);
+        let arabic = w.get_ui_rtl();
+        if let Err(error) = self.clipboard.set_text(&export.text) {
+            tracing::warn!(%error, "could not copy the selection");
+            w.set_message(
+                if arabic {
+                    "تعذّر النسخ. الحافظة غير متاحة الآن."
+                } else {
+                    "Could not copy. The clipboard is not available right now."
+                }
+                .into(),
+            );
+        } else if export.truncated {
+            let (rows, cols) = (export.rows_exported, export.cols_exported);
+            w.set_message(
+                if arabic {
+                    format!("التحديد كبير جدًا، فنُسخ جزء منه فقط: {rows} × {cols}.")
+                } else {
+                    format!("The selection is too large. Only {rows} × {cols} cells were copied.")
+                }
+                .into(),
+            );
+        }
+    }
+
+    /// Search the active sheet for `query`. An empty query ends the search.
+    fn find(&mut self, w: &Window, query: &str) {
+        if let Err(error) = self.commit(w) {
+            self.finish(w, Err(error));
+            return;
+        }
+        self.begin_find(query);
+        self.continue_find(w, true);
+        self.finish(w, Ok(()));
+    }
+
+    fn begin_find(&mut self, query: &str) {
+        self.find_timer.stop();
+        self.viewport.find_matches.clear();
+        self.viewport.current_find_match = None;
+        self.search = (!query.trim().is_empty()).then(|| Search {
+            query: query.to_owned(),
+            matcher: FindMatcher::new(query),
+            of: (self.session.revision(), self.sheet),
+            cursor: None,
+            current: 0,
+            done: false,
+            capped: false,
+        });
+    }
+
+    /// Scan for one turn. The rest of a large sheet follows on a timer, so
+    /// typing and scrolling go on meanwhile. `select` goes to the first match.
+    fn continue_find(&mut self, w: &Window, select: bool) {
+        let Some(mut search) = self.search.take() else {
+            w.set_find_status("".into());
+            return;
+        };
+        let started = Instant::now();
+        let before = self.viewport.find_matches.len();
+        while !search.done {
+            let (hits, next) = self.current().find_cells_batch_with(
+                &mut search.matcher,
+                self.session.workbook(),
+                search.cursor,
+                FIND_BATCH_CELLS,
+            );
+            let found = &mut self.viewport.find_matches;
+            let room = MAX_FIND_MATCHES - found.len();
+            search.capped = hits.len() > room;
+            found.extend(hits.into_iter().take(room));
+            search.cursor = next;
+            search.done = search.capped || next.is_none();
+            if started.elapsed() >= FIND_TURN {
+                break;
+            }
+        }
+        let first = (before == 0)
+            .then(|| self.viewport.find_matches.first().copied())
+            .flatten();
+        if let Some((r, c)) = first {
+            self.viewport.current_find_match = Some((r, c));
+            if select {
+                self.select(r, c, false);
+            }
+        }
+        if search.done {
+            self.find_timer.stop();
+        } else if !self.find_timer.running() {
+            let (weak, model) = (w.as_weak(), self.this.clone());
+            let turn = move || {
+                if let (Some(w), Some(e)) = (weak.upgrade(), model.upgrade()) {
+                    let mut e = e.borrow_mut();
+                    // Never take the cell away from someone who is typing.
+                    let select =
+                        select && !w.get_inline_edit() && w.get_draft() == w.get_original();
+                    let before = e.viewport.find_matches.len();
+                    e.continue_find(&w, select);
+                    if before == 0 && select && !e.viewport.find_matches.is_empty() {
+                        e.sync(&w);
+                    } else if before != e.viewport.find_matches.len() {
+                        e.paint(&w);
+                    }
+                }
+            };
+            self.find_timer
+                .start(slint::TimerMode::Repeated, Duration::from_millis(1), turn);
+        }
+        self.search = Some(search);
+        self.show_find_status(w);
+    }
+
+    fn show_find_status(&self, w: &Window) {
+        let Some(search) = &self.search else {
+            w.set_find_status("".into());
+            return;
+        };
+        let total = self.viewport.find_matches.len();
+        let current = if total == 0 { 0 } else { search.current + 1 };
+        // More may follow while the sheet is still being read.
+        let more = if search.done && !search.capped {
+            ""
+        } else {
+            "+"
+        };
+        w.set_find_status(format!("{current} / {total}{more}").into());
+    }
+
+    fn find_step(&mut self, w: &Window, forward: bool) {
+        if let Err(error) = self.commit(w) {
+            self.finish(w, Err(error));
+            return;
+        }
+        // The edit may have changed what matches.
+        self.refresh_find(w);
+        let total = self.viewport.find_matches.len();
+        if let Some(search) = self.search.as_mut().filter(|_| total > 0) {
+            search.current = if forward {
+                (search.current + 1) % total
+            } else {
+                (search.current + total - 1) % total
+            };
+            let (r, c) = self.viewport.find_matches[search.current];
+            self.viewport.current_find_match = Some((r, c));
+            self.select(r, c, false);
+            self.show_find_status(w);
+        }
+        self.finish(w, Ok(()));
+    }
+
+    /// Search again after an edit or on another sheet, leaving the selection.
+    fn refresh_find(&mut self, w: &Window) {
+        let now = (self.session.revision(), self.sheet);
+        let Some(search) = self.search.as_ref().filter(|s| s.of != now) else {
+            return;
+        };
+        let (query, current) = (search.query.clone(), search.current);
+        let same_sheet = search.of.1 == now.1;
+        self.begin_find(&query);
+        self.continue_find(w, false);
+        let total = self.viewport.find_matches.len();
+        if let Some(search) = self.search.as_mut().filter(|_| same_sheet && total > 0) {
+            search.current = current.min(total - 1);
+            self.viewport.current_find_match = Some(self.viewport.find_matches[search.current]);
+            self.show_find_status(w);
+        }
+    }
+
     fn grid_size(&self) -> (f64, f64) {
         let v = &self.viewport;
         (
@@ -1046,6 +1497,7 @@ impl Editor {
     }
 
     fn sync(&mut self, w: &Window) {
+        self.refresh_find(w);
         let sheet = self.current();
         let book = self.session.workbook();
         self.sync_revision(w);
@@ -1188,11 +1640,28 @@ impl Editor {
         self.viewport.width = w.get_grid_width().clamp(1., 8192.);
         self.viewport.height = w.get_grid_height().clamp(1., 8192.);
         let (width, height) = self.grid_size();
+        let (used_w, used_h) = self.used_size();
         let s = self.selection();
         let l = &self.layout;
         let v = &mut self.viewport;
         v.scroll_x = v.scroll_x.clamp(0., (l.total_width() - width).max(0.));
         v.scroll_y = v.scroll_y.clamp(0., (l.total_height() - height).max(0.));
+        // Scrolled past the last filled cell, the bar still ends at the view.
+        let bar = |used: f64, view: f64, at: f64| {
+            let whole = used.max(at + view);
+            let ratio = if whole > view {
+                at / (whole - view)
+            } else {
+                0.
+            };
+            ((view / whole) as f32, ratio as f32)
+        };
+        let (thumb_x, ratio_x) = bar(used_w, width, v.scroll_x);
+        let (thumb_y, ratio_y) = bar(used_h, height, v.scroll_y);
+        w.set_thumb_x(thumb_x);
+        w.set_thumb_y(thumb_y);
+        w.set_scroll_x_ratio(ratio_x);
+        w.set_scroll_y_ratio(ratio_y);
         let book = self.session.workbook();
         let sheet = &book.sheets[self.sheet];
         let (raw_x, raw_y, raw_w, raw_h) =
