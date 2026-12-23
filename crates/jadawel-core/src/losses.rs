@@ -97,16 +97,19 @@ pub(crate) struct KindSet(u64);
 const _: () = assert!(LossKind::ALL.len() <= 64);
 
 impl KindSet {
-    fn insert(&mut self, kind: LossKind) {
+    pub(crate) fn insert(&mut self, kind: LossKind) {
         self.0 |= 1 << kind as u32;
     }
-    fn contains(self, kind: LossKind) -> bool {
+    pub(crate) fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+    pub(crate) fn contains(self, kind: LossKind) -> bool {
         self.0 & (1 << kind as u32) != 0
     }
-    fn add(&mut self, other: Self) {
+    pub(crate) fn add(&mut self, other: Self) {
         self.0 |= other.0;
     }
-    fn iter(self) -> impl Iterator<Item = LossKind> {
+    pub(crate) fn iter(self) -> impl Iterator<Item = LossKind> {
         LossKind::ALL
             .iter()
             .copied()
@@ -126,6 +129,8 @@ pub(crate) struct Unkept {
     kinds: KindSet,
     /// Found in the extensions of the sheet, which are kept in one case.
     extensions: KindSet,
+    /// What rows and cells lose when they are written again.
+    pub(crate) rows: KindSet,
 }
 
 /// One kind of content that a save leaves out, and where it is.
@@ -146,6 +151,15 @@ pub fn losses_on_save(wb: &Workbook) -> Vec<Loss> {
             sheets: Vec::new(),
         })
         .collect();
+    if let Some((sheets, book)) = crate::keep::losses(wb) {
+        for (index, kinds) in sheets.iter().enumerate() {
+            for kind in kinds.iter() {
+                found[kind as usize].sheets.push(index);
+            }
+        }
+        found.retain(|loss| !loss.sheets.is_empty() || book.contains(loss.kind));
+        return found;
+    }
     for (index, sheet) in wb.sheets.iter().enumerate() {
         let mut kinds = sheet.unkept.kinds;
         if sheet.filter_parts.extensions.is_none() {
@@ -349,12 +363,12 @@ const SHEET_FORMAT: Known = Known {
         "customHeight",
         "thickTop",
         "thickBottom",
+        "outlineLevelRow",
+        "outlineLevelCol",
     ],
     lost: &[
         ("baseColWidth", K::RowsColumns, &["8"]),
         ("zeroHeight", K::RowsColumns, OFF),
-        ("outlineLevelRow", K::Groups, OFF),
-        ("outlineLevelCol", K::Groups, OFF),
     ],
     children: &[],
 };
@@ -372,12 +386,10 @@ const COL: Known = Known {
         "style",
         "customWidth",
         "bestFit",
+        "outlineLevel",
+        "collapsed",
     ],
-    lost: &[
-        ("outlineLevel", K::Groups, OFF),
-        ("collapsed", K::Groups, OFF),
-        ("phonetic", K::Phonetic, OFF),
-    ],
+    lost: &[("phonetic", K::Phonetic, OFF)],
     children: &[],
 };
 const SHEET_CALC: Known = Known {
@@ -397,12 +409,10 @@ const ROW: Known = Known {
         "spans",
         "thickTop",
         "thickBot",
+        "outlineLevel",
+        "collapsed",
     ],
-    lost: &[
-        ("outlineLevel", K::Groups, OFF),
-        ("collapsed", K::Groups, OFF),
-        ("ph", K::Phonetic, OFF),
-    ],
+    lost: &[("ph", K::Phonetic, OFF)],
     children: &[("c", Fine)],
 };
 const CELL: Known = Known {
@@ -843,24 +853,26 @@ fn alternatives(node: Node<'_, '_>, known: &Known, found: &mut KindSet) {
 }
 
 fn extensions(list: Node<'_, '_>, found: &mut KindSet) {
-    for ext in elements(list) {
-        let mut empty = true;
-        for content in elements(ext) {
-            empty = false;
-            let name = content.tag_name().name();
-            if IDLE_EXTENSIONS.contains(&name) {
-                continue;
-            }
-            // Excel names its default styles in every file.
-            if name.ends_with("Styles") && elements(content).next().is_none() {
-                continue;
-            }
-            let kind = EXTENSIONS.iter().find(|(n, _)| *n == name);
-            found.insert(kind.map_or(K::Other, |(_, kind)| *kind));
+    elements(list).for_each(|ext| extension(ext, found));
+}
+
+fn extension(ext: Node<'_, '_>, found: &mut KindSet) {
+    let mut empty = true;
+    for content in elements(ext) {
+        empty = false;
+        let name = content.tag_name().name();
+        if IDLE_EXTENSIONS.contains(&name) {
+            continue;
         }
-        if empty {
-            found.insert(K::Other);
+        // Excel names its default styles in every file.
+        if name.ends_with("Styles") && elements(content).next().is_none() {
+            continue;
         }
+        let kind = EXTENSIONS.iter().find(|(n, _)| *n == name);
+        found.insert(kind.map_or(K::Other, |(_, kind)| *kind));
+    }
+    if empty {
+        found.insert(K::Other);
     }
 }
 
@@ -1076,8 +1088,15 @@ impl Unkept {
         }
         for row in child(root, "sheetData").into_iter().flat_map(elements) {
             walk(row, &ROW, found);
+            walk(row, &ROW, &mut self.rows);
             cells.style(row.attribute("s"), found);
             for cell in elements(row) {
+                // `keep::SpecialCell` holds the rest.
+                let mut lost = KindSet::default();
+                walk(cell, &CELL, &mut lost);
+                if lost.contains(K::Other) {
+                    self.rows.insert(K::Other);
+                }
                 cells.cell(cell, found);
             }
         }
@@ -1153,7 +1172,7 @@ fn string(node: Node<'_, '_>) -> KindSet {
 }
 
 /// What a sheet loses by a link of this type.
-fn relationship(kind: &str) -> KindSet {
+pub(crate) fn relationship(kind: &str) -> KindSet {
     let mut found = KindSet::default();
     let kind = kind.rsplit('/').next().unwrap_or_default();
     found.insert(match kind.to_ascii_lowercase().as_str() {
@@ -1274,6 +1293,40 @@ fn part(path: &str) -> Part {
         Some((_, kind)) => *kind,
         None => K::Other,
     })
+}
+
+/// What a file loses without this part.
+pub(crate) fn part_kind(path: &str) -> Option<LossKind> {
+    match part(path) {
+        Part::Fine => None,
+        Part::Lost(kind) | Part::With(_, kind) => Some(kind),
+    }
+}
+
+/// What a sheet loses without this element.
+pub(crate) fn element(node: Node<'_, '_>) -> KindSet {
+    let mut found = KindSet::default();
+    let name = node.tag_name().name();
+    if is_markup(node) {
+        alternatives(node, &SHEET, &mut found);
+    } else if name == "ext" {
+        extension(node, &mut found);
+    } else {
+        let rule = SHEET.children.iter().find(|(n, _)| *n == name);
+        match rule.map(|(_, rule)| *rule) {
+            _ if !is_main(node) => found.insert(K::Other),
+            Some(Lost(kind)) => found.insert(kind),
+            Some(LostContent(kind)) if elements(node).next().is_some() => found.insert(kind),
+            Some(_) => {}
+            None => found.insert(K::Other),
+        }
+    }
+    found
+}
+
+/// What the phonetic text and the runs of an inline string lose.
+pub(crate) fn inline(node: Node<'_, '_>) -> KindSet {
+    string(node)
 }
 
 /// Add what `wb` loses with the parts in `names`, which are all parts of the file that

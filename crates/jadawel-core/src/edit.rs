@@ -1519,7 +1519,8 @@ impl EditSession {
     }
 
     fn intern_style(&mut self, style: CellStyle) -> usize {
-        if let Some(pos) = self.wb.styles.iter().position(|s| s == &style) {
+        let same = |s: &CellStyle| s == &style && s.origin.is(style.origin);
+        if let Some(pos) = self.wb.styles.iter().position(same) {
             pos
         } else {
             self.wb.add_style(style)
@@ -4219,6 +4220,7 @@ fn rewrite_every_formula(wb: &mut Workbook, rewrite: impl Fn(&str, &str) -> Stri
     wb.references.0 = new_reference_state();
     let mut drawings = crate::chart_parts::Rewriter::default();
     for sheet in wb.sheets.iter_mut() {
+        sheet.moved |= sheet.name == target_sheet;
         let current_name = sheet.name.clone();
         drawings.sheet(sheet, |f| rewrite(f, &current_name));
         for cell in sheet.cells.values_mut() {

@@ -661,7 +661,11 @@ fn losing_book() -> EditSession {
     for path in ["xl/vbaProject.bin", "xl/theme/theme1.xml", "xl/new.xml"] {
         book = book.part(path, "application/octet-stream", "<x/>");
     }
-    EditSession::open(&book.bytes(), Some("losses.xlsx"), &Default::default()).unwrap()
+    let name = Some("losses.xlsx");
+    let mut wb = jadawel_core::parse_bytes(&book.bytes(), name, &Default::default()).unwrap();
+    // A save that starts from the file keeps most of this.
+    wb.forget_source();
+    EditSession::from_workbook(wb)
 }
 
 #[test]
