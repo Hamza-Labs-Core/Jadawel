@@ -358,9 +358,15 @@ fn the_file_says_what_excel_needs_to_spill() {
     );
     let mut again = EditSession::from_workbook(wb);
     assert_eq!(region(&again, "E1:G5"), region(&s, "E1:G5"));
-    assert_eq!(formula(&again, "J1"), "LET(الكمية,B2:B4,الكمية*2)");
+    let kept = formula(&again, "J1");
+    assert_eq!(
+        jadawel_core::formula::shown_formula(&kept),
+        "LET(الكمية,B2:B4,الكمية*2)"
+    );
     // It still grows and shrinks.
     put(&mut again, "B5", "4");
+    // The name is still known when the formula is worked out again.
+    assert_eq!(column(&again, "J", 1..=3), column(&s, "J", 1..=3));
     assert_eq!(
         column(&again, "E", 1..=6),
         ["Fig", "Apple", "Fig", "date", "Date", ""]
