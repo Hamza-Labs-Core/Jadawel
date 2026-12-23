@@ -3,17 +3,10 @@ use std::sync::Arc;
 use slint::Model;
 
 use jadawel_core::model::{Cell, CellValue, ColumnSpec, RowSpec, Sheet, SourceFormat, Workbook};
-use jadawel_slint::{demo_workbook, JadawelController, JadawelWindow, MemoryClipboard};
+use jadawel_slint::{demo_workbook, MemoryClipboard};
 
-/// Find runs on a worker thread: wait for it, then refresh the window properties (the
-/// headless test backend has no event loop to deliver the worker's repaint request).
-fn settle_find(ctrl: &JadawelController, win: &JadawelWindow) {
-    assert!(
-        ctrl.wait_for_find(std::time::Duration::from_secs(60)),
-        "background find did not finish"
-    );
-    ctrl.sync_properties_to_window(win);
-}
+mod viewer_host;
+use viewer_host::{ViewerDriver, ViewerWindow};
 
 #[test]
 fn slint_viewer_tabs_formula_bar_selection_tsv_clipboard_find_zoom_theme_rtl_about() {
@@ -21,8 +14,8 @@ fn slint_viewer_tabs_formula_bar_selection_tsv_clipboard_find_zoom_theme_rtl_abo
 
     let clip = Arc::new(MemoryClipboard::new());
     let wb = demo_workbook();
-    let ctrl = JadawelController::with_clipboard(wb, clip.clone());
-    let win = JadawelWindow::new().expect("create JadawelWindow");
+    let ctrl = ViewerDriver::with_clipboard(wb, clip.clone());
+    let win = ViewerWindow::new().expect("create ViewerWindow");
     ctrl.bind_window(&win);
 
     // 1. Initial Arabic RTL sheet state
@@ -41,7 +34,6 @@ fn slint_viewer_tabs_formula_bar_selection_tsv_clipboard_find_zoom_theme_rtl_abo
 
     // 3. Find "الدمام" -> jumps to match and updates find counter
     win.invoke_find_changed("الدمام".into());
-    settle_find(&ctrl, &win);
     assert_eq!(win.get_find_status().as_str(), "1 / 1");
     assert_eq!(win.get_active_cell_ref().as_str(), "A5");
     assert_eq!(win.get_formula_text().as_str(), "فرع الدمام");
@@ -74,7 +66,6 @@ fn slint_viewer_tabs_formula_bar_selection_tsv_clipboard_find_zoom_theme_rtl_abo
     assert!(!win.get_sheet_rtl());
     assert_eq!(win.get_active_cell_ref().as_str(), "A1");
     win.invoke_find_changed("B3-C3".into());
-    settle_find(&ctrl, &win);
     assert_eq!(win.get_active_cell_ref().as_str(), "D3");
     assert!(win.get_is_formula());
     assert_eq!(win.get_formula_text().as_str(), "=B3-C3");
@@ -157,8 +148,8 @@ fn slint_navigation_skips_hidden_supports_home_end_page_ctrl_arrow_and_increment
     wb.sheets.push(sh);
 
     let clip = Arc::new(MemoryClipboard::new());
-    let ctrl = JadawelController::with_clipboard(wb, clip);
-    let win = JadawelWindow::new().expect("create JadawelWindow");
+    let ctrl = ViewerDriver::with_clipboard(wb, clip);
+    let win = ViewerWindow::new().expect("create ViewerWindow");
     ctrl.bind_window(&win);
 
     // Down from A1 skips hidden row 2 -> lands on A3
@@ -204,10 +195,9 @@ fn slint_navigation_skips_hidden_supports_home_end_page_ctrl_arrow_and_increment
     win.invoke_key_navigate("ctrl_down".into(), false);
     assert_eq!(win.get_active_cell_ref().as_str(), "A4");
 
-    // Find scans in 2,000-cell batches on the find worker thread: NEEDLE at A3051 is in a
+    // Find scans in 2,000-cell batches: NEEDLE at A3051 is in a
     // later batch than the first one.
     win.invoke_find_changed("NEEDLE".into());
-    settle_find(&ctrl, &win);
     {
         let st = ctrl.state().lock().unwrap();
         assert!(st.find_complete);
@@ -253,27 +243,32 @@ fn slint_navigation_skips_hidden_supports_home_end_page_ctrl_arrow_and_increment
 /// Review round 3, item 1: the About dialog must not be able to start a browser.
 #[test]
 fn about_dialog_attribution_is_static_text_without_any_url_opening_code() {
-    // The Rust code Slint generated for this crate's UI: no builtin that opens a URL, and
-    // nothing left of the `AboutSlint` widget (its link target and its logo images).
-    let generated = include_str!(env!("SLINT_INCLUDE_GENERATED"));
-    assert!(
-        generated.len() > 10_000,
-        "generated UI code should be present"
-    );
-    for forbidden in [
-        "open_url",
-        "OpenUrl",
-        "open-url",
-        "https://slint.dev",
-        "MadeWithSlint",
+    // The Rust code Slint generated for the editor and for the embedded viewer: no builtin
+    // that opens a URL, and nothing left of the `AboutSlint` widget (its link target and
+    // its logo images).
+    for generated in [
+        include_str!(env!("SLINT_INCLUDE_GENERATED")),
+        include_str!(concat!(env!("OUT_DIR"), "/embed_host.rs")),
     ] {
         assert!(
-            !generated.contains(forbidden),
-            "generated UI code must not contain `{forbidden}`"
+            generated.len() > 10_000,
+            "generated UI code should be present"
         );
+        for forbidden in [
+            "open_url",
+            "OpenUrl",
+            "open-url",
+            "https://slint.dev",
+            "MadeWithSlint",
+        ] {
+            assert!(
+                !generated.contains(forbidden),
+                "generated UI code must not contain `{forbidden}`"
+            );
+        }
+        // The royalty-free attribution itself stays, as plain text.
+        assert!(generated.contains("Made with Slint"));
     }
-    // The royalty-free attribution itself stays, as plain text.
-    assert!(generated.contains("Made with Slint"));
 
     // Same rule at the source level, for every .slint file of the component.
     let ui_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
@@ -293,211 +288,7 @@ fn about_dialog_attribution_is_static_text_without_any_url_opening_code() {
         }
         checked += 1;
     }
-    assert!(checked >= 2, "expected viewer.slint and jadawel.slint");
-}
-
-/// Review round 3, item 2: typing in Find and stepping through matches must return
-/// immediately, with the scan running on the find worker thread.
-#[test]
-fn find_callbacks_return_immediately_and_scan_on_the_worker_thread() {
-    i_slint_backend_testing::init_no_event_loop();
-
-    // 30,000 cells that all reference one 1 MiB string, well below the first screen.
-    let big: Arc<str> = Arc::from("x".repeat(1 << 20));
-    let mut sheet = Sheet::new("Big");
-    sheet.set_cell(
-        0,
-        0,
-        Cell {
-            value: CellValue::Text(Arc::from("top")),
-            ..Default::default()
-        },
-    );
-    for r in 1_000..31_000u32 {
-        sheet.set_cell(
-            r,
-            0,
-            Cell {
-                value: CellValue::Text(Arc::clone(&big)),
-                ..Default::default()
-            },
-        );
-    }
-    let mut wb = Workbook::new("example.test", SourceFormat::Xlsx);
-    wb.sheets.push(sheet);
-
-    let ctrl = JadawelController::with_clipboard(wb, Arc::new(MemoryClipboard::new()));
-    let win = JadawelWindow::new().expect("create JadawelWindow");
-    ctrl.bind_window(&win);
-
-    // Hold the worker before its first batch: whatever the callbacks do, they do it
-    // without a single cell having been scanned anywhere.
-    ctrl.set_find_batch_allowance(Some(0));
-    win.invoke_find_changed("needle".into());
-    win.invoke_find_next();
-    win.invoke_find_next();
-    win.invoke_find_prev();
-    {
-        let st = ctrl.state().lock().unwrap();
-        assert_eq!(
-            st.find_sync_batches, 0,
-            "the find callbacks scanned cells on the calling thread"
-        );
-        assert!(!st.find_complete, "the search is queued for the worker");
-        assert!(st.viewport.find_matches.is_empty());
-    }
-    assert_eq!(
-        ctrl.find_batches_run(),
-        0,
-        "the callbacks returned before any scan"
-    );
-    ctrl.set_find_batch_allowance(None);
-
-    settle_find(&ctrl, &win);
-    assert_eq!(ctrl.state().lock().unwrap().find_sync_batches, 0);
-    let scan_thread = ctrl.find_scan_thread().expect("a scan ran");
-    assert_ne!(
-        scan_thread,
-        std::thread::current().id(),
-        "cells must be scanned off the UI thread"
-    );
-    assert_eq!(win.get_find_status().as_str(), "0 / 0");
-
-    // A query that matches: results arrive from the worker and stepping cycles them.
-    win.invoke_find_changed("TOP".into());
-    settle_find(&ctrl, &win);
-    assert_eq!(win.get_find_status().as_str(), "1 / 1");
-    assert_eq!(win.get_active_cell_ref().as_str(), "A1");
-    win.invoke_find_next();
-    assert_eq!(win.get_find_status().as_str(), "1 / 1");
-
-    // Clearing the query stops any scan and clears the results without one.
-    win.invoke_find_changed("".into());
-    settle_find(&ctrl, &win);
-    assert_eq!(win.get_find_status().as_str(), "");
-    assert!(ctrl
-        .state()
-        .lock()
-        .unwrap()
-        .viewport
-        .find_matches
-        .is_empty());
-}
-
-/// Review round 4, item 11: searches started from several threads at once. Whatever the
-/// interleaving, the search that ends up running is the newest one; it used to be
-/// possible for an older caller to replace the newest job, leaving the last query
-/// without any scan.
-#[test]
-fn racing_searches_always_finish_the_newest_one() {
-    let mut sheet = Sheet::new("Race");
-    for r in 0..6_000u32 {
-        sheet.set_cell(
-            r,
-            0,
-            Cell {
-                value: CellValue::Text(format!("q{} row", r % 8).into()),
-                ..Default::default()
-            },
-        );
-    }
-    let mut wb = Workbook::new("example.test", SourceFormat::Xlsx);
-    wb.sheets.push(sheet);
-    let ctrl = JadawelController::with_clipboard(wb, Arc::new(MemoryClipboard::new()));
-
-    for round in 0..40 {
-        let threads: Vec<_> = (0..8u32)
-            .map(|t| {
-                let ctrl = ctrl.clone();
-                std::thread::spawn(move || {
-                    for _ in 0..5 {
-                        ctrl.find(&format!("q{t} "), None);
-                    }
-                })
-            })
-            .collect();
-        for t in threads {
-            t.join().expect("search thread");
-        }
-        assert!(
-            ctrl.wait_for_find(std::time::Duration::from_secs(120)),
-            "round {round}: find did not settle"
-        );
-        let st = ctrl.state().lock().unwrap();
-        assert!(
-            st.find_complete,
-            "round {round}: the newest search ('{}') was dropped and never ran",
-            st.find_query
-        );
-        // 750 cells hold each of the eight texts, and the matches are the ones of the
-        // query that is current now.
-        let wanted: u32 = st.find_query[1..2].parse().expect("query digit");
-        assert_eq!(st.viewport.find_matches.len(), 750, "round {round}");
-        assert!(
-            st.viewport
-                .find_matches
-                .iter()
-                .all(|&(r, c)| c == 0 && r % 8 == wanted),
-            "round {round}: matches belong to another query than '{}'",
-            st.find_query
-        );
-        assert_eq!(st.find_sync_batches, 0);
-    }
-}
-
-/// Review round 4, item 12: when the find worker thread cannot be started, a search must
-/// still finish (scanned in bounded batches by the caller) instead of staying "in
-/// progress" forever.
-#[test]
-fn find_without_a_worker_thread_scans_synchronously_and_completes() {
-    let mut sheet = Sheet::new("NoThread");
-    for r in 0..5_000u32 {
-        sheet.set_cell(
-            r,
-            0,
-            Cell {
-                value: CellValue::Text(if r % 1_000 == 999 {
-                    "needle".into()
-                } else {
-                    "hay".into()
-                }),
-                ..Default::default()
-            },
-        );
-    }
-    let mut wb = Workbook::new("example.test", SourceFormat::Xlsx);
-    wb.sheets.push(sheet);
-    let ctrl = JadawelController::without_find_thread(wb, Arc::new(MemoryClipboard::new()));
-
-    ctrl.find("needle", None);
-    assert!(
-        ctrl.wait_for_find(std::time::Duration::from_secs(1)),
-        "nothing is pending"
-    );
-    assert!(
-        ctrl.find_scan_thread().is_none(),
-        "there is no worker thread"
-    );
-    {
-        let st = ctrl.state().lock().unwrap();
-        assert!(st.find_complete, "the search must not stay in progress");
-        assert!(!st.find_capped);
-        assert_eq!(
-            st.viewport.find_matches,
-            vec![(999, 0), (1_999, 0), (2_999, 0), (3_999, 0), (4_999, 0)]
-        );
-        assert!(
-            st.find_sync_batches >= 3,
-            "5,000 cells take three 2,000-cell batches"
-        );
-    }
-
-    // An empty query and a cancelled search both read as complete as well.
-    ctrl.find("", None);
-    assert!(ctrl.state().lock().unwrap().find_complete);
-    ctrl.find("hay", None);
-    ctrl.cancel_find();
-    assert!(ctrl.state().lock().unwrap().find_complete);
+    assert!(checked >= 2, "expected viewer.slint and editor.slint");
 }
 
 /// Review round 4, item 13: the documented `ViewerState` behaviour when it is driven
@@ -607,125 +398,6 @@ fn toolbar_buttons_are_declared_focusable_and_accessible() {
     }
 }
 
-/// A [`jadawel_slint::ThreadSpawner`] that refuses to start the thread called `refused`
-/// and starts every other one normally.
-struct RefusingSpawner {
-    refused: &'static str,
-    asked: std::sync::Mutex<Vec<String>>,
-}
-
-impl jadawel_slint::ThreadSpawner for RefusingSpawner {
-    fn spawn(&self, name: &str, body: Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()> {
-        self.asked.lock().unwrap().push(name.to_string());
-        if name == self.refused {
-            return Err(std::io::Error::other("refused by the test"));
-        }
-        jadawel_slint::OsThreads.spawn(name, body)
-    }
-}
-
-/// Review round 5, item 4: when the render worker thread cannot be started the grid must
-/// keep following the user. Every repaint is then rasterized synchronously.
-#[test]
-fn a_render_worker_that_cannot_start_falls_back_to_synchronous_frames() {
-    i_slint_backend_testing::init_no_event_loop();
-
-    let mut first = Sheet::new("Rows");
-    for r in 0..500u32 {
-        first.set_cell(
-            r,
-            0,
-            Cell {
-                value: CellValue::Text(format!("row {r}").into()),
-                ..Default::default()
-            },
-        );
-    }
-    let mut second = Sheet::new("Other");
-    second.set_cell(
-        0,
-        0,
-        Cell {
-            value: CellValue::Text("the other sheet".into()),
-            ..Default::default()
-        },
-    );
-    let mut wb = Workbook::new("example.test", SourceFormat::Xlsx);
-    wb.sheets.push(first);
-    wb.sheets.push(second);
-
-    let spawner = RefusingSpawner {
-        refused: jadawel_slint::RENDER_THREAD_NAME,
-        asked: std::sync::Mutex::new(Vec::new()),
-    };
-    let ctrl =
-        JadawelController::with_thread_spawner(wb, Arc::new(MemoryClipboard::new()), &spawner);
-    assert_eq!(
-        *spawner.asked.lock().unwrap(),
-        vec![
-            jadawel_slint::RENDER_THREAD_NAME.to_string(),
-            jadawel_slint::FIND_THREAD_NAME.to_string()
-        ],
-        "both threads are started through the injected spawner"
-    );
-    assert!(!ctrl.has_render_thread());
-
-    let win = JadawelWindow::new().expect("create JadawelWindow");
-    ctrl.bind_window(&win);
-    assert_eq!(ctrl.sync_frames_rendered(), 1, "the first frame");
-    let mut frames = ctrl.sync_frames_rendered();
-    let mut shown = win.get_grid_image();
-    assert!(shown.size().width > 0 && shown.size().height > 0);
-
-    // After each action a new frame must be on screen, painted by the calling thread.
-    let mut expect_new_frame = |what: &str| {
-        let now = ctrl.sync_frames_rendered();
-        assert!(
-            now > frames,
-            "{what}: no frame was rendered, the grid is frozen"
-        );
-        assert_eq!(
-            ctrl.applied_frame_generation(),
-            ctrl.latest_frame_generation(),
-            "{what}: the newest frame is not the one on screen"
-        );
-        let image = win.get_grid_image();
-        assert!(image != shown, "{what}: the picture did not change");
-        frames = now;
-        shown = image;
-    };
-
-    // Scroll.
-    win.invoke_wheel_scroll(0.0, -400.0, false);
-    assert!(ctrl.state().lock().unwrap().viewport.scroll_y > 0.0);
-    expect_new_frame("scroll");
-
-    // Zoom.
-    win.invoke_zoom_in();
-    assert_eq!(win.get_zoom_label().as_str(), "115%");
-    expect_new_frame("zoom");
-
-    // Switch sheets.
-    win.invoke_select_sheet(1);
-    assert_eq!(ctrl.state().lock().unwrap().active_sheet, 1);
-    expect_new_frame("sheet switch");
-
-    // A repaint asked for by the host goes the same way.
-    win.invoke_toggle_theme();
-    expect_new_frame("theme");
-
-    // Nothing ever went through a render worker.
-    assert_eq!(ctrl.worker_completed_frames(), 0);
-    assert_eq!(ctrl.frames_posted(), 0);
-
-    // With the thread, the same controller type renders in the background.
-    let with_thread = JadawelController::with_clipboard(
-        jadawel_slint::demo_workbook(),
-        Arc::new(MemoryClipboard::new()),
-    );
-    assert!(with_thread.has_render_thread());
-}
-
 /// Review round 5, item 6: the selection statistics are cached for one workbook, and a
 /// workbook assigned later must never be mistaken for it, even when the allocator gives
 /// it the address the old one had.
@@ -777,106 +449,5 @@ fn selection_statistics_follow_a_replaced_workbook() {
             "round {round}: stale statistics of an earlier workbook: '{status}'"
         );
         assert_eq!(st.selection_stats_computations(), round as u64);
-    }
-}
-
-/// Review round 5, item 10: when the synchronous Find fallback stops before the end of
-/// the sheet, "no match so far" must not be shown as "0 / 0".
-#[test]
-fn a_synchronous_find_that_stops_early_says_the_scan_is_incomplete() {
-    i_slint_backend_testing::init_no_event_loop();
-
-    // 520,000 cells; the fallback reads 250 batches of 2,000 = 500,000 of them. The
-    // only "needle" is in the part it never reaches.
-    let hay: Arc<str> = Arc::from("hay");
-    let mut sheet = Sheet::new("Long");
-    for r in 0..520_000u32 {
-        sheet.set_cell(
-            r,
-            0,
-            Cell {
-                value: CellValue::Text(Arc::clone(&hay)),
-                ..Default::default()
-            },
-        );
-    }
-    sheet.set_cell(
-        519_999,
-        0,
-        Cell {
-            value: CellValue::Text("needle".into()),
-            ..Default::default()
-        },
-    );
-    let mut wb = Workbook::new("example.test", SourceFormat::Xlsx);
-    wb.sheets.push(sheet);
-    let ctrl = JadawelController::without_find_thread(wb, Arc::new(MemoryClipboard::new()));
-    let win = JadawelWindow::new().expect("create JadawelWindow");
-    ctrl.bind_window(&win);
-
-    win.invoke_find_changed("needle".into());
-    {
-        let st = ctrl.state().lock().unwrap();
-        assert_eq!(st.find_sync_batches, 250, "the fallback is bounded");
-        assert!(st.viewport.find_matches.is_empty());
-        assert!(st.find_complete, "the search does not stay in progress");
-        assert!(
-            st.find_scan_incomplete,
-            "but it did not reach the end of the sheet"
-        );
-        assert!(!st.find_capped, "the match cap had nothing to do with it");
-    }
-    assert_eq!(
-        win.get_find_status().as_str(),
-        "0 / 0+",
-        "an incomplete scan without matches must not read as \"0 / 0\""
-    );
-    assert!(
-        win.get_status_text()
-            .as_str()
-            .contains("Search stopped early"),
-        "status was '{}'",
-        win.get_status_text()
-    );
-
-    // Any other query that is not in the part that was read gets the same answer.
-    win.invoke_find_changed("zzz".into());
-    assert_eq!(win.get_find_status().as_str(), "0 / 0+");
-    // An empty query clears the notice.
-    win.invoke_find_changed("".into());
-    assert_eq!(win.get_find_status().as_str(), "");
-    assert!(!ctrl.state().lock().unwrap().find_scan_incomplete);
-    assert!(!win
-        .get_status_text()
-        .as_str()
-        .contains("Search stopped early"));
-
-    // A scan that does reach the end of its sheet still says "0 / 0".
-    let mut small = Sheet::new("Short");
-    for r in 0..5_000u32 {
-        small.set_cell(
-            r,
-            0,
-            Cell {
-                value: CellValue::Text(Arc::clone(&hay)),
-                ..Default::default()
-            },
-        );
-    }
-    let mut wb = Workbook::new("example.test", SourceFormat::Xlsx);
-    wb.sheets.push(small);
-    let ctrl = JadawelController::without_find_thread(wb, Arc::new(MemoryClipboard::new()));
-    let win = JadawelWindow::new().expect("create JadawelWindow");
-    ctrl.bind_window(&win);
-    win.invoke_find_changed("needle".into());
-    assert_eq!(win.get_find_status().as_str(), "0 / 0");
-    assert!(!ctrl.state().lock().unwrap().find_scan_incomplete);
-    // Cancelling a search that has not finished marks it incomplete as well.
-    {
-        let mut st = ctrl.state().lock().unwrap();
-        st.begin_find("needle".to_string());
-        assert!(!st.find_complete);
-        st.cancel_find();
-        assert!(st.find_complete && st.find_scan_incomplete);
     }
 }

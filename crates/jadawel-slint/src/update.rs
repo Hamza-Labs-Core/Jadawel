@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Signed in-app self-update controller for Jadawel, built on `maktab_kit::update`.
 //!
-//! Connects both `JadawelEditor` and `JadawelWindow` to:
+//! Connects `JadawelEditor` to:
 //! - Manual "Check for updates" from the command palette and banner retry button
 //! - Quiet background scheduled checks respecting `maktab_kit::update::schedule`
 //! - Safe install handoff that blocks whenever the workbook has unsaved changes
@@ -10,7 +10,7 @@
 //!   unfreezes cleanly on handoff failure
 //! - Cooperative cancellation on dismiss or window shutdown
 
-use crate::{JadawelEditor, JadawelWindow, UpdatePhase};
+use crate::{JadawelEditor, UpdatePhase};
 use maktab_kit::update::{
     awake, clock, decode_hex, path_is_inside_dir, random_sample, recover_interrupted_install,
     scan_install_dir_safety, verifying_key_from_bytes, AuthenticodePolicy, Gate, InstallDirSafety,
@@ -80,7 +80,7 @@ pub enum HandoffDecision {
 }
 
 /// Pure UI projection applied to `UpdateBanner` and the installation freeze
-/// guard on `JadawelEditor` / `JadawelWindow`.
+/// guard on `JadawelEditor`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BannerView {
     pub phase: UpdatePhase,
@@ -930,45 +930,6 @@ trait UpdateHost: ComponentHandle + 'static {
     fn on_ui_rtl_changed_action(&self, f: impl FnMut(bool) + 'static);
 }
 
-impl UpdateHost for JadawelWindow {
-    fn is_rtl(&self) -> bool {
-        self.get_ui_rtl()
-    }
-    fn is_dirty(&self) -> bool {
-        false
-    }
-    fn is_editing_active(&self) -> bool {
-        false
-    }
-    fn workbook_path(&self) -> Option<PathBuf> {
-        let raw = self.get_workbook_path();
-        let trimmed = raw.as_str().trim();
-        (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
-    }
-    fn relaunch_args(&self, _lang: Lang) -> Vec<&'static str> {
-        Vec::new()
-    }
-    fn apply_update_banner(&self, view: &BannerView) {
-        self.set_update_phase(view.phase);
-        self.set_update_message(view.message.as_str().into());
-        self.set_update_version(view.version.as_str().into());
-        self.set_update_busy(view.busy);
-        self.set_update_installing(view.installing);
-    }
-    fn on_check_updates_action(&self, f: impl FnMut() + 'static) {
-        self.on_check_updates(f);
-    }
-    fn on_install_update_action(&self, f: impl FnMut() + 'static) {
-        self.on_install_update(f);
-    }
-    fn on_dismiss_update_action(&self, f: impl FnMut() + 'static) {
-        self.on_dismiss_update(f);
-    }
-    fn on_ui_rtl_changed_action(&self, f: impl FnMut(bool) + 'static) {
-        self.on_ui_rtl_changed(f);
-    }
-}
-
 impl UpdateHost for JadawelEditor {
     fn is_rtl(&self) -> bool {
         self.get_ui_rtl()
@@ -1664,34 +1625,6 @@ fn attach_host_with_backend<W: UpdateHost>(
     })
 }
 
-fn attach_host<W: UpdateHost>(ui: &W) -> Option<Rc<UpdateHandle>> {
-    let _span = tracing::info_span!("jadawel_update_attach").entered();
-    let config = match default_update_config() {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            tracing::warn!(error = %err, "could not initialize in-app updater config");
-            return None;
-        }
-    };
-    if let Err(err) = recover_interrupted_install(&config.install_dir, &config.app_name) {
-        tracing::warn!(error = %err, "failed to recover interrupted install backup");
-    }
-    let installed = current_exe_is_installed(&config.install_dir);
-    let backend: Arc<dyn UpdateBackend> = Arc::new(ProductionUpdateBackend::new());
-    let on_exit: ExitHook<W> = Arc::new(|ui: &W| {
-        let _ = ui.hide();
-        let _ = slint::quit_event_loop();
-    });
-    Some(attach_host_with_backend(
-        ui, config, installed, backend, on_exit,
-    ))
-}
-
-/// Attaches the signed in-app updater to a [`JadawelWindow`].
-pub(crate) fn attach_viewer(ui: &JadawelWindow) -> Option<Rc<UpdateHandle>> {
-    attach_host(ui)
-}
-
 /// Attaches the signed in-app updater to a [`JadawelEditor`], returning both
 /// the handle and the protected installation directories for save/export guards.
 pub(crate) fn attach_editor(ui: &JadawelEditor) -> (Option<Rc<UpdateHandle>>, Vec<PathBuf>) {
@@ -1725,18 +1658,6 @@ pub(crate) fn attach_editor_with_backend(
     installed: bool,
     backend: Arc<dyn UpdateBackend>,
     on_exit: ExitHook<JadawelEditor>,
-) -> Rc<UpdateHandle> {
-    attach_host_with_backend(ui, config, installed, backend, on_exit)
-}
-
-/// Attaches the real production update controller to a [`JadawelWindow`] with
-/// an injectable [`UpdateBackend`] and exit hook (for single-lifecycle tests).
-pub(crate) fn attach_viewer_with_backend(
-    ui: &JadawelWindow,
-    config: UpdateConfig,
-    installed: bool,
-    backend: Arc<dyn UpdateBackend>,
-    on_exit: ExitHook<JadawelWindow>,
 ) -> Rc<UpdateHandle> {
     attach_host_with_backend(ui, config, installed, backend, on_exit)
 }

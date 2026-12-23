@@ -9,7 +9,7 @@ use maktab_kit::{commands, snap, suite, window, App};
 use slint::platform::{Key, WindowEvent};
 use slint::{ComponentHandle, SharedString, Timer};
 
-use crate::{JadawelEditor, JadawelWindow, PaletteItem, UpdatePhase};
+use crate::{JadawelEditor, PaletteItem, UpdatePhase};
 
 /// This app in the suite switcher.
 pub const APP: App = App::Jadawel;
@@ -91,15 +91,5 @@ pub fn focus_update_banner(ui: &JadawelEditor) {
     if ui.get_update_phase() == UpdatePhase::Idle {
         return;
     }
-    ui.invoke_enter_update_banner();
-}
-
-/// Put the keyboard focus directly on the viewer window's update banner without
-/// stealing spreadsheet Tab navigation or depending on modifier release.
-pub fn focus_update_banner_window(ui: &JadawelWindow) {
-    if ui.get_update_phase() == UpdatePhase::Idle {
-        return;
-    }
-    ui.invoke_cancel_focus_recovery();
     ui.invoke_enter_update_banner();
 }

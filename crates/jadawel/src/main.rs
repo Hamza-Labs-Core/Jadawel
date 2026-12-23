@@ -635,14 +635,19 @@ mod tests {
             },
         )))
         .unwrap();
-        for (lang, flag) in [("ar", "--rtl"), ("en", "--ltr")] {
+        for (lang, flag, theme) in [
+            ("ar", "--rtl", "dark"),
+            ("ar", "--rtl", "light"),
+            ("en", "--ltr", "dark"),
+            ("en", "--ltr", "light"),
+        ] {
             let file = folder.join(format!("{lang}.xlsx"));
             let file = file.to_string_lossy().into_owned();
-            for (name, args) in [
-                ("start", &[flag, "--dark"][..]),
-                ("file", &[&file, flag, "--dark"]),
-            ] {
-                let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            for (name, args) in [("start", &[flag][..]), ("file", &[&file, flag])] {
+                let mut args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+                if theme == "dark" {
+                    args.push("--dark".into());
+                }
                 let win = Start::parse(&args).unwrap().unwrap().editor().unwrap();
                 let scale_factor = 2.;
                 win.window()
@@ -657,7 +662,7 @@ mod tests {
                     let picture =
                         tiny_skia::Pixmap::from_vec(shot.as_bytes().to_vec(), size).unwrap();
                     picture
-                        .save_png(folder.join(format!("{name}-{lang}-dark-2x{view}.png")))
+                        .save_png(folder.join(format!("{name}-{lang}-{theme}-2x{view}.png")))
                         .unwrap();
                 };
                 save(&win, "");

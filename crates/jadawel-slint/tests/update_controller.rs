@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 //! End-to-end integration tests driving the REAL production update controller
-//! through the SINGLE production editor and viewer binding paths
-//! (`bind_editor_with_update_backend` and
-//! `JadawelController::bind_window_with_update_backend`) on a real Slint event
-//! loop with an injectable `UpdateBackend`.
+//! through the SINGLE production editor binding path
+//! (`bind_editor_with_update_backend`) on a real Slint event loop with an
+//! injectable `UpdateBackend`.
 //!
 //! Exercises:
 //! 1. Delayed handoff freezing ALL workbook/cell/formula-bar/IME/clipboard/
 //!    dialog/toolbar/palette/a11y mutations, rejecting palette "Check for updates",
-//!    and blocking real `WindowEvent::CloseRequested` in both Editor & Viewer
+//!    and blocking real `WindowEvent::CloseRequested`
 //! 2. Handoff failure cleanly unfreezing editing, preserving user session, and
 //!    restoring normal `WindowEvent::CloseRequested` behavior
 //! 3. Safe default Documents save path, rejecting save/export inside the managed
@@ -22,10 +21,7 @@
 //!    user-reachable cancel button / Escape, and real `WindowEvent::CloseRequested`
 //!    shutting down an in-flight check through the single production close handler
 //! 7. Direct keyboard access to `UpdateBanner` (`Shift+F6` and `Ctrl+Shift+U`)
-//!    tested in BOTH `JadawelEditor` and `JadawelWindow` by pumping the event
-//!    loop BEFORE releasing held modifiers, without stealing spreadsheet `Tab`
-//! 8. Viewer (`JadawelWindow`) About-dialog bilingual "Check for updates" action
-//!    and viewer keyboard navigation through the single production lifecycle
+//!    tested by pumping the event loop BEFORE releasing held modifiers, without stealing spreadsheet `Tab`
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -39,8 +35,7 @@ use jadawel_slint::update::{
     RELEASE_PUB_HEX,
 };
 use jadawel_slint::{
-    bind_editor_with_update_backend, demo_workbook, EditAction, JadawelController, JadawelEditor,
-    JadawelWindow, KitText, MemoryClipboard, UpdatePhase,
+    bind_editor_with_update_backend, EditAction, JadawelEditor, KitText, UpdatePhase,
 };
 use maktab_kit::update::{
     AuthenticodePolicy, Lang, ReleaseAsset, StagedUpdate, TransferCause, TransferError,
@@ -348,33 +343,6 @@ fn new_editor_with_backend(backend: Arc<MockBackend>) -> (JadawelEditor, Arc<Ato
     new_editor_with_backend_and_config(backend, default_test_config(), None)
 }
 
-fn new_viewer_with_backend(
-    backend: Arc<MockBackend>,
-    config: UpdateConfig,
-) -> (JadawelController, JadawelWindow, Arc<AtomicUsize>) {
-    let ctrl = JadawelController::with_clipboard(demo_workbook(), Arc::new(MemoryClipboard::new()));
-    let ui = JadawelWindow::new().unwrap();
-    ui.window().set_size(LogicalSize::new(1100., 700.));
-    let exits = Arc::new(AtomicUsize::new(0));
-    let exits_cb = exits.clone();
-    // Single production binding path: NO second updater attached.
-    let _handle = ctrl.bind_window_with_update_backend(
-        &ui,
-        config,
-        false,
-        backend,
-        Arc::new(move |win: &JadawelWindow| {
-            exits_cb.fetch_add(1, Ordering::SeqCst);
-            let _ = win.hide();
-        }),
-    );
-    ui.set_ui_rtl(false);
-    ui.show().unwrap();
-    ui.invoke_focus_grid();
-    pump();
-    (ctrl, ui, exits)
-}
-
 fn run_palette_check_for_updates(ui: &JadawelEditor) {
     if jadawel_slint::ui_has_debug_info() {
         let t = ui.global::<KitText>();
@@ -527,120 +495,6 @@ fn handoff_failure_unfreezes_editing_and_restores_window_close() {
     ui.invoke_discard();
     pump();
     assert!(!ui.window().is_visible());
-}
-
-fn viewer_close_freeze_manual_check_and_keyboard_navigation() {
-    let backend = MockBackend::new(CheckMode::Immediate(Ok(Some(sample_staged("0.2.0")))));
-    let (_ctrl, ui, exits) = new_viewer_with_backend(backend.clone(), default_test_config());
-
-    // Viewer keyboard navigation works normally in the single production lifecycle.
-    assert_eq!(ui.get_active_cell_ref(), "A1");
-    press_key(ui.window(), Key::DownArrow);
-    pump();
-    assert_ne!(ui.get_active_cell_ref(), "A1");
-
-    // Viewer About dialog provides an accessible bilingual "Check for updates" button.
-    for (rtl, label, next_mode, expected_phase) in [
-        (
-            false,
-            "Check for updates",
-            CheckMode::Immediate(Ok(None)),
-            UpdatePhase::Latest,
-        ),
-        (
-            true,
-            "التحقق من وجود تحديثات",
-            CheckMode::Immediate(Ok(Some(sample_staged("0.2.0")))),
-            UpdatePhase::Available,
-        ),
-    ] {
-        backend.set_check_mode(next_mode);
-        ui.set_ui_rtl(rtl);
-        ui.invoke_open_about();
-        pump();
-        assert!(ui.get_show_about());
-        let before = backend.check_calls.load(Ordering::SeqCst);
-        if jadawel_slint::ui_has_debug_info() {
-            click_label(&ui, label);
-        } else {
-            // Keyboard path: Tab from Close -> Check for updates, then Return.
-            press_key(ui.window(), Key::Tab);
-            press_key(ui.window(), Key::Return);
-        }
-        pump_until("viewer banner after About check", || {
-            ui.get_update_phase() == expected_phase
-        });
-        assert!(!ui.get_show_about());
-        assert_eq!(backend.check_calls.load(Ordering::SeqCst), before + 1);
-        ui.invoke_dismiss_update();
-        pump();
-    }
-
-    // Re-open About and trigger via keyboard (Tab -> Return) to restore Available.
-    ui.set_ui_rtl(false);
-    ui.invoke_open_about();
-    pump();
-    press_key(ui.window(), Key::Tab);
-    press_key(ui.window(), Key::Return);
-    pump_until("viewer restored Available banner", || {
-        ui.get_update_phase() == UpdatePhase::Available
-    });
-
-    // Delayed failed handoff in viewer: CloseRequested MUST stay blocked while installing.
-    ui.invoke_install_update();
-    backend.wait_for_handoff_entered();
-    assert!(ui.get_update_installing());
-    assert!(ui.window().is_visible());
-    ui.window().dispatch_event(WindowEvent::CloseRequested);
-    pump();
-    assert!(
-        ui.window().is_visible(),
-        "viewer window must stay shown when CloseRequested arrives during install handoff"
-    );
-
-    // Fail handoff -> unfreezes viewer; then retry and succeed.
-    backend.release_handoff(Err(UpdateError::LaunchFailed("failed".into())));
-    pump_until("viewer RelaunchFailed", || {
-        ui.get_update_phase() == UpdatePhase::RelaunchFailed
-    });
-    assert!(!ui.get_update_installing());
-    assert_eq!(exits.load(Ordering::SeqCst), 0);
-
-    // Delayed successful handoff in viewer -> CloseRequested blocked, then exit hook hides.
-    backend.reset_handoff_gate(Ok(()));
-    ui.invoke_install_update();
-    backend.wait_for_handoff_entered();
-    assert!(ui.get_update_installing());
-    ui.window().dispatch_event(WindowEvent::CloseRequested);
-    pump();
-    assert!(ui.window().is_visible());
-
-    backend.release_handoff(Ok(()));
-    pump_until("viewer exit hook fired", || {
-        exits.load(Ordering::SeqCst) == 1
-    });
-    assert!(!ui.window().is_visible());
-
-    // Separate viewer: after failed handoff unfreezes, CloseRequested closes normally.
-    let backend2 = MockBackend::new(CheckMode::Immediate(Ok(Some(sample_staged("0.2.0")))));
-    let (_ctrl2, ui2, _exits2) = new_viewer_with_backend(backend2.clone(), default_test_config());
-    ui2.invoke_check_updates();
-    pump_until("second viewer Available", || {
-        ui2.get_update_phase() == UpdatePhase::Available
-    });
-    ui2.invoke_install_update();
-    backend2.wait_for_handoff_entered();
-    backend2.release_handoff(Err(UpdateError::Network("io".into())));
-    pump_until("second viewer Failed", || {
-        ui2.get_update_phase() == UpdatePhase::Failed
-    });
-    assert!(!ui2.get_update_installing());
-    ui2.window().dispatch_event(WindowEvent::CloseRequested);
-    pump();
-    assert!(
-        !ui2.window().is_visible(),
-        "viewer should close normally on CloseRequested after failed handoff unfreezes"
-    );
 }
 
 fn default_save_path_and_install_dir_save_and_handoff_guards() {
@@ -937,8 +791,8 @@ fn cooperative_cancellation_queued_completion_race_and_close_shutdown() {
     assert!(!ui.window().is_visible());
 }
 
-fn update_banner_keyboard_shortcuts_survive_held_modifiers_in_editor_and_viewer() {
-    // --- Editor: Shift+F6 and Ctrl+Shift+U pumped BEFORE releasing held modifiers ---
+fn update_banner_keyboard_shortcuts_survive_held_modifiers() {
+    // Shift+F6 and Ctrl+Shift+U pumped BEFORE releasing held modifiers.
     let backend = MockBackend::new(CheckMode::Immediate(Ok(Some(sample_staged("0.2.0")))));
     let (ui, _exits) = new_editor_with_backend(backend);
 
@@ -1016,76 +870,6 @@ fn update_banner_keyboard_shortcuts_survive_held_modifiers_in_editor_and_viewer(
     pump();
     assert_eq!(ui.get_update_phase(), UpdatePhase::Idle);
     assert!(ui.get_grid_has_focus());
-
-    // --- Viewer: Shift+F6 and Ctrl+Shift+U pumped BEFORE releasing held modifiers ---
-    let v_backend = MockBackend::new(CheckMode::Immediate(Ok(Some(sample_staged("0.2.0")))));
-    let (_ctrl, viewer, _v_exits) = new_viewer_with_backend(v_backend, default_test_config());
-
-    viewer.invoke_check_updates();
-    pump_until("Viewer Available banner", || {
-        viewer.get_update_phase() == UpdatePhase::Available
-    });
-    viewer.invoke_focus_grid();
-    pump();
-    assert!(viewer.get_grid_has_focus());
-
-    // Shift+F6 with Shift STILL HELD across event-loop pump!
-    let f6: SharedString = Key::F6.into();
-    viewer.window().dispatch_event(WindowEvent::KeyPressed {
-        text: shift.clone(),
-    });
-    viewer
-        .window()
-        .dispatch_event(WindowEvent::KeyPressed { text: f6.clone() });
-    pump();
-    assert!(
-        viewer.get_update_banner_has_focus(),
-        "Viewer Shift+F6 must focus banner even while Shift is still held"
-    );
-    assert!(!viewer.get_grid_has_focus());
-    viewer
-        .window()
-        .dispatch_event(WindowEvent::KeyReleased { text: f6 });
-    viewer.window().dispatch_event(WindowEvent::KeyReleased {
-        text: shift.clone(),
-    });
-    press_key(viewer.window(), Key::Escape);
-    pump();
-    assert!(viewer.get_grid_has_focus());
-    assert_eq!(viewer.get_update_phase(), UpdatePhase::Available);
-
-    // Ctrl+Shift+U with Ctrl AND Shift STILL HELD across event-loop pump!
-    viewer
-        .window()
-        .dispatch_event(WindowEvent::KeyPressed { text: ctrl.clone() });
-    viewer.window().dispatch_event(WindowEvent::KeyPressed {
-        text: shift.clone(),
-    });
-    viewer.window().dispatch_event(WindowEvent::KeyPressed {
-        text: u_key.clone(),
-    });
-    pump();
-    assert!(
-        viewer.get_update_banner_has_focus(),
-        "Viewer Ctrl+Shift+U must focus banner even while Ctrl+Shift are still held"
-    );
-    assert!(!viewer.get_grid_has_focus());
-    viewer
-        .window()
-        .dispatch_event(WindowEvent::KeyReleased { text: u_key });
-    viewer
-        .window()
-        .dispatch_event(WindowEvent::KeyReleased { text: shift });
-    viewer
-        .window()
-        .dispatch_event(WindowEvent::KeyReleased { text: ctrl });
-    // Tab to Update now -> Tab to Dismiss -> Return dismisses and restores grid focus.
-    press_key(viewer.window(), Key::Tab);
-    press_key(viewer.window(), Key::Tab);
-    press_key(viewer.window(), Key::Return);
-    pump();
-    assert_eq!(viewer.get_update_phase(), UpdatePhase::Idle);
-    assert!(viewer.get_grid_has_focus());
 }
 
 fn unix_in_place_replacement_supersedes_process_and_hides_dead_retry() {
@@ -1172,11 +956,10 @@ fn production_update_controller_hardening_guarantees() {
 
     delayed_handoff_freezes_edits_ime_clipboard_dialogs_and_window_close();
     handoff_failure_unfreezes_editing_and_restores_window_close();
-    viewer_close_freeze_manual_check_and_keyboard_navigation();
     default_save_path_and_install_dir_save_and_handoff_guards();
     dirty_save_palette_check_stays_available_until_explicit_update_now();
     post_handoff_revalidation_aborts_exit_if_workbook_mutated();
     cooperative_cancellation_queued_completion_race_and_close_shutdown();
-    update_banner_keyboard_shortcuts_survive_held_modifiers_in_editor_and_viewer();
+    update_banner_keyboard_shortcuts_survive_held_modifiers();
     unix_in_place_replacement_supersedes_process_and_hides_dead_retry();
 }
