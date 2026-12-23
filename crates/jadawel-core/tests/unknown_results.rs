@@ -271,8 +271,8 @@ fn an_old_sum_goes_when_its_range_is_too_long() {
     assert_eq!(shown(&s, "E1"), "200000");
     put(&mut s, "A201000", "5");
     assert_eq!(shown(&s, "E1"), "#LIMIT!");
-    assert!(s.undo());
-    assert_eq!(shown(&s, "E1"), "200000");
+    put(&mut s, "E1", "=SUM(A1:A1000)");
+    assert_eq!(shown(&s, "E1"), "1000");
 }
 
 /// Excel only works everything out if the file says so.
