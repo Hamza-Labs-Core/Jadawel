@@ -992,7 +992,7 @@ fn rules_that_call_the_macros_count_too() {
     let macros = plain.clone().part(VBA, types, vec![1]);
     for (package, file) in [
         (macros, "<f>UNIQUE(A1)</f>"),
-        (plain, "<f>_xlfn.UNIQUE(A1)</f>"),
+        (plain, " ref=\"D1\">_xlfn.UNIQUE(A1)</f>"),
     ] {
         let mut session = open(&package);
         session.set_cell_input(0, 0, 3, "=UNIQUE(A1)").unwrap();

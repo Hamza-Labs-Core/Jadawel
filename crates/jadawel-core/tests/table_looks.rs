@@ -486,7 +486,7 @@ fn results_of_a_file_are_replaced_by_right_ones() {
         (
             "SUMPRODUCT((Sales[Branch]=\"South\")*Sales[Units])",
             2,
-            KEPT,
+            "4",
             TABLES,
         ),
         // There is nothing like that.
