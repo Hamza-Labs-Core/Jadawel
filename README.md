@@ -12,13 +12,14 @@ Jadawel is part of an Arabic-native office suite alongside **Nosos** (documents 
 
 ## Desktop editor
 
-Run `jadawel edit` for a blank Arabic workbook or `jadawel edit report.xlsx --ltr` for English controls. The equivalent `jadawel --edit` form accepts the same file and flags. Use `--dark` to start in dark mode. Opening a file without the edit command still launches the read-only viewer.
+Run `jadawel` for a blank Arabic workbook or `jadawel report.xlsx` to open a file; double-clicking a file does the same. There is one window, and it edits. The controls follow the direction of the file's first sheet; `--rtl` and `--ltr` choose the language yourself, `--sheet 2` starts on another sheet and `--dark` starts in dark mode. `jadawel edit` and `jadawel --edit` still work and do the same.
 
 - Click a cell and type, double-click, press F2, or use the formula bar. Enter moves down. Tab moves to the next column in sheet order. Escape cancels the draft.
 - Drag or use Shift with the arrow keys to select a range. Delete clears values and formulas while preserving formatting. Use Ctrl+B and Ctrl+I for bold and italic, Ctrl+Z to undo, and Ctrl+Y or Ctrl+Shift+Z to redo.
 - Use **Structure** for row, column and merge operations. **Freeze panes** pins the rows above and the columns before the active cell. At A1 it pins the first row and column. Changing the interface language in the status bar leaves sheet direction unchanged.
-- Ctrl+S saves the open XLSX file. Ctrl+Shift+S or F12 opens **Save as** for a new path. For CSV and other formats, Ctrl+S asks for a new XLSX name and leaves the input alone. Before edits, the editor checks which parts of the workbook it can reproduce. Comments, conditional formatting, pivot tables, charts, pictures, links and any other differences trigger a warning. Choose Save a copy, Replace anyway or Cancel. **Export** writes the workbook as XLSX or the active sheet’s formatted values as UTF-8 CSV or TSV. Export leaves the saved revision unchanged.
-- A workbook truncated by the loader stays read-only. Keep the original file for features outside the core writer’s model.
+- Ctrl+S saves the open XLSX file. Ctrl+Shift+S or F12 opens **Save as** for a new path. For CSV and other formats, Ctrl+S asks for a new XLSX name and leaves the input alone. Changed values and formulas go into the file as it is, and everything else in it stays. When an edit needs the file rebuilt and something in it would be lost, the editor names it and offers **Save a copy**, **Replace anyway** or **Cancel**. It also asks when another program changed the file. If a save was interrupted, the other version is kept beside the file and offered once. **Export** writes the workbook as XLSX or the active sheet’s formatted values as UTF-8 CSV or TSV. Export leaves the saved revision unchanged.
+- Ctrl+F finds text in the sheet; F3 and Shift+F3 step through the matches. Ctrl+C copies the selected cells as tab-separated text. **File > About** shows the version, the licence and the update check.
+- A workbook truncated by the loader, or one whose sheets are all hidden, opens read-only with a line that says why. Keep the original file for features outside the core writer’s model.
 
 ## Screenshots
 
@@ -55,10 +56,10 @@ Jadawel/
 │   ├── jadawel-render/  # Deterministic tiny-skia + nosos-text vector-outline display-list
 │   │                    # rasterizer for golden PNG tests, attachment thumbnails, and
 │   │                    # virtualized viewport frames.
-│   ├── jadawel-slint/   # Embeddable Slint 1.19 `JadawelViewer` component & `JadawelWindow`
-│   │                    # matching Bareed's WCAG AA light/dark theme, RTL UI, coalescing
-│   │                    # background render worker, OS clipboard, and About dialog.
-│   └── jadawel/         # Desktop viewer, editor, and CLI exports.
+│   ├── jadawel-slint/   # Embeddable Slint 1.19 `JadawelViewer` component and the editor window
+│   │                    # matching Bareed's WCAG AA light/dark theme, RTL UI,
+│   │                    # OS clipboard, and About dialog.
+│   └── jadawel/         # Desktop editor and CLI exports.
 ├── fuzz/                # cargo-fuzz target for untrusted spreadsheet inputs (run in CI).
 ├── deny.toml            # cargo-deny license policy (MPL-2.0 + permissive only).
 └── docs/                # Rendered Arabic RTL and English LTR showcase screenshots.
@@ -112,14 +113,16 @@ Every input is treated as hostile:
   - `.ods` (OpenDocument Spreadsheet): tables, `table:protected`, RTL (`rl-tb`), styles, currency/percent/date/number formats, ISO date-time with fractional day & `date1904`, repeated rows/columns/cells with explicit `truncated` flagging (no silent data loss), >64 hidden empty rows via compact ranges, merged spans, OpenFormula-to-A1 translation, freeze panes (`settings.xml`), hyperlinks, and image/chart frames.
   - `.csv` / `.tsv`: UTF-8 with or without BOM, UTF-16 LE/BE with or without BOM, legacy encoding detection via `chardetng` + `encoding_rs` (including Windows-1256 Arabic), automatic delimiter detection (`,`, `\t`, `;`, `|`), RFC 4180 quoting, preserved blank lines, and RTL auto-detection.
 - **Number & Hijri Formatting:** Excel format codes (general, decimals, thousands, `,` thousands scaling, conditional sections like `[>=1000000]` / `[<100]`, single-section `@` text formats like `"ID-"@`, percentages, currency including SAR `ر.س` / USD, negative `[Red]` sections, Gregorian date/time including Excel serial `60 → 1900-02-29`, LCID calendar `0x01` localized Gregorian, Eastern Arabic-Indic digits `[$-2000000]`, Kuwaiti tabular Hijri via `B2` / LCID `0x06`, and Umm al-Qura Hijri via LCID `0x17` / `[~hijri]`).
+- **Sort and filter:** Select a range including its header and press Ctrl+Shift+L. Choose a column to sort entire rows or filter by displayed values. Arrow keys move through the list, Space toggles a value and Enter applies the filter. XLSX saves keep hidden rows and filter criteria. For unsupported Excel rules, the saved row visibility stays in place until you clear the filter.
+- **Charts:** Select a header row with categories in the first column and up to 12 series, then press Alt+F1. Choose column, line, area or pie. Pie charts use one non-negative series. Charts follow edits to their source values. XLSX export writes native chart parts and retains imported chart XML. The editor resolves up to 4,096 points per vertical range.
 - **Formula Engine:** Lexer, depth-bounded parser, budgeted dependency graph with topological sort and circular-reference detection (`#CIRC!`), 32,767-character text cap, bounded CSE array-formula range evaluation, common Excel math/aggregation/logical/text/lookup/date functions, and first-class Umm al-Qura Hijri functions (ported with attribution from Bareed's `src/hijri.rs`).
-- **Virtualized Layout & Rasterizer (`nosos-text` + `tiny-skia`):** `O(log K)` sparse coordinate mapping opens 1,000,000-row sheets instantaneously; renders viewport-clamped 4-quadrant freeze panes, RTL mirrored grids with explicit LTR `readingOrder` support, merged cells (including merged hit-test resolution), cell text overflow into empty neighbors, multi-run rich text, font-family resolution, clipped rotated text, styled borders/fills, vector-outlined Arabic + Latin text via `nosos-text`, image placeholders, and chart preview cards.
-- **Slint 1.19 Component (`jadawel-slint`) & CLI (`jadawel`):** Sheet tabs, smooth virtualized scrolling with RTL-mirrored horizontal scrollbar, coalescing background render worker thread, frozen panes, zoom, click/drag/keyboard navigation (skipping hidden rows/cols, full-cell visibility scrolling, `Home`/`End`/`PageUp`/`PageDown`/`Ctrl|Cmd+Arrow`), real OS clipboard TSV copy (`arboard`) with explicit truncation reporting, find on a background thread (`Ctrl|Cmd+F`), read-only formula bar, light/dark themes, RTL UI toggle, and About dialog with a static "Made with Slint" attribution (plain text: the viewer never opens a browser).
+- **Virtualized Layout & Rasterizer (`nosos-text` + `tiny-skia`):** `O(log K)` sparse coordinate mapping opens 1,000,000-row sheets instantaneously; renders viewport-clamped 4-quadrant freeze panes, RTL mirrored grids with explicit LTR `readingOrder` support, merged cells (including merged hit-test resolution), cell text overflow into empty neighbors, multi-run rich text, font-family resolution, clipped rotated text, styled borders/fills, vector-outlined Arabic + Latin text via `nosos-text`, image placeholders, and range-backed charts.
+- **Editor window and embeddable viewer (`jadawel-slint`):** Sheet tabs, virtualized scrolling with an RTL-mirrored horizontal scrollbar, frozen panes, zoom, click/drag/keyboard navigation (`Home`/`End`/`PageUp`/`PageDown`/`Ctrl|Cmd+Arrow`), OS clipboard TSV copy (`arboard`) that says when it is cut short, incremental Find (`Ctrl|Cmd+F`), light/dark themes, RTL UI toggle, and About with a static "Made with Slint" attribution (plain text, no link). The `jadawel` app opens the editor. A host that only shows files imports `JadawelViewer` from `ui/viewer.slint` and drives it with `ViewerState`; `tests/viewer_host` is a complete example.
 
 ### Not Yet Implemented (Planned for Later Phases)
 
 - Interactive cell editing, formula bar editing, undo/redo, and saving `.xlsx`/`.ods` files.
-- Full embedded image decoding and full vector chart rendering (charts are parsed into `ChartModel` and rendered as data-backed preview cards until **Rosoom** integration).
+- Full embedded image decoding and exact reproduction of imported chart styles. Uncommon chart types use a compact preview.
 - Live conditional-formatting rule evaluation (DXF styles are parsed and modeled in `Workbook::dxfs`), pivot tables, and sparklines.
 
 ---
@@ -137,7 +140,7 @@ those assertions are skipped with a message and everything else still runs; CI a
 builds (`cargo test`) have the debug info without the variable. A release build without the variable
 carries none, and neither does a release build of an application that depends on `jadawel-slint`.
 
-Run the standalone viewer with the built-in bilingual demo workbook or a file:
+Run the app on a blank workbook or a file, or draw a picture of one (without a file, `--render-png` draws the built-in bilingual demo workbook):
 
 ```bash
 cargo run --release -p jadawel
@@ -156,5 +159,5 @@ Jadawel is licensed under the **Mozilla Public License Version 2.0 (MPL-2.0)** �
 - The app's UI chrome (menus, toolbars, sidebars, dialogs, status bars) uses **Alexandria UI**, which comes with the shared [Maktab-Kit](https://github.com/Hamza-Labs-Core/Maktab-Kit) (the suite's title bar, design tokens and window behaviour) and is licensed under the SIL Open Font License 1.1 — see the kit's `ui/fonts/Alexandria-OFL.txt`. It is not used for spreadsheet content, which keeps the `nosos-text` fonts above.
 - **Slint notice:** `jadawel-slint` and the `jadawel` desktop binary depend on **Slint** (`1.19.1`), used under the Slint Royalty-free Desktop, Mobile, and Web Applications License, version 2.0 (`LicenseRef-Slint-Royalty-free-2.0`). That licence accepts exactly two forms of attribution: **(a)** showing Slint's own `AboutSlint` widget in an "About" screen or a similar place of the application, or **(b)** showing the Slint attribution badge on a public webpage where the application's binaries can be downloaded.
   - **Jadawel will comply through (b).** No Jadawel binaries are distributed yet: this repository publishes source code only, and there is no release or download page. Every future release page (and any other public page Jadawel binaries can be downloaded from) will carry the Slint attribution badge. The "Made with Slint" badge at the top of this README is the same badge, shown ahead of the first release.
-  - The "Made with Slint" line in the viewer's About dialog is a courtesy. It is static text, has no link, and the viewer has no code that opens a URL; on its own it does **not** satisfy the licence.
+  - The "Made with Slint" line in the About dialogs is a courtesy. It is static text, has no link, and the app has no code that opens a URL; on its own it does **not** satisfy the licence.
   - **Every application that embeds `jadawel-slint` must satisfy (a) or (b) itself** (or use Slint under GPLv3 or a commercial Slint licence instead); Jadawel's badge does not cover it.

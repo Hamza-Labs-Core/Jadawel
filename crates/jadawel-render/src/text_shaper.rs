@@ -199,6 +199,46 @@ impl NososShaper {
         rotation_deg: i16,
         scale: f32,
     ) {
+        self.draw_cell_text(
+            |f| f.color.unwrap_or(color),
+            pixmap,
+            rect,
+            cell_clip,
+            pane_clip,
+            text,
+            runs,
+            style,
+            color,
+            h_align,
+            v_align,
+            wrap,
+            underline,
+            strikethrough,
+            rotation_deg,
+            scale,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_cell_text(
+        &self,
+        run_ink: impl Fn(&jadawel_core::model::FontStyle) -> Color,
+        pixmap: &mut Pixmap,
+        rect: Rect,
+        cell_clip: Rect,
+        pane_clip: Rect,
+        text: &str,
+        runs: Option<&[RichTextRun]>,
+        style: &TextStyleSpec,
+        color: Color,
+        h_align: HorizontalAlign,
+        v_align: VerticalAlign,
+        wrap: bool,
+        underline: bool,
+        strikethrough: bool,
+        rotation_deg: i16,
+        scale: f32,
+    ) {
         if text.is_empty() || rect.w <= 1.0 || rect.h <= 1.0 {
             return;
         }
@@ -275,7 +315,7 @@ impl NososShaper {
                         (f.size_pt * (96.0 / 72.0) * scale).clamp(4.0, 240.0),
                         f.bold,
                         f.italic,
-                        f.color.unwrap_or(color),
+                        run_ink(f),
                         f.underline || underline,
                         f.strikethrough || strikethrough,
                     ),

@@ -1,9 +1,149 @@
-// A host window with a focusable widget of its own next to the viewer, for what only
-// shows when the viewer is embedded (tests/event_loop_tests.rs). Compiled by build.rs
-// like the viewer, so its imports of the Maktab kit resolve; never part of the library.
-import { JadawelViewer, SheetTabItem } from "../ui/viewer.slint";
-export { SheetTabItem }
+// Windows that embed the viewer, for the tests. Compiled by build.rs like the viewer, so
+// their imports of the Maktab kit resolve; never part of the library.
+import { Palette as WidgetPalette } from "std-widgets.slint";
+import { JadawelViewer, SheetTabItem, JadawelTheme } from "../ui/viewer.slint";
+import { Tokens, Accents, TooltipState, TooltipLayer } from "@maktab-kit/kit.slint";
+export { SheetTabItem, TooltipState }
 
+// A window that is all viewer and exposes everything the viewer does, for
+// tests/viewer_host/mod.rs to drive.
+export component ViewerWindow inherits Window {
+    title: viewer.workbook-title;
+    preferred-width: 1100px;
+    preferred-height: 700px;
+    background: JadawelTheme.paper;
+    default-font-family: "Alexandria";
+
+    in-out property <bool> dark-theme <=> viewer.dark-theme;
+    in-out property <bool> ui-rtl <=> viewer.ui-rtl;
+    in property <bool> sheet-rtl <=> viewer.sheet-rtl;
+    in-out property <bool> show-about <=> viewer.show-about;
+    in property <string> workbook-title <=> viewer.workbook-title;
+    in property <image> grid-image <=> viewer.grid-image;
+    in property <string> active-cell-ref <=> viewer.active-cell-ref;
+    in property <string> formula-text <=> viewer.formula-text;
+    in property <bool> is-formula <=> viewer.is-formula;
+    in property <string> zoom-label <=> viewer.zoom-label;
+    in property <string> status-text <=> viewer.status-text;
+    in property <string> find-status <=> viewer.find-status;
+    in-out property <string> find-query <=> viewer.find-query;
+    in property <[SheetTabItem]> sheet-tabs <=> viewer.sheet-tabs;
+    in property <float> scroll-x-ratio <=> viewer.scroll-x-ratio;
+    in property <float> scroll-y-ratio <=> viewer.scroll-y-ratio;
+    in property <float> thumb-x-ratio <=> viewer.thumb-x-ratio;
+    in property <float> thumb-y-ratio <=> viewer.thumb-y-ratio;
+    in-out property <string> last-copied-tsv <=> viewer.last-copied-tsv;
+    in property <bool> frame-truncated <=> viewer.frame-truncated;
+    in property <int> active-sheet <=> viewer.active-sheet;
+    out property <bool> find-has-focus: viewer.find-has-focus;
+    out property <bool> grid-has-focus: viewer.grid-has-focus;
+    out property <bool> about-button-has-focus: viewer.about-button-has-focus;
+    out property <bool> about-dialog-has-focus: viewer.about-dialog-has-focus;
+    out property <int> focused-control: viewer.focused-control;
+    out property <length> toolbar-title-x: viewer.toolbar-title-x;
+    out property <length> toolbar-title-width: viewer.toolbar-title-width;
+    out property <length> toolbar-find-x: viewer.toolbar-find-x;
+    out property <length> toolbar-find-width: viewer.toolbar-find-width;
+    out property <length> toolbar-about-x: viewer.toolbar-about-x;
+    out property <length> toolbar-about-width: viewer.toolbar-about-width;
+    out property <length> toolbar-about-y: viewer.toolbar-about-y;
+    out property <length> toolbar-about-height: viewer.toolbar-about-height;
+    out property <length> toolbar-height: viewer.toolbar-height;
+    out property <bool> toolbar-controls-in-view: viewer.toolbar-controls-in-view;
+    out property <length> grid-y: viewer.grid-y;
+    out property <length> grid-width: viewer.grid-width;
+    out property <length> grid-height: viewer.grid-height;
+    out property <length> sheet-bar-y: viewer.sheet-bar-y;
+    out property <length> sheet-bar-height: viewer.sheet-bar-height;
+    out property <length> sheet-tabs-x: viewer.sheet-tabs-x;
+    out property <length> sheet-tabs-width: viewer.sheet-tabs-width;
+    out property <length> sheet-tab-width: viewer.sheet-tab-width;
+    out property <length> sheet-tab-pitch: viewer.sheet-tab-pitch;
+    out property <length> sheet-scroll-back-x: viewer.sheet-scroll-back-x;
+    out property <length> sheet-scroll-forward-x: viewer.sheet-scroll-forward-x;
+    out property <length> sheet-scroll-button-width: viewer.sheet-scroll-button-width;
+    out property <length> status-x: viewer.status-x;
+    out property <length> status-width: viewer.status-width;
+    out property <length> truncation-notice-x: viewer.truncation-notice-x;
+    out property <length> truncation-notice-y: viewer.truncation-notice-y;
+    out property <length> truncation-notice-width: viewer.truncation-notice-width;
+    out property <length> truncation-notice-height: viewer.truncation-notice-height;
+    out property <bool> sheet-tabs-overflow: viewer.sheet-tabs-overflow;
+    out property <bool> truncation-notice-visible: viewer.truncation-notice-visible;
+    out property <int> sheet-tab-first: viewer.sheet-tab-first;
+    out property <int> sheet-tabs-in-view: viewer.sheet-tabs-in-view;
+    out property <int> sheet-tab-cursor: viewer.sheet-tab-cursor;
+    out property <string> sheet-tab-cursor-label: viewer.sheet-tab-cursor-label;
+
+    public function focus-find() {
+        viewer.focus-find();
+    }
+    public function focus-grid() {
+        viewer.focus-grid();
+    }
+    public function focus-about-button() {
+        viewer.focus-about-button();
+    }
+    public function cancel-focus-recovery() {
+        viewer.cancel-focus-recovery();
+    }
+    public function close-about() {
+        viewer.close-about();
+    }
+    public function open-about() {
+        viewer.open-about();
+    }
+
+    callback viewport-resized <=> viewer.viewport-resized;
+    callback pointer-down <=> viewer.pointer-down;
+    callback pointer-move <=> viewer.pointer-move;
+    callback pointer-up <=> viewer.pointer-up;
+    callback wheel-scroll <=> viewer.wheel-scroll;
+    callback scroll-x-to <=> viewer.scroll-x-to;
+    callback scroll-y-to <=> viewer.scroll-y-to;
+    callback select-sheet <=> viewer.select-sheet;
+    callback zoom-in <=> viewer.zoom-in;
+    callback zoom-out <=> viewer.zoom-out;
+    callback zoom-reset <=> viewer.zoom-reset;
+    callback toggle-theme <=> viewer.toggle-theme;
+    callback toggle-ui-rtl <=> viewer.toggle-ui-rtl;
+    callback copy-tsv <=> viewer.copy-tsv;
+    callback find-changed <=> viewer.find-changed;
+    callback find-next <=> viewer.find-next;
+    callback find-prev <=> viewer.find-prev;
+    callback key-navigate <=> viewer.key-navigate;
+
+    // The viewer is told the width of the window by assignment, not by a binding: the
+    // size the window asks for depends on the viewer's toolbar, which depends on this
+    // value, so a binding to `width` would be a loop for the compiler.
+    init => {
+        viewer.available-width = self.width;
+        Tokens.document-chrome = true; Tokens.accent = Accents.jadawel;
+        Tokens.rtl = root.ui-rtl;
+        Tokens.dark = root.dark-theme;
+    }
+    // The tooltip bubble follows the viewer's language and theme.
+    changed ui-rtl => {
+        Tokens.rtl = root.ui-rtl;
+    }
+    changed dark-theme => {
+        Tokens.dark = root.dark-theme;
+        WidgetPalette.color-scheme = root.dark-theme ? ColorScheme.dark : ColorScheme.light;
+    }
+    changed width => {
+        viewer.available-width = self.width;
+    }
+
+    viewer := JadawelViewer {
+        width: root.width;
+        height: root.height;
+    }
+    // The window's one tooltip bubble, above everything.
+    TooltipLayer { width: 100%; height: 100%; }
+}
+
+// A host window with a focusable widget of its own next to the viewer, for what only
+// shows when the viewer is embedded (tests/event_loop_tests.rs).
 export component EmbedHost inherits Window {
     preferred-width: 900px;
     preferred-height: 600px;

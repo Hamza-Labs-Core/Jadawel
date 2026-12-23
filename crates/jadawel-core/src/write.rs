@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Deterministic OOXML `.xlsx` serializer and RFC 4180 `.csv`/`.tsv` exporter.
 
-use std::collections::{HashMap, HashSet};
+mod excel_format;
+use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::fs::{self, OpenOptions};
 use std::io::{Cursor, Write};
@@ -13,6 +14,14 @@ use crate::error::{JadawelError, Result};
 use crate::model::{
     BorderLineStyle, CellValue, Color, HorizontalAlign, VerticalAlign, Workbook, MAX_EXCEL_COLS,
     MAX_EXCEL_ROWS,
+};
+use crate::table::{
+    unique_column_name_against, validate_table_name, DxfStyle, OpaqueTablePart, TableAutoFilter,
+    TableColumn, TableRawPart,
+};
+use crate::table_xml::{
+    patch_table_xml, raw_table_has_invalid_dxf_id, rewrite_structured_refs_in_formula,
+    StructuredRefRewrite,
 };
 
 const SS_NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
@@ -27,6 +36,8 @@ const STYLES_REL_TYPE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles";
 const SST_REL_TYPE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings";
+const TABLE_REL_TYPE: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/table";
 
 /// Convert a 0-based column index (`0..16384`) into Excel A1 letters (`0 -> "A"`, `26 -> "AA"`).
 pub fn col_index_to_letters(mut col: u32) -> String {
@@ -143,6 +154,14 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             }
             Ok(())
         }
+        fn write_namespaces(&mut self, raw: &crate::filter::PreservedRule) -> Result<()> {
+            for (prefix, uri) in raw.namespaces.iter() {
+                self.push_str(&format!(" xmlns:{prefix}=\""))?;
+                self.write_escaped_attr(uri)?;
+                self.push_str("\"")?;
+            }
+            Ok(())
+        }
         fn write_escaped_attr(&mut self, text: &str) -> Result<()> {
             let mut buf = String::with_capacity(text.len().min(4096));
             for ch in text.chars() {
@@ -185,6 +204,473 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                 "invalid or duplicate worksheet name".to_string(),
             ));
         }
+    }
+
+    // Prepare normalized table definitions across all sheets so table IDs, names,
+    // display names, column IDs/names, and header cell strings satisfy Excel's invariants,
+    // while preserving existing table part paths (`xl/tables/table77.xml`) and worksheet
+    // relationship IDs (`rId98`) whenever they do not collide.
+    let is_valid_preserved_table_path = |raw: &str| -> bool {
+        let p = raw.trim_start_matches('/');
+        if p.is_empty()
+            || p.contains("..")
+            || p.contains('\\')
+            || !p.to_ascii_lowercase().starts_with("xl/tables/")
+            || !p.to_ascii_lowercase().ends_with(".xml")
+        {
+            return false;
+        }
+        let rest = &p["xl/tables/".len()..];
+        !rest.is_empty() && !rest.contains('/')
+    };
+    let is_valid_preserved_rel_id = |rid: &str| -> bool {
+        !rid.is_empty()
+            && rid.len() <= 64
+            && rid
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && rid
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    };
+    let table_rels_path_for = |part_path: &str| -> String {
+        let (dir, file) = part_path.rsplit_once('/').unwrap_or(("", part_path));
+        if dir.is_empty() {
+            format!("_rels/{file}.rels")
+        } else {
+            format!("{dir}/_rels/{file}.rels")
+        }
+    };
+    let default_rel_target_for = |part_path: &str| -> String {
+        if let Some(rest) = part_path.strip_prefix("xl/") {
+            format!("../{rest}")
+        } else {
+            format!("/{part_path}")
+        }
+    };
+
+    struct PreparedTable {
+        source_idx: usize,
+        part_path: String,
+        rel_id: String,
+        rel_target: String,
+        id: u32,
+        name: String,
+        display_name: String,
+        range: crate::model::MergedRange,
+        header_row: bool,
+        total_row: bool,
+        totals_row_shown: bool,
+        banded_rows: bool,
+        banded_columns: bool,
+        first_column: bool,
+        last_column: bool,
+        style_id: Option<String>,
+        columns: Vec<TableColumn>,
+        autofilter: Option<TableAutoFilter>,
+        sort_state_xml: Option<String>,
+        header_row_dxf_id: Option<usize>,
+        data_dxf_id: Option<usize>,
+        totals_row_dxf_id: Option<usize>,
+        table_border_dxf_id: Option<usize>,
+        header_row_border_dxf_id: Option<usize>,
+        totals_row_border_dxf_id: Option<usize>,
+        raw_part: Option<TableRawPart>,
+        strip_uids: bool,
+        exact_unmodified: bool,
+    }
+    struct PreparedOpaqueTable {
+        part_path: String,
+        rel_id: String,
+        rel_target: String,
+        part: OpaqueTablePart,
+    }
+
+    // Reserve existing valid table paths across all sheets so newly created or cloned tables
+    // never collide with an untouched table's preserved part name (e.g. `xl/tables/table77.xml`).
+    let mut reserved_table_paths: HashSet<String> = HashSet::new();
+    for s in &wb.sheets {
+        for tbl in &s.tables {
+            if let Some(raw) = &tbl.raw_part {
+                reserved_table_paths.extend(
+                    raw.related_parts
+                        .iter()
+                        .map(|(path, _)| path.trim_start_matches('/').to_ascii_lowercase()),
+                );
+            }
+            if let Some(p) = tbl.raw_part.as_ref().and_then(|rp| rp.part_path.as_ref()) {
+                let norm = p.trim_start_matches('/');
+                if is_valid_preserved_table_path(norm) {
+                    reserved_table_paths.insert(norm.to_ascii_lowercase());
+                }
+            }
+        }
+        for op in &s.opaque_tables {
+            if let Some(ref p) = op.part_path {
+                let norm = p.trim_start_matches('/');
+                if is_valid_preserved_table_path(norm) {
+                    reserved_table_paths.insert(norm.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    let mut claimed_table_paths: HashSet<String> = HashSet::new();
+    let mut all_table_part_paths: Vec<String> = Vec::new();
+    let mut all_table_rels_paths: HashSet<String> = HashSet::new();
+    let mut next_part_num: usize = 1;
+    let mut alloc_fresh_table_path =
+        |claimed: &mut HashSet<String>, reserved: &HashSet<String>| -> String {
+            loop {
+                let cand = format!("xl/tables/table{next_part_num}.xml");
+                next_part_num = next_part_num.saturating_add(1);
+                let lower = cand.to_ascii_lowercase();
+                if !claimed.contains(&lower) && !reserved.contains(&lower) {
+                    claimed.insert(lower);
+                    return cand;
+                }
+            }
+        };
+
+    let mut prepared_tables_by_sheet: Vec<Vec<PreparedTable>> = Vec::with_capacity(wb.sheets.len());
+    let mut prepared_opaque_by_sheet: Vec<Vec<PreparedOpaqueTable>> =
+        Vec::with_capacity(wb.sheets.len());
+    let mut sheet_table_renames: Vec<Vec<(String, String)>> = Vec::with_capacity(wb.sheets.len());
+    let mut used_table_ids: HashSet<u32> = HashSet::new();
+    // A sheet-local defined name may shadow a table without renaming the table.
+    let mut used_table_names: HashSet<String> = HashSet::new();
+    let mut next_table_id: u32 = 1;
+    let mut next_table_name_num: u32 = 1;
+
+    for sheet in &wb.sheets {
+        let mut reserved_sheet_rids: HashSet<String> = HashSet::new();
+        for tbl in &sheet.tables {
+            if let Some(rid) = tbl.raw_part.as_ref().and_then(|rp| rp.rel_id.as_ref()) {
+                if is_valid_preserved_rel_id(rid) {
+                    reserved_sheet_rids.insert(rid.to_ascii_lowercase());
+                }
+            }
+        }
+        for op in &sheet.opaque_tables {
+            if let Some(ref rid) = op.rel_id {
+                if is_valid_preserved_rel_id(rid) {
+                    reserved_sheet_rids.insert(rid.to_ascii_lowercase());
+                }
+            }
+        }
+        let mut claimed_sheet_rids: HashSet<String> = HashSet::new();
+        let mut next_sheet_rid: usize = 1;
+        let mut alloc_rel_id = |preferred: Option<&str>, allow_reuse: bool| -> String {
+            if allow_reuse {
+                if let Some(rid) = preferred {
+                    if is_valid_preserved_rel_id(rid)
+                        && claimed_sheet_rids.insert(rid.to_ascii_lowercase())
+                    {
+                        return rid.to_string();
+                    }
+                }
+            }
+            loop {
+                let cand = format!("rId{next_sheet_rid}");
+                next_sheet_rid = next_sheet_rid.saturating_add(1);
+                let lower = cand.to_ascii_lowercase();
+                if !claimed_sheet_rids.contains(&lower) && !reserved_sheet_rids.contains(&lower) {
+                    claimed_sheet_rids.insert(lower);
+                    return cand;
+                }
+            }
+        };
+
+        let mut sheet_tables = Vec::with_capacity(sheet.tables.len());
+        let mut renames_for_sheet: Vec<(String, String)> = Vec::new();
+        for (source_idx, tbl) in sheet.tables.iter().enumerate() {
+            let range = crate::model::MergedRange::clamped(
+                tbl.range.start_row,
+                tbl.range.start_col,
+                tbl.range.end_row,
+                tbl.range.end_col,
+            );
+            let width = range
+                .end_col
+                .saturating_sub(range.start_col)
+                .saturating_add(1) as usize;
+            let id = if tbl.id >= 1 && used_table_ids.insert(tbl.id) {
+                tbl.id
+            } else {
+                while used_table_ids.contains(&next_table_id) {
+                    next_table_id = next_table_id.saturating_add(1);
+                }
+                let assigned = next_table_id;
+                used_table_ids.insert(assigned);
+                next_table_id = next_table_id.saturating_add(1);
+                assigned
+            };
+
+            let raw_display = if !tbl.display_name.trim().is_empty() {
+                tbl.display_name.trim()
+            } else {
+                tbl.name.trim()
+            };
+            let mut strip_uids = false;
+            let (name, display_name) = if let Ok(valid_disp) = validate_table_name(raw_display) {
+                if !used_table_names.contains(&valid_disp.to_lowercase()) {
+                    used_table_names.insert(valid_disp.to_lowercase());
+                    let nm = match validate_table_name(tbl.name.trim()) {
+                        Ok(valid_name)
+                            if valid_name.to_lowercase() == valid_disp.to_lowercase()
+                                || used_table_names.insert(valid_name.to_lowercase()) =>
+                        {
+                            valid_name
+                        }
+                        _ => valid_disp.clone(),
+                    };
+                    (nm, valid_disp)
+                } else {
+                    // Excel-style copy suffix (`Sales` -> `Sales2`, `Sales3`, ...) when a sheet
+                    // or table was duplicated directly in the workbook model.
+                    let mut n = 2u32;
+                    let cand = loop {
+                        let c = format!("{valid_disp}{n}");
+                        n = n.saturating_add(1);
+                        if !used_table_names.contains(&c.to_lowercase())
+                            && validate_table_name(&c).is_ok()
+                        {
+                            break c;
+                        }
+                        if n > 10_000 {
+                            let fallback = loop {
+                                let fc = format!("Table{next_table_name_num}");
+                                next_table_name_num = next_table_name_num.saturating_add(1);
+                                if !used_table_names.contains(&fc.to_lowercase()) {
+                                    break fc;
+                                }
+                            };
+                            break fallback;
+                        }
+                    };
+                    used_table_names.insert(cand.to_lowercase());
+                    strip_uids = true;
+                    renames_for_sheet.push((valid_disp.clone(), cand.clone()));
+                    let trimmed_internal = tbl.name.trim();
+                    if !trimmed_internal.is_empty()
+                        && !trimmed_internal.eq_ignore_ascii_case(&valid_disp)
+                    {
+                        renames_for_sheet.push((trimmed_internal.to_string(), cand.clone()));
+                    }
+                    (cand.clone(), cand)
+                }
+            } else {
+                let cand = loop {
+                    let c = format!("Table{next_table_name_num}");
+                    next_table_name_num = next_table_name_num.saturating_add(1);
+                    if !used_table_names.contains(&c.to_lowercase()) {
+                        break c;
+                    }
+                };
+                used_table_names.insert(cand.to_lowercase());
+                (cand.clone(), cand)
+            };
+
+            let mut cols: Vec<TableColumn> = Vec::with_capacity(width);
+            let mut used_col_ids: HashSet<u32> = HashSet::new();
+            let mut used_col_names: HashSet<String> = HashSet::new();
+            let mut next_cid = 1u32;
+            for i in 0..width {
+                let existing = tbl.columns.get(i);
+                let cid = match existing.map(|c| c.id) {
+                    Some(id_val) if id_val >= 1 && used_col_ids.insert(id_val) => id_val,
+                    _ => {
+                        while used_col_ids.contains(&next_cid) {
+                            next_cid = next_cid.saturating_add(1);
+                        }
+                        let a = next_cid;
+                        used_col_ids.insert(a);
+                        next_cid = next_cid.saturating_add(1);
+                        a
+                    }
+                };
+                // Prefer existing column name (preserving spaces verbatim); when header_row is
+                // true and column name is empty, read header cell text; ensure unique names.
+                let preferred = existing
+                    .map(|c| c.name.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(String::from)
+                    .or_else(|| {
+                        if tbl.header_row {
+                            let c_idx = range.start_col.saturating_add(i as u32);
+                            let txt = sheet.formatted_cell_text(range.start_row, c_idx, wb);
+                            (!txt.trim().is_empty()).then_some(txt)
+                        } else {
+                            None
+                        }
+                    });
+                let col_name = unique_column_name_against(preferred.as_deref(), &used_col_names);
+                used_col_names.insert(col_name.to_lowercase());
+                let mut col = existing
+                    .cloned()
+                    .unwrap_or_else(|| TableColumn::new(cid, col_name.clone()));
+                col.id = cid;
+                col.name = col_name;
+                cols.push(col);
+            }
+
+            let eff_total_row =
+                tbl.total_row && !(tbl.header_row && range.start_row == range.end_row);
+            let exact_unmodified = !tbl.dirty
+                && !strip_uids
+                && tbl.raw_part.is_some()
+                && id == tbl.id
+                && name == tbl.name
+                && display_name == tbl.display_name
+                && range == tbl.range
+                && eff_total_row == tbl.total_row
+                && cols == tbl.columns;
+
+            let preferred_path = tbl
+                .raw_part
+                .as_ref()
+                .and_then(|rp| rp.part_path.as_deref())
+                .map(|p| p.trim_start_matches('/'));
+            let (part_path, kept_orig_path) = if !strip_uids {
+                if let Some(p) = preferred_path {
+                    if is_valid_preserved_table_path(p)
+                        && claimed_table_paths.insert(p.to_ascii_lowercase())
+                    {
+                        (p.to_string(), true)
+                    } else {
+                        (
+                            alloc_fresh_table_path(&mut claimed_table_paths, &reserved_table_paths),
+                            false,
+                        )
+                    }
+                } else {
+                    (
+                        alloc_fresh_table_path(&mut claimed_table_paths, &reserved_table_paths),
+                        false,
+                    )
+                }
+            } else {
+                (
+                    alloc_fresh_table_path(&mut claimed_table_paths, &reserved_table_paths),
+                    false,
+                )
+            };
+            let rel_id = alloc_rel_id(
+                tbl.raw_part.as_ref().and_then(|rp| rp.rel_id.as_deref()),
+                !strip_uids,
+            );
+            let rel_target = if kept_orig_path {
+                tbl.raw_part
+                    .as_ref()
+                    .and_then(|rp| rp.rel_target.clone())
+                    .filter(|t| !t.is_empty() && !t.contains('\\'))
+                    .unwrap_or_else(|| default_rel_target_for(&part_path))
+            } else {
+                default_rel_target_for(&part_path)
+            };
+            all_table_part_paths.push(part_path.clone());
+            all_table_rels_paths.insert(table_rels_path_for(&part_path).to_ascii_lowercase());
+
+            sheet_tables.push(PreparedTable {
+                source_idx,
+                part_path,
+                rel_id,
+                rel_target,
+                id,
+                name,
+                display_name,
+                range,
+                header_row: tbl.header_row,
+                total_row: eff_total_row,
+                totals_row_shown: tbl.totals_row_shown,
+                banded_rows: tbl.banded_rows,
+                banded_columns: tbl.banded_columns,
+                first_column: tbl.first_column,
+                last_column: tbl.last_column,
+                style_id: tbl.style_id.clone(),
+                columns: cols,
+                autofilter: tbl.autofilter.clone(),
+                sort_state_xml: tbl.sort_state_xml.clone(),
+                header_row_dxf_id: tbl.header_row_dxf_id,
+                data_dxf_id: tbl.data_dxf_id,
+                totals_row_dxf_id: tbl.totals_row_dxf_id,
+                table_border_dxf_id: tbl.table_border_dxf_id,
+                header_row_border_dxf_id: tbl.header_row_border_dxf_id,
+                totals_row_border_dxf_id: tbl.totals_row_border_dxf_id,
+                raw_part: tbl.raw_part.clone(),
+                strip_uids,
+                exact_unmodified,
+            });
+        }
+        // If duplicate table names on this sheet were auto-renamed (e.g. direct sheet clone),
+        // also rewrite structured references in this sheet's table column formulas.
+        if !renames_for_sheet.is_empty() {
+            for pt in &mut sheet_tables {
+                for col in &mut pt.columns {
+                    for (old_t, new_t) in &renames_for_sheet {
+                        let act = StructuredRefRewrite::RenameTable {
+                            old_table: old_t,
+                            new_table: new_t,
+                        };
+                        if let Some(ref f) = col.calculated_column_formula {
+                            let updated = rewrite_structured_refs_in_formula(f, &act);
+                            if updated != *f {
+                                col.calculated_column_formula = Some(updated);
+                                pt.exact_unmodified = false;
+                            }
+                        }
+                        if let Some(ref f) = col.totals_row_formula {
+                            let updated = rewrite_structured_refs_in_formula(f, &act);
+                            if updated != *f {
+                                col.totals_row_formula = Some(updated);
+                                pt.exact_unmodified = false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut sheet_opaque = Vec::with_capacity(sheet.opaque_tables.len());
+        for op in &sheet.opaque_tables {
+            let preferred_path = op.part_path.as_deref().map(|p| p.trim_start_matches('/'));
+            let (part_path, kept_orig_path) = if let Some(p) = preferred_path {
+                if is_valid_preserved_table_path(p)
+                    && claimed_table_paths.insert(p.to_ascii_lowercase())
+                {
+                    (p.to_string(), true)
+                } else {
+                    (
+                        alloc_fresh_table_path(&mut claimed_table_paths, &reserved_table_paths),
+                        false,
+                    )
+                }
+            } else {
+                (
+                    alloc_fresh_table_path(&mut claimed_table_paths, &reserved_table_paths),
+                    false,
+                )
+            };
+            let rel_id = alloc_rel_id(op.rel_id.as_deref(), true);
+            let rel_target = if kept_orig_path {
+                op.rel_target
+                    .clone()
+                    .filter(|t| !t.is_empty() && !t.contains('\\'))
+                    .unwrap_or_else(|| default_rel_target_for(&part_path))
+            } else {
+                default_rel_target_for(&part_path)
+            };
+            all_table_part_paths.push(part_path.clone());
+            all_table_rels_paths.insert(table_rels_path_for(&part_path).to_ascii_lowercase());
+            sheet_opaque.push(PreparedOpaqueTable {
+                part_path,
+                rel_id,
+                rel_target,
+                part: op.clone(),
+            });
+        }
+        prepared_tables_by_sheet.push(sheet_tables);
+        prepared_opaque_by_sheet.push(sheet_opaque);
+        sheet_table_renames.push(renames_for_sheet);
     }
 
     // 2. Borrowed, deduplicated Shared Strings Table (supports plain strings and shared Arc rich text).
@@ -379,6 +865,36 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         }
     }
 
+    // Resolve `<dxfs>` and `<tableStyles>` indices before writing styles and tables so
+    // table serialization knows the exact valid DXF index bound.
+    let mut dxf_records: Vec<DxfStyle> = wb.dxf_styles.clone();
+    let mut resolved_ts_dxf_ids: Vec<Vec<Option<usize>>> =
+        Vec::with_capacity(wb.custom_table_styles.len());
+    for ts in &wb.custom_table_styles {
+        let mut ids = Vec::with_capacity(ts.elements.len());
+        for el in &ts.elements {
+            if el.style.is_empty() && el.dxf_id.is_none() {
+                ids.push(None);
+                continue;
+            }
+            if let Some(orig) = el.dxf_id {
+                if dxf_records.get(orig).is_some_and(|d| d == &el.style) {
+                    ids.push(Some(orig));
+                    continue;
+                }
+            }
+            if let Some(pos) = dxf_records.iter().position(|d| d == &el.style) {
+                ids.push(Some(pos));
+            } else {
+                let pos = dxf_records.len();
+                dxf_records.push(el.style.clone());
+                ids.push(Some(pos));
+            }
+        }
+        resolved_ts_dxf_ids.push(ids);
+    }
+    let dxf_count = dxf_records.len();
+
     // 4. Stream `xl/styles.xml` directly into ZIP under byte budget.
     {
         zip.start_file("xl/styles.xml", opts)
@@ -395,7 +911,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             for (id, code) in &custom_fmts {
                 w.charge_nodes(1)?;
                 w.push_str(&format!("<numFmt numFmtId=\"{id}\" formatCode=\""))?;
-                w.write_escaped_attr(code)?;
+                w.write_escaped_attr(&excel_format::code(code))?;
                 w.push_str("\"/>")?;
             }
             w.push_str("</numFmts>")?;
@@ -538,19 +1054,282 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             w.charge_nodes(2)?;
             w.push_str("/></xf>")?;
         }
-        w.push_str("</cellXfs></styleSheet>")?;
+        w.push_str("</cellXfs>")?;
+
+        // Emit `<dxfs>` and `<tableStyles>` only when present so workbooks without
+        // differential/custom table styles stay byte-identical to prior output.
+        if !dxf_records.is_empty() {
+            w.charge_nodes(1)?;
+            w.push_str(&format!("<dxfs count=\"{}\">", dxf_records.len()))?;
+            for dxf in &dxf_records {
+                w.charge_nodes(16)?;
+                w.push_str("<dxf>")?;
+                let has_font = dxf.font_family.is_some()
+                    || dxf.font_size_pt.is_some()
+                    || dxf.bold.is_some()
+                    || dxf.italic.is_some()
+                    || dxf.underline.is_some()
+                    || dxf.strikethrough.is_some()
+                    || dxf.text_color.is_some();
+                if has_font {
+                    w.push_str("<font>")?;
+                    if let Some(b) = dxf.bold {
+                        if b {
+                            w.push_str("<b/>")?;
+                        } else {
+                            w.push_str("<b val=\"0\"/>")?;
+                        }
+                    }
+                    if let Some(i) = dxf.italic {
+                        if i {
+                            w.push_str("<i/>")?;
+                        } else {
+                            w.push_str("<i val=\"0\"/>")?;
+                        }
+                    }
+                    if let Some(u) = dxf.underline {
+                        if u {
+                            w.push_str("<u/>")?;
+                        } else {
+                            w.push_str("<u val=\"none\"/>")?;
+                        }
+                    }
+                    if let Some(s) = dxf.strikethrough {
+                        if s {
+                            w.push_str("<strike/>")?;
+                        } else {
+                            w.push_str("<strike val=\"0\"/>")?;
+                        }
+                    }
+                    if let Some(sz) = dxf.font_size_pt.filter(|v| v.is_finite()) {
+                        w.push_str(&format!("<sz val=\"{}\"/>", sz.clamp(4.0, 144.0)))?;
+                    }
+                    if let Some(c) = dxf.text_color {
+                        w.push_str(&format!("<color rgb=\"{}\"/>", argb_hex(c)))?;
+                    }
+                    if let Some(ref fam) = dxf.font_family {
+                        w.push_str("<name val=\"")?;
+                        w.write_escaped_attr(fam)?;
+                        w.push_str("\"/>")?;
+                    }
+                    w.push_str("</font>")?;
+                }
+                if let Some(ref code) = dxf.num_fmt_code {
+                    let nf_id = dxf.num_fmt_id.unwrap_or(164);
+                    w.push_str(&format!("<numFmt numFmtId=\"{nf_id}\" formatCode=\""))?;
+                    w.write_escaped_attr(&excel_format::code(code))?;
+                    w.push_str("\"/>")?;
+                } else if let Some(nf_id) = dxf.num_fmt_id {
+                    w.push_str(&format!(
+                        "<numFmt numFmtId=\"{nf_id}\" formatCode=\"General\"/>"
+                    ))?;
+                }
+                if let Some(bg) = dxf.fill_color {
+                    let hex = argb_hex(bg);
+                    w.push_str(&format!(
+                        "<fill><patternFill patternType=\"solid\"><fgColor rgb=\"{hex}\"/><bgColor rgb=\"{hex}\"/></patternFill></fill>"
+                    ))?;
+                }
+                if !dxf.borders.is_empty() {
+                    w.push_str("<border>")?;
+                    for (tag, edge_opt) in [
+                        ("left", dxf.borders.left),
+                        ("right", dxf.borders.right),
+                        ("top", dxf.borders.top),
+                        ("bottom", dxf.borders.bottom),
+                        ("vertical", dxf.borders.inside_v),
+                        ("horizontal", dxf.borders.inside_h),
+                    ] {
+                        if let Some(edge) = edge_opt {
+                            if let Some(style_name) = border_style_str(edge.style) {
+                                w.push_str(&format!("<{tag} style=\"{style_name}\">"))?;
+                                if let Some(col) = edge.color {
+                                    w.push_str(&format!("<color rgb=\"{}\"/>", argb_hex(col)))?;
+                                }
+                                w.push_str(&format!("</{tag}>"))?;
+                            } else {
+                                w.push_str(&format!("<{tag} style=\"none\"/>"))?;
+                            }
+                        }
+                    }
+                    w.push_str("</border>")?;
+                }
+                w.push_str("</dxf>")?;
+            }
+            w.push_str("</dxfs>")?;
+        }
+
+        if !wb.custom_table_styles.is_empty() || wb.default_table_style.is_some() {
+            w.charge_nodes(1)?;
+            w.push_str(&format!(
+                "<tableStyles count=\"{}\"",
+                wb.custom_table_styles.len()
+            ))?;
+            if let Some(ref def_ts) = wb.default_table_style {
+                w.push_str(" defaultTableStyle=\"")?;
+                w.write_escaped_attr(def_ts)?;
+                w.push_str("\"")?;
+            }
+            if wb.custom_table_styles.is_empty() {
+                w.push_str("/>")?;
+            } else {
+                w.push_str(">")?;
+                for (ts_idx, ts) in wb.custom_table_styles.iter().enumerate() {
+                    w.charge_nodes(1)?;
+                    w.push_str("<tableStyle name=\"")?;
+                    w.write_escaped_attr(&ts.name)?;
+                    w.push_str(&format!(
+                        "\" pivot=\"{}\" table=\"{}\" count=\"{}\">",
+                        u8::from(ts.pivot),
+                        u8::from(ts.table),
+                        ts.elements.len()
+                    ))?;
+                    for (el_idx, el) in ts.elements.iter().enumerate() {
+                        w.charge_nodes(1)?;
+                        w.push_str(&format!(
+                            "<tableStyleElement type=\"{}\"",
+                            el.element_type.as_ooxml()
+                        ))?;
+                        if el.size > 1 {
+                            w.push_str(&format!(" size=\"{}\"", el.size))?;
+                        }
+                        if let Some(dxf_id) = resolved_ts_dxf_ids[ts_idx][el_idx] {
+                            w.push_str(&format!(" dxfId=\"{dxf_id}\""))?;
+                        }
+                        w.push_str("/>")?;
+                    }
+                    w.push_str("</tableStyle>")?;
+                }
+                w.push_str("</tableStyles>")?;
+            }
+        }
+
+        w.push_str("</styleSheet>")?;
+    }
+
+    let chart_paths = crate::chart_parts::paths(wb);
+    let drawing_names = crate::chart_parts::drawing_names(wb);
+    // Part names are case-insensitive. Start with those that sheets own.
+    let mut written_extra_parts: HashSet<String> = chart_paths
+        .iter()
+        .flatten()
+        .map(|path| path.to_ascii_lowercase())
+        .collect();
+    let mut written_charts: HashSet<String> = HashSet::new();
+    // Drawings have their own budget, the one they were opened with, so that every
+    // workbook that opens can be saved.
+    let mut spare_drawing_bytes =
+        crate::chart_parts::MAX_STORED_BYTES.saturating_sub(crate::chart_parts::stored_bytes(wb));
+    let mut extra_content_types: BTreeMap<String, String> = BTreeMap::new();
+    let is_safe_extra_part = |path: &str| -> bool {
+        let p = path.trim_start_matches('/');
+        if p.is_empty()
+            || p.contains("..")
+            || p.starts_with('/')
+            || p.contains('\\')
+            || p.eq_ignore_ascii_case("[Content_Types].xml")
+            || p.eq_ignore_ascii_case("_rels/.rels")
+            || p.eq_ignore_ascii_case("xl/workbook.xml")
+            || p.eq_ignore_ascii_case("xl/_rels/workbook.xml.rels")
+            || p.eq_ignore_ascii_case("xl/styles.xml")
+            || p.eq_ignore_ascii_case("xl/sharedStrings.xml")
+            || p.to_ascii_lowercase().starts_with("xl/worksheets/")
+            || p.to_ascii_lowercase().starts_with("docprops/")
+        {
+            return false;
+        }
+        // Do not clobber any emitted table part or table-rels part.
+        let lower = p.to_ascii_lowercase();
+        !claimed_table_paths.contains(&lower) && !all_table_rels_paths.contains(&lower)
+    };
+
+    let mut table_names: HashSet<_> = prepared_tables_by_sheet
+        .iter()
+        .flatten()
+        .flat_map(|t| [t.name.to_lowercase(), t.display_name.to_lowercase()])
+        .collect();
+    for key in wb.defined_names.keys() {
+        table_names.remove(&key.to_lowercase());
+    }
+    fn encode_formula<'a>(
+        formula: &'a str,
+        table_names: &HashSet<String>,
+        sheet: Option<&crate::model::Sheet>,
+    ) -> std::borrow::Cow<'a, str> {
+        let repaired = excel_format::formula(formula);
+        if table_names.is_empty() {
+            return repaired;
+        }
+        std::borrow::Cow::Owned(crate::table_xml::encode_table_references(
+            &repaired,
+            |ident| {
+                let name = ident.to_lowercase();
+                table_names.contains(&name)
+                    && !sheet
+                        .is_some_and(|s| s.local_names.keys().any(|k| k.to_lowercase() == name))
+            },
+        ))
     }
 
     // 5. Stream each worksheet directly into ZIP with O(1) extra memory (no secondary row index or String).
     for (idx, sheet) in wb.sheets.iter().enumerate() {
+        let sheet_tables = &prepared_tables_by_sheet[idx];
+        let sheet_opaque = &prepared_opaque_by_sheet[idx];
+        let sheet_renames = &sheet_table_renames[idx];
+        let total_sheet_table_parts = sheet_tables.len() + sheet_opaque.len();
+        let mut drawing_id = sheet
+            .drawing_parts
+            .as_ref()
+            .map(|p| p.rel_id.clone())
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| "rDrawing".into());
+        while sheet_tables.iter().any(|t| t.rel_id == drawing_id)
+            || sheet_opaque.iter().any(|t| t.rel_id == drawing_id)
+        {
+            drawing_id.push('_');
+        }
+        let drawing_id = crate::table_xml::escape_xml_attr(&drawing_id);
+        // Collect header cell text overrides so Excel always sees header cells matching `<tableColumn name="..."/>`.
+        let mut header_overrides: BTreeMap<(u32, u32), &str> = BTreeMap::new();
+        for tbl in sheet_tables {
+            if tbl.header_row {
+                for (i, col) in tbl.columns.iter().enumerate() {
+                    let r = tbl.range.start_row;
+                    let c = tbl.range.start_col.saturating_add(i as u32);
+                    let already_matches = sheet.get_cell(r, c).is_some_and(|cell| {
+                        cell.formula.is_none()
+                            && matches!(&cell.value, CellValue::Text(t) if t.as_ref() == col.name.as_str())
+                    });
+                    if !already_matches {
+                        header_overrides.insert((r, c), col.name.as_str());
+                    }
+                }
+            }
+        }
+
         let name = format!("xl/worksheets/sheet{}.xml", idx + 1);
         zip.start_file(name, opts)
             .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
         let mut w = BudgetZipWriter::new(&mut zip, &mut total_uncompressed);
         w.push_str(&format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-             <worksheet xmlns=\"{SS_NS}\">"
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="{SS_NS}""#
         ))?;
+        if total_sheet_table_parts > 0
+            || sheet.drawing_parts.is_some()
+            || !sheet.charts.is_empty()
+            || sheet.filter_parts.headers.contains_key("xmlns:r")
+        {
+            w.push_str(&format!(r#" xmlns:r="{R_NS}""#))?;
+        }
+        for (name, value) in &sheet.filter_parts.headers {
+            if name == "xmlns:r" {
+                continue;
+            }
+            w.push_str(&format!(" {name}=\""))?;
+            w.write_escaped_attr(value)?;
+            w.push_str("\"")?;
+        }
+        w.push_str(">")?;
         w.push_str("<sheetViews><sheetView workbookViewId=\"0\"")?;
         if sheet.right_to_left {
             w.push_str(" rightToLeft=\"1\"")?;
@@ -613,7 +1392,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             w.push_str("</cols>")?;
         }
 
-        // Merge sorted `sheet.cells` and `sheet.rows` iterators in O(1) memory!
+        // Merge sorted `sheet.cells`, `header_overrides`, and `sheet.rows` iterators in O(1) memory!
         w.charge_nodes(1)?;
         w.push_str("<sheetData>")?;
         let mut cell_iter = sheet
@@ -621,6 +1400,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             .iter()
             .filter(|&(&(r, c), _)| r < MAX_EXCEL_ROWS && c < MAX_EXCEL_COLS)
             .peekable();
+        let mut hdr_iter = header_overrides.iter().peekable();
         let mut row_iter = sheet
             .rows
             .iter()
@@ -631,12 +1411,15 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             .peekable();
         loop {
             let next_cell_row = cell_iter.peek().map(|&(&(r, _), _)| r);
+            let next_hdr_row = hdr_iter.peek().map(|&(&(r, _), _)| r);
             let next_spec_row = row_iter.peek().map(|&(&r, _)| r);
-            let r = match (next_cell_row, next_spec_row) {
-                (Some(cr), Some(sr)) => cr.min(sr),
-                (Some(cr), None) => cr,
-                (None, Some(sr)) => sr,
-                (None, None) => break,
+            let r = match [next_cell_row, next_hdr_row, next_spec_row]
+                .into_iter()
+                .flatten()
+                .min()
+            {
+                Some(row) => row,
+                None => break,
             };
             let spec_opt = if next_spec_row == Some(r) {
                 row_iter.next().map(|(_, s)| s)
@@ -659,17 +1442,47 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                 }
             }
             w.push_str(">")?;
-            while let Some(&(&(cr, c), cell)) = cell_iter.peek() {
-                if cr != r {
-                    break;
-                }
-                cell_iter.next();
+            loop {
+                let next_c = cell_iter
+                    .peek()
+                    .filter(|&&(&(cr, _), _)| cr == r)
+                    .map(|&(&(_, c), _)| c);
+                let next_hc = hdr_iter
+                    .peek()
+                    .filter(|&&(&(hr, _), _)| hr == r)
+                    .map(|&(&(_, c), _)| c);
+                let c = match (next_c, next_hc) {
+                    (Some(a), Some(b)) => a.min(b),
+                    (Some(a), None) => a,
+                    (None, Some(b)) => b,
+                    (None, None) => break,
+                };
+                let cell_opt = if next_c == Some(c) {
+                    cell_iter.next().map(|(_, cell)| cell)
+                } else {
+                    None
+                };
+                let hdr_opt = if next_hc == Some(c) {
+                    hdr_iter.next().map(|(_, &text)| text)
+                } else {
+                    None
+                };
                 let aref = cell_ref_a1(r, c);
-                let style_attr = if cell.style_id > 0 && cell.style_id < wb.styles.len() {
-                    format!(" s=\"{}\"", cell.style_id)
+                let style_id = cell_opt.map_or(0, |cell| cell.style_id);
+                let style_attr = if style_id > 0 && style_id < wb.styles.len() {
+                    format!(" s=\"{style_id}\"")
                 } else {
                     String::new()
                 };
+                if let Some(hdr_text) = hdr_opt {
+                    w.charge_nodes(3)?;
+                    let idx = sst.intern_str(hdr_text)?;
+                    w.push_str(&format!(
+                        "<c r=\"{aref}\"{style_attr} t=\"s\"><v>{idx}</v></c>"
+                    ))?;
+                    continue;
+                }
+                let cell = cell_opt.expect("cell_opt present when hdr_opt is None");
                 if let Some(ref formula) = cell.formula {
                     w.charge_nodes(5)?;
                     let t_attr = match &cell.value {
@@ -686,7 +1499,25 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                         String::new()
                     };
                     w.push_str(&format!("<c r=\"{aref}\"{style_attr}{t_attr}><f{f_attrs}>"))?;
-                    w.write_escaped_text(formula)?;
+                    if sheet_renames.is_empty() {
+                        w.write_escaped_text(&encode_formula(formula, &table_names, Some(sheet)))?;
+                    } else {
+                        let mut rewritten = formula.to_string();
+                        for (old_t, new_t) in sheet_renames {
+                            rewritten = rewrite_structured_refs_in_formula(
+                                &rewritten,
+                                &StructuredRefRewrite::RenameTable {
+                                    old_table: old_t,
+                                    new_table: new_t,
+                                },
+                            );
+                        }
+                        w.write_escaped_text(&encode_formula(
+                            &rewritten,
+                            &table_names,
+                            Some(sheet),
+                        ))?;
+                    }
                     w.push_str("</f>")?;
                     match &cell.value {
                         CellValue::Number(n) if n.is_finite() => {
@@ -774,6 +1605,55 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             w.charge_nodes(1)?;
             w.push_str("<sheetProtection sheet=\"1\"/>")?;
         }
+        if let Some(raw) = &sheet.filter_parts.filter {
+            w.charge_nodes(raw.matches('<').count())?;
+            w.push_str(raw)?;
+        } else if let Some(filter) = &sheet.auto_filter {
+            use crate::filter::FilterRule;
+            let range = filter.range;
+            let a = cell_ref_a1(range.start_row, range.start_col);
+            let b = cell_ref_a1(range.end_row, range.end_col);
+            w.charge_nodes(1)?;
+            w.push_str(&format!("<autoFilter ref=\"{a}:{b}\""))?;
+            if let Some(raw) = filter.columns.values().find_map(|r| {
+                if let FilterRule::Preserved(raw) = r {
+                    Some(raw)
+                } else {
+                    None
+                }
+            }) {
+                w.write_namespaces(raw)?;
+            }
+            w.push_str(">")?;
+            for (id, rule) in &filter.columns {
+                match rule {
+                    FilterRule::Preserved(raw) => {
+                        w.charge_nodes(raw.nodes)?;
+                        w.push_str(raw.as_str())?;
+                    }
+                    FilterRule::Values(values) => {
+                        w.charge_nodes(2)?;
+                        w.push_str(&format!("<filterColumn colId=\"{id}\"><filters"))?;
+                        if values.contains("") {
+                            w.push_str(" blank=\"1\"")?;
+                        }
+                        w.push_str(">")?;
+                        for value in values.iter().filter(|v| !v.is_empty()) {
+                            w.charge_nodes(1)?;
+                            w.push_str("<filter val=\"")?;
+                            w.write_escaped_attr(value)?;
+                            w.push_str("\"/>")?;
+                        }
+                        w.push_str("</filters></filterColumn>")?;
+                    }
+                }
+            }
+            w.push_str("</autoFilter>")?;
+        }
+        if let Some(raw) = &sheet.filter_parts.sort {
+            w.charge_nodes(raw.matches('<').count())?;
+            w.push_str(raw)?;
+        }
         if !sheet.merged_cells.is_empty() {
             w.charge_nodes(1)?;
             w.push_str(&format!(
@@ -788,7 +1668,350 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             }
             w.push_str("</mergeCells>")?;
         }
+        if sheet.drawing_parts.is_some() || !sheet.charts.is_empty() {
+            w.charge_nodes(1)?;
+            w.push_str(&format!(r#"<drawing r:id="{drawing_id}"/>"#))?;
+        }
+        if total_sheet_table_parts > 0 {
+            w.charge_nodes(1)?;
+            w.push_str(&format!("<tableParts count=\"{total_sheet_table_parts}\">"))?;
+            for tbl in sheet_tables {
+                w.charge_nodes(1)?;
+                w.push_str("<tablePart r:id=\"")?;
+                w.write_escaped_attr(&tbl.rel_id)?;
+                w.push_str("\"/>")?;
+            }
+            for op in sheet_opaque {
+                w.charge_nodes(1)?;
+                w.push_str("<tablePart r:id=\"")?;
+                w.write_escaped_attr(&op.rel_id)?;
+                w.push_str("\"/>")?;
+            }
+            w.push_str("</tableParts>")?;
+        }
+        if let Some(raw) = &sheet.filter_parts.extensions {
+            w.charge_nodes(raw.matches('<').count())?;
+            w.push_str(raw)?;
+        }
         w.push_str("</worksheet>")?;
+
+        if total_sheet_table_parts > 0 || sheet.drawing_parts.is_some() || !sheet.charts.is_empty()
+        {
+            let rels_name = format!("xl/worksheets/_rels/sheet{}.xml.rels", idx + 1);
+            zip.start_file(rels_name, opts)
+                .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
+            let mut rw = BudgetZipWriter::new(&mut zip, &mut total_uncompressed);
+            rw.charge_nodes(2usize.saturating_add(total_sheet_table_parts))?;
+            rw.push_str(&format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+                 <Relationships xmlns=\"{REL_NS}\">"
+            ))?;
+            for tbl in sheet_tables {
+                rw.push_str("<Relationship Id=\"")?;
+                rw.write_escaped_attr(&tbl.rel_id)?;
+                rw.push_str(&format!("\" Type=\"{TABLE_REL_TYPE}\" Target=\""))?;
+                rw.write_escaped_attr(&tbl.rel_target)?;
+                rw.push_str("\"/>")?;
+            }
+            for op in sheet_opaque {
+                rw.push_str("<Relationship Id=\"")?;
+                rw.write_escaped_attr(&op.rel_id)?;
+                rw.push_str(&format!("\" Type=\"{TABLE_REL_TYPE}\" Target=\""))?;
+                rw.write_escaped_attr(&op.rel_target)?;
+                rw.push_str("\"/>")?;
+            }
+            if sheet.drawing_parts.is_some() || !sheet.charts.is_empty() {
+                rw.charge_nodes(1)?;
+                rw.push_str(&format!(r#"<Relationship Id="{drawing_id}" Type="{R_NS}/drawing" Target="../drawings/{}"/>"#, drawing_names[idx]))?;
+            }
+            rw.push_str("</Relationships>")?;
+            if sheet.drawing_parts.is_some() || !sheet.charts.is_empty() {
+                let name = &drawing_names[idx];
+                let (drawing, rels) = crate::chart_parts::drawing(sheet, &chart_paths[idx])?;
+                write_drawing_part(&mut zip, &format!("xl/drawings/{name}"), drawing.as_bytes())?;
+                if !rels.is_empty() {
+                    let path = format!("xl/drawings/_rels/{name}.rels");
+                    write_drawing_part(&mut zip, &path, rels.as_bytes())?;
+                }
+                for (i, path) in chart_paths[idx].iter().enumerate() {
+                    if written_charts.insert(path.to_ascii_lowercase()) {
+                        let xml = crate::chart_parts::part(wb, sheet, i, &mut spare_drawing_bytes)?;
+                        write_drawing_part(&mut zip, path, xml.as_bytes())?;
+                    }
+                }
+                if let Some(parts) = &sheet.drawing_parts {
+                    for (path, data) in &parts.files {
+                        let lower = path.to_ascii_lowercase();
+                        if crate::security::is_drawing_part_name(path)
+                            && !claimed_table_paths.contains(&lower)
+                            && !all_table_rels_paths.contains(&lower)
+                            && written_extra_parts.insert(lower)
+                        {
+                            write_drawing_part(&mut zip, path, data)?;
+                            if let Some(ct) = parts.types.get(&format!("/{path}")) {
+                                extra_content_types.insert(format!("/{path}"), ct.clone());
+                            }
+                        }
+                    }
+                }
+            }
+
+            for tbl in sheet_tables {
+                zip.start_file(&tbl.part_path, opts)
+                    .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
+                let mut tw = BudgetZipWriter::new(&mut zip, &mut total_uncompressed);
+
+                // Design rule: untouched tables are written back byte-for-byte from their
+                // original part; edited tables patch only affected attributes/children in place.
+                let mut wrote_from_raw = false;
+                if let Some(ref rp) = tbl.raw_part {
+                    if tbl.exact_unmodified && !raw_table_has_invalid_dxf_id(&rp.xml, dxf_count) {
+                        tw.write_bytes(rp.xml.as_bytes())?;
+                        wrote_from_raw = true;
+                    } else {
+                        let src_tbl = &sheet.tables[tbl.source_idx];
+                        let patched_opt =
+                            if src_tbl.range == tbl.range && src_tbl.total_row == tbl.total_row {
+                                patch_table_xml(
+                                    &rp.xml,
+                                    src_tbl,
+                                    tbl.id,
+                                    &tbl.name,
+                                    &tbl.display_name,
+                                    &tbl.columns,
+                                    dxf_count,
+                                    tbl.strip_uids,
+                                )
+                            } else {
+                                let mut adjusted = src_tbl.clone();
+                                adjusted.range = tbl.range;
+                                adjusted.total_row = tbl.total_row;
+                                patch_table_xml(
+                                    &rp.xml,
+                                    &adjusted,
+                                    tbl.id,
+                                    &tbl.name,
+                                    &tbl.display_name,
+                                    &tbl.columns,
+                                    dxf_count,
+                                    tbl.strip_uids,
+                                )
+                            };
+                        if let Some(patched) = patched_opt {
+                            tw.write_bytes(patched.as_bytes())?;
+                            wrote_from_raw = true;
+                        }
+                    }
+                }
+
+                if !wrote_from_raw {
+                    tw.charge_nodes(8)?;
+                    let a = cell_ref_a1(tbl.range.start_row, tbl.range.start_col);
+                    let b = cell_ref_a1(tbl.range.end_row, tbl.range.end_col);
+                    tw.push_str(&format!(
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+                         <table xmlns=\"{SS_NS}\""
+                    ))?;
+                    if let Some(ref af) = tbl.autofilter {
+                        for (prefix, uri) in &af.inherited_namespaces {
+                            if !prefix.is_empty() {
+                                tw.push_str(&format!(" xmlns:{prefix}=\""))?;
+                                tw.write_escaped_attr(uri)?;
+                                tw.push_str("\"")?;
+                            }
+                        }
+                    }
+                    tw.push_str(&format!(" id=\"{}\" name=\"", tbl.id))?;
+                    tw.write_escaped_attr(&tbl.name)?;
+                    tw.push_str("\" displayName=\"")?;
+                    tw.write_escaped_attr(&tbl.display_name)?;
+                    tw.push_str(&format!("\" ref=\"{a}:{b}\""))?;
+                    if !tbl.header_row {
+                        tw.push_str(" headerRowCount=\"0\"")?;
+                    }
+                    if tbl.total_row {
+                        tw.push_str(" totalsRowCount=\"1\"")?;
+                    }
+                    if !tbl.totals_row_shown {
+                        tw.push_str(" totalsRowShown=\"0\"")?;
+                    }
+                    if let Some(d) = tbl.header_row_dxf_id.filter(|&d| d < dxf_count) {
+                        tw.push_str(&format!(" headerRowDxfId=\"{d}\""))?;
+                    }
+                    if let Some(d) = tbl.data_dxf_id.filter(|&d| d < dxf_count) {
+                        tw.push_str(&format!(" dataDxfId=\"{d}\""))?;
+                    }
+                    if let Some(d) = tbl.totals_row_dxf_id.filter(|&d| d < dxf_count) {
+                        tw.push_str(&format!(" totalsRowDxfId=\"{d}\""))?;
+                    }
+                    if let Some(d) = tbl.table_border_dxf_id.filter(|&d| d < dxf_count) {
+                        tw.push_str(&format!(" tableBorderDxfId=\"{d}\""))?;
+                    }
+                    if let Some(d) = tbl.header_row_border_dxf_id.filter(|&d| d < dxf_count) {
+                        tw.push_str(&format!(" headerRowBorderDxfId=\"{d}\""))?;
+                    }
+                    if let Some(d) = tbl.totals_row_border_dxf_id.filter(|&d| d < dxf_count) {
+                        tw.push_str(&format!(" totalsRowBorderDxfId=\"{d}\""))?;
+                    }
+                    tw.push_str(">")?;
+
+                    if let Some(ref af) = tbl.autofilter {
+                        tw.charge_nodes(2)?;
+                        if let Some(ref raw_el) = af.raw_element_xml {
+                            tw.push_str(raw_el)?;
+                        } else {
+                            let af_a = cell_ref_a1(af.range.start_row, af.range.start_col);
+                            let af_b = cell_ref_a1(af.range.end_row, af.range.end_col);
+                            if let Some(ref inner) = af.raw_inner_xml {
+                                tw.push_str(&format!("<autoFilter ref=\"{af_a}:{af_b}\">"))?;
+                                tw.push_str(inner)?;
+                                tw.push_str("</autoFilter>")?;
+                            } else {
+                                tw.push_str(&format!("<autoFilter ref=\"{af_a}:{af_b}\"/>"))?;
+                            }
+                        }
+                    }
+
+                    if let Some(ref sort_xml) = tbl.sort_state_xml {
+                        tw.charge_nodes(2)?;
+                        tw.push_str(sort_xml)?;
+                    }
+
+                    tw.charge_nodes(1)?;
+                    tw.push_str(&format!("<tableColumns count=\"{}\">", tbl.columns.len()))?;
+                    for col in &tbl.columns {
+                        tw.charge_nodes(4)?;
+                        tw.push_str(&format!("<tableColumn id=\"{}\" name=\"", col.id))?;
+                        tw.write_escaped_attr(&col.name)?;
+                        tw.push_str("\"")?;
+                        if let Some(ref lbl) = col.totals_row_label {
+                            tw.push_str(" totalsRowLabel=\"")?;
+                            tw.write_escaped_attr(lbl)?;
+                            tw.push_str("\"")?;
+                        }
+                        if let Some(ref func) = col.totals_row_function {
+                            tw.push_str(" totalsRowFunction=\"")?;
+                            tw.write_escaped_attr(func)?;
+                            tw.push_str("\"")?;
+                        }
+                        if let Some(d) = col.header_row_dxf_id.filter(|&d| d < dxf_count) {
+                            tw.push_str(&format!(" headerRowDxfId=\"{d}\""))?;
+                        }
+                        if let Some(d) = col.data_dxf_id.filter(|&d| d < dxf_count) {
+                            tw.push_str(&format!(" dataDxfId=\"{d}\""))?;
+                        }
+                        if let Some(d) = col.totals_row_dxf_id.filter(|&d| d < dxf_count) {
+                            tw.push_str(&format!(" totalsRowDxfId=\"{d}\""))?;
+                        }
+                        if col.calculated_column_formula.is_some()
+                            || col.totals_row_formula.is_some()
+                        {
+                            tw.push_str(">")?;
+                            if let Some(ref f) = col.calculated_column_formula {
+                                tw.push_str("<calculatedColumnFormula>")?;
+                                tw.write_escaped_text(f)?;
+                                tw.push_str("</calculatedColumnFormula>")?;
+                            }
+                            if let Some(ref f) = col.totals_row_formula {
+                                tw.push_str("<totalsRowFormula>")?;
+                                tw.write_escaped_text(f)?;
+                                tw.push_str("</totalsRowFormula>")?;
+                            }
+                            tw.push_str("</tableColumn>")?;
+                        } else {
+                            tw.push_str("/>")?;
+                        }
+                    }
+                    tw.push_str("</tableColumns>")?;
+
+                    tw.charge_nodes(1)?;
+                    tw.push_str("<tableStyleInfo")?;
+                    if let Some(ref sid) = tbl.style_id {
+                        tw.push_str(" name=\"")?;
+                        tw.write_escaped_attr(sid)?;
+                        tw.push_str("\"")?;
+                    }
+                    tw.push_str(&format!(
+                        " showFirstColumn=\"{}\" showLastColumn=\"{}\" showRowStripes=\"{}\" showColumnStripes=\"{}\"/>",
+                        u8::from(tbl.first_column),
+                        u8::from(tbl.last_column),
+                        u8::from(tbl.banded_rows),
+                        u8::from(tbl.banded_columns),
+                    ))?;
+                    tw.push_str("</table>")?;
+                }
+
+                // Preserve table-part relationships and related parts (e.g. `xl/tables/meta.xml`).
+                if let Some(ref rp) = tbl.raw_part {
+                    if let Some(ref rels_xml) = rp.rels_xml {
+                        let rels_path = table_rels_path_for(&tbl.part_path);
+                        zip.start_file(rels_path, opts)
+                            .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
+                        BudgetZipWriter::new(&mut zip, &mut total_uncompressed)
+                            .write_bytes(rels_xml.as_bytes())?;
+                    }
+                    for (rel_path, bytes) in &rp.related_parts {
+                        let clean = rel_path.trim_start_matches('/');
+                        if is_safe_extra_part(clean)
+                            && written_extra_parts.insert(clean.to_string())
+                        {
+                            zip.start_file(clean, opts)
+                                .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
+                            BudgetZipWriter::new(&mut zip, &mut total_uncompressed)
+                                .write_bytes(bytes)?;
+                        }
+                    }
+                    for (part_name, ct) in &rp.related_content_types {
+                        let norm = if part_name.starts_with('/') {
+                            part_name.clone()
+                        } else {
+                            format!("/{part_name}")
+                        };
+                        if is_safe_extra_part(&norm) {
+                            extra_content_types
+                                .entry(norm)
+                                .or_insert_with(|| ct.clone());
+                        }
+                    }
+                }
+            }
+
+            // Emit unreadable / out-of-bounds / overlapping table parts verbatim so nothing is lost.
+            for op in sheet_opaque {
+                zip.start_file(&op.part_path, opts)
+                    .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
+                BudgetZipWriter::new(&mut zip, &mut total_uncompressed)
+                    .write_bytes(&op.part.raw_bytes)?;
+                if let Some(ref rels_xml) = op.part.rels_xml {
+                    let rels_path = table_rels_path_for(&op.part_path);
+                    zip.start_file(rels_path, opts)
+                        .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
+                    BudgetZipWriter::new(&mut zip, &mut total_uncompressed)
+                        .write_bytes(rels_xml.as_bytes())?;
+                }
+                for (rel_path, bytes) in &op.part.related_parts {
+                    let clean = rel_path.trim_start_matches('/');
+                    if is_safe_extra_part(clean) && written_extra_parts.insert(clean.to_string()) {
+                        zip.start_file(clean, opts)
+                            .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
+                        BudgetZipWriter::new(&mut zip, &mut total_uncompressed)
+                            .write_bytes(bytes)?;
+                    }
+                }
+                for (part_name, ct) in &op.part.related_content_types {
+                    let norm = if part_name.starts_with('/') {
+                        part_name.clone()
+                    } else {
+                        format!("/{part_name}")
+                    };
+                    if is_safe_extra_part(&norm) {
+                        extra_content_types
+                            .entry(norm)
+                            .or_insert_with(|| ct.clone());
+                    }
+                }
+            }
+        }
     }
 
     // 6. Stream `xl/sharedStrings.xml` directly into ZIP under byte budget.
@@ -906,16 +2129,35 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
                 w.push_str("<definedName name=\"")?;
                 w.write_escaped_attr(name)?;
                 w.push_str("\">")?;
-                w.write_escaped_text(expr)?;
+                w.write_escaped_text(&encode_formula(expr, &table_names, None))?;
                 w.push_str("</definedName>")?;
             }
             for (index, sheet) in wb.sheets.iter().enumerate() {
+                let renames = &sheet_table_renames[index];
                 for (name, expr) in &sheet.local_names {
                     w.charge_nodes(2)?;
                     w.push_str(&format!("<definedName localSheetId=\"{index}\" name=\""))?;
                     w.write_escaped_attr(name)?;
                     w.push_str("\">")?;
-                    w.write_escaped_text(expr)?;
+                    if renames.is_empty() {
+                        w.write_escaped_text(&encode_formula(expr, &table_names, Some(sheet)))?;
+                    } else {
+                        let mut rewritten = expr.clone();
+                        for (old_t, new_t) in renames {
+                            rewritten = rewrite_structured_refs_in_formula(
+                                &rewritten,
+                                &StructuredRefRewrite::RenameTable {
+                                    old_table: old_t,
+                                    new_table: new_t,
+                                },
+                            );
+                        }
+                        w.write_escaped_text(&encode_formula(
+                            &rewritten,
+                            &table_names,
+                            Some(sheet),
+                        ))?;
+                    }
                     w.push_str("</definedName>")?;
                 }
             }
@@ -947,7 +2189,12 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
         zip.start_file("[Content_Types].xml", opts)
             .map_err(|e| JadawelError::MalformedArchive(e.to_string()))?;
         let mut w = BudgetZipWriter::new(&mut zip, &mut total_uncompressed);
-        w.charge_nodes(7usize.saturating_add(wb.sheets.len()))?;
+        w.charge_nodes(
+            7usize
+                .saturating_add(wb.sheets.len())
+                .saturating_add(all_table_part_paths.len())
+                .saturating_add(extra_content_types.len()),
+        )?;
         w.push_str(&format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
              <Types xmlns=\"{CT_NS}\">\
@@ -962,6 +2209,35 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
             w.push_str(&format!(
                 "<Override PartName=\"/xl/worksheets/sheet{sid}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
             ))?;
+        }
+        for (idx, sheet) in wb
+            .sheets
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.drawing_parts.is_some() || !s.charts.is_empty())
+        {
+            let name = &drawing_names[idx];
+            w.charge_nodes(1 + sheet.charts.len())?;
+            w.push_str(&format!(r#"<Override PartName="/xl/drawings/{name}" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>"#))?;
+            for path in &chart_paths[idx] {
+                if !written_charts.remove(&path.to_ascii_lowercase()) {
+                    continue;
+                }
+                let chart_path = crate::table_xml::escape_xml_attr(path);
+                w.push_str(&format!(r#"<Override PartName="/{chart_path}" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>"#))?;
+            }
+        }
+        for part_path in &all_table_part_paths {
+            w.push_str("<Override PartName=\"/")?;
+            w.write_escaped_attr(part_path)?;
+            w.push_str("\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml\"/>")?;
+        }
+        for (part_name, ct) in &extra_content_types {
+            w.push_str("<Override PartName=\"")?;
+            w.write_escaped_attr(part_name)?;
+            w.push_str("\" ContentType=\"")?;
+            w.write_escaped_attr(ct)?;
+            w.push_str("\"/>")?;
         }
         w.push_str(&property_types)?;
         w.push_str("</Types>")?;
@@ -1013,6 +2289,34 @@ impl Default for CsvExportOptions {
             allow_partial: false,
         }
     }
+}
+
+/// Write a chart, picture or other drawing part. Opening refuses a part that is
+/// compressed more than 100 times, so such a part is compressed less.
+fn write_drawing_part(zip: &mut ZipWriter<Cursor<Vec<u8>>>, path: &str, data: &[u8]) -> Result<()> {
+    let failed = |e: zip::result::ZipError| JadawelError::MalformedArchive(e.to_string());
+    let limits = crate::security::SecurityLimits::default();
+    let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    if (data.len() as u64) < limits.min_bytes_for_ratio_check {
+        zip.start_file(path, deflated).map_err(failed)?;
+        zip.write_all(data)?;
+        return Ok(());
+    }
+    for options in [deflated, deflated.compression_level(Some(1))] {
+        let mut single = ZipWriter::new(Cursor::new(Vec::new()));
+        single.start_file(path, options).map_err(failed)?;
+        single.write_all(data)?;
+        let mut single = single.finish_into_readable().map_err(failed)?;
+        let entry = single.by_index_raw(0).map_err(failed)?;
+        let ratio = data.len() as f64 / entry.compressed_size().max(1) as f64;
+        if ratio <= limits.max_compression_ratio {
+            return zip.raw_copy_file(entry).map_err(failed);
+        }
+    }
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    zip.start_file(path, stored).map_err(failed)?;
+    zip.write_all(data)?;
+    Ok(())
 }
 
 /// Export worksheet `sheet_idx` as RFC 4180 CSV or TSV bytes.

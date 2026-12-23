@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Signed in-app self-update controller for Jadawel, built on `maktab_kit::update`.
 //!
-//! Connects both `JadawelEditor` and `JadawelWindow` to:
+//! Connects `JadawelEditor` to:
 //! - Manual "Check for updates" from the command palette and banner retry button
 //! - Quiet background scheduled checks respecting `maktab_kit::update::schedule`
 //! - Safe install handoff that blocks whenever the workbook has unsaved changes
@@ -10,7 +10,7 @@
 //!   unfreezes cleanly on handoff failure
 //! - Cooperative cancellation on dismiss or window shutdown
 
-use crate::{JadawelEditor, JadawelWindow, UpdatePhase};
+use crate::{JadawelEditor, UpdatePhase};
 use maktab_kit::update::{
     awake, clock, decode_hex, path_is_inside_dir, random_sample, recover_interrupted_install,
     scan_install_dir_safety, verifying_key_from_bytes, AuthenticodePolicy, Gate, InstallDirSafety,
@@ -80,7 +80,7 @@ pub enum HandoffDecision {
 }
 
 /// Pure UI projection applied to `UpdateBanner` and the installation freeze
-/// guard on `JadawelEditor` / `JadawelWindow`.
+/// guard on `JadawelEditor`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BannerView {
     pub phase: UpdatePhase,
@@ -194,26 +194,8 @@ impl UpdateBackend for ProductionUpdateBackend {
     ) -> Result<(), UpdateError> {
         let installed = current_exe_is_installed(&config.install_dir);
         let protected_dirs = protected_install_dirs(&config.install_dir, installed);
-        match scan_protected_install_dirs(&protected_dirs) {
-            InstallDirSafety::Clean => {}
-            InstallDirSafety::ContainsUserFiles(paths) => {
-                tracing::warn!(
-                    count = paths.len(),
-                    first = ?paths.first(),
-                    "aborting update handoff before replacement: user files found inside managed installation directory"
-                );
-                return Err(install_dir_blocked_error(format!(
-                    "{} user file(s) found inside managed installation directory",
-                    paths.len()
-                )));
-            }
-            InstallDirSafety::Incomplete(reason) => {
-                tracing::warn!(
-                    %reason,
-                    "aborting update handoff before replacement: fail-closed installation directory scan incomplete"
-                );
-                return Err(install_dir_blocked_error(reason));
-            }
+        if protected_dirs.iter().any(|dir| unsafe_install_root(dir)) {
+            return Err(install_dir_blocked_error("invalid installation folder"));
         }
         let updater = Updater::new(config.clone());
         #[cfg(windows)]
@@ -261,6 +243,15 @@ pub fn build_update_config(
     )?;
     config.authenticode_policy = AuthenticodePolicy::RequireValid;
     Ok(config)
+}
+
+// Setup carries unowned entries over without following nested links.
+fn unsafe_install_root(dir: &std::path::Path) -> bool {
+    use maktab_kit::update::owned_tree::{is_symlink_or_reparse, normalize_root_path};
+    match std::fs::symlink_metadata(normalize_root_path(dir)) {
+        Ok(meta) => !meta.is_dir() || is_symlink_or_reparse(&meta),
+        Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+    }
 }
 
 const INSTALL_DIR_BLOCKED_ERR_PREFIX: &str = "install_dir_blocked:";
@@ -939,45 +930,6 @@ trait UpdateHost: ComponentHandle + 'static {
     fn on_ui_rtl_changed_action(&self, f: impl FnMut(bool) + 'static);
 }
 
-impl UpdateHost for JadawelWindow {
-    fn is_rtl(&self) -> bool {
-        self.get_ui_rtl()
-    }
-    fn is_dirty(&self) -> bool {
-        false
-    }
-    fn is_editing_active(&self) -> bool {
-        false
-    }
-    fn workbook_path(&self) -> Option<PathBuf> {
-        let raw = self.get_workbook_path();
-        let trimmed = raw.as_str().trim();
-        (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
-    }
-    fn relaunch_args(&self, _lang: Lang) -> Vec<&'static str> {
-        Vec::new()
-    }
-    fn apply_update_banner(&self, view: &BannerView) {
-        self.set_update_phase(view.phase);
-        self.set_update_message(view.message.as_str().into());
-        self.set_update_version(view.version.as_str().into());
-        self.set_update_busy(view.busy);
-        self.set_update_installing(view.installing);
-    }
-    fn on_check_updates_action(&self, f: impl FnMut() + 'static) {
-        self.on_check_updates(f);
-    }
-    fn on_install_update_action(&self, f: impl FnMut() + 'static) {
-        self.on_install_update(f);
-    }
-    fn on_dismiss_update_action(&self, f: impl FnMut() + 'static) {
-        self.on_dismiss_update(f);
-    }
-    fn on_ui_rtl_changed_action(&self, f: impl FnMut(bool) + 'static) {
-        self.on_ui_rtl_changed(f);
-    }
-}
-
 impl UpdateHost for JadawelEditor {
     fn is_rtl(&self) -> bool {
         self.get_ui_rtl()
@@ -1033,7 +985,23 @@ struct UpdateState {
 impl UpdateState {
     fn sync_ui<W: UpdateHost>(&mut self, ui: &W) {
         self.model.set_lang(Lang::from_rtl(ui.is_rtl()));
-        ui.apply_update_banner(&self.model.banner_view());
+        let mut view = self.model.banner_view();
+        if self.model.blocked_install_dir {
+            let roots =
+                protected_install_dirs(&self.model.config().install_dir, self.model.installed);
+            if let Some(path) = ui
+                .workbook_path()
+                .filter(|p| is_path_in_protected_install_dirs(p, &roots))
+            {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                view.message = if ui.is_rtl() {
+                    format!("أغلق «{name}» داخل مجلد التثبيت ثم أعد المحاولة.")
+                } else {
+                    format!("Close “{name}” inside the installation folder, then try again.")
+                };
+            }
+        }
+        ui.apply_update_banner(&view);
     }
 
     fn cancel_active_check(&mut self) {
@@ -1268,25 +1236,8 @@ impl<W: UpdateHost> UpdateRuntime<W> {
             let workbook_path_in_install_dir = workbook_path
                 .as_deref()
                 .is_some_and(|p| is_path_in_protected_install_dirs(p, &protected_dirs));
-            let install_dir_scan = scan_protected_install_dirs(&protected_dirs);
-            match &install_dir_scan {
-                InstallDirSafety::Clean => {}
-                InstallDirSafety::ContainsUserFiles(paths) => {
-                    tracing::warn!(
-                        count = paths.len(),
-                        first = ?paths.first(),
-                        "update install handoff blocked: user files exist inside managed installation directory"
-                    );
-                }
-                InstallDirSafety::Incomplete(reason) => {
-                    tracing::warn!(
-                        %reason,
-                        "update install handoff blocked: fail-closed installation directory scan incomplete"
-                    );
-                }
-            }
-            let workbook_in_install_dir =
-                workbook_path_in_install_dir || install_dir_scan != InstallDirSafety::Clean;
+            let workbook_in_install_dir = workbook_path_in_install_dir
+                || protected_dirs.iter().any(|dir| unsafe_install_root(dir));
             state.model.set_lang(lang);
             let decision =
                 state
@@ -1301,7 +1252,6 @@ impl<W: UpdateHost> UpdateRuntime<W> {
                 }
                 HandoffDecision::BlockedInstallDir => {
                     tracing::warn!(
-                        workbook = ?workbook_path,
                         "update install handoff blocked: open workbook resides inside managed installation directory"
                     );
                 }
@@ -1394,14 +1344,13 @@ impl<W: UpdateHost> UpdateRuntime<W> {
                             return;
                         }
                         // Defense-in-depth (Windows `--wait-pid` / pre-exit handoff):
-                        // revalidate workbook path, install-dir scan, and clean
+                        // revalidate workbook path, installation roots, and clean
                         // state on UI thread right before closing so user files can never be lost.
                         let workbook_in_install_dir = ui
                             .workbook_path()
                             .as_deref()
                             .is_some_and(|p| is_path_in_protected_install_dirs(p, &protected_dirs))
-                            || scan_protected_install_dirs(&protected_dirs)
-                                != InstallDirSafety::Clean;
+                            || protected_dirs.iter().any(|dir| unsafe_install_root(dir));
                         if workbook_in_install_dir {
                             tracing::warn!(
                                 version = %staged.version,
@@ -1676,34 +1625,6 @@ fn attach_host_with_backend<W: UpdateHost>(
     })
 }
 
-fn attach_host<W: UpdateHost>(ui: &W) -> Option<Rc<UpdateHandle>> {
-    let _span = tracing::info_span!("jadawel_update_attach").entered();
-    let config = match default_update_config() {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            tracing::warn!(error = %err, "could not initialize in-app updater config");
-            return None;
-        }
-    };
-    if let Err(err) = recover_interrupted_install(&config.install_dir, &config.app_name) {
-        tracing::warn!(error = %err, "failed to recover interrupted install backup");
-    }
-    let installed = current_exe_is_installed(&config.install_dir);
-    let backend: Arc<dyn UpdateBackend> = Arc::new(ProductionUpdateBackend::new());
-    let on_exit: ExitHook<W> = Arc::new(|ui: &W| {
-        let _ = ui.hide();
-        let _ = slint::quit_event_loop();
-    });
-    Some(attach_host_with_backend(
-        ui, config, installed, backend, on_exit,
-    ))
-}
-
-/// Attaches the signed in-app updater to a [`JadawelWindow`].
-pub(crate) fn attach_viewer(ui: &JadawelWindow) -> Option<Rc<UpdateHandle>> {
-    attach_host(ui)
-}
-
 /// Attaches the signed in-app updater to a [`JadawelEditor`], returning both
 /// the handle and the protected installation directories for save/export guards.
 pub(crate) fn attach_editor(ui: &JadawelEditor) -> (Option<Rc<UpdateHandle>>, Vec<PathBuf>) {
@@ -1737,18 +1658,6 @@ pub(crate) fn attach_editor_with_backend(
     installed: bool,
     backend: Arc<dyn UpdateBackend>,
     on_exit: ExitHook<JadawelEditor>,
-) -> Rc<UpdateHandle> {
-    attach_host_with_backend(ui, config, installed, backend, on_exit)
-}
-
-/// Attaches the real production update controller to a [`JadawelWindow`] with
-/// an injectable [`UpdateBackend`] and exit hook (for single-lifecycle tests).
-pub(crate) fn attach_viewer_with_backend(
-    ui: &JadawelWindow,
-    config: UpdateConfig,
-    installed: bool,
-    backend: Arc<dyn UpdateBackend>,
-    on_exit: ExitHook<JadawelWindow>,
 ) -> Rc<UpdateHandle> {
     attach_host_with_backend(ui, config, installed, backend, on_exit)
 }
@@ -2192,7 +2101,7 @@ mod tests {
         }
         #[cfg(windows)]
         {
-            let output = std::process::Command::new("cmd")
+            let output = maktab_kit::update::command_without_console("cmd")
                 .args([
                     "/C",
                     "mklink",
@@ -2233,6 +2142,14 @@ mod tests {
         }
     }
 
+    fn write_managed_install(install: &std::path::Path) {
+        use maktab_kit::update::owned_tree::{write_manifest, DEFAULT_MAX_MANIFEST_BYTES};
+        std::fs::write(install.join("Jadawel.exe"), b"bin").unwrap();
+        std::fs::write(install.join("Jadawel.ico"), b"icon").unwrap();
+        std::fs::write(install.join("uninstall.exe"), b"uninst").unwrap();
+        write_manifest(install, DEFAULT_MAX_MANIFEST_BYTES).unwrap();
+    }
+
     #[test]
     fn install_dir_scan_detects_nested_workbooks_and_fails_closed() {
         let base = std::env::temp_dir().join(format!("jadawel-scan-test-{}", std::process::id()));
@@ -2245,9 +2162,7 @@ mod tests {
 
         let install = base.join("Install");
         std::fs::create_dir_all(&install).unwrap();
-        std::fs::write(install.join("jadawel.exe"), b"bin").unwrap();
-        std::fs::write(install.join(".maktab-install"), b"marker").unwrap();
-        std::fs::write(install.join("helper.dll"), b"dll").unwrap();
+        write_managed_install(&install);
         assert_eq!(
             scan_install_dir_for_workbooks(&install),
             InstallDirSafety::Clean
@@ -2326,7 +2241,7 @@ mod tests {
         std::fs::create_dir_all(install.join("nested")).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::create_dir_all(&staging).unwrap();
-        std::fs::write(install.join("jadawel.exe"), b"bin").unwrap();
+        write_managed_install(&install);
         std::fs::write(outside.join("helper.bin"), b"non-workbook").unwrap();
 
         // 1. Root symlink / junction (bare, trailing separator, and trailing `.`) MUST fail closed
@@ -2370,7 +2285,7 @@ mod tests {
             "https://github.com/Hamza-Labs-Core/Jadawel/releases/latest/download/release.json",
             key,
             with_trailing_dot,
-            staging.clone(),
+            staging,
         );
         let root_err = ProductionUpdateBackend::new()
             .handoff(&root_link_cfg, &staged, Lang::En, &[])
@@ -2388,19 +2303,7 @@ mod tests {
             ),
             "nested non-workbook directory symlink/junction must return Incomplete"
         );
-        let nested_cfg = UpdateConfig::with_dirs(
-            "Jadawel",
-            "جداول",
-            "0.1.7",
-            "https://github.com/Hamza-Labs-Core/Jadawel/releases/latest/download/release.json",
-            key,
-            install.clone(),
-            staging,
-        );
-        let nested_err = ProductionUpdateBackend::new()
-            .handoff(&nested_cfg, &staged, Lang::En, &[])
-            .expect_err("handoff must fail closed on nested non-workbook symlink/junction");
-        assert!(is_install_dir_blocked_error(&nested_err));
+        assert!(!unsafe_install_root(&install));
         remove_dir_link(&nested_dir_link).expect("remove nested dir link");
         assert_eq!(
             scan_install_dir_for_workbooks(&install),
@@ -2438,7 +2341,12 @@ mod tests {
         let staging = base.join("Staging");
         std::fs::create_dir_all(install.join("nested")).unwrap();
         std::fs::create_dir_all(&staging).unwrap();
+        write_managed_install(&install);
+        assert!(!unsafe_install_root(&install));
         std::fs::write(install.join("nested").join("budget.XLSX"), b"sheet").unwrap();
+        assert!(!unsafe_install_root(&install));
+        std::fs::write(install.join("Jadawel.exe"), b"modified").unwrap();
+        assert!(!unsafe_install_root(&install));
 
         let key = parse_release_public_key(RELEASE_PUB_HEX).unwrap();
         let cfg = UpdateConfig::with_dirs(
@@ -2452,16 +2360,17 @@ mod tests {
         );
         let staged = sample_staged("0.2.0");
 
+        let file_install = base.join("not-a-dir");
+        std::fs::write(&file_install, b"x").unwrap();
+        let mut bad_cfg = cfg.clone();
+        bad_cfg.install_dir = file_install;
         let err = ProductionUpdateBackend::new()
-            .handoff(&cfg, &staged, Lang::En, &[])
-            .expect_err("handoff must abort before destructive replacement when workbooks exist");
-        assert!(
-            is_install_dir_blocked_error(&err),
-            "expected install_dir_blocked error, got {err:?}"
-        );
+            .handoff(&bad_cfg, &staged, Lang::En, &[])
+            .expect_err("a file cannot be the installation root");
+        assert!(is_install_dir_blocked_error(&err));
 
         // Feeding the replacement-boundary abort into UpdateModel unfreezes cleanly to Blocked.
-        let mut model = UpdateModel::new(cfg.clone(), false, Lang::En);
+        let mut model = UpdateModel::new(cfg, false, Lang::En);
         assert_eq!(
             model.request_manual_check(Duration::from_secs(5)),
             ManualCheckAction::StartWorker
@@ -2481,16 +2390,6 @@ mod tests {
             .message
             .contains("inside the installation folder"));
         assert!(model.staged().is_some());
-
-        // Also fail closed when install_dir cannot be scanned (non-directory file).
-        let file_install = base.join("not-a-dir");
-        std::fs::write(&file_install, b"x").unwrap();
-        let mut bad_cfg = cfg;
-        bad_cfg.install_dir = file_install;
-        let err2 = ProductionUpdateBackend::new()
-            .handoff(&bad_cfg, &staged, Lang::En, &[])
-            .expect_err("handoff must fail closed on Incomplete install-dir scan");
-        assert!(is_install_dir_blocked_error(&err2));
 
         let _ = std::fs::remove_dir_all(&base);
     }

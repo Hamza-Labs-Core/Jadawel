@@ -91,12 +91,24 @@ fn repro_bold_arabic_differs_from_regular() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn repro_huge_cell_text_frame_cost() {
-    let big = "word ".repeat(200_000);
-    let wb = one_cell_wb(&big, false);
-    let t = Instant::now();
-    let _ = render(&wb);
-    let el = t.elapsed();
-    assert!(el.as_millis() < 100, "1 MB cell frame took {el:?}");
+    // Both inputs exceed the visible text budget. Rendering should scale with
+    // the viewport, even when the source is much longer than an Excel cell.
+    let baseline = one_cell_wb(&"word ".repeat(6_500), false);
+    let huge = one_cell_wb(&"word ".repeat(200_000), false);
+    let frame = |wb: &Workbook| {
+        let start = Instant::now();
+        let _ = render(wb);
+        start.elapsed()
+    };
+    // Interleave samples so a single scheduling delay cannot fail the test.
+    // Each render still constructs a fresh renderer and display list.
+    let samples = [(); 5].map(|_| (frame(&baseline), frame(&huge)));
+    let normal = samples.iter().map(|s| s.0).min().unwrap();
+    let large = samples.iter().map(|s| s.1).min().unwrap();
+    assert!(
+        large.as_millis() < 100 && large <= normal * 3,
+        "1 MB frame {large:?}, 32.5 KB baseline {normal:?}, samples {samples:?}"
+    );
 }
 
 #[test]

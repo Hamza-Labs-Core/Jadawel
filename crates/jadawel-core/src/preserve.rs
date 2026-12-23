@@ -3,8 +3,9 @@
 use crate::{
     model::{parse_cell_ref, Cell, CellValue},
     parse_bytes,
+    security::{parse_xml_safe, resolve_ooxml_target},
     write::col_index_to_letters,
-    SecurityLimits, Workbook,
+    SecurityLimits, Sheet, Workbook,
 };
 use std::{
     collections::BTreeMap,
@@ -12,10 +13,18 @@ use std::{
     ops::Range,
 };
 
+const RELS: &str = "xl/_rels/workbook.xml.rels";
+const TYPES: &str = "[Content_Types].xml";
+const CALC_CHAIN: &str = "xl/calcChain.xml";
+
+/// The source file with the edited cells in place and every other part as it
+/// was. `None` when the edits touch anything else. The result has been read
+/// back and holds exactly the edited workbook.
 pub fn edited_package(input: &[u8], edited: &Workbook) -> Option<Vec<u8>> {
     let limits = SecurityLimits::default();
     let old = parse_bytes(input, Some(&edited.title), &limits).ok()?;
     if old.sheets.len() != edited.sheets.len()
+        || old.styles != edited.styles
         || !old.ignored_active_parts.is_empty()
         || !old.truncation_warnings.is_empty()
     {
@@ -24,36 +33,47 @@ pub fn edited_package(input: &[u8], edited: &Workbook) -> Option<Vec<u8>> {
     if &old == edited {
         return Some(input.to_vec());
     }
+    let mut src = zip::ZipArchive::new(Cursor::new(input)).ok()?;
+    let paths = sheet_paths(&mut src)?;
+    if paths.len() != old.sheets.len() {
+        return None;
+    }
     let mut changes = BTreeMap::new();
-    for (i, (before, after)) in old.sheets.iter().zip(&edited.sheets).enumerate() {
-        if before.name != after.name || before.cells.keys().any(|k| !after.cells.contains_key(k)) {
+    let mut formulas_changed = false;
+    for ((before, after), path) in old.sheets.iter().zip(&edited.sheets).zip(paths) {
+        if before.name != after.name {
             return None;
         }
-        let mut rows = BTreeMap::new();
+        let mut rows = Rows::new();
         for (&(r, c), cell) in &after.cells {
             let previous = before.cells.get(&(r, c));
             if previous == Some(cell) {
                 continue;
             }
-            if cell.formula.is_some()
-                || cell.hyperlink.is_some()
-                || cell.array_range.is_some()
-                || previous.is_some_and(|v| {
-                    v.formula.is_some()
-                        || v.array_range.is_some()
-                        || v.hyperlink.is_some()
-                        || matches!(v.value, CellValue::RichText(_))
-                })
-            {
+            let link = previous.and_then(|p| p.hyperlink.as_ref());
+            let array = previous.and_then(|p| p.array_range);
+            let formula = previous.and_then(|p| p.formula.as_ref());
+            if cell.hyperlink.as_ref() != link || cell.array_range != array {
                 return None;
             }
-            rows.entry(r).or_insert_with(BTreeMap::new).insert(c, cell);
+            let same_formula = cell.formula.as_ref() == formula;
+            formulas_changed |= !same_formula;
+            let change = Change::Set { cell, same_formula };
+            rows.entry(r).or_default().insert(c, change);
+        }
+        for (&(r, c), cell) in &before.cells {
+            if !after.cells.contains_key(&(r, c)) {
+                formulas_changed |= cell.formula.is_some();
+                rows.entry(r).or_default().insert(c, Change::Remove);
+            }
         }
         if !rows.is_empty() {
-            changes.insert(format!("xl/worksheets/sheet{}.xml", i + 1), (rows, after));
+            changes.insert(path, (rows, after));
         }
     }
-    let mut src = zip::ZipArchive::new(Cursor::new(input)).ok()?;
+    // The calculation order names every formula cell. Excel makes a new one,
+    // but calls a file damaged when the order names a cell without a formula.
+    let drop_chain = formulas_changed && src.by_name(CALC_CHAIN).is_ok();
     let mut dst = zip::ZipWriter::new(Cursor::new(Vec::new()));
     for i in 0..src.len() {
         let mut entry = src.by_index(i).ok()?;
@@ -61,30 +81,97 @@ pub fn edited_package(input: &[u8], edited: &Workbook) -> Option<Vec<u8>> {
         if name.starts_with("_xmlsignatures/") {
             return None;
         }
-        if let Some((rows, sheet)) = changes.remove(&name) {
-            let mut xml = String::new();
-            entry.read_to_string(&mut xml).ok()?;
-            let updated = patch(xml.strip_prefix('\u{feff}').unwrap_or(&xml), rows, sheet)?;
-            dst.start_file(name, zip::write::SimpleFileOptions::default())
-                .ok()?;
-            dst.write_all(updated.as_bytes()).ok()?;
-        } else {
-            dst.raw_copy_file(entry).ok()?;
+        if drop_chain && name == CALC_CHAIN {
+            continue;
         }
+        let change = changes.remove(&name);
+        if change.is_none() && !(drop_chain && (name == RELS || name == TYPES)) {
+            dst.raw_copy_file(entry).ok()?;
+            continue;
+        }
+        let mut xml = String::new();
+        entry.read_to_string(&mut xml).ok()?;
+        let xml = xml.strip_prefix('\u{feff}').unwrap_or(&xml);
+        let updated = match change {
+            Some((rows, sheet)) => patch(xml, rows, sheet)?,
+            None => without_calc_chain(xml)?,
+        };
+        dst.start_file(name, zip::write::SimpleFileOptions::default())
+            .ok()?;
+        dst.write_all(updated.as_bytes()).ok()?;
     }
     if !changes.is_empty() {
         return None;
     }
     let out = dst.finish().ok()?.into_inner();
-    // This also catches nonstandard sheet paths, style edits, changes to
-    // structure and stale formula caches. Never publish a partial projection.
+    // This also catches style edits, changes to structure and stale formula
+    // caches. Never publish a partial projection.
     let reopened = parse_bytes(&out, Some(&edited.title), &limits).ok()?;
     (&reopened == edited).then_some(out)
 }
 
-type Rows<'a> = BTreeMap<u32, BTreeMap<u32, &'a Cell>>;
-fn patch(xml: &str, mut rows: Rows<'_>, sheet: &crate::Sheet) -> Option<String> {
-    let doc = crate::security::parse_xml_safe("worksheet", xml, &SecurityLimits::default()).ok()?;
+/// The part of each sheet, in the order of the workbook.
+fn sheet_paths(src: &mut zip::ZipArchive<Cursor<&[u8]>>) -> Option<Vec<String>> {
+    let mut read = |name: &str| {
+        let mut text = String::new();
+        src.by_name(name).ok()?.read_to_string(&mut text).ok()?;
+        Some(text)
+    };
+    let (book, rels) = (read("xl/workbook.xml")?, read(RELS)?);
+    let limits = SecurityLimits::default();
+    let clean = |xml: &'_ str| xml.strip_prefix('\u{feff}').unwrap_or(xml).to_owned();
+    let (book, rels) = (clean(&book), clean(&rels));
+    let book = parse_xml_safe("xl/workbook.xml", &book, &limits).ok()?;
+    let rels = parse_xml_safe(RELS, &rels, &limits).ok()?;
+    let sheets = book
+        .root_element()
+        .children()
+        .find(|n| n.tag_name().name() == "sheets")?;
+    sheets
+        .children()
+        .filter(|n| n.is_element())
+        .map(|sheet| {
+            let id = sheet.attributes().find(|a| a.name() == "id")?.value();
+            let target = rels
+                .root_element()
+                .children()
+                .find(|n| n.attribute("Id") == Some(id))
+                .filter(|n| n.attribute("TargetMode") != Some("External"))?
+                .attribute("Target")?;
+            resolve_ooxml_target("xl", target).ok()
+        })
+        .collect()
+}
+
+/// The relationships or content types without their line on calculation order.
+fn without_calc_chain(xml: &str) -> Option<String> {
+    let doc = parse_xml_safe("package", xml, &SecurityLimits::default()).ok()?;
+    let mut out = xml.to_owned();
+    let mut spans: Vec<_> = doc
+        .root_element()
+        .children()
+        .filter(|n| {
+            n.attribute("PartName") == Some("/xl/calcChain.xml")
+                || n.attribute("Type")
+                    .is_some_and(|t| t.ends_with("/calcChain"))
+        })
+        .map(|n| n.range())
+        .collect();
+    spans.sort_by_key(|span| std::cmp::Reverse(span.start));
+    for span in spans {
+        out.replace_range(span, "");
+    }
+    Some(out)
+}
+
+enum Change<'a> {
+    Set { cell: &'a Cell, same_formula: bool },
+    Remove,
+}
+type Rows<'a> = BTreeMap<u32, BTreeMap<u32, Change<'a>>>;
+
+fn patch(xml: &str, mut rows: Rows<'_>, sheet: &Sheet) -> Option<String> {
+    let doc = parse_xml_safe("worksheet", xml, &SecurityLimits::default()).ok()?;
     let root = doc.root_element();
     let data = root.children().find(|n| n.has_tag_name("sheetData"))?;
     if data.default_namespace() != data.tag_name().namespace() {
@@ -116,8 +203,8 @@ fn patch(xml: &str, mut rows: Rows<'_>, sheet: &crate::Sheet) -> Option<String> 
         while rows.first_key_value().is_some_and(|(&r, _)| r < limit) {
             let (r, cols) = rows.pop_first()?;
             let mut s = format!("<row r=\"{}\">", r + 1);
-            for (c, cell) in cols {
-                s.push_str(&encode(r, c, cell)?);
+            for (c, change) in cols {
+                s.push_str(&encode(r, c, &change, None)?);
             }
             s.push_str("</row>");
             replacements.push((pos..pos, s));
@@ -136,29 +223,17 @@ fn patch(xml: &str, mut rows: Rows<'_>, sheet: &crate::Sheet) -> Option<String> 
             while cols.first_key_value().is_some_and(|(&c, _)| c <= col) {
                 let (c, new) = cols.pop_first()?;
                 let span = cell.range();
-                let end =
-                    if col == c {
-                        if cell.attributes().any(|a| {
-                            a.namespace().is_some() || !matches!(a.name(), "t" | "s" | "r")
-                        }) || cell.descendants().skip(1).any(|n| {
-                            !n.is_text()
-                                && (!n.is_element()
-                                    || !matches!(n.tag_name().name(), "v" | "is" | "t")
-                                    || n.tag_name().namespace() != cell.tag_name().namespace()
-                                    || n.attributes().any(|a| a.name() != "space"))
-                        }) {
-                            return None;
-                        }
-                        span.end
-                    } else {
-                        span.start
-                    };
-                cell_changes.push((span.start..end, encode(r, c, new)?));
+                if col != c {
+                    cell_changes.push((span.start..span.start, encode(r, c, &new, None)?));
+                    continue;
+                }
+                let formula = checked_formula(cell, &new, xml)?;
+                cell_changes.push((span, encode(r, c, &new, formula)?));
             }
         }
         for (c, new) in cols {
             let pos = closing(row)?;
-            cell_changes.push((pos..pos, encode(r, c, new)?));
+            cell_changes.push((pos..pos, encode(r, c, &new, None)?));
         }
     }
     if !rows.is_empty() {
@@ -176,21 +251,95 @@ fn patch(xml: &str, mut rows: Rows<'_>, sheet: &crate::Sheet) -> Option<String> 
     result.push_str(&xml[at..]);
     Some(result)
 }
-fn encode(row: u32, col: u32, cell: &Cell) -> Option<String> {
-    let address = format!("{}{}", col_index_to_letters(col), row + 1);
-    let value = match &cell.value {
-        CellValue::Text(v) => format!(
-            r#"t="inlineStr"><is><t xml:space="preserve">{}</t></is>"#,
-            v.replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;")
+
+/// The source text of a formula that stays, once the cell is known to hold
+/// nothing the change would lose.
+fn checked_formula<'a>(
+    cell: roxmltree::Node<'_, '_>,
+    change: &Change<'_>,
+    xml: &'a str,
+) -> Option<Option<&'a str>> {
+    let known = cell
+        .attributes()
+        .all(|a| a.namespace().is_none() && matches!(a.name(), "t" | "s" | "r"));
+    let mut formula = None;
+    for node in cell.children() {
+        if node.is_text() && node.text().is_some_and(|t| t.trim().is_empty()) {
+            continue;
+        }
+        if !node.is_element() || node.tag_name().namespace() != cell.tag_name().namespace() {
+            return None;
+        }
+        match node.tag_name().name() {
+            "f" => formula = Some(node),
+            "v" => {}
+            // Phonetic guides and formatted runs are more than their text.
+            "is" if node.descendants().skip(1).all(|n| {
+                n.is_text()
+                    || (n.tag_name().name() == "t" && n.attributes().all(|a| a.name() == "space"))
+            }) => {}
+            _ => return None,
+        }
+    }
+    if !known {
+        return None;
+    }
+    let keeps = matches!(
+        change,
+        Change::Set {
+            same_formula: true,
+            ..
+        }
+    );
+    match formula {
+        Some(node) if keeps => Some(Some(&xml[node.range()])),
+        // Other cells read an array, a data table or a shared formula from here.
+        Some(node)
+            if matches!(node.attribute("t"), Some("array" | "dataTable"))
+                || (node.attribute("t") == Some("shared") && node.text().is_some()) =>
+        {
+            None
+        }
+        _ => Some(None),
+    }
+}
+
+/// `kept` is the formula as the source wrote it.
+fn encode(row: u32, col: u32, change: &Change<'_>, kept: Option<&str>) -> Option<String> {
+    let Change::Set { cell, .. } = change else {
+        return Some(String::new());
+    };
+    let escape = |text: &str| {
+        text.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('\r', "&#13;")
+    };
+    let formula = match (&cell.formula, kept) {
+        (Some(_), Some(kept)) => kept.to_owned(),
+        // Table references are spelled differently in a file.
+        (Some(formula), None) if formula.contains('[') || cell.array_range.is_some() => {
+            return None
+        }
+        (Some(formula), None) => format!("<f>{}</f>", escape(formula)),
+        (None, _) => String::new(),
+    };
+    let (kind, value) = match &cell.value {
+        CellValue::Empty => ("", String::new()),
+        CellValue::Text(v) if formula.is_empty() => (
+            r#" t="inlineStr""#,
+            format!(r#"<is><t xml:space="preserve">{}</t></is>"#, escape(v)),
         ),
-        CellValue::Number(n) => format!(r#"t="n"><v>{n}</v>"#),
-        CellValue::Bool(b) => format!(r#"t="b"><v>{}</v>"#, u8::from(*b)),
-        _ => return None,
+        CellValue::Text(v) => (r#" t="str""#, format!("<v>{}</v>", escape(v))),
+        CellValue::Number(n) if n.is_finite() => ("", format!("<v>{n}</v>")),
+        CellValue::Bool(b) => (r#" t="b""#, format!("<v>{}</v>", u8::from(*b))),
+        CellValue::Error(e) => (r#" t="e""#, format!("<v>{}</v>", e.as_str())),
+        CellValue::Number(_) | CellValue::RichText(_) => return None,
     };
     Some(format!(
-        r#"<c r="{address}" s="{}" {value}</c>"#,
+        r#"<c r="{}{}" s="{}"{kind}>{formula}{value}</c>"#,
+        col_index_to_letters(col),
+        row + 1,
         cell.style_id
     ))
 }
@@ -251,5 +400,111 @@ mod tests {
         }
         session.add_sheet("New", false).unwrap();
         assert!(edited_package(&input, session.workbook()).is_none());
+    }
+
+    /// A file the way Excel writes it: the second sheet of the workbook is the
+    /// first part, one formula is shared, and there is a calculation order.
+    fn excel_like() -> Vec<u8> {
+        let ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        let office = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let parts = [
+            (
+                TYPES,
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/calcChain.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml"/></Types>"#.to_owned(),
+            ),
+            (
+                "_rels/.rels",
+                format!(r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{office}/officeDocument" Target="xl/workbook.xml"/></Relationships>"#),
+            ),
+            (
+                RELS,
+                format!(r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{office}/worksheet" Target="worksheets/sheet2.xml"/><Relationship Id="rId2" Type="{office}/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId3" Type="{office}/calcChain" Target="calcChain.xml"/></Relationships>"#),
+            ),
+            (
+                "xl/workbook.xml",
+                format!(r#"<workbook xmlns="{ns}" xmlns:r="{office}"><sheets><sheet name="Sums" sheetId="2" r:id="rId1"/><sheet name="Other" sheetId="1" r:id="rId2"/></sheets></workbook>"#),
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                format!(r#"<worksheet xmlns="{ns}"><sheetData><row r="1"><c r="A1"><v>7</v></c></row></sheetData></worksheet>"#),
+            ),
+            (
+                "xl/worksheets/sheet2.xml",
+                format!(r#"<worksheet xmlns="{ns}"><sheetData><row r="1" spans="1:3"><c r="A1"><v>1</v></c><c r="B1"><f t="shared" ref="B1:B2" si="0">A1*2</f><v>2</v></c></row><row r="2" spans="1:3"><c r="A2"><v>3</v></c><c r="B2"><f t="shared" si="0"/><v>6</v></c><c r="C2"><f>SUM(B1:B2)</f><v>8</v></c></row></sheetData><extLst><ext uri="kept"/></extLst></worksheet>"#),
+            ),
+            (
+                CALC_CHAIN,
+                format!(r#"<calcChain xmlns="{ns}"><c r="C2" i="2"/><c r="B1" i="2"/><c r="B2" i="2"/></calcChain>"#),
+            ),
+        ];
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, xml) in parts {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(xml.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    fn part(file: &[u8], name: &str) -> Option<String> {
+        let mut zip = zip::ZipArchive::new(Cursor::new(file)).unwrap();
+        let mut text = String::new();
+        zip.by_name(name).ok()?.read_to_string(&mut text).unwrap();
+        Some(text)
+    }
+
+    #[test]
+    fn a_number_behind_formulas_updates_their_results_only() {
+        let input = excel_like();
+        let mut session = EditSession::open(&input, None, &Default::default()).unwrap();
+        session.set_cell_input(0, 0, 0, "10").unwrap();
+        let out = edited_package(&input, session.workbook()).expect("kept");
+        let sheet = part(&out, "xl/worksheets/sheet2.xml").unwrap();
+        for kept in [
+            r#"<f t="shared" ref="B1:B2" si="0">A1*2</f><v>20</v>"#,
+            r#"<f t="shared" si="0"/><v>6</v>"#,
+            "<f>SUM(B1:B2)</f><v>26</v>",
+            r#"<ext uri="kept"/>"#,
+        ] {
+            assert!(sheet.contains(kept), "{kept}\n{sheet}");
+        }
+        for same in [CALC_CHAIN, TYPES, RELS, "xl/worksheets/sheet1.xml"] {
+            assert_eq!(part(&out, same), part(&input, same), "{same}");
+        }
+    }
+
+    #[test]
+    fn new_and_cleared_formulas_drop_the_calculation_order() {
+        let input = excel_like();
+        let mut session = EditSession::open(&input, None, &Default::default()).unwrap();
+        session.set_cell_input(1, 4, 1, "=A1&\"<é>\"").unwrap();
+        session.clear_range(0, 1, 2, 1, 2).unwrap();
+        let out = edited_package(&input, session.workbook()).expect("kept");
+        assert!(part(&out, CALC_CHAIN).is_none());
+        for name in [TYPES, RELS] {
+            assert!(!part(&out, name).unwrap().contains("calcChain"), "{name}");
+        }
+        let other = part(&out, "xl/worksheets/sheet1.xml").unwrap();
+        assert!(
+            other.contains(r#"<f>A1&amp;"&lt;é&gt;"</f><v>7&lt;é&gt;</v>"#),
+            "{other}"
+        );
+        assert!(!part(&out, "xl/worksheets/sheet2.xml")
+            .unwrap()
+            .contains("SUM"));
+        // The next save starts from this one, and undo leads back to it.
+        assert!(session.undo());
+        assert!(edited_package(&out, session.workbook()).is_some());
+    }
+
+    #[test]
+    fn the_cell_other_formulas_share_is_not_rewritten() {
+        let input = excel_like();
+        let mut session = EditSession::open(&input, None, &Default::default()).unwrap();
+        session.set_cell_input(0, 0, 1, "5").unwrap();
+        assert!(edited_package(&input, session.workbook()).is_none());
+        let mut session = EditSession::open(&input, None, &Default::default()).unwrap();
+        session.set_cell_input(0, 1, 1, "5").unwrap();
+        assert!(edited_package(&input, session.workbook()).is_some());
     }
 }

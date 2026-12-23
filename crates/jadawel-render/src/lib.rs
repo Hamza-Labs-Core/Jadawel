@@ -3,6 +3,8 @@
 //! Produces deterministic RGBA pixel buffers and PNGs for golden tests,
 //! attachment thumbnails, and the virtualized Slint viewport.
 
+mod charts;
+pub use charts::{category_hints, CategoryHint};
 pub mod text_shaper;
 
 use tiny_skia::{
@@ -20,6 +22,9 @@ pub use nosos_text::FontRegistry;
 pub use text_shaper::NososShaper;
 
 pub use nosos_text::register_alexandria;
+
+mod cell_ink;
+use cell_ink::CellInk;
 
 /// Light/dark color theme synchronized with Bareed's WCAG AA palette.
 #[derive(Debug, Clone)]
@@ -85,7 +90,7 @@ impl RenderTheme {
             selection_fill: Color::rgba(179, 162, 255, 44),
             freeze_divider: Color::rgb(149, 131, 232),
             find_fill: Color::rgba(255, 193, 7, 92),
-            find_current_fill: Color::rgba(255, 160, 0, 180),
+            find_current_fill: Color::rgba(255, 120, 0, 100),
             placeholder_bg: Color::rgb(33, 31, 40),
             placeholder_border: Color::rgb(85, 80, 95),
         }
@@ -226,13 +231,20 @@ impl Renderer {
                     strikethrough,
                     rotation_deg,
                     is_hyperlink,
+                    theme_text,
+                    background,
                 } => {
-                    let eff_color = if *is_hyperlink && color.is_none() {
-                        theme.hyperlink
-                    } else {
-                        color.unwrap_or(theme.ink)
+                    let ink = CellInk {
+                        theme,
+                        fill: *background,
+                        hyperlink: *is_hyperlink,
                     };
-                    self.shaper.draw_text(
+                    let eff_color = ink.resolve(*color, *theme_text);
+                    self.shaper.draw_cell_text(
+                        |font| match font.color {
+                            Some(c) => ink.resolve(Some(c), font.theme_text),
+                            None => eff_color,
+                        },
                         &mut pixmap,
                         *rect,
                         *clip_rect,
@@ -422,13 +434,24 @@ impl Renderer {
                         scale,
                     );
                 }
-                DisplayCommand::DrawChartPlaceholder { rect, chart } => {
+                DisplayCommand::DrawChartPlaceholder {
+                    rect,
+                    chart,
+                    rtl,
+                    number_format,
+                    date_1904,
+                    colors,
+                } => {
                     let mask = clip_mask(cur_clip, full_clip, pw, ph, scale, &mut mask_cache);
                     self.draw_chart_card(
                         &mut pixmap,
                         *rect,
                         cur_clip,
                         chart,
+                        *rtl,
+                        number_format.as_deref(),
+                        *date_1904,
+                        colors,
                         theme,
                         dl.zoom,
                         scale,
@@ -478,14 +501,40 @@ impl Renderer {
         rect: Rect,
         clip: Rect,
         chart: &ChartModel,
+        rtl: bool,
+        number_format: Option<&str>,
+        date_1904: bool,
+        colors: &[Option<Color>],
         theme: &RenderTheme,
         zoom: f32,
         scale: f32,
         mask: Option<&Mask>,
     ) {
+        // Full plots need room for category labels and a numeric scale.
+        let full_plot = matches!(
+            chart.kind,
+            ChartKind::Pie | ChartKind::Area | ChartKind::Line
+        ) || (chart.kind == ChartKind::Column
+            && (rect.h >= 180. * zoom || chart.series.len() > 1));
+        if full_plot {
+            self.plot(
+                pixmap,
+                rect,
+                clip,
+                chart,
+                rtl,
+                number_format,
+                date_1904,
+                colors,
+                theme,
+                zoom,
+                scale,
+                mask,
+            );
+            return;
+        }
         fill_rect(pixmap, rect, theme.placeholder_bg, scale, mask);
         stroke_rect(pixmap, rect, 1.5, theme.accent, false, scale, mask);
-
         let title = chart.title.as_deref().unwrap_or_else(|| chart.kind.label());
         let title_rect = Rect::new(
             rect.x + 8.0,
@@ -517,7 +566,7 @@ impl Renderer {
             scale,
         );
 
-        // Draw a clean mini preview of cached series data (until Rosoom renders full vector charts).
+        // Compact preview for small columns and less common imported kinds.
         let plot_y = rect.y + 32.0 * zoom;
         let plot_h = (rect.h - 44.0 * zoom).max(12.0);
         let plot_x = rect.x + 14.0;
@@ -546,27 +595,7 @@ impl Renderer {
                     let bw = (slot_w * 0.68).max(3.0);
                     let by = plot_y + (plot_h - bh);
                     let bar_color = palette[i % palette.len()];
-                    if matches!(chart.kind, ChartKind::Line | ChartKind::Area) && i > 0 {
-                        let prev_frac = (vals[i - 1].abs() / max_v) as f32;
-                        let px = plot_x + (i - 1) as f32 * slot_w + slot_w * 0.5;
-                        let py = plot_y + (plot_h - prev_frac * plot_h);
-                        let nx = plot_x + i as f32 * slot_w + slot_w * 0.5;
-                        let ny = by;
-                        stroke_line(
-                            pixmap,
-                            px,
-                            py,
-                            nx,
-                            ny,
-                            2.0,
-                            theme.accent,
-                            false,
-                            scale,
-                            mask,
-                        );
-                    } else {
-                        fill_rect(pixmap, Rect::new(bx, by, bw, bh), bar_color, scale, mask);
-                    }
+                    fill_rect(pixmap, Rect::new(bx, by, bw, bh), bar_color, scale, mask);
                 }
                 return;
             }

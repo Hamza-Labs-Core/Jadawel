@@ -55,7 +55,7 @@ jobs:
         run: |
           manifest=$(cargo metadata --locked --format-version 1 --filter-platform wasm32-unknown-unknown | jq -er '.packages[] | select(.name == "nosos-text") | .manifest_path')
           export JADAWEL_TEST_FONT_DIR="$(dirname "$manifest")/fonts"
-          cargo test -p jadawel-core -p jadawel-render --no-default-features --locked
+          cargo test --no-fail-fast -p jadawel-core -p jadawel-render --no-default-features --locked
 
   build-and-test:
     name: ${{ matrix.platform }}
@@ -100,24 +100,29 @@ jobs:
         # none; the test build is made with it.
         env:
           SLINT_EMIT_DEBUG_INFO: "1"
-        run: cargo test --release --locked -j 4
+          JADAWEL_CELL_SHOTS: ${{ runner.temp }}/website
+        run: cargo test --no-fail-fast --release --locked -j 4
       - name: Render website samples at 1440x900
         if: runner.os == 'Linux'
         env:
           SLINT_EMIT_DEBUG_INFO: "1"
           JADAWEL_SHOTS: ${{ runner.temp }}/website
-        run: cargo test --release --locked -j 2 -p jadawel-slint --test screenshots -- --ignored
+        run: cargo test --no-fail-fast --release --locked -j 2 -p jadawel-slint --test screenshots -- --ignored
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: runner.os == 'Linux'
         with:
           name: jadawel-website
           path: |
+            ${{ runner.temp }}/website/cell-text-*-2x.png
             ${{ runner.temp }}/website/editor-??-dark.png
             ${{ runner.temp }}/website/editor-??-light.png
             ${{ runner.temp }}/website/sales-??-*.xlsx
             ${{ runner.temp }}/website/detail-??-*.png
             ${{ runner.temp }}/website/retina-??-*.png
+            ${{ runner.temp }}/website/retina-hijri-??-*.png
+            ${{ runner.temp }}/website/detail-hijri-??-*.png
             ${{ runner.temp }}/website/compact-??-*.png
+            ${{ runner.temp }}/website/save-*-2x.png
           if-no-files-found: error
 
   debug-tests:
@@ -144,7 +149,7 @@ jobs:
       - name: Run debug test suite (overflow & assertion checks)
         env:
           JADAWEL_SNAPSHOT_DIR: ${{ runner.temp }}/editor
-        run: cargo test --workspace --locked -j 4
+        run: cargo test --no-fail-fast --workspace --locked -j 4
 
       - name: Upload editor snapshots
         if: always()

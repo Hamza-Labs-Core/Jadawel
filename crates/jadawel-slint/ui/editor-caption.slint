@@ -238,6 +238,13 @@ export component TitleBar inherits Rectangle {
                         trigger => { root.command(root.commands[id].id); file-menu.close(); }
                         Text { text: parent.label; color: Tokens.ink; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; }
                     }
+                    Button {
+                        height: 36px; width: 252px;
+                        label: Tokens.rtl ? "حول جداول" : "About Jadawel";
+                        // The editor's About command.
+                        trigger => { root.command(42); file-menu.close(); }
+                        Text { text: parent.label; color: Tokens.ink; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; }
+                    }
                 }
             }
         }

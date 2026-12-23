@@ -1,4 +1,4 @@
-//! Screenshots of the editor and the viewer, drawn by the app's own software
+//! Screenshots of the editor, drawn by the app's own software
 //! renderer without opening a window:
 //!
 //! `JADAWEL_SHOTS=<folder> cargo test -p jadawel-slint --test screenshots -- --ignored`
@@ -12,9 +12,7 @@ use std::{path::Path, sync::Arc, time::Duration};
 use i_slint_backend_testing::{ElementHandle, ElementQuery};
 use jadawel_core::model::{Cell, CellValue, Sheet, SourceFormat, Workbook};
 use jadawel_core::EditSession;
-use jadawel_slint::{
-    bind_editor, JadawelController, JadawelEditor, JadawelWindow, MemoryClipboard,
-};
+use jadawel_slint::{bind_editor, JadawelEditor};
 use slint::platform::WindowEvent;
 use slint::{ComponentHandle, LogicalPosition, LogicalSize};
 
@@ -55,6 +53,11 @@ fn hover(component: &impl ComponentHandle, labels: &[&str]) {
             position: LogicalPosition::new(at.x + size.width / 2., at.y + size.height / 2.),
         });
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(700));
+}
+
+/// Leave what a save that was cut short leaves: the file and another version.
+fn interrupted(path: &Path, now: &[u8], other: &[u8]) {
+    maktab_kit::store::simulate_interrupted(path, now, other).unwrap();
 }
 
 fn cell(text: &str) -> Cell {
@@ -178,25 +181,46 @@ fn screenshots() {
     hover(&editor, &["تراجع (Ctrl+Z)", "تراجع"]);
     save(&editor, &folder.join("editor-ar-light-tooltip.png"));
     editor.window().dispatch_event(WindowEvent::PointerExited);
+    // The two questions of a save, over the document.
+    let window = editor.window();
+    window.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 2. });
+    window.set_size(LogicalSize::new(1200., 760.));
+    for (rtl, lost) in [
+        (
+            true,
+            "قد تفقد عند الحفظ التعليقات والردود، التنسيق الشرطي. ",
+        ),
+        (
+            false,
+            "Saving may remove comments and replies, conditional formatting. ",
+        ),
+    ] {
+        editor.set_ui_rtl(rtl);
+        for dark in [true, false] {
+            editor.set_dark_theme(dark);
+            let name = |kind: &str| {
+                let language = if rtl { "ar" } else { "en" };
+                let theme = if dark { "dark" } else { "light" };
+                folder.join(format!("save-{kind}-{language}-{theme}-2x.png"))
+            };
+            editor.set_save_warning(lost.into());
+            editor.invoke_focus_grid();
+            save(&editor, &name("replace"));
+            editor.set_save_warning("".into());
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("Library visits.xlsx");
+            interrupted(&path, b"now", b"before");
+            let document = maktab_kit::store::Document::from_input(&path, b"now".to_vec());
+            let found = document.take_recovery(rtl).unwrap();
+            editor.invoke_offer_recovered(found.message(rtl).into());
+            save(&editor, &name("recovered"));
+            editor.window().dispatch_event(WindowEvent::KeyPressed {
+                text: slint::platform::Key::Escape.into(),
+            });
+            assert!(editor.get_save_warning().is_empty());
+        }
+    }
     editor.hide().unwrap();
 
-    let ctrl = JadawelController::with_clipboard(wb, Arc::new(MemoryClipboard::new()));
-    let viewer = JadawelWindow::new().unwrap();
-    ctrl.bind_window(&viewer);
-    viewer.window().set_size(LogicalSize::new(WIDTH, HEIGHT));
-    viewer.show().unwrap();
-    for (name, rtl, dark) in [
-        ("ar-dark", true, true),
-        ("ar-light", true, false),
-        ("en-dark", false, true),
-        ("en-light", false, false),
-    ] {
-        viewer.set_ui_rtl(rtl);
-        viewer.set_dark_theme(dark);
-        save(&viewer, &folder.join(format!("viewer-{name}.png")));
-    }
-    hover(&viewer, &["Zoom in"]);
-    save(&viewer, &folder.join("viewer-en-light-tooltip.png"));
-    viewer.hide().unwrap();
     website::capture(folder);
 }
