@@ -160,7 +160,7 @@ export component TableDialog inherits Rectangle {
     public function open() {
         root.listing = TableForm.excel;
         root.draw();
-        if (root.listing) { list.focus(); } else { layouts.focus(); }
+        if (root.listing) { gallery.focus(); } else { layouts.focus(); }
     }
     /// Keep Tab inside the dialog. `true` when the focus went round.
     public function wrap(backwards: bool) -> bool {
@@ -238,8 +238,8 @@ export component TableDialog inherits Rectangle {
         scroller := Flickable {
             visible: root.listing;
             x: root.side; y: 84px; width: 520px; height: 168px;
-            content-width: self.width; content-height: list.height;
-            list := Gallery {
+            content-width: self.width; content-height: gallery.height;
+            gallery := Gallery {
                 enabled: root.listing;
                 width: 520px; height: ceil(TableForm.styles.length / 8) * 46px;
                 title: Tokens.rtl ? "أنماط Excel" : "Excel styles"; tiles: TableForm.styles; selected: TableForm.excel ? TableForm.style : -1;
