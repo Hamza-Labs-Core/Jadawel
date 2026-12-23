@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: MPL-2.0
+// Cells as a table: its parts, its colours, and how the person's own cells look in it.
+import { Tokens } from "@maktab-kit/kit.slint";
+import { Label, DialogButton } from "widgets.slint";
+import { Card, Entry } from "format-dialogs.slint";
+
+export struct TableTile { name: string, picture: image }
+
+export global TableForm {
+    /// The active cell is in a table.
+    in property <bool> inside;
+    /// The dialog changes a table that is there already.
+    in property <bool> existing;
+    in property <string> cells;
+    in-out property <string> name;
+    in-out property <bool> header;
+    in-out property <bool> total;
+    in-out property <bool> row-bands;
+    in-out property <bool> column-bands;
+    in-out property <bool> first-column;
+    in-out property <bool> last-column;
+    /// The style is one of Excel's, not one of Jadawel's.
+    in-out property <bool> excel;
+    /// What is chosen, or -1.
+    in-out property <int> hue;
+    in-out property <int> layout;
+    in-out property <int> style;
+    in property <[TableTile]> layouts;
+    in property <[TableTile]> styles;
+    in property <[color]> hues;
+    in property <image> preview;
+    /// Read the selected cells. `false` when they cannot be a table.
+    callback open() -> bool;
+    /// Draw again after a choice. `true` to draw the styles of Excel, too.
+    callback refresh(bool);
+    callback apply() -> bool;
+    callback convert() -> bool;
+}
+
+component Check inherits Rectangle {
+    in property <string> text;
+    in property <bool> checked;
+    in property <bool> available: true;
+    callback toggled();
+    height: 28px;
+    opacity: root.available ? 1 : 0.4;
+    accessible-role: checkbox; accessible-label: root.text; accessible-checkable: true;
+    accessible-checked: root.checked; accessible-enabled: root.available;
+    accessible-action-default => { if (root.available) { root.toggled(); } }
+    keys := FocusScope {
+        enabled: root.available; focus-on-click: false;
+        key-pressed(ev) => {
+            if (ev.text == " ") { root.toggled(); return accept; }
+            reject
+        }
+    }
+    Rectangle {
+        x: Tokens.rtl ? parent.width - 20px : 2px; y: 5px; width: 18px; height: 18px; border-radius: 4px;
+        background: root.checked ? Tokens.accent : Tokens.base;
+        border-width: keys.has-focus ? 2px : root.checked ? 0px : 1px;
+        border-color: keys.has-focus ? Tokens.focus : Tokens.border-control;
+        if root.checked: Path {
+            x: 3px; y: 3px; width: 12px; height: 12px; viewbox-width: 12; viewbox-height: 12;
+            stroke: Tokens.dark ? #04241a : white; stroke-width: 1.8px; commands: "M2 6.4L4.8 9.2L10 3.2";
+        }
+    }
+    Label { x: Tokens.rtl ? 0px : 28px; width: parent.width - 28px; height: 100%; text: root.text; }
+    TouchArea { enabled: root.available; mouse-cursor: pointer; clicked => { root.toggled(); } }
+}
+
+/// Pictures of tables in rows. The arrow keys go from one to the next.
+component Gallery inherits FocusScope {
+    in property <string> title;
+    in property <[TableTile]> tiles;
+    in property <int> selected;
+    in property <int> columns;
+    in property <length> tile-width;
+    in property <length> tile-height;
+    in property <length> gap: 8px;
+    /// Names beside the pictures.
+    in property <bool> named;
+    in property <length> picture-width;
+    callback pick(int);
+    callback done();
+    function go(to: int) { root.pick(clamp(to, 0, root.tiles.length - 1)); }
+
+    focus-on-click: false;
+    accessible-role: list; accessible-item-count: root.tiles.length;
+    accessible-label: root.title + (root.selected < 0 || root.selected >= root.tiles.length ? "" : " · " + root.tiles[root.selected].name);
+    key-pressed(ev) => {
+        if (ev.text == Key.LeftArrow) { root.go(root.selected + (Tokens.rtl ? 1 : -1)); return accept; }
+        if (ev.text == Key.RightArrow) { root.go(root.selected + (Tokens.rtl ? -1 : 1)); return accept; }
+        if (ev.text == Key.UpArrow) { if (root.selected >= root.columns) { root.go(root.selected - root.columns); } return accept; }
+        if (ev.text == Key.DownArrow) { root.go(root.selected < 0 ? 0 : root.selected + root.columns); return accept; }
+        if (ev.text == Key.Home) { root.go(0); return accept; }
+        if (ev.text == Key.End) { root.go(root.tiles.length - 1); return accept; }
+        if (ev.text == Key.Return) { root.done(); return accept; }
+        reject
+    }
+    for tile[i] in root.tiles: Rectangle {
+        private property <int> column: mod(i, root.columns);
+        x: (Tokens.rtl ? root.columns - 1 - self.column : self.column) * (root.tile-width + root.gap);
+        y: floor(i / root.columns) * (root.tile-height + root.gap);
+        width: root.tile-width; height: root.tile-height; border-radius: 7px;
+        background: root.selected == i ? Tokens.accent-soft : area.has-hover ? Tokens.surface : transparent;
+        border-width: root.selected == i ? 2px : 1px;
+        border-color: root.selected != i ? Tokens.border-card : root.has-focus ? Tokens.focus : Tokens.accent-ink;
+        accessible-role: list-item; accessible-label: tile.name; accessible-item-selected: root.selected == i;
+        accessible-action-default => { root.pick(i); }
+        Image {
+            x: root.named ? (Tokens.rtl ? parent.width - self.width - 7px : 7px) : (parent.width - self.width) / 2;
+            width: root.picture-width; height: parent.height - (root.named ? 14px : 8px);
+            source: tile.picture; image-fit: fill;
+        }
+        if root.named: Label {
+            x: Tokens.rtl ? 5px : root.picture-width + 14px; width: parent.width - root.picture-width - 19px; height: 100%;
+            font-size: 11.5px; font-weight: root.selected == i ? 600 : 500; text: tile.name;
+        }
+        area := TouchArea { mouse-cursor: pointer; clicked => { root.pick(i); } double-clicked => { root.done(); } }
+    }
+}
+
+export component TableDialog inherits Rectangle {
+    in property <string> message;
+    callback done();
+    callback cancel();
+    private property <bool> listing;
+    private property <length> side: Tokens.rtl ? 18px : 246px;
+    private property <[string]> hue-names: Tokens.rtl
+        ? ["رمادي", "أزرق", "فيروزي", "أخضر", "زيتوني", "ذهبي", "وردي", "بنفسجي"]
+        : ["Slate", "Blue", "Teal", "Green", "Olive", "Ochre", "Rose", "Violet"];
+    private property <bool> per-column: !TableForm.excel && TableForm.layout == 5;
+    // The title bar can still change these.
+    private property <bool> night: Tokens.dark;
+    private property <bool> arabic: Tokens.rtl;
+    changed night => { if (root.visible) { root.draw(); } }
+    changed arabic => { if (root.visible) { root.draw(); } }
+    function confirm() { if (TableForm.apply()) { root.done(); } }
+    function draw() { TableForm.refresh(root.listing); }
+    function pick-hue(hue: int) {
+        TableForm.hue = clamp(hue, 0, 7);
+        if (TableForm.layout < 0) { TableForm.layout = 1; }
+        TableForm.excel = false;
+        root.draw();
+    }
+    function pick-layout(layout: int) {
+        // Titles are the first column, so it goes with them.
+        if (layout == 3 && TableForm.layout != 3) { TableForm.first-column = true; }
+        else if (layout != 3 && TableForm.layout == 3) { TableForm.first-column = false; }
+        TableForm.layout = layout;
+        if (TableForm.hue < 0) { TableForm.hue = 3; }
+        TableForm.excel = false;
+        root.draw();
+    }
+    function show-list(listing: bool) {
+        root.listing = listing;
+        if (listing) { root.draw(); }
+    }
+
+    public function open() {
+        root.listing = TableForm.excel;
+        root.draw();
+        if (root.listing) { list.focus(); } else { layouts.focus(); }
+    }
+    /// Keep Tab inside the dialog. `true` when the focus went round.
+    public function wrap(backwards: bool) -> bool {
+        if (backwards && name.has-focus) { ok.focus(); return true; }
+        if (!backwards && ok.has-focus) { name.start(); return true; }
+        return false;
+    }
+
+    background: Tokens.scrim;
+    TouchArea { scroll-event(ev) => { accept } }
+    Card {
+        title: TableForm.existing ? (Tokens.rtl ? "الجدول" : "Table") : (Tokens.rtl ? "تنسيق كجدول" : "Format as table");
+        width: 784px; height: 480px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+        Label { x: Tokens.rtl ? 18px : 566px; y: 10px; width: 200px; height: 32px; color: Tokens.ink-body;
+            horizontal-alignment: Tokens.rtl ? left : right; text: "\u{2066}" + TableForm.cells + "\u{2069}"; }
+
+        Rectangle {
+            x: Tokens.rtl ? 556px : 18px; y: 46px; width: 210px; height: 380px;
+            Label { y: 0px; height: 20px; color: Tokens.ink-body; font-size: 11px; text: Tokens.rtl ? "اسم الجدول" : "Table name"; }
+            name := Entry {
+                y: 22px; width: 100%; name: Tokens.rtl ? "اسم الجدول" : "Table name";
+                text <=> TableForm.name;
+                accepted => { root.confirm(); }
+            }
+            Check { y: 68px; width: 100%; text: Tokens.rtl ? "صف العناوين" : "Header row"; checked: TableForm.header;
+                toggled => { TableForm.header = !TableForm.header; root.draw(); } }
+            Check { y: 98px; width: 100%; text: Tokens.rtl ? "صف الإجمالي" : "Total row"; checked: TableForm.total;
+                toggled => { TableForm.total = !TableForm.total; root.draw(); } }
+            Check { y: 128px; width: 100%; text: Tokens.rtl ? "صفوف متناوبة" : "Banded rows"; available: !root.per-column;
+                checked: TableForm.row-bands && !root.per-column;
+                toggled => { TableForm.row-bands = !TableForm.row-bands; root.draw(); } }
+            Check { y: 158px; width: 100%; text: Tokens.rtl ? "أعمدة متناوبة" : "Banded columns"; available: !root.per-column;
+                checked: TableForm.column-bands && !root.per-column;
+                toggled => { TableForm.column-bands = !TableForm.column-bands; root.draw(); } }
+            Check { y: 188px; width: 100%; text: Tokens.rtl ? "إبراز العمود الأول" : "First column"; checked: TableForm.first-column;
+                toggled => { TableForm.first-column = !TableForm.first-column; root.draw(); } }
+            Check { y: 218px; width: 100%; text: Tokens.rtl ? "إبراز العمود الأخير" : "Last column"; checked: TableForm.last-column;
+                toggled => { TableForm.last-column = !TableForm.last-column; root.draw(); } }
+        }
+
+        Rectangle {
+            x: root.side; y: 46px; width: 240px; height: 30px; border-radius: 6px; background: Tokens.control;
+            DialogButton { x: Tokens.rtl ? 121px : 3px; y: 3px; width: 116px; segment: true; active: !root.listing;
+                label: Tokens.rtl ? "ألوان جداول" : "Jadawel"; clicked => { root.show-list(false); } }
+            DialogButton { x: Tokens.rtl ? 3px : 121px; y: 3px; width: 116px; segment: true; active: root.listing;
+                label: Tokens.rtl ? "أنماط Excel" : "Excel"; clicked => { root.show-list(true); } }
+        }
+        if !root.listing: colours := FocusScope {
+            x: root.side; y: 84px; width: 520px; height: 32px; focus-on-click: false;
+            accessible-role: list; accessible-item-count: 8;
+            accessible-label: (Tokens.rtl ? "الألوان" : "Colours") + (TableForm.hue < 0 ? "" : " · " + root.hue-names[TableForm.hue]);
+            key-pressed(ev) => {
+                if (ev.text == Key.LeftArrow) { root.pick-hue(TableForm.hue + (Tokens.rtl ? 1 : -1)); return accept; }
+                if (ev.text == Key.RightArrow) { root.pick-hue(TableForm.hue + (Tokens.rtl ? -1 : 1)); return accept; }
+                if (ev.text == Key.Return) { root.confirm(); return accept; }
+                reject
+            }
+            for shade[i] in TableForm.hues: Rectangle {
+                private property <bool> chosen: !TableForm.excel && TableForm.hue == i;
+                x: Tokens.rtl ? parent.width - 32px - i * 38px : i * 38px; width: 32px; height: 32px; border-radius: 16px;
+                border-width: self.chosen ? 2px : 0px; border-color: colours.has-focus ? Tokens.focus : Tokens.accent-ink;
+                accessible-role: list-item; accessible-label: root.hue-names[i]; accessible-item-selected: self.chosen;
+                accessible-action-default => { root.pick-hue(i); }
+                Rectangle { x: 5px; y: 5px; width: 22px; height: 22px; border-radius: 11px; background: shade; }
+                TouchArea { mouse-cursor: pointer; clicked => { root.pick-hue(i); } }
+            }
+        }
+        layouts := Gallery {
+            visible: !root.listing; enabled: !root.listing;
+            x: root.side; y: 124px; width: 520px; height: 128px;
+            title: Tokens.rtl ? "التخطيط" : "Layout"; tiles: TableForm.layouts; selected: TableForm.excel ? -1 : TableForm.layout;
+            columns: 3; tile-width: 168px; tile-height: 60px; named: true; picture-width: 86px;
+            pick(i) => { root.pick-layout(i); } done => { root.confirm(); }
+        }
+        scroller := Flickable {
+            visible: root.listing;
+            x: root.side; y: 84px; width: 520px; height: 168px;
+            content-width: self.width; content-height: list.height;
+            list := Gallery {
+                enabled: root.listing;
+                width: 520px; height: ceil(TableForm.styles.length / 8) * 46px;
+                title: Tokens.rtl ? "أنماط Excel" : "Excel styles"; tiles: TableForm.styles; selected: TableForm.excel ? TableForm.style : -1;
+                columns: 8; tile-width: 59px; tile-height: 40px; gap: 6px; picture-width: 51px;
+                pick(i) => {
+                    TableForm.style = i;
+                    TableForm.excel = true;
+                    root.draw();
+                    // Keep the chosen one in view.
+                    scroller.content-y = -clamp(-scroller.content-y, floor(i / 8) * 46px + 46px - scroller.height, floor(i / 8) * 46px);
+                }
+                done => { root.confirm(); }
+            }
+        }
+        Label {
+            x: root.side; y: 256px; width: 520px; height: 20px; font-size: 11px;
+            color: root.message != "" ? Tokens.err-ink : Tokens.ink-body;
+            text: root.message != "" ? root.message : (Tokens.rtl ? "معاينة" : "Preview");
+            accessible-live-region: polite;
+        }
+        Rectangle {
+            x: root.side; y: 278px; width: 520px; height: 148px; border-radius: 6px; clip: true;
+            border-width: 1px; border-color: Tokens.border-card; background: Tokens.base;
+            Image { x: 1px; y: 1px; width: 518px; height: 146px; source: TableForm.preview; }
+        }
+        if TableForm.existing: DialogButton {
+            x: Tokens.rtl ? 596px : 18px; y: 438px; width: 170px; ghost: true;
+            label: Tokens.rtl ? "تحويل إلى نطاق" : "Convert to range";
+            clicked => { if (TableForm.convert()) { root.done(); } }
+        }
+        DialogButton { x: Tokens.rtl ? 146px : 518px; y: 438px; width: 120px; label: Tokens.rtl ? "إلغاء" : "Cancel"; clicked => { root.cancel(); } }
+        ok := DialogButton { x: Tokens.rtl ? 18px : 646px; y: 438px; width: 120px; primary: true;
+            label: TableForm.existing ? (Tokens.rtl ? "تطبيق" : "Apply") : (Tokens.rtl ? "إنشاء" : "Create");
+            clicked => { root.confirm(); } }
+    }
+}

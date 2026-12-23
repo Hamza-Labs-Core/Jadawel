@@ -12,6 +12,7 @@ On a Mac, use <kbd>Cmd</kbd> instead of <kbd>Ctrl</kbd>.
 | <kbd>Ctrl+H</kbd> | Find and replace |
 | <kbd>Ctrl+Shift+L</kbd> | Sort and filter |
 | <kbd>Alt+F1</kbd> | Insert chart |
+| <kbd>Ctrl+T</kbd> or <kbd>Ctrl+L</kbd> | Format as table, or change the table |
 | <kbd>Ctrl+B</kbd> | Bold |
 | <kbd>Ctrl+I</kbd> | Italic |
 | <kbd>Ctrl+U</kbd> | Underline |
