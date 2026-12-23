@@ -3301,11 +3301,9 @@ impl Criteria {
             // `"5"` matches both the number 5 and the text "5".
             CriteriaTarget::Number(n) => match val {
                 CellValue::Number(x) => numbers_equal(*x, *n),
-                CellValue::Text(s) => s.trim().parse::<f64>().is_ok_and(|x| numbers_equal(x, *n)),
+                CellValue::Text(s) => number_in(s).is_ok_and(|x| numbers_equal(x, *n)),
                 CellValue::RichText(_) => {
-                    let text = val.to_plain_string();
-                    let number = text.trim().parse::<f64>();
-                    number.is_ok_and(|x| numbers_equal(x, *n))
+                    number_in(&val.to_plain_string()).is_ok_and(|x| numbers_equal(x, *n))
                 }
                 _ => false,
             },

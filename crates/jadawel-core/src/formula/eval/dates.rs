@@ -146,34 +146,58 @@ fn month_of(word: &str) -> Option<u32> {
     Some(MONTHS.iter().position(is)? as u32 + 1)
 }
 
+/// Whether a word is the name of a month, also one that is not read here.
+fn is_month(word: &str) -> bool {
+    month_of(word).is_some() || word == "sept" || ARABIC_MONTHS.contains(&word)
+}
+
+/// The words between digits and the signs that dates, times and amounts have.
+fn names(text: &str) -> impl Iterator<Item = &str> {
+    let other = |c: char| c.is_ascii_digit() || " -/.,:%$€£¥()+'".contains(c);
+    text.split(other).filter(|word| !word.is_empty())
+}
+
+/// Before or after noon. A letter beside a number is a code otherwise, such as `P1`.
+fn is_half(word: &str) -> bool {
+    matches!(word, "am" | "pm" | "a" | "p" | "ص" | "م")
+}
+
+/// The words of a text, without the half of the day behind a time or an hour.
+fn without_half(text: &str) -> Vec<&str> {
+    let mut words: Vec<&str> = text.split_whitespace().collect();
+    if let [.., time, half] = words[..] {
+        let is_hour = time.len() <= 2 && time.bytes().all(|b| b.is_ascii_digit());
+        if is_half(half) && (is_hour || time.contains(':')) {
+            words.pop();
+        }
+    }
+    words
+}
+
 /// Whether a text has only what dates, times and amounts are made of.
 fn may_be_number(text: &str) -> bool {
-    if !text.contains(|c: char| c.is_ascii_digit()) {
-        return false;
-    }
-    let other = |c: char| c.is_ascii_digit() || " -/.,:%$€£¥()+'".contains(c);
-    text.split(other)
-        .filter(|word| !word.is_empty())
-        .all(|word| {
-            month_of(word).is_some()
-                || ARABIC_MONTHS.contains(&word)
-                || matches!(word, "am" | "pm" | "a" | "p" | "e" | "sept" | "ص" | "م")
+    text.contains(|c: char| c.is_ascii_digit())
+        && without_half(text).iter().all(|word| {
+            let is_time = word.contains(':');
+            names(word).all(|name| is_month(name) || (is_time && is_half(name)))
         })
 }
 
-/// The numbers in a text that can be a date with the name of a month that is not known here,
-/// such as `januar 2016`, `1-janv-26` or `2026年1月5日`: from small to large, each of them
-/// once. Without the time of day.
+/// The numbers in a text that can be a date with the name of a month, which is not known here
+/// or does not say everything, such as `januar 2016`, `1-janv-26`, `2026年1月5日` or `may 5`:
+/// from small to large, each of them once. Without the time of day.
 pub(super) fn date_numbers(text: &str) -> Option<Vec<u32>> {
     let plain = plain_digits(text);
     let text = plain.as_deref().unwrap_or(text).to_lowercase();
     let has_digit = text.contains(|c: char| c.is_ascii_digit());
-    if !has_digit || !text.contains(char::is_alphabetic) || may_be_number(&text) {
+    let has_name = names(&text).any(is_month) || !may_be_number(&text);
+    if !has_digit || !text.contains(char::is_alphabetic) || !has_name {
         return None;
     }
-    let mut words: Vec<&str> = text.split_whitespace().collect();
-    if matches!(words.last(), Some(&"am" | &"pm")) {
-        words.truncate(words.len().saturating_sub(2));
+    let mut words = without_half(&text);
+    if words.len() < text.split_whitespace().count() {
+        // The hour.
+        words.pop();
     }
     let mut numbers = Vec::new();
     for word in words.iter().filter(|word| !word.contains(':')) {
@@ -197,9 +221,10 @@ pub(super) fn can_be_date(numbers: &[u32], n: f64, date_1904: bool) -> bool {
     };
     let (y, m, d) = parts(day);
     let y = y as u32;
-    if numbers == [y] {
-        // Only a month and a year, which is the first day.
-        return d == 1;
+    if let [one] = *numbers {
+        // Beside a month it is the day of some year, or the year, which is the first day.
+        let is_day = one == d || (one == y % 100 && d == 1);
+        return (one == y && d == 1) || (day >= DAY_1930 && is_day);
     }
     // Two digits are a year from 1930 on.
     (numbers.contains(&y) || day >= DAY_1930)
@@ -246,7 +271,15 @@ pub(super) fn date_bounds(numbers: &[u32], date_1904: bool) -> (f64, f64) {
 /// as in 2026-12-31: which one comes first depends on the country.
 fn moment(text: &str, date_1904: bool, reads: Reads) -> Said {
     let text = text.to_lowercase();
-    if !may_be_number(&text) {
+    match whole_moment(&text, date_1904, reads) {
+        // The numbers beside the month say which dates it can be. See `date_numbers`.
+        Said::Unsure if reads == Reads::Any && names(&text).any(is_month) => Said::Text,
+        said => said,
+    }
+}
+
+fn whole_moment(text: &str, date_1904: bool, reads: Reads) -> Said {
+    if !may_be_number(text) {
         // A month may have a name that is not known here. See `date_numbers`.
         let has_digit = text.contains(|c: char| c.is_ascii_digit());
         return if reads == Reads::Date && has_digit {

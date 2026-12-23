@@ -634,3 +634,98 @@ fn a_condition_that_is_not_known_keeps_the_result() {
         assert!(is_left(s.workbook(), formula), "{formula}");
     }
 }
+
+/// Codes such as these are no dates, although `10:00 p` is a time.
+#[test]
+fn codes_with_a_letter_are_only_text() {
+    let s = session(&[&["P1", "5"], &["A4", "5"], &["E-12", "5"], &["7", "5"]]);
+    for (asked, sum) in [
+        ("\"P1\"", 5.),
+        ("\"A4\"", 5.),
+        ("\"E-12\"", 5.),
+        ("\"<>P1\"", 15.),
+        ("7", 5.),
+    ] {
+        let formula = format!("SUMIFS(B1:B4,A1:A4,{asked})");
+        check(&s, &[(&formula, sum)]);
+        assert!(!is_left(s.workbook(), &formula), "{formula}");
+    }
+    let times = session(&[&["=TIME(22,0,0)", "5"], &["7", "5"]]);
+    for asked in ["10:00 p", "10 a", "10 م", "1/2/2026 10:00 a"] {
+        let formula = format!("SUMIFS(B1:B2,A1:A2,\"{asked}\")");
+        assert!(is_left(times.workbook(), &formula), "{formula}");
+    }
+}
+
+#[test]
+fn a_number_beside_a_month_is_its_day_or_year() {
+    // 15 March 2023, 5 May 2026 and 1 May 1932.
+    let s = session(&[
+        &["45000", "5"],
+        &["=DATE(2026,5,5)", "5"],
+        &["=DATE(1932,5,1)", "5"],
+    ]);
+    for (row, asked, left) in [
+        (1, "Room 3", false),
+        (1, "Room 23", false),
+        (1, "Room 15", true),
+        (1, "may 5", false),
+        (2, "may 5", true),
+        (2, "5 مايو", true),
+        (2, "<>may 5", true),
+        (2, "may 6", false),
+        (2, "may 5 10:00 pm", true),
+        (3, "may 32", true),
+        (3, "may 1932", true),
+        (3, "may 1933", false),
+    ] {
+        let formula = format!("SUMIFS(B{row}:B{row},A{row}:A{row},\"{asked}\")");
+        assert_eq!(is_left(s.workbook(), &formula), left, "{formula}");
+    }
+    let texts = session(&[&["may 5", "5"], &["Room 3", "5"]]);
+    for (row, asked, left) in [
+        (1, "DATE(2026,5,5)", true),
+        (1, "DATE(2026,5,6)", false),
+        (1, "7", false),
+        (2, "45000", false),
+    ] {
+        let formula = format!("SUMIFS(B{row}:B{row},A{row}:A{row},{asked})");
+        assert_eq!(is_left(texts.workbook(), &formula), left, "{formula}");
+    }
+}
+
+#[test]
+fn a_word_for_no_number_is_not_equal_to_numbers() {
+    let mut book = session(&[&["", "", "10"], &["y", "5", "20"]])
+        .workbook()
+        .clone();
+    for (col, text) in [(0, "x"), (1, "INF")] {
+        let cell = Cell {
+            value: CellValue::text(text),
+            ..Cell::default()
+        };
+        book.sheets[0].set_cell(0, col, cell);
+    }
+    let run = RichTextRun {
+        text: "INF".into(),
+        font: None,
+    };
+    let rich = Cell {
+        value: CellValue::RichText([run].into()),
+        ..Cell::default()
+    };
+    book.sheets[0].set_cell(0, 3, rich);
+    for (formula, expected) in [
+        ("COUNTIFS(B1:B1,\"<>0\")", 1.),
+        ("COUNTIF(B1:B1,5)", 0.),
+        ("COUNTIF(D1:D1,5)", 0.),
+        ("COUNTIF(D1:D1,\"<>0\")", 1.),
+        ("SUMIFS(C1:C2,A1:A2,\"x\",B1:B2,5)", 0.),
+    ] {
+        assert_eq!(
+            value(&book, formula),
+            CellValue::Number(expected),
+            "{formula}"
+        );
+    }
+}
