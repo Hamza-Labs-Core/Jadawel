@@ -166,7 +166,7 @@ fn editor_buttons_are_named_by_their_tooltips_in_both_languages() {
                 "Zoom out",
                 "Zoom in",
                 "Reset zoom to 100%",
-                "No colour",
+                "No color",
                 "Orange",
             ],
         ),
