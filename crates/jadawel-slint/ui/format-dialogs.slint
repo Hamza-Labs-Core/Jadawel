@@ -44,8 +44,8 @@ export component ColourDialog inherits Rectangle {
     private property <float> light;
     private property <int> cell: -1;
     private property <[color]> bases: [#6b7280, #b45309, #a16207, #4d7c0f, #047857, #0e7490, #1d4ed8, #6d28d9, #be185d, #b91c1c];
-    private property <string> title: root.target == "fill" ? (Tokens.rtl ? "لون التعبئة" : "Fill colour")
-        : root.target == "ink" ? (Tokens.rtl ? "لون النص" : "Text colour") : (Tokens.rtl ? "لون الحدود" : "Border colour");
+    private property <string> title: root.target == "fill" ? (Tokens.rtl ? "لون التعبئة" : "Fill color")
+        : root.target == "ink" ? (Tokens.rtl ? "لون النص" : "Text color") : (Tokens.rtl ? "لون الحدود" : "Border color");
     pure function palette(index: int) -> color {
         return mod(index, 10) == 0 ? [#ffffff, #e5e7eb, #9ca3af, #6b7280, #374151, #000000][floor(index / 10)]
             : index < 10 ? root.bases[mod(index, 10)].mix(white, 0.12)
@@ -100,7 +100,7 @@ export component ColourDialog inherits Rectangle {
         grid := FocusScope {
             x: 20px; y: 46px; width: 300px; height: 144px;
             accessible-role: list; accessible-item-count: 60;
-            accessible-label: (Tokens.rtl ? "الألوان" : "Colours") + (root.cell < 0 ? "" : " · " + CellFormat.hex(root.palette(root.cell)));
+            accessible-label: (Tokens.rtl ? "الألوان" : "Colors") + (root.cell < 0 ? "" : " · " + CellFormat.hex(root.palette(root.cell)));
             key-pressed(ev) => {
                 if (ev.text == Key.LeftArrow) { root.pick-cell(root.cell + (Tokens.rtl ? 1 : -1)); return accept; }
                 if (ev.text == Key.RightArrow) { root.pick-cell(root.cell + (Tokens.rtl ? -1 : 1)); return accept; }
@@ -183,7 +183,7 @@ export component ColourDialog inherits Rectangle {
         }
         typed := Entry {
             x: Tokens.rtl ? 20px : 146px; y: 348px; width: 174px;
-            name: Tokens.rtl ? "رمز اللون" : "Colour code";
+            name: Tokens.rtl ? "رمز اللون" : "Color code";
             edited(text) => {
                 if (CellFormat.typed(text).valid) {
                     root.cell = -1;

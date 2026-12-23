@@ -211,7 +211,7 @@ export component TableDialog inherits Rectangle {
         if !root.listing: colours := FocusScope {
             x: root.side; y: 84px; width: 520px; height: 32px; focus-on-click: false;
             accessible-role: list; accessible-item-count: 8;
-            accessible-label: (Tokens.rtl ? "الألوان" : "Colours") + (TableForm.hue < 0 ? "" : " · " + root.hue-names[TableForm.hue]);
+            accessible-label: (Tokens.rtl ? "الألوان" : "Colors") + (TableForm.hue < 0 ? "" : " · " + root.hue-names[TableForm.hue]);
             key-pressed(ev) => {
                 if (ev.text == Key.LeftArrow) { root.pick-hue(TableForm.hue + (Tokens.rtl ? 1 : -1)); return accept; }
                 if (ev.text == Key.RightArrow) { root.pick-hue(TableForm.hue + (Tokens.rtl ? -1 : 1)); return accept; }

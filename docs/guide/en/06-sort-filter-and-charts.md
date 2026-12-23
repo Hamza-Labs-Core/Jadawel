@@ -35,38 +35,38 @@ If the sheet already has an Excel filter rule that Jadawel cannot edit, the dial
 
 ## Format cells as a table
 
-A table keeps its colours, its filter and its total together, and grows when you type in the row under it.
+A table keeps its colors, its filter and its total together, and grows when you type in the row under it.
 
 1. Click a cell of the block, or select the cells.
 2. Press <kbd>Ctrl+T</kbd>, choose **Format as table** on the toolbar, or run it from the command field.
-3. Choose a colour and a layout. The preview shows them on your own cells.
+3. Choose a color and a layout. The preview shows them on your own cells.
 4. Choose **Create**.
 
-### Colours and layouts
+### Colors and layouts
 
-There are eight colours and six layouts:
+There are eight colors and six layouts:
 
 - **Lines** has only lines between the rows.
 - **Soft** has a tinted header.
-- **Strong** has a header in the full colour.
-- **Titles** also colours the first column, for the names of the rows.
+- **Strong** has a header in the full color.
+- **Titles** also colors the first column, for the names of the rows.
 - **Grid** has thin lines around every cell.
-- **Columns** gives every column a colour of its own.
+- **Columns** gives every column a color of its own.
 
-Choose **Excel** above the colours for the 60 styles of Excel, and for the styles that came with the file.
+Choose **Excel** above the colors for the 60 styles of Excel, and for the styles that came with the file.
 
 ### Parts of a table
 
 - **Header row** holds the names of the columns.
 - **Total row** adds up the last column, or counts it when it holds no numbers. It leaves out rows that a filter hides.
-- **Banded rows** and **Banded columns** colour every other one.
+- **Banded rows** and **Banded columns** color every other one.
 - **First column** and **Last column** make that column stand out.
 
 ### Change a table
 
 Click a cell in the table and press <kbd>Ctrl+T</kbd> again. You can rename it, change its parts and choose another style.
 
-**Convert to range** takes the table away. The cells keep their values and colours, and formulas that used the name of the table use its cells instead.
+**Convert to range** takes the table away. The cells keep their values and colors, and formulas that used the name of the table use its cells instead.
 
 A table cannot hold merged cells or lie over another table.
 

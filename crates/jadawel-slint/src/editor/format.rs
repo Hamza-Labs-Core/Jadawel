@@ -9,7 +9,7 @@ use jadawel_core::BorderPatch;
 
 pub(super) const SIZE_MESSAGE: &str = "Type a font size between 1 and 409.";
 pub(super) const FONT_MESSAGE: &str = "Type a font name of 1 to 31 characters.";
-pub(super) const COLOUR_MESSAGE: &str = "Type a colour such as #1D4ED8.";
+pub(super) const COLOUR_MESSAGE: &str = "Type a color such as #1D4ED8.";
 
 /// The codes that the dialog offers, besides those in the pane.
 const CODES: [&str; 12] = [
