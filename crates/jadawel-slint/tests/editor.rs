@@ -164,6 +164,40 @@ fn protected_save_roundtrip_and_exports() {
     input(&w, "10");
     assert!(!w.invoke_action(A::Save, 0));
     assert!(w.get_dirty());
+    press(&w, Key::Escape);
+    press(&w, Key::F12);
+    assert_eq!(w.get_dialog(), "save");
+    press(&w, Key::Escape);
+    let shift: SharedString = Key::Shift.into();
+    w.window().dispatch_event(WindowEvent::KeyPressed {
+        text: shift.clone(),
+    });
+    ctrl(&w, "S");
+    w.window()
+        .dispatch_event(WindowEvent::KeyReleased { text: shift });
+    assert_eq!(w.get_dialog(), "save");
+    press(&w, Key::Escape);
+    ctrl(&w, "s");
+    assert!(!w.get_dirty(), "{}", w.get_message());
+    act(&w, A::Undo, 0);
+    assert!(w.get_dirty());
+    act(&w, A::Redo, 0);
+    assert!(!w.get_dirty());
+    std::fs::write(&target, b"external").unwrap();
+    w.invoke_quick_save(false);
+    assert!(!w.get_save_warning().is_empty());
+    assert_eq!(std::fs::read(&target).unwrap(), b"external");
+    press(&w, Key::Return);
+    assert_eq!(w.get_dialog(), "save");
+    press(&w, Key::Escape);
+    ctrl(&w, "s");
+    press(&w, Key::Escape);
+    assert!(w.get_save_warning().is_empty());
+    assert_eq!(std::fs::read(&target).unwrap(), b"external");
+    ctrl(&w, "s");
+    press(&w, Key::Tab);
+    press(&w, Key::Return);
+    parse_file(&target, &SecurityLimits::default()).unwrap();
     let copy = JadawelEditor::new().unwrap();
     bind_editor(
         &copy,
@@ -171,6 +205,7 @@ fn protected_save_roundtrip_and_exports() {
         Some(target.clone()),
     )
     .unwrap();
+    assert!(!copy.get_can_replace());
     input(&copy, "11");
     copy.set_parameter(target.to_string_lossy().as_ref().into());
     assert!(!copy.invoke_action(A::Save, 0));
@@ -1703,7 +1738,7 @@ fn every_title_bar_control_answers_a_click() {
         assert_eq!(*launched.borrow(), [1]);
 
         click_label(&w, t("ملف", "File"));
-        assert!(has_label(&w, t("حفظ نسخة جديدة", "Save a new copy")));
+        assert!(has_label(&w, t("حفظ باسم", "Save as")));
         assert!(has_label(
             &w,
             t(
@@ -1711,13 +1746,13 @@ fn every_title_bar_control_answers_a_click() {
                 "Export workbook or active sheet"
             )
         ));
-        // The second file-menu row is Export, below the File button.
+        // The third file-menu row is Export, below the File button.
         let file =
             i_slint_backend_testing::ElementHandle::find_by_accessible_label(&w, t("ملف", "File"))
                 .next()
                 .unwrap();
         let pos = file.absolute_position();
-        click_at(&w, pos.x + 20., pos.y + 30. + 4. + 54.);
+        click_at(&w, pos.x + 20., pos.y + 30. + 4. + 90.);
         assert_eq!(w.get_dialog(), "export");
         w.set_dialog("".into());
         w.invoke_focus_grid();
@@ -1863,6 +1898,67 @@ fn text_that_looks_like_a_formula_is_edited_as_text() {
     assert_eq!(w.get_draft(), "'=SUM(A1)");
 }
 
+/// The optional directory adds external samples without redistributing them.
+#[test]
+fn save_corpus_round_trip_or_warning() {
+    i_slint_backend_testing::init_no_event_loop();
+    let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs")];
+    if let Some(dir) = std::env::var_os("MAKTAB_SAVE_SAMPLES") {
+        dirs.push(dir.into());
+    }
+    for dir in dirs {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let src = entry.path();
+            let name = src.file_name().unwrap().to_str().unwrap();
+            if name.starts_with("out-") || !name.ends_with(".xlsx") {
+                continue;
+            }
+            let folder = tempfile::tempdir().unwrap();
+            let path = folder.path().join(name);
+            let bytes = std::fs::read(&src).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            let ui = JadawelEditor::new().unwrap();
+            if jadawel_slint::open_editor_file(&ui, path.clone()).is_err() {
+                println!("refused {name}");
+                continue;
+            }
+            ui.set_ui_rtl(false);
+            ui.invoke_quick_save(false);
+            let warning = ui.get_save_warning();
+            let output = std::fs::read(&path).unwrap();
+            if warning.is_empty() {
+                assert!(ui.get_message().is_empty(), "{name}: {}", ui.get_message());
+                let book = parse_file(&src, &SecurityLimits::default()).unwrap();
+                assert_eq!(jadawel_core::losses::losses_on_save(&book), [], "{name}");
+                println!("retained {name}");
+            } else {
+                assert_eq!(output, bytes, "{name}");
+                println!("warned {name}: {warning}");
+                ui.invoke_quick_save(true);
+                assert!(ui.get_message().is_empty(), "{name}: {}", ui.get_message());
+                assert!(ui.get_save_warning().is_empty(), "{name}");
+                ui.invoke_quick_save(false);
+                assert!(ui.get_save_warning().is_empty(), "{name}");
+            }
+            // Reopen the writer's output as a new document and make a real edit.
+            let second = JadawelEditor::new().unwrap();
+            jadawel_slint::open_editor_file(&second, path.clone()).unwrap();
+            act(&second, A::AddSheet, 0);
+            assert!(second.get_dirty(), "{name}");
+            second.invoke_quick_save(false);
+            if !second.get_save_warning().is_empty() {
+                second.invoke_quick_save(true);
+            }
+            assert!(
+                second.get_save_warning().is_empty(),
+                "{name}: {}",
+                second.get_save_warning()
+            );
+            assert!(!second.get_dirty(), "{name}");
+        }
+    }
+}
+
 #[test]
 fn hidden_sheet_navigation_and_exports() {
     use std::io::{Cursor, Read, Write};
@@ -1912,7 +2008,8 @@ fn hidden_sheet_navigation_and_exports() {
 fn toolbar_preserves_quick_commands() {
     let w = editor(EditSession::new_blank(true));
     let expected = [
-        (0, "Save a new copy"),
+        (0, "Save"),
+        (101, "Save as"),
         (1, "Export workbook or active sheet"),
         (2, "Undo"),
         (3, "Redo"),
@@ -1990,13 +2087,127 @@ fn toolbar_preserves_quick_commands() {
             w.window().set_size(LogicalSize::new(width, 700.));
             let commands = w.get_commands();
             assert_eq!(commands.row_count(), expected.len());
-            for (row, (id, name)) in expected.into_iter().enumerate() {
-                let command = commands.row_data(row).unwrap();
-                assert_eq!(command.id, id);
+            for (id, name) in expected {
+                let command = commands.iter().find(|c| c.id == id).unwrap();
                 assert_eq!(command.en.as_str(), name);
                 assert!(!command.ar.is_empty());
             }
         }
+    }
+}
+
+#[test]
+fn csv_save_asks_for_a_new_workbook() {
+    i_slint_backend_testing::init_no_event_loop();
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("data.csv");
+    std::fs::write(&path, b"a,b\r\n1,2\r\n").unwrap();
+    let ui = JadawelEditor::new().unwrap();
+    jadawel_slint::open_editor_file(&ui, path.clone()).unwrap();
+    ui.invoke_quick_save(false);
+    assert_eq!(ui.get_dialog(), "save");
+    assert!(ui.get_parameter().ends_with(".xlsx"));
+    assert_eq!(std::fs::read(path).unwrap(), b"a,b\r\n1,2\r\n");
+}
+
+/// Real workbooks have formulas. Changing a number behind one is an everyday
+/// save: no question, and the parts the editor does not know stay.
+#[test]
+fn a_formula_workbook_with_unknown_parts_saves_without_a_question() {
+    use std::io::{Cursor, Write};
+    i_slint_backend_testing::init_no_event_loop();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("مبيعات.xlsx");
+    let mut session = EditSession::new_blank(true);
+    session.set_cell_input(0, 0, 0, "2").unwrap();
+    session.set_cell_input(0, 0, 1, "=A1*10").unwrap();
+    let bytes = jadawel_core::write_xlsx(session.workbook()).unwrap();
+    let mut zip = zip::ZipWriter::new_append(Cursor::new(bytes)).unwrap();
+    let options = zip::write::SimpleFileOptions::default();
+    zip.start_file("customXml/item1.xml", options).unwrap();
+    zip.write_all(b"<kept/>").unwrap();
+    std::fs::write(&path, zip.finish().unwrap().into_inner()).unwrap();
+
+    let ui = JadawelEditor::new().unwrap();
+    jadawel_slint::open_editor_file(&ui, path.clone()).unwrap();
+    ui.show().unwrap();
+    ui.invoke_focus_grid();
+    for (typed, result) in [("5", 50.), ("6", 60.)] {
+        input(&ui, typed);
+        ctrl(&ui, "s");
+        assert!(
+            ui.get_save_warning().is_empty(),
+            "{}",
+            ui.get_save_warning()
+        );
+        assert!(!ui.get_dirty(), "{}", ui.get_message());
+        let book = parse_file(&path, &SecurityLimits::default()).unwrap();
+        let cell = book.sheets[0].get_cell(0, 1).unwrap();
+        assert_eq!(cell.value, jadawel_core::model::CellValue::Number(result));
+        let file = std::fs::File::open(&path).unwrap();
+        let mut zip = zip::ZipArchive::new(file).unwrap();
+        assert!(zip.by_name("customXml/item1.xml").is_ok());
+    }
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn an_interrupted_save_is_offered_once() {
+    i_slint_backend_testing::init_no_event_loop();
+    let bytes = |text: &str| {
+        let mut session = EditSession::new_blank(false);
+        session.set_cell_input(0, 0, 0, text).unwrap();
+        jadawel_core::write_xlsx(session.workbook()).unwrap()
+    };
+    for (rtl, tabs, opens, stays) in [
+        (false, 0, true, true),
+        (true, 1, false, false),
+        (true, 2, false, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.xlsx");
+        maktab_kit::store::simulate_interrupted(&path, &bytes("now"), &bytes("other")).unwrap();
+        let ui = JadawelEditor::new().unwrap();
+        ui.set_ui_rtl(rtl);
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let log = opened.clone();
+        ui.on_open_file(move |path| {
+            log.borrow_mut().push(path.into());
+            true
+        });
+        jadawel_slint::open_editor_file(&ui, path.clone()).unwrap();
+        ui.show().unwrap();
+        // The app puts the keyboard on the grid last. The question keeps it.
+        ui.invoke_focus_grid();
+        let label = if rtl {
+            "نسخة مستردة"
+        } else {
+            "recovered"
+        };
+        let other = dir.path().join(format!("book ({label}).xlsx"));
+        assert!(ui.get_save_warning().contains(label));
+        assert_eq!(std::fs::read(&other).unwrap(), bytes("other"));
+        for _ in 0..tabs {
+            press(&ui, Key::Tab);
+        }
+        press(&ui, Key::Return);
+        assert!(ui.get_save_warning().is_empty());
+        assert!(ui.get_message().is_empty(), "{}", ui.get_message());
+        assert_eq!(opened.borrow().len(), usize::from(opens));
+        assert_eq!(other.exists(), stays);
+        let again = JadawelEditor::new().unwrap();
+        jadawel_slint::open_editor_file(&again, path.clone()).unwrap();
+        assert!(again.get_save_warning().is_empty());
+        // It does not stand in the way of a save.
+        input(&again, "next");
+        // Closing takes the place of an open question.
+        again.show().unwrap();
+        again.set_save_warning("a question".into());
+        again.window().dispatch_event(WindowEvent::CloseRequested);
+        assert!(again.get_save_warning().is_empty() && again.get_dialog() == "discard");
+        press(&again, Key::Escape);
+        again.invoke_quick_save(false);
+        assert!(!again.get_dirty(), "{}", again.get_save_warning());
     }
 }
 
