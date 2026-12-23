@@ -270,7 +270,7 @@ fn names(
             let mut content = node.children();
             let first = content.next()?.range().start;
             let last = content
-                .last()
+                .next_back()
                 .map_or(node.first_child()?.range().end, |n| n.range().end);
             edits.replace(first..last, crate::table_xml::escape_xml_text(&value));
         }
