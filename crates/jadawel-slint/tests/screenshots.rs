@@ -55,6 +55,11 @@ fn hover(component: &impl ComponentHandle, labels: &[&str]) {
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(700));
 }
 
+/// Leave what a save that was cut short leaves: the file and another version.
+fn interrupted(path: &Path, now: &[u8], other: &[u8]) {
+    maktab_kit::store::simulate_interrupted(path, now, other).unwrap();
+}
+
 fn cell(text: &str) -> Cell {
     Cell {
         value: CellValue::Text(Arc::from(text)),
@@ -145,12 +150,17 @@ fn screenshots() {
             assert!(paper > 100_000, "expected a Graphite canvas");
         } else {
             let tokens = editor.global::<jadawel_slint::Tokens>();
+            // Document windows have readable colours of their own for the app's
+            // accent. With the Kit's accent, nothing at all may differ.
+            let accent = tokens.get_accent();
+            tokens.set_accent(slint::Color::from_rgb_u8(0x6d, 0x8e, 0xf0));
             let actual = editor.window().take_snapshot().unwrap();
             assert_eq!((actual.width(), actual.height()), (1440, 900));
             tokens.set_document_chrome(false);
             let baseline = editor.window().take_snapshot().unwrap();
             assert!(actual.as_bytes() == baseline.as_bytes());
             tokens.set_document_chrome(true);
+            tokens.set_accent(accent);
         }
     }
     // Use the actual editor export callbacks on the same open document.
@@ -191,6 +201,47 @@ fn screenshots() {
         editor.invoke_ask_update(false);
     }
     editor.set_update_phase(jadawel_slint::UpdatePhase::Idle);
+    // The two questions of a save, over the document.
+    let window = editor.window();
+    window.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 2. });
+    let size = LogicalSize::new(1200., 760.);
+    window.set_size(size.to_physical(2.));
+    window.dispatch_event(WindowEvent::Resized { size });
+    for (rtl, lost) in [
+        (
+            true,
+            "سيؤدي استبدال الملف إلى فقدان ما يلي منه:\n• الملاحظات والتعليقات: \u{2068}الزيارات\u{2069}\n• الألوان والأيقونات حسب القواعد (التنسيق الشرطي): \u{2068}الزيارات\u{2069}، \u{2068}الفروع\u{2069}",
+        ),
+        (
+            false,
+            "Replacing the file will remove this from it:\n• Notes and comments: \u{2068}Visits\u{2069}\n• Colours and icons by rule (conditional formatting): \u{2068}Visits\u{2069}, \u{2068}Branches\u{2069}",
+        ),
+    ] {
+        editor.set_ui_rtl(rtl);
+        for dark in [true, false] {
+            editor.set_dark_theme(dark);
+            let name = |kind: &str| {
+                let language = if rtl { "ar" } else { "en" };
+                let theme = if dark { "dark" } else { "light" };
+                folder.join(format!("save-{kind}-{language}-{theme}-2x.png"))
+            };
+            editor.set_save_warning(lost.into());
+            editor.invoke_focus_grid();
+            save(&editor, &name("replace"));
+            editor.set_save_warning("".into());
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("Library visits.xlsx");
+            interrupted(&path, b"now", b"before");
+            let document = maktab_kit::store::Document::from_input(&path, b"now".to_vec());
+            let found = document.take_recovery(rtl).unwrap();
+            editor.invoke_offer_recovered(found.message(rtl).into());
+            save(&editor, &name("recovered"));
+            editor.window().dispatch_event(WindowEvent::KeyPressed {
+                text: slint::platform::Key::Escape.into(),
+            });
+            assert!(editor.get_save_warning().is_empty());
+        }
+    }
     editor.hide().unwrap();
 
     website::capture(folder);

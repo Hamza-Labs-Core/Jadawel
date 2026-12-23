@@ -141,6 +141,7 @@ jobs:
             ${{ runner.temp }}/website/retina-hijri-??-*.png
             ${{ runner.temp }}/website/detail-hijri-??-*.png
             ${{ runner.temp }}/website/compact-??-*.png
+            ${{ runner.temp }}/website/save-*-2x.png
           if-no-files-found: error
 
   debug-tests:

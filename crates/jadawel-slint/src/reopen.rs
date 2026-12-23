@@ -12,7 +12,7 @@ use jadawel_core::{parse_file, SecurityLimits, Workbook};
 use maktab_kit::update::{reopen, UpdateConfig, UpdateError};
 
 use crate::update::UpdateInjection;
-use crate::{EditAction, JadawelEditor, SystemClipboard};
+use crate::{EditAction, JadawelEditor, OpenedFile, SystemClipboard};
 
 /// What a window opens with.
 #[derive(Clone, Default)]
@@ -31,35 +31,43 @@ impl Opening {
         let Some(path) = &self.file else {
             return Ok(None);
         };
-        tracing::info!(
-            kind = file_kind(path),
-            size = std::fs::metadata(path).ok().map(|file| file.len()),
-            "opening spreadsheet file"
-        );
+        log_opening(path);
         parse_file(path, &SecurityLimits::default())
+            .map(Some)
+            .map_err(|e| format!("Error opening {}: {e}", path.display()))
+    }
+
+    /// The file for a window, which can save it in place.
+    fn read(&self) -> Result<Option<OpenedFile>, String> {
+        let Some(path) = &self.file else {
+            return Ok(None);
+        };
+        log_opening(path);
+        OpenedFile::read(path)
             .map(Some)
             .map_err(|e| format!("Error opening {}: {e}", path.display()))
     }
 
     /// The app's one window: the editor, on the file or on a blank workbook.
     pub fn window(&self) -> Result<JadawelEditor, String> {
-        self.window_on(self.load()?, None)
+        self.window_on(self.read()?, None)
     }
 
     fn window_on(
         &self,
-        book: Option<Workbook>,
+        opened: Option<OpenedFile>,
         updates: Option<UpdateInjection>,
     ) -> Result<JadawelEditor, String> {
-        let (session, rtl) = match book {
-            Some(book) => {
-                let first = book.sheets.iter().find(|s| s.is_visible());
-                let rtl = first.is_some_and(|s| s.right_to_left);
-                (EditSession::from_workbook(book), self.rtl.unwrap_or(rtl))
+        let (session, source, document, rtl) = match opened {
+            Some(file) => {
+                let mut sheets = file.session.workbook().sheets.iter();
+                let first = sheets.find(|s| s.is_visible());
+                let rtl = self.rtl.unwrap_or(first.is_some_and(|s| s.right_to_left));
+                (file.session, Some(file.path), file.document, rtl)
             }
             None => {
                 let rtl = self.rtl.unwrap_or(true);
-                (EditSession::new_blank(rtl), rtl)
+                (EditSession::new_blank(rtl), None, Default::default(), rtl)
             }
         };
         let sheets = &session.workbook().sheets;
@@ -71,8 +79,14 @@ impl Opening {
         win.set_ui_rtl(rtl);
         win.set_dark_theme(self.dark);
         let clipboard = Arc::new(SystemClipboard);
-        crate::editor::bind_editor_inner(&win, session, self.file.clone(), updates, clipboard)
+        crate::editor::bind_editor_inner(&win, session, source, document, updates, clipboard)
             .map_err(|e| e.to_string())?;
+        // Another file gets another window, as when it is opened on the desktop.
+        win.on_open_file(|path| {
+            std::env::current_exe()
+                .and_then(|app| std::process::Command::new(app).arg(path.as_str()).spawn())
+                .is_ok()
+        });
         if let Some(index) = sheet {
             win.invoke_action(EditAction::SelectSheet, index as i32);
         }
@@ -98,16 +112,17 @@ pub fn start_window(
         None => (None, false),
     };
     let win = match closed {
-        None => opening.window_on(opening.load()?, updates)?,
+        None => opening.window_on(opening.read()?, updates)?,
         Some((path, view)) => {
             let view = View::parse(&view);
             let again = Opening {
                 file: Some(path.clone()),
+                rtl: view.as_ref().map(|view| view.rtl),
                 ..Default::default()
             };
-            match again.load() {
-                Ok(book) => {
-                    let win = again.window_on(book, updates)?;
+            match again.read() {
+                Ok(file) => {
+                    let win = again.window_on(file, updates)?;
                     if let Some(view) = view {
                         win.invoke_restore_view(view.to_string().into());
                     }
@@ -139,6 +154,14 @@ pub fn start_window(
         }.into());
     }
     Ok(win)
+}
+
+fn log_opening(path: &Path) {
+    tracing::info!(
+        kind = file_kind(path),
+        size = std::fs::metadata(path).ok().map(|file| file.len()),
+        "opening spreadsheet file"
+    );
 }
 
 /// The type of a file for the log, which gets neither its name nor its folder.
@@ -247,9 +270,11 @@ mod tests {
             );
         }
         let data = zip.finish().unwrap().into_inner();
-        let limits = SecurityLimits::default();
-        let book = jadawel_core::parse_bytes(&data, Some("b.xlsx"), &limits).unwrap();
-        let win = Opening::default().window_on(Some(book), None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b.xlsx");
+        std::fs::write(&path, data).unwrap();
+        let file = OpenedFile::read(&path).unwrap();
+        let win = Opening::default().window_on(Some(file), None).unwrap();
         win.window().set_size(slint::LogicalSize::new(1360., 840.));
         win.show().unwrap();
         win
