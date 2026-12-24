@@ -65,7 +65,7 @@ Cells that use a function from the macros keep their last result. Jadawel cannot
 2. The save window of your system opens with a suggested name. Choose the folder, the name and the type: `.xlsx`, `.xlsm` (with macros), `.xltx` (template) or `.xltm` (template with macros).
 3. Choose **Save**.
 
-If you choose a file that is already there, the system asks before you replace it. Some Linux desktops have no save window. There Jadawel asks for a path, and a path you type never replaces a file. After the save, the title bar shows the new file, and <kbd>Ctrl+S</kbd> saves there.
+If you choose a file that is already there, the system asks before you replace it. If another program changes that file while Jadawel saves, Jadawel leaves it as it is and tells you. Save again to replace it. Some Linux desktops have no save window. There Jadawel asks for a path, and a path you type never replaces a file. After the save, the title bar shows the new file, and <kbd>Ctrl+S</kbd> saves there.
 
 - If something would be left out, the dialog lists it with the names of its sheets. Scroll a long list with the mouse or with <kbd>Page Down</kbd> and <kbd>Page Up</kbd>.
 - If some formulas could not be recalculated, Jadawel asks you to continue with the saved results. Choose **Use cached results** to go on, or **Cancel**.
@@ -96,7 +96,7 @@ Export writes a file and leaves the saved state of the workbook as it was.
 
 1. Press <kbd>Ctrl+K</kbd> and run **Export workbook or active sheet**, choose **Export** on the side rail, or choose **File** > **Export workbook or active sheet**.
 2. The save window of your system opens. Choose the folder, the name and the type.
-3. Choose **Save**. You cannot export over the file that is open in the window.
+3. Choose **Save**. You cannot export over the file that is open in the window. A file that another program changes meanwhile is not replaced, as with **Save as**.
 
 - **Excel** files (`.xlsx`, `.xlsm`, `.xltx`, `.xltm`) hold the whole workbook, with the same limits as a save. See [What a saved file loses](02-open-and-save.md#what-a-saved-file-loses).
 - **CSV** and **TSV** write the active sheet only, as text, the way the cells show it. A CSV file separates values with commas. A TSV file separates them with tabs. Formulas, formatting and charts are not in these files. Text that starts with `=`, `+`, `-` or `@` gets a `'` in front of it, so that another program does not run it as a formula.

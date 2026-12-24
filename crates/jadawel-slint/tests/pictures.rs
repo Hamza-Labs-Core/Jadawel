@@ -4,6 +4,7 @@
 use std::io::{Cursor, Write};
 use std::sync::Arc;
 
+use i_slint_backend_testing::{AccessibleLiveness, ElementHandle};
 use jadawel_core::{write_xlsx, EditSession, SecurityLimits};
 use jadawel_slint::print::to_pdf;
 use jadawel_slint::{bind_editor_with_clipboard, EditAction as A, JadawelEditor, MemoryClipboard};
@@ -323,9 +324,18 @@ fn the_keyboard_goes_from_one_picture_to_the_next() {
         ] {
             w.invoke_run_command(NEXT);
             assert_eq!(w.get_address(), cell);
-            let said = w.get_message();
+            let said = w.get_info();
             assert!(said.contains(wanted), "{said}");
+            // It is no warning, and a screen reader says it.
+            assert!(w.get_shows_info() && w.get_message().is_empty());
+            let is_told = ElementHandle::find_by_accessible_label(&w, &said)
+                .any(|e| e.accessible_live_region() == Some(AccessibleLiveness::Polite));
+            assert!(is_told, "{said}");
         }
+        // It goes with the next command.
+        assert!(w.invoke_navigate(1, 0, false));
+        assert!(!w.get_shows_info());
+        assert_eq!(w.get_info(), "");
         for wanted in [shows[0], shows[3], bay, "Mark"] {
             assert!(w.get_chart_summary().contains(wanted), "{wanted}");
         }
