@@ -7,7 +7,7 @@ use super::spec::*;
 use super::typed::{date_text, typed, typed_number};
 use crate::edit::{check_formula_length, shift_formula_relative};
 use crate::keep::{child, elements, is_on, raw, tag_name, write_areas, Edits};
-use crate::model::{CellValue, Color, MergedRange, Workbook};
+use crate::model::{CellError, CellValue, Color, MergedRange, Workbook};
 use crate::parser::xlsx::parse_color_node;
 use crate::table::DxfStyle;
 use crate::table_xml::{escape_xml_attr, escape_xml_text};
@@ -24,6 +24,8 @@ const XM: &str = "http://schemas.microsoft.com/office/excel/2006/main";
 const MAX_RULES: usize = 20_000;
 /// The largest number that the format has for the place of a rule.
 const MAX_PRIORITY: i64 = i32::MAX as i64;
+/// More cells than this are not looked at to see whether rules are for dates.
+const MAX_DATE_CELLS: usize = 2_000_000;
 /// Excel's limit for a text in a formula.
 const MAX_TEXT: usize = 255;
 
@@ -94,7 +96,7 @@ fn shown(wb: &Workbook, formula: &str, dates: bool) -> String {
         let date = if dates { date_text(wb, n) } else { None };
         return date.unwrap_or_else(|| formula.to_owned());
     }
-    if ["TRUE", "FALSE"].contains(&formula) {
+    if ["TRUE", "FALSE"].contains(&formula) || CellError::from_code(formula).is_some() {
         return formula.to_owned();
     }
     if let Some(text) = text_in(formula) {
@@ -679,29 +681,55 @@ fn read_bar(wb: &Workbook, entry: &Entry<'_, '_>, dates: bool) -> Option<RuleTes
     })
 }
 
-/// Whether the first number in these cells is a date.
-fn has_dates(wb: &Workbook, sheet: usize, areas: &[MergedRange]) -> bool {
+/// Whether a rule says a number itself, which can be a date.
+fn has_own_number(node: Node<'_, '_>) -> bool {
+    let is_number = |text: Option<&str>| text.is_some_and(|t| t.trim().parse::<f64>().is_ok());
+    node.descendants().any(|node| match node.tag_name().name() {
+        "formula" | "f" => is_number(node.text()),
+        "cfvo" => is_number(node.attribute("val")),
+        _ => false,
+    })
+}
+
+/// Whether these cells have numbers, and all of them are dates. `left` is how many cells may
+/// still be looked at. After that a date is shown as its number, which is right too.
+fn has_dates(wb: &Workbook, sheet: usize, areas: &[MergedRange], left: &mut usize) -> bool {
     let Some(sheet) = wb.sheets.get(sheet) else {
         return false;
     };
-    let mut cells = areas.iter().take(20).flat_map(|area| {
-        let rows = sheet
-            .cells
-            .range((area.start_row, 0)..=(area.end_row, u32::MAX));
-        rows.take(1000)
-            .filter(|((_, col), _)| (area.start_col..=area.end_col).contains(col))
-            .map(|(_, cell)| cell)
-    });
-    let number = cells.find(|cell| matches!(cell.value, CellValue::Number(_)));
-    let code = number.and_then(|cell| wb.format_code_for(cell.style_id));
-    code.is_some_and(crate::numfmt::is_calendar_date)
+    let mut has_date = false;
+    for area in areas {
+        let rows = (area.start_row, 0)..=(area.end_row, u32::MAX);
+        for (&(_, col), cell) in sheet.cells.range(rows) {
+            if *left == 0 {
+                return false;
+            }
+            *left -= 1;
+            let is_in = (area.start_col..=area.end_col).contains(&col);
+            if !is_in || !matches!(cell.value, CellValue::Number(_)) {
+                continue;
+            }
+            let code = wb.format_code_for(cell.style_id);
+            if !code.is_some_and(crate::numfmt::is_calendar_date) {
+                return false;
+            }
+            has_date = true;
+        }
+    }
+    has_date
 }
 
-fn info(wb: &Workbook, sheet: usize, id: usize, entry: &Entry<'_, '_>) -> RuleInfo {
+fn info(
+    wb: &Workbook,
+    sheet: usize,
+    id: usize,
+    entry: &Entry<'_, '_>,
+    left: &mut usize,
+) -> RuleInfo {
     let node = entry.node;
     let areas = areas_of(node);
     let anchor = crate::keep::anchor(&areas);
-    let dates = has_dates(wb, sheet, &areas);
+    let dates = has_own_number(node) && has_dates(wb, sheet, &areas, left);
     let format = node.attribute("dxfId").and_then(|id| id.parse().ok());
     let known = format.map_or(Some(DxfStyle::default()), |id: usize| {
         wb.dxf_styles.get(id).cloned()
@@ -740,8 +768,9 @@ pub fn sheet_rules(wb: &Workbook, index: usize) -> Vec<RuleInfo> {
     if entries.len() > MAX_RULES {
         return Vec::new();
     }
+    let mut left = MAX_DATE_CELLS;
     let mut all: Vec<(i64, RuleInfo)> = (entries.iter().enumerate())
-        .map(|(id, entry)| (entry.priority(), info(wb, index, id, entry)))
+        .map(|(id, entry)| (entry.priority(), info(wb, index, id, entry, &mut left)))
         .collect();
     all.sort_by_key(|(priority, _)| *priority);
     all.into_iter().map(|(_, info)| info).collect()

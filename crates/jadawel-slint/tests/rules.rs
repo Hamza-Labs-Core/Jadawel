@@ -266,7 +266,11 @@ fn row(text: &str, cells: &str) -> (String, String) {
 
 /// A sheet with 1 to 5 in A1:A5, which are selected.
 fn numbers() -> JadawelEditor {
-    i_slint_backend_testing::init_no_event_loop();
+    thread_local! {
+        // A test can have more than one window, but only one platform.
+        static READY: std::cell::OnceCell<()> = const { std::cell::OnceCell::new() };
+    }
+    READY.with(|ready| *ready.get_or_init(i_slint_backend_testing::init_no_event_loop));
     let mut s = EditSession::new_blank(false);
     for n in 0..5 {
         s.set_cell_input(0, n, 0, &(n + 1).to_string()).unwrap();
@@ -407,8 +411,8 @@ fn closing_the_rules_keeps_what_is_typed() {
 #[test]
 fn the_keyboard_lives_on_after_apply() {
     let w = numbers();
+    // Without a rule, the kinds are open.
     click(&w, "Conditional formatting");
-    click(&w, "New rule");
     click(&w, "Compare values");
     w.invoke_focus_grid(); // as a click on a cell does
     click(&w, "Value or formula");
@@ -421,6 +425,47 @@ fn the_keyboard_lives_on_after_apply() {
     let before = w.get_address();
     press(&w, Key::UpArrow);
     assert_ne!(w.get_address(), before);
+}
+
+/// The keyboard goes from a field of the rule to the formula bar, or to the open cell.
+#[test]
+fn a_cell_takes_the_keyboard_back_from_a_rule() {
+    for (in_bar, enters) in [(true, true), (true, false), (false, true), (false, false)] {
+        let way = format!("formula bar: {in_bar}, Return: {enters}");
+        let w = numbers();
+        // One cell, so that Return goes to the one below.
+        assert!(w.invoke_navigate(-1, 0, false));
+        let (address, original) = (w.get_address(), w.get_draft());
+        assert_eq!((address.as_str(), original.as_str()), ("A4", "4"));
+        click(&w, "Conditional formatting");
+        click(&w, "Compare values");
+        w.invoke_focus_grid();
+        if in_bar {
+            click(&w, "Value or formula");
+            w.invoke_focus_formula();
+        } else {
+            write(&w, "7");
+            click(&w, "Value or formula");
+            click(&w, "A4");
+        }
+        write(&w, "77");
+        assert!(w.get_draft().contains("77"), "{way}: {}", w.get_draft());
+        let typed = w.get_draft();
+        press(&w, if enters { Key::Return } else { Key::Escape });
+        if enters {
+            assert_eq!(w.get_address(), "A5", "{way}");
+            press(&w, Key::UpArrow);
+            assert_eq!(w.get_draft(), typed, "{way}");
+        } else {
+            assert_eq!(
+                (w.get_address(), w.get_draft()),
+                (address, original),
+                "{way}"
+            );
+        }
+        // The next letter begins anew in a cell.
+        assert!(w.get_grid_has_focus(), "{way}");
+    }
 }
 
 #[test]

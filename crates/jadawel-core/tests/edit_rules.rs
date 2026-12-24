@@ -519,6 +519,17 @@ fn values_are_typed_as_in_a_cell() {
         add(&mut s, "A1", greater(typed));
         assert_eq!(told(&s)[0].0.test, greater(shown), "{typed}");
     }
+    // The file has the error itself, and the form shows it as it was typed.
+    for typed in ["#N/A", "#DIV/0!"] {
+        let mut s = book();
+        add(&mut s, "A1", greater(typed));
+        let name = format!("error-{}", typed.len());
+        let (read, package) = again(&name, &s);
+        assert!(package
+            .text(SALES)
+            .contains(&format!("<formula>{typed}</formula>")));
+        assert_eq!(told(&read)[0].0.test, greater(typed));
+    }
     // The smaller one comes first in the file, whatever the order was.
     add(
         &mut s,
@@ -670,6 +681,11 @@ fn a_rule_for_dates_shows_dates() {
         assert_eq!(told(&s)[0].0.test, greater(typed));
         add(&mut s, "B1:B10", greater(typed));
         assert_ne!(told(&s)[0].0.test, greater(typed), "no dates there");
+    }
+    // Dates come first here, but there are amounts beside them.
+    for cells in ["A1:B10", "A1:A10, B1:B10"] {
+        add(&mut s, cells, greater("1000"));
+        assert_eq!(told(&s)[0].0.test, greater("1000"), "{cells}");
     }
     let list = told(&s);
     assert_eq!(told(&again("dates", &s).0), list);
