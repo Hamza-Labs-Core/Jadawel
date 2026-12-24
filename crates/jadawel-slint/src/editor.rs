@@ -650,10 +650,17 @@ fn statistics(
         let (top, left, bottom, right) = corners(*area);
         let cells = sheet.cells.range((top, left)..=(bottom, right));
         // A cell in several areas counts once.
+        let before = areas[..at].iter().filter(|other| {
+            other.start_row <= bottom
+                && other.end_row >= top
+                && other.start_col <= right
+                && other.end_col >= left
+        });
+        let before: Vec<_> = before.collect();
         cells.filter(move |(&(row, column), _)| {
             (left..=right).contains(&column)
                 && !sheet.filtered_out(row)
-                && !areas[..at].iter().any(|area| area.contains(row, column))
+                && !before.iter().any(|area| area.contains(row, column))
         })
     });
     for (_, cell) in cells {
@@ -1284,7 +1291,7 @@ impl Editor {
 
     /// The first and last row and column that an action is for.
     fn selected_cells(&self) -> (u32, u32, u32, u32) {
-        corners(self.selection().area_on(self.current()))
+        corners(self.viewport.cells_of(self.selection(), self.current()))
     }
 
     /// The cell that typing goes to: of a merged cell, the one that holds its value.

@@ -99,6 +99,59 @@ impl ClipContent {
     }
 }
 
+/// The rows or columns that are copied. In the copy they are close together.
+struct Taken {
+    /// The first and the last line of each run, and where it begins in the copy.
+    runs: Vec<(u32, u32, u32)>,
+    count: u32,
+}
+
+impl Taken {
+    fn new(lines: impl Iterator<Item = u32>) -> Self {
+        let mut runs: Vec<(u32, u32, u32)> = Vec::new();
+        let mut count = 0;
+        for line in lines {
+            match runs.last_mut() {
+                Some(run) if run.1 + 1 == line => run.1 = line,
+                _ => runs.push((line, line, count)),
+            }
+            count += 1;
+        }
+        Self { runs, count }
+    }
+
+    /// Where the first and the last of these lines that are copied are in the copy.
+    fn places(&self, first: u32, last: u32) -> Option<(u32, u32)> {
+        let from = self.runs.partition_point(|run| run.1 < first);
+        let to = self.runs.partition_point(|run| run.0 <= last);
+        let runs = self.runs.get(from..to)?;
+        let (start, end) = (runs.first()?, runs.last()?);
+        Some((
+            start.2 + first.saturating_sub(start.0),
+            end.2 + last.min(end.1) - end.0,
+        ))
+    }
+
+    fn place(&self, line: u32) -> Option<u32> {
+        self.places(line, line).map(|(place, _)| place)
+    }
+
+    /// Whether all of these lines are copied.
+    fn holds(&self, first: u32, last: u32) -> bool {
+        let places = self.places(first, last);
+        places.is_some_and(|(start, end)| end - start == last - first)
+    }
+
+    /// Whether a formula that fills these lines can fill them again in the copy: none is
+    /// missing, or only the last ones and nothing comes after them.
+    fn fits(&self, first: u32, last: u32) -> bool {
+        self.places(first, last).is_some_and(|(start, end)| {
+            let is_all = end - start == last - first;
+            is_all || end + 1 == self.count && self.holds(first, first + (end - start))
+        })
+    }
+}
+
 /// A formula and the cell that its relative references count from.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ClipFormula {
@@ -178,10 +231,19 @@ impl Clip {
         formulas.any(|f| f.text.contains('['))
     }
 
+    /// The cells of a part of the copy.
+    fn part(
+        &mut self,
+        first: (u32, u32),
+        last: (u32, u32),
+    ) -> impl Iterator<Item = (&(u32, u32), &mut ClipCell)> + '_ {
+        let cells = self.cells.range_mut(first..=last);
+        cells.filter(move |((_, c), _)| (first.1..=last.1).contains(c))
+    }
+
     /// The results of an array formula that is not all here stay as values.
     fn tear_array(&mut self, first: (u32, u32), last: (u32, u32)) {
-        let cells = self.cells.range_mut((first.0, first.1)..=(last.0, last.1));
-        for (_, cell) in cells.filter(|((_, c), _)| (first.1..=last.1).contains(c)) {
+        for (_, cell) in self.part(first, last) {
             (cell.array, cell.formula) = (None, None);
             cell.lost = Some(Lost::Array);
         }
@@ -189,36 +251,51 @@ impl Clip {
 
     /// Copy a range. Rows that a filter hides are left out, as in Excel.
     pub fn copy(wb: &Workbook, sheet: &Sheet, range: MergedRange) -> Self {
+        let rows = range.start_row..=range.end_row;
+        let cols = range.start_col..=range.end_col;
+        let from_ref = std::slice::from_ref;
+        Self::copy_areas(wb, sheet, from_ref(&rows), from_ref(&cols))
+    }
+
+    /// Copy the cells where these rows and columns meet, close together. Both are in order,
+    /// and none of them is there twice. Rows that a filter hides are left out.
+    pub fn copy_areas(
+        wb: &Workbook,
+        sheet: &Sheet,
+        rows: &[RangeInclusive<u32>],
+        cols: &[RangeInclusive<u32>],
+    ) -> Self {
         let mut clip = Self::empty(true, false);
-        clip.cols = range.end_col - range.start_col + 1;
-        let rows: Vec<u32> = (range.start_row..=range.end_row)
-            .filter(|&r| !sheet.filtered_out(r))
-            .collect();
-        clip.rows = rows.len() as u32;
-        let place = |row: u32| rows.binary_search(&row).ok().map(|i| i as u32);
-        let index = wb.sheets.iter().position(|page| std::ptr::eq(page, sheet));
-        clip.rules = index.map(|index| {
-            CopiedRules::of(wb, index, range, |first, last| {
-                let start = rows.partition_point(|&row| row < first) as u32;
-                let end = rows.partition_point(|&row| row <= last) as u32;
-                (start < end).then(|| (start, end - 1))
+        let rows = rows.iter().cloned().flatten();
+        let rows = Taken::new(rows.filter(|&r| !sheet.filtered_out(r)));
+        let cols = Taken::new(cols.iter().cloned().flatten());
+        (clip.rows, clip.cols) = (rows.count, cols.count);
+        // Where the part of a range that is copied is in the copy.
+        let place = |range: &MergedRange| {
+            let (start_row, end_row) = rows.places(range.start_row, range.end_row)?;
+            let (start_col, end_col) = cols.places(range.start_col, range.end_col)?;
+            Some(MergedRange {
+                start_row,
+                start_col,
+                end_row,
+                end_col,
             })
-        });
+        };
+        let index = wb.sheets.iter().position(|page| std::ptr::eq(page, sheet));
+        clip.rules = index.map(|index| CopiedRules::placed(wb, index, place));
         // An array formula is copied as one only if all of it is.
         let whole = |array: &MergedRange| {
-            range.contains(array.start_row, array.start_col)
-                && range.contains(array.end_row, array.end_col)
-                && (array.start_row..=array.end_row).all(|r| place(r).is_some())
+            rows.holds(array.start_row, array.end_row) && cols.holds(array.start_col, array.end_col)
         };
         let mut styles: HashMap<usize, usize> = HashMap::new();
-        for (&(r, c), cell) in sheet
-            .cells
-            .range((range.start_row, range.start_col)..=(range.end_row, range.end_col))
-        {
-            if c < range.start_col || c > range.end_col {
+        let left = cols.runs.first().map_or(0, |run| run.0);
+        let right = cols.runs.last().map_or(0, |run| run.1);
+        let filled = (rows.runs.iter())
+            .flat_map(|&(first, last, _)| sheet.cells.range((first, left)..=(last, right)));
+        for (&(r, c), cell) in filled {
+            let (Some(row), Some(col)) = (rows.place(r), cols.place(c)) else {
                 continue;
-            }
-            let Some(row) = place(r) else { continue };
+            };
             let style = *styles.entry(cell.style_id).or_insert_with(|| {
                 let mut style = wb.style(cell.style_id).clone();
                 // Custom formats are numbered per workbook, so take the code along.
@@ -249,7 +326,7 @@ impl Clip {
                     spills: Some(cell.spill.is_some()),
                 });
             clip.cells.insert(
-                (row, c - range.start_col),
+                (row, col),
                 ClipCell {
                     content: ClipContent::Value(cell.value.clone()),
                     array: array
@@ -263,118 +340,56 @@ impl Clip {
                 },
             );
         }
-        for (&(row, col), cell) in &sheet.cells {
-            // The formula has to come along to fill the cells again.
-            let Some(results) = cell.array_range.filter(|_| cell.spill.is_some()) else {
+        for (&(row, col), cell) in sheet
+            .cells
+            .iter()
+            .filter(|(_, cell)| cell.formula.is_some())
+        {
+            let Some(range) = cell.array_range else {
                 continue;
             };
-            if !range.contains(row, col) || place(row).is_none() {
+            let Some(part) = place(&range) else {
+                continue;
+            };
+            let first = (part.start_row, part.start_col);
+            let last = (part.end_row, part.end_col);
+            if cell.spill.is_none() {
+                if !whole(&range) {
+                    clip.tear_array(first, last);
+                }
                 continue;
             }
-            for ((r, c), copied) in &mut clip.cells {
-                let (r, c) = (rows[*r as usize], range.start_col + c);
-                copied.spilled |= (r, c) != (row, col) && results.contains(r, c);
-            }
-        }
-        let arrays = sheet.cells.values().filter(|cell| cell.formula.is_some());
-        for array in arrays.filter_map(crate::model::Cell::fixed_array) {
-            let first = (
-                array.start_row.max(range.start_row),
-                array.start_col.max(range.start_col),
-            );
-            let last = (
-                array.end_row.min(range.end_row),
-                array.end_col.min(range.end_col),
-            );
-            if whole(&array) || first.0 > last.0 || first.1 > last.1 {
+            // The formula has to come along to fill the cells again.
+            if rows.place(row).is_none() || cols.place(col).is_none() {
                 continue;
             }
-            let start = rows.partition_point(|&r| r < first.0) as u32;
-            let end = rows.partition_point(|&r| r <= last.0) as u32;
-            if start < end {
-                clip.tear_array(
-                    (start, first.1 - range.start_col),
-                    (end - 1, last.1 - range.start_col),
-                );
+            // Without a line in the middle, its results would no longer be next to the
+            // cells that they were next to.
+            let fits = rows.fits(range.start_row, range.end_row)
+                && cols.fits(range.start_col, range.end_col);
+            if !fits {
+                clip.tear_array(first, last);
+                continue;
+            }
+            for (at, copied) in clip.part(first, last) {
+                copied.spilled |= *at != first;
             }
         }
         for m in &sheet.merged_cells {
-            if !(range.contains(m.start_row, m.start_col) && range.contains(m.end_row, m.end_col)) {
+            // Its text is in the first cell, so without that nothing is merged.
+            if rows.place(m.start_row).is_none() || cols.place(m.start_col).is_none() {
                 continue;
             }
-            let start = rows.partition_point(|&r| r < m.start_row) as u32;
-            let end = rows.partition_point(|&r| r <= m.end_row) as u32;
-            // Its text is in the first row, so without that nothing is merged.
-            if end > start && rows[start as usize] == m.start_row {
-                clip.merges.push(MergedRange {
-                    start_row: start,
-                    start_col: m.start_col - range.start_col,
-                    end_row: end - 1,
-                    end_col: m.end_col - range.start_col,
-                });
-            }
+            // Nor if only a part of it was selected. Hidden lines do not count.
+            let is_all = (m.start_row..=m.end_row)
+                .all(|r| rows.place(r).is_some() || sheet.is_row_hidden(r))
+                && (m.start_col..=m.end_col)
+                    .all(|c| cols.place(c).is_some() || sheet.is_col_hidden(c));
+            clip.merges.extend(place(m).filter(|_| is_all));
         }
         clip.merges
             .retain(|m| m.start_row != m.end_row || m.start_col != m.end_col);
         clip
-    }
-
-    /// Copy the cells where these rows and columns meet, close together. Either the rows
-    /// or the columns are one range.
-    pub fn copy_areas(
-        wb: &Workbook,
-        sheet: &Sheet,
-        rows: &[RangeInclusive<u32>],
-        cols: &[RangeInclusive<u32>],
-    ) -> Self {
-        let areas = rows.iter().flat_map(|rows| {
-            cols.iter().map(move |cols| MergedRange {
-                start_row: *rows.start(),
-                start_col: *cols.start(),
-                end_row: *rows.end(),
-                end_col: *cols.end(),
-            })
-        });
-        let mut clips = areas.map(|area| Self::copy(wb, sheet, area));
-        let mut all = clips.next().unwrap_or_else(|| Self::empty(true, false));
-        for clip in clips {
-            all.join(clip, cols.len() > 1);
-        }
-        all
-    }
-
-    /// Put another copy from the same sheet after this one, or below it.
-    fn join(&mut self, other: Self, is_after: bool) {
-        let (down, right) = if is_after {
-            (0, self.cols)
-        } else {
-            (self.rows, 0)
-        };
-        let first = self.styles.len() - 1;
-        self.styles.extend(other.styles.into_iter().skip(1));
-        self.source_styles
-            .extend(other.source_styles.into_iter().skip(1));
-        for ((row, col), mut cell) in other.cells {
-            if cell.style > 0 {
-                cell.style += first;
-            }
-            self.cells.insert((row + down, col + right), cell);
-        }
-        self.merges
-            .extend(other.merges.into_iter().map(|m| MergedRange {
-                start_row: m.start_row + down,
-                start_col: m.start_col + right,
-                end_row: m.end_row + down,
-                end_col: m.end_col + right,
-            }));
-        if let (Some(rules), Some(more)) = (&mut self.rules, other.rules) {
-            rules.join(more, (down, right));
-        }
-        if is_after {
-            self.cols += other.cols;
-        } else {
-            self.rows += other.rows;
-        }
     }
 
     /// Tab-separated text. Excel puts a cell with line breaks in quotes.

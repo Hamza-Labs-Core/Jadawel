@@ -623,6 +623,10 @@ export component JadawelEditor inherits Window {
     function go-to-place() {
         if (Places.go(name-box.typed())) { root.focus-grid(); }
     }
+    function go-to-special(kind: string) {
+        Places.special(kind);
+        root.focus-work(false);
+    }
     public function open-replace() {
         find-card.replacing = true;
         root.open-find();
@@ -844,6 +848,12 @@ export component JadawelEditor inherits Window {
         { id: 35, ar: "إدراج مخطط", en: "Insert chart", keys: "Alt+F1" },
         { id: 40, ar: "بحث في الورقة", en: "Find in sheet", keys: "Ctrl+F" },
         { id: 83, ar: "الانتقال إلى خلية أو اسم", en: "Go to a cell or name", keys: "F5" },
+        { id: 84, ar: "تحديد خاص: الخلايا الفارغة", en: "Go to special: blank cells", keys: "" },
+        { id: 85, ar: "تحديد خاص: القيم المكتوبة", en: "Go to special: constants", keys: "" },
+        { id: 86, ar: "تحديد خاص: الصيغ", en: "Go to special: formulas", keys: "" },
+        { id: 87, ar: "تحديد خاص: الأخطاء", en: "Go to special: errors", keys: "" },
+        { id: 88, ar: "تحديد خاص: الخلايا الظاهرة فقط", en: "Go to special: visible cells only", keys: "Alt+;" },
+        { id: 89, ar: "تحديد خاص: آخر خلية", en: "Go to special: last cell", keys: "Ctrl+End" },
         { id: 47, ar: "قص الخلايا المحددة", en: "Cut selected cells", keys: "Ctrl+X" },
         { id: 41, ar: "نسخ الخلايا المحددة", en: "Copy selected cells", keys: "Ctrl+C" },
         { id: 82, ar: "نسخ التنسيق", en: "Copy formatting", keys: "Ctrl+Shift+C" },
@@ -908,6 +918,10 @@ export component JadawelEditor inherits Window {
         if (id == 41) { root.copy-selection(); root.focus-work(false); return; }
         if (id == 82) { root.press-brush(); return; }
         if (id == 83) { root.open-name-box(); return; }
+        if (id >= 84 && id <= 89) {
+            root.go-to-special(["blanks","constants","formulas","errors","visible","last"][id - 84]);
+            return;
+        }
         if (id == 42) { root.open-about(); return; }
         if (id == 50) { root.run-format("underline",""); return; }
         if (id == 51) { root.run-format("strikethrough",""); return; }
@@ -1116,6 +1130,9 @@ export component JadawelEditor inherits Window {
                 return reject;
             }
             if root.dialog == "" && ev.modifiers.alt && ev.text == Key.F1 {root.show-chart();return accept;}
+            // On a Mac, Option with this key is an ellipsis.
+            if (root.dialog == "" && ev.modifiers.alt && !ev.modifiers.control && !ev.modifiers.meta && !root.update-installing
+                && grid-keys.has-focus && (Keyboard.is(ev.text,";","ك") || ev.text == "…")) { root.go-to-special("visible"); return accept; }
             if root.dialog == "filter" {
                 if ev.text == Key.Escape { root.dismiss(); return accept; }
                 if ev.text == Key.Tab || ev.text == Key.Backtab {
