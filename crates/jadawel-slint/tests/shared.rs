@@ -32,7 +32,8 @@ fn choose(language: Language, theme: Theme) -> Choices {
 /// A window on a blank workbook that follows the settings of this thread.
 fn window() -> JadawelEditor {
     let ui = JadawelEditor::new().unwrap();
-    bind_editor(&ui, EditSession::new_blank(false), None).unwrap();
+    let rtl = settings::look().is_some_and(|look| look.rtl);
+    bind_editor(&ui, EditSession::new_blank(rtl), None).unwrap();
     shared::install(&ui);
     ui.window().set_size(LogicalSize::new(1360., 840.));
     ui.show().unwrap();
@@ -182,8 +183,8 @@ fn language_theme_and_page_are_one_choice_for_all_maktab_apps() {
     // The grid is drawn on the page that was chosen, and white when the user says so.
     let page = |color: [u8; 3]| {
         let image = ui.get_grid_image().to_rgba8_premultiplied().unwrap();
-        let bytes = image.as_bytes().chunks_exact(4);
-        bytes.filter(|pixel| pixel[..3] == color).count()
+        let bytes = image.as_bytes().as_chunks::<4>().0;
+        bytes.iter().filter(|pixel| pixel[..3] == color).count()
     };
     assert!(ui.get_page_dark());
     assert!(page([52, 61, 72]) > 100_000, "the page is Slate");
