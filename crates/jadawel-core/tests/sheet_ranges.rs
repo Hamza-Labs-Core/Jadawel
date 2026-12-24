@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Formulas over several sheets, such as `SUM(Jan:Mar!B2)`, after changes to these sheets.
-use jadawel_core::{write_xlsx, EditSession};
+use jadawel_core::model::{ChartKind, MergedRange};
+use jadawel_core::{write_xlsx, Cell, CellValue, EditSession};
 
 mod package;
 use package::Package;
@@ -62,6 +63,70 @@ fn a_new_name_is_followed_at_both_ends() {
         let in_file = wanted.replace('&', "&amp;");
         assert!(sheet.contains(&format!("<f>{in_file}</f>")), "{sheet}");
     }
+}
+
+const LINK: &str = r"SUM('C:\Files\[b.xlsx]S'!A1)";
+
+#[test]
+fn a_link_to_another_workbook_stays_as_it_is() {
+    for (typed, old) in [
+        ("SUM('[1]Jan 1:Apr'!B2)", "Apr"),
+        ("SUM('[1]Jan:Mar 3'!B2)", "Jan"),
+        ("SUM('[1]Jan:Mar 3'!B2)", "Mar 3"),
+        (LINK, "Jan"),
+    ] {
+        for new in ["C", "x"] {
+            let mut s = session(typed);
+            let sheet = place(&s, old);
+            s.rename_sheet(sheet, new).unwrap();
+            s.rename_sheet(sheet, "y").unwrap();
+            assert_eq!(formula(&s), typed, "{old} to {new}");
+            s.delete_sheet(sheet).unwrap();
+            assert_eq!(formula(&s), typed, "without {old}");
+        }
+    }
+}
+
+#[test]
+fn a_chart_of_another_workbook_keeps_its_link() {
+    let mut s = session("SUM(1)");
+    s.set_cell_input(1, 0, 1, "Sales").unwrap();
+    s.set_cell_input(1, 1, 0, "Riyadh").unwrap();
+    let range = MergedRange::clamped(0, 0, 1, 1);
+    s.insert_chart(1, range, ChartKind::Column).unwrap();
+    let mut wb = s.workbook().clone();
+    let links = [r"'C:\Files\[b.xlsx]S'!$A$1:$A$2", "'[1]Jan 1:Apr'!$A$1"];
+    let series = &mut wb.sheets[1].charts[0].series[0];
+    series.values_formula = Some(links[0].into());
+    series.categories_formula = Some(links[1].into());
+    s = EditSession::from_workbook(wb);
+    let sheet = place(&s, "Apr");
+    for name in ["C", "x"] {
+        s.rename_sheet(sheet, name).unwrap();
+        let series = &s.workbook().sheets[1].charts[0].series[0];
+        assert_eq!(series.values_formula.as_deref(), Some(links[0]));
+        assert_eq!(series.categories_formula.as_deref(), Some(links[1]));
+    }
+}
+
+/// Excel worked it out, and Jadawel cannot.
+#[test]
+fn the_result_of_the_file_stays_and_is_marked_after_an_end_is_deleted() {
+    let mut s = session("SUM(1)");
+    let mut wb = s.workbook().clone();
+    let cell = Cell {
+        value: CellValue::Number(15.),
+        formula: Some("SUM(Jan:Apr!B2)".into()),
+        ..Default::default()
+    };
+    wb.sheets[0].set_cell(0, 0, cell);
+    s = EditSession::from_workbook(wb);
+    assert!(s.old_result(0, 0, 0).is_none());
+    s.delete_sheet(place(&s, "Apr")).unwrap();
+    assert_eq!(formula(&s), "SUM('Jan:Mar 3'!B2)");
+    let wb = s.workbook();
+    assert_eq!(wb.sheets[0].formatted_cell_text(0, 0, wb), "15");
+    assert!(s.old_result(0, 0, 0).is_some());
 }
 
 #[test]

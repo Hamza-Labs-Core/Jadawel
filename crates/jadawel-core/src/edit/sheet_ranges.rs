@@ -22,7 +22,7 @@ pub(super) enum Ends {
 }
 
 /// Follow the sheet `old`. The sheets that are there now have these `names`. In place of a
-/// deleted one comes the next sheet on the way to the other end, as in Excel.
+/// deleted one comes the next sheet on the way to the other end.
 pub(super) fn follow(
     names: &[String],
     old: &str,
@@ -30,6 +30,11 @@ pub(super) fn follow(
     first: &str,
     last: &str,
 ) -> Ends {
+    // `'[1]Jan:Mar'!B2` and `'C:\Files\[b.xlsx]S'!A1` belong to another workbook.
+    let is_elsewhere = |name: &str| name.contains(['[', ']', '\\', '/']);
+    if is_elsewhere(first) || is_elsewhere(last) {
+        return Ends::Same;
+    }
     let is_old = [first, last].map(|name| same_name(name, old));
     if is_old == [false, false] {
         return Ends::Same;
