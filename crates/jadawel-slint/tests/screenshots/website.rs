@@ -469,6 +469,7 @@ pub(super) fn capture(folder: &Path) {
                     .unwrap()
                 });
                 bind_editor(&editor, EditSession::from_workbook(reopened), Some(source)).unwrap();
+                jadawel_slint::shared::install(&editor);
                 editor.set_ui_rtl(rtl);
                 editor.invoke_focus_grid();
                 if hijri {

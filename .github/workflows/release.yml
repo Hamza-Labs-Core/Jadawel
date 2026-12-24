@@ -37,9 +37,20 @@ jobs:
       package: jadawel
       icon: assets/jadawel.ico
       logo: assets/logo.png
+      extra-files: |
+        LICENSE
+        THIRD-PARTY-NOTICES.txt
+        docs/font-licenses/Alexandria-OFL.txt
+        docs/font-licenses/Caladea-OFL.txt
+        docs/font-licenses/Cantarell-OFL.txt
+        docs/font-licenses/Carlito-OFL.txt
+        docs/font-licenses/Liberation-OFL.txt
+        docs/font-licenses/NotoEmoji-OFL.txt
+        docs/font-licenses/NotoNaskhArabic-OFL.txt
+        docs/font-licenses/NotoSansSymbols2-OFL.txt
       accent: '#10b981'
-      # Settings, recent files, logs and updates are all in `%LOCALAPPDATA%\Jadawel`
-      # (`data_folder` in page.rs), and no workbook is.
+      # Recent files, logs and updates are all in `%LOCALAPPDATA%\Jadawel`
+      # (`data_folder` in data.rs), and no workbook is.
       delete-data: true
       # The Linux packages of ci.yml's build.
       linux-packages: pkg-config libfontconfig1-dev libdbus-1-dev libxkbcommon-dev libxkbcommon-x11-0 libxcb-shape0-dev libxcb-xfixes0-dev

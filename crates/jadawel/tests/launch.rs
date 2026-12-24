@@ -123,7 +123,13 @@ fn the_log_has_no_folders() {
         for name in ["TMPDIR", "TEMP", "TMP"] {
             app.env(name, &temp);
         }
-        for name in ["LOCALAPPDATA", "XDG_DATA_HOME", "HOME"] {
+        for name in [
+            "LOCALAPPDATA",
+            "APPDATA",
+            "XDG_DATA_HOME",
+            "XDG_CONFIG_HOME",
+            "HOME",
+        ] {
             app.env(name, &data);
         }
         finish(&mut app)
