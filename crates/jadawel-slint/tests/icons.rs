@@ -291,6 +291,9 @@ fn editor_tooltips_show_on_hover_after_the_delay_and_on_focus() {
     w.window().dispatch_event(WindowEvent::KeyPressed {
         text: Key::Escape.into(),
     });
+    w.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Escape.into(),
+    });
     wait(1);
     assert_eq!(w.get_dialog(), "");
     assert_eq!(tip(&w), None);

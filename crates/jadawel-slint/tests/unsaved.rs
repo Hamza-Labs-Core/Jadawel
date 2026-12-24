@@ -5,6 +5,7 @@ use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 use jadawel_slint::{open_editor_file, EditAction as A, JadawelEditor};
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize, SharedString};
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -14,7 +15,10 @@ fn wait(ms: u64) {
 
 /// A window on a file of this name, with a change that is not saved.
 fn changed(name: &str) -> (tempfile::TempDir, PathBuf, JadawelEditor) {
-    i_slint_backend_testing::init_no_event_loop();
+    thread_local!(static READY: Cell<bool> = const { Cell::new(false) });
+    if !READY.replace(true) {
+        i_slint_backend_testing::init_no_event_loop();
+    }
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join(name);
     std::fs::write(&file, "a,1\n").unwrap();

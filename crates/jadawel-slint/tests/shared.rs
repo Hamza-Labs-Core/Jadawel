@@ -382,14 +382,15 @@ fn the_arrows_home_and_end_follow_arabic_text_in_a_cell_and_the_formula_bar() {
     assert_eq!(ui.get_draft(), "مبوحر");
     ui.invoke_focus_formula();
     press(&ui, &[Key::End.into()]);
-    write(" 12");
-    // By a word: over the number, and over the word before it.
+    write(" نور");
+    // By a word: to where it starts, and then over the word before it.
     press(&ui, &[by_word.into(), Key::RightArrow.into()]);
-    write("+");
+    write("و");
+    press(&ui, &[by_word.into(), Key::RightArrow.into()]);
     press(&ui, &[by_word.into(), Key::RightArrow.into()]);
     press(&ui, &[Key::Shift.into(), Key::LeftArrow.into()]);
     write("ن");
-    assert_eq!(ui.get_draft(), "نبوحر +12");
+    assert_eq!(ui.get_draft(), "نبوحر ونور");
 }
 
 #[test]

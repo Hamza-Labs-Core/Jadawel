@@ -106,20 +106,22 @@ fn click_label(component: &impl ComponentHandle, label: &str) {
     );
 }
 
-/// The button, not the text on it or another element of that name.
-fn click_button(component: &impl ComponentHandle, label: &str) {
-    let button = ElementHandle::find_by_accessible_label(component, label)
-        .filter(|e| e.size().width > 0.)
-        .filter(|e| e.accessible_role() == Some(AccessibleRole::Button))
-        // A dialog is above the toolbar.
-        .last()
-        .unwrap_or_else(|| panic!("no button labelled {label:?}"));
-    let (at, size) = (button.absolute_position(), button.size());
-    tap(
-        component.window(),
-        at.x + size.width / 2.,
-        at.y + size.height / 2.,
-    );
+/// Answers the question as a screen reader does: at first it takes no pointer.
+fn answer(ui: &JadawelEditor, label: &str) {
+    let button = |label: &str| {
+        ElementHandle::find_by_accessible_label(ui, label)
+            .filter(|e| e.accessible_role() == Some(AccessibleRole::Button))
+            // The question is above the toolbar.
+            .last()
+    };
+    pump_until("the answers", || {
+        // An event brings the question up on a window that is not drawn.
+        ui.window().dispatch_event(WindowEvent::PointerExited);
+        ui.get_unsaved_open() && button("Discard changes").is_some()
+    });
+    button(label)
+        .unwrap_or_else(|| panic!("no answer {label:?}"))
+        .invoke_accessible_default_action();
 }
 
 fn press_key(window: &slint::Window, text: impl Into<SharedString>) {
@@ -779,7 +781,7 @@ fn saving_shows_the_losses_and_brings_the_new_file_back() {
     ui.invoke_install_update();
     pump_until("the question", || ui.get_update_asking());
     if jadawel_slint::ui_has_debug_info() {
-        click_button(&ui, "Save");
+        answer(&ui, "Save");
     } else {
         press_key(ui.window(), Key::Return);
     }
@@ -943,7 +945,7 @@ fn not_saving_brings_back_only_what_was_saved() {
         ui.invoke_install_update();
         pump_until("the question", || ui.get_update_asking());
         if jadawel_slint::ui_has_debug_info() {
-            click_button(&ui, "Discard changes");
+            answer(&ui, "Discard changes");
         } else {
             ui.invoke_update_answer(true);
         }
