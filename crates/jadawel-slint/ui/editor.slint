@@ -519,10 +519,11 @@ export component JadawelEditor inherits Window {
     /// Go on with the text at this place, where something is missing.
     public function show-caret(at: int) {
         if (formula.has-focus || (!entry.has-focus && (root.in-formula || !root.inline-edit))) {
-            if (!formula.has-focus) { formula.focus(); }
+            // Who types in the search field goes on there.
+            if (!formula.has-focus && !find-card.has-focus) { formula.focus(); }
             formula.set-selection-offsets(at,at);
         } else {
-            if (!entry.has-focus) { entry.focus(); }
+            if (!entry.has-focus && !find-card.has-focus) { entry.focus(); }
             entry.set-selection-offsets(at,at);
         }
     }
@@ -584,7 +585,7 @@ export component JadawelEditor inherits Window {
     public function close-find() {
         root.find-open = false;
         root.find-changed("");
-        root.focus-grid();
+        root.focus-work(false);
     }
     public function open-about() {
         if (root.update-installing || root.update-asking || !root.action(EditAction.commit,0)) { return; }
@@ -1291,7 +1292,7 @@ export component JadawelEditor inherits Window {
                     clicked => { root.run-action(EditAction.cut,0); } }
                 if tools.width >= 998px: IconButton { x: tools.start(648px,28px); y: 8px; icon: EditIcons.copy; enabled: !root.update-installing;
                     text: root.ui-rtl ? "نسخ" : "Copy";
-                    clicked => { root.copy-selection(); root.focus-grid(); } }
+                    clicked => { root.copy-selection(); root.focus-work(false); } }
                 if tools.width >= 998px: IconButton { x: tools.start(682px,28px); y: 8px; icon: JadawelIcons.paste; enabled: !root.update-installing && !root.read-only;
                     text: root.ui-rtl ? "لصق" : "Paste";
                     clicked => { root.run-action(EditAction.paste,0); } }

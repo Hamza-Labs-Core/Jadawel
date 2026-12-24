@@ -315,6 +315,59 @@ fn an_unfinished_formula_is_not_stored() {
 }
 
 #[test]
+fn closing_the_window_asks_about_an_unfinished_formula() {
+    i_slint_backend_testing::init_no_event_loop();
+    for in_formula_bar in [false, true] {
+        for refused in [false, true] {
+            let w = window(EditSession::new_blank(false), false, 1.);
+            if in_formula_bar {
+                w.invoke_focus_formula();
+            }
+            // The window learns where the text is typed.
+            i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(20));
+            write(&w, "=SUM(A2+)");
+            if refused {
+                press(&w, &[Key::Return]);
+                assert_ne!(w.get_message(), "");
+            }
+            let close = || w.window().dispatch_event(WindowEvent::CloseRequested);
+            close();
+            assert_eq!(w.get_dialog(), "discard");
+            assert!(w.window().is_visible());
+            assert_eq!(w.get_draft(), "=SUM(A2+)");
+            // Esc goes back to the text, and the next one leaves the cell.
+            press(&w, &[Key::Escape]);
+            assert_eq!(
+                (w.get_dialog(), w.get_draft()),
+                ("".into(), "=SUM(A2+)".into())
+            );
+            assert_eq!(w.get_formula_has_focus(), in_formula_bar);
+            press(&w, &[Key::Escape]);
+            assert_eq!(w.get_draft(), "");
+            assert!(!w.get_inline_edit() && !w.get_pending_edit() && !w.get_dirty());
+            // Nothing is left to ask about.
+            close();
+            assert_eq!(w.get_dialog(), "");
+            assert!(!w.window().is_visible());
+        }
+    }
+}
+
+/// Commands that store the text first wait, and Esc leaves the cell.
+#[test]
+fn a_search_does_not_disturb_an_unfinished_formula() {
+    let w = editor(numbers(false), false);
+    go(&w, 5, 3);
+    // It does not open before the formula is finished.
+    write(&w, "=SUM(A1+)");
+    w.invoke_open_find();
+    assert!(!w.get_find_open());
+    assert_eq!(w.get_draft(), "=SUM(A1+)");
+    press(&w, &[Key::Escape]);
+    assert_eq!((w.get_address(), w.get_draft()), ("D6".into(), "".into()));
+}
+
+#[test]
 fn f2_switches_between_the_text_and_the_cells() {
     let w = editor(numbers(false), false);
     // The cell is opened to be changed.

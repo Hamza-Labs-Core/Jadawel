@@ -75,6 +75,24 @@ fn the_window_shows_the_signs_of_the_region() {
         assert!(message.contains("=ROUND(1,25;1)"), "{message}");
         press(&w, Key::Escape);
         w.set_message("".into());
+        // So is one where something is missing, and the caret is there.
+        write(&w, "=ROUND(A3+;1)");
+        assert_eq!(w.get_draft(), "=ROUND(A3+;1)");
+        assert_ne!(w.get_message(), "");
+        for c in "1,5".chars() {
+            press(&w, SharedString::from(c));
+        }
+        assert_eq!(w.get_draft(), "=ROUND(A3+1,5;1)");
+        press(&w, Key::Return);
+        assert_eq!(w.get_message(), "");
+        press(&w, Key::UpArrow);
+        assert_eq!(w.get_draft(), "=ROUND(A3+1,5;1)");
+        assert_eq!(w.get_display_value(), "1236,1");
+        write(&w, "=ROUND(A3;1");
+        press(&w, Key::UpArrow);
+        assert_eq!(w.get_draft(), "=ROUND(A3;1)");
+        press(&w, Key::Delete);
+        assert_eq!((w.get_address(), w.get_draft()), ("A6".into(), "".into()));
 
         assert!(w.invoke_navigate(-4, 0, false)); // A2
         assert_eq!(w.get_address(), "A2");
