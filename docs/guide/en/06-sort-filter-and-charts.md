@@ -131,7 +131,7 @@ With the keyboard: <kbd>Tab</kbd> moves through the pane. In the list, use the a
 
 A pie chart takes one column of numbers, and none of them may be negative.
 
-- A new chart takes up to 12 columns of numbers and up to 4,096 rows. You can [give it more cells](#change-a-chart) later: up to 64 series of 32,000 values.
+- A new chart takes up to 12 columns of numbers and up to 4,096 rows. You can give it more cells later: up to 64 series of 32,000 values. See **Change a chart** below.
 - The chart changes when you change the numbers it reads.
 - Save as XLSX to keep the chart in the file. See [Open and save](02-open-and-save.md).
 
