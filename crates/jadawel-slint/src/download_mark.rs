@@ -11,37 +11,55 @@ use std::path::Path;
 
 /// The mark of the open document. A new one and plain text have none.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct Mark(Option<Vec<u8>>);
+pub(crate) struct Mark {
+    text: Option<Vec<u8>>,
+    /// The file has not told, so nothing is given or taken away.
+    unknown: bool,
+}
 
 impl Mark {
     /// The mark that the file at `path` has now.
     pub(crate) fn of(path: &Path) -> Self {
         #[cfg(any(windows, target_os = "macos"))]
-        match store::retry_while_in_use(|| system::read(path)) {
-            Ok(mark) => return Self(mark),
-            Err(error) => {
-                tracing::warn!(kind = ?error.kind(), "the download mark was not read");
+        {
+            match store::retry_while_in_use(|| system::read(path)) {
+                Ok(text) => Self {
+                    text,
+                    unknown: false,
+                },
+                Err(error) => {
+                    tracing::warn!(kind = ?error.kind(), "the download mark was not read");
+                    Self {
+                        text: None,
+                        unknown: true,
+                    }
+                }
             }
         }
         #[cfg(not(any(windows, target_os = "macos")))]
-        let _ = path;
-        Self::default()
+        {
+            let _ = path;
+            Self::default()
+        }
     }
 
     /// Give this mark to the `file` that was saved with `bytes`, or take the
     /// one it has away when this is none. A file that holds anything else by
     /// now is not ours, and stays as it is.
     pub(crate) fn settle(&self, file: &Path, bytes: &[u8]) {
+        if self.unknown {
+            return;
+        }
         #[cfg(any(windows, target_os = "macos"))]
         {
-            let wanted = self.0.as_deref();
+            let wanted = self.text.as_deref();
             let done = store::retry_while_in_use(|| system::settle(wanted, file, bytes));
             if let Err(error) = done {
                 tracing::warn!(kind = ?error.kind(), "the download mark was not set");
             }
         }
         #[cfg(not(any(windows, target_os = "macos")))]
-        let _ = (&self.0, file, bytes);
+        let _ = (&self.text, file, bytes);
     }
 
     /// The same after `bytes` were to replace `file`, wherever they are by then.
@@ -64,7 +82,7 @@ impl Mark {
     /// Mark the version of the document that an interrupted save left at
     /// `file`, when the document has a mark.
     pub(crate) fn add_to(&self, file: &Path) {
-        if self.0.is_none() {
+        if self.text.is_none() {
             return;
         }
         if let Ok(bytes) = std::fs::read(file) {
@@ -116,7 +134,8 @@ mod system {
     }
 
     /// Writing the stream of a file that is gone would make an empty file. So
-    /// the file is held open meanwhile, and nobody else moves or writes it.
+    /// the file is held open meanwhile, and nobody else moves or writes it. Most
+    /// files are as wanted already, and are not opened.
     #[cfg(windows)]
     pub(super) fn settle(wanted: Option<&[u8]>, path: &Path, bytes: &[u8]) -> io::Result<()> {
         use std::os::windows::fs::OpenOptionsExt;
@@ -124,9 +143,14 @@ mod system {
         const READ: u32 = 1;
         const WRITE: u32 = 2;
         const DELETE: u32 = 4;
+        if read(path)?.as_deref() == wanted {
+            return Ok(());
+        }
         let mut refused = Ok(());
-        // A drive that takes the hold for one on the stream too gets a looser one.
-        for share in [READ, READ | DELETE, READ | WRITE | DELETE] {
+        // A drive that takes the hold for one on the stream too gets a looser
+        // one, for this action only: while a mark is written, nobody moves the file.
+        let loose = if wanted.is_some() { WRITE } else { DELETE };
+        for share in [READ, READ | loose] {
             let held = match File::options().read(true).share_mode(share).open(path) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
                 held => held?,
@@ -151,17 +175,23 @@ mod system {
 
     #[cfg(target_os = "macos")]
     pub(super) fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
-        use xattr::FileExt;
-        match File::open(path) {
+        const NOT_SUPPORTED: i32 = 45;
+        match xattr::get_deref(path, NAME) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            file => file?.get_xattr(NAME),
+            // A drive without attributes has no marks.
+            Err(e) if e.raw_os_error() == Some(NOT_SUPPORTED) => Ok(None),
+            mark => mark,
         }
     }
 
-    /// All of it goes to the file that was compared, whatever its name is by then.
+    /// All of it goes to the file that was compared, whatever its name is by
+    /// then. Most files are as wanted already, and are not opened.
     #[cfg(target_os = "macos")]
     pub(super) fn settle(wanted: Option<&[u8]>, path: &Path, bytes: &[u8]) -> io::Result<()> {
         use xattr::FileExt;
+        if read(path)?.as_deref() == wanted {
+            return Ok(());
+        }
         let file = match File::open(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             file => file?,
@@ -188,7 +218,11 @@ pub(crate) mod tests {
 
     /// Mark the file as one from the internet.
     pub(crate) fn put(path: &Path) {
-        Mark(Some(MARK.to_vec())).settle(path, &fs::read(path).unwrap());
+        let mark = Mark {
+            text: Some(MARK.to_vec()),
+            unknown: false,
+        };
+        mark.settle(path, &fs::read(path).unwrap());
         assert!(marked(path));
     }
 
@@ -237,6 +271,15 @@ pub(crate) mod tests {
         assert_eq!(Mark::of(&gone), own);
         assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
 
+        // Nothing is known of a mark that could not be read.
+        let unknown = Mark {
+            text: None,
+            unknown: true,
+        };
+        unknown.settle(&file, b"text");
+        unknown.add_to(&file);
+        assert!(marked(&file));
+
         // Where a save left the bytes, and only there.
         let changed = Err(store::Refused::Changed);
         own.settle_replaced(&file, b"text", &changed);
@@ -254,5 +297,29 @@ pub(crate) mod tests {
         assert!(marked(&file));
         assert_eq!(fs::read(&file).unwrap(), b"text");
         fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// Reading a large file again takes long on a slow drive.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_is_as_wanted_is_not_opened() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = std::env::temp_dir().join(format!("maktab-held-{}", std::process::id()));
+        for mark in [None, Some(MARK)] {
+            fs::write(&file, "text").unwrap();
+            if mark.is_some() {
+                put(&file);
+            }
+            let other = if mark.is_some() { None } else { Some(MARK) };
+            let mut options = fs::File::options();
+            let held = options.read(true).share_mode(0).open(&file).unwrap();
+            system::settle(mark, &file, b"text").unwrap();
+            // To change it, the file has to be opened.
+            assert!(system::settle(other, &file, b"text").is_err());
+            drop(held);
+            system::settle(other, &file, b"text").unwrap();
+            assert_eq!(marked(&file), other.is_some());
+            fs::remove_file(&file).unwrap();
+        }
     }
 }

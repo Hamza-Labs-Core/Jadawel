@@ -768,6 +768,31 @@ mod tests {
         }
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn the_other_version_of_a_downloaded_workbook_is_marked() {
+        use crate::download_mark::tests::{marked, put};
+        let blank = jadawel_core::edit::EditSession::new_blank(false);
+        let bytes = jadawel_core::write_xlsx(blank.workbook()).unwrap();
+        for downloaded in [true, false] {
+            let folder = Folder::new(&format!("cut-{downloaded}"));
+            let path = folder.0.join("report.xlsx");
+            maktab_kit::store::simulate_interrupted(&path, &bytes, b"other").unwrap();
+            if downloaded {
+                put(&path);
+            }
+            let (_win, _) = folder.window(Some(&path));
+            // The open file, and the other version under its new name.
+            let files = std::fs::read_dir(&folder.0).unwrap();
+            let marks: Vec<_> = files
+                .map(|file| file.unwrap().path())
+                .filter(|file| file.extension().is_some_and(|e| e == "xlsx"))
+                .map(|file| marked(&file))
+                .collect();
+            assert_eq!(marks, [downloaded; 2]);
+        }
+    }
+
     /// Where the version of another program is has to be read first.
     #[test]
     fn the_window_stays_open_once_when_another_version_was_kept() {
