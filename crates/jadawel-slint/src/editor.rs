@@ -10,6 +10,7 @@ mod formula_help;
 mod go_to;
 mod missing;
 mod old_results;
+mod over;
 mod point;
 mod point_sheets;
 mod replace;
@@ -30,7 +31,6 @@ use std::time::{Duration, Instant};
 use jadawel_core::model::{
     format_cell_ref, Color, FindMatcher, HorizontalAlign, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
 };
-use jadawel_core::write::{save_xlsx_atomic, write_bytes_atomic};
 use jadawel_core::{
     write_delimited, write_excel, AcceptedLosses, CellStyle, CellValue, Clip, CsvExportOptions,
     EditSession, ExcelKind, FillDirection, GridLayout, JadawelError, PasteMode, Result,
@@ -277,6 +277,7 @@ pub(crate) fn bind_editor_inner(
         this: Weak::new(),
         copied: None,
         notice: None,
+        told: None,
         used: None,
         held: None,
         places: BTreeMap::new(),
@@ -1199,6 +1200,8 @@ struct Editor {
     copied: Option<Copied>,
     /// Something to say about an action that worked.
     notice: Option<String>,
+    /// Why an action failed, in the words for the person.
+    told: Option<String>,
     /// The revision and sheet of the last used area, and its rows and columns.
     used: Option<((u64, usize), (u32, u32))>,
     /// The header, or its edge, that the pointer holds.
@@ -1381,16 +1384,17 @@ impl Editor {
             }
             w.set_confirming_stale(false);
         }
-        let source = self.source.as_deref();
-        let book = self.session.workbook();
         let kind = ExcelKind::of(path);
         // Only the system's window asks before it replaces a file.
         let replace = !name.is_empty() && w.get_replace_path() == name;
+        let seen = over::seen(path, replace)?;
+        let rtl = w.get_ui_rtl();
+        let book = self.session.workbook();
         match ext.as_str() {
             _ if kind.is_some() && !export => {
                 let bytes = write_excel(book, kind.unwrap_or_default())?;
                 EditSession::open(&bytes, Some("book.xlsx"), &Default::default())?;
-                write_bytes_atomic(&bytes, path, source, replace)?;
+                self.put(path, &bytes, seen, replace, rtl)?;
                 self.document.saved(path.to_owned(), bytes);
                 self.source = Some(path.to_owned());
                 // The dialog has named them.
@@ -1398,7 +1402,10 @@ impl Editor {
                 w.set_can_replace(true);
                 w.set_other_format(false);
             }
-            _ if kind.is_some() => save_xlsx_atomic(book, path, source, replace)?,
+            _ if kind.is_some() => {
+                let bytes = write_excel(book, kind.unwrap_or_default())?;
+                self.put(path, &bytes, seen, replace, rtl)?;
+            }
             "csv" | "tsv" if export => {
                 let bytes = write_delimited(
                     book,
@@ -1409,7 +1416,7 @@ impl Editor {
                         ..Default::default()
                     },
                 )?;
-                write_bytes_atomic(&bytes, path, source, replace)?;
+                self.put(path, &bytes, seen, replace, rtl)?;
             }
             _ => {
                 return Err(invalid(if export {
@@ -1451,6 +1458,29 @@ impl Editor {
             );
         }
         Ok(())
+    }
+
+    /// Write a file that is not the open one, and remember what to tell.
+    fn put(
+        &mut self,
+        path: &Path,
+        bytes: &[u8],
+        seen: Option<Vec<u8>>,
+        replace: bool,
+        rtl: bool,
+    ) -> Result<()> {
+        match over::write(path, bytes, seen, self.source.as_deref(), replace, rtl) {
+            Ok(kept) => {
+                self.notice = kept;
+                Ok(())
+            }
+            Err(over::Unwritten::Error(error)) => Err(error),
+            Err(over::Unwritten::Told(why)) => {
+                let error = invalid(&why);
+                self.told = Some(why);
+                Err(error)
+            }
+        }
     }
 
     fn current(&self) -> &Sheet {
@@ -1584,12 +1614,14 @@ impl Editor {
     fn finish(&mut self, w: &Window, result: Result<()>) -> bool {
         w.set_notice("".into());
         let notice = self.notice.take().unwrap_or_default();
+        let told = self.told.take();
         if let Err(err) = result {
             // The question says it, unless it has to make way for the one before an update.
             let is_asked = Self::asks_about_entry(w) && !w.get_update_asking();
-            w.set_message(match is_asked {
-                true => "".into(),
-                false => editor_error(&err, w.get_ui_rtl()).into(),
+            w.set_message(match (told, is_asked) {
+                (Some(why), _) => why.into(),
+                (None, true) => "".into(),
+                (None, false) => editor_error(&err, w.get_ui_rtl()).into(),
             });
             self.sync_revision(w);
             self.paint(w);
