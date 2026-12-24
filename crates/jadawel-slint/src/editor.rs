@@ -1,6 +1,7 @@
 //! Window-owned editor state. Only the journal owns a workbook. Grid layout and
 //! the on-screen raster are derived from its current revision.
 mod format;
+mod old_results;
 mod replace;
 mod rules;
 mod size;
@@ -295,6 +296,7 @@ pub(crate) fn bind_editor_inner(
     replace::bind(win, &editor);
     table::bind(win, &editor);
     rules::bind(win, &editor);
+    old_results::bind(win, &editor);
 
     let weak = win.as_weak();
     let model = editor.clone();
@@ -461,14 +463,21 @@ pub(crate) fn bind_editor_inner(
         }
     });
     let hover = editor.clone();
+    let weak = win.as_weak();
     win.on_chart_tip(move |x, y| {
-        hover
-            .borrow()
+        let editor = hover.borrow();
+        let old = || {
+            let (row, col) = editor.layout.hit_test(x, y, &editor.viewport)?;
+            let ar = weak.upgrade()?.get_ui_rtl();
+            editor.old_note(row, col, ar).map(SharedString::from)
+        };
+        editor
             .category_hints
             .iter()
             .rev()
             .find(|hint| hint.contains(x, y))
             .map(|hint| SharedString::from(hint.text.as_str()))
+            .or_else(old)
             .unwrap_or_default()
     });
     let weak = win.as_weak();
@@ -723,6 +732,7 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             "Confirm use of potentially stale formula results" => {
                 "أكّد استخدام نتائج الصيغ التي قد تكون قديمة."
             }
+            "This cell is on a hidden sheet." => "هذه الخلية في ورقة مخفية.",
             "Select a range to merge" => "حدّد خليتين أو أكثر للدمج.",
             "merged range overlaps an existing merge" => {
                 "يتداخل النطاق مع خلايا مدمجة. ألغِ الدمج أولًا."
@@ -2487,6 +2497,7 @@ impl Editor {
         self.refresh_find(w);
         self.layout.set_rules(self.session.rules(self.sheet));
         self.sync_rules(w);
+        self.sync_old_results(w);
         let sheet = self.current();
         let book = self.session.workbook();
         self.sync_revision(w);
@@ -2574,6 +2585,9 @@ impl Editor {
         w.set_rule_icon(place.into());
         w.set_rule_icons(count.into());
         w.set_by_rule(look.is_some());
+        let old = self.viewport.selection;
+        let old = old.and_then(|_| self.old_note(r, c, w.get_ui_rtl()));
+        w.set_old_note(old.unwrap_or_default().into());
         let filled = self.viewport.selection.and_then(|_| sheet.filled_by(r, c));
         let from = filled.filter(|area| (area.start_row, area.start_col) != (r, c));
         w.set_filled_from(
@@ -2660,6 +2674,8 @@ impl Editor {
         let (used_w, used_h) = self.used_size();
         let s = self.selection();
         self.layout.set_rules(self.session.rules(self.sheet));
+        let old = &self.session.recalc_report().old_results;
+        self.layout.set_old_results(self.sheet, old);
         let l = &self.layout;
         let v = &mut self.viewport;
         v.scroll_x = v.scroll_x.clamp(0., (l.total_width() - width).max(0.));

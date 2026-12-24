@@ -239,6 +239,7 @@ pub(super) fn guess(
         no_clock: false,
         limit_coords: BTreeSet::new(),
         unknown_coords: BTreeSet::new(),
+        lacks: Default::default(),
         totals: Some(HashMap::new()),
         blocks: HashMap::new(),
         too_long: Vec::new(),

@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: MPL-2.0
+// The pane with the results that may be out of date, and why they are.
+import { Tokens, IconButton, AppIcons } from "@maktab-kit/kit.slint";
+import { Label, Caption } from "widgets.slint";
+
+export struct OldRow { cell: string, reason: string, value: string }
+
+export global OldResults {
+    /// The pane is there instead of the format pane.
+    in-out property <bool> open;
+    in property <[OldRow]> rows;
+    in property <int> count;
+    /// "and 12 more"
+    in property <string> more;
+    /// Go to the cell of a row.
+    callback go(int) -> bool;
+    /// Fill the list.
+    callback show();
+}
+
+export component OldResultsPane inherits VerticalLayout {
+    callback leave();
+    /// Something from here to there, in the window, should be seen.
+    callback reveal(length, length);
+
+    private property <int> selected;
+    private property <bool> has-row: root.selected >= 0 && root.selected < OldResults.rows.length;
+    private property <bool> is-rtl: Tokens.rtl;
+    changed is-rtl => { if (OldResults.open) { OldResults.show(); } }
+
+    public function enter() {
+        root.selected = 0;
+        OldResults.show();
+        cells.focus();
+    }
+    function select(row: int) {
+        if (OldResults.rows.length > 0) {
+            root.selected = clamp(row, 0, OldResults.rows.length - 1);
+            root.reveal(cells.absolute-position.y + root.selected * 62px, cells.absolute-position.y + root.selected * 62px + 62px);
+        }
+    }
+
+    VerticalLayout {
+        padding: 14px; padding-bottom: 8px; spacing: 6px;
+        Rectangle {
+            height: 28px;
+            Label {
+                x: Tokens.rtl ? 32px : 0px; width: parent.width - 32px; height: 100%; font-weight: 600;
+                text: Tokens.rtl ? "نتائج قد تكون قديمة" : "Results that may be out of date";
+            }
+            IconButton {
+                x: Tokens.rtl ? 0px : parent.width - 28px; icon: AppIcons.close; text: Tokens.rtl ? "إغلاق القائمة" : "Close list";
+                clicked => { root.leave(); }
+            }
+        }
+        Text {
+            width: 216px; wrap: word-wrap; font-size: 12px; color: Tokens.ink-body;
+            horizontal-alignment: Tokens.rtl ? right : left;
+            text: OldResults.count == 0
+                ? (Tokens.rtl ? "كل النتائج محسوبة." : "All results are up to date.")
+                : (Tokens.rtl ? "يحسبها Excel كلها عندما تفتح الملف فيه." : "Excel works all of them out when you open the file there.");
+        }
+    }
+    cells := FocusScope {
+        height: OldResults.rows.length * 62px;
+        focus-on-click: false;
+        accessible-role: list; accessible-item-count: OldResults.rows.length;
+        accessible-label: (Tokens.rtl ? "نتائج قد تكون قديمة" : "Results that may be out of date")
+            + (root.has-row ? " · " + OldResults.rows[root.selected].cell + " · " + OldResults.rows[root.selected].value + " · " + OldResults.rows[root.selected].reason : "");
+        key-pressed(ev) => {
+            if (ev.text == Key.UpArrow) { root.select(root.selected - 1); return accept; }
+            if (ev.text == Key.DownArrow) { root.select(root.selected + 1); return accept; }
+            if (ev.text == Key.Home) { root.select(0); return accept; }
+            if (ev.text == Key.End) { root.select(OldResults.rows.length - 1); return accept; }
+            if (ev.text == Key.Return) { if (root.has-row) { OldResults.go(root.selected); } return accept; }
+            reject
+        }
+        for row[i] in OldResults.rows: Rectangle {
+            x: 14px; y: i * 62px; width: 216px; height: 58px; border-radius: 7px; clip: true;
+            background: root.selected == i ? Tokens.accent-soft : area.has-hover ? Tokens.surface : transparent;
+            border-width: root.selected == i ? 2px : 1px;
+            border-color: root.selected != i ? Tokens.border-card : cells.has-focus ? Tokens.focus : Tokens.accent-ink;
+            accessible-role: list-item; accessible-label: row.cell + " · " + row.value + " · " + row.reason; accessible-item-selected: root.selected == i;
+            accessible-action-default => { root.select(i); OldResults.go(i); }
+            Label {
+                x: Tokens.rtl ? 96px : 8px; y: 4px; width: 112px; height: 18px; font-weight: 600; text: row.cell;
+            }
+            Label {
+                x: Tokens.rtl ? 8px : 124px; y: 4px; width: 84px; height: 18px; color: Tokens.ink-body; text: row.value;
+                horizontal-alignment: Tokens.rtl ? left : right;
+            }
+            Text {
+                x: 8px; y: 23px; width: 200px; height: 32px; wrap: word-wrap; overflow: elide; font-size: 11px; color: Tokens.ink-body;
+                horizontal-alignment: Tokens.rtl ? right : left; text: row.reason;
+            }
+            area := TouchArea { mouse-cursor: pointer; clicked => { root.select(i); OldResults.go(i); } }
+        }
+    }
+    if OldResults.more != "": VerticalLayout {
+        padding: 14px; padding-top: 4px;
+        Label { height: 20px; color: Tokens.ink-body; text: OldResults.more; }
+    }
+}

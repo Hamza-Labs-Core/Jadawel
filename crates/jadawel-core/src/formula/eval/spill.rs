@@ -405,6 +405,7 @@ fn nothing_new(
     RecalcReport {
         steps_used: report.steps_used,
         timed_out: true,
+        old_results: super::old_results::all_late(wb, &late),
         timed_out_coords: late,
         ..RecalcReport::default()
     }

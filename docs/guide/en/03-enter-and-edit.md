@@ -128,6 +128,14 @@ Jadawel never shows a number that it is not sure of. The cell says so instead:
 
 Select the cell to read why at the bottom of the grid. The formula stays in the file you save, and Excel works it out when you open the file there. If Excel opens the file in Protected View, the cell shows `#VALUE!` until you click **Enable Editing**. In Jadawel the cell shows the same error again when you reopen the file.
 
+### Results that may be out of date
+
+A file from Excel can have a result that Jadawel cannot work out again after you change a number, for example because it does not know a function. The result from the file stays, and an orange corner marks the cell. Cells that use this result are marked too.
+
+- Point at the cell or select it to read why, and which function is missing. A screen reader says it as well.
+- Choose **Results that may be out of date** at the bottom of the grid, or run it from the command field, to see all of these cells beside the sheet. Click one to go there, or use the arrow keys and <kbd>Enter</kbd>.
+- Excel works them all out when you open the saved file there.
+
 A result that Excel saved in the file stays in its cell. It goes when you change something and Jadawel works out a new one.
 
 ## Select cells

@@ -24,7 +24,7 @@ use crate::drawing_shift;
 use crate::error::{JadawelError, Result};
 use crate::formula::{
     gives_block, recalculate_workbook_with_clock, recalculate_workbook_with_date_and_clock, spill,
-    CellCoord, EvalLimits, RecalcReport,
+    CellCoord, EvalLimits, OldResult, RecalcReport,
 };
 use crate::keep::Step;
 use crate::model::{
@@ -464,6 +464,20 @@ impl EditSession {
     /// Style and view edits inherit it. Opening a workbook is cache-first.
     pub fn recalc_report(&self) -> &RecalcReport {
         &self.recalc
+    }
+
+    /// Why the result in a cell may be out of date, if it may be, and the cell with the
+    /// formula. That is another one if the formula fills more cells.
+    pub fn old_result(&self, sheet: usize, row: u32, col: u32) -> Option<(CellCoord, &OldResult)> {
+        let old = &self.recalc.old_results;
+        if old.is_empty() {
+            return None;
+        }
+        let find = |at: CellCoord| old.get(&at).map(|why| (at, why));
+        find((sheet, row, col)).or_else(|| {
+            let area = self.wb.sheets.get(sheet)?.filled_by(row, col)?;
+            find((sheet, area.start_row, area.start_col))
+        })
     }
 
     /// Changes when cells or sheets that formulas refer to move, are renamed or go away

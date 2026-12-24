@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tracing::trace;
 
+use crate::formula::OldResults;
 use crate::model::{
     col_index_to_name, visible_size_px, BorderEdge, BorderLineStyle, CellValue, ChartModel, Color,
     HorizontalAlign, MergedRange, RichTextRun, Sheet, VerticalAlign, Workbook, MAX_CELL_TEXT_CHARS,
@@ -217,6 +218,15 @@ pub enum DisplayCommand {
         border: Option<Color>,
         /// Whether the pale end is on the left, if there is one.
         pale_left: Option<bool>,
+        background: Option<Color>,
+    },
+    /// The corner of a cell whose result may be out of date.
+    DrawMark {
+        /// The cell.
+        rect: Rect,
+        /// How long the sides of the corner are.
+        size: f32,
+        on_right: bool,
         background: Option<Color>,
     },
     /// The icon of a rule.
@@ -671,9 +681,26 @@ pub struct GridLayout {
     header_col_width: f32,
     header_row_height: f32,
     rules: Option<Arc<SheetRules>>,
+    /// The results that may be out of date, and which sheet this is.
+    old_results: Option<(usize, OldResults)>,
 }
 
 impl GridLayout {
+    /// Mark the cells of the sheet with this index whose result may be out of date.
+    pub fn set_old_results(&mut self, sheet: usize, old: &OldResults) {
+        self.old_results = (!old.is_empty()).then(|| (sheet, old.clone()));
+    }
+
+    fn is_old(&self, sheet: &Sheet, row: u32, col: u32) -> bool {
+        let Some((index, old)) = &self.old_results else {
+            return false;
+        };
+        let is_old = |row, col| old.contains_key(&(*index, row, col));
+        is_old(row, col)
+            || (sheet.filled_by(row, col))
+                .is_some_and(|area| is_old(area.start_row, area.start_col))
+    }
+
     /// Show what the formatting rules of the sheet make of its cells.
     pub fn set_rules(&mut self, rules: Option<Arc<SheetRules>>) {
         self.rules = rules;
@@ -746,6 +773,7 @@ impl GridLayout {
             header_col_width,
             header_row_height: 24.0,
             rules: None,
+            old_results: None,
         }
     }
 
@@ -1714,6 +1742,14 @@ impl GridLayout {
                             Some(_) => crate::numfmt::format_value(&cell.value, code, wb.date_1904),
                             None => wb.format_cell_styled(&cell.value, cell.style_id),
                         };
+                        if self.is_old(sheet, r, c) {
+                            text_cmds.push(DisplayCommand::DrawMark {
+                                rect,
+                                size: (7.0 * zoom).min(rect.w / 2.0).min(rect.h / 2.0),
+                                on_right: self.right_to_left,
+                                background: style.fill.background,
+                            });
+                        }
                         let mut rect = rect;
                         if let Some(icon) = look.and_then(|look| look.icon) {
                             let alone = look.is_some_and(|look| look.hides_value);
