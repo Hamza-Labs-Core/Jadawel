@@ -774,16 +774,19 @@ mod tests {
         use crate::download_mark::tests::{marked, put};
         let blank = jadawel_core::edit::EditSession::new_blank(false);
         let bytes = jadawel_core::write_xlsx(blank.workbook()).unwrap();
+        // Only one for both cases: a thread is set up for windows once.
+        let folder = Folder::new("cut");
         for downloaded in [true, false] {
-            let folder = Folder::new(&format!("cut-{downloaded}"));
-            let path = folder.0.join("report.xlsx");
+            let own = folder.0.join(downloaded.to_string());
+            std::fs::create_dir(&own).unwrap();
+            let path = own.join("report.xlsx");
             maktab_kit::store::simulate_interrupted(&path, &bytes, b"other").unwrap();
             if downloaded {
                 put(&path);
             }
             let (_win, _) = folder.window(Some(&path));
             // The open file, and the other version under its new name.
-            let files = std::fs::read_dir(&folder.0).unwrap();
+            let files = std::fs::read_dir(&own).unwrap();
             let marks: Vec<_> = files
                 .map(|file| file.unwrap().path())
                 .filter(|file| file.extension().is_some_and(|e| e == "xlsx"))
