@@ -453,8 +453,8 @@ fn an_empty_row_of_a_table_gets_no_total() {
     for area in ["B2:B4", "B4:C4", "B2:C4"] {
         let mut s = table(&cells);
         total_row(&mut s, area);
-        let shown = ["B4", "B5", "H1"].map(|cell| shown(&s, cell));
-        assert_eq!(shown, ["", "12", "12"], "{area}");
+        let texts = ["B4", "B5", "H1"].map(|cell| shown(&s, cell));
+        assert_eq!(texts, ["", "12", "12"], "{area}");
     }
     // One cell in there: only numbers beside it are offered.
     assert_eq!(offered(&table(&cells), "B4"), "SUM(");
@@ -523,8 +523,8 @@ fn totals_of_rows_stay_out_of_a_column_of_numbers() {
     for area in ["B4:C5", "B4:B5"] {
         assert_eq!(fill(&mut s, area).unwrap_err(), refused, "{area}");
     }
-    let shown = ["B4", "C4", "B5", "C5", "H1"].map(|cell| shown(&s, cell));
-    assert_eq!(shown, ["", "", "", "", "12"]);
+    let texts = ["B4", "C4", "B5", "C5", "H1"].map(|cell| shown(&s, cell));
+    assert_eq!(texts, ["", "", "", "", "12"]);
 
     // An empty column is for them.
     for area in ["C2:C4", "B2:C4"] {
@@ -542,8 +542,8 @@ fn totals_of_rows_stay_out_of_a_column_of_numbers() {
         s.format_as_table(0, at("A1:C4"), &sales()).unwrap();
         put(&mut s, "H1", "=SUM(Sales[Amount])");
         fill(&mut s, area).unwrap();
-        let shown = ["C2", "C3", "C4", "C5", "H1"].map(|cell| shown(&s, cell));
-        assert_eq!(shown, ["5", "7", "8", "", "20"], "{area}");
+        let texts = ["C2", "C3", "C4", "C5", "H1"].map(|cell| shown(&s, cell));
+        assert_eq!(texts, ["5", "7", "8", "", "20"], "{area}");
     }
 }
 
