@@ -296,6 +296,65 @@ fn other_rules_are_cleared_beside_one_that_stays() {
     assert_eq!(rules, wanted);
 }
 
+/// The first rule cannot be written again and stays. The second one is added again, and still
+/// comes after it.
+#[test]
+fn a_rule_that_stays_keeps_its_place_before_the_others() {
+    let first = format!(
+        r#"<cfRule type="expression" priority="1"><formula>B2&gt;'{ARABIC_NAME}'!$B$1</formula></cfRule>"#
+    );
+    let second = r#"<cfRule type="cellIs" priority="2" operator="greaterThan"><formula>0</formula></cfRule>"#;
+    for (rules, is_first) in [([&*first, second], true), ([second, &*first], false)] {
+        // The order in the text makes no difference.
+        let text: String = rules.iter().map(|rule| block("B2:B10", rule)).collect();
+        let mut s = with_rules(&text);
+        let before = told(&s);
+        assert_eq!(before.len(), 2);
+        assert_eq!(before[1], one(greater("0"), "B2:B10"));
+        let clip = copy(&s, "B2");
+        assert_eq!(paste(&mut s, "B2:B10", &clip).rules_left, 0);
+        assert_eq!(told(&s), before, "{is_first}");
+        assert_eq!(fill(&mut s, "B2:B10", FillDirection::Down), 0);
+        assert_eq!(told(&s), before, "{is_first}");
+        assert_eq!(told(&again(&s)), before, "{is_first}");
+    }
+}
+
+/// Both are icons of the newer form, which cannot be written, and only their limits differ.
+#[test]
+fn unknown_rules_with_other_limits_are_not_the_same() {
+    let icons = |cells: &str, priority: u32, limits: [&str; 3]| {
+        let limits = limits
+            .map(|limit| format!(r#"<x14:cfvo type="percent"><xm:f>{limit}</xm:f></x14:cfvo>"#));
+        format!(
+            r#"<x14:conditionalFormatting><x14:cfRule type="iconSet" priority="{priority}" id="{{00000000-0000-0000-0000-00000000000{priority}}}"><x14:iconSet iconSet="3Stars">{}</x14:iconSet></x14:cfRule><xm:sqref>{cells}</xm:sqref></x14:conditionalFormatting>"#,
+            limits.concat()
+        )
+    };
+    let rules = format!(
+        r#"<extLst><ext xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main" uri="{{78C0D931-6437-407d-A8EE-F0AAD7539E65}}"><x14:conditionalFormattings>{}{}</x14:conditionalFormattings></ext></extLst>"#,
+        icons("B2:B10", 1, ["0", "33", "67"]),
+        icons("C2:C10", 2, ["0", "20", "80"]),
+    );
+    let mut s = with_rules(&rules);
+    let before = [
+        one(RuleTest::Other, "B2:B10"),
+        one(RuleTest::Other, "C2:C10"),
+    ];
+    assert_eq!(told(&s), before);
+    let clip = copy(&s, "B2");
+    assert!(!clip.has_rule_formulas());
+    assert_eq!(paste(&mut s, "B5", &clip).rules_left, 0);
+    assert_eq!(told(&s), before);
+    // C5 loses its own rule, and does not get the other one.
+    assert_eq!(paste(&mut s, "C5", &clip).rules_left, 1);
+    let after = [
+        one(RuleTest::Other, "B2:B10"),
+        one(RuleTest::Other, "C2:C4, C6:C10"),
+    ];
+    assert_eq!(told(&s), after);
+}
+
 /// A rule for a whole block of cells without a first one cannot lose some of them.
 #[test]
 fn the_report_says_when_the_cells_keep_their_rules() {

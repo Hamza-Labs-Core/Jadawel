@@ -6,7 +6,7 @@ use crate::clipboard::{
 };
 use crate::formula::{is_newer, parse_formula, Expr};
 use crate::model::Hyperlink;
-use crate::numfmt::format_value;
+use crate::numfmt::format_value_with;
 use std::collections::BTreeSet;
 
 /// Shown when a paste would change part of a merged cell. Same wording as Excel.
@@ -102,7 +102,8 @@ impl Headers {
 fn header_text(copied: &ClipCell, style: &CellStyle, wb: &Workbook) -> ClipCell {
     let built_in = crate::numfmt::builtin_format_code(style.num_fmt_id);
     let code = style.num_fmt_code.as_deref().or(built_in);
-    let show = |value: &CellValue| format_value(value, code, wb.date_1904).text;
+    let signs = wb.region.signs();
+    let show = |value: &CellValue| format_value_with(value, code, wb.date_1904, signs).text;
     let shown = match &copied.content {
         ClipContent::Shown(text) => text.clone(),
         ClipContent::Date(iso) => date_value(iso, wb).map_or(iso.clone(), |value| show(&value)),

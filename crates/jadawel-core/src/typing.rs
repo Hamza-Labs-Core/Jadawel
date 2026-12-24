@@ -151,10 +151,23 @@ impl Region {
             .ok_or_else(|| JadawelError::MalformedContent(COMMA_MESSAGE.into()))
     }
 
+    /// What people type between the thousands. There are two of some signs.
+    fn typed_thousands(self) -> char {
+        match self.signs().thousands {
+            space if space.is_whitespace() => ' ',
+            '’' => '\'',
+            sign => sign,
+        }
+    }
+
     /// What is typed, with the digits and signs of this region instead of the Arabic ones.
     pub(crate) fn plain(self, raw: &str) -> String {
         match self.has_decimal_comma {
-            Some(true) => plain(&raw.replace('٫', ",").replace('٬', ".")),
+            Some(true) => {
+                let thousands = self.typed_thousands();
+                let raw = raw.replace('٫', ",");
+                plain(&raw.replace('٬', thousands.encode_utf8(&mut [0; 4])))
+            }
             _ => plain(raw),
         }
     }
@@ -162,15 +175,15 @@ impl Region {
     /// A number that another program shows, with the standard signs. `None` if it has signs
     /// that mean something else here.
     pub(crate) fn shown_number(self, text: &str) -> Option<Cow<'_, str>> {
-        if self.has_decimal_comma != Some(true) {
+        let Some(is_comma) = self.has_decimal_comma else {
             return Some(text.into());
-        }
+        };
         let plain = self.plain(text);
         let inner = plain.strip_prefix('(').and_then(|t| t.strip_suffix(')'));
         let standard = self.standard(inner.unwrap_or(&plain))?.into_owned();
         // `1.500 €` is not read as one and a half.
         let is_same = standard == inner.unwrap_or(&plain);
-        if is_same && standard.contains(['.', ',']) {
+        if is_comma && is_same && standard.contains(['.', ',']) {
             return None;
         }
         Some(match (is_same, inner) {
@@ -184,7 +197,13 @@ impl Region {
     /// `None` for what looks like a number and is none here, such as `1.5` for one and a
     /// half.
     pub(crate) fn standard(self, plain: &str) -> Option<Cow<'_, str>> {
-        if self.has_decimal_comma != Some(true) {
+        let Some(is_comma) = self.has_decimal_comma else {
+            return Some(plain.into());
+        };
+        // `1.234`, `1 234` or `1’234`, as the region has it. The other ones stay a text.
+        let own = self.typed_thousands();
+        let plain_sign = |c: char| if own == '\'' && c == '’' { own } else { c };
+        if !is_comma && (own == ',' || !plain.chars().any(|c| plain_sign(c) == own)) {
             return Some(plain.into());
         }
         let number = plain.strip_suffix('%').map_or(plain, str::trim_end);
@@ -200,17 +219,13 @@ impl Region {
             Some(at) => number.split_at(at),
             None => (number, ""),
         };
-        let (whole, part) = match mantissa.split_once(',') {
+        let mantissa: String = mantissa.chars().map(plain_sign).collect();
+        let (whole, part) = match mantissa.split_once(self.signs().decimal) {
             Some((whole, part)) => (whole, Some(part)),
-            None => (mantissa, None),
+            None => (&*mantissa, None),
         };
         let unsigned = whole.trim_start_matches(['+', '-']);
         let is_digits = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
-        // `1.234` or `1 234`, as the region has it. The other one stays a text.
-        let own = match self.signs().thousands {
-            space if space.is_whitespace() => ' ',
-            sign => sign,
-        };
         let sign = unsigned.contains(own).then_some(own);
         let mut groups = unsigned.split(|c| Some(c) == sign);
         let first = groups.next()?;
@@ -222,7 +237,7 @@ impl Region {
                     && !first.starts_with('0')
                     && groups.all(|group| group.len() == 3 && is_digits(group)));
         if !is_right {
-            return None;
+            return (!is_comma).then(|| plain.into());
         }
         let whole = match sign {
             Some(sign) => whole.replace(sign, ","),
@@ -584,7 +599,10 @@ mod tests {
         for (typed, wanted) in [("1 234,5", Some("1,234.5")), ("1.234", None)] {
             assert_eq!(french.standard(typed).as_deref(), wanted, "{typed}");
         }
-        assert_eq!(french.plain("١٬٢٣٤٫٥"), "1.234,5");
+        assert_eq!(french.plain("١٬٢٣٤٫٥"), "1 234,5");
+        let arabic = french.plain("١٬٢٣٤٫٥");
+        assert_eq!(french.standard(&arabic).as_deref(), Some("1,234.5"));
+        assert_eq!(region.plain("١٬٢٣٤٫٥"), "1.234,5");
         for (typed, wanted) in [
             ("1,5", Some("1.5")),
             ("-1.234", Some("-1,234")),
@@ -607,6 +625,39 @@ mod tests {
             assert_eq!(region.standard(typed).as_deref(), wanted, "{typed}");
         }
         assert_eq!(Region::default().standard("1.5").as_deref(), Some("1.5"));
+    }
+
+    /// As in Switzerland, where a point stands before the parts of one.
+    #[test]
+    fn apostrophes_between_the_thousands_are_read() {
+        let swiss = Region {
+            has_decimal_comma: Some(false),
+            thousands: Some('’'),
+            ..Default::default()
+        };
+        for (typed, wanted) in [
+            ("1’234.50", "1,234.50"),
+            ("-1'234'567", "-1,234,567"),
+            ("1’234 %", "1,234 %"),
+            ("1,234.5", "1,234.5"),
+            ("1234.5", "1234.5"),
+            // Not between groups of three.
+            ("1’23", "1’23"),
+            ("5'11", "5'11"),
+            ("1’234’5", "1’234’5"),
+            ("1’234,5", "1’234,5"),
+            ("0’123", "0’123"),
+            ("l’été", "l’été"),
+        ] {
+            assert_eq!(swiss.standard(typed).as_deref(), Some(wanted), "{typed}");
+        }
+        assert_eq!(swiss.shown_number("(1’234.50)").unwrap(), "(1,234.50)");
+        assert_eq!(swiss.shown_number("1.50").unwrap(), "1.50");
+        let english = Region {
+            thousands: Some(','),
+            ..swiss
+        };
+        assert_eq!(english.standard("1’234").unwrap(), "1’234");
     }
 
     #[test]
