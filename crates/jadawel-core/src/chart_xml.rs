@@ -12,7 +12,7 @@ use crate::{
     JadawelError, Result,
 };
 use roxmltree::{Document, Node};
-use std::cmp::Ordering;
+use std::collections::BTreeMap;
 
 const C: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
 const A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
@@ -774,6 +774,23 @@ fn with_old_line(look: &str, series: Node<'_, '_>) -> String {
     look
 }
 
+/// Bars have their categories on the left, and the others have them below.
+fn stand_axes_up(plot: Node<'_, '_>, edits: &mut Edits) {
+    for (axis, side) in [("catAx", "b"), ("dateAx", "b"), ("valAx", "l")] {
+        if let Some(axis) = child(plot, axis) {
+            put(axis, AXIS, "axPos", Some(&value("axPos", side)), edits);
+        }
+    }
+}
+
+/// They are the same kind to the file, so everything else about them can stay.
+fn bars_to_columns(group: Node<'_, '_>, edits: &mut Edits) -> Option<()> {
+    let direction = value("barDir", "col");
+    put(group, &["barDir"], "barDir", Some(&direction), edits);
+    stand_axes_up(group.parent()?, edits);
+    Some(())
+}
+
 /// Make it another kind of chart, with the same series in the same colors.
 pub(crate) fn set_kind(
     xml: &mut String,
@@ -786,7 +803,10 @@ pub(crate) fn set_kind(
         let old_kind = kind_of(group)?;
         let setting = |name: &str| child(group, name).and_then(|n| n.attribute("val"));
         let is_bar = old_kind == ChartKind::Column && setting("barDir") == Some("bar");
-        if old_kind == kind && !is_bar {
+        if old_kind == kind {
+            if is_bar {
+                bars_to_columns(group, edits)?;
+            }
             return Some(());
         }
         let stacked = setting("grouping").filter(|g| matches!(*g, "stacked" | "percentStacked"));
@@ -915,12 +935,7 @@ pub(crate) fn set_kind(
             edits.extend(axes.map(|n| (n.range(), String::new())));
         } else {
             if is_bar {
-                // Bars have their categories on the left.
-                for (axis, side) in [("catAx", "b"), ("dateAx", "b"), ("valAx", "l")] {
-                    if let Some(axis) = child(plot, axis) {
-                        put(axis, AXIS, "axPos", Some(&value("axPos", side)), edits);
-                    }
-                }
+                stand_axes_up(plot, edits);
             }
             // An area can start on the axis. The first and the last column would be cut there.
             if let Some(axis) = value_axis(doc).filter(|_| is_column) {
@@ -1013,11 +1028,10 @@ pub(crate) fn set_all_series(xml: &mut String, new: &[ChartSeries], format: &str
         }
         let gone = old.iter().skip(new.len());
         edits.extend(gone.map(|n| (n.range(), String::new())));
-        if new.len() < old.len() {
-            put_entries(doc, edits, |at| {
-                Some(at).filter(|at| (*at as usize) < new.len())
-            });
-        }
+        let now: Vec<_> = (0..new.len())
+            .map(|at| Some(at).filter(|at| *at < old.len()))
+            .collect();
+        renumber_entries(doc, group, &now, edits);
         let last = old.last()?;
         let (mut id, mut order) = (next(&old, "idx"), next(&old, "order"));
         let mut added = String::new();
@@ -1057,6 +1071,8 @@ pub(crate) fn add_series(xml: &mut String, new: &ChartSeries, format: &str) -> R
         let text = text.replacen(&own, child(*old.first()?, "cat").map_or("", source), 1);
         let at = old.last()?.range().end;
         edits.push((at..at, fit(group, &text)));
+        let now: Vec<_> = (0..old.len()).map(Some).chain([None]).collect();
+        renumber_entries(doc, group, &now, edits);
         Some(())
     })
 }
@@ -1078,19 +1094,59 @@ fn put_entries(doc: &Document<'_>, edits: &mut Edits, place: impl Fn(u32) -> Opt
     }
 }
 
+/// Let the entries of the legend follow their series. `now` has the old place of each series
+/// that there will be, or `None` for a new one. After the series, the legend counts their
+/// trend lines. In a pie the entries are those of the slices.
+fn renumber_entries(
+    doc: &Document<'_>,
+    group: Node<'_, '_>,
+    now: &[Option<usize>],
+    edits: &mut Edits,
+) {
+    if kind_of(group) == Some(ChartKind::Pie) {
+        return;
+    }
+    let is_line = |n: &Node<'_, '_>| n.is_element() && n.tag_name().name() == "trendline";
+    let mut end = all_series(group).count();
+    let old: Vec<_> = all_series(group)
+        .map(|series| {
+            let first = end;
+            end += series.children().filter(is_line).count();
+            first..end
+        })
+        .collect();
+    let mut places = BTreeMap::new();
+    let mut next = now.len();
+    for (at, from) in now.iter().enumerate() {
+        let Some((from, lines)) = from.and_then(|from| Some((from, old.get(from)?))) else {
+            continue;
+        };
+        places.insert(from, at);
+        for line in lines.clone() {
+            places.insert(line, next);
+            next += 1;
+        }
+    }
+    put_entries(doc, edits, |at| {
+        // What is not known here stays.
+        if at as usize >= end {
+            return Some(at);
+        }
+        places.get(&(at as usize)).map(|place| *place as u32)
+    });
+}
+
 pub(crate) fn remove_series(xml: &mut String, index: usize) -> Result<()> {
     edit(xml, |doc, edits| {
-        let old: Vec<_> = all_series(group(doc)?).collect();
+        let group = group(doc)?;
+        let old: Vec<_> = all_series(group).collect();
         if old.len() < 2 {
             return None;
         }
         edits.push((old.get(index)?.range(), String::new()));
-        let index = index as u32;
-        put_entries(doc, edits, |at| match at.cmp(&index) {
-            Ordering::Less => Some(at),
-            Ordering::Equal => None,
-            Ordering::Greater => Some(at - 1),
-        });
+        let now = (0..old.len()).filter(|at| *at != index);
+        let now: Vec<_> = now.map(Some).collect();
+        renumber_entries(doc, group, &now, edits);
         Some(())
     })
 }
@@ -1098,7 +1154,8 @@ pub(crate) fn remove_series(xml: &mut String, index: usize) -> Result<()> {
 /// Let a series change places with the one after it.
 pub(crate) fn swap_series(xml: &mut String, index: usize) -> Result<()> {
     edit(xml, |doc, edits| {
-        let mut pair = all_series(group(doc)?).skip(index);
+        let group = group(doc)?;
+        let mut pair = all_series(group).skip(index);
         let (first, second) = (pair.next()?, pair.next()?);
         let order = |n| child(n, "order").map(|n| source(n).to_owned());
         let (one, two) = (order(first), order(second));
@@ -1107,14 +1164,9 @@ pub(crate) fn swap_series(xml: &mut String, index: usize) -> Result<()> {
         };
         edits.push((first.range(), with(second, one)));
         edits.push((second.range(), with(first, two)));
-        let index = index as u32;
-        put_entries(doc, edits, |at| {
-            Some(match at {
-                at if at == index => index + 1,
-                at if at == index + 1 => index,
-                at => at,
-            })
-        });
+        let mut now: Vec<_> = (0..all_series(group).count()).map(Some).collect();
+        now.swap(index, index + 1);
+        renumber_entries(doc, group, &now, edits);
         Some(())
     })
 }

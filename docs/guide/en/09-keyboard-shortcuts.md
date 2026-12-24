@@ -87,7 +87,10 @@ On a Mac, use <kbd>Cmd</kbd> instead of <kbd>Ctrl</kbd>.
 | <kbd>Ctrl+C</kbd>, <kbd>Ctrl+X</kbd>, <kbd>Ctrl+V</kbd> | Copy, cut and paste the chart |
 | <kbd>Ctrl+D</kbd> | Make a copy beside it |
 | <kbd>Delete</kbd> or <kbd>Backspace</kbd> | Delete the chart |
+| <kbd>Ctrl+PageUp</kbd>, <kbd>Ctrl+PageDown</kbd> | Go to the previous or the next sheet |
 | <kbd>Esc</kbd> | Go back to the cells |
+
+Keys that change cells do nothing while a chart is selected.
 
 ## While you edit a cell
 

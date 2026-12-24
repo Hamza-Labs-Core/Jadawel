@@ -758,6 +758,108 @@ fn a_name_that_the_legend_leaves_out_goes_with_its_series() {
     }
 }
 
+/// The numbers of the entries that the legend has of its own.
+fn entries(session: &EditSession, path: &str) -> Vec<String> {
+    let (_, parts) = saved(session);
+    let xml = text(&parts, path);
+    let doc = roxmltree::Document::parse(&xml).unwrap();
+    doc.descendants()
+        .filter(|n| n.tag_name().name() == "legendEntry")
+        .filter_map(|n| Some(n.first_element_child()?.attribute("val")?.to_owned()))
+        .collect()
+}
+
+/// The first chart of a workbook, with these numbers left out of its legend.
+fn without_names(session: &EditSession, hidden: &[u32], lines: bool) -> (Vec<u8>, String) {
+    let bytes = write_xlsx(session.workbook()).unwrap();
+    let parts = unpack(&bytes);
+    let mut names = parts.keys().filter(|n| n.starts_with("xl/charts/chart"));
+    let path = names.next().unwrap().clone();
+    let source = with_part(&bytes, &path, |mut xml| {
+        let at = xml.find("<c:legendPos").unwrap();
+        let end = at + xml[at..].find("/>").unwrap() + 2;
+        let entry = |at: &u32| {
+            format!(r#"<c:legendEntry><c:idx val="{at}"/><c:delete val="1"/></c:legendEntry>"#)
+        };
+        let entries: String = hidden.iter().map(entry).collect();
+        xml.insert_str(end, &entries);
+        if lines {
+            let line = r#"<c:trendline><c:trendlineType val="linear"/></c:trendline><c:cat>"#;
+            assert_eq!(xml.matches("<c:cat>").count(), 2);
+            xml = xml.replace("<c:cat>", line);
+        }
+        xml
+    });
+    (source, path)
+}
+
+#[test]
+fn names_of_trend_lines_in_the_legend_follow_their_series() {
+    // Two series are 0 and 1, and their trend lines 2 and 3.
+    let (source, path) = without_names(&goods(false), &[2, 3], true);
+    let added = C::AddSeries {
+        name: "Again".into(),
+        values: "B2:B4".into(),
+    };
+    let range = |cells: &str| C::Range {
+        cells: cells.into(),
+        in_rows: false,
+    };
+    let changes: [(ChartChange, &[&str]); 6] = [
+        (added, &["3", "4"]),
+        (C::SwapSeries(0), &["3", "2"]),
+        (C::RemoveSeries(0), &["1"]),
+        (C::RemoveSeries(1), &["1"]),
+        (range("A1:B4"), &["1"]),
+        (C::Title(None), &["2", "3"]),
+    ];
+    for (what, expected) in changes {
+        let mut session = open(&source);
+        change(&mut session, &what).unwrap();
+        assert_eq!(entries(&session, &path), expected, "{what:?}");
+    }
+}
+
+#[test]
+fn names_of_slices_in_the_legend_stay_when_the_series_change() {
+    let mut pie = goods(false);
+    change(&mut pie, &C::Kind(ChartKind::Pie)).unwrap();
+    let (source, path) = without_names(&pie, &[1], false);
+    let mut session = open(&source);
+    let range = C::Range {
+        cells: "A1:B4".into(),
+        in_rows: false,
+    };
+    change(&mut session, &range).unwrap();
+    assert_eq!(entries(&session, &path), ["1"]);
+}
+
+#[test]
+fn bars_that_become_columns_keep_all_their_settings() {
+    const OWN: &str = r#"<invertIfNegative val="0"/><dPt><idx val="1"/><invertIfNegative val="0"/><spPr><a:solidFill xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:srgbClr val="C98B4B"/></a:solidFill></spPr></dPt>"#;
+    let source = with(CHART, |xml| {
+        xml.replace(r#"<barDir val="col"/>"#, r#"<barDir val="bar"/>"#)
+            .replace("<cat>", &format!("{OWN}<cat>"))
+            .replace(r#"<gapWidth val="150"/>"#, r#"<gapWidth val="40"/>"#)
+    });
+    let mut session = open(&source);
+    change(&mut session, &C::Kind(ChartKind::Column)).unwrap();
+    let (_, parts) = saved(&session);
+    let xml = text(&parts, CHART);
+    for kept in [OWN, r#"<gapWidth val="40"/>"#] {
+        assert!(xml.contains(kept), "{kept}: {xml}");
+    }
+    assert!(xml.contains(r#"val="col""#) && !xml.contains(r#"<barDir val="bar"/>"#));
+    let doc = roxmltree::Document::parse(&xml).unwrap();
+    let side = |axis: &str| {
+        let axis = doc.descendants().find(|n| n.tag_name().name() == axis);
+        let mut children = axis.unwrap().children();
+        let side = children.find(|n| n.tag_name().name() == "axPos").unwrap();
+        side.attribute("val").unwrap().to_owned()
+    };
+    assert_eq!((side("catAx"), side("valAx")), ("b".into(), "l".into()));
+}
+
 #[test]
 fn series_in_rows_follow_the_columns() {
     let mut session = goods(false);

@@ -644,6 +644,14 @@ export component JadawelEditor inherits Window {
             return true;
         }
         if (command) {
+            if (text == Key.PageUp || text == Key.PageDown) {
+                let next = root.active-sheet + (text == Key.PageUp ? -1 : 1);
+                if (next >= 0 && next < root.sheets.length) {
+                    root.run-action(EditAction.select-sheet,next);
+                    root.focus-work(false);
+                }
+                return true;
+            }
             if (Keyboard.is(text,"c","ؤ")) { root.run-chart("copy"); return true; }
             if (Keyboard.is(text,"x","ء")) { root.run-chart("cut"); return true; }
             if (Keyboard.is(text,"v","ر")) { root.run-chart("paste"); return true; }

@@ -79,6 +79,8 @@ export global ChartForm {
     /// Do `kind` with the choice or row `index`, or with a text. "type-…" keeps what is typed
     /// until it is applied. `false` when it did not work.
     callback run(string, int, string) -> bool;
+    /// Put what is typed in the chart before the window closes. `false` when it does not fit.
+    callback store() -> bool;
 }
 
 /// The outline of the selected chart and its handles. The pointer goes through to the grid.
@@ -113,6 +115,9 @@ component TextLine inherits VerticalLayout {
     /// Cells and codes read from left to right in both languages.
     in property <bool> cells;
     in property <int> turns: ChartForm.turns;
+    /// Return does this instead of putting the text in the chart.
+    in property <bool> confirms;
+    callback confirmed();
     callback entered();
     spacing: 4px;
     changed value => { input.text = root.value; }
@@ -131,7 +136,7 @@ component TextLine inherits VerticalLayout {
                 if (self.has-focus) { self.select-all(); root.entered(); } else { ChartForm.run("apply", 0, ""); }
             }
             edited => { ChartForm.run("type-" + root.field, root.index, self.text); }
-            accepted => { ChartForm.run("apply", 0, ""); }
+            accepted => { if (root.confirms) { root.confirmed(); } else { ChartForm.run("apply", 0, ""); } }
         }
     }
 }
@@ -331,10 +336,12 @@ export component ChartPane inherits VerticalLayout {
             spacing: 6px;
             TextLine {
                 name: Tokens.rtl ? "اسم السلسلة الجديدة" : "Name of the new series"; field: "new-name"; value: ChartForm.new-name; cells: true; available: root.can-data;
+                confirms: true; confirmed => { root.turn("add", 0); }
                 entered => { root.entered(); }
             }
             TextLine {
                 name: Tokens.rtl ? "قيم السلسلة الجديدة" : "Values of the new series"; field: "new-values"; value: ChartForm.new-values; cells: true; available: root.can-data;
+                confirms: true; confirmed => { root.turn("add", 0); }
                 entered => { root.entered(); }
             }
             HorizontalLayout {

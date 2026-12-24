@@ -219,6 +219,13 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
     let form = win.global::<ChartForm>();
     let weak = win.as_weak();
     let e = editor.clone();
+    form.on_store(move || {
+        let Some(w) = weak.upgrade() else { return true };
+        let mut e = e.borrow_mut();
+        e.commit_chart_pane(&w)
+    });
+    let weak = win.as_weak();
+    let e = editor.clone();
     form.on_run(move |kind, index, value| {
         let Some(w) = weak.upgrade().filter(can_change) else {
             return false;

@@ -420,6 +420,53 @@ fn the_pane_changes_the_chart() {
 }
 
 #[test]
+fn enter_adds_the_new_series() {
+    for rtl in [false, true] {
+        let w = shown(rtl);
+        // High enough to show the whole pane.
+        let size = LogicalSize::new(1440., 1800.);
+        w.window().set_size(size.to_physical(1.));
+        w.window().dispatch_event(WindowEvent::Resized { size });
+        w.invoke_run_command(CHANGE);
+        let form = w.global::<ChartForm>();
+        assert!(form.invoke_run("new".into(), 0, "".into()));
+        let label = ["Values of the new series", "قيم السلسلة الجديدة"][usize::from(rtl)];
+        let field = element(&w, label);
+        let (at, size) = (field.absolute_position(), field.size());
+        let x = at.x + size.width / 2. - w.get_grid_x();
+        let y = at.y + size.height / 2. - w.get_grid_y();
+        let pointer = Pointer(&w);
+        pointer.down(x, y);
+        pointer.up(x, y);
+        control(&w, 'a');
+        for letter in "B2:B7".chars() {
+            press(&w, &[letter.into()]);
+        }
+        key(&w, Key::Return);
+        assert!(!form.get_adding(), "{}", form.get_message());
+        let chart = stored(&w).remove(0);
+        assert_eq!(chart.series.len(), 3);
+        assert_eq!(chart.series[2].values, "B2:B7");
+    }
+}
+
+#[test]
+fn a_selected_chart_lets_go_to_another_sheet() {
+    thread_local!(static STARTED: () = i_slint_backend_testing::init_no_event_loop());
+    STARTED.with(|()| ());
+    let mut session = harvest(false);
+    session.add_sheet("Other", false).unwrap();
+    let w = window(session, false);
+    assert!(w.invoke_action(A::SelectSheet, 0));
+    w.invoke_run_command(NEXT);
+    press(&w, &[Key::Control.into(), Key::PageDown.into()]);
+    assert_eq!(w.get_active_sheet(), 1);
+    // The keyboard is in the cells there.
+    press(&w, &[Key::Control.into(), Key::PageUp.into()]);
+    assert_eq!(w.get_active_sheet(), 0);
+}
+
+#[test]
 fn what_the_chart_has_already_does_not_hold_the_window() {
     let w = shown(false);
     w.invoke_run_command(CHANGE);

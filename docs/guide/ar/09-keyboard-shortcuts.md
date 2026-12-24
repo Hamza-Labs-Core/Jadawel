@@ -87,7 +87,10 @@
 | <kbd>Ctrl+C</kbd>، <kbd>Ctrl+X</kbd>، <kbd>Ctrl+V</kbd> | نسخ المخطط وقصه ولصقه |
 | <kbd>Ctrl+D</kbd> | وضع نسخة بجانبه |
 | <kbd>Delete</kbd> أو <kbd>Backspace</kbd> | حذف المخطط |
+| <kbd>Ctrl+PageUp</kbd>، <kbd>Ctrl+PageDown</kbd> | الانتقال إلى الورقة السابقة أو التالية |
 | <kbd>Esc</kbd> | العودة إلى الخلايا |
+
+ما دام المخطط محددًا، لا تفعل المفاتيح التي تغيّر الخلايا شيئًا.
 
 ## أثناء تحرير خلية
 

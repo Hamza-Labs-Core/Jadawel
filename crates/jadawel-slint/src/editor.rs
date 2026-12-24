@@ -611,8 +611,9 @@ pub(crate) fn bind_editor_inner(
         }
     });
     let weak = win.as_weak();
+    let model = editor.clone();
     win.on_file_omissions(move |name, arabic| {
-        let e = editor.borrow();
+        let e = model.borrow();
         let kind = ExcelKind::of(Path::new(name.as_str())).unwrap_or_default();
         crate::loss_text::for_copy(e.session.workbook(), kind, arabic).into()
     });
