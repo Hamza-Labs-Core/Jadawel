@@ -932,6 +932,13 @@ pub(crate) fn read_dxf(
             "fill" => {
                 style.fill = parse_fill_node(ch, theme_colors, indexed_colors, true);
                 dxf_style.fill_color = style.fill.background;
+                dxf_style.has_other_fill = ch.children().any(|n| match n.tag_name().name() {
+                    "gradientFill" => true,
+                    "patternFill" => n
+                        .attribute("patternType")
+                        .is_some_and(|kind| !matches!(kind, "solid" | "none")),
+                    _ => false,
+                });
             }
             "border" => {
                 let (b, tb) = parse_dxf_border_node(ch, theme_colors, indexed_colors);
