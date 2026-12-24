@@ -104,10 +104,15 @@ If you select a whole column, it is filled down to the last row that has somethi
 | `B2:D20`, `B:D` or `2:20` | A range, whole columns or whole rows, and select them |
 | `Prices!B2` | A cell of another sheet |
 | `Rates` | A name in the workbook that stands for cells |
-| `Table1` | A table |
+| `Table1` | The data of a table, without its headings and totals |
 | `Prices` | A sheet |
 
 The names, tables and sheets are listed under the box and narrow down as you type. Click one, or choose it with the arrow keys and press <kbd>Enter</kbd>. Capitals make no difference, and Arabic digits work too.
+
+- When the selected cells have a name, the box shows it instead of the address.
+- Hidden rows and columns at the edge of a range are not selected. If all of it is hidden, you stay where you are.
+- Only one range can be selected at a time.
+- You cannot create a name here. In Excel, typing a new name in this box gives it to the selected cells; Jadawel only goes to names that are in the workbook.
 
 Or use the keys:
 
