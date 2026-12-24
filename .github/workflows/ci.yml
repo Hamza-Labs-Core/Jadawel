@@ -12,6 +12,10 @@ concurrency:
   cancel-in-progress: true
 permissions:
   contents: read
+env:
+  # Rust for every job except fuzzing. Raise it on purpose, together with the
+  # fixes the new version needs.
+  STABLE_RUST: "1.100.1"
 
 jobs:
   wasm32-check:
@@ -21,8 +25,9 @@ jobs:
       RUSTFLAGS: "-D warnings"
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ env.STABLE_RUST }}
           targets: wasm32-unknown-unknown
           components: clippy
       - uses: Swatinem/rust-cache@v2
@@ -83,7 +88,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.STABLE_RUST }}
 
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
@@ -210,7 +217,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.STABLE_RUST }}
 
       - name: Install Linux dependencies
         run: |
@@ -290,8 +299,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ env.STABLE_RUST }}
           components: rustfmt, clippy
       - name: Install Linux dependencies
         run: |
