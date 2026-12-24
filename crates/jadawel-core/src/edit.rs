@@ -524,6 +524,11 @@ impl EditSession {
         self.saved_revision = self.revision;
     }
 
+    /// This is unsaved work from the start, such as a recovered copy. No undo makes it saved.
+    pub fn mark_unsaved(&mut self) {
+        self.saved_revision = u64::MAX;
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.undo_stack.is_empty()
     }

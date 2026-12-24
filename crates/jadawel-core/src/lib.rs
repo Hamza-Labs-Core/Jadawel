@@ -33,6 +33,7 @@ pub mod model;
 mod number_code;
 pub mod numfmt;
 pub mod parser;
+pub mod recovery;
 pub mod rules;
 mod search;
 pub mod security;

@@ -955,6 +955,8 @@ trait UpdateHost: ComponentHandle + 'static {
     fn is_dirty(&self) -> bool;
     /// The file of the window and its view, as they come back.
     fn document(&self) -> Option<peers::Document>;
+    /// The changes are saved or may go: they need no recovery copy.
+    fn let_work_go(&self);
     /// Shows or hides the question about unsaved changes.
     fn ask_to_save(&self, ask: bool);
     fn apply_update_banner(&self, view: &BannerView);
@@ -985,6 +987,9 @@ impl UpdateHost for JadawelEditor {
         }
         let path = std::path::absolute(crate::reopen::plain_path(path.as_str())).ok()?;
         Some((path, self.invoke_view_state().into()))
+    }
+    fn let_work_go(&self) {
+        self.invoke_let_work_go();
     }
     fn ask_to_save(&self, ask: bool) {
         self.invoke_ask_update(ask);
@@ -1139,6 +1144,7 @@ impl<W: UpdateHost> UpdateRuntime<W> {
             return;
         };
         let document = ui.document();
+        ui.let_work_go();
         self.freeze(ui, true);
         answer.ready(document);
     }

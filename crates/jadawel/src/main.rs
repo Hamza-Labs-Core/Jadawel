@@ -316,12 +316,16 @@ fn main() {
         return;
     }
     jadawel_slint::region::use_computer_region();
+    let copies = jadawel_slint::data::data_folder().map(|folder| folder.join("recovery"));
+    jadawel_slint::keep_unsaved_work_in(copies);
     shared::start(&start.opening);
     let window = start_window(&start.opening, args.is_empty(), default_update_config, None)
         .unwrap_or_else(|e| fail_window(&e));
     shared::install(&window);
     jadawel_slint::recent::remember(&window);
     window.set_app_menu(cfg!(target_os = "macos"));
+    // The computer shuts down, or the user signs out: the window gets no time to ask.
+    maktab_kit::session::install(&window, |window| window.invoke_keep_now());
     // The window outlives the terminal the app was started from.
     console::detach();
     if let Err(e) = window.run() {

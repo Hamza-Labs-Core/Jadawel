@@ -1,0 +1,4 @@
+maktab-unsaved 1
+format 1
+lost Signature
+more excel\n2 0 1 0 0 0 0 0 0 true true\n0 0 1\n=SUM(B1;

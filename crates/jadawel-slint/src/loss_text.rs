@@ -57,15 +57,32 @@ pub(crate) fn for_sheet_copy(missing: &[LossKind], arabic: bool) -> Option<Strin
     if missing.is_empty() {
         return None;
     }
-    let names = missing.iter().map(|&kind| match name(kind) {
-        (_, ar) if arabic => ar,
-        (en, _) => en,
-    });
-    let names = names.collect::<Vec<_>>().join(" · ");
+    let names = names(missing, arabic).join(" · ");
     Some(match arabic {
         true => format!("ليس في النسخة كل ما في الورقة. ينقصها: {names}"),
         false => format!("The copy does not have everything. Missing: {names}"),
     })
+}
+
+/// What a copy of unsaved work does not have. Nothing if it has everything.
+pub(crate) fn for_recovered(missing: &[LossKind], arabic: bool) -> Option<String> {
+    let names = names(missing, arabic).join(" · ");
+    (!names.is_empty()).then(|| match arabic {
+        true => format!("ليس في النسخة كل ما في المصنف. ينقصها: {names}"),
+        false => format!("The copy does not have everything. Missing: {names}"),
+    })
+}
+
+/// A line for each of these kinds of content.
+pub(crate) fn kinds(missing: &[LossKind], arabic: bool) -> String {
+    let lines = names(missing, arabic).into_iter();
+    let lines: Vec<_> = lines.map(|name| format!("• {name}")).collect();
+    lines.join("\n")
+}
+
+fn names(kinds: &[LossKind], arabic: bool) -> Vec<&'static str> {
+    let names = kinds.iter().map(|&kind| name(kind));
+    names.map(|(en, ar)| if arabic { ar } else { en }).collect()
 }
 
 /// A line for each kind of content that saving leaves out, with its sheets.

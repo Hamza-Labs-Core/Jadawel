@@ -3,8 +3,8 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-/// Where Jadawel keeps the list of recent files and its logs. "Delete my data"
-/// deletes it all: in the uninstaller on Windows, and in Maktab Setup on macOS
+/// Where Jadawel keeps the list of recent files, its logs and the copies of
+/// unsaved work. "Delete my data" deletes it all: in the uninstaller on Windows, and in Maktab Setup on macOS
 /// and Linux. Language, theme and dark page are not here: they belong to all
 /// Maktab apps, and the Kit keeps them. It takes over the page choice that
 /// versions before the shared settings kept in this folder.
