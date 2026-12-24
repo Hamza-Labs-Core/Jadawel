@@ -7,7 +7,7 @@ export global Places {
     in property <[string]> names;
     /// The one that the arrows are on, or -1.
     in-out property <int> chosen: -1;
-    /// Find the names for this text. All of them for an empty one.
+    /// List the names that have this text in them. All of them for an empty one.
     callback refresh(string);
     /// Go there. `false` when there is no such place.
     callback go(string) -> bool;
@@ -67,38 +67,43 @@ export component NameBox inherits Rectangle {
 /// The names under the box.
 export component PlaceList inherits Rectangle {
     callback pick(int);
-    private property <length> row: 28px;
+    private property <length> line: 28px;
     private property <int> shown: min(8, Places.names.length);
-    width: 232px; height: root.shown * root.row + 8px;
+    width: 232px; height: root.shown * root.line + 8px;
     background: Tokens.popover; border-width: 1px; border-color: Tokens.border-control; border-radius: 8px;
     drop-shadow-blur: 16px; drop-shadow-offset-y: 4px; drop-shadow-color: Tokens.dark ? #00000073 : #1118271f;
-    accessible-role: list;
+    accessible-role: list; accessible-item-count: Places.names.length;
     accessible-label: Tokens.rtl ? "الأسماء والأوراق" : "Names and sheets";
     TouchArea { scroll-event(ev) => { accept } }
     property <int> chosen: Places.chosen;
+    property <int> count: Places.names.length;
     // The chosen one stays in view.
     changed chosen => {
         if (root.chosen >= 0) {
-            list.viewport-y = min(0px - (root.chosen + 1 - root.shown) * root.row, max(0px - root.chosen * root.row, list.viewport-y));
-            list.viewport-y = min(0px, list.viewport-y);
+            list.content-y = min(0px, min(0px - (root.chosen + 1 - root.shown) * root.line, max(0px - root.chosen * root.line, list.content-y)));
         }
     }
+    changed count => { if (root.chosen < 0) { list.content-y = 0px; } }
     list := Flickable {
-        x: 4px; y: 4px; width: parent.width - 8px; height: root.shown * root.row;
-        viewport-height: Places.names.length * root.row;
-        for name[i] in Places.names: Rectangle {
-            y: i * root.row; height: root.row; border-radius: 4px;
-            background: i == Places.chosen ? Tokens.control : area.has-hover ? Tokens.surface : transparent;
+        x: 4px; y: 4px; width: parent.width - 8px; height: root.shown * root.line;
+        content-height: root.count * root.line;
+        // Only the lines that show, because there can be thousands of names.
+        for slot in root.shown + 1: Rectangle {
+            property <int> i: slot + max(0, floor(-1 * list.content-y / root.line));
+            property <string> name: self.i < root.count ? Places.names[self.i] : "";
+            visible: self.i < root.count;
+            y: self.i * root.line; height: root.line; border-radius: 4px;
+            background: self.i == Places.chosen ? Tokens.control : area.has-hover ? Tokens.surface : transparent;
             accessible-role: list-item;
-            accessible-label: name;
-            accessible-item-index: i;
-            accessible-item-selected: i == Places.chosen;
+            accessible-label: self.name;
+            accessible-item-index: self.i;
+            accessible-item-selected: self.i == Places.chosen;
             Text {
                 x: 8px; width: parent.width - 16px; height: 100%; vertical-alignment: center;
                 horizontal-alignment: Tokens.rtl ? right : left;
-                text: name; font-size: 12.5px; color: Tokens.ink; overflow: elide; accessible-role: none;
+                text: parent.name; font-size: 12.5px; color: Tokens.ink; overflow: elide; accessible-role: none;
             }
-            area := TouchArea { clicked => { root.pick(i); } }
+            area := TouchArea { clicked => { root.pick(parent.i); } }
         }
     }
 }

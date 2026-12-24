@@ -310,6 +310,8 @@ export component JadawelEditor inherits Window {
     in property <string> sheet-name;
     in property <string> workbook-title;
     in property <string> address;
+    /// The name of the selected cells, if they have one.
+    in property <string> place-name;
     // The cell whose formula fills the active one, if that is another cell.
     in property <string> filled-from;
     property <string> filled-note: root.filled-from == "" ? "" :
@@ -1161,6 +1163,10 @@ export component JadawelEditor inherits Window {
             if ev.text == Key.F12 { root.save-as(); return accept; }
             if ((ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.shift && !ev.modifiers.alt && Keyboard.is(ev.text,"n","ى")) { root.start-new(); return accept; }
             if ((ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.shift && !ev.modifiers.alt && Keyboard.is(ev.text,"o","خ")) { root.start-open(); return accept; }
+            if (ev.text == Key.F5 || ((ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.shift && !ev.modifiers.alt && Keyboard.is(ev.text,"g","ل"))) {
+                root.open-name-box();
+                return accept;
+            }
             // The font and size fields keep their own editing keys.
             if (CellFormat.typing && ev.text != Key.F6 && !((ev.modifiers.control || ev.modifiers.meta) && Keyboard.is(ev.text,"s","س"))) {
                 if (ev.text == Key.Escape) { root.focus-work(false); return accept; }
@@ -1173,10 +1179,6 @@ export component JadawelEditor inherits Window {
             }
             if ((ev.modifiers.control || ev.modifiers.meta) && (Keyboard.is(ev.text,"f","ب"))) { root.open-find(); return accept; }
             if (ev.modifiers.control && !ev.modifiers.alt && Keyboard.is(ev.text,"h","ا")) { root.open-replace(); return accept; }
-            if (ev.text == Key.F5 || ((ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.shift && !ev.modifiers.alt && Keyboard.is(ev.text,"g","ل"))) {
-                root.open-name-box();
-                return accept;
-            }
             if (root.find-open && ev.text == Key.F3) { root.find-step(!ev.modifiers.shift); return accept; }
             if (name-box.has-focus) {
                 if (ev.text == Key.Escape) { root.message = ""; root.focus-grid(); return accept; }
@@ -1393,7 +1395,7 @@ export component JadawelEditor inherits Window {
                 y: 44px; height: 36px; width: 100%;
                 name-box := NameBox {
                     x: root.ui-rtl ? parent.width - 92px : 14px; y: 5px; width: 78px;
-                    address: root.address; enabled: !root.update-installing;
+                    address: root.place-name != "" ? root.place-name : root.address; enabled: !root.update-installing;
                     open => { root.open-name-box(); }
                 }
                 Label { x: root.ui-rtl ? parent.width - 134px : 92px; width: 42px; height: 100%; horizontal-alignment: center;

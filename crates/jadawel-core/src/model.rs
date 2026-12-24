@@ -1237,6 +1237,8 @@ pub struct Workbook {
     pub theme_colors: Vec<Color>,
     pub indexed_colors: Vec<Color>,
     pub defined_names: HashMap<String, String>,
+    /// Names that the file keeps out of lists, in small letters.
+    pub(crate) hidden_names: std::collections::HashSet<String>,
     pub(crate) properties: Vec<(&'static str, String)>,
     pub external_references: Vec<ExternalReference>,
     pub ignored_active_parts: Vec<String>,
@@ -1325,6 +1327,7 @@ impl Workbook {
             theme_colors: default_theme_colors(),
             indexed_colors: default_indexed_colors(),
             defined_names: HashMap::new(),
+            hidden_names: Default::default(),
             properties: Vec::new(),
             external_references: Vec::new(),
             ignored_active_parts: Vec::new(),

@@ -2,9 +2,10 @@
 //! Type where to go in the name box.
 use i_slint_backend_testing::{AccessibleLiveness, ElementHandle};
 use jadawel_core::{EditSession, TableCreateOptions};
-use jadawel_slint::{bind_editor, EditAction as A, JadawelEditor, Places};
+use jadawel_slint::{bind_editor, CellFormat, EditAction as A, JadawelEditor, Places};
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model, SharedString};
+use std::time::Duration;
 
 /// A name and a table on the second sheet.
 fn book(rtl: bool) -> EditSession {
@@ -28,7 +29,9 @@ fn book(rtl: bool) -> EditSession {
 }
 
 fn window(session: EditSession, rtl: bool) -> JadawelEditor {
-    i_slint_backend_testing::init_no_event_loop();
+    // Once for each test, however many windows it opens.
+    thread_local!(static STARTED: () = i_slint_backend_testing::init_no_event_loop());
+    STARTED.with(|()| ());
     let w = JadawelEditor::new().unwrap();
     bind_editor(&w, session, None).unwrap();
     let size = LogicalSize::new(1440., 900.);
@@ -107,7 +110,8 @@ fn names_tables_and_sheets_work_too() {
     for (typed, sheet, address) in [
         ("rates", 1, "B3"),
         ("الأسعار!C5", 1, "C5"),
-        ("items", 1, "B2"),
+        // Without the heading.
+        ("items", 1, "B3"),
     ] {
         assert!(w.invoke_action(A::SelectSheet, 0));
         go(&w, typed);
@@ -213,4 +217,99 @@ fn a_click_opens_the_box() {
         press(&w, &[Key::Return.into()]);
         assert_eq!(w.get_address(), "D4");
     }
+}
+
+#[test]
+fn hidden_cells_at_the_edge_do_not_select_the_ones_next_to_them() {
+    for (hidden, left) in [(4..=4, "B6"), (1..=2, "B1")] {
+        let mut s = EditSession::new_blank(false);
+        for row in 0..6 {
+            s.set_cell_input(0, row, 1, "7").unwrap();
+        }
+        s.hide_rows(0, hidden.clone()).unwrap();
+        let mut wb = s.workbook().clone();
+        let sheet = wb.sheets[0].name.clone();
+        let value = format!("'{sheet}'!$B$2:$B$5");
+        wb.defined_names.insert("Part".into(), value);
+        let hidden_row = hidden.start() + 1;
+        for typed in ["B2:B5", "Part"] {
+            let w = window(EditSession::from_workbook(wb.clone()), false);
+            go(&w, typed);
+            assert_eq!(w.get_message(), "", "{typed}");
+            assert!(w.invoke_action(A::Clear, 0));
+            go(&w, left);
+            assert_eq!(w.get_draft(), "7", "{left} is not in {typed}");
+            go(&w, "B4");
+            assert_eq!(w.get_draft(), "", "{typed}");
+            // Nothing of these is seen, so nothing gets selected.
+            for all_hidden in [format!("B{hidden_row}"), format!("{0}:{0}", hidden_row)] {
+                go(&w, &all_hidden);
+                assert_eq!(w.get_message(), "This is in hidden rows or columns.");
+                assert_eq!(w.get_address(), "B4");
+                press(&w, &[Key::Escape.into()]);
+            }
+        }
+    }
+}
+
+#[test]
+fn thousands_of_names_are_listed_at_once() {
+    let mut wb = book(false).workbook().clone();
+    for number in 0..5000 {
+        let (name, value) = (format!("Name_{number:04}"), format!("$C${}", number + 1));
+        wb.defined_names.insert(name, value);
+    }
+    let w = window(EditSession::from_workbook(wb), false);
+    let start = std::time::Instant::now();
+    press(&w, &[Key::F5.into()]);
+    let took = start.elapsed();
+    assert_eq!(names(&w).len(), 5004);
+    // A build for tests is many times slower.
+    if !cfg!(debug_assertions) {
+        assert!(took < Duration::from_millis(200), "{took:?}");
+    }
+    write(&w, "name_٤٩٩");
+    assert_eq!(names(&w).len(), 10);
+    press(&w, &[Key::UpArrow.into()]);
+    press(&w, &[Key::Return.into()]);
+    assert_eq!(w.get_address(), "C5000");
+}
+
+#[test]
+fn the_box_shows_the_name_of_the_selected_cells() {
+    let w = window(book(false), false);
+    go(&w, "rates");
+    assert_eq!(
+        (w.get_place_name(), w.get_address()),
+        ("Rates".into(), "B3".into())
+    );
+    press(&w, &[Key::DownArrow.into()]);
+    assert_eq!(w.get_place_name(), "");
+    go(&w, "Items");
+    assert_eq!(w.get_place_name(), "Items");
+    go(&w, "A1:B2,C3");
+    assert_eq!(
+        w.get_message(),
+        "Only one area of cells can be selected at a time."
+    );
+    assert_eq!(w.get_place_name(), "Items");
+}
+
+#[test]
+fn f5_works_in_the_font_field() {
+    let w = window(book(false), false);
+    let label = "Font size";
+    let field = ElementHandle::find_by_accessible_label(&w, label);
+    let field = field.into_iter().next().unwrap();
+    let (at, size) = (field.absolute_position(), field.size());
+    let position = LogicalPosition::new(at.x + 6., at.y + size.height / 2.);
+    let button = PointerEventButton::Left;
+    let window = w.window();
+    window.dispatch_event(WindowEvent::PointerMoved { position });
+    window.dispatch_event(WindowEvent::PointerPressed { position, button });
+    window.dispatch_event(WindowEvent::PointerReleased { position, button });
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(50));
+    assert!(w.global::<CellFormat>().get_typing());
+    go(&w, "D4");
+    assert_eq!(w.get_address(), "D4");
 }

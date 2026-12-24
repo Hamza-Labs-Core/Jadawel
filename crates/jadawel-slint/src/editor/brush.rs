@@ -78,8 +78,7 @@ impl Editor {
         if self.viewport.selection.is_none() {
             return Err(invalid("No visible cells"));
         }
-        let (r1, c1, r2, c2) = self.selected_cells();
-        let mut range = MergedRange::clamped(r1, c1, r2, c2);
+        let mut range = self.brush_area();
         if self.whole(true).is_some() {
             (range.start_row, range.end_row) = (0, MAX_EXCEL_ROWS - 1);
         }
@@ -96,6 +95,15 @@ impl Editor {
         Ok(())
     }
 
+    /// The selected cells. One merged cell is all of the cells it covers, so that it is
+    /// copied as a merged one, and all of it gets the formatting.
+    fn brush_area(&self) -> MergedRange {
+        let (r1, c1, r2, c2) = self.selected_cells();
+        let area = MergedRange::clamped(r1, c1, r2, c2);
+        let merged = self.layout.merged_range_at(r1, c1);
+        merged.filter(|_| (r1, c1) == (r2, c2)).unwrap_or(area)
+    }
+
     /// Returns the cells that got the formatting.
     fn use_brush(&mut self, w: &Window) -> Result<Option<MergedRange>> {
         self.commit_here(w)?;
@@ -104,8 +112,7 @@ impl Editor {
             return Ok(None);
         };
         let before = self.place();
-        let (r1, c1, r2, c2) = self.selected_cells();
-        let selection = MergedRange::clamped(r1, c1, r2, c2);
+        let selection = self.brush_area();
         let report = match self.session.paint(self.sheet, selection, &brush.look) {
             Ok(report) => report,
             Err(error) => {

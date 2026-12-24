@@ -22,7 +22,9 @@ fn book(rtl: bool) -> EditSession {
 }
 
 fn window(session: EditSession, rtl: bool) -> JadawelEditor {
-    i_slint_backend_testing::init_no_event_loop();
+    // Once for each test, however many windows it opens.
+    thread_local!(static STARTED: () = i_slint_backend_testing::init_no_event_loop());
+    STARTED.with(|()| ());
     let w = JadawelEditor::new().unwrap();
     bind_editor(&w, session, None).unwrap();
     let size = LogicalSize::new(1440., 900.);
@@ -196,7 +198,8 @@ fn the_mouse_does_not_use_it_in_an_open_formula() {
     go(&w, 0, 0);
     copy_format(&w, "c");
     assert!(w.invoke_navigate(5, 0, false) && w.invoke_navigate(0, 3, false));
-    write(&w, "=SUM(1,");
+    // Closing its bracket would make it a finished formula.
+    write(&w, "=TODAY(");
     assert_eq!(w.get_brush_cells(), "A1");
     let corner = LogicalPosition::new(w.get_grid_x() + 3., w.get_grid_y() + 3.);
     i_slint_backend_testing::mock_elapsed_time(Duration::from_secs(2));
@@ -204,7 +207,7 @@ fn the_mouse_does_not_use_it_in_an_open_formula() {
     button(&w, corner, false);
     assert_eq!(
         (w.get_draft(), w.get_inline_edit()),
-        ("=SUM(1,".into(), true)
+        ("=TODAY(".into(), true)
     );
     press(&w, &[Key::Escape.into()]);
     assert_eq!((w.get_address(), w.get_draft()), ("D6".into(), "7".into()));
@@ -283,6 +286,33 @@ fn what_cannot_be_done_is_said_and_other_cells_may_do() {
         go(&w, 3, 2);
         assert_eq!(w.get_draft(), "y");
     }
+}
+
+#[test]
+fn a_merged_cell_is_copied_and_gets_the_format_as_a_whole() {
+    let mut s = book(false);
+    s.merge_cells(0, 0, 0, 0, 1).unwrap();
+    let w = window(s, false);
+    // To cells that are free: they are merged too.
+    go(&w, 0, 0);
+    copy_format(&w, "c");
+    go(&w, 8, 2);
+    press(&w, &[Key::Return.into()]);
+    assert_eq!(w.get_message(), "");
+    assert!(is_bold(&w, 8, 2));
+    assert!(w.invoke_navigate(0, 1, false));
+    assert_eq!(w.get_address(), "E9");
+    // One plain cell to a merged one, which stays merged.
+    go(&w, 0, 0);
+    assert!(w.invoke_navigate(0, 1, false));
+    assert_eq!(w.get_address(), "C1");
+    copy_format(&w, "c");
+    assert_eq!(w.get_brush_cells(), "C1");
+    go(&w, 8, 2);
+    press(&w, &[Key::Return.into()]);
+    assert!(!is_bold(&w, 8, 2));
+    assert!(w.invoke_navigate(0, 1, false));
+    assert_eq!(w.get_address(), "E9");
 }
 
 #[test]

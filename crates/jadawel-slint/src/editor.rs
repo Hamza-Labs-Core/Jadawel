@@ -256,6 +256,7 @@ pub(crate) fn bind_editor_inner(
         pick: None,
         home: None,
         brush: None,
+        names: None,
     };
     state.normalize_selection();
     win.set_families(ModelRc::from(Rc::new(VecModel::from(
@@ -1041,6 +1042,8 @@ struct Editor {
     home: Option<point_sheets::Home>,
     /// The formatting that the next cells get.
     brush: Option<brush::Brush>,
+    /// For the name box.
+    names: Option<go_to::Names>,
 }
 
 impl Editor {
@@ -2592,6 +2595,7 @@ impl Editor {
         self.sync_revision(w);
         self.sync_cut(w);
         self.sync_brush(w);
+        self.sync_name(w);
         let sheet = self.current();
         let book = self.session.workbook();
         w.set_no_visible_cells(self.viewport.selection.is_none());

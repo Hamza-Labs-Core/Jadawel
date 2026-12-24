@@ -177,6 +177,9 @@ pub fn parse_xlsx_from_zip(
             "definedName" => {
                 if let Some(name) = node.attribute("name") {
                     if let Some(text) = node.text() {
+                        if is_xml_true(node.attribute("hidden")) {
+                            wb.hidden_names.insert(name.to_lowercase());
+                        }
                         if let Some(scope) = node.attribute("localSheetId") {
                             let Ok(index) = scope.parse::<usize>() else {
                                 wb.omitted_names = true;
