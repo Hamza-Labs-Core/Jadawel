@@ -283,10 +283,10 @@ impl Renderer {
                         hyperlink: *is_hyperlink,
                         by_rule: *by_rule,
                     };
-                    let eff_color = ink.resolve(color.map(screen), *theme_text);
+                    let eff_color = ink.text(color.map(screen), *theme_text);
                     self.shaper.draw_cell_text(
                         |font| match font.color {
-                            Some(c) => ink.resolve(Some(c), font.theme_text),
+                            Some(c) => ink.text(Some(c), font.theme_text),
                             None => eff_color,
                         },
                         &mut pixmap,

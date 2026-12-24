@@ -62,6 +62,16 @@ fn clear_on(ink: Color, background: Color) -> Color {
 }
 
 impl CellInk<'_> {
+    /// The color of a text. One that has the color behind it in the file is hidden on
+    /// purpose, such as an error or a zero, and stays hidden on a dark page.
+    pub fn text(&self, color: Option<Color>, theme_text: bool) -> Color {
+        let behind = self.fill.unwrap_or(RenderTheme::light().paper);
+        if self.theme.dark && !theme_text && color == Some(behind) {
+            return self.fill.unwrap_or(self.theme.paper);
+        }
+        self.resolve(color, theme_text)
+    }
+
     pub fn resolve(&self, color: Option<Color>, theme_text: bool) -> Color {
         let theme = self.theme;
         let default = if self.hyperlink {
@@ -132,6 +142,27 @@ mod tests {
         ink.hyperlink = true;
         assert!(readable(ink.resolve(None, false), ink.fill.unwrap()));
         assert_eq!(ink.resolve(Some(navy), false), navy);
+    }
+
+    #[test]
+    fn hidden_text_stays_hidden_on_a_dark_page() {
+        let theme = RenderTheme::dark();
+        let white = Color::rgb(255, 255, 255);
+        let red = Color::rgb(192, 0, 0);
+        for by_rule in [false, true] {
+            let mut ink = CellInk {
+                theme: &theme,
+                fill: None,
+                hyperlink: false,
+                by_rule,
+            };
+            assert_eq!(ink.text(Some(white), false), theme.paper);
+            assert!(readable(ink.text(Some(white), true), theme.paper));
+            assert!(readable(ink.text(Some(red), false), theme.paper));
+            ink.fill = Some(red);
+            assert_eq!(ink.text(Some(red), false), red);
+            assert_eq!(ink.text(Some(white), false), white);
+        }
     }
 
     #[test]

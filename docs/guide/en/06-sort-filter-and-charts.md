@@ -76,7 +76,7 @@ An Excel file can have rules that format cells by their values. Excel calls this
 
 - You cannot add or change a rule in Jadawel yet. A save keeps the rules of the file.
 - If Jadawel does not know a rule for sure, or it takes too long to work out, the rule shows nothing. The same is true of the rules after it in that cell. A missing color therefore does not mean that no rule applies.
-- On a dark page, Jadawel makes the colors of rules darker or lighter where the text would be hard to read. The file keeps its own colors.
+- On a dark page, Jadawel makes the colors of rules darker or lighter where the text would be hard to read. The file keeps its own colors. Text that a file hides, for example an error in white on a white cell, stays hidden.
 - A screen reader says that a rule formats the active cell, and which icon it has, for example *Icon 3 of 3*. Icon 1 is for the lowest values.
 
 ## Insert a chart

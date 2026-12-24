@@ -16,14 +16,39 @@ fn mix(a: Color, b: Color, share: f32) -> Color {
     Color::rgb(part(a.r, b.r), part(a.g, b.g), part(a.b, b.b))
 }
 
-/// The color of a bar on the page. On a dark page the text on it is light, so it is darker.
+/// The same hue with another lightness. A gray stays gray.
+fn with_lightness(color: Color, lightness: f32) -> Color {
+    let parts = [color.r, color.g, color.b].map(|v| f32::from(v) / 255.0);
+    let max = parts.iter().copied().fold(0.0, f32::max);
+    let min = parts.iter().copied().fold(1.0, f32::min);
+    let (middle, spread) = ((max + min) / 2.0, max - min);
+    // Nobody sees the hue of a color this close to gray, so it must not grow.
+    let strength = if spread < 0.06 {
+        spread
+    } else {
+        spread / (1.0 - (max + min - 1.0).abs())
+    };
+    let new = strength * (1.0 - (2.0 * lightness - 1.0).abs());
+    let [r, g, b] = parts.map(|v| {
+        let share = if spread > 0.0 {
+            (v - middle) / spread
+        } else {
+            0.0
+        };
+        ((lightness + share * new).clamp(0.0, 1.0) * 255.0).round() as u8
+    });
+    Color::rgb(r, g, b)
+}
+
+/// The color of a bar on the page. On a dark page the text on it is light, so the bar has
+/// the same hue, as light as that text allows.
 pub(crate) fn bar_color(color: Color, theme: &RenderTheme, fill: Option<Color>) -> Color {
     if !theme.dark || fill.is_some() {
         return color;
     }
-    let shares = (0..=20).map(|step| mix(color, theme.paper, step as f32 / 20.0));
-    let mut shares = shares.filter(|c| contrast(*c, theme.ink) >= READABLE);
-    shares.next().unwrap_or(theme.paper)
+    let shades = (0..=30).map(|step| with_lightness(color, 0.6 - step as f32 / 50.0));
+    let mut shades = shades.filter(|c| contrast(*c, theme.ink) >= READABLE);
+    shades.next().unwrap_or(theme.paper)
 }
 
 pub(crate) struct Bar {
@@ -338,5 +363,27 @@ pub(crate) fn draw_icon(
             ..Stroke::default()
         };
         pixmap.stroke_path(&path, &paint(color), &stroke, to_place, mask);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bar_keeps_its_hue_on_a_dark_page() {
+        let theme = RenderTheme::dark();
+        for (r, g, b) in [(91, 155, 213), (141, 180, 222), (0, 32, 96)] {
+            let bar = bar_color(Color::rgb(r, g, b), &theme, None);
+            assert!(contrast(bar, theme.ink) >= READABLE, "{bar:?}");
+            assert!(contrast(bar, theme.paper) >= 1.5, "{bar:?}");
+            // Clearly blue, and not slate.
+            assert!(bar.b >= bar.g && bar.g > bar.r, "{bar:?}");
+            assert!(bar.b - bar.r >= 80, "{bar:?}");
+        }
+        let gray = bar_color(Color::rgb(200, 200, 200), &theme, None);
+        assert!(gray.r == gray.g && gray.g == gray.b, "{gray:?}");
+        let red = bar_color(Color::rgb(255, 85, 90), &theme, None);
+        assert!(red.r > 2 * red.g && red.r > 2 * red.b, "{red:?}");
     }
 }

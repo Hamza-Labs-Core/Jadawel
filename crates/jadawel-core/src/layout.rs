@@ -1740,16 +1740,18 @@ impl GridLayout {
                                 style.alignment.reading_order,
                                 text_is_rtl,
                             );
-                            let text_color = formatted.color.or(style.font.color);
+                            let is_colored =
+                                look.is_some_and(|look| look.format.text_color.is_some());
+                            // An error is red unless the file says something else.
+                            let is_own = matches!(cell.value, CellValue::Error(_))
+                                && style.font.color.is_some()
+                                && (is_colored || !style.font.theme_text);
+                            let number_color = formatted.color.filter(|_| !is_own);
                             let runs = match &cell.value {
-                                CellValue::RichText(runs) => {
-                                    let is_colored =
-                                        look.is_some_and(|look| look.format.text_color.is_some());
-                                    Some(match is_colored {
-                                        true => runs.iter().map(without_color).collect(),
-                                        false => runs.clone(),
-                                    })
-                                }
+                                CellValue::RichText(runs) => Some(match is_colored {
+                                    true => runs.iter().map(without_color).collect(),
+                                    false => runs.clone(),
+                                }),
                                 _ => None,
                             };
 
@@ -1799,8 +1801,8 @@ impl GridLayout {
                                     italic: style.font.italic,
                                     rtl: text_is_rtl,
                                 },
-                                color: text_color,
-                                theme_text: formatted.color.is_none() && style.font.theme_text,
+                                color: number_color.or(style.font.color),
+                                theme_text: number_color.is_none() && style.font.theme_text,
                                 background: style.fill.background,
                                 h_align,
                                 v_align: style.alignment.vertical,

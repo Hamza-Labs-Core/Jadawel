@@ -275,6 +275,12 @@ fn a_bar_is_as_long_as_its_value() {
     assert_eq!(ends(&mut s, "A1"), (0.5, 0., Color::rgb(255, 0, 0), true));
     assert_eq!(ends(&mut s, "A5"), (0.5, 0.75, blue, true));
     assert!(!look(&mut s, "A5").unwrap().bar.unwrap().fades);
+    // Without lengths of its own, it is as long as the older one.
+    let short = bar.replace(r#" minLength="0" maxLength="100""#, "");
+    let package =
+        file(&[("A1:A10", OLD_BAR)]).before(SALES, "</worksheet>", &newer(&short, "A1:A10"));
+    let mut s = open(&package);
+    assert_eq!(ends(&mut s, "A10"), (0., 0.9, blue, false));
 }
 
 #[test]
@@ -359,6 +365,38 @@ fn commands(s: &mut EditSession, sheet: usize) -> Vec<DisplayCommand> {
     let sheet = &book.sheets[sheet];
     let list = layout.build_display_list(book, sheet, &Viewport::default(), &MetricTextMeasurer);
     list.commands
+}
+
+#[test]
+fn a_rule_colors_the_text_of_an_error() {
+    let errors = r#"<cfRule type="containsErrors" dxfId="0" priority="1"><formula>ISERROR(A1)</formula></cfRule>"#;
+    let mut s = rules("A1:A5", errors);
+    put(&mut s, "A2", "=1/0");
+    put(&mut s, "A7", "=1/0");
+    let commands = commands(&mut s, 0);
+    let colors = commands.iter().filter_map(|c| match c {
+        DisplayCommand::DrawText { text, color, .. } if text == "#DIV/0!" => Some(color.unwrap()),
+        _ => None,
+    });
+    let colors: Vec<Color> = colors.collect();
+    // Without a rule or a color in the file, an error is red.
+    assert_eq!(colors, [Color::rgb(156, 0, 6), Color::rgb(185, 28, 28)]);
+}
+
+#[test]
+fn a_fill_that_cannot_be_shown_hides_the_later_rules_too() {
+    let both = cell_is("greaterThan", &["8"])
+        + &cell_is("greaterThan", &["6"]).replace(r#""0" priority="1""#, r#""1" priority="2""#);
+    let mut s = rules("A1:A10", &both);
+    assert_eq!(filled(&mut s, "A"), [7, 8, 9, 10]);
+    let plain = r#"<patternFill><bgColor rgb="FFFFC7CE"/></patternFill>"#;
+    for fill in [
+        r#"<gradientFill degree="90"><stop position="0"><color rgb="FFFFFFFF"/></stop><stop position="1"><color rgb="FFFF0000"/></stop></gradientFill>"#,
+        r#"<patternFill patternType="lightUp"><fgColor rgb="FFFF0000"/><bgColor rgb="FFFFC7CE"/></patternFill>"#,
+    ] {
+        let package = file(&[("A1:A10", &both)]).replace("xl/styles.xml", plain, fill);
+        assert_eq!(filled(&mut open(&package), "A"), [7, 8], "{fill}");
+    }
 }
 
 #[test]

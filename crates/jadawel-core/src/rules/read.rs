@@ -92,13 +92,15 @@ fn rule(wb: &Workbook, node: Node<'_, '_>, areas: &Arc<[MergedRange]>) -> Rule {
         .filter(|n| matches!(n.tag_name().name(), "formula" | "f"))
         .filter_map(text)
         .collect();
+    let format = format.unwrap_or_default();
+    let test = test(wb, node, &formulas).filter(|_| !format.has_other_fill);
     Rule {
-        test: test(wb, node, &formulas).unwrap_or(Test::Unknown),
+        test: test.unwrap_or(Test::Unknown),
         areas: Arc::clone(areas),
         anchor: crate::keep::anchor(areas),
         priority: priority.unwrap_or(i64::MAX),
         stop: is_on(node.attribute("stopIfTrue")),
-        format: format.unwrap_or_default(),
+        format,
     }
 }
 
@@ -202,7 +204,6 @@ fn data_bar(wb: &Workbook, node: Node<'_, '_>, old: Option<&Test>) -> Test {
         let color = color("color")
             .or_else(|| color("fillColor"))
             .or(old.map(|old| old.color))?;
-        let (short, long) = if is_new { (0., 100.) } else { (10., 90.) };
         let border = || color_of(node, "borderColor", wb).unwrap_or(color);
         let has_border = is_new && is_on(node.attribute("border"));
         let same = is_on(node.attribute("negativeBarColorSameAsPositive"));
@@ -213,7 +214,7 @@ fn data_bar(wb: &Workbook, node: Node<'_, '_>, old: Option<&Test>) -> Test {
         Some(BarRule {
             low,
             high,
-            lengths: (length("minLength", short)?, length("maxLength", long)?),
+            lengths: (length("minLength", 10.)?, length("maxLength", 90.)?),
             color,
             negative: match negative {
                 _ if same || !is_new => color,

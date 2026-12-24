@@ -56,6 +56,8 @@ pub struct DxfStyle {
     pub text_color: Option<Color>,
     pub theme_text: bool,
     pub fill_color: Option<Color>,
+    /// It has a gradient or a pattern, which a single color does not show.
+    pub has_other_fill: bool,
     pub borders: TableBorders,
     pub num_fmt_id: Option<u32>,
     pub num_fmt_code: Option<Arc<str>>,
@@ -71,6 +73,7 @@ impl DxfStyle {
             && self.strikethrough.is_none()
             && self.text_color.is_none()
             && self.fill_color.is_none()
+            && !self.has_other_fill
             && self.borders.is_empty()
             && self.num_fmt_id.is_none()
             && self.num_fmt_code.is_none()

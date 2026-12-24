@@ -138,7 +138,7 @@ fn sample(rtl: bool) -> EditSession {
     };
     s.set_range_style(0, 1, 1, 1, 7, &head).unwrap();
     for col in 1..=7 {
-        s.set_col_width(0, col, 118.).unwrap();
+        s.set_col_width(0, col, 98.).unwrap();
     }
 
     let mut old = zip::ZipArchive::new(Cursor::new(write_xlsx(s.workbook()).unwrap())).unwrap();
