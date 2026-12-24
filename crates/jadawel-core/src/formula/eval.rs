@@ -3266,7 +3266,7 @@ enum CriteriaOp {
 
 /// One element of a `COUNTIF` / `SUMIF` text pattern.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PatternToken {
+pub(crate) enum PatternToken {
     /// `*`: any run of characters, including none.
     AnyRun,
     /// `?`: exactly one character.
@@ -3406,19 +3406,74 @@ fn wildcard_match(
 
 /// A text with `*`, `?` and `~`, read once for many cells.
 #[derive(Debug, Clone)]
-pub(crate) struct Pattern(Vec<PatternToken>);
+pub(crate) enum Pattern {
+    /// Only letters, with `*` before or after them, which a search finds quickly.
+    Plain {
+        text: String,
+        before: bool,
+        after: bool,
+    },
+    Wild(Vec<PatternToken>),
+}
+
+/// The same letters as in [`lower_chars`].
+fn lower_text(text: &str) -> String {
+    match text.is_ascii() {
+        true => text.to_ascii_lowercase(),
+        false => text.chars().flat_map(char::to_lowercase).collect(),
+    }
+}
 
 impl Pattern {
     /// `None` for one that is longer than [`MAX_CRITERIA_CHARS`].
     pub(crate) fn new(text: &str) -> Option<Self> {
-        let is_long = text.chars().nth(MAX_CRITERIA_CHARS).is_some();
-        (!is_long).then(|| Self(parse_wildcard_pattern(&text.to_lowercase())))
+        if text.chars().nth(MAX_CRITERIA_CHARS).is_some() {
+            return None;
+        }
+        let tokens = parse_wildcard_pattern(&lower_text(text));
+        let is_run = |token: &PatternToken| *token == PatternToken::AnyRun;
+        let before = tokens.iter().take_while(|token| is_run(token)).count();
+        let after = tokens[before..].iter().rev();
+        let after = after.take_while(|token| is_run(token)).count();
+        let letters = tokens[before..tokens.len() - after].iter();
+        let text = letters.map(|token| match token {
+            PatternToken::Literal(letter) => Some(*letter),
+            _ => None,
+        });
+        Some(match text.collect::<Option<String>>() {
+            Some(text) => Self::Plain {
+                text,
+                before: before > 0,
+                after: after > 0,
+            },
+            None => Self::Wild(tokens),
+        })
     }
 
     /// Whether a text is as the pattern says, whatever the case. `None` when `work` is more
     /// than `max_work`.
     pub(crate) fn matches(&self, text: &str, work: &mut u64, max_work: u64) -> Option<bool> {
-        wildcard_match(&self.0, &lower_chars(text), work, max_work)
+        let tokens = match self {
+            Self::Plain {
+                text: own,
+                before,
+                after,
+            } => {
+                let text = lower_text(text);
+                return Some(match (before, after) {
+                    (true, true) => text.contains(own.as_str()),
+                    (false, true) => text.starts_with(own.as_str()),
+                    (true, false) => text.ends_with(own.as_str()),
+                    (false, false) => text == *own,
+                });
+            }
+            Self::Wild(tokens) => tokens,
+        };
+        *work = work.saturating_add(text.len() as u64);
+        if *work > max_work {
+            return None;
+        }
+        wildcard_match(tokens, &lower_chars(text), work, max_work)
     }
 }
 

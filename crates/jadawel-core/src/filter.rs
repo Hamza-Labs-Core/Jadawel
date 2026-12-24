@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Shared worksheet and table filter criteria. Column IDs are offsets from
 //! the left of the logical range, independent of display direction.
+use crate::clock::{MonotonicDeadline, SystemClock};
+use crate::rules::SheetRules;
 use crate::{model::CellValue, model::MergedRange, Sheet, Workbook};
 use chrono::{NaiveDate, NaiveDateTime};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 mod colors;
 mod dates;
@@ -371,6 +375,17 @@ impl AutoFilter {
         let result = ReadyFilter::new(self).matches(book, sheet, row, None, &mut 0);
         result.unwrap_or_else(|| !sheet.is_row_hidden(row))
     }
+    /// The cells in these rows whose color matters.
+    fn colored_cells(&self, rows: &[u32]) -> Vec<(u32, u32)> {
+        let columns = self.columns.iter();
+        let columns = columns.filter(|(_, rule)| matches!(rule, FilterRule::Color(_)));
+        columns
+            .flat_map(|(offset, _)| {
+                let col = self.range.start_col.saturating_add(*offset);
+                rows.iter().map(move |row| (*row, col))
+            })
+            .collect()
+    }
     fn has_colors(&self) -> bool {
         let mut rules = self.columns.values();
         rules.any(|rule| matches!(rule, FilterRule::Color(_)))
@@ -391,6 +406,12 @@ impl AutoFilter {
             let id = column.attribute("colId")?.parse::<u32>().ok()?;
             if id > range.end_col - range.start_col {
                 return None;
+            }
+            // It can say only that the title has no arrow.
+            let is_empty = !column.children().any(|n| n.is_element());
+            let known = ["colId", "hiddenButton", "showButton"];
+            if is_empty && column.attributes().all(|a| known.contains(&a.name())) {
+                continue;
             }
             let rule = FilterRule::read(column).unwrap_or_else(|| {
                 FilterRule::Preserved(PreservedRule {
@@ -708,17 +729,61 @@ pub(crate) enum Visibility {
     Recalculated,
 }
 
-/// One look at the rows of filters. All of them share what may be done with long texts.
+/// The formatting rules of the sheets as they were read for filters, so that they need not be
+/// read again after every edit. They know which of them take too long.
+#[derive(Clone, Default)]
+pub(crate) struct KnownRules(Arc<Mutex<HashMap<usize, Arc<SheetRules>>>>);
+
+/// One look at the rows of filters. All of them share what may be done with long texts, and
+/// the time for the formatting rules that color their cells.
 #[derive(Default)]
 pub(crate) struct Pass {
     /// For the colors of rules that depend on the day.
     now: Option<NaiveDateTime>,
+    known: KnownRules,
+    time: Duration,
+    /// It begins with the first cell that needs it.
+    deadline: Option<MonotonicDeadline<'static>>,
     work: u64,
+    /// Some rows stay as they were because there was too much to do.
+    ran_out: bool,
 }
 
 impl Pass {
-    pub(crate) fn new(now: Option<NaiveDateTime>) -> Self {
-        Self { now, work: 0 }
+    /// After another edit nobody waits for the filter.
+    pub(crate) const AFTER_EDIT: Duration = Duration::from_millis(300);
+    pub(crate) const FOR_LIST: Duration = Duration::from_secs(1);
+    /// When somebody applies it.
+    pub(crate) const ON_REQUEST: Duration = Duration::from_secs(5);
+
+    pub(crate) fn new(now: Option<NaiveDateTime>, known: &KnownRules, time: Duration) -> Self {
+        Self {
+            now,
+            known: known.clone(),
+            time,
+            ..Self::default()
+        }
+    }
+
+    /// Whether all rows were looked at.
+    pub(crate) fn is_whole(&self) -> bool {
+        !self.ran_out && self.work <= rule::MAX_WORK
+    }
+
+    fn has_time(&mut self) -> bool {
+        if self.deadline.is_none() {
+            self.deadline = MonotonicDeadline::start(&SystemClock, self.time).ok();
+        }
+        let deadline = self.deadline.as_mut();
+        deadline.is_some_and(|deadline| !deadline.check_expired().unwrap_or(true))
+    }
+
+    fn rules(&self, book: &Workbook, sheet: usize) -> Option<Arc<SheetRules>> {
+        let mut known = self.known.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = known.remove(&sheet);
+        let rules = SheetRules::for_sheet(book, sheet, self.now, before.as_deref())?;
+        known.insert(sheet, Arc::clone(&rules));
+        Some(rules)
     }
 }
 
@@ -775,50 +840,45 @@ pub(crate) fn visibility(
         let preserved = filter.is_preserved();
         let mut ready = None;
         // Opening trusts the file, which does not say which rows were hidden for their color.
-        let painted = (needs_colors && filter.has_colors())
+        let mut painted = (needs_colors && filter.has_colors())
             .then(|| {
                 let mut sheets = book.sheets.iter();
                 let index = sheets.position(|one| std::ptr::eq(one, sheet))?;
-                Some(Painted::new(book, index, pass.now))
+                Some(Painted::new(book, index, pass))
             })
             .flatten();
         let cost = filter.columns.len().max(1);
-        let mut excludes = |row| {
-            let as_before = || match mode {
-                Visibility::Open => sheet.is_row_hidden(row),
-                _ => sheet.filter_hidden_rows.contains(&row),
-            };
-            if preserved || remaining < cost {
-                return as_before();
-            }
-            remaining -= cost;
-            let ready = ready.get_or_insert_with(|| ReadyFilter::new(filter));
-            let stays = ready.matches(book, sheet, row, painted.as_ref(), &mut pass.work);
-            stays.map_or_else(as_before, |stays| !stays)
-        };
         let rows = range.start_row + 1..=range.end_row;
-        if mode == Visibility::Open {
-            // Examine only saved hidden records, without scanning blank Excel rows.
-            filtered.extend(
-                sheet
-                    .rows
-                    .range(rows)
-                    .filter_map(|(&r, s)| (s.hidden && excludes(r)).then_some(r)),
-            );
-        } else if mode == Visibility::Recalculated {
-            filtered.extend(
-                sheet
-                    .filter_hidden_rows
-                    .range(rows)
-                    .copied()
-                    .filter(|&r| excludes(r)),
-            );
-        } else if mode == Visibility::Reapply {
-            for row in rows {
-                if sheet.is_row_hidden(row) && !sheet.filter_hidden_rows.contains(&row) {
-                    continue;
-                }
-                if excludes(row) {
+        let own = &sheet.filter_hidden_rows;
+        let rows: Vec<u32> = match mode {
+            // Only saved hidden records, without scanning blank Excel rows.
+            Visibility::Open => {
+                let hidden = sheet.rows.range(rows).filter(|(_, spec)| spec.hidden);
+                hidden.map(|(row, _)| *row).collect()
+            }
+            Visibility::Recalculated => own.range(rows).copied().collect(),
+            Visibility::Reapply => rows
+                .filter(|row| own.contains(row) || !sheet.is_row_hidden(*row))
+                .collect(),
+            Visibility::Restore => Vec::new(),
+        };
+        for rows in rows.chunks(Painted::BLOCK) {
+            if let Some(painted) = painted.as_mut().filter(|_| remaining >= cost) {
+                painted.load(book, &filter.colored_cells(rows), pass);
+            }
+            for &row in rows {
+                let as_before = || match mode {
+                    Visibility::Open => sheet.is_row_hidden(row),
+                    _ => own.contains(&row),
+                };
+                let stays = if preserved || remaining < cost {
+                    None
+                } else {
+                    remaining -= cost;
+                    let ready = ready.get_or_insert_with(|| ReadyFilter::new(filter));
+                    ready.matches(book, sheet, row, painted.as_ref(), &mut pass.work)
+                };
+                if stays.map_or_else(as_before, |stays| !stays) {
                     filtered.insert(row);
                 }
             }

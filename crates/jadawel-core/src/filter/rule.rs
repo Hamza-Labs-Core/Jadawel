@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 
 /// The most steps for reading and comparing texts in one look at the rows of a filter.
-const MAX_WORK: u64 = 100_000_000;
+pub(super) const MAX_WORK: u64 = 100_000_000;
 
 /// Shown for a condition that is too long for Excel.
 pub const CONDITION_LENGTH_MESSAGE: &str = "A condition can have at most 255 characters.";
@@ -207,7 +207,8 @@ fn text_of<'a>(value: &'a CellValue, work: &mut u64) -> Option<Cow<'a, str>> {
         CellValue::RichText(runs) => runs.iter().map(|run| run.text.len() + 1).sum(),
         _ => 0,
     };
-    *work = work.saturating_add(size as u64);
+    // To read a text once costs much less than to try a pattern at each letter of it.
+    *work = work.saturating_add(size as u64 / 4 + 1);
     (*work <= MAX_WORK).then(|| match value {
         CellValue::Text(text) => Cow::Borrowed(text.as_ref()),
         value => Cow::Owned(value.to_plain_string()),
@@ -254,6 +255,7 @@ impl ReadyCondition {
                 self.is_right(is_equal, None)
             }
             _ => {
+                *work = work.saturating_add(text.len() as u64);
                 let has_order = is_text && !is_blank && self.number.is_none();
                 let order = has_order.then(|| text.to_lowercase().cmp(&self.lower));
                 self.is_right(false, order)

@@ -134,7 +134,7 @@ impl EditSession {
             let value = value.map_or(&CellValue::Empty, |cell| &cell.value);
             let shown = || sheet.formatted_cell_text(row, *col, &self.wb);
             let result = condition.matches(value, shown, &mut work);
-            result.ok_or_else(too_large)
+            result.ok_or_else(|| refuse(FILTER_TIME_MESSAGE))
         };
         let mut matches = |row: u32| -> Result<bool> {
             for all in &any {

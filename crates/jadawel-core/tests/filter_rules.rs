@@ -4,13 +4,13 @@
 use chrono::NaiveDate;
 use jadawel_core::edit::{
     CONDITION_LENGTH_MESSAGE, CRITERIA_MESSAGE, FILTER_KEPT_MESSAGE, FILTER_NUMBERS_MESSAGE,
-    LIST_MESSAGE, TARGET_MESSAGE,
+    FILTER_TIME_MESSAGE, LIST_MESSAGE, TARGET_MESSAGE,
 };
 use jadawel_core::filter::{
     is_date, Condition, DateGroup, FilterCompare, FilterRule, FilterTest, MovingKind, MovingRule,
     TopRule,
 };
-use jadawel_core::model::{CellValue, Color, MergedRange};
+use jadawel_core::model::{Cell, CellValue, Color, MergedRange};
 use jadawel_core::rules::{Compare, Period, ReadyLook, RuleSpec, RuleTest};
 use jadawel_core::{write_xlsx, CivilDate, EditSession, SecurityLimits, StylePatch};
 use std::collections::BTreeSet;
@@ -655,7 +655,7 @@ fn dates_from_1904_have_the_same_periods() {
 }
 
 #[test]
-fn a_slow_pattern_stops_and_leaves_the_other_rows() {
+fn a_slow_pattern_changes_nothing() {
     let mut s = EditSession::new_blank(false);
     let long = "a".repeat(32_000);
     let last = 40;
@@ -663,17 +663,90 @@ fn a_slow_pattern_stops_and_leaves_the_other_rows() {
     for row in 1..=last {
         put(&mut s, row, 0, &long);
     }
-    let pattern = format!("*{}b", "a".repeat(200));
+    let pattern = format!("*{}?b", "a".repeat(200));
     let list = MergedRange::clamped(0, 0, last, 0);
-    let is_hidden = |s: &EditSession, row| s.workbook().sheets[0].is_row_hidden(row);
-    let rule = conditions(&s, true, &[(T::Is, &pattern)]);
+    let hidden = |s: &EditSession| {
+        let sheet = &s.workbook().sheets[0];
+        (1..=last).filter(|row| sheet.is_row_hidden(*row)).count()
+    };
+    // Somebody who applies it gets an answer.
+    for test in [T::Is, T::IsNot] {
+        let rule = conditions(&s, true, &[(test, &pattern)]);
+        let error = s.filter_column(0, list, 0, rule).unwrap_err().to_string();
+        assert!(error.contains(FILTER_TIME_MESSAGE), "{error}");
+        assert_eq!(hidden(&s), 0);
+        assert!(s.workbook().sheets[0].auto_filter.is_none());
+    }
+    put(&mut s, 0, 2, "Text");
+    put(&mut s, 1, 2, &pattern);
+    let criteria = MergedRange::clamped(0, 2, 1, 2);
+    let error = s.copy_matching(0, list, criteria, (0, 4), false);
+    assert!(error.unwrap_err().to_string().contains(FILTER_TIME_MESSAGE));
+
+    // In a file, the rows stay as they were, also after other edits.
+    let rule = conditions(&s, true, &[(T::Ends, "b")]);
     s.filter_column(0, list, 0, rule).unwrap();
-    assert!(is_hidden(&s, 1) && !is_hidden(&s, last));
-    // Nor does "is not" hide or show what was not looked at.
-    s.clear_filter(0).unwrap();
-    let rule = conditions(&s, true, &[(T::IsNot, &pattern)]);
+    assert_eq!(hidden(&s), last as usize);
+    let slow = format!(r#"val="{pattern}""#);
+    let file = Package::read(&write_xlsx(s.workbook()).unwrap());
+    let mut read = open(&file.replace(SALES, r#"val="*b""#, &slow).bytes());
+    assert_eq!(hidden(&read), last as usize);
+    put(&mut read, 60, 0, "x");
+    assert_eq!(hidden(&read), last as usize);
+    let error = read.reapply_filter(0).unwrap_err().to_string();
+    assert!(error.contains(FILTER_TIME_MESSAGE), "{error}");
+    assert_eq!(hidden(&read), last as usize);
+}
+
+#[test]
+fn a_word_is_found_in_a_quarter_of_a_million_long_texts() {
+    let last = 250_000;
+    let words = ["a needle here", "كلمة إبرة هنا", "nothing"].map(|end| {
+        let start = if end == "nothing" {
+            "Word "
+        } else {
+            "نصوص "
+        };
+        CellValue::text(format!("{}{end}", start.repeat(38)))
+    });
+    let mut book = EditSession::new_blank(false).workbook().clone();
+    for row in 0..=last {
+        let cell = Cell {
+            value: words[row as usize % 3].clone(),
+            ..Default::default()
+        };
+        book.sheets[0].set_cell(row, 0, cell);
+    }
+    let mut s = EditSession::from_workbook(book);
+    let list = MergedRange::clamped(0, 0, last, 0);
+    let rule = conditions(&s, false, &[(T::Contains, "NEEDLE"), (T::Contains, "إبرة")]);
     s.filter_column(0, list, 0, rule).unwrap();
-    assert!((1..=last).all(|row| !is_hidden(&s, row)));
+    let sheet = &s.workbook().sheets[0];
+    for row in [1, 2, 3, last - 2, last - 1, last] {
+        assert_eq!(sheet.is_row_hidden(row), row % 3 == 2, "{row}");
+    }
+}
+
+#[test]
+fn a_column_without_an_arrow_does_not_lock_the_filter() {
+    let arrow = r#"<filterColumn colId="1" hiddenButton="1"/>"#;
+    let file = filtered(&format!(
+        r#"<filterColumn colId="0"><customFilters><customFilter operator="greaterThan" val="5"/></customFilters></filterColumn>{arrow}"#
+    ));
+    let mut s = open(&file.bytes());
+    let range = MergedRange::clamped(0, 0, 9, 1);
+    let rule = conditions(&s, true, &[(T::Greater, "3")]);
+    s.filter_column(0, range, 0, rule).unwrap();
+    assert_eq!(shown(&s), [3, 4, 5, 6]);
+    let saved = sheet_xml(&write_xlsx(s.workbook()).unwrap());
+    assert!(saved.contains(arrow), "{saved}");
+    // A rule for that column keeps the arrow away.
+    let rule = conditions(&s, true, &[(T::Greater, "50")]);
+    s.filter_column(0, range, 1, rule).unwrap();
+    assert_eq!(shown(&s), [5, 6]);
+    let saved = sheet_xml(&write_xlsx(s.workbook()).unwrap());
+    assert_eq!(saved.matches(r#"hiddenButton="1""#).count(), 1, "{saved}");
+    assert_eq!(saved.matches("<filterColumn").count(), 2, "{saved}");
 }
 
 #[test]

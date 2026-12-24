@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 use super::*;
-use crate::filter::{AutoFilter, ColorRule, FilterParts, FilterRule};
+use crate::filter::{AutoFilter, ColorRule, FilterParts, FilterRule, Pass};
 use icu_collator::Collator;
 use icu_locale_core::locale;
 use std::collections::BTreeSet;
@@ -15,6 +15,10 @@ pub const FILTER_NUMBERS_MESSAGE: &str = "This column has no numbers.";
 /// Shown when a filter from Excel is kept but not understood.
 pub const FILTER_KEPT_MESSAGE: &str =
     "This filter uses rules that Jadawel keeps but cannot apply. Clear it to make another one.";
+
+/// Shown when a filter was left alone because there is too much to compare.
+pub const FILTER_TIME_MESSAGE: &str =
+    "This filter takes too long with so many rows or such long texts. Nothing was changed.";
 
 /// Change the rule of one column in a filter from a file.
 fn change_parts(parts: &mut FilterParts, offset: u32, rule: &FilterRule) -> Result<()> {
@@ -100,7 +104,7 @@ impl EditSession {
         filter: AutoFilter,
         xml: Option<String>,
     ) -> Result<()> {
-        self.change_rows(index, 0, vec![], |sheet| {
+        self.change_rows(index, 0, vec![], true, |sheet| {
             sheet.filter_parts.filter = xml;
             sheet.auto_filter = Some(filter);
         })?;
@@ -138,7 +142,13 @@ impl EditSession {
 
     /// The colors of the cells and those of the text in a column, without its title.
     pub fn filter_colors(&self, index: usize, range: MergedRange, column: u32) -> [Vec<Color>; 2] {
-        crate::filter::colors_in(&self.wb, index, range, column, self.now())
+        crate::filter::colors_in(
+            &self.wb,
+            index,
+            range,
+            column,
+            &mut self.filter_pass(Pass::FOR_LIST),
+        )
     }
 
     /// Look at all rows again, with the numbers, the colors and the day of now.
@@ -149,7 +159,7 @@ impl EditSession {
         let Some(mut filter) = sheet.auto_filter.clone() else {
             // The filters of tables are on the same rows.
             if sheet.table_filter_active {
-                self.change_rows(index, 0, vec![], |_| {})?;
+                self.change_rows(index, 0, vec![], true, |_| {})?;
             }
             return Ok(());
         };
@@ -173,7 +183,7 @@ impl EditSession {
         self.ensure_editable()?;
         self.check_coords(index, 0, 0)?;
         if self.wb.sheets[index].auto_filter.is_some() {
-            self.change_rows(index, 0, vec![], |sheet| {
+            self.change_rows(index, 0, vec![], false, |sheet| {
                 sheet.filter_parts.filter = None;
                 sheet.auto_filter = None;
             })?;
@@ -297,7 +307,7 @@ impl EditSession {
         for ((old, _), to) in order.into_iter().zip(visible) {
             destinations[(old - first) as usize] = to;
         }
-        self.change_rows(index, first, destinations, |sheet| {
+        self.change_rows(index, first, destinations, false, |sheet| {
             sheet.filter_parts.sort = None;
             // Small charts and rules in them belong to rows that move now.
             sheet.filter_parts.extensions = None;
@@ -305,11 +315,13 @@ impl EditSession {
         })
     }
 
+    /// With `whole`, nothing changes when a filter takes too long for all rows.
     fn change_rows(
         &mut self,
         index: usize,
         first: u32,
         order: Vec<u32>,
+        whole: bool,
         apply: impl FnOnce(&mut Sheet),
     ) -> Result<RecalcReport> {
         self.note_inputs();
@@ -331,8 +343,11 @@ impl EditSession {
             });
         }
         if order.is_empty() {
-            let now = self.now();
-            refresh_visibility(&mut self.wb, index, now);
+            let pass = self.filter_pass(Pass::ON_REQUEST);
+            if !refresh_visibility(&mut self.wb, index, pass) && whole {
+                change.swap(&mut self.wb);
+                return Err(invalid(FILTER_TIME_MESSAGE));
+            }
         }
         let result = self.recalculate();
         let report = match result {
@@ -470,10 +485,11 @@ fn permute(sheet: &mut Sheet, first: u32, order: &[u32]) {
     recompute_sheet_extents(sheet);
 }
 
-/// `now` is for the colors of rules that depend on the day.
-pub(super) fn refresh_visibility(wb: &mut Workbook, index: usize, now: Option<NaiveDateTime>) {
-    use crate::filter::{visibility, Pass, Visibility::Reapply};
-    visibility(wb, &wb.sheets[index], Reapply, &mut Pass::new(now)).apply(&mut wb.sheets[index]);
+/// Returns whether all rows were looked at. The others stay as they were.
+pub(super) fn refresh_visibility(wb: &mut Workbook, index: usize, mut pass: Pass) -> bool {
+    use crate::filter::{visibility, Visibility::Reapply};
+    visibility(wb, &wb.sheets[index], Reapply, &mut pass).apply(&mut wb.sheets[index]);
+    pass.is_whole()
 }
 
 enum Key {
