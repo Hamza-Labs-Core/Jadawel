@@ -70,6 +70,7 @@ On a Mac, use <kbd>Cmd</kbd> instead of <kbd>Ctrl</kbd>.
 | <kbd>Ctrl+0</kbd> | Hide columns |
 | Menu key or <kbd>Shift+F10</kbd> | Open the menu of the selected columns or rows |
 | <kbd>F2</kbd> | Edit the cell |
+| <kbd>Alt+↓</kbd> (<kbd>Option+↓</kbd> on a Mac) | Open the list of the cell, if it has one |
 | Any character | Start typing in the cell |
 | <kbd>Esc</kbd> | Cancel what you typed, or cancel a cut |
 | <kbd>Ctrl</kbd> + mouse wheel | Zoom in or out |
@@ -109,6 +110,15 @@ When the arrow keys move through the text, which the status bar shows as **Edit*
 | <kbd>Enter</kbd> in **Replace with** | Replace this match and go to the next one |
 | <kbd>Esc</kbd> | Close the find box |
 | <kbd>Tab</kbd>, <kbd>Shift+Tab</kbd> | Move between the box and its buttons |
+
+## In the list of a cell
+
+| Keys | What it does |
+| --- | --- |
+| Any character | Look for an item |
+| <kbd>↑</kbd>, <kbd>↓</kbd>, <kbd>PageUp</kbd>, <kbd>PageDown</kbd> | Move through the items |
+| <kbd>Enter</kbd> or <kbd>Tab</kbd> | Put the item in the cell |
+| <kbd>Esc</kbd> or <kbd>Alt+↑</kbd> | Close the list |
 
 ## In the sort and filter dialog
 

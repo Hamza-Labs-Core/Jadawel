@@ -4,6 +4,7 @@ mod areas;
 mod auto_sum;
 mod brush;
 mod cut_numbers;
+mod entry_rules;
 mod format;
 mod formula_help;
 mod go_to;
@@ -280,6 +281,7 @@ pub(crate) fn bind_editor_inner(
         held: None,
         places: BTreeMap::new(),
         rules: rules::Pane::default(),
+        entries: entry_rules::State::default(),
         pick: None,
         home: None,
         brush: None,
@@ -344,6 +346,7 @@ pub(crate) fn bind_editor_inner(
     replace::bind(win, &editor);
     table::bind(win, &editor);
     rules::bind(win, &editor);
+    entry_rules::bind(win, &editor);
     old_results::bind(win, &editor);
     point::bind(win, &editor);
     point_sheets::bind(win, &editor);
@@ -357,6 +360,7 @@ pub(crate) fn bind_editor_inner(
         let mut e = model.borrow_mut();
         let result = e.commit_here(&w).and_then(|_| e.overwrite(&w, confirmed));
         e.finish(&w, result);
+        e.after_entry(&w, entry_rules::After::Save);
     });
     let weak = win.as_weak();
     let model = editor.clone();
@@ -387,7 +391,9 @@ pub(crate) fn bind_editor_inner(
         let result = e
             .commit(&w)
             .map(|()| e.choose(extend, Go::Move, |e| e.jump(kind.as_str(), extend)));
-        e.finish(&w, result)
+        let done = e.finish(&w, result);
+        e.after_entry(&w, entry_rules::After::Jump(kind.into()));
+        done
     });
     let weak = win.as_weak();
     let model = editor.clone();
@@ -510,7 +516,9 @@ pub(crate) fn bind_editor_inner(
         let result = e
             .commit(&w)
             .map(|()| e.choose(extend, Go::Move, |e| e.step(dr, dc, extend)));
-        e.finish(&w, result)
+        let done = e.finish(&w, result);
+        e.after_entry(&w, entry_rules::After::Step(dr, dc));
+        done
     });
     let weak = win.as_weak();
     let model = editor.clone();
@@ -542,7 +550,9 @@ pub(crate) fn bind_editor_inner(
         let result = e
             .commit_here(&w)
             .map(|()| e.choose(extend, how, |e| e.select(row, col, extend)));
-        e.finish(&w, result)
+        let done = e.finish(&w, result);
+        e.after_entry(&w, entry_rules::After::Cell(row, col));
+        done
     });
     let weak = win.as_weak();
     let model = editor.clone();
@@ -860,6 +870,12 @@ const RULES_KEPT: (&str, &str) = (
     "بقي للخلايا تنسيقها الشرطي السابق، لأنه تعذّر تغييره هنا.",
 );
 
+/// The same for a rule of data validation.
+const ENTRIES_LEFT: (&str, &str) = (
+    "Some data validation rules could not be copied.",
+    "تعذّر نسخ بعض قواعد التحقق من صحة البيانات.",
+);
+
 fn editor_error(err: &JadawelError, arabic: bool) -> String {
     use JadawelError::*;
     if let SecurityLimit(reason) = err {
@@ -965,6 +981,8 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             "Sorting cannot preserve comments or hyperlinks." => {
                 "يتعذر الحفاظ على التعليقات والارتباطات التشعبية عند الفرز."
             }
+            r if entry_rules::is_said(r) => return r.to_owned(),
+            r if entry_rules::arabic(r).is_some() => entry_rules::arabic(r).unwrap_or_default(),
             r if rules::arabic(r).is_some() => rules::arabic(r).unwrap_or_default(),
             "Cannot sort because a formula result is unavailable." => "تعذّر الفرز لأن نتيجة إحدى الصيغ غير متاحة.",
             "Nothing to paste." => "لا يوجد ما يمكن لصقه.",
@@ -1189,6 +1207,8 @@ struct Editor {
     places: BTreeMap<u64, (Option<Place>, Option<Place>)>,
     /// The pane for conditional formatting.
     rules: rules::Pane,
+    /// Data validation: its pane, the open list, and what is asked about a value.
+    entries: entry_rules::State,
     /// The cells that were picked for the formula that is being typed.
     pick: Option<point::Pick>,
     /// Its cell, while it picks cells on another sheet.
@@ -1516,9 +1536,10 @@ impl Editor {
             }
             self.finish_formula(w)?;
             let draft = w.get_draft();
+            let (row, col) = self.active();
+            self.check_typed(w, (row, col))?;
             self.stop_adding();
             let before = self.place();
-            let (row, col) = self.active();
             let size = |sheet: &Sheet| (sheet.row_height_px(row), sheet.col_width_px(col));
             let before_size = size(self.current());
             if self.adds_up {
@@ -1564,7 +1585,12 @@ impl Editor {
         w.set_notice("".into());
         let notice = self.notice.take().unwrap_or_default();
         if let Err(err) = result {
-            w.set_message(editor_error(&err, w.get_ui_rtl()).into());
+            // The question says it, unless it has to make way for the one before an update.
+            let is_asked = Self::asks_about_entry(w) && !w.get_update_asking();
+            w.set_message(match is_asked {
+                true => "".into(),
+                false => editor_error(&err, w.get_ui_rtl()).into(),
+            });
             self.sync_revision(w);
             self.paint(w);
             return false;
@@ -1820,17 +1846,26 @@ impl Editor {
                 } else {
                     FillDirection::Right
                 };
+                let area = jadawel_core::model::MergedRange::clamped(r, c, r2, c2);
+                let misfits = self.try_here(w.get_ui_rtl(), |session| {
+                    session.fill_range(sheet, r, c, r2, c2, direction)?;
+                    Ok(vec![area])
+                })?;
                 let report = self.session.fill_range(sheet, r, c, r2, c2, direction)?;
                 let notices = [
                     (report.formulas_as_values > 0).then_some(FORMULAS_AS_RESULTS),
                     (report.rules_left > 0).then_some(RULES_LEFT),
                     report.rules_kept.then_some(RULES_KEPT),
+                    (report.entries_left > 0).then_some(ENTRIES_LEFT),
                 ];
                 let notices = notices.into_iter().flatten();
                 let notices = notices.map(|(en, ar)| if w.get_ui_rtl() { ar } else { en });
                 let notices: Vec<&str> = notices.collect();
                 if !notices.is_empty() {
                     self.notice = Some(notices.join(" "));
+                }
+                if let Some(text) = misfits {
+                    self.add_notice(text);
                 }
             }
             InsertRow => {
@@ -2336,6 +2371,7 @@ impl Editor {
             unread,
         } = self.clip_to_paste()?;
         let mut left_in_place = false;
+        let mut misfits = None;
         let range = match cut {
             Some(Cut::Done) => return Err(invalid("Nothing to paste.")),
             Some(Cut::Pending { .. }) if values => {
@@ -2363,7 +2399,11 @@ impl Editor {
                     PasteMode::All
                 };
                 let area = jadawel_core::model::MergedRange::clamped(r, c, r2, c2);
-                let report = self.session.paste(self.sheet, area, &clip, mode)?;
+                let sheet = self.sheet;
+                misfits = self.try_here(arabic, |session| {
+                    Ok(vec![session.paste(sheet, area, &clip, mode)?.range])
+                })?;
+                let report = self.session.paste(sheet, area, &clip, mode)?;
                 if report.formulas_as_values > 0 {
                     let (en, ar) = FORMULAS_AS_RESULTS;
                     notices.push(say(en, ar));
@@ -2380,6 +2420,10 @@ impl Editor {
                 }
                 if report.rules_kept {
                     let (en, ar) = RULES_KEPT;
+                    notices.push(say(en, ar));
+                }
+                if report.entries_left > 0 {
+                    let (en, ar) = ENTRIES_LEFT;
                     notices.push(say(en, ar));
                 }
                 if unread {
@@ -2400,6 +2444,9 @@ impl Editor {
         }
         if !notices.is_empty() {
             self.notice = Some(notices.join(" "));
+        }
+        if let Some(text) = misfits {
+            self.add_notice(text);
         }
         self.viewport.selection = Some(SelectionRange {
             anchor_row: range.end_row,
@@ -2834,6 +2881,7 @@ impl Editor {
         self.refresh_find(w);
         self.layout.set_rules(self.session.rules(self.sheet));
         self.sync_rules(w);
+        self.sync_entries(w);
         self.sync_old_results(w);
         self.sync_revision(w);
         self.sync_cut(w);
@@ -3106,6 +3154,7 @@ impl Editor {
         self.category_hints = jadawel_render::category_hints(&dl);
         self.cut_numbers.clone_from(&dl.cut_numbers);
         self.sync_narrow_note(w);
+        self.place_entries(w);
         w.set_chart_hover("".into());
         let pixmap = self.renderer.render(
             &dl,

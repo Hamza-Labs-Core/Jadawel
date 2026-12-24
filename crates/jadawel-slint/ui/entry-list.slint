@@ -1,0 +1,266 @@
+// SPDX-License-Identifier: MPL-2.0
+// What data validation shows at a cell: the list to pick from, the hint, the circles around
+// values that do not fit, and the question about a value that was typed.
+import { Tokens, IconButton } from "@maktab-kit/kit.slint";
+import { Label, DialogButton, Field } from "widgets.slint";
+import { JadawelIcons } from "icons.slint";
+import { Card } from "format-dialogs.slint";
+
+/// The frame of a cell in the grid.
+export struct EntryMark { x: length, y: length, width: length, height: length }
+
+/// The list of the active cell.
+export global EntryPick {
+    in-out property <bool> open;
+    /// The items that go with what is typed.
+    in property <[string]> items;
+    /// The one that the arrows are on, or -1.
+    in-out property <int> chosen: -1;
+    /// Why there are no items, or that there are more.
+    in property <string> note;
+    /// Read the list, for this text. `false` when the cell has none.
+    callback read(string) -> bool;
+    callback search(string);
+    /// Put an item in the cell.
+    callback take(int) -> bool;
+}
+
+/// The rule of the active cell.
+export global EntryCheck {
+    in property <bool> has-list;
+    in property <bool> has-button;
+    in property <string> hint-title;
+    in property <string> hint-text;
+    /// The active cell is on the screen, and where.
+    in property <bool> on-screen;
+    in property <EntryMark> cell;
+    /// The cells that have a circle.
+    in property <[EntryMark]> marks;
+    /// The active cell is one of them.
+    in property <bool> misfit;
+
+    /// The question about the value that was typed.
+    in property <string> title;
+    in property <string> text;
+    /// 0: it can stay. 1: it can stay after a warning. 2: it is refused.
+    in property <int> severity;
+    /// Keep the value. Returns what is still to do: "", "save", or "failed".
+    callback keep() -> string;
+}
+
+/// Opens the list of the active cell, on the side where the text of the row ends.
+export component EntryListButton inherits Rectangle {
+    in property <bool> mirrored;
+    in property <length> room;
+    callback open();
+    private property <length> beside: root.mirrored ? EntryCheck.cell.x - self.width - 1px : EntryCheck.cell.x + EntryCheck.cell.width + 1px;
+    width: 20px; height: 20px;
+    // In the cell where there is no room beside it.
+    x: clamp(root.beside, 0px, max(0px, root.room - self.width));
+    y: EntryCheck.cell.y + EntryCheck.cell.height - self.height;
+    background: Tokens.popover; border-radius: 4px; border-width: 1px; border-color: Tokens.border-control;
+    IconButton {
+        x: 0px; y: 0px; size: 20px; icon: JadawelIcons.page-on;
+        text: Tokens.rtl ? "فتح القائمة" : "Open list";
+        clicked => { root.open(); }
+    }
+}
+
+export component EntryCircles inherits Rectangle {
+    for mark in EntryCheck.marks: Rectangle {
+        x: mark.x - 2px; y: mark.y - 2px; width: mark.width + 4px; height: mark.height + 4px;
+        border-radius: min(self.width, self.height) / 2; border-width: 2px;
+        border-color: Tokens.dark ? #ff7a70 : #d92d20;
+    }
+}
+
+/// What the rule of the active cell says about it.
+export component EntryHint inherits Rectangle {
+    in property <bool> mirrored;
+    in property <length> room-x;
+    in property <length> room-y;
+    private property <length> below: EntryCheck.cell.y + EntryCheck.cell.height + 6px;
+    private property <length> above: EntryCheck.cell.y - root.height - 6px;
+    width: 248px; height: lines.preferred-height;
+    x: clamp(root.mirrored ? EntryCheck.cell.x + EntryCheck.cell.width - self.width : EntryCheck.cell.x, 4px, max(4px, root.room-x - self.width - 4px));
+    y: root.below + self.height <= root.room-y || root.above < 0px ? root.below : root.above;
+    background: Tokens.popover; border-width: 1px; border-color: Tokens.border-control; border-radius: 8px;
+    drop-shadow-blur: 12px; drop-shadow-offset-y: 3px; drop-shadow-color: Tokens.dark ? #00000073 : #1118271f;
+    lines := VerticalLayout {
+        padding: 10px; spacing: 3px; width: 100%;
+        if EntryCheck.hint-title != "": Text {
+            width: 228px; text: EntryCheck.hint-title; font-size: 12px; font-weight: 600; color: Tokens.ink; wrap: word-wrap;
+            horizontal-alignment: Tokens.rtl ? right : left; accessible-role: none;
+        }
+        if EntryCheck.hint-text != "": Text {
+            width: 228px; text: EntryCheck.hint-text; font-size: 12px; color: Tokens.ink-body; wrap: word-wrap;
+            horizontal-alignment: Tokens.rtl ? right : left; accessible-role: none;
+        }
+    }
+}
+
+/// The items of the list, with a field to look for one.
+export component EntryListCard inherits Rectangle {
+    in property <bool> mirrored;
+    /// Where the cell is.
+    in property <length> cell-x;
+    in property <length> cell-y;
+    callback leave();
+    callback take(int);
+
+    private property <length> line: 28px;
+    private property <int> shown: min(8, EntryPick.items.length);
+    private property <int> count: EntryPick.items.length;
+    private property <int> chosen: EntryPick.chosen;
+
+    public function enter(text: string) {
+        field.text = text;
+        scroller.content-y = 0px;
+        root.show-chosen();
+        field.focus();
+        field.set-selection-offsets(100000, 100000);
+    }
+    function step(by: int) {
+        if (root.count > 0) { EntryPick.chosen = clamp(EntryPick.chosen + by, 0, root.count - 1); }
+    }
+    function show-chosen() {
+        if (EntryPick.chosen >= 0) {
+            scroller.content-y = min(0px, min(scroller.height - (EntryPick.chosen + 1) * root.line, max(0px - EntryPick.chosen * root.line, scroller.content-y)));
+        } else { scroller.content-y = 0px; }
+    }
+    changed chosen => { root.show-chosen(); }
+    changed count => { root.show-chosen(); }
+
+    // A press anywhere else closes the list.
+    TouchArea {
+        pointer-event(ev) => { if (ev.kind == PointerEventKind.down) { root.leave(); } }
+        scroll-event(ev) => { accept }
+    }
+    card := Rectangle {
+        property <length> bottom: root.cell-y + EntryCheck.cell.height + 2px;
+        property <length> top: root.cell-y - self.height - 2px;
+        width: clamp(EntryCheck.cell.width, 220px, 420px);
+        height: 48px + root.shown * root.line + (note.visible ? note.height : 0px);
+        x: clamp(root.mirrored ? root.cell-x + EntryCheck.cell.width - self.width : root.cell-x, 4px, max(4px, root.width - self.width - 4px));
+        y: self.bottom + self.height <= root.height || self.top < 0px ? min(self.bottom, max(0px, root.height - self.height)) : self.top;
+        background: Tokens.popover; border-width: 1px; border-color: Tokens.border-control; border-radius: 8px;
+        drop-shadow-blur: 16px; drop-shadow-offset-y: 4px; drop-shadow-color: Tokens.dark ? #00000073 : #1118271f;
+        accessible-role: groupbox; accessible-label: Tokens.rtl ? "قائمة الخلية" : "List of the cell";
+        TouchArea { }
+        FocusScope {
+            x: 0px; y: 0px; width: 100%; height: 100%; focus-on-click: false; focus-on-tab-navigation: false;
+            capture-key-pressed(ev) => {
+                if (ev.text == Key.Escape || (ev.modifiers.alt && ev.text == Key.UpArrow)) { root.leave(); return accept; }
+                if (ev.text == Key.Return || ev.text == Key.Tab) {
+                    // With nothing to take the list stays, and the cell keeps its value.
+                    if (EntryPick.chosen >= 0 && EntryPick.chosen < root.count) { root.take(EntryPick.chosen); }
+                    return accept;
+                }
+                if (ev.text == Key.Backtab) { return accept; }
+                if (ev.text == Key.DownArrow) { root.step(1); return accept; }
+                if (ev.text == Key.UpArrow) { root.step(-1); return accept; }
+                if (ev.text == Key.PageDown) { root.step(8); return accept; }
+                if (ev.text == Key.PageUp) { root.step(-8); return accept; }
+                reject
+            }
+            Rectangle {
+                x: 6px; y: 6px; width: parent.width - 12px; height: 30px; border-radius: 6px; background: Tokens.base; clip: true;
+                border-width: field.has-focus ? 2px : 1px; border-color: field.has-focus ? Tokens.focus : Tokens.border-control;
+                if field.text == "": Label {
+                    x: 8px; width: parent.width - 16px; height: 100%; color: Tokens.ink-body;
+                    text: Tokens.rtl ? "ابحث في القائمة" : "Search the list"; accessible-role: none;
+                }
+                field := Field {
+                    x: 8px; width: parent.width - 16px; height: 100%;
+                    accessible-label: Tokens.rtl ? "البحث في القائمة" : "Search the list";
+                    horizontal-alignment: Tokens.rtl ? right : left;
+                    edited => { EntryPick.search(self.text); }
+                }
+            }
+            Rectangle {
+                x: 6px; y: 42px; width: parent.width - 12px; height: root.shown * root.line; clip: true;
+                accessible-role: list; accessible-item-count: root.count;
+                accessible-label: Tokens.rtl ? "العناصر" : "Items";
+                scroller := Flickable {
+                    width: 100%; height: 100%; content-width: self.width; content-height: root.count * root.line;
+                    // Only the lines that show, because there can be thousands of items.
+                    for slot in root.shown + 1: Rectangle {
+                        property <int> i: slot + max(0, floor(-1 * scroller.content-y / root.line));
+                        property <string> name: self.i < root.count ? EntryPick.items[self.i] : "";
+                        visible: self.i < root.count;
+                        y: self.i * root.line; height: root.line; border-radius: 4px;
+                        background: self.i == EntryPick.chosen ? Tokens.accent-soft : area.has-hover ? Tokens.surface : transparent;
+                        accessible-role: list-item; accessible-label: self.name;
+                        accessible-item-index: self.i; accessible-item-selected: self.i == EntryPick.chosen;
+                        accessible-action-default => { root.take(self.i); }
+                        Text {
+                            x: 8px; width: parent.width - 16px; height: 100%; vertical-alignment: center;
+                            horizontal-alignment: root.mirrored ? right : left;
+                            text: parent.name; font-size: 12.5px; color: Tokens.ink; overflow: elide; accessible-role: none;
+                        }
+                        area := TouchArea { mouse-cursor: pointer; clicked => { root.take(parent.i); } }
+                    }
+                }
+            }
+            note := Text {
+                visible: EntryPick.note != "";
+                x: 14px; y: 42px + root.shown * root.line; width: parent.width - 28px; height: self.preferred-height + 10px;
+                text: EntryPick.note; font-size: 12px; color: Tokens.ink-body; wrap: word-wrap; vertical-alignment: center;
+                horizontal-alignment: Tokens.rtl ? right : left;
+            }
+        }
+    }
+    // The chosen item, which has no focus of its own.
+    Rectangle {
+        width: 1px; height: 1px;
+        accessible-role: text;
+        accessible-label: !EntryPick.open ? "" : EntryPick.chosen >= 0 && EntryPick.chosen < root.count ? EntryPick.items[EntryPick.chosen] : EntryPick.note;
+        accessible-live-region: self.accessible-label == "" ? AccessibleLiveness.off : AccessibleLiveness.polite;
+    }
+}
+
+/// The value that was typed does not fit.
+export component EntryQuestion inherits Rectangle {
+    /// "again", "keep" or "cancel".
+    callback answer(string);
+    private property <bool> can-keep: EntryCheck.severity < 2;
+    /// The first choice: to keep it only where the rule does not mind.
+    private property <bool> keeps-first: EntryCheck.severity == 0;
+
+    public function enter() { if (root.keeps-first) { keep-button.focus(); } else { again-button.focus(); } }
+    public function turn(back: bool) {
+        if (again-button.has-focus) { if (back || !root.can-keep) { cancel-button.focus(); } else { keep-button.focus(); } }
+        else if (keep-button.has-focus) { if (back) { again-button.focus(); } else { cancel-button.focus(); } }
+        else if (back && root.can-keep) { keep-button.focus(); }
+        else { again-button.focus(); }
+    }
+    pure function place(slot: int) -> length {
+        return Tokens.rtl ? 18px + slot * 122px : 440px - 132px - slot * 122px;
+    }
+    background: Tokens.scrim;
+    TouchArea { scroll-event(ev) => { accept } }
+    Card {
+        width: 440px; height: said.height + 112px;
+        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+        title: EntryCheck.title;
+        said := Text {
+            x: 18px; y: 46px; width: parent.width - 36px; height: self.preferred-height;
+            text: EntryCheck.text; wrap: word-wrap; font-size: 12.5px; color: Tokens.ink-body;
+            horizontal-alignment: Tokens.rtl ? right : left;
+            accessible-live-region: assertive;
+        }
+        cancel-button := DialogButton {
+            x: root.place(root.can-keep ? 2 : 1); y: parent.height - 48px; width: 114px; ghost: true;
+            label: Tokens.rtl ? "إلغاء" : "Cancel"; clicked => { root.answer("cancel"); }
+        }
+        keep-button := DialogButton {
+            visible: root.can-keep; available: root.can-keep;
+            x: root.place(root.keeps-first ? 0 : 1); y: parent.height - 48px; width: 114px; ghost: !root.keeps-first; primary: root.keeps-first;
+            label: Tokens.rtl ? "إبقاء القيمة" : "Keep value"; clicked => { root.answer("keep"); }
+        }
+        again-button := DialogButton {
+            x: root.place(root.keeps-first ? 1 : 0); y: parent.height - 48px; width: 114px; ghost: root.keeps-first; primary: !root.keeps-first;
+            label: Tokens.rtl ? "تعديل القيمة" : "Edit again"; clicked => { root.answer("again"); }
+        }
+    }
+}

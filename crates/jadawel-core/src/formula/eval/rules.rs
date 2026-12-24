@@ -147,6 +147,50 @@ impl<'a> Checks<'a> {
 
     /// The result of a formula in a cell, or `None` if it is not known.
     pub fn value(&mut self, at: CellCoord, formula: &str) -> Option<CellValue> {
+        let value = self.work_out(at, formula, |ctx, wb, mut expr| {
+            let mut settled = expr.clone();
+            settle_lines(wb, at, &mut settled, None);
+            let is_single = settled == expr;
+            if !is_single {
+                settle_lines(wb, at, &mut expr, Some(1));
+            }
+            let value = if is_single {
+                ctx.eval_expr(wb, at.0, at.1, at.2, &expr)
+            } else {
+                ctx.grid(wb, at, &expr).first()
+            };
+            ctx.unsupported |= unknown(&value);
+            value
+        })?;
+        // Excel has no such errors, or has a value where there is no sheet here.
+        let is_ours = matches!(
+            value,
+            CellValue::Error(
+                CellError::Ref
+                    | CellError::Name
+                    | CellError::Limit
+                    | CellError::Circular
+                    | CellError::Unknown
+            )
+        );
+        (!is_ours).then_some(value)
+    }
+
+    /// All that a formula in a cell gives, such as the cells of a range. `None` if that is
+    /// not known, or is an error.
+    pub fn grid(&mut self, at: CellCoord, formula: &str) -> Option<Grid> {
+        let grid = self.work_out(at, formula, |ctx, wb, expr| ctx.grid(wb, at, &expr))?;
+        let is_error = grid.is_one() && matches!(grid.first(), CellValue::Error(_));
+        (!is_error).then_some(grid)
+    }
+
+    /// `None` if the formula cannot be read, or something in it is not known.
+    fn work_out<T>(
+        &mut self,
+        at: CellCoord,
+        formula: &str,
+        run: impl FnOnce(&mut EvalCtx<'_, '_>, &Workbook, Expr) -> T,
+    ) -> Option<T> {
         if self.shared.is_hopeless {
             return None;
         }
@@ -180,18 +224,8 @@ impl<'a> Checks<'a> {
         if moving::moves(wb, at.0, &expr, true) {
             expr = ctx.place(wb, at, &expr, false).0;
         }
-        let mut settled = expr.clone();
-        settle_lines(wb, at, &mut settled, None);
-        let is_single = settled == expr;
-        if !is_single {
-            settle_lines(wb, at, &mut expr, Some(1));
-        }
-        let value = if is_single {
-            ctx.eval_expr(wb, at.0, at.1, at.2, &expr)
-        } else {
-            ctx.grid(wb, at, &expr).first()
-        };
-        let is_known = !ctx.unsupported && !ctx.limit_hit && !unknown(&value);
+        let result = run(&mut ctx, wb, expr);
+        let is_known = !ctx.unsupported && !ctx.limit_hit && !ctx.timed_out;
         self.steps = ctx.steps.max(self.steps + 1);
         self.cells += ctx.skips;
         self.late |= ctx.timed_out;
@@ -202,18 +236,7 @@ impl<'a> Checks<'a> {
         self.shared.fillers = std::mem::take(&mut ctx.fillers);
         self.shared.ranks = std::mem::take(&mut ctx.ranks);
         self.shared.patterns = std::mem::take(&mut ctx.patterns);
-        // Excel has no such errors, or has a value where there is no sheet here.
-        let is_ours = matches!(
-            value,
-            CellValue::Error(
-                CellError::Ref
-                    | CellError::Name
-                    | CellError::Limit
-                    | CellError::Circular
-                    | CellError::Unknown
-            )
-        );
-        (is_known && !is_ours).then_some(value)
+        is_known.then_some(result)
     }
 }
 

@@ -294,9 +294,72 @@ Jadawel keeps up to 128 steps or 16 MiB of history, whichever comes first. When 
 ## Copy, cut, paste and fill
 
 - <kbd>Ctrl+C</kbd> copies the selected cells, <kbd>Ctrl+X</kbd> cuts them and <kbd>Ctrl+V</kbd> pastes them.
-- <kbd>Ctrl+D</kbd> fills the selection down from its first row, with formats and the rules of conditional formatting.
+- <kbd>Ctrl+D</kbd> fills the selection down from its first row, with formats, conditional formatting and data validation.
 
 See [Find, replace, copy and paste](07-find-and-copy.md).
+
+## Rules for what may be typed
+
+A rule says what a cell takes: an item of a list, a number, a date, a time, a text of some length, or anything a formula allows. This is called data validation. Jadawel uses the rules that a file has, and you can make your own.
+
+### Pick from a list
+
+A cell with a list has a button beside it when you select it. Click the button, or press <kbd>Alt+↓</kbd> (<kbd>Option+↓</kbd> on a Mac).
+
+- Type to look for an item. Items that begin with your text come first.
+- Use <kbd>↑</kbd> and <kbd>↓</kbd> to choose, and <kbd>Enter</kbd> or <kbd>Tab</kbd> to take the item. <kbd>Esc</kbd> closes the list, and the cell stays as it was.
+- If you type a part of an item in the cell and then press <kbd>Alt+↓</kbd>, the list looks for it.
+
+### When a value does not fit
+
+What happens next is up to the rule:
+
+- **Refuse it.** Choose **Edit again** to go back to your text, or **Cancel** to leave the cell as it was. <kbd>Esc</kbd> also cancels.
+- **Ask before it stays.** You can also choose **Keep value**.
+- **Only tell about it.** The value stays when you press <kbd>Enter</kbd>.
+
+A rule can also show a hint while its cell is selected.
+
+When you paste or fill, Jadawel looks at all the new values first. If a rule refuses one of them, nothing changes, and a message names the first cell. Moving cells with cut and paste, sorting, replacing and AutoSum are not checked. Look for wrong values there with circles.
+
+### Make a rule
+
+1. Select the cells.
+2. Choose **Data validation** on the toolbar, or run it from the command field. The rules open in the side pane.
+3. Choose **Rule for the selected cells**.
+4. Under **Allowed**, choose what the cells take, and fill in the rest.
+5. Choose **Apply**.
+
+| Allowed | What the cells take |
+| --- | --- |
+| **Any value** | Everything. Use it to show only a hint |
+| **List** | One of the items. Type them with commas between them, such as `Yes, No`. Put an item that has a comma in quotes, such as `Yes, "No, thanks"`. Or type the cells that have them, such as `=$F$1:$F$9` |
+| **Whole number** | Numbers without decimals |
+| **Number** | All numbers |
+| **Date** | Dates. Type the year first, such as `2026-12-31` |
+| **Time** | Times such as `08:30` |
+| **Text length** | Texts with as many characters as you say |
+| **Formula** | Values for which the formula gives `TRUE`. Write it for the first cell: for the cells A2:A20, `=COUNTIF($A$2:$A$20,A2)=1` takes every value only once |
+
+A limit can also be a formula, such as `=TODAY()`. With **Ignore empty cells**, a cell may stay empty. A formula can have up to 255 characters.
+
+### Change or remove rules
+
+Click a rule in the pane, and use the buttons above the list to edit or delete it. **Clear rules from selected cells** takes only these cells out of the rules. Undo brings them back.
+
+When you copy a cell and paste it in the same window, or fill from it, its rule comes along. Some rules cannot be copied, and a message says so.
+
+### Find values that do not fit
+
+A new rule does not change the values that are there already. Choose **Circle them** in the pane, or run **Circle values that do not fit** from the command field. The pane lists these values. Click one to go to its cell, or run **Next value that does not fit**. The circles are not saved or printed. **Clear circles** takes them away.
+
+### Good to know
+
+- Rules of a kind that Jadawel does not know stay in the file. They refuse nothing here, and you can only delete them.
+- If Jadawel cannot work out a rule, it refuses nothing. This also applies while the formula of a rule gives an error, or while the cell with a limit has a text. A value without a circle is therefore not always right.
+- If a list comes from a name and one of its cells is empty, Jadawel still takes only the items of the list. With **Ignore empty cells**, Excel accepts every value there.
+- In a very large sheet, the circles go away with the next change. Choose **Circle them** again.
+- A screen reader says that the active cell has a list, reads its hint, and says when its value does not fit.
 
 ## A cell cannot be changed
 

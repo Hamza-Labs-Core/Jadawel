@@ -44,6 +44,7 @@ pub mod table_looks;
 pub mod table_xml;
 pub mod text;
 pub mod typing;
+pub mod validation;
 pub mod write;
 mod xml_text;
 
