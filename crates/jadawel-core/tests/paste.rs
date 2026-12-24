@@ -2,7 +2,9 @@
 //! Pasting cells that were copied here, in Excel, in LibreOffice and in Google Sheets.
 use jadawel_core::{
     clipboard::marker_of,
-    model::{BorderLineStyle, CellError, CellValue, ChartKind, Color, HorizontalAlign},
+    model::{
+        BorderLineStyle, CellError, CellValue, ChartKind, Color, HorizontalAlign, MergedRange,
+    },
     table::TableCreateOptions,
     write_xlsx, Clip, EditSession, FillDirection, PasteMode, StylePatch,
 };
@@ -649,4 +651,132 @@ fn whole_columns_can_be_copied() {
     let report = paste(&mut s, "D1", &clip);
     assert_eq!(report.range, at("D1:E3"));
     assert_eq!(shown(&s, "E3"), "x");
+}
+
+#[test]
+fn several_areas_are_copied_close_together() {
+    let mut s = session(&[("A1", "1"), ("B1", "x"), ("C1", "=A1*2"), ("C2", "7")]);
+    let bold = StylePatch {
+        bold: Some(true),
+        ..Default::default()
+    };
+    restyle(&mut s, "A1", bold);
+    let fill = StylePatch {
+        fill_color: Some(Some(Color::rgb(1, 2, 3))),
+        ..Default::default()
+    };
+    restyle(&mut s, "C1", fill);
+    let copy = |s: &EditSession, rows: &[_], cols: &[_]| {
+        Clip::copy_areas(s.workbook(), &s.workbook().sheets[0], rows, cols)
+    };
+    let across = copy(&s, std::slice::from_ref(&(0..=1)), &[0..=0, 2..=2]);
+    assert_eq!((across.rows(), across.cols()), (2, 2));
+    let report = paste(&mut s, "E1", &across);
+    assert_eq!(report.range, at("E1:F2"));
+    // The formula moves as far as its own cell does.
+    assert_eq!(formula(&s, "F1"), "D1*2");
+    assert_eq!(shown(&s, "F2"), "7");
+    assert!(style(&s, "E1").font.bold && !style(&s, "F1").font.bold);
+    assert_eq!(style(&s, "F1").fill.background, Some(Color::rgb(1, 2, 3)));
+
+    merge(&mut s, "A6:B6");
+    let down = copy(&s, &[0..=0, 5..=5], std::slice::from_ref(&(0..=1)));
+    assert_eq!((down.rows(), down.cols()), (2, 2));
+    paste(&mut s, "H1", &down);
+    assert_eq!(shown(&s, "I1"), "x");
+    let merged = &s.workbook().sheets[0].merged_cells;
+    assert!(merged.contains(&at("H2:I2")), "{merged:?}");
+}
+
+#[test]
+fn the_same_edit_of_several_areas_is_one_step() {
+    let mut s = session(&[("A1", "1"), ("B2", "2"), ("C3", "3")]);
+    s.mark_saved();
+    let before = saved(&s);
+    let clear = |s: &mut EditSession, r: MergedRange| {
+        s.clear_range(0, r.start_row, r.start_col, r.end_row, r.end_col)
+            .map(drop)
+    };
+    s.for_each(&[at("A1"), at("C3")], clear).unwrap();
+    assert_eq!(
+        ["A1", "B2", "C3"].map(|cell| shown(&s, cell)),
+        ["", "2", ""]
+    );
+    assert!(s.undo());
+    assert!(before == saved(&s));
+    assert!(s.can_redo());
+    let was_dirty = s.is_dirty();
+
+    // Cells cannot be merged twice, and then none of them are.
+    let merge = |s: &mut EditSession, r: MergedRange| {
+        s.merge_cells(0, r.start_row, r.start_col, r.end_row, r.end_col)
+    };
+    assert!(s.for_each(&[at("E1:F1"), at("F1:G1")], merge).is_err());
+    assert!(before == saved(&s));
+    assert_eq!((s.can_redo(), s.is_dirty()), (true, was_dirty));
+}
+
+#[test]
+fn several_areas_are_cleared_in_one_step() {
+    let mut s = session(&[("A1", "1"), ("B2", "2"), ("C3", "=SUM(A1:B2)"), ("D4", "4")]);
+    let before = saved(&s);
+    s.clear_areas(0, &[at("A1"), at("A1:A2"), at("D4")])
+        .unwrap();
+    assert_eq!(
+        ["A1", "B2", "C3", "D4"].map(|cell| shown(&s, cell)),
+        ["", "2", "2", ""]
+    );
+    assert!(s.undo());
+    assert!(before == saved(&s));
+    assert_eq!(shown(&s, "C3"), "3");
+    assert!(s.redo());
+    assert_eq!(shown(&s, "C3"), "2");
+}
+
+#[test]
+fn thousands_of_areas_are_one_quick_step() {
+    let mut s = session(&[]);
+    let cell = |row: u32| MergedRange::clamped(row * 2, 0, row * 2, 0);
+    let cells: Vec<MergedRange> = (0..5000).map(cell).collect();
+    let bold = StylePatch {
+        bold: Some(true),
+        ..Default::default()
+    };
+    let start = std::time::Instant::now();
+    s.for_each(&cells, |s, r| {
+        s.set_range_style(0, r.start_row, r.start_col, r.end_row, r.end_col, &bold)
+    })
+    .unwrap();
+    s.clear_areas(0, &cells).unwrap();
+    assert!(start.elapsed() < std::time::Duration::from_secs(20));
+    assert!(style(&s, "A1").font.bold && style(&s, "A9999").font.bold);
+    assert!(!style(&s, "A2").font.bold);
+    assert!(s.undo() && s.undo() && !s.can_undo());
+    assert!(!style(&s, "A9999").font.bold);
+}
+
+#[test]
+fn clearing_several_areas_leaves_rows_that_a_filter_hides() {
+    let mut s = session(&[
+        ("A1", "Kind"),
+        ("B1", "Value"),
+        ("E1", "1"),
+        ("A2", "x"),
+        ("A3", "=IF($E$1=1,\"done\",\"x\")"),
+        ("A4", "x"),
+        ("B2", "2"),
+        ("B3", "3"),
+        ("B4", "4"),
+    ]);
+    filter(&mut s, "A1:B4", 0, &["x"]);
+    assert!(s.workbook().sheets[0].is_row_hidden(2));
+    let before = column(&s, "B", 1..=4);
+    // Without E1, row 3 is shown again. It was hidden when these cells were selected.
+    s.clear_areas(0, &[at("E1"), at("B2:B4")]).unwrap();
+    assert!(!s.workbook().sheets[0].is_row_hidden(2));
+    assert_eq!(column(&s, "B", 1..=4), ["Value", "", "3", ""]);
+    assert!(s.undo());
+    assert_eq!(column(&s, "B", 1..=4), before);
+    assert_eq!(shown(&s, "E1"), "1");
+    assert!(s.workbook().sheets[0].is_row_hidden(2));
 }

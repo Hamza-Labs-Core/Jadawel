@@ -399,6 +399,7 @@ impl Editor {
         if self.viewport.selection.is_none() {
             return Err(invalid("No visible cells"));
         }
+        self.one_area()?;
         let form = w.global::<TableForm>();
         let (row, col) = self.active();
         let used = self.used_cells();

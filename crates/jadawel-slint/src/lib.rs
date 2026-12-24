@@ -411,6 +411,7 @@ impl ViewerState {
                 zoom: 1.0,
                 show_headers: true,
                 selection: Some(SelectionRange::single(0, 0)),
+                more: Vec::new(),
                 find_matches: Vec::new(),
                 current_find_match: None,
                 filled: None,

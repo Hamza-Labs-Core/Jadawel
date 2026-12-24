@@ -29,6 +29,8 @@ pub(crate) struct CopiedRules {
 
 #[derive(Debug, Clone, PartialEq)]
 struct CopiedRule {
+    /// Its place in the order of the sheet.
+    order: usize,
     info: RuleInfo,
     says: Says,
     /// Where it applies in the copy, counted from its first row and column.
@@ -89,8 +91,10 @@ impl CopiedRules {
             sheet: wb.sheets[sheet].name.to_string(),
             // Those of a pivot table belong to it.
             rules: rules
-                .filter(|(_, info)| !info.is_pivot)
-                .map(|(says, info)| CopiedRule {
+                .enumerate()
+                .filter(|(_, (_, info))| !info.is_pivot)
+                .map(|(order, (says, info))| CopiedRule {
+                    order,
                     says,
                     parts: info.areas.iter().filter_map(part).collect(),
                     info,
@@ -98,6 +102,23 @@ impl CopiedRules {
                 .filter(|rule| !rule.parts.is_empty())
                 .collect(),
         }
+    }
+
+    /// Add the rules of another copy from the same sheet, which starts at this row and column.
+    pub fn join(&mut self, other: Self, at: (u32, u32)) {
+        for mut rule in other.rules {
+            for part in &mut rule.parts {
+                part.start_row += at.0;
+                part.end_row += at.0;
+                part.start_col += at.1;
+                part.end_col += at.1;
+            }
+            match self.rules.iter_mut().find(|own| own.order == rule.order) {
+                Some(own) => own.parts.append(&mut rule.parts),
+                None => self.rules.push(rule),
+            }
+        }
+        self.rules.sort_by_key(|rule| rule.order);
     }
 
     /// Whether a rule has a formula. It no longer fits once cells have moved.

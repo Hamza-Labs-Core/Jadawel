@@ -191,6 +191,10 @@ fn screenshots() {
         editor.invoke_open_name_box();
         save(&editor, &folder.join(format!("name-box-{name}.png")));
         editor.invoke_focus_grid();
+        let places = editor.global::<jadawel_slint::Places>();
+        assert!(places.invoke_go("B2:B4,D2:D4,A7".into()));
+        save(&editor, &folder.join(format!("several-areas-{name}.png")));
+        assert!(places.invoke_go("A1".into()));
     }
     editor.set_ui_rtl(false);
     editor.set_dark_theme(false);

@@ -392,6 +392,19 @@ export component JadawelEditor inherits Window {
     callback action(EditAction, int) -> bool;
     callback navigate(int, int, bool) -> bool;
     callback pick(float, float, bool) -> bool;
+    /// Ctrl is held: what is picked next is selected as well.
+    in-out property <bool> adds-area;
+    /// How many areas are selected, or 0 when it is only one.
+    in property <int> area-count;
+    /// Shift+F8: the next cells are selected as well.
+    in property <bool> adding-areas;
+    callback add-areas(bool);
+    private property <string> areas-count: root.area-count == 0 ? ""
+        : (root.ui-rtl ? "النطاقات المحددة: " : "Areas selected: ") + root.area-count;
+    private property <string> areas-note: root.adding-areas
+        ? (root.areas-count == "" ? "" : root.areas-count + "   ·   ") + (root.ui-rtl ? "إضافة إلى التحديد: انتقل إلى الخلايا التالية. Shift+F8 يبقيها محددة، وEsc ينهي الإضافة."
+            : "Adding to the selection: go to the next cells. Shift+F8 keeps them, and Esc finishes.")
+        : root.areas-count;
     callback redraw(float, float);
     callback chart-tip(float,float) -> string;
     in-out property <string> chart-hover;
@@ -1258,6 +1271,7 @@ export component JadawelEditor inherits Window {
                 }
                 return accept;
             }
+            if (root.adding-areas && grid-keys.has-focus && ev.text == Key.Escape) { root.add-areas(false); return accept; }
             if (root.brush-cells != "" && grid-keys.has-focus) {
                 if (ev.text == Key.Escape) { root.use-brush("stop"); return accept; }
                 if (ev.text == Key.Return) { root.use-brush("apply"); return accept; }
@@ -1634,6 +1648,7 @@ export component JadawelEditor inherits Window {
                             return accept;
                         }
                         if (ev.text == " " && ev.modifiers.shift) { root.run-size("select-rows",""); return accept; }
+                        if (ev.text == Key.F8 && ev.modifiers.shift) { root.add-areas(true); return accept; }
                         if (ev.text == Key.F2) { root.start-inline(root.draft,false); return accept; }
                         if (root.printable(ev.text)) { root.start-inline(ev.text,true); return accept; }
                         reject
@@ -1660,6 +1675,7 @@ export component JadawelEditor inherits Window {
                             root.selecting = true;
                             return;
                         }
+                        if (ev.kind == PointerEventKind.down) { root.adds-area = ev.modifiers.control && !ev.modifiers.alt; }
                         if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left
                             && CellSize.press(self.mouse-x / 1px,self.mouse-y / 1px,ev.modifiers.shift)) {
                             root.formats-open = false;
@@ -1768,6 +1784,12 @@ export component JadawelEditor inherits Window {
                 Rectangle {
                     width: 1px; height: 1px;
                     accessible-role: text;
+                    accessible-label: root.areas-note;
+                    accessible-live-region: root.areas-note == "" ? AccessibleLiveness.off : AccessibleLiveness.polite;
+                }
+                Rectangle {
+                    width: 1px; height: 1px;
+                    accessible-role: text;
                     accessible-label: root.brush-note;
                     accessible-live-region: root.brush-note == "" ? AccessibleLiveness.off : AccessibleLiveness.polite;
                 }
@@ -1829,7 +1851,7 @@ export component JadawelEditor inherits Window {
                     color: Tokens.ink-body; font-size: 12px; overflow: elide;
                     text: (root.mode-name == "" ? "" : root.mode-name + "   ·   ")
                         + (root.home-cell == "" ? "" : (root.ui-rtl ? "الصيغة في " : "Formula in ") + root.home-cell + "   ·   ")
-                        + (root.brush-note != "" ? root.brush-note : root.cut-note != "" ? root.cut-note : root.sheet-name + (root.filled-note == "" ? "" : "   ·   " + root.filled-note)
+                        + (root.brush-note != "" ? root.brush-note : root.cut-note != "" ? root.cut-note : (root.areas-note != "" ? root.areas-note : root.sheet-name) + (root.filled-note == "" ? "" : "   ·   " + root.filled-note)
                         + (root.count == "" ? "" :
                         (root.ui-rtl ? "   ·   العدد: " : "   ·   Count: ") + root.count)
                         + (root.selection-sum == "" ? "" :

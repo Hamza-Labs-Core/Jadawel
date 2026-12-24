@@ -1053,16 +1053,27 @@ impl Sheet {
         max_cells: usize,
         max_bytes: usize,
     ) -> TsvExport {
-        let (r_min, r_max) = (r1.min(r2), r1.max(r2));
-        let (c_min, c_max) = (c1.min(c2), c1.max(c2));
+        let rows = r1.min(r2)..=r1.max(r2);
+        let cols = c1.min(c2)..=c1.max(c2);
+        self.areas_to_tsv(&[rows], &[cols], wb, max_cells, max_bytes)
+    }
 
+    /// The same for the cells of all these rows and columns, one after the other.
+    pub fn areas_to_tsv(
+        &self,
+        rows: &[std::ops::RangeInclusive<u32>],
+        cols: &[std::ops::RangeInclusive<u32>],
+        wb: &Workbook,
+        max_cells: usize,
+        max_bytes: usize,
+    ) -> TsvExport {
         let mut out = String::new();
         let mut exported_cells = 0usize;
         let mut truncated = false;
         let mut rows_exported = 0usize;
         let mut cols_exported = 0usize;
 
-        'outer: for r in r_min..=r_max {
+        'outer: for r in rows.iter().cloned().flatten() {
             if self.filtered_out(r) {
                 continue;
             }
@@ -1070,12 +1081,12 @@ impl Sheet {
             if rows_exported > 0 {
                 out.push('\n');
             }
-            for c in c_min..=c_max {
+            for c in cols.iter().cloned().flatten() {
                 if exported_cells >= max_cells || out.len() >= max_bytes {
                     truncated = true;
                     break 'outer;
                 }
-                if c > c_min {
+                if row_cols > 0 {
                     out.push('\t');
                 }
                 let text = self.get_cell(r, c).map_or_else(String::new, |cell| {

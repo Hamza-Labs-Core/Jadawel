@@ -287,12 +287,13 @@ fn the_box_shows_the_name_of_the_selected_cells() {
     assert_eq!(w.get_place_name(), "");
     go(&w, "Items");
     assert_eq!(w.get_place_name(), "Items");
-    go(&w, "A1:B2,C3");
+    // Two areas are more than the name stands for.
+    go(&w, "Items,D9");
+    assert_eq!(w.get_message(), "");
     assert_eq!(
-        w.get_message(),
-        "Only one area of cells can be selected at a time."
+        (w.get_place_name(), w.get_address()),
+        ("".into(), "B3".into())
     );
-    assert_eq!(w.get_place_name(), "Items");
 }
 
 #[test]

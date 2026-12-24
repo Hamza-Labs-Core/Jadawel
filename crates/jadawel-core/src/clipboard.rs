@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use crate::edit::copy_rules::CopiedRules;
@@ -316,6 +317,64 @@ impl Clip {
         clip.merges
             .retain(|m| m.start_row != m.end_row || m.start_col != m.end_col);
         clip
+    }
+
+    /// Copy the cells where these rows and columns meet, close together. Either the rows
+    /// or the columns are one range.
+    pub fn copy_areas(
+        wb: &Workbook,
+        sheet: &Sheet,
+        rows: &[RangeInclusive<u32>],
+        cols: &[RangeInclusive<u32>],
+    ) -> Self {
+        let areas = rows.iter().flat_map(|rows| {
+            cols.iter().map(move |cols| MergedRange {
+                start_row: *rows.start(),
+                start_col: *cols.start(),
+                end_row: *rows.end(),
+                end_col: *cols.end(),
+            })
+        });
+        let mut clips = areas.map(|area| Self::copy(wb, sheet, area));
+        let mut all = clips.next().unwrap_or_else(|| Self::empty(true, false));
+        for clip in clips {
+            all.join(clip, cols.len() > 1);
+        }
+        all
+    }
+
+    /// Put another copy from the same sheet after this one, or below it.
+    fn join(&mut self, other: Self, is_after: bool) {
+        let (down, right) = if is_after {
+            (0, self.cols)
+        } else {
+            (self.rows, 0)
+        };
+        let first = self.styles.len() - 1;
+        self.styles.extend(other.styles.into_iter().skip(1));
+        self.source_styles
+            .extend(other.source_styles.into_iter().skip(1));
+        for ((row, col), mut cell) in other.cells {
+            if cell.style > 0 {
+                cell.style += first;
+            }
+            self.cells.insert((row + down, col + right), cell);
+        }
+        self.merges
+            .extend(other.merges.into_iter().map(|m| MergedRange {
+                start_row: m.start_row + down,
+                start_col: m.start_col + right,
+                end_row: m.end_row + down,
+                end_col: m.end_col + right,
+            }));
+        if let (Some(rules), Some(more)) = (&mut self.rules, other.rules) {
+            rules.join(more, (down, right));
+        }
+        if is_after {
+            self.cols += other.cols;
+        } else {
+            self.rows += other.rows;
+        }
     }
 
     /// Tab-separated text. Excel puts a cell with line breaks in quotes.

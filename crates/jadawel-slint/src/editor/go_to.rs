@@ -3,13 +3,13 @@
 use super::*;
 use crate::Places;
 use jadawel_core::model::MergedRange;
-use jadawel_core::{find_place, named_places, search_key, shown_part, NoPlace};
+use jadawel_core::{find_places, named_places, search_key, shown_part, NoPlace};
 
 const UNKNOWN: &str = "There is no cell, name, table or sheet called that.";
 const NOT_CELLS: &str = "This name does not stand for cells.";
 const HIDDEN_SHEET: &str = "This is on a hidden sheet. Show the sheet first.";
 const HIDDEN_CELLS: &str = "This is in hidden rows or columns.";
-const SEVERAL: &str = "Only one area of cells can be selected at a time.";
+const APART: &str = "All areas have to be on the same sheet.";
 
 pub(super) fn in_arabic(message: &str) -> Option<&'static str> {
     Some(match message {
@@ -17,16 +17,16 @@ pub(super) fn in_arabic(message: &str) -> Option<&'static str> {
         NOT_CELLS => "هذا الاسم لا يدل على خلايا.",
         HIDDEN_SHEET => "المكان في ورقة مخفية. أظهر الورقة أولًا.",
         HIDDEN_CELLS => "المكان في صفوف أو أعمدة مخفية.",
-        SEVERAL => "يمكن تحديد نطاق واحد فقط في كل مرة.",
+        APART => "يجب أن تكون كل النطاقات في الورقة نفسها.",
         _ => return None,
     })
 }
 
-/// A name, how it is searched for, and where it leads.
+/// A name, how it is searched for, and where it leads if that is one place.
 struct Named {
     name: SharedString,
     key: String,
-    place: jadawel_core::Place,
+    place: Option<jadawel_core::Place>,
 }
 
 /// The names of the workbook as it was then, seen from this sheet.
@@ -64,39 +64,51 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
 
 impl Editor {
     fn go_to(&mut self, typed: &str) -> Result<()> {
-        let place = find_place(self.session.workbook(), self.sheet, typed);
-        let place = place.map_err(|why| {
+        let places = find_places(self.session.workbook(), self.sheet, typed);
+        let places = places.map_err(|why| {
             invalid(match why {
                 NoPlace::Unknown => UNKNOWN,
                 NoPlace::NotCells => NOT_CELLS,
                 NoPlace::Hidden => HIDDEN_SHEET,
-                NoPlace::Several => SEVERAL,
+                NoPlace::Apart => APART,
             })
         })?;
-        let mut selection = None;
-        if let Some(cells) = place.cells {
-            let sheet = &self.session.workbook().sheets[place.sheet];
+        let on = places.first().map_or(self.sheet, |place| place.sheet);
+        let sheet = &self.session.workbook().sheets[on];
+        let mut areas = Vec::new();
+        for cells in places.iter().filter_map(|place| place.cells) {
             // Hidden cells at the edges are left out. Otherwise the ones next to them would
             // be selected, which are not part of it.
             let first = (cells.start_row, cells.start_col);
             let is_one = first == (cells.end_row, cells.end_col);
             let merged = sheet.merged_range_at(first.0, first.1);
             let area = merged.filter(|_| is_one).unwrap_or(cells);
-            let shown = shown_part(sheet, area).ok_or_else(|| invalid(HIDDEN_CELLS))?;
+            let Some(shown) = shown_part(sheet, area) else {
+                continue;
+            };
             let shown = if is_one { cells } else { shown };
             // From the first cell on, as when somebody drags to it.
-            selection = Some(SelectionRange {
+            let area = SelectionRange {
                 anchor_row: shown.end_row,
                 anchor_col: shown.end_col,
                 focus_row: shown.start_row,
                 focus_col: shown.start_col,
-            });
+            };
+            if !areas.contains(&area) {
+                areas.push(area);
+            }
         }
-        self.sheet = place.sheet;
-        if selection.is_some() {
-            self.viewport.selection = selection;
+        if areas.is_empty() && places.iter().any(|place| place.cells.is_some()) {
+            return Err(invalid(HIDDEN_CELLS));
+        }
+        self.sheet = on;
+        self.stop_adding();
+        let mut areas = areas.into_iter();
+        if let Some(first) = areas.next() {
+            self.viewport.selection = Some(first);
         }
         self.lay_out();
+        self.select_others(areas.collect());
         self.reveal();
         Ok(())
     }
@@ -108,10 +120,13 @@ impl Editor {
         let known = known.filter(|names| (names.revision, names.sheet) == (revision, sheet));
         let names = known.unwrap_or_else(|| {
             let all = named_places(self.session.workbook(), sheet);
-            let all = all.into_iter().map(|(name, place)| Named {
+            let all = all.into_iter().map(|(name, places)| Named {
                 key: search_key(&name),
                 name: name.into(),
-                place,
+                place: match places[..] {
+                    [place] => Some(place),
+                    _ => None,
+                },
             });
             Names {
                 revision,
@@ -124,7 +139,8 @@ impl Editor {
 
     /// The name box shows the name of the selected cells, if they have one.
     pub(super) fn sync_name(&mut self, w: &Window) {
-        let name = self.viewport.selection.and_then(|_| {
+        let is_one = self.other_areas().is_empty();
+        let name = self.viewport.selection.filter(|_| is_one).and_then(|_| {
             let (r1, c1, r2, c2) = self.selected_cells();
             let merged = self.layout.merged_range_at(r1, c1);
             let merged = merged.filter(|_| (r1, c1) == (r2, c2));
@@ -134,9 +150,12 @@ impl Editor {
             // A name can also be that of only the first cell of a merged one.
             let first = MergedRange::clamped(r1, c1, r1, c1);
             let found = names.find(|name| {
-                let cells = name.place.cells;
+                let Some(place) = name.place else {
+                    return false;
+                };
+                let cells = place.cells;
                 let is_it = cells == Some(area) || merged.is_some() && cells == Some(first);
-                name.place.sheet == sheet && is_it
+                place.sheet == sheet && is_it
             });
             found.map(|name| name.name.clone())
         });

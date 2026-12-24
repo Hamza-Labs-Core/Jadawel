@@ -436,3 +436,27 @@ fn a_copied_format_brings_its_rules() {
     assert!(s.undo());
     assert_eq!(told(&again(&s)), [one(greater("7"), "A1:A10, D1:D3")]);
 }
+
+#[test]
+fn several_areas_bring_their_rules_in_order() {
+    let mut s = book();
+    add(&mut s, "A1:A3", greater("7"));
+    add(&mut s, "C1:C3", greater("9"));
+    let clip = {
+        let wb = s.workbook();
+        Clip::copy_areas(
+            wb,
+            &wb.sheets[0],
+            std::slice::from_ref(&(0..=2)),
+            &[0..=0, 2..=2],
+        )
+    };
+    assert_eq!(paste(&mut s, "F1", &clip).rules_left, 0);
+    let mut rules = told(&s);
+    rules.sort_by(|a, b| a.1.cmp(&b.1));
+    let expected = [
+        one(greater("7"), "A1:A3, F1:F3"),
+        one(greater("9"), "C1:C3, G1:G3"),
+    ];
+    assert_eq!(rules, expected);
+}
