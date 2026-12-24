@@ -57,6 +57,8 @@ pub struct DxfStyle {
     pub text_color: Option<Color>,
     pub theme_text: bool,
     pub fill_color: Option<Color>,
+    /// The first color of a plain fill, if the file has another one there.
+    pub front_color: Option<Color>,
     /// It has a gradient or a pattern, which a single color does not show.
     pub has_other_fill: bool,
     pub borders: TableBorders,

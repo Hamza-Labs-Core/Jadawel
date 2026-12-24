@@ -4,6 +4,8 @@
 //! `JADAWEL_SHOTS=<folder> cargo test -p jadawel-slint --test screenshots -- --ignored`
 //!
 //! Arabic and English, dark and light, and a tooltip on a toolbar button.
+#[path = "screenshots/filters.rs"]
+mod filters;
 #[path = "screenshots/website.rs"]
 mod website;
 
@@ -278,5 +280,6 @@ fn screenshots() {
     }
     editor.hide().unwrap();
 
+    filters::capture(folder);
     website::capture(folder);
 }

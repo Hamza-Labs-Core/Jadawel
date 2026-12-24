@@ -6,7 +6,7 @@ use jadawel_core::{
 use std::collections::BTreeSet;
 
 #[test]
-fn unsupported_filter_columns_keep_the_original_xml_and_row_visibility() {
+fn known_filter_columns_open_as_saved_and_can_be_changed() {
     for data in [
         include_bytes!("filters/greater-than.xlsx").as_slice(),
         include_bytes!("filters/contains.xlsx").as_slice(),
@@ -15,33 +15,63 @@ fn unsupported_filter_columns_keep_the_original_xml_and_row_visibility() {
         include_bytes!("filters/date-group.xlsx").as_slice(),
     ] {
         let mut session =
-            EditSession::open(data, Some("preserve.xlsx"), &SecurityLimits::default()).unwrap();
+            EditSession::open(data, Some("known.xlsx"), &SecurityLimits::default()).unwrap();
         let original = session.workbook().sheets[0].auto_filter.clone().unwrap();
-        assert!(matches!(&original.columns[&0], FilterRule::Preserved(_)));
-        assert!(session
-            .filter_values(0, original.range, 0, BTreeSet::from(["5".into()]))
-            .is_err());
-        assert!(session.sort_rows(0, 1, 2, 0, false).is_err());
-        assert!(!session.is_dirty());
-        let bytes = write_xlsx(session.workbook()).unwrap();
-        let book = parse_bytes(&bytes, Some("copy.xlsx"), &SecurityLimits::default()).unwrap();
-        let sheet = &book.sheets[0];
-        let FilterRule::Preserved(before) = &original.columns[&0] else {
-            unreachable!()
-        };
-        let FilterRule::Preserved(after) = &sheet.auto_filter.as_ref().unwrap().columns[&0] else {
-            panic!("rule changed")
-        };
-        assert_eq!(before.as_str(), after.as_str());
-        assert!(sheet.is_row_hidden(1));
-        assert!(!sheet.is_row_hidden(2));
-        assert_eq!(sheet.get_cell(1, 0).unwrap().value.as_f64(), Some(5.));
-        assert_eq!(book.dxfs.len(), 1);
-        session.clear_filter(0).unwrap();
-        assert!(!session.workbook().sheets[0].is_row_hidden(1));
-        assert!(session.undo());
+        assert!(!original.is_preserved());
         assert!(session.workbook().sheets[0].is_row_hidden(1));
+        assert!(!session.workbook().sheets[0].is_row_hidden(2));
+        let column = |bytes: &[u8]| {
+            let xml = worksheet(bytes);
+            let start = xml.find("<autoFilter").unwrap();
+            xml[start..xml.find("</autoFilter>").unwrap()].to_owned()
+        };
+        // Until somebody changes it, the filter is the one from Excel, word for word.
+        assert_eq!(
+            column(&write_xlsx(session.workbook()).unwrap()),
+            column(data)
+        );
+        session
+            .filter_values(0, original.range, 0, BTreeSet::from(["5".into()]))
+            .unwrap();
+        assert!(!session.workbook().sheets[0].is_row_hidden(1));
+        assert!(session.workbook().sheets[0].is_row_hidden(2));
+        assert!(session.undo());
+        let sheet = &session.workbook().sheets[0];
+        assert_eq!(sheet.auto_filter.as_ref(), Some(&original));
+        assert!(sheet.is_row_hidden(1) && !sheet.is_row_hidden(2));
     }
+}
+
+#[test]
+fn unsupported_filter_columns_keep_the_original_xml_and_row_visibility() {
+    let data = include_bytes!("filters/icon.xlsx");
+    let mut session =
+        EditSession::open(data, Some("preserve.xlsx"), &SecurityLimits::default()).unwrap();
+    let original = session.workbook().sheets[0].auto_filter.clone().unwrap();
+    assert!(matches!(&original.columns[&0], FilterRule::Preserved(_)));
+    assert!(session
+        .filter_values(0, original.range, 0, BTreeSet::from(["5".into()]))
+        .is_err());
+    assert!(session.sort_rows(0, 1, 2, 0, false).is_err());
+    assert!(!session.is_dirty());
+    let bytes = write_xlsx(session.workbook()).unwrap();
+    let book = parse_bytes(&bytes, Some("copy.xlsx"), &SecurityLimits::default()).unwrap();
+    let sheet = &book.sheets[0];
+    let FilterRule::Preserved(before) = &original.columns[&0] else {
+        unreachable!()
+    };
+    let FilterRule::Preserved(after) = &sheet.auto_filter.as_ref().unwrap().columns[&0] else {
+        panic!("rule changed")
+    };
+    assert_eq!(before.as_str(), after.as_str());
+    assert!(sheet.is_row_hidden(1));
+    assert!(!sheet.is_row_hidden(2));
+    assert_eq!(sheet.get_cell(1, 0).unwrap().value.as_f64(), Some(5.));
+    assert_eq!(book.dxfs.len(), 1);
+    session.clear_filter(0).unwrap();
+    assert!(!session.workbook().sheets[0].is_row_hidden(1));
+    assert!(session.undo());
+    assert!(session.workbook().sheets[0].is_row_hidden(1));
 }
 
 #[test]
@@ -216,7 +246,10 @@ fn table_and_sheet_criteria_share_the_same_rules() {
         criteria.columns[&0],
         FilterRule::Values(BTreeSet::from(["A&B".into()]))
     );
-    assert!(criteria.is_preserved());
+    let FilterRule::Top(top) = &criteria.columns[&1] else {
+        panic!("{criteria:?}");
+    };
+    assert_eq!((top.count, top.percent, top.smallest), (3., false, false));
     assert_eq!(table.raw_inner_xml.as_deref(), Some(raw));
 }
 
@@ -250,7 +283,7 @@ fn inherited_filter_namespaces_sort_and_extensions_follow_structural_edits() {
         &source[source.find("<x:autoFilter").unwrap()..source.find("</worksheet>").unwrap()]
     ));
     assert!(saved.contains("mc:Ignorable="));
-    assert!(session.workbook().sheets[0]
+    assert!(!session.workbook().sheets[0]
         .auto_filter
         .as_ref()
         .unwrap()

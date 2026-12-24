@@ -6,6 +6,7 @@ mod brush;
 mod charts;
 mod cut_numbers;
 mod entry_rules;
+mod filter;
 mod format;
 mod formula_help;
 mod go_to;
@@ -279,7 +280,7 @@ pub(crate) fn bind_editor_inner(
         told_picture: None,
         category_hints: Vec::new(),
         cut_numbers: Vec::new(),
-        filter_values: Default::default(),
+        filter: filter::State::default(),
         clipboard,
         search: None,
         find_timer: slint::Timer::default(),
@@ -357,6 +358,7 @@ pub(crate) fn bind_editor_inner(
     sheets::bind(win, &editor);
     replace::bind(win, &editor);
     table::bind(win, &editor);
+    filter::bind(win, &editor);
     rules::bind(win, &editor);
     entry_rules::bind(win, &editor);
     old_results::bind(win, &editor);
@@ -483,20 +485,6 @@ pub(crate) fn bind_editor_inner(
         }
     });
 
-    let weak = win.as_weak();
-    win.on_toggle_filter_value(move |index| {
-        let Some(w) = weak.upgrade() else { return };
-        let checked = w.get_filter_checked();
-        if index < 0 {
-            w.set_filter_checked(ModelRc::from(Rc::new(VecModel::from(vec![
-                index == -1;
-                checked
-                    .row_count()
-            ]))));
-        } else if let Some(value) = checked.row_data(index as usize) {
-            checked.set_row_data(index as usize, !value);
-        }
-    });
     let weak = win.as_weak();
     let model = editor.clone();
     win.on_action(move |action, arg| {
@@ -1073,6 +1061,7 @@ pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
             jadawel_core::edit::NUMBER_FORMAT_MESSAGE => "تنسيق الأرقام غير صالح.",
             jadawel_core::edit::HIDE_ALL_MESSAGE => "اترك صفًا واحدًا وعمودًا واحدًا ظاهرين على الأقل.",
             r if missing::in_arabic(r).is_some() => missing::in_arabic(r).unwrap_or_default(),
+            r if filter::in_arabic(r).is_some() => filter::in_arabic(r).unwrap_or_default(),
             r if areas::in_arabic(r).is_some() => areas::in_arabic(r).unwrap_or_default(),
             r if brush::in_arabic(r).is_some() => brush::in_arabic(r).unwrap_or_default(),
             r if sheets::in_arabic(r).is_some() => sheets::in_arabic(r).unwrap_or_default(),
@@ -1219,8 +1208,8 @@ struct Editor {
     category_hints: Vec<jadawel_render::CategoryHint>,
     /// The visible cells that show `####`.
     cut_numbers: Vec<(u32, u32)>,
-    /// The values in the list of the filter, as the file has them.
-    filter_values: RefCell<Vec<String>>,
+    /// What the dialog of the filter lists.
+    filter: filter::State,
     clipboard: Arc<dyn ClipboardProvider>,
     search: Option<Search>,
     /// Continues a search that did not finish within one turn.
@@ -1718,8 +1707,7 @@ impl Editor {
         ))
     }
 
-    fn prepare_filter(&self, w: &Window, offset: i32) -> Result<()> {
-        let sheet = self.current();
+    fn prepare_filter(&mut self, w: &Window, offset: i32) -> Result<()> {
         if w.get_filter_preserved() {
             return Ok(());
         }
@@ -1730,50 +1718,19 @@ impl Editor {
             (w.get_filter_column() as u32).saturating_add_signed(offset)
         }
         .clamp(range.start_col, range.end_col);
-        let book = self.session.workbook();
-        let text = |row| sheet.formatted_cell_text(row, col, book);
-        let mut values = std::collections::BTreeSet::new();
-        // The file has the standard signs, and people see their own.
-        let mut shown = std::collections::HashMap::new();
-        for row in range.start_row + 1..=range.end_row {
-            let value = text(row);
-            if values.insert(value.clone()) {
-                shown.insert(value, shown_text(book, self.sheet, row, col));
-            }
-        }
-        let existing = sheet
-            .auto_filter
-            .as_ref()
-            .and_then(|f| f.columns.get(&(col - range.start_col)));
-        let checked = if let Some(jadawel_core::filter::FilterRule::Values(selected)) = existing {
-            values.extend(selected.iter().cloned());
-            values
-                .iter()
-                .map(|v| selected.contains(v))
-                .collect::<Vec<_>>()
-        } else {
-            vec![true; values.len()]
-        };
         w.set_filter_column(col as i32);
         w.set_previous_column(col > range.start_col);
         w.set_next_column(col < range.end_col);
         w.set_filter_heading(
             format!(
                 "{} · {}–{}",
-                shown_text(book, self.sheet, range.start_row, col),
+                shown_text(self.session.workbook(), self.sheet, range.start_row, col),
                 format_cell_ref(range.start_row, col),
                 format_cell_ref(range.end_row, col)
             )
             .into(),
         );
-        w.set_filter_checked(ModelRc::from(Rc::new(VecModel::from(checked))));
-        w.set_filter_values(ModelRc::from(Rc::new(VecModel::from(
-            values
-                .iter()
-                .map(|value| shown.get(value).unwrap_or(value).into())
-                .collect::<Vec<SharedString>>(),
-        ))));
-        *self.filter_values.borrow_mut() = values.into_iter().collect();
+        self.show_filter(w, range, col);
         Ok(())
     }
 
@@ -1875,6 +1832,8 @@ impl Editor {
             }
             PrepareFilter => return self.prepare_filter(w, arg),
             ClearFilter => self.session.clear_filter(sheet)?,
+            ReapplyFilter => self.session.reapply_filter(sheet)?,
+            CopyMatching => self.copy_matching(w)?,
             ApplyFilter | SortRows => {
                 let range = self.filter_range()?;
                 let col = w.get_filter_column() as u32;
@@ -1890,14 +1849,7 @@ impl Editor {
                         arg < 0,
                     )?;
                 } else {
-                    let checked = w.get_filter_checked();
-                    let values = self.filter_values.borrow();
-                    let selected = (values.iter().enumerate())
-                        .filter(|(i, _)| checked.row_data(*i) == Some(true))
-                        .map(|(_, value)| value.clone())
-                        .collect();
-                    drop(values);
-                    self.session.filter_values(sheet, range, col, selected)?;
+                    self.apply_filter(w, range, col, arg)?;
                 }
                 self.viewport.selection = Some(SelectionRange::single(range.start_row, col));
             }
@@ -2119,6 +2071,8 @@ impl Editor {
                 | InsertChart
                 | ApplyFilter
                 | ClearFilter
+                | ReapplyFilter
+                | CopyMatching
                 | SortRows
                 | InsertRow
                 | DeleteRow

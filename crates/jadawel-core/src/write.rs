@@ -1239,8 +1239,9 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
                 }
                 if let Some(bg) = dxf.fill_color {
                     let hex = argb_hex(bg);
+                    let front = argb_hex(dxf.front_color.unwrap_or(bg));
                     w.push_str(&format!(
-                        "<fill><patternFill patternType=\"solid\"><fgColor rgb=\"{hex}\"/><bgColor rgb=\"{hex}\"/></patternFill></fill>"
+                        "<fill><patternFill patternType=\"solid\"><fgColor rgb=\"{front}\"/><bgColor rgb=\"{hex}\"/></patternFill></fill>"
                     ))?;
                 }
                 if !dxf.borders.is_empty() {
@@ -1812,26 +1813,12 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
             }
             w.push_str(">")?;
             for (id, rule) in &filter.columns {
-                match rule {
-                    FilterRule::Preserved(raw) => {
-                        w.charge_nodes(raw.nodes)?;
-                        w.push_str(raw.as_str())?;
-                    }
-                    FilterRule::Values(values) => {
-                        w.charge_nodes(2)?;
-                        w.push_str(&format!("<filterColumn colId=\"{id}\"><filters"))?;
-                        if values.contains("") {
-                            w.push_str(" blank=\"1\"")?;
-                        }
-                        w.push_str(">")?;
-                        for value in values.iter().filter(|v| !v.is_empty()) {
-                            w.charge_nodes(1)?;
-                            w.push_str("<filter val=\"")?;
-                            w.write_escaped_attr(&crate::xml_text::to_attribute(value))?;
-                            w.push_str("\"/>")?;
-                        }
-                        w.push_str("</filters></filterColumn>")?;
-                    }
+                if let FilterRule::Preserved(raw) = rule {
+                    w.charge_nodes(raw.nodes)?;
+                    w.push_str(raw.as_str())?;
+                } else if let Some(xml) = rule.column_xml(*id) {
+                    w.charge_nodes(xml.matches('<').count())?;
+                    w.push_str(&xml)?;
                 }
             }
             w.push_str("</autoFilter>")?;
