@@ -67,7 +67,11 @@ fn filled(s: &mut EditSession, col: u32) -> Vec<u32> {
 
 /// Save, check the file, and open it again.
 fn again(name: &str, s: &EditSession) -> (EditSession, Package) {
-    let before = Package::new();
+    again_from(&Package::new(), name, s)
+}
+
+/// The same for a session that opened another file.
+fn again_from(before: &Package, name: &str, s: &EditSession) -> (EditSession, Package) {
     assert!(losses_on_save(s.workbook()).is_empty(), "{name}");
     let bytes = jadawel_core::write_excel(s.workbook(), ExcelKind::Xlsx).unwrap();
     if let Some(folder) = std::env::var_os("JADAWEL_KEEP_DIR") {
@@ -309,14 +313,15 @@ fn rules_of_the_file_stay_when_one_is_removed() {
     let rules = format!(
         r#"<conditionalFormatting sqref="A1:A10"><cfRule type="top10" priority="3" rank="2"/><cfRule type="expression" priority="9"><formula>A1=1</formula></cfRule></conditionalFormatting>{kept}"#
     );
-    let mut s = with_rules(&rules);
+    let before = Package::new().after(SALES, "</sheetData>", &rules);
+    let mut s = open(&before);
     let list = s.format_rules(0);
     assert_eq!(list.len(), 3);
     assert_eq!(list[1].spec.test, RuleTest::Other);
     let text = message(s.change_format_rule(0, list[1].id, &areas("A1"), &spec(greater("1"))));
     assert!(text.contains(OTHER_RULE_MESSAGE), "{text}");
     s.remove_format_rule(0, list[0].id).unwrap();
-    let (_, package) = again("one-removed", &s);
+    let (_, package) = again_from(&before, "one-removed", &s);
     assert!(package.text(SALES).contains(&format!(
         r#"<conditionalFormatting sqref="A1:A10"><cfRule type="expression" priority="9"><formula>A1=1</formula></cfRule></conditionalFormatting>{kept}"#
     )));
