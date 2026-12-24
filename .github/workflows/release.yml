@@ -40,6 +40,14 @@ jobs:
       extra-files: |
         LICENSE
         THIRD-PARTY-NOTICES.txt
+        docs/font-licenses/Alexandria-OFL.txt
+        docs/font-licenses/Caladea-OFL.txt
+        docs/font-licenses/Cantarell-OFL.txt
+        docs/font-licenses/Carlito-OFL.txt
+        docs/font-licenses/Liberation-OFL.txt
+        docs/font-licenses/NotoEmoji-OFL.txt
+        docs/font-licenses/NotoNaskhArabic-OFL.txt
+        docs/font-licenses/NotoSansSymbols2-OFL.txt
       accent: '#10b981'
       # Recent files, logs and updates are all in `%LOCALAPPDATA%\Jadawel`
       # (`data_folder` in data.rs), and no workbook is.
