@@ -303,6 +303,74 @@ fn fullest_book() -> Vec<u8> {
     package.bytes()
 }
 
+/// Close the window, with something in it that is not saved.
+fn close(ui: &JadawelEditor) {
+    ui.window().dispatch_event(WindowEvent::CloseRequested);
+    assert_eq!(ui.get_dialog(), "discard");
+    assert!(ui.window().is_visible());
+}
+
+#[test]
+fn save_before_closing_names_the_losses_first() {
+    i_slint_backend_testing::init_no_event_loop();
+    let dir = tempfile::tempdir().unwrap();
+    let before = book();
+    let (ui, path) = open(dir.path(), "book.xlsx", &before);
+    delete_row(&ui);
+    close(&ui);
+    press(&ui, Key::Return);
+    assert!(ui.get_save_warning().contains("Sales"));
+    assert!(ui.window().is_visible() && ui.get_dialog().is_empty());
+
+    // Cancel goes back to the workbook. A later save closes nothing.
+    press(&ui, Key::Escape);
+    assert!(ui.window().is_visible() && ui.get_dirty() && !ui.get_closing());
+    assert!(ui.get_dialog().is_empty() && ui.get_save_warning().is_empty());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    ctrl_s(&ui);
+    press(&ui, Key::Tab);
+    press(&ui, Key::Return);
+    assert!(ui.window().is_visible() && !ui.get_dirty());
+
+    // Replace anyway saves, and then the window closes.
+    let (ui, path) = open(dir.path(), "again.xlsx", &before);
+    delete_row(&ui);
+    close(&ui);
+    press(&ui, Key::Return);
+    press(&ui, Key::Tab);
+    press(&ui, Key::Return);
+    assert!(!ui.window().is_visible() && !ui.get_dirty());
+    assert_ne!(std::fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn an_ods_file_closes_after_its_copy_is_saved() {
+    i_slint_backend_testing::init_no_event_loop();
+    let dir = tempfile::tempdir().unwrap();
+    let before = book();
+    let (ui, path) = open(dir.path(), "book.ods", &before);
+    act(&ui, A::Bold, 0);
+    close(&ui);
+    press(&ui, Key::Return);
+    assert!(ui.get_copy_only() && !ui.get_save_warning().is_empty());
+    // The dialog for the copy. Escape there goes back to the workbook.
+    press(&ui, Key::Return);
+    assert_eq!(ui.get_dialog(), "save");
+    press(&ui, Key::Escape);
+    assert!(ui.get_dialog().is_empty() && !ui.get_closing());
+    assert!(ui.window().is_visible() && ui.get_dirty());
+
+    close(&ui);
+    press(&ui, Key::Return);
+    press(&ui, Key::Return);
+    let copy = dir.path().join("copy.xlsx");
+    ui.set_parameter(copy.to_string_lossy().as_ref().into());
+    ui.invoke_confirm();
+    assert!(!ui.window().is_visible(), "{}", ui.get_message());
+    assert!(has(&copy, SALES, RULE));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
 #[test]
 fn a_file_that_would_be_too_large_to_open_again_is_not_saved() {
     i_slint_backend_testing::init_no_event_loop();
@@ -325,6 +393,13 @@ fn a_file_that_would_be_too_large_to_open_again_is_not_saved() {
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
             ui.set_message("".into());
         }
+        // The window does not close either, and shows why.
+        close(&ui);
+        press(&ui, Key::Return);
+        assert!(ui.window().is_visible() && ui.get_dirty() && !ui.get_closing());
+        assert!(ui.get_dialog().is_empty() && ui.get_message().contains(words));
+        assert!(std::fs::read(&path).unwrap() == before, "the file changed");
+        ui.set_message("".into());
         // Without the sheet it can be saved.
         act(&ui, A::Undo, 0);
         saved_silently(&ui);
