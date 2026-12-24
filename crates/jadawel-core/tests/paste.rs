@@ -715,3 +715,42 @@ fn the_same_edit_of_several_areas_is_one_step() {
     assert!(before == saved(&s));
     assert_eq!((s.can_redo(), s.is_dirty()), (true, was_dirty));
 }
+
+#[test]
+fn several_areas_are_cleared_in_one_step() {
+    let mut s = session(&[("A1", "1"), ("B2", "2"), ("C3", "=SUM(A1:B2)"), ("D4", "4")]);
+    let before = saved(&s);
+    s.clear_areas(0, &[at("A1"), at("A1:A2"), at("D4")])
+        .unwrap();
+    assert_eq!(
+        ["A1", "B2", "C3", "D4"].map(|cell| shown(&s, cell)),
+        ["", "2", "2", ""]
+    );
+    assert!(s.undo());
+    assert!(before == saved(&s));
+    assert_eq!(shown(&s, "C3"), "3");
+    assert!(s.redo());
+    assert_eq!(shown(&s, "C3"), "2");
+}
+
+#[test]
+fn thousands_of_areas_are_one_quick_step() {
+    let mut s = session(&[]);
+    let cell = |row: u32| MergedRange::clamped(row * 2, 0, row * 2, 0);
+    let cells: Vec<MergedRange> = (0..5000).map(cell).collect();
+    let bold = StylePatch {
+        bold: Some(true),
+        ..Default::default()
+    };
+    let start = std::time::Instant::now();
+    s.for_each(&cells, |s, r| {
+        s.set_range_style(0, r.start_row, r.start_col, r.end_row, r.end_col, &bold)
+    })
+    .unwrap();
+    s.clear_areas(0, &cells).unwrap();
+    assert!(start.elapsed() < std::time::Duration::from_secs(20));
+    assert!(style(&s, "A1").font.bold && style(&s, "A9999").font.bold);
+    assert!(!style(&s, "A2").font.bold);
+    assert!(s.undo() && s.undo() && !s.can_undo());
+    assert!(!style(&s, "A9999").font.bold);
+}

@@ -319,28 +319,33 @@ impl Clip {
         clip
     }
 
-    /// Copy the cells where these rows and columns meet, close together. Either the rows
-    /// or the columns are one range.
+    /// Copy the cells where these rows and columns meet, close together.
     pub fn copy_areas(
         wb: &Workbook,
         sheet: &Sheet,
         rows: &[RangeInclusive<u32>],
         cols: &[RangeInclusive<u32>],
     ) -> Self {
-        let areas = rows.iter().flat_map(|rows| {
-            cols.iter().map(move |cols| MergedRange {
-                start_row: *rows.start(),
-                start_col: *cols.start(),
-                end_row: *rows.end(),
-                end_col: *cols.end(),
-            })
+        let join = |clips: &mut dyn Iterator<Item = Self>, is_after: bool| {
+            let mut all = clips.next().unwrap_or_else(|| Self::empty(true, false));
+            for clip in clips {
+                all.join(clip, is_after);
+            }
+            all
+        };
+        let mut bands = rows.iter().map(|rows| {
+            let mut areas = cols.iter().map(|cols| {
+                let area = MergedRange {
+                    start_row: *rows.start(),
+                    start_col: *cols.start(),
+                    end_row: *rows.end(),
+                    end_col: *cols.end(),
+                };
+                Self::copy(wb, sheet, area)
+            });
+            join(&mut areas, true)
         });
-        let mut clips = areas.map(|area| Self::copy(wb, sheet, area));
-        let mut all = clips.next().unwrap_or_else(|| Self::empty(true, false));
-        for clip in clips {
-            all.join(clip, cols.len() > 1);
-        }
-        all
+        join(&mut bands, false)
     }
 
     /// Put another copy from the same sheet after this one, or below it.

@@ -11,6 +11,9 @@ export global Places {
     callback refresh(string);
     /// Go there. `false` when there is no such place.
     callback go(string) -> bool;
+    /// Select all cells of a kind: "blanks", "constants", "formulas", "errors", "visible", or
+    /// the "last" cell. `false` when there are none.
+    callback special(string) -> bool;
 }
 
 /// Shows the address of the cell, and goes to the one that is typed.

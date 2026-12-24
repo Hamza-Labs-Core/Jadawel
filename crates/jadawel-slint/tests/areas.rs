@@ -4,7 +4,7 @@ use i_slint_backend_testing::{AccessibleLiveness, ElementHandle};
 use jadawel_core::EditSession;
 use jadawel_slint::{
     bind_editor_with_clipboard, CellFormat, CellSize, ClipboardProvider, EditAction as A,
-    JadawelEditor, MemoryClipboard,
+    JadawelEditor, MemoryClipboard, Places,
 };
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize, SharedString};
@@ -312,4 +312,78 @@ fn what_needs_one_area_says_so() {
         w.get_message(),
         "لا يعمل هذا مع عدة نطاقات محددة. حدد نطاقًا واحدًا."
     );
+}
+
+#[test]
+fn go_to_special_selects_one_kind_of_cells() {
+    let (w, _) = editor(false);
+    // The command field finds them by the name that Excel uses.
+    let special = |command: &str| {
+        press(&w, &[Key::Control.into(), "k".into()]);
+        for c in command.chars() {
+            press(&w, &[c.into()]);
+        }
+        press(&w, &[Key::Return.into()]);
+        assert_eq!(w.get_message(), "", "{command}");
+    };
+    go(&w, "B2:B3");
+    press(&w, &[Key::Delete.into()]);
+    go(&w, "C5");
+    for c in "=A1/0".chars() {
+        press(&w, &[c.into()]);
+    }
+    press(&w, &[Key::Return.into()]);
+
+    special("special: blank");
+    assert_eq!((w.get_address(), w.get_area_count()), ("B2".into(), 0));
+    // One step fills them, and nothing else.
+    assert!(w.invoke_action(A::Bold, 0));
+    assert!(is_bold(&w, "B2") && is_bold(&w, "B3"));
+    assert!(!is_bold(&w, "B1") && !is_bold(&w, "A2"));
+    for command in ["special: formulas", "special: errors"] {
+        go(&w, "A1");
+        special(command);
+        assert_eq!((w.get_address(), w.get_area_count()), ("C5".into(), 0));
+    }
+    go(&w, "A1");
+    special("special: constants");
+    assert_eq!(w.get_selection_sum(), "1,095");
+    go(&w, "A1");
+    special("special: last");
+    assert_eq!(w.get_address(), "C5");
+
+    // Only among the selected cells.
+    go(&w, "A1:A5");
+    for (rtl, message) in [
+        (false, "There are no such cells here."),
+        (true, "لا توجد هنا خلايا من هذا النوع."),
+    ] {
+        w.set_ui_rtl(rtl);
+        assert!(!w.global::<Places>().invoke_special("errors".into()));
+        assert_eq!(w.get_message(), message);
+        assert_eq!(w.get_selection_sum(), "15", "the selection stays");
+    }
+}
+
+#[test]
+fn visible_cells_are_copied_without_the_hidden_ones() {
+    for (rtl, letter) in [(false, ";"), (true, "ك")] {
+        let (w, clipboard) = editor(rtl);
+        let sizes = w.global::<CellSize>();
+        go(&w, "A2");
+        assert!(sizes.invoke_apply("hide-rows".into(), "".into()));
+        go(&w, "B1");
+        assert!(sizes.invoke_apply("hide-cols".into(), "".into()));
+        go(&w, "A1:C3");
+        press(&w, &[Key::Alt.into(), letter.into()]);
+        assert_eq!((w.get_address(), w.get_area_count()), ("A1".into(), 4));
+        press(&w, &[Key::Control.into(), "c".into()]);
+        assert_eq!(w.get_message(), "");
+        let text = clipboard.read().unwrap().text.unwrap();
+        assert_eq!(text, "1\t100\n3\t300");
+        press(&w, &[Key::Delete.into()]);
+        assert!(sizes.invoke_apply("select-all".into(), "".into()));
+        // Those that nobody saw are still there.
+        assert_eq!(w.get_selection_sum(), "1,142");
+    }
 }

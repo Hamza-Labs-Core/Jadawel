@@ -650,10 +650,17 @@ fn statistics(
         let (top, left, bottom, right) = corners(*area);
         let cells = sheet.cells.range((top, left)..=(bottom, right));
         // A cell in several areas counts once.
+        let before = areas[..at].iter().filter(|other| {
+            other.start_row <= bottom
+                && other.end_row >= top
+                && other.start_col <= right
+                && other.end_col >= left
+        });
+        let before: Vec<_> = before.collect();
         cells.filter(move |(&(row, column), _)| {
             (left..=right).contains(&column)
                 && !sheet.filtered_out(row)
-                && !areas[..at].iter().any(|area| area.contains(row, column))
+                && !before.iter().any(|area| area.contains(row, column))
         })
     });
     for (_, cell) in cells {
@@ -1640,10 +1647,7 @@ impl Editor {
                 }
             }
             Clear => {
-                self.session.for_each(&areas, |session, area| {
-                    let (r, c, r2, c2) = corners(area);
-                    session.clear_range(sheet, r, c, r2, c2).map(drop)
-                })?;
+                self.session.clear_areas(sheet, &areas)?;
             }
             Action::Cut => {
                 self.session.ensure_editable()?;

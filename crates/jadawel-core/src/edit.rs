@@ -216,6 +216,8 @@ pub struct EditSession {
     measurer: Option<Arc<dyn crate::text::TextMeasurer>>,
     /// The formatting rules that were shown last, with the state and sheet they are for.
     shown_rules: Option<(u64, usize, Option<Arc<SheetRules>>)>,
+    /// The same edit is under way for several areas, which is one undo step.
+    in_step: bool,
 }
 
 impl std::fmt::Debug for EditSession {
@@ -275,6 +277,7 @@ impl EditSession {
             history_bytes: 0,
             measurer: None,
             shown_rules: None,
+            in_step: false,
         }
     }
 
@@ -663,6 +666,11 @@ impl EditSession {
     }
 
     fn push_undo_checkpoint(&mut self) {
+        if self.in_step {
+            // The step keeps the workbook from before all of its edits.
+            self.revision = self.alloc_revision();
+            return;
+        }
         for ev in self.redo_stack.drain(..) {
             self.history_bytes = self.history_bytes.saturating_sub(ev.approx_bytes);
         }
@@ -837,19 +845,19 @@ impl EditSession {
     // Followers can be absent from the sparse cell map. Check declared arrays
     // before taking a checkpoint, including on the no-history transaction path.
     fn check_array_edit(&self, sheet: usize, target: MergedRange) -> Result<()> {
+        self.check_array_edits(sheet, &[target])
+    }
+
+    /// All areas together have to hold all of an array, or none of it.
+    fn check_array_edits(&self, sheet: usize, targets: &[MergedRange]) -> Result<()> {
         for cell in self.wb.sheets[sheet].cells.values() {
             // Something typed over a spilled result shows `#SPILL!` at its formula.
-            let Some(array) = cell.fixed_array() else {
+            let Some(array) = cell.fixed_array().filter(|_| cell.formula.is_some()) else {
                 continue;
             };
-            if cell.formula.is_some()
-                && array.start_row <= target.end_row
-                && array.end_row >= target.start_row
-                && array.start_col <= target.end_col
-                && array.end_col >= target.start_col
-                && !(target.contains(array.start_row, array.start_col)
-                    && target.contains(array.end_row, array.end_col))
-            {
+            let near = targets.iter().filter(|t| ranges_intersect(**t, array));
+            let near: Vec<MergedRange> = near.copied().collect();
+            if !near.is_empty() && !crate::keep::all_without(&[array], &near).is_empty() {
                 return Err(JadawelError::MalformedContent(
                     "Cannot change part of an array formula. Select the entire array.".into(),
                 ));
@@ -1340,6 +1348,38 @@ impl EditSession {
         Ok(report)
     }
 
+    /// Clear several areas in one step, and work out the formulas once.
+    pub fn clear_areas(&mut self, sheet_idx: usize, areas: &[MergedRange]) -> Result<()> {
+        if let [a] = areas {
+            let cleared =
+                self.clear_range(sheet_idx, a.start_row, a.start_col, a.end_row, a.end_col);
+            return cleared.map(drop);
+        }
+        self.ensure_editable()?;
+        for area in areas {
+            self.check_coords(sheet_idx, area.end_row, area.end_col)?;
+        }
+        self.check_array_edits(sheet_idx, areas)?;
+        self.as_one_step(|edit| {
+            edit.note_inputs();
+            let totals = totals::Totals::of(&edit.wb);
+            spill::retract(&mut edit.wb);
+            clear_cells(&mut edit.wb, sheet_idx, areas);
+            totals.follow(&mut edit.wb);
+            if !edit.drawings_fit() {
+                return Err(drawings_too_large());
+            }
+            edit.recalc = edit.recalculate()?;
+            if edit.total_cells() > MAX_EDIT_WORKBOOK_CELLS {
+                return Err(JadawelError::SecurityLimit(
+                    "recalculation exceeded session cell budget".to_string(),
+                ));
+            }
+            edit.revision = edit.alloc_revision();
+            Ok(())
+        })
+    }
+
     /// Clear values and formulas across an inclusive rectangular range while preserving cell styles.
     pub fn clear_range(
         &mut self,
@@ -1371,87 +1411,8 @@ impl EditSession {
             c_hi,
         };
         if touches_table_header {
-            return self.run_recalc_transaction(proj, |wb| {
-                let sheet = &mut wb.sheets[sheet_idx];
-                let keys: Vec<(u32, u32)> = sheet
-                    .cells
-                    .range((r_lo, c_lo)..=(r_hi, c_hi))
-                    .filter_map(|(&(r, c), _)| {
-                        (!sheet.filtered_out(r) && r >= r_lo && r <= r_hi && c >= c_lo && c <= c_hi)
-                            .then_some((r, c))
-                    })
-                    .collect();
-                let mut renamed_cols: Vec<(String, String, MergedRange, String, String)> =
-                    Vec::new();
-                for key in keys {
-                    if let Some(t_idx) = sheet.tables.iter().position(|t| {
-                        t.is_header_row(key.0) && t.column_index_for_col(key.1).is_some()
-                    }) {
-                        let col_idx = sheet.tables[t_idx].column_index_for_col(key.1).unwrap();
-                        let unique_name =
-                            sheet.tables[t_idx].unique_column_name(None, Some(col_idx));
-                        let disp = sheet.tables[t_idx].display_name.clone();
-                        let internal = sheet.tables[t_idx].name.clone();
-                        let rng = sheet.tables[t_idx].range;
-                        if let Some(tc) = sheet.tables[t_idx].columns.get_mut(col_idx) {
-                            if tc.name != unique_name {
-                                renamed_cols.push((
-                                    disp,
-                                    internal,
-                                    rng,
-                                    tc.name.clone(),
-                                    unique_name.clone(),
-                                ));
-                                tc.name = unique_name.clone();
-                                sheet.tables[t_idx].dirty = true;
-                            }
-                        }
-                        if let Some(cell) = sheet.cells.get_mut(&key) {
-                            cell.value = CellValue::text(unique_name);
-                            cell.formula = None;
-                            cell.array_range = None;
-                            cell.spill = None;
-                        }
-                        continue;
-                    }
-                    let inherits = sheet.empty_style(key.0, key.1).is_some();
-                    if let Some(cell) = sheet.cells.get_mut(&key) {
-                        if cell.style_id == 0 && !inherits {
-                            sheet.cells.remove(&key);
-                        } else {
-                            cell.value = CellValue::Empty;
-                            cell.formula = None;
-                            cell.array_range = None;
-                            cell.spill = None;
-                        }
-                    }
-                }
-                recompute_sheet_extents(sheet);
-                for (disp, internal, rng, old_c, new_c) in renamed_cols {
-                    rewrite_workbook_structured_refs(
-                        wb,
-                        Some((sheet_idx, rng)),
-                        &StructuredRefRewrite::RenameColumn {
-                            table_name: &disp,
-                            old_col: &old_c,
-                            new_col: &new_c,
-                            rewrite_unqualified: true,
-                        },
-                    );
-                    if !internal.eq_ignore_ascii_case(&disp) {
-                        rewrite_workbook_structured_refs(
-                            wb,
-                            None,
-                            &StructuredRefRewrite::RenameColumn {
-                                table_name: &internal,
-                                old_col: &old_c,
-                                new_col: &new_c,
-                                rewrite_unqualified: false,
-                            },
-                        );
-                    }
-                }
-            });
+            let area = MergedRange::clamped(r_lo, c_lo, r_hi, c_hi);
+            return self.run_recalc_transaction(proj, |wb| clear_cells(wb, sheet_idx, &[area]));
         }
         self.run_recalc_transaction_with_rollback(
             proj,
@@ -4143,6 +4104,87 @@ pub fn used_part(sheet: &Sheet, mut range: MergedRange) -> MergedRange {
         range.end_col = used.1;
     }
     range
+}
+
+/// Clear the values and formulas of these cells. Those that a filter hides stay.
+fn clear_cells(wb: &mut Workbook, sheet_idx: usize, areas: &[MergedRange]) {
+    let sheet = &mut wb.sheets[sheet_idx];
+    let before: &Sheet = sheet;
+    // Each cell once, also if it is in two areas.
+    let keys: BTreeSet<(u32, u32)> = areas
+        .iter()
+        .flat_map(|area| {
+            let cells = before
+                .cells
+                .range((area.start_row, area.start_col)..=(area.end_row, area.end_col));
+            let keys = cells.map(|(&key, _)| key);
+            keys.filter(move |&(r, c)| area.contains(r, c) && !before.filtered_out(r))
+        })
+        .collect();
+    let mut renamed_cols: Vec<(String, String, MergedRange, String, String)> = Vec::new();
+    for key in keys {
+        if let Some(t_idx) = sheet
+            .tables
+            .iter()
+            .position(|t| t.is_header_row(key.0) && t.column_index_for_col(key.1).is_some())
+        {
+            let col_idx = sheet.tables[t_idx].column_index_for_col(key.1).unwrap();
+            let unique_name = sheet.tables[t_idx].unique_column_name(None, Some(col_idx));
+            let disp = sheet.tables[t_idx].display_name.clone();
+            let internal = sheet.tables[t_idx].name.clone();
+            let rng = sheet.tables[t_idx].range;
+            if let Some(tc) = sheet.tables[t_idx].columns.get_mut(col_idx) {
+                if tc.name != unique_name {
+                    renamed_cols.push((disp, internal, rng, tc.name.clone(), unique_name.clone()));
+                    tc.name = unique_name.clone();
+                    sheet.tables[t_idx].dirty = true;
+                }
+            }
+            if let Some(cell) = sheet.cells.get_mut(&key) {
+                cell.value = CellValue::text(unique_name);
+                cell.formula = None;
+                cell.array_range = None;
+                cell.spill = None;
+            }
+            continue;
+        }
+        let inherits = sheet.empty_style(key.0, key.1).is_some();
+        if let Some(cell) = sheet.cells.get_mut(&key) {
+            if cell.style_id == 0 && !inherits {
+                sheet.cells.remove(&key);
+            } else {
+                cell.value = CellValue::Empty;
+                cell.formula = None;
+                cell.array_range = None;
+                cell.spill = None;
+            }
+        }
+    }
+    recompute_sheet_extents(sheet);
+    for (disp, internal, rng, old_c, new_c) in renamed_cols {
+        rewrite_workbook_structured_refs(
+            wb,
+            Some((sheet_idx, rng)),
+            &StructuredRefRewrite::RenameColumn {
+                table_name: &disp,
+                old_col: &old_c,
+                new_col: &new_c,
+                rewrite_unqualified: true,
+            },
+        );
+        if !internal.eq_ignore_ascii_case(&disp) {
+            rewrite_workbook_structured_refs(
+                wb,
+                None,
+                &StructuredRefRewrite::RenameColumn {
+                    table_name: &internal,
+                    old_col: &old_c,
+                    new_col: &new_c,
+                    rewrite_unqualified: false,
+                },
+            );
+        }
+    }
 }
 
 /// What a cell shows here, which becomes the name of a column.

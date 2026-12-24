@@ -2,6 +2,7 @@
 //! Several areas that are selected together, and what is done with all of them.
 use super::*;
 use jadawel_core::model::MergedRange;
+use std::collections::BTreeSet;
 use std::ops::RangeInclusive;
 
 const ONE_AREA: &str = "This does not work with several selected areas. Select one area.";
@@ -57,27 +58,19 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
 pub(super) type Block = (Vec<RangeInclusive<u32>>, Vec<RangeInclusive<u32>>);
 
 fn block(areas: &[MergedRange]) -> Option<Block> {
-    let rows = |a: &MergedRange| (a.start_row, a.end_row);
-    let cols = |a: &MergedRange| (a.start_col, a.end_col);
-    let first = areas.first()?;
     // One after the other, and none of them twice.
     let in_order = |mut lines: Vec<(u32, u32)>| {
         lines.sort_unstable();
+        lines.dedup();
         let is_apart = lines.windows(2).all(|two| two[0].1 < two[1].0);
         let lines = lines.into_iter().map(|(from, to)| from..=to);
         is_apart.then(|| lines.collect::<Vec<_>>())
     };
-    if areas.iter().all(|a| rows(a) == rows(first)) {
-        let cols = in_order(areas.iter().map(cols).collect())?;
-        let rows = std::iter::once(first.start_row..=first.end_row);
-        return Some((rows.collect(), cols));
-    }
-    if areas.iter().all(|a| cols(a) == cols(first)) {
-        let rows = in_order(areas.iter().map(rows).collect())?;
-        let cols = std::iter::once(first.start_col..=first.end_col);
-        return Some((rows, cols.collect()));
-    }
-    None
+    let rows = in_order(areas.iter().map(|a| (a.start_row, a.end_row)).collect())?;
+    let cols = in_order(areas.iter().map(|a| (a.start_col, a.end_col)).collect())?;
+    // Where they meet there is always an area.
+    let places: BTreeSet<_> = areas.iter().map(|a| (a.start_row, a.start_col)).collect();
+    (places.len() == areas.len() && areas.len() == rows.len() * cols.len()).then_some((rows, cols))
 }
 
 impl Editor {
@@ -185,5 +178,16 @@ mod tests {
         for other in [area(2, 5, 3, 5), area(1, 2, 3, 4), area(3, 1, 5, 2)] {
             assert_eq!(block(&[one, other]), None);
         }
+        // What is left of a range with hidden rows and columns.
+        let grid = [
+            area(0, 0, 1, 0),
+            area(0, 2, 1, 3),
+            area(5, 0, 5, 0),
+            area(5, 2, 5, 3),
+        ];
+        let both = (vec![0..=1, 5..=5], vec![0..=0, 2..=3]);
+        assert_eq!(block(&grid), Some(both));
+        assert_eq!(block(&grid[..3]), None);
+        assert_eq!(block(&[one, one]), None);
     }
 }

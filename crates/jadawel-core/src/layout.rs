@@ -1442,11 +1442,20 @@ impl GridLayout {
             0.0
         };
 
-        let selected = vp.selected(sheet);
         let r_start = *row_range.start();
         let r_end = *row_range.end();
         let c_start = *col_range.start();
         let c_end = *col_range.end();
+        // There can be thousands of areas. A single cell can be a merged one that begins
+        // before this part of the sheet.
+        let mut selected = vp.selected(sheet);
+        selected.retain(|s| {
+            let is_near = s.start_row <= r_end
+                && s.end_row >= r_start
+                && s.start_col <= c_end
+                && s.end_col >= c_start;
+            is_near || (s.start_row, s.start_col) == (s.end_row, s.end_col)
+        });
         let pane_col_max = if pane_col_min == 0 && self.frozen_cols > 0 {
             self.frozen_cols.saturating_sub(1)
         } else {
