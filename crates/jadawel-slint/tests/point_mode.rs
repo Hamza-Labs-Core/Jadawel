@@ -193,7 +193,7 @@ fn an_arrow_does_not_store_an_unfinished_formula() {
     go(&w, 5, 3);
     write(&w, "=SUM(A1");
     press(&w, &[Key::LeftArrow]);
-    press(&w, &[Key::End]);
+    press(&w, &[Key::RightArrow]);
     write(&w, ")");
     press(&w, &[Key::DownArrow]);
     assert_eq!(w.get_address(), "D7");
@@ -541,7 +541,8 @@ fn f2_switches_between_the_text_and_the_cells() {
     press(&w, &[Key::LeftArrow]);
     write(&w, "1");
     assert_eq!(w.get_draft(), "=D15");
-    press(&w, &[Key::End]);
+    // Not End, which is not for the text on a Mac.
+    press(&w, &[Key::RightArrow]);
     write(&w, "+");
     press(&w, &[Key::F2]);
     press(&w, &[Key::DownArrow]);
