@@ -328,6 +328,13 @@ fn the_pane_changes_the_chart() {
     for letter in "Two goods".chars() {
         press(&w, &[letter.into()]);
     }
+    // The window does not close over it.
+    assert!(!w.get_dirty());
+    w.window().dispatch_event(WindowEvent::CloseRequested);
+    assert!(w.window().is_visible());
+    assert_eq!(w.get_dialog(), "discard");
+    key(&w, Key::Escape);
+    assert_eq!(w.get_dialog(), "");
     assert_eq!(stored(&w)[0].title.as_deref(), Some("Two goods"));
 
     let run = |kind: &str, index: i32, text: &str| form.invoke_run(kind.into(), index, text.into());
@@ -365,6 +372,12 @@ fn the_pane_changes_the_chart() {
     assert!(!set("min", 0, "many"));
     assert!(!form.get_message().is_empty());
     assert_ne!(form.get_turns(), turns);
+    assert_eq!(form.get_min(), "500");
+    assert!(run("type-min", 0, "many"));
+    w.window().dispatch_event(WindowEvent::CloseRequested);
+    assert!(w.window().is_visible());
+    assert_eq!(w.get_dialog(), "");
+    assert!(!form.get_message().is_empty());
     assert_eq!(form.get_min(), "500");
     assert!(!set("range", 0, "A1:A7"));
     assert_eq!(form.get_range(), "A1:C7");
@@ -404,6 +417,50 @@ fn the_pane_changes_the_chart() {
     assert!(form.get_has_axes());
     assert!(run("close", 0, ""));
     assert!(!form.get_open());
+}
+
+#[test]
+fn what_the_chart_has_already_does_not_hold_the_window() {
+    let w = shown(false);
+    w.invoke_run_command(CHANGE);
+    let form = w.global::<ChartForm>();
+    assert!(form.invoke_run("type-title".into(), 0, TITLE[0].into()));
+    w.window().dispatch_event(WindowEvent::CloseRequested);
+    assert_eq!(w.get_dialog(), "");
+    assert!(!w.window().is_visible());
+}
+
+#[test]
+fn keys_for_cells_do_nothing_while_a_chart_has_the_keyboard() {
+    for rtl in [false, true] {
+        let w = shown(rtl);
+        let [copy, paste] = if rtl { ['ؤ', 'ر'] } else { ['c', 'v'] };
+        press(&w, &[Key::Control.into(), Key::Home.into()]);
+        control(&w, copy);
+        assert!(w.invoke_navigate(2, 1, false));
+        w.invoke_run_command(NEXT);
+        let first = outline(&w);
+        control(&w, paste);
+        assert!(!w.get_message().is_empty());
+        for key in ['7', '&', '-', '_', 'v', 'l'] {
+            press(&w, &[Key::Control.into(), Key::Shift.into(), key.into()]);
+        }
+        for key in ['1', '5', '9', '0', 'b', 'i', 'u', 'r', 't'] {
+            control(&w, key);
+        }
+        // The commands of the menus take the same way.
+        w.invoke_action(A::Paste, 0);
+        w.invoke_action(A::Paste, 1);
+        assert!(!w.get_dirty() && !w.get_can_undo());
+        assert_eq!(w.get_dialog(), "");
+        assert_eq!(outline(&w), first);
+        // Undo is about the whole workbook.
+        key(&w, Key::DownArrow);
+        assert_ne!(outline(&w), first);
+        control(&w, if rtl { 'ئ' } else { 'z' });
+        w.invoke_run_command(NEXT);
+        assert_near(outline(&w), first);
+    }
 }
 
 #[test]

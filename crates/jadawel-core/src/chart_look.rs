@@ -122,10 +122,12 @@ pub(crate) fn read(doc: &Document<'_>, series: &[Option<String>]) -> (Option<Str
     let mut text = title.and_then(title_text);
     // Without a text, the name of a single series is the title.
     let is_off = title.is_none() && flag(chart, "autoTitleDeleted") == Some(true);
+    let has_name = !is_off && matches!(series, [_]);
     if let (None, false, [name]) = (&text, is_off, series) {
         text.clone_from(name);
     }
-    look.has_no_title = text.is_none();
+    // The file may name the cell of the title without its text.
+    look.has_no_title = text.is_none() && !has_name;
     if let Some(legend) = child(chart, "legend") {
         let place = child(legend, "legendPos").and_then(|n| n.attribute("val"));
         look.legend = match place {
@@ -264,7 +266,11 @@ mod tests {
         // A single series gives its name, unless somebody deleted the title.
         assert_eq!(look(axis, &two[..1]).0.as_deref(), Some("A"));
         let deleted = format!(r#"<c:autoTitleDeleted val="1"/>{axis}"#);
-        assert_eq!(look(&deleted, &two[..1]).0, None);
+        let (title, found) = look(&deleted, &two[..1]);
+        assert!(title.is_none() && found.has_no_title);
+        // Its name can be in a cell, without a copy of it in the file.
+        let (title, found) = look(axis, &[None]);
+        assert!(title.is_none() && !found.has_no_title);
     }
 
     #[test]

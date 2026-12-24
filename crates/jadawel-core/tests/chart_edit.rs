@@ -36,7 +36,11 @@ fn text(parts: &Parts, name: &str) -> String {
 
 /// The workbook with other text in one of its files.
 fn with(name: &str, change: impl FnOnce(String) -> String) -> Vec<u8> {
-    let mut parts = unpack(ONE);
+    with_part(ONE, name, change)
+}
+
+fn with_part(source: &[u8], name: &str, change: impl FnOnce(String) -> String) -> Vec<u8> {
+    let mut parts = unpack(source);
     let new = change(text(&parts, name));
     parts.insert(name.into(), new.into_bytes());
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
@@ -588,5 +592,194 @@ fn a_new_chart_on_an_arabic_sheet_starts_from_the_right_and_can_turn() {
     assert!(xml.contains(r#"<c:orientation val="maxMin"/>"#), "{xml}");
     change(&mut again, &C::FromRight(false)).unwrap();
     assert_eq!(info(&again).look.from_right, Some(false));
+    saved(&again);
+}
+
+#[test]
+fn a_deleted_title_stays_away_and_a_name_in_a_cell_is_one() {
+    let title = |xml: &str| {
+        let (start, end) = (xml.find("<title>").unwrap(), xml.find("</title>").unwrap());
+        start..end + "</title>".len()
+    };
+    let source = with(CHART, |mut xml| {
+        xml.replace_range(title(&xml), "");
+        xml
+    });
+    // The file has the cell with the name, but no copy of its text.
+    let mut session = open(&source);
+    assert_eq!(info(&session).title.as_deref(), Some("Sales"));
+    session.set_cell_input(0, 0, 1, "Tons").unwrap();
+    assert_eq!(info(&session).title.as_deref(), Some("Tons"));
+    change(&mut session, &C::Title(None)).unwrap();
+    assert_eq!(info(&session).title, None);
+    session.set_cell_input(0, 0, 1, "Boxes").unwrap();
+    assert_eq!(info(&session).title, None);
+    let sheet = &session.workbook().sheets[0];
+    let shown = sheet.charts[0].resolved(session.workbook(), sheet);
+    assert_eq!(shown.title, None);
+    saved(&session);
+}
+
+#[test]
+fn other_values_leave_the_categories_as_they_are() {
+    const OLD: &str = "<cat><numRef><f>'Quarter'!$A$2:$A$4</f></numRef></cat>";
+    let dates = r#"<cat><numRef><f>Quarter!$A$2:$A$4</f><numCache><formatCode>mmm</formatCode><ptCount val="3"/><pt idx="0"><v>46000</v></pt></numCache></numRef></cat>"#;
+    let levels = r#"<cat><multiLvlStrRef><f>Quarter!$A$2:$B$4</f><multiLvlStrCache><ptCount val="3"/><lvl><pt idx="0"><v>Jan</v></pt></lvl><lvl><pt idx="0"><v>2026</v></pt></lvl></multiLvlStrCache></multiLvlStrRef></cat>"#;
+    for cat in [OLD, dates, levels] {
+        let source = with(CHART, |xml| {
+            assert!(xml.contains(OLD));
+            xml.replace(OLD, cat)
+        });
+        let mut session = open(&source);
+        change(&mut session, &C::SeriesValues(0, "B3:B4".into())).unwrap();
+        assert_eq!(info(&session).series[0].values, "B3:B4");
+        let (_, parts) = saved(&session);
+        let xml = text(&parts, CHART);
+        assert!(xml.contains(cat), "{xml}");
+        let more = C::AddSeries {
+            name: "More".into(),
+            values: "B2:B4".into(),
+        };
+        change(&mut session, &more).unwrap();
+        let (_, parts) = saved(&session);
+        assert_eq!(text(&parts, CHART).matches(cat).count(), 2);
+        if cat == levels {
+            continue;
+        }
+        // The same is true of a range that has the same names.
+        let range = C::Range {
+            cells: "A1:B4".into(),
+            in_rows: false,
+        };
+        change(&mut session, &range).unwrap();
+        let (_, parts) = saved(&session);
+        let xml = text(&parts, CHART);
+        assert!(xml.contains(cat), "{xml}");
+    }
+}
+
+/// The chart of the file as another kind that has the same axes.
+fn as_kind(xml: String, group: &str) -> String {
+    let old = r#"<barDir val="col"/><grouping val="clustered"/>"#;
+    assert!(xml.contains(old));
+    xml.replace(old, r#"<grouping val="standard"/>"#)
+        .replace(r#"<gapWidth val="150"/>"#, "")
+        .replace("barChart", group)
+}
+
+#[test]
+fn columns_are_not_cut_at_the_ends_of_the_axis() {
+    let source = with(CHART, |xml| {
+        let new = r#"<crossAx val="10"/><crossBetween val="midCat"/><majorUnit val="10"/></valAx>"#;
+        let xml = as_kind(xml, "areaChart").replace(r#"<crossAx val="10"/></valAx>"#, new);
+        assert!(xml.contains("midCat"));
+        xml
+    });
+    let mut session = open(&source);
+    assert_eq!(info(&session).kind, ChartKind::Area);
+    change(&mut session, &C::Kind(ChartKind::Column)).unwrap();
+    let (_, parts) = saved(&session);
+    let xml = text(&parts, CHART);
+    assert!(!xml.contains("midCat") && xml.contains(r#"val="between""#));
+    // A pie has no axes that could say it.
+    change(&mut session, &C::Kind(ChartKind::Pie)).unwrap();
+    change(&mut session, &C::Kind(ChartKind::Column)).unwrap();
+    let (_, parts) = saved(&session);
+    assert!(text(&parts, CHART).contains(r#"val="between""#));
+}
+
+#[test]
+fn another_kind_keeps_lines_and_labels() {
+    let labels = r#"<dLbls><dLblPos val="t"/><showLegendKey val="0"/><showVal val="1"/><showCatName val="1"/><showSerName val="0"/><showPercent val="0"/><showBubbleSize val="0"/><separator>; </separator></dLbls>"#;
+    let source = with(CHART, |xml| {
+        let line =
+            r#"<a:solidFill><a:srgbClr val="087873"/></a:solidFill><a:prstDash val="dash"/>"#;
+        let xml = as_kind(xml, "lineChart")
+            .replace("<a:ln ", r#"<a:ln w="50800" "#)
+            .replace(r#"<a:prstDash val="solid"/>"#, line)
+            .replace("<cat>", &format!("{labels}<cat>"));
+        assert!(xml.contains("50800") && xml.contains(line));
+        xml
+    });
+    let mut session = open(&source);
+    for kind in [ChartKind::Area, ChartKind::Line] {
+        change(&mut session, &C::Kind(kind)).unwrap();
+        let (_, parts) = saved(&session);
+        let xml = text(&parts, CHART);
+        for kept in [r#"w="50800""#, r#"val="dash""#, "<separator>; </separator>"] {
+            assert!(xml.contains(kept), "{kind:?} {kept}: {xml}");
+        }
+        // Each kind has other places for them.
+        assert!(!xml.contains("dLblPos"));
+    }
+    change(&mut session, &C::Kind(ChartKind::Column)).unwrap();
+    let (_, parts) = saved(&session);
+    assert!(text(&parts, CHART).contains("<separator>; </separator>"));
+}
+
+#[test]
+fn a_name_that_the_legend_leaves_out_goes_with_its_series() {
+    let bytes = write_xlsx(goods(false).workbook()).unwrap();
+    let parts = unpack(&bytes);
+    let mut names = parts.keys().filter(|n| n.starts_with("xl/charts/chart"));
+    let path = names.next().unwrap().as_str();
+    // Nothing says "Figs" in the legend.
+    let source = with_part(&bytes, path, |mut xml| {
+        let at = xml.find("<c:legendPos").unwrap();
+        let end = at + xml[at..].find("/>").unwrap() + 2;
+        let entry = r#"<c:legendEntry><c:idx val="1"/><c:delete val="1"/></c:legendEntry>"#;
+        xml.insert_str(end, entry);
+        xml
+    });
+    let range = C::Range {
+        cells: "A1:B4".into(),
+        in_rows: false,
+    };
+    let changes: [(ChartChange, &[&str]); 5] = [
+        (C::SwapSeries(0), &["0"]),
+        (C::RemoveSeries(0), &["0"]),
+        (C::RemoveSeries(1), &[]),
+        (range, &[]),
+        (C::Title(None), &["1"]),
+    ];
+    for (what, expected) in changes {
+        let mut session = open(&source);
+        change(&mut session, &what).unwrap();
+        let (_, parts) = saved(&session);
+        let xml = text(&parts, path);
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let entries = doc
+            .descendants()
+            .filter(|n| n.tag_name().name() == "legendEntry");
+        let found: Vec<_> = entries
+            .filter_map(|n| n.first_element_child()?.attribute("val"))
+            .collect();
+        assert_eq!(found, expected, "{what:?}");
+    }
+}
+
+#[test]
+fn series_in_rows_follow_the_columns() {
+    let mut session = goods(false);
+    let turned = C::Range {
+        cells: "A1:C4".into(),
+        in_rows: true,
+    };
+    change(&mut session, &turned).unwrap();
+    session.insert_cols(0, 2, 1).unwrap();
+    let chart = info(&session);
+    assert_eq!(chart.series[0].values, "B2:D2");
+    assert_eq!(chart.categories, "B1:D1");
+    session.set_cell_input(0, 1, 2, "12").unwrap();
+    let (mut again, _) = saved(&session);
+    let shown = |session: &EditSession| {
+        let sheet = &session.workbook().sheets[0];
+        let chart = sheet.charts[0].resolved(session.workbook(), sheet);
+        chart.series[0].cached_values.clone()
+    };
+    assert_eq!(shown(&again), [10., 12., 15.]);
+    again.delete_cols(0, 1, 1).unwrap();
+    assert_eq!(info(&again).series[0].values, "B2:C2");
+    assert_eq!(shown(&again), [12., 15.]);
     saved(&again);
 }

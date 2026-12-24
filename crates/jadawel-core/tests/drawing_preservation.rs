@@ -1233,3 +1233,81 @@ fn history_counts_a_rewritten_chart_whatever_its_name() {
     let steps = std::iter::from_fn(|| session.undo().then_some(())).count();
     assert!((1..=3).contains(&steps), "{steps}");
 }
+
+#[test]
+fn a_pasted_chart_has_its_style_colors_and_workbook_for_itself() {
+    use jadawel_core::chart_edit::ChartChange;
+    let book_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+    let source = Book::new()
+        .extension("xlsx", book_type)
+        .sheet(Some("drawing1.xml"))
+        .drawing(
+            "drawing1.xml",
+            &anchored("", &frame(2)),
+            &[("rId1", "chart", "../charts/chart1.xml")],
+        )
+        .chart("Sheet1", r#"<c:externalData r:id="rId3"/>"#)
+        .file(
+            "xl/charts/_rels/chart1.xml.rels",
+            rels(&[
+                ("rId1", "chartStyle", "style1.xml"),
+                ("rId2", "chartColorStyle", "colors1.xml"),
+                ("rId3", "package", "../embeddings/book1.xlsx"),
+            ]),
+        )
+        .part(
+            "xl/charts/style1.xml",
+            "application/vnd.ms-office.chartstyle+xml",
+            "<style/>",
+        )
+        .part(
+            "xl/charts/colors1.xml",
+            "application/vnd.ms-office.chartcolorstyle+xml",
+            "<colors/>",
+        )
+        .file("xl/embeddings/book1.xlsx", "a workbook")
+        .build("paste-styled");
+    let mut session = open(&source);
+    let copy = session.copy_chart(0, 0, (400., 240.)).unwrap();
+    let new = session.paste_chart(0, &copy, (500., 20.)).unwrap();
+    let title = ChartChange::Title(Some("Copy".into()));
+    session.change_chart(0, new, &title).unwrap();
+    let count = |parts: &Parts, content: &[u8]| {
+        let same = parts.values().filter(|data| data.as_slice() == content);
+        same.count()
+    };
+    let saved = save(&session, "paste-styled");
+    for content in [&b"<style/>"[..], b"<colors/>", b"a workbook"] {
+        assert_eq!(count(&saved, content), 2);
+    }
+    // Those of the first one go with it.
+    session.delete_chart(0, 0).unwrap();
+    let saved = save(&session, "paste-styled-deleted");
+    for content in [&b"<style/>"[..], b"<colors/>", b"a workbook"] {
+        assert_eq!(count(&saved, content), 1);
+    }
+}
+
+#[test]
+fn a_chart_beside_a_damaged_picture_can_be_changed() {
+    use jadawel_core::chart_edit::ChartChange;
+    let mut session = open(&three_objects("../media/missing.png").build("edit-damaged"));
+    assert!(session.workbook().sheets[0].loses_drawings());
+    let title = ChartChange::Title(Some("Other".into()));
+    session.change_chart(0, 0, &title).unwrap();
+    session.place_chart(0, 0, [10., 10., 300., 200.]).unwrap();
+    let copy = session.copy_chart(0, 0, (300., 200.)).unwrap();
+    assert_eq!(session.paste_chart(0, &copy, (400., 10.)).unwrap(), 1);
+    let saved = save(&session, "edit-damaged");
+    let left = ["Picture 3", "Chart 4", "Chart 4"];
+    assert_eq!(names(drawing(&saved, 1)), left);
+    let charts = saved
+        .iter()
+        .filter(|(name, _)| name.starts_with("xl/charts/chart"));
+    for (name, _) in charts {
+        assert!(text(&saved, name).contains("Other"), "{name}");
+    }
+    session.delete_chart(0, 0).unwrap();
+    let saved = save(&session, "edit-damaged-deleted");
+    assert_eq!(names(drawing(&saved, 1)), &left[..2]);
+}

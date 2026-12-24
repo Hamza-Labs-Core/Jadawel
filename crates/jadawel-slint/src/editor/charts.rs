@@ -424,6 +424,29 @@ impl Editor {
         result
     }
 
+    /// Put what was typed in the pane in the chart before the window closes. `false` if it
+    /// does not fit. Then the pane says why.
+    pub(super) fn commit_chart_pane(&mut self, w: &Window) -> bool {
+        if self.charts.typed.is_none() && self.charts.moving.is_none() {
+            return true;
+        }
+        let result = self.commit_charts(w);
+        w.global::<ChartForm>().set_message(match &result {
+            Err(error) => editor_error(error, w.get_ui_rtl()).into(),
+            Ok(()) => "".into(),
+        });
+        let is_done = result.is_ok();
+        if is_done && w.get_draft() != w.get_original() {
+            // What is typed in a cell is asked about next, so it has to stay.
+            self.sync_revision(w);
+            self.paint(w);
+        } else {
+            self.finish(w, result);
+        }
+        self.sync_charts(w);
+        is_done
+    }
+
     fn store_charts(&mut self) -> Result<()> {
         let moving = self.charts.moving.take();
         let moving = moving.filter(|m| m.has_moved && m.now != m.was);

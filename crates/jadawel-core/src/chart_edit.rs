@@ -947,10 +947,8 @@ fn change_part(
                 return Err(refused(CHART_CELLS_MESSAGE));
             }
             check_pie(model.kind, &series)?;
-            // The categories go with as many values.
             let what = Cells {
                 values: true,
-                categories: series[0].categories_formula.is_some(),
                 ..Cells::default()
             };
             xml::set_series(part, *at, &series[0], &what, format)

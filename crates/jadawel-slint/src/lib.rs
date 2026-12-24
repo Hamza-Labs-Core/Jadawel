@@ -1659,6 +1659,7 @@ pub fn demo_workbook() -> Workbook {
             ..Default::default()
         }],
         show_legend: true,
+        look: Default::default(),
         anchor: DrawingAnchor {
             from_row: 7,
             from_col: 0,

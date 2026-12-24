@@ -2507,6 +2507,9 @@ pub(crate) fn parse_chart_xml(
         names.take(2).collect()
     };
     (model.title, model.look) = crate::chart_look::read(&doc, &names);
+    if model.title.is_none() && model.series.iter().all(|s| s.name_formula.is_none()) {
+        model.look.has_no_title = true;
+    }
     model.show_legend = model.look.legend != crate::chart_look::LegendPlace::Hidden;
     let setting = |tag: &str| {
         doc.descendants()

@@ -635,6 +635,7 @@ pub(crate) fn bind_editor_inner(
     });
     let weak = win.as_weak();
     let updater_close = updater.clone();
+    let model = editor.clone();
     win.window().on_close_requested(move || {
         if let Some(w) = weak.upgrade() {
             if w.get_update_installing() {
@@ -650,6 +651,14 @@ pub(crate) fn bind_editor_inner(
             // A job on its way to the printer: the print window asks first.
             // So does the system's window that asks where to save the PDF.
             if crate::print_window::hold_close(&w) || crate::print::busy(&w) {
+                return CloseRequestResponse::KeepWindowShown;
+            }
+            // What was typed in the chart pane is a change like any other.
+            let is_stored = match model.try_borrow_mut() {
+                Ok(mut e) => e.commit_chart_pane(&w),
+                Err(_) => true,
+            };
+            if !is_stored {
                 return CloseRequestResponse::KeepWindowShown;
             }
             if w.get_dirty() || w.get_draft() != w.get_original() {
@@ -1736,6 +1745,8 @@ impl Editor {
         match action {
             Action::Cut if self.has_chart() => return self.run_chart(w, "cut"),
             Clear if self.has_chart() => return self.run_chart(w, "delete"),
+            // The cells behind a chart are not what anybody means.
+            Paste if self.has_chart() => return self.run_chart(w, "paste"),
             Paste if arg != 1 && self.paste_chart()? => return Ok(()),
             _ => {}
         }

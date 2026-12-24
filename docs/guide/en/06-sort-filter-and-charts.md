@@ -131,7 +131,7 @@ With the keyboard: <kbd>Tab</kbd> moves through the pane. In the list, use the a
 
 A pie chart takes one column of numbers, and none of them may be negative.
 
-- A new chart takes up to 12 columns of numbers and up to 4,096 rows.
+- A new chart takes up to 12 columns of numbers and up to 4,096 rows. You can [give it more cells](#change-a-chart) later: up to 64 series of 32,000 values.
 - The chart changes when you change the numbers it reads.
 - Save as XLSX to keep the chart in the file. See [Open and save](02-open-and-save.md).
 
@@ -172,7 +172,7 @@ The name of a series is a text or a cell. For a cell, start with an equal sign: 
 
 ### Good to know
 
-- Jadawel changes only the settings that you change. Others that the file has, such as trend lines or rounded corners, stay in it, even if Jadawel does not draw them. When you change the type of a chart, settings that the new type does not have go away.
+- Jadawel changes only the settings that you change. Others that the file has, such as trend lines or rounded corners, stay in it, even if Jadawel does not draw them. When you change the type of a chart, the colors and the values at the points stay, and so do the width and dashes of lines in line and area charts. Settings that the new type does not have go away, and so do shadows and other effects of the series.
 - In a chart of another type, such as a doughnut or points, you can change the title and the legend, but not the data or the type. The same is true of a chart with two types in one, and of a pivot chart.
 - A chart that two sheets of a file share can be moved, but not changed. Copy it, and change the copy.
 

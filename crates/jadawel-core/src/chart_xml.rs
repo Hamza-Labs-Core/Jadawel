@@ -12,6 +12,7 @@ use crate::{
     JadawelError, Result,
 };
 use roxmltree::{Document, Node};
+use std::cmp::Ordering;
 
 const C: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
 const A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
@@ -734,6 +735,45 @@ fn kind_of(group: Node<'_, '_>) -> Option<ChartKind> {
     })
 }
 
+/// The labels of a series for another kind of chart. Each kind has places of its own for them.
+fn labels_without_place(labels: Node<'_, '_>) -> String {
+    let start = labels.range().start;
+    let places = labels
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "dLblPos");
+    let edits: Edits = places
+        .map(|n| {
+            let range = n.range();
+            (range.start - start..range.end - start, String::new())
+        })
+        .collect();
+    match edits.is_empty() {
+        true => source(labels).to_owned(),
+        false => apply_edits(source(labels), edits),
+    }
+}
+
+/// The width and the dashes of the line of a series, in the look that it gets.
+fn with_old_line(look: &str, series: Node<'_, '_>) -> String {
+    let line = child(series, "spPr").and_then(|n| child(n, "ln"));
+    let Some(line) = line else {
+        return look.to_owned();
+    };
+    let mut look = look.to_owned();
+    let width = line.attribute("w").and_then(|w| w.parse::<u32>().ok());
+    if let Some(width) = width {
+        look = look.replacen(r#"<a:ln w="21431">"#, &format!(r#"<a:ln w="{width}">"#), 1);
+    }
+    let dash = child(line, "prstDash").and_then(|n| n.attribute("val"));
+    if let Some(dash) = dash.filter(|dash| dash.chars().all(char::is_alphanumeric)) {
+        let dash = format!(r#"<a:prstDash val="{dash}"/>"#);
+        // It comes after the color, and before the corners.
+        let end = look.find("<a:round/>").or_else(|| look.find("</a:ln>"));
+        look.insert_str(end.unwrap_or(look.len()), &dash);
+    }
+    look
+}
+
 /// Make it another kind of chart, with the same series in the same colors.
 pub(crate) fn set_kind(
     xml: &mut String,
@@ -816,12 +856,19 @@ pub(crate) fn set_kind(
                 });
                 changes.push(("dPt", slices.collect()));
             } else {
-                let look = series_look(kind, &color);
+                let mut look = series_look(kind, &color);
+                let has_line = |kind| matches!(kind, ChartKind::Line | ChartKind::Area);
+                if has_line(kind) && has_line(old_kind) {
+                    look = with_old_line(&look, node);
+                }
                 let end = look.find("</c:spPr>").map_or(0, |end| end + 9);
                 changes.push(("spPr", look[..end].to_owned()));
                 changes.push(("marker", look[end..].to_owned()));
             }
-            if shows(node) || shows(group) {
+            let had_pie = old_kind == ChartKind::Pie || kind == ChartKind::Pie;
+            if let Some(labels) = child(node, "dLbls").filter(|_| !had_pie) {
+                changes.push(("dLbls", labels_without_place(labels)));
+            } else if shows(node) || shows(group) {
                 changes.push(("dLbls", labels_xml(kind == ChartKind::Pie, format)));
             }
             // Columns have a setting there that others do not know.
@@ -851,9 +898,13 @@ pub(crate) fn set_kind(
                 false => ("minMax", "l"),
             };
             new += &format!(
-                r#"<c:catAx><c:axId val="1"/><c:scaling><c:orientation val="{direction}"/></c:scaling><c:delete val="0"/><c:axPos val="b"/><c:crossAx val="2"/></c:catAx><c:valAx><c:axId val="2"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="{side}"/><c:majorGridlines/>{}<c:crossAx val="1"/><c:crosses val="autoZero"/></c:valAx>"#,
+                r#"<c:catAx><c:axId val="1"/><c:scaling><c:orientation val="{direction}"/></c:scaling><c:delete val="0"/><c:axPos val="b"/><c:crossAx val="2"/></c:catAx><c:valAx><c:axId val="2"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="{side}"/><c:majorGridlines/>{}<c:crossAx val="1"/><c:crosses val="autoZero"/><c:crossBetween val="between"/></c:valAx>"#,
                 format_xml(None)
             );
+        }
+        if is_pie || old_kind == ChartKind::Pie {
+            // The legend of a pie is about its slices, and that of the others about the series.
+            put_entries(doc, edits, |_| None);
         }
         // The old elements may have been written with other prefixes.
         edits.push((group.range(), fit(plot, &new)));
@@ -862,12 +913,19 @@ pub(crate) fn set_kind(
                 .children()
                 .filter(|n| n.is_element() && n.tag_name().name().ends_with("Ax"));
             edits.extend(axes.map(|n| (n.range(), String::new())));
-        } else if is_bar {
-            // Bars have their categories on the left.
-            for (axis, side) in [("catAx", "b"), ("dateAx", "b"), ("valAx", "l")] {
-                if let Some(axis) = child(plot, axis) {
-                    put(axis, AXIS, "axPos", Some(&value("axPos", side)), edits);
+        } else {
+            if is_bar {
+                // Bars have their categories on the left.
+                for (axis, side) in [("catAx", "b"), ("dateAx", "b"), ("valAx", "l")] {
+                    if let Some(axis) = child(plot, axis) {
+                        put(axis, AXIS, "axPos", Some(&value("axPos", side)), edits);
+                    }
                 }
+            }
+            // An area can start on the axis. The first and the last column would be cut there.
+            if let Some(axis) = value_axis(doc).filter(|_| is_column) {
+                let between = value("crossBetween", "between");
+                put(axis, AXIS, "crossBetween", Some(&between), edits);
             }
         }
         Some(())
@@ -898,6 +956,25 @@ fn changes_of(new: &ChartSeries, what: &Cells, format: &str) -> Vec<(&'static st
     changes
 }
 
+/// Whether two formulas name the same cells. Only some need quotes around the sheet.
+fn is_same_place(one: &str, other: &str) -> bool {
+    let parts = |formula: &str| {
+        let (sheet, cells) = formula.rsplit_once('!').unwrap_or(("", formula));
+        let inner = sheet.strip_prefix('\'').and_then(|s| s.strip_suffix('\''));
+        let sheet = inner.map_or(sheet.to_owned(), |s| s.replace("''", "'"));
+        (sheet, cells.to_owned())
+    };
+    parts(one) == parts(other)
+}
+
+/// The cells with the names of the points.
+fn categories_of(series: Node<'_, '_>) -> Option<String> {
+    let cells = child(series, "cat")?
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == "f")?;
+    Some(cells.text()?.trim().to_owned())
+}
+
 /// Let one series show other cells or have another name.
 pub(crate) fn set_series(
     xml: &mut String,
@@ -926,11 +1003,21 @@ pub(crate) fn set_all_series(xml: &mut String, new: &[ChartSeries], format: &str
         let kind = kind_of(group)?;
         let old: Vec<_> = all_series(group).collect();
         for (node, series) in old.iter().zip(new) {
-            let changes = changes_of(series, &all, format);
+            let mut changes = changes_of(series, &all, format);
+            // Dates, numbers and names in several rows stay so if the cells are the same.
+            let cells = categories_of(*node).zip(series.categories_formula.as_ref());
+            if cells.is_some_and(|(old, new)| is_same_place(&old, new)) {
+                changes.retain(|(name, _)| *name != "cat");
+            }
             edits.push((node.range(), rebuilt(*node, SERIES, &changes)));
         }
         let gone = old.iter().skip(new.len());
         edits.extend(gone.map(|n| (n.range(), String::new())));
+        if new.len() < old.len() {
+            put_entries(doc, edits, |at| {
+                Some(at).filter(|at| (*at as usize) < new.len())
+            });
+        }
         let last = old.last()?;
         let (mut id, mut order) = (next(&old, "idx"), next(&old, "order"));
         let mut added = String::new();
@@ -965,10 +1052,30 @@ pub(crate) fn add_series(xml: &mut String, new: &ChartSeries, format: &str) -> R
         let old: Vec<_> = all_series(group).collect();
         let (id, order) = (next(&old, "idx"), next(&old, "order"));
         let text = series_xml(kind_of(group)?, id, order, new, format);
+        // All series have the same categories, which can be dates or names in several rows.
+        let own = reference(new, false, format);
+        let text = text.replacen(&own, child(*old.first()?, "cat").map_or("", source), 1);
         let at = old.last()?.range().end;
         edits.push((at..at, fit(group, &text)));
         Some(())
     })
+}
+
+/// The legend can leave out or format the name of one series, which it knows by its place.
+fn put_entries(doc: &Document<'_>, edits: &mut Edits, place: impl Fn(u32) -> Option<u32>) {
+    let legend = chart_node(doc).and_then(|chart| child(chart, "legend"));
+    let entries = legend.into_iter().flat_map(|legend| legend.children());
+    for entry in entries.filter(|n| n.is_element() && n.tag_name().name() == "legendEntry") {
+        let at = child(entry, "idx").and_then(|n| n.attribute_node("val"));
+        let Some((at, old)) = at.and_then(|at| Some((at, at.value().parse().ok()?))) else {
+            continue;
+        };
+        match place(old) {
+            Some(new) if new == old => {}
+            Some(new) => edits.push((at.range_value(), new.to_string())),
+            None => edits.push((entry.range(), String::new())),
+        }
+    }
 }
 
 pub(crate) fn remove_series(xml: &mut String, index: usize) -> Result<()> {
@@ -978,6 +1085,12 @@ pub(crate) fn remove_series(xml: &mut String, index: usize) -> Result<()> {
             return None;
         }
         edits.push((old.get(index)?.range(), String::new()));
+        let index = index as u32;
+        put_entries(doc, edits, |at| match at.cmp(&index) {
+            Ordering::Less => Some(at),
+            Ordering::Equal => None,
+            Ordering::Greater => Some(at - 1),
+        });
         Some(())
     })
 }
@@ -994,6 +1107,14 @@ pub(crate) fn swap_series(xml: &mut String, index: usize) -> Result<()> {
         };
         edits.push((first.range(), with(second, one)));
         edits.push((second.range(), with(first, two)));
+        let index = index as u32;
+        put_entries(doc, edits, |at| {
+            Some(match at {
+                at if at == index => index + 1,
+                at if at == index + 1 => index,
+                at => at,
+            })
+        });
         Some(())
     })
 }

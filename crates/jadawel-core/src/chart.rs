@@ -116,6 +116,9 @@ fn broken_ref(formula: &str) -> bool {
 impl ChartModel {
     /// Resolve local ranges for display and export. Unsupported sources retain Excel's cache.
     pub fn display_title(&self, book: &Workbook, sheet: &Sheet) -> Option<String> {
+        if self.look.has_no_title {
+            return None;
+        }
         if let Some(first) = self.series.first() {
             if self.title == first.name {
                 if let Some(f) = &first.name_formula {
@@ -224,7 +227,9 @@ impl ChartModel {
                 s.cached_categories.clear();
             }
         }
-        if self.title.is_some() && self.title == self.series.first().and_then(|s| s.name.clone()) {
+        // Without a title of its own, a chart has that of its first series.
+        let named = self.series.first().map(|s| &s.name);
+        if !self.look.has_no_title && named == Some(&self.title) {
             result.title = result.series.first().and_then(|s| s.name.clone());
         }
         result

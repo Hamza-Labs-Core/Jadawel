@@ -646,11 +646,17 @@ export component JadawelEditor inherits Window {
         if (command) {
             if (Keyboard.is(text,"c","ؤ")) { root.run-chart("copy"); return true; }
             if (Keyboard.is(text,"x","ء")) { root.run-chart("cut"); return true; }
-            if (Keyboard.is(text,"v","ر")) { root.run-action(EditAction.paste,0); return true; }
+            if (Keyboard.is(text,"v","ر")) { root.run-chart("paste"); return true; }
             if (Keyboard.is(text,"d","ي")) { root.run-chart("duplicate"); return true; }
-            // These would change the cells, and nobody looks at those now.
-            return Keyboard.is(text,"b","لا") || Keyboard.is(text,"i","ه") || Keyboard.is(text,"u","ع") || Keyboard.is(text,"r","ق")
-                || text == "5" || text == "٥" || (!shift && (text == "9" || text == "٩" || text == "0" || text == "٠"));
+            // Only what is about the whole workbook or the window goes on. The others would
+            // change the cells, and nobody looks at those now.
+            let goes-on = Keyboard.is(text,"s","س") || Keyboard.is(text,"z","ئ") || Keyboard.is(text,"y","غ") || Keyboard.is(text,"k","ن")
+                || Keyboard.is(text,"f","ب") || Keyboard.is(text,"h","ا") || Keyboard.is(text,"g","ل")
+                || Keyboard.is(text,"n","ى") || Keyboard.is(text,"o","خ") || Keyboard.is(text,"p","ح")
+                || (shift && (Keyboard.is(text,"u","ع") || text == "9" || text == "٩" || text == "(" || text == ")"))
+                || text == Key.F3 || text == Key.F5 || text == Key.F6 || text == Key.F12
+                || text == Key.Control || text == Key.Shift || text == Key.Alt || text == Key.Meta;
+            return !goes-on;
         }
         if (text == Key.Return || text == Key.F2) { root.open-chart(); return true; }
         if (text == Key.Tab || text == Key.Backtab) { root.run-chart(shift || text == Key.Backtab ? "previous" : "next"); return true; }
