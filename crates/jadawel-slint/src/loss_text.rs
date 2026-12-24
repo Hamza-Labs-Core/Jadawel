@@ -255,8 +255,8 @@ fn name(kind: LossKind) -> (&'static str, &'static str) {
         CellCheckboxes => ("Check boxes in cells", "مربعات الاختيار في الخلايا"),
         CalcSettings => ("Calculation settings", "إعدادات الحساب"),
         Names => (
-            "Details of defined names, such as notes and hidden names",
-            "تفاصيل الأسماء المعرّفة مثل الملاحظات والأسماء المخفية",
+            "Details of defined names, such as notes",
+            "تفاصيل الأسماء المعرّفة، مثل الملاحظات",
         ),
         IgnoredErrors => (
             "Error warnings that were turned off",

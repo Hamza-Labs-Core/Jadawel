@@ -2,7 +2,7 @@
 //! References to tables (`Sales[Amount]`, `[@Price]`, `Sales`) as plain ranges. A formula
 //! keeps its text. Only what is worked out reads cells, so every function takes a table.
 use crate::formula::ast::{CellCoord, Expr};
-use crate::formula::over_sheets;
+use crate::formula::over_sheets::{self, Allowance};
 use crate::model::Workbook;
 use crate::table::{column_text, Table};
 use crate::table_xml::{parse_sref_items, SrefItem};
@@ -101,17 +101,41 @@ fn range(wb: &Workbook, at: CellCoord, name: &str, spec: &str) -> Option<Expr> {
 /// Put ranges in the place of table references and of those to several sheets. One that means
 /// nothing stays, so the cell keeps the result it was saved with.
 pub(super) fn resolve(wb: &Workbook, at: CellCoord, expr: &mut Expr) {
-    let mut left = over_sheets::MOST_IN_FORMULA;
-    resolve_beside(wb, at, expr, &mut Vec::new(), &mut left);
+    resolve_part(wb, at, expr, &mut Allowance::for_part());
 }
 
-/// The same for one of all the formulas in a workbook. `left` is how many more arguments they
-/// may get for references to several sheets.
-pub(super) fn resolve_one(wb: &Workbook, at: CellCoord, expr: &mut Expr, left: &mut usize) {
-    let most = over_sheets::MOST_IN_FORMULA.min(*left);
-    let mut rest = most;
-    resolve_beside(wb, at, expr, &mut Vec::new(), &mut rest);
-    *left -= most - rest;
+/// The same for one of all the formulas in a workbook. An older array formula has `cells`
+/// cells. `allowance` is what they may take for references to several sheets.
+pub(super) fn resolve_one(
+    wb: &Workbook,
+    at: CellCoord,
+    expr: &mut Expr,
+    cells: usize,
+    allowance: &mut Allowance,
+) {
+    allowance.begin(cells);
+    resolve_part(wb, at, expr, allowance);
+}
+
+pub(super) fn resolve_part(
+    wb: &Workbook,
+    at: CellCoord,
+    expr: &mut Expr,
+    allowance: &mut Allowance,
+) {
+    resolve_beside(wb, at, expr, &mut Vec::new(), allowance);
+}
+
+/// What stands for a name that cannot be worked out here, so that the cell keeps its result.
+/// No table has such a reference.
+pub(super) const NOT_KNOWN: &str = "";
+
+/// A name of `LET` or `LAMBDA` without what a file puts before it.
+fn plain(name: &str) -> &str {
+    let plain = name.strip_prefix("_xlpm.");
+    plain
+        .or_else(|| name.strip_prefix("_xlop."))
+        .unwrap_or(name)
 }
 
 /// The names that `LET` gives in a formula. They win over a table with the same name.
@@ -141,14 +165,13 @@ fn gives_name(index: usize, count: usize) -> bool {
     index.is_multiple_of(2) && index + 1 < count
 }
 
-/// `own` has the names that a `LET` around this part gives, and `left` is for
-/// [`over_sheets::spread`].
+/// `own` has the names that a `LET` or `LAMBDA` around this part gives.
 fn resolve_beside(
     wb: &Workbook,
     at: CellCoord,
     expr: &mut Expr,
     own: &mut Vec<String>,
-    left: &mut usize,
+    allowance: &mut Allowance,
 ) {
     match expr {
         Expr::StructuredRef(raw) => {
@@ -160,20 +183,30 @@ fn resolve_beside(
             }
         }
         Expr::Name(name) => {
-            if !own.iter().any(|n| same(n, name)) && wb.resolve_name(at.0, name).is_none() {
-                if let Some(found) = range(wb, at, name, "[]") {
-                    *expr = found;
+            if own.iter().any(|n| same(n, plain(name))) {
+                return;
+            }
+            match wb.resolve_name(at.0, name) {
+                Some((scope, def)) => {
+                    let is_known = !over_sheets::is_relative(def)
+                        && allowance.has_room_for(wb, scope, name, def);
+                    if !is_known {
+                        *expr = Expr::StructuredRef(NOT_KNOWN.into());
+                    }
+                }
+                None => {
+                    if let Some(found) = range(wb, at, name, "[]") {
+                        *expr = found;
+                    }
                 }
             }
         }
-        Expr::Unary { expr, .. } | Expr::Spilled(expr) => resolve_beside(wb, at, expr, own, left),
-        Expr::Binary {
-            left: first,
-            right: second,
-            ..
-        } => {
-            resolve_beside(wb, at, first, own, left);
-            resolve_beside(wb, at, second, own, left);
+        Expr::Unary { expr, .. } | Expr::Spilled(expr) => {
+            resolve_beside(wb, at, expr, own, allowance);
+        }
+        Expr::Binary { left, right, .. } => {
+            resolve_beside(wb, at, left, own, allowance);
+            resolve_beside(wb, at, right, own, allowance);
         }
         Expr::Call { name, args } => {
             let known = own.len();
@@ -182,18 +215,24 @@ fn resolve_beside(
             for (index, arg) in args.iter_mut().enumerate() {
                 if name == "LET" && gives_name(index, count) {
                     if let Expr::Name(given) = arg {
-                        next = Some(given.clone());
+                        next = Some(plain(given).to_owned());
                         continue;
                     }
                 }
-                resolve_beside(wb, at, arg, own, left);
+                if name == "LAMBDA" && index + 1 < count {
+                    if let Expr::Name(given) = arg {
+                        own.push(plain(given).to_owned());
+                        continue;
+                    }
+                }
+                resolve_beside(wb, at, arg, own, allowance);
                 // Its own value does not know the name yet.
                 own.extend(next.take());
             }
             own.truncate(known);
             if over_sheets::takes_sheets(name) {
-                let is_own = |name: &str| own.iter().any(|n| same(n, name));
-                over_sheets::spread(wb, at.0, args, is_own, left);
+                let is_own = |name: &str| own.iter().any(|n| same(n, plain(name)));
+                over_sheets::spread(wb, at.0, name, args, is_own, allowance);
             }
         }
         _ => {}

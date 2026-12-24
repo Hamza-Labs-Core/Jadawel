@@ -78,7 +78,7 @@ kinds! {
     /// Check boxes that are a cell format.
     CellCheckboxes,
     CalcSettings,
-    /// Names that are hidden, have a note, or point nowhere.
+    /// Names that have a note, or point nowhere.
     Names,
     IgnoredErrors,
     Watches,
@@ -691,7 +691,6 @@ const NAMES: Known = Known {
     children: &[("definedName", Child::Known(&NAME))],
 };
 const NAME: Known = Known {
-    // `workbook` looks at hidden names.
     attributes: &["name", "localSheetId", "hidden", "space"],
     lost: &[
         ("comment", K::Names, &[""]),
@@ -1059,12 +1058,7 @@ impl Unkept {
     pub(crate) fn workbook(&mut self, root: Node<'_, '_>) {
         walk(root, &WORKBOOK, &mut self.kinds);
         for name in child(root, "definedNames").into_iter().flat_map(elements) {
-            // Excel hides the names it makes itself again.
-            let own = name
-                .attribute("name")
-                .is_some_and(|n| n.to_ascii_lowercase().starts_with("_xlnm."));
-            let hidden = name.attribute("hidden").is_some_and(|v| !OFF.contains(&v));
-            if (hidden && !own) || name.text().is_none() {
+            if name.text().is_none() {
                 self.kinds.insert(K::Names);
             }
         }

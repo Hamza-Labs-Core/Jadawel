@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Results of formulas over several sheets, such as `SUM(Jan:Apr!B2)`.
-use jadawel_core::{Cell, CellValue, EditSession};
+use jadawel_core::{Cell, CellValue, EditSession, Sheet, SourceFormat, Workbook};
 
 mod cells;
 use cells::*;
@@ -59,16 +59,6 @@ fn each_sheet_from_one_to_the_other_counts() {
     assert_eq!(formula(&with("SUM(Jan:Apr!B2)"), "A1"), "SUM(Jan:Apr!B2)");
 }
 
-#[test]
-fn stacks_have_the_cells_of_each_sheet() {
-    let s = with("VSTACK(Jan:Apr!B2:C2)");
-    assert_eq!(column(&s, "A", 1..=5), ["1", "2", "4", "8", ""]);
-    assert_eq!(column(&s, "B", 1..=4), ["10"; 4]);
-    let s = with("HSTACK(Jan:Apr!B2)");
-    let found = ["A1", "B1", "C1", "D1", "E1"].map(|cell| shown(&s, cell));
-    assert_eq!(found, ["1", "2", "4", "8", ""]);
-}
-
 /// Excel does not take these, or there is no such sheet.
 #[test]
 fn others_have_no_known_result() {
@@ -94,12 +84,7 @@ fn the_result_of_the_file_stays_where_there_is_none() {
         ("SUM('[1]Jan:Apr'!B2)", "99"),
     ] {
         let mut wb = book().workbook().clone();
-        let cell = Cell {
-            value: CellValue::Number(99.),
-            formula: Some(formula.into()),
-            ..Default::default()
-        };
-        wb.sheets[0].set_cell(0, 0, cell);
+        wb.sheets[0].set_cell(0, 0, saved_cell(formula, 99.));
         let mut s = EditSession::from_workbook(wb);
         put(&mut s, "H1", "7");
         assert_eq!(shown(&s, "A1"), wanted, "{formula}");
@@ -171,6 +156,119 @@ fn a_name_can_stand_for_cells_of_several_sheets() {
     put(&mut s, "A1", "=SUM(Quarter)");
     s.set_cell_input(4, 1, 1, "9").unwrap();
     assert_eq!(shown(&s, "A1"), "16");
+}
+
+/// A formula with a result that Excel saved.
+fn saved_cell(formula: &str, value: f64) -> Cell {
+    Cell {
+        value: CellValue::Number(value),
+        formula: Some(formula.into()),
+        ..Default::default()
+    }
+}
+
+/// `Jan!B2` in a name is as seen from A1. In another cell the name means another cell.
+#[test]
+fn a_name_without_dollar_signs_keeps_the_result_of_the_file() {
+    for (name, formula, wanted) in [
+        ("Jan:Apr!$B$2", "SUM(Quarter)", "15"),
+        ("Jan:Apr!B2", "SUM(Quarter)", "99"),
+        ("Jan:Apr!B$2", "SUM(Quarter)", "99"),
+        ("SUM(Jan:Apr!$B$2)", "Quarter*2", "30"),
+        ("SUM(Jan:Apr!B2)", "Quarter*2", "99"),
+        // For one sheet as well.
+        ("Apr!$B$2", "Quarter", "8"),
+        ("Apr!B2", "Quarter", "99"),
+        ("Apr!B2", "SUM(Quarter,1)", "99"),
+        ("Apr!B2:C2", "SUM(Quarter)", "99"),
+        ("Apr!B2:C2", "SUMIF(Quarter,\">5\")", "99"),
+        ("Apr!B2:C2", "VLOOKUP(8,Quarter,2,FALSE)", "99"),
+        ("Apr!B2:C2", "ROWS(Quarter)", "99"),
+        ("Apr!B2", "IFERROR(Quarter,0)", "99"),
+        ("Apr!B2", "Other+1", "99"),
+        ("Apr!B2", "SUM(Other)", "99"),
+        ("Apr!B2", "ROWS(Other)", "99"),
+        ("Apr!B2", "LET(Quarter,2,Quarter+1)", "3"),
+    ] {
+        let mut wb = book().workbook().clone();
+        wb.defined_names.insert("Quarter".into(), name.into());
+        wb.defined_names.insert("Other".into(), "Quarter".into());
+        wb.sheets[0].set_cell(4, 3, saved_cell(formula, 99.));
+        let mut s = EditSession::from_workbook(wb);
+        put(&mut s, "H1", "7");
+        assert_eq!(shown(&s, "D5"), wanted, "{name}: {formula}");
+        put(&mut s, "D6", &format!("={formula}"));
+        let typed = if wanted == "99" { "#UNKNOWN!" } else { wanted };
+        assert_eq!(shown(&s, "D6"), typed, "typed, {name}: {formula}");
+    }
+}
+
+/// Twelve sheets with 1 in 2,000 rows of five columns, 25 formulas over all of them in
+/// column B of the first sheet, and `=A1+1` on the last one.
+fn long_columns(functions: [&str; 5]) -> EditSession {
+    let mut wb = Workbook::new("Year", SourceFormat::Xlsx);
+    wb.sheets.push(Sheet::new("Total"));
+    for month in 1..=12 {
+        let mut sheet = Sheet::new(format!("M{month}"));
+        for row in 0..2_000 {
+            for col in 0..5 {
+                let cell = Cell {
+                    value: CellValue::Number(1.),
+                    ..Default::default()
+                };
+                sheet.set_cell(row, col, cell);
+            }
+        }
+        wb.sheets.push(sheet);
+    }
+    wb.sheets.push(Sheet::new("Last"));
+    let columns = ["A", "B", "C", "D", "E"];
+    let formulas = columns.iter().flat_map(|column| {
+        functions.map(|function| format!("{function}('M1:M12'!{column}:{column})"))
+    });
+    for (row, formula) in (0..).zip(formulas) {
+        wb.sheets[0].set_cell(row, 1, saved_cell(&formula, -1.));
+    }
+    wb.sheets[13].set_cell(0, 1, saved_cell("A1+1", -1.));
+    EditSession::from_workbook(wb)
+}
+
+fn number(s: &EditSession, sheet: usize, row: u32) -> f64 {
+    match s.workbook().sheets[sheet].get_cell(row, 1).unwrap().value {
+        CellValue::Number(number) => number,
+        ref other => panic!("{other:?}"),
+    }
+}
+
+/// Each column is read once, whatever is worked out with it.
+#[test]
+fn many_sums_over_long_columns_leave_time_for_other_formulas() {
+    let mut s = long_columns(["SUM", "AVERAGE", "COUNT", "MIN", "MAX"]);
+    let report = s.set_cell_input(13, 0, 0, "41").unwrap();
+    assert!(!report.timed_out);
+    assert_eq!(number(&s, 13, 0), 42.);
+    for first in [0, 5, 10, 15, 20] {
+        let results = [0, 1, 2, 3, 4].map(|row| number(&s, 0, first + row));
+        assert_eq!(results, [24_000., 1., 24_000., 1., 1.]);
+    }
+}
+
+/// These read the cells for each formula. The first ones have a result, always the same
+/// ones, and the others keep theirs.
+#[test]
+fn what_takes_too_long_keeps_its_result_and_stops_nothing_else() {
+    let rows = |s: &EditSession| -> Vec<f64> { (0..25).map(|row| number(s, 0, row)).collect() };
+    let mut found = Vec::new();
+    for _ in 0..3 {
+        let mut s = long_columns(["PRODUCT"; 5]);
+        let report = s.set_cell_input(13, 0, 0, "41").unwrap();
+        assert!(!report.timed_out);
+        assert_eq!(number(&s, 13, 0), 42.);
+        found.push(rows(&s));
+    }
+    assert_eq!((found[0][0], found[0][24]), (1., -1.));
+    assert!(found[0].windows(2).all(|pair| pair[0] >= pair[1]));
+    assert!(found.iter().all(|rows| *rows == found[0]));
 }
 
 #[test]

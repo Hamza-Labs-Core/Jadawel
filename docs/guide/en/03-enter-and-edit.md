@@ -121,12 +121,12 @@ Some functions say something about a cell. `=ISFORMULA(A1)` tells you whether A1
 `=SUM(Jan:Mar!B2)` adds up cell B2 of `Jan`, of `Mar` and of every sheet between them in the list. Ranges work too: `=SUM(Jan:Mar!B2:B20)`.
 
 - Put names with spaces or signs in quotes, both of them together: `=SUM('Jan 2026:Mar 2026'!B2)`. Arabic names work too.
-- You can use `SUM`, `AVERAGE`, `COUNT`, `COUNTA`, `MAX`, `MIN`, `PRODUCT`, `HSTACK` and `VSTACK` this way, and also `AVERAGEA`, `MAXA`, `MINA`, `STDEV`, `STDEVA`, `STDEVP`, `STDEVPA`, `VAR`, `VARA`, `VARP` and `VARPA`.
+- You can use `SUM`, `AVERAGE`, `COUNT`, `COUNTA`, `MAX`, `MIN` and `PRODUCT` this way, and also `AVERAGEA`, `MAXA`, `MINA`, `STDEV`, `STDEVA`, `STDEVP`, `STDEVPA`, `VAR`, `VARA`, `VARP` and `VARPA`.
 - A hidden sheet between the two counts as well.
 - A sheet that you add at the end of the list counts once you move it between the two. A copy of one of the sheets counts at once if it is between them.
 - If you rename the first or the last sheet, the formula gets the new name. If you delete it, or move it past the other one, the next sheet takes its place.
 
-With another function, or a sheet name that does not exist, the cell shows `#UNKNOWN!`, or keeps the result that Excel saved in the file.
+With another function, or a sheet name that does not exist, the cell shows `#UNKNOWN!`, or keeps the result that Excel saved in the file. The same goes for some of the formulas when many of them add up very long columns.
 
 ## Totals with conditions
 
