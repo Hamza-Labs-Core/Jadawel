@@ -158,9 +158,9 @@ impl Editor {
     }
 
     fn about_work(&self, w: &Window) -> About {
-        let path = w.get_workbook_path();
-        let path = (!path.is_empty()).then(|| crate::reopen::plain_path(&path));
-        let format = path.as_deref().and_then(|path| self.other_format(path));
+        // The text in the window is not the name when that is no Unicode.
+        let path = self.source.as_deref();
+        let format = path.and_then(|path| self.other_format(path));
         let draft = w.get_draft();
         let typed = (draft != w.get_original()).then(|| {
             let (sheet, (row, col)) = self.typed_cell();
@@ -296,7 +296,12 @@ impl Editor {
         self.copies.missing.clear();
     }
 
-    /// What the file has and the copy that was restored had not, as a list.
+    /// What the file has and the copy that was restored had not.
+    pub(super) fn missing(&self) -> &[LossKind] {
+        &self.copies.missing
+    }
+
+    /// The same as a list.
     pub(super) fn missing_list(&self, arabic: bool) -> Option<String> {
         let missing = &self.copies.missing;
         (!missing.is_empty()).then(|| loss_text::kinds(missing, arabic))
@@ -326,22 +331,26 @@ impl Editor {
     }
 
     fn answer_offer(&mut self, w: &Window, answer: RecoveredAnswer) {
+        if self.copies.found.offers.is_empty() {
+            return;
+        }
         match answer {
             RecoveredAnswer::Restore => {
-                if !self.restore_work(w) {
-                    w.set_message(crate::save_text::copy_unread(w.get_ui_rtl()).into());
+                if self.restore_work(w) {
+                    // The others wait for the next start.
+                    self.copies.found.offers.clear();
+                    return;
                 }
-                // The others wait for the next start.
-                self.copies.found.offers.clear();
+                w.set_message(crate::save_text::copy_unread(w.get_ui_rtl()).into());
+                // The copy stays for the next start.
+                self.copies.found.offers.remove(0);
             }
-            RecoveredAnswer::Later => self.copies.found.offers.clear(),
-            RecoveredAnswer::Delete => {
-                if !self.copies.found.offers.is_empty() {
-                    self.copies.found.offers.remove(0).discard();
-                }
-                self.offer(w);
+            RecoveredAnswer::Later => {
+                self.copies.found.offers.remove(0);
             }
+            RecoveredAnswer::Delete => self.copies.found.offers.remove(0).discard(),
         }
+        self.offer(w);
     }
 
     /// Show the work on offer in this window, as unsaved changes of its file.

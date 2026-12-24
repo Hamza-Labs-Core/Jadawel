@@ -225,6 +225,8 @@ export component JadawelEditor inherits Window {
     public function close-dialogs() {
         if (RecentFiles.missing != "") { RecentFiles.answer(false); }
         if (root.save-warning != "") { root.end-warning(); }
+        // Work on offer was not answered. It is on offer again when nothing else is asked.
+        if (root.dialog == "recover") { recovered.open = false; root.dialog = ""; }
         if (root.dialog != "") { root.dismiss(); }
     }
     out property <length> update-banner-height: update-banner.height;

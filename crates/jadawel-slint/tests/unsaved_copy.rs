@@ -126,6 +126,16 @@ fn leave(folder: &Path, note: &str) -> PathBuf {
     copy
 }
 
+/// A copy that can be read, and a newer one that cannot. The newer one is offered first.
+fn leave_two(folder: &Path) {
+    let good = leave(folder, NOTE);
+    std::fs::write(folder.join("1a-1-1.txt"), NOTE).unwrap();
+    std::fs::write(folder.join("1a-1-1.xlsx"), b"not a document").unwrap();
+    let good = std::fs::File::options().write(true).open(good).unwrap();
+    let earlier = std::time::SystemTime::now() - Duration::from_secs(3600);
+    good.set_modified(earlier).unwrap();
+}
+
 #[test]
 fn a_copy_is_made_after_a_pause_and_goes_with_a_save_or_a_discard() {
     let dir = tempfile::tempdir().unwrap();
@@ -243,6 +253,38 @@ fn later_keeps_the_copy_and_delete_removes_it() {
 }
 
 #[test]
+fn after_a_copy_that_cannot_be_read_the_next_one_is_offered() {
+    let folder = Folder::new();
+    leave_two(&folder.path());
+    let ui = window(&folder.path(), None);
+    let first = ui.get_offer_when();
+    press(&ui, Key::Return);
+    let text = ui.get_message();
+    assert!(text.contains("could not be restored"), "{text}");
+    assert!(ui.get_offer_open() && !ui.get_dirty());
+    assert_ne!(ui.get_offer_when(), first);
+    press(&ui, Key::Return);
+    assert!(!ui.get_offer_open() && ui.get_dirty());
+    assert_eq!(copies(&folder.path()).len(), 2, "both are still there");
+}
+
+#[test]
+fn after_later_the_next_copy_is_offered() {
+    let folder = Folder::new();
+    leave_two(&folder.path());
+    let ui = window(&folder.path(), None);
+    let first = ui.get_offer_when();
+    press(&ui, Key::Escape);
+    assert!(ui.get_offer_open() && !ui.get_dirty());
+    assert_ne!(ui.get_offer_when(), first);
+    press(&ui, Key::Escape);
+    assert!(!ui.get_offer_open());
+    wait(10_000);
+    assert!(!ui.get_offer_open(), "it asks once for each");
+    assert_eq!(copies(&folder.path()).len(), 2);
+}
+
+#[test]
 fn only_one_window_offers_a_copy() {
     let (_dir, _file, left) = crashed("");
     let first = window(&left.path(), None);
@@ -274,6 +316,10 @@ fn copies_of_the_first_format_are_read() {
         ("B1".into(), "42".into())
     );
     assert_eq!(ui.get_draft(), "=SUM(B1;");
+    for (arabic, words) in [(false, "digital signature"), (true, "توقيع")] {
+        let lost = ui.invoke_file_omissions("new.xlsx".into(), arabic);
+        assert!(lost.contains("XLSX") && lost.contains(words), "{lost}");
+    }
     ui.invoke_answer_offer(RecoveredAnswer::Restore);
     assert_eq!(ui.get_draft(), "=SUM(B1;", "there is no other one");
 }

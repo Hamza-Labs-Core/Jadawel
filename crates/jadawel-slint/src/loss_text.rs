@@ -6,9 +6,17 @@ use jadawel_core::{ExcelKind, Workbook};
 /// Sheets named one by one. The others are counted.
 const NAMED_SHEETS: usize = 3;
 
-/// The message above a file name. Empty if nothing is lost.
-pub(crate) fn for_copy(book: &Workbook, kind: ExcelKind, arabic: bool) -> String {
-    let list = list(book, kind, arabic);
+/// The message above a file name. Empty if nothing is lost. `missing` is what restored work
+/// has lost already.
+pub(crate) fn for_copy(
+    book: &Workbook,
+    kind: ExcelKind,
+    missing: &[LossKind],
+    arabic: bool,
+) -> String {
+    let lists = [list(book, kind, arabic), kinds(missing, arabic)];
+    let lists: Vec<_> = lists.into_iter().filter(|list| !list.is_empty()).collect();
+    let list = lists.join("\n");
     let macros = macros(book, kind, arabic);
     if list.is_empty() {
         return macros;

@@ -519,7 +519,7 @@ pub(crate) fn bind_editor_inner(
     win.on_file_omissions(move |name, arabic| {
         let e = editor.borrow();
         let kind = ExcelKind::of(Path::new(name.as_str())).unwrap_or_default();
-        crate::loss_text::for_copy(e.session.workbook(), kind, arabic).into()
+        crate::loss_text::for_copy(e.session.workbook(), kind, e.missing(), arabic).into()
     });
     win.on_excel_kind(|name| {
         let kind = ExcelKind::of(Path::new(name.as_str())).unwrap_or_default();
@@ -3052,8 +3052,8 @@ mod arabic_text_tests {
     #[test]
     fn omissions_and_errors_keep_ascii_digits_and_parity() {
         let demo = crate::demo_workbook();
-        let en = crate::loss_text::for_copy(&demo, ExcelKind::Xlsx, false);
-        let ar = crate::loss_text::for_copy(&demo, ExcelKind::Xlsx, true);
+        let en = crate::loss_text::for_copy(&demo, ExcelKind::Xlsx, &[], false);
+        let ar = crate::loss_text::for_copy(&demo, ExcelKind::Xlsx, &[], true);
         assert!(
             en.contains("XLSX") && en.contains("Pictures") && en.contains("Links in cells"),
             "en={en}"
