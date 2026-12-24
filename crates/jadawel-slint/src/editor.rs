@@ -11,6 +11,7 @@ mod point;
 mod point_sheets;
 mod replace;
 mod rules;
+mod sheets;
 mod size;
 mod table;
 
@@ -334,6 +335,7 @@ pub(crate) fn bind_editor_inner(
     brush::bind(win, &editor);
     areas::bind(win, &editor);
     go_to::bind(win, &editor);
+    sheets::bind(win, &editor);
     replace::bind(win, &editor);
     table::bind(win, &editor);
     rules::bind(win, &editor);
@@ -963,6 +965,7 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             r if missing::in_arabic(r).is_some() => missing::in_arabic(r).unwrap_or_default(),
             r if areas::in_arabic(r).is_some() => areas::in_arabic(r).unwrap_or_default(),
             r if brush::in_arabic(r).is_some() => brush::in_arabic(r).unwrap_or_default(),
+            r if sheets::in_arabic(r).is_some() => sheets::in_arabic(r).unwrap_or_default(),
             r if go_to::in_arabic(r).is_some() => go_to::in_arabic(r).unwrap_or_default(),
             size::WIDTH_MESSAGE => "اكتب عرض عمود بين 0 و255.",
             size::HEIGHT_MESSAGE => "اكتب ارتفاع صف بين 0 و409.5.",
@@ -2791,6 +2794,7 @@ impl Editor {
                 .map(|s| SharedString::from(s.name.as_str()))
                 .collect::<Vec<_>>(),
         ))));
+        self.sync_sheet_tools(w);
         w.set_sheet_name(sheet.name.as_str().into());
         let summary = sheet
             .charts

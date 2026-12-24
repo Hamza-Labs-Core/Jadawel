@@ -384,10 +384,10 @@ mod tests {
             assert!(area(bad).is_empty(), "{bad}");
         }
         let mut sheet = Sheet::new("تقرير 'أ'");
-        sheet.name_print_area(Some(MergedRange::clamped(1, 1, 4, 3)));
+        sheet.name_print_area(&[MergedRange::clamped(1, 1, 4, 3)]);
         assert_eq!(sheet.local_names[AREA], "'تقرير ''أ'''!$B$2:$D$5");
         assert_eq!(sheet.print_areas(), [MergedRange::clamped(1, 1, 4, 3)]);
-        sheet.name_print_area(None);
+        sheet.name_print_area(&[]);
         assert!(sheet.print_areas().is_empty());
         sheet
             .local_names

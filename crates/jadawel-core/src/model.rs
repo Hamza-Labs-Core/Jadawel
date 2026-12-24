@@ -803,6 +803,8 @@ pub struct Sheet {
     pub(crate) special: Arc<crate::keep::Special>,
     /// Cells have changed places, so what is kept may point to the wrong ones.
     pub(crate) moved: bool,
+    /// What happened before this became a copy of another sheet, wherever the two are now.
+    pub(crate) copied: Option<Arc<crate::keep::Copied>>,
     pub auto_filter: Option<crate::filter::AutoFilter>,
     pub(crate) filter_parts: crate::filter::FilterParts,
     /// Union of records hidden by worksheet and table criteria, excluding manual hides.
@@ -874,6 +876,7 @@ impl Sheet {
             kept: None,
             special: Default::default(),
             moved: false,
+            copied: None,
             auto_filter: None,
             filter_parts: Default::default(),
             table_filter_active: false,
@@ -1363,8 +1366,11 @@ impl Workbook {
     pub(crate) fn record(&mut self, step: crate::keep::Step) {
         let own = || self.sheets.iter().filter_map(|sheet| sheet.rules.as_ref());
         if self.source.is_some() || own().next().is_some() {
-            // Rules that somebody changed only follow the steps since then.
-            let is_apart = own().any(|rules| rules.starts_at(self.steps.len()));
+            // Rules that somebody changed, and copies, only follow the steps since then.
+            let count = self.steps.len();
+            let mut copies = self.sheets.iter().filter_map(|sheet| sheet.copied.as_ref());
+            let is_apart = own().any(|rules| rules.starts_at(count))
+                || copies.any(|copy| copy.starts_at(count));
             let last = self.steps.last().filter(|_| !is_apart);
             match last.and_then(|last| last.merged(&step)) {
                 Some(both) => *self.steps.last_mut().expect("there is one") = Arc::new(both),

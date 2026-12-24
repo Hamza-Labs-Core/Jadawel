@@ -451,11 +451,7 @@ fn settings_of_the_workbook_are_named() {
             None,
             "Excel's own name",
         ),
-        (
-            after(&names(r#"hidden="1""#, "Total")),
-            Some(K::Names),
-            "hidden name",
-        ),
+        (after(&names(r#"hidden="1""#, "Total")), None, "hidden name"),
         (
             after(&names(r#"comment="Net""#, "Total")),
             Some(K::Names),
@@ -465,6 +461,25 @@ fn settings_of_the_workbook_are_named() {
     ] {
         let expected: Vec<(K, &[usize])> = kind.into_iter().map(|k| (k, &[][..])).collect();
         check(package, &expected, what);
+    }
+}
+
+#[test]
+fn a_hidden_name_is_still_hidden_in_a_new_file() {
+    let names = r#"<definedNames><definedName name="Secret" hidden="1">Sales!$A$1</definedName><definedName name="Own" localSheetId="0" hidden="true">Sales!$A$2</definedName><definedName name="Seen">Sales!$A$3</definedName></definedNames>"#;
+    let mut session = open(&Package::new().after("xl/workbook.xml", "</sheets>", names));
+    for _ in 0..2 {
+        let saved = write_xlsx(session.workbook()).unwrap();
+        let package = Package::read(&saved);
+        let doc = roxmltree::Document::parse(package.text("xl/workbook.xml")).unwrap();
+        let names = doc.descendants().filter(|n| n.has_tag_name("definedName"));
+        let mut hidden: Vec<_> = names
+            .filter(|n| n.attribute("hidden") == Some("1"))
+            .filter_map(|n| n.attribute("name"))
+            .collect();
+        hidden.sort_unstable();
+        assert_eq!(hidden, ["Own", "Secret"]);
+        session = reopen(&saved);
     }
 }
 

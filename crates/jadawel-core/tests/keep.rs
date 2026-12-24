@@ -792,11 +792,9 @@ fn sheets_can_be_deleted_added_and_copied() {
 
     let mut session = open(&package);
     session.copy_sheet(1, None).unwrap();
-    // The notes belong to the first of the two, and the small charts name it.
-    assert_eq!(
-        losses(&session),
-        [(K::Comments, vec![2]), (K::Sparklines, vec![2])]
-    );
+    // The notes belong to the first of the two.
+    assert_eq!(losses(&session), [(K::Comments, vec![2])]);
+    assert_eq!(session.missing_on_copy(2), [K::Comments]);
     let saved = save("copied", &package, &session);
     let copy = saved
         .parts
@@ -804,16 +802,211 @@ fn sheets_can_be_deleted_added_and_copied() {
         .find(|p| p.starts_with("xl/worksheets/sheet") && *p != SALES && *p != ARABIC);
     let copy = saved.text(copy.unwrap());
     assert!(copy.contains("<conditionalFormatting") && copy.contains("rightToLeft"));
-    assert!(!copy.contains("legacyDrawing") && !copy.contains("sparkline"));
+    assert!(!copy.contains("legacyDrawing"));
+    // The small charts of the copy show its own cells.
+    let charts = format!("<xm:f>'{ARABIC_NAME} (2)'!A1:B1</xm:f>");
+    assert!(copy.replace("&apos;", "'").contains(&charts), "{copy}");
+    assert_eq!(saved.text(ARABIC), package.text(ARABIC));
+}
+
+/// The part of the only sheet that the file did not have.
+fn copy_in(saved: &Package) -> String {
+    let is_new = |p: &&String| p.starts_with("xl/worksheets/sheet") && *p != SALES && *p != ARABIC;
+    let mut parts = saved.parts.keys().filter(is_new);
+    let part = parts.next().unwrap();
+    assert!(parts.next().is_none());
+    saved.text(part).replace("&apos;", "'")
+}
+
+#[test]
+fn a_copy_also_names_what_its_original_has_lost() {
+    let package = Package::new()
+        .part("xl/ctrlProps/ctrlProp1.xml", "application/xml", "<x/>")
+        .link(SALES, "rId40", "ctrlProp", "../ctrlProps/ctrlProp1.xml");
+    let mut s = open(&package);
+    s.insert_rows(0, 0, 1).unwrap();
+    assert_eq!(losses(&s), [(K::Controls, vec![0])]);
+    assert_eq!(s.duplicate_sheet(0).unwrap(), 1);
+    assert_eq!(s.missing_on_copy(1), [K::Controls]);
+}
+
+#[test]
+fn a_copy_is_printed_like_its_sheet() {
+    let package = everything();
+    let mut s = open(&package);
+    assert_eq!(s.duplicate_sheet(1).unwrap(), 2);
+    let area = |first: u32| vec![MergedRange::clamped(first, 0, first + 4, 1)];
+    let check = |wb: &Workbook, row_break: u32, first: u32| {
+        let (sheet, copy) = (&wb.sheets[1], &wb.sheets[2]);
+        let (setup, mut of_copy) = (sheet.page_setup(), copy.page_setup());
+        assert_eq!(setup.landscape, Some(true));
+        assert_eq!(setup.row_breaks, [4]);
+        assert_eq!(setup.col_breaks, [1]);
+        assert!(setup.gridlines && setup.margins.is_some() && setup.fit.is_some());
+        assert_eq!(of_copy.row_breaks, [row_break]);
+        of_copy.row_breaks = vec![4];
+        assert_eq!(setup, of_copy);
+        assert_eq!(sheet.print_areas(), area(0));
+        assert_eq!(copy.print_areas(), area(first));
+    };
+    check(s.workbook(), 4, 0);
+    let saved = save("printed-copy", &package, &s);
+    check(open(&saved).workbook(), 4, 0);
+    // The rows of the copy move without those of its sheet.
+    s.insert_rows(2, 0, 1).unwrap();
+    check(s.workbook(), 5, 1);
+    let saved = save("printed-copy-moved", &package, &s);
+    check(open(&saved).workbook(), 5, 1);
+}
+
+/// Rows can move before a sheet is copied, on the copy, and on the original.
+#[test]
+fn a_copy_keeps_its_rules_when_rows_move() {
+    let package = everything();
+    let insert = |s: &mut EditSession, sheet: usize| {
+        s.insert_rows(sheet, 0, 1).unwrap();
+    };
+    for (name, before, on_copy, on_original) in [
+        ("copy-as-it-is", 0, 0, 0),
+        ("copy-of-moved", 1, 0, 0),
+        ("copy-then-moved", 0, 1, 0),
+        ("copy-then-original-moved", 0, 0, 1),
+        ("copy-of-moved-then-moved", 2, 1, 3),
+    ] {
+        let mut s = open(&package);
+        let rules = s.format_rules(1).len();
+        assert_eq!(rules, 2);
+        (0..before).for_each(|_| insert(&mut s, 1));
+        assert_eq!(s.duplicate_sheet(1).unwrap(), 2);
+        (0..on_copy).for_each(|_| insert(&mut s, 2));
+        (0..on_original).for_each(|_| insert(&mut s, 1));
+        assert_eq!(s.format_rules(1).len(), rules, "{name}");
+        assert_eq!(s.format_rules(2).len(), rules, "{name}");
+        for (kind, sheets) in losses(&s) {
+            let kept = [K::ConditionalFormatting, K::DataValidation, K::Sparklines];
+            assert!(!kept.contains(&kind), "{name}: {kind:?} on {sheets:?}");
+        }
+        let saved = save(name, &package, &s);
+        let original = saved.text(ARABIC).replace("&apos;", "'");
+        for (sheet, title, moved) in [
+            (original, ARABIC_NAME.to_owned(), before + on_original),
+            (
+                copy_in(&saved),
+                format!("{ARABIC_NAME} (2)"),
+                before + on_copy,
+            ),
+        ] {
+            let (first, last) = (1 + moved, 10 + moved);
+            for wanted in [
+                format!(r#"<conditionalFormatting sqref="A{first}:A{last}">"#),
+                format!(r#"<conditionalFormatting sqref="B{first}:B{last}">"#),
+                format!(r#"<dataValidation type="list" allowBlank="1" sqref="A{first}">"#),
+                format!("<xm:f>'{title}'!A{first}:B{first}</xm:f><xm:sqref>F{first}</xm:sqref>"),
+            ] {
+                assert!(sheet.contains(&wanted), "{name}: {wanted} in {sheet}");
+            }
+        }
+    }
+}
+
+#[test]
+fn sorting_a_copy_keeps_what_is_for_all_of_its_rows() {
+    let rule = r#"<conditionalFormatting sqref="A1:A10"><cfRule type="top10" priority="1" rank="3"/></conditionalFormatting><dataValidations count="1"><dataValidation type="whole" sqref="B1:B10"><formula1>7</formula1></dataValidation></dataValidations>"#;
+    let package = Package::new().after(ARABIC, "</sheetData>", rule);
+    let mut s = open(&package);
+    s.duplicate_sheet(1).unwrap();
+    s.sort_rows(2, 0, 9, 0, true).unwrap();
+    assert_eq!(s.format_rules(2).len(), 1);
+    assert_eq!(losses(&s), []);
+    let saved = save("sorted-copy", &package, &s);
+    let copy = copy_in(&saved);
+    for wanted in [
+        "<conditionalFormatting sqref=\"A1:A10\">",
+        "sqref=\"B1:B10\">",
+    ] {
+        assert!(copy.contains(wanted), "{copy}");
+    }
+}
+
+#[test]
+fn a_list_on_a_copy_reads_the_cells_of_the_copy() {
+    let list = |name: &str, rows: &str| format!("<formula1>'{name}'!{rows}</formula1>");
+    let words = "<formula1>\"نعم,لا\"</formula1>";
+    let package = full().replace(ARABIC, words, &list(ARABIC_NAME, "$B$1:$B$3"));
+    let mut s = open(&package);
+    s.duplicate_sheet(1).unwrap();
+    s.insert_rows(2, 1, 1).unwrap();
+    // Another one, of the copy.
+    s.duplicate_sheet(2).unwrap();
+    s.insert_rows(3, 1, 1).unwrap();
+    s.rename_sheet(3, "May").unwrap();
+    let saved = save("list-on-copies", &package, &s);
+    let sheets = saved
+        .parts
+        .keys()
+        .filter(|p| p.starts_with("xl/worksheets/sheet"));
+    let sheets: String = sheets
+        .map(|p| saved.text(p).replace("&apos;", "'"))
+        .collect();
+    for wanted in [
+        list(ARABIC_NAME, "$B$1:$B$3"),
+        list(&format!("{ARABIC_NAME} (2)"), "$B$1:$B$4"),
+    ] {
+        assert_eq!(sheets.matches(&wanted).count(), 1, "{wanted} in {sheets}");
+    }
+    let may = sheets.replace("'May'!", "May!");
+    assert!(
+        may.contains("<formula1>May!$B$1:$B$5</formula1>"),
+        "{sheets}"
+    );
+    assert!(!losses(&s)
+        .iter()
+        .any(|(kind, _)| *kind == K::DataValidation));
+}
+
+#[test]
+fn hidden_names_stay_hidden_on_a_copy() {
+    let package = everything();
+    let mut s = open(&package);
+    s.duplicate_sheet(0).unwrap();
+    let saved = save("hidden-names", &package, &s);
+    let book = saved.text(BOOK);
+    let doc = roxmltree::Document::parse(book).unwrap();
+    let names = doc
+        .descendants()
+        .filter(|n| n.attribute("name") == Some("Net"));
+    let names: Vec<_> = names
+        .map(|n| (n.attribute("localSheetId"), n.attribute("hidden")))
+        .collect();
+    assert_eq!(names, [(None, Some("1")), (Some("1"), Some("1"))], "{book}");
+}
+
+/// The copy comes first, and has the name that the sheet has in the file.
+#[test]
+fn a_copy_before_its_sheet_does_not_take_its_place_in_the_file() {
+    let package = full();
+    let mut session = open(&package);
+    let copy = session.duplicate_sheet(1).unwrap();
+    session.move_sheet(copy, 1).unwrap();
+    assert_eq!(losses(&session), [(K::Comments, vec![1])]);
+    let saved = save("copy-first", &package, &session);
     assert_eq!(saved.text(ARABIC), package.text(ARABIC));
 
-    // The copy of a sheet whose cells moved says what it cannot have.
-    let mut session = open(&package);
-    session.insert_rows(1, 0, 1).unwrap();
-    session.copy_sheet(1, None).unwrap();
-    assert!(losses(&session).contains(&(K::ConditionalFormatting, vec![2])));
-    let saved = save("moved-and-copied", &package, &session);
-    assert!(saved.text(ARABIC).contains(r#"sqref="A2:A11""#));
+    session.rename_sheet(2, "Before").unwrap();
+    session.rename_sheet(1, ARABIC_NAME).unwrap();
+    let mut alone = open(&package);
+    alone.rename_sheet(1, "Before").unwrap();
+    // The sheet of the file loses the same as without a copy.
+    let mut with_copy = losses(&session);
+    for (_, sheets) in &mut with_copy {
+        sheets.retain(|&sheet| sheet != 1);
+        sheets.iter_mut().for_each(|sheet| *sheet = (*sheet).min(1));
+    }
+    let in_sheets = |lost: Vec<(K, Vec<usize>)>| -> Vec<(K, Vec<usize>)> {
+        lost.into_iter().filter(|(_, s)| !s.is_empty()).collect()
+    };
+    assert_eq!(in_sheets(with_copy), in_sheets(losses(&alone)));
+    save("copy-with-the-old-name", &package, &session);
 }
 
 #[test]

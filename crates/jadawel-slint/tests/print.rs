@@ -11,7 +11,7 @@ use jadawel_core::{
     write_xlsx, Cell, CellValue, EditSession, GridLayout, Sheet, Viewport, Workbook,
 };
 use jadawel_render::{RenderTheme, Renderer};
-use jadawel_slint::print::{Desktop, Paper};
+use jadawel_slint::print::{to_pdf, Desktop, Paper};
 use jadawel_slint::{
     bind_editor_with_desktop, demo_workbook, ClipboardProvider, EditAction, JadawelEditor,
     PrintState,
@@ -321,6 +321,31 @@ fn hidden_rows_and_columns_are_not_printed() {
         };
         assert!(pages("Secret") == pages("Other words"), "rtl {rtl}");
     }
+}
+
+/// A hidden sheet is no part of the printed workbook, and a copy of a sheet has
+/// its print area.
+#[test]
+fn hidden_sheets_are_not_printed_and_copies_are() {
+    let mut session = EditSession::from_workbook(ledger(120, 3, false));
+    let area = [MergedRange::clamped(0, 0, 4, 2)];
+    session.set_print_area(0, &area).unwrap();
+    assert_eq!(session.duplicate_sheet(0).unwrap(), 1);
+    let book = |session: &EditSession| session.workbook().clone();
+    let pages = |book, sheet| to_pdf(book, sheet, "Ledger").unwrap().sheets.len();
+    assert_eq!(pages(book(&session), Some(1)), 1);
+    assert_eq!(pages(book(&session), None), 2);
+    session.set_print_area(0, &[]).unwrap();
+    let whole = pages(book(&session), Some(0));
+    assert!(whole > 1);
+    assert_eq!(pages(book(&session), None), whole + 1);
+    // The other one alone is all that is left of the workbook.
+    session.hide_sheet(0).unwrap();
+    assert_eq!(pages(book(&session), None), 1);
+    let third = session.duplicate_sheet(1).unwrap();
+    assert_eq!(pages(book(&session), None), 2);
+    session.hide_sheet(third).unwrap();
+    assert_eq!(pages(book(&session), None), 1);
 }
 
 /// A sheet from right to left starts at the right margin, the other at the left.

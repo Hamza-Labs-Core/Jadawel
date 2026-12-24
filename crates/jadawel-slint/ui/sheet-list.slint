@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: MPL-2.0
+// The list of sheets in the sheets pane: a click opens one, and dragging moves it.
+import { Tokens } from "@maktab-kit/kit.slint";
+import { Tool } from "widgets.slint";
+
+export global SheetTools {
+    /// The color of each visible sheet, transparent if it has none.
+    in property <[color]> colors;
+    /// The words for these colors: three for each name, plain, light and dark. -1 for none.
+    in property <[int]> color-words;
+    /// The color of the sheet that is open.
+    in property <bool> has-color;
+    in property <color> tab-color;
+    /// "duplicate", "up", "down", "hide" or "color" for the sheet that is open. The value is a
+    /// color code, or nothing for no color. `false` when it did not work.
+    callback run(string, string) -> bool;
+    /// Move a sheet to the place of another one, both counted without hidden sheets.
+    callback move-to(int, int) -> bool;
+    /// The pressed sheet in the list, and whether it is on its way.
+    in-out property <int> held: -1;
+    in-out property <bool> dragging;
+    public function let-go() {
+        self.held = -1;
+        self.dragging = false;
+    }
+    /// The words for a color, for screen readers.
+    pure public function words(number: int) -> string {
+        let name = floor(number / 3);
+        let tone = number - 3 * name;
+        return number < 0 ? "" : Tokens.rtl
+            ? ["أسود","أبيض","رمادي","أحمر","برتقالي","بني","أصفر","أخضر","فيروزي","أزرق","بنفسجي","وردي"][name] + ["", " فاتح", " داكن"][tone]
+            : ["", "light ", "dark "][tone] + ["black","white","gray","red","orange","brown","yellow","green","turquoise","blue","purple","pink"][name];
+    }
+}
+
+export component SheetList inherits Rectangle {
+    in property <[string]> sheets;
+    in property <int> active;
+    in property <bool> enabled: true;
+    callback open(int);
+    callback moved-sheet(int, int);
+    /// The open sheet is at this place in the list.
+    callback reveal(length);
+    /// The part of the list that can be seen, and a request for another one.
+    in property <length> view-top;
+    in property <length> view-height: root.height;
+    callback scroll(length);
+    out property <bool> hovered: area.has-hover || SheetTools.held >= 0;
+
+    private property <length> step: 36px;
+    private property <int> last: root.sheets.length - 1;
+    private property <int> under: clamp(floor(root.pointer / root.step), 0, root.last);
+    /// How far the list went under the pointer since that moved.
+    private property <length> scrolled;
+    private property <length> pointer: area.mouse-y + root.scrolled;
+    /// The gap that it would go to: 0 is before the first sheet.
+    private property <int> gap: clamp(round(root.pointer / root.step), 0, root.sheets.length);
+
+    height: root.sheets.length * root.step;
+    changed active => { root.reveal(root.active * root.step); }
+    init => { SheetTools.let-go(); }
+
+    // A sheet that is held near an edge goes on to those that cannot be seen.
+    Timer {
+        interval: 30ms;
+        running: SheetTools.dragging;
+        triggered => {
+            let at = root.pointer - root.view-top;
+            let by = at < 20px ? -6px : at > root.view-height - 20px ? 6px : 0px;
+            let old = root.view-top;
+            let new = clamp(old + by, 0px, max(0px, root.height - root.view-height));
+            if (new != old) {
+                root.scrolled += new - old;
+                root.scroll(new);
+            }
+        }
+    }
+    if area.has-hover && !SheetTools.dragging && root.enabled && root.under != root.active: Rectangle {
+        y: root.under * root.step; height: 34px; border-radius: 6px; background: Tokens.surface;
+    }
+    for sheet[i] in root.sheets: Tool {
+        x: 0px; y: i * root.step; width: root.width; height: 34px; size: 12px;
+        private property <int> word: i < SheetTools.color-words.length ? SheetTools.color-words[i] : -1;
+        label: sheet; description: self.word < 0 ? sheet : sheet + (Tokens.rtl ? "، " : ", ") + SheetTools.words(self.word); list-item: true; active: i == root.active; available: root.enabled;
+        opacity: SheetTools.dragging && i == SheetTools.held ? 0.5 : self.available ? 1 : 0.38;
+        clicked => { root.open(i); }
+        if i < SheetTools.colors.length && SheetTools.colors[i].alpha > 0: Rectangle {
+            x: Tokens.rtl ? parent.width - 5px : 2px; y: 8px; width: 3px; height: 18px; border-radius: 1.5px;
+            background: SheetTools.colors[i];
+            // A color like the page is seen by its edge.
+            border-width: 0.5px; border-color: Tokens.border-control;
+        }
+    }
+    if SheetTools.dragging: Rectangle {
+        y: clamp(root.gap * root.step - 2px, 0px, root.height - 2px); height: 2px; border-radius: 1px;
+        background: Tokens.accent;
+    }
+    area := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: SheetTools.dragging ? MouseCursor.grabbing : MouseCursor.pointer;
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                root.scrolled = 0px;
+                SheetTools.held = root.under;
+                SheetTools.dragging = false;
+            } else if (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left) {
+                root.scrolled = 0px;
+                root.drop();
+            } else if (ev.kind == PointerEventKind.cancel) {
+                SheetTools.let-go();
+            }
+        }
+        // The wheel says where the pointer is, too.
+        scroll-event(ev) => { root.scrolled = 0px; reject }
+        moved => {
+            root.scrolled = 0px;
+            if (self.pressed && SheetTools.held >= 0 && abs((self.mouse-y - self.pressed-y) / 1px) > 6) { SheetTools.dragging = true; }
+        }
+    }
+    function drop() {
+        if (SheetTools.held < 0) { return; }
+        let from = SheetTools.held;
+        let was-dragging = SheetTools.dragging;
+        let to = root.gap > from ? root.gap - 1 : root.gap;
+        SheetTools.let-go();
+        if (!was-dragging) {
+            if (area.has-hover) { root.open(from); }
+        } else if (to != from) {
+            root.moved-sheet(from, to);
+        }
+    }
+}

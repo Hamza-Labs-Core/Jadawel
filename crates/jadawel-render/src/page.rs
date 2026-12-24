@@ -316,6 +316,7 @@ impl Renderer {
                     rtl,
                     number_format,
                     date_1904,
+                    signs,
                     colors,
                 } => {
                     page.push_clip(full);
@@ -327,6 +328,7 @@ impl Renderer {
                         *rtl,
                         number_format.as_deref(),
                         *date_1904,
+                        *signs,
                         colors,
                         theme,
                         dl.zoom,

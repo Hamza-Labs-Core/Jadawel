@@ -79,7 +79,7 @@ kinds! {
     /// Check boxes that are a cell format.
     CellCheckboxes,
     CalcSettings,
-    /// Names that are hidden, have a note, or point nowhere.
+    /// Names that have a note, or point nowhere.
     Names,
     IgnoredErrors,
     Watches,
@@ -687,7 +687,6 @@ const NAMES: Known = Known {
     children: &[("definedName", Child::Known(&NAME))],
 };
 const NAME: Known = Known {
-    // `workbook` looks at hidden names.
     attributes: &["name", "localSheetId", "hidden", "space"],
     lost: &[
         ("comment", K::Names, &[""]),
@@ -1050,12 +1049,7 @@ impl Unkept {
     pub(crate) fn workbook(&mut self, root: Node<'_, '_>) {
         walk(root, &WORKBOOK, &mut self.kinds);
         for name in child(root, "definedNames").into_iter().flat_map(elements) {
-            // Excel hides the names it makes itself again.
-            let own = name
-                .attribute("name")
-                .is_some_and(|n| n.to_ascii_lowercase().starts_with("_xlnm."));
-            let hidden = name.attribute("hidden").is_some_and(|v| !OFF.contains(&v));
-            if (hidden && !own) || name.text().is_none() {
+            if name.text().is_none() {
                 self.kinds.insert(K::Names);
             }
         }
@@ -1363,6 +1357,8 @@ pub(crate) fn element(node: Node<'_, '_>) -> KindSet {
         match rule.map(|(_, rule)| *rule) {
             _ if !is_main(node) => found.insert(K::Other),
             Some(Lost(kind)) => found.insert(kind),
+            // They are written back, unless they no longer have a place.
+            _ if matches!(name, "rowBreaks" | "colBreaks") => found.insert(K::Other),
             Some(_) => {}
             None => found.insert(K::Other),
         }

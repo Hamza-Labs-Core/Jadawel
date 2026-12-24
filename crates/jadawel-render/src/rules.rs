@@ -4,7 +4,7 @@ use jadawel_core::layout::Rect;
 use jadawel_core::model::Color;
 use jadawel_core::rules::{Icon, Shape};
 use tiny_skia::{
-    GradientStop, LinearGradient, Mask, Paint, Path, PathBuilder, Pixmap, Point, Shader,
+    FillRule, GradientStop, LinearGradient, Mask, Paint, Path, PathBuilder, Pixmap, Point, Shader,
     SpreadMode, Transform,
 };
 

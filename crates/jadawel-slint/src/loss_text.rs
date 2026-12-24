@@ -52,6 +52,22 @@ fn macros(book: &Workbook, kind: ExcelKind, arabic: bool) -> String {
     }
 }
 
+/// What a copy of a sheet does not have. Nothing if it has everything.
+pub(crate) fn for_sheet_copy(missing: &[LossKind], arabic: bool) -> Option<String> {
+    if missing.is_empty() {
+        return None;
+    }
+    let names = missing.iter().map(|&kind| match name(kind) {
+        (_, ar) if arabic => ar,
+        (en, _) => en,
+    });
+    let names = names.collect::<Vec<_>>().join(" · ");
+    Some(match arabic {
+        true => format!("ليس في النسخة كل ما في الورقة. ينقصها: {names}"),
+        false => format!("The copy does not have everything. Missing: {names}"),
+    })
+}
+
 /// A line for each kind of content that saving leaves out, with its sheets.
 pub(crate) fn list(book: &Workbook, kind: ExcelKind, arabic: bool) -> String {
     let lines: Vec<_> = losses_on_save_as(book, kind)
@@ -238,8 +254,8 @@ fn name(kind: LossKind) -> (&'static str, &'static str) {
         CellCheckboxes => ("Check boxes in cells", "مربعات الاختيار في الخلايا"),
         CalcSettings => ("Calculation settings", "إعدادات الحساب"),
         Names => (
-            "Details of defined names, such as notes and hidden names",
-            "تفاصيل الأسماء المعرّفة مثل الملاحظات والأسماء المخفية",
+            "Details of defined names, such as notes",
+            "تفاصيل الأسماء المعرّفة، مثل الملاحظات",
         ),
         IgnoredErrors => (
             "Error warnings that were turned off",
@@ -300,6 +316,18 @@ mod tests {
             assert!(ar.chars().any(|c| ('\u{0621}'..='\u{064a}').contains(&c)));
             assert!(seen.insert(ar), "{ar}");
         }
+    }
+
+    #[test]
+    fn a_copy_says_what_it_does_not_have() {
+        assert_eq!(for_sheet_copy(&[], false), None);
+        let missing = [LossKind::Comments, LossKind::Slicers];
+        assert_eq!(
+            for_sheet_copy(&missing, false).unwrap(),
+            "The copy does not have everything. Missing: Notes and comments · Slicers and timelines"
+        );
+        let arabic = for_sheet_copy(&missing, true).unwrap();
+        assert!(arabic.contains("النسخة") && arabic.contains("الملاحظات والتعليقات"));
     }
 
     #[test]

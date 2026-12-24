@@ -165,6 +165,8 @@ jobs:
             ${{ runner.temp }}/website/name-box-??-*.png
             ${{ runner.temp }}/website/several-areas-??-*.png
             ${{ runner.temp }}/website/special-cells-??-*.png
+            ${{ runner.temp }}/website/sheets-??-*.png
+            ${{ runner.temp }}/website/sheet-color-??-*.png
             ${{ runner.temp }}/website/editor-??-light.png
             ${{ runner.temp }}/website/sales-??-*.xlsx
             ${{ runner.temp }}/website/detail-??-*.png

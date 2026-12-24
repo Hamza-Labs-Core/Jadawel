@@ -169,9 +169,9 @@ fn window_after_update(
             let name = path.file_name().unwrap_or(path.as_os_str());
             let name = name.to_string_lossy();
             win.set_message(if win.get_ui_rtl() {
-                format!("تعذّر فتح «{name}» الذي كان مفتوحًا قبل التحديث. تحقّق من وجود الملف في مكانه.")
+                format!("تعذّر فتح «\u{2068}{name}\u{2069}» الذي كان مفتوحًا قبل التحديث. تحقّق من وجود الملف في مكانه.")
             } else {
-                format!("Could not open “{name}”, which was open before the update. Check that the file is still in its place.")
+                format!("Could not open “\u{2068}{name}\u{2069}”, which was open before the update. Check that the file is still in its place.")
             }.into());
             Ok(win)
         }
