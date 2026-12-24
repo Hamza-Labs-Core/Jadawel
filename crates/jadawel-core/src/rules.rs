@@ -526,6 +526,12 @@ impl SheetRules {
                 match found {
                     Found::Unknown => break,
                     Found::No => continue,
+                    // A gradient or a pattern would be here.
+                    Found::Format
+                        if rule.format.has_other_fill && look.format.fill_color.is_none() =>
+                    {
+                        break;
+                    }
                     Found::Format => look.add(&rule.format),
                     Found::Fill(color) => {
                         look.format.fill_color.get_or_insert(color);
