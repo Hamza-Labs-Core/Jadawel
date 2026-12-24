@@ -344,6 +344,48 @@ fn a_rule_is_added_changed_moved_and_deleted_in_the_pane() {
     assert_eq!(form.get_message(), "لا توجد هنا قواعد لمسحها.");
 }
 
+/// Where the first button with this name is.
+fn left(w: &JadawelEditor, label: &str) -> f32 {
+    i_slint_backend_testing::ElementHandle::find_by_accessible_label(w, label)
+        .find(|e| e.size().width > 0. && e.size().height > 0.)
+        .unwrap_or_else(|| panic!("no element {label:?}"))
+        .absolute_position()
+        .x
+}
+
+#[test]
+fn the_buttons_over_the_rules_begin_where_the_language_does() {
+    let over = [
+        ["Edit rule", "Move rule up", "Move rule down", "Delete rule"],
+        [
+            "تعديل القاعدة",
+            "نقل القاعدة إلى الأعلى",
+            "نقل القاعدة إلى الأسفل",
+            "حذف القاعدة",
+        ],
+    ];
+    let under = [["Cancel", "Apply"], ["إلغاء", "تطبيق"]];
+    for rtl in [false, true] {
+        let w = numbers();
+        // High enough to show the whole pane.
+        let size = LogicalSize::new(1440., 1800.);
+        w.window().set_size(size.to_physical(1.));
+        w.window().dispatch_event(WindowEvent::Resized { size });
+        click(&w, "Conditional formatting");
+        w.set_ui_rtl(rtl);
+        assert!(run(&w, "new", 4, "") && run(&w, "cells", 0, "A1:A3"));
+        let is_ordered = |names: &[&str]| {
+            names.windows(2).all(|pair| match rtl {
+                true => left(&w, pair[0]) > left(&w, pair[1]),
+                false => left(&w, pair[0]) < left(&w, pair[1]),
+            })
+        };
+        assert!(is_ordered(&under[usize::from(rtl)]));
+        assert!(run(&w, "apply", 0, ""));
+        assert!(is_ordered(&over[usize::from(rtl)]));
+    }
+}
+
 #[test]
 fn filled_cells_get_the_rules_too() {
     let w = numbers();
