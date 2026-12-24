@@ -40,7 +40,7 @@ slint = { version = "=1.19.1", default-features = false, features = ["std", "com
 slint-build = "=1.19.1"
 # The shared Maktab desktop chrome. Its native window feature is turned on by
 # `jadawel-slint/winit` only, so the embeddable component stays free of it.
-maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.27", default-features = false }
+maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.35", default-features = false }
 i-slint-backend-testing = "=1.19.1"
 
 [profile.release]

@@ -278,6 +278,17 @@ fn help_asks_in_jadawel_before_it_opens_the_website() {
     press(&ui, &[Key::Escape.into()]);
     assert_eq!(ui.get_dialog(), "", "it is asked once");
     assert!(opened.borrow().is_empty());
+
+    // It waits for the system's own window too.
+    ui.set_choosing(true);
+    ui.invoke_ask_online(site.into());
+    wait(1);
+    assert_eq!(ui.get_dialog(), "");
+    ui.set_choosing(false);
+    wait(1);
+    assert_eq!(ui.get_dialog(), "online");
+    press(&ui, &[Key::Escape.into()]);
+    assert_eq!(ui.get_dialog(), "");
 }
 
 /// Every way the keys can go: the cells, the title bar, the command field and
@@ -382,14 +393,15 @@ fn the_arrows_home_and_end_follow_arabic_text_in_a_cell_and_the_formula_bar() {
     assert_eq!(ui.get_draft(), "مبوحر");
     ui.invoke_focus_formula();
     press(&ui, &[Key::End.into()]);
-    write(" 12");
-    // By a word: over the number, and over the word before it.
+    write(" نور");
+    // By a word: to where it starts, and then over the word before it.
     press(&ui, &[by_word.into(), Key::RightArrow.into()]);
-    write("+");
+    write("و");
+    press(&ui, &[by_word.into(), Key::RightArrow.into()]);
     press(&ui, &[by_word.into(), Key::RightArrow.into()]);
     press(&ui, &[Key::Shift.into(), Key::LeftArrow.into()]);
     write("ن");
-    assert_eq!(ui.get_draft(), "نبوحر +12");
+    assert_eq!(ui.get_draft(), "نبوحر ونور");
 }
 
 #[test]

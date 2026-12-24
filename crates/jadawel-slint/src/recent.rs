@@ -39,7 +39,7 @@ fn remember_in(win: &JadawelEditor, folder: Option<PathBuf>) {
         recent.opened(Path::new(own.as_str()));
     }
     let list = recent.clone();
-    win.on_saved_as(move |path| list.opened(Path::new(path.as_str())));
+    win.on_saved_as(move |path| list.saved(Path::new(path.as_str())));
     let weak = win.as_weak();
     win.on_open_files(move || {
         if let Some(win) = weak.upgrade() {
@@ -80,6 +80,7 @@ fn ask(win: &JadawelEditor, recent: &Shown) {
         many: true,
     };
     let weak = win.as_weak();
+    win.set_choosing(true);
     files::open(win.window(), question, move |answer| {
         let Some(win) = weak.upgrade() else { return };
         match answer {
@@ -92,7 +93,10 @@ fn ask(win: &JadawelEditor, recent: &Shown) {
                 win.invoke_open_dialog("open".into(), start.into());
             }
         }
+        win.set_choosing(files::asking());
     });
+    // Answered already, or another one is open.
+    win.set_choosing(files::asking());
 }
 
 /// Ask where to save, or to export, with the system's window, or for a path
@@ -137,6 +141,7 @@ fn ask_save(win: &JadawelEditor, export: bool) {
             .into_owned(),
     };
     let weak = win.as_weak();
+    win.set_choosing(true);
     files::save(win.window(), question, move |answer| {
         let Some(win) = weak.upgrade() else { return };
         match answer {
@@ -145,13 +150,18 @@ fn ask_save(win: &JadawelEditor, export: bool) {
                     save_to(&win, path, export);
                 }
             }
-            Answer::Cancelled => {}
+            Answer::Cancelled if export => {}
+            // The window stays open.
+            Answer::Cancelled => win.invoke_save_cancelled(),
             Answer::Unavailable => {
                 let kind = if export { "export" } else { "save" };
                 win.invoke_open_dialog(kind.into(), suggested);
             }
         }
+        win.set_choosing(files::asking());
     });
+    // Answered already, or another one is open.
+    win.set_choosing(files::asking());
 }
 
 fn kind_name(kind: ExcelKind, rtl: bool) -> &'static str {
@@ -178,6 +188,9 @@ fn save_to(win: &JadawelEditor, path: &Path, export: bool) {
             }
             .into(),
         );
+        if !export {
+            win.invoke_save_cancelled();
+        }
         return;
     };
     if !export && win.get_can_replace() && place.own {
@@ -268,6 +281,7 @@ mod tests {
     use crate::reopen::Opening;
     use crate::{EditAction, RecentFiles};
     use jadawel_core::{Cell, CellValue};
+    use slint::platform::{Key, WindowEvent};
     use slint::Model;
 
     thread_local! {
@@ -294,6 +308,8 @@ mod tests {
             let folder = std::env::temp_dir().join(name);
             let _ = std::fs::remove_dir_all(&folder);
             std::fs::create_dir_all(&folder).unwrap();
+            // These files are temporary ones, which the list leaves out.
+            maktab_kit::recent::stand_in_temporary(folder.join("none"));
             Self(folder)
         }
         fn file(&self, name: &str) -> PathBuf {
@@ -515,6 +531,101 @@ mod tests {
         assert!(jadawel_core::parse_file(&old, &Default::default()).is_ok());
         assert!(win.get_replace_path().is_empty(), "good for one time");
         assert!(answers.borrow().is_empty());
+    }
+
+    fn press(win: &JadawelEditor, key: Key) {
+        let text = slint::SharedString::from(key);
+        win.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        win.window()
+            .dispatch_event(WindowEvent::KeyReleased { text });
+    }
+
+    fn close(win: &JadawelEditor) {
+        win.window().dispatch_event(WindowEvent::CloseRequested);
+        assert_eq!(win.get_dialog(), "discard");
+        assert!(win.window().is_visible());
+    }
+
+    #[test]
+    fn the_window_closes_once_the_workbook_has_a_file() {
+        let folder = Folder::new("close");
+        let (new, typed) = (folder.0.join("new.xlsx"), folder.0.join("typed.xlsx"));
+        let answers = Rc::new(RefCell::new(vec![
+            Answer::Cancelled,
+            Answer::Files(vec![folder.0.join("no folder").join("new.xlsx")]),
+            Answer::Files(vec![new.clone()]),
+        ]));
+        let next = answers.clone();
+        files::stand_in_save(move |_| next.borrow_mut().remove(0));
+        let (win, _) = folder.window(None);
+        win.set_draft("typed".into());
+
+        // A key that is held down answers nothing, and Escape keeps editing.
+        close(&win);
+        for key in [Key::Return, Key::Space] {
+            let text = key.into();
+            win.window()
+                .dispatch_event(WindowEvent::KeyPressRepeated { text });
+        }
+        assert_eq!(win.get_dialog(), "discard");
+        press(&win, Key::Escape);
+        assert!(win.get_dialog().is_empty() && win.window().is_visible());
+        assert_eq!(win.get_draft(), "typed");
+        assert_eq!(answers.borrow().len(), 3);
+
+        // No place, then a place that does not work: the window stays, with everything in it.
+        for left in [2, 1] {
+            close(&win);
+            press(&win, Key::Return);
+            assert_eq!(answers.borrow().len(), left);
+            assert!(win.window().is_visible() && win.get_dirty());
+            assert!(win.get_dialog().is_empty() && !win.get_closing());
+            assert!(win.get_workbook_path().is_empty());
+        }
+        assert!(!win.get_message().is_empty(), "it says what went wrong");
+        close(&win);
+        press(&win, Key::Return);
+        assert!(!win.window().is_visible(), "{}", win.get_message());
+        let book = jadawel_core::parse_file(&new, &Default::default()).unwrap();
+        let value = &book.sheets[0].get_cell(0, 0).unwrap().value;
+        assert!(format!("{value:?}").contains("typed"));
+
+        // The same where the path is typed.
+        files::stand_in_save(|_| Answer::Unavailable);
+        let (win, _) = folder.window(None);
+        win.set_draft("typed".into());
+        close(&win);
+        press(&win, Key::Return);
+        assert_eq!(win.get_dialog(), "save");
+        press(&win, Key::Escape);
+        assert!(win.get_dialog().is_empty() && win.get_dirty());
+        assert!(win.window().is_visible() && !win.get_closing());
+        close(&win);
+        press(&win, Key::Return);
+        win.set_parameter(typed.to_string_lossy().as_ref().into());
+        press(&win, Key::Return);
+        assert!(!win.window().is_visible(), "{}", win.get_message());
+        assert!(typed.exists());
+    }
+
+    #[test]
+    fn a_formula_that_is_refused_keeps_the_window_open() {
+        let folder = Folder::new("refused");
+        files::stand_in_save(|_| panic!("there is nothing to save yet"));
+        let (win, _) = folder.window(None);
+        win.set_draft("=SUM(A2+)".into());
+        close(&win);
+        press(&win, Key::Return);
+        assert!(win.window().is_visible() && win.get_dialog().is_empty());
+        assert!(!win.get_closing() && !win.get_message().is_empty());
+        assert_eq!(win.get_draft(), "=SUM(A2+)");
+        // Discard changes closes without a file.
+        close(&win);
+        press(&win, Key::Backtab);
+        press(&win, Key::Return);
+        assert!(!win.window().is_visible());
+        assert!(win.get_workbook_path().is_empty());
     }
 
     #[test]

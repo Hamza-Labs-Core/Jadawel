@@ -5,6 +5,7 @@ import {
     ResizeFrame, Tokens, Accents, KitText, PaletteItem, TooltipLayer, TooltipState,
     IconButton, StateIcon, StateKind, Icon, Tooltip, FormatIcons, InsertIcons, AppIcons, EditIcons,
     UpdateBanner, UpdatePhase, SaveDialog, SaveQuestion, RecentFile, RecentFiles, MissingFile,
+    OpeningFile, FileNames, UnsavedAnswer, UnsavedDialog, UnsavedOccasion,
     MaktabSettings, MaktabHelp,
 } from "@maktab-kit/kit.slint";
 import { TitleBar } from "editor-caption.slint";
@@ -21,7 +22,7 @@ import { OldResults, OldResultsPane } from "old-results-pane.slint";
 import { SheetList, SheetTools } from "sheet-list.slint";
 import { ColourDialog, NumberFormatDialog } from "format-dialogs.slint";
 import { FormulaHelp, HelpCard, FunctionsDialog } from "formula-help.slint";
-export { Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, RecentFile, RecentFiles }
+export { Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, RecentFile, RecentFiles, FileNames, UnsavedAnswer, UnsavedOccasion }
 
 export enum EditAction {
     commit, cancel, undo, redo, save, export, zoom, clear,
@@ -79,6 +80,31 @@ export component JadawelEditor inherits Window {
         // Until the app joins the window to the shared Settings.
         Tokens.dark = false;
     }
+    /// The app menu of macOS. Without it, Cmd+Q ends the app past the question
+    /// about unsaved changes.
+    in property <bool> app-menu;
+    if root.app-menu: MenuBar {
+        Menu {
+            title: root.ui-rtl ? "جداول" : "Jadawel";
+            MenuItem {
+                title: KitText.settings;
+                activated => { MaktabSettings.open(); }
+            }
+            MenuItem {
+                title: KitText.help;
+                activated => { MaktabHelp.open(""); }
+            }
+            MenuSeparator {}
+            MenuItem {
+                title: root.ui-rtl ? "إنهاء جداول" : "Quit Jadawel";
+                role: quit;
+                activated => { root.ask-to-quit(); }
+            }
+        }
+    }
+    /// Quit, as the close button does it.
+    // Not named `quit`: `role: quit` above would then mean this function.
+    public function ask-to-quit() { root.chrome("close"); }
     /// True when the workbook on screen came from, or was saved to, a file on this device.
     in property <bool> on-disk;
     /// Which Maktab suite apps were found on this device, in switcher order.
@@ -128,20 +154,54 @@ export component JadawelEditor inherits Window {
     callback restore-view(string);
     public function ask-update(ask: bool) {
         if (ask) {
+            root.closing = false;
             root.update-asking = true;
             root.show-update-question();
         } else if (root.update-asking) {
             root.update-asking = false;
             root.save-warning = "";
             root.dismiss();
+            root.message = root.refused;
         }
+        root.refused = "";
+    }
+    /// Why what is typed cannot be saved. That calls the update off, so that it can be put right.
+    private property <string> refused;
+    /// Save was chosen in the question before the window closes. It closes once everything
+    /// is saved. A save that is cancelled or fails goes back to the workbook.
+    out property <bool> closing;
+    /// The window can close when nothing is left to save.
+    function close-saved() {
+        root.closing = false;
+        if (root.dirty || root.pending) { root.focus-work(false); } else { root.discard(); }
+    }
+    /// The user chose no place for the file. An update asks again.
+    public function save-cancelled() {
+        if (root.closing) {
+            root.closing = false;
+            if (root.dialog == "") { root.focus-work(false); }
+        } else if (root.update-asking) { root.show-update-question(); }
     }
     function show-update-question() {
         root.confirming-stale = false;
         root.omissions = "";
         root.formats-open = false;
         root.dialog = "update";
-        confirm-button.focus();
+        unsaved.ask();
+    }
+    /// The question about unsaved changes shows.
+    out property <bool> unsaved-open: unsaved.open;
+    function answer-unsaved(chosen: UnsavedAnswer) {
+        if (chosen == UnsavedAnswer.keep) { root.dismiss(); return; }
+        if (root.update-asking) {
+            if (chosen == UnsavedAnswer.save) { root.quick-save(false); } else { root.update-answer(true); }
+            return;
+        }
+        root.dialog = "";
+        if (chosen == UnsavedAnswer.save) {
+            root.closing = true;
+            root.quick-save(false);
+        } else { root.discard(); }
     }
     /// Close what is open, as its Cancel does.
     public function close-dialogs() {
@@ -246,7 +306,9 @@ export component JadawelEditor inherits Window {
     in property <float> scroll-y-ratio;
     callback scroll-to(bool, float);
     private property <bool> file-dialog: root.dialog == "save" || root.dialog == "export";
-    private property <bool> buttons-only: root.dialog == "discard" || root.dialog == "update" || root.dialog == "delete" || root.dialog == "online" || root.confirming-stale;
+    /// Save, Keep editing or Discard changes: before the window closes, and before an update.
+    private property <bool> asks-to-save: root.dialog == "discard" || root.dialog == "update";
+    private property <bool> buttons-only: root.dialog == "delete" || root.dialog == "online" || root.confirming-stale;
     out property <string> recalc-warning: !root.recalc-incomplete ? ""
         : root.unsupported-formulas ? (root.ui-rtl ? "قد تكون بعض النتائج قديمة." : "Some results may be out of date.")
         : (root.ui-rtl ? "لم يُكمل جداول حساب الصيغ، لذلك قد تكون بعض النتائج قديمة." : "Jadawel could not finish working out the formulas, so some results may be out of date.");
@@ -413,6 +475,7 @@ export component JadawelEditor inherits Window {
     callback chart-tip(float,float) -> string;
     in-out property <string> chart-hover;
     callback printable(string) -> bool;
+    /// Close the window. Changes that are not saved go with it.
     callback discard();
 
     public function focus-grid() {
@@ -654,14 +717,9 @@ export component JadawelEditor inherits Window {
     function jump-cell(kind: string, extend: bool) {
         if (!root.update-installing && root.jump(kind,extend)) { root.focus-grid(); }
     }
-    /// What goes when the window closes now.
-    out property <string> discard-note: !root.pending
-        ? (root.ui-rtl ? "ستفقد كل التغييرات غير المحفوظة." : "All changes that are not saved will be lost.")
-        : root.dirty
-        ? (root.ui-rtl ? "ستفقد ما تكتبه الآن وكل التغييرات الأخرى غير المحفوظة." : "What you are typing and all other changes that are not saved will be lost.")
-        : (root.ui-rtl ? "ستفقد ما تكتبه الآن." : "What you are typing will be lost.");
     public function open-dialog(kind: string, value: string) {
         if (root.update-installing || (root.update-asking && kind != "save")) { return; }
+        if (root.closing && kind != "save" && kind != "discard") { return; }
         if (kind == "discard" || root.action(EditAction.commit,0)) {
             root.confirming-stale = false;
             losses.content-y = 0px;
@@ -672,7 +730,9 @@ export component JadawelEditor inherits Window {
             root.omissions-kind = root.excel-kind(value);
             root.parameter = value;
             root.formats-open = false;
-            if (kind == "discard" || kind == "delete") {
+            if (kind == "discard") {
+                unsaved.ask();
+            } else if (kind == "delete") {
                 cancel-button.focus();
             } else {
                 parameter-field.focus();
@@ -686,7 +746,9 @@ export component JadawelEditor inherits Window {
     callback open-online(string);
     /// The page to ask about once the question that is open now is answered.
     private property <string> online-later;
-    private property <bool> no-question: root.dialog == "" && root.save-warning == "" && RecentFiles.missing == ""
+    /// The system's window asks for a file, or where to save.
+    in property <bool> choosing;
+    private property <bool> no-question: !root.choosing && root.dialog == "" && root.save-warning == "" && RecentFiles.missing == ""
         && !root.update-asking && !root.update-installing;
     changed no-question => {
         if (root.no-question && root.online-later != "") { root.ask-online(root.online-later); }
@@ -702,12 +764,6 @@ export component JadawelEditor inherits Window {
         cancel-button.focus();
     }
     function cycle-dialog(backwards: bool) {
-        if (root.dialog == "update") {
-            if (cancel-button.has-focus) { if (backwards) { confirm-button.focus(); } else { skip-button.focus(); } }
-            else if (skip-button.has-focus) { if (backwards) { cancel-button.focus(); } else { confirm-button.focus(); } }
-            else if (backwards) { skip-button.focus(); } else { cancel-button.focus(); }
-            return;
-        }
         if (cancel-button.has-focus) {
             if (backwards && !root.buttons-only) { parameter-field.focus(); }
             else { confirm-button.focus(); }
@@ -734,6 +790,7 @@ export component JadawelEditor inherits Window {
         } else { root.focus-grid(); }
     }
     public function dismiss() {
+        unsaved.open = false;
         if (root.update-asking) {
             // Cancel keeps the window open. In the save dialog it goes back to the question.
             root.message = "";
@@ -741,6 +798,7 @@ export component JadawelEditor inherits Window {
             return;
         }
         let online = root.dialog == "online";
+        root.closing = false;
         root.confirming-stale = false;
         root.omissions = "";
         root.replace-path = "";
@@ -754,8 +812,7 @@ export component JadawelEditor inherits Window {
             root.confirming-stale = true;
             root.message = "";
             cancel-button.focus();
-        } else if (root.dialog == "discard") { root.discard(); }
-        else if (root.dialog == "update") { root.quick-save(false); }
+        }
         else if (root.dialog == "online") { root.dismiss(); root.open-online(root.online-address); }
         else if (root.dialog == "open") {
             if (root.is-file(root.parameter)) { root.dismiss(); root.open-path(root.parameter); }
@@ -764,7 +821,10 @@ export component JadawelEditor inherits Window {
         else if (root.action(root.dialog == "export" ? EditAction.export :
                      root.dialog == "save" ? EditAction.save :
                      root.dialog == "delete" ? EditAction.delete-sheet : EditAction.rename,0)) {
-            if (root.update-asking) { root.update-answer(true); } else { root.dismiss(); }
+            if (root.update-asking) { root.update-answer(true); return; }
+            let close = root.closing;
+            root.dismiss();
+            if (close) { root.close-saved(); }
         }
     }
     function move-cell(dr: int, dc: int, extend: bool) {
@@ -1276,7 +1336,8 @@ export component JadawelEditor inherits Window {
             }
             if (root.dialog != "") {
                 if (ev.text == Key.Escape) { root.dismiss(); return accept; }
-                if (ev.text == Key.Return && parameter-field.has-focus && !root.buttons-only) { root.confirm(); return accept; }
+                // A key that is held down answers nothing.
+                if (ev.text == Key.Return && parameter-field.has-focus && !root.buttons-only) { if (!ev.repeat) { root.confirm(); } return accept; }
                 if (ev.text == Key.Tab || ev.text == Key.Backtab) {
                     root.cycle-dialog(ev.modifiers.shift || ev.text == Key.Backtab);
                     return accept;
@@ -2238,14 +2299,14 @@ export component JadawelEditor inherits Window {
             }
         }
         Rectangle {
-            visible: root.dialog != "" && root.dialog != "filter" && root.dialog != "chart" && root.dialog != "about" && root.dialog != "colour" && root.dialog != "number-format" && root.dialog != "size" && root.dialog != "table" && root.dialog != "functions"; width: 100%; height: 100%; background: Tokens.scrim;
+            visible: root.dialog != "" && !root.asks-to-save && root.dialog != "filter" && root.dialog != "chart" && root.dialog != "about" && root.dialog != "colour" && root.dialog != "number-format" && root.dialog != "size" && root.dialog != "table" && root.dialog != "functions"; width: 100%; height: 100%; background: Tokens.scrim;
             TouchArea { scroll-event(ev) => { accept } }
             Rectangle {
                 // Up to eight lines at a time. Longer lists scroll.
                 property <length> loss-height: root.omissions != "" ? min(152px, loss-text.preferred-height + 12px) : 0px;
                 property <length> stale-height: root.file-dialog && root.recalc-incomplete ? 46px : 0px;
                 // The formats of an export need a row, and a message needs room only when there is one.
-                property <length> message-y: root.dialog == "export" ? 122px : root.dialog == "discard" || root.dialog == "update" ? 46px : 86px;
+                property <length> message-y: root.dialog == "export" ? 122px : 86px;
                 property <length> message-height: message-label.text != "" ? message-label.preferred-height + 8px : 0px;
                 property <length> below-message: self.message-y + self.message-height;
                 width: 480px; height: self.below-message + self.loss-height + self.stale-height + 58px; x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
@@ -2257,12 +2318,10 @@ export component JadawelEditor inherits Window {
                         : root.dialog == "open" ? (root.ui-rtl ? "اكتب مسار الملف الذي تريد فتحه" : "Type the path of the file to open")
                         : root.dialog == "rename" ? (root.ui-rtl ? "تسمية الورقة" : "Rename sheet")
                         : root.dialog == "delete" ? (root.ui-rtl ? "حذف الورقة؟" : "Delete sheet?")
-                        : root.dialog == "online" ? (root.ui-rtl ? "هل تريد فتح هذه الصفحة في المتصفح؟" : "Open this page in your browser?")
-                        : root.dialog == "update" ? (root.ui-rtl ? "هل تريد حفظ تغييراتك قبل التحديث؟" : "Save your changes before updating?")
-                        : (root.ui-rtl ? "تجاهل التغييرات غير المحفوظة؟" : "Discard unsaved changes?"); }
+                        : (root.ui-rtl ? "هل تريد فتح هذه الصفحة في المتصفح؟" : "Open this page in your browser?"); }
                 Rectangle {
                     x: 20px; y: 50px; width: 440px; height: 30px;
-                    visible: root.dialog != "delete" && root.dialog != "discard" && root.dialog != "update" && root.dialog != "online";
+                    visible: root.dialog != "delete" && root.dialog != "online";
                     border-radius: 6px; background: Tokens.base; border-width: 1px; border-color: Tokens.border-control; clip: true;
                     parameter-field := Field { x: 8px; width: 424px; height: 100%; text <=> root.parameter; read-only: root.confirming-stale || root.update-installing; enabled: !root.update-installing; }
                 }
@@ -2282,7 +2341,7 @@ export component JadawelEditor inherits Window {
                         ? (root.ui-rtl ? "سيُستبدل الملف الذي اخترته." : "This replaces the file you chose.")
                         : root.file-dialog
                         ? (root.ui-rtl ? "أدخل مسار ملف جديد. لن يُستبدل أي ملف موجود." : "Enter a new file path. Existing files are never replaced.")
-                        : root.dialog == "discard" ? root.discard-note : ""; }
+                        : ""; }
                 losses := Flickable {
                     x: 20px; y: parent.below-message; width: 440px; height: parent.loss-height; visible: root.omissions != "";
                     content-width: self.width; content-height: max(self.height, loss-text.preferred-height + 12px);
@@ -2299,19 +2358,13 @@ export component JadawelEditor inherits Window {
                 Label { x: 20px; y: parent.below-message + parent.loss-height; width: 440px; height: parent.stale-height; visible: self.height > 0px;
                     wrap: word-wrap; color: Tokens.warn-ink; text: root.recalc-warning; }
                 cancel-button := DialogButton { x: root.ui-rtl ? 180px : 200px; y: parent.height - 50px; width: 100px; ghost: true;
-                    label: root.ui-rtl ? "إلغاء" : "Cancel";
-                    clicked => { root.dismiss(); } }
-                skip-button := DialogButton { x: root.ui-rtl ? 288px : 60px; y: parent.height - 50px; width: 132px; ghost: true;
-                    visible: root.dialog == "update";
-                    label: root.ui-rtl ? "عدم الحفظ" : "Don’t save";
-                    clicked => { root.update-answer(true); } }
+                    label: root.ui-rtl ? "إلغاء" : "Cancel"; clicked => { root.dismiss(); } }
                 confirm-button := DialogButton { x: root.ui-rtl ? 20px : 308px; y: parent.height - 50px; width: 152px; primary: true;
                     label: root.confirming-stale ? (root.ui-rtl ? "استخدام النتائج المحفوظة" : "Use cached results")
-                        : root.dialog == "discard" ? (root.ui-rtl ? "تجاهل التغييرات" : "Discard changes")
                         : root.dialog == "delete" ? (root.ui-rtl ? "حذف الورقة" : "Delete sheet")
                         : root.dialog == "export" ? (root.ui-rtl ? "تصدير" : "Export")
                         : root.dialog == "open" || root.dialog == "online" ? (root.ui-rtl ? "فتح" : "Open")
-                        : root.dialog == "save" || root.dialog == "update" ? (root.ui-rtl ? "حفظ" : "Save") : (root.ui-rtl ? "تطبيق" : "Apply");
+                        : root.dialog == "save" ? (root.ui-rtl ? "حفظ" : "Save") : (root.ui-rtl ? "تطبيق" : "Apply");
                     clicked => { root.confirm(); } }
             }
         }
@@ -2363,11 +2416,14 @@ export component JadawelEditor inherits Window {
     callback ask-save(bool) -> bool;
     /// The file that the user chose to replace, in the system's window.
     in-out property <string> replace-path;
-    /// Store what is typed before a save. What is refused leaves an update's question open,
-    /// with the reason.
+    /// Store what is typed before a save. What is refused goes back to the text, with the reason.
     function commit-to-save() -> bool {
         if (root.action(EditAction.commit,0)) { return true; }
-        if (root.update-asking) { root.show-update-question(); }
+        if (root.update-asking) {
+            root.refused = root.message;
+            root.dialog = "";
+            root.update-answer(false);
+        } else { root.save-cancelled(); }
         return false;
     }
     public function save-as() {
@@ -2393,14 +2449,19 @@ export component JadawelEditor inherits Window {
         root.parameter = path;
         let saved = root.action(exporting ? EditAction.export : EditAction.save,0);
         root.replace-path = "";
-        if !root.update-asking { root.focus-work(false); }
-        else if saved { root.update-answer(true); }
+        if !root.update-asking {
+            // An export is no save, so its window stays.
+            if root.closing && !exporting { root.close-saved(); }
+            else if root.dialog == "" { root.focus-work(false); }
+        }
+        else if saved && !exporting { root.update-answer(true); }
         // The question stays open, with the reason.
         else { root.show-update-question(); }
     }
     public function quick-save(confirmed: bool) {
         if root.update-installing { return; }
         if !root.can-replace && !root.other-format { root.save-as(); return; }
+        if root.update-asking && !root.commit-to-save() { return; }
         root.save-warning = "";
         root.recovery = false;
         root.copy-only = false;
@@ -2408,7 +2469,8 @@ export component JadawelEditor inherits Window {
         if root.save-warning != "" {
             if root.update-asking { root.dialog = ""; }
             save-dialog.take-focus();
-        } else if !root.update-asking { root.focus-work(false); }
+        } else if root.closing { root.close-saved(); }
+        else if !root.update-asking { root.focus-work(false); }
         // A save that failed leaves the question open, with the reason.
         else if root.dirty || root.pending { root.show-update-question(); }
         else { root.update-answer(true); }
@@ -2421,13 +2483,19 @@ export component JadawelEditor inherits Window {
     function end-warning() {
         root.save-warning = "";
         root.recovery = false;
+        root.closing = false;
         if root.update-asking { root.show-update-question(); } else { root.focus-work(false); }
     }
     save-dialog := SaveDialog {
         visible: root.save-warning != "";
         question: root.recovery ? SaveQuestion.recovered : root.copy-only ? SaveQuestion.copy : SaveQuestion.replace;
         text: root.save-warning;
-        copy => { root.end-warning(); root.save-as(); }
+        copy => {
+            let closing = root.closing;
+            root.end-warning();
+            root.closing = closing;
+            root.save-as();
+        }
         replace => { root.quick-save(true); }
         open-recovered => { root.end-warning(); root.answer-recovered(true); }
         delete-recovered => { root.end-warning(); root.answer-recovered(false); }
@@ -2436,5 +2504,14 @@ export component JadawelEditor inherits Window {
     if RecentFiles.missing != "": MissingFile {
         width: 100%; height: 100%;
         answered => { root.focus-work(false); }
+    }
+    if RecentFiles.opening != "": OpeningFile { width: 100%; height: 100%; }
+    // Last, over everything: before the window closes, and before an update.
+    unsaved := UnsavedDialog {
+        occasion: root.dialog == "update" ? UnsavedOccasion.update : UnsavedOccasion.close;
+        name: root.workbook-path == "" ? "" : root.workbook-title;
+        // Why the last try did not save.
+        note: root.dialog == "update" ? root.message : "";
+        answered(chosen) => { root.answer-unsaved(chosen); }
     }
 }

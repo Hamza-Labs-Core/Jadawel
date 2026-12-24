@@ -236,13 +236,20 @@ fn the_question_before_an_update_saves_through_the_save_dialog() {
     // Escape in the question calls the update off.
     press_key(ui.window(), Key::Escape);
     assert_eq!(answers.take(), [false]);
+    ui.invoke_ask_update(false);
+    assert!(ui.get_dialog().is_empty() && !ui.get_unsaved_open());
 
-    // Tab goes from Save to Cancel, then to Don't save.
+    // Tab goes from Save to Cancel update, then to Discard changes.
+    ui.invoke_ask_update(true);
     press_key(ui.window(), Key::Tab);
     press_key(ui.window(), Key::Tab);
     press_key(ui.window(), Key::Return);
     assert_eq!(answers.take(), [true]);
-    press_key(ui.window(), Key::Tab);
+    ui.invoke_ask_update(false);
+    ui.invoke_ask_update(true);
+    for _ in 0..3 {
+        press_key(ui.window(), Key::Tab);
+    }
     press_key(ui.window(), Key::Return);
     assert_eq!(ui.get_dialog(), "save", "Tab came back to Save");
 

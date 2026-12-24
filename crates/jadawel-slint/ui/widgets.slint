@@ -103,7 +103,8 @@ export component DialogButton inherits Tool {
         focus-on-click: false;
         key-pressed(ev) => {
             if (root.available && (ev.text == Key.Return || ev.text == " ")) {
-                root.clicked();
+                // A key that is held down since before the dialog opened answers nothing.
+                if (!ev.repeat) { root.clicked(); }
                 return accept;
             }
             reject

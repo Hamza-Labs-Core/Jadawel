@@ -321,6 +321,7 @@ fn main() {
         .unwrap_or_else(|e| fail_window(&e));
     shared::install(&window);
     jadawel_slint::recent::remember(&window);
+    window.set_app_menu(cfg!(target_os = "macos"));
     // The window outlives the terminal the app was started from.
     console::detach();
     if let Err(e) = window.run() {

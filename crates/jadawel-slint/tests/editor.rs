@@ -880,8 +880,13 @@ fn destructive_dialogs_cycle_keyboard_focus_and_default_to_cancel() {
     let discarded = std::rc::Rc::new(std::cell::Cell::new(false));
     let flag = discarded.clone();
     w.on_discard(move || flag.set(true));
+    // Save has the focus. Then come Keep editing and Discard changes.
     open("discard");
     press(&w, Key::Tab);
+    press(&w, " ");
+    assert!(w.get_dialog().is_empty() && !discarded.get());
+    open("discard");
+    press(&w, Key::Backtab);
     press(&w, " ");
     assert!(discarded.get());
 }

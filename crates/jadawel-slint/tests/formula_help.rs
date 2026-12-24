@@ -192,9 +192,9 @@ fn the_argument_at_the_caret_is_shown() {
     assert!(arguments(&w).starts_with("IF("));
     // The caret goes back into the first one.
     key(&w, Key::F2);
-    key(&w, Key::Home);
-    for _ in 0..4 {
-        key(&w, Key::RightArrow);
+    // Home is not a key for text on macOS.
+    for _ in "=IF(".len()..w.get_draft().len() {
+        key(&w, Key::LeftArrow);
     }
     assert_eq!(arguments(&w), first);
     w.set_ui_rtl(true);
