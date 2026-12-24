@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! `VLOOKUP`, `HLOOKUP`, `LOOKUP` and `MATCH`.
-use super::arrays::{text_order, unknown, Source};
+use super::arrays::{unknown, Source};
+use super::text_order::TextOrder;
 use super::*;
 
 pub(super) type Attempt<T> = std::result::Result<T, CellError>;
@@ -151,21 +152,17 @@ impl EvalCtx<'_, '_> {
         &mut self,
         a: &CellValue,
         b: &CellValue,
-        texts: &impl Fn(&str, &str) -> std::cmp::Ordering,
+        texts: &TextOrder,
     ) -> Option<i32> {
         let order = compare_same_type(a, b)?;
         if type_rank(a) != 2 {
             return Some(order);
         }
         let (a, b) = (a.to_plain_string(), b.to_plain_string());
-        let sorted = texts(&a, &b);
+        let sorted = texts.compare(&a, &b);
         // Two spellings of one text, as only one of the two ways sees them.
         self.unsupported |= sorted.is_eq() != (order == 0);
-        // Excel sorts as if hyphens and apostrophes were not there.
-        const SKIPPED: [char; 2] = ['-', '\''];
-        if sorted.is_ne() && (a.contains(SKIPPED) || b.contains(SKIPPED)) {
-            self.unsupported |= sorted != texts(&a.replace(SKIPPED, ""), &b.replace(SKIPPED, ""));
-        }
+        self.unsupported |= sorted.is_ne() && !texts.is_sure(&a, &b);
         Some(sorted as i32)
     }
 
@@ -200,7 +197,7 @@ impl EvalCtx<'_, '_> {
             _ => None,
         };
         let mut best: Option<(usize, CellValue)> = None;
-        let texts = text_order();
+        let texts = TextOrder::new();
         let mut passed = false;
         let mut is_there = false;
         let mut sorted = true;

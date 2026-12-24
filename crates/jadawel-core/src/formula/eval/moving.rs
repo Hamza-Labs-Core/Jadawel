@@ -52,6 +52,45 @@ pub(super) fn moves(wb: &Workbook, sheet: usize, expr: &Expr, in_names: bool) ->
     search(wb, sheet, expr, if in_names { 0 } else { MAX_NAMES })
 }
 
+/// Functions that only use some of what they are told. The first argument always counts.
+const CHOOSING: &[&str] = &["IF", "IFS", "IFERROR", "IFNA", "CHOOSE", "SWITCH"];
+
+/// Whether such a function is in a branch that a formula may not use.
+fn moves_in_branch(wb: &Workbook, sheet: usize, expr: &Expr, in_names: bool) -> bool {
+    fn chooses(expr: &Expr) -> bool {
+        match expr {
+            Expr::Unary { expr, .. } => chooses(expr),
+            Expr::Binary { left, right, .. } => chooses(left) || chooses(right),
+            Expr::Call { name, args } => CHOOSING.contains(&&**name) || args.iter().any(chooses),
+            _ => false,
+        }
+    }
+    fn search(wb: &Workbook, sheet: usize, expr: &Expr, in_names: bool, names: usize) -> bool {
+        match expr {
+            Expr::Unary { expr, .. } => search(wb, sheet, expr, in_names, names),
+            Expr::Binary { left, right, .. } => {
+                search(wb, sheet, left, in_names, names)
+                    || search(wb, sheet, right, in_names, names)
+            }
+            // A name of it can be used anywhere in it.
+            Expr::Call { name, .. } if name == "LET" => {
+                chooses(expr) && moves(wb, sheet, expr, in_names)
+            }
+            Expr::Call { name, args } => {
+                let has_branches = CHOOSING.contains(&&**name);
+                args.iter().enumerate().any(|(index, arg)| {
+                    (has_branches && index > 0 && moves(wb, sheet, arg, in_names))
+                        || search(wb, sheet, arg, in_names, names)
+                })
+            }
+            Expr::Name(name) if in_names && names < MAX_NAMES => lines::definition(wb, sheet, name)
+                .is_some_and(|(scope, def)| search(wb, scope, &def, in_names, names + 1)),
+            _ => false,
+        }
+    }
+    search(wb, sheet, expr, in_names, 0)
+}
+
 fn has_moving_name(wb: &Workbook) -> bool {
     let local = wb.sheets.iter().flat_map(|s| s.local_names.values());
     wb.defined_names
@@ -73,6 +112,9 @@ struct Reader {
     in_circle: Option<Vec<RangeKey>>,
     /// It read them again without being told to, so they do.
     is_circle: bool,
+    /// They may be in a branch that is not used, and then they do not. Which one it is
+    /// comes too late here, so such a formula has no result.
+    in_branch: bool,
     /// It never comes to rest.
     is_lost: bool,
 }
@@ -117,6 +159,7 @@ impl Moving {
                 is_late: false,
                 in_circle: None,
                 is_circle: false,
+                in_branch: moves_in_branch(wb, at.0, expr, self.in_names),
                 is_lost: false,
             },
         );
@@ -157,7 +200,7 @@ impl Moving {
                 continue;
             }
             again = true;
-            reader.is_lost = pass >= SETTLED_AFTER;
+            reader.is_lost = pass >= SETTLED_AFTER || (reader.is_circle && reader.in_branch);
         }
         if again && pass >= LAST_PASS {
             for reader in self.held.values_mut() {

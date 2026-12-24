@@ -196,20 +196,28 @@ fn a_list_is_in_the_order_of_sorting() {
         // Excel sorts it as `alzahra`, and Jadawel before all names that start with `Ali`.
         ("MATCH(\"Ali\",{\"Adam\";\"Al-Zahra\";\"Omar\"})", KEPT),
         ("MATCH(\"Omar\",{\"Adam\";\"Al-Zahra\";\"Omar\"})", "3"),
+        // Excel has digits before spaces and symbols, and no order for the rest of these.
+        ("LOOKUP(\"Q11\",{\"Q10\";\"Q1 b\"},{1;2})", KEPT),
+        ("MATCH(\"Q1#\",{\"Q1!\";\"Q2\"})", KEPT),
+        ("LOOKUP(\"Zoe\",{\"Adam\";\"أحمد\"},{1;2})", KEPT),
+        ("XMATCH(\"Zoe\",{\"Adam\";\"أحمد\"},-1)", KEPT),
+        ("MATCH(\"Q11\",{\"Q10\";\"Q12\"})", "1"),
+        ("MATCH(\"Q1\",{\"Q\";\"Q1 b\"})", "1"),
+        ("MATCH(\"New York\",{\"New\";\"Newark\"})", "1"),
+        ("MATCH(\"علي\",{\"أحمد\";\"عَلَم\";\"عمر\"})", "2"),
     ]);
 }
 
 /// What sorting gives is found again.
 #[test]
 fn a_sorted_list_is_looked_through() {
-    let mut s = session(&[("A1", "باسم"), ("A2", "أحمد"), ("A3", "إبراهيم")]);
-    for (row, name) in ["Zoe", "Éric", "adam"].iter().enumerate() {
-        put(&mut s, &format!("A{}", row + 4), name);
-    }
-    put(&mut s, "C1", "=SORT(A1:A6)");
-    for row in 1..=6 {
-        put(&mut s, &format!("E{row}"), &format!("=MATCH(C{row},C1:C6)"));
-        assert_eq!(shown(&s, &format!("E{row}")), row.to_string());
+    for names in [["باسم", "أحمد", "إبراهيم"], ["Zoe", "Éric", "adam"]] {
+        let mut s = session(&[("A1", names[0]), ("A2", names[1]), ("A3", names[2])]);
+        put(&mut s, "C1", "=SORT(A1:A3)");
+        for row in 1..=3 {
+            put(&mut s, &format!("E{row}"), &format!("=MATCH(C{row},C1:C3)"));
+            assert_eq!(shown(&s, &format!("E{row}")), row.to_string());
+        }
     }
 }
 
@@ -226,6 +234,11 @@ fn a_place_is_only_needed_where_it_is_used() {
             "IF(Z9<>\"\",\"empty\",INDIRECT(\"[Book2.xlsx]Data!A1\"))",
             KEPT,
         ),
+        // The branch points at the formula itself, which is in L2.
+        ("IF(Z9=\"\",\"empty\",INDIRECT(\"L2\"))", KEPT),
+        ("IF(Z9=\"\",\"\",INDIRECT(\"L\"&ROW()-Z9))", KEPT),
+        ("LET(x,INDIRECT(\"L2\"),IF(Z9=\"\",\"empty\",x))", KEPT),
+        ("SUM(CHOOSE(1,B2,OFFSET(L1,1,0)))", KEPT),
         ("IFERROR(INDIRECT(\"[Book2.xlsx]Data!A1\"),0)", KEPT),
         ("ISREF(INDIRECT(\"[Book2.xlsx]Data!A1\"))", KEPT),
         ("ROWS(INDIRECT(\"[Book2.xlsx]Data!A1\"))", KEPT),

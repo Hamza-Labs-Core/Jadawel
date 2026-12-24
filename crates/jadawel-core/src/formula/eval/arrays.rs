@@ -3,11 +3,9 @@
 //! `XLOOKUP` and what is worked out with their results, one value at a time.
 use super::lookup::Attempt;
 use super::moving::is_moving;
+use super::text_order::TextOrder;
 use super::*;
 use crate::formula::ast::Grid;
-use icu_collator::options::{CollatorOptions, Strength};
-use icu_collator::Collator;
-use icu_locale_core::locale;
 
 /// Functions whose result can be more than one cell. The second half is not worked out
 /// here, but is saved so that Excel spills it.
@@ -599,24 +597,13 @@ impl SortKey {
     }
 }
 
-/// The order in which the sort button puts texts, but upper and lower case are the same.
-pub(super) fn text_order() -> impl Fn(&str, &str) -> std::cmp::Ordering {
-    let mut options = CollatorOptions::default();
-    options.strength = Some(Strength::Secondary);
-    let collator = Collator::try_new(locale!("ar").into(), options).ok();
-    move |a, b| match &collator {
-        Some(collator) => collator.compare(a, b),
-        None => a.to_lowercase().cmp(&b.to_lowercase()),
-    }
-}
-
 /// The rows of a block in the order of their keys, the first key first.
 fn sorted(rows: usize, keys: &[(Vec<SortKey>, bool)]) -> Vec<usize> {
-    let texts = text_order();
+    let texts = TextOrder::new();
     let mut order: Vec<usize> = (0..rows).collect();
     order.sort_by(|&a, &b| {
         keys.iter()
-            .map(|(key, down)| key[a].order(&key[b], *down, &texts))
+            .map(|(key, down)| key[a].order(&key[b], *down, |a, b| texts.compare(a, b)))
             .find(|order| order.is_ne())
             .unwrap_or(std::cmp::Ordering::Equal)
     });
@@ -1559,7 +1546,7 @@ impl EvalCtx<'_, '_> {
             return Err(error);
         }
         self.unsupported |= unknown(value) || list.cells.iter().any(unknown);
-        let texts = text_order();
+        let texts = TextOrder::new();
         if by_halves {
             // Where it looks in a list that is not sorted is not described.
             let in_order = list.cells.windows(2).all(|pair| {
