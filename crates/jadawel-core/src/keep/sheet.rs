@@ -362,6 +362,10 @@ pub(super) fn write(
     if old.merged_cells != sheet.merged_cells {
         changes.set("mergeCells", rebuilt_part("mergeCells"));
     }
+    if let Some(rules) = own.rules.as_ref().filter(|rules| !rules.old.is_empty()) {
+        let at = place(root, &ORDER, "conditionalFormatting");
+        changes.edits.replace(at..at, rules.old.as_str());
+    }
     if let Some(hyperlinks) = &own.hyperlinks {
         // It has the names it needs, whatever the prefixes of the file are.
         match child(root, "hyperlinks") {
@@ -401,15 +405,28 @@ pub(super) fn write(
     {
         changes.edits.remove(node);
     }
+    let new_rules = own.rules.as_ref().map_or("", |rules| &rules.new);
     if let Some(list) = child(root, "extLst") {
+        if let Some(first) = elements(list).next() {
+            let at = first.range().start;
+            changes.edits.replace(at..at, new_rules);
+        } else {
+            changes.edits.append(list, new_rules);
+        }
         let count = elements(list).filter(is_dropped).count();
-        if count > 0 && count == elements(list).count() {
+        if count > 0 && count == elements(list).count() && new_rules.is_empty() {
             changes.edits.remove(list);
         } else {
             for node in elements(list).filter(is_dropped) {
                 changes.edits.remove(node);
             }
         }
+    }
+    if child(root, "extLst").is_none() && !new_rules.is_empty() {
+        let at = place(root, &ORDER, "extLst");
+        let list = super::xml::tag_name(&raw(root)[1..]).replace("worksheet", "extLst");
+        let list = format!("<{list}>{new_rules}</{list}>");
+        changes.edits.replace(at..at, list);
     }
     debug_assert_eq!(root.tag_name().namespace(), Some(MAIN));
     Some(changes.edits.finish())

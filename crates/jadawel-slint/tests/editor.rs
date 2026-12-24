@@ -2239,6 +2239,7 @@ fn toolbar_preserves_quick_commands() {
         (77, "Find and replace"),
         (78, "Format as table"),
         (79, "Convert table to range"),
+        (80, "Conditional formatting"),
     ];
     for rtl in [false, true] {
         w.set_ui_rtl(rtl);

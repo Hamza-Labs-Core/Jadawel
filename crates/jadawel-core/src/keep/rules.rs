@@ -1,64 +1,119 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The formatting rules of a sheet as a save would write them now: for the cells where they
 //! are, and without those that have no right place any more.
+//!
+//! The rules are those of the opened file until somebody changes one. From then on the
+//! sheet has a list of its own, which holds the rules of the file as well.
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use roxmltree::{Document, Node};
 
 use super::steps::Track;
-use super::xml::{child, elements, raw, Edits};
-use super::{adjust, Kept};
+use super::xml::{child, elements, raw, tag_len, tag_name, Edits};
+use super::{adjust, priorities, Kept, MAIN};
 use crate::model::Workbook;
 
 const RULES: &str = "conditionalFormatting";
+
+/// The rules of a sheet since somebody changed one of them.
+#[derive(Debug, PartialEq)]
+pub(crate) struct OwnRules {
+    /// A sheet with nothing but the rules.
+    xml: String,
+    /// The name that the sheet had then.
+    home: String,
+    /// How many steps there were before.
+    since: usize,
+    /// Whether a rule had already been left out, because it had no right place any more.
+    lost: bool,
+}
+
+impl OwnRules {
+    /// Whether the next step has to stay apart from the last one before this.
+    pub fn starts_at(&self, steps: usize) -> bool {
+        self.since == steps
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.xml.contains(RULES)
+    }
+
+    pub fn len(&self) -> usize {
+        self.xml.len()
+    }
+}
 
 fn is_rule(node: Node<'_, '_>) -> bool {
     node.tag_name().name() == RULES
         || (node.tag_name().name() == "ext" && child(node, "conditionalFormattings").is_some())
 }
 
+/// The rules in the older form, and the extensions with those in the newer one.
+fn rules_in<'a, 'i>(root: Node<'a, 'i>) -> impl Iterator<Item = Node<'a, 'i>> {
+    let list = child(root, "extLst").into_iter().flat_map(elements);
+    elements(root).chain(list).filter(|n| is_rule(*n))
+}
+
 /// The XML of a sheet without its cells, if there are formatting rules in it.
 pub(crate) fn sheet_with_rules(wb: &Workbook, index: usize) -> Option<Cow<'_, str>> {
+    now(wb, index).map(|(xml, _)| xml)
+}
+
+/// Also says whether a rule was left out because it has no right place.
+fn now(wb: &Workbook, index: usize) -> Option<(Cow<'_, str>, bool)> {
     let sheet = wb.sheets.get(index)?;
-    let kept: &Kept = sheet.kept.as_deref()?;
-    if !kept.shell.contains(RULES) {
+    let own = sheet.rules.as_deref();
+    let (xml, track) = if let Some(own) = own {
+        let track = Track {
+            steps: wb.steps.get(own.since..)?,
+            home: &own.home,
+        };
+        (&own.xml, Some(track))
+    } else {
+        let kept: &Kept = sheet.kept.as_deref()?;
+        let home = wb.source.as_ref().and_then(|s| s.names.get(&kept.position));
+        let track = home.map(|home| Track {
+            steps: &wb.steps,
+            home,
+        });
+        (&kept.shell, track)
+    };
+    if !xml.contains(RULES) {
         return None;
     }
-    if wb.steps.is_empty() && !sheet.moved {
-        return Some(Cow::Borrowed(&kept.shell));
+    let is_still = match own {
+        Some(_) => track.is_some_and(|track| track.steps.is_empty()),
+        None => wb.steps.is_empty() && !sheet.moved,
+    };
+    if is_still {
+        return Some((Cow::Borrowed(xml), own.is_some_and(|own| own.lost)));
     }
-    let home = wb.source.as_ref().and_then(|s| s.names.get(&kept.position));
-    let track = home.map(|home| Track {
-        steps: &wb.steps,
-        home,
-    });
     // A copy has another name.
     let track = track.filter(|track| track.name().as_deref() == Some(&*sheet.name));
     if track.is_none() && sheet.moved {
         return None;
     }
-    let doc = Document::parse(&kept.shell).ok()?;
-    let root = doc.root_element();
-    let list = child(root, "extLst").into_iter().flat_map(elements);
-    let rules: Vec<_> = elements(root).chain(list).filter(|n| is_rule(*n)).collect();
-    let mut edits = Edits::new(&kept.shell);
+    let doc = Document::parse(xml).ok()?;
+    let rules: Vec<_> = rules_in(doc.root_element()).collect();
+    let mut edits = Vec::new();
     let mut lost = false;
+    let mut gone = Vec::new();
     for node in &rules {
         match track {
             Some(track) => {
                 let outcome = adjust::element(track, *node);
                 lost |= outcome.lost;
                 if outcome.gone {
-                    edits.remove(*node);
-                }
-                for (range, with) in outcome.edits {
-                    edits.replace(range, with);
+                    gone.push(node.range().start);
+                } else {
+                    edits.extend(outcome.edits);
                 }
             }
             // Other sheets may have changed since the copy was made.
             None if raw(*node).contains('!') => {
                 lost = true;
-                edits.remove(*node);
+                gone.push(node.range().start);
             }
             None => {}
         }
@@ -69,7 +124,246 @@ pub(crate) fn sheet_with_rules(wb: &Workbook, index: usize) -> Option<Cow<'_, st
             node.tag_name().name() == "ext"
                 || node.descendants().any(|n| n.tag_name().name() == "id")
         };
-        rules.iter().filter(linked).for_each(|n| edits.remove(*n));
+        gone.extend(rules.iter().filter(linked).map(|n| n.range().start));
     }
-    Some(Cow::Owned(edits.finish()))
+    let lost = lost || own.is_some_and(|own| own.lost);
+    let (gone, left): (Vec<_>, Vec<_>) = (rules.iter().map(|node| node.range()))
+        .partition(|range: &std::ops::Range<usize>| gone.contains(&range.start));
+    edits.retain(|(range, _): &(std::ops::Range<usize>, String)| {
+        !gone
+            .iter()
+            .any(|g| g.start <= range.start && range.end <= g.end)
+    });
+    if own.is_some() && !edits.is_empty() {
+        priorities::distinct(xml, &left, &mut edits);
+    }
+    let mut all = Edits::new(xml);
+    for (range, with) in edits {
+        all.replace(range, with);
+    }
+    for range in gone {
+        all.replace(range, "");
+    }
+    Some((Cow::Owned(all.finish()), lost))
+}
+
+/// A sheet with nothing but these rules, which are nodes of `root`.
+fn only_rules(root: Node<'_, '_>) -> String {
+    let xml = raw(root);
+    let start = xml[..tag_len(xml)]
+        .trim_end_matches('>')
+        .trim_end_matches('/');
+    let name = tag_name(&xml[1..]);
+    let list = name.replace("worksheet", "extLst");
+    let part = |is_new: bool| -> String {
+        let nodes = rules_in(root).filter(|n| (n.tag_name().name() == "ext") == is_new);
+        nodes.map(raw).collect()
+    };
+    let (old, new) = (part(false), part(true));
+    let new = match new.is_empty() {
+        true => new,
+        false => format!("<{list}>{new}</{list}>"),
+    };
+    format!("{start}>{old}{new}</{name}>")
+}
+
+/// The rules of a sheet on their own, as they are now.
+pub(crate) fn alone(wb: &Workbook, index: usize) -> String {
+    let alone = |xml: &str| Some(only_rules(Document::parse(xml).ok()?.root_element()));
+    let rules = sheet_with_rules(wb, index).and_then(|xml| alone(&xml));
+    // The first rule has the names of the file too, whatever its prefixes are.
+    let empty = || {
+        let kept = wb.sheets.get(index)?.kept.as_deref()?;
+        let doc = Document::parse(&kept.shell).ok()?;
+        let root = raw(doc.root_element());
+        let start = root[..tag_len(root)]
+            .trim_end_matches('>')
+            .trim_end_matches('/');
+        Some(format!("{start}></{}>", tag_name(&root[1..])))
+    };
+    let blank = || format!(r#"<worksheet xmlns="{MAIN}"></worksheet>"#);
+    rules.or_else(empty).unwrap_or_else(blank)
+}
+
+/// Whether a rule of the sheet was left out because it has no right place any more.
+pub(crate) fn has_lost(wb: &Workbook, index: usize) -> bool {
+    if let Some((_, lost)) = now(wb, index) {
+        return lost;
+    }
+    let sheet = &wb.sheets[index];
+    match sheet.rules.as_deref() {
+        Some(own) => own.lost || !own.is_empty(),
+        None => sheet.has_conditional_formats,
+    }
+}
+
+/// Rules in the form of [`alone`] for a sheet that has this name now. `lost` says whether one
+/// is missing.
+pub(crate) fn own(wb: &Workbook, name: &str, xml: String, lost: bool) -> Arc<OwnRules> {
+    Arc::new(OwnRules {
+        xml,
+        home: name.to_owned(),
+        since: wb.steps.len(),
+        lost,
+    })
+}
+
+/// Give a sheet these rules.
+pub(crate) fn set(wb: &mut Workbook, index: usize, xml: String) {
+    let lost = has_lost(wb, index);
+    let own = own(wb, &wb.sheets[index].name, xml, lost);
+    let sheet = &mut wb.sheets[index];
+    sheet.has_conditional_formats = !own.is_empty();
+    sheet.rules = Some(own);
+}
+
+/// The rules that a sheet of its own has, ready to be written.
+pub(crate) struct Written {
+    pub old: String,
+    /// The extension with those in the newer form.
+    pub new: String,
+    pub lost: bool,
+}
+
+/// `None` if the rules are still those of the file. `is_guest` says that they go into a
+/// sheet which does not have the names of the file.
+pub(crate) fn written(wb: &Workbook, index: usize, is_guest: bool) -> Option<Written> {
+    wb.sheets.get(index)?.rules.as_ref()?;
+    let mut all = Written {
+        old: String::new(),
+        new: String::new(),
+        lost: false,
+    };
+    let Some((xml, lost)) = now(wb, index) else {
+        all.lost = has_lost(wb, index);
+        return Some(all);
+    };
+    all.lost = lost;
+    let doc = Document::parse(&xml).ok()?;
+    for node in rules_in(doc.root_element()) {
+        let xml = match is_guest {
+            true => with_names(node),
+            false => raw(node).to_owned(),
+        };
+        match node.tag_name().name() {
+            "ext" => all.new.push_str(&xml),
+            _ => all.old.push_str(&xml),
+        }
+    }
+    Some(all)
+}
+
+/// The XML of an element with the namespaces that the elements around it declare.
+fn with_names(node: Node<'_, '_>) -> String {
+    let xml = raw(node);
+    let tag = &xml[..tag_len(xml)];
+    let at = 1 + tag_name(&xml[1..]).len();
+    let names = node.namespaces().filter_map(|space| {
+        let name = match space.name() {
+            Some("xml") => return None,
+            Some(prefix) => format!("xmlns:{prefix}"),
+            None => "xmlns".to_owned(),
+        };
+        let is_there = [" ", "\n", "\t"]
+            .iter()
+            .any(|gap| tag.contains(&format!("{gap}{name}=")));
+        (!is_there).then(|| format!(r#" {name}="{}""#, super::xml::escape(space.uri())))
+    });
+    let names: String = names.collect();
+    // Marks for people who edit together, which need more than their names.
+    let marks = node.descendants().flat_map(|n| n.attributes());
+    let marks = marks.filter(|a| a.namespace() == Some(adjust::REVISION));
+    let mut edits = Edits::new(node.document().input_text());
+    marks.for_each(|mark| edits.replace(mark.range(), ""));
+    let start = node.range().start + at;
+    edits.replace(start..start, names);
+    edits.finish_part(node.range())
+}
+
+/// Whether the rules of a sheet can follow when the rows `first..=last` are sorted. One for
+/// all of them is still one for all of them.
+pub(crate) fn can_sort(wb: &Workbook, index: usize, first: u32, last: u32) -> bool {
+    let sheet = &wb.sheets[index];
+    if !sheet.has_conditional_formats {
+        return true;
+    }
+    if sheet.rules.is_none() && wb.source.is_none() {
+        return false;
+    }
+    let Some(xml) = sheet_with_rules(wb, index) else {
+        return !sheet.moved;
+    };
+    let Ok(doc) = Document::parse(&xml) else {
+        return false;
+    };
+    let mut nodes = rules_in(doc.root_element()).flat_map(|n| n.descendants());
+    nodes.all(|node| {
+        let areas = match node.tag_name().name() {
+            RULES => node.attribute("sqref"),
+            "sqref" => node.text(),
+            _ => None,
+        };
+        let areas = areas.and_then(super::steps::read_areas).unwrap_or_default();
+        areas.iter().all(|area| {
+            area.end_row < first
+                || area.start_row > last
+                || (area.start_row <= first && area.end_row >= last)
+        })
+    })
+}
+
+/// Take cells away from all rules of a sheet that is in the form of [`alone`]. `Err` if
+/// one of them cannot do without these cells.
+pub(crate) fn clear(xml: &str, cells: &[crate::model::MergedRange]) -> Result<String, ()> {
+    let doc = Document::parse(xml).map_err(|_| ())?;
+    let mut edits = Edits::new(xml);
+    let mut nodes = Vec::new();
+    for node in rules_in(doc.root_element()) {
+        if node.tag_name().name() == "ext" {
+            let list = child(node, "conditionalFormattings").into_iter();
+            for part in list.flat_map(elements) {
+                adjust::take_away(part, cells, &mut edits)?;
+            }
+        } else {
+            adjust::take_away(node, cells, &mut edits)?;
+        }
+        nodes.push(node.range());
+    }
+    let mut edits = edits.into_list();
+    priorities::distinct(xml, &nodes, &mut edits);
+    let mut all = Edits::new(xml);
+    for (range, with) in edits {
+        all.replace(range, with);
+    }
+    Ok(tidy(all.finish()))
+}
+
+/// Leave out what has no rules in it any more.
+pub(crate) fn tidy(mut xml: String) -> String {
+    loop {
+        let Ok(doc) = Document::parse(&xml) else {
+            return xml;
+        };
+        let mut edits = Edits::new(&xml);
+        let mut is_done = true;
+        for node in doc.root_element().descendants() {
+            let has = |name: &str| child(node, name).is_some();
+            let is_empty = match node.tag_name().name() {
+                RULES => !has("cfRule"),
+                "conditionalFormattings" => !has(RULES),
+                "extLst" | "ext" => elements(node).next().is_none(),
+                _ => false,
+            };
+            if is_empty {
+                edits.remove(node);
+                is_done = false;
+            }
+        }
+        if is_done {
+            return xml;
+        }
+        let new = edits.finish();
+        drop(doc);
+        xml = new;
+    }
 }

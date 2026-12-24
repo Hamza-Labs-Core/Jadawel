@@ -5,6 +5,10 @@ use icu_collator::Collator;
 use icu_locale_core::locale;
 use std::collections::BTreeSet;
 
+/// Shown when the cells of a formatting rule would not stay together.
+pub const SORT_RULES_MESSAGE: &str =
+    "A formatting rule covers only some of these rows. Change its cells first.";
+
 fn invalid(reason: &str) -> JadawelError {
     JadawelError::MalformedContent(reason.into())
 }
@@ -135,13 +139,11 @@ impl EditSession {
                 "Cannot sort merged cells, array formulas or hidden row runs.",
             ));
         }
-        if sheet.has_comments
-            || sheet.has_conditional_formats
-            || sheet.cells.values().any(|c| c.hyperlink.is_some())
-        {
-            return Err(invalid(
-                "Sorting cannot preserve comments, hyperlinks or conditional formatting.",
-            ));
+        if sheet.has_comments || sheet.cells.values().any(|c| c.hyperlink.is_some()) {
+            return Err(invalid("Sorting cannot preserve comments or hyperlinks."));
+        }
+        if !crate::keep::can_sort(&self.wb, index, first, last) {
+            return Err(invalid(SORT_RULES_MESSAGE));
         }
         let has_formulas = (first..=last).any(|r| {
             !sheet.skip_row(r, true) && sheet.get_cell(r, key).is_some_and(|c| c.formula.is_some())
