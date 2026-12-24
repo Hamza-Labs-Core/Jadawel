@@ -18,6 +18,8 @@ const MAX_PIXELS: u64 = 64_000_000;
 /// The longer side of what is kept of a picture.
 const MAX_EDGE: u32 = 2048;
 const MIN_EDGE: u32 = 64;
+/// It is not halved below this.
+const LAST_EDGE: u32 = 8;
 /// So many bytes are kept for all pictures, more only for those in view.
 const KEPT: usize = 256 * 1024 * 1024;
 /// Pictures in view that need more than this get a frame.
@@ -30,9 +32,19 @@ const PAPER_STEP: u32 = 64;
 /// Told when a picture is ready to be drawn.
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
+/// The pixels of a picture, and then each time half as many on both sides. Few places on the
+/// screen are as large as what is kept, and most of the pixels would be left out there.
+pub(crate) type Levels = Arc<[Pixmap]>;
+
+/// The smallest pixels that are enough for a place of this size.
+pub(crate) fn enough(levels: &Levels, w: f32, h: f32) -> &Pixmap {
+    let is_enough = |p: &&Pixmap| p.width() as f32 >= w && p.height() as f32 >= h;
+    levels.iter().rev().find(is_enough).unwrap_or(&levels[0])
+}
+
 /// A picture, or why there is none.
 pub(crate) enum Seen {
-    Ready(Arc<Pixmap>),
+    Ready(Levels),
     /// It is being read.
     Later,
     /// The file is damaged, too large or of a kind that is not known.
@@ -57,7 +69,7 @@ fn key(picture: &Picture) -> Key {
 
 struct Held {
     picture: Picture,
-    pixels: Option<Arc<Pixmap>>,
+    pixels: Option<Levels>,
     /// The size that was asked for. It is not read again for a smaller one.
     edge: u32,
     /// The file has more than what is kept.
@@ -70,7 +82,8 @@ struct Held {
 
 impl Held {
     fn size(&self) -> usize {
-        self.pixels.as_ref().map_or(0, |p| p.data().len())
+        let levels = self.pixels.iter().flat_map(|levels| levels.iter());
+        levels.map(|p| p.data().len()).sum()
     }
 }
 
@@ -108,13 +121,13 @@ fn open<T>(shelf: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shelf {
-    fn put(&mut self, picture: Picture, edge: u32, read: Option<Read>) {
-        let has_more = read.as_ref().is_some_and(|read| read.has_more);
+    fn put(&mut self, picture: Picture, edge: u32, read: Option<(Levels, bool)>) {
+        let (pixels, has_more) = read.unzip();
         let mut held = Held {
-            pixels: read.map(|read| Arc::new(read.pixels)),
+            pixels,
             picture,
             edge,
-            has_more,
+            has_more: has_more.unwrap_or_default(),
             seen: self.now,
             missed: None,
         };
@@ -236,7 +249,7 @@ impl Pictures {
             shelf.waiting.clear();
         }
         drop(shelf);
-        let read = read(picture, edge, &|| false);
+        let read = read(picture, edge, &|| false).map(Read::levels);
         let mut shelf = open(&self.shelf);
         shelf.put(picture.clone(), edge, read);
         let pixels = shelf.held.get(&key(picture)).and_then(|h| h.pixels.clone());
@@ -293,7 +306,7 @@ impl Pictures {
             let Some(Wanted { picture, edge, .. }) = next else {
                 return;
             };
-            let read = read(&picture, edge, &|| false);
+            let read = read(&picture, edge, &|| false).map(Read::levels);
             {
                 let mut shelf = open(&shelf);
                 shelf.reading = None;
@@ -309,6 +322,77 @@ impl Pictures {
 struct Read {
     pixels: Pixmap,
     has_more: bool,
+}
+
+impl Read {
+    fn levels(self) -> (Levels, bool) {
+        let mut levels = vec![self.pixels];
+        while let Some(half) = levels.last().and_then(half) {
+            levels.push(half);
+        }
+        (levels.into(), self.has_more)
+    }
+}
+
+/// With half as many pixels on both sides, or `None` if there are only a few.
+fn half(pixels: &Pixmap) -> Option<Pixmap> {
+    let (w, h) = (pixels.width(), pixels.height());
+    if w.max(h) <= LAST_EDGE {
+        return None;
+    }
+    let to = (w.div_ceil(2), h.div_ceil(2));
+    let data = average(pixels.data(), (w, h), to);
+    Pixmap::from_vec(data, IntSize::from_wh(to.0, to.1)?)
+}
+
+/// Fewer pixels. Each new one is the average of all that it covers, also of those that it
+/// covers in part, so that slanted edges stay smooth.
+fn average(data: &[u8], (w, h): (u32, u32), (to_w, to_h): (u32, u32)) -> Vec<u8> {
+    let [w, h, to_w, to_h] = [w, h, to_w, to_h].map(u64::from);
+    let add = |to: &mut [u64; 4], pixel: [u64; 4], part: u64| {
+        for (to, from) in to.iter_mut().zip(pixel) {
+            *to += from * part;
+        }
+    };
+    let all = w * h;
+    let mut out = Vec::with_capacity((to_w * to_h * 4) as usize);
+    let mut line = vec![[0; 4]; to_w as usize];
+    let mut sums = line.clone();
+    // An old pixel is `to_w` wide and a new one `w`. This much of the new one is still open.
+    let mut below = h;
+    for row in data.as_chunks::<4>().0.chunks(w as usize) {
+        line.fill([0; 4]);
+        let (mut at, mut beside) = (0, w);
+        for pixel in row {
+            let pixel = pixel.map(u64::from);
+            let part = to_w.min(beside);
+            add(&mut line[at], pixel, part);
+            beside -= part;
+            if beside == 0 {
+                (at, beside) = (at + 1, w);
+                let rest = to_w - part;
+                if rest > 0 {
+                    add(&mut line[at], pixel, rest);
+                    beside -= rest;
+                }
+            }
+        }
+        let part = to_h.min(below);
+        for (sum, pixel) in sums.iter_mut().zip(&line) {
+            add(sum, *pixel, part);
+        }
+        below -= part;
+        if below == 0 {
+            let done = sums.iter().flatten();
+            out.extend(done.map(|sum| ((sum + all / 2) / all) as u8));
+            let rest = to_h - part;
+            for (sum, pixel) in sums.iter_mut().zip(&line) {
+                *sum = pixel.map(|value| value * rest);
+            }
+            below = h - rest;
+        }
+    }
+    out
 }
 
 /// `stop` says when nobody waits for it any more.
@@ -363,19 +447,19 @@ fn read_pixels(bytes: &[u8], edge: u32) -> Option<Read> {
 }
 
 /// The pixels with at most this many on the longer side.
-fn shrink(pixels: Vec<u8>, (w, h): (u32, u32), edge: u32) -> Option<Read> {
-    let mut pixels = image::RgbaImage::from_raw(w, h, pixels)?;
-    let longer = w.max(h);
+fn shrink(mut pixels: Vec<u8>, mut size: (u32, u32), edge: u32) -> Option<Read> {
+    let longer = size.0.max(size.1);
     let has_more = longer > edge;
     if has_more {
         let to = |side: u32| {
             let side = u64::from(side) * u64::from(edge) / u64::from(longer);
             (side as u32).max(1)
         };
-        pixels = image::imageops::thumbnail(&pixels, to(w), to(h));
+        let to = (to(size.0), to(size.1));
+        pixels = average(&pixels, size, to);
+        size = to;
     }
-    let size = IntSize::from_wh(pixels.width(), pixels.height())?;
-    let pixels = Pixmap::from_vec(pixels.into_raw(), size)?;
+    let pixels = Pixmap::from_vec(pixels, IntSize::from_wh(size.0, size.1)?)?;
     Some(Read { pixels, has_more })
 }
 
@@ -428,7 +512,7 @@ mod tests {
 
     fn size(seen: Seen) -> (u32, u32) {
         match seen {
-            Seen::Ready(pixels) => (pixels.width(), pixels.height()),
+            Seen::Ready(levels) => (levels[0].width(), levels[0].height()),
             Seen::Later => (1, 1),
             Seen::Never => (0, 0),
         }
@@ -444,6 +528,49 @@ mod tests {
         assert_eq!(size(pictures.get(&wide, 100.)), (256, 128));
         assert_eq!(size(pictures.get(&wide, 9000.)), (1000, 500));
         assert_eq!(open(&pictures.shelf).held.len(), 1);
+    }
+
+    #[test]
+    fn a_smaller_picture_has_no_steps() {
+        // It gets lighter by the same amount from one pixel to the next.
+        let light = |x: f32| x * 4.;
+        let line: Vec<u8> = (0..64).flat_map(|x| [light(x as f32) as u8; 4]).collect();
+        let data = line.repeat(10);
+        let to = (51, 7);
+        let smaller = average(&data, (64, 10), to);
+        assert_eq!(smaller.len(), 51 * 7 * 4);
+        for (index, pixel) in smaller.as_chunks::<4>().0.iter().enumerate() {
+            let x = (index % 51) as f32;
+            let wanted = light((x + 0.5) * 64. / 51. - 0.5);
+            let seen = f32::from(pixel[0]);
+            assert!((seen - wanted).abs() <= 1., "{index}: {seen} {wanted}");
+        }
+        // Parts of a pixel count as parts.
+        let three = [[0; 4], [100; 4], [200; 4]].concat();
+        assert_eq!(
+            average(&three, (3, 1), (2, 1)),
+            [[33; 4], [167; 4]].concat()
+        );
+        assert_eq!(average(&three, (1, 3), (1, 1)), [100; 4]);
+    }
+
+    #[test]
+    fn a_large_picture_in_a_small_place_loses_no_lines() {
+        let lines = image::RgbaImage::from_fn(256, 256, |x, _| {
+            image::Rgba([if x % 2 == 0 { 255 } else { 0 }, 0, 0, 255])
+        });
+        let mut bytes = Vec::new();
+        let mut to = Cursor::new(&mut bytes);
+        lines.write_to(&mut to, ImageFormat::Png).unwrap();
+        let pictures = Pictures::default();
+        let Seen::Ready(levels) = pictures.get(&Picture::new(bytes.into()), 256.) else {
+            panic!("it is not there");
+        };
+        let small = enough(&levels, 30., 20.);
+        assert_eq!((small.width(), small.height()), (32, 32));
+        assert!(small.pixels().iter().all(|p| p.red() == 128));
+        assert_eq!(enough(&levels, 129., 20.).width(), 256);
+        assert_eq!(enough(&levels, 900., 900.).width(), 256);
     }
 
     #[test]
@@ -524,7 +651,7 @@ mod tests {
     fn a_picture_without_room_comes_when_there_is_some() {
         let mut shelf = Shelf::default();
         let (a, b) = (picture(4, 4), picture(5, 5));
-        let read = |p: &Picture| super::read(p, MIN_EDGE, &|| false);
+        let read = |p: &Picture| super::read(p, MIN_EDGE, &|| false).map(Read::levels);
         shelf.put(a.clone(), 64, read(&a));
         shelf.put(b.clone(), 64, None);
         let missing = shelf.held.get_mut(&key(&b)).unwrap();

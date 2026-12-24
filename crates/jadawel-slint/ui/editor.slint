@@ -286,6 +286,9 @@ export component JadawelEditor inherits Window {
     in-out property <string> parameter;
     in-out property <string> dialog;
     in-out property <string> message;
+    /// What the user asked for, in the place of a message but without the look of a warning.
+    in-out property <string> info;
+    out property <bool> shows-info: root.message == "" && root.info != "";
     /// Good news in the status bar, until the next command.
     in property <string> notice;
     /// The cells whose formatting the next ones get, and whether it stays on after that.
@@ -466,6 +469,7 @@ export component JadawelEditor inherits Window {
     private property <bool> formats-open;
     private property <bool> selecting;
     private property <string> warning: root.message != "" ? root.message
+        : root.info != "" ? root.info
         : root.no-visible-cells ? (root.ui-rtl ? "لا توجد خلايا ظاهرة في هذه الورقة." : "No visible cells on this sheet")
         : root.read-only ? (root.all-sheets-hidden
             ? (root.ui-rtl ? "للقراءة فقط: جميع أوراق هذا المصنف مخفية." : "Read only: every sheet in this workbook is hidden.")
@@ -949,10 +953,16 @@ export component JadawelEditor inherits Window {
         else if (root.action(root.dialog == "export" ? EditAction.export :
                      root.dialog == "save" ? EditAction.save :
                      root.dialog == "delete" ? EditAction.delete-sheet : EditAction.rename,0)) {
-            if (root.update-asking) { root.update-answer(true); return; }
+            // The save says where it kept the version of another program. That stays to be read.
+            let note = root.file-dialog ? root.message : "";
+            if (root.update-asking) {
+                if (note == "") { root.update-answer(true); } else { root.show-update-question(); }
+                return;
+            }
             let close = root.closing;
             root.dismiss();
-            if (close) { root.close-saved(); }
+            root.message = note;
+            if (close && note == "") { root.close-saved(); }
         }
     }
     function move-cell(dr: int, dc: int, extend: bool) {
@@ -2243,27 +2253,29 @@ export component JadawelEditor inherits Window {
             // Under the grid and not on it, so that it hides no cells.
             warning-bar := Rectangle {
                 /// The list has more to say about this.
-                property <bool> has-list: OldResults.count > 0 && !OldResults.open
+                property <bool> has-list: OldResults.count > 0 && !OldResults.open && !root.shows-info
                     && (root.warning == root.recalc-warning || root.warning == root.old-note);
-                property <length> end: root.message != "" ? 32px : self.has-list ? 104px : 0px;
+                property <length> end: root.message != "" || root.shows-info ? 32px : self.has-list ? 104px : 0px;
                 x: stage.x; y: parent.height - 32px - self.height; width: stage.width;
                 height: root.warning == "" ? 0px : max(36px, warning-text.preferred-height + 16px);
                 // A lower grid can show all of its cells. Then this would come and go, so it is
                 // on the grid when only a part of the cells is there.
                 property <length> room: root.frame-truncated ? 0px : self.height;
                 visible: root.warning != ""; clip: true; background: Tokens.base;
-                Rectangle { width: 100%; height: 100%; background: Tokens.warn-bg; }
+                Rectangle { width: 100%; height: 100%; background: root.shows-info ? transparent : Tokens.warn-bg; }
                 Rectangle { y: 0px; width: 100%; height: 1px; background: Tokens.border-stage; }
-                StateIcon { x: root.ui-rtl ? parent.width - 28px : 12px; y: 10px; state: StateKind.warning; text: root.warning; }
+                StateIcon { x: root.ui-rtl ? parent.width - 28px : 12px; y: 10px; text: root.warning;
+                    state: root.shows-info ? StateKind.custom : StateKind.warning;
+                    icon: root.shows-info ? AppIcons.info : { path: "" }; color: root.shows-info ? Tokens.info-ink : transparent; }
                 warning-text := Text {
                     x: root.ui-rtl ? warning-bar.end + 8px : 36px; width: max(1px, parent.width - 44px - warning-bar.end); height: 100%;
                     text: root.warning; wrap: word-wrap; font-size: 12px; accessible-role: none;
                     // On this light background the usual color has a contrast of only 4.3.
-                    color: Tokens.dark ? Tokens.warn-ink : Tokens.warn-ink.darker(10%);
+                    color: root.shows-info ? Tokens.ink-body : Tokens.dark ? Tokens.warn-ink : Tokens.warn-ink.darker(10%);
                     vertical-alignment: center; horizontal-alignment: root.ui-rtl ? right : left;
                 }
-                if root.message != "": IconButton { icon: AppIcons.close; x: root.ui-rtl ? 4px : parent.width - 32px; y: 4px;
-                    text: root.ui-rtl ? "إغلاق الرسالة" : "Dismiss"; clicked => { root.message = ""; } }
+                if root.message != "" || root.shows-info: IconButton { icon: AppIcons.close; x: root.ui-rtl ? 4px : parent.width - 32px; y: 4px;
+                    text: root.ui-rtl ? "إغلاق الرسالة" : "Dismiss"; clicked => { root.message = ""; root.info = ""; } }
                 if root.message == "" && warning-bar.has-list: Tool {
                     x: root.ui-rtl ? 8px : parent.width - 104px; y: 4px; width: 96px; height: 28px; ghost: true;
                     label: root.warning == root.old-note ? (root.ui-rtl ? "اعرضها كلها" : "Show all") : (root.ui-rtl ? "اعرضها" : "Show them");
@@ -2674,6 +2686,8 @@ export component JadawelEditor inherits Window {
     callback ask-save(bool) -> bool;
     /// The file that the user chose to replace, in the system's window.
     in-out property <string> replace-path;
+    /// What that file held when the user chose it. Empty: it was gone by then.
+    in-out property <string> replace-seen;
     /// Store what is typed before a save. What is refused goes back to the text, with the reason.
     function commit-to-save() -> bool {
         if (root.action(EditAction.commit,0)) { return true; }
@@ -2712,10 +2726,12 @@ export component JadawelEditor inherits Window {
         root.replace-path = "";
         if !root.update-asking {
             // An export is no save, so its window stays.
+            // What a save that worked has to tell is read before the window closes.
+            if saved && root.message != "" { root.closing = false; }
             if root.closing && !exporting { root.close-saved(); }
             else if root.dialog == "" { root.focus-work(false); }
         }
-        else if saved && !exporting { root.update-answer(true); }
+        else if saved && !exporting && root.message == "" { root.update-answer(true); }
         // The question stays open, with the reason.
         else { root.show-update-question(); }
     }

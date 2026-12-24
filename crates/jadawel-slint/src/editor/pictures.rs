@@ -103,7 +103,7 @@ impl Editor {
         let area = jadawel_core::model::MergedRange::clamped(cell.0, cell.1, cell.0, cell.1);
         self.select_all_of(&[area]);
         self.told_picture = Some((self.active(), next));
-        self.notice = Some(text);
+        self.info = Some(text);
         Ok(())
     }
 }
