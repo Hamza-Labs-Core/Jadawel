@@ -204,12 +204,11 @@ fn name(kind: LossKind) -> (&'static str, &'static str) {
             "Chart sheets and other special sheets",
             "أوراق المخططات والأوراق الخاصة الأخرى",
         ),
-        PageSetup => (
-            "Page setup: margins, paper and scaling",
-            "إعداد الصفحة: الهوامش والورق والتحجيم",
+        PrinterSettings => ("Settings of one printer", "الإعدادات الخاصة بطابعة معينة"),
+        HeaderPictures => (
+            "Pictures in headers and footers",
+            "الصور في رؤوس الصفحات وتذييلاتها",
         ),
-        HeadersFooters => ("Headers and footers", "رؤوس الصفحات وتذييلاتها"),
-        PageBreaks => ("Page breaks", "فواصل الصفحات"),
         Background => ("Background pictures", "صور الخلفية"),
         CellProtection => (
             "Which cells are unlocked and which formulas are hidden",

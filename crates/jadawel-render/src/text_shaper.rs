@@ -13,6 +13,7 @@ use tiny_skia::{
     Rect as SkiaRect, Transform,
 };
 
+use crate::page::{Page, Target};
 use jadawel_core::layout::Rect;
 use jadawel_core::model::{
     Color, HorizontalAlign, RichTextRun, VerticalAlign, MAX_CELL_TEXT_CHARS,
@@ -201,9 +202,47 @@ impl NososShaper {
         rotation_deg: i16,
         scale: f32,
     ) {
+        self.draw_target(
+            &mut Target::Pixels(pixmap, None),
+            rect,
+            cell_clip,
+            pane_clip,
+            text,
+            runs,
+            style,
+            color,
+            h_align,
+            v_align,
+            wrap,
+            underline,
+            strikethrough,
+            rotation_deg,
+            scale,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_target(
+        &self,
+        target: &mut Target<'_>,
+        rect: Rect,
+        cell_clip: Rect,
+        pane_clip: Rect,
+        text: &str,
+        runs: Option<&[RichTextRun]>,
+        style: &TextStyleSpec,
+        color: Color,
+        h_align: HorizontalAlign,
+        v_align: VerticalAlign,
+        wrap: bool,
+        underline: bool,
+        strikethrough: bool,
+        rotation_deg: i16,
+        scale: f32,
+    ) {
         self.draw_cell_text(
             |f| f.color.unwrap_or(color),
-            pixmap,
+            target,
             rect,
             cell_clip,
             pane_clip,
@@ -225,7 +264,7 @@ impl NososShaper {
     pub(crate) fn draw_cell_text(
         &self,
         run_ink: impl Fn(&jadawel_core::model::FontStyle) -> Color,
-        pixmap: &mut Pixmap,
+        target: &mut Target<'_>,
         rect: Rect,
         cell_clip: Rect,
         pane_clip: Rect,
@@ -246,11 +285,14 @@ impl NososShaper {
         }
 
         // Compute effective clip rect in physical pixels.
+        let (most_w, most_h) = match target {
+            Target::Pixels(pixmap, _) => (pixmap.width() as f32, pixmap.height() as f32),
+            Target::Page(_) => (f32::MAX, f32::MAX),
+        };
         let eff_x0 = (cell_clip.x.max(pane_clip.x) * scale).max(0.0);
         let eff_y0 = (cell_clip.y.max(pane_clip.y) * scale).max(0.0);
-        let eff_x1 = (cell_clip.right().min(pane_clip.right()) * scale).min(pixmap.width() as f32);
-        let eff_y1 =
-            (cell_clip.bottom().min(pane_clip.bottom()) * scale).min(pixmap.height() as f32);
+        let eff_x1 = (cell_clip.right().min(pane_clip.right()) * scale).min(most_w);
+        let eff_y1 = (cell_clip.bottom().min(pane_clip.bottom()) * scale).min(most_h);
         if eff_x1 <= eff_x0 || eff_y1 <= eff_y0 {
             return;
         }
@@ -278,6 +320,12 @@ impl NososShaper {
                 eff_clip.w
             };
             ((clip_w / (font_px * 0.25)).ceil() as usize + 64).clamp(128, 4_096)
+        };
+
+        // A line that starts on another page has its end here.
+        let char_budget = match target {
+            Target::Pixels(..) => char_budget,
+            Target::Page(_) => MAX_CELL_TEXT_CHARS,
         };
 
         // Build source string + nosos-text spans + per-span visuals (supporting rich-text runs).
@@ -403,9 +451,10 @@ impl NososShaper {
         // Handle rotated text with strict clipping to `eff_clip`.
         if rotation_deg != 0 && rotation_deg != 255 {
             self.draw_rotated(
-                pixmap,
+                target,
                 rect,
                 eff_clip,
+                shaped_slice,
                 &lines,
                 &line_heights,
                 &visuals,
@@ -466,6 +515,28 @@ impl NososShaper {
             || min_y < eff_clip.y
             || max_y > eff_clip.bottom();
 
+        if let Target::Page(page) = target {
+            if needs_clip {
+                page.push_clip(eff_clip);
+            }
+            page_lines(
+                *page,
+                shaped_slice,
+                &lines,
+                &line_origins,
+                &visuals,
+                color,
+                eff_clip,
+                (pane_clip.x, pane_clip.right()),
+            );
+            if needs_clip {
+                page.pop();
+            }
+            return;
+        }
+        let Target::Pixels(pixmap, _) = target else {
+            return;
+        };
         if !needs_clip {
             render_lines_direct(
                 pixmap,
@@ -509,9 +580,10 @@ impl NososShaper {
     #[allow(clippy::too_many_arguments)]
     fn draw_rotated(
         &self,
-        pixmap: &mut Pixmap,
+        target: &mut Target<'_>,
         rect: Rect,
         eff_clip: Rect,
+        text: &str,
         lines: &[Line],
         line_heights: &[f32],
         visuals: &[RunVisual],
@@ -524,9 +596,6 @@ impl NososShaper {
         let pad = 4.0;
         let tw = (content_w.ceil() as u32 + 8).clamp(4, 1024);
         let th = (content_h.ceil() as u32 + 8).clamp(4, 1024);
-        let Some(mut text_pm) = Pixmap::new(tw, th) else {
-            return;
-        };
         let mut cur_y = pad;
         let mut origins = Vec::with_capacity(lines.len());
         for (line, &lh) in lines.iter().zip(line_heights) {
@@ -534,6 +603,40 @@ impl NososShaper {
             origins.push((pad, baseline_y));
             cur_y += lh;
         }
+        let pixmap = match target {
+            Target::Pixels(pixmap, _) => pixmap,
+            Target::Page(page) => {
+                // All of a long text, turned about the middle of the cell.
+                let (tw, th) = (content_w + 2.0 * pad, content_h + 2.0 * pad);
+                let (cx, cy) = (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+                page.push_clip(eff_clip);
+                page.push_transform(
+                    Transform::from_translate(cx - tw * 0.5, cy - th * 0.5).post_rotate_at(
+                        -(rotation_deg as f32),
+                        cx,
+                        cy,
+                    ),
+                );
+                let all = Rect::new(0.0, 0.0, tw, th);
+                let far = (f32::MIN, f32::MAX);
+                page_lines(
+                    *page,
+                    text,
+                    lines,
+                    &origins,
+                    visuals,
+                    default_color,
+                    all,
+                    far,
+                );
+                page.pop();
+                page.pop();
+                return;
+            }
+        };
+        let Some(mut text_pm) = Pixmap::new(tw, th) else {
+            return;
+        };
         let text_clip = Rect::new(0.0, 0.0, tw as f32, th as f32);
         render_lines_direct(
             &mut text_pm,
@@ -572,6 +675,52 @@ impl NososShaper {
             Transform::identity(),
             None,
         );
+    }
+}
+
+/// Writes the lines as text, with the lines under and through them. The page
+/// goes `across` from one side to the other.
+#[allow(clippy::too_many_arguments)]
+fn page_lines(
+    page: &mut dyn Page,
+    text: &str,
+    lines: &[Line],
+    origins: &[(f32, f32)],
+    visuals: &[RunVisual],
+    default_color: Color,
+    clip: Rect,
+    across: (f32, f32),
+) {
+    let visual = |g: &nosos_text::Glyph| g.span.and_then(|i| visuals.get(i)).copied();
+    for (line, &(x, y)) in lines.iter().zip(origins) {
+        if y - line.metrics.ascent > clip.bottom() || y + line.metrics.descent < clip.y {
+            continue;
+        }
+        page.text(text, line, x, y, across, &|g| {
+            visual(g).map_or(default_color, |v| v.color)
+        });
+        let thick = line.metrics.underline_thickness.max(1.0);
+        for (under, at) in [
+            (true, y + line.metrics.underline.max(1.5)),
+            (false, y - line.metrics.ascent * 0.34),
+        ] {
+            let mut span: Option<(f32, f32, Color)> = None;
+            for g in &line.glyphs {
+                let marked =
+                    visual(g).filter(|v| if under { v.underline } else { v.strikethrough });
+                if let Some(v) = marked {
+                    let (from, to) = (x + g.x, x + g.x + g.advance);
+                    span = Some(match span {
+                        None => (from, to, v.color),
+                        Some((a, b, color)) => (a.min(from), b.max(to), color),
+                    });
+                }
+            }
+            if let Some((from, to, color)) = span {
+                let rect = Rect::new(from, at, (to - from).max(0.5), thick);
+                Target::Page(page).fill_rect(rect, color, 1.0);
+            }
+        }
     }
 }
 

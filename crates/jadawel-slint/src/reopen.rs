@@ -75,8 +75,16 @@ impl Opening {
         win.set_ui_rtl(rtl);
         win.set_dark_theme(dark);
         let clipboard = Arc::new(SystemClipboard);
-        crate::editor::bind_editor_inner(&win, session, source, document, updates, clipboard)
-            .map_err(|e| e.to_string())?;
+        crate::editor::bind_editor_inner(
+            &win,
+            session,
+            source,
+            document,
+            updates,
+            clipboard,
+            Default::default(),
+        )
+        .map_err(|e| e.to_string())?;
         // Another file gets another window, as when it is opened on the desktop.
         // It reads its language and its look from the shared settings.
         win.on_open_file(|path| start_app(path.as_str()));

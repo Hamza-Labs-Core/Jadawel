@@ -51,9 +51,10 @@ kinds! {
     Consolidation,
     /// Chart sheets, dialog sheets and the like.
     OtherSheets,
-    PageSetup,
-    HeadersFooters,
-    PageBreaks,
+    /// What only one printer understands. The page setup itself is kept.
+    PrinterSettings,
+    /// Pictures in headers and footers. Their texts are kept.
+    HeaderPictures,
     Background,
     /// Unlocked cells and hidden formulas.
     CellProtection,
@@ -236,10 +237,8 @@ enum Child {
     /// Written back as it is, or reported somewhere else in this module.
     Fine,
     Lost(LossKind),
-    /// Lost, unless it is empty.
-    LostContent(LossKind),
 }
-use Child::{Fine, Lost, LostContent};
+use Child::{Fine, Lost};
 use LossKind as K;
 
 const OFF: &[&str] = &["0", "false"];
@@ -272,20 +271,20 @@ const SHEET: Known = Known {
         ("dataValidations", Lost(K::DataValidation)),
         // See `losses_on_save`.
         ("hyperlinks", Fine),
-        ("printOptions", Lost(K::PageSetup)),
-        ("pageMargins", Lost(K::PageSetup)),
-        ("pageSetup", Lost(K::PageSetup)),
-        ("headerFooter", LostContent(K::HeadersFooters)),
-        ("rowBreaks", LostContent(K::PageBreaks)),
-        ("colBreaks", LostContent(K::PageBreaks)),
+        ("printOptions", Fine),
+        ("pageMargins", Fine),
+        ("pageSetup", Fine),
+        ("headerFooter", Fine),
+        ("rowBreaks", Fine),
+        ("colBreaks", Fine),
         ("customProperties", Lost(K::CustomXml)),
         ("cellWatches", Lost(K::Watches)),
         ("ignoredErrors", Lost(K::IgnoredErrors)),
         ("drawing", Fine),
         // The old drawing of notes and controls. Its part is looked at below.
         ("legacyDrawing", Fine),
-        ("legacyDrawingHF", Lost(K::HeadersFooters)),
-        ("drawingHF", Lost(K::HeadersFooters)),
+        ("legacyDrawingHF", Lost(K::HeaderPictures)),
+        ("drawingHF", Lost(K::HeaderPictures)),
         ("picture", Lost(K::Background)),
         ("oleObjects", Lost(K::EmbeddedObjects)),
         ("controls", Lost(K::Controls)),
@@ -326,11 +325,8 @@ const OUTLINE: Known = Known {
     children: &[],
 };
 const FIT_TO_PAGE: Known = Known {
-    attributes: &[],
-    lost: &[
-        ("autoPageBreaks", K::PageSetup, ON),
-        ("fitToPage", K::PageSetup, OFF),
-    ],
+    attributes: &["fitToPage"],
+    lost: &[("autoPageBreaks", K::View, ON)],
     children: &[],
 };
 const SHEET_VIEWS: Known = Known {
@@ -835,11 +831,6 @@ fn walk(node: Node<'_, '_>, known: &Known, found: &mut KindSet) {
             Some(Fine) => {}
             Some(Child::Known(known)) => walk(element, known, found),
             Some(Lost(kind)) => found.insert(kind),
-            Some(LostContent(kind)) => {
-                if elements(element).next().is_some() {
-                    found.insert(kind);
-                }
-            }
             None => found.insert(K::Other),
         }
     }
@@ -859,7 +850,7 @@ fn alternatives(node: Node<'_, '_>, known: &Known, found: &mut KindSet) {
         }
         let rule = known.children.iter().find(|(n, _)| *n == name);
         found.insert(match rule {
-            Some((_, Lost(kind) | LostContent(kind))) => *kind,
+            Some((_, Lost(kind))) => *kind,
             _ => K::Other,
         });
     }
@@ -1228,7 +1219,7 @@ pub(crate) fn relationship(kind: &str) -> KindSet {
     found.insert(match kind.to_ascii_lowercase().as_str() {
         "drawing" | "table" | "hyperlink" | "vmldrawing" => return found,
         "comments" | "threadedcomment" => K::Comments,
-        "printersettings" => K::PageSetup,
+        "printersettings" => K::PrinterSettings,
         "pivottable" => K::PivotTables,
         "slicer" | "timeline" => K::Slicers,
         "oleobject" | "package" => K::EmbeddedObjects,
@@ -1265,7 +1256,7 @@ fn part(path: &str) -> Part {
             &[
                 K::Comments,
                 K::Controls,
-                K::HeadersFooters,
+                K::HeaderPictures,
                 K::EmbeddedObjects,
             ],
             K::Drawings,
@@ -1281,7 +1272,7 @@ fn part(path: &str) -> Part {
         return Part::With(
             &[
                 K::Drawings,
-                K::HeadersFooters,
+                K::HeaderPictures,
                 K::Background,
                 K::OtherSheets,
                 K::EmbeddedObjects,
@@ -1317,7 +1308,7 @@ fn part(path: &str) -> Part {
             ],
             K::DataConnections,
         ),
-        (&["xl/printersettings/"], K::PageSetup),
+        (&["xl/printersettings/"], K::PrinterSettings),
         (
             &[
                 "xl/vba",
@@ -1366,7 +1357,8 @@ pub(crate) fn element(node: Node<'_, '_>) -> KindSet {
         match rule.map(|(_, rule)| *rule) {
             _ if !is_main(node) => found.insert(K::Other),
             Some(Lost(kind)) => found.insert(kind),
-            Some(LostContent(kind)) if elements(node).next().is_some() => found.insert(kind),
+            // They are written back, unless they no longer have a place.
+            _ if matches!(name, "rowBreaks" | "colBreaks") => found.insert(K::Other),
             Some(_) => {}
             None => found.insert(K::Other),
         }

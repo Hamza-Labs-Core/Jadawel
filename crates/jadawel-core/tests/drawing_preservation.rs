@@ -291,7 +291,10 @@ fn a_text_box_inside_a_chart_does_not_clash_with_a_later_sheet_drawing() {
         .drawing("drawing3.xml", &anchored("", &shape(2, "")), &[])
         .text_box_in_chart()
         .build("textbox-and-shape");
-    let saved = save(&open(&source), "textbox-and-shape");
+    let session = open(&source);
+    let undrawn = |sheet: usize| session.workbook().sheets[sheet].has_undrawn();
+    assert_eq!((undrawn(0), undrawn(1)), (false, true));
+    let saved = save(&session, "textbox-and-shape");
     assert_eq!(
         saved["xl/drawings/drawing2.xml"],
         unpack(&source)["xl/drawings/drawing2.xml"]

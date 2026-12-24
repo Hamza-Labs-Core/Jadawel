@@ -4,7 +4,8 @@
 import {
     ResizeFrame, Tokens, Accents, KitText, PaletteItem, TooltipLayer, TooltipState,
     IconButton, StateIcon, StateKind, Icon, Tooltip, FormatIcons, InsertIcons, AppIcons, EditIcons,
-    UpdateBanner, UpdatePhase, SaveDialog, SaveQuestion, RecentFile, RecentFiles, MissingFile,
+    UpdateBanner, UpdatePhase, MailIcons, PrintState, PrintRow, PrintRowKind, PrintPanel,
+    SaveDialog, SaveQuestion, RecentFile, RecentFiles, MissingFile,
     OpeningFile, FileNames, UnsavedAnswer, UnsavedDialog, UnsavedOccasion,
     MaktabSettings, MaktabHelp,
 } from "@maktab-kit/kit.slint";
@@ -22,7 +23,7 @@ import { OldResults, OldResultsPane } from "old-results-pane.slint";
 import { SheetList, SheetTools } from "sheet-list.slint";
 import { ColourDialog, NumberFormatDialog } from "format-dialogs.slint";
 import { FormulaHelp, HelpCard, FunctionsDialog } from "formula-help.slint";
-export { Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, RecentFile, RecentFiles, FileNames, UnsavedAnswer, UnsavedOccasion }
+export { Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, RecentFile, RecentFiles, PrintState, PrintRow, PrintRowKind, FileNames, UnsavedAnswer, UnsavedOccasion }
 
 export enum EditAction {
     commit, cancel, undo, redo, save, export, zoom, clear,
@@ -30,6 +31,7 @@ export enum EditAction {
     insert-row, delete-row, insert-col, delete-col, merge, unmerge,
     select-sheet, show-sheet, add-sheet, delete-sheet, rename, direction, freeze,
     prepare-filter, apply-filter, clear-filter, sort-rows, insert-chart,
+    set-print-area, clear-print-area,
     paste, fill-down, fill-right, cut,
 }
 
@@ -259,6 +261,8 @@ export component JadawelEditor inherits Window {
     in-out property <string> parameter;
     in-out property <string> dialog;
     in-out property <string> message;
+    /// Good news in the status bar, until the next command.
+    in property <string> notice;
     /// The cells whose formatting the next ones get, and whether it stays on after that.
     in property <string> brush-cells;
     in property <bool> brush-kept;
@@ -296,6 +300,11 @@ export component JadawelEditor inherits Window {
     callback find-changed(string);
     callback find-step(bool);
     callback copy-selection();
+    /// Opens the print window over the sheet.
+    callback print();
+    /// What to know about the pages before they are printed.
+    in property <string> print-notes;
+    callback print-notes-wanted();
     /// Longer steps than `navigate`: "home", "end", "page-up", "page-down",
     /// and "up", "down", "left", "right", "first", "last" for the Ctrl keys.
     callback jump(string, bool) -> bool;
@@ -479,11 +488,13 @@ export component JadawelEditor inherits Window {
     callback discard();
 
     public function focus-grid() {
+        // The keys belong to the print window while it is open.
+        if PrintState.open { return; }
         root.in-pane = false; CellFormat.typing = false;
         if root.save-warning != "" { save-dialog.take-focus(); } else { grid-keys.focus(); }
     }
     public function open-palette() { titlebar.open-palette(); }
-    public function focus-formula() { if (!root.update-installing) { root.entering = false; formula.focus(); } }
+    public function focus-formula() { if (!root.update-installing && !PrintState.open) { root.entering = false; formula.focus(); } }
     public function toggle-rail() { root.rail-open = !root.rail-open; }
     public function toggle-inspector() {
         root.inspector-open = !root.inspector-open;
@@ -495,7 +506,7 @@ export component JadawelEditor inherits Window {
         if (!root.in-pane && (worked || !(root.inline-edit || root.pending))) { root.focus-grid(); }
     }
     function run-action(a: EditAction, arg: int) {
-        if (root.update-installing) { return; }
+        if (root.update-installing || PrintState.open) { return; }
         root.formats-open = false;
         root.leave-command(root.action(a,arg));
     }
@@ -748,8 +759,9 @@ export component JadawelEditor inherits Window {
     private property <string> online-later;
     /// The system's window asks for a file, or where to save.
     in property <bool> choosing;
-    private property <bool> no-question: !root.choosing && root.dialog == "" && root.save-warning == "" && RecentFiles.missing == ""
-        && !root.update-asking && !root.update-installing;
+    /// Nothing is open that waits for an answer, or for the print window.
+    out property <bool> no-question: !root.choosing && root.dialog == "" && root.save-warning == "" && RecentFiles.missing == ""
+        && !root.update-asking && !root.update-installing && !PrintState.open;
     changed no-question => {
         if (root.no-question && root.online-later != "") { root.ask-online(root.online-later); }
     }
@@ -784,6 +796,7 @@ export component JadawelEditor inherits Window {
     private property <bool> in-formula;
     /// Back to the text that is being typed, if there is one, or to the cells.
     function focus-work(formula-bar: bool) {
+        if PrintState.open { return; }
         if (root.save-warning == "" && (root.in-formula ? formula-bar || root.pending : root.inline-edit)) {
             root.in-pane = false; CellFormat.typing = false;
             if (root.in-formula) { formula.focus(); } else { entry.focus(); }
@@ -929,6 +942,9 @@ export component JadawelEditor inherits Window {
         { id: 87, ar: "تحديد خاص: الأخطاء", en: "Go to special: errors", keys: "" },
         { id: 88, ar: "تحديد خاص: الخلايا الظاهرة فقط", en: "Go to special: visible cells only", keys: "Alt+;" },
         { id: 89, ar: "تحديد خاص: آخر خلية", en: "Go to special: last cell", keys: "Ctrl+End" },
+        { id: 110, ar: "طباعة أو حفظ بصيغة PDF…", en: "Print or save as PDF…", keys: "Ctrl+P" },
+        { id: 111, ar: "تعيين ناحية الطباعة", en: "Set print area", keys: "" },
+        { id: 112, ar: "مسح ناحية الطباعة", en: "Clear print area", keys: "" },
         { id: 47, ar: "قص الخلايا المحددة", en: "Cut selected cells", keys: "Ctrl+X" },
         { id: 41, ar: "نسخ الخلايا المحددة", en: "Copy selected cells", keys: "Ctrl+C" },
         { id: 82, ar: "نسخ التنسيق", en: "Copy formatting", keys: "Ctrl+Shift+C" },
@@ -995,7 +1011,7 @@ export component JadawelEditor inherits Window {
         return true;
     }
     public function auto-sum() {
-        if (root.update-installing || root.read-only || root.dialog != "") { return; }
+        if (root.update-installing || PrintState.open || root.read-only || root.dialog != "") { return; }
         // In a formula it only writes the function.
         if ((formula.has-focus || entry.has-focus) && root.draft != "") {
             if (root.put-function("SUM",formula.has-focus ? formula.cursor-position-byte-offset : entry.cursor-position-byte-offset)) { return; }
@@ -1012,7 +1028,7 @@ export component JadawelEditor inherits Window {
     /// Where the window with the functions puts one. -1: in a new formula.
     private property <int> function-at: -1;
     public function open-functions() {
-        if (root.update-installing || root.read-only || root.dialog != "") { return; }
+        if (root.update-installing || PrintState.open || root.read-only || root.dialog != "") { return; }
         root.function-at = formula.has-focus ? formula.cursor-position-byte-offset : entry.has-focus ? entry.cursor-position-byte-offset
             : !(root.inline-edit || root.pending) ? -1 : root.in-formula || !root.inline-edit ? formula.cursor-position-byte-offset : entry.cursor-position-byte-offset;
         if (root.function-at >= 0 && !FormulaHelp.takes-function(root.draft)) {
@@ -1037,12 +1053,20 @@ export component JadawelEditor inherits Window {
         }
         root.put-function(name,root.function-at);
     }
+    /// The window with the functions makes room for the print window.
+    function start-print() {
+        if (root.dialog == "functions") { root.leave-functions(""); }
+        root.print();
+    }
     function press-brush() {
         if (root.update-installing) { return; }
         root.use-brush("");
         root.focus-work(false);
     }
     public function run-command(id: int) {
+        // The sheet is behind the print window: only the theme and the
+        // language change while it is open.
+        if (PrintState.open && id != 30 && id != 31) { return; }
         if id == 35 { root.show-chart(); return; }
         if id == 34 { root.show-filter(0); return; }
         if (id == 33) {
@@ -1071,6 +1095,9 @@ export component JadawelEditor inherits Window {
             return;
         }
         if (id == 42) { root.open-about(); return; }
+        if (id == 110) { root.start-print(); return; }
+        if (id == 111) { root.run-action(EditAction.set-print-area,0); return; }
+        if (id == 112) { root.run-action(EditAction.clear-print-area,0); return; }
         if (id == 50) { root.run-format("underline",""); return; }
         if (id == 51) { root.run-format("strikethrough",""); return; }
         if (id == 52) { root.open-number-format(); return; }
@@ -1148,17 +1175,18 @@ export component JadawelEditor inherits Window {
             unsaved: root.dirty || root.pending;
             show-save: !root.read-only && !root.update-installing;
             busy: root.update-installing;
+            printing: PrintState.open;
             menu-closed => { root.focus-work(false); }
             can-rename: false;
             maximized: root.maximized;
             installed: root.installed;
-            commands: root.commands;
+            commands: PrintState.open ? [] : root.commands;
             maximize-hovered: root.maximize-hovered;
             maximize-pressed: root.maximize-pressed;
             filter(items, query) => { return root.filter(items, query); }
             chrome(action) => { root.chrome(action); }
             launch(index) => { root.launch(index); }
-            save => { if (!root.update-installing) { root.quick-save(false); } }
+            save => { if (!root.update-installing && !PrintState.open) { root.quick-save(false); } }
             command(id) => { root.run-command(id); }
         }
     }
@@ -1311,6 +1339,8 @@ export component JadawelEditor inherits Window {
             }
             if (root.dialog == "functions") {
                 if (ev.text == Key.Escape) { root.leave-functions(""); return accept; }
+                if ((ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.alt && !ev.modifiers.shift
+                    && Keyboard.is(ev.text,"p","ح")) { root.start-print(); return accept; }
                 if (ev.text == Key.Tab || ev.text == Key.Backtab) {
                     if (functions.wrap(ev.modifiers.shift || ev.text == Key.Backtab)) { return accept; }
                 }
@@ -1350,6 +1380,8 @@ export component JadawelEditor inherits Window {
             }
             if ev.text == Key.F12 { root.save-as(); return accept; }
             if ((ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.shift && !ev.modifiers.alt && Keyboard.is(ev.text,"n","ى")) { root.start-new(); return accept; }
+            if ((ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.alt && !ev.modifiers.shift
+                && Keyboard.is(ev.text,"p","ح")) { root.print(); return accept; }
             if ((ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.shift && !ev.modifiers.alt && Keyboard.is(ev.text,"o","خ")) { root.start-open(); return accept; }
             if (ev.text == Key.F5 || ((ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.shift && !ev.modifiers.alt && Keyboard.is(ev.text,"g","ل"))) {
                 root.open-name-box();
@@ -1489,7 +1521,10 @@ export component JadawelEditor inherits Window {
             IconButton { x: 8px; y: 95px; size: 32px; checked: root.inspector-open;
                 icon: AppIcons.inspector;
                 text: root.ui-rtl ? "تنسيق" : "Inspector"; clicked => { root.toggle-inspector(); } }
-            Rectangle { x: 14px; y: parent.height - 60px; width: 20px; height: 1px; background: Tokens.border-card; }
+            IconButton { x: 8px; y: parent.height - 89px; size: 32px; icon: MailIcons.print;
+                text: KitText.print; enabled: !root.update-installing;
+                clicked => { root.print(); } }
+            Rectangle { x: 14px; y: parent.height - 102px; width: 20px; height: 1px; background: Tokens.border-card; }
             IconButton { x: 8px; y: parent.height - 47px; size: 32px; icon: AppIcons.export;
                 text: root.ui-rtl ? "تصدير" : "Export"; enabled: !root.update-installing;
                 clicked => { root.export(); } }
@@ -2074,7 +2109,7 @@ export component JadawelEditor inherits Window {
                     color: Tokens.ink-body; font-size: 12px; overflow: elide;
                     text: (root.mode-name == "" ? "" : root.mode-name + "   ·   ")
                         + (root.home-cell == "" ? "" : (root.ui-rtl ? "الصيغة في " : "Formula in ") + root.home-cell + "   ·   ")
-                        + (root.brush-note != "" ? root.brush-note : root.cut-note != "" ? root.cut-note : (root.areas-note != "" ? root.areas-note : "\u{2068}" + root.sheet-name + "\u{2069}") + (root.filled-note == "" ? "" : "   ·   " + root.filled-note)
+                        + (root.brush-note != "" ? root.brush-note : root.cut-note != "" ? root.cut-note : root.notice != "" ? root.notice : (root.areas-note != "" ? root.areas-note : "\u{2068}" + root.sheet-name + "\u{2069}") + (root.filled-note == "" ? "" : "   ·   " + root.filled-note)
                         + (root.count == "" ? "" :
                         (root.ui-rtl ? "   ·   العدد: " : "   ·   Count: ") + root.count)
                         + (root.selection-sum == "" ? "" :
@@ -2116,7 +2151,7 @@ export component JadawelEditor inherits Window {
                     ? stage.x + root.cell-x + (root.sheet-rtl ? root.cell-width - self.width : 0px)
                     : root.ui-rtl ? parent.width - 134px - self.width : 134px;
                 private property <length> lowest: parent.height - 32px - self.height;
-                visible: self.has-help && !FormulaHelp.closed && root.help-caret >= 0 && root.dialog == "";
+                visible: self.has-help && !FormulaHelp.closed && root.help-caret >= 0 && root.dialog == "" && !PrintState.open;
                 x: clamp(self.side,8px,max(8px,parent.width - self.width - 8px));
                 y: self.bottom + 4px <= self.lowest || self.top - self.height - 4px < 0px ? clamp(self.bottom + 4px,0px,max(0px,self.lowest)) : self.top - self.height - 4px;
                 pick(index) => { root.accept-offer(index); }
@@ -2370,6 +2405,46 @@ export component JadawelEditor inherits Window {
         }
     }
 
+    // Over the sheet and under the title bar, which still moves the window.
+    if PrintState.open: VerticalLayout {
+        // The pages are made again after each choice, and their notes too.
+        property <bool> drawing: PrintState.busy;
+        init => { root.print-notes-wanted(); }
+        changed drawing => { root.print-notes-wanted(); }
+        property <bool> arabic: root.ui-rtl;
+        changed arabic => { root.print-notes-wanted(); }
+        y: titlebar.height;
+        width: parent.width;
+        height: parent.height - titlebar.height;
+        if root.print-notes != "": Rectangle {
+            background: Tokens.card;
+            vertical-stretch: 0;
+            // The toolbar of the sheet is behind it.
+            TouchArea {
+                width: 100%;
+                height: 100%;
+                scroll-event(e) => { accept }
+            }
+            HorizontalLayout {
+                padding: 8px;
+                padding-left: 16px;
+                padding-right: 16px;
+                Text {
+                    text: root.print-notes;
+                    color: Tokens.ink-body;
+                    font-size: 12.5px;
+                    wrap: word-wrap;
+                    horizontal-alignment: Tokens.rtl ? right : left;
+                }
+            }
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: Tokens.border-card;
+            }
+        }
+        PrintPanel { vertical-stretch: 1; }
+    }
     // Edges and corners resize the frameless window.
     ResizeFrame {
         width: 100%; height: 100%;

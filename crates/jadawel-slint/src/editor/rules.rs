@@ -629,7 +629,7 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
     let weak = win.as_weak();
     let model = editor.clone();
     form.on_run(move |kind, index, value| {
-        let Some(w) = weak.upgrade().filter(|w| !w.get_update_installing()) else {
+        let Some(w) = weak.upgrade().filter(can_change) else {
             return false;
         };
         let mut e = model.borrow_mut();

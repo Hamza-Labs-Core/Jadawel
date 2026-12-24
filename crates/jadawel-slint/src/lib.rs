@@ -2,6 +2,7 @@
 //! `JadawelViewer` component (`ui/viewer.slint`): [`ViewerState`].
 
 slint::include_modules!();
+maktab_kit::print_window!(JadawelEditor);
 
 /// Use the kit's existing variable font for documents that request Alexandria.
 fn register_document_font() {
@@ -13,6 +14,7 @@ pub mod chrome;
 pub mod data;
 mod editor;
 mod loss_text;
+pub mod print;
 pub mod recent;
 pub mod region;
 pub mod reopen;
@@ -21,8 +23,8 @@ pub mod shared;
 use maktab_kit::store;
 pub mod update;
 pub use editor::{
-    bind_editor, bind_editor_with_clipboard, bind_editor_with_update_backend, bind_opened,
-    open_editor_file, OpenedFile,
+    bind_editor, bind_editor_with_clipboard, bind_editor_with_desktop,
+    bind_editor_with_update_backend, bind_opened, open_editor_file, OpenedFile,
 };
 
 #[cfg(not(target_os = "macos"))]
@@ -418,6 +420,7 @@ impl ViewerState {
                 filled: None,
                 pointed: None,
                 named: Vec::new(),
+                on_paper: false,
             },
             dark_theme: false,
             ui_rtl: first_rtl,

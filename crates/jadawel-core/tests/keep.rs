@@ -830,6 +830,35 @@ fn a_copy_also_names_what_its_original_has_lost() {
     assert_eq!(s.missing_on_copy(1), [K::Controls]);
 }
 
+#[test]
+fn a_copy_is_printed_like_its_sheet() {
+    let package = everything();
+    let mut s = open(&package);
+    assert_eq!(s.duplicate_sheet(1).unwrap(), 2);
+    let area = |first: u32| vec![MergedRange::clamped(first, 0, first + 4, 1)];
+    let check = |wb: &Workbook, row_break: u32, first: u32| {
+        let (sheet, copy) = (&wb.sheets[1], &wb.sheets[2]);
+        let (setup, mut of_copy) = (sheet.page_setup(), copy.page_setup());
+        assert_eq!(setup.landscape, Some(true));
+        assert_eq!(setup.row_breaks, [4]);
+        assert_eq!(setup.col_breaks, [1]);
+        assert!(setup.gridlines && setup.margins.is_some() && setup.fit.is_some());
+        assert_eq!(of_copy.row_breaks, [row_break]);
+        of_copy.row_breaks = vec![4];
+        assert_eq!(setup, of_copy);
+        assert_eq!(sheet.print_areas(), area(0));
+        assert_eq!(copy.print_areas(), area(first));
+    };
+    check(s.workbook(), 4, 0);
+    let saved = save("printed-copy", &package, &s);
+    check(open(&saved).workbook(), 4, 0);
+    // The rows of the copy move without those of its sheet.
+    s.insert_rows(2, 0, 1).unwrap();
+    check(s.workbook(), 5, 1);
+    let saved = save("printed-copy-moved", &package, &s);
+    check(open(&saved).workbook(), 5, 1);
+}
+
 /// Rows can move before a sheet is copied, on the copy, and on the original.
 #[test]
 fn a_copy_keeps_its_rules_when_rows_move() {

@@ -109,8 +109,19 @@ pub fn bind_editor_with_clipboard(
     source: Option<PathBuf>,
     clipboard: Arc<dyn ClipboardProvider>,
 ) -> Result<()> {
+    bind_editor_with_desktop(win, session, source, clipboard, Default::default())
+}
+
+/// Like [`bind_editor_with_clipboard`], with these printers and this file picker.
+pub fn bind_editor_with_desktop(
+    win: &Window,
+    session: EditSession,
+    source: Option<PathBuf>,
+    clipboard: Arc<dyn ClipboardProvider>,
+    desktop: crate::print::Desktop,
+) -> Result<()> {
     let document = crate::store::Document::default();
-    let _ = bind_editor_inner(win, session, source, document, None, clipboard)?;
+    let _ = bind_editor_inner(win, session, source, document, None, clipboard, desktop)?;
     Ok(())
 }
 
@@ -154,7 +165,15 @@ impl OpenedFile {
 pub fn bind_opened(win: &Window, file: OpenedFile) -> Result<()> {
     let clipboard = Arc::new(SystemClipboard);
     let path = Some(file.path);
-    let _ = bind_editor_inner(win, file.session, path, file.document, None, clipboard)?;
+    let _ = bind_editor_inner(
+        win,
+        file.session,
+        path,
+        file.document,
+        None,
+        clipboard,
+        Default::default(),
+    )?;
     Ok(())
 }
 
@@ -188,6 +207,7 @@ pub fn bind_editor_with_update_backend(
             on_exit,
         }),
         Arc::new(SystemClipboard),
+        Default::default(),
     )?;
     Ok(handle.expect("injected updater always returns a handle"))
 }
@@ -199,6 +219,7 @@ pub(crate) fn bind_editor_inner(
     document: crate::store::Document,
     injected: Option<UpdateInjection>,
     clipboard: Arc<dyn ClipboardProvider>,
+    desktop: crate::print::Desktop,
 ) -> Result<Option<Rc<UpdateHandle>>> {
     crate::register_document_font();
     let all_hidden = !session.workbook().sheets.iter().any(Sheet::is_visible);
@@ -399,6 +420,32 @@ pub(crate) fn bind_editor_inner(
     });
     let weak = win.as_weak();
     let model = editor.clone();
+    win.on_print(move || {
+        let Some(w) = weak.upgrade() else { return };
+        // Opening it again would end the job that is running, and what waits
+        // for an answer must not end up under it.
+        let opening = w.global::<crate::RecentFiles>().get_opening();
+        if !w.get_no_question() || w.get_closing() || !opening.is_empty() {
+            return;
+        }
+        // The edge of a column that is being dragged stays where it was.
+        w.global::<crate::CellSize>().invoke_cancel();
+        let (paper, suggested) = {
+            let mut e = model.borrow_mut();
+            let result = e.commit(&w);
+            if !e.finish(&w, result) {
+                return;
+            }
+            e.paper()
+        };
+        crate::print::open(&w, paper, suggested, desktop, |w, outcome| {
+            let told = crate::print::told(&outcome, w.get_ui_rtl());
+            w.set_notice(told.unwrap_or_default().into());
+            w.invoke_focus_grid();
+        });
+    });
+    let weak = win.as_weak();
+    let model = editor.clone();
     win.on_find_changed(move |query| {
         if let Some(w) = weak.upgrade() {
             model.borrow_mut().find(&w, &query);
@@ -439,6 +486,10 @@ pub(crate) fn bind_editor_inner(
                 ?action,
                 "ignoring editor action while update installation is in progress"
             );
+            return false;
+        }
+        // What is printed must be what is behind the print window.
+        if w.global::<crate::PrintState>().get_open() {
             return false;
         }
         let mut e = model.borrow_mut();
@@ -578,7 +629,17 @@ pub(crate) fn bind_editor_inner(
             if w.get_update_asking() {
                 return CloseRequestResponse::KeepWindowShown;
             }
+            // A job on its way to the printer: the print window asks first.
+            // So does the system's window that asks where to save the PDF.
+            if crate::print_window::hold_close(&w) || crate::print::busy(&w) {
+                return CloseRequestResponse::KeepWindowShown;
+            }
             if w.get_dirty() || w.get_draft() != w.get_original() {
+                // The question must not end up under the print window.
+                let print = w.global::<crate::PrintState>();
+                if print.get_open() {
+                    print.invoke_close();
+                }
                 w.set_save_warning(SharedString::new());
                 w.invoke_open_dialog("discard".into(), "".into());
                 return CloseRequestResponse::KeepWindowShown;
@@ -607,6 +668,12 @@ pub(crate) fn bind_editor_inner(
         win.invoke_offer_recovered(message.into());
     }
     Ok(updater)
+}
+
+/// Whether the workbook takes changes: not during an update, and not behind the
+/// print window, which shows it as it was.
+fn can_change(w: &Window) -> bool {
+    !w.get_update_installing() && !w.global::<crate::PrintState>().get_open()
 }
 
 /// A blank page that stands in for a workbook whose sheets are all hidden. It
@@ -1169,6 +1236,31 @@ impl Editor {
             .into_owned()
     }
 
+    /// The active sheet for the print window, and where its PDF would go.
+    fn paper(&self) -> (crate::print::Paper, PathBuf) {
+        let suggested = PathBuf::from(self.suggested_path("print"));
+        let stem = self.source.as_deref().and_then(Path::file_stem);
+        let title = stem.map_or_else(
+            || self.session.workbook().title.clone(),
+            |s| s.to_string_lossy().into_owned(),
+        );
+        let (top, left, bottom, right) = self.selection().normalized();
+        let several = (top, left) != (bottom, right);
+        let range = jadawel_core::model::MergedRange::clamped(top, left, bottom, right);
+        let single = self.layout.merged_range_at(top, left) == Some(range);
+        // One cell is no part to print, but several areas are.
+        let chosen = !self.other_areas().is_empty() || (several && !single);
+        let selection = if chosen {
+            self.printed_areas()
+        } else {
+            Vec::new()
+        };
+        let book = self.session.workbook().clone();
+        let paper = crate::print::Paper::new(book, self.sheet, selection, title);
+        let name = stem.unwrap_or("Jadawel".as_ref()).to_string_lossy();
+        (paper, suggested.with_file_name(format!("{name}.pdf")))
+    }
+
     /// The extension of an opened workbook that must never become an Excel file inside.
     fn other_format(&self, path: &Path) -> Option<String> {
         let ods = self.session.workbook().source_format == jadawel_core::SourceFormat::Ods;
@@ -1469,6 +1561,7 @@ impl Editor {
     }
 
     fn finish(&mut self, w: &Window, result: Result<()>) -> bool {
+        w.set_notice("".into());
         let notice = self.notice.take().unwrap_or_default();
         if let Err(err) = result {
             w.set_message(editor_error(&err, w.get_ui_rtl()).into());
@@ -1770,6 +1863,11 @@ impl Editor {
                 session.unmerge_cells(sheet, r, c, r2, c2)
             })?,
             Direction => self.session.set_sheet_rtl(sheet, !rtl)?,
+            SetPrintArea => {
+                let areas = self.printed_areas();
+                self.session.set_print_area(sheet, &areas)?;
+            }
+            ClearPrintArea => self.session.set_print_area(sheet, &[])?,
             Freeze => {
                 let (rows, cols) = if self.frozen() {
                     (0, 0)

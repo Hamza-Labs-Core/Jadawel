@@ -94,24 +94,24 @@ fn each_element_of_a_sheet_that_is_lost_is_named_with_its_sheet() {
             r#"<hyperlinks><hyperlink ref="A1" location="Sales!A1"/></hyperlinks>"#,
             Some(K::Links),
         ),
-        (r#"<printOptions gridLines="1"/>"#, Some(K::PageSetup)),
+        (r#"<printOptions gridLines="1"/>"#, None),
         (
             r#"<pageMargins left="1" right="1" top="1" bottom="1" header="0.3" footer="0.3"/>"#,
-            Some(K::PageSetup),
+            None,
         ),
-        (r#"<pageSetup paperSize="9"/>"#, Some(K::PageSetup)),
+        (r#"<pageSetup paperSize="9"/>"#, None),
         ("<headerFooter/>", None),
         (
             "<headerFooter><oddHeader>&amp;Cتقرير</oddHeader></headerFooter>",
-            Some(K::HeadersFooters),
+            None,
         ),
         (
             r#"<rowBreaks count="1"><brk id="4" man="1"/></rowBreaks>"#,
-            Some(K::PageBreaks),
+            None,
         ),
         (
             r#"<colBreaks count="1"><brk id="1" man="1"/></colBreaks>"#,
-            Some(K::PageBreaks),
+            None,
         ),
         (
             r#"<cellWatches><cellWatch r="A1"/></cellWatches>"#,
@@ -214,9 +214,10 @@ fn settings_of_sheets_rows_and_columns_are_named() {
             r#"<sheetPr><outlinePr summaryBelow="0"/></sheetPr>"#,
             Some(K::Groups),
         ),
+        (r#"<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>"#, None),
         (
-            r#"<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>"#,
-            Some(K::PageSetup),
+            r#"<sheetPr><pageSetUpPr autoPageBreaks="0"/></sheetPr>"#,
+            Some(K::View),
         ),
         (r#"<dimension ref="A1:B10"/>"#, None),
     ] {
@@ -500,7 +501,7 @@ fn parts_of_a_sheet_are_named_with_the_sheet() {
         (
             "printerSettings",
             "printerSettings/printerSettings1.bin",
-            K::PageSetup,
+            K::PrinterSettings,
         ),
         ("oleObject", "embeddings/oleObject1.bin", K::EmbeddedObjects),
         ("ctrlProp", "ctrlProps/ctrlProp1.xml", K::Controls),
@@ -553,13 +554,15 @@ fn parts_of_the_workbook_are_named() {
 
 #[test]
 fn a_deleted_sheet_takes_its_losses_along() {
-    let mut session = open(&after_cells(r#"<pageSetup paperSize="9"/>"#));
+    let mut session = open(&after_cells(
+        r#"<cellWatches><cellWatch r="A1"/></cellWatches>"#,
+    ));
     session.rename_sheet(1, "تقرير").unwrap();
-    assert_eq!(losses(&session), [(K::PageSetup, vec![1])]);
+    assert_eq!(losses(&session), [(K::Watches, vec![1])]);
     session.delete_sheet(1).unwrap();
     assert_eq!(losses(&session), []);
     assert!(session.undo());
-    assert_eq!(losses(&session), [(K::PageSetup, vec![1])]);
+    assert_eq!(losses(&session), [(K::Watches, vec![1])]);
 }
 
 /// The rules in `losses.rs` say what the writer keeps. Compare them with what it does:
@@ -598,7 +601,6 @@ fn every_element_the_writer_drops_is_named_or_does_not_matter() {
     ];
     let named = |kind: K| -> &[&str] {
         match kind {
-            K::PageSetup => &["pageMargins", "pageSetup", "printOptions"],
             K::ConditionalFormatting => &["conditionalFormatting", "cfRule", "formula"],
             K::Links => &["hyperlinks", "hyperlink"],
             K::Comments => &["legacyDrawing"],
