@@ -199,6 +199,8 @@ export component JadawelEditor inherits Window {
     /// The cells whose formatting the next ones get, and whether it stays on after that.
     in property <string> brush-cells;
     in property <bool> brush-kept;
+    /// The cells that just got it, for screen readers.
+    in property <string> brush-done;
     /// The button (""), and "apply" or "stop".
     callback use-brush(string) -> bool;
     private property <string> brush-note: root.brush-cells == "" ? ""
@@ -1637,7 +1639,7 @@ export component JadawelEditor inherits Window {
                             root.selecting = false;
                             root.focus-work(false);
                             // The corner is not held, and selects the whole sheet.
-                            if (root.brush-cells != "" && !CellSize.held) { root.use-brush("apply"); }
+                            if (root.brush-cells != "" && !CellSize.held && grid-keys.has-focus) { root.use-brush("apply"); }
                             return;
                         }
                         if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
@@ -1645,7 +1647,8 @@ export component JadawelEditor inherits Window {
                             root.selecting = root.pick(self.mouse-x / 1px,self.mouse-y / 1px,ev.modifiers.shift);
                             if (root.selecting) { root.focus-grid(); }
                         } else if (ev.kind == PointerEventKind.up) {
-                            if (root.selecting && root.pointed == "" && root.brush-cells != "") { root.use-brush("apply"); }
+                            // Not in an open cell: a click there, or the end of the double click that opened it.
+                            if (root.selecting && grid-keys.has-focus && root.pointed == "" && root.brush-cells != "") { root.use-brush("apply"); }
                             root.selecting = false;
                         }
                     }
@@ -1732,8 +1735,21 @@ export component JadawelEditor inherits Window {
                 Rectangle {
                     width: 1px; height: 1px;
                     accessible-role: text;
-                    accessible-label: root.brush-note != "" ? root.brush-note : root.warning != "" ? root.warning : root.cut-note;
+                    accessible-label: root.warning != "" ? root.warning : root.cut-note;
                     accessible-live-region: AccessibleLiveness.polite;
+                }
+                Rectangle {
+                    width: 1px; height: 1px;
+                    accessible-role: text;
+                    accessible-label: root.brush-note;
+                    accessible-live-region: root.brush-note == "" ? AccessibleLiveness.off : AccessibleLiveness.polite;
+                }
+                Rectangle {
+                    width: 1px; height: 1px;
+                    accessible-role: text;
+                    accessible-label: root.brush-done == "" ? "" : root.ui-rtl ? "أخذت الخلايا \u{2066}" + root.brush-done + "\u{2069} التنسيق."
+                        : "Formatting applied to " + root.brush-done + ".";
+                    accessible-live-region: root.brush-done == "" ? AccessibleLiveness.off : AccessibleLiveness.polite;
                 }
                 Rectangle {
                     width: 1px; height: 1px;
