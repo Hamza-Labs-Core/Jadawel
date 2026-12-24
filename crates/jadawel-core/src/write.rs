@@ -2757,7 +2757,7 @@ pub fn write_bytes_atomic(
 /// Windows marks files from the internet, and Excel does not run the macros of those. A copy
 /// must not get around that. Some disks have no marks, so this may have nothing to do.
 #[cfg(windows)]
-fn copy_download_mark(source: &Path, copy: &Path) {
+pub fn copy_download_mark(source: &Path, copy: &Path) {
     use std::io::Read;
     let mark = |path: &Path| {
         let mut name = path.as_os_str().to_owned();

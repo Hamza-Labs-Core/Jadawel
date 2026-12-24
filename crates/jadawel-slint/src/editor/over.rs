@@ -4,7 +4,11 @@
 //! writes from the start of the save on is replaced.
 use std::path::Path;
 
+#[cfg(windows)]
+use jadawel_core::write::copy_download_mark;
 use jadawel_core::write::{same_file_identity, write_bytes_atomic};
+#[cfg(windows)]
+use jadawel_core::ExcelKind;
 use jadawel_core::{JadawelError, Result};
 use maktab_kit::store::{self, Refused};
 
@@ -53,7 +57,16 @@ pub(super) fn write(
         )));
     }
     // The writer itself compares what it reads back with `bytes`.
-    match store::replace(path, bytes, |now| now == seen, |_| true, rtl) {
+    let done = store::replace(path, bytes, |now| now == seen, |_| true, rtl);
+    // The replaced file gives its own marks to the new one, but what comes from
+    // a downloaded workbook has to stay marked as downloaded.
+    #[cfg(windows)]
+    if let (Ok(()) | Err(Refused::Kept(_)), Some(source), Some(_)) =
+        (&done, source, ExcelKind::of(path))
+    {
+        copy_download_mark(source, path);
+    }
+    match done {
         Ok(()) => Ok(None),
         // It was saved, and another version is beside it.
         Err(kept @ Refused::Kept(_)) => Ok(Some(kept.message(rtl))),
@@ -115,6 +128,25 @@ mod tests {
         let refused = write(&path, b"ours", look, None, false, false);
         assert!(matches!(refused, Err(Unwritten::Error(_))));
         assert_eq!(fs::read(&path).unwrap(), b"theirs");
+    }
+
+    /// Excel does not run the macros of a downloaded file, nor may a copy get
+    /// around that when it takes the place of another file.
+    #[cfg(windows)]
+    #[test]
+    fn a_downloaded_workbook_stays_marked() {
+        let folder = tempfile::tempdir().unwrap();
+        let mark = |name: &str| folder.path().join(format!("{name}:Zone.Identifier"));
+        let text = "[ZoneTransfer]\r\nZoneId=3\r\n";
+        let source = folder.path().join("downloaded.xlsm");
+        fs::write(&source, "open").unwrap();
+        fs::write(mark("downloaded.xlsm"), text).unwrap();
+        let path = folder.path().join("mine.xlsm");
+        fs::write(&path, "before").unwrap();
+        let look = seen(&path, true).unwrap();
+        write(&path, b"ours", look, Some(&source), true, false).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"ours");
+        assert_eq!(fs::read_to_string(mark("mine.xlsm")).unwrap(), text);
     }
 
     #[test]
