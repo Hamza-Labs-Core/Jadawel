@@ -292,8 +292,8 @@ export component FilterDialog inherits Rectangle {
             Rectangle {
                 visible: FilterForm.part == 0; y: 76px; width: 564px; height: 268px;
                 Entry {
-                    x: root.start(0px, 332px); y: 0px; width: 332px; words: true;
-                    name: Tokens.rtl ? "بحث في القيم" : "Search the values"; text <=> FilterForm.query;
+                    x: root.start(0px, 332px); y: 0px; width: 332px; words: true; hint: true;
+                    name: Tokens.rtl ? "ابحث في القيم" : "Search the values"; text <=> FilterForm.query;
                     edited(text) => { FilterForm.search(text); values.go(0); }
                     accepted => { root.apply(); }
                 }
@@ -388,8 +388,10 @@ export component FilterDialog inherits Rectangle {
                 Check { y: 122px; width: 564px; text: Tokens.rtl ? "نسخ الصفوف المتكررة مرة واحدة" : "Copy repeated rows only once";
                     checked: FilterForm.unique; toggled => { FilterForm.unique = !FilterForm.unique; } }
             }
-            Label {
-                visible: root.choosing == 0; y: 350px; height: 40px; width: 564px; wrap: word-wrap; accessible-live-region: polite;
+            // In the middle between the lists and the buttons, with room for two lines.
+            help := Label {
+                visible: root.choosing == 0; y: 338px + (52px - self.height) / 2; height: self.preferred-height; width: 564px;
+                wrap: word-wrap; accessible-live-region: polite;
                 color: root.message != "" ? Tokens.err-ink : Tokens.ink-body;
                 text: root.message != "" ? root.message : root.hints[FilterForm.part];
             }

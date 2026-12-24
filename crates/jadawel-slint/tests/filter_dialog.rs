@@ -169,7 +169,7 @@ fn the_keyboard_opens_years_and_months_and_chooses_them() {
 fn a_search_ignores_marks_and_the_forms_of_alef() {
     for rtl in [false, true] {
         let w = opened(rtl, 1);
-        let field = ["Search the values", "بحث في القيم"][usize::from(rtl)];
+        let field = ["Search the values", "ابحث في القيم"][usize::from(rtl)];
         assert_eq!(rows(&w).len(), 4);
         click(&w, field);
         write(&w, "عمان");
@@ -370,7 +370,7 @@ fn every_part_has_names_in_both_languages() {
             ],
         ],
         [
-            &["القيم · محدد", "بحث في القيم", "تحديد الكل", "إلغاء الكل"],
+            &["القيم · محدد", "ابحث في القيم", "تحديد الكل", "إلغاء الكل"],
             &[
                 "شرط · محدد",
                 "الشرط الأول: يساوي",
@@ -403,6 +403,43 @@ fn every_part_has_names_in_both_languages() {
             for name in names {
                 element(&w, name);
             }
+        }
+    }
+}
+
+#[test]
+fn the_help_of_every_part_has_room() {
+    let messages = [
+        jadawel_core::edit::FILTER_TIME_MESSAGE,
+        "تستغرق هذه التصفية وقتًا طويلًا مع هذا العدد من الصفوف أو مع نصوص بهذا الطول. لم يتغير شيء.",
+    ];
+    for rtl in [false, true] {
+        let w = opened(rtl, 0);
+        let top = |label: &str| element(&w, label).absolute_position().y;
+        let search = top(["Search the values", "ابحث في القيم"][usize::from(rtl)]);
+        let buttons = top(["Apply", "تطبيق"][usize::from(rtl)]);
+        // The list of values is 224 high and begins 38 under the search.
+        let room = search + 38. + 224.;
+        let mut heights = Vec::new();
+        for part in 0..6 {
+            w.global::<FilterForm>().set_part(part);
+            for message in ["", messages[usize::from(rtl)]] {
+                w.set_message(message.into());
+                let help = ElementHandle::find_by_element_id(&w, "FilterDialog::help")
+                    .next()
+                    .expect("the help of the dialog");
+                let text = help.accessible_label().unwrap();
+                assert!(!text.is_empty() && (message.is_empty() || text == message));
+                // It is as high as its text, so nothing of it is left out.
+                let (from, height) = (help.absolute_position().y, help.size().height);
+                assert!(from >= room && from + height <= buttons, "{text}");
+                heights.push(height);
+            }
+        }
+        // The help of the values needs two lines in English.
+        if !rtl {
+            let one = heights.iter().copied().fold(f32::MAX, f32::min);
+            assert!(one > 0. && heights[0] > one * 1.5, "{heights:?}");
         }
     }
 }

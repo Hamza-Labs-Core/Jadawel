@@ -19,12 +19,18 @@ export component Entry inherits Rectangle {
     in-out property <string> text <=> input.text;
     /// It can be for words, which begin on the side that their language does.
     in property <bool> words;
+    /// Its name stands in it while it is empty.
+    in property <bool> hint;
     out property <bool> has-focus: input.has-focus;
     callback edited(string);
     callback accepted();
     public function start() { input.focus(); input.select-all(); }
     height: 30px; border-radius: 6px; background: Tokens.base; clip: true;
     border-width: input.has-focus ? 2px : 1px; border-color: input.has-focus ? Tokens.focus : Tokens.border-control;
+    if root.hint && input.text == "": Label {
+        x: 8px; width: parent.width - 16px; height: 100%; color: Tokens.ink-body;
+        text: root.name; accessible-role: none;
+    }
     input := Field {
         x: 8px; width: parent.width - 16px; height: 100%; accessible-label: root.name;
         // Codes and colours read from left to right in both languages.
