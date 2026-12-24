@@ -6,19 +6,23 @@
 mod borders;
 mod charts;
 pub use charts::{category_hints, CategoryHint};
+mod metafile;
 mod page;
+mod pictures;
+mod svg;
 pub mod text_shaper;
 
 pub use page::{Ink, Page};
 
 use tiny_skia::{
-    Color as SkiaColor, FillRule, LineCap, LineJoin, Mask, Paint, PathBuilder, Pixmap,
-    Rect as SkiaRect, Stroke, StrokeDash, Transform,
+    Color as SkiaColor, FillRule, FilterQuality, LineCap, LineJoin, Mask, Paint, PathBuilder,
+    Pattern, Pixmap, Rect as SkiaRect, SpreadMode, Stroke, StrokeDash, Transform,
 };
 use tracing::trace;
 
 use jadawel_core::layout::{DisplayCommand, DisplayList, GridLayout, Rect, Viewport};
 use jadawel_core::model::{ChartKind, ChartModel, Color, HorizontalAlign, VerticalAlign, Workbook};
+use jadawel_core::picture::{InCell, Picture};
 use jadawel_core::table_looks;
 use jadawel_core::text::TextStyleSpec;
 use jadawel_core::typing::Signs;
@@ -33,6 +37,7 @@ mod cell_ink;
 mod rules;
 use cell_ink::CellInk;
 use page::Target;
+use pictures::{Pictures, Seen};
 
 /// Light/dark color theme synchronized with Bareed's WCAG AA palette.
 #[derive(Debug, Clone)]
@@ -109,6 +114,7 @@ impl RenderTheme {
 pub struct Renderer {
     shaper: NososShaper,
     selection_outline: Option<Color>,
+    pictures: Pictures,
 }
 
 impl Default for Renderer {
@@ -122,7 +128,15 @@ impl Renderer {
         Self {
             shaper: NososShaper::new(),
             selection_outline: None,
+            pictures: Pictures::default(),
         }
+    }
+
+    /// Read pictures on another thread. Until one is there, its place is empty, and `wake`
+    /// says that it can be drawn.
+    pub fn with_later_pictures(mut self, wake: impl Fn() + Send + Sync + 'static) -> Self {
+        self.pictures = Pictures::later(wake);
+        self
     }
 
     /// Give editor selections a distinct outline without changing chart colors.
@@ -149,6 +163,7 @@ impl Renderer {
         let mut clip_stack: Vec<Rect> = vec![full_clip];
         let mut mask_cache: Option<(Rect, Mask)> = None;
 
+        self.pictures.turn_page();
         // Tables in one of our own looks are dark on a dark page.
         let screen = |color: Color| {
             let dark = theme.dark.then(|| table_looks::on_dark(color)).flatten();
@@ -470,6 +485,34 @@ impl Renderer {
                         scale,
                     );
                 }
+                DisplayCommand::DrawPicture {
+                    rect,
+                    picture,
+                    in_cell,
+                    name,
+                    description,
+                } => {
+                    let mask = clip_mask(cur_clip, full_clip, pw, ph, scale, &mut mask_cache);
+                    let seen =
+                        self.draw_picture(&mut pixmap, mask, *rect, *in_cell, picture, scale);
+                    match seen {
+                        Seen::Ready(_) => {}
+                        Seen::Later if in_cell.is_some() => {}
+                        Seen::Later => {
+                            fill_rect(&mut pixmap, *rect, theme.placeholder_bg, scale, mask)
+                        }
+                        Seen::Never => self.draw_image_card(
+                            &mut Target::Pixels(&mut pixmap, mask),
+                            *rect,
+                            cur_clip,
+                            name,
+                            description.as_deref(),
+                            theme,
+                            dl.zoom,
+                            scale,
+                        ),
+                    }
+                }
                 DisplayCommand::DrawChartPlaceholder {
                     rect,
                     chart,
@@ -498,6 +541,7 @@ impl Renderer {
             }
         }
 
+        self.pictures.end_page();
         trace!(pw, ph, "finished tiny-skia display list render");
         pixmap
     }
@@ -529,6 +573,52 @@ impl Renderer {
         let layout = GridLayout::for_sheet(sheet);
         let dl = layout.build_display_list(wb, sheet, vp, &self.shaper);
         self.render_png(&dl, theme, scale)
+    }
+
+    /// Draw the picture in its box if it is there.
+    fn draw_picture(
+        &self,
+        pixmap: &mut Pixmap,
+        mask: Option<&Mask>,
+        rect: Rect,
+        in_cell: Option<InCell>,
+        picture: &Picture,
+        scale: f32,
+    ) -> Seen {
+        let whole = pictures::whole(rect, picture.crop);
+        let seen = (self.pictures).get(picture, whole.map_or(1., |r| r.w.max(r.h)) * scale);
+        let (Seen::Ready(pixels), Some(mut whole)) = (&seen, whole) else {
+            return seen;
+        };
+        let mut rect = rect;
+        if let Some(in_cell) = in_cell {
+            rect = in_cell.place(rect, (pixels.width() as f32, pixels.height() as f32));
+            whole = rect;
+        }
+        // Below 0, the crop leaves room beside the picture.
+        let (x, y) = (rect.x.max(whole.x), rect.y.max(whole.y));
+        let right = rect.right().min(whole.right());
+        let bottom = rect.bottom().min(whole.bottom());
+        if let Some(path) = page::rectangle(Rect::new(x, y, right - x, bottom - y)) {
+            let to_box = Transform::from_translate(whole.x, whole.y).pre_scale(
+                whole.w / pixels.width() as f32,
+                whole.h / pixels.height() as f32,
+            );
+            let paint = Paint {
+                shader: Pattern::new(
+                    Pixmap::as_ref(pixels),
+                    SpreadMode::Pad,
+                    FilterQuality::Bilinear,
+                    picture.opacity,
+                    to_box,
+                ),
+                anti_alias: true,
+                ..Paint::default()
+            };
+            let to_pixels = pictures::turned(rect, picture).post_scale(scale, scale);
+            pixmap.fill_path(&path, &paint, FillRule::Winding, to_pixels, mask);
+        }
+        seen
     }
 
     #[allow(clippy::too_many_arguments)]

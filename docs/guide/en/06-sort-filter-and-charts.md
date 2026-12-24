@@ -137,3 +137,24 @@ A pie chart takes one column of numbers, and none of them may be negative.
 - Save as XLSX to keep the chart in the file. See [Open and save](02-open-and-save.md).
 
 If the selection does not fit, the dialog says: “Select headings, labels and numeric values for the chart.”
+
+## Pictures
+
+Jadawel shows the pictures of a workbook where the file puts them, over the cells or in a cell. They keep their size, and they are cropped, turned, mirrored and faded as the file says. PNG, JPEG, GIF, BMP, WebP, SVG, EMF and WMF pictures are shown. They are printed too.
+
+- To go to the pictures of the sheet one after another, run **Next picture** from the command field. Jadawel selects the cell where the picture begins and says what it shows.
+- A picture in a cell is shown whole, as large as the cell allows. Make the row or the column larger to see more of it. The cell can be copied, moved and sorted like others. What you type there takes the place of the picture.
+- For a picture in a cell, the formula field shows the word “Picture” and its description.
+- A large picture can take a moment to appear. You can go on working.
+
+You cannot insert, move, resize or edit pictures. The file you save keeps the original ones.
+
+Some pictures have a frame in their place, with their name:
+
+- an EMF or WMF drawing with something that Jadawel cannot draw, such as a color gradient or a pattern of lines
+- a damaged picture, one with more than 64 million pixels, or one whose file is larger than 32 MB
+- a picture that is too much for the workbook: all pictures and charts together can take 64 MB in the file, and 128 MB when they are unpacked. On each sheet, charts are read before pictures.
+- on paper, some of the drawings, when a print has very many large SVG, EMF or WMF drawings. The print window then says that something is missing.
+- a picture that is not in the file but only linked. Jadawel does not fetch it.
+
+An animated GIF shows its first picture. An SVG drawing with text shows the picture that Excel keeps beside it. Borders, shadows and crops to a shape are not shown, and neither are pictures in a group. A formula that brings a picture from another cell shows `#VALUE!`.

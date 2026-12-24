@@ -628,8 +628,7 @@ fn save_lists_only_features_present_across_the_workbook() {
     other.images.push(ImagePlaceholder {
         name: "Image".into(),
         description: None,
-        target_part: None,
-        anchor: Default::default(),
+        ..Default::default()
     });
     other.set_cell(
         2,
@@ -2262,6 +2261,7 @@ fn toolbar_preserves_quick_commands() {
         (87, "Go to special: errors"),
         (88, "Go to special: visible cells only"),
         (89, "Go to special: last cell"),
+        (118, "Next picture"),
         (95, "AutoSum"),
         (96, "Insert function"),
         (113, "Data validation"),

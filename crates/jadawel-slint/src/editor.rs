@@ -11,6 +11,7 @@ mod go_to;
 mod missing;
 mod old_results;
 mod over;
+mod pictures;
 mod point;
 mod point_sheets;
 mod replace;
@@ -267,7 +268,8 @@ pub(crate) fn bind_editor_inner(
         protected_install_dirs,
         sheet: first,
         viewport: Viewport::default(),
-        renderer: Renderer::new().with_selection_outline(SELECTION),
+        renderer: pictures::renderer(win),
+        told_picture: None,
         category_hints: Vec::new(),
         cut_numbers: Vec::new(),
         filter_values: Default::default(),
@@ -1052,6 +1054,7 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             r if brush::in_arabic(r).is_some() => brush::in_arabic(r).unwrap_or_default(),
             r if sheets::in_arabic(r).is_some() => sheets::in_arabic(r).unwrap_or_default(),
             r if auto_sum::in_arabic(r).is_some() => auto_sum::in_arabic(r).unwrap_or_default(),
+            pictures::NO_PICTURES => "لا توجد صور في هذه الورقة.",
             r if go_to::in_arabic(r).is_some() => go_to::in_arabic(r).unwrap_or_default(),
             size::WIDTH_MESSAGE => "اكتب عرض عمود بين 0 و255.",
             size::HEIGHT_MESSAGE => "اكتب ارتفاع صف بين 0 و409.5.",
@@ -1220,6 +1223,8 @@ struct Editor {
     brush: Option<brush::Brush>,
     /// For the name box.
     names: Option<go_to::Names>,
+    /// The last picture that was told, and the cell in which it begins.
+    told_picture: Option<((u32, u32), usize)>,
     /// The areas that are selected with the active one.
     areas: areas::Areas,
     /// What is shown at a formula while it is typed.
@@ -2379,11 +2384,13 @@ impl Editor {
         let sheet = self.current();
         let charts = sheet.charts.iter().map(|chart| &chart.anchor);
         for anchor in charts.chain(sheet.images.iter().map(|image| &image.anchor)) {
+            let [x, y, w, h] = self.layout.place_of(anchor);
+            let next = |index: u32| index.saturating_add(1);
             rows = rows
-                .max(anchor.to_row.saturating_add(1))
+                .max(next(self.layout.row_at_y(y + h)))
                 .min(MAX_EXCEL_ROWS);
             cols = cols
-                .max(anchor.to_col.saturating_add(1))
+                .max(next(self.layout.col_at_x(x + w)))
                 .min(MAX_EXCEL_COLS);
         }
         (self.layout.col_offset(cols), self.layout.row_offset(rows))
@@ -2983,7 +2990,9 @@ impl Editor {
             })
             .collect::<Vec<_>>()
             .join(" · ");
-        w.set_chart_summary(summary.into());
+        let pictures = self.picture_summary(w.get_ui_rtl());
+        let both = [summary, pictures].into_iter().filter(|s| !s.is_empty());
+        w.set_chart_summary(both.collect::<Vec<_>>().join(" · ").into());
         // Preserve the existing sheet list and its scroll position on cell edits.
         let names = w.get_sheets();
         if names.row_count() != book.sheets.iter().filter(|s| s.is_visible()).count()
@@ -3037,7 +3046,9 @@ impl Editor {
             .selection
             .and_then(|_| sheet.get_cell(r, c))
             .map(|cell| {
-                if cell.formula.is_some() || matches!(cell.value, CellValue::Number(_)) {
+                if let Some(picture) = cell.picture() {
+                    pictures::told(picture, w.get_ui_rtl())
+                } else if cell.formula.is_some() || matches!(cell.value, CellValue::Number(_)) {
                     book.input_text(cell)
                 } else {
                     let text = cell.value.to_plain_string();
@@ -3057,13 +3068,21 @@ impl Editor {
             .unwrap_or_default();
         w.set_draft(raw.as_str().into());
         w.set_original(raw.into());
+        let picture = sheet.get_cell(r, c).and_then(|cell| cell.picture());
         w.set_display_value(if self.viewport.selection.is_some() {
-            shown_text(book, self.sheet, r, c).into()
+            match picture {
+                Some(picture) => pictures::told(picture, w.get_ui_rtl()).into(),
+                None => shown_text(book, self.sheet, r, c).into(),
+            }
         } else {
             "".into()
         });
         let error = match sheet.get_cell(r, c).map(|cell| &cell.value) {
-            Some(CellValue::Error(error)) if self.viewport.selection.is_some() => error.as_str(),
+            Some(CellValue::Error(error))
+                if self.viewport.selection.is_some() && picture.is_none() =>
+            {
+                error.as_str()
+            }
             _ => "",
         };
         w.set_cell_error(error.into());

@@ -4,6 +4,7 @@
 use super::*;
 use jadawel_core::layout::DisplayCommand as Command;
 use std::collections::HashMap;
+use std::sync::Arc;
 use tiny_skia::Path;
 
 /// A page that takes shapes and text, such as one of a PDF. Lengths are in the
@@ -28,6 +29,18 @@ pub trait Page {
     /// Shows only what lies in this rectangle until `pop`.
     fn push_clip(&mut self, rect: Rect);
     fn push_transform(&mut self, transform: Transform);
+    /// Draws what follows as one layer that is not opaque until `pop`.
+    fn push_opacity(&mut self, opacity: f32);
+    /// Draws a PNG, JPEG, GIF, BMP or WebP file over this rectangle, if it can be read.
+    fn picture(&mut self, file: &Arc<[u8]>, rect: Rect) -> bool;
+    /// The same for pixels: rows of red, green, blue and opacity, premultiplied.
+    fn pixels(&mut self, data: &Arc<[u8]>, size: (u32, u32), rect: Rect) -> bool;
+    /// How many pixels are sharp enough for one unit.
+    fn sharpness(&self) -> f32;
+    /// Something cannot be drawn. A frame is in its place.
+    fn missing(&mut self);
+    /// Nobody waits for the page any more.
+    fn is_stopped(&self) -> bool;
     fn pop(&mut self);
 }
 
@@ -147,7 +160,7 @@ impl Target<'_> {
     }
 }
 
-fn rectangle(r: Rect) -> Option<Path> {
+pub(crate) fn rectangle(r: Rect) -> Option<Path> {
     SkiaRect::from_xywh(r.x, r.y, r.w, r.h).map(PathBuilder::from_rect)
 }
 
@@ -217,6 +230,56 @@ fn joined(fills: impl Iterator<Item = (Rect, Color)>) -> Vec<(Rect, Color)> {
 }
 
 impl Renderer {
+    /// A picture on paper, with all that its file has. Returns whether it is there.
+    fn page_picture(
+        &self,
+        page: &mut dyn Page,
+        rect: Rect,
+        in_cell: Option<InCell>,
+        picture: &Picture,
+    ) -> bool {
+        let Some(whole) = pictures::whole(rect, picture.crop) else {
+            return true;
+        };
+        // A drawing becomes pixels, at a size that is good enough for its place.
+        let drawn = match pictures::is_drawing(picture) {
+            true => {
+                let edge = whole.w.max(whole.h) * page.sharpness();
+                let stop = || page.is_stopped();
+                match self.pictures.on_paper(picture, edge, &stop) {
+                    Some(drawn) => Some(drawn),
+                    None => return false,
+                }
+            }
+            false => None,
+        };
+        let (rect, whole) = match in_cell {
+            Some(in_cell) => {
+                let size = match &drawn {
+                    Some((_, (w, h))) => Some((*w as f32, *h as f32)),
+                    None => pictures::size(picture),
+                };
+                let Some(size) = size else {
+                    return false;
+                };
+                let place = in_cell.place(rect, size);
+                (place, place)
+            }
+            None => (rect, whole),
+        };
+        page.push_transform(pictures::turned(rect, picture));
+        page.push_clip(rect);
+        page.push_opacity(picture.opacity);
+        let is_there = match drawn {
+            Some((pixels, size)) => page.pixels(&pixels, size, whole),
+            None => page.picture(&picture.bytes, whole),
+        };
+        for _ in 0..3 {
+            page.pop();
+        }
+        is_there
+    }
+
     /// Draws a display list made without headings, selection and frozen panes,
     /// at a zoom of 1. Lines come over all fills, and text over the lines.
     pub fn draw(&self, dl: &DisplayList, theme: &RenderTheme, page: &mut dyn Page) {
@@ -328,6 +391,29 @@ impl Renderer {
                         dl.zoom,
                         1.,
                     );
+                    page.pop();
+                }
+                Command::DrawPicture {
+                    rect,
+                    picture,
+                    in_cell,
+                    name,
+                    description,
+                } => {
+                    page.push_clip(full);
+                    if !self.page_picture(page, *rect, *in_cell, picture) {
+                        page.missing();
+                        self.draw_image_card(
+                            &mut Target::Page(page),
+                            *rect,
+                            full,
+                            name,
+                            description.as_deref(),
+                            theme,
+                            dl.zoom,
+                            1.,
+                        );
+                    }
                     page.pop();
                 }
                 Command::DrawChartPlaceholder {

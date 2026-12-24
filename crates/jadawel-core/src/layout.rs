@@ -324,6 +324,15 @@ pub enum DisplayCommand {
         name: String,
         description: Option<String>,
     },
+    /// A picture in this box, before it is turned.
+    DrawPicture {
+        rect: Rect,
+        picture: crate::picture::Picture,
+        /// It is the content of a cell, and the box is that cell.
+        in_cell: Option<crate::picture::InCell>,
+        name: String,
+        description: Option<String>,
+    },
     DrawChartPlaceholder {
         rect: Rect,
         chart: ChartModel,
@@ -891,6 +900,36 @@ impl GridLayout {
 
     pub fn col_offset(&self, col: u32) -> f64 {
         self.cols.offset_of(col)
+    }
+
+    /// Where a chart or a picture is on the sheet: its start, its top, its width and its
+    /// height, at a zoom of 100%. A right-to-left sheet counts from the right.
+    pub fn place_of(&self, anchor: &crate::model::DrawingAnchor) -> [f64; 4] {
+        let edge = |axis: &SparseAxis, index: u32, offset: f32| {
+            let start = axis.offset_of(index);
+            // It cannot be further in the cell than the cell is wide.
+            let size = axis.offset_of(index.saturating_add(1)) - start;
+            start + f64::from(offset).clamp(0., size.max(0.))
+        };
+        let (dx, dy) = anchor.from_offset;
+        let (x, y) = match anchor.is_absolute {
+            true => (f64::from(dx), f64::from(dy)),
+            false => (
+                edge(&self.cols, anchor.from_col, dx),
+                edge(&self.rows, anchor.from_row, dy),
+            ),
+        };
+        let right = edge(&self.cols, anchor.to_col, anchor.to_offset.0);
+        let bottom = edge(&self.rows, anchor.to_row, anchor.to_offset.1);
+        let size = |own: Option<f32>, end: f64, start: f64| {
+            own.map_or_else(|| (end - start).max(0.), f64::from)
+        };
+        [
+            x,
+            y,
+            size(anchor.width_px, right, x),
+            size(anchor.height_px, bottom, y),
+        ]
     }
 
     pub fn row_at_y(&self, sheet_y: f64) -> u32 {
@@ -1849,6 +1888,27 @@ impl GridLayout {
                         if look.is_some_and(|look| look.hides_value) {
                             formatted.text.clear();
                         }
+                        if let Some(own) = cell.picture() {
+                            formatted.text.clear();
+                            let gap = zoom.min(rect.w / 2.0).min(rect.h / 2.0);
+                            if !is_outside && rect.w > 0.0 && rect.h > 0.0 {
+                                text_cmds.push(DisplayCommand::DrawPicture {
+                                    rect: Rect::new(
+                                        rect.x + gap,
+                                        rect.y + gap,
+                                        rect.w - 2.0 * gap,
+                                        rect.h - 2.0 * gap,
+                                    ),
+                                    picture: own.picture.clone(),
+                                    in_cell: Some(crate::picture::InCell {
+                                        across: style.alignment.horizontal,
+                                        down: style.alignment.vertical,
+                                    }),
+                                    name: crate::model::format_cell_ref(anchor_r, anchor_c),
+                                    description: own.description.clone(),
+                                });
+                            }
+                        }
                         if !formatted.text.is_empty() {
                             // Cap text length to Excel's 32,767 char limit before display list emission.
                             let mut text = truncate_chars(formatted.text, MAX_CELL_TEXT_CHARS);
@@ -2241,25 +2301,39 @@ impl GridLayout {
         };
 
         let anchor_to_rect = |a: &crate::model::DrawingAnchor| -> Rect {
-            let y0 = hdr_h + ((self.rows.offset_of(a.from_row) - scroll_y) as f32) * zoom;
-            let h = a.height_px.map(|px| px * zoom).unwrap_or_else(|| {
-                let y1 = hdr_h
-                    + ((self.rows.offset_of(a.to_row.saturating_add(1)) - scroll_y) as f32) * zoom;
-                (y1 - y0).max(64.0 * zoom)
-            });
-            let gx0 = ((self.cols.offset_of(a.from_col) - scroll_x) as f32) * zoom;
-            let w = a.width_px.map(|px| px * zoom).unwrap_or_else(|| {
-                let gx1 =
-                    ((self.cols.offset_of(a.to_col.saturating_add(1)) - scroll_x) as f32) * zoom;
-                (gx1 - gx0).max(120.0 * zoom)
-            });
-            let x = self.map_x(gx0, w, vp);
-            Rect::new(x, y0, w, h)
+            let [x, y, w, h] = self.place_of(a);
+            let y = hdr_h + ((y - scroll_y) as f32) * zoom;
+            let (w, h) = ((w as f32) * zoom, (h as f32) * zoom);
+            Rect::new(self.map_x(((x - scroll_x) as f32) * zoom, w, vp), y, w, h)
         };
 
-        for img in &sheet.images {
+        for img in sheet.images.iter().filter(|img| !img.is_hidden) {
             let rect = anchor_to_rect(&img.anchor);
-            if rect.intersects(clip) {
+            // Its rows or columns are hidden.
+            if rect.w < 0.1 || rect.h < 0.1 {
+                continue;
+            }
+            if let Some(picture) = &img.picture {
+                let (x, y) = (rect.x + rect.w / 2., rect.y + rect.h / 2.);
+                let half = rect.w.hypot(rect.h) / 2.;
+                let around = match picture.turn == 0. {
+                    true => rect,
+                    false => Rect::new(x - half, y - half, half * 2., half * 2.),
+                };
+                let rect = match picture.is_on_its_side() {
+                    true => Rect::new(x - rect.h / 2., y - rect.w / 2., rect.h, rect.w),
+                    false => rect,
+                };
+                if around.intersects(clip) {
+                    cmds.push(DisplayCommand::DrawPicture {
+                        rect,
+                        picture: picture.clone(),
+                        in_cell: None,
+                        name: img.name.clone(),
+                        description: img.description.clone(),
+                    });
+                }
+            } else if rect.intersects(clip) {
                 cmds.push(DisplayCommand::DrawImagePlaceholder {
                     rect,
                     name: img.name.clone(),
@@ -2269,7 +2343,7 @@ impl GridLayout {
         }
         for (ordinal, ch) in sheet.charts.iter().enumerate() {
             let rect = anchor_to_rect(&ch.anchor);
-            if rect.intersects(clip) {
+            if rect.w >= 0.1 && rect.h >= 0.1 && rect.intersects(clip) {
                 cmds.push(DisplayCommand::DrawChartPlaceholder {
                     rect,
                     chart: ch.resolved(wb, sheet),

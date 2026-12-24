@@ -269,6 +269,8 @@ impl EditSession {
                         let code = code.unwrap_or("General");
                         let mut next = pasted.cell(own_format, (old, had), code, &self.wb);
                         if let Some((cell, _)) = &mut next {
+                            let picture = copied.picture.as_ref();
+                            cell.picture = picture.filter(|own| self.wb.owns(own)).cloned();
                             let known = copied.formula.as_ref().and_then(|f| f.spills);
                             cell.spill = match known {
                                 Some(spills) => {
