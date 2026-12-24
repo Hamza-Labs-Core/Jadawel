@@ -10,7 +10,7 @@ use crate::decimal::{self, Rounding};
 use crate::error::Result;
 use crate::formula::ast::{BinaryOp, CellCoord, DependencyGraph, Expr, Grid, Loose, UnaryOp};
 use crate::formula::cells::{FormulaCells, RangeKey};
-use crate::formula::tables;
+use crate::formula::{over_sheets, tables};
 use crate::hijri::{self, HijriDate, HijriLang};
 use crate::model::{
     Cell, CellError, CellValue, Workbook, WorkedOut, MAX_CELL_TEXT_CHARS, MAX_EXCEL_COLS,
@@ -273,6 +273,7 @@ fn recalculate_once(
     let mut parse_errors: Vec<(CellCoord, CellError)> = Vec::new();
     let mut array_anchors: Vec<(CellCoord, crate::model::MergedRange, Arc<str>)> = Vec::new();
     let mut loose = Loose::default();
+    let mut left = over_sheets::MOST_IN_WORKBOOK;
 
     for (s_idx, sheet) in wb.sheets.iter().enumerate() {
         for (&(r, c), cell) in &sheet.cells {
@@ -284,11 +285,11 @@ fn recalculate_once(
                 }
                 match wb.parse_formula(formula, limits.max_depth) {
                     Ok(mut expr) => {
+                        tables::resolve_one(wb, (s_idx, r, c), &mut expr, &mut left);
                         let reads = inputs::loose(wb, (s_idx, r, c), formula, Some(&expr));
                         if !reads.is_empty() {
                             loose.reads.push(((s_idx, r, c), reads));
                         }
-                        tables::resolve(wb, (s_idx, r, c), &mut expr);
                         spills.moving.hold(wb, (s_idx, r, c), &expr);
                         // One that fills other cells works with blocks as it is.
                         if !spills.holds((s_idx, r, c)) {
@@ -614,7 +615,7 @@ fn recalculate_once(
                     continue;
                 }
                 if let Ok(mut expr) = wb.parse_formula(&formula, limits.max_depth) {
-                    tables::resolve(wb, coord, &mut expr);
+                    tables::resolve_one(wb, coord, &mut expr, &mut left);
                     settle_lines(wb, coord, &mut expr, Some(rows as u64 * cols as u64));
                     parsed_anchors.push((coord, range, expr));
                 } else {
