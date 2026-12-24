@@ -87,7 +87,7 @@ pub(super) fn write(
 }
 
 /// There is no question here: the system's window asks the next time.
-pub(super) fn changed(rtl: bool) -> &'static str {
+pub(crate) fn changed(rtl: bool) -> &'static str {
     if rtl {
         "غيّر برنامج آخر هذا الملف أثناء الحفظ، فلم يُستبدل. احفظ مرة أخرى لاستبداله، أو اختر اسمًا آخر."
     } else {
@@ -231,6 +231,16 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(!marked(&csv) && fs::read(&csv).unwrap() == b"1,2");
+        // The same under a name that is new.
+        for (name, source, wanted) in [
+            ("copy.xlsm", &downloaded, true),
+            ("own copy.xlsm", &own, false),
+            ("copy.csv", &downloaded, false),
+        ] {
+            let path = folder.path().join(name);
+            write(&path, b"ours", None, Some(source), true, false).unwrap();
+            assert_eq!(marked(&path), wanted, "{name}");
+        }
     }
 
     #[test]
