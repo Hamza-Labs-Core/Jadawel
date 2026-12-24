@@ -157,7 +157,7 @@ export component ValidationPane inherits VerticalLayout {
         root.focus-first();
     }
     /// Do something that changes what is in the pane.
-    function turn(kind: string, index: int) {
+    public function turn(kind: string, index: int) {
         // The field that is typed in keeps the keyboard when something is wrong.
         if (EntryForm.run(kind, index, "")) {
             CellFormat.typing = false;
@@ -326,14 +326,24 @@ export component ValidationPane inherits VerticalLayout {
             typed(text) => { EntryForm.run("error-text", 0, text); }
             entered => { root.entered(); } accepted => { root.turn("apply", 0); }
         }
+    }
+}
+
+/// The end of the form, which stays in sight while the form scrolls.
+export component ValidationFoot inherits VerticalLayout {
+    in property <bool> enabled: true;
+    callback turn(string);
+    Line { }
+    VerticalLayout {
+        padding: 14px; padding-top: 10px; padding-bottom: 10px; spacing: 6px;
         if EntryForm.message != "": Text {
             width: 216px; wrap: word-wrap; font-size: 11.5px; color: Tokens.err-ink; text: EntryForm.message;
             horizontal-alignment: Tokens.rtl ? right : left; accessible-live-region: assertive;
         }
         HorizontalLayout {
-            spacing: 8px; padding-top: 6px;
-            DialogButton { width: 104px; ghost: true; label: Tokens.rtl ? "إلغاء" : "Cancel"; clicked => { root.turn("cancel", 0); } }
-            DialogButton { width: 104px; primary: true; available: root.enabled; label: Tokens.rtl ? "تطبيق" : "Apply"; clicked => { root.turn("apply", 0); } }
+            spacing: 8px;
+            DialogButton { width: 104px; ghost: true; label: Tokens.rtl ? "إلغاء" : "Cancel"; clicked => { root.turn("cancel"); } }
+            DialogButton { width: 104px; primary: true; available: root.enabled; label: Tokens.rtl ? "تطبيق" : "Apply"; clicked => { root.turn("apply"); } }
         }
     }
 }

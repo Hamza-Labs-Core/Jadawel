@@ -2264,6 +2264,11 @@ fn toolbar_preserves_quick_commands() {
         (89, "Go to special: last cell"),
         (95, "AutoSum"),
         (96, "Insert function"),
+        (113, "Data validation"),
+        (114, "Circle values that do not fit"),
+        (115, "Next value that does not fit"),
+        (116, "Clear circles"),
+        (117, "Open the list of the cell"),
     ];
     for rtl in [false, true] {
         w.set_ui_rtl(rtl);

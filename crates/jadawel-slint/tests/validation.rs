@@ -430,6 +430,16 @@ fn a_rule_is_made_changed_and_removed_in_the_pane() {
     assert_eq!(items(&w), ["Yes", "No"]);
     key(&w, Key::Escape);
 
+    // In a low window the buttons are still there, whatever the form shows.
+    let low = LogicalSize::new(1024., 480.);
+    w.window().set_size(low.to_physical(1.));
+    w.window()
+        .dispatch_event(WindowEvent::Resized { size: low });
+    assert!(form.invoke_run("new".into(), 0, "".into()));
+    element(&w, "Apply");
+    click(&w, "Cancel");
+    assert!(!form.get_editing());
+
     // Another kind for the same cells: the pane follows the active cell.
     assert_eq!(
         form.get_rows()

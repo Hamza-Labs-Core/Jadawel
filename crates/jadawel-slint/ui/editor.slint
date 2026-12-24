@@ -19,7 +19,7 @@ import { FindBar, FindCard } from "find-card.slint";
 import { NameBox, PlaceList, Places } from "name-box.slint";
 import { TableForm, TableDialog } from "table-dialog.slint";
 import { RuleForm, RulesPane } from "rules-pane.slint";
-import { EntryForm, ValidationPane } from "validation-pane.slint";
+import { EntryForm, ValidationPane, ValidationFoot } from "validation-pane.slint";
 import { EntryPick, EntryCheck, EntryListButton, EntryCircles, EntryHint, EntryListCard, EntryQuestion } from "entry-list.slint";
 import { OldResults, OldResultsPane } from "old-results-pane.slint";
 import { SheetList, SheetTools } from "sheet-list.slint";
@@ -499,7 +499,14 @@ export component JadawelEditor inherits Window {
         if root.save-warning != "" { save-dialog.take-focus(); } else { grid-keys.focus(); }
     }
     public function open-palette() { titlebar.open-palette(); }
-    public function focus-formula() { if (!root.update-installing && !PrintState.open) { root.entering = false; formula.focus(); } }
+    public function focus-formula() {
+        if (root.update-installing || PrintState.open) { return; }
+        // Typing goes on at the end, unless somebody is in the middle of the text already.
+        let is-new = !formula.has-focus && !(root.in-formula && root.pending);
+        root.entering = false;
+        formula.focus();
+        if (is-new) { formula.set-selection-offsets(100000,100000); }
+    }
     public function toggle-rail() { root.rail-open = !root.rail-open; }
     public function toggle-inspector() {
         root.inspector-open = !root.inspector-open;
@@ -1872,11 +1879,11 @@ export component JadawelEditor inherits Window {
                 visible: root.inspector-open; clip: true;
                 function reveal(top: length, bottom: length) {
                     if (top < self.absolute-position.y) { inspector.content-y += self.absolute-position.y - top; }
-                    else if (bottom > self.absolute-position.y + self.height) { inspector.content-y -= bottom - self.absolute-position.y - self.height; }
+                    else if (bottom > self.absolute-position.y + inspector.height) { inspector.content-y -= bottom - self.absolute-position.y - inspector.height; }
                 }
                 Rectangle { x: root.ui-rtl ? 243px : 0px; width: 1px; height: 100%; background: Tokens.border-stage; }
                 inspector := Flickable {
-                    width: 100%; height: 100%; content-width: self.width;
+                    width: 100%; height: parent.height - foot.height; content-width: self.width;
                     content-height: max(self.height,sections.height + rules.height + old-results.height + validation.height);
                     sections := VerticalLayout {
                         x: 0px; y: 0px; width: 244px; height: RuleForm.open || OldResults.open || EntryForm.open ? 0px : self.preferred-height; visible: !RuleForm.open && !OldResults.open && !EntryForm.open;
@@ -1933,6 +1940,13 @@ export component JadawelEditor inherits Window {
                         reveal(top, bottom) => {
                             panel.reveal(top,bottom);
                         }
+                    }
+                }
+                foot := VerticalLayout {
+                    x: 0px; y: parent.height - self.height; width: 244px; height: self.preferred-height;
+                    if EntryForm.open && EntryForm.editing: ValidationFoot {
+                        enabled: !root.update-installing && !root.read-only;
+                        turn(kind) => { validation.turn(kind,0); }
                     }
                 }
             }
