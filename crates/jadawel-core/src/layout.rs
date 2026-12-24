@@ -175,6 +175,9 @@ pub struct Viewport {
     pub filled: Option<MergedRange>,
     /// The cells that were picked for the formula that is being typed.
     pub pointed: Option<MergedRange>,
+    /// A part of a printed page: text that starts on another page goes on here, however
+    /// many empty cells it runs over.
+    pub on_paper: bool,
 }
 
 impl Default for Viewport {
@@ -193,6 +196,7 @@ impl Default for Viewport {
             current_find_match: None,
             filled: None,
             pointed: None,
+            on_paper: false,
         }
     }
 }
@@ -363,7 +367,28 @@ pub struct DisplayList {
     /// Cells that show `####`, because their number does not fit. A merged cell is there
     /// with its first one.
     pub cut_numbers: Vec<(u32, u32)>,
+    /// Cells whose result may be out of date, in the same way.
+    pub old_cells: Vec<(u32, u32)>,
     pub commands: Vec<DisplayCommand>,
+}
+
+/// No text of this value is longer on one line, in logical pixels. `None` for what is
+/// not text.
+pub fn longest_text(value: &CellValue, style: &crate::model::CellStyle) -> Option<f64> {
+    let wide = |text: &str, points: f32| {
+        text.chars().count() as f64 * f64::from(points) * (96. / 72.) * 1.2
+    };
+    let size = style.font.size_pt;
+    Some(match value {
+        CellValue::Text(text) => 10. + wide(text, size),
+        CellValue::RichText(runs) => {
+            let run = |run: &crate::model::RichTextRun| {
+                wide(&run.text, run.font.as_ref().map_or(size, |f| f.size_pt))
+            };
+            10. + runs.iter().map(run).sum::<f64>()
+        }
+        _ => return None,
+    })
 }
 
 /// Remaining per-frame cell allowance shared by the freeze-pane quadrants.
@@ -372,6 +397,7 @@ struct FrameBudget {
     cells_left: usize,
     truncated: bool,
     cut_numbers: Vec<(u32, u32)>,
+    old_cells: Vec<(u32, u32)>,
 }
 
 /// Piecewise constant custom-size span `(start..=end)` for `SparseAxis`.
@@ -1127,6 +1153,7 @@ impl GridLayout {
             cells_left: MAX_FRAME_CELLS,
             truncated: false,
             cut_numbers: Vec::new(),
+            old_cells: Vec::new(),
         };
 
         let body_clip = Rect::new(
@@ -1398,6 +1425,7 @@ impl GridLayout {
             visible_col_range: (scroll_col_start, scroll_col_end),
             cells_truncated: budget.truncated,
             cut_numbers: budget.cut_numbers,
+            old_cells: budget.old_cells,
             commands: cmds,
         }
     }
@@ -1529,10 +1557,10 @@ impl GridLayout {
                     .tables
                     .iter()
                     .filter(|t| {
+                        let is_beside = t.range.start_col > c_end || t.range.end_col < c_start;
                         t.range.start_row <= r_end
                             && t.range.end_row >= r_start
-                            && t.range.start_col <= c_end
-                            && t.range.end_col >= c_start
+                            && (vp.on_paper || !is_beside)
                     })
                     .map(|t| {
                         let def_idx = t.style_id.as_deref().map(|id| {
@@ -1642,7 +1670,14 @@ impl GridLayout {
                     .unwrap_or_else(|| sheet.get_cell(r, col))
             };
 
-            for c in c_start..=c_end {
+            let (before, after) = if vp.on_paper {
+                self.reaching(wb, sheet, r, c_start, c_end)
+            } else {
+                (None, None)
+            };
+            for c in before.into_iter().chain(c_start..=c_end).chain(after) {
+                // Only the text of such a cell gets here.
+                let is_outside = c < c_start || c > c_end;
                 let col_w = sheet.col_width_px(c) * zoom;
                 if col_w <= 0.0 {
                     continue;
@@ -1686,7 +1721,7 @@ impl GridLayout {
                 };
                 let table_hit = if row_tables.is_empty() {
                     None
-                } else if anchor_r == r && anchor_c == c {
+                } else if anchor_r == r && anchor_c == c && !is_outside {
                     col_table_map[(c - c_start) as usize].map(|idx| &visible_tables[idx])
                 } else {
                     visible_tables
@@ -1700,7 +1735,13 @@ impl GridLayout {
                 } else {
                     None
                 };
-                let look = looks.get(&(anchor_r, anchor_c)).map(|look| &**look);
+                let own_look = if is_outside {
+                    self.look(wb, r, c)
+                } else {
+                    None
+                };
+                let look = looks.get(&(anchor_r, anchor_c)).or(own_look.as_ref());
+                let look = look.map(|look| &**look);
                 if cell_opt.is_some()
                     || table_hit.is_some()
                     || empty_style.is_some()
@@ -1721,16 +1762,19 @@ impl GridLayout {
                     }
                     let style: &crate::model::CellStyle = style_cow.as_ref();
 
-                    if let Some(bg) = style.fill.background {
+                    if let Some(bg) = style.fill.background.filter(|_| !is_outside) {
                         cmds.push(DisplayCommand::FillRect { rect, color: bg });
                     }
-                    if let Some(bar) = look.and_then(|look| look.bar) {
+                    if let Some(bar) = look.and_then(|look| look.bar).filter(|_| !is_outside) {
                         self.emit_bar(cmds, bar, rect, zoom, style.fill.background);
                     }
 
                     // Every cell of a merged one keeps its own lines. Those on the far
                     // sides belong to the last row and column.
                     let mut borders = style.borders;
+                    if is_outside {
+                        borders = Default::default();
+                    }
                     if let Some(m) = merge {
                         let far = |r: u32, c: u32| {
                             let cell = sheet.get_cell(r, c);
@@ -1791,7 +1835,8 @@ impl GridLayout {
                             Some(code) => wb.format_with_code(&cell.value, code),
                             None => wb.format_cell_styled(&cell.value, cell.style_id),
                         };
-                        if self.is_old(sheet, r, c) {
+                        if !is_outside && self.is_old(sheet, r, c) {
+                            budget.old_cells.push((anchor_r, anchor_c));
                             text_cmds.push(DisplayCommand::DrawMark {
                                 rect,
                                 size: (7.0 * zoom).min(rect.w / 2.0).min(rect.h / 2.0),
@@ -1864,6 +1909,7 @@ impl GridLayout {
                                     pane_col_min,
                                     pane_col_max,
                                     zoom,
+                                    vp.on_paper.then_some(vp.width),
                                 )
                             } else {
                                 rect
@@ -2019,8 +2065,40 @@ impl GridLayout {
         cmds.extend(overlay_cmds);
     }
 
+    /// The nearest cells beside these columns, if their text can be long enough to come
+    /// as far as here.
+    fn reaching(
+        &self,
+        wb: &Workbook,
+        sheet: &Sheet,
+        row: u32,
+        first: u32,
+        last: u32,
+    ) -> (Option<u32>, Option<u32>) {
+        let shows = |cell: &&crate::model::Cell| !cell.value.is_empty();
+        let before = sheet.cells.range((row, 0)..(row, first)).rev();
+        let before = before.map(|(at, cell)| (at.1, cell)).find(|c| shows(&c.1));
+        let after = (row, last.saturating_add(1))..=(row, u32::MAX);
+        let after = sheet.cells.range(after);
+        let after = after.map(|(at, cell)| (at.1, cell)).find(|c| shows(&c.1));
+        let reaches = |col: u32, cell: &crate::model::Cell, gap: f64| {
+            let longest = longest_text(&cell.value, wb.style(cell.style_id));
+            longest.is_some_and(|longest| longest > gap) && self.merges.get(row, col).is_none()
+        };
+        let before = before.filter(|&(col, cell)| {
+            let gap = self.cols.offset_of(first) - self.cols.offset_of(col + 1);
+            reaches(col, cell, gap)
+        });
+        let after = after.filter(|&(col, cell)| {
+            let gap = self.cols.offset_of(col) - self.cols.offset_of(last.saturating_add(1));
+            reaches(col, cell, gap)
+        });
+        (before.map(|c| c.0), after.map(|c| c.0))
+    }
+
     /// Expands a cell's horizontal text clip rect into adjacent empty, unmerged
-    /// cells (up to 16 columns) within the same freeze-pane strip.
+    /// cells (up to 16 columns, or on `paper` of this width to its edges) within the
+    /// same freeze-pane strip.
     #[allow(clippy::too_many_arguments)]
     fn compute_overflow_clip_rect<'a>(
         &self,
@@ -2033,7 +2111,10 @@ impl GridLayout {
         pane_col_min: u32,
         pane_col_max: u32,
         zoom: f32,
+        paper: Option<f32>,
     ) -> Rect {
+        let most = paper.map_or(16, |_| crate::model::MAX_EXCEL_COLS);
+        let edge = paper.unwrap_or(f32::MAX);
         let is_empty_neighbor = |c: u32| -> bool {
             if self.merges.get(row, c).is_some() {
                 return false;
@@ -2082,7 +2163,10 @@ impl GridLayout {
 
         if expand_right {
             let mut cur = col;
-            for _ in 0..16 {
+            for _ in 0..most {
+                if x1 >= edge {
+                    break;
+                }
                 let Some(next) = step_visual_right(cur) else {
                     break;
                 };
@@ -2095,7 +2179,10 @@ impl GridLayout {
         }
         if expand_left {
             let mut cur = col;
-            for _ in 0..16 {
+            for _ in 0..most {
+                if paper.is_some() && x0 <= 0.0 {
+                    break;
+                }
                 let Some(prev) = step_visual_left(cur) else {
                     break;
                 };

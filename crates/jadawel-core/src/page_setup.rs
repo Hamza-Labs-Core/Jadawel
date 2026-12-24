@@ -322,6 +322,18 @@ impl Sheet {
         self.local_name(AREA).map(ranges).unwrap_or_default()
     }
 
+    /// Whether the file has a print area that is not a list of cells, such as
+    /// one that a formula works out.
+    pub fn has_other_print_area(&self) -> bool {
+        self.local_name(AREA).is_some() && self.print_areas().is_empty()
+    }
+
+    /// Whether the file has a header or a footer.
+    pub fn has_headers(&self) -> bool {
+        let texts = self.page_parts.header.iter().flat_map(|(_, texts)| texts);
+        texts.into_iter().any(|(_, text)| !text.trim().is_empty())
+    }
+
     /// The rows and the columns to print on every page, first and last.
     pub fn print_titles(&self) -> (Option<Span>, Option<Span>) {
         let (mut rows, mut cols) = (None, None);

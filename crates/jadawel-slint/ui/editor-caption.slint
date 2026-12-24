@@ -111,6 +111,8 @@ export component TitleBar inherits Rectangle {
     in property <bool> show-save;
     /// An update is being installed: nothing is opened or saved.
     in property <bool> busy;
+    /// The print window covers the sheet: nothing is opened or saved.
+    in property <bool> printing;
     /// Let the user rename the document by clicking its title.
     in property <bool> can-rename;
     /// The window is maximized: the maximize button shows restore. Bind it
@@ -154,7 +156,7 @@ export component TitleBar inherits Rectangle {
     private property <[PaletteItem]> found: MaktabHelp.ready
         ? MaktabHelp.commands(root.with-settings, root.query) : root.with-settings;
     // The files opened last come after the commands.
-    private property <[PaletteItem]> results: RecentFiles.files.length > 0
+    private property <[PaletteItem]> results: RecentFiles.files.length > 0 && !root.printing
         ? RecentFiles.commands(root.found, root.query, RecentFiles.first-command) : root.found;
     private property <bool> show-field: root.width >= 900px;
     // Preserve space for the workbook name before expanding search.
@@ -248,7 +250,7 @@ export component TitleBar inherits Rectangle {
         IconButton {
             icon: AppIcons.file;
             text: KitText.file-menu;
-            enabled: !root.busy;
+            enabled: !root.busy && !root.printing;
             clicked => { file-menu.show(); }
             file-menu := FileMenu {
                 y: 32px;
@@ -268,6 +270,7 @@ export component TitleBar inherits Rectangle {
         if root.show-save: IconButton {
             icon: AppIcons.save;
             text: KitText.save;
+            enabled: !root.printing;
             clicked => { root.save(); }
         }
         title := Rectangle {

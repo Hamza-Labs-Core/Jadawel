@@ -143,8 +143,11 @@ fn run_cli_export(args: &[String]) -> Result<(), String> {
                 return Err("invalid --sheet index".to_string());
             }
             // Without a sheet, every sheet of the workbook.
-            let job =
-                jadawel_slint::print::to_pdf(wb, sheet_idx, &title).map_err(|e| e.to_string())?;
+            let (job, notes) =
+                jadawel_slint::print::export(wb, sheet_idx, &title).map_err(|e| e.to_string())?;
+            for note in notes.words(false) {
+                eprintln!("warning: {note}");
+            }
             if job.partial && !allow_partial {
                 return Err("part of the workbook cannot be drawn; use --allow-partial".to_string());
             }

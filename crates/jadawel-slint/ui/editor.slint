@@ -240,6 +240,9 @@ export component JadawelEditor inherits Window {
     callback copy-selection();
     /// Opens the print window over the sheet.
     callback print();
+    /// What to know about the pages before they are printed.
+    in property <string> print-notes;
+    callback print-notes-wanted();
     /// Longer steps than `navigate`: "home", "end", "page-up", "page-down",
     /// and "up", "down", "left", "right", "first", "last" for the Ctrl keys.
     callback jump(string, bool) -> bool;
@@ -418,11 +421,13 @@ export component JadawelEditor inherits Window {
     callback discard();
 
     public function focus-grid() {
+        // The keys belong to the print window while it is open.
+        if PrintState.open { return; }
         root.in-pane = false; CellFormat.typing = false;
         if root.save-warning != "" { save-dialog.take-focus(); } else { grid-keys.focus(); }
     }
     public function open-palette() { titlebar.open-palette(); }
-    public function focus-formula() { if (!root.update-installing) { root.entering = false; formula.focus(); } }
+    public function focus-formula() { if (!root.update-installing && !PrintState.open) { root.entering = false; formula.focus(); } }
     public function toggle-rail() { root.rail-open = !root.rail-open; }
     public function toggle-inspector() {
         root.inspector-open = !root.inspector-open;
@@ -730,6 +735,7 @@ export component JadawelEditor inherits Window {
     private property <bool> in-formula;
     /// Back to the text that is being typed, if there is one, or to the cells.
     function focus-work(formula-bar: bool) {
+        if PrintState.open { return; }
         if (root.save-warning == "" && (root.in-formula ? formula-bar || root.pending : root.inline-edit)) {
             root.in-pane = false; CellFormat.typing = false;
             if (root.in-formula) { formula.focus(); } else { entry.focus(); }
@@ -921,6 +927,9 @@ export component JadawelEditor inherits Window {
         root.focus-work(false);
     }
     public function run-command(id: int) {
+        // The sheet is behind the print window: only the theme and the
+        // language change while it is open.
+        if (PrintState.open && id != 30 && id != 31) { return; }
         if id == 35 { root.show-chart(); return; }
         if id == 34 { root.show-filter(0); return; }
         if (id == 33) {
@@ -1027,17 +1036,18 @@ export component JadawelEditor inherits Window {
             unsaved: root.dirty || root.pending;
             show-save: !root.read-only && !root.update-installing;
             busy: root.update-installing;
+            printing: PrintState.open;
             menu-closed => { root.focus-work(false); }
             can-rename: false;
             maximized: root.maximized;
             installed: root.installed;
-            commands: root.commands;
+            commands: PrintState.open ? [] : root.commands;
             maximize-hovered: root.maximize-hovered;
             maximize-pressed: root.maximize-pressed;
             filter(items, query) => { return root.filter(items, query); }
             chrome(action) => { root.chrome(action); }
             launch(index) => { root.launch(index); }
-            save => { if (!root.update-installing) { root.quick-save(false); } }
+            save => { if (!root.update-installing && !PrintState.open) { root.quick-save(false); } }
             command(id) => { root.run-command(id); }
         }
     }
@@ -2202,10 +2212,37 @@ export component JadawelEditor inherits Window {
     }
 
     // Over the sheet and under the title bar, which still moves the window.
-    if PrintState.open: PrintPanel {
+    if PrintState.open: VerticalLayout {
+        // The pages are made again after each choice, and their notes too.
+        property <bool> drawing: PrintState.busy;
+        changed drawing => { root.print-notes-wanted(); }
+        property <bool> arabic: PrintState.arabic;
+        changed arabic => { root.print-notes-wanted(); }
         y: titlebar.height;
         width: parent.width;
         height: parent.height - titlebar.height;
+        if root.print-notes != "": Rectangle {
+            background: Tokens.card;
+            vertical-stretch: 0;
+            HorizontalLayout {
+                padding: 8px;
+                padding-left: 16px;
+                padding-right: 16px;
+                Text {
+                    text: root.print-notes;
+                    color: Tokens.ink-body;
+                    font-size: 12.5px;
+                    wrap: word-wrap;
+                    horizontal-alignment: Tokens.rtl ? right : left;
+                }
+            }
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: Tokens.border-card;
+            }
+        }
+        PrintPanel { vertical-stretch: 1; }
     }
     // Edges and corners resize the frameless window.
     ResizeFrame {

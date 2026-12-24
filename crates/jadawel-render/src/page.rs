@@ -14,8 +14,17 @@ pub trait Page {
     fn stroke(&mut self, path: &Path, color: Color, width: f32, round: bool, dashed: bool);
     /// Fills with colours that change from `top` to `bottom`.
     fn fade(&mut self, path: &Path, top: f32, bottom: f32, stops: &[(f32, Color)]);
-    /// A line of `text` with its baseline starting at `x`, `y`.
-    fn text(&mut self, text: &str, line: &nosos_text::Line, x: f32, y: f32, ink: Ink<'_>);
+    /// A line of `text` with its baseline starting at `x`, `y`. The page goes
+    /// `across` from one side to the other: what is beyond is on another one.
+    fn text(
+        &mut self,
+        text: &str,
+        line: &nosos_text::Line,
+        x: f32,
+        y: f32,
+        across: (f32, f32),
+        ink: Ink<'_>,
+    );
     /// Shows only what lies in this rectangle until `pop`.
     fn push_clip(&mut self, rect: Rect);
     fn push_transform(&mut self, transform: Transform);
@@ -288,6 +297,17 @@ impl Renderer {
                     let behind = background.unwrap_or(theme.paper);
                     page.push_clip(full);
                     rules::draw_icon(&mut Target::Page(page), *icon, *rect, behind, 1.);
+                    page.pop();
+                }
+                Command::DrawMark {
+                    rect,
+                    size,
+                    on_right,
+                    background,
+                } => {
+                    let behind = background.unwrap_or(theme.paper);
+                    page.push_clip(full);
+                    rules::page_mark(page, *rect, *size, *on_right, behind);
                     page.pop();
                 }
                 Command::DrawText { .. } => self.cell_text(command, theme, full, page),

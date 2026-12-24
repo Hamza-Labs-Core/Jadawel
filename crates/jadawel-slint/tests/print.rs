@@ -2,16 +2,19 @@
 //! Printing and "Save as PDF" from the editor. The printers only take notes.
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use jadawel_core::model::{FreezePanes, MergedRange, SourceFormat, MAX_EXCEL_COLS, MAX_EXCEL_ROWS};
+use jadawel_core::model::{
+    FreezePanes, HorizontalAlign, MergedRange, SourceFormat, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
+};
 use jadawel_core::rules::SheetRules;
 use jadawel_core::{
     write_xlsx, Cell, CellValue, EditSession, GridLayout, Sheet, Viewport, Workbook,
 };
 use jadawel_render::{RenderTheme, Renderer};
-use jadawel_slint::print::{to_pdf, Desktop, Paper};
+use jadawel_slint::print::{export, to_pdf, Desktop, Notes, Paper};
 use jadawel_slint::{
     bind_editor_with_desktop, demo_workbook, ClipboardProvider, EditAction, JadawelEditor,
     PrintState,
@@ -93,7 +96,14 @@ fn ruled(rtl: bool) -> Workbook {
     });
     let rules: String = rules.collect();
 
-    let plain = write_xlsx(&ledger(12, 7, rtl)).unwrap();
+    let after = format!("</sheetData>{rules}");
+    let sheet = "xl/worksheets/sheet1.xml";
+    with_part(&ledger(12, 7, rtl), sheet, "</sheetData>", &after)
+}
+
+/// The workbook as it opens with one place in a part of its file changed.
+fn with_part(book: &Workbook, changed: &str, from: &str, to: &str) -> Workbook {
+    let plain = write_xlsx(book).unwrap();
     let mut old = zip::ZipArchive::new(Cursor::new(plain)).unwrap();
     let mut new = zip::ZipWriter::new(Cursor::new(Vec::new()));
     for index in 0..old.len() {
@@ -101,18 +111,17 @@ fn ruled(rtl: bool) -> Workbook {
         let name = part.name().unwrap().into_owned();
         let mut data = Vec::new();
         part.read_to_end(&mut data).unwrap();
-        if name == "xl/worksheets/sheet1.xml" {
+        if name == changed {
             let text = String::from_utf8(data).unwrap();
-            assert_eq!(text.matches("</sheetData>").count(), 1);
-            let with = format!("</sheetData>{rules}");
-            data = text.replace("</sheetData>", &with).into_bytes();
+            assert_eq!(text.matches(from).count(), 1);
+            data = text.replace(from, to).into_bytes();
         }
         new.start_file(&*name, zip::write::SimpleFileOptions::default())
             .unwrap();
         new.write_all(&data).unwrap();
     }
     let bytes = new.finish().unwrap().into_inner();
-    let session = EditSession::open(&bytes, Some("rules.xlsx"), &Default::default()).unwrap();
+    let session = EditSession::open(&bytes, Some("changed.xlsx"), &Default::default()).unwrap();
     session.workbook().clone()
 }
 
@@ -283,6 +292,264 @@ fn pages_follow_the_choices() {
     }
 }
 
+/// How much dark ink the pages have, one by one.
+fn ink(job: &Printout, scale: f32) -> Vec<usize> {
+    let pdf = Preview::open(Arc::new(job.pdf.clone())).unwrap();
+    let pages = 0..job.sheets.len();
+    let dark = pages.map(|i| {
+        let page = pdf.page(i, scale, &Cancel::default()).unwrap();
+        page.rgba.chunks(4).filter(|p| p[0] < 128).count()
+    });
+    dark.collect()
+}
+
+/// A text that runs over empty cells goes on over the pages, from its cell on
+/// or back to the start of the sheet. No word is lost between two pages.
+#[test]
+fn a_long_text_goes_on_over_the_pages() {
+    for (language, rtl) in [("en", false), ("ar", true)] {
+        for back in [false, true] {
+            let word = if rtl { "كلمة" } else { "word" };
+            let words: Vec<String> = (10..50).map(|i| format!("{word}{i}")).collect();
+            let text = words.join(" ");
+            let mut book = ledger(0, 0, rtl);
+            let mut cell = Cell {
+                value: CellValue::Text(text.clone().into()),
+                ..Cell::default()
+            };
+            if back {
+                let mut style = book.style(0).clone();
+                style.alignment.horizontal = if rtl {
+                    HorizontalAlign::Left
+                } else {
+                    HorizontalAlign::Right
+                };
+                cell.style_id = book.add_style(style);
+            }
+            let sheet = &mut book.sheets[0];
+            sheet.show_gridlines = false;
+            sheet.set_cell(1, if back { 45 } else { 0 }, cell);
+
+            // All of it, side by side.
+            let grid = GridLayout::for_editor(sheet);
+            let view = Viewport {
+                width: grid.col_offset(46) as f32,
+                height: 100.,
+                show_headers: false,
+                selection: None,
+                on_paper: true,
+                ..Viewport::default()
+            };
+            let renderer = Renderer::new();
+            let list = grid.build_display_list(&book, &book.sheets[0], &view, renderer.shaper());
+            let shown = renderer.render(&list, &RenderTheme::light(), 1.);
+            let whole = shown.pixels().iter().filter(|p| p.red() < 128).count();
+            assert!(whole > 1000, "{whole}");
+
+            let paper = Paper::new(book, 0, Vec::new(), "Long");
+            let setup = Setup {
+                scale: Scale::Actual,
+                paper: Sized::A5,
+                orientation: Orientation::Portrait,
+                margins: Margins::None,
+                ..first(&paper)
+            };
+            let job = build(&paper, &setup);
+            let ink = ink(&job, 96. / 72.);
+            let name = format!("{language}-{}", if back { "back" } else { "on" });
+            assert!(
+                ink.iter().filter(|&&n| n > 0).count() >= 3,
+                "{name}: {ink:?}"
+            );
+            if !back {
+                assert!(ink.iter().rev().skip(1).all(|&n| n > 0), "{name}: {ink:?}");
+            }
+            let printed: usize = ink.iter().sum();
+            assert!(
+                printed.abs_diff(whole) * 4 < whole,
+                "{name}: {ink:?} of {whole}"
+            );
+            if let Some(folder) = std::env::var_os("JADAWEL_PRINT_OUT") {
+                let folder = PathBuf::from(folder).join("whole");
+                std::fs::create_dir_all(&folder).unwrap();
+                std::fs::write(folder.join(&name).with_extension("pdf"), &job.pdf).unwrap();
+                std::fs::write(folder.join(&name).with_extension("txt"), text).unwrap();
+            }
+        }
+    }
+}
+
+/// A1 is changed, and B1 needs a function that is not known here.
+fn with_old_results() -> EditSession {
+    let mut book = ledger(1, 1, false);
+    let sheet = &mut book.sheets[0];
+    for (col, value, formula) in [(1, 120., "MYSTERY(A1)"), (2, 121., "B1+1")] {
+        let cell = Cell {
+            value: CellValue::Number(value),
+            formula: Some(formula.into()),
+            ..Cell::default()
+        };
+        sheet.set_cell(0, col, cell);
+    }
+    EditSession::from_workbook(book)
+}
+
+/// Old results and numbers without room are told, and marked on paper.
+#[test]
+fn what_is_not_right_on_paper_is_told() {
+    let mut session = with_old_results();
+    let made =
+        |session: &EditSession| export(session.workbook().clone(), Some(0), "Ledger").unwrap();
+    assert_eq!(made(&session).1, Notes::default());
+    session.set_cell_input(0, 0, 0, "6").unwrap();
+    let (job, notes) = made(&session);
+    assert_eq!((notes.old, notes.cut), (2, 0));
+    assert_eq!(
+        notes.words(false),
+        ["2 printed results may be out of date."]
+    );
+    let pdf = Preview::open(Arc::new(job.pdf)).unwrap();
+    let page = pdf.page(0, 3., &Cancel::default()).unwrap();
+    let marks = page.rgba.chunks(4);
+    assert!(
+        marks
+            .filter(|p| p[0] > 150 && p[1] < 120 && p[2] < 60)
+            .count()
+            > 20
+    );
+
+    // The headings are on each page, and are counted once.
+    let mut session = EditSession::from_workbook(ledger(90, 3, false));
+    session.set_cell_input(0, 5, 1, "123456789").unwrap();
+    session.set_cell_input(0, 0, 1, "123456789").unwrap();
+    session.set_col_width(0, 1, 20.).unwrap();
+    let paper = Paper::new(session.workbook().clone(), 0, Vec::new(), "Ledger");
+    let mut setup = first(&paper);
+    setup.options.insert("repeat", 1);
+    assert!(build(&paper, &setup).sheets.len() > 1);
+    let whole = paper.notes().cut;
+    assert!(whole >= 2);
+    setup.pages = "2".into();
+    build(&paper, &setup);
+    let second = paper.notes().cut;
+    assert!(second >= 1 && second < whole, "{second} of {whole}");
+
+    // What the file has for paper and is not used.
+    let book = ledger(3, 3, false);
+    let sheet = "xl/worksheets/sheet1.xml";
+    let with = "</sheetData><headerFooter><oddHeader>&amp;CReport</oddHeader></headerFooter>";
+    let headed = with_part(&book, sheet, "</sheetData>", with);
+    let (_, notes) = export(headed, None, "Ledger").unwrap();
+    assert!(notes.headers && !notes.other_area);
+    let area = r#"</sheets><definedNames><definedName name="_xlnm.Print_Area" localSheetId="0">OFFSET(Ledger!$A$1,0,0,2,2)</definedName></definedNames>"#;
+    let book = with_part(&book, "xl/workbook.xml", "</sheets>", area);
+    let (_, notes) = export(book, None, "Ledger").unwrap();
+    assert!(notes.other_area && !notes.headers);
+    assert_eq!(notes.words(true).len(), 1);
+}
+
+/// Frozen rows and columns are headings only of a range that they are in.
+#[test]
+fn headings_outside_the_printed_cells_are_not_repeated() {
+    let paper = |frozen: bool, area| {
+        let mut book = ledger(200, 5, false);
+        if frozen {
+            book.sheets[0].freeze_panes = FreezePanes {
+                frozen_rows: 1,
+                frozen_cols: 1,
+            };
+        }
+        let mut session = EditSession::from_workbook(book);
+        session.set_print_area(0, &[area]).unwrap();
+        Paper::new(session.workbook().clone(), 0, Vec::new(), "Ledger")
+    };
+    let inside = MergedRange::clamped(50, 2, 180, 4);
+    let (with, without) = (paper(true, inside), paper(false, inside));
+    assert_eq!(first(&with).option("repeat"), 0);
+    assert_eq!(first(&with), first(&without));
+    let mut setup = first(&with);
+    setup.options.insert("repeat", 1);
+    assert!(build(&with, &setup).sheets.len() > 1);
+    assert!(build(&with, &setup).pdf == build(&without, &setup).pdf);
+    // The first row of the sheet is one of these.
+    let from_the_top = paper(true, MergedRange::clamped(0, 0, 180, 4));
+    assert_eq!(first(&from_the_top).option("repeat"), 1);
+}
+
+#[test]
+fn pages_are_as_the_file_asks_for() {
+    let with = |rows, cols, parts: &str| {
+        let to = format!("</sheetData>{parts}");
+        let sheet = "xl/worksheets/sheet1.xml";
+        let book = with_part(&ledger(rows, cols, false), sheet, "</sheetData>", &to);
+        let paper = Paper::new(book, 0, Vec::new(), "Ledger");
+        let setup = first(&paper);
+        let pages = build(&paper, &setup).sheets.len();
+        (setup.scale, pages)
+    };
+    // A break between columns has its place.
+    let breaks = r#"<colBreaks count="1" manualBreakCount="1"><brk id="2" max="1048575" man="1"/></colBreaks>"#;
+    assert_eq!(with(5, 4, breaks), (Scale::Actual, 2));
+    let fit = |wide: u32, high: u32| {
+        format!(
+            r#"<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr><pageSetup orientation="portrait" fitToWidth="{wide}" fitToHeight="{high}"/>"#
+        )
+    };
+    let (scale, pages) = with(5, 40, &fit(2, 0));
+    assert!(matches!(scale, Scale::Percent(p) if p < 100), "{scale:?}");
+    assert_eq!(pages, 2);
+    let (scale, pages) = with(300, 3, &fit(1, 2));
+    assert!(matches!(scale, Scale::Percent(p) if p < 100), "{scale:?}");
+    assert_eq!(pages, 2);
+    // What fits is not made larger or smaller.
+    assert_eq!(with(5, 3, &fit(3, 3)), (Scale::Actual, 1));
+    assert_eq!(with(5, 3, &fit(1, 0)), (Scale::Width, 1));
+}
+
+/// The window opens at once for a large sheet too, and closing it ends what it
+/// was working on.
+#[test]
+fn a_large_sheet_opens_at_once_and_stops_at_once() {
+    let mut book = ledger(1, 5, false);
+    let sheet = &mut book.sheets[0];
+    for r in 1..100_000 {
+        for c in 0..5 {
+            let value = if c < 4 {
+                CellValue::Number(f64::from(r + c))
+            } else {
+                let words = format!("Row {r} has a note that goes on over empty cells");
+                CellValue::Text(words.repeat(1 + r as usize % 4).into())
+            };
+            let cell = Cell {
+                value,
+                ..Cell::default()
+            };
+            sheet.set_cell(r, c, cell);
+        }
+    }
+    let start = Instant::now();
+    let copy = book.clone();
+    let copied = start.elapsed();
+    let start = Instant::now();
+    let paper = Paper::new(copy, 0, Vec::new(), "Large");
+    let setup = first(&paper);
+    let ready = start.elapsed();
+    println!("500,000 cells: copied in {copied:?}, ready in {ready:?}");
+    assert!(ready < Duration::from_secs(2), "{ready:?}");
+    let cancel = Cancel::default();
+    std::thread::scope(|scope| {
+        let work = scope.spawn(|| paper.build(&setup, &cancel));
+        std::thread::sleep(Duration::from_millis(100));
+        let start = Instant::now();
+        cancel.cancel();
+        let result = work.join().unwrap();
+        let stopped = start.elapsed();
+        println!("stopped in {stopped:?}");
+        assert!(stopped < Duration::from_secs(2), "{stopped:?}");
+        assert_eq!(result.err(), Some(Error::Cancelled));
+    });
+}
+
 /// What is in a hidden row or column leaves no trace on paper, and an area
 /// with nothing else has no page.
 #[test]
@@ -409,8 +676,8 @@ fn empty_and_strange_sheets_print() {
 }
 
 static JOBS: Mutex<Vec<(usize, JobOptions)>> = Mutex::new(vec![]);
-struct Notes;
-impl Printers for Notes {
+struct Notebook;
+impl Printers for Notebook {
     fn list(&self) -> Result<Vec<Printer>> {
         Ok(vec![Printer {
             name: "Office".into(),
@@ -476,7 +743,7 @@ fn ctrl_p_prints_and_saves() {
     });
     let ui = JadawelEditor::new().unwrap();
     let desktop = Desktop {
-        printers: || Arc::new(Notes),
+        printers: || Arc::new(Notebook),
     };
     let session = EditSession::from_workbook(ledger(5, 3, false));
     let source = Some(Path::new("Ledger.xlsx").into());
@@ -541,6 +808,85 @@ fn ctrl_p_prints_and_saves() {
     assert!(!state.get_open() && ui.get_dialog() == "discard");
 }
 
+static SLOW_JOBS: AtomicUsize = AtomicUsize::new(0);
+static STOPPED: AtomicBool = AtomicBool::new(false);
+static GO: AtomicBool = AtomicBool::new(false);
+/// A printer that takes its time.
+struct Slow;
+impl Printers for Slow {
+    fn list(&self) -> Result<Vec<Printer>> {
+        Notebook.list()
+    }
+    fn print(&self, _: &Printout, _: &JobOptions, cancel: &Cancel) -> Result<()> {
+        SLOW_JOBS.fetch_add(1, Ordering::SeqCst);
+        while !GO.load(Ordering::SeqCst) {
+            if let Err(e) = cancel.check() {
+                STOPPED.store(true, Ordering::SeqCst);
+                return Err(e);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+}
+
+/// The sheet behind the print window keeps its cells, whatever is pressed, and
+/// "Print" does not start again over a job that is running.
+#[test]
+fn the_sheet_rests_behind_the_print_window() {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = JadawelEditor::new().unwrap();
+    let desktop = Desktop {
+        printers: || Arc::new(Slow),
+    };
+    let mut session = with_old_results();
+    session.set_cell_input(0, 0, 0, "6").unwrap();
+    let source = Some(Path::new("Ledger.xlsx").into());
+    bind_editor_with_desktop(&ui, session, source, Arc::new(NoClipboard), desktop).unwrap();
+    ui.window().set_size(LogicalSize::new(1360., 840.));
+    ui.set_ui_rtl(false);
+    ui.show().unwrap();
+    ui.invoke_focus_grid();
+    let state = ui.global::<PrintState>();
+    ctrl_p(&ui);
+    wait(&ui, |s| !s.get_busy() && s.get_can_print());
+    let told = "2 printed results may be out of date.";
+    wait(&ui, |_| ui.get_print_notes() == told);
+    let press = |text: slint::SharedString| {
+        let window = ui.window();
+        window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        window.dispatch_event(WindowEvent::KeyReleased { text });
+    };
+    let draft = ui.get_draft();
+    // Save, save as, find, a table, bold, and what gives the keyboard back.
+    for id in [0, 101, 40, 78, 2, 110] {
+        ui.invoke_run_command(id);
+        ui.invoke_focus_grid();
+        assert_eq!(ui.get_dialog(), "", "{id}");
+    }
+    assert!(!ui.get_grid_has_focus());
+    press("x".into());
+    press(Key::Return.into());
+    assert_eq!(ui.get_draft(), draft);
+    if !state.get_printing() {
+        state.invoke_print();
+    }
+    wait(&ui, |s| {
+        s.get_printing() && SLOW_JOBS.load(Ordering::SeqCst) == 1
+    });
+    ui.invoke_print();
+    ctrl_p(&ui);
+    press(Key::Return.into());
+    assert!(state.get_open() && state.get_printing());
+    GO.store(true, Ordering::SeqCst);
+    wait(&ui, |s| !s.get_open());
+    assert_eq!(ui.get_notice(), "Sent to the printer.");
+    assert_eq!(SLOW_JOBS.load(Ordering::SeqCst), 1);
+    assert!(!STOPPED.load(Ordering::SeqCst));
+    assert_eq!(ui.get_draft(), draft);
+    assert!(ui.get_grid_has_focus());
+}
+
 /// The print window at twice the size, in both languages and appearances.
 /// Alone in its process, for the renderer.
 #[test]
@@ -556,7 +902,7 @@ fn print_window_captures() {
     })))
     .unwrap();
     let desktop = || Desktop {
-        printers: || Arc::new(Notes),
+        printers: || Arc::new(Notebook),
     };
     for arabic in [false, true] {
         let session = EditSession::from_workbook(ledger(60, 6, arabic));

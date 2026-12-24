@@ -223,35 +223,53 @@ pub(crate) fn draw_mark(
     mask: Option<&Mask>,
 ) {
     let y = (cell.y * scale).round();
-    let (x, inward) = match on_right {
-        true => ((cell.right() * scale).round(), -1.0),
-        false => ((cell.x * scale).round(), 1.0),
-    };
+    let x = if on_right { cell.right() } else { cell.x };
+    let at = ((x * scale).round(), y);
+    for (path, color) in mark(at, size, on_right, behind, scale) {
+        let mut paint = Paint::default();
+        paint.set_color(crate::to_skia(color));
+        paint.anti_alias = true;
+        pixmap.fill_path(
+            &path,
+            &paint,
+            FillRule::Winding,
+            Transform::identity(),
+            mask,
+        );
+    }
+}
+
+/// The same corner on a page of a print.
+pub(crate) fn page_mark(page: &mut dyn Page, cell: Rect, size: f32, on_right: bool, behind: Color) {
+    let x = if on_right { cell.right() } else { cell.x };
+    for (path, color) in mark((x, cell.y), size, on_right, behind, 1.0) {
+        page.fill(&path, color);
+    }
+}
+
+fn mark(
+    (x, y): (f32, f32),
+    size: f32,
+    on_right: bool,
+    behind: Color,
+    scale: f32,
+) -> impl Iterator<Item = (tiny_skia::Path, Color)> {
+    let inward = if on_right { -1.0 } else { 1.0 };
     let is_dark = u32::from(behind.r) + u32::from(behind.g) + u32::from(behind.b) < 384;
     let ink = match is_dark {
         true => Color::rgb(251, 191, 36),
         false => Color::rgb(180, 83, 9),
     };
-    for (color, size) in [(behind, size + 1.5), (ink, size)] {
+    let sides = [(behind, size + 1.5), (ink, size)];
+    sides.into_iter().filter_map(move |(color, size)| {
         let side = size * scale;
         let mut path = PathBuilder::new();
         path.move_to(x, y);
         path.line_to(x + inward * side, y);
         path.line_to(x, y + side);
         path.close();
-        let mut paint = Paint::default();
-        paint.set_color(crate::to_skia(color));
-        paint.anti_alias = true;
-        if let Some(path) = path.finish() {
-            pixmap.fill_path(
-                &path,
-                &paint,
-                FillRule::Winding,
-                Transform::identity(),
-                mask,
-            );
-        }
-    }
+        Some((path.finish()?, color))
+    })
 }
 
 /// `behind` is the color of the page or the fill under the icon.

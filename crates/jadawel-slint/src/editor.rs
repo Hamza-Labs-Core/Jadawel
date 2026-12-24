@@ -418,6 +418,10 @@ pub(crate) fn bind_editor_inner(
         if w.get_update_installing() || !w.get_save_warning().is_empty() {
             return;
         }
+        // Opening it again would end the job that is running.
+        if w.global::<crate::PrintState>().get_open() {
+            return;
+        }
         let (paper, suggested) = {
             let mut e = model.borrow_mut();
             let result = e.commit(&w);

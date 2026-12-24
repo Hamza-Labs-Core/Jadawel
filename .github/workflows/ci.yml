@@ -121,6 +121,10 @@ jobs:
             "$RUNNER_TEMP/pdf/bin/python" "$check" "$file" --any-order \
               --lines "${file%.pdf}.txt" --png "$RUNNER_TEMP/print/pages"
           done
+          # Every word of a text that goes on over several pages.
+          for file in "$RUNNER_TEMP"/print/whole/*.pdf; do
+            "$RUNNER_TEMP/pdf/bin/python" .github/scripts/whole_text.py "$file" "${file%.pdf}.txt"
+          done
       - name: Capture the print window at 2x
         if: runner.os == 'Linux'
         env:

@@ -322,6 +322,12 @@ impl NososShaper {
             ((clip_w / (font_px * 0.25)).ceil() as usize + 64).clamp(128, 4_096)
         };
 
+        // A line that starts on another page has its end here.
+        let char_budget = match target {
+            Target::Pixels(..) => char_budget,
+            Target::Page(_) => MAX_CELL_TEXT_CHARS,
+        };
+
         // Build source string + nosos-text spans + per-span visuals (supporting rich-text runs).
         let mut owned_buf = String::new();
         let mut spans: Vec<Span> = Vec::new();
@@ -521,6 +527,7 @@ impl NososShaper {
                 &visuals,
                 color,
                 eff_clip,
+                (pane_clip.x, pane_clip.right()),
             );
             if needs_clip {
                 page.pop();
@@ -611,7 +618,17 @@ impl NososShaper {
                     ),
                 );
                 let all = Rect::new(0.0, 0.0, tw, th);
-                page_lines(*page, text, lines, &origins, visuals, default_color, all);
+                let far = (f32::MIN, f32::MAX);
+                page_lines(
+                    *page,
+                    text,
+                    lines,
+                    &origins,
+                    visuals,
+                    default_color,
+                    all,
+                    far,
+                );
                 page.pop();
                 page.pop();
                 return;
@@ -661,7 +678,9 @@ impl NososShaper {
     }
 }
 
-/// Writes the lines as text, with the lines under and through them.
+/// Writes the lines as text, with the lines under and through them. The page
+/// goes `across` from one side to the other.
+#[allow(clippy::too_many_arguments)]
 fn page_lines(
     page: &mut dyn Page,
     text: &str,
@@ -670,13 +689,14 @@ fn page_lines(
     visuals: &[RunVisual],
     default_color: Color,
     clip: Rect,
+    across: (f32, f32),
 ) {
     let visual = |g: &nosos_text::Glyph| g.span.and_then(|i| visuals.get(i)).copied();
     for (line, &(x, y)) in lines.iter().zip(origins) {
         if y - line.metrics.ascent > clip.bottom() || y + line.metrics.descent < clip.y {
             continue;
         }
-        page.text(text, line, x, y, &|g| {
+        page.text(text, line, x, y, across, &|g| {
             visual(g).map_or(default_color, |v| v.color)
         });
         let thick = line.metrics.underline_thickness.max(1.0);

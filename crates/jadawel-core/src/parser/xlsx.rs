@@ -2290,7 +2290,11 @@ fn parse_drawing(
                         anchor: anchor.clone(),
                     });
                 }
+                "sp" | "cxnSp" | "grpSp" | "contentPart" | "AlternateContent" => {
+                    sheet.undrawn = true;
+                }
                 "graphicFrame" => {
+                    let before = sheet.charts.len();
                     if let Some(chart_node) = child
                         .descendants()
                         .find(|n| n.is_element() && n.tag_name().name() == "chart")
@@ -2301,11 +2305,13 @@ fn parse_drawing(
                                     let Ok(chart_path) =
                                         resolve_ooxml_target(base_dir, &rel.target)
                                     else {
+                                        sheet.undrawn = true;
                                         continue;
                                     };
                                     let Some((xml, model)) =
                                         preserved.chart(zip, &chart_path, anchor.clone(), limits)
                                     else {
+                                        sheet.undrawn = true;
                                         continue;
                                     };
                                     let mut colors = chart_colors(&xml, model.kind);
@@ -2321,6 +2327,7 @@ fn parse_drawing(
                             }
                         }
                     }
+                    sheet.undrawn |= sheet.charts.len() == before;
                 }
                 _ => {}
             }
