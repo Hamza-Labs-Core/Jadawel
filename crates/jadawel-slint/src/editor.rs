@@ -13,7 +13,6 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use jadawel_core::edit::text_needs_quote_prefix;
 use jadawel_core::model::{
     format_cell_ref, Color, FindMatcher, HorizontalAlign, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
 };
@@ -217,6 +216,7 @@ pub(crate) fn bind_editor_inner(
         session
     };
     session.set_text_measurer(Arc::new(jadawel_render::NososShaper::new()));
+    session.set_region(crate::region::region());
     win.set_all_sheets_hidden(all_hidden);
     win.set_app_version(env!("CARGO_PKG_VERSION").into());
     let (first, sheet) = session
@@ -1327,11 +1327,12 @@ impl Editor {
             }
             let before = self.place();
             let (row, col) = self.active();
-            let height = self.current().row_height_px(row);
+            let size = |sheet: &Sheet| (sheet.row_height_px(row), sheet.col_width_px(col));
+            let before_size = size(self.current());
             self.session
                 .set_cell_input(self.sheet, row, col, draft.as_str())?;
             self.remember_place(before);
-            if self.current().row_height_px(row) != height {
+            if size(self.current()) != before_size {
                 self.lay_out();
             }
             w.set_confirming_stale(false);
@@ -2667,20 +2668,8 @@ impl Editor {
             .selection
             .and_then(|_| sheet.get_cell(r, c))
             .map(|cell| {
-                if let Some(formula) = &cell.formula {
-                    format!("={}", book.shown_formula(formula))
-                } else if let CellValue::Number(n) = &cell.value {
-                    if n.fract() == 0.
-                        && book
-                            .format_code_for(cell.style_id)
-                            .is_some_and(jadawel_core::numfmt::is_calendar_date)
-                    {
-                        jadawel_core::hijri::excel_serial_to_date_parts(*n, book.date_1904)
-                            .map(|(year, month, day)| format!("{year:04}-{month:02}-{day:02}"))
-                            .unwrap_or_else(|| n.to_string())
-                    } else {
-                        n.to_string()
-                    }
+                if cell.formula.is_some() || matches!(cell.value, CellValue::Number(_)) {
+                    book.input_text(cell)
                 } else {
                     let text = cell.value.to_plain_string();
                     let is_text = matches!(cell.value, CellValue::Text(_) | CellValue::RichText(_));
@@ -2688,7 +2677,7 @@ impl Editor {
                     // formula or a number.
                     if is_text
                         && (book.style(cell.style_id).quote_prefix
-                            || text_needs_quote_prefix(&text))
+                            || book.text_needs_quote_prefix(&text))
                     {
                         format!("'{text}")
                     } else {

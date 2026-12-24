@@ -30,7 +30,7 @@ pub(crate) mod spill;
 mod text_order;
 pub(crate) use arrays::{gives_block, is_newer};
 use arrays::{has_blocks, known_gaps, literal, unknown};
-pub(crate) use dates::names_month;
+pub(crate) use dates::{month_named, names_month, MonthName};
 use lines::{array_cells, settle_lines};
 pub(crate) use rules::{holds, Checks, Shared};
 use spill::Spills;

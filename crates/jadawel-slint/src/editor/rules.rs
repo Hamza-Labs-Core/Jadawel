@@ -679,7 +679,8 @@ impl Editor {
                 }
                 RuleTest::Text(_, text) | RuleTest::Formula(text) => *text = value.to_owned(),
                 RuleTest::Top { rank, .. } => {
-                    let typed = typed_number(value).filter(|n| n.fract() == 0. && *n > 0.);
+                    let typed = typed_number(value, crate::region::region())
+                        .filter(|n| n.fract() == 0. && *n > 0.);
                     *rank = typed.map_or(0, |n| n as u32);
                     form.rank = Some(value.to_owned());
                 }

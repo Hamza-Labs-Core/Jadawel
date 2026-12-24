@@ -12,7 +12,7 @@ pub use eval::{
     recalculate_workbook, recalculate_workbook_at, recalculate_workbook_with_clock,
     recalculate_workbook_with_date_and_clock, EvalLimits, RecalcReport,
 };
-pub(crate) use eval::{gives_block, is_newer, names_month, spill};
+pub(crate) use eval::{gives_block, is_newer, month_named, names_month, spill, MonthName};
 pub use excel_names::to_shown as shown_formula;
 pub use parser::parse_formula;
 

@@ -40,6 +40,7 @@ pub mod table;
 pub mod table_looks;
 pub mod table_xml;
 pub mod text;
+pub mod typing;
 pub mod write;
 
 pub use accepted::AcceptedLosses;
