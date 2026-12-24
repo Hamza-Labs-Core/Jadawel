@@ -118,7 +118,7 @@ impl FormulaCells {
 pub(super) type RangeKey = (usize, u32, u32, u32, u32);
 
 /// Ranges with fewer formulas than this are followed cell by cell.
-const SHARED_FROM: usize = 32;
+pub(super) const SHARED_FROM: usize = 32;
 
 /// A range that holds many formulas is one node between them and the cells that read it.
 /// Ten thousand times `=B2/SUM(B:B)` is then ten thousand edges and not a hundred million.
