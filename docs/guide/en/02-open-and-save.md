@@ -113,6 +113,7 @@ Limits of printing:
 
 - Headers and footers of the workbook are not printed. A picture prints as an empty frame.
 - On Windows, each page goes to the printer as a picture of up to 600 dots per inch. A PDF you save keeps the text as text.
+- On macOS and Linux, a print job uses one paper size: that of the first page, or the usual paper of the printer if it does not have that size. A larger page becomes smaller to fit.
 - The PDF has no accessibility tags. A screen reader can read its words, but does not learn the row and the column of a cell.
 
 To always print the same cells, select them and run **Set print area** from the command field. **Clear print area** removes it. Jadawel follows the page setup, the print area and the page breaks of an `.xlsx` file, and keeps them in the copy you save.
