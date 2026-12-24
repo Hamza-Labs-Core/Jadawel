@@ -7,6 +7,8 @@ use std::sync::OnceLock;
 pub(super) struct CellInk<'a> {
     pub theme: &'a RenderTheme,
     pub fill: Option<Color>,
+    /// The file has something else behind the text.
+    pub other_fill: bool,
     pub hyperlink: bool,
     /// A rule chose the color of the text or of the fill.
     pub by_rule: bool,
@@ -65,8 +67,9 @@ impl CellInk<'_> {
     /// The color of a text. One that has the color behind it in the file is hidden on
     /// purpose, such as an error or a zero, and stays hidden on a dark page.
     pub fn text(&self, color: Option<Color>, theme_text: bool) -> Color {
-        let behind = self.fill.unwrap_or(RenderTheme::light().paper);
-        if self.theme.dark && !theme_text && color == Some(behind) {
+        let page = (!self.other_fill).then(|| RenderTheme::light().paper);
+        let behind = self.fill.or(page);
+        if self.theme.dark && !theme_text && color.is_some() && color == behind {
             return self.fill.unwrap_or(self.theme.paper);
         }
         self.resolve(color, theme_text)
@@ -123,6 +126,7 @@ mod tests {
         let mut ink = CellInk {
             theme: &theme,
             fill: None,
+            other_fill: false,
             hyperlink: false,
             by_rule: false,
         };
@@ -153,12 +157,16 @@ mod tests {
             let mut ink = CellInk {
                 theme: &theme,
                 fill: None,
+                other_fill: false,
                 hyperlink: false,
                 by_rule,
             };
             assert_eq!(ink.text(Some(white), false), theme.paper);
             assert!(readable(ink.text(Some(white), true), theme.paper));
             assert!(readable(ink.text(Some(red), false), theme.paper));
+            // On a gradient that is not drawn, white text is there to be read.
+            ink.other_fill = true;
+            assert!(readable(ink.text(Some(white), false), theme.paper));
             ink.fill = Some(red);
             assert_eq!(ink.text(Some(red), false), red);
             assert_eq!(ink.text(Some(white), false), white);
@@ -177,6 +185,7 @@ mod tests {
             let ink = CellInk {
                 theme: &theme,
                 fill,
+                other_fill: false,
                 hyperlink: false,
                 by_rule: true,
             };

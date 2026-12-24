@@ -400,6 +400,40 @@ fn a_fill_that_cannot_be_shown_hides_the_later_rules_too() {
 }
 
 #[test]
+fn a_text_knows_of_a_fill_that_is_not_drawn() {
+    let gradient = r#"<fill><gradientFill degree="90"><stop position="0"><color rgb="FF102040"/></stop><stop position="1"><color rgb="FF204080"/></stop></gradientFill></fill>"#;
+    let dots = r#"<fill><patternFill patternType="lightUp"/></fill>"#;
+    let plain =
+        r#"<fill><patternFill patternType="solid"><fgColor rgb="FF102040"/></patternFill></fill>"#;
+    let bar = file(&[("A1:A10", OLD_BAR)]);
+    for (package, fill, expected) in [
+        (Package::new(), gradient, true),
+        (Package::new(), dots, true),
+        (Package::new(), plain, false),
+        (bar, plain, true),
+    ] {
+        let styles = "xl/styles.xml";
+        let package = package
+            .before(styles, "</fills>", fill)
+            .before(
+                styles,
+                "</cellXfs>",
+                r#"<xf numFmtId="0" fontId="0" fillId="2" borderId="0" xfId="0" applyFill="1"/>"#,
+            )
+            .replace(SALES, r#"<c r="A2">"#, r#"<c r="A2" s="1">"#);
+        let mut s = open(&package);
+        let commands = commands(&mut s, 0);
+        let found = commands.iter().find_map(|c| match c {
+            DisplayCommand::DrawText {
+                text, other_fill, ..
+            } if text == "2" => Some(*other_fill),
+            _ => None,
+        });
+        assert_eq!(found, Some(expected), "{fill}");
+    }
+}
+
+#[test]
 fn the_page_shows_what_the_rules_say() {
     let mut s = rules(
         "A1:A10",

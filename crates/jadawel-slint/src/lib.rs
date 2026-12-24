@@ -1319,6 +1319,7 @@ pub fn demo_workbook() -> Workbook {
         },
         fill: FillStyle {
             background: Some(Color::rgb(42, 0, 224)),
+            ..FillStyle::default()
         },
         borders: thin(Color::rgb(34, 18, 122)),
         alignment: Alignment {
@@ -1339,6 +1340,7 @@ pub fn demo_workbook() -> Workbook {
         },
         fill: FillStyle {
             background: Some(Color::rgb(221, 212, 255)),
+            ..FillStyle::default()
         },
         borders: thin(Color::rgb(160, 150, 196)),
         alignment: Alignment {
@@ -1400,6 +1402,7 @@ pub fn demo_workbook() -> Workbook {
         },
         fill: FillStyle {
             background: Some(Color::rgb(238, 236, 242)),
+            ..FillStyle::default()
         },
         borders: thin(Color::rgb(42, 0, 224)),
         alignment: Alignment {

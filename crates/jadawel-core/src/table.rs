@@ -2169,6 +2169,7 @@ fn overlay_direct_cell_style(out: &mut CellStyle, direct: &CellStyle, base: &Cel
     if direct.fill.background.is_some() && direct.fill.background != base.fill.background {
         out.fill.background = direct.fill.background;
     }
+    out.fill.has_other_fill = direct.fill.has_other_fill;
     if direct.borders.left.style != BorderLineStyle::None
         && direct.borders.left != base.borders.left
     {
