@@ -6,6 +6,7 @@ use crate::{FormulaHelp, HelpCells, HelpLine, HelpPart};
 use jadawel_core::formula::functions::{function, functions, Function, Kind, EXAMPLE_SHEET};
 use jadawel_core::formula::{help, insert_function, references, Help, Offer};
 use jadawel_core::model::MergedRange;
+use jadawel_core::typing::Region;
 use jadawel_core::{names_for_formulas, search_key};
 
 /// The frames of the cells that a formula names. They can be told apart on both pages.
@@ -163,7 +164,13 @@ fn line_of(offer: &Offer, arabic: bool) -> HelpLine {
 /// The cells of the examples, with room for the results beside them.
 fn sample() -> Result<EditSession> {
     let mut session = EditSession::new_blank(false);
-    session.set_region(crate::region::region());
+    // Some examples give no result while the signs are not known.
+    let region = crate::region::region();
+    session.set_region(Region {
+        has_decimal_comma: Some(region.has_decimal_comma == Some(true)),
+        thousands: Some(region.signs().thousands),
+        ..region
+    });
     for (row, texts) in (0..).zip(EXAMPLE_SHEET) {
         for (col, text) in (0..).zip(texts) {
             session.set_cell_input(0, row, col, text)?;

@@ -612,7 +612,7 @@ const FUNCTIONS: &[Function] = &[
     f("FILTER", Lists, "array,include,[if_empty]", "FILTER(A2:B6,B2:B6>100)", "The rows that meet a condition.", "الصفوف التي تحقق شرطًا."),
     f("FIND", Text, "find_text,text,[start]", "FIND(\"a\",A2)", "Where a text stands in another one, with upper and lower case.", "موضع نص داخل نص آخر، مع مراعاة حالة الأحرف."),
     f("FINDB", Text, "find_text,text,[start]", "FINDB(\"a\",A2)", "Like FIND, counted in bytes.", "مثل FIND، والعد بالبايت."),
-    f("FIXED", Text, "number,[decimals],[no_commas]", "FIXED(1234.567,1)", "A number as a text with a fixed number of decimals.", "رقم على شكل نص بعدد ثابت من المنازل العشرية."),
+    f("FIXED", Text, "number,[decimals],[no_commas]", "FIXED(1234.567,1)", "A number as a text with a fixed number of decimals and the signs of this computer's region.", "رقم على شكل نص بعدد ثابت من المنازل العشرية وبعلامات منطقة هذا الحاسوب."),
     f("FLOOR", Math, "number,multiple", "FLOOR(7,5)", "Rounds down to a multiple.", "يقرّب إلى أسفل حتى مضاعف."),
     f("FORECAST", Statistics, "x,known_ys,known_xs", "FORECAST(6,{2,4,6},{1,2,3})", "What comes next on a straight line through the known values.", "القيمة المتوقعة على خط مستقيم عبر القيم المعروفة."),
     f("FORECAST.LINEAR", Statistics, "x,known_ys,known_xs", "FORECAST.LINEAR(6,{2,4,6},{1,2,3})", "What comes next on a straight line through the known values.", "القيمة المتوقعة على خط مستقيم عبر القيم المعروفة."),

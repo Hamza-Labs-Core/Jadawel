@@ -353,6 +353,17 @@ fn tab_stays_in_the_window() {
 }
 
 #[test]
+fn an_example_has_a_result_without_a_known_region() {
+    let w = window(numbers(false), false);
+    go(&w, 5, 3);
+    w.invoke_run_command(96);
+    write(&w, "fixed");
+    let help = w.global::<FormulaHelp>();
+    assert_eq!(help.get_about_example(), "=FIXED(1234.567,1)");
+    assert_eq!(help.get_about_result(), "1,234.6");
+}
+
+#[test]
 fn auto_sum_offers_the_numbers_above() {
     for (rtl, sign) in [(false, "="), (true, "="), (false, "≠")] {
         let w = window(numbers(rtl), rtl);
