@@ -298,7 +298,7 @@ fn circular_references_and_external_refs_and_recursion_limits() {
             ..Default::default()
         },
     );
-    // External workbook ref stays inert (#REF!)
+    // Another workbook is never read, so nobody knows the result.
     s.set_cell(
         1,
         0,
@@ -321,7 +321,7 @@ fn circular_references_and_external_refs_and_recursion_limits() {
     );
     assert_eq!(
         wb.sheets[0].get_cell(1, 0).unwrap().value,
-        CellValue::Error(CellError::Ref)
+        CellValue::Error(CellError::Unknown)
     );
 
     // Deeply nested formula hits recursion depth guard safely without stack overflow

@@ -168,7 +168,8 @@ pub(crate) fn local_now() -> Option<NaiveDateTime> {
 /// - Opt-in (loading stays cache-first).
 /// - Dependency graph construction and evaluation both run under [`EvalLimits`].
 /// - Circular references are marked `#CIRC!`.
-/// - External workbook references are inert and evaluate to `#REF!`.
+/// - Other workbooks are never read. A formula with a link to one keeps the value cached in
+///   the file, and is `#UNKNOWN!` if there is none.
 /// - Budget exhaustion (`#LIMIT!`) **never overwrites an existing cached value**.
 /// - A formula that uses a function or name this engine does not implement keeps the
 ///   value cached in the file, so its dependents are computed from that value. It only
@@ -1347,7 +1348,10 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             Expr::Text(s) => bounded_text(s.clone()),
             Expr::Bool(b) => CellValue::Bool(*b),
             Expr::Error(e) => CellValue::Error(*e),
-            Expr::ExternalInert(_) => CellValue::Error(CellError::Ref),
+            Expr::ExternalInert(_) => {
+                self.unsupported = true;
+                CellValue::Error(CellError::Ref)
+            }
             Expr::Missing => CellValue::Empty,
             Expr::Array(grid) => grid.first(),
             Expr::Spilled(_) => self.grid(wb, (sheet_idx, cur_row, cur_col), expr).first(),
@@ -1374,7 +1378,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             }
             Expr::CellRef { sheet, row, col } => {
                 let s_idx = match sheet {
-                    Some(name) => match wb.sheet_index_by_name(name) {
+                    Some(name) => match self.sheet_named(wb, name) {
                         Some(idx) => idx,
                         None => return CellValue::Error(CellError::Ref),
                     },
@@ -1556,7 +1560,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             return Vec::new();
         };
         let s_idx = match sheet {
-            Some(name) => match wb.sheet_index_by_name(name) {
+            Some(name) => match self.sheet_named(wb, name) {
                 Some(idx) => idx,
                 None => return vec![CellValue::Error(CellError::Ref)],
             },
@@ -1661,6 +1665,14 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         Some(totals)
     }
 
+    /// The sheet with this name. No sheet can have some names: they mean several sheets, as
+    /// `'Jan 1:Mar 3'!B2` does, or a file. What is there is not known, so it is no `#REF!`.
+    fn sheet_named(&mut self, wb: &Workbook, name: &str) -> Option<usize> {
+        let index = wb.sheet_index_by_name(name);
+        self.unsupported |= index.is_none() && name.contains([':', '\\', '/', '?', '*', '[', ']']);
+        index
+    }
+
     /// The cells that are meant. Nobody knows how many `A1#` are if A1 is not known, so
     /// that counts as reading A1.
     fn resolve_range_bounds(
@@ -1678,14 +1690,14 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 end_col,
             } => {
                 let s = match sheet {
-                    Some(name) => wb.sheet_index_by_name(name)?,
+                    Some(name) => self.sheet_named(wb, name)?,
                     None => sheet_idx,
                 };
                 Some((s, *start_row, *start_col, *end_row, *end_col))
             }
             Expr::CellRef { sheet, row, col } => {
                 let s = match sheet {
-                    Some(name) => wb.sheet_index_by_name(name)?,
+                    Some(name) => self.sheet_named(wb, name)?,
                     None => sheet_idx,
                 };
                 Some((s, *row, *col, *row, *col))
@@ -1705,11 +1717,16 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 let mut def = wb.parse_formula(def, self.limits.max_depth).ok()?;
                 tables::resolve(wb, (scope, u32::MAX, u32::MAX), &mut def);
                 match def {
-                    def @ (Expr::RangeRef { .. } | Expr::CellRef { .. } | Expr::Spilled(_)) => {
-                        self.resolve_range_bounds(wb, scope, &def)
-                    }
+                    def @ (Expr::RangeRef { .. }
+                    | Expr::CellRef { .. }
+                    | Expr::Spilled(_)
+                    | Expr::ExternalInert(_)) => self.resolve_range_bounds(wb, scope, &def),
                     _ => None,
                 }
+            }
+            Expr::ExternalInert(_) => {
+                self.unsupported = true;
+                None
             }
             _ => None,
         }
