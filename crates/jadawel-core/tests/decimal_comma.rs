@@ -2,8 +2,8 @@
 //! Regions where `1,5` is one and a half: what is typed and shown there, and that the file
 //! has the standard signs.
 use jadawel_core::edit::ReplaceIn;
+use jadawel_core::model::FindOptions;
 use jadawel_core::rules::{Compare, ReadyLook, RuleSpec, RuleTest};
-use jadawel_core::search::FindOptions;
 use jadawel_core::typing::{Region, COMMA_MESSAGE};
 use jadawel_core::{CellValue, Clip, EditSession, PasteMode};
 
