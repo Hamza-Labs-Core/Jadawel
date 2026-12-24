@@ -2,7 +2,6 @@
 //! Formulas over several sheets, such as `SUM(Jan:Mar!B2)`, after changes to these sheets.
 use jadawel_core::{write_xlsx, EditSession};
 
-#[allow(dead_code)]
 mod package;
 use package::Package;
 
