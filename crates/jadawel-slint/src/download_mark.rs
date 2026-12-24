@@ -319,6 +319,7 @@ pub(crate) mod tests {
         own.settle(&file, b"text");
         assert_eq!(downloaded.now(&file), own);
         assert_eq!(downloaded.now(&gone), downloaded);
+        put(&file);
         // And a file that was moved away does not come back as an empty one.
         for mark in [&downloaded, &own] {
             mark.settle(&gone, b"text");
