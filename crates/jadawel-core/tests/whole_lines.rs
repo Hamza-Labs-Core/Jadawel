@@ -48,7 +48,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("VLOOKUP(\"D*\",A:C,2,FALSE)", "4", VLOOKUP),
     ("VLOOKUP(\"Date\",A:C,0,FALSE)", "#VALUE!", VLOOKUP),
     ("VLOOKUP(\"Date\",A:C,4,FALSE)", "#REF!", VLOOKUP),
-    ("VLOOKUP(NA(),A:C,2,FALSE)", KEPT, VLOOKUP),
+    ("VLOOKUP(NA(),A:C,2,FALSE)", "#N/A", VLOOKUP),
     ("VLOOKUP(H2,A:C,2,FALSE)", "#N/A", VLOOKUP),
     ("VLOOKUP(\"\",A:C,2,FALSE)", "#N/A", VLOOKUP),
     ("MATCH(\"date\",A:A,0)", "3", MATCH),

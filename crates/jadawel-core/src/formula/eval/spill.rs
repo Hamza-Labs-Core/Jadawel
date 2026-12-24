@@ -3,6 +3,7 @@
 //! are emptied ([`retract`]), so an edit only sees what somebody typed. The recalculation
 //! fills them again: around new content, moved rows and other results.
 use super::arrays::{is_total, same_name, takes_whole};
+use super::moving::Moving;
 use super::*;
 use crate::model::{MergedRange, Sheet, Spill};
 use std::collections::BTreeMap;
@@ -16,8 +17,10 @@ const ANY_SIZE: (u32, u32) = (1000, 100);
 /// Functions that are told a size, or take one from a text.
 const ANY: &[&str] = &[
     "EXPAND",
+    "INDIRECT",
     "MAKEARRAY",
     "MUNIT",
+    "OFFSET",
     "TEXTSPLIT",
     "WRAPCOLS",
     "WRAPROWS",
@@ -197,6 +200,8 @@ pub(super) struct Spills {
     again: bool,
     /// Whether the last formula left other values around it than before.
     pub(super) touched: bool,
+    /// The formulas that say late which cells they read.
+    pub(super) moving: Moving,
 }
 
 impl Spills {
@@ -381,6 +386,30 @@ impl Spills {
     }
 }
 
+/// The report of a pass that was undone. A cell with no result yet says so.
+fn nothing_new(
+    wb: &mut Workbook,
+    report: RecalcReport,
+    formulas: impl Iterator<Item = CellCoord>,
+) -> RecalcReport {
+    let mut late = BTreeSet::new();
+    for at in formulas {
+        late.insert(at);
+        let sheet = wb.sheets.get_mut(at.0);
+        if let Some(cell) = sheet.and_then(|sheet| sheet.get_cell_mut(at.1, at.2)) {
+            if cell.value.is_empty() {
+                cell.set_result(CellValue::Error(CellError::Limit));
+            }
+        }
+    }
+    RecalcReport {
+        steps_used: report.steps_used,
+        timed_out: true,
+        timed_out_coords: late,
+        ..RecalcReport::default()
+    }
+}
+
 /// Run `pass` until every result has the size that the others were told.
 pub(super) fn settle(
     wb: &mut Workbook,
@@ -395,7 +424,8 @@ pub(super) fn settle(
 ) -> Result<RecalcReport> {
     retract(wb);
     let mut spills = Spills::of(wb);
-    if spills.held.is_empty() {
+    spills.moving = Moving::of(wb);
+    if spills.held.is_empty() && !spills.moving.possible {
         return pass(wb, limits, deadline, &mut spills);
     }
     let formulas: Vec<(CellCoord, Original)> = wb
@@ -430,8 +460,20 @@ pub(super) fn settle(
         };
         steps = steps.saturating_add(report.steps_used);
         report.steps_used = steps;
-        if report.timed_out || number >= MAX_PASSES || !spills.next(&report.circular_coords, number)
-        {
+        if report.timed_out && spills.moving.is_open() {
+            // Some results may come from cells that were not worked out yet.
+            spills.withdraw(wb, None);
+            restore(wb);
+            for held in spills.held.values_mut() {
+                held.found = None;
+            }
+            report = nothing_new(wb, report, formulas.iter().map(|&(at, _)| at));
+        }
+        let again = !report.timed_out
+            && number < MAX_PASSES
+            && (spills.moving.next(&report.circular_coords, number)
+                || spills.next(&report.circular_coords, number));
+        if !again {
             let circular = spills.held.iter();
             report.circular_coords.extend(
                 circular
