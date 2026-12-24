@@ -355,7 +355,9 @@ fn letters_that_are_longer_in_lower_case_can_be_searched() {
         ("SEARCH(\"B\",\"abcb\",3)", n(4.0)),
         ("SEARCH(\"م\",\"السلام\")", n(6.0)),
         ("FIND(\"b\",\"İab\")", n(3.0)),
-        ("FIND(\"\",\"ab\",3)", n(3.0)),
+        ("FIND(\"\",\"ab\",2)", n(2.0)),
+        // Behind the last letter it is not described, and a cell shows #UNKNOWN!.
+        ("FIND(\"\",\"ab\",3)", missing.clone()),
         ("FIND(\"\",\"ab\",1E300)", missing.clone()),
         ("SEARCH(\"a\",\"ab\",4294967297)", missing),
         ("MID(\"abc\",2,1E300)", CellValue::Text("bc".into())),

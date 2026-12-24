@@ -468,3 +468,56 @@ fn formula_filter_keys_use_recalculated_values_before_save() {
         assert!(!reopened.workbook().sheets[0].is_row_hidden(2));
     }
 }
+
+/// A file of Excel has `_x000D_` for a letter that XML does not keep, also among the values
+/// that a filter shows.
+#[test]
+fn values_with_letters_that_xml_does_not_keep_stay_visible() {
+    let shown = ["abc\r", "x\ny", "_x0041_"];
+    let mut s = EditSession::new_blank(false);
+    for (row, text) in (0..).zip([
+        "Name",
+        "=\"abc\"&CHAR(13)",
+        "other",
+        "=\"x\"&CHAR(10)&\"y\"",
+        "'_x0041_",
+    ]) {
+        s.set_cell_input(0, row, 0, text).unwrap();
+    }
+    let filter = |s: &mut EditSession| {
+        let values = shown.map(String::from).into_iter().collect();
+        let end = s.workbook().sheets[0].max_row;
+        s.filter_values(0, MergedRange::clamped(0, 0, end, 0), 0, values)
+            .unwrap();
+    };
+    let check = |s: &EditSession| {
+        let sheet = &s.workbook().sheets[0];
+        for row in 1..=sheet.max_row {
+            let text = sheet.formatted_cell_text(row, 0, s.workbook());
+            assert_eq!(sheet.is_row_hidden(row), text == "other", "{text:?}");
+        }
+    };
+    filter(&mut s);
+    check(&s);
+    s.insert_rows(0, 6, 1).unwrap();
+    check(&s);
+    // Saved from our own list the first time, and into that of the file the second time.
+    for _ in 0..2 {
+        let bytes = write_xlsx(s.workbook()).unwrap();
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+        let mut xml = String::new();
+        let mut part = zip.by_name("xl/worksheets/sheet1.xml").unwrap();
+        std::io::Read::read_to_string(&mut part, &mut xml).unwrap();
+        for value in ["abc_x000D_", "x_x000a_y", "_x005F_x0041_"] {
+            let wanted = format!("<filter val=\"{value}\"/>");
+            assert!(xml.contains(&wanted), "{wanted}: {xml}");
+        }
+        s = open(&bytes);
+        check(&s);
+        s.insert_rows(0, 6, 1).unwrap();
+        s.set_cell_input(0, 2, 0, "other").unwrap();
+        check(&s);
+        filter(&mut s);
+        check(&s);
+    }
+}

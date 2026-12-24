@@ -541,6 +541,14 @@ fn header_names_fit_into_a_file() {
         let first = &s.workbook().sheets[0].tables[0].columns[0].name;
         assert_eq!(*first, "x".repeat(254) + "2");
 
+        // Text that looks like a letter in a file stays what it is.
+        let s = enter("_x0041_");
+        assert_eq!(header(&s), "_x005F_x0041_");
+        assert_eq!(shown(&s, "B1"), "_x0041_");
+        let again = EditSession::from_workbook(reopened(s.workbook()));
+        assert_eq!(header(&again), "_x005F_x0041_");
+        assert_eq!(shown(&again, "B1"), "_x0041_");
+
         let s = enter("a\nb");
         assert_eq!(header(&s), "a_x000a_b");
         assert_eq!(shown(&s, "B1"), "a\nb");

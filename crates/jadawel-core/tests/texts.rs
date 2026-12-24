@@ -426,6 +426,8 @@ fn what_is_not_described_is_not_known() {
         "REGEXEXTRACT(\"مُحَمَّد\",\"\\w+\")",
         "FIND(\"\",\"abc\",4)",
         "SEARCH(\"\",\"abc\",9)",
+        "SEARCH(\"*\",\"abc\",4)",
+        "SEARCH(\"**\",\"abc\",4)",
         "VALUE(\"5\"&CHAR(160))",
         "CODE(\"é\")",
         "CHAR(200)",

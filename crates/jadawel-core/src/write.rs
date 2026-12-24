@@ -578,7 +578,8 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
                         if tbl.header_row {
                             let c_idx = range.start_col.saturating_add(i as u32);
                             let txt = sheet.formatted_cell_text(range.start_row, c_idx, wb);
-                            (!txt.trim().is_empty()).then_some(txt)
+                            (!txt.trim().is_empty())
+                                .then(|| crate::xml_text::to_column(&txt).into_owned())
                         } else {
                             None
                         }
@@ -1825,7 +1826,7 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
                         for value in values.iter().filter(|v| !v.is_empty()) {
                             w.charge_nodes(1)?;
                             w.push_str("<filter val=\"")?;
-                            w.write_escaped_attr(value)?;
+                            w.write_escaped_attr(&crate::xml_text::to_attribute(value))?;
                             w.push_str("\"/>")?;
                         }
                         w.push_str("</filters></filterColumn>")?;

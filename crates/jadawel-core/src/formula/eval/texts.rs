@@ -704,7 +704,8 @@ impl EvalCtx<'_, '_> {
         mut text: Vec<char>,
         start: f64,
     ) -> Attempt<CellValue> {
-        if wanted.is_empty() && start > units(&text).max(1.) {
+        let is_nothing = wanted.is_empty() || (has_signs && wanted.chars().all(|c| c == '*'));
+        if is_nothing && start > units(&text).max(1.) {
             // Nothing is everywhere, but whether also after the end is not described.
             return self.not_described();
         }

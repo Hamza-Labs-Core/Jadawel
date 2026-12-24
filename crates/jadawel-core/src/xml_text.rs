@@ -8,8 +8,13 @@ fn is_written(c: char) -> bool {
     matches!(c, '\0'..='\u{8}' | '\u{b}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}')
 }
 
+/// The same in an attribute, which keeps no line breaks and tabs either.
+fn is_written_in_attribute(c: char) -> bool {
+    is_written(c) || matches!(c, '\t' | '\n')
+}
+
 /// Whether a `_` with this after it would be read as another letter.
-fn looks_written(after: &str) -> bool {
+fn looks_written(after: &str, is_written: fn(char) -> bool) -> bool {
     let Some(hex) = after.strip_prefix('x').and_then(|rest| rest.get(..4)) else {
         return false;
     };
@@ -21,13 +26,41 @@ fn looks_written(after: &str) -> bool {
 
 /// A text of a cell for the file, before the signs of XML are replaced.
 pub(crate) fn to_file(text: &str) -> Cow<'_, str> {
+    encoded(text, is_written)
+}
+
+/// A text of a cell for an attribute, such as one that a filter shows.
+pub(crate) fn to_attribute(text: &str) -> Cow<'_, str> {
+    encoded(text, is_written_in_attribute)
+}
+
+/// The text of a header cell as the name of its column, where `_x0041_` stands for a letter.
+/// Line breaks stay, and [`crate::table::unique_column_name_against`] writes them.
+pub(crate) fn to_column(text: &str) -> Cow<'_, str> {
+    if !text.contains("_x") {
+        return text.into();
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    for (at, c) in text.char_indices() {
+        if c == '_' && looks_written(&text[at + 1..], char::is_control) {
+            out.push_str("_x005F_");
+        } else {
+            out.push(c);
+        }
+    }
+    out.into()
+}
+
+fn encoded(text: &str, is_written: fn(char) -> bool) -> Cow<'_, str> {
     if !text.contains(|c: char| c == '_' || is_written(c)) {
         return text.into();
     }
     let mut out = String::with_capacity(text.len() + 8);
     for (at, c) in text.char_indices() {
         match c {
-            '_' if looks_written(&text[at + 1..]) => out.push_str("_x005F_"),
+            '_' if looks_written(&text[at + 1..], is_written) => out.push_str("_x005F_"),
+            // As in the names of columns.
+            '\n' if is_written(c) => out.push_str("_x000a_"),
             c if is_written(c) => out.push_str(&format!("_x{:04X}_", u32::from(c))),
             c => out.push(c),
         }
@@ -62,6 +95,17 @@ mod tests {
         ] {
             assert_eq!(to_file(text), written, "{text:?}");
             assert_eq!(from_file(written), text, "{text:?}");
+            assert_eq!(from_file(&to_attribute(text)), text, "{text:?}");
         }
+        for (text, written) in [
+            ("a\nb\tc\r", "a_x000a_b_x0009_c_x000D_"),
+            ("_x0041\n", "_x005F_x0041_x000a_"),
+            ("a_b", "a_b"),
+        ] {
+            assert_eq!(to_attribute(text), written);
+            assert_eq!(from_file(written), text);
+        }
+        assert_eq!(to_column("a\n_x0041_"), "a\n_x005F_x0041_");
+        assert_eq!(to_column("_x0041\n"), "_x005F_x0041\n");
     }
 }
