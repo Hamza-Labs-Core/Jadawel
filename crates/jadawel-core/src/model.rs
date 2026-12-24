@@ -1279,6 +1279,18 @@ impl Workbook {
         crate::formula::parse_formula(&self.own_functions.marked(formula), max_depth)
     }
 
+    /// Whether this is a whole formula that is typed here, such as `=SUM(A1)`, and not the
+    /// start of one or something that Jadawel does not know.
+    pub fn reads_as_formula(&self, typed: &str) -> bool {
+        let depth = crate::formula::EvalLimits::default().max_depth;
+        let formula = typed.strip_prefix('=').map(str::trim);
+        let formula = formula.and_then(|formula| self.region.typed_formula(formula).ok());
+        formula.is_some_and(|formula| {
+            crate::formula::point::is_closed(&formula)
+                && self.parse_formula(&formula, depth).is_ok()
+        })
+    }
+
     /// A formula of this workbook as it is typed in the region of this computer.
     pub fn typed_formula<'a>(&self, formula: &'a str) -> std::borrow::Cow<'a, str> {
         self.region.formula(self.shown_formula(formula))

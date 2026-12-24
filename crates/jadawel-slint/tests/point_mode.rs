@@ -1,0 +1,548 @@
+// SPDX-License-Identifier: MPL-2.0
+//! The arrows and the mouse while a cell is typed: they go to the next cell, or pick the
+//! cells of a formula.
+use i_slint_backend_testing::{AccessibleLiveness, ElementHandle};
+use jadawel_core::model::MergedRange;
+use jadawel_core::EditSession;
+use jadawel_slint::{bind_editor, EditAction as A, JadawelEditor};
+use slint::platform::{Key, PointerEventButton, WindowEvent};
+use slint::{ComponentHandle, LogicalPosition, LogicalSize, SharedString};
+
+/// 1 to 4 in column A, 10 to 40 in column B, and 5 on a second sheet.
+fn numbers(rtl: bool) -> EditSession {
+    let mut session = EditSession::new_blank(rtl);
+    for row in 0..4 {
+        for (col, times) in [(0, 1), (1, 10)] {
+            let raw = ((row + 1) * times).to_string();
+            session.set_cell_input(0, row, col, &raw).unwrap();
+        }
+    }
+    let second = session.add_sheet("ورقة", rtl).unwrap();
+    session.set_cell_input(second, 0, 0, "5").unwrap();
+    session
+}
+
+fn window(session: EditSession, rtl: bool, scale: f32) -> JadawelEditor {
+    let w = JadawelEditor::new().unwrap();
+    bind_editor(&w, session, None).unwrap();
+    let size = LogicalSize::new(1440., 900.);
+    let window = w.window();
+    window.dispatch_event(WindowEvent::ScaleFactorChanged {
+        scale_factor: scale,
+    });
+    window.set_size(size.to_physical(scale));
+    window.dispatch_event(WindowEvent::Resized { size });
+    w.show().unwrap();
+    w.set_ui_rtl(rtl);
+    w.invoke_focus_grid();
+    w
+}
+
+fn editor(session: EditSession, rtl: bool) -> JadawelEditor {
+    i_slint_backend_testing::init_no_event_loop();
+    window(session, rtl, 1.)
+}
+
+/// The last key, with the others held.
+fn press(w: &JadawelEditor, keys: &[Key]) {
+    let texts: Vec<SharedString> = keys.iter().map(|key| (*key).into()).collect();
+    for text in texts.iter().cloned() {
+        w.window().dispatch_event(WindowEvent::KeyPressed { text });
+    }
+    for text in texts.into_iter().rev() {
+        w.window().dispatch_event(WindowEvent::KeyReleased { text });
+    }
+}
+
+fn write(w: &JadawelEditor, text: &str) {
+    for c in text.chars() {
+        let text = SharedString::from(c);
+        let window = w.window();
+        window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        window.dispatch_event(WindowEvent::KeyReleased { text });
+    }
+}
+
+fn go(w: &JadawelEditor, row: i32, col: i32) {
+    w.invoke_focus_grid();
+    press(w, &[Key::Control, Key::Home]);
+    assert_eq!(w.get_address(), "A1");
+    if (row, col) != (0, 0) {
+        assert!(w.invoke_navigate(row, col, false));
+    }
+}
+
+/// The arrows to the column before and to the next one, as they point on the screen.
+fn sides(rtl: bool) -> (Key, Key) {
+    if rtl {
+        (Key::RightArrow, Key::LeftArrow)
+    } else {
+        (Key::LeftArrow, Key::RightArrow)
+    }
+}
+
+/// The middle of a cell in the window.
+fn middle(w: &JadawelEditor, row: i32, col: i32) -> LogicalPosition {
+    go(w, row, col);
+    LogicalPosition::new(
+        w.get_grid_x() + w.get_cell_x() + w.get_cell_width() / 2.,
+        w.get_grid_y() + w.get_cell_y() + w.get_cell_height() / 2.,
+    )
+}
+
+fn down(w: &JadawelEditor, position: LogicalPosition) {
+    let button = PointerEventButton::Left;
+    let window = w.window();
+    window.dispatch_event(WindowEvent::PointerMoved { position });
+    window.dispatch_event(WindowEvent::PointerPressed { position, button });
+}
+
+fn up(w: &JadawelEditor, position: LogicalPosition) {
+    let button = PointerEventButton::Left;
+    let window = w.window();
+    window.dispatch_event(WindowEvent::PointerMoved { position });
+    window.dispatch_event(WindowEvent::PointerReleased { position, button });
+}
+
+fn click(w: &JadawelEditor, position: LogicalPosition) {
+    // Far enough from the last one to not be a double click.
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_secs(2));
+    down(w, position);
+    up(w, position);
+}
+
+#[test]
+fn an_arrow_after_typing_goes_to_the_next_cell() {
+    i_slint_backend_testing::init_no_event_loop();
+    for rtl in [false, true] {
+        let w = window(numbers(rtl), rtl, 1.);
+        let (before, after) = sides(rtl);
+        for (key, to) in [
+            (Key::DownArrow, "D7"),
+            (Key::UpArrow, "D5"),
+            (before, "C6"),
+            (after, "E6"),
+        ] {
+            for text in ["7", "مرحبا"] {
+                go(&w, 5, 3);
+                write(&w, text);
+                assert_eq!(w.get_mode_name(), ["Enter", "إدخال"][usize::from(rtl)]);
+                press(&w, &[key]);
+                assert_eq!(w.get_address(), to, "{text}, rtl: {rtl}");
+                assert!(!w.get_inline_edit());
+                assert_eq!(w.get_mode_name(), "");
+                go(&w, 5, 3);
+                assert_eq!(w.get_draft(), text);
+            }
+        }
+        // A finished formula too. To the edge of the data with Ctrl.
+        go(&w, 5, 1);
+        write(&w, "=A1");
+        press(&w, &[Key::Control, Key::UpArrow]);
+        assert_eq!(w.get_address(), "B4");
+        go(&w, 5, 1);
+        assert_eq!(w.get_draft(), "=A1");
+        assert_eq!(w.get_display_value(), "1");
+        assert!(w.invoke_action(A::Undo, 0));
+        go(&w, 5, 1);
+        assert_eq!(w.get_draft(), "");
+    }
+}
+
+#[test]
+fn an_arrow_does_not_store_an_unfinished_formula() {
+    let w = editor(numbers(false), false);
+    let texts = [
+        "=\"hello ",
+        "=Prices!",
+        "='ورقة'!",
+        "=T[",
+        "=SUM(A1",
+        "=A1+B1)",
+    ];
+    for text in texts {
+        for key in [
+            Key::LeftArrow,
+            Key::RightArrow,
+            Key::UpArrow,
+            Key::DownArrow,
+        ] {
+            for chosen in [false, true] {
+                go(&w, 5, 3);
+                write(&w, text);
+                if chosen {
+                    press(&w, &[Key::F2]);
+                    press(&w, &[Key::F2]);
+                    assert_eq!(w.get_mode_name(), "Enter");
+                }
+                press(&w, &[key]);
+                assert_eq!(w.get_address(), "D6", "{text}");
+                assert_eq!(w.get_draft(), text);
+                assert!(w.get_inline_edit());
+                if matches!(key, Key::UpArrow | Key::DownArrow) {
+                    write(&w, "x");
+                    assert_eq!(w.get_draft(), format!("{text}x"), "the caret stays");
+                }
+                press(&w, &[Key::Escape]);
+                assert_eq!(w.get_draft(), "", "nothing is stored");
+            }
+        }
+    }
+    // Shift keeps a finished text and selects from there.
+    go(&w, 5, 3);
+    write(&w, "7");
+    press(&w, &[Key::Shift, Key::DownArrow]);
+    assert!(!w.get_inline_edit());
+    assert_eq!(w.get_address(), "D7");
+    go(&w, 5, 3);
+    assert_eq!(w.get_draft(), "7");
+}
+
+#[test]
+fn f2_switches_between_the_text_and_the_cells() {
+    let w = editor(numbers(false), false);
+    // The cell is opened to be changed.
+    go(&w, 1, 1);
+    press(&w, &[Key::F2]);
+    assert_eq!(w.get_mode_name(), "Edit");
+    press(&w, &[Key::LeftArrow]);
+    write(&w, "5");
+    assert_eq!(
+        (w.get_address(), w.get_draft()),
+        ("B2".into(), "250".into())
+    );
+    // Down does not leave the text either.
+    press(&w, &[Key::DownArrow]);
+    assert!(w.get_inline_edit());
+    // The caret stays between the 5 and the 0.
+    press(&w, &[Key::UpArrow]);
+    write(&w, "1");
+    assert_eq!(w.get_draft(), "2510");
+    press(&w, &[Key::Backspace]);
+    press(&w, &[Key::F2]);
+    assert_eq!(w.get_mode_name(), "Enter");
+    press(&w, &[Key::LeftArrow]);
+    assert_eq!(w.get_address(), "A2");
+    go(&w, 1, 1);
+    assert_eq!(w.get_draft(), "250");
+
+    // Typed over, and then changed.
+    write(&w, "78");
+    press(&w, &[Key::F2]);
+    press(&w, &[Key::LeftArrow]);
+    write(&w, "0");
+    assert_eq!(w.get_draft(), "708");
+    press(&w, &[Key::F2]);
+    // Wherever the caret is.
+    press(&w, &[Key::RightArrow]);
+    assert_eq!(w.get_address(), "C2");
+
+    // In a formula, F2 goes from the cells to the text and back.
+    go(&w, 5, 3);
+    write(&w, "=");
+    press(&w, &[Key::UpArrow]);
+    assert_eq!(w.get_mode_name(), "Point");
+    press(&w, &[Key::F2]);
+    assert_eq!(
+        (w.get_mode_name(), w.get_pointed()),
+        ("Edit".into(), "".into())
+    );
+    press(&w, &[Key::LeftArrow]);
+    write(&w, "1");
+    assert_eq!(w.get_draft(), "=D15");
+    // Not End, which is not for the text on a Mac.
+    press(&w, &[Key::RightArrow]);
+    write(&w, "+");
+    press(&w, &[Key::F2]);
+    press(&w, &[Key::DownArrow]);
+    assert_eq!(w.get_draft(), "=D15+D7");
+    press(&w, &[Key::Escape]);
+    assert_eq!((w.get_draft(), w.get_mode_name()), ("".into(), "".into()));
+
+    // The formula bar starts with the text.
+    go(&w, 5, 1);
+    w.invoke_focus_formula();
+    slint::platform::update_timers_and_animations();
+    write(&w, "=");
+    assert_eq!(w.get_mode_name(), "Edit");
+    press(&w, &[Key::UpArrow]);
+    assert_eq!(w.get_draft(), "=");
+    press(&w, &[Key::F2]);
+    press(&w, &[Key::Control, Key::UpArrow]);
+    write(&w, "*2");
+    press(&w, &[Key::Return]);
+    go(&w, 5, 1);
+    assert_eq!(w.get_draft(), "=B4*2");
+    assert_eq!(w.get_display_value(), "80");
+}
+
+#[test]
+fn a_screen_reader_is_told_the_picked_cells() {
+    i_slint_backend_testing::init_no_event_loop();
+    if !jadawel_slint::ui_has_debug_info() {
+        assert!(std::env::var_os("CI").is_none());
+        return;
+    }
+    for (rtl, text) in [(false, "Cells picked: B5"), (true, "الخلايا المختارة: B5")]
+    {
+        let w = window(numbers(rtl), rtl, 1.);
+        let said = |text: &str| {
+            ElementHandle::find_by_accessible_label(&w, text)
+                .filter(|e| e.accessible_live_region() == Some(AccessibleLiveness::Polite))
+                .count()
+        };
+        let empty = said("");
+        go(&w, 5, 1);
+        write(&w, "=");
+        press(&w, &[Key::UpArrow]);
+        assert_eq!((said(text), said("")), (1, empty));
+        // The end of the picking is not said as an empty text.
+        write(&w, "+");
+        assert_eq!((said(text), said("")), (0, empty));
+        press(&w, &[Key::Escape]);
+    }
+}
+
+#[test]
+fn arrows_pick_the_cells_of_a_formula() {
+    i_slint_backend_testing::init_no_event_loop();
+    for rtl in [false, true] {
+        let w = window(numbers(rtl), rtl, 1.);
+        let (before, after) = sides(rtl);
+        go(&w, 5, 1);
+        write(&w, "=SUM(");
+        assert_eq!(w.get_pointed(), "");
+        press(&w, &[Key::UpArrow]);
+        assert_eq!(w.get_draft(), "=SUM(B5");
+        assert_eq!(w.get_pointed(), "B5");
+        assert_eq!(
+            w.get_mode_name(),
+            ["Point", "اختيار خلايا"][usize::from(rtl)]
+        );
+        // The cell that is typed stays where it is.
+        assert_eq!(w.get_address(), "B6");
+        press(&w, &[Key::Control, Key::UpArrow]);
+        assert_eq!(w.get_draft(), "=SUM(B4");
+        press(&w, &[Key::Control, Key::Shift, Key::UpArrow]);
+        assert_eq!(w.get_draft(), "=SUM(B1:B4");
+        press(&w, &[Key::Shift, before]);
+        assert_eq!(w.get_draft(), "=SUM(A1:B4");
+        press(&w, &[Key::Shift, after]);
+        write(&w, ")");
+        assert_eq!(
+            (w.get_draft(), w.get_pointed()),
+            ("=SUM(B1:B4)".into(), "".into())
+        );
+        assert_eq!(w.get_address(), "B6");
+        press(&w, &[Key::Return]);
+        go(&w, 5, 1);
+        assert_eq!(w.get_draft(), "=SUM(B1:B4)");
+        assert_eq!(w.get_display_value(), "100");
+
+        // An operator keeps the cell, and the next one starts at the cell that is typed.
+        go(&w, 0, 2);
+        write(&w, "=");
+        // Nothing is above the first row.
+        press(&w, &[Key::UpArrow]);
+        assert_eq!((w.get_draft(), w.get_address()), ("=".into(), "C1".into()));
+        press(&w, &[before]);
+        press(&w, &[before]);
+        press(&w, &[before]);
+        assert_eq!(w.get_draft(), "=A1");
+        write(&w, "+");
+        press(&w, &[before]);
+        assert_eq!(w.get_draft(), "=A1+B1");
+        press(&w, &[Key::Return]);
+        go(&w, 0, 2);
+        assert_eq!(w.get_display_value(), "11");
+        assert!(w.invoke_action(A::Undo, 0));
+        go(&w, 0, 2);
+        assert_eq!(w.get_draft(), "");
+
+        // After the name of an Arabic sheet, and in Arabic text there are no cells.
+        go(&w, 1, 2);
+        write(&w, "='ورقة'!A1+");
+        press(&w, &[before]);
+        write(&w, "*2");
+        assert_eq!(w.get_draft(), "='ورقة'!A1+B2*2");
+        press(&w, &[Key::Return]);
+        go(&w, 1, 2);
+        assert_eq!(w.get_display_value(), "45");
+        go(&w, 2, 2);
+        write(&w, "=\"و+");
+        press(&w, &[before]);
+        assert_eq!(w.get_draft(), "=\"و+");
+
+        // Esc leaves the cell as it was.
+        press(&w, &[Key::Escape]);
+        go(&w, 1, 2);
+        write(&w, "=");
+        press(&w, &[Key::DownArrow]);
+        press(&w, &[Key::Escape]);
+        assert_eq!((w.get_address(), w.get_pointed()), ("C2".into(), "".into()));
+        assert_eq!(w.get_draft(), "='ورقة'!A1+B2*2");
+    }
+}
+
+#[test]
+fn hidden_filtered_and_merged_cells() {
+    let mut session = numbers(false);
+    session.hide_rows(0, 1..=2).unwrap();
+    session.hide_cols(0, 1..=1).unwrap();
+    session.merge_cells(0, 5, 4, 6, 5).unwrap(); // E6:F7
+    let w = editor(session, false);
+    go(&w, 3, 2);
+    write(&w, "=");
+    press(&w, &[Key::UpArrow]);
+    assert_eq!(w.get_draft(), "=C1");
+    write(&w, "+");
+    press(&w, &[Key::LeftArrow]);
+    assert_eq!(w.get_draft(), "=C1+A4");
+    press(&w, &[Key::Escape]);
+
+    // A merged cell is one cell, whatever part of it is clicked.
+    let below = middle(&w, 7, 5);
+    go(&w, 4, 4);
+    write(&w, "=");
+    press(&w, &[Key::DownArrow]);
+    assert_eq!(w.get_draft(), "=E6");
+    press(&w, &[Key::DownArrow]);
+    assert_eq!(w.get_draft(), "=E8");
+    click(&w, LogicalPosition::new(below.x, below.y - 20.));
+    assert_eq!(w.get_draft(), "=E6");
+    press(&w, &[Key::Shift, Key::DownArrow]);
+    assert_eq!(w.get_draft(), "=E6:F8");
+    press(&w, &[Key::Escape]);
+
+    let mut session = numbers(false);
+    let area = MergedRange::clamped(0, 0, 3, 1);
+    let values = ["2".to_owned(), "4".to_owned()].into();
+    session.filter_values(0, area, 0, values).unwrap();
+    let w = window(session, false, 1.);
+    go(&w, 3, 2);
+    write(&w, "=");
+    press(&w, &[Key::UpArrow]);
+    assert_eq!(w.get_draft(), "=C2");
+}
+
+#[test]
+fn the_mouse_picks_cells_too() {
+    i_slint_backend_testing::init_no_event_loop();
+    for rtl in [false, true] {
+        let w = window(numbers(rtl), rtl, 1.);
+        let [a1, b2, b3, b4] = [(0, 0), (1, 1), (2, 1), (3, 1)].map(|(r, c)| middle(&w, r, c));
+        let header = |cell: LogicalPosition| LogicalPosition::new(cell.x, w.get_grid_y() + 4.);
+        let aside = if rtl { w.get_grid_width() - 4. } else { 4. };
+        let row = |cell: LogicalPosition| LogicalPosition::new(w.get_grid_x() + aside, cell.y);
+        go(&w, 0, 2);
+        write(&w, "=SUM(");
+        click(&w, b2);
+        assert_eq!(w.get_draft(), "=SUM(B2");
+        // The next click is instead of it, and dragging makes an area.
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_secs(2));
+        down(&w, a1);
+        up(&w, b3);
+        assert_eq!(w.get_draft(), "=SUM(A1:B3");
+        assert_eq!(w.get_pointed(), "A1:B3");
+        assert_eq!(w.get_address(), "C1");
+        let held = |is_down: bool| {
+            let text = Key::Shift.into();
+            w.window().dispatch_event(if is_down {
+                WindowEvent::KeyPressed { text }
+            } else {
+                WindowEvent::KeyReleased { text }
+            });
+        };
+        held(true);
+        click(&w, b4);
+        held(false);
+        assert_eq!(w.get_draft(), "=SUM(A1:B4");
+        // Whole rows and columns by their headers.
+        click(&w, row(b2));
+        assert_eq!(w.get_draft(), "=SUM(2:2");
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_secs(2));
+        down(&w, header(a1));
+        assert_eq!(w.get_draft(), "=SUM(A:A");
+        up(&w, header(b2));
+        assert_eq!(w.get_draft(), "=SUM(A:B");
+        write(&w, ")");
+        press(&w, &[Key::Return]);
+        go(&w, 0, 2);
+        assert_eq!(w.get_draft(), "=SUM(A:B)");
+        assert_eq!(w.get_display_value(), "110");
+
+        // Where no cell can stand, a click keeps what was typed and goes there.
+        go(&w, 1, 2);
+        write(&w, "=B1");
+        click(&w, b3);
+        assert_eq!(w.get_address(), "B3");
+        go(&w, 1, 2);
+        assert_eq!(
+            (w.get_draft(), w.get_display_value()),
+            ("=B1".into(), "10".into())
+        );
+
+        // A double click opens a cell, and picks one in a formula.
+        click(&w, b4);
+        down(&w, b4);
+        up(&w, b4);
+        assert!(w.get_inline_edit());
+        assert_eq!(w.get_mode_name(), ["Edit", "تحرير"][usize::from(rtl)]);
+        press(&w, &[Key::Escape]);
+        go(&w, 2, 2);
+        write(&w, "=");
+        click(&w, b4);
+        down(&w, b4);
+        up(&w, b4);
+        assert_eq!(w.get_draft(), "=B4");
+        press(&w, &[Key::Escape]);
+        assert_eq!((w.get_address(), w.get_draft()), ("C3".into(), "".into()));
+    }
+}
+
+#[test]
+fn the_picked_cells_are_marked() {
+    slint::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
+        i_slint_backend_testing::TestingBackendOptions {
+            mock_time: true,
+            threading: false,
+            renderer_name: Some("software".into()),
+        },
+    )))
+    .unwrap();
+    let pictures = std::env::var_os("JADAWEL_SNAPSHOT_DIR").map(std::path::PathBuf::from);
+    for rtl in [false, true] {
+        let w = window(numbers(rtl), rtl, 2.);
+        for dark in [false, true] {
+            w.set_dark_theme(dark);
+            go(&w, 5, 1);
+            write(&w, "=SUM(");
+            press(&w, &[Key::UpArrow]);
+            press(&w, &[Key::Control, Key::UpArrow]);
+            press(&w, &[Key::Control, Key::Shift, Key::UpArrow]);
+            press(&w, &[Key::Shift, sides(rtl).0]);
+            assert_eq!(w.get_draft(), "=SUM(A1:B4");
+            let picture = w.window().take_snapshot().unwrap();
+            let marked = |picture: &slint::SharedPixelBuffer<slint::Rgba8Pixel>| {
+                let pixels = picture.as_slice().iter();
+                pixels.filter(|p| (p.r, p.g, p.b) == (38, 134, 235)).count()
+            };
+            if let Some(dir) = &pictures {
+                std::fs::create_dir_all(dir).unwrap();
+                let size = (picture.width(), picture.height());
+                let mut image = tiny_skia::Pixmap::new(size.0, size.1).unwrap();
+                image.data_mut().copy_from_slice(picture.as_bytes());
+                let language = ["en", "ar"][usize::from(rtl)];
+                let page = ["light", "dark"][usize::from(dark)];
+                let name = format!("point-mode-{language}-{page}-2x.png");
+                image.save_png(dir.join(name)).unwrap();
+            }
+            // Typing goes on, and the mark is gone.
+            write(&w, ")");
+            let plain = w.window().take_snapshot().unwrap();
+            let (with, without) = (marked(&picture), marked(&plain));
+            assert!(with > without + 200, "{with} and {without}");
+            press(&w, &[Key::Escape]);
+        }
+    }
+}
