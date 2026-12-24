@@ -234,6 +234,7 @@ impl Renderer {
                     let ink = cell_ink::CellInk {
                         theme,
                         fill: background.map(screen),
+                        other_fill: false,
                         hyperlink: false,
                         by_rule: false,
                     }
@@ -275,11 +276,13 @@ impl Renderer {
                     is_hyperlink,
                     theme_text,
                     background,
+                    other_fill,
                     by_rule,
                 } => {
                     let ink = CellInk {
                         theme,
                         fill: background.map(screen),
+                        other_fill: *other_fill,
                         hyperlink: *is_hyperlink,
                         by_rule: *by_rule,
                     };

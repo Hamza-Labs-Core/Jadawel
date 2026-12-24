@@ -932,13 +932,7 @@ pub(crate) fn read_dxf(
             "fill" => {
                 style.fill = parse_fill_node(ch, theme_colors, indexed_colors, true);
                 dxf_style.fill_color = style.fill.background;
-                dxf_style.has_other_fill = ch.children().any(|n| match n.tag_name().name() {
-                    "gradientFill" => true,
-                    "patternFill" => n
-                        .attribute("patternType")
-                        .is_some_and(|kind| !matches!(kind, "solid" | "none")),
-                    _ => false,
-                });
+                dxf_style.has_other_fill = style.fill.has_other_fill;
             }
             "border" => {
                 let (b, tb) = parse_dxf_border_node(ch, theme_colors, indexed_colors);
@@ -1153,7 +1147,12 @@ fn parse_fill_node(
     indexed_colors: &[Color],
     is_dxf: bool,
 ) -> FillStyle {
-    let mut fill = FillStyle::default();
+    let mut fill = FillStyle {
+        has_other_fill: node
+            .children()
+            .any(|n| n.tag_name().name() == "gradientFill"),
+        ..FillStyle::default()
+    };
     if let Some(pf) = node
         .children()
         .find(|n| n.tag_name().name() == "patternFill")
@@ -1170,11 +1169,13 @@ fn parse_fill_node(
                 let color = pf.children().find(|n| n.tag_name().name() == *name)?;
                 parse_color_node(color, theme_colors, indexed_colors)
             });
+            fill.has_other_fill |= !is_dxf && fill.background.is_none();
         } else if ptype != "none" && ptype != "gray125" {
             if let Some(bg) = pf.children().find(|n| n.tag_name().name() == "bgColor") {
                 fill.background = parse_color_node(bg, theme_colors, indexed_colors);
             }
         }
+        fill.has_other_fill |= !matches!(ptype, "solid" | "none");
     }
     fill
 }

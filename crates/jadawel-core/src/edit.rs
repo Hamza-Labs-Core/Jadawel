@@ -27,8 +27,8 @@ use crate::formula::{
 };
 use crate::keep::Step;
 use crate::model::{
-    new_reference_state, Cell, CellError, CellStyle, CellValue, Color, DrawingChange, FreezePanes,
-    HorizontalAlign, MergedRange, Sheet, SourceFormat, Spill, VerticalAlign, Workbook,
+    new_reference_state, Cell, CellError, CellStyle, CellValue, Color, DrawingChange, FillStyle,
+    FreezePanes, HorizontalAlign, MergedRange, Sheet, SourceFormat, Spill, VerticalAlign, Workbook,
     MAX_CELL_TEXT_CHARS, MAX_EXCEL_COLS, MAX_EXCEL_ROWS, MAX_FONT_SIZE_PT, MAX_INDENT,
     MIN_CELL_SIZE_PX, MIN_FONT_SIZE_PT,
 };
@@ -143,7 +143,10 @@ impl StylePatch {
             style.font.theme_text = false;
         }
         if let Some(bg) = self.fill_color {
-            style.fill.background = bg;
+            style.fill = FillStyle {
+                background: bg,
+                ..FillStyle::default()
+            };
         }
         if let Some(h) = self.horizontal_align {
             style.alignment.horizontal = h;

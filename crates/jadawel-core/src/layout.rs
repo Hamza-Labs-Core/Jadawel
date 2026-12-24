@@ -244,6 +244,9 @@ pub enum DisplayCommand {
         color: Option<Color>,
         theme_text: bool,
         background: Option<Color>,
+        /// Something is behind the text that `background` does not say, such as a gradient
+        /// that is not drawn, or a bar.
+        other_fill: bool,
         h_align: HorizontalAlign,
         v_align: VerticalAlign,
         wrap: bool,
@@ -1804,6 +1807,8 @@ impl GridLayout {
                                 color: number_color.or(style.font.color),
                                 theme_text: number_color.is_none() && style.font.theme_text,
                                 background: style.fill.background,
+                                other_fill: style.fill.has_other_fill
+                                    || look.is_some_and(|look| look.bar.is_some()),
                                 h_align,
                                 v_align: style.alignment.vertical,
                                 wrap: style.alignment.wrap_text,
