@@ -2840,7 +2840,6 @@ impl Editor {
             .unwrap_or_default();
         w.set_draft(raw.as_str().into());
         w.set_original(raw.into());
-        self.drop_needless_copy(w);
         w.set_display_value(if self.viewport.selection.is_some() {
             shown_text(book, self.sheet, r, c).into()
         } else {
@@ -2876,6 +2875,7 @@ impl Editor {
         self.sync_sizes(w);
         self.sync_table(w);
         self.viewport.filled = filled;
+        self.drop_needless_copy(w);
         self.paint(w);
     }
 
