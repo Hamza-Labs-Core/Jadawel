@@ -482,3 +482,95 @@ fn mixed_scale_pie_hints_keep_the_source_precision() {
         }
     }
 }
+
+#[test]
+fn what_is_changed_in_a_chart_is_seen() {
+    use jadawel_core::{
+        chart_edit::ChartChange as C,
+        chart_look::LegendPlace,
+        model::{ChartKind, Color, MergedRange},
+        EditSession,
+    };
+    let renderer = Renderer::new();
+    let own = Color::rgb(201, 40, 160);
+    let mut session = EditSession::new_blank(false);
+    let rows = [
+        ["Month", "Dates"],
+        ["Jan", "40"],
+        ["Feb", "4"],
+        ["Mar", "4"],
+    ];
+    for (row, cells) in (0..).zip(rows) {
+        for (col, cell) in (0..).zip(cells) {
+            session.set_cell_input(0, row, col, cell).unwrap();
+        }
+    }
+    let cells = MergedRange::clamped(0, 0, 3, 1);
+    session.insert_chart(0, cells, ChartKind::Column).unwrap();
+    session
+        .place_chart(0, 0, [0., 0., 700., 420.])
+        .and_then(|()| session.change_chart(0, 0, &C::Color(0, own)))
+        .unwrap();
+    let plot = |session: &EditSession| {
+        let book = session.workbook();
+        let sheet = &book.sheets[0];
+        let view = Viewport {
+            width: 800.,
+            height: 480.,
+            selection: None,
+            ..Default::default()
+        };
+        let layout = GridLayout::for_sheet(sheet);
+        let list = layout.build_display_list(book, sheet, &view, renderer.shaper());
+        renderer.render(&list, &RenderTheme::light(), 1.)
+    };
+    // How much of the series is in the left and in the right half.
+    let halves = |pixels: &tiny_skia::Pixmap| {
+        let mut found = [0, 0];
+        for (at, pixel) in pixels.pixels().iter().enumerate() {
+            let color = (pixel.red(), pixel.green(), pixel.blue());
+            if color == (own.r, own.g, own.b) {
+                found[usize::from(at % 800 > 400)] += 1;
+            }
+        }
+        found
+    };
+    let first = plot(&session);
+    let [left, right] = halves(&first);
+    assert!(left > 4 * right && right > 100, "{left} {right}");
+    let some = |text: &str| Some(text.to_owned());
+    let changes = [
+        C::FromRight(true),
+        C::Title(None),
+        C::Title(some("Dates in tons")),
+        C::Legend(LegendPlace::Top),
+        C::Legend(LegendPlace::Left),
+        C::Labels(false),
+        C::Labels(true),
+        C::AxisTitle(false, some("Month")),
+        C::AxisTitle(true, some("Tons")),
+        C::Format(some("0.0")),
+        C::Format(some("[$-2000401]0.0")),
+        C::Scale {
+            min: None,
+            max: Some(200.),
+            step: Some(50.),
+        },
+        C::Grid(false),
+        C::AxisShown(true, false),
+        C::AxisShown(false, false),
+        C::Kind(ChartKind::Line),
+        C::Kind(ChartKind::Pie),
+    ];
+    let mut before = first;
+    for change in changes {
+        session.change_chart(0, 0, &change).unwrap();
+        let after = plot(&session);
+        assert!(before.data() != after.data(), "{change:?}");
+        if change == C::FromRight(true) {
+            let [left, right] = halves(&after);
+            assert!(right > 4 * left && left > 100, "{left} {right}");
+        }
+        before = after;
+    }
+}

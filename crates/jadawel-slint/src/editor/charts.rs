@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Charts on the grid: select, move, resize, copy and delete them, and the pane that changes
 //! what they show.
-use super::format::{number, parse_colour, shown, COLOUR_MESSAGE};
+use super::format::{parse_colour, shown, COLOUR_MESSAGE};
 use super::*;
 use crate::{ChartBox, ChartForm, ChartRow};
 use jadawel_core::chart_edit::*;
@@ -1032,21 +1032,34 @@ fn range_text(area: jadawel_core::model::MergedRange) -> String {
     }
 }
 
-/// A number with all its digits, typed with the digits of either language.
+/// A number with all its digits, typed with the digits of either language. `2,000` is two
+/// thousand. Nobody can know what `1,5` is, so it is not a number.
 fn number_of(text: &str) -> Option<f64> {
     let latin: String = text
+        .trim()
         .chars()
         .map(|c| match c {
             '٠'..='٩' => char::from(b'0' + (c as u32 - '٠' as u32) as u8),
             '٫' => '.',
+            '٬' => ',',
             '−' => '-',
             c => c,
         })
         .collect();
-    let number_typed = latin.parse::<f64>().ok();
-    // `1,5` where a comma is the decimal sign.
-    let number_typed = number_typed.or_else(|| number(&latin).map(f64::from));
-    number_typed.filter(|n| n.is_finite())
+    let whole = latin.split('.').next().unwrap_or_default();
+    let mut groups = whole.split(',');
+    let first = groups.next().unwrap_or_default();
+    let first = first.trim_start_matches(['-', '+']);
+    let is_digits = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
+    let is_grouped = (1..=3).contains(&first.len())
+        && is_digits(first)
+        && groups.all(|group| group.len() == 3 && is_digits(group));
+    let plain = match latin.matches(',').count() {
+        0 => latin,
+        _ if is_grouped && !latin[whole.len()..].contains(',') => latin.replace(',', ""),
+        _ => return None,
+    };
+    plain.parse::<f64>().ok().filter(|n| n.is_finite())
 }
 
 fn holds(r: Rect, x: f32, y: f32) -> bool {
@@ -1127,6 +1140,11 @@ mod tests {
         assert_eq!(number_of("16777217"), Some(16_777_217.));
         assert_eq!(number_of("١٢٫٥"), Some(12.5));
         assert_eq!(number_of("−3"), Some(-3.));
-        assert_eq!(number_of("many"), None);
+        assert_eq!(number_of(" 2,000 "), Some(2000.));
+        assert_eq!(number_of("-1,234,567.5"), Some(-1_234_567.5));
+        assert_eq!(number_of("٢٬٠٠٠"), Some(2000.));
+        for text in ["many", "1,5", "1,2,3", "1.5,000", "1,50.2", "", "inf"] {
+            assert_eq!(number_of(text), None, "{text}");
+        }
     }
 }

@@ -791,6 +791,12 @@ impl Painter {
     /// `options` say what the box is for: 2 to fill it, 4 to cut the text off at its edges.
     fn text(&mut self, text: &str, at: Point, area: Option<[f32; 4]>, options: u32) -> Option<()> {
         let place = self.place()?;
+        // Many files have the box 0, 0, -1, -1 where there is none. Upside down, it is one only
+        // when the numbers grow to the top.
+        let area = area.filter(|[left, top, right, bottom]| {
+            let is_side = |size: f32, scale: f32| size > 0. || (size < 0. && scale < 0.);
+            is_side(right - left, place.sx) && is_side(bottom - top, place.sy)
+        });
         let cut = area.filter(|_| options & 4 != 0);
         let cut = cut.map(|area| box_path(area, place));
         let area = area.filter(|_| options & 2 != 0);
@@ -1870,13 +1876,15 @@ mod tests {
         font.extend("Arial\0".encode_utf16().flat_map(u16::to_le_bytes));
         font.resize(8 * 4 + 64, 0);
         // The box is 20 wide, and the letters are not.
-        let newer = |options: i32| {
+        let newer_in = |options: i32, area: [i32; 4]| {
             let mut text = longs(&[0, 0, 0, 0, 1, 0, 0, 20, 30, 4, 76, options]);
-            text.extend(longs(&[20, 20, 40, 90, 0]));
+            text.extend(longs(&area));
+            text.extend(longs(&[0]));
             text.extend("HHHH".encode_utf16().flat_map(u16::to_le_bytes));
             let records = [(82, font.clone()), (37, longs(&[1])), (84, text)];
             draw(&emf(&records), 200).unwrap()
         };
+        let newer = |options: i32| newer_in(options, [20, 20, 40, 90]);
         let older = |options: i16| {
             let mut face = shorts(&[-40, 0, 0, 0, 400, 0, 0, 0, 0]);
             face.extend(b"Arial\0");
@@ -1898,6 +1906,19 @@ mod tests {
         let both = newer(6);
         assert_eq!(at(&both, 21, 85), [255; 4]);
         assert_eq!(inked(&both, 41..200), 0);
+        // Files say like this that there is no box.
+        let free = newer(0);
+        for area in [
+            [0, 0, -1, -1],
+            [0, 0, 0, 0],
+            [20, 20, 20, 90],
+            [40, 90, 20, 20],
+        ] {
+            for options in [2, 4, 6] {
+                let found = newer_in(options, area);
+                assert!(found.data() == free.data(), "{options} {area:?}");
+            }
+        }
     }
 
     #[test]

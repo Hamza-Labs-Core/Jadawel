@@ -1050,6 +1050,103 @@ fn a_picture_does_not_take_the_place_of_a_chart() {
 }
 
 #[test]
+fn a_picture_does_not_take_the_place_of_a_chart_on_another_sheet() {
+    let limits = SecurityLimits {
+        max_drawing_bytes: 2 << 20,
+        ..Default::default()
+    };
+    let note = format!("<!--{}-->", "x".repeat(1 << 20));
+    let source = Book::new()
+        .extension("png", "image/png")
+        .sheet(Some("drawing1.xml"))
+        .sheet(Some("drawing2.xml"))
+        .file("xl/media/image1.png", photo(1))
+        .drawing(
+            "drawing1.xml",
+            &anchored("", &picture(2)),
+            &[("rId1", "image", "../media/image1.png")],
+        )
+        .drawing(
+            "drawing2.xml",
+            &anchored("", &frame(2)),
+            &[("rId1", "chart", "../charts/chart1.xml")],
+        )
+        .chart("Sheet1", &note)
+        .build("a-chart-on-the-second-sheet");
+    let mut session = EditSession::open(&source, Some("book.xlsx"), &limits).unwrap();
+    let sheets = &session.workbook().sheets;
+    assert!(sheets[0].images[0].picture.is_none());
+    assert_eq!(sheets[1].charts.len(), 1);
+    session.set_cell_input(0, 0, 0, "5").unwrap();
+    let saved = save(&session, "a-chart-on-the-second-sheet");
+    assert!(saved["xl/charts/chart1.xml"].len() > 1 << 20);
+    assert!(names(drawing(&saved, 2)).contains(&"Chart 2"));
+}
+
+#[test]
+fn a_copied_chart_takes_its_text_box_along() {
+    let source = Book::new()
+        .sheet(Some("drawing1.xml"))
+        .sheet(None)
+        .drawing(
+            "drawing1.xml",
+            &anchored("", &frame(2)),
+            &[("rId1", "chart", "../charts/chart1.xml")],
+        )
+        .text_box_in_chart()
+        .build("copy-with-text-box");
+    let mut session = open(&source);
+    let copy = session.copy_chart(0, 0, (400., 240.)).unwrap();
+    // Next to it, and on a sheet that has no drawing yet.
+    assert_eq!(session.paste_chart(0, &copy, (500., 20.)).unwrap(), 1);
+    assert_eq!(session.paste_chart(1, &copy, (50., 20.)).unwrap(), 0);
+    let saved = save(&session, "copy-with-text-box");
+    let boxes: Vec<_> = saved
+        .iter()
+        .filter(|(name, _)| name.starts_with("xl/drawings/drawing"))
+        .filter(|(_, data)| String::from_utf8_lossy(data).contains("userShapes"))
+        .collect();
+    assert_eq!(boxes.len(), 3);
+    assert!(boxes.iter().all(|(_, data)| *data == boxes[0].1));
+    // The text box goes with its chart.
+    session.delete_chart(0, 0).unwrap();
+    let saved = save(&session, "copy-with-text-box-deleted");
+    let charts = saved.keys().filter(|n| n.starts_with("xl/charts/chart"));
+    assert_eq!(charts.count(), 2);
+    let boxes = saved.values().filter(|data| {
+        let text = String::from_utf8_lossy(data);
+        text.contains("userShapes xmlns")
+    });
+    assert_eq!(boxes.count(), 2);
+}
+
+#[test]
+fn a_chart_that_two_sheets_share_is_not_changed() {
+    use jadawel_core::chart_edit::{ChartChange, CHART_SHARED_MESSAGE};
+    let targets = [("rId1", "chart", "../charts/chart1.xml")];
+    let source = Book::new()
+        .sheet(Some("drawing1.xml"))
+        .sheet(Some("drawing2.xml"))
+        .drawing("drawing1.xml", &anchored("", &frame(2)), &targets)
+        .drawing("drawing2.xml", &anchored("", &frame(2)), &targets)
+        .chart("Sheet1", "")
+        .build("shared-chart");
+    let mut session = open(&source);
+    let title = ChartChange::Title(Some("Other".into()));
+    let error = session.change_chart(0, 0, &title).unwrap_err();
+    assert!(error.to_string().contains(CHART_SHARED_MESSAGE));
+    // It can still go elsewhere, and a copy is not shared any more.
+    session.place_chart(0, 0, [10., 10., 300., 200.]).unwrap();
+    let copy = session.copy_chart(0, 0, (300., 200.)).unwrap();
+    let new = session.paste_chart(0, &copy, (400., 10.)).unwrap();
+    session.change_chart(0, new, &title).unwrap();
+    session.delete_chart(0, 0).unwrap();
+    // Now there is only one use of it.
+    session.change_chart(1, 0, &title).unwrap();
+    save(&session, "shared-chart");
+}
+
+#[test]
 fn a_picture_that_compresses_very_well_opens_again() {
     let source = three_objects("../media/image1.png").file("xl/media/image1.png", vec![0; 1 << 20]);
     let session = open(&source.build("blank-picture"));

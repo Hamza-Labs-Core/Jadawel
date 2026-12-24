@@ -1,0 +1,592 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Charts that are moved, copied, deleted and changed, in files of Excel and in new ones.
+use jadawel_core::{
+    chart_edit::*,
+    chart_look::LegendPlace,
+    layout::GridLayout,
+    model::{ChartKind, Color, MergedRange},
+    write_xlsx, EditSession, SecurityLimits,
+};
+use std::collections::BTreeMap;
+use std::io::{Cursor, Read, Write};
+use ChartChange as C;
+
+const ONE: &[u8] = include_bytes!("fixtures/existing-chart.xlsx");
+const CHART: &str = "xl/charts/chart1.xml";
+const DRAWING: &str = "xl/drawings/drawing1.xml";
+
+type Parts = BTreeMap<String, Vec<u8>>;
+
+fn unpack(bytes: &[u8]) -> Parts {
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+    let mut parts = Parts::new();
+    for at in 0..zip.len() {
+        let mut entry = zip.by_index(at).unwrap();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).unwrap();
+        let name = entry.name().unwrap().into_owned();
+        parts.insert(name, data);
+    }
+    parts
+}
+
+fn text(parts: &Parts, name: &str) -> String {
+    String::from_utf8(parts[name].clone()).unwrap()
+}
+
+/// The workbook with other text in one of its files.
+fn with(name: &str, change: impl FnOnce(String) -> String) -> Vec<u8> {
+    let mut parts = unpack(ONE);
+    let new = change(text(&parts, name));
+    parts.insert(name.into(), new.into_bytes());
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, data) in &parts {
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file(name.as_str(), options).unwrap();
+        zip.write_all(data).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+fn open(bytes: &[u8]) -> EditSession {
+    EditSession::open(bytes, Some("book.xlsx"), &SecurityLimits::default()).unwrap()
+}
+
+fn info(session: &EditSession) -> ChartInfo {
+    session.chart_info(0, 0).unwrap()
+}
+
+fn change(session: &mut EditSession, what: &ChartChange) -> Result<(), String> {
+    let result = session.change_chart(0, 0, what);
+    result.map_err(|error| error.to_string())
+}
+
+fn place(session: &EditSession, chart: usize) -> [f64; 4] {
+    let sheet = &session.workbook().sheets[0];
+    GridLayout::for_sheet(sheet).place_of(&sheet.charts[chart].anchor)
+}
+
+fn assert_near(one: [f64; 4], other: [f64; 4]) {
+    let is_near = one.iter().zip(other).all(|(a, b)| (a - b).abs() < 0.6);
+    assert!(is_near, "{one:?} {other:?}");
+}
+
+/// Settings that nothing in the app knows, in many places of the chart.
+const UNKNOWN: [&str; 6] = [
+    r#"<roundedCorners val="1"/>"#,
+    r#"<style val="11"/>"#,
+    r#"<trendline><trendlineType val="linear"/><dispRSqr val="1"/><dispEq val="0"/></trendline>"#,
+    r#"<lblOffset val="100"/>"#,
+    r#"<extLst><ext uri="{0AA00000-0000-4000-8000-000000000001}"/></extLst>"#,
+    r#"<printSettings><headerFooter/></printSettings>"#,
+];
+
+fn with_unknown() -> Vec<u8> {
+    with(CHART, |xml| {
+        let xml = xml
+            .replace("<style ", &format!("{}<style ", UNKNOWN[0]))
+            .replace("<cat>", &format!("{}<cat>", UNKNOWN[2]))
+            .replace("</chart>", &format!("{}</chart>", UNKNOWN[4]))
+            .replace("</chartSpace>", &format!("{}</chartSpace>", UNKNOWN[5]));
+        assert!(UNKNOWN.iter().all(|setting| xml.contains(setting)));
+        xml
+    })
+}
+
+/// Excel calls a chart damaged whose elements are in another order than in the standard.
+fn assert_in_order(xml: &str) {
+    const AXIS: &str = "axId scaling delete axPos majorGridlines minorGridlines title numFmt \
+        majorTickMark minorTickMark tickLblPos spPr txPr crossAx crosses crossesAt crossBetween \
+        auto lblAlgn lblOffset tickLblSkip tickMarkSkip noMultiLvlLbl majorUnit minorUnit \
+        dispUnits extLst";
+    let orders = [
+        (
+            "chart",
+            "title autoTitleDeleted pivotFmts view3D floor sideWall backWall plotArea legend \
+             plotVisOnly dispBlanksAs extLst",
+        ),
+        ("title", "tx layout overlay spPr txPr extLst"),
+        (
+            "legend",
+            "legendPos legendEntry layout overlay spPr txPr extLst",
+        ),
+        ("catAx", AXIS),
+        ("valAx", AXIS),
+        ("scaling", "logBase orientation max min extLst"),
+        (
+            "dPt",
+            "idx invertIfNegative marker bubble3D explosion spPr pictureOptions extLst",
+        ),
+        (
+            "dLbls",
+            "dLbl delete numFmt spPr txPr dLblPos showLegendKey showVal showCatName showSerName \
+             showPercent showBubbleSize separator showLeaderLines leaderLines extLst",
+        ),
+        (
+            "barChart",
+            "barDir grouping varyColors ser dLbls gapWidth overlap serLines axId extLst",
+        ),
+        (
+            "lineChart",
+            "grouping varyColors ser dLbls dropLines hiLowLines upDownBars marker smooth axId \
+             extLst",
+        ),
+        (
+            "areaChart",
+            "grouping varyColors ser dLbls dropLines axId extLst",
+        ),
+        ("pieChart", "varyColors ser dLbls firstSliceAng extLst"),
+    ];
+    let series = [
+        (
+            "barChart",
+            "idx order tx spPr invertIfNegative pictureOptions dPt dLbls trendline errBars cat \
+             val shape extLst",
+        ),
+        (
+            "lineChart",
+            "idx order tx spPr marker dPt dLbls trendline errBars cat val smooth extLst",
+        ),
+        (
+            "areaChart",
+            "idx order tx spPr pictureOptions dPt dLbls trendline errBars cat val extLst",
+        ),
+        (
+            "pieChart",
+            "idx order tx spPr explosion dPt dLbls cat val extLst",
+        ),
+    ];
+    let doc = roxmltree::Document::parse(xml).unwrap();
+    let is_chart = |node: &roxmltree::Node<'_, '_>| {
+        node.tag_name().namespace()
+            == Some("http://schemas.openxmlformats.org/drawingml/2006/chart")
+    };
+    for node in doc.descendants().filter(is_chart) {
+        let name = node.tag_name().name();
+        let order = match name {
+            "ser" => {
+                let group = node.parent().unwrap().tag_name().name();
+                series.iter().find(|(kind, _)| *kind == group)
+            }
+            _ => orders.iter().find(|(parent, _)| *parent == name),
+        };
+        let Some((_, order)) = order else { continue };
+        let children = node.children().filter(|n| n.is_element());
+        let ranks: Vec<usize> = children
+            .map(|child| {
+                let child = child.tag_name().name();
+                let at = order.split_whitespace().position(|name| name == child);
+                at.unwrap_or_else(|| panic!("{child} in {name}: {xml}"))
+            })
+            .collect();
+        assert!(ranks.is_sorted(), "{name} {ranks:?}: {xml}");
+    }
+}
+
+/// Save it, read it again, and check that the chart is still the same one.
+fn saved(session: &EditSession) -> (EditSession, Parts) {
+    let bytes = write_xlsx(session.workbook()).unwrap();
+    let again = open(&bytes);
+    for (at, _) in session.workbook().sheets[0].charts.iter().enumerate() {
+        assert_eq!(again.chart_info(0, at), session.chart_info(0, at));
+        assert_near(place(&again, at), place(session, at));
+    }
+    let parts = unpack(&bytes);
+    for name in parts.keys().filter(|n| n.starts_with("xl/charts/chart")) {
+        assert_in_order(&text(&parts, name));
+    }
+    (again, parts)
+}
+
+#[test]
+fn a_chart_of_excel_is_described_with_its_cells() {
+    let chart = info(&open(ONE));
+    assert_eq!(chart.kind, ChartKind::Column);
+    assert_eq!(chart.title.as_deref(), Some("Sales & returns"));
+    assert_eq!(chart.range.as_deref(), Some("A1:B4"));
+    assert!(!chart.in_rows && chart.changeable.data && chart.changeable.axes);
+    assert_eq!(chart.categories, "A2:A4");
+    let series = &chart.series[0];
+    assert_eq!(
+        (series.name.as_str(), series.name_source.as_str()),
+        ("Sales", "=B1")
+    );
+    assert_eq!(series.values, "B2:B4");
+    assert_eq!(Some(series.color), Color::from_hex("087873"));
+    assert_eq!(chart.look.legend, LegendPlace::Right);
+    assert_eq!(chart.look.from_right, Some(false));
+}
+
+#[test]
+fn every_change_is_saved_and_leaves_unknown_settings_alone() {
+    type Check = fn(&ChartInfo) -> bool;
+    let some = |text: &str| Some(text.to_owned());
+    let sand = Color::from_hex("C98B4B").unwrap();
+    let source = with_unknown();
+    let changes: Vec<(ChartChange, Check)> = vec![
+        (C::Title(some("Boats <1> & 2")), |c| {
+            c.title.as_deref() == Some("Boats <1> & 2")
+        }),
+        (C::Title(None), |c| c.title.is_none() && c.look.has_no_title),
+        (C::Legend(LegendPlace::Hidden), |c| {
+            c.look.legend == LegendPlace::Hidden
+        }),
+        (C::Legend(LegendPlace::Top), |c| {
+            c.look.legend == LegendPlace::Top
+        }),
+        (C::Labels(true), |c| c.look.labels == Some(true)),
+        (C::AxisShown(false, false), |c| {
+            c.look.across.is_hidden && !c.look.up.is_hidden
+        }),
+        (C::AxisShown(true, false), |c| {
+            c.look.up.is_hidden && !c.look.across.is_hidden
+        }),
+        (C::AxisTitle(false, some("Month")), |c| {
+            c.look.across.title.as_deref() == Some("Month") && c.look.up.title.is_none()
+        }),
+        (C::AxisTitle(true, some("Tons")), |c| {
+            c.look.up.title.as_deref() == Some("Tons")
+                && c.title.as_deref() == Some("Sales & returns")
+        }),
+        (
+            C::Scale {
+                min: Some(-10.),
+                max: Some(50.),
+                step: Some(20.),
+            },
+            |c| (c.look.min, c.look.max, c.look.step) == (Some(-10.), Some(50.), Some(20.)),
+        ),
+        (C::Grid(false), |c| c.look.has_no_grid),
+        (C::FromRight(true), |c| c.look.from_right == Some(true)),
+        (C::Format(some("0.0\" t\"")), |c| {
+            c.look.format.as_deref() == Some("0.0\" t\"")
+        }),
+        (C::Color(0, sand), |c| {
+            Some(c.series[0].color) == Color::from_hex("C98B4B")
+        }),
+        (C::SeriesName(0, "Boats".into()), |c| {
+            c.series[0].name == "Boats" && c.series[0].name_source == "Boats"
+        }),
+        (C::SeriesName(0, "=A2".into()), |c| {
+            c.series[0].name == "Jan" && c.series[0].name_source == "=A2"
+        }),
+        (C::SeriesValues(0, "B3:B4".into()), |c| {
+            c.series[0].values == "B3:B4"
+        }),
+        (C::Categories("B2:B4".into()), |c| c.categories == "B2:B4"),
+        (C::Categories(String::new()), |c| c.categories.is_empty()),
+        (
+            C::Range {
+                cells: "A1:B3".into(),
+                in_rows: false,
+            },
+            |c| c.range.as_deref() == Some("A1:B3") && c.series[0].values == "B2:B3",
+        ),
+        (
+            C::AddSeries {
+                name: "Again".into(),
+                values: "=Quarter!$B$2:$B$4".into(),
+            },
+            |c| c.series.len() == 2 && c.series[1].values == "B2:B4",
+        ),
+    ];
+    for (what, check) in changes {
+        let mut session = open(&source);
+        let old = info(&session);
+        change(&mut session, &what).unwrap();
+        let new = info(&session);
+        assert!(check(&new), "{what:?} {new:?}");
+        let (again, parts) = saved(&session);
+        assert!(check(&info(&again)), "{what:?}");
+        let xml = text(&parts, CHART);
+        for setting in UNKNOWN {
+            assert!(xml.contains(setting), "{what:?} {setting}: {xml}");
+        }
+        assert!(session.undo());
+        assert_eq!(info(&session), old, "{what:?}");
+        assert!(session.redo());
+        assert_eq!(info(&session), new, "{what:?}");
+    }
+}
+
+#[test]
+fn another_kind_keeps_the_series_their_colors_and_the_axes() {
+    let mut session = open(&with_unknown());
+    let scale = C::Scale {
+        min: Some(0.),
+        max: None,
+        step: None,
+    };
+    change(&mut session, &scale).unwrap();
+    change(&mut session, &C::Labels(true)).unwrap();
+    let old = info(&session);
+    for kind in [ChartKind::Line, ChartKind::Area, ChartKind::Column] {
+        change(&mut session, &C::Kind(kind)).unwrap();
+        let new = info(&session);
+        assert_eq!((new.kind, &new.series), (kind, &old.series));
+        assert_eq!(new.look, old.look, "{kind:?}");
+        let (_, parts) = saved(&session);
+        for setting in UNKNOWN {
+            assert!(text(&parts, CHART).contains(setting), "{kind:?} {setting}");
+        }
+    }
+    change(&mut session, &C::Kind(ChartKind::Pie)).unwrap();
+    let pie = info(&session);
+    assert!(pie.changeable.data && !pie.changeable.axes);
+    let names: Vec<_> = pie.slices.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["Jan", "Feb", "Mar"]);
+    assert_eq!(pie.look.labels, Some(true));
+    let sand = Color::from_hex("C98B4B").unwrap();
+    change(&mut session, &C::Color(1, sand)).unwrap();
+    let pie = info(&session);
+    assert_eq!(pie.slices[1].1, sand);
+    assert_ne!(pie.slices[0].1, sand);
+    let error = change(&mut session, &C::Grid(false)).unwrap_err();
+    assert!(error.contains(CHART_FIXED_MESSAGE));
+    saved(&session);
+    change(&mut session, &C::Kind(ChartKind::Column)).unwrap();
+    assert!(info(&session).changeable.axes);
+    assert_eq!(info(&session).series[0].values, "B2:B4");
+    saved(&session);
+}
+
+/// Three months of two goods, with a chart that was just made.
+fn goods(rtl: bool) -> EditSession {
+    let mut session = EditSession::new_blank(rtl);
+    let rows = [
+        ["Month", "Dates", "Figs"],
+        ["Jan", "10", "15"],
+        ["Feb", "20", "25"],
+        ["Mar", "30", "35"],
+    ];
+    for (row, cells) in (0..).zip(rows) {
+        for (col, cell) in (0..).zip(cells) {
+            session.set_cell_input(0, row, col, cell).unwrap();
+        }
+    }
+    let cells = MergedRange::clamped(0, 0, 3, 2);
+    session.insert_chart(0, cells, ChartKind::Column).unwrap();
+    session
+}
+
+fn values(session: &EditSession) -> Vec<(String, String)> {
+    let series = info(session).series.into_iter();
+    series.map(|s| (s.name, s.values)).collect()
+}
+
+#[test]
+fn series_are_added_moved_removed_and_turned() {
+    let mut session = goods(false);
+    let two = |a: (&str, &str), b: (&str, &str)| {
+        [a, b].map(|(name, cells)| (name.to_owned(), cells.to_owned()))
+    };
+    let (dates, figs) = (("Dates", "B2:B4"), ("Figs", "C2:C4"));
+    assert_eq!(values(&session), two(dates, figs));
+    let colors = |session: &EditSession| -> Vec<Color> {
+        info(session).series.iter().map(|s| s.color).collect()
+    };
+    let old = colors(&session);
+    change(&mut session, &C::SwapSeries(0)).unwrap();
+    assert_eq!(values(&session), two(figs, dates));
+    // The color goes with the series.
+    assert_eq!(colors(&session), [old[1], old[0]]);
+    saved(&session);
+    change(&mut session, &C::RemoveSeries(0)).unwrap();
+    assert_eq!(values(&session), [("Dates".to_owned(), "B2:B4".to_owned())]);
+    let error = change(&mut session, &C::RemoveSeries(0)).unwrap_err();
+    assert!(error.contains(CHART_LAST_SERIES_MESSAGE));
+    let figs_again = C::AddSeries {
+        name: "=C1".into(),
+        values: "C2:C4".into(),
+    };
+    change(&mut session, &figs_again).unwrap();
+    assert_eq!(values(&session), two(dates, figs));
+    saved(&session);
+    let turned = C::Range {
+        cells: "A1:C4".into(),
+        in_rows: true,
+    };
+    change(&mut session, &turned).unwrap();
+    let chart = info(&session);
+    assert!(chart.in_rows);
+    assert_eq!(chart.range.as_deref(), Some("A1:C4"));
+    assert_eq!(chart.categories, "B1:C1");
+    let rows = [("Jan", "B2:C2"), ("Feb", "B3:C3"), ("Mar", "B4:C4")];
+    let rows = rows.map(|(name, cells)| (name.to_owned(), cells.to_owned()));
+    assert_eq!(values(&session), rows);
+    let (mut again, _) = saved(&session);
+    // The series still are about the cells.
+    again.set_cell_input(0, 1, 1, "77").unwrap();
+    let sheet = &again.workbook().sheets[0];
+    let shown = sheet.charts[0].resolved(again.workbook(), sheet);
+    assert_eq!(shown.series[0].cached_values, [77., 15.]);
+}
+
+#[test]
+fn what_cannot_be_drawn_is_refused_and_changes_nothing() {
+    let mut session = goods(false);
+    let old = info(&session);
+    let scale = |min, max, step| C::Scale { min, max, step };
+    let range = |cells: &str| C::Range {
+        cells: cells.into(),
+        in_rows: false,
+    };
+    let refused = [
+        (scale(Some(5.), Some(5.), None), CHART_SCALE_MESSAGE),
+        (scale(None, None, Some(0.)), CHART_SCALE_MESSAGE),
+        (scale(None, None, Some(0.0001)), CHART_SCALE_MESSAGE),
+        (scale(Some(f64::NAN), None, None), CHART_SCALE_MESSAGE),
+        (range("A1:A4"), CHART_RANGE_MESSAGE),
+        (range("H1:J9"), CHART_RANGE_MESSAGE),
+        (range("cells"), CHART_RANGE_MESSAGE),
+        (C::SeriesValues(0, "A2:A4".into()), CHART_CELLS_MESSAGE),
+        (C::SeriesValues(0, "B2:C4".into()), CHART_CELLS_MESSAGE),
+        (C::SeriesValues(0, String::new()), CHART_CELLS_MESSAGE),
+        (C::SeriesValues(9, "B2:B4".into()), CHART_GONE_MESSAGE),
+        (C::Categories("A1:B4".into()), CHART_LABELS_MESSAGE),
+        (C::Kind(ChartKind::Radar), CHART_FIXED_MESSAGE),
+    ];
+    for (what, message) in refused {
+        let error = change(&mut session, &what).unwrap_err();
+        assert!(error.contains(message), "{what:?} {error}");
+        assert_eq!(info(&session), old, "{what:?}");
+    }
+    session.set_cell_input(0, 1, 1, "-10").unwrap();
+    let error = change(&mut session, &C::Kind(ChartKind::Pie)).unwrap_err();
+    assert!(error.contains(CHART_NEGATIVE_MESSAGE));
+    // The chart was not touched, so there is nothing of it to undo.
+    assert!(session.undo());
+    assert_eq!(info(&session), old);
+    assert!(session.delete_chart(0, 1).is_err());
+    assert!(session.place_chart(0, 1, [0., 0., 99., 99.]).is_err());
+    assert!(session.place_chart(0, 0, [f64::NAN, 0., 99., 99.]).is_err());
+}
+
+const FROM: &str = "<from><col>2</col><colOff>0</colOff><row>5</row><rowOff>0</rowOff></from>";
+const EXT: &str = r#"<ext cx="5400000" cy="2700000"/>"#;
+
+#[test]
+fn a_chart_goes_where_it_is_put_in_every_kind_of_anchor() {
+    let to = "<to><col>7</col><colOff>9525</colOff><row>14</row><rowOff>0</rowOff></to>";
+    let anchors = [
+        ("oneCellAnchor", format!("{FROM}{EXT}")),
+        ("twoCellAnchor", format!("{FROM}{to}")),
+        (
+            "absoluteAnchor",
+            format!(r#"<pos x="952500" y="952500"/>{EXT}"#),
+        ),
+    ];
+    for (anchor, edges) in anchors {
+        let source = with(DRAWING, |xml| {
+            let old = format!("{FROM}{EXT}");
+            assert!(xml.contains(&old));
+            xml.replace(&old, &edges).replace("oneCellAnchor", anchor)
+        });
+        let mut session = open(&source);
+        let old = place(&session, 0);
+        for to in [
+            [333., 77., 410., 222.],
+            [0., 0., 64., 40.],
+            [5000., 9000., 300., 200.],
+        ] {
+            session.place_chart(0, 0, to).unwrap();
+            assert_near(place(&session, 0), to);
+            let (_, parts) = saved(&session);
+            let xml = text(&parts, DRAWING);
+            assert!(xml.contains(&format!("<{anchor}")), "{xml}");
+            assert!(xml.contains("Chart 1"));
+        }
+        // No smaller than what can still be taken with the pointer.
+        session.place_chart(0, 0, [-50., -50., 1., 1.]).unwrap();
+        assert_near(place(&session, 0), [0., 0., 32., 32.]);
+        for _ in 0..4 {
+            assert!(session.undo());
+        }
+        assert_near(place(&session, 0), old);
+    }
+}
+
+#[test]
+fn a_deleted_chart_leaves_nothing_in_the_file() {
+    let mut session = open(ONE);
+    let old = info(&session);
+    session.delete_chart(0, 0).unwrap();
+    let (again, parts) = saved(&session);
+    assert!(again.workbook().sheets[0].charts.is_empty());
+    assert!(parts.keys().all(|name| !name.contains("charts/")));
+    assert!(!text(&parts, "[Content_Types].xml").contains("chart1"));
+    assert!(session.undo());
+    assert_eq!(info(&session), old);
+    let (_, parts) = saved(&session);
+    assert!(parts.contains_key(CHART));
+    // Of two new ones, the other one stays.
+    let mut session = goods(true);
+    let cells = MergedRange::clamped(0, 0, 3, 1);
+    session.insert_chart(0, cells, ChartKind::Line).unwrap();
+    session.delete_chart(0, 0).unwrap();
+    let (again, _) = saved(&session);
+    assert_eq!(again.workbook().sheets[0].charts.len(), 1);
+    assert_eq!(info(&again).kind, ChartKind::Line);
+}
+
+#[test]
+fn a_copy_is_a_chart_of_its_own() {
+    let mut session = open(&with_unknown());
+    let [x, y, w, h] = place(&session, 0);
+    let copy = session.copy_chart(0, 0, (w, h)).unwrap();
+    assert!(copy.fits(&session));
+    let number = session.paste_chart(0, &copy, (x + 20., y + 20.)).unwrap();
+    assert_eq!(number, 1);
+    assert_near(place(&session, 1), [x + 20., y + 20., w, h]);
+    assert_eq!(session.chart_info(0, 1), session.chart_info(0, 0));
+    let title = C::Title(Some("Copy".into()));
+    session.change_chart(0, 1, &title).unwrap();
+    assert_eq!(info(&session).title.as_deref(), Some("Sales & returns"));
+    let (again, parts) = saved(&session);
+    assert_eq!(
+        again.chart_info(0, 1).unwrap().title.as_deref(),
+        Some("Copy")
+    );
+    let charts = parts.keys().filter(|n| n.starts_with("xl/charts/chart"));
+    assert_eq!(charts.clone().count(), 2);
+    for chart in charts {
+        for setting in UNKNOWN {
+            assert!(text(&parts, chart).contains(setting), "{chart} {setting}");
+        }
+    }
+    // Each object of a drawing has a number of its own.
+    let drawing = text(&parts, DRAWING);
+    let doc = roxmltree::Document::parse(&drawing).unwrap();
+    let ids: Vec<_> = doc
+        .descendants()
+        .filter(|n| n.tag_name().name() == "cNvPr")
+        .map(|n| n.attribute("id").unwrap())
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1]);
+    // After a row went in, the copy would be about other cells.
+    session.insert_rows(0, 0, 1).unwrap();
+    assert!(!copy.fits(&session));
+}
+
+#[test]
+fn a_new_chart_on_an_arabic_sheet_starts_from_the_right_and_can_turn() {
+    let mut session = goods(true);
+    assert_eq!(info(&session).look.from_right, None);
+    let title = C::AxisTitle(true, Some("بالطن".into()));
+    change(&mut session, &title).unwrap();
+    // Now the file says it, for Excel too.
+    assert_eq!(info(&session).look.from_right, Some(true));
+    let digits = "[$-2000401]#,##0";
+    change(&mut session, &C::Format(Some(digits.into()))).unwrap();
+    let (mut again, parts) = saved(&session);
+    let chart = info(&again);
+    assert_eq!(chart.look.format.as_deref(), Some(digits));
+    assert_eq!(chart.look.up.title.as_deref(), Some("بالطن"));
+    let path = parts.keys().find(|n| n.starts_with("xl/charts/chart"));
+    let xml = text(&parts, path.unwrap());
+    assert!(xml.contains(r#"<c:orientation val="maxMin"/>"#), "{xml}");
+    change(&mut again, &C::FromRight(false)).unwrap();
+    assert_eq!(info(&again).look.from_right, Some(false));
+    saved(&again);
+}

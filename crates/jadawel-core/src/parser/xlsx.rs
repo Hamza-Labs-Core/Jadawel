@@ -282,6 +282,20 @@ pub fn parse_xlsx_from_zip(
     };
     let mut read_sheets = HashSet::new();
 
+    // The charts of all sheets come before the first picture. Pictures may use up what is left
+    // of the limits that they share.
+    let mut read_rels = HashMap::new();
+    for (_, sheet_path, ..) in &sheet_entries {
+        if read_rels.contains_key(sheet_path) {
+            continue;
+        }
+        // If they cannot be read, that is said below.
+        if let Ok(rels) = load_part_rels(zip, sheet_path, limits) {
+            preserved.sheet_charts(zip, sheet_path, &rels, limits);
+            read_rels.insert(sheet_path.clone(), rels);
+        }
+    }
+
     for (sheet_name, sheet_path, index, visibility) in sheet_entries {
         let names = local_names.remove(&index).unwrap_or_default();
         let hidden = hidden_names.remove(&index).unwrap_or_default();
@@ -302,7 +316,10 @@ pub fn parse_xlsx_from_zip(
         };
 
         read_sheets.insert(sheet_path.to_ascii_lowercase());
-        let sheet_rels = load_part_rels(zip, &sheet_path, limits)?;
+        let sheet_rels = match read_rels.remove(&sheet_path) {
+            Some(rels) => rels,
+            None => load_part_rels(zip, &sheet_path, limits)?,
+        };
         let mut sheet = parse_worksheet(
             zip,
             &sheet_name,
@@ -2270,8 +2287,7 @@ fn parse_drawing(
     preserved: &mut PreservedParts,
     limits: &SecurityLimits,
 ) {
-    // All charts come before the first picture. Pictures may use up what is left of the limits
-    // that they share.
+    // Charts come before pictures here too: a file can call their links something else.
     let anchors = || doc.root_element().children().filter(|n| n.is_element());
     let anchors = anchors()
         .map(|n| (n, false))
@@ -3247,6 +3263,35 @@ impl PreservedParts {
                 warn!(part = %path, err = %e, "damaged chart; skipping");
                 self.damaged_charts.insert(path.to_owned());
                 None
+            }
+        }
+    }
+
+    /// Read the charts of a sheet, before anything else takes their place.
+    fn sheet_charts(
+        &mut self,
+        zip: &mut SafeZip,
+        sheet_path: &str,
+        rels: &HashMap<String, RelEntry>,
+        limits: &SecurityLimits,
+    ) {
+        let targets = |rels: &HashMap<String, RelEntry>, path: &str, kind: &str| {
+            let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+            let rels = rels.values();
+            let rels = rels.filter(|rel| !rel.external && rel.rel_type.ends_with(kind));
+            let paths = rels.filter_map(|rel| resolve_ooxml_target(dir, &rel.target).ok());
+            let mut paths: Vec<String> = paths.collect();
+            paths.sort_unstable();
+            paths
+        };
+        for drawing in targets(rels, sheet_path, "/drawing") {
+            if self.read(zip, &drawing, limits).is_none() {
+                continue;
+            }
+            let rels = self.read(zip, &rels_path_of(&drawing), limits);
+            let rels = rels.and_then(|c| parse_rels(&c.text?, limits).ok());
+            for chart in targets(&rels.unwrap_or_default(), &drawing, "/chart") {
+                self.part(zip, &chart, limits);
             }
         }
     }
