@@ -485,7 +485,7 @@ impl Editor {
         };
         self.category_hints.clear();
         self.cut_numbers.clear();
-        self.filter_values.borrow_mut().clear();
+        self.filter = filter::State::default();
         self.search = None;
         self.find_timer.stop();
         self.copied = None;

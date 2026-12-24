@@ -296,6 +296,7 @@ pub fn parse_xlsx_from_zip(
         }
     }
 
+    let mut filters = crate::filter::Pass::default();
     for (sheet_name, sheet_path, index, visibility) in sheet_entries {
         let names = local_names.remove(&index).unwrap_or_default();
         let hidden = hidden_names.remove(&index).unwrap_or_default();
@@ -338,7 +339,8 @@ pub fn parse_xlsx_from_zip(
             &mut preserved,
             limits,
         )?;
-        crate::filter::visibility(&wb, &sheet, crate::filter::Visibility::Open).apply(&mut sheet);
+        crate::filter::visibility(&wb, &sheet, crate::filter::Visibility::Open, &mut filters)
+            .apply(&mut sheet);
         sheet.visibility = visibility;
         (sheet.local_names, sheet.hidden_names) = (names, hidden);
         if let Some(kept) = sheet.kept.as_mut().and_then(Arc::get_mut) {
@@ -970,6 +972,8 @@ pub(crate) fn read_dxf(
             "fill" => {
                 style.fill = parse_fill_node(ch, theme_colors, indexed_colors, true);
                 dxf_style.fill_color = style.fill.background;
+                dxf_style.front_color = front_color(ch, theme_colors, indexed_colors)
+                    .filter(|front| Some(*front) != dxf_style.fill_color);
                 dxf_style.has_other_fill = style.fill.has_other_fill;
             }
             "border" => {
@@ -998,6 +1002,22 @@ pub(crate) fn read_dxf(
         }
     }
     Ok((style, dxf_style))
+}
+
+/// The first color of a fill that says that it is plain.
+fn front_color(
+    fill: Node<'_, '_>,
+    theme_colors: &[Color],
+    indexed_colors: &[Color],
+) -> Option<Color> {
+    let mut parts = fill.children();
+    let pattern = parts.find(|n| n.tag_name().name() == "patternFill")?;
+    if pattern.attribute("patternType") != Some("solid") {
+        return None;
+    }
+    let mut colors = pattern.children();
+    let color = colors.find(|n| n.tag_name().name() == "fgColor")?;
+    parse_color_node(color, theme_colors, indexed_colors)
 }
 
 fn parse_dxf_font_node(

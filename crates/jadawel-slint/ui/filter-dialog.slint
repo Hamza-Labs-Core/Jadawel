@@ -1,0 +1,423 @@
+// SPDX-License-Identifier: MPL-2.0
+// Sort the rows of a list, and choose which of them are shown.
+import { Tokens } from "@maktab-kit/kit.slint";
+import { Label, DialogButton } from "widgets.slint";
+import { Card, Entry } from "format-dialogs.slint";
+import { Check } from "table-dialog.slint";
+
+export struct FilterRow {
+    text: string,
+    /// 0 for a year or a value, 1 for a month, 2 for a day.
+    level: int,
+    /// 0 for none of it, 1 for all of it, 2 for a part.
+    state: int,
+    /// A year or a month, which opens and closes.
+    branch: bool,
+    open: bool,
+    /// It is a color.
+    painted: bool,
+    color: color,
+}
+
+export global FilterForm {
+    /// 0 values, 1 condition, 2 top and average, 3 date, 4 color, 5 copy rows.
+    in-out property <int> part;
+    in property <bool> has-numbers;
+    in property <bool> has-dates;
+    in property <[FilterRow]> rows;
+    in-out property <string> query;
+    in-out property <int> test-one;
+    in-out property <string> value-one;
+    /// 0 one condition, 1 both of two, 2 any of two.
+    in-out property <int> join;
+    in-out property <int> test-two;
+    in-out property <string> value-two;
+    in-out property <int> top;
+    in-out property <string> count;
+    in property <[FilterRow]> periods;
+    in-out property <int> period;
+    in property <[FilterRow]> colors;
+    /// -1 when none is chosen.
+    in-out property <int> color;
+    /// There was no time to look for all of them.
+    in property <bool> more-colors;
+    in-out property <string> list;
+    in-out property <string> criteria;
+    in-out property <string> target;
+    in-out property <bool> unique;
+    callback search(string);
+    callback toggle(int);
+    callback toggle-all(bool);
+    /// Open or close a year or a month. The row that is current after it.
+    callback fold(int, bool) -> int;
+    /// Fill `colors`, which stays empty until its part is opened.
+    callback find-colors();
+}
+
+/// Rows of which only those in view are drawn. The arrow keys go from one to the next.
+component FilterList inherits FocusScope {
+    in property <string> title;
+    in property <[FilterRow]> rows;
+    /// Names alone, instead of rows.
+    in property <[string]> names;
+    /// The rows are chosen one by one, not one of them.
+    in property <bool> ticks;
+    /// -1 for none, until a key or a click chooses one.
+    in-out property <int> current;
+    callback toggled(int);
+    callback folded(int, bool) -> int;
+    callback done();
+    private property <int> top;
+    private property <int> count: root.rows.length + root.names.length;
+    private property <int> shown: max(1, floor(root.height / 28px));
+    pure function text(row: int) -> string {
+        return row < 0 || row >= root.count ? "" : row < root.names.length ? root.names[row]
+            : root.rows[row].text != "" ? root.rows[row].text : Tokens.rtl ? "(فارغ)" : "(Blank)";
+    }
+    pure function state-name(row: int) -> string {
+        return !root.ticks || row < 0 || row >= root.rows.length ? ""
+            : root.rows[row].state == 1 ? (Tokens.rtl ? " · محدد" : " · selected")
+            : root.rows[row].state == 2 ? (Tokens.rtl ? " · محدد جزئيًا" : " · partly selected")
+            : (Tokens.rtl ? " · غير محدد" : " · not selected");
+    }
+    function scroll(to: int) { root.top = clamp(to, 0, max(0, root.count - root.shown)); }
+    public function go(to: int) {
+        root.current = clamp(to, 0, max(0, root.count - 1));
+        if (root.current < root.top) { root.scroll(root.current); }
+        else if (root.current >= root.top + root.shown) { root.scroll(root.current - root.shown + 1); }
+        else { root.scroll(root.top); }
+    }
+    public function start() {
+        if (root.current < 0) { root.scroll(0); } else { root.go(root.current); }
+        root.focus();
+    }
+    function fold(row: int, open: bool) { root.go(root.folded(row, open)); }
+
+    focus-on-click: false;
+    accessible-role: list; accessible-item-count: root.count;
+    accessible-label: root.title + (root.count > 0 && root.current >= 0 ? " · " + root.text(root.current) + root.state-name(root.current) : "");
+    key-pressed(ev) => {
+        if (ev.text == Key.UpArrow) { root.go(root.current - 1); return accept; }
+        if (ev.text == Key.DownArrow) { root.go(root.current + 1); return accept; }
+        if (ev.text == Key.PageUp) { root.go(root.current - root.shown); return accept; }
+        if (ev.text == Key.PageDown) { root.go(root.current + root.shown); return accept; }
+        if (ev.text == Key.Home) { root.go(0); return accept; }
+        if (ev.text == Key.End) { root.go(root.count - 1); return accept; }
+        if (root.ticks && ev.text == " ") { if (root.count > 0) { root.toggled(root.current); } return accept; }
+        if (root.ticks && root.count > 0 && (ev.text == Key.LeftArrow || ev.text == Key.RightArrow)) {
+            root.fold(root.current, (ev.text == Key.LeftArrow) == Tokens.rtl);
+            return accept;
+        }
+        if (ev.text == Key.Return) { root.done(); return accept; }
+        reject
+    }
+    Rectangle { border-radius: 6px; background: Tokens.base; border-width: 1px; border-color: Tokens.border-card; }
+    for i in root.shown: Rectangle {
+        private property <int> line: root.top + i;
+        private property <bool> has-row: self.line < root.count;
+        private property <FilterRow> own: root.rows[self.line];
+        private property <length> inset: 6px + self.own.level * 20px;
+        private property <bool> is-current: root.current == self.line;
+        visible: self.has-row;
+        x: 0px; y: i * 28px; width: root.width; height: 28px; border-radius: 6px;
+        background: self.is-current ? Tokens.accent-soft : transparent;
+        border-width: self.is-current && root.has-focus ? 2px : 0px; border-color: Tokens.focus;
+        accessible-role: list-item; accessible-label: root.text(self.line);
+        accessible-item-selected: self.is-current;
+        accessible-checkable: root.ticks; accessible-checked: root.ticks && self.own.state == 1;
+        accessible-action-default => { root.go(self.line); if (root.ticks) { root.toggled(self.line); } }
+        if self.own.branch: Label {
+            x: Tokens.rtl ? root.width - parent.inset - 16px : parent.inset; width: 16px; height: 28px;
+            horizontal-alignment: center; text: parent.own.open ? "⌄" : Tokens.rtl ? "‹" : "›";
+        }
+        if self.own.painted: Rectangle {
+            x: Tokens.rtl ? root.width - 32px : 8px; y: 5px; width: 24px; height: 18px; border-radius: 4px;
+            border-width: 1px; border-color: Tokens.border-control; background: parent.own.color;
+        }
+        Label {
+            private property <length> before: parent.own.painted ? 40px : parent.inset + (root.ticks ? 20px : 4px);
+            x: Tokens.rtl ? 32px : self.before; width: root.width - self.before - 32px; height: 28px;
+            font-weight: parent.is-current ? 600 : 500; text: root.text(parent.line);
+        }
+        if root.ticks || self.is-current: Label {
+            x: Tokens.rtl ? 6px : root.width - 26px; width: 20px; height: 28px; horizontal-alignment: center;
+            color: Tokens.accent-ink;
+            text: !root.ticks || parent.own.state == 1 ? "✓" : parent.own.state == 2 ? "–" : "○";
+        }
+    }
+    area := TouchArea {
+        private property <int> line: root.top + floor(self.mouse-y / 28px);
+        private property <length> across: Tokens.rtl ? self.width - self.mouse-x : self.mouse-x;
+        clicked => {
+            if (self.line < root.count) {
+                root.focus();
+                root.go(self.line);
+                if (root.ticks) {
+                    if (root.rows[root.current].branch && self.across < 26px + root.rows[root.current].level * 20px) {
+                        root.fold(root.current, !root.rows[root.current].open);
+                    } else { root.toggled(root.current); }
+                }
+            }
+        }
+        double-clicked => { if (!root.ticks) { root.done(); } }
+        scroll-event(ev) => {
+            if (ev.delta-y != 0px) { root.scroll(root.top + (ev.delta-y > 0px ? -2 : 2)); }
+            accept
+        }
+    }
+}
+
+export component FilterDialog inherits Rectangle {
+    in-out property <string> message;
+    in property <string> heading;
+    in property <bool> active;
+    /// The filter is from Excel and has a rule that only Excel understands.
+    in property <bool> preserved;
+    in property <bool> previous;
+    in property <bool> next;
+    /// Go to the column before or after this one.
+    callback move(int);
+    callback sort(int);
+    callback apply();
+    callback clear();
+    callback reapply();
+    callback cancel();
+    /// The condition whose test is chosen from the list: 1, 2, or 0 for none.
+    private property <int> choosing;
+    private property <[string]> tests: Tokens.rtl
+        ? ["يساوي", "لا يساوي", "أكبر من", "أكبر من أو يساوي", "أصغر من", "أصغر من أو يساوي", "يحتوي على", "لا يحتوي على", "يبدأ بـ", "ينتهي بـ"]
+        : ["is", "is not", "is greater than", "is greater than or equal to", "is less than", "is less than or equal to", "contains", "does not contain", "begins with", "ends with"];
+    private property <[string]> tops: Tokens.rtl
+        ? ["أكبر القيم، بالعدد", "أصغر القيم، بالعدد", "أكبر القيم، بالنسبة المئوية", "أصغر القيم، بالنسبة المئوية", "أعلى من المتوسط", "أقل من المتوسط"]
+        : ["Largest, by number", "Smallest, by number", "Largest, by percent", "Smallest, by percent", "Above average", "Below average"];
+    private property <[string]> parts: Tokens.rtl
+        ? ["القيم", "شرط", "الأعلى", "التاريخ", "اللون", "نسخ الصفوف"]
+        : ["Values", "Condition", "Top", "Date", "Color", "Copy rows"];
+    private property <[string]> hints: Tokens.rtl
+        ? ["تنقّل بالأسهم وحدّد بمفتاح المسافة. يفتح السهمان الأيسر والأيمن السنوات والأشهر ويغلقانها.",
+            "اكتب التاريخ مثل \u{2068}2026-12-31\u{2069}. تحل \u{2068}*\u{2069} محل أي نص، و\u{2068}?\u{2069} محل حرف واحد.",
+            "تُحسب كل صفوف العمود، حتى التي تخفيها تصفية عمود آخر.",
+            "يبدأ الأسبوع يوم الأحد. اختر «إعادة التطبيق» في يوم آخر لتحديث الصفوف.",
+            FilterForm.more-colors ? "لم يكفِ الوقت للعثور على كل الألوان." : FilterForm.colors.length == 0 ? "لا توجد ألوان في هذا العمود." : "تشمل الألوان ألوان الجداول وقواعد التنسيق.",
+            "اكتب الشروط في خلايا أولًا: عنوان عمود من القائمة، وتحته شرط مثل \u{2068}>1000\u{2069}."]
+        : ["Use the arrow keys to move and Space to select. Left and Right close and open years and months.",
+            "Type a date as 2026-12-31. * stands for any text and ? for one character.",
+            "All rows of the column count, also those that the filter of another column hides.",
+            "Weeks begin on Sunday. Choose Reapply on another day to bring the rows up to date.",
+            FilterForm.more-colors ? "Not all colors could be found in time." : FilterForm.colors.length == 0 ? "This column has no colors." : "The colors of tables and formatting rules count too.",
+            "Type the conditions in cells first: a column title of the list, and under it a condition such as >1000."];
+    pure function start(p: length, w: length) -> length { return Tokens.rtl ? 564px - p - w : p; }
+    pure function has-part(part: int) -> bool {
+        return part == 2 ? FilterForm.has-numbers : part == 3 ? FilterForm.has-dates : true;
+    }
+    function focus-part() {
+        if (root.preserved) { clear-filter.focus(); }
+        else if (FilterForm.part == 0) { values.start(); }
+        else if (FilterForm.part == 1) { value-one.start(); }
+        else if (FilterForm.part == 2) { tops.start(); }
+        else if (FilterForm.part == 3) { periods.start(); }
+        else if (FilterForm.part == 4) { colors.start(); }
+        else { criteria.start(); }
+    }
+    public function open() {
+        root.choosing = 0;
+        values.current = 0;
+        root.focus-part();
+    }
+    public function show-part(part: int) {
+        if (part == 4) { FilterForm.find-colors(); }
+        FilterForm.part = part;
+        root.message = "";
+        root.choosing = 0;
+        root.focus-part();
+    }
+    /// Keep Tab inside the dialog. `true` when the focus went round.
+    public function wrap(backwards: bool) -> bool {
+        if (root.preserved) {
+            if (backwards && clear-filter.has-focus) { close-filter.focus(); return true; }
+            if (!backwards && close-filter.has-focus) { clear-filter.focus(); return true; }
+            return false;
+        }
+        if (backwards && before.has-focus) { apply-filter.focus(); return true; }
+        if (!backwards && apply-filter.has-focus) { before.focus(); return true; }
+        return false;
+    }
+    /// Escape closes the list of tests first. `true` when it was open.
+    public function step-back() -> bool {
+        if (root.choosing == 0) { return false; }
+        root.leave-tests();
+        return true;
+    }
+    function choose(which: int) {
+        root.choosing = which;
+        test-list.current = which == 1 ? FilterForm.test-one : FilterForm.test-two;
+        test-list.start();
+    }
+    function leave-tests() {
+        let is-first = root.choosing == 1;
+        root.choosing = 0;
+        if (is-first) { value-one.start(); } else { value-two.start(); }
+    }
+    function take-test() {
+        if (root.choosing == 1) { FilterForm.test-one = test-list.current; } else { FilterForm.test-two = test-list.current; }
+        root.leave-tests();
+    }
+
+    background: Tokens.scrim;
+    TouchArea { scroll-event(ev) => { accept } }
+    Card {
+        title: root.preserved ? (Tokens.rtl ? "تصفية نشطة" : "Active filter") : root.heading;
+        width: 600px; height: root.preserved ? 180px : 486px;
+        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+        if root.preserved: Label {
+            x: 18px; y: 44px; width: 564px; height: 66px; wrap: word-wrap; color: root.message != "" ? Tokens.err-ink : Tokens.ink;
+            text: root.message != "" ? root.message : Tokens.rtl ? "تستخدم هذه الورقة قاعدة من Excel. تبقى الصفوف المخفية كما هي حتى تمسح التصفية." : "This sheet uses an Excel filter rule. Hidden rows stay as saved until you clear the filter.";
+        }
+        Rectangle {
+            visible: !root.preserved; x: 18px; y: 44px; width: 564px; height: 390px;
+            before := DialogButton { x: root.start(0px, 135px); y: 0px; width: 135px; ghost: true; available: root.previous;
+                label: Tokens.rtl ? "العمود السابق" : "Previous column"; clicked => { root.move(-1); } }
+            DialogButton { x: root.start(143px, 135px); y: 0px; width: 135px; ghost: true; available: root.next;
+                label: Tokens.rtl ? "العمود التالي" : "Next column"; clicked => { root.move(1); } }
+            DialogButton { x: root.start(286px, 135px); y: 0px; width: 135px; ghost: true;
+                label: Tokens.rtl ? "فرز تصاعدي" : "Ascending"; clicked => { root.sort(1); } }
+            DialogButton { x: root.start(429px, 135px); y: 0px; width: 135px; ghost: true;
+                label: Tokens.rtl ? "فرز تنازلي" : "Descending"; clicked => { root.sort(-1); } }
+            Rectangle {
+                y: 38px; height: 30px; width: 564px; border-radius: 6px; background: Tokens.control;
+                for name[i] in root.parts: DialogButton {
+                    x: root.start(3px + i * 93px, 93px); y: 3px; width: 93px; segment: true;
+                    active: FilterForm.part == i; available: root.has-part(i);
+                    label: name; description: name + (self.active ? (Tokens.rtl ? " · محدد" : " · selected") : "");
+                    clicked => { root.show-part(i); }
+                }
+            }
+
+            Rectangle {
+                visible: FilterForm.part == 0; y: 76px; width: 564px; height: 268px;
+                Entry {
+                    x: root.start(0px, 332px); y: 0px; width: 332px; words: true; hint: true;
+                    name: Tokens.rtl ? "ابحث في القيم" : "Search the values"; text <=> FilterForm.query;
+                    edited(text) => { FilterForm.search(text); values.go(0); }
+                    accepted => { root.apply(); }
+                }
+                DialogButton { x: root.start(340px, 108px); y: 0px; width: 108px; ghost: true;
+                    label: Tokens.rtl ? "تحديد الكل" : "Select all"; clicked => { FilterForm.toggle-all(true); } }
+                DialogButton { x: root.start(456px, 108px); y: 0px; width: 108px; ghost: true;
+                    label: Tokens.rtl ? "إلغاء الكل" : "Select none"; clicked => { FilterForm.toggle-all(false); } }
+                values := FilterList {
+                    y: 38px; width: 564px; height: 224px; ticks: true; enabled: FilterForm.part == 0;
+                    title: Tokens.rtl ? "القيم" : "Values"; rows: FilterForm.rows;
+                    toggled(row) => { FilterForm.toggle(row); }
+                    folded(row, open) => { return FilterForm.fold(row, open); }
+                    done => { root.apply(); }
+                }
+            }
+
+            Rectangle {
+                visible: FilterForm.part == 1 && root.choosing == 0; y: 76px; width: 564px; height: 268px;
+                DialogButton {
+                    x: root.start(0px, 224px); y: 4px; width: 224px; ghost: true; label: root.tests[FilterForm.test-one] + "   ⌄";
+                    description: (Tokens.rtl ? "الشرط الأول: " : "First condition: ") + root.tests[FilterForm.test-one];
+                    clicked => { root.choose(1); }
+                }
+                value-one := Entry {
+                    x: root.start(232px, 332px); y: 4px; width: 332px; words: true;
+                    name: Tokens.rtl ? "قيمة الشرط الأول" : "Value of the first condition"; text <=> FilterForm.value-one;
+                    accepted => { root.apply(); }
+                }
+                Rectangle {
+                    y: 46px; height: 30px; width: 564px; border-radius: 6px; background: Tokens.control;
+                    for name[i] in (Tokens.rtl ? ["شرط واحد", "كلا الشرطين", "أحد الشرطين"] : ["One condition", "And", "Or"]): DialogButton {
+                        x: root.start(3px + i * 186px, 186px); y: 3px; width: 186px; segment: true; active: FilterForm.join == i;
+                        label: name; description: name + (self.active ? (Tokens.rtl ? " · محدد" : " · selected") : "");
+                        clicked => { FilterForm.join = i; if (i > 0) { value-two.start(); } }
+                    }
+                }
+                DialogButton {
+                    x: root.start(0px, 224px); y: 88px; width: 224px; ghost: true; label: root.tests[FilterForm.test-two] + "   ⌄";
+                    available: FilterForm.join > 0;
+                    description: (Tokens.rtl ? "الشرط الثاني: " : "Second condition: ") + root.tests[FilterForm.test-two];
+                    clicked => { root.choose(2); }
+                }
+                value-two := Entry {
+                    x: root.start(232px, 332px); y: 88px; width: 332px; words: true; visible: FilterForm.join > 0;
+                    name: Tokens.rtl ? "قيمة الشرط الثاني" : "Value of the second condition"; text <=> FilterForm.value-two;
+                    accepted => { root.apply(); }
+                }
+            }
+            test-list := FilterList {
+                visible: FilterForm.part == 1 && root.choosing != 0; enabled: self.visible;
+                y: 76px; width: 564px; height: 280px;
+                title: Tokens.rtl ? "الشرط" : "Condition"; names: root.tests;
+                done => { root.take-test(); }
+            }
+
+            Rectangle {
+                visible: FilterForm.part == 2; y: 76px; width: 564px; height: 268px;
+                tops := FilterList {
+                    x: 0px; y: 0px; width: 564px; height: 168px; enabled: FilterForm.part == 2;
+                    title: Tokens.rtl ? "الأعلى والمتوسط" : "Top and average"; names: root.tops; current <=> FilterForm.top;
+                    done => { root.apply(); }
+                }
+                Label { x: root.start(0px, 224px); y: 180px; width: 224px; height: 30px;
+                    text: FilterForm.top > 3 ? "" : FilterForm.top > 1 ? (Tokens.rtl ? "النسبة، من 1 إلى 100" : "Percent, from 1 to 100") : (Tokens.rtl ? "العدد، من 1 إلى 500" : "How many, from 1 to 500"); }
+                Entry {
+                    x: root.start(232px, 120px); y: 180px; width: 120px; visible: FilterForm.top <= 3;
+                    name: Tokens.rtl ? "العدد أو النسبة" : "Number or percent"; text <=> FilterForm.count;
+                    accepted => { root.apply(); }
+                }
+            }
+            periods := FilterList {
+                visible: FilterForm.part == 3; enabled: self.visible; y: 76px; width: 564px; height: 252px;
+                title: Tokens.rtl ? "التاريخ" : "Date"; rows: FilterForm.periods; current <=> FilterForm.period;
+                done => { root.apply(); }
+            }
+            colors := FilterList {
+                visible: FilterForm.part == 4; enabled: self.visible; y: 76px; width: 564px; height: 252px;
+                title: Tokens.rtl ? "اللون" : "Color"; rows: FilterForm.colors; current <=> FilterForm.color;
+                done => { root.apply(); }
+            }
+            Rectangle {
+                visible: FilterForm.part == 5; y: 76px; width: 564px; height: 268px;
+                Label { x: root.start(0px, 224px); y: 4px; width: 224px; height: 30px; text: Tokens.rtl ? "القائمة مع عناوينها" : "List with its titles"; }
+                Entry { x: root.start(232px, 332px); y: 4px; width: 332px; name: Tokens.rtl ? "القائمة مع عناوينها" : "List with its titles";
+                    text <=> FilterForm.list; accepted => { root.apply(); } }
+                Label { x: root.start(0px, 224px); y: 42px; width: 224px; height: 30px; text: Tokens.rtl ? "خلايا الشروط" : "Cells with the conditions"; }
+                criteria := Entry { x: root.start(232px, 332px); y: 42px; width: 332px; name: Tokens.rtl ? "خلايا الشروط" : "Cells with the conditions";
+                    text <=> FilterForm.criteria; accepted => { root.apply(); } }
+                Label { x: root.start(0px, 224px); y: 80px; width: 224px; height: 30px; text: Tokens.rtl ? "النسخ إلى الخلية" : "Copy to the cell"; }
+                Entry { x: root.start(232px, 332px); y: 80px; width: 332px; name: Tokens.rtl ? "النسخ إلى الخلية" : "Copy to the cell";
+                    text <=> FilterForm.target; accepted => { root.apply(); } }
+                Check { y: 122px; width: 564px; text: Tokens.rtl ? "نسخ الصفوف المتكررة مرة واحدة" : "Copy repeated rows only once";
+                    checked: FilterForm.unique; toggled => { FilterForm.unique = !FilterForm.unique; } }
+            }
+            // In the middle between the lists and the buttons, with room for two lines.
+            help := Label {
+                visible: root.choosing == 0; y: 338px + (52px - self.height) / 2; height: self.preferred-height; width: 564px;
+                wrap: word-wrap; accessible-live-region: polite;
+                color: root.message != "" ? Tokens.err-ink : Tokens.ink-body;
+                text: root.message != "" ? root.message : root.hints[FilterForm.part];
+            }
+        }
+        clear-filter := DialogButton {
+            x: root.start(0px, 124px) + 18px; y: parent.height - 46px; width: 124px; ghost: true;
+            visible: root.active; label: Tokens.rtl ? "مسح التصفية" : "Clear filter";
+            clicked => { root.clear(); }
+        }
+        DialogButton {
+            x: root.start(132px, 124px) + 18px; y: parent.height - 46px; width: 124px; ghost: true;
+            visible: root.active && !root.preserved; label: Tokens.rtl ? "إعادة التطبيق" : "Reapply";
+            clicked => { root.reapply(); }
+        }
+        close-filter := DialogButton {
+            x: root.start(324px, 110px) + 18px; y: parent.height - 46px; width: 110px;
+            label: Tokens.rtl ? "إلغاء" : "Cancel"; clicked => { root.cancel(); }
+        }
+        apply-filter := DialogButton {
+            x: root.start(440px, 124px) + 18px; y: parent.height - 46px; width: 124px; primary: true; visible: !root.preserved;
+            label: FilterForm.part == 5 ? (Tokens.rtl ? "نسخ" : "Copy") : (Tokens.rtl ? "تطبيق" : "Apply");
+            clicked => { root.apply(); }
+        }
+    }
+}

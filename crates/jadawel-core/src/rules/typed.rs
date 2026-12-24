@@ -161,7 +161,7 @@ fn may_be_number(plain: &str) -> bool {
 
 /// What a value is that somebody types for a rule. It is read as in a cell, and a part of a
 /// hundred and a date count as numbers too.
-pub(super) fn typed(wb: &Workbook, text: &str) -> Result<CellValue> {
+pub(crate) fn typed(wb: &Workbook, text: &str) -> Result<CellValue> {
     let plain = wb.region.plain(text);
     let standard = wb.region.standard(&plain).unwrap_or_default();
     let number = || match standard.strip_suffix('%') {
@@ -187,7 +187,7 @@ pub(super) fn typed(wb: &Workbook, text: &str) -> Result<CellValue> {
 }
 
 /// A number of the file as a date, if it is one and can be read back as the same number.
-pub(super) fn date_text(wb: &Workbook, n: f64) -> Option<String> {
+pub(crate) fn date_text(wb: &Workbook, n: f64) -> Option<String> {
     let (year, month, day) = crate::hijri::excel_serial_to_date_parts(n.floor(), wb.date_1904)?;
     let mut text = format!("{year:04}-{month:02}-{day:02}");
     if n.fract() != 0. {

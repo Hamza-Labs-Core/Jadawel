@@ -1,7 +1,7 @@
 //! Drive the same Slint actions and key capture path as the desktop editor.
 use jadawel_core::model::{Hyperlink, ImagePlaceholder, MergedRange};
 use jadawel_core::{parse_file, Cell, CellValue, EditSession, SecurityLimits, Sheet, Workbook};
-use jadawel_slint::{bind_editor, EditAction as A, JadawelEditor};
+use jadawel_slint::{bind_editor, EditAction as A, FilterForm, JadawelEditor};
 use slint::platform::{Key, WindowEvent};
 use slint::{ComponentHandle, LogicalSize, Model, SharedString};
 
@@ -2208,6 +2208,8 @@ fn toolbar_preserves_quick_commands() {
         (32, "Move to the title bar"),
         (33, "Check for updates"),
         (34, "Sort and filter"),
+        (121, "Reapply filter"),
+        (122, "Copy matching rows"),
         (35, "Insert chart"),
         (200, "Open a file"),
         (40, "Find in sheet"),
@@ -2517,7 +2519,7 @@ fn filter_keyboard_and_sort_actions_keep_full_rows_in_both_directions() {
         w.invoke_focus_grid();
         filter_shortcut(&w);
         assert_eq!(w.get_dialog(), "filter");
-        assert_eq!(w.get_filter_values().row_count(), 2);
+        assert_eq!(w.global::<FilterForm>().get_rows().row_count(), 2);
         press(&w, " ");
         press(&w, Key::Return);
         assert!(w.get_filter_active());
@@ -2604,13 +2606,12 @@ fn filter_shortcut(w: &JadawelEditor) {
 
 #[test]
 fn preserved_filter_only_offers_clear_and_cancel() {
-    let data = include_bytes!("../../jadawel-core/tests/filters/top-ten.xlsx");
-    let w =
-        editor(EditSession::open(data, Some("top-ten.xlsx"), &SecurityLimits::default()).unwrap());
+    let data = include_bytes!("../../jadawel-core/tests/filters/icon.xlsx");
+    let w = editor(EditSession::open(data, Some("icon.xlsx"), &SecurityLimits::default()).unwrap());
     assert!(w.get_filter_active() && w.get_filter_preserved());
     filter_shortcut(&w);
     assert_eq!(w.get_dialog(), "filter");
-    assert_eq!(w.get_filter_values().row_count(), 0);
+    assert_eq!(w.global::<FilterForm>().get_rows().row_count(), 0);
     press(&w, Key::Escape);
     assert!(w.get_filter_active());
     filter_shortcut(&w);

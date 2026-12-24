@@ -16,22 +16,44 @@ The first row stays in place. Sorting moves whole rows, with every column of eac
 
 Jadawel does not sort rows that hold merged cells, array formulas, results of a [formula that fills more than one cell](03-enter-and-edit.md#formulas-that-fill-more-than-one-cell) or hidden rows. It also does not sort a sheet with comments or hyperlinks, or rows of which only some have a formatting rule. Give the rule all the rows first.
 
-### Show only some values
+### Show only some rows
 
-The dialog lists the values of the column. The ticked values stay visible.
+Choose what to look for at the top of the dialog, and then **Apply**. Rows that do not match are hidden, not deleted. Go to another column with **Previous column** or **Next column** and filter that one too: then only rows that match both stay.
 
-- Click a value to tick or untick it.
-- Choose **Select all** or **Select none**.
-- A column with many values has more than one page. Choose **Previous page** or **Next page**.
-- Choose **Apply**.
+- **Values** lists what the column holds. Tick what should stay. Dates are in years, months and days: click the arrow of a year to open it, or tick the whole year.
+- **Condition** compares each cell with what you type: is, is not, greater or less than, contains, begins with, ends with. Choose **And** or **Or** for a second condition. A condition that is empty stands for blank cells. In a text, `*` stands for any characters and `?` for one.
+- **Top** shows the largest or smallest numbers, by number or by percent, or those above or below the average.
+- **Date** shows a period such as last month or this year, or one month or quarter of any year. Weeks begin on Sunday.
+- **Color** shows the rows in which a cell or its text has a color. The colors of tables and formatting rules count too.
+
+For example, to see only orders over 1,000 from last month, choose **Condition**, **is greater than** and `1000` for the amounts, and **Apply**. Open the dialog again on the dates, and choose **Date**, **Last month** and **Apply**.
 
 The toolbar button stays highlighted while a filter is on. To end the filter, open the dialog and choose **Clear filter**.
 
-With the keyboard: use the arrow keys to move through the values, <kbd>Space</kbd> to tick or untick, and <kbd>Enter</kbd> to apply.
+### Search the values
+
+Type in the field above the list. The search does not tell apart letters with and without Arabic marks, or the forms of alef: `احمد` also finds `أحمد`. Months are found by their names. What is found is ticked, and **Apply** shows only that.
+
+### Bring a filter up to date
+
+After an edit, a hidden row appears if it now matches the filter. A visible row that no longer matches stays until you choose **Reapply** in the dialog, or run **Reapply filter** from the command field. Inserting or deleting rows or columns also looks at all rows again. With a heavy filter, such as one over very many rows or long texts, a hidden row may stay hidden until you choose **Reapply**.
+
+Filters by the largest or smallest numbers, by the average, or by a period such as **Last month** keep the limits they had when you applied them. Choose **Reapply** to use the current numbers and date.
+
+### Copy the rows that match
+
+When one filter is not enough, write the conditions in cells and copy the rows that match them:
+
+1. In empty cells, type the title of a column, just as it is in the list, and the condition under it, such as `>1000`, `<>Cairo` or `Cairo`. A text alone finds what begins with it. Conditions in one row must all be true. Of several rows, one is enough.
+2. Click a cell of the list and run **Copy matching rows** from the command field, or choose **Copy rows** in the dialog.
+3. Type the cells with the conditions, and the cell for the copy. It needs empty cells beside the list, on the same sheet.
+4. Tick **Copy repeated rows only once** if you want each row once. Choose **Copy**.
+
+The copy has the values and formats of the rows, not their formulas. Rows that a filter hides are not copied.
 
 ### A filter made in Excel
 
-If the sheet already has an Excel filter rule that Jadawel cannot edit, the dialog says: “This sheet uses an Excel filter rule. Hidden rows stay as saved until you clear the filter.” It offers **Clear filter** and **Cancel** only.
+Jadawel opens the filters of Excel and saves its own so that Excel shows the same ones. A filter by icon, or by hours and minutes, stays in the file but cannot be changed. Then the dialog says: “This sheet uses an Excel filter rule. Hidden rows stay as saved until you clear the filter.” It offers **Clear filter** and **Cancel** only.
 
 ## Format cells as a table
 

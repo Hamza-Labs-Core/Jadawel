@@ -387,6 +387,8 @@ struct State {
     ready: Vec<Option<Arc<Ready>>>,
     slow: HashSet<usize>,
     cells: HashMap<(u32, u32), Option<Arc<Look>>>,
+    /// Those for which a rule was left out because it takes too long.
+    unsure: HashSet<(u32, u32)>,
 }
 
 /// The formatting rules of one sheet, for one state of the workbook.
@@ -506,12 +508,25 @@ impl SheetRules {
             self.rules.fails[slowest].fetch_add(1, Ordering::Relaxed);
             // What was found with it does not go with what is found without it.
             state.cells.clear();
+            state.unsure.clear();
         }
         let found = cells.iter().filter_map(|at| {
             let look = state.cells.get(at)?.as_ref()?;
             Some((*at, Arc::clone(look)))
         });
         found.collect()
+    }
+
+    /// The same, without the cells for which a rule was left out because it takes too long.
+    pub(crate) fn sure_looks(
+        &self,
+        wb: &Workbook,
+        cells: &[(u32, u32)],
+    ) -> HashMap<(u32, u32), Option<Arc<Look>>> {
+        let mut looks = self.looks(wb, cells);
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let sure = cells.iter().filter(|at| !state.unsure.contains(at));
+        sure.map(|at| (*at, looks.remove(at))).collect()
     }
 
     /// Returns the slowest rule if the time was not enough.
@@ -524,6 +539,7 @@ impl SheetRules {
     ) -> Result<(), usize> {
         if state.cells.len() > MAX_CELLS {
             state.cells.clear();
+            state.unsure.clear();
         }
         let mut costs = vec![0; near.len()];
         let Some(mut checks) = Checks::new(wb, &mut state.shared, self.now) else {
@@ -541,6 +557,7 @@ impl SheetRules {
                 let rule = &self.rules.list[*index];
                 let before = checks.work();
                 let found = if state.slow.contains(index) {
+                    state.unsure.insert(at);
                     Found::Unknown
                 } else {
                     let ready = match &state.ready[*index] {
@@ -1034,4 +1051,28 @@ fn bar(number: f64, (low, high): (f64, f64), rule: &BarRule) -> Option<Bar> {
     }
     let place = |number: f64| (number - low) / (high - low);
     Some(bar(place(0.), place(number), Some(place(0.))))
+}
+
+#[test]
+fn a_rule_that_takes_too_long_leaves_its_cells_unsure() {
+    let mut s = crate::EditSession::new_blank(false);
+    for row in 0..4 {
+        s.set_cell_input(0, row, 0, "5").unwrap();
+    }
+    let spec = RuleSpec {
+        test: RuleTest::Compare(Compare::Greater, "1".into(), String::new()),
+        format: ReadyLook::GreenFillDarkText.format(),
+        stop: false,
+    };
+    let area = MergedRange::clamped(0, 0, 1, 0);
+    s.add_format_rule(0, &[area], &spec).unwrap();
+    let cells = [(0, 0), (1, 0), (2, 0), (3, 0)];
+    let rules = SheetRules::for_sheet(s.workbook(), 0, None, None).unwrap();
+    let looks = rules.sure_looks(s.workbook(), &cells);
+    assert!(looks[&(1, 0)].is_some() && looks[&(2, 0)].is_none());
+
+    rules.rules.fails[0].store(MAX_FAILS, Ordering::Relaxed);
+    let rules = SheetRules::for_sheet(s.workbook(), 0, None, Some(&rules)).unwrap();
+    let looks = rules.sure_looks(s.workbook(), &cells);
+    assert!(!looks.contains_key(&(1, 0)) && looks[&(2, 0)].is_none());
 }

@@ -141,10 +141,12 @@ When the arrow keys move through the text, which the status bar shows as **Edit*
 
 | Keys | What it does |
 | --- | --- |
-| Arrow keys | Move through the values |
+| <kbd>↑</kbd>, <kbd>↓</kbd>, <kbd>PageUp</kbd>, <kbd>PageDown</kbd>, <kbd>Home</kbd>, <kbd>End</kbd> | Move through a list |
+| <kbd>→</kbd>, <kbd>←</kbd> | Open or close a year or a month |
 | <kbd>Space</kbd> | Tick or untick a value |
+| <kbd>Tab</kbd>, <kbd>Shift+Tab</kbd> | Move between the list, the fields and the buttons |
 | <kbd>Enter</kbd> | Apply |
-| <kbd>Esc</kbd> | Cancel |
+| <kbd>Esc</kbd> | Close the list of conditions, or cancel |
 
 ## In a dialog
 
