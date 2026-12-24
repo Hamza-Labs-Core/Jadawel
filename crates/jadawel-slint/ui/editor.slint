@@ -181,6 +181,11 @@ export component JadawelEditor inherits Window {
     callback point-key(string, bool, bool, int, int) -> int;
     /// A press on the grid while a cell is typed, in the same way. -1: it is not for the formula.
     callback point-at(float, float, bool, int, int) -> int;
+    /// Another sheet while a formula is typed: its place in the list, the caret and the other end
+    /// of the selection. Returns where the caret goes, or -1 if no cell can stand there.
+    callback visit-sheet(int, int, int) -> int;
+    /// The cell of the formula, with its sheet, while another sheet is shown.
+    in property <string> home-cell;
     /// What was picked stays as it is.
     callback end-pointing();
     /// What the keys do now, as the status bar says it.
@@ -535,6 +540,23 @@ export component JadawelEditor inherits Window {
         if (to < 0) { return false; }
         root.place-caret(to);
         return true;
+    }
+    function go-to-sheet(index: int) {
+        if (root.writes-formula && !root.update-installing && (root.inline-edit || root.pending)) {
+            // A click on the list takes the focus, but not the caret.
+            let to = formula.has-focus || (!entry.has-focus && root.in-formula)
+                ? root.visit-sheet(index,formula.cursor-position-byte-offset,formula.anchor-position-byte-offset)
+                : root.visit-sheet(index,entry.cursor-position-byte-offset,entry.anchor-position-byte-offset);
+            if (to >= 0) {
+                // The cell is on the other sheet, so the formula goes on in the formula bar.
+                root.in-formula = true;
+                root.inline-edit = false;
+                formula.focus();
+                formula.set-selection-offsets(to,to);
+                return;
+            }
+        }
+        root.run-action(EditAction.select-sheet,index);
     }
     public function open-find() {
         if (root.update-installing || root.dialog != "" || !root.action(EditAction.commit,0)) { return; }
@@ -1111,6 +1133,12 @@ export component JadawelEditor inherits Window {
                     root.end-pointing();
                     return accept;
                 }
+                if (root.writes-formula && (ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.shift
+                    && (ev.text == Key.PageUp || ev.text == Key.PageDown)) {
+                    let next = root.active-sheet + (ev.text == Key.PageUp ? -1 : 1);
+                    if (next >= 0 && next < root.sheets.length) { root.go-to-sheet(next); }
+                    return accept;
+                }
                 if ((root.entering || root.pointed != "") && (ev.text == Key.UpArrow || ev.text == Key.DownArrow
                     || ev.text == Key.LeftArrow || ev.text == Key.RightArrow)) {
                     return root.arrow-in-text(ev.text == Key.UpArrow ? "up" : ev.text == Key.DownArrow ? "down"
@@ -1292,7 +1320,7 @@ export component JadawelEditor inherits Window {
                 Rectangle {
                     x: root.ui-rtl ? 12px : 134px; width: parent.width - 146px; y: 2px; height: 32px; clip: true;
                     formula := Field { horizontal-alignment: root.ui-rtl ? right : left; text <=> root.draft; width: 100%; height: 100%; read-only: root.read-only || root.update-installing; enabled: !root.update-installing;
-                        accessible-label: root.ui-rtl ? "شريط الصيغة" : "Formula bar";
+                        accessible-label: (root.ui-rtl ? "شريط الصيغة" : "Formula bar") + (root.home-cell == "" ? "" : " " + root.home-cell);
                         edited => { root.end-pointing(); }
                         changed has-focus => {
                             if (self.has-focus) {
@@ -1345,7 +1373,7 @@ export component JadawelEditor inherits Window {
                     for sheet[i] in root.sheets: Tool {
                         x: 0px; y: i * 36px; width: 204px; height: 34px; size: 12px;
                         label: sheet; list-item: true; active: i == root.active-sheet; available: !root.update-installing;
-                        clicked => { root.run-action(EditAction.select-sheet,i); }
+                        clicked => { root.go-to-sheet(i); }
                     }
                 }
                 if !root.structure: Rectangle {
@@ -1696,6 +1724,7 @@ export component JadawelEditor inherits Window {
                     horizontal-alignment: root.ui-rtl ? right : left;
                     color: Tokens.ink-body; font-size: 12px; overflow: elide;
                     text: (root.mode-name == "" ? "" : root.mode-name + "   ·   ")
+                        + (root.home-cell == "" ? "" : (root.ui-rtl ? "الصيغة في " : "Formula in ") + root.home-cell + "   ·   ")
                         + (root.cut-note != "" ? root.cut-note : root.sheet-name + (root.filled-note == "" ? "" : "   ·   " + root.filled-note)
                         + (root.count == "" ? "" :
                         (root.ui-rtl ? "   ·   العدد: " : "   ·   Count: ") + root.count)

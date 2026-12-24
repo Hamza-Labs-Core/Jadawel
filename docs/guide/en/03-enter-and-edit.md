@@ -31,7 +31,8 @@ You do not have to type `B2` yourself. Type `=`, and then point at the cell:
 - <kbd>Ctrl</kbd> with an arrow goes to the edge of the filled cells.
 - Click the header of a column or a row for all of it, as in `=SUM(B:B)`.
 - After <kbd>F2</kbd>, a double-click or a click in the formula bar, the mouse picks cells and the arrows move through the text. Press <kbd>F2</kbd> again to pick with the arrows.
-- Cells are picked on the sheet that is shown. For a cell of another sheet, type the name of the sheet: `=Prices!B2`.
+- For a cell of another sheet, click that sheet in the list, or press <kbd>Ctrl+Page Up</kbd> or <kbd>Ctrl+Page Down</kbd>. The formula stays open in the formula bar. Pick the cell there, and it gets the name of the sheet: `=Prices!B2`.
+- <kbd>Enter</kbd> keeps the formula and <kbd>Esc</kbd> drops it. Both bring you back to its cell. The status bar says which cell that is while you are on another sheet.
 
 ## What the text becomes
 

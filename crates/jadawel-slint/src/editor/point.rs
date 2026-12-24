@@ -2,12 +2,12 @@
 //! The arrows and the mouse while a cell is typed: they pick the cells of a formula, or leave
 //! the cell.
 use super::*;
-use jadawel_core::formula::{reference_text, takes_reference};
+use jadawel_core::formula::{reference_on_sheet, reference_text, takes_reference};
 use jadawel_core::layout::HeaderHit;
 use jadawel_core::model::MergedRange;
 
 /// The arrow goes through the text, or the click is not for the formula.
-const NOT_HERE: i32 = -1;
+pub(super) const NOT_HERE: i32 = -1;
 /// The text is complete and the arrow leaves the cell.
 const LEAVE: i32 = -2;
 /// The formula is not finished, so the arrow goes through the text and stores nothing.
@@ -16,19 +16,23 @@ const UNFINISHED: i32 = -3;
 /// Cells that were picked for the formula and can still be changed with the next key.
 pub(super) struct Pick {
     /// The formula with them. Anything typed after it ends the picking.
-    draft: SharedString,
+    pub(super) draft: SharedString,
     /// Where they are in it, in bytes.
-    start: usize,
-    end: usize,
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) sheet: usize,
     cells: SelectionRange,
     /// Whole columns (`true`) or rows, picked by their headers.
     lines: Option<bool>,
+    /// What has the frame: all of a merged cell.
+    pub(super) marked: MergedRange,
 }
 
 /// Where the next cells go in the formula, and what is there now.
-struct Target {
-    start: usize,
-    end: usize,
+pub(super) struct Target {
+    pub(super) start: usize,
+    pub(super) end: usize,
+    /// Nothing if they are on another sheet. The next ones still take their place.
     picked: Option<(SelectionRange, Option<bool>)>,
 }
 
@@ -70,7 +74,7 @@ impl Editor {
         self.pick.take().is_some()
     }
 
-    fn target(&self, w: &Window, caret: (i32, i32)) -> Target {
+    pub(super) fn target(&self, w: &Window, caret: (i32, i32)) -> Target {
         let byte = |at: i32| usize::try_from(at).unwrap_or_default();
         let (caret, anchor) = (byte(caret.0), byte(caret.1));
         let pick = self.pick.as_ref();
@@ -78,7 +82,7 @@ impl Editor {
             Some(pick) => Target {
                 start: pick.start,
                 end: pick.end,
-                picked: Some((pick.cells, pick.lines)),
+                picked: (pick.sheet == self.sheet).then_some((pick.cells, pick.lines)),
             },
             None => Target {
                 start: caret.min(anchor),
@@ -172,7 +176,9 @@ impl Editor {
             (Some(HeaderHit::Column(index)), _) => ((index, index), Some(true)),
             (Some(HeaderHit::Row(index)), _) => ((index, index), Some(false)),
             // The edges set a size, and the corner selects the sheet.
-            (Some(_), _) | (None, None) => return NOT_HERE,
+            // Neither is for a formula that is not finished.
+            (Some(_), _) => return target.end as i32,
+            (None, None) => return NOT_HERE,
             (None, Some(cell)) => (cell, was),
         };
         if extend && lines != was {
@@ -230,7 +236,10 @@ impl Editor {
             };
             marked = area;
         }
-        let text = reference_text(area);
+        let text = match self.home {
+            Some(_) => reference_on_sheet(&self.current().name, area),
+            None => reference_text(area),
+        };
         let (before, after) = (&draft[..target.start], &draft[target.end..]);
         let new: SharedString = format!("{before}{text}{after}").into();
         let end = target.start + text.len();
@@ -241,15 +250,17 @@ impl Editor {
             draft: new,
             start: target.start,
             end,
+            sheet: self.sheet,
             cells,
             lines,
+            marked,
         });
         self.paint(w);
         end as i32
     }
 }
 
-fn can_stand(draft: &str, target: &Target) -> bool {
+pub(super) fn can_stand(draft: &str, target: &Target) -> bool {
     let has_decimal_comma = crate::region::region().has_decimal_comma == Some(true);
     takes_reference(draft, target.start, target.end, has_decimal_comma)
 }

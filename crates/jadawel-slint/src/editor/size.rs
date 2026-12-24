@@ -92,7 +92,9 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
         let Some(hit) = e.layout.header_at(x, y, &e.viewport) else {
             return false;
         };
-        let result = e.commit(&w).map(|()| e.press_header(hit, x, y, extend));
+        let result = e
+            .commit_here(&w)
+            .map(|()| e.press_header(hit, x, y, extend));
         e.finish(&w, result);
         e.show_held(&w);
         true
@@ -142,7 +144,7 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
         };
         let lines = e.held_lines(column, index);
         let sheet = e.sheet;
-        let result = e.commit(&w).and_then(|()| {
+        let result = e.commit_here(&w).and_then(|()| {
             if column {
                 e.session.fit_cols(sheet, lines)
             } else {
@@ -169,7 +171,7 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
             HeaderHit::Column(index) | HeaderHit::ColumnEdge(index) => (true, index),
             HeaderHit::Row(index) | HeaderHit::RowEdge(index) => (false, index),
         };
-        let result = e.commit(&w).map(|()| {
+        let result = e.commit_here(&w).map(|()| {
             // The menu is for the selected lines when the pointer is on one of them.
             if e.whole(column).is_none_or(|lines| !lines.contains(&index)) {
                 e.select_lines(column, index, false);

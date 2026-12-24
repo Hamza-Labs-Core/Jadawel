@@ -104,6 +104,11 @@ pub fn reference_text(area: MergedRange) -> String {
     )
 }
 
+/// The same on another sheet: `Data!B2` or `'ورقة'!B2:C5`.
+pub fn reference_on_sheet(sheet: &str, area: MergedRange) -> String {
+    crate::edit::format_sheet_qualifier(sheet) + &reference_text(area)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,5 +215,16 @@ mod tests {
         assert_eq!(area(1, 1, 4, 2), "B2:C5");
         assert_eq!(area(0, 1, MAX_EXCEL_ROWS - 1, 2), "B:C");
         assert_eq!(area(1, 0, 4, MAX_EXCEL_COLS - 1), "2:5");
+        for (sheet, wanted) in [
+            ("Data", "Data!B2"),
+            ("ورقة", "'ورقة'!B2"),
+            ("Bob's", "'Bob''s'!B2"),
+            ("My data", "'My data'!B2"),
+            ("Q1", "'Q1'!B2"),
+            ("2026", "'2026'!B2"),
+        ] {
+            let text = reference_on_sheet(sheet, MergedRange::clamped(1, 1, 1, 1));
+            assert_eq!(text, wanted);
+        }
     }
 }

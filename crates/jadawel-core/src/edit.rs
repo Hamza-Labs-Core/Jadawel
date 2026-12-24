@@ -4626,7 +4626,8 @@ pub(crate) fn quote_sheet_names(formula: &str) -> std::borrow::Cow<'_, str> {
     out.into()
 }
 
-fn format_sheet_qualifier(name: &str) -> String {
+/// `Data!` or `'2026'!`, as it stands before a cell.
+pub(crate) fn format_sheet_qualifier(name: &str) -> String {
     let simple = !name.is_empty()
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         && !name.as_bytes()[0].is_ascii_digit()
