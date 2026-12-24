@@ -563,6 +563,9 @@ pub(super) struct Form {
     rank: Option<String>,
 }
 
+/// What was drawn for the rules in the list.
+type Pictures = Vec<(RuleSpec, Image)>;
+
 /// The open pane.
 #[derive(Default)]
 pub(super) struct Pane {
@@ -570,7 +573,7 @@ pub(super) struct Pane {
     /// What the list shows: the revision, the sheet, the language and the page.
     listed: Option<(u64, usize, bool, bool, i32)>,
     /// The pictures of the list, and the page and direction that they are for.
-    drawn: (Option<(bool, bool, i32)>, Vec<(RuleSpec, Image)>),
+    drawn: (Option<(bool, bool, i32)>, Pictures),
 }
 
 /// Put new rows in a model and keep those that are there, so that a field which has the
