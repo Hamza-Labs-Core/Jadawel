@@ -18,12 +18,15 @@ To leave a cell without keeping what you typed, press <kbd>Esc</kbd>. <kbd>Ctrl+
 
 ## What the text becomes
 
-- A number such as `42` or `3.5` becomes a number.
+- A number such as `42`, `3.5`, `1,000` or `5%` becomes a number. Arabic digits work too. If your region writes decimals with a comma, numbers with a comma stay text.
+- `31/12/2026` becomes a date, with the day and the month in the order of your computer's region. `2026-12-31` and `31 Dec 2026` are the same everywhere. An impossible date, such as `30/2/2026`, stays text.
+- `8:30`, `20:30` or `8:30 pm` becomes a time.
+- A cell without a number format gets one that shows the number or the date as you typed it.
 - `TRUE` or `FALSE` becomes a true or false value.
 - Text that starts with `=` becomes a formula, for example `=A1*3`.
 - A formula can use whole columns and rows: `=SUM(A:A)` adds up column A, and `=SUM(4:4)` row 4. Only the cells that are filled are read.
 - Whole columns also work with a condition: `=SUM((A:A="Fig")*B:B)` adds up column B where column A says Fig. Outside a function they mean one cell: `=A:A*2` doubles the cell of column A in the same row.
-- Text that starts with `'` stays text, for example `'00123`. The apostrophe is not shown in the cell.
+- Text that starts with `'` stays text, for example `'00123` or `'1/2/2026`. The apostrophe is not shown in the cell.
 - In a cell with the **Text** number format, everything you type stays text, formulas too. A formula that is already there can still be edited.
 - A number with a leading zero, such as `00123`, stays text.
 - Anything else stays text.

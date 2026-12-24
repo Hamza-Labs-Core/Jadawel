@@ -455,6 +455,11 @@ impl EditSession {
         &self.wb
     }
 
+    /// How numbers and dates are typed on this computer.
+    pub fn set_region(&mut self, region: crate::typing::Region) {
+        self.wb.region = region;
+    }
+
     /// Most recent recalculation for this revision, including sheet operations.
     /// Style and view edits inherit it. Opening a workbook is cache-first.
     pub fn recalc_report(&self) -> &RecalcReport {
@@ -955,7 +960,7 @@ impl EditSession {
                         },
                     );
                 } else {
-                    let val = typed_value(wb, target_style, raw);
+                    let (val, target_style) = typed_value(wb, target_style, raw);
                     wb.sheets[sheet_idx].set_cell(
                         row,
                         col,
@@ -4056,19 +4061,15 @@ pub fn used_part(sheet: &Sheet, mut range: MergedRange) -> MergedRange {
     range
 }
 
-/// The value of what is typed in a cell with this style. A date is typed by its digits.
-fn typed_value(wb: &Workbook, style_id: usize, raw: &str) -> CellValue {
-    if wb.format_code_for(style_id) == Some("@") {
-        // A cell for text keeps what is typed, such as 007.
-        return CellValue::text(raw);
-    }
-    let date = raw.contains('-')
-        && wb
-            .format_code_for(style_id)
-            .is_some_and(crate::numfmt::is_calendar_date);
-    date.then(|| crate::hijri::parse_iso_datetime_to_serial(raw, wb.date_1904))
-        .flatten()
-        .map_or_else(|| parse_literal_input(raw), CellValue::Number)
+/// The value of what is typed in a cell with this style, and the style that it gets.
+fn typed_value(wb: &mut Workbook, style_id: usize, raw: &str) -> (CellValue, usize) {
+    let (value, format) = crate::typing::typed(wb, style_id, raw);
+    let Some(format) = format else {
+        return (value, style_id);
+    };
+    let mut style = wb.style(style_id).clone();
+    style.num_fmt_code = Some(format.into());
+    (value, intern_style_in(wb, style))
 }
 
 pub(crate) fn parse_literal_input(raw: &str) -> CellValue {
@@ -4100,16 +4101,6 @@ pub(crate) fn parse_literal_input(raw: &str) -> CellValue {
         }
     }
     CellValue::text(raw)
-}
-
-/// Whether `text` must be shown with a leading `'` while editing, because typing it back
-/// without one would store a formula, number, boolean or error instead of this text.
-pub fn text_needs_quote_prefix(text: &str) -> bool {
-    text.starts_with(['=', '\''])
-        || !matches!(
-            parse_literal_input(text),
-            CellValue::Text(_) | CellValue::RichText(_)
-        )
 }
 
 pub(crate) fn drawings_too_large() -> JadawelError {

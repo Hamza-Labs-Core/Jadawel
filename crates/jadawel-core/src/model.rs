@@ -1238,6 +1238,8 @@ pub struct Workbook {
     /// Which state the references to cells and sheets are in, and those to tables.
     /// Undo brings back the state from before.
     pub(crate) references: (u64, u64),
+    /// How numbers and dates are typed on this computer. It is not in the file.
+    pub region: crate::typing::Region,
 }
 
 /// A number for a new state of references that no other state has.
@@ -1297,6 +1299,7 @@ impl Workbook {
             steps: Vec::new(),
             drawing_change: DrawingChange::None,
             references: (0, 0),
+            region: Default::default(),
         }
     }
 

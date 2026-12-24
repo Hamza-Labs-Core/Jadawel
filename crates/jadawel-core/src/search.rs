@@ -318,7 +318,7 @@ impl FindMatcher {
 }
 
 impl Workbook {
-    /// What is typed to get this cell: its formula with the `=`, a date by its digits, or
+    /// What is typed to get this cell: its formula with the `=`, a date or a time by its digits, or
     /// the plain value.
     pub fn input_text(&self, cell: &Cell) -> String {
         if let Some(formula) = &cell.formula {
@@ -327,17 +327,9 @@ impl Workbook {
         let CellValue::Number(n) = &cell.value else {
             return cell.value.to_plain_string();
         };
-        let is_date = n.fract() == 0.0
-            && self
-                .format_code_for(cell.style_id)
-                .is_some_and(crate::numfmt::is_calendar_date);
-        let date = is_date
-            .then(|| crate::hijri::excel_serial_to_date_parts(*n, self.date_1904))
-            .flatten();
-        match date {
-            Some((year, month, day)) => format!("{year:04}-{month:02}-{day:02}"),
-            None => n.to_string(),
-        }
+        self.format_code_for(cell.style_id)
+            .and_then(|code| crate::typing::moment_text(self, *n, code))
+            .unwrap_or_else(|| n.to_string())
     }
 }
 

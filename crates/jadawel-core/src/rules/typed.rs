@@ -9,7 +9,7 @@ use crate::model::{CellValue, Workbook};
 use crate::Result;
 
 /// The text with the digits and signs of a formula. Marks for the direction are left out.
-fn plain(text: &str) -> String {
+pub(crate) fn plain(text: &str) -> String {
     let sign = |c: char| {
         Some(match c {
             '٠'..='٩' => char::from(b'0' + (c as u32 - '٠' as u32) as u8),
@@ -48,7 +48,7 @@ fn without_commas(text: &str) -> Option<String> {
     is_right.then(|| text.replace(',', ""))
 }
 
-fn read_number(plain: &str) -> Option<f64> {
+pub(crate) fn read_number(plain: &str) -> Option<f64> {
     match parse_literal_input(&without_commas(plain)?) {
         CellValue::Number(n) => Some(n),
         _ => None,

@@ -1,0 +1,257 @@
+// SPDX-License-Identifier: MPL-2.0
+//! What becomes of numbers, dates and times that somebody types in a cell.
+use jadawel_core::typing::{DateStyle, Region};
+use jadawel_core::{CellValue, EditSession, StylePatch};
+
+fn region(pattern: &str) -> Region {
+    Region {
+        dates: DateStyle::from_pattern(pattern),
+        ..Default::default()
+    }
+}
+
+fn book(pattern: &str) -> EditSession {
+    let mut s = EditSession::new_blank(false);
+    s.set_region(region(pattern));
+    s
+}
+
+fn value(s: &EditSession) -> CellValue {
+    let cell = s.workbook().sheets[0].get_cell(0, 0);
+    cell.map(|cell| cell.value.clone()).unwrap_or_default()
+}
+
+fn format(s: &EditSession) -> String {
+    let style = s.workbook().sheets[0].get_cell(0, 0).unwrap().style_id;
+    let code = s.workbook().format_code_for(style);
+    code.unwrap_or("General").to_owned()
+}
+
+/// Type in an empty cell: what it shows then.
+fn shown(s: &mut EditSession, text: &str) -> String {
+    s.set_cell_input(0, 0, 0, text).unwrap();
+    let shown = s.workbook().sheets[0].formatted_cell_text(0, 0, s.workbook());
+    // Taking it back also takes back the format.
+    let after = (value(s), format(s));
+    assert!(s.undo());
+    assert!(s.workbook().sheets[0].get_cell(0, 0).is_none());
+    assert!(s.redo());
+    assert_eq!((value(s), format(s)), after);
+    shown.to_string()
+}
+
+fn draft(s: &EditSession) -> String {
+    let cell = s.workbook().sheets[0].get_cell(0, 0).unwrap();
+    s.workbook().input_text(cell)
+}
+
+/// 31 December 2025.
+const DAY: f64 = 46_022.;
+
+#[test]
+fn numbers_with_commas_and_arabic_digits_are_numbers() {
+    for (text, number, wanted) in [
+        ("1,000", 1000., "1,000"),
+        ("-1,234,567", -1_234_567., "-1,234,567"),
+        ("1,234.5", 1234.5, "1,234.50"),
+        ("٥٠", 50., "50"),
+        ("٣٫٥", 3.5, "3.5"),
+        ("١٬٠٠٠", 1000., "1,000"),
+        ("\u{200f}٥٠ ", 50., "50"),
+        ("5%", 0.05, "5%"),
+        ("12.5 %", 0.125, "12.50%"),
+        ("٥٠٪", 0.5, "50%"),
+    ] {
+        let mut s = book("dd/MM/yyyy");
+        assert_eq!(shown(&mut s, text), wanted, "{text}");
+        assert_eq!(value(&s), CellValue::Number(number), "{text}");
+    }
+    // They count in a sum.
+    let mut s = book("dd/MM/yyyy");
+    for (row, text) in ["1,000", "٥٠"].iter().enumerate() {
+        s.set_cell_input(0, row as u32, 1, text).unwrap();
+    }
+    s.set_cell_input(0, 0, 0, "=SUM(B1:B2)").unwrap();
+    assert_eq!(value(&s), CellValue::Number(1050.));
+}
+
+#[test]
+fn the_region_says_which_part_of_a_date_comes_first() {
+    for (pattern, text, wanted) in [
+        ("dd/MM/yyyy", "31/12/2025", "31/12/2025"),
+        ("dd/MM/yyyy", "31-12-2025", "31-12-2025"),
+        ("dd/MM/yyyy", "٣١/١٢/٢٠٢٥", "31/12/2025"),
+        ("dd/MM/yyyy", "31/12/25", "31/12/2025"),
+        ("dd.MM.yyyy", "31.12.2025", "31.12.2025"),
+        ("M/d/yyyy", "12/31/2025", "12/31/2025"),
+        ("yyyy-MM-dd", "25-12-31", "2025-12-31"),
+    ] {
+        let mut s = book(pattern);
+        assert_eq!(shown(&mut s, text), wanted, "{text}");
+        assert_eq!(value(&s), CellValue::Number(DAY), "{text}");
+    }
+    let april = |pattern: &str| {
+        let mut s = book(pattern);
+        s.set_cell_input(0, 0, 0, "4/5/2026").unwrap();
+        value(&s)
+    };
+    // 4 May and 5 April.
+    assert_eq!(april("dd/MM/yyyy"), CellValue::Number(46_146.));
+    assert_eq!(april("M/d/yyyy"), CellValue::Number(46_117.));
+    assert_eq!(april(""), CellValue::text("4/5/2026"));
+}
+
+#[test]
+fn dates_that_are_the_same_everywhere_need_no_region() {
+    for (text, wanted) in [
+        ("2025-12-31", "2025-12-31"),
+        ("2025/12/31", "2025/12/31"),
+        ("31 Dec 2025", "31 Dec 2025"),
+        ("31-dec-25", "31-Dec-2025"),
+        ("Dec 31, 2025", "Dec 31, 2025"),
+        ("31 December 2025", "31 December 2025"),
+        ("31 ديسمبر 2025", "31 ديسمبر 2025"),
+        ("٣١ ديسمبر ٢٠٢٥", "31 ديسمبر 2025"),
+        ("31 كانون الأول 2025", "31/12/2025"),
+    ] {
+        let mut s = book("");
+        assert_eq!(shown(&mut s, text), wanted, "{text}");
+        assert_eq!(value(&s), CellValue::Number(DAY), "{text}");
+    }
+    let mut s = book("");
+    assert_eq!(shown(&mut s, "Dec 2025"), "Dec 2025");
+    assert_eq!(value(&s), CellValue::Number(DAY - 30.));
+}
+
+#[test]
+fn times_are_parts_of_a_day() {
+    for (text, number, wanted) in [
+        ("12:00", 0.5, "12:00"),
+        ("6:00 pm", 0.75, "6:00 PM"),
+        ("6 AM", 0.25, "6:00 AM"),
+        ("06:00:00", 0.25, "6:00:00"),
+        ("30:00", 1.25, "30:00:00"),
+        ("31/12/2025 18:00", DAY + 0.75, "31/12/2025 18:00"),
+        ("2025-12-31 6:00 pm", DAY + 0.75, "2025-12-31 6:00 PM"),
+    ] {
+        let mut s = book("dd/MM/yyyy");
+        assert_eq!(shown(&mut s, text), wanted, "{text}");
+        assert_eq!(value(&s), CellValue::Number(number), "{text}");
+    }
+}
+
+#[test]
+fn what_is_not_certain_stays_a_text() {
+    let mut s = book("dd/MM/yyyy");
+    for text in [
+        "12/31/2025",
+        "30/2/2025",
+        "31.12.2025",
+        "1/2",
+        "1.2.3",
+        "1,00",
+        "1,5",
+        "10,00,000",
+        "00123",
+        "٠٠١٢٣",
+        "01/05/1447",
+        "31/12/10000",
+        "12:75",
+        "25:00 pm",
+        "5 م",
+        "Room 12",
+        "May I 2025",
+        "31 Decem 2025",
+        "31/12-2025",
+        "+20 100 000 0000",
+        "2025-12-31-1",
+        "5%%",
+        "'1,000",
+        "'31/12/2025",
+    ] {
+        s.set_cell_input(0, 0, 0, text).unwrap();
+        let text = text.trim_start_matches('\'');
+        assert_eq!(value(&s), CellValue::text(text), "{text}");
+    }
+    // A comma before the parts of one.
+    s.set_region(Region {
+        has_decimal_comma: true,
+        ..region("dd/MM/yyyy")
+    });
+    s.set_cell_input(0, 0, 0, "1,000").unwrap();
+    assert_eq!(value(&s), CellValue::text("1,000"));
+}
+
+#[test]
+fn a_cell_keeps_the_format_that_it_has() {
+    let with = |code: &str, text: &str| {
+        let mut s = book("dd/MM/yyyy");
+        let patch = StylePatch {
+            num_fmt_code: Some(Some(code.into())),
+            ..Default::default()
+        };
+        s.set_range_style(0, 0, 0, 0, 0, &patch).unwrap();
+        s.set_cell_input(0, 0, 0, text).unwrap();
+        (value(&s), format(&s))
+    };
+    let number = CellValue::Number;
+    let own = |code: &str| code.to_owned();
+    assert_eq!(with("0.00", "1,000"), (number(1000.), own("0.00")));
+    assert_eq!(
+        with("d mmmm yyyy", "31/12/2025"),
+        (number(DAY), own("d mmmm yyyy"))
+    );
+    assert_eq!(with("0.00", "31/12/2025"), (number(DAY), own("dd/mm/yyyy")));
+    assert_eq!(with("@", "1,000"), (CellValue::text("1,000"), own("@")));
+    assert_eq!(
+        with("@", "31/12/2025"),
+        (CellValue::text("31/12/2025"), own("@"))
+    );
+}
+
+/// Committing a cell without a change must not change it.
+#[test]
+fn what_is_shown_while_editing_is_read_as_the_same_value() {
+    for pattern in ["dd/MM/yyyy", "M/d/yyyy", "yyyy-MM-dd", "dd.MM.yyyy", ""] {
+        let mut s = book(pattern);
+        for text in [
+            "2026-05-04",
+            "2026-05-04 08:07",
+            "2026-05-04 23:59:59",
+            "08:07",
+            "8:07:06 pm",
+            "31:10",
+            "1,234.5",
+            "7%",
+            "May 2026",
+        ] {
+            s.set_cell_input(0, 0, 0, text).unwrap();
+            let before = (value(&s), format(&s));
+            assert!(matches!(before.0, CellValue::Number(_)), "{text}");
+            let typed = draft(&s);
+            s.set_cell_input(0, 0, 0, &typed).unwrap();
+            assert_eq!(
+                (value(&s), format(&s)),
+                before,
+                "{pattern}: {text}, {typed}"
+            );
+        }
+    }
+    let mut s = book("dd/MM/yyyy");
+    s.set_cell_input(0, 0, 0, "2026-05-04").unwrap();
+    assert_eq!(draft(&s), "04/05/2026");
+    s.set_cell_input(0, 0, 0, "8:07 pm").unwrap();
+    assert_eq!(draft(&s), "20:07");
+}
+
+/// A text of an opened file that looks like a number does not become one by itself.
+#[test]
+fn a_text_that_looks_like_a_number_is_shown_with_an_apostrophe() {
+    let s = book("dd/MM/yyyy");
+    for text in ["1,000", "٥٠", "31/12/2025", "12:30", "5%"] {
+        assert!(s.workbook().text_needs_quote_prefix(text), "{text}");
+    }
+    for text in ["12/31/2025", "Room 12", "1,5"] {
+        assert!(!s.workbook().text_needs_quote_prefix(text), "{text}");
+    }
+}
