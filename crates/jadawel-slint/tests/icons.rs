@@ -206,7 +206,7 @@ fn editor_buttons_are_named_by_their_tooltips_in_both_languages() {
     ] {
         button(&w, label);
     }
-    // A dialog: Cancel is an icon, the main action keeps its label.
+    // A dialog: every button says what it does in words.
     w.invoke_open_dialog("discard".into(), "".into());
     button(&w, "Cancel");
     button(&w, "Discard changes");
@@ -241,12 +241,26 @@ fn editor_tooltips_show_on_hover_after_the_delay_and_on_focus() {
     assert_eq!(tip(&w).as_deref(), Some("Orange"));
     leave(&w);
 
-    // Opening a dialog focuses Cancel: its tooltip shows at once.
+    // An icon reached with the keyboard shows its tooltip at once.
     w.set_ui_rtl(true);
-    w.invoke_open_dialog("discard".into(), "".into());
+    w.invoke_open_find();
+    w.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Tab.into(),
+    });
     wait(1);
-    assert_eq!(tip(&w).as_deref(), Some("إلغاء"));
-    // Esc closes the dialog, and the tooltip with it.
+    assert_eq!(tip(&w).as_deref(), Some("النتيجة السابقة"));
+    w.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Escape.into(),
+    });
+    wait(1);
+    assert_eq!(tip(&w), None);
+
+    // A dialog focuses Cancel, which has its word on it and needs no tooltip.
+    w.invoke_open_dialog("discard".into(), "".into());
+    wait(delay + 50);
+    let cancel = button(&w, "إلغاء");
+    assert!(cancel.size().width >= 90., "Cancel is a button with a word");
+    assert_eq!(tip(&w), None);
     w.window().dispatch_event(WindowEvent::KeyPressed {
         text: Key::Escape.into(),
     });

@@ -113,6 +113,16 @@ fn settle(wb: &Workbook, at: CellCoord, expr: &mut Expr, asked: Asked, names: us
             match name.as_str() {
                 "SUMPRODUCT" => return args.iter().all(|arg| works_in_product(wb, at, arg, names)),
                 "LET" => return settle_let(wb, at, args.clone(), asked, names),
+                // It takes a list apart like `SUMPRODUCT`: `LOOKUP(2,1/(A1:A9<>""),B1:B9)`.
+                "LOOKUP" => {
+                    return args.iter_mut().enumerate().all(|(index, arg)| {
+                        if index == 0 {
+                            settle(wb, at, arg, Asked::Inside, names)
+                        } else {
+                            works_in_product(wb, at, arg, names)
+                        }
+                    });
+                }
                 // Older versions of Excel only have it for blocks.
                 "TRANSPOSE" => return false,
                 // A whole row or column, which is not one value.

@@ -13,6 +13,7 @@ pub(crate) struct Shared {
     totals: HashMap<RangeKey, RangeTotals>,
     blocks: HashMap<(usize, u32, u32), conditions::Blocks>,
     too_long: Vec<RangeKey>,
+    fillers: HashMap<usize, Arc<[(u32, u32)]>>,
     /// The cells that have no known result, once they were looked for.
     in_doubt: Option<BTreeSet<CellCoord>>,
     /// There are too many of them to look at.
@@ -150,12 +151,6 @@ impl<'a> Checks<'a> {
         let wb = self.wb;
         let mut expr = wb.parse_formula(formula, self.limits.max_depth).ok()?;
         tables::resolve(wb, at, &mut expr);
-        let mut settled = expr.clone();
-        settle_lines(wb, at, &mut settled, None);
-        let is_single = settled == expr;
-        if !is_single {
-            settle_lines(wb, at, &mut expr, Some(1));
-        }
         let mut ctx = EvalCtx {
             limits: &self.limits,
             now: self.now,
@@ -173,9 +168,19 @@ impl<'a> Checks<'a> {
             totals: Some(std::mem::take(&mut self.shared.totals)),
             blocks: std::mem::take(&mut self.shared.blocks),
             too_long: std::mem::take(&mut self.shared.too_long),
+            fillers: std::mem::take(&mut self.shared.fillers),
             circular: &self.none,
             seed: random_seed(),
         };
+        if moving::moves(wb, at.0, &expr, true) {
+            expr = ctx.place(wb, at, &expr, false).0;
+        }
+        let mut settled = expr.clone();
+        settle_lines(wb, at, &mut settled, None);
+        let is_single = settled == expr;
+        if !is_single {
+            settle_lines(wb, at, &mut expr, Some(1));
+        }
         let value = if is_single {
             ctx.eval_expr(wb, at.0, at.1, at.2, &expr)
         } else {
@@ -189,6 +194,7 @@ impl<'a> Checks<'a> {
         self.shared.in_doubt = Some(std::mem::take(&mut ctx.unknown_coords));
         self.shared.blocks = std::mem::take(&mut ctx.blocks);
         self.shared.too_long = std::mem::take(&mut ctx.too_long);
+        self.shared.fillers = std::mem::take(&mut ctx.fillers);
         // Excel has no such errors, or has a value where there is no sheet here.
         let is_ours = matches!(
             value,

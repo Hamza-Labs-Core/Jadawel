@@ -1880,7 +1880,7 @@ dependencies = [
 
 [[package]]
 name = "guide-build"
-version = "0.1.48"
+version = "0.1.50"
 dependencies = [
  "maktab-kit",
 ]
@@ -2752,7 +2752,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jadawel"
-version = "0.1.48"
+version = "0.1.50"
 dependencies = [
  "i-slint-backend-testing",
  "jadawel-core",
@@ -2767,7 +2767,7 @@ dependencies = [
 
 [[package]]
 name = "jadawel-core"
-version = "0.1.48"
+version = "0.1.50"
 dependencies = [
  "chardetng",
  "chrono",
@@ -2784,7 +2784,7 @@ dependencies = [
 
 [[package]]
 name = "jadawel-render"
-version = "0.1.48"
+version = "0.1.50"
 dependencies = [
  "jadawel-core",
  "nosos-text",
@@ -2795,7 +2795,7 @@ dependencies = [
 
 [[package]]
 name = "jadawel-slint"
-version = "0.1.48"
+version = "0.1.50"
 dependencies = [
  "arboard",
  "clipboard-win",
@@ -3110,8 +3110,8 @@ dependencies = [
 
 [[package]]
 name = "maktab-kit"
-version = "0.9.23"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?rev=b4905a71d0dc3ee2b713d1800bafa7a8cf4755e1#b4905a71d0dc3ee2b713d1800bafa7a8cf4755e1"
+version = "0.9.25"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?rev=9fc4d3b94920514ae0f09c0b634108a92cfb24ef#9fc4d3b94920514ae0f09c0b634108a92cfb24ef"
 dependencies = [
  "ed25519-dalek",
  "flate2",
@@ -3135,7 +3135,7 @@ dependencies = [
 [[package]]
 name = "maktab-print"
 version = "0.9.13"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?rev=b4905a71d0dc3ee2b713d1800bafa7a8cf4755e1#b4905a71d0dc3ee2b713d1800bafa7a8cf4755e1"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?rev=9fc4d3b94920514ae0f09c0b634108a92cfb24ef#9fc4d3b94920514ae0f09c0b634108a92cfb24ef"
 dependencies = [
  "hayro",
  "image",

@@ -4497,7 +4497,7 @@ fn rewrite_every_formula(wb: &mut Workbook, rewrite: impl Fn(&str, &str) -> Stri
 }
 
 /// Whether Excel would take the name of a sheet for a cell or a value: `Q1`, `R1C1`, `TRUE`.
-fn looks_like_a_cell(name: &str) -> bool {
+pub(crate) fn looks_like_a_cell(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
     let digits = |text: &str| text.bytes().take_while(u8::is_ascii_digit).count();
     let letters = name.bytes().take_while(u8::is_ascii_uppercase).count();
