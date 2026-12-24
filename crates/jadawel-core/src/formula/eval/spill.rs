@@ -800,7 +800,8 @@ impl Spills {
                     "TREND" => return sizes.into_iter().fold((1, 1), both),
                     _ => {}
                 }
-                if ANY.contains(&name.as_str()) {
+                let is_list = name == "REGEXEXTRACT" && !texts::is_one_match(args);
+                if is_list || ANY.contains(&name.as_str()) {
                     return ANY_SIZE;
                 }
                 let mut sizes = Vec::with_capacity(args.len());

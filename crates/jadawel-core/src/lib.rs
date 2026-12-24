@@ -45,6 +45,7 @@ pub mod table_xml;
 pub mod text;
 pub mod typing;
 pub mod write;
+mod xml_text;
 
 pub use accepted::AcceptedLosses;
 pub use clipboard::Clip;

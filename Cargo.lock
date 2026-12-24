@@ -2786,6 +2786,7 @@ dependencies = [
  "encoding_rs",
  "icu_collator",
  "icu_locale_core",
+ "regex",
  "roxmltree",
  "thiserror 2.0.21",
  "tracing",

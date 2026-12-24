@@ -25,6 +25,7 @@ use crate::table::{
     TableStyleElementType, MAX_TABLE_AUTOFILTER_XML_BYTES, MAX_TABLE_NAME_CHARS,
     MAX_TABLE_STYLE_ELEMENTS,
 };
+use crate::xml_text::from_file;
 
 /// Most cells a single `<hyperlink ref="A1:Z99">` range is applied to.
 pub const MAX_HYPERLINK_RANGE_CELLS: usize = 4096;
@@ -618,7 +619,7 @@ fn parse_si_or_is(
             "t" => {
                 if let Some(t) = child.text() {
                     account_bytes(total_bytes, t.len(), limits)?;
-                    plain.push_str(t);
+                    plain.push_str(&from_file(t));
                 }
             }
             "r" => {
@@ -639,7 +640,7 @@ fn parse_si_or_is(
                         "t" => {
                             if let Some(t) = rchild.text() {
                                 account_bytes(total_bytes, t.len(), limits)?;
-                                text.push_str(t);
+                                text.push_str(&from_file(t));
                             }
                         }
                         _ => {}
@@ -2047,7 +2048,7 @@ fn parse_cell_node(
         "str" => {
             let s = raw_val.unwrap_or("");
             account_bytes(total_bytes, s.len(), limits)?;
-            CellValue::Text(Arc::from(s))
+            CellValue::Text(Arc::from(from_file(s)))
         }
         "b" => match raw_val.map(str::trim) {
             Some("1") | Some("true") | Some("TRUE") => CellValue::Bool(true),
