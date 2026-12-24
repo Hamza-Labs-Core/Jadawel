@@ -5,7 +5,6 @@ use jadawel_core::{
     write_xlsx, Cell, CellValue, EditSession, EvalLimits, OldResult, SourceFormat, Workbook,
 };
 
-#[allow(dead_code)]
 mod package;
 use package::Package;
 
@@ -29,7 +28,10 @@ fn opened(formulas: &[(u32, u32, f64, &str)]) -> EditSession {
     EditSession::from_workbook(wb)
 }
 
-fn old(s: &EditSession) -> Vec<((u32, u32), OldResult)> {
+/// The marked cells of the first sheet, with the reasons.
+type Marks = Vec<((u32, u32), OldResult)>;
+
+fn old(s: &EditSession) -> Marks {
     let old = &s.recalc_report().old_results;
     old.iter()
         .map(|(at, why)| ((at.1, at.2), why.clone()))
@@ -269,7 +271,7 @@ fn open(bytes: &[u8]) -> EditSession {
 }
 
 /// A saved file with old results of each kind.
-fn saved() -> (Vec<((u32, u32), OldResult)>, Vec<u8>) {
+fn saved() -> (Marks, Vec<u8>) {
     let mut s = opened(&[
         (0, 1, 120.5, "MYSTERY(A1)"),
         (0, 2, 121.5, "B1+1"),
