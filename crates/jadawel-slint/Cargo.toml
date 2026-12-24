@@ -27,6 +27,8 @@ clipboard-win = "5"
 winreg = "0.56"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# Reads and sets the mark of a downloaded file. The update has it already.
+xattr = "1"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSDateFormatter", "NSFormatter", "NSLocale", "NSString"] }
 
 [build-dependencies]
