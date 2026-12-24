@@ -783,6 +783,23 @@ impl Spills {
                     };
                     return (told(0, ANY_SIZE.0), told(1, ANY_SIZE.1));
                 }
+                let sizes: Vec<_> = match name.as_str() {
+                    "FREQUENCY" | "MODE.MULT" | "TREND" => args
+                        .iter()
+                        .map(|arg| self.most(wb, at, arg, names, depth))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let cells = |size: &(u32, u32)| size.0.saturating_mul(size.1);
+                match name.as_str() {
+                    // One more than there are limits.
+                    "FREQUENCY" => return (sizes.get(1).map_or(0, cells).saturating_add(1), 1),
+                    "MODE.MULT" => {
+                        return (sizes.iter().map(cells).fold(1, u32::saturating_add), 1);
+                    }
+                    "TREND" => return sizes.into_iter().fold((1, 1), both),
+                    _ => {}
+                }
                 if ANY.contains(&name.as_str()) {
                     return ANY_SIZE;
                 }

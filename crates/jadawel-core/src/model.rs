@@ -780,6 +780,8 @@ pub struct Sheet {
     /// Data was left out while loading (a cell, row, column or range cap was reached).
     /// Viewers show a warning for this.
     pub truncated: bool,
+    /// The file has this sheet, but not what is in its cells.
+    pub(crate) is_unread: bool,
     /// Only formatting was left out while loading: a run of formatted but empty cells
     /// was longer than the loader expands. No value is missing, so this is not a reason
     /// to warn that the sheet is incomplete.
@@ -862,6 +864,7 @@ impl Sheet {
             page_parts: Default::default(),
             hidden_names: Default::default(),
             truncated: false,
+            is_unread: false,
             formatting_truncated: false,
             tab_color: None,
             cells: BTreeMap::new(),
