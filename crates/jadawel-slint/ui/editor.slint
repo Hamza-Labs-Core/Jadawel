@@ -360,7 +360,7 @@ export component JadawelEditor inherits Window {
     public function toggle-inspector() {
         root.inspector-open = !root.inspector-open;
         root.close-rules();
-        if (root.in-pane) { root.focus-grid(); }
+        if (root.in-pane) { root.focus-work(false); }
     }
     function run-action(a: EditAction, arg: int) {
         if (root.update-installing) { return; }
@@ -1159,7 +1159,7 @@ export component JadawelEditor inherits Window {
                 IconButton { x: tools.start(570px,28px); y: 8px; icon: JadawelIcons.rules; directional: true; checked: RuleForm.open && root.inspector-open;
                     visible: tools.width >= 774px; enabled: self.visible && !root.update-installing && !root.read-only;
                     text: root.ui-rtl ? "التنسيق الشرطي" : "Conditional formatting";
-                    clicked => { if (self.checked) { root.close-rules(); root.focus-grid(); } else { root.open-rules(); } } }
+                    clicked => { if (self.checked) { root.close-rules(); root.focus-work(false); } else { root.open-rules(); } } }
                 // Where there is no room for these, the structure pane has them.
                 if tools.width >= 998px: Rectangle {
                     x: tools.start(606px,1px); y: 12px; width: 1px; height: 20px; background: Tokens.border-control;
@@ -1357,7 +1357,8 @@ export component JadawelEditor inherits Window {
                     rules := RulesPane {
                         x: 0px; y: 0px; width: 244px; height: RuleForm.open ? self.preferred-height : 0px; visible: RuleForm.open;
                         enabled: !root.update-installing && !root.read-only; keys: root.in-pane;
-                        leave => { RuleForm.open = false; root.focus-grid(); }
+                        entered => { root.in-pane = true; }
+                        leave => { RuleForm.open = false; root.focus-work(false); }
                         more-colors(target, start) => { root.open-rule-color(target,start); }
                         reveal(top, bottom) => {
                             if (top < panel.absolute-position.y) { inspector.content-y += panel.absolute-position.y - top; }

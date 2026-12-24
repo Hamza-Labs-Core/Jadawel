@@ -6,6 +6,9 @@ use crate::table::{DxfStyle, TableBorders};
 /// Shown when a rule needs a value that is not there.
 pub const VALUE_MESSAGE: &str = "Type a value for the rule.";
 pub const NUMBER_MESSAGE: &str = "Type a number for the rule.";
+/// Shown when it is not clear which number or date is meant.
+pub const NUMBER_LIKE_MESSAGE: &str =
+    "Write a number like 1234.5 and a date like 2026-12-31. For a text, start with an apostrophe (').";
 pub const PERCENT_MESSAGE: &str = "Type a number from 0 to 100.";
 pub const RANK_MESSAGE: &str = "Type a whole number from 1 to 1000.";
 pub const PERCENT_RANK_MESSAGE: &str = "Type a whole number from 1 to 100.";
@@ -166,6 +169,9 @@ pub enum RuleTest {
         color: Color,
         fades: bool,
         hides_value: bool,
+        /// From an older version of Excel: from 10 to 90 percent of the cell, with no border
+        /// and no axis.
+        is_older: bool,
     },
     Icons {
         set: String,
@@ -206,6 +212,7 @@ impl RuleTest {
             color,
             fades: false,
             hides_value: false,
+            is_older: false,
         }
     }
 

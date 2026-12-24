@@ -81,6 +81,7 @@ component Entry inherits Rectangle {
     in property <bool> code;
     callback typed(string);
     callback accepted();
+    callback entered();
     height: 28px; background: Tokens.base; border-radius: 6px; clip: true;
     border-width: input.has-focus ? 2px : 1px; border-color: input.has-focus ? Tokens.focus : Tokens.border-control;
     changed value => { if (input.text != root.value) { input.text = root.value; } }
@@ -91,7 +92,7 @@ component Entry inherits Rectangle {
         horizontal-alignment: Tokens.rtl && !root.code ? right : left;
         changed has-focus => {
             CellFormat.typing = self.has-focus;
-            if (self.has-focus) { self.select-all(); }
+            if (self.has-focus) { self.select-all(); root.entered(); }
         }
         edited => { root.typed(self.text); }
         accepted => { root.accepted(); }
@@ -103,6 +104,8 @@ export component RulesPane inherits VerticalLayout {
     /// The keyboard is in the pane.
     in property <bool> keys;
     callback leave();
+    /// A field has the keyboard now.
+    callback entered();
     callback more-colors(string, color);
     /// Something from here to there, in the window, should be seen.
     callback reveal(length, length);
@@ -126,8 +129,9 @@ export component RulesPane inherits VerticalLayout {
     }
     /// Do something that changes what is in the pane.
     function turn(kind: string, index: int) {
-        CellFormat.typing = false;
+        // The field that is typed in keeps the keyboard when something is wrong.
         if (RuleForm.run(kind, index, "")) {
+            CellFormat.typing = false;
             root.open-point = -1;
             root.kinds-open = false;
             if (root.keys) { root.focus-first(); }
@@ -263,7 +267,7 @@ export component RulesPane inherits VerticalLayout {
         Entry {
             name: Tokens.rtl ? "خلايا القاعدة" : "Cells of the rule"; value: RuleForm.cells; code: true;
             typed(text) => { RuleForm.run("cells", 0, text); }
-            accepted => { root.turn("apply", 0); }
+            entered => { root.entered(); } accepted => { root.turn("apply", 0); }
         }
         if RuleForm.choices.length > 0: Caption { height: 18px; text: Tokens.rtl ? "القاعدة" : "Rule"; }
         if RuleForm.choices.length > 0 && !RuleForm.pictures: VerticalLayout {
@@ -294,7 +298,7 @@ export component RulesPane inherits VerticalLayout {
             Entry {
                 name: field.name; value: field.value;
                 typed(text) => { RuleForm.run("field", i, text); }
-                accepted => { root.turn("apply", 0); }
+                entered => { root.entered(); } accepted => { root.turn("apply", 0); }
             }
         }
         if RuleForm.hint != "": Text {
@@ -321,7 +325,7 @@ export component RulesPane inherits VerticalLayout {
                 if point.typed: Entry {
                     x: Tokens.rtl ? parent.width - limit-button.width - 84px : limit-button.width + 4px; width: 80px; name: point.name + " · " + (Tokens.rtl ? "القيمة" : "Value"); value: point.value; code: true;
                     typed(text) => { RuleForm.run("limit", i, text); }
-                    accepted => { root.turn("apply", 0); }
+                    entered => { root.entered(); } accepted => { root.turn("apply", 0); }
                 }
                 if point.has-color: IconButton {
                     x: Tokens.rtl ? 0px : parent.width - 28px; width: 28px; height: 28px;

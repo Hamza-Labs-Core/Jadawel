@@ -4,7 +4,8 @@
 use roxmltree::{Document, Node};
 
 use super::spec::*;
-use crate::edit::{check_formula_length, parse_literal_input, shift_formula_relative};
+use super::typed::{date_text, typed, typed_number};
+use crate::edit::{check_formula_length, shift_formula_relative};
 use crate::keep::{child, elements, is_on, raw, tag_name, write_areas, Edits};
 use crate::model::{CellValue, Color, MergedRange, Workbook};
 use crate::parser::xlsx::parse_color_node;
@@ -21,32 +22,13 @@ const X14: &str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main
 const XM: &str = "http://schemas.microsoft.com/office/excel/2006/main";
 /// More rules than this are not looked at.
 const MAX_RULES: usize = 20_000;
+/// The largest number that the format has for the place of a rule.
+const MAX_PRIORITY: i64 = i32::MAX as i64;
 /// Excel's limit for a text in a formula.
 const MAX_TEXT: usize = 255;
 
 pub(crate) fn refuse(message: &str) -> JadawelError {
     JadawelError::MalformedContent(message.into())
-}
-
-/// What a value is that somebody types for a rule. It is read as in a cell, and a part of a
-/// hundred and a date count as numbers too.
-fn typed(wb: &Workbook, text: &str) -> CellValue {
-    let share = text.trim().strip_suffix('%').map(str::trim_end);
-    if let Some(share) = share
-        .and_then(|n| n.parse().ok())
-        .filter(|n: &f64| n.is_finite())
-    {
-        return CellValue::Number(share / 100.);
-    }
-    match parse_literal_input(text) {
-        CellValue::Text(text) => {
-            let date = Some(&text).filter(|text| text.matches('-').count() >= 2);
-            let date =
-                date.and_then(|t| crate::hijri::parse_iso_datetime_to_serial(t, wb.date_1904));
-            date.map_or(CellValue::Text(text), CellValue::Number)
-        }
-        value => value,
-    }
 }
 
 fn quoted(text: &str) -> Result<String> {
@@ -96,23 +78,27 @@ fn operand(wb: &Workbook, text: &str) -> Result<String> {
     if let Some(text) = text.strip_prefix('\'') {
         return quoted(text);
     }
-    match typed(wb, text) {
+    match typed(wb, text)? {
         CellValue::Number(n) => Ok(number(n)),
         CellValue::Bool(b) => Ok(if b { "TRUE" } else { "FALSE" }.into()),
-        CellValue::Error(_) => Ok(text.trim().to_uppercase()),
+        CellValue::Error(error) => Ok(error.as_str().into()),
         _ => quoted(text),
     }
 }
 
-/// The way back: how somebody would type what the file has.
-fn shown(wb: &Workbook, formula: &str) -> String {
+/// The way back: how somebody would type what the file has. `dates` says that the rule is for
+/// dates.
+fn shown(wb: &Workbook, formula: &str, dates: bool) -> String {
     let formula = formula.trim().trim_start_matches('=');
-    let is_plain = |f: &str| f.parse().is_ok_and(|n: f64| n.is_finite());
-    if is_plain(formula) || ["TRUE", "FALSE"].contains(&formula) {
+    if let Some(n) = formula.parse().ok().filter(|n: &f64| n.is_finite()) {
+        let date = if dates { date_text(wb, n) } else { None };
+        return date.unwrap_or_else(|| formula.to_owned());
+    }
+    if ["TRUE", "FALSE"].contains(&formula) {
         return formula.to_owned();
     }
     if let Some(text) = text_in(formula) {
-        let is_text = matches!(typed(wb, &text), CellValue::Text(_));
+        let is_text = matches!(typed(wb, &text), Ok(CellValue::Text(_)));
         let is_safe = is_text && !text.starts_with(['=', '\'']) && !text.trim().is_empty();
         return if is_safe { text } else { format!("'{text}") };
     }
@@ -200,9 +186,8 @@ fn type_of(test: &RuleTest) -> (&'static str, Option<&'static str>) {
 /// The type and the value of a limit in the file.
 fn limit(wb: &Workbook, limit: &Limit, is_high: bool) -> Result<(&'static str, Option<String>)> {
     let share = |text: &str| {
-        let text = text.trim().trim_end_matches('%');
-        let share = text.trim_end().parse().ok();
-        let share = share.filter(|n: &f64| (0. ..=100.).contains(n));
+        let text = text.trim().trim_end_matches(['%', '٪']);
+        let share = typed_number(text).filter(|n: &f64| (0. ..=100.).contains(n));
         share
             .map(|n| Some(number(n)))
             .ok_or_else(|| refuse(PERCENT_MESSAGE))
@@ -343,6 +328,7 @@ fn write(
             color,
             fades,
             hides_value,
+            is_older,
         } => {
             let ends = [limit(wb, low, false)?, limit(wb, high, true)?];
             let shown = if *hides_value {
@@ -358,31 +344,41 @@ fn write(
             });
             let old: String = old.into_iter().map(|end| cfvo(end, true)).collect();
             let main = color_of(&format!("{p}color"), *color);
-            inner = format!(
-                r#"<{p}dataBar{shown}>{old}{main}</{p}dataBar><{p}extLst><{p}ext xmlns:x14="{X14}" uri="{LINK}"><x14:id>{id}</x14:id></{p}ext></{p}extLst>"#
-            );
-            let ends = ends.map(|(kind, value)| match value {
-                Some(value) => format!(
-                    r#"<x14:cfvo type="{kind}"><xm:f>{}</xm:f></x14:cfvo>"#,
-                    escape_xml_text(&value)
-                ),
-                None => format!(r#"<x14:cfvo type="{kind}"/>"#),
-            });
-            let red = Color::rgb(255, 0, 0);
-            let (style, line, negative_line) = match fades {
-                true => (
-                    r#" border="1" negativeBarBorderColorSameAsPositive="0""#,
-                    color_of("x14:borderColor", *color),
-                    color_of("x14:negativeBorderColor", red),
-                ),
-                false => (r#" gradient="0""#, String::new(), String::new()),
-            };
-            new = Some(format!(
-                r#"<x14:cfRule type="dataBar" id="{id}"><x14:dataBar minLength="0" maxLength="100"{style}{shown}>{}{line}{}{negative_line}{}</x14:dataBar></x14:cfRule>"#,
-                ends.concat(),
-                color_of("x14:negativeFillColor", red),
-                color_of("x14:axisColor", Color::rgb(0, 0, 0)),
-            ));
+            let is_automatic = [low, high].contains(&&Limit::Automatic);
+            if *is_older && *fades && !is_automatic {
+                inner = format!("<{p}dataBar{shown}>{old}{main}</{p}dataBar>");
+            } else {
+                inner = format!(
+                    r#"<{p}dataBar{shown}>{old}{main}</{p}dataBar><{p}extLst><{p}ext xmlns:x14="{X14}" uri="{LINK}"><x14:id>{id}</x14:id></{p}ext></{p}extLst>"#
+                );
+                let ends = ends.map(|(kind, value)| match value {
+                    Some(value) => format!(
+                        r#"<x14:cfvo type="{kind}"><xm:f>{}</xm:f></x14:cfvo>"#,
+                        escape_xml_text(&value)
+                    ),
+                    None => format!(r#"<x14:cfvo type="{kind}"/>"#),
+                });
+                let red = Color::rgb(255, 0, 0);
+                let (style, line, negative_line) = match fades {
+                    true if *is_older => ("", String::new(), String::new()),
+                    true => (
+                        r#" border="1" negativeBarBorderColorSameAsPositive="0""#,
+                        color_of("x14:borderColor", *color),
+                        color_of("x14:negativeBorderColor", red),
+                    ),
+                    false => (r#" gradient="0""#, String::new(), String::new()),
+                };
+                let lengths = match is_older {
+                    true => r#"minLength="10" maxLength="90" axisPosition="none""#,
+                    false => r#"minLength="0" maxLength="100""#,
+                };
+                new = Some(format!(
+                    r#"<x14:cfRule type="dataBar" id="{id}"><x14:dataBar {lengths}{style}{shown}>{}{line}{}{negative_line}{}</x14:dataBar></x14:cfRule>"#,
+                    ends.concat(),
+                    color_of("x14:negativeFillColor", red),
+                    color_of("x14:axisColor", Color::rgb(0, 0, 0)),
+                ));
+            }
         }
         RuleTest::Icons {
             set,
@@ -496,7 +492,7 @@ fn areas_of(node: Node<'_, '_>) -> Vec<MergedRange> {
 }
 
 /// A limit as it would be typed.
-fn read_limit(wb: &Workbook, node: Node<'_, '_>) -> Option<Limit> {
+fn read_limit(wb: &Workbook, node: Node<'_, '_>, dates: bool) -> Option<Limit> {
     let value = node.attribute("val").map(str::to_owned);
     let value = value.or_else(|| child(node, "f").and_then(text));
     let share = || {
@@ -513,7 +509,7 @@ fn read_limit(wb: &Workbook, node: Node<'_, '_>) -> Option<Limit> {
         "autoMin" | "autoMax" => Limit::Automatic,
         "percent" => Limit::Percent(share()?),
         "percentile" => Limit::Percentile(share()?),
-        "num" | "formula" => Limit::Number(shown(wb, value.as_deref()?)),
+        "num" | "formula" => Limit::Number(shown(wb, value.as_deref()?, dates)),
         _ => return None,
     })
 }
@@ -523,7 +519,12 @@ fn named<'a, 'i>(node: Node<'a, 'i>, name: &'a str) -> impl Iterator<Item = Node
 }
 
 /// What a rule looks for. `None` if it says more than can be written again.
-fn read_test(wb: &Workbook, entry: &Entry<'_, '_>, first: Option<(u32, u32)>) -> Option<RuleTest> {
+fn read_test(
+    wb: &Workbook,
+    entry: &Entry<'_, '_>,
+    first: Option<(u32, u32)>,
+    dates: bool,
+) -> Option<RuleTest> {
     let node = entry.node;
     if entry.is_new {
         return None;
@@ -539,7 +540,7 @@ fn read_test(wb: &Workbook, entry: &Entry<'_, '_>, first: Option<(u32, u32)>) ->
         "cellIs" => {
             let name = node.attribute("operator")?;
             let compare = Compare::ALL.into_iter().find(|c| c.name() == name)?;
-            let mut values = formulas.iter().map(|f| shown(wb, f));
+            let mut values = formulas.iter().map(|f| shown(wb, f, dates));
             let one = values.next()?;
             let two = match compare.needs_two() {
                 true => values.next()?,
@@ -569,20 +570,21 @@ fn read_test(wb: &Workbook, entry: &Entry<'_, '_>, first: Option<(u32, u32)>) ->
         "uniqueValues" => return Some(RuleTest::Same(false)),
         "colorScale" => {
             let node = child(node, "colorScale")?;
-            let limits: Option<Vec<Limit>> =
-                named(node, "cfvo").map(|n| read_limit(wb, n)).collect();
+            let limits: Option<Vec<Limit>> = named(node, "cfvo")
+                .map(|n| read_limit(wb, n, dates))
+                .collect();
             let colors: Option<Vec<Color>> = named(node, "color").map(color).collect();
             let (limits, colors) = (limits?, colors?);
             let is_whole = limits.len() == colors.len() && (2..=3).contains(&limits.len());
             return is_whole.then(|| RuleTest::Scale(limits.into_iter().zip(colors).collect()));
         }
-        "dataBar" => return read_bar(wb, entry),
+        "dataBar" => return read_bar(wb, entry, dates),
         "iconSet" => {
             let node = child(node, "iconSet")?;
             let set = node.attribute("iconSet").unwrap_or("3TrafficLights1");
             let limits = named(node, "cfvo").skip(1);
             let limits: Option<Vec<(Limit, bool)>> = limits
-                .map(|n| Some((read_limit(wb, n)?, !is_off(n, "gte"))))
+                .map(|n| Some((read_limit(wb, n, dates)?, !is_off(n, "gte"))))
                 .collect();
             let limits = limits?;
             let is_whole = limits.len() + 1 == super::set_icons(set).len();
@@ -621,7 +623,7 @@ fn read_test(wb: &Workbook, entry: &Entry<'_, '_>, first: Option<(u32, u32)>) ->
         .then_some(test)
 }
 
-fn read_bar(wb: &Workbook, entry: &Entry<'_, '_>) -> Option<RuleTest> {
+fn read_bar(wb: &Workbook, entry: &Entry<'_, '_>, dates: bool) -> Option<RuleTest> {
     let node = child(entry.node, "dataBar")?;
     let color = |node: Node<'_, '_>, name: &str| {
         parse_color_node(child(node, name)?, &wb.theme_colors, &wb.indexed_colors)
@@ -629,6 +631,7 @@ fn read_bar(wb: &Workbook, entry: &Entry<'_, '_>) -> Option<RuleTest> {
     let main = color(node, "color")?;
     let mut fades = true;
     let mut ends = node;
+    let mut is_older = true;
     if let Some(half) = entry.linked {
         ends = child(half, "dataBar")?;
         fades = ends.attribute("gradient").is_none_or(|v| is_on(Some(v)));
@@ -636,12 +639,17 @@ fn read_bar(wb: &Workbook, entry: &Entry<'_, '_>) -> Option<RuleTest> {
         let is_or_none = |name: &str, usual: Color| color(ends, name).is_none_or(|c| c == usual);
         let red = Color::rgb(255, 0, 0);
         let has_line = is_on(ends.attribute("border"));
-        let is_usual = has("minLength", &[Some("0")])
+        is_older = has("minLength", &[Some("10")])
+            && has("maxLength", &[Some("90")])
+            && has("axisPosition", &[Some("none")])
+            && !has_line;
+        let is_newer = has("minLength", &[Some("0")])
             && has("maxLength", &[Some("100")])
             && has("axisPosition", &[None, Some("automatic")])
+            && has_line == fades;
+        let is_usual = (is_older || is_newer)
             && has("direction", &[None, Some("context")])
             && !is_on(ends.attribute("negativeBarColorSameAsPositive"))
-            && has_line == fades
             && is_or_none("fillColor", main)
             && is_or_none("borderColor", main)
             && is_or_none("negativeFillColor", red)
@@ -653,7 +661,9 @@ fn read_bar(wb: &Workbook, entry: &Entry<'_, '_>) -> Option<RuleTest> {
     } else if node.has_attribute("minLength") || node.has_attribute("maxLength") {
         return None;
     }
-    let limits: Option<Vec<Limit>> = named(ends, "cfvo").map(|n| read_limit(wb, n)).collect();
+    let limits: Option<Vec<Limit>> = named(ends, "cfvo")
+        .map(|n| read_limit(wb, n, dates))
+        .collect();
     let [low, high] = <[Limit; 2]>::try_from(limits?).ok()?;
     let hides = |node: Node<'_, '_>| {
         let shown = node.attribute("showValue");
@@ -665,13 +675,33 @@ fn read_bar(wb: &Workbook, entry: &Entry<'_, '_>) -> Option<RuleTest> {
         color: main,
         fades,
         hides_value: hides(node) || hides(ends),
+        is_older,
     })
 }
 
-fn info(wb: &Workbook, id: usize, entry: &Entry<'_, '_>) -> RuleInfo {
+/// Whether the first number in these cells is a date.
+fn has_dates(wb: &Workbook, sheet: usize, areas: &[MergedRange]) -> bool {
+    let Some(sheet) = wb.sheets.get(sheet) else {
+        return false;
+    };
+    let mut cells = areas.iter().take(20).flat_map(|area| {
+        let rows = sheet
+            .cells
+            .range((area.start_row, 0)..=(area.end_row, u32::MAX));
+        rows.take(1000)
+            .filter(|((_, col), _)| (area.start_col..=area.end_col).contains(col))
+            .map(|(_, cell)| cell)
+    });
+    let number = cells.find(|cell| matches!(cell.value, CellValue::Number(_)));
+    let code = number.and_then(|cell| wb.format_code_for(cell.style_id));
+    code.is_some_and(crate::numfmt::is_calendar_date)
+}
+
+fn info(wb: &Workbook, sheet: usize, id: usize, entry: &Entry<'_, '_>) -> RuleInfo {
     let node = entry.node;
     let areas = areas_of(node);
     let anchor = crate::keep::anchor(&areas);
+    let dates = has_dates(wb, sheet, &areas);
     let format = node.attribute("dxfId").and_then(|id| id.parse().ok());
     let known = format.map_or(Some(DxfStyle::default()), |id: usize| {
         wb.dxf_styles.get(id).cloned()
@@ -683,7 +713,7 @@ fn info(wb: &Workbook, id: usize, entry: &Entry<'_, '_>) -> RuleInfo {
     let is_known = known.as_ref().is_some_and(|format| !format.has_other_fill)
         && !areas.is_empty()
         && (anchor.is_some() || !is_relative(node));
-    let test = read_test(wb, entry, anchor).filter(|_| is_known);
+    let test = read_test(wb, entry, anchor, dates).filter(|_| is_known);
     RuleInfo {
         id,
         spec: RuleSpec {
@@ -711,7 +741,7 @@ pub fn sheet_rules(wb: &Workbook, index: usize) -> Vec<RuleInfo> {
         return Vec::new();
     }
     let mut all: Vec<(i64, RuleInfo)> = (entries.iter().enumerate())
-        .map(|(id, entry)| (entry.priority(), info(wb, id, entry)))
+        .map(|(id, entry)| (entry.priority(), info(wb, index, id, entry)))
         .collect();
     all.sort_by_key(|(priority, _)| *priority);
     all.into_iter().map(|(_, info)| info).collect()
@@ -798,13 +828,14 @@ impl Draft {
             if all.iter().all(|entry| entry.priority() != wanted) {
                 return Ok(());
             }
-            let numbers = all.iter().map(Entry::priority).filter(|p| *p < i64::MAX);
+            let numbers = all.iter().map(Entry::priority);
             if all.iter().any(Entry::is_pivot) {
-                priority = numbers.max().map_or(1, |last| last.saturating_add(1));
+                let last = numbers.filter(|p| *p < MAX_PRIORITY).max();
+                priority = last.map_or(1, |last| last + 1);
                 return Ok(());
             }
             let after = all.iter().filter(|entry| entry.priority() >= wanted);
-            for entry in after.filter(|entry| entry.priority() < i64::MAX) {
+            for entry in after.filter(|entry| entry.priority() < MAX_PRIORITY) {
                 let next = (entry.priority() + 1).to_string();
                 edits.attribute(entry.node, "priority", Some(&next));
             }
@@ -813,14 +844,32 @@ impl Draft {
         Ok(priority)
     }
 
+    /// Give all rules a number in the order that they have, if some have none that is allowed.
+    pub fn number(&mut self) -> Result<()> {
+        self.change(|root, edits| {
+            let mut all = entries(root);
+            all.sort_by_key(Entry::priority);
+            let is_damaged = all.iter().any(|entry| entry.priority() > MAX_PRIORITY);
+            if is_damaged && !all.iter().any(Entry::is_pivot) {
+                for (at, entry) in all.iter().enumerate() {
+                    edits.attribute(entry.node, "priority", Some(&(at + 1).to_string()));
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// Take rules out. Returns the priority of the last one.
     pub fn remove(&mut self, ids: &[usize]) -> Result<i64> {
         let mut priority = 1;
         self.change(|root, edits| {
             let all = entries(root);
+            let numbers = all.iter().map(Entry::priority);
+            let last = numbers.filter(|p| *p < MAX_PRIORITY).max().unwrap_or(0);
             for id in ids {
                 let entry = all.get(*id).ok_or_else(|| refuse(RULE_GONE_MESSAGE))?;
-                priority = entry.priority();
+                // One without a number comes last.
+                priority = entry.priority().min(last + 1);
                 edits.remove(entry.node);
                 if let Some(half) = entry.linked {
                     edits.remove(half);

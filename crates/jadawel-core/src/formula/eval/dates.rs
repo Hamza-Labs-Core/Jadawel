@@ -184,7 +184,7 @@ fn may_be_number(text: &str) -> bool {
 }
 
 /// Whether a month is named in a text that is known here, in any order with the day.
-pub(super) fn names_month(text: &str) -> bool {
+pub(crate) fn names_month(text: &str) -> bool {
     names(&text.to_lowercase()).any(is_month)
 }
 

@@ -25,6 +25,8 @@ pub(crate) struct OwnRules {
     home: String,
     /// How many steps there were before.
     since: usize,
+    /// Whether a rule had already been left out, because it had no right place any more.
+    lost: bool,
 }
 
 impl OwnRules {
@@ -85,7 +87,7 @@ fn now(wb: &Workbook, index: usize) -> Option<(Cow<'_, str>, bool)> {
         None => wb.steps.is_empty() && !sheet.moved,
     };
     if is_still {
-        return Some((Cow::Borrowed(xml), false));
+        return Some((Cow::Borrowed(xml), own.is_some_and(|own| own.lost)));
     }
     // A copy has another name.
     let track = track.filter(|track| track.name().as_deref() == Some(&*sheet.name));
@@ -124,6 +126,7 @@ fn now(wb: &Workbook, index: usize) -> Option<(Cow<'_, str>, bool)> {
         };
         gone.extend(rules.iter().filter(linked).map(|n| n.range().start));
     }
+    let lost = lost || own.is_some_and(|own| own.lost);
     let (gone, left): (Vec<_>, Vec<_>) = (rules.iter().map(|node| node.range()))
         .partition(|range: &std::ops::Range<usize>| gone.contains(&range.start));
     edits.retain(|(range, _): &(std::ops::Range<usize>, String)| {
@@ -166,28 +169,49 @@ fn only_rules(root: Node<'_, '_>) -> String {
 
 /// The rules of a sheet on their own, as they are now.
 pub(crate) fn alone(wb: &Workbook, index: usize) -> String {
-    let empty = || format!(r#"<worksheet xmlns="{MAIN}"></worksheet>"#);
-    let Some(xml) = sheet_with_rules(wb, index) else {
-        return empty();
+    let alone = |xml: &str| Some(only_rules(Document::parse(xml).ok()?.root_element()));
+    let rules = sheet_with_rules(wb, index).and_then(|xml| alone(&xml));
+    // The first rule has the names of the file too, whatever its prefixes are.
+    let empty = || {
+        let kept = wb.sheets.get(index)?.kept.as_deref()?;
+        let doc = Document::parse(&kept.shell).ok()?;
+        let root = raw(doc.root_element());
+        let start = root[..tag_len(root)]
+            .trim_end_matches('>')
+            .trim_end_matches('/');
+        Some(format!("{start}></{}>", tag_name(&root[1..])))
     };
-    match Document::parse(&xml) {
-        Ok(doc) => only_rules(doc.root_element()),
-        Err(_) => empty(),
+    let blank = || format!(r#"<worksheet xmlns="{MAIN}"></worksheet>"#);
+    rules.or_else(empty).unwrap_or_else(blank)
+}
+
+/// Whether a rule of the sheet was left out because it has no right place any more.
+pub(crate) fn has_lost(wb: &Workbook, index: usize) -> bool {
+    if let Some((_, lost)) = now(wb, index) {
+        return lost;
+    }
+    let sheet = &wb.sheets[index];
+    match sheet.rules.as_deref() {
+        Some(own) => own.lost || !own.is_empty(),
+        None => sheet.has_conditional_formats,
     }
 }
 
-/// Rules in the form of [`alone`] for a sheet that has this name now.
-pub(crate) fn own(wb: &Workbook, name: &str, xml: String) -> Arc<OwnRules> {
+/// Rules in the form of [`alone`] for a sheet that has this name now. `lost` says whether one
+/// is missing.
+pub(crate) fn own(wb: &Workbook, name: &str, xml: String, lost: bool) -> Arc<OwnRules> {
     Arc::new(OwnRules {
         xml,
         home: name.to_owned(),
         since: wb.steps.len(),
+        lost,
     })
 }
 
 /// Give a sheet these rules.
 pub(crate) fn set(wb: &mut Workbook, index: usize, xml: String) {
-    let own = own(wb, &wb.sheets[index].name, xml);
+    let lost = has_lost(wb, index);
+    let own = own(wb, &wb.sheets[index].name, xml, lost);
     let sheet = &mut wb.sheets[index];
     sheet.has_conditional_formats = !own.is_empty();
     sheet.rules = Some(own);
@@ -211,7 +235,7 @@ pub(crate) fn written(wb: &Workbook, index: usize, is_guest: bool) -> Option<Wri
         lost: false,
     };
     let Some((xml, lost)) = now(wb, index) else {
-        all.lost = !wb.sheets[index].rules.as_ref()?.is_empty();
+        all.lost = has_lost(wb, index);
         return Some(all);
     };
     all.lost = lost;

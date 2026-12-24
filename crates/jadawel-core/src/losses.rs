@@ -188,7 +188,10 @@ pub fn losses_on_save_as(wb: &Workbook, kind: ExcelKind) -> Vec<Loss> {
         also(sheet.has_comments, LossKind::Comments);
         also(
             // Those that somebody made here are written.
-            sheet.has_conditional_formats && sheet.rules.is_none(),
+            match sheet.rules {
+                Some(_) => crate::keep::has_lost_rules(wb, index),
+                None => sheet.has_conditional_formats,
+            },
             LossKind::ConditionalFormatting,
         );
         // Links can be pasted and removed, so the cells know best.

@@ -175,6 +175,7 @@ impl EditSession {
             return Ok(());
         }
         let mut draft = Draft(crate::keep::alone(&self.wb, sheet));
+        draft.number()?;
         let priority = draft.remove(&[id])?;
         let from = old.anchor.unwrap_or_else(|| first_cell(&old.areas));
         self.put_rule(sheet, draft, areas, from, spec, priority)

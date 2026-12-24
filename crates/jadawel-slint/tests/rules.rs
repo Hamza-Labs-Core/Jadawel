@@ -379,6 +379,100 @@ fn the_pane_works_with_the_keyboard_alone() {
     assert!(form.get_open());
 }
 
+/// The pane can close or change its language while somebody types in a cell.
+#[test]
+fn closing_the_rules_keeps_what_is_typed() {
+    let ways: [&dyn Fn(&JadawelEditor); 5] = [
+        &|w| click(w, "Close rules"),
+        &|w| click(w, "Conditional formatting"),
+        &|w| w.invoke_toggle_inspector(),
+        &|w| assert!(run(w, "cancel", 0, "")),
+        &|w| assert!(run(w, "show", 0, "")),
+    ];
+    for (at, way) in ways.iter().enumerate() {
+        let w = numbers();
+        w.invoke_open_rules();
+        w.invoke_focus_grid();
+        write(&w, "77");
+        way(&w);
+        assert_eq!(w.get_draft(), "77", "way {at}");
+        // The keyboard is still in the cell.
+        write(&w, "8");
+        assert_eq!(w.get_draft(), "778", "way {at}");
+        assert!(w.invoke_action(A::Commit, 0));
+        assert_eq!(w.get_draft(), "778", "way {at}");
+    }
+}
+
+#[test]
+fn the_keyboard_lives_on_after_apply() {
+    let w = numbers();
+    click(&w, "Conditional formatting");
+    click(&w, "New rule");
+    click(&w, "Compare values");
+    w.invoke_focus_grid(); // as a click on a cell does
+    click(&w, "Value or formula");
+    press(&w, Key::Return); // refused: there is no value
+    assert!(w.global::<RuleForm>().get_editing());
+    write(&w, "3");
+    press(&w, Key::Return);
+    assert_eq!(listed(&w), [row("Greater than 3", "A1:A5")]);
+    press(&w, Key::Escape);
+    let before = w.get_address();
+    press(&w, Key::UpArrow);
+    assert_ne!(w.get_address(), before);
+}
+
+#[test]
+fn a_count_stays_as_it_is_typed() {
+    let w = numbers();
+    w.invoke_open_rules();
+    assert!(run(&w, "new", 5, ""));
+    let field = || {
+        w.global::<RuleForm>()
+            .get_fields()
+            .row_data(0)
+            .unwrap()
+            .value
+    };
+    for (typed, is_right) in [("1.5", false), ("1,5", false), ("1,000", true)] {
+        assert!(run(&w, "field", 0, typed));
+        // The language brings the form back in.
+        assert!(run(&w, "show", 0, ""));
+        assert_eq!(field(), typed);
+        assert_eq!(run(&w, "apply", 0, ""), is_right, "{typed}");
+        if !is_right {
+            assert_eq!(field(), typed);
+        }
+    }
+    assert!(listed(&w)[0].0.contains("1000"), "{:?}", listed(&w));
+}
+
+#[test]
+fn pictures_of_rules_are_only_drawn_again_when_a_rule_changes() {
+    let w = numbers();
+    w.invoke_open_rules();
+    for kind in [7, 8] {
+        assert!(run(&w, "new", kind, "") && run(&w, "apply", 0, ""));
+    }
+    let picture = |at| {
+        w.global::<RuleForm>()
+            .get_rows()
+            .row_data(at)
+            .unwrap()
+            .picture
+    };
+    let before = [picture(0), picture(1)];
+    w.invoke_focus_grid();
+    write(&w, "9");
+    assert!(w.invoke_action(A::Commit, 0));
+    assert_eq!([picture(0), picture(1)], before);
+    // They go with their rules.
+    let id = w.global::<RuleForm>().get_rows().row_data(0).unwrap().id;
+    assert!(run(&w, "down", id, ""));
+    assert_eq!([picture(1), picture(0)], before);
+}
+
 /// What a color scale, bars and icons can have.
 #[test]
 fn limits_and_colors_are_chosen_in_the_form() {
@@ -446,7 +540,14 @@ fn messages_of_rules_are_in_arabic_too() {
     let form = w.global::<RuleForm>();
     let kinds = form.get_kinds();
     assert_eq!(kinds.row_count(), 11);
-    for (kind, value) in [(0, ""), (0, "=Sheet2!A1"), (1, ""), (5, "0"), (10, "=SUM(")] {
+    for (kind, value) in [
+        (0, ""),
+        (0, "=Sheet2!A1"),
+        (1, ""),
+        (5, "0"),
+        (0, "31/12/2025"),
+        (10, "=SUM("),
+    ] {
         assert!(run(&w, "new", kind, "") && run(&w, "field", 0, value));
         assert!(!run(&w, "apply", 0, ""), "{kind} {value}");
         let message = form.get_message();

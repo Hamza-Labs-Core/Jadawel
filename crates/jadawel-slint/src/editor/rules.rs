@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The pane for conditional formatting: the rules of the sheet, and the form for one.
-use super::format::{number, shown};
+use super::format::shown;
 use super::*;
 use crate::{RuleField, RuleForm, RulePoint, RuleRow, RuleToggle, TableTile};
 use jadawel_core::model::{
@@ -559,6 +559,8 @@ pub(super) struct Form {
     of: (u64, usize),
     /// The rule before it was changed.
     was: Option<RuleInfo>,
+    /// How many cells or percent, as it is typed.
+    rank: Option<String>,
 }
 
 /// The open pane.
@@ -567,6 +569,8 @@ pub(super) struct Pane {
     form: Option<Form>,
     /// What the list shows: the revision, the sheet, the language and the page.
     listed: Option<(u64, usize, bool, bool, i32)>,
+    /// The pictures of the list, and the page and direction that they are for.
+    drawn: (Option<(bool, bool, i32)>, Vec<(RuleSpec, Image)>),
 }
 
 /// Put new rows in a model and keep those that are there, so that a field which has the
@@ -588,8 +592,9 @@ fn fill<T: Clone + PartialEq + 'static>(model: &ModelRc<T>, rows: Vec<T>) -> Opt
     None
 }
 
-fn text_of(test: &RuleTest) -> Vec<String> {
-    match test {
+fn text_of(form: &Form) -> Vec<String> {
+    match &form.spec.test {
+        RuleTest::Top { .. } if form.rank.is_some() => form.rank.iter().cloned().collect(),
         RuleTest::Compare(kind, one, two) if kind.needs_two() => vec![one.clone(), two.clone()],
         RuleTest::Compare(_, one, _) => vec![one.clone()],
         RuleTest::Text(_, text) | RuleTest::Formula(text) => vec![text.clone()],
@@ -630,6 +635,16 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
             w.global::<RuleForm>().set_message("".into());
             return true;
         }
+        if kind == "show" || kind == "cancel" {
+            // Nothing in the workbook changes, and somebody may be typing in a cell.
+            match kind.as_str() {
+                "show" => e.rules.listed = None,
+                _ => e.rules.form = None,
+            }
+            w.global::<RuleForm>().set_message("".into());
+            e.sync_rules(&w);
+            return true;
+        }
         let result = e.run_rules(&w, &kind, index);
         w.global::<RuleForm>().set_message(match &result {
             Err(error) => editor_error(error, w.get_ui_rtl()).into(),
@@ -661,8 +676,9 @@ impl Editor {
                 }
                 RuleTest::Text(_, text) | RuleTest::Formula(text) => *text = value.to_owned(),
                 RuleTest::Top { rank, .. } => {
-                    let typed = number(value).filter(|n| n.fract() == 0. && *n > 0.);
+                    let typed = typed_number(value).filter(|n| n.fract() == 0. && *n > 0.);
                     *rank = typed.map_or(0, |n| n as u32);
+                    form.rank = Some(value.to_owned());
                 }
                 _ => {}
             },
@@ -684,14 +700,6 @@ impl Editor {
     }
 
     fn run_rules(&mut self, w: &Window, kind: &str, index: i32) -> Result<()> {
-        if kind == "show" {
-            self.rules.listed = None;
-            return Ok(());
-        }
-        if kind == "cancel" {
-            self.rules.form = None;
-            return Ok(());
-        }
         self.commit(w)?;
         if self.viewport.selection.is_none() {
             return Err(invalid("No visible cells"));
@@ -718,6 +726,7 @@ impl Editor {
                             form.spec.format = format;
                         }
                         (form.kind, form.spec.test) = (kind, test);
+                        form.rank = None;
                     }
                     return Ok(());
                 }
@@ -733,6 +742,7 @@ impl Editor {
                     follows: true,
                     of,
                     was: None,
+                    rank: None,
                 });
             }
             "edit" => {
@@ -745,6 +755,7 @@ impl Editor {
                 let kind = Kind::of(&rule.spec.test).ok_or_else(|| invalid(OTHER_RULE_MESSAGE))?;
                 self.rules.form = Some(Form {
                     was: Some(rule.clone()),
+                    rank: None,
                     id: Some(id),
                     kind,
                     cells: rule_areas_text(&rule.areas),
@@ -896,23 +907,42 @@ impl Editor {
         if let (Some(form), Some(cells)) = (self.form().filter(|form| form.follows), cells) {
             form.cells = cells;
         }
-        let picture = |spec: &RuleSpec, size, numbers: &[f64]| {
-            self.picture(w, spec, size, numbers).unwrap_or_default()
-        };
         pane.set_editing(self.rules.form.is_some());
         let key = (now.0, now.1, ar, w.get_page_dark(), w.get_page_shade());
         if self.rules.listed != Some(key) {
             let rules = self.session.format_rules(self.sheet);
             let last = rules.len().saturating_sub(1);
+            // Most of what is done in the cells leaves the rules alone.
+            let page = (self.current().right_to_left, key.3, key.4);
+            let old = std::mem::take(&mut self.rules.drawn);
+            let picture = |spec: &RuleSpec, size, numbers: &[f64]| {
+                self.picture(w, spec, size, numbers).unwrap_or_default()
+            };
+            let old = if old.0 == Some(page) {
+                old.1
+            } else {
+                Vec::new()
+            };
+            let mut drawn: Vec<(RuleSpec, Image)> = Vec::new();
+            let mut draw = |at: usize, rule: &RuleInfo| {
+                let spec = plain(&rule.spec);
+                let same = old.get(at).filter(|(other, _)| *other == spec);
+                let same = same.or_else(|| old.iter().find(|(other, _)| *other == spec));
+                let image = match same {
+                    Some((_, image)) => image.clone(),
+                    None => picture(&spec, ROW_PICTURE, &numbers_for(&rule.spec.test)),
+                };
+                drawn.push((spec, image.clone()));
+                image
+            };
             let row = |(at, rule): (usize, &RuleInfo)| {
                 let is_known = rule.spec.test != RuleTest::Other;
-                let numbers = numbers_for(&rule.spec.test);
                 RuleRow {
                     id: rule.id as i32,
                     text: describe(&rule.spec.test, ar).into(),
                     cells: rule_areas_text(&rule.areas).into(),
                     picture: match is_known {
-                        true => picture(&plain(&rule.spec), ROW_PICTURE, &numbers),
+                        true => draw(at, rule),
                         false => Image::default(),
                     },
                     can_edit: is_known && !rule.is_pivot,
@@ -925,6 +955,7 @@ impl Editor {
             if let Some(new) = fill(&pane.get_rows(), rows) {
                 pane.set_rows(new);
             }
+            self.rules.drawn = (Some(page), drawn);
             let more = rules.len().saturating_sub(LISTED);
             pane.set_more(match (more, ar) {
                 (0, _) => "".into(),
@@ -993,7 +1024,7 @@ impl Editor {
         }
         pane.set_pictures(has_pictures);
         let names = field_names(test, ar).into_iter();
-        let fields = names.zip(text_of(test)).map(|(name, value)| RuleField {
+        let fields = names.zip(text_of(form)).map(|(name, value)| RuleField {
             name: name.into(),
             value: value.into(),
         });
@@ -1114,11 +1145,8 @@ impl Editor {
         }
         pane.set_preview(picture(&form.spec, PREVIEW, &numbers_for(test)));
         // The formulas are written for this cell.
-        let first = match form.id {
-            Some(id) => {
-                let rules = self.session.format_rules(self.sheet);
-                rules.iter().find(|r| r.id == id).and_then(|r| r.anchor)
-            }
+        let first = match &form.was {
+            Some(rule) => rule.anchor,
             None => read_rule_areas(&form.cells).map(|a| (a[0].start_row, a[0].start_col)),
         };
         let first = first.map(|(row, col)| format_cell_ref(row, col));
@@ -1268,6 +1296,9 @@ pub(super) fn arabic(message: &str) -> Option<&'static str> {
         NO_RULES_MESSAGE => "لا توجد هنا قواعد لمسحها.",
         VALUE_MESSAGE => "اكتب قيمة للقاعدة.",
         NUMBER_MESSAGE => "اكتب رقمًا للقاعدة.",
+        NUMBER_LIKE_MESSAGE => {
+            "اكتب الرقم مثل \u{2068}1234.5\u{2069} والتاريخ مثل \u{2068}2026-12-31\u{2069}. وإن أردت نصًا فابدأ بفاصلة عليا \u{2068}(')\u{2069}."
+        }
         PERCENT_MESSAGE => "اكتب رقمًا من 0 إلى 100.",
         RANK_MESSAGE => "اكتب عددًا صحيحًا من 1 إلى 1000.",
         PERCENT_RANK_MESSAGE => "اكتب عددًا صحيحًا من 1 إلى 100.",

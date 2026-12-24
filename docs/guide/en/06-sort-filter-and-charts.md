@@ -98,6 +98,8 @@ A rule formats cells by their values. This is called conditional formatting. Whe
 
 A value can also be a formula, such as `=$B$1`. Write the formula of a rule as if it were in the first cell. For the cells A2:D20, `=$D2<TODAY()` formats every row with a date in column D before today.
 
+In the form, write a number like `1234.5` or `1,234.5`, and a date like `2026-12-31`, with the year first. Arabic digits work too. Jadawel does not guess what `31/12/2026` or `1,5` means, and asks you to write it another way. For a text that looks like a number, start with an apostrophe: `'31/12/2026`.
+
 A rule covers all the cells you selected, also those that a filter hides.
 
 ### Change or remove rules

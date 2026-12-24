@@ -2594,7 +2594,8 @@ impl EditSession {
             dup.name = target_name.clone();
             if dup.rules.is_some() {
                 let rules = crate::keep::alone(wb, sheet_idx);
-                dup.rules = Some(crate::keep::own_rules(wb, &target_name, rules));
+                let lost = crate::keep::has_lost_rules(wb, sheet_idx);
+                dup.rules = Some(crate::keep::own_rules(wb, &target_name, rules, lost));
             }
             dup.opaque_tables.clear();
 

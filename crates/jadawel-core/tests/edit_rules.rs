@@ -144,6 +144,7 @@ fn every_kind_of_rule_can_be_added_and_read_again() {
             color: Color::rgb(99, 142, 198),
             fades: true,
             hides_value: true,
+            is_older: false,
         },
         RuleTest::Icons {
             set: "3Flags".into(),
@@ -397,10 +398,30 @@ fn a_file_with_a_prefix_keeps_it() {
     let mut s = open(&package);
     add(&mut s, "A1:A10", greater("7"));
     add(&mut s, "A1:A10", RuleTest::bar(Color::rgb(1, 2, 3)));
-    let bytes = write_xlsx(s.workbook()).unwrap();
-    let mut read = open(&Package::read(&bytes));
+    let (mut read, saved) = again_from(&package, "prefix", &s);
     assert_eq!(filled(&mut read, 0), [8, 9, 10]);
     assert_eq!(told(&read), told(&s));
+    let doc = roxmltree::Document::parse(saved.text(SALES)).unwrap();
+    let names = [
+        "conditionalFormatting",
+        "cfRule",
+        "formula",
+        "extLst",
+        "ext",
+    ];
+    let nodes = doc
+        .descendants()
+        .filter(|n| names.contains(&n.tag_name().name()));
+    let mut count = 0;
+    for node in nodes {
+        assert!(
+            node.tag_name().namespace().is_some(),
+            "{:?}",
+            node.tag_name()
+        );
+        count += 1;
+    }
+    assert!(count >= 8, "{count}");
 }
 
 #[test]
@@ -481,6 +502,18 @@ fn values_are_typed_as_in_a_cell() {
         ("true", "TRUE"),
         ("007", "007"),
         ("2026-12-23", "46379"),
+        ("2026/12/23", "46379"),
+        ("٢٠٢٦-١٢-٢٣ 12:00", "46379.5"),
+        ("1,000", "1000"),
+        ("-1,234,567.5", "-1234567.5"),
+        ("١٬٢٣٤٫٥", "1234.5"),
+        ("٥٠", "50"),
+        ("٥٠٪", "0.5"),
+        ("1,250%", "12.5"),
+        ("#n/a", "#N/A"),
+        ("Item 5", "Item 5"),
+        ("a 1,000", "a 1,000"),
+        ("'1,000", "'1,000"),
     ];
     for (typed, shown) in cases {
         add(&mut s, "A1", greater(typed));
@@ -549,4 +582,151 @@ fn other_programs_write_named_rules_in_their_own_way() {
     let known = RuleTest::Text(TextTest::Contains, "x".into());
     assert_eq!(test(r#"NOT(ISERROR(SEARCH("x",A1)))"#), known);
     assert_eq!(test(r#"NOT(ISERROR(SEARCH("y",B1)))"#), RuleTest::Other);
+}
+
+#[test]
+fn a_lost_rule_is_still_named_after_another_is_added() {
+    let rule = r#"<conditionalFormatting sqref="A1:A10"><cfRule type="expression" priority="1"><formula>$B1&gt;5</formula></cfRule></conditionalFormatting>"#;
+    let mut s = with_rules(rule);
+    s.move_range(0, areas("A1:A2")[0], 1, (20, 5)).unwrap();
+    let named = |s: &EditSession| {
+        let losses = losses_on_save(s.workbook());
+        losses.iter().map(|loss| loss.sheets.len()).sum::<usize>()
+    };
+    let lost = named(&s);
+    assert!(lost > 0);
+    add(&mut s, "B1:B10", greater("7"));
+    assert_eq!(named(&s), lost);
+    let id = s.format_rules(0)[0].id;
+    s.remove_format_rule(0, id).unwrap();
+    assert_eq!(named(&s), lost, "also when no rule is left");
+    s.copy_sheet(0, None).unwrap();
+    assert!(named(&s) > lost, "a copy does not have it either");
+    while s.undo() {}
+    assert_eq!(named(&s), 0);
+}
+
+#[test]
+fn a_lost_rule_is_named_in_a_workbook_that_was_never_a_file() {
+    let mut s = EditSession::new_blank(false);
+    s.add_sheet("Two", false).unwrap();
+    add(&mut s, "A1:A10", RuleTest::Formula("=$B1>5".into()));
+    assert!(losses_on_save(s.workbook()).is_empty());
+    s.move_range(0, areas("A1:A2")[0], 1, (20, 5)).unwrap();
+    assert!(!losses_on_save(s.workbook()).is_empty());
+    add(&mut s, "B1:B10", greater("7"));
+    assert!(!losses_on_save(s.workbook()).is_empty());
+}
+
+/// Every number would be smaller than a text, so nothing that looks like a number becomes one.
+#[test]
+fn a_number_is_never_taken_for_a_text() {
+    let mut s = book();
+    for typed in [
+        "31/12/2025",
+        "12/31/2025",
+        "31-12-2025",
+        "31.12.2025",
+        "٣١/١٢/٢٠٢٥",
+        "2025-13-45",
+        "26-12-31",
+        "1,5",
+        "10,00",
+        "1,00,000",
+        "1،000",
+        "12:30",
+        "5 PM",
+        "$5",
+        "(5)",
+        "1/2",
+        "31 Dec 2025",
+        "Dec 2025",
+        "31 ديسمبر 2025",
+        "1e999",
+    ] {
+        let test = RuleTest::Compare(Compare::Less, typed.into(), String::new());
+        let text = message(s.add_format_rule(0, &areas("A1:A10"), &spec(test)));
+        assert!(text.contains(NUMBER_LIKE_MESSAGE), "{typed}: {text}");
+        let quoted = format!("'{typed}");
+        add(&mut s, "A1:A10", greater(&quoted));
+        assert_eq!(told(&s)[0].0.test, greater(&quoted));
+    }
+    for (typed, number) in [("1,000", 1000.), ("٥٠", 50.), (" 7 ", 7.), ("1.5", 1.5)] {
+        assert_eq!(typed_number(typed), Some(number), "{typed}");
+    }
+    assert_eq!(typed_number("1,5"), None);
+}
+
+#[test]
+fn a_rule_for_dates_shows_dates() {
+    let mut s = book();
+    let date = jadawel_core::StylePatch {
+        num_fmt_code: Some(Some("dd/mm/yyyy".into())),
+        ..Default::default()
+    };
+    s.set_range_style(0, 0, 0, 9, 0, &date).unwrap();
+    for typed in ["2026-12-23", "2026-12-23 14:30", "2026-01-01 08:15:10"] {
+        add(&mut s, "A1:A10", greater(typed));
+        assert_eq!(told(&s)[0].0.test, greater(typed));
+        add(&mut s, "B1:B10", greater(typed));
+        assert_ne!(told(&s)[0].0.test, greater(typed), "no dates there");
+    }
+    let list = told(&s);
+    assert_eq!(told(&again("dates", &s).0), list);
+}
+
+#[test]
+fn a_rule_without_a_priority_gets_one_that_the_format_allows() {
+    let rule = |priority: &str, value: u32| {
+        format!(
+            r#"<cfRule type="cellIs"{priority} operator="greaterThan"><formula>{value}</formula></cfRule>"#
+        )
+    };
+    let rules = [rule("", 1), rule(r#" priority="4""#, 2), rule("", 3)].concat();
+    let mut s = with_rules(&format!(
+        r#"<conditionalFormatting sqref="A1:A10">{rules}</conditionalFormatting>"#
+    ));
+    let list = s.format_rules(0);
+    let order = |s: &EditSession| -> Vec<RuleTest> {
+        told(s).into_iter().map(|(spec, _)| spec.test).collect()
+    };
+    assert_eq!(order(&s), ["2", "1", "3"].map(greater));
+    s.change_format_rule(0, list[2].id, &areas("A1:A10"), &spec(greater("9")))
+        .unwrap();
+    assert_eq!(order(&s), ["2", "1", "9"].map(greater));
+    let (read, package) = again("no-priority", &s);
+    assert_eq!(order(&read), order(&s));
+    assert!(!package.text(SALES).contains(&i64::MAX.to_string()));
+}
+
+/// A bar from before 2010 has no newer half, and other lengths and no border.
+#[test]
+fn an_older_bar_stays_as_long_as_it_was() {
+    let mut s = with_rules(
+        r#"<conditionalFormatting sqref="A1:A10"><cfRule type="dataBar" priority="1"><dataBar><cfvo type="min"/><cfvo type="max"/><color rgb="FF638EC6"/></dataBar></cfRule></conditionalFormatting>"#,
+    );
+    let bar = |s: &mut EditSession, row| look(s, row, 0).bar.unwrap();
+    assert_eq!((bar(&mut s, 1).to, bar(&mut s, 10).to), (0.1, 0.9));
+    let change = |s: &mut EditSession, solid: bool| {
+        let rule = s.format_rules(0).remove(0);
+        let mut spec = rule.spec;
+        let RuleTest::Bar { color, fades, .. } = &mut spec.test else {
+            panic!("{spec:?}");
+        };
+        *color = Color::rgb(200, 0, 0);
+        *fades = !solid;
+        s.change_format_rule(0, rule.id, &rule.areas, &spec)
+            .unwrap();
+        assert_eq!(told(s)[0].0, spec);
+    };
+    change(&mut s, false);
+    let (mut read, package) = again("older-bar", &s);
+    assert!(!package.text(SALES).contains("x14:dataBar"));
+    change(&mut s, true);
+    let (mut solid, _) = again("older-bar-solid", &s);
+    for s in [&mut read, &mut solid, &mut s] {
+        assert_eq!((bar(s, 1).to, bar(s, 10).to), (0.1, 0.9));
+        assert!(bar(s, 10).border.is_none());
+    }
+    assert!(bar(&mut read, 10).fades && !bar(&mut solid, 10).fades);
 }

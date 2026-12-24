@@ -19,9 +19,11 @@ use crate::table::DxfStyle;
 mod icons;
 mod read;
 mod spec;
+mod typed;
 mod xml;
 pub use icons::{set_icons, Icon, Shape, SETS};
 pub use spec::*;
+pub use typed::typed_number;
 pub use xml::sheet_rules;
 pub(crate) use xml::{depends_on_place, moved, refuse, Draft};
 
