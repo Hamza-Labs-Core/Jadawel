@@ -2,6 +2,7 @@
 // The pane with the results that may be out of date, and why they are.
 import { Tokens, IconButton, AppIcons } from "@maktab-kit/kit.slint";
 import { Label, Caption } from "widgets.slint";
+import { JadawelIcons } from "icons.slint";
 
 export struct OldRow { cell: string, reason: string, value: string }
 
@@ -10,8 +11,14 @@ export global OldResults {
     in-out property <bool> open;
     in property <[OldRow]> rows;
     in property <int> count;
-    /// "and 12 more"
-    in property <string> more;
+    /// Every formula has a new result.
+    in property <bool> complete;
+    /// "201–400 of 5000", if the list has more than one page.
+    in property <string> place;
+    /// How many cells come before this page.
+    in property <int> start;
+    /// Go this many pages on, or back.
+    callback turn(int);
     /// Go to the cell of a row.
     callback go(int) -> bool;
     /// Fill the list.
@@ -30,6 +37,7 @@ export component OldResultsPane inherits VerticalLayout {
 
     public function enter() {
         root.selected = 0;
+        OldResults.turn(-1000000);
         OldResults.show();
         cells.focus();
     }
@@ -38,6 +46,11 @@ export component OldResultsPane inherits VerticalLayout {
             root.selected = clamp(row, 0, OldResults.rows.length - 1);
             root.reveal(cells.absolute-position.y + root.selected * 62px, cells.absolute-position.y + root.selected * 62px + 62px);
         }
+    }
+
+    function turn(by: int) {
+        OldResults.turn(by);
+        root.select(0);
     }
 
     VerticalLayout {
@@ -57,7 +70,8 @@ export component OldResultsPane inherits VerticalLayout {
             width: 216px; wrap: word-wrap; font-size: 12px; color: Tokens.ink-body;
             horizontal-alignment: Tokens.rtl ? right : left;
             text: OldResults.count == 0
-                ? (Tokens.rtl ? "كل النتائج محسوبة." : "All results are up to date.")
+                ? (OldResults.complete ? (Tokens.rtl ? "كل النتائج محسوبة." : "All results are up to date.")
+                    : (Tokens.rtl ? "لا توجد نتائج مميّزة." : "No results are marked."))
                 : (Tokens.rtl ? "يحسبها Excel كلها عندما تفتح الملف فيه." : "Excel works all of them out when you open the file there.");
         }
     }
@@ -68,10 +82,20 @@ export component OldResultsPane inherits VerticalLayout {
         accessible-label: (Tokens.rtl ? "نتائج قد تكون قديمة" : "Results that may be out of date")
             + (root.has-row ? " · " + OldResults.rows[root.selected].cell + " · " + OldResults.rows[root.selected].value + " · " + OldResults.rows[root.selected].reason : "");
         key-pressed(ev) => {
-            if (ev.text == Key.UpArrow) { root.select(root.selected - 1); return accept; }
-            if (ev.text == Key.DownArrow) { root.select(root.selected + 1); return accept; }
-            if (ev.text == Key.Home) { root.select(0); return accept; }
-            if (ev.text == Key.End) { root.select(OldResults.rows.length - 1); return accept; }
+            if (ev.text == Key.UpArrow) {
+                if (root.selected == 0 && OldResults.start > 0) { root.turn(-1); root.select(OldResults.rows.length - 1); }
+                else { root.select(root.selected - 1); }
+                return accept;
+            }
+            if (ev.text == Key.DownArrow) {
+                if (root.selected == OldResults.rows.length - 1 && OldResults.start + OldResults.rows.length < OldResults.count) { root.turn(1); }
+                else { root.select(root.selected + 1); }
+                return accept;
+            }
+            if (ev.text == Key.PageUp) { root.turn(-1); return accept; }
+            if (ev.text == Key.PageDown) { root.turn(1); return accept; }
+            if (ev.text == Key.Home) { root.turn(-1000000); return accept; }
+            if (ev.text == Key.End) { root.turn(1000000); root.select(OldResults.rows.length - 1); return accept; }
             if (ev.text == Key.Return) { if (root.has-row) { OldResults.go(root.selected); } return accept; }
             reject
         }
@@ -96,8 +120,20 @@ export component OldResultsPane inherits VerticalLayout {
             area := TouchArea { mouse-cursor: pointer; clicked => { root.select(i); OldResults.go(i); } }
         }
     }
-    if OldResults.more != "": VerticalLayout {
-        padding: 14px; padding-top: 4px;
-        Label { height: 20px; color: Tokens.ink-body; text: OldResults.more; }
+    if OldResults.place != "": Rectangle {
+        height: 40px;
+        Label {
+            x: Tokens.rtl ? 78px : 14px; y: 4px; width: 152px; height: 28px; color: Tokens.ink-body; text: OldResults.place;
+        }
+        IconButton {
+            x: Tokens.rtl ? 46px : 170px; y: 4px; icon: JadawelIcons.page-back; enabled: OldResults.start > 0;
+            text: Tokens.rtl ? "الخلايا السابقة" : "Previous cells";
+            clicked => { root.turn(-1); }
+        }
+        IconButton {
+            x: Tokens.rtl ? 14px : 202px; y: 4px; icon: JadawelIcons.page-on; enabled: OldResults.start + OldResults.rows.length < OldResults.count;
+            text: Tokens.rtl ? "الخلايا التالية" : "Next cells";
+            clicked => { root.turn(1); }
+        }
     }
 }

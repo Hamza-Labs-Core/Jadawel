@@ -40,9 +40,19 @@ fn book(rtl: bool) -> EditSession {
     EditSession::from_workbook(wb)
 }
 
-fn window(rtl: bool) -> JadawelEditor {
+/// More cells than the list shows at a time.
+fn long_book() -> EditSession {
+    let mut wb = book(false).workbook().clone();
+    for row in 0..450 {
+        let formula = cell(CellValue::Number(f64::from(row)), Some("MYSTERY(B1)"));
+        wb.sheets[0].set_cell(row, 5, formula);
+    }
+    EditSession::from_workbook(wb)
+}
+
+fn window(session: EditSession, rtl: bool) -> JadawelEditor {
     let w = JadawelEditor::new().unwrap();
-    bind_editor(&w, book(rtl), None).unwrap();
+    bind_editor(&w, session, None).unwrap();
     let size = LogicalSize::new(1440., 900.);
     let window = w.window();
     window.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 2. });
@@ -88,9 +98,10 @@ fn old_results_are_marked_explained_and_listed() {
     .unwrap();
     let pictures = std::env::var_os("JADAWEL_SNAPSHOT_DIR").map(std::path::PathBuf::from);
     for rtl in [false, true] {
-        let w = window(rtl);
+        let w = window(book(rtl), rtl);
         let list = w.global::<OldResults>();
         assert_eq!(list.get_count(), 0);
+        assert!(!list.get_complete(), "nothing was worked out yet");
         assert!(w.invoke_navigate(1, 1, false)); // B2
         for c in ["4", "0", "0"] {
             press(&w, SharedString::from(c));
@@ -155,7 +166,35 @@ fn old_results_are_marked_explained_and_listed() {
         press(&w, Key::Return);
         press(&w, Key::UpArrow);
         assert_eq!(list.get_count(), 0);
+        assert!(list.get_complete());
         assert!(rows(&w).is_empty());
         assert_ne!(pixels(&w), marked);
     }
+
+    // Every cell can be reached in a long list.
+    let w = window(long_book(), false);
+    let list = w.global::<OldResults>();
+    assert!(w.invoke_navigate(0, 1, false)); // B1
+    press(&w, "7");
+    press(&w, Key::Return);
+    let count = list.get_count();
+    assert_eq!(count, 453);
+    w.invoke_open_old_results();
+    assert_eq!((rows(&w).len(), list.get_start()), (200, 0));
+    assert_eq!(list.get_place(), "1–200 of 453");
+    press(&w, Key::PageDown);
+    assert_eq!((rows(&w).len(), list.get_start()), (200, 200));
+    press(&w, Key::UpArrow);
+    assert_eq!(
+        list.get_start(),
+        0,
+        "up from the first one is the page before"
+    );
+    press(&w, Key::DownArrow);
+    assert_eq!(list.get_start(), 200);
+    press(&w, Key::End);
+    assert_eq!((rows(&w).len(), list.get_start()), (53, 400));
+    assert_eq!(list.get_place(), "401–453 of 453");
+    press(&w, Key::Return);
+    assert_eq!((w.get_active_sheet(), w.get_address().as_str()), (1, "C7"));
 }

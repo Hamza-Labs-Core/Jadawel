@@ -227,6 +227,7 @@ pub(crate) fn bind_editor_inner(
         document,
         accepted: AcceptedLosses::default(),
         accepted_stale: false,
+        old_page: 0,
         session,
         source,
         protected_install_dirs,
@@ -958,6 +959,8 @@ struct Editor {
     /// What the file on disk has lost already, and the user knows about.
     accepted: AcceptedLosses,
     accepted_stale: bool,
+    /// Which part of the list of old results is shown.
+    old_page: usize,
     session: EditSession,
     source: Option<PathBuf>,
     protected_install_dirs: Vec<PathBuf>,

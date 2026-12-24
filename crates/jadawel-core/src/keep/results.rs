@@ -6,6 +6,8 @@
 //! programs, together with a number made of all other parts. Another program that saves the
 //! file writes these parts anew. It takes the list along, but then the number is wrong and
 //! the list does not count.
+//!
+//! The same part has the results that were out of date, see [`super::old_results`].
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Seek};
 
@@ -86,8 +88,13 @@ fn lists(names: &[String], mut text: impl FnMut(&str) -> Option<String>) -> Vec<
 /// Put the list into a file that was just written.
 pub(crate) fn add(wb: &Workbook, saved: Vec<u8>) -> Vec<u8> {
     let sheets = sheets(wb);
+    let old = super::old_results::list(wb);
     let opens = |new: &Vec<u8>| super::opens_again(new, &SecurityLimits::default());
-    with_list(&saved, &sheets).filter(opens).unwrap_or(saved)
+    let with = |sheets: &str| with_list(&saved, sheets).filter(opens);
+    let new = with(&format!("{sheets}{old}"));
+    // The first list matters more if both are too much for one part.
+    let new = new.or_else(|| with(&sheets).filter(|_| !old.is_empty()));
+    new.unwrap_or(saved)
 }
 
 /// The cells of each sheet, as they are in the list.
@@ -337,6 +344,7 @@ pub(crate) fn read(wb: &mut Workbook, zip: &mut SafeZip, limits: &SecurityLimits
         return;
     };
     let root = doc.root_element();
+    super::old_results::read(wb, zip, root, limits);
     let print = zip.print(&list.parts);
     if print.is_none() || root.attribute("print") != print.as_deref() {
         return;

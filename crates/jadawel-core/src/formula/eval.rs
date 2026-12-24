@@ -8,7 +8,7 @@ use tracing::{debug, warn};
 use crate::clock::{CalcClock, CivilDate, ClockError, MonotonicDeadline, SystemClock};
 use crate::decimal::{self, Rounding};
 use crate::error::Result;
-use crate::formula::ast::{BinaryOp, CellCoord, DependencyGraph, Expr, Grid, UnaryOp};
+use crate::formula::ast::{BinaryOp, CellCoord, DependencyGraph, Expr, Grid, Loose, UnaryOp};
 use crate::formula::cells::{FormulaCells, RangeKey};
 use crate::formula::tables;
 use crate::hijri::{self, HijriDate, HijriLang};
@@ -22,6 +22,7 @@ mod arrays;
 mod conditions;
 mod dates;
 mod info;
+mod inputs;
 mod lines;
 mod lookup;
 mod moving;
@@ -32,6 +33,7 @@ mod text_order;
 pub(crate) use arrays::{gives_block, is_newer};
 use arrays::{has_blocks, known_gaps, literal, unknown};
 pub(crate) use dates::{month_named, names_month, MonthName};
+pub(crate) use inputs::{note as note_inputs, text_number, WAS_OLD};
 use lines::{array_cells, settle_lines};
 pub use old_results::{OldResult, OldResults};
 pub(crate) use rules::{holds, Checks, Shared};
@@ -173,7 +175,8 @@ pub(crate) fn local_now() -> Option<NaiveDateTime> {
 /// - Opt-in (loading stays cache-first).
 /// - Dependency graph construction and evaluation both run under [`EvalLimits`].
 /// - Circular references are marked `#CIRC!`.
-/// - External workbook references are inert and evaluate to `#REF!`.
+/// - Other workbooks are never read. A formula with a link to one keeps the value cached in
+///   the file, and is `#UNKNOWN!` if there is none.
 /// - Budget exhaustion (`#LIMIT!`) **never overwrites an existing cached value**.
 /// - A formula that uses a function or name this engine does not implement keeps the
 ///   value cached in the file, so its dependents are computed from that value. It only
@@ -239,9 +242,11 @@ fn recalculate_workbook_inner(
 ) -> Result<RecalcReport> {
     let mut deadline = MonotonicDeadline::start(clock, limits.max_duration)?;
     let seed = random_seed();
-    spill::settle(wb, limits, &mut deadline, |wb, limits, deadline, spills| {
+    let report = spill::settle(wb, limits, &mut deadline, |wb, limits, deadline, spills| {
         recalculate_once(wb, limits, now, seed, deadline, spills)
-    })
+    })?;
+    wb.old_results = report.old_results.clone();
+    Ok(report)
 }
 
 /// Where the numbers of `RANDARRAY` start, another place each time.
@@ -263,6 +268,7 @@ fn recalculate_once(
     let mut parsed: HashMap<CellCoord, Expr> = HashMap::new();
     let mut parse_errors: Vec<(CellCoord, CellError)> = Vec::new();
     let mut array_anchors: Vec<(CellCoord, crate::model::MergedRange, Arc<str>)> = Vec::new();
+    let mut loose = Loose::default();
 
     for (s_idx, sheet) in wb.sheets.iter().enumerate() {
         for (&(r, c), cell) in &sheet.cells {
@@ -274,6 +280,10 @@ fn recalculate_once(
                 }
                 match wb.parse_formula(formula, limits.max_depth) {
                     Ok(mut expr) => {
+                        let reads = inputs::loose(wb, (s_idx, r, c), formula, true);
+                        if !reads.is_empty() {
+                            loose.reads.push(((s_idx, r, c), reads));
+                        }
                         tables::resolve(wb, (s_idx, r, c), &mut expr);
                         spills.moving.hold(wb, (s_idx, r, c), &expr);
                         // One that fills other cells works with blocks as it is.
@@ -286,6 +296,9 @@ fn recalculate_once(
                         // The error text can quote the formula, so only its position is logged.
                         warn!(sheet = s_idx, row = r, col = c, "formula parse error");
                         parse_errors.push(((s_idx, r, c), CellError::Value));
+                        let reads = inputs::loose(wb, (s_idx, r, c), formula, false);
+                        loose.unread.push((s_idx, r, c));
+                        loose.reads.push(((s_idx, r, c), reads));
                     }
                 }
             }
@@ -320,11 +333,17 @@ fn recalculate_once(
         preflight_steps += moving::guess(wb, limits, deadline, now, &mut spills.moving);
     }
 
+    let areas: Vec<(CellCoord, crate::model::MergedRange)> = array_anchors
+        .iter()
+        .map(|&(at, area, _)| (at, area))
+        .collect();
+    loose.areas = &areas;
     let (graph, graph_steps, graph_timed_out) = DependencyGraph::build_with_deadline(
         wb,
         &parsed,
         spills.expected(),
         &spills.moving.told(wb),
+        &loose,
         deadline,
         limits.max_steps.saturating_sub(preflight_steps),
         true,
@@ -876,7 +895,14 @@ fn recalculate_once(
     }
 
     unsettled.extend(&timed_out_coords);
-    let old_results = ctx.old_results(wb, &graph, &order, &unsupported_coords, &unsettled);
+    let pass = old_results::Pass {
+        graph: &graph,
+        order: &order,
+        without: &unsupported_coords,
+        late: &unsettled,
+        areas: &areas,
+    };
+    let old_results = ctx.old_results(wb, &pass);
     let report = RecalcReport {
         evaluated_cells: evaluated,
         circular_cells: circular.len(),
@@ -1368,7 +1394,10 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             Expr::Text(s) => bounded_text(s.clone()),
             Expr::Bool(b) => CellValue::Bool(*b),
             Expr::Error(e) => CellValue::Error(*e),
-            Expr::ExternalInert(_) => CellValue::Error(CellError::Ref),
+            Expr::ExternalInert(_) => {
+                self.lacks_file();
+                CellValue::Error(CellError::Ref)
+            }
             Expr::Missing => CellValue::Empty,
             Expr::Array(grid) => grid.first(),
             Expr::Spilled(_) => self.grid(wb, (sheet_idx, cur_row, cur_col), expr).first(),
@@ -1395,7 +1424,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             }
             Expr::CellRef { sheet, row, col } => {
                 let s_idx = match sheet {
-                    Some(name) => match wb.sheet_index_by_name(name) {
+                    Some(name) => match self.sheet_named(wb, name) {
                         Some(idx) => idx,
                         None => return CellValue::Error(CellError::Ref),
                     },
@@ -1577,7 +1606,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             return Vec::new();
         };
         let s_idx = match sheet {
-            Some(name) => match wb.sheet_index_by_name(name) {
+            Some(name) => match self.sheet_named(wb, name) {
                 Some(idx) => idx,
                 None => return vec![CellValue::Error(CellError::Ref)],
             },
@@ -1682,6 +1711,14 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         Some(totals)
     }
 
+    /// The sheet with this name. No sheet can have some names: they mean several sheets, as
+    /// `'Jan 1:Mar 3'!B2` does, or a file. What is there is not known, so it is no `#REF!`.
+    fn sheet_named(&mut self, wb: &Workbook, name: &str) -> Option<usize> {
+        let index = wb.sheet_index_by_name(name);
+        self.unsupported |= index.is_none() && name.contains([':', '\\', '/', '?', '*', '[', ']']);
+        index
+    }
+
     /// The cells that are meant. Nobody knows how many `A1#` are if A1 is not known, so
     /// that counts as reading A1.
     fn resolve_range_bounds(
@@ -1699,14 +1736,14 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 end_col,
             } => {
                 let s = match sheet {
-                    Some(name) => wb.sheet_index_by_name(name)?,
+                    Some(name) => self.sheet_named(wb, name)?,
                     None => sheet_idx,
                 };
                 Some((s, *start_row, *start_col, *end_row, *end_col))
             }
             Expr::CellRef { sheet, row, col } => {
                 let s = match sheet {
-                    Some(name) => wb.sheet_index_by_name(name)?,
+                    Some(name) => self.sheet_named(wb, name)?,
                     None => sheet_idx,
                 };
                 Some((s, *row, *col, *row, *col))
@@ -1726,11 +1763,16 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 let mut def = wb.parse_formula(def, self.limits.max_depth).ok()?;
                 tables::resolve(wb, (scope, u32::MAX, u32::MAX), &mut def);
                 match def {
-                    def @ (Expr::RangeRef { .. } | Expr::CellRef { .. } | Expr::Spilled(_)) => {
-                        self.resolve_range_bounds(wb, scope, &def)
-                    }
+                    def @ (Expr::RangeRef { .. }
+                    | Expr::CellRef { .. }
+                    | Expr::Spilled(_)
+                    | Expr::ExternalInert(_)) => self.resolve_range_bounds(wb, scope, &def),
                     _ => None,
                 }
+            }
+            Expr::ExternalInert(_) => {
+                self.lacks_file();
+                None
             }
             _ => None,
         }

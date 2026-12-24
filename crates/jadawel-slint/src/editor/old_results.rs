@@ -4,8 +4,8 @@ use super::*;
 use crate::{OldResults, OldRow};
 use jadawel_core::formula::OldResult;
 
-/// More rows than this are not listed.
-const MAX_ROWS: usize = 200;
+/// The list shows this many cells at a time.
+const PAGE: usize = 200;
 
 pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
     let pane = win.global::<OldResults>();
@@ -15,6 +15,17 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
         if let Some(w) = weak.upgrade() {
             model.borrow_mut().sync_old_results(&w);
         }
+    });
+    let weak = win.as_weak();
+    let model = editor.clone();
+    pane.on_turn(move |by| {
+        let Some(w) = weak.upgrade() else {
+            return;
+        };
+        let mut editor = model.borrow_mut();
+        let by = by as isize;
+        editor.old_page = editor.old_page.saturating_add_signed(by);
+        editor.sync_old_results(&w);
     });
     let weak = win.as_weak();
     let model = editor.clone();
@@ -65,14 +76,19 @@ impl Editor {
             (OldResult::TooLarge, false) => "The formula takes too long to work out.".into(),
             (OldResult::TooLarge, true) => "حساب هذه الصيغة يستغرق وقتًا أطول من اللازم.".into(),
             (OldResult::Reads(at), false) => {
-                format!("It uses {}, which has no new result.", self.cell_name(*at))
+                let cell = self.cell_name(*at);
+                format!("It depends on {cell}, which has no new result.")
             }
             (OldResult::Reads(at), true) => {
                 format!(
-                    "تستخدم الخلية {}، وليس لها نتيجة جديدة.",
+                    "تعتمد على الخلية {}، وليس لها نتيجة جديدة.",
                     self.cell_name(*at)
                 )
             }
+            (OldResult::OtherFile, false) => {
+                "It reads another workbook, and Jadawel does not open that.".into()
+            }
+            (OldResult::OtherFile, true) => "تقرأ الصيغة من ملف آخر، ولا يفتحه جداول.".into(),
             (_, false) => "Jadawel cannot work out part of the formula.".into(),
             (_, true) => "لا يستطيع جداول حساب جزء من الصيغة.".into(),
         }
@@ -99,15 +115,28 @@ impl Editor {
     pub(super) fn sync_old_results(&mut self, w: &Window) {
         let pane = w.global::<OldResults>();
         let ar = w.get_ui_rtl();
-        let count = self.session.recalc_report().old_results.len();
+        let report = self.session.recalc_report();
+        let count = report.old_results.len();
+        let is_complete = report.evaluated_cells > 0 && !report.incomplete();
         pane.set_count(count as i32);
+        pane.set_complete(is_complete);
+        self.old_page = self.old_page.min(count.saturating_sub(1) / PAGE);
         if !pane.get_open() {
             return;
         }
+        let start = self.old_page * PAGE;
+        let end = count.min(start + PAGE);
+        pane.set_start(start as i32);
+        pane.set_place(match (count > PAGE, ar) {
+            (false, _) => "".into(),
+            (true, false) => format!("{}–{end} of {count}", start + 1).into(),
+            (true, true) => format!("{}–{end} من {count}", start + 1).into(),
+        });
         let book = self.session.workbook();
         let rows: Vec<OldRow> = self
             .listed_old()
-            .take(MAX_ROWS)
+            .skip(start)
+            .take(PAGE)
             .map(|(&at, why)| OldRow {
                 cell: self.cell_name(at).into(),
                 reason: self.reason(why, ar).into(),
@@ -117,11 +146,6 @@ impl Editor {
                     .into(),
             })
             .collect();
-        pane.set_more(match (count.saturating_sub(MAX_ROWS), ar) {
-            (0, _) => "".into(),
-            (more, false) => format!("and {more} more").into(),
-            (more, true) => format!("و{more} غيرها").into(),
-        });
         // The rows stay the same ones for the keyboard and a screen reader.
         let old = pane.get_rows();
         if !old.iter().eq(rows.iter().cloned()) {
@@ -130,6 +154,7 @@ impl Editor {
     }
 
     fn go_to_old(&mut self, w: &Window, row: usize) -> bool {
+        let row = self.old_page * PAGE + row;
         let Some((sheet, r, c)) = self.listed_old().nth(row).map(|(at, _)| *at) else {
             return false;
         };

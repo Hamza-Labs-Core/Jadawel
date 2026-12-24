@@ -66,7 +66,7 @@ Excel 2021 and later, and Excel for Microsoft 365, open these formulas the same 
 - `=INDIRECT("'"&A1&"'!B2")`: cell B2 of the sheet whose name is in A1. Sheet names in Arabic work too.
 - `=SUM(OFFSET(B1,1,0,COUNT(B:B)))`: a total that grows with the list in column B.
 
-`INDIRECT` cannot read another workbook. Jadawel then keeps the result of the file, or shows `#UNKNOWN!` if there is none.
+Jadawel does not read other workbooks. A formula with a link to one, such as `=[Prices.xlsx]Data!B2*A1`, keeps the result that Excel saved in the file, also after you change other cells. In a file from Excel, the formula bar shows a number in place of the name of the workbook: `[1]Data!B2`. A formula that adds up the same cell on several sheets, such as `=SUM('Jan 1:Mar 3'!B2)`, keeps its result too, and so does `INDIRECT` when it names another workbook. The formula stays in the file you save, and Excel works it out when you open it there. If the file has no result, or you type such a formula yourself, the cell shows `#UNKNOWN!`.
 
 Some functions say something about a cell. `=ISFORMULA(A1)` tells you whether A1 has a formula, `=FORMULATEXT(A1)` shows that formula, and `=SHEETS()` counts the sheets. `INFO`, and `CELL` with a word such as `"filename"`, depend on the computer that Excel runs on. Jadawel keeps the result of the file for them, or shows `#UNKNOWN!` if there is none.
 
@@ -130,11 +130,14 @@ Select the cell to read why at the bottom of the grid. The formula stays in the 
 
 ### Results that may be out of date
 
-A file from Excel can have a result that Jadawel cannot work out again after you change a number, for example because it does not know a function. The result from the file stays, and an orange corner marks the cell. Cells that use this result are marked too.
+A file from Excel can have a result that Jadawel cannot work out again after you change a number, for example because it does not know a function or because the formula reads another workbook. The result from the file stays, and an orange corner marks the cell. Cells that use this result are marked too. A result that does not depend on anything you changed is still right and gets no mark.
 
 - Point at the cell or select it to read why, and which function is missing. A screen reader says it as well.
 - Choose **Results that may be out of date** at the bottom of the grid, or run it from the command field, to see all of these cells beside the sheet. Click one to go there, or use the arrow keys and <kbd>Enter</kbd>.
-- Excel works them all out when you open the saved file there.
+- A long list has pages of 200 cells. The buttons below it, <kbd>Page Up</kbd> and <kbd>Page Down</kbd> turn them.
+- The marks are saved with the file, and you see them again when you open it here.
+- Excel works them all out when you open the saved file there. Once you save it in Excel, the marks are gone.
+- Charts and conditional formatting that use such a result show no sign of it.
 
 A result that Excel saved in the file stays in its cell. It goes when you change something and Jadawel works out a new one.
 
