@@ -78,5 +78,14 @@ fn a_workbook_is_saved_and_exported() {
     let book = parse_file(&file, &SecurityLimits::default()).unwrap();
     assert_eq!(book.sheets.len(), 2);
     assert_eq!(names(&folder), all);
+    // "Save as PDF" in the print window ends in this: a new file, then over it.
+    let pdf = folder.join("book.pdf");
+    for bytes in [&b"%PDF-1.7 one"[..], b"%PDF-1.7 two, longer"] {
+        maktab_kit::print::session::save(&pdf, bytes).unwrap();
+        assert_eq!(fs::read(&pdf).unwrap(), bytes);
+    }
+    fs::remove_file(pdf).unwrap();
+    // Nothing else is left behind.
+    assert_eq!(names(&folder), all);
     fs::remove_dir_all(folder).unwrap();
 }
