@@ -1854,10 +1854,13 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
             }
             w.push_str("</mergeCells>")?;
         }
-        let rules = crate::keep::written(wb, idx, true);
-        if let Some(rules) = &rules {
-            w.charge_nodes(rules.old.matches('<').count())?;
-            w.push_str(&rules.old)?;
+        let mut new_rules = String::new();
+        for family in [crate::keep::Family::Formats, crate::keep::Family::Entries] {
+            if let Some(rules) = crate::keep::written(wb, idx, true, family) {
+                w.charge_nodes(rules.old.matches('<').count())?;
+                w.push_str(&rules.old)?;
+                new_rules += &rules.new;
+            }
         }
         let page = sheet.page_parts.last();
         w.charge_nodes(page.matches('<').count())?;
@@ -1883,7 +1886,6 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
             }
             w.push_str("</tableParts>")?;
         }
-        let new_rules = rules.map_or(String::new(), |rules| rules.new);
         w.charge_nodes(new_rules.matches('<').count())?;
         if let Some(raw) = &sheet.filter_parts.extensions {
             w.charge_nodes(raw.matches('<').count())?;

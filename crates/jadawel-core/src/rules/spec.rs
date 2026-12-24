@@ -56,7 +56,7 @@ impl Compare {
         matches!(self, Self::Between | Self::NotBetween)
     }
 
-    pub(super) fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Greater => "greaterThan",
             Self::Less => "lessThan",

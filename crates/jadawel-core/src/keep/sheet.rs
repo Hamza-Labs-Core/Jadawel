@@ -366,6 +366,10 @@ pub(super) fn write(
         let at = place(root, &ORDER, "conditionalFormatting");
         changes.edits.replace(at..at, rules.old.as_str());
     }
+    if let Some(rules) = (own.entry_rules.as_ref()).filter(|rules| !rules.old.is_empty()) {
+        let at = place(root, &ORDER, "dataValidations");
+        changes.edits.replace(at..at, rules.old.as_str());
+    }
     if let Some(hyperlinks) = &own.hyperlinks {
         // It has the names it needs, whatever the prefixes of the file are.
         match child(root, "hyperlinks") {
@@ -405,7 +409,9 @@ pub(super) fn write(
     {
         changes.edits.remove(node);
     }
-    let new_rules = own.rules.as_ref().map_or("", |rules| &rules.new);
+    let new_rules = [&own.rules, &own.entry_rules].into_iter().flatten();
+    let new_rules: String = new_rules.map(|rules| rules.new.as_str()).collect();
+    let new_rules = new_rules.as_str();
     if let Some(list) = child(root, "extLst") {
         if let Some(first) = elements(list).next() {
             let at = first.range().start;

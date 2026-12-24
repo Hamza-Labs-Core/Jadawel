@@ -7,6 +7,7 @@ mod axis;
 mod cell_change;
 pub(crate) mod copy_rules;
 mod cut;
+pub(crate) mod entries;
 mod format;
 mod paint;
 mod paste;
@@ -49,6 +50,7 @@ use crate::table_xml::{
     remap_autofilter_xml, shift_autofilter_nested_sort, shift_sort_state_xml, FilterColOp,
     ShiftAxis, StructuredRefRewrite,
 };
+use crate::validation::SheetEntries;
 use crate::xml_text::to_column;
 
 pub use auto_sum::{
@@ -58,6 +60,8 @@ pub use auto_sum::{
 use copy_rules::{CopiedRules, Landing};
 pub(crate) use cut::{holds, map_references, same_name, Move, Moved};
 pub use cut::{MOVE_FILTER_MESSAGE, MOVE_HEADER_MESSAGE, MOVE_SPACE_MESSAGE};
+use entries::CopiedEntries;
+pub use entries::MAX_MISFITS;
 pub use format::{
     font_size, number_format_is_valid, shown_borders, BorderPatch, CELL_FORMATS_MESSAGE,
     NUMBER_FORMAT_MESSAGE,
@@ -224,6 +228,8 @@ pub struct EditSession {
     measurer: Option<Arc<dyn crate::text::TextMeasurer>>,
     /// The formatting rules that were shown last, with the state and sheet they are for.
     shown_rules: Option<(u64, usize, Option<Arc<SheetRules>>)>,
+    /// The same for the rules that say what may be typed.
+    shown_entries: Option<(u64, usize, Arc<SheetEntries>)>,
     /// The same edit is under way for several areas, which is one undo step.
     in_step: bool,
 }
@@ -285,6 +291,7 @@ impl EditSession {
             history_bytes: 0,
             measurer: None,
             shown_rules: None,
+            shown_entries: None,
             in_step: false,
         }
     }
@@ -1279,8 +1286,10 @@ impl EditSession {
             ));
         }
 
-        let (rules, landing) = merges.rules(&self.wb, sheet_idx);
+        let (rules, entries, landing) = merges.rules(&self.wb, sheet_idx);
         let rules = self.plan_rules(sheet_idx, &rules, &landing);
+        let entries = self.plan_entries(sheet_idx, &entries, &landing);
+        let entries_left = entries.left;
         let (rules_left, rules_kept) = (rules.left, rules.kept);
         let touches_table_header = self.wb.sheets[sheet_idx].tables.iter().any(|t| {
             t.header_row
@@ -1314,9 +1323,11 @@ impl EditSession {
                 paste::rename_table_headers(wb, sheet_idx, &written);
                 recompute_sheet_extents(&mut wb.sheets[sheet_idx]);
                 rules.put(wb, sheet_idx);
+                entries.put(wb, sheet_idx);
             })?;
             report.formulas_as_values = as_values;
             report.rules_left = rules_left;
+            report.entries_left = entries_left;
             report.rules_kept = rules_kept;
             return Ok(report);
         }
@@ -1327,7 +1338,11 @@ impl EditSession {
             |wb, needs_rollback| {
                 let sheet = &mut wb.sheets[sheet_idx];
                 let backup = needs_rollback.then(|| {
-                    let old_rules = (sheet.rules.clone(), sheet.has_conditional_formats);
+                    let old_rules = (
+                        sheet.rules.clone(),
+                        sheet.has_conditional_formats,
+                        sheet.entry_rules.clone(),
+                    );
                     let cells = CellDeltaBackup {
                         sheet: sheet_idx,
                         prev_cells: planned
@@ -1351,6 +1366,7 @@ impl EditSession {
                 }
                 recompute_sheet_extents(sheet);
                 rules.put(wb, sheet_idx);
+                entries.put(wb, sheet_idx);
                 backup
             },
             |wb, backup| {
@@ -1358,13 +1374,18 @@ impl EditSession {
                     delta.restore(wb);
                     let sheet = &mut wb.sheets[sheet_idx];
                     sheet.merged_cells = merged_cells;
-                    (sheet.rules, sheet.has_conditional_formats) = old_rules;
+                    (
+                        sheet.rules,
+                        sheet.has_conditional_formats,
+                        sheet.entry_rules,
+                    ) = old_rules;
                     wb.dxf_styles.truncate(formats);
                     wb.dxfs.truncate(formats);
                 }
             },
         )?;
         report.rules_left = rules_left;
+        report.entries_left = entries_left;
         report.rules_kept = rules_kept;
         Ok(report)
     }
@@ -2672,7 +2693,9 @@ impl EditSession {
             for expr in dup.local_names.values_mut() {
                 *expr = replace_sheet_refs_in_formula(expr, &source_name, Some(&target_name));
             }
-            dup.rules = crate::keep::rules_for_copy(wb, sheet_idx, &target_name);
+            let own = |family| crate::keep::rules_for_copy(wb, sheet_idx, &target_name, family);
+            dup.rules = own(crate::keep::Family::Formats);
+            dup.entry_rules = own(crate::keep::Family::Entries);
 
             let mut next_id = wb.next_table_id();
             let mut used_names: HashSet<String> =
@@ -4355,7 +4378,9 @@ fn approx_workbook_bytes(wb: &Workbook) -> usize {
             .saturating_add(st.num_fmt_code.as_ref().map_or(0, |s| s.len()));
     }
     for sheet in &wb.sheets {
-        total = total.saturating_add(sheet.rules.as_ref().map_or(0, |rules| rules.len()));
+        for rules in [&sheet.rules, &sheet.entry_rules].into_iter().flatten() {
+            total = total.saturating_add(rules.len());
+        }
     }
     for d in &wb.dxf_styles {
         total = total
@@ -5460,8 +5485,9 @@ impl FillMergePlan {
         self.target.contains(row, col)
     }
 
-    /// The formatting rules of the source, and where they land.
-    fn rules(&self, wb: &Workbook, sheet: usize) -> (CopiedRules, Landing) {
+    /// The rules of the source, those for formats and those for what may be typed, and where
+    /// they land.
+    fn rules(&self, wb: &Workbook, sheet: usize) -> (CopiedRules, CopiedEntries, Landing) {
         let target = self.target;
         let last = self.src_axis + self.period - 1;
         let source = match self.direction {
@@ -5478,6 +5504,14 @@ impl FillMergePlan {
         };
         let first = source.start_row;
         let rules = CopiedRules::of(wb, sheet, source, |a, b| Some((a - first, b - first)));
+        let entries = CopiedEntries::placed(wb, sheet, |area| {
+            ranges_intersect(*area, source).then(|| MergedRange {
+                start_row: area.start_row.max(source.start_row) - first,
+                end_row: area.end_row.min(source.end_row) - first,
+                start_col: area.start_col.max(source.start_col) - source.start_col,
+                end_col: area.end_col.min(source.end_col) - source.start_col,
+            })
+        });
         let page = &wb.sheets[sheet];
         let rows = (target.start_row..=target.end_row).filter(|&row| !page.filtered_out(row));
         let landing = Landing {
@@ -5488,7 +5522,7 @@ impl FillMergePlan {
             height: source.end_row - source.start_row + 1,
             width: source.end_col - source.start_col + 1,
         };
-        (rules, landing)
+        (rules, entries, landing)
     }
 
     /// Source cell for a target, and whether a merge will hide that target.

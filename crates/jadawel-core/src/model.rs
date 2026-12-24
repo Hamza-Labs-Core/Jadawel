@@ -801,6 +801,8 @@ pub struct Sheet {
     pub(crate) kept: Option<Arc<crate::keep::Kept>>,
     /// The formatting rules since somebody changed one, instead of those of the file.
     pub(crate) rules: Option<Arc<crate::keep::OwnRules>>,
+    /// The same for the rules that say what may be typed.
+    pub(crate) entry_rules: Option<Arc<crate::keep::OwnRules>>,
     /// What cells of the opened file had besides a value, a formula and a format.
     pub(crate) special: Arc<crate::keep::Special>,
     /// Cells have changed places, so what is kept may point to the wrong ones.
@@ -877,6 +879,7 @@ impl Sheet {
             has_comments: false,
             has_conditional_formats: false,
             rules: None,
+            entry_rules: None,
             unkept: Default::default(),
             kept: None,
             special: Default::default(),
@@ -1381,7 +1384,9 @@ impl Workbook {
     }
 
     pub(crate) fn record(&mut self, step: crate::keep::Step) {
-        let own = || self.sheets.iter().filter_map(|sheet| sheet.rules.as_ref());
+        let sheets = || self.sheets.iter();
+        let own =
+            || sheets().flat_map(|sheet| [&sheet.rules, &sheet.entry_rules].into_iter().flatten());
         if self.source.is_some() || own().next().is_some() {
             // Rules that somebody changed, and copies, only follow the steps since then.
             let count = self.steps.len();
