@@ -176,6 +176,8 @@ fn sample() -> Result<EditSession> {
             session.set_cell_input(0, row, col, text)?;
         }
     }
+    // For the examples about formulas.
+    session.set_cell_input(0, 0, 5, "=1+1")?;
     Ok(session)
 }
 

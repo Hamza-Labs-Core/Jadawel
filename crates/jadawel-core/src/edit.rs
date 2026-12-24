@@ -52,8 +52,8 @@ use crate::table_xml::{
 use crate::xml_text::to_column;
 
 pub use auto_sum::{
-    auto_sum, AutoSum, HAS_TOTALS_MESSAGE, NO_NUMBERS_MESSAGE, TOO_MANY_TOTALS_MESSAGE,
-    TOTAL_SPACE_MESSAGE,
+    auto_sum, AutoSum, DATES_MESSAGE, HAS_TOTALS_MESSAGE, HIDDEN_TOTALS_MESSAGE,
+    NO_NUMBERS_MESSAGE, PARTLY_TABLE_MESSAGE, TOO_MANY_TOTALS_MESSAGE, TOTAL_SPACE_MESSAGE,
 };
 use copy_rules::{CopiedRules, Landing};
 pub(crate) use cut::{holds, map_references, same_name, Move, Moved};
@@ -883,6 +883,18 @@ impl EditSession {
         col: u32,
         raw: &str,
     ) -> Result<RecalcReport> {
+        self.put_input(sheet_idx, row, col, raw, true)
+    }
+
+    /// The same. With `grows_table`, a table right above the cell gets its row.
+    fn put_input(
+        &mut self,
+        sheet_idx: usize,
+        row: u32,
+        col: u32,
+        raw: &str,
+        grows_table: bool,
+    ) -> Result<RecalcReport> {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, row, col)?;
         self.check_array_edit(sheet_idx, MergedRange::clamped(row, col, row, col))?;
@@ -955,7 +967,7 @@ impl EditSession {
 
         // The first cell of a new row in a table is read like the ones above it.
         let sheet = &self.wb.sheets[sheet_idx];
-        let style_above = (existing_style == 0 && !raw.is_empty())
+        let style_above = (grows_table && existing_style == 0 && !raw.is_empty())
             .then(|| table_to_extend(sheet, row, col))
             .flatten()
             .filter(|&table| !sheet.tables[table].is_header_row(row - 1))
@@ -1048,6 +1060,7 @@ impl EditSession {
                 // Typing directly under a table (without a total row) extends the table
                 // and its autofilter, unless the new row would overlap another table or a merge.
                 if header_table_idx.is_none()
+                    && grows_table
                     && !raw.is_empty()
                     && maybe_extend_table_for_cell(&mut wb.sheets[sheet_idx], row, col)
                 {

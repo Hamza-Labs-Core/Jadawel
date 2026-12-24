@@ -664,7 +664,9 @@ fn statistics(
     let mut filled = 0_u32;
     let mut count = 0_u32;
     let mut sum = 0.;
-    let (mut smallest, mut largest) = (f64::INFINITY, f64::NEG_INFINITY);
+    // With the number format of their cells.
+    let mut smallest = (f64::INFINITY, None);
+    let mut largest = (f64::NEG_INFINITY, None);
     let cells = areas.iter().enumerate().flat_map(|(at, area)| {
         let (top, left, bottom, right) = corners(*area);
         let cells = sheet.cells.range((top, left)..=(bottom, right));
@@ -687,14 +689,17 @@ fn statistics(
             filled += 1;
         }
         if let CellValue::Number(value) = cell.value {
-            if book
-                .format_code_for(cell.style_id)
-                .is_some_and(jadawel_core::numfmt::is_calendar_date)
-            {
+            let code = book.format_code_for(cell.style_id);
+            if code.is_some_and(jadawel_core::numfmt::is_calendar_date) {
                 continue;
             }
             sum += value;
-            (smallest, largest) = (smallest.min(value), largest.max(value));
+            if value < smallest.0 {
+                smallest = (value, code);
+            }
+            if value > largest.0 {
+                largest = (value, code);
+            }
             count += 1;
         }
     }
@@ -709,23 +714,34 @@ fn statistics(
             ..Statistics::default()
         };
     }
-    let display = |value: f64| {
-        let code = if value.fract() == 0. {
-            "#,##0"
-        } else {
-            "#,##0.00"
-        };
+    let show = |value: f64, code: &str| -> SharedString {
         let signs = crate::region::region().signs();
-        jadawel_core::numfmt::format_value_with(&CellValue::Number(value), Some(code), false, signs)
+        let value = CellValue::Number(value);
+        jadawel_core::numfmt::format_value_with(&value, Some(code), book.date_1904, signs)
             .text
             .into()
+    };
+    let display = |value: f64| match value.fract() == 0. {
+        true => show(value, "#,##0"),
+        // Two decimals would make a zero of it.
+        false if value.abs() < 0.01 => show(value, "General"),
+        false => show(value, "#,##0.00"),
+    };
+    // As its cell shows it, or with all its digits.
+    let own = |(value, code): (f64, Option<&str>)| {
+        let code = code.filter(|code| !code.eq_ignore_ascii_case("General") && *code != "@");
+        match code {
+            Some(code) => show(value, code),
+            None if value.fract() == 0. => show(value, "#,##0"),
+            None => show(value, "General"),
+        }
     };
     Statistics {
         count: filled,
         sum: display(sum),
         average: display(sum / f64::from(count)),
-        smallest: display(smallest),
-        largest: display(largest),
+        smallest: own(smallest),
+        largest: own(largest),
     }
 }
 

@@ -377,7 +377,7 @@ impl EditSession {
                     ..TableCreateOptions::default()
                 },
             )?;
-            edit.set_up(sheet, id, setup)?;
+            edit.set_up(sheet, id, setup, &[])?;
             Ok(id)
         })
     }
@@ -386,10 +386,17 @@ impl EditSession {
     pub fn change_table(&mut self, sheet: usize, id: u32, setup: &TableSetup) -> Result<()> {
         self.ensure_editable()?;
         self.table(sheet, id)?;
-        self.as_one_step(|edit| edit.set_up(sheet, id, setup))
+        self.as_one_step(|edit| edit.set_up(sheet, id, setup, &[]))
     }
 
-    fn set_up(&mut self, sheet: usize, id: u32, setup: &TableSetup) -> Result<()> {
+    /// `sums` are the columns of the sheet that get a sum in a new total row.
+    pub(super) fn set_up(
+        &mut self,
+        sheet: usize,
+        id: u32,
+        setup: &TableSetup,
+        sums: &[u32],
+    ) -> Result<()> {
         let now = TableSetup::of(self.table(sheet, id)?);
         let name = setup.name.trim();
         let same = TableSetup {
@@ -408,7 +415,7 @@ impl EditSession {
             self.set_header_row(sheet, id, setup.header_row)?;
         }
         if setup.total_row != now.total_row {
-            self.set_total_row(sheet, id, setup.total_row, &setup.total_label)?;
+            self.set_total_row(sheet, id, setup.total_row, &setup.total_label, sums)?;
         }
         let options = |s: &TableSetup| {
             (
@@ -576,7 +583,15 @@ impl EditSession {
 
     /// Off, the row is emptied and the table remembers its totals. On, they come back, or
     /// else the first column gets the label and the last one a sum or a count, as in Excel.
-    fn set_total_row(&mut self, sheet: usize, id: u32, on: bool, label: &str) -> Result<()> {
+    /// With `sums` those columns get a sum instead of the last one.
+    fn set_total_row(
+        &mut self,
+        sheet: usize,
+        id: u32,
+        on: bool,
+        label: &str,
+        sums: &[u32],
+    ) -> Result<()> {
         let table = self.table(sheet, id)?.clone();
         let row = if on {
             let row = table.range.end_row + 1;
@@ -611,29 +626,32 @@ impl EditSession {
             let last = table.columns.len() - 1;
             for (index, column) in table.columns.iter().enumerate() {
                 let col = table.range.start_col + index as u32;
-                let (text, function) = if remembered {
-                    (
-                        column.totals_row_label.clone(),
-                        column.totals_row_function.clone(),
-                    )
-                } else if index == last {
-                    let mut data = table.data_row_bounds().into_iter().flat_map(|(a, b)| a..=b);
-                    let numbers = data.any(|row| {
-                        let cell = wb.sheets[sheet].get_cell(row, col);
-                        cell.is_some_and(|cell| {
-                            matches!(cell.value, CellValue::Number(_))
-                                && !wb
-                                    .format_code_for(cell.style_id)
-                                    .is_some_and(crate::numfmt::is_calendar_date)
-                        })
-                    });
-                    (
-                        None,
-                        Some(if numbers { "sum" } else { "count" }.to_string()),
-                    )
-                } else {
-                    ((index == 0).then(|| label.to_string()), None)
-                };
+                let (text, function) =
+                    if sums.contains(&col) && column.totals_row_function.is_none() {
+                        (None, Some("sum".to_string()))
+                    } else if remembered {
+                        (
+                            column.totals_row_label.clone(),
+                            column.totals_row_function.clone(),
+                        )
+                    } else if index == last && sums.is_empty() {
+                        let mut data = table.data_row_bounds().into_iter().flat_map(|(a, b)| a..=b);
+                        let numbers = data.any(|row| {
+                            let cell = wb.sheets[sheet].get_cell(row, col);
+                            cell.is_some_and(|cell| {
+                                matches!(cell.value, CellValue::Number(_))
+                                    && !wb
+                                        .format_code_for(cell.style_id)
+                                        .is_some_and(crate::numfmt::is_calendar_date)
+                            })
+                        });
+                        (
+                            None,
+                            Some(if numbers { "sum" } else { "count" }.to_string()),
+                        )
+                    } else {
+                        ((index == 0).then(|| label.to_string()), None)
+                    };
                 let formula = match function.as_deref() {
                     Some("custom") => column.totals_row_formula.clone(),
                     Some(name) => TOTALS

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Where the text of the name box leads: cells, a name, a table or a sheet.
+use crate::formula::Names;
 use crate::model::{
     col_name_to_index, parse_cell_ref, MergedRange, Sheet, Workbook, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
 };
@@ -60,8 +61,8 @@ pub fn find_places(wb: &Workbook, sheet: usize, typed: &str) -> Result<Vec<Place
     }
 }
 
-/// The names and the tables that a formula on this sheet can use. `true` is for a table.
-pub fn names_for_formulas(wb: &Workbook, sheet: usize) -> Vec<(String, bool)> {
+/// The names and the tables that a formula on this sheet can use.
+pub fn names_for_formulas(wb: &Workbook, sheet: usize) -> Names {
     let mut found = BTreeMap::new();
     let mut add = |name: &String, is_hidden: bool, is_table: bool| {
         // The first one stands in front of the others, also when Excel hides it.
@@ -82,8 +83,14 @@ pub fn names_for_formulas(wb: &Workbook, sheet: usize) -> Vec<(String, bool)> {
         add(&table.display_name, false, true);
     }
     let own = |key: &str| key.starts_with("_xl");
-    let found = found.into_iter().filter(|(key, _)| !own(key));
-    found.filter_map(|(_, one)| one).collect()
+    let mut names = Names::default();
+    for (key, one) in found.into_iter().filter(|(key, _)| !own(key)) {
+        match one {
+            Some(one) => names.offered.push(one),
+            None => names.hidden.push(key),
+        }
+    }
+    names
 }
 
 /// The names that lead to cells, the tables and the sheets, with where they lead. Only those
@@ -447,6 +454,9 @@ mod tests {
         wb.sheets[2].local_names.extend([rates]);
         assert!(!listed(&wb, 0).contains(&"Rates".to_owned()));
         assert!(listed(&wb, 2).contains(&"Rates".to_owned()));
+        let names = names_for_formulas(&wb, 0);
+        assert!(names.hidden.contains(&"rates".to_owned()));
+        assert!(!names.offered.iter().any(|(name, _)| name == "Rates"));
         wb.hidden_names.clear();
         wb.sheets[2].hidden_names.insert("rates".into());
         assert!(listed(&wb, 0).contains(&"Rates".to_owned()));

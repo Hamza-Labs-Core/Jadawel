@@ -184,7 +184,7 @@ fn the_argument_at_the_caret_is_shown() {
     // Of the function that is open there.
     write(&w, "SUM(A1:A2,B1");
     assert!(arguments(&w).starts_with("SUM("), "{}", arguments(&w));
-    assert!(arguments(&w).contains("<number2>"), "{}", arguments(&w));
+    assert!(arguments(&w).contains("<[number2]>"), "{}", arguments(&w));
     let cells = w.global::<FormulaHelp>().get_cells();
     let cells: Vec<String> = cells.iter().map(|c| c.text.to_string()).collect();
     assert_eq!(cells.len(), 3, "{cells:?}");
@@ -209,7 +209,10 @@ fn the_argument_at_the_caret_is_shown() {
     go(&w, 5, 3);
     write(&w, "=SUM(1,2,3,4,5,6,7,8,9,10,11,12");
     let many = arguments(&w);
-    assert!(many.contains("<number12>") && many.contains('…'), "{many}");
+    assert!(
+        many.contains("<[number12]>") && many.contains('…'),
+        "{many}"
+    );
     assert!(many.chars().count() < 90, "{many}");
 }
 
@@ -361,6 +364,27 @@ fn an_example_has_a_result_without_a_known_region() {
     let help = w.global::<FormulaHelp>();
     assert_eq!(help.get_about_example(), "=FIXED(1234.567,1)");
     assert_eq!(help.get_about_result(), "1,234.6");
+    for (name, result) in [("formulatext", "=1+1"), ("isformula", "TRUE")] {
+        key(&w, Key::Escape);
+        w.invoke_run_command(96);
+        write(&w, name);
+        assert_eq!(help.get_about_result(), result, "{name}");
+    }
+}
+
+#[test]
+fn a_begun_word_gives_way_to_the_function() {
+    let w = window(numbers(false), false);
+    go(&w, 6, 3);
+    write(&w, "=su");
+    press(&w, &[Key::Alt.into(), "=".into()]);
+    assert_eq!(w.get_draft(), "=SUM(");
+    key(&w, Key::Escape);
+    write(&w, "=1+su");
+    press(&w, &[Key::Shift.into(), Key::F3.into()]);
+    write(&w, "average");
+    key(&w, Key::Return);
+    assert_eq!(w.get_draft(), "=1+AVERAGE(");
 }
 
 #[test]
@@ -544,4 +568,20 @@ fn the_cells_of_a_formula_have_colors() {
             key(&w, Key::Escape);
         }
     }
+}
+
+#[test]
+fn small_numbers_keep_their_digits_in_the_status_bar() {
+    let mut session = EditSession::new_blank(false);
+    for (row, text) in ["0.004", "0.005", "5%"].into_iter().enumerate() {
+        session.set_cell_input(0, row as u32, 0, text).unwrap();
+    }
+    let w = window(session, false);
+    go(&w, 0, 0);
+    assert!(w.invoke_navigate(1, 0, true));
+    assert_eq!(w.get_selection_smallest(), "0.004");
+    assert_eq!(w.get_selection_largest(), "0.005");
+    assert_eq!(w.get_selection_sum(), "0.009");
+    assert!(w.invoke_navigate(2, 0, true));
+    assert_eq!(w.get_selection_largest(), "5%");
 }

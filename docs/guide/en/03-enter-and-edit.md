@@ -75,8 +75,9 @@ The list has only functions that Jadawel can work out.
 
 - Select several columns or rows of numbers, and the totals are written at once in the empty cells below or beside them. One <kbd>Ctrl+Z</kbd> takes them back.
 - The total looks like the first number it adds up, for example with a currency, unless its cell has a number format already.
-- Under a table, **AutoSum** adds its total row.
-- Rows that a filter hides are left out of the total. Dates are not added up.
+- Under a table, **AutoSum** adds its total row, with a sum in the columns that you selected.
+- Rows that a filter hides are left out of the total. Dates are not added up. If there are dates between the selected numbers, Jadawel asks you to select only the numbers.
+- You can select up to 250,000 cells at once.
 - If there is something in the cells for the totals already, Jadawel says so and changes nothing.
 
 To see a sum without a formula, select the numbers. The status bar shows their sum, average, smallest and largest number.

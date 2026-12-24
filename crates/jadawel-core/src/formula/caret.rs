@@ -127,6 +127,23 @@ fn place(text: &str, caret: usize, has_decimal_comma: bool) -> Place {
     Place { call, word }
 }
 
+/// The names that a formula can use.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Names {
+    /// They are offered. Those with `true` are tables.
+    pub offered: Vec<(String, bool)>,
+    /// They work too, but Excel does not list them.
+    pub hidden: Vec<String>,
+}
+
+impl Names {
+    fn has(&self, key: &str) -> bool {
+        let offered = self.offered.iter().map(|(name, _)| name);
+        let mut all = offered.chain(&self.hidden);
+        all.any(|name| search_key(name) == key)
+    }
+}
+
 /// Something that can be put where the caret is.
 #[derive(Debug, Clone)]
 pub enum Offer {
@@ -191,7 +208,20 @@ pub fn insert_function(text: &str, caret: usize, function: &Function) -> Option<
     if !text.starts_with('=') {
         return None;
     }
-    put_in(text, caret.max(1)..caret.max(1), &new)
+    // A word that was begun was the search for the function.
+    let word = place(text, caret, false).word;
+    let word = word.filter(|word| word.end == caret && is_begun(&text[word.clone()]));
+    put_in(text, word.unwrap_or(caret.max(1)..caret.max(1)), &new)
+}
+
+/// Whether a word can be the start of a name, and is no cell or value.
+fn is_begun(word: &str) -> bool {
+    word.starts_with(|c: char| c.is_alphabetic() || c == '_')
+        && !word.contains('$')
+        && parse_cell_ref(word).is_none()
+        && !["TRUE", "FALSE"]
+            .iter()
+            .any(|value| word.eq_ignore_ascii_case(value))
 }
 
 fn put_in(text: &str, range: Range<usize>, new: &str) -> Option<(String, usize)> {
@@ -199,14 +229,18 @@ fn put_in(text: &str, range: Range<usize>, new: &str) -> Option<(String, usize)>
     Some((format!("{before}{new}{after}"), range.start + new.len()))
 }
 
-/// What to show when the caret is here. `names` are the names of cells, and those with `true`
-/// are tables.
-pub fn help(text: &str, caret: usize, has_decimal_comma: bool, names: &[(String, bool)]) -> Help {
+/// What to show when the caret is here.
+pub fn help(text: &str, caret: usize, has_decimal_comma: bool, names: &Names) -> Help {
     let Place { call, word } = place(text, caret, has_decimal_comma);
     let mut help = Help {
         call: (call.as_ref()).and_then(|call| Some((function(&call.name)?, call.argument))),
         ..Help::default()
     };
+    let word = word.filter(|word| word.end == caret);
+    // Nothing takes the place of a name that is written in full.
+    if (word.as_ref()).is_some_and(|word| names.has(&search_key(&text[word.clone()]))) {
+        return help;
+    }
     if let Some(call) = call.filter(|call| call.is_direct) {
         let typed = &text[call.from..caret];
         let start = call.from + (typed.len() - typed.trim_start().len());
@@ -222,7 +256,7 @@ pub fn help(text: &str, caret: usize, has_decimal_comma: bool, names: &[(String,
             help.replaced = start..caret;
         }
     }
-    let Some(word) = word.filter(|word| word.end == caret) else {
+    let Some(word) = word else {
         return help;
     };
     // A choice takes the place of this word too, and then both can be offered.
@@ -235,7 +269,7 @@ pub fn help(text: &str, caret: usize, has_decimal_comma: bool, names: &[(String,
 }
 
 /// The functions and names that a word could become.
-fn words(text: &str, word: &Range<usize>, comma: bool, names: &[(String, bool)]) -> Vec<Offer> {
+fn words(text: &str, word: &Range<usize>, comma: bool, names: &Names) -> Vec<Offer> {
     let typed = &text[word.clone()];
     let starts_well = typed.starts_with(|c: char| c.is_alphabetic() || c == '_');
     let is_after_range = text[..word.start].trim_end().ends_with(':');
@@ -248,9 +282,8 @@ fn words(text: &str, word: &Range<usize>, comma: bool, names: &[(String, bool)])
         return Vec::new();
     }
     let key = search_key(typed);
-    let is_done = matches!(key.as_str(), "true" | "false")
-        || names.iter().any(|(name, _)| search_key(name) == key)
-        || is_used_before(&text[..word.start], &key);
+    let is_done =
+        matches!(key.as_str(), "true" | "false") || is_used_before(&text[..word.start], &key);
     if is_done {
         return Vec::new();
     }
@@ -271,7 +304,7 @@ fn words(text: &str, word: &Range<usize>, comma: bool, names: &[(String, bool)])
         let common = COMMON.iter().position(|name| *name == function.name);
         found.extend(rank(function.name, common).map(|r| (r, Offer::Function(function))));
     }
-    for (name, is_table) in names {
+    for (name, is_table) in &names.offered {
         let Some(rank) = rank(name, None) else {
             continue;
         };
@@ -464,11 +497,15 @@ mod tests {
 
     fn help_at(text: &str) -> Help {
         let (text, caret) = at_caret(text);
-        let names = [
-            ("Sales".to_owned(), false),
-            ("Staff".to_owned(), true),
-            ("مبيعات".to_owned(), false),
-        ];
+        let names = Names {
+            offered: vec![
+                ("Sales".to_owned(), false),
+                ("Staff".to_owned(), true),
+                ("مبيعات".to_owned(), false),
+                ("fal".to_owned(), false),
+            ],
+            hidden: vec!["Total".to_owned()],
+        };
         help(&text, caret, false, &names)
     }
 
@@ -546,6 +583,8 @@ mod tests {
             "=T[su|",
             "=LET(sum_a,1,sum_a|",
             "=zzz|",
+            "=total|",
+            "=VLOOKUP(A1,B:C,2,fal|",
         ] {
             assert!(offers(text).is_empty(), "{text}: {:?}", offers(text));
         }
@@ -589,6 +628,11 @@ mod tests {
         assert_eq!(insert("=1+|", "NOW").unwrap(), "=1+NOW()|");
         assert_eq!(insert("|=A1", "SUM").unwrap(), "=SUM(|A1");
         assert_eq!(insert("abc|", "SUM"), None);
+        // The word that was begun goes away.
+        assert_eq!(insert("=su|", "SUM").unwrap(), "=SUM(|");
+        assert_eq!(insert("=1+su|+A1", "SUM").unwrap(), "=1+SUM(|+A1");
+        assert_eq!(insert("=متو|", "AVERAGE").unwrap(), "=AVERAGE(|");
+        assert_eq!(insert("=\"su|\"", "SUM").unwrap(), "=\"suSUM(|\"");
     }
 
     #[test]
@@ -642,7 +686,7 @@ mod tests {
                 for part in [part.to_owned(), format!("={part}")] {
                     references(&part);
                     for caret in 0..=part.len() + 1 {
-                        help(&part, caret, start % 2 == 0, &[]);
+                        help(&part, caret, start % 2 == 0, &Names::default());
                     }
                 }
             }

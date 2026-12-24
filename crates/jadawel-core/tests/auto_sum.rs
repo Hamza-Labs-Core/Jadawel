@@ -226,10 +226,8 @@ fn totals_look_like_the_numbers() {
     );
 }
 
-#[test]
-fn a_table_gets_a_total_row() {
-    let mut s = block();
-    let setup = TableSetup {
+fn sales() -> TableSetup {
+    TableSetup {
         name: "Sales".into(),
         header_row: true,
         total_row: false,
@@ -239,15 +237,175 @@ fn a_table_gets_a_total_row() {
         last_column: false,
         style: None,
         total_label: "Total".into(),
-    };
-    let id = s.format_as_table(0, at("A1:C4"), &setup).unwrap();
+    }
+}
+
+#[test]
+fn a_table_gets_a_total_row() {
+    let mut s = block();
+    let id = s.format_as_table(0, at("A1:C4"), &sales()).unwrap();
     for area in ["C5", "B2:C4"] {
         let found = auto_sum(s.workbook(), 0, at(area)).unwrap();
-        assert_eq!(found, AutoSum::TableTotal(id), "{area}");
+        let columns = if area == "C5" { vec![2] } else { vec![1, 2] };
+        assert_eq!(found, AutoSum::TableTotal { table: id, columns }, "{area}");
     }
-    s.add_total_row(0, id, "المجموع").unwrap();
+    s.add_total_row(0, id, &[2], "المجموع").unwrap();
     assert_eq!(
         (shown(&s, "A5"), shown(&s, "C5")),
         ("المجموع".into(), "60".into())
     );
+}
+
+#[test]
+fn the_selected_columns_of_a_table_get_the_sum() {
+    let mut s = session(&[
+        ("A1", "Name"),
+        ("B1", "Amount"),
+        ("C1", "Note"),
+        ("A2", "Mona"),
+        ("B2", "5"),
+        ("C2", "a"),
+        ("A3", "Omar"),
+        ("B3", "7"),
+        ("C3", "b"),
+    ]);
+    let id = s.format_as_table(0, at("A1:C3"), &sales()).unwrap();
+    let found = auto_sum(s.workbook(), 0, at("B4")).unwrap();
+    let AutoSum::TableTotal { table, columns } = found else {
+        panic!("no table");
+    };
+    assert_eq!((table, &columns[..]), (id, &[1][..]));
+    s.add_total_row(0, table, &columns, "Total").unwrap();
+    let row = ["A4", "B4", "C4"].map(|cell| shown(&s, cell));
+    assert_eq!(row, ["Total", "12", ""]);
+    assert!(s.undo());
+    assert_eq!(shown(&s, "B4"), "");
+    // Under a column of texts it is as if the row was turned on.
+    let found = auto_sum(s.workbook(), 0, at("A4")).unwrap();
+    let columns = Vec::new();
+    assert_eq!(found, AutoSum::TableTotal { table: id, columns });
+}
+
+#[test]
+fn no_table_takes_a_total_for_its_data() {
+    let mut s = block();
+    s.format_as_table(0, at("A1:C4"), &sales()).unwrap();
+    put(&mut s, "H1", "=SUM(Sales[Jan])");
+    let message = fill(&mut s, "B2:D5").unwrap_err();
+    assert_eq!(
+        message,
+        malformed(jadawel_core::edit::PARTLY_TABLE_MESSAGE.into())
+    );
+    assert_eq!(shown(&s, "H1"), "6");
+    // Beside the table there can be totals.
+    fill(&mut s, "B2:D4").unwrap();
+    assert_eq!(formula(&s, "D4"), "SUM(B4:C4)");
+    assert_eq!(s.workbook().sheets[0].tables[0].range, at("A1:C4"));
+
+    // A formula in a cell that had something already.
+    let mut s = block();
+    put(&mut s, "C5", "note");
+    s.format_as_table(0, at("A1:C4"), &sales()).unwrap();
+    s.set_total_input(0, 4, 2, "=SUM(C2:C4)").unwrap();
+    assert_eq!(shown(&s, "C5"), "60");
+    assert_eq!(s.workbook().sheets[0].tables[0].range, at("A1:C4"));
+}
+
+#[test]
+fn dates_are_not_added_up() {
+    let mut s = session(&[
+        ("A2", "2026-01-05"),
+        ("B2", "120"),
+        ("A3", "2026-01-06"),
+        ("B3", "30"),
+    ]);
+    fill(&mut s, "A2:C2").unwrap();
+    assert_eq!(formula(&s, "C2"), "SUM(B2)");
+    assert_eq!(shown(&s, "C2"), "120");
+    fill(&mut s, "A2:B3").unwrap();
+    assert_eq!(formula(&s, "A4"), "");
+    assert_eq!(formula(&s, "B4"), "SUM(B2:B3)");
+
+    // As the header of a column, also with only the month.
+    let month = jadawel_core::StylePatch {
+        num_fmt_code: Some(Some("mmm".into())),
+        ..Default::default()
+    };
+    for only_month in [false, true] {
+        let mut s = session(&[("B1", "2026-01-01"), ("B2", "1"), ("B3", "2")]);
+        if only_month {
+            s.set_range_style(0, 0, 1, 0, 1, &month).unwrap();
+        }
+        assert_eq!(offered(&s, "B4"), "SUM(B2:B3");
+        fill(&mut s, "B1:B3").unwrap();
+        assert_eq!(formula(&s, "B4"), "SUM(B2:B3)");
+    }
+
+    let mut s = session(&[("B1", "1"), ("B2", "2026-01-01"), ("B3", "2")]);
+    let message = fill(&mut s, "B1:B3").unwrap_err();
+    assert_eq!(message, malformed(jadawel_core::edit::DATES_MESSAGE.into()));
+    assert_eq!(formula(&s, "B4"), "");
+}
+
+#[test]
+fn no_number_is_added_up_twice() {
+    for area in ["D2:E4", "D2:F4"] {
+        let mut s = block();
+        fill(&mut s, area).unwrap();
+        assert_eq!(shown(&s, "D2"), "11");
+        assert_eq!(shown(&s, "D4"), "33");
+        assert_eq!(formula(&s, "E2"), "");
+    }
+    let mut s = block();
+    fill(&mut s, "D2:E2").unwrap();
+    assert_eq!((shown(&s, "D2"), shown(&s, "E2")), ("11".into(), "".into()));
+    // Several empty rows under the numbers get one row of totals.
+    let mut s = block();
+    fill(&mut s, "B5:C6").unwrap();
+    assert_eq!(
+        (shown(&s, "B5"), shown(&s, "C5")),
+        ("6".into(), "60".into())
+    );
+    assert_eq!(formula(&s, "B6"), "");
+}
+
+#[test]
+fn rows_that_a_filter_hides_get_no_total() {
+    let mut s = block();
+    filter(&mut s, "A1:C4", 0, &["Mona", "Sara"]);
+    fill(&mut s, "B2:D5").unwrap();
+    assert_eq!(formula(&s, "D2"), "SUM(B2:C2)");
+    assert_eq!(formula(&s, "D3"), "");
+    assert_eq!(formula(&s, "D5"), "SUBTOTAL(9,D2:D4)");
+    assert_eq!(shown(&s, "D5"), "44");
+}
+
+#[test]
+fn many_totals_are_one_step() {
+    let mut s = session(&[]);
+    s.set_cell_input(0, 0, 0, "1").unwrap();
+    s.set_cell_input(0, 0, 1, "2").unwrap();
+    s.fill_range(0, 0, 0, 599, 1, jadawel_core::FillDirection::Down)
+        .unwrap();
+    fill(&mut s, "A1:C600").unwrap();
+    assert_eq!(
+        (shown(&s, "C1"), shown(&s, "C600")),
+        ("3".into(), "3".into())
+    );
+    assert!(s.undo());
+    assert_eq!(formula(&s, "C1"), "");
+}
+
+#[test]
+fn the_format_for_text_is_not_taken() {
+    let mut s = block();
+    let text = jadawel_core::StylePatch {
+        num_fmt_code: Some(Some("@".into())),
+        ..Default::default()
+    };
+    s.set_range_style(0, 1, 1, 3, 2, &text).unwrap();
+    s.set_total_input(0, 4, 1, "=SUM(B2:B4)").unwrap();
+    assert_eq!(value(&s, "B5"), jadawel_core::CellValue::Number(6.));
+    fill(&mut s, "C2:C4").unwrap();
+    assert_eq!(value(&s, "C5"), jadawel_core::CellValue::Number(60.));
 }

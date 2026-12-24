@@ -14,7 +14,7 @@ pub(crate) mod signs;
 pub(crate) mod tables;
 
 pub use ast::{CellCoord, DependencyGraph, Expr, Grid};
-pub use caret::{help, insert_function, references, Help, Offer, Reference};
+pub use caret::{help, insert_function, references, Help, Names, Offer, Reference};
 pub use eval::{
     evaluate_formula_str, evaluate_formula_str_at, evaluate_formula_str_with_clock,
     recalculate_workbook, recalculate_workbook_at, recalculate_workbook_with_clock,
