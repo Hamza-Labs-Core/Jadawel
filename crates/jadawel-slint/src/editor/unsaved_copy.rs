@@ -421,6 +421,7 @@ impl Editor {
         self.find_timer.stop();
         self.copied = None;
         self.notice = None;
+        self.info = None;
         self.used = None;
         self.held = None;
         self.places.clear();
