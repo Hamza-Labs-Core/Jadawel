@@ -787,7 +787,7 @@ fn item11_sum_coerces_literals_and_ignores_referenced_text_and_booleans() {
     sheet.set_cell(2, 0, num(10.0));
     let mut wb = workbook_with(sheet);
     wb.defined_names
-        .insert("Flag".to_string(), "A1".to_string());
+        .insert("Flag".to_string(), "$A$1".to_string());
 
     // Written in the formula: coerced.
     assert_eq!(eval_num(&wb, "SUM(\"5\",1)"), 6.0);
