@@ -121,11 +121,6 @@ impl Moving {
             },
         );
     }
-
-    pub(super) fn holds(&self, at: CellCoord) -> bool {
-        self.held.contains_key(&at)
-    }
-
     /// What each formula reads besides what it says.
     pub(super) fn told(&self, wb: &Workbook) -> BTreeMap<CellCoord, Vec<Expr>> {
         let readers = self.held.iter().filter(|(_, reader)| !reader.is_lost);
