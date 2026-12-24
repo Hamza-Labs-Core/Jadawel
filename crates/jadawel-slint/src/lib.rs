@@ -419,6 +419,7 @@ impl ViewerState {
                 current_find_match: None,
                 filled: None,
                 pointed: None,
+                on_paper: false,
             },
             dark_theme: false,
             ui_rtl: first_rtl,
