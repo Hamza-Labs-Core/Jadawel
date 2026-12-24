@@ -193,7 +193,7 @@ fn an_arrow_does_not_store_an_unfinished_formula() {
     go(&w, 5, 3);
     write(&w, "=SUM(A1");
     press(&w, &[Key::LeftArrow]);
-    press(&w, &[Key::End]);
+    press(&w, &[Key::RightArrow]);
     write(&w, ")");
     press(&w, &[Key::DownArrow]);
     assert_eq!(w.get_address(), "D7");
