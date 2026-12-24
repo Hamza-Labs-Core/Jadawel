@@ -2863,7 +2863,7 @@ dependencies = [
 [[package]]
 name = "maktab-kit"
 version = "0.9.27"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?rev=390effee9e32c531c17684aff2a6ae1cca424ac8#390effee9e32c531c17684aff2a6ae1cca424ac8"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?tag=v0.9.27#3db934801acff7ebeba83f15858041ea345685db"
 dependencies = [
  "ed25519-dalek",
  "flate2",
