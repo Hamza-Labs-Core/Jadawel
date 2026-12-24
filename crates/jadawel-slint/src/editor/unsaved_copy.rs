@@ -176,6 +176,7 @@ impl Editor {
         });
         let more = More {
             is_ods: format.is_some(),
+            mark: self.mark.noted(),
             view: self.view_state(w),
             typed,
         };
@@ -382,6 +383,7 @@ impl Editor {
         });
         let lost = found.lost.iter().flatten();
         self.copies.missing = lost.map(|name| copy::loss_named(name)).collect();
+        self.mark = Mark::recovered(&more.mark, path.as_deref());
         self.copies.stamp = stamp;
         self.copies.seen = None;
         self.copies.recovery = Some(found.adopt());
@@ -500,11 +502,13 @@ struct Typed {
     text: String,
 }
 
-/// What the note beside a copy says about the window: a line for the format of the file, one
-/// for the view, and if something was being typed, one for its cell and the text after it.
+/// What the note beside a copy says about the window: a line for the format of the file and
+/// its download mark, one for the view, and if something was being typed, one for its cell
+/// and the text after it.
 #[derive(Debug, Default, PartialEq)]
 struct More {
     is_ods: bool,
+    mark: String,
     view: String,
     typed: Option<Typed>,
 }
@@ -512,7 +516,7 @@ struct More {
 impl More {
     fn write(&self) -> String {
         let format = if self.is_ods { "ods" } else { "excel" };
-        let mut text = format!("{format}\n{}", self.view);
+        let mut text = format!("{format} {}\n{}", self.mark, self.view);
         if let Some(typed) = &self.typed {
             let (sheet, row, col) = (typed.sheet, typed.row, typed.col);
             text += &format!("\n{sheet} {row} {col}\n{}", typed.text);
@@ -525,11 +529,13 @@ impl More {
         let mut parts = text.splitn(4, '\n');
         let mut part = || parts.next().unwrap_or_default();
         let (format, view, cell, typed) = (part(), part(), part(), part());
+        let (format, mark) = format.split_once(' ').unwrap_or((format, ""));
         let mut numbers = cell.split(' ').map(str::parse::<u32>);
         let mut number = || numbers.next()?.ok();
         let cell = number().zip(number()).zip(number());
         Self {
             is_ods: format == "ods",
+            mark: mark.to_owned(),
             view: view.to_owned(),
             typed: cell.map(|((sheet, row), col)| Typed {
                 sheet: sheet as usize,
@@ -550,6 +556,7 @@ mod tests {
         for text in ["=SUM(A1+", "", "two\nlines\n", "3 4 5\nنص"] {
             let more = More {
                 is_ods: text.is_empty(),
+                mark: if text.is_empty() { "" } else { "5b0a" }.into(),
                 view: "2 0 1 0 0 0 0 0 0 true true".into(),
                 typed: Some(Typed {
                     sheet: 1,
@@ -568,5 +575,8 @@ mod tests {
         for broken in ["", "excel", "excel\nview\nx y z\ntext", "excel\nview\n1 2"] {
             assert!(More::read(broken).typed.is_none());
         }
+        // Without a mark, the line has only the format.
+        let old = More::read("ods\nview");
+        assert!(old.is_ods && old.mark.is_empty() && old.view == "view");
     }
 }
