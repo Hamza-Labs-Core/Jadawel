@@ -15,6 +15,7 @@ use crate::model::{
     HorizontalAlign, MergedRange, RichTextRun, Sheet, VerticalAlign, Workbook, MAX_CELL_TEXT_CHARS,
     MIN_CELL_SIZE_PX,
 };
+use crate::rules::{Look, SheetRules};
 use crate::text::{is_rtl_text, is_strong_rtl_char, TextMeasurer, TextStyleSpec};
 
 /// Most visible cells one frame lays out across all four freeze-pane quadrants.
@@ -209,6 +210,21 @@ pub enum DisplayCommand {
         color: Color,
         dashed: bool,
     },
+    /// The bar of a rule. It may get paler from one end to the other.
+    DrawBar {
+        rect: Rect,
+        color: Color,
+        border: Option<Color>,
+        /// Whether the pale end is on the left, if there is one.
+        pale_left: Option<bool>,
+        background: Option<Color>,
+    },
+    /// The icon of a rule.
+    DrawIcon {
+        rect: Rect,
+        icon: crate::rules::Icon,
+        background: Option<Color>,
+    },
     DrawGridLine {
         x1: f32,
         y1: f32,
@@ -228,6 +244,9 @@ pub enum DisplayCommand {
         color: Option<Color>,
         theme_text: bool,
         background: Option<Color>,
+        /// Something is behind the text that `background` does not say, such as a gradient
+        /// that is not drawn, or a bar.
+        other_fill: bool,
         h_align: HorizontalAlign,
         v_align: VerticalAlign,
         wrap: bool,
@@ -235,6 +254,8 @@ pub enum DisplayCommand {
         strikethrough: bool,
         rotation_deg: i16,
         is_hyperlink: bool,
+        /// A rule chose the color of the text or the fill.
+        by_rule: bool,
     },
     DrawHeaderCell {
         rect: Rect,
@@ -649,9 +670,20 @@ pub struct GridLayout {
     right_to_left: bool,
     header_col_width: f32,
     header_row_height: f32,
+    rules: Option<Arc<SheetRules>>,
 }
 
 impl GridLayout {
+    /// Show what the formatting rules of the sheet make of its cells.
+    pub fn set_rules(&mut self, rules: Option<Arc<SheetRules>>) {
+        self.rules = rules;
+    }
+
+    /// What the rules make of a cell.
+    pub fn look(&self, wb: &Workbook, row: u32, col: u32) -> Option<Arc<Look>> {
+        self.rules.as_ref()?.look(wb, (row, col))
+    }
+
     /// Builds a virtualized layout index for `sheet` in `O(custom_rows + custom_cols)` time.
     #[tracing::instrument(skip(sheet), fields(sheet = %sheet.name, custom_rows = sheet.rows.len(), custom_cols = sheet.columns.len()))]
     pub fn for_sheet(sheet: &Sheet) -> Self {
@@ -713,6 +745,7 @@ impl GridLayout {
             right_to_left: sheet.right_to_left,
             header_col_width,
             header_row_height: 24.0,
+            rules: None,
         }
     }
 
@@ -1000,6 +1033,28 @@ impl GridLayout {
             .index_at(fw + scroll_x + (grid_view_w - fw).max(0.0))
             .min(self.cols.extent.saturating_sub(1));
 
+        let mut panes = Vec::new();
+        let mut rows = Vec::new();
+        let mut cols = Vec::new();
+        if self.rules.is_some() {
+            if has_scroll_rows && scroll_row_start <= scroll_row_end {
+                rows.push(scroll_row_start..=scroll_row_end);
+            }
+            if has_scroll_cols && scroll_col_start <= scroll_col_end {
+                cols.push(scroll_col_start..=scroll_col_end);
+            }
+            if vis_frozen_rows > 0 {
+                rows.push(0..=vis_frozen_rows - 1);
+            }
+            if vis_frozen_cols > 0 {
+                cols.push(0..=vis_frozen_cols - 1);
+            }
+            for rows in &rows {
+                panes.extend(cols.iter().map(|cols| (rows.clone(), cols.clone())));
+            }
+        }
+        let looks = self.looks(wb, sheet, &panes);
+
         let mut cmds = Vec::with_capacity(512);
         let find_set: HashSet<(u32, u32)> = vp.find_matches.iter().copied().collect();
         let mut budget = FrameBudget {
@@ -1026,6 +1081,7 @@ impl GridLayout {
         {
             cmds.push(DisplayCommand::PushClip(body_clip));
             self.emit_quadrant(
+                &looks,
                 wb,
                 sheet,
                 vp,
@@ -1047,6 +1103,7 @@ impl GridLayout {
             let clip = Rect::new(body_clip.x, hdr_h, body_clip.w, (fh as f32) * zoom);
             cmds.push(DisplayCommand::PushClip(clip));
             self.emit_quadrant(
+                &looks,
                 wb,
                 sheet,
                 vp,
@@ -1078,6 +1135,7 @@ impl GridLayout {
             );
             cmds.push(DisplayCommand::PushClip(clip));
             self.emit_quadrant(
+                &looks,
                 wb,
                 sheet,
                 vp,
@@ -1104,6 +1162,7 @@ impl GridLayout {
             let clip = Rect::new(clip_x, hdr_h, (fw as f32) * zoom, (fh as f32) * zoom);
             cmds.push(DisplayCommand::PushClip(clip));
             self.emit_quadrant(
+                &looks,
                 wb,
                 sheet,
                 vp,
@@ -1275,9 +1334,39 @@ impl GridLayout {
         }
     }
 
+    /// What the formatting rules make of the visible cells.
+    fn looks(
+        &self,
+        wb: &Workbook,
+        sheet: &Sheet,
+        panes: &[(std::ops::RangeInclusive<u32>, std::ops::RangeInclusive<u32>)],
+    ) -> HashMap<(u32, u32), Arc<Look>> {
+        let Some(rules) = &self.rules else {
+            return HashMap::new();
+        };
+        let mut cells = Vec::new();
+        for (rows, cols) in panes {
+            let cols: Vec<u32> = cols
+                .clone()
+                .filter(|&c| sheet.col_width_px(c) > 0.0)
+                .collect();
+            for row in rows.clone().filter(|&r| sheet.row_height_px(r) > 0.0) {
+                if cells.len() >= MAX_FRAME_CELLS {
+                    break;
+                }
+                cells.extend(cols.iter().map(|&col| match self.merges.get(row, col) {
+                    Some(merge) => (merge.start_row, merge.start_col),
+                    None => (row, col),
+                }));
+            }
+        }
+        rules.looks(wb, &cells)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_quadrant(
         &self,
+        looks: &HashMap<(u32, u32), Arc<Look>>,
         wb: &Workbook,
         sheet: &Sheet,
         vp: &Viewport,
@@ -1534,8 +1623,13 @@ impl GridLayout {
                 } else {
                     None
                 };
-                if cell_opt.is_some() || table_hit.is_some() || empty_style.is_some() {
-                    let style_cow: std::borrow::Cow<'_, crate::model::CellStyle> =
+                let look = looks.get(&(anchor_r, anchor_c)).map(|look| &**look);
+                if cell_opt.is_some()
+                    || table_hit.is_some()
+                    || empty_style.is_some()
+                    || look.is_some()
+                {
+                    let mut style_cow: std::borrow::Cow<'_, crate::model::CellStyle> =
                         if let Some(tc) = table_hit {
                             let sid =
                                 cell_opt.map_or(empty_style.unwrap_or(0), |cell| cell.style_id);
@@ -1545,10 +1639,16 @@ impl GridLayout {
                                 cell_opt.map_or(empty_style.unwrap_or(0), |cell| cell.style_id),
                             ))
                         };
+                    if let Some(look) = look {
+                        look.apply(style_cow.to_mut());
+                    }
                     let style: &crate::model::CellStyle = style_cow.as_ref();
 
                     if let Some(bg) = style.fill.background {
                         cmds.push(DisplayCommand::FillRect { rect, color: bg });
+                    }
+                    if let Some(bar) = look.and_then(|look| look.bar) {
+                        self.emit_bar(cmds, bar, rect, zoom, style.fill.background);
                     }
 
                     // Every cell of a merged one keeps its own lines. Those on the far
@@ -1609,7 +1709,28 @@ impl GridLayout {
                     );
 
                     if let Some(cell) = cell_opt {
-                        let formatted = wb.format_cell_styled(&cell.value, cell.style_id);
+                        let code = look.and_then(|look| look.number_format(wb));
+                        let mut formatted = match code {
+                            Some(_) => crate::numfmt::format_value(&cell.value, code, wb.date_1904),
+                            None => wb.format_cell_styled(&cell.value, cell.style_id),
+                        };
+                        let mut rect = rect;
+                        if let Some(icon) = look.and_then(|look| look.icon) {
+                            let alone = look.is_some_and(|look| look.hides_value);
+                            let place = self.icon_rect(&cell.value, style, rect, zoom, alone);
+                            if !self.right_to_left {
+                                rect.x = place.right();
+                            }
+                            rect.w = (rect.w - place.w).max(0.0);
+                            text_cmds.push(DisplayCommand::DrawIcon {
+                                rect: place,
+                                icon,
+                                background: style.fill.background,
+                            });
+                        }
+                        if look.is_some_and(|look| look.hides_value) {
+                            formatted.text.clear();
+                        }
                         if !formatted.text.is_empty() {
                             // Cap text length to Excel's 32,767 char limit before display list emission.
                             let text = truncate_chars(formatted.text, MAX_CELL_TEXT_CHARS);
@@ -1622,9 +1743,18 @@ impl GridLayout {
                                 style.alignment.reading_order,
                                 text_is_rtl,
                             );
-                            let text_color = formatted.color.or(style.font.color);
+                            let is_colored =
+                                look.is_some_and(|look| look.format.text_color.is_some());
+                            // An error is red unless the file says something else.
+                            let is_own = matches!(cell.value, CellValue::Error(_))
+                                && style.font.color.is_some()
+                                && (is_colored || !style.font.theme_text);
+                            let number_color = formatted.color.filter(|_| !is_own);
                             let runs = match &cell.value {
-                                CellValue::RichText(r_arc) => Some(r_arc.clone()),
+                                CellValue::RichText(runs) => Some(match is_colored {
+                                    true => runs.iter().map(without_color).collect(),
+                                    false => runs.clone(),
+                                }),
                                 _ => None,
                             };
 
@@ -1674,9 +1804,11 @@ impl GridLayout {
                                     italic: style.font.italic,
                                     rtl: text_is_rtl,
                                 },
-                                color: text_color,
-                                theme_text: formatted.color.is_none() && style.font.theme_text,
+                                color: number_color.or(style.font.color),
+                                theme_text: number_color.is_none() && style.font.theme_text,
                                 background: style.fill.background,
+                                other_fill: style.fill.has_other_fill
+                                    || look.is_some_and(|look| look.bar.is_some()),
                                 h_align,
                                 v_align: style.alignment.vertical,
                                 wrap: style.alignment.wrap_text,
@@ -1684,6 +1816,10 @@ impl GridLayout {
                                 strikethrough: style.font.strikethrough,
                                 rotation_deg: style.alignment.text_rotation,
                                 is_hyperlink: cell.hyperlink.is_some(),
+                                by_rule: look.is_some_and(|look| {
+                                    look.format.text_color.is_some()
+                                        || look.format.fill_color.is_some()
+                                }),
                             });
                         }
                     }
@@ -1899,6 +2035,90 @@ fn truncate_chars(s: String, max_chars: usize) -> String {
 
 /// One step of indent.
 pub(crate) const INDENT_PX: f32 = 9.0;
+
+fn without_color(run: &crate::model::RichTextRun) -> crate::model::RichTextRun {
+    let mut run = run.clone();
+    if let Some(font) = &mut run.font {
+        font.color = None;
+    }
+    run
+}
+
+impl GridLayout {
+    /// The bar of a rule, with some room around it, and its axis.
+    fn emit_bar(
+        &self,
+        cmds: &mut Vec<DisplayCommand>,
+        bar: crate::rules::Bar,
+        cell: Rect,
+        zoom: f32,
+        background: Option<Color>,
+    ) {
+        let gap = (2.0 * zoom).min(cell.w / 4.0).min(cell.h / 4.0);
+        let room = Rect::new(
+            cell.x + gap,
+            cell.y + gap,
+            cell.w - 2.0 * gap,
+            cell.h - 2.0 * gap,
+        );
+        let to_left = bar.to_left.unwrap_or(self.right_to_left);
+        let x = |share: f32| {
+            let share = share.clamp(0.0, 1.0);
+            room.x + room.w * if to_left { 1.0 - share } else { share }
+        };
+        let (from, to) = (x(bar.from), x(bar.to));
+        if (to - from).abs() > 0.0 {
+            cmds.push(DisplayCommand::DrawBar {
+                rect: Rect::new(from.min(to), room.y, (to - from).abs(), room.h),
+                color: bar.color,
+                border: bar.border,
+                pale_left: bar.fades.then_some(to < from),
+                background,
+            });
+        }
+        if let Some((at, color)) = bar.axis {
+            let edge = BorderEdge {
+                style: BorderLineStyle::Dashed,
+                color: Some(color),
+            };
+            let at = x(at);
+            emit_border_edge(cmds, edge, background, at, cell.y, at, cell.bottom());
+        }
+    }
+
+    /// Where the icon of a cell is: where the row starts, or in place of the value.
+    fn icon_rect(
+        &self,
+        value: &CellValue,
+        style: &crate::model::CellStyle,
+        cell: Rect,
+        zoom: f32,
+        alone: bool,
+    ) -> Rect {
+        let gap = 2.0 * zoom;
+        let size = (style.font.size_pt * 1.35 * zoom)
+            .min(cell.h - gap)
+            .min(cell.w)
+            .max(0.0);
+        let order = style.alignment.reading_order;
+        let align = style.alignment.horizontal;
+        let align = resolve_h_align(align, value, self.right_to_left, order, false);
+        let end = cell.right() - size - gap;
+        let x = match align {
+            HorizontalAlign::Center if alone => cell.x + (cell.w - size) / 2.0,
+            HorizontalAlign::Right if alone => end,
+            HorizontalAlign::Left if alone => cell.x + gap,
+            _ if self.right_to_left => end,
+            _ => cell.x + gap,
+        };
+        let y = match style.alignment.vertical {
+            crate::model::VerticalAlign::Top => cell.y + gap / 2.0,
+            crate::model::VerticalAlign::Bottom => cell.bottom() - size - gap / 2.0,
+            _ => cell.y + (cell.h - size) / 2.0,
+        };
+        Rect::new(x.max(cell.x), y, size, size)
+    }
+}
 
 fn emit_border_edge(
     cmds: &mut Vec<DisplayCommand>,

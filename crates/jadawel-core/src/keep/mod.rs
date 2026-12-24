@@ -16,6 +16,8 @@ mod metadata;
 mod package;
 mod plan;
 mod priorities;
+mod results;
+mod rules;
 mod sheet;
 mod steps;
 mod strings;
@@ -37,8 +39,14 @@ use crate::losses::{KindSet, LossKind};
 use crate::model::{Cell, CellValue, Sheet, Workbook};
 use crate::security::SecurityLimits;
 use package::Archive;
+pub(crate) use results::{
+    add as add_results, own_parts, print as parts_print, read as read_results, List,
+};
+pub(crate) use rules::sheet_with_rules;
 pub(crate) use steps::Step;
-use xml::{child, elements, is_on, raw};
+pub(crate) use steps::{anchor, read_areas};
+use xml::raw;
+pub(crate) use xml::{child, elements, is_on};
 
 const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -297,6 +305,11 @@ fn address(value: &CellValue) -> Option<usize> {
         CellValue::RichText(runs) => Some(runs.as_ptr() as usize),
         _ => None,
     }
+}
+
+/// Whether these bytes are the opened file.
+pub(crate) fn is_opened(wb: &Workbook, bytes: &[u8]) -> bool {
+    wb.source.as_ref().is_some_and(|s| *s.bytes == *bytes)
 }
 
 /// Keep the file that `wb` was read from, so that a save can start from it.

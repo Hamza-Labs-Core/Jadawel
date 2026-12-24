@@ -192,7 +192,7 @@ fn is_relative(formula: &str) -> bool {
 
 /// The first cell of the smallest range around all areas, if an area starts there. The
 /// formulas of a rule are written for it. Otherwise programs do not agree on the cell.
-pub(super) fn anchor(areas: &[MergedRange]) -> Option<(u32, u32)> {
+pub(crate) fn anchor(areas: &[MergedRange]) -> Option<(u32, u32)> {
     let row = areas.iter().map(|a| a.start_row).min()?;
     let col = areas.iter().map(|a| a.start_col).min()?;
     let first = areas.first()?;
@@ -904,7 +904,7 @@ impl Track<'_> {
 }
 
 /// Read a list of ranges, as in `A1:B3 D4`.
-pub(super) fn read_areas(text: &str) -> Option<Vec<MergedRange>> {
+pub(crate) fn read_areas(text: &str) -> Option<Vec<MergedRange>> {
     let areas: Option<Vec<_>> = text
         .split_ascii_whitespace()
         .map(crate::model::parse_range_ref)

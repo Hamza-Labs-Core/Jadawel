@@ -396,11 +396,7 @@ impl ViewerState {
             .first()
             .map(|s| s.right_to_left)
             .unwrap_or(false);
-        let layout = workbook
-            .sheets
-            .first()
-            .map(GridLayout::for_sheet)
-            .unwrap_or_else(|| GridLayout::for_sheet(&Sheet::new("Sheet1")));
+        let layout = sheet_layout(&workbook, 0);
 
         Self {
             workbook: Arc::new(workbook),
@@ -454,7 +450,7 @@ impl ViewerState {
             return;
         }
         self.active_sheet = idx;
-        self.layout = Arc::new(GridLayout::for_sheet(&self.workbook.sheets[idx]));
+        self.layout = Arc::new(sheet_layout(&self.workbook, idx));
         self.viewport.scroll_x = 0.0;
         self.viewport.scroll_y = 0.0;
         self.viewport.selection = Some(SelectionRange::single(
@@ -1263,6 +1259,16 @@ fn graphite_theme() -> RenderTheme {
     }
 }
 
+/// The layout of a sheet, with what its formatting rules make of the cells.
+fn sheet_layout(workbook: &Workbook, index: usize) -> GridLayout {
+    use jadawel_core::CalcClock;
+    let mut layout = GridLayout::for_sheet(&workbook.sheets[index]);
+    let now = jadawel_core::SystemClock.local_datetime().ok();
+    let rules = jadawel_core::rules::SheetRules::for_sheet(workbook, index, now, None);
+    layout.set_rules(rules);
+    layout
+}
+
 fn rasterize_snapshot(
     renderer: &Renderer,
     workbook: &Workbook,
@@ -1315,6 +1321,7 @@ pub fn demo_workbook() -> Workbook {
         },
         fill: FillStyle {
             background: Some(Color::rgb(42, 0, 224)),
+            ..FillStyle::default()
         },
         borders: thin(Color::rgb(34, 18, 122)),
         alignment: Alignment {
@@ -1335,6 +1342,7 @@ pub fn demo_workbook() -> Workbook {
         },
         fill: FillStyle {
             background: Some(Color::rgb(221, 212, 255)),
+            ..FillStyle::default()
         },
         borders: thin(Color::rgb(160, 150, 196)),
         alignment: Alignment {
@@ -1396,6 +1404,7 @@ pub fn demo_workbook() -> Workbook {
         },
         fill: FillStyle {
             background: Some(Color::rgb(238, 236, 242)),
+            ..FillStyle::default()
         },
         borders: thin(Color::rgb(42, 0, 224)),
         alignment: Alignment {

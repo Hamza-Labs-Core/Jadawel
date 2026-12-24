@@ -4,14 +4,16 @@
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use jadawel_core::layout::{GridLayout, Rect, Viewport};
 use jadawel_core::model::{
     col_index_to_name, CellStyle, CellValue, Color, HorizontalAlign, MergedRange, Sheet, Workbook,
     MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
 };
+use jadawel_core::rules::SheetRules;
 use jadawel_core::text::{is_rtl_text, TextMeasurer, TextStyleSpec};
+use jadawel_core::{CalcClock, SystemClock};
 use jadawel_render::{Ink, RenderTheme, Renderer};
 use maktab_kit::print::{
     compose,
@@ -63,6 +65,8 @@ pub struct Paper {
     sheet: usize,
     title: String,
     what: Vec<What>,
+    /// The formatting rules of every sheet, once they are needed.
+    rules: Vec<OnceLock<Option<Arc<SheetRules>>>>,
 }
 
 impl Paper {
@@ -82,11 +86,21 @@ impl Paper {
             what.push(What::Workbook);
         }
         Self {
+            rules: vec![OnceLock::new(); book.sheets.len()],
             book,
             sheet,
             title: title.into(),
             what,
         }
+    }
+
+    /// What colors, bars and icons the rules of a sheet give its cells.
+    fn rules(&self, index: usize) -> Option<Arc<SheetRules>> {
+        let find = || {
+            let now = SystemClock.local_datetime().ok();
+            SheetRules::for_sheet(&self.book, index, now, None)
+        };
+        self.rules[index].get_or_init(find).clone()
     }
 
     /// What the print window offers, starting as the file asks for.
@@ -192,7 +206,8 @@ impl Source for Paper {
             let Some(areas) = self.areas(what, index, &renderer) else {
                 continue;
             };
-            let part = Part::new(&self.book, index, &areas, setup);
+            let mut part = Part::new(&self.book, index, &areas, setup);
+            part.grid.set_rules(self.rules(index));
             for area in &areas {
                 part.cut(area, parts.len(), &mut leaves)?;
             }

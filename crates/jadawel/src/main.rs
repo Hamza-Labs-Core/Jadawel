@@ -2,6 +2,8 @@
 // window. `console` keeps the command line and the errors working.
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+mod logs;
+
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -292,9 +294,9 @@ fn fail_window(message: &str) -> ! {
 
 fn main() {
     console::attach();
-    let log_dir = std::env::temp_dir().join("jadawel-logs");
     *LOG.lock().unwrap_or_else(|e| e.into_inner()) =
-        init_file_logging(&log_dir, "jadawel.log").ok();
+        logs::folder().and_then(|folder| init_file_logging(&folder, logs::FILE).ok());
+    logs::remove_old();
     let _log = Log;
 
     let args: Vec<String> = std::env::args().skip(1).collect();

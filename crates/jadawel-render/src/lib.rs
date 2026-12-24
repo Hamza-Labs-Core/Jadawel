@@ -29,6 +29,7 @@ pub use text_shaper::NososShaper;
 pub use nosos_text::register_alexandria;
 
 mod cell_ink;
+mod rules;
 use cell_ink::CellInk;
 use page::Target;
 
@@ -181,6 +182,34 @@ impl Renderer {
                         mask,
                     );
                 }
+                DisplayCommand::DrawBar {
+                    rect,
+                    color,
+                    border,
+                    pale_left,
+                    background,
+                } => {
+                    let mask = clip_mask(cur_clip, full_clip, pw, ph, scale, &mut mask_cache);
+                    let fill = background.map(screen);
+                    let bar = rules::Bar {
+                        rect: *rect,
+                        color: rules::bar_color(*color, theme, fill),
+                        border: border.map(|color| rules::bar_color(color, theme, fill)),
+                        pale_left: *pale_left,
+                        behind: fill.unwrap_or(theme.paper),
+                    };
+                    rules::draw_bar(&mut pixmap, &bar, scale, mask);
+                }
+                DisplayCommand::DrawIcon {
+                    rect,
+                    icon,
+                    background,
+                } => {
+                    let mask = clip_mask(cur_clip, full_clip, pw, ph, scale, &mut mask_cache);
+                    let behind = background.map_or(theme.paper, screen);
+                    let mut to = page::Target::Pixels(&mut pixmap, mask);
+                    rules::draw_icon(&mut to, *icon, *rect, behind, scale);
+                }
                 DisplayCommand::DrawGridLine { x1, y1, x2, y2 } => {
                     let mask = clip_mask(cur_clip, full_clip, pw, ph, scale, &mut mask_cache);
                     stroke_line(
@@ -210,7 +239,9 @@ impl Renderer {
                     let ink = cell_ink::CellInk {
                         theme,
                         fill: background.map(screen),
+                        other_fill: false,
                         hyperlink: false,
+                        by_rule: false,
                     }
                     .resolve(Some(screen(*color)), false);
                     let parts = theme.dark && table_looks::parts_cells(*color, *background);
@@ -250,16 +281,20 @@ impl Renderer {
                     is_hyperlink,
                     theme_text,
                     background,
+                    other_fill,
+                    by_rule,
                 } => {
                     let ink = CellInk {
                         theme,
                         fill: background.map(screen),
+                        other_fill: *other_fill,
                         hyperlink: *is_hyperlink,
+                        by_rule: *by_rule,
                     };
-                    let eff_color = ink.resolve(color.map(screen), *theme_text);
+                    let eff_color = ink.text(color.map(screen), *theme_text);
                     self.shaper.draw_cell_text(
                         |font| match font.color {
-                            Some(c) => ink.resolve(Some(c), font.theme_text),
+                            Some(c) => ink.text(Some(c), font.theme_text),
                             None => eff_color,
                         },
                         &mut Target::Pixels(&mut pixmap, None),

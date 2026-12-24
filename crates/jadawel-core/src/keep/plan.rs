@@ -724,7 +724,23 @@ impl<'a> Plan<'a> {
             rules.retain(|rule: &std::ops::Range<usize>| !own.dropped.contains(&rule.start));
         }
         if !own.edits.is_empty() {
-            priorities::distinct(&kept.shell, &rules, &mut own.edits);
+            let new = priorities::distinct(&kept.shell, &rules, &mut own.edits);
+            let tables = links.iter().filter(|link| {
+                let is_here = !new.is_empty() && !own.copy;
+                is_here && kind_of(link) == "pivottable" && !self.is_dropped(link)
+            });
+            let tables: Vec<String> = tables
+                .filter_map(|link| Some(link.part.as_ref()?.to_ascii_lowercase()))
+                .collect();
+            for part in tables {
+                let xml = match self.edited.get(&part) {
+                    Some(xml) => xml.clone(),
+                    None => self.archive.text(&part)?,
+                };
+                if let Some(xml) = priorities::in_pivot_table(&xml, &new) {
+                    self.edited.insert(part, xml);
+                }
+            }
         }
         for link in &links {
             let kind = kind_of(link);

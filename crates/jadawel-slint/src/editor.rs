@@ -2550,6 +2550,7 @@ impl Editor {
 
     fn sync(&mut self, w: &Window) {
         self.refresh_find(w);
+        self.layout.set_rules(self.session.rules(self.sheet));
         let sheet = self.current();
         let book = self.session.workbook();
         self.sync_revision(w);
@@ -2631,6 +2632,12 @@ impl Editor {
         }
         let (r, c) = self.active();
         w.set_merged(self.layout.merged_range_at(r, c).is_some());
+        let look = self.viewport.selection.and(self.layout.look(book, r, c));
+        let icon = look.as_ref().and_then(|look| look.icon);
+        let (place, count) = icon.map_or((0, 0), |icon| icon.place);
+        w.set_rule_icon(place.into());
+        w.set_rule_icons(count.into());
+        w.set_by_rule(look.is_some());
         let filled = self.viewport.selection.and_then(|_| sheet.filled_by(r, c));
         let from = filled.filter(|area| (area.start_row, area.start_col) != (r, c));
         w.set_filled_from(
@@ -2689,6 +2696,11 @@ impl Editor {
         } else {
             "".into()
         });
+        let error = match sheet.get_cell(r, c).map(|cell| &cell.value) {
+            Some(CellValue::Error(error)) if self.viewport.selection.is_some() => error.as_str(),
+            _ => "",
+        };
+        w.set_cell_error(error.into());
         w.set_zoom((self.viewport.zoom * 100.).round() as i32);
         let style = self.style();
         w.set_bold(style.font.bold);
@@ -2723,6 +2735,7 @@ impl Editor {
         let (width, height) = self.grid_size();
         let (used_w, used_h) = self.used_size();
         let s = self.selection();
+        self.layout.set_rules(self.session.rules(self.sheet));
         let l = &self.layout;
         let v = &mut self.viewport;
         v.scroll_x = v.scroll_x.clamp(0., (l.total_width() - width).max(0.));

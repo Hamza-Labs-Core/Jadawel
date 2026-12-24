@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Printing and "Save as PDF" from the editor. The printers only take notes.
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use jadawel_core::model::{FreezePanes, MergedRange, SourceFormat, MAX_EXCEL_COLS, MAX_EXCEL_ROWS};
-use jadawel_core::{Cell, CellValue, EditSession, GridLayout, Sheet, Viewport, Workbook};
+use jadawel_core::rules::SheetRules;
+use jadawel_core::{
+    write_xlsx, Cell, CellValue, EditSession, GridLayout, Sheet, Viewport, Workbook,
+};
 use jadawel_render::{RenderTheme, Renderer};
 use jadawel_slint::print::{Desktop, Paper};
 use jadawel_slint::{
@@ -55,6 +59,62 @@ fn ledger(rows: u32, cols: u32, rtl: bool) -> Workbook {
     book
 }
 
+/// A sheet whose rules color its cells and draw bars and icons.
+fn ruled(rtl: bool) -> Workbook {
+    let points = |values: &[u32]| -> String {
+        let point = |v: &u32| format!(r#"<cfvo type="percent" val="{v}"/>"#);
+        values.iter().map(point).collect()
+    };
+    let icons = |set: &str, values: &[u32]| {
+        format!(
+            r#"type="iconSet"><iconSet iconSet="{set}">{}</iconSet>"#,
+            points(values)
+        )
+    };
+    let ends = r#"<cfvo type="min"/><cfvo type="max"/>"#;
+    let rules = [
+        format!(r#"type="dataBar"><dataBar>{ends}<color rgb="FF1F5FA8"/></dataBar>"#),
+        format!(
+            r#"type="colorScale"><colorScale>{ends}<color rgb="FFFFFFFF"/><color rgb="FF1E7B45"/></colorScale>"#
+        ),
+        icons("3Arrows", &[0, 33, 67]),
+        icons("3Flags", &[0, 33, 67]),
+        icons("5Quarters", &[0, 20, 40, 60, 80]),
+        icons("3Symbols", &[0, 33, 67]),
+        icons("5Rating", &[0, 20, 40, 60, 80]),
+    ];
+    let rules = rules.iter().enumerate().map(|(i, rule)| {
+        let col = char::from(b'A' + i as u8);
+        format!(
+            r#"<conditionalFormatting sqref="{col}2:{col}12"><cfRule priority="{}" {rule}</cfRule></conditionalFormatting>"#,
+            i + 1
+        )
+    });
+    let rules: String = rules.collect();
+
+    let plain = write_xlsx(&ledger(12, 7, rtl)).unwrap();
+    let mut old = zip::ZipArchive::new(Cursor::new(plain)).unwrap();
+    let mut new = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for index in 0..old.len() {
+        let mut part = old.by_index(index).unwrap();
+        let name = part.name().unwrap().into_owned();
+        let mut data = Vec::new();
+        part.read_to_end(&mut data).unwrap();
+        if name == "xl/worksheets/sheet1.xml" {
+            let text = String::from_utf8(data).unwrap();
+            assert_eq!(text.matches("</sheetData>").count(), 1);
+            let with = format!("</sheetData>{rules}");
+            data = text.replace("</sheetData>", &with).into_bytes();
+        }
+        new.start_file(&*name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        new.write_all(&data).unwrap();
+    }
+    let bytes = new.finish().unwrap().into_inner();
+    let session = EditSession::open(&bytes, Some("rules.xlsx"), &Default::default()).unwrap();
+    session.workbook().clone()
+}
+
 /// Keeps the file for other PDF readers, with the text they must find.
 fn keep(name: &str, job: &Printout, pages: &[Vec<String>]) {
     let Some(folder) = std::env::var_os("JADAWEL_PRINT_OUT") else {
@@ -75,7 +135,20 @@ fn keep(name: &str, job: &Printout, pages: &[Vec<String>]) {
 /// borders, charts and text, from the right in Arabic.
 #[test]
 fn a_page_is_the_sheet_on_screen() {
-    let mut book = demo_workbook();
+    same_as_on_screen("demo", demo_workbook());
+}
+
+/// So are the colors, bars and icons of formatting rules.
+#[test]
+fn rules_are_printed() {
+    for (name, rtl) in [("rules-en", false), ("rules-ar", true)] {
+        let book = ruled(rtl);
+        assert!(SheetRules::for_sheet(&book, 0, None, None).is_some());
+        same_as_on_screen(name, book);
+    }
+}
+
+fn same_as_on_screen(name: &str, mut book: Workbook) {
     for sheet in &mut book.sheets {
         sheet.freeze_panes = FreezePanes::default();
         sheet.show_gridlines = false;
@@ -94,7 +167,8 @@ fn a_page_is_the_sheet_on_screen() {
         let printed = pdf.page(0, 96. / 72., &Cancel::default()).unwrap();
 
         let sheet = &book.sheets[index];
-        let grid = GridLayout::for_editor(sheet);
+        let mut grid = GridLayout::for_editor(sheet);
+        grid.set_rules(SheetRules::for_sheet(&book, index, None, None));
         // The same columns from the same edge of the paper.
         let paper_width = f64::from(job.sheets[0].0) / 0.75;
         let cols = grid.col_at_x(paper_width.min(grid.col_offset(sheet.extent_cols())) - 1.);
@@ -147,7 +221,7 @@ fn a_page_is_the_sheet_on_screen() {
             "sheet {index}: {far} pixels of {}",
             w * h
         );
-        keep(&format!("demo-{index}"), &job, &[]);
+        keep(&format!("{name}-{index}"), &job, &[]);
     }
 }
 

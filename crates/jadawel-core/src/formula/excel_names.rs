@@ -329,6 +329,9 @@ fn for_each_plain_call(formula: &str, mut found: impl FnMut(usize, &str)) {
 
 /// A formula as Excel files have it. One that is like that already stays the same.
 pub(crate) fn to_file<'a>(formula: &'a str, own: &OwnFunctions) -> Cow<'a, str> {
+    if let Some(formula) = errors_to_file(formula) {
+        return to_file(&formula, own).into_owned().into();
+    }
     let quoted = crate::edit::quote_sheet_names(formula);
     if let Some(formula) = results_to_file(&quoted) {
         return prefixed(&formula, own).into_owned().into();
@@ -337,6 +340,39 @@ pub(crate) fn to_file<'a>(formula: &'a str, own: &OwnFunctions) -> Cow<'a, str> 
         Cow::Borrowed(same) => prefixed(same, own),
         Cow::Owned(new) => prefixed(&new, own).into_owned().into(),
     }
+}
+
+/// The errors that only Jadawel has as one that Excel knows, or nothing if there is none in
+/// the formula. Excel may refuse a file with another one.
+fn errors_to_file(formula: &str) -> Option<String> {
+    use crate::model::CellError;
+    let ours = [CellError::Unknown, CellError::Limit, CellError::Circular].map(|e| e.as_str());
+    if !formula.contains('#') {
+        return None;
+    }
+    let mut out = String::new();
+    let (mut i, mut done) = (0, 0);
+    while let Some((piece, len)) = piece(&formula[i..]) {
+        let starts = |code: &&&str| {
+            let word = formula[i..].get(..code.len());
+            word.is_some_and(|word| word.eq_ignore_ascii_case(code))
+        };
+        match ours.iter().find(starts) {
+            Some(code) if piece == Piece::Other('#') => {
+                out.push_str(&formula[done..i]);
+                out.push_str(CellError::Value.as_str());
+                i += code.len();
+                done = i;
+            }
+            // Constants in braces can be errors as well.
+            _ if formula[i..].starts_with('{') => i += 1,
+            _ => i += len,
+        }
+    }
+    (done > 0).then(|| {
+        out.push_str(&formula[done..]);
+        out
+    })
 }
 
 /// `A1#` as `_xlfn.ANCHORARRAY(A1)`, or nothing if there is none in the formula.
@@ -675,6 +711,10 @@ mod tests {
         // Unknown to this list, so it would not be saved with its prefix again.
         assert_eq!(to_shown("_xlfn.NEXTYEAR(1)"), "_xlfn.NEXTYEAR(1)");
         assert_eq!(to_file("LET(x"), "_xlfn.LET(x");
+        assert_eq!(
+            to_file("IFERROR(A1,#UNKNOWN!)&\"#LIMIT!\"&#limit!&{1,#CIRC!,\"#CIRC!\"}&T[#LIMIT!]"),
+            "IFERROR(A1,#VALUE!)&\"#LIMIT!\"&#VALUE!&{1,#VALUE!,\"#CIRC!\"}&T[#LIMIT!]"
+        );
         assert_eq!(to_file("'open"), "'open");
     }
 }

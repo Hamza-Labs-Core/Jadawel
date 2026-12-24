@@ -2,12 +2,11 @@
 //! `SUMIFS`, `COUNTIFS`, `AVERAGEIFS`, `MAXIFS` and `MINIFS`. The cells of each range are
 //! put in order once, so that thousands of formulas can ask for them.
 use super::dates::{
-    can_be_date, date_bounds, date_numbers, numbers_of_date, plain_digits, read, Meant,
+    can_be_date, date_bounds, date_numbers, names_month, numbers_of_date, plain_digits, read, Meant,
 };
 use super::lookup::Attempt;
 use super::*;
 use std::collections::{BTreeMap, VecDeque};
-use std::rc::Rc;
 use std::sync::OnceLock;
 
 /// The most conditions that Excel takes.
@@ -26,7 +25,7 @@ const BLANK: &CellValue = &CellValue::Empty;
 const CIRCULAR: &CellValue = &CellValue::Error(CellError::Circular);
 
 /// The blocks of the same columns, by their first row. No two of them touch.
-pub(super) type Blocks = BTreeMap<u32, Rc<Block>>;
+pub(super) type Blocks = BTreeMap<u32, Arc<Block>>;
 
 /// What there is in some rows of some columns. It grows when a formula asks for more
 /// rows, so that a count that runs down a column reads each cell once. Rows that no
@@ -53,7 +52,7 @@ pub(super) struct Block {
 
 struct Condition {
     range: RangeKey,
-    block: Rc<Block>,
+    block: Arc<Block>,
     test: Criteria,
     /// Whether a cell with nothing in it is one that is looked for.
     blank: bool,
@@ -309,10 +308,7 @@ impl EvalCtx<'_, '_> {
         let (mut sum, mut count) = (0., 0usize);
         let mut best: Option<f64> = None;
         for place in places {
-            if !self.limit_coords.is_empty() {
-                let cell = (sheet, r1 + place.0, c1 + place.1);
-                self.limit_hit |= self.limit_coords.contains(&cell);
-            }
+            self.reads((sheet, r1 + place.0, c1 + place.1));
             match self.cell_at(wb, range, place) {
                 CellValue::Error(error) => return Err(*error),
                 CellValue::Number(n) => {
@@ -364,8 +360,7 @@ impl EvalCtx<'_, '_> {
             if *like.get_or_insert(size(range)) != size(range) {
                 return Err(CellError::Value);
             }
-            let (sheet, r1, c1, r2, c2) = range;
-            self.limit_hit |= self.range_has_limited(sheet, r1, c1, r2, c2);
+            self.reads_range(range);
             asked.push((range, self.eval_expr(wb, at.0, at.1, at.2, condition)));
         }
         if self.totals.is_none() {
@@ -427,6 +422,9 @@ impl EvalCtx<'_, '_> {
                         let numbers = plain_text(&test).and_then(|text| date_numbers(&text));
                         if let Some(numbers) = numbers {
                             self.look_for_date(wb, &numbers, test.op, block, rows)?;
+                            if names_month(lower) {
+                                self.look_for_text(wb, (lower, &numbers), test.op, block, rows);
+                            }
                         }
                     }
                 }
@@ -444,6 +442,26 @@ impl EvalCtx<'_, '_> {
             }
         }
         Ok(test)
+    }
+
+    /// A condition such as `may 5` is a date of this year, which Excel also finds in a text
+    /// that says it in another way.
+    fn look_for_text(
+        &mut self,
+        wb: &Workbook,
+        (text, numbers): (&str, &[u32]),
+        op: CriteriaOp,
+        block: &Block,
+        rows: Rows,
+    ) {
+        let count = |places: Option<&Places>| places.map_or(0, |all| part(all, rows).len());
+        let (low, high) = date_bounds(numbers, wb.date_1904);
+        self.unsupported |= !matches!(op, CriteriaOp::Eq | CriteriaOp::Ne)
+            || count(Some(&block.unsure)) > 0
+            || count(block.dated.get(numbers)) > count(block.texts.get(text))
+            || block.written.range(key(low)..=key(high)).any(|(&at, all)| {
+                can_be_date(numbers, number(at), wb.date_1904) && count(Some(all)) > 0
+            });
     }
 
     /// A condition may be a date with a month in a language that is not known here. It makes
@@ -561,7 +579,7 @@ impl EvalCtx<'_, '_> {
     }
 
     /// The block that has all rows of a range, after `load`.
-    fn block(&self, (sheet, r1, c1, r2, c2): RangeKey) -> Option<Rc<Block>> {
+    fn block(&self, (sheet, r1, c1, r2, c2): RangeKey) -> Option<Arc<Block>> {
         let blocks = self.blocks.get(&(sheet, c1, c2))?;
         let (_, block) = blocks.range(..=r1).next_back()?;
         block.has((r1, r2)).then(|| block.clone())
@@ -597,7 +615,7 @@ impl EvalCtx<'_, '_> {
             };
             (first, last) = (first.min(block.first), last.max(block.last));
             // Nothing else holds on to it at this time.
-            if let Ok(block) = Rc::try_unwrap(block) {
+            if let Ok(block) = Arc::try_unwrap(block) {
                 if largest
                     .as_ref()
                     .is_none_or(|other| other.filled.len() < block.filled.len())
@@ -634,7 +652,7 @@ impl EvalCtx<'_, '_> {
             )?;
         }
         (block.first, block.last) = (first, last);
-        blocks.insert(first, Rc::new(block));
+        blocks.insert(first, Arc::new(block));
         self.blocks.insert((sheet, c1, c2), blocks);
         Ok(())
     }

@@ -79,6 +79,46 @@ impl Target<'_> {
         }
     }
 
+    /// A shape in a space of its own, moved to its place in pixels.
+    pub fn fill_placed(&mut self, path: &Path, color: Color, to_place: Transform) {
+        match self {
+            Self::Pixels(pixmap, mask) => {
+                let mut paint = Paint::default();
+                paint.set_color(to_skia(color));
+                paint.anti_alias = true;
+                pixmap.fill_path(path, &paint, FillRule::Winding, to_place, *mask);
+            }
+            Self::Page(page) => {
+                if let Some(path) = path.clone().transform(to_place) {
+                    page.fill(&path, color)
+                }
+            }
+        }
+    }
+
+    /// A line in a space of its own, which is only moved and scaled.
+    pub fn stroke_placed(&mut self, path: &Path, color: Color, width: f32, to_place: Transform) {
+        match self {
+            Self::Pixels(pixmap, mask) => {
+                let mut paint = Paint::default();
+                paint.set_color(to_skia(color));
+                paint.anti_alias = true;
+                let stroke = Stroke {
+                    width,
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    ..Default::default()
+                };
+                pixmap.stroke_path(path, &paint, &stroke, to_place, *mask);
+            }
+            Self::Page(page) => {
+                if let Some(path) = path.clone().transform(to_place) {
+                    page.stroke(&path, color, width * to_place.sx, true, false)
+                }
+            }
+        }
+    }
+
     pub fn stroke_path(&mut self, path: &Path, color: Color, width: f32, scale: f32) {
         match self {
             Self::Pixels(pixmap, mask) => {
@@ -204,7 +244,9 @@ impl Renderer {
                     let ink = cell_ink::CellInk {
                         theme,
                         fill: *background,
+                        other_fill: false,
                         hyperlink: false,
+                        by_rule: false,
                     }
                     .resolve(Some(*color), false);
                     let cut = on_page(size, (*x1, *y1), (*x2, *y2));
@@ -220,6 +262,34 @@ impl Renderer {
                     color,
                     dashed,
                 } => Target::Page(page).stroke_rect(*rect, *width, *color, *dashed, 1.),
+                Command::DrawBar {
+                    rect,
+                    color,
+                    border,
+                    pale_left,
+                    background,
+                } => {
+                    let bar = rules::Bar {
+                        rect: *rect,
+                        color: rules::bar_color(*color, theme, *background),
+                        border: border.map(|c| rules::bar_color(c, theme, *background)),
+                        pale_left: *pale_left,
+                        behind: background.unwrap_or(theme.paper),
+                    };
+                    page.push_clip(full);
+                    rules::page_bar(page, &bar);
+                    page.pop();
+                }
+                Command::DrawIcon {
+                    rect,
+                    icon,
+                    background,
+                } => {
+                    let behind = background.unwrap_or(theme.paper);
+                    page.push_clip(full);
+                    rules::draw_icon(&mut Target::Page(page), *icon, *rect, behind, 1.);
+                    page.pop();
+                }
                 Command::DrawText { .. } => self.cell_text(command, theme, full, page),
                 Command::DrawImagePlaceholder {
                     rect,
@@ -286,6 +356,8 @@ impl Renderer {
             is_hyperlink,
             theme_text,
             background,
+            other_fill,
+            by_rule,
         } = command
         else {
             return;
@@ -293,12 +365,14 @@ impl Renderer {
         let ink = CellInk {
             theme,
             fill: *background,
+            other_fill: *other_fill,
             hyperlink: *is_hyperlink,
+            by_rule: *by_rule,
         };
-        let main = ink.resolve(*color, *theme_text);
+        let main = ink.text(*color, *theme_text);
         self.shaper.draw_cell_text(
             |font| match font.color {
-                Some(c) => ink.resolve(Some(c), font.theme_text),
+                Some(c) => ink.text(Some(c), font.theme_text),
                 None => main,
             },
             &mut Target::Page(page),
