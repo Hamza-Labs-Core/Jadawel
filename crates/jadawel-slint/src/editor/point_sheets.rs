@@ -137,6 +137,8 @@ impl Editor {
             let name = &self.session.workbook().sheets[home.shown.sheet].name;
             w.set_home_cell(whole(&format!("{name}!{}", home.address)).into());
             w.set_address(home.address.clone());
+            // The one of the selected cells is on the other sheet.
+            w.set_place_name("".into());
         }
         (self.pick, self.home) = (pick, home);
         self.paint(w);

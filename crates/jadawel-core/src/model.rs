@@ -774,6 +774,8 @@ pub struct Sheet {
     pub(crate) visibility: Option<String>,
     pub(crate) protection: Option<Vec<(String, String)>>,
     pub(crate) local_names: BTreeMap<String, String>,
+    /// Those of them that the file keeps out of lists, in small letters.
+    pub(crate) hidden_names: std::collections::HashSet<String>,
     /// Data was left out while loading (a cell, row, column or range cap was reached).
     /// Viewers show a warning for this.
     pub truncated: bool,
@@ -854,6 +856,7 @@ impl Sheet {
             visibility: None,
             protection: None,
             local_names: BTreeMap::new(),
+            hidden_names: Default::default(),
             truncated: false,
             formatting_truncated: false,
             tab_color: None,
@@ -1237,7 +1240,7 @@ pub struct Workbook {
     pub theme_colors: Vec<Color>,
     pub indexed_colors: Vec<Color>,
     pub defined_names: HashMap<String, String>,
-    /// Names that the file keeps out of lists, in small letters.
+    /// Those of the workbook's names that the file keeps out of lists, in small letters.
     pub(crate) hidden_names: std::collections::HashSet<String>,
     pub(crate) properties: Vec<(&'static str, String)>,
     pub external_references: Vec<ExternalReference>,
