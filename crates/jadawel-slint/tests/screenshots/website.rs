@@ -60,6 +60,7 @@ fn cell_style(night: bool, fill: &str, size: f32, numeric: bool, bold: bool) -> 
         },
         fill: FillStyle {
             background: Some(Color::from_hex(fill).unwrap()),
+            ..FillStyle::default()
         },
         borders: Borders {
             left: edge,

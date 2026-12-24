@@ -495,6 +495,7 @@ fn fractional_cell_edges_never_leave_a_strip_outside_the_border() {
                 let style_id = wb.add_style(CellStyle {
                     fill: FillStyle {
                         background: Some(fill),
+                        ..FillStyle::default()
                     },
                     borders: Borders {
                         left: edge,

@@ -125,7 +125,7 @@ Every input is treated as hostile:
 
 - Interactive cell editing, formula bar editing, undo/redo, and saving `.xlsx`/`.ods` files.
 - Full embedded image decoding and exact reproduction of imported chart styles. Uncommon chart types use a compact preview.
-- Live conditional-formatting rule evaluation (DXF styles are parsed and modeled in `Workbook::dxfs`), pivot tables, and sparklines.
+- Adding and changing conditional-formatting rules (those of a file are shown and kept), pivot tables, and sparklines.
 
 ---
 
