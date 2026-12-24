@@ -123,7 +123,7 @@ pub(super) fn shift_range(r: MergedRange, at: u32, delta: i64, rows: bool) -> Op
 }
 
 /// What is left of `r` without `hole`.
-fn without(r: MergedRange, hole: MergedRange) -> Vec<MergedRange> {
+pub(super) fn without(r: MergedRange, hole: MergedRange) -> Vec<MergedRange> {
     if !ranges_intersect(r, hole) {
         return vec![r];
     }
@@ -186,7 +186,7 @@ fn broken(formula: &str) -> usize {
     formula.matches("#REF!").count()
 }
 
-fn is_relative(formula: &str) -> bool {
+pub(super) fn is_relative(formula: &str) -> bool {
     !shift_formula_relative(formula, 1, 1).eq_ignore_ascii_case(formula)
 }
 
@@ -199,7 +199,7 @@ pub(crate) fn anchor(areas: &[MergedRange]) -> Option<(u32, u32)> {
     (first.start_row == row && first.start_col == col).then_some((row, col))
 }
 
-fn relative(formula: &str, from: (u32, u32), to: (u32, u32)) -> String {
+pub(crate) fn relative(formula: &str, from: (u32, u32), to: (u32, u32)) -> String {
     let distance = |a: u32, b: u32| i64::from(b) - i64::from(a);
     shift_formula_relative(formula, distance(from.0, to.0), distance(from.1, to.1))
 }
@@ -923,7 +923,7 @@ pub(super) fn area_name(r: MergedRange) -> String {
     )
 }
 
-pub(super) fn write_areas(areas: &[MergedRange]) -> String {
+pub(crate) fn write_areas(areas: &[MergedRange]) -> String {
     let names: Vec<String> = areas.iter().map(|r| area_name(*r)).collect();
     names.join(" ")
 }

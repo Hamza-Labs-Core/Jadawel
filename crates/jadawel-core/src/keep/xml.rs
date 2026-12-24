@@ -7,7 +7,7 @@ use roxmltree::Node;
 pub(super) use crate::table_xml::escape_xml_attr as escape;
 
 /// Changes to one text, applied together.
-pub(super) struct Edits<'a> {
+pub(crate) struct Edits<'a> {
     xml: &'a str,
     list: Vec<(Range<usize>, String)>,
 }
@@ -97,7 +97,7 @@ impl<'a> Edits<'a> {
 }
 
 /// The name at the start, with its prefix.
-pub(super) fn tag_name(xml: &str) -> &str {
+pub(crate) fn tag_name(xml: &str) -> &str {
     let end = xml.find(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '>'));
     &xml[..end.unwrap_or(xml.len())]
 }
@@ -145,7 +145,7 @@ pub(super) fn place(root: Node<'_, '_>, names: &[&str], name: &str) -> usize {
     }
 }
 
-pub(super) fn raw<'a>(node: Node<'a, '_>) -> &'a str {
+pub(crate) fn raw<'a>(node: Node<'a, '_>) -> &'a str {
     &node.document().input_text()[node.range()]
 }
 

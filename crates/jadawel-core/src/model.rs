@@ -781,6 +781,8 @@ pub struct Sheet {
     pub(crate) unkept: crate::losses::Unkept,
     /// The sheet as it was in the opened file.
     pub(crate) kept: Option<Arc<crate::keep::Kept>>,
+    /// The formatting rules since somebody changed one, instead of those of the file.
+    pub(crate) rules: Option<Arc<crate::keep::OwnRules>>,
     /// What cells of the opened file had besides a value, a formula and a format.
     pub(crate) special: Arc<crate::keep::Special>,
     /// Cells have changed places, so what is kept may point to the wrong ones.
@@ -850,6 +852,7 @@ impl Sheet {
             hidden_row_ranges: Vec::new(),
             has_comments: false,
             has_conditional_formats: false,
+            rules: None,
             unkept: Default::default(),
             kept: None,
             special: Default::default(),
@@ -1300,8 +1303,12 @@ impl Workbook {
     }
 
     pub(crate) fn record(&mut self, step: crate::keep::Step) {
-        if self.source.is_some() {
-            match self.steps.last().and_then(|last| last.merged(&step)) {
+        let own = || self.sheets.iter().filter_map(|sheet| sheet.rules.as_ref());
+        if self.source.is_some() || own().next().is_some() {
+            // Rules that somebody changed only follow the steps since then.
+            let is_apart = own().any(|rules| rules.starts_at(self.steps.len()));
+            let last = self.steps.last().filter(|_| !is_apart);
+            match last.and_then(|last| last.merged(&step)) {
                 Some(both) => *self.steps.last_mut().expect("there is one") = Arc::new(both),
                 None => self.steps.push(Arc::new(step)),
             }

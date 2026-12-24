@@ -65,7 +65,7 @@ fn parse_colour(text: &str) -> Option<Color> {
     }
 }
 
-fn shown(color: Color) -> slint::Color {
+pub(super) fn shown(color: Color) -> slint::Color {
     slint::Color::from_rgb_u8(color.r, color.g, color.b)
 }
 
@@ -198,6 +198,11 @@ impl Editor {
             "fill-swatch" => return self.execute(w, Action::Fill, index()),
             "ink-swatch" => return self.execute(w, Action::Ink, index()),
             _ => {}
+        }
+        if let Some(part) = kind.strip_prefix("rule-") {
+            let colour = parse_colour(value).ok_or_else(|| invalid(COLOUR_MESSAGE))?;
+            self.color_rule(part, colour);
+            return Ok(());
         }
         self.commit(w)?;
         if self.viewport.selection.is_none() {

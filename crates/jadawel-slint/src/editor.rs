@@ -2,6 +2,7 @@
 //! the on-screen raster are derived from its current revision.
 mod format;
 mod replace;
+mod rules;
 mod size;
 mod table;
 
@@ -262,6 +263,7 @@ pub(crate) fn bind_editor_inner(
         used: None,
         held: None,
         places: BTreeMap::new(),
+        rules: rules::Pane::default(),
     };
     state.normalize_selection();
     win.set_families(ModelRc::from(Rc::new(VecModel::from(
@@ -313,6 +315,7 @@ pub(crate) fn bind_editor_inner(
     size::bind(win, &editor);
     replace::bind(win, &editor);
     table::bind(win, &editor);
+    rules::bind(win, &editor);
 
     let weak = win.as_weak();
     let model = editor.clone();
@@ -805,7 +808,10 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             "Select a header, at least one data row and a filter value." => {
                 "اختر قيمة واحدة على الأقل للتصفية."
             }
-            "Sorting cannot preserve comments, hyperlinks or conditional formatting." => "يتعذر الحفاظ على التعليقات والارتباطات التشعبية والتنسيق الشرطي عند الفرز.",
+            "Sorting cannot preserve comments or hyperlinks." => {
+                "يتعذر الحفاظ على التعليقات والارتباطات التشعبية عند الفرز."
+            }
+            r if rules::arabic(r).is_some() => rules::arabic(r).unwrap_or_default(),
             "Cannot sort because a formula result is unavailable." => "تعذّر الفرز لأن نتيجة إحدى الصيغ غير متاحة.",
             "Nothing to paste." => "لا يوجد ما يمكن لصقه.",
             "Could not paste. The clipboard is not available right now." => {
@@ -1012,6 +1018,8 @@ struct Editor {
     held: Option<size::Held>,
     /// The selections that undo (first) and redo (second) go back to, by revision.
     places: BTreeMap<u64, (Option<Place>, Option<Place>)>,
+    /// The pane for conditional formatting.
+    rules: rules::Pane,
 }
 
 impl Editor {
@@ -2550,6 +2558,7 @@ impl Editor {
     fn sync(&mut self, w: &Window) {
         self.refresh_find(w);
         self.layout.set_rules(self.session.rules(self.sheet));
+        self.sync_rules(w);
         let sheet = self.current();
         let book = self.session.workbook();
         self.sync_revision(w);

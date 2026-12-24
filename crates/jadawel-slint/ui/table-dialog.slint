@@ -37,7 +37,7 @@ export global TableForm {
     callback convert() -> bool;
 }
 
-component Check inherits Rectangle {
+export component Check inherits Rectangle {
     in property <string> text;
     in property <bool> checked;
     in property <bool> available: true;
@@ -69,7 +69,7 @@ component Check inherits Rectangle {
 }
 
 /// Pictures of tables in rows. The arrow keys go from one to the next.
-component Gallery inherits FocusScope {
+export component Gallery inherits FocusScope {
     in property <string> title;
     in property <[TableTile]> tiles;
     in property <int> selected;

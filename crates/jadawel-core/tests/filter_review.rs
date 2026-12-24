@@ -126,9 +126,11 @@ fn uncached_sort() {
 fn unsafe_metadata() {
     let mut s = open(include_bytes!("filters/records.xlsx"));
     let err = s.sort_rows(0, 1, 4, 0, false).unwrap_err().to_string();
-    for word in ["comment", "link", "conditional"] {
-        assert!(err.contains(word));
+    for word in ["comment", "link"] {
+        assert!(err.contains(word), "{err}");
     }
+    // Rows with formatting rules can be sorted.
+    assert!(!err.contains("conditional"), "{err}");
 }
 #[test]
 fn copy_and_find() {

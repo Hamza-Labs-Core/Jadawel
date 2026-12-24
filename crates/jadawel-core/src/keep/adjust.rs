@@ -108,10 +108,10 @@ fn is_for_each_cell(node: Node<'_, '_>) -> bool {
 }
 
 /// The namespace of `xr:uid`, which tells apart things that several people edit.
-const REVISION: &str = "http://schemas.microsoft.com/office/spreadsheetml/2014/revision";
+pub(super) const REVISION: &str = "http://schemas.microsoft.com/office/spreadsheetml/2014/revision";
 
 /// An identifier for a part of a rule, the same one each time.
-fn part_id(id: &str, part: usize) -> String {
+pub(crate) fn part_id(id: &str, part: usize) -> String {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let half = |half: u8| {
         let mut hasher = DefaultHasher::new();
@@ -140,10 +140,10 @@ fn rule(track: Track<'_>, node: Node<'_, '_>, edits: &mut Edits<'_>) -> Fate<usi
     let Some(areas) = written.as_deref().and_then(read_areas) else {
         return Fate::Lost;
     };
-    let (places, texts): (Vec<_>, Vec<_>) = formulas(node).into_iter().unzip();
+    let texts = formulas(node).into_iter().map(|(_, text)| text);
     let old = Rule {
         areas,
-        formulas: texts,
+        formulas: texts.collect(),
     };
     let new = match is_for_each_cell(node) {
         true => track.parts(old.clone()),
@@ -161,6 +161,79 @@ fn rule(track: Track<'_>, node: Node<'_, '_>, edits: &mut Edits<'_>) -> Fate<usi
     if is_on(node.attribute("pivot")) && !matches!(&new[..], [one] if one.areas == old.areas) {
         return Fate::Lost;
     }
+    put(node, &old, &new, edits);
+    Fate::Stays(new.len())
+}
+
+/// Take cells away from a rule. `Err` if it is not known what its formulas mean for the
+/// others.
+pub(super) fn take_away(
+    node: Node<'_, '_>,
+    cells: &[crate::model::MergedRange],
+    edits: &mut Edits<'_>,
+) -> Result<(), ()> {
+    if is_on(node.attribute("pivot")) {
+        return Ok(());
+    }
+    let written = match child(node, "sqref") {
+        Some(list) => text(list),
+        None => node.attribute("sqref").map(str::to_owned),
+    };
+    let areas = written.as_deref().and_then(read_areas).ok_or(())?;
+    let mut left = areas.clone();
+    for cells in cells {
+        left = (left.iter())
+            .flat_map(|area| super::steps::without(*area, *cells))
+            .collect();
+    }
+    if left == areas {
+        return Ok(());
+    }
+    if left.is_empty() {
+        edits.remove(node);
+        return Ok(());
+    }
+    left.sort_by_key(|area| (area.start_row, area.start_col));
+    let texts = formulas(node).into_iter().map(|(_, text)| text);
+    let old = Rule {
+        areas,
+        formulas: texts.collect(),
+    };
+    let is_same = !old.formulas.iter().any(|f| super::steps::is_relative(f));
+    let anchor = super::steps::anchor;
+    let new = if is_same || anchor(&left) == anchor(&old.areas) && anchor(&left).is_some() {
+        vec![Rule {
+            areas: left,
+            formulas: old.formulas.clone(),
+        }]
+    } else {
+        // The formulas are written for the first cell. Now that is another one.
+        let from = anchor(&old.areas).ok_or(())?;
+        let parts = match anchor(&left) {
+            Some(_) => vec![left],
+            None if is_for_each_cell(node) => left.into_iter().map(|area| vec![area]).collect(),
+            None => return Err(()),
+        };
+        let written = |areas: Vec<crate::model::MergedRange>| {
+            let to = anchor(&areas).ok_or(())?;
+            let formulas = old.formulas.iter();
+            Ok(Rule {
+                formulas: formulas
+                    .map(|f| super::steps::relative(f, from, to))
+                    .collect(),
+                areas,
+            })
+        };
+        parts.into_iter().map(written).collect::<Result<_, ()>>()?
+    };
+    put(node, &old, &new, edits);
+    Ok(())
+}
+
+/// Write what a rule has become. If there are several, each gets its own element.
+fn put(node: Node<'_, '_>, old: &Rule, new: &[Rule], edits: &mut Edits<'_>) {
+    let list = child(node, "sqref");
+    let places: Vec<_> = formulas(node).into_iter().map(|(place, _)| place).collect();
     let write = |new: &Rule, edits: &mut Edits<'_>| {
         if new.areas != old.areas {
             let areas = write_areas(&new.areas);
@@ -178,9 +251,9 @@ fn rule(track: Track<'_>, node: Node<'_, '_>, edits: &mut Edits<'_>) -> Fate<usi
             }
         }
     };
-    if let [one] = &new[..] {
+    if let [one] = new {
         write(one, edits);
-        return Fate::Stays(1);
+        return;
     }
     let mut copies = String::new();
     for (index, part) in new.iter().enumerate() {
@@ -197,7 +270,6 @@ fn rule(track: Track<'_>, node: Node<'_, '_>, edits: &mut Edits<'_>) -> Fate<usi
         copies.push_str(&copy.finish_part(node.range()));
     }
     edits.replace(node.range(), copies);
-    Fate::Stays(new.len())
 }
 
 /// Go through the items of a list, each on its own, and leave out those without a place.

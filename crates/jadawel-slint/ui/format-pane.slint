@@ -37,7 +37,7 @@ component PaneField inherits Rectangle {
 }
 
 /// A heading with a button for any colour, and the current colour when it is not in the row.
-component ColourCaption inherits Rectangle {
+export component ColourCaption inherits Rectangle {
     in property <string> title;
     in property <string> button;
     in property <bool> enabled;
