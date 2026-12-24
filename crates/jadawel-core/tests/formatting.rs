@@ -364,3 +364,29 @@ fn a_workbook_gets_no_more_formats_than_excel_can_keep() {
     };
     s.set_range_style(0, 0, 0, 0, 0, &first).unwrap();
 }
+
+#[test]
+fn months_are_dates_and_minutes_are_not() {
+    use jadawel_core::numfmt::is_calendar_date;
+    for code in [
+        "mmm",
+        "mmmm",
+        "yyyy",
+        "d/m",
+        "yyyy-mm-dd hh:mm",
+        "[$-409]mmm",
+    ] {
+        assert!(is_calendar_date(code), "{code}");
+    }
+    for code in [
+        "mm:ss",
+        "[mm]",
+        "h:mm \"day\"",
+        "General",
+        "0.00",
+        "@",
+        "h AM/PM",
+    ] {
+        assert!(!is_calendar_date(code), "{code}");
+    }
+}

@@ -545,9 +545,17 @@ fn header_names_fit_into_a_file() {
         let s = enter("_x0041_");
         assert_eq!(header(&s), "_x005F_x0041_");
         assert_eq!(shown(&s, "B1"), "_x0041_");
+        assert_eq!(formula(&s, "H1"), "SUM(Sales[_x0041_])");
+        assert_eq!(shown(&s, "H1"), "3", "the column is found");
         let again = EditSession::from_workbook(reopened(s.workbook()));
         assert_eq!(header(&again), "_x005F_x0041_");
         assert_eq!(shown(&again, "B1"), "_x0041_");
+
+        // Also in a name that is written anew.
+        let s = enter("a\n_x0041_");
+        assert_eq!(header(&s), "a_x000a__x005F_x0041_");
+        assert_eq!(shown(&s, "B1"), "a\n_x0041_");
+        assert_eq!(shown(&s, "H1"), "3");
 
         let s = enter("a\nb");
         assert_eq!(header(&s), "a_x000a_b");

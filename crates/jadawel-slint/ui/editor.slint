@@ -22,6 +22,7 @@ import { RuleForm, RulesPane } from "rules-pane.slint";
 import { OldResults, OldResultsPane } from "old-results-pane.slint";
 import { SheetList, SheetTools } from "sheet-list.slint";
 import { ColourDialog, NumberFormatDialog } from "format-dialogs.slint";
+import { FormulaHelp, HelpCard, FunctionsDialog } from "formula-help.slint";
 export { Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, RecentFile, RecentFiles, PrintState, PrintRow, PrintRowKind, FileNames, UnsavedAnswer, UnsavedOccasion }
 
 export enum EditAction {
@@ -364,6 +365,8 @@ export component JadawelEditor inherits Window {
     }
     in property <string> selection-sum;
     in property <string> selection-average;
+    in property <string> selection-smallest;
+    in property <string> selection-largest;
     in property <int> format-index;
     function request-sheet-deletion() {
         if (root.sheets.length > 1) {
@@ -982,7 +985,79 @@ export component JadawelEditor inherits Window {
         { id: 79, ar: "تحويل الجدول إلى نطاق", en: "Convert table to range", keys: "" },
         { id: 80, ar: "التنسيق الشرطي", en: "Conditional formatting", keys: "" },
         { id: 81, ar: "نتائج قد تكون قديمة", en: "Results that may be out of date", keys: "" },
+        { id: 95, ar: "جمع تلقائي", en: "AutoSum", keys: "Alt+=" },
+        { id: 96, ar: "إدراج دالة", en: "Insert function", keys: "Shift+F3" },
     ];
+    /// Where the caret is in the formula that is typed. -1 if none is, and -2 if a part of it
+    /// is selected.
+    private property <int> help-caret: root.read-only || root.update-installing ? -1
+        : formula.has-focus ? (formula.cursor-position-byte-offset == formula.anchor-position-byte-offset ? formula.cursor-position-byte-offset : -2)
+        : entry.has-focus ? (entry.cursor-position-byte-offset == entry.anchor-position-byte-offset ? entry.cursor-position-byte-offset : -2) : -1;
+    changed help-caret => { FormulaHelp.refresh(root.help-caret); }
+    changed draft => { FormulaHelp.refresh(root.help-caret); }
+    /// Put a function, a name or a value from the list in the formula.
+    function accept-offer(index: int) {
+        let to = FormulaHelp.accept(index,root.help-caret);
+        if (to >= 0) {
+            root.place-caret(to);
+            root.end-pointing();
+        }
+    }
+    function put-function(name: string, at: int) -> bool {
+        let to = FormulaHelp.insert(name,at);
+        if (to < 0) { return false; }
+        root.show-caret(to);
+        root.end-pointing();
+        return true;
+    }
+    public function auto-sum() {
+        if (root.update-installing || PrintState.open || root.read-only || root.dialog != "") { return; }
+        // In a formula it only writes the function.
+        if ((formula.has-focus || entry.has-focus) && root.draft != "") {
+            if (root.put-function("SUM",formula.has-focus ? formula.cursor-position-byte-offset : entry.cursor-position-byte-offset)) { return; }
+        }
+        let to = FormulaHelp.auto-sum();
+        if (to < 0) { root.leave-command(to == -1); return; }
+        root.in-formula = false;
+        root.inline-edit = true;
+        root.entering = true;
+        root.entering-chosen = false;
+        entry.focus();
+        entry.set-selection-offsets(to,to);
+    }
+    /// Where the window with the functions puts one. -1: in a new formula.
+    private property <int> function-at: -1;
+    public function open-functions() {
+        if (root.update-installing || PrintState.open || root.read-only || root.dialog != "") { return; }
+        root.function-at = formula.has-focus ? formula.cursor-position-byte-offset : entry.has-focus ? entry.cursor-position-byte-offset
+            : !(root.inline-edit || root.pending) ? -1 : root.in-formula || !root.inline-edit ? formula.cursor-position-byte-offset : entry.cursor-position-byte-offset;
+        if (root.function-at >= 0 && !FormulaHelp.takes-function(root.draft)) {
+            root.message = root.ui-rtl ? "ابدأ النص بعلامة = لإدراج دالة فيه." : "Start the text with = to insert a function.";
+            return;
+        }
+        root.message = "";
+        root.dialog = "functions";
+        functions.open();
+    }
+    function leave-functions(name: string) {
+        root.dialog = "";
+        root.message = "";
+        if (name == "") {
+            if (root.function-at < 0) { root.focus-grid(); } else { root.show-caret(root.function-at); }
+            return;
+        }
+        if (root.function-at < 0) {
+            root.in-formula = false;
+            root.start-inline("=",true);
+            root.function-at = 1;
+        }
+        root.put-function(name,root.function-at);
+    }
+    /// The window with the functions makes room for the print window.
+    function start-print() {
+        if (root.dialog == "functions") { root.leave-functions(""); }
+        root.print();
+    }
     function press-brush() {
         if (root.update-installing) { return; }
         root.use-brush("");
@@ -1005,6 +1080,8 @@ export component JadawelEditor inherits Window {
         if (id == 78) { root.open-table(); return; }
         if (id == 80) { root.open-rules(); return; }
         if (id == 81) { root.open-old-results(); return; }
+        if (id == 95) { root.auto-sum(); return; }
+        if (id == 96) { root.open-functions(); return; }
         if (id == 79) { TableForm.convert(); root.focus-work(false); return; }
         if (id == 41) { root.copy-selection(); root.focus-work(false); return; }
         if (id == 82) { root.press-brush(); return; }
@@ -1018,7 +1095,7 @@ export component JadawelEditor inherits Window {
             return;
         }
         if (id == 42) { root.open-about(); return; }
-        if (id == 110) { root.print(); return; }
+        if (id == 110) { root.start-print(); return; }
         if (id == 111) { root.run-action(EditAction.set-print-area,0); return; }
         if (id == 112) { root.run-action(EditAction.clear-print-area,0); return; }
         if (id == 50) { root.run-format("underline",""); return; }
@@ -1260,6 +1337,16 @@ export component JadawelEditor inherits Window {
                 }
                 return reject;
             }
+            if (root.dialog == "functions") {
+                if (ev.text == Key.Escape) { root.leave-functions(""); return accept; }
+                if ((ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.alt && !ev.modifiers.shift
+                    && Keyboard.is(ev.text,"p","ح")) { root.start-print(); return accept; }
+                if (ev.text == Key.Tab || ev.text == Key.Backtab) {
+                    if (functions.wrap(ev.modifiers.shift || ev.text == Key.Backtab)) { return accept; }
+                }
+                if ((ev.text == Key.UpArrow || ev.text == Key.DownArrow) && functions.step(ev.text == Key.UpArrow ? -1 : 1)) { return accept; }
+                return reject;
+            }
             if (root.dialog == "colour" || root.dialog == "number-format") {
                 if (ev.text == Key.Escape) { if (root.dialog == "colour") { root.leave-colours(); } else { root.dismiss(); } return accept; }
                 if (ev.text == Key.Tab || ev.text == Key.Backtab) {
@@ -1313,6 +1400,10 @@ export component JadawelEditor inherits Window {
             if ((ev.modifiers.control || ev.modifiers.meta) && (Keyboard.is(ev.text,"f","ب"))) { root.open-find(); return accept; }
             if (ev.modifiers.control && !ev.modifiers.alt && Keyboard.is(ev.text,"h","ا")) { root.open-replace(); return accept; }
             if (root.find-open && ev.text == Key.F3) { root.find-step(!ev.modifiers.shift); return accept; }
+            if (ev.text == Key.F3 && ev.modifiers.shift) { root.open-functions(); return accept; }
+            // Option with this key is another sign on a Mac.
+            if (ev.modifiers.alt && !ev.modifiers.control && !ev.modifiers.meta && (ev.text == "=" || ev.text == "≠")
+                && (grid-keys.has-focus || entry.has-focus || formula.has-focus)) { root.auto-sum(); return accept; }
             if (name-box.has-focus) {
                 if (ev.text == Key.Escape) { root.message = ""; root.focus-grid(); return accept; }
                 if (ev.text == Key.Return) { root.go-to-place(); return accept; }
@@ -1332,6 +1423,19 @@ export component JadawelEditor inherits Window {
                 // Save, bold, italic and the command search work from here too.
                 if (ev.text != Key.F6 && !((ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.alt
                     && (Keyboard.is(ev.text,"s","س") || Keyboard.is(ev.text,"b","لا") || Keyboard.is(ev.text,"i","ه") || Keyboard.is(ev.text,"k","ن")))) { return reject; }
+            }
+            // The list at the formula. Esc is not for it, because it always leaves the cell.
+            if ((entry.has-focus || formula.has-focus) && help-card.visible && help-card.has-offers
+                && !ev.modifiers.alt && !ev.modifiers.control && !ev.modifiers.meta && !ev.modifiers.shift) {
+                if (ev.text == Key.UpArrow || ev.text == Key.DownArrow) {
+                    FormulaHelp.chosen = FormulaHelp.chosen < 0 ? (ev.text == Key.DownArrow ? 0 : FormulaHelp.offers.length - 1)
+                        : mod(FormulaHelp.chosen + (ev.text == Key.DownArrow ? 1 : -1),FormulaHelp.offers.length);
+                    return accept;
+                }
+                if (ev.text == Key.Tab || (ev.text == Key.Return && FormulaHelp.chosen >= 0)) {
+                    root.accept-offer(max(0,FormulaHelp.chosen));
+                    return accept;
+                }
             }
             if ((entry.has-focus || formula.has-focus) && !ev.modifiers.alt) {
                 if (ev.text == Key.F2) {
@@ -1473,40 +1577,43 @@ export component JadawelEditor inherits Window {
                     text: root.sheet-rtl ? (root.ui-rtl ? "اتجاه الورقة: من اليمين إلى اليسار" : "Sheet direction: right to left")
                         : (root.ui-rtl ? "اتجاه الورقة: من اليسار إلى اليمين" : "Sheet direction: left to right");
                     clicked => { root.run-action(EditAction.direction,0); } }
-                IconButton { x: tools.start(468px,28px); y: 8px; icon: JadawelIcons.chart; enabled: !root.update-installing && !root.read-only;
+                IconButton { x: tools.start(468px,28px); y: 8px; icon: JadawelIcons.sum; enabled: !root.update-installing && !root.read-only;
+                    text: root.ui-rtl ? "جمع تلقائي" : "AutoSum";
+                    clicked => { root.auto-sum(); } }
+                IconButton { x: tools.start(502px,28px); y: 8px; icon: JadawelIcons.chart; enabled: !root.update-installing && !root.read-only;
                     text: root.ui-rtl ? "إدراج مخطط" : "Insert chart";
                     clicked => { root.show-chart(); } }
-                IconButton { x: tools.start(502px,28px); y: 8px; icon: EditIcons.filter; checked: root.filter-active; enabled: !root.update-installing && !root.read-only;
+                IconButton { x: tools.start(536px,28px); y: 8px; icon: EditIcons.filter; checked: root.filter-active; enabled: !root.update-installing && !root.read-only;
                     text: root.ui-rtl ? "فرز وتصفية" : "Sort and filter";
                     clicked => { root.show-filter(0); } }
-                IconButton { x: tools.start(536px,28px); y: 8px; icon: InsertIcons.table; checked: TableForm.inside;
-                    visible: tools.width >= 740px; enabled: self.visible && !root.update-installing && !root.read-only;
+                IconButton { x: tools.start(570px,28px); y: 8px; icon: InsertIcons.table; checked: TableForm.inside;
+                    visible: tools.width >= 774px; enabled: self.visible && !root.update-installing && !root.read-only;
                     text: root.ui-rtl ? "تنسيق كجدول" : "Format as table";
                     clicked => { root.open-table(); } }
-                IconButton { x: tools.start(570px,28px); y: 8px; icon: JadawelIcons.rules; directional: true; checked: RuleForm.open && root.inspector-open;
-                    visible: tools.width >= 774px; enabled: self.visible && !root.update-installing && !root.read-only;
+                IconButton { x: tools.start(604px,28px); y: 8px; icon: JadawelIcons.rules; directional: true; checked: RuleForm.open && root.inspector-open;
+                    visible: tools.width >= 808px; enabled: self.visible && !root.update-installing && !root.read-only;
                     text: root.ui-rtl ? "التنسيق الشرطي" : "Conditional formatting";
                     clicked => { if (self.checked) { root.close-rules(); root.focus-work(false); } else { root.open-rules(); } } }
                 // Where there is no room for these, the structure pane has them.
-                if tools.width >= 998px: Rectangle {
-                    x: tools.start(606px,1px); y: 12px; width: 1px; height: 20px; background: Tokens.border-control;
+                if tools.width >= 1032px: Rectangle {
+                    x: tools.start(640px,1px); y: 12px; width: 1px; height: 20px; background: Tokens.border-control;
                 }
-                if tools.width >= 998px: IconButton { x: tools.start(614px,28px); y: 8px; icon: JadawelIcons.cut; enabled: !root.update-installing && !root.read-only;
+                if tools.width >= 1032px: IconButton { x: tools.start(648px,28px); y: 8px; icon: JadawelIcons.cut; enabled: !root.update-installing && !root.read-only;
                     text: root.ui-rtl ? "قص" : "Cut";
                     clicked => { root.run-action(EditAction.cut,0); } }
-                if tools.width >= 998px: IconButton { x: tools.start(648px,28px); y: 8px; icon: EditIcons.copy; enabled: !root.update-installing;
+                if tools.width >= 1032px: IconButton { x: tools.start(682px,28px); y: 8px; icon: EditIcons.copy; enabled: !root.update-installing;
                     text: root.ui-rtl ? "نسخ" : "Copy";
                     clicked => { root.copy-selection(); root.focus-work(false); } }
-                if tools.width >= 998px: IconButton { x: tools.start(682px,28px); y: 8px; icon: JadawelIcons.paste; enabled: !root.update-installing && !root.read-only;
+                if tools.width >= 1032px: IconButton { x: tools.start(716px,28px); y: 8px; icon: JadawelIcons.paste; enabled: !root.update-installing && !root.read-only;
                     text: root.ui-rtl ? "لصق" : "Paste";
                     clicked => { root.run-action(EditAction.paste,0); } }
-                if tools.width >= 998px: IconButton { x: tools.start(716px,28px); y: 8px; icon: JadawelIcons.brush; checked: root.brush-cells != ""; enabled: !root.update-installing && !root.read-only;
+                if tools.width >= 1032px: IconButton { x: tools.start(750px,28px); y: 8px; icon: JadawelIcons.brush; checked: root.brush-cells != ""; enabled: !root.update-installing && !root.read-only;
                     text: root.ui-rtl ? "نسخ التنسيق" : "Copy formatting";
                     clicked => { root.press-brush(); } }
-                if tools.width >= 998px: IconButton { x: tools.start(750px,28px); y: 8px; icon: JadawelIcons.fill-down; enabled: !root.update-installing && !root.read-only;
+                if tools.width >= 1032px: IconButton { x: tools.start(784px,28px); y: 8px; icon: JadawelIcons.fill-down; enabled: !root.update-installing && !root.read-only;
                     text: root.ui-rtl ? "تعبئة إلى الأسفل" : "Fill down";
                     clicked => { root.run-action(EditAction.fill-down,0); } }
-                if tools.width >= 998px: IconButton { x: tools.start(784px,28px); y: 8px; icon: root.sheet-rtl ? JadawelIcons.fill-left : JadawelIcons.fill-right; enabled: !root.update-installing && !root.read-only;
+                if tools.width >= 1032px: IconButton { x: tools.start(818px,28px); y: 8px; icon: root.sheet-rtl ? JadawelIcons.fill-left : JadawelIcons.fill-right; enabled: !root.update-installing && !root.read-only;
                     text: root.ui-rtl ? root.fill-across-ar : root.fill-across-en;
                     clicked => { root.run-action(EditAction.fill-right,0); } }
                 // The page and the quick formats are at the opposite end.
@@ -1535,8 +1642,9 @@ export component JadawelEditor inherits Window {
                     address: root.place-name != "" ? root.place-name : root.address; enabled: !root.update-installing;
                     open => { root.open-name-box(); }
                 }
-                Label { x: root.ui-rtl ? parent.width - 134px : 92px; width: 42px; height: 100%; horizontal-alignment: center;
-                    text: "ƒx"; font-size: 14px; font-italic: true; color: formula.has-focus ? Tokens.accent-ink : Tokens.ink-body; }
+                IconButton { x: root.ui-rtl ? parent.width - 127px : 99px; y: 4px; icon: JadawelIcons.formulas;
+                    text: root.ui-rtl ? "إدراج دالة" : "Insert function"; enabled: !root.read-only && !root.update-installing;
+                    clicked => { root.open-functions(); } }
                 Rectangle {
                     x: root.ui-rtl ? 12px : 134px; width: parent.width - 146px; y: 2px; height: 32px; clip: true;
                     formula := Field { horizontal-alignment: root.ui-rtl ? right : left; text <=> root.draft; width: 100%; height: 100%; read-only: root.read-only || root.update-installing; enabled: !root.update-installing;
@@ -1948,6 +2056,16 @@ export component JadawelEditor inherits Window {
                     // Off without cells, or the end of the picking would be said as an empty text.
                     accessible-live-region: root.pointed == "" ? AccessibleLiveness.off : AccessibleLiveness.polite;
                 }
+                // The chosen line of the list, or the argument that is typed now.
+                Rectangle {
+                    width: 1px; height: 1px;
+                    accessible-role: text;
+                    accessible-label: !help-card.visible ? ""
+                        : FormulaHelp.offers.length == 0 ? (FormulaHelp.argument == "" ? "" : FormulaHelp.called + ": " + FormulaHelp.argument)
+                        : FormulaHelp.chosen < 0 || FormulaHelp.chosen >= FormulaHelp.offers.length ? ""
+                        : FormulaHelp.offers[FormulaHelp.chosen].name + ": " + FormulaHelp.offers[FormulaHelp.chosen].note;
+                    accessible-live-region: self.accessible-label == "" ? AccessibleLiveness.off : AccessibleLiveness.polite;
+                }
             }
             // Under the grid and not on it, so that it hides no cells.
             warning-bar := Rectangle {
@@ -1996,7 +2114,9 @@ export component JadawelEditor inherits Window {
                         (root.ui-rtl ? "   ·   العدد: " : "   ·   Count: ") + root.count)
                         + (root.selection-sum == "" ? "" :
                         (root.ui-rtl ? "   ·   المجموع: " : "   ·   Sum: ") + root.selection-sum
-                        + (root.ui-rtl ? "   ·   المتوسط: " : "   ·   Average: ") + root.selection-average));
+                        + (root.ui-rtl ? "   ·   المتوسط: " : "   ·   Average: ") + root.selection-average
+                        + (root.ui-rtl ? "   ·   الأصغر: " : "   ·   Min: ") + root.selection-smallest
+                        + (root.ui-rtl ? "   ·   الأكبر: " : "   ·   Max: ") + root.selection-largest));
                 }
                 Label {
                     x: root.ui-rtl ? 134px : parent.width - 294px; width: 160px; height: 100%;
@@ -2022,6 +2142,19 @@ export component JadawelEditor inherits Window {
             if name-box.has-focus && Places.names.length > 0: PlaceList {
                 x: root.ui-rtl ? parent.width - 14px - self.width : 14px; y: 76px;
                 pick(index) => { Places.chosen = index; root.go-to-place(); }
+            }
+            help-card := HelpCard {
+                // Of what is typed: from the top to the bottom, in the cell or in the formula bar.
+                private property <length> top: entry.has-focus ? stage.y + root.cell-y : 44px;
+                private property <length> bottom: entry.has-focus ? self.top + root.cell-height : 80px;
+                private property <length> side: entry.has-focus
+                    ? stage.x + root.cell-x + (root.sheet-rtl ? root.cell-width - self.width : 0px)
+                    : root.ui-rtl ? parent.width - 134px - self.width : 134px;
+                private property <length> lowest: parent.height - 32px - self.height;
+                visible: self.has-help && !FormulaHelp.closed && root.help-caret >= 0 && root.dialog == "" && !PrintState.open;
+                x: clamp(self.side,8px,max(8px,parent.width - self.width - 8px));
+                y: self.bottom + 4px <= self.lowest || self.top - self.height - 4px < 0px ? clamp(self.bottom + 4px,0px,max(0px,self.lowest)) : self.top - self.height - 4px;
+                pick(index) => { root.accept-offer(index); }
             }
             // The chosen name, which has no focus of its own.
             Rectangle {
@@ -2168,6 +2301,12 @@ export component JadawelEditor inherits Window {
             done => { root.dismiss(); }
             cancel => { root.dismiss(); }
         }
+        functions := FunctionsDialog {
+            visible: root.dialog == "functions"; width: 100%; height: 100%;
+            message: root.message;
+            done(name) => { root.leave-functions(name); }
+            cancel => { root.leave-functions(""); }
+        }
         Rectangle {
             visible: root.dialog == "about"; width: 100%; height: 100%; background: Tokens.scrim;
             TouchArea { clicked => { root.dismiss(); } scroll-event(ev) => { accept } }
@@ -2195,7 +2334,7 @@ export component JadawelEditor inherits Window {
             }
         }
         Rectangle {
-            visible: root.dialog != "" && !root.asks-to-save && root.dialog != "filter" && root.dialog != "chart" && root.dialog != "about" && root.dialog != "colour" && root.dialog != "number-format" && root.dialog != "size" && root.dialog != "table"; width: 100%; height: 100%; background: Tokens.scrim;
+            visible: root.dialog != "" && !root.asks-to-save && root.dialog != "filter" && root.dialog != "chart" && root.dialog != "about" && root.dialog != "colour" && root.dialog != "number-format" && root.dialog != "size" && root.dialog != "table" && root.dialog != "functions"; width: 100%; height: 100%; background: Tokens.scrim;
             TouchArea { scroll-event(ev) => { accept } }
             Rectangle {
                 // Up to eight lines at a time. Longer lists scroll.

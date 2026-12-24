@@ -14,7 +14,7 @@ fn is_written_in_attribute(c: char) -> bool {
 }
 
 /// Whether a `_` with this after it would be read as another letter.
-fn looks_written(after: &str, is_written: fn(char) -> bool) -> bool {
+pub(crate) fn looks_written(after: &str, is_written: fn(char) -> bool) -> bool {
     let Some(hex) = after.strip_prefix('x').and_then(|rest| rest.get(..4)) else {
         return false;
     };

@@ -2262,6 +2262,8 @@ fn toolbar_preserves_quick_commands() {
         (87, "Go to special: errors"),
         (88, "Go to special: visible cells only"),
         (89, "Go to special: last cell"),
+        (95, "AutoSum"),
+        (96, "Insert function"),
     ];
     for rtl in [false, true] {
         w.set_ui_rtl(rtl);

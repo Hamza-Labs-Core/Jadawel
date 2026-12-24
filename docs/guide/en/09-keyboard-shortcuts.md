@@ -19,6 +19,8 @@ On a Mac, use <kbd>Cmd</kbd> instead of <kbd>Ctrl</kbd>.
 | <kbd>Ctrl+H</kbd> | Find and replace |
 | <kbd>Ctrl+Shift+L</kbd> | Sort and filter |
 | <kbd>Alt+F1</kbd> | Insert chart |
+| <kbd>Alt+=</kbd> (<kbd>Option+=</kbd> on a Mac) | AutoSum |
+| <kbd>Shift+F3</kbd> | Insert function, when the find box is closed |
 | <kbd>Ctrl+T</kbd> or <kbd>Ctrl+L</kbd> | Format as table, or change the table |
 | <kbd>Ctrl+B</kbd> | Bold |
 | <kbd>Ctrl+I</kbd> | Italic |
@@ -83,6 +85,8 @@ On a Mac, use <kbd>Cmd</kbd> instead of <kbd>Ctrl</kbd>.
 | <kbd>Shift</kbd> with an arrow, after you pick a cell | Pick more cells |
 | <kbd>Ctrl</kbd> with an arrow, while you pick cells | Go to the edge of the filled cells |
 | <kbd>Ctrl+Page Up</kbd>, <kbd>Ctrl+Page Down</kbd> in a formula | Pick cells on the sheet before or after |
+| <kbd>Tab</kbd>, when there is a list at the formula | Take the first one, or the one you chose |
+| <kbd>↑</kbd>, <kbd>↓</kbd>, when there is a list at the formula | Choose from the list. <kbd>Enter</kbd> takes it |
 | <kbd>F2</kbd> | Switch the arrow keys between the cells and the text |
 
 When the arrow keys move through the text, which the status bar shows as **Edit**:

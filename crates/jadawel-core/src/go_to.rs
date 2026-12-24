@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Where the text of the name box leads: cells, a name, a table or a sheet.
+use crate::formula::Names;
 use crate::model::{
     col_name_to_index, parse_cell_ref, MergedRange, Sheet, Workbook, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
 };
@@ -58,6 +59,38 @@ pub fn find_places(wb: &Workbook, sheet: usize, typed: &str) -> Result<Vec<Place
         true => Ok(places),
         false => Err(NoPlace::Hidden),
     }
+}
+
+/// The names and the tables that a formula on this sheet can use.
+pub fn names_for_formulas(wb: &Workbook, sheet: usize) -> Names {
+    let mut found = BTreeMap::new();
+    let mut add = |name: &String, is_hidden: bool, is_table: bool| {
+        // The first one stands in front of the others, also when Excel hides it.
+        let one = (!is_hidden).then(|| (name.clone(), is_table));
+        found.entry(key(name)).or_insert(one);
+    };
+    if let Some(on) = wb.sheets.get(sheet) {
+        for name in on.local_names().keys() {
+            add(name, on.hidden_names.contains(&name.to_lowercase()), false);
+        }
+    }
+    let mut global: Vec<_> = wb.defined_names.keys().collect();
+    global.sort();
+    for name in global {
+        add(name, wb.hidden_names.contains(&name.to_lowercase()), false);
+    }
+    for table in wb.sheets.iter().flat_map(|sheet| &sheet.tables) {
+        add(&table.display_name, false, true);
+    }
+    let own = |key: &str| key.starts_with("_xl");
+    let mut names = Names::default();
+    for (key, one) in found.into_iter().filter(|(key, _)| !own(key)) {
+        match one {
+            Some(one) => names.offered.push(one),
+            None => names.hidden.push(key),
+        }
+    }
+    names
 }
 
 /// The names that lead to cells, the tables and the sheets, with where they lead. Only those
@@ -421,6 +454,9 @@ mod tests {
         wb.sheets[2].local_names.extend([rates]);
         assert!(!listed(&wb, 0).contains(&"Rates".to_owned()));
         assert!(listed(&wb, 2).contains(&"Rates".to_owned()));
+        let names = names_for_formulas(&wb, 0);
+        assert!(names.hidden.contains(&"rates".to_owned()));
+        assert!(!names.offered.iter().any(|(name, _)| name == "Rates"));
         wb.hidden_names.clear();
         wb.sheets[2].hidden_names.insert("rates".into());
         assert!(listed(&wb, 0).contains(&"Rates".to_owned()));

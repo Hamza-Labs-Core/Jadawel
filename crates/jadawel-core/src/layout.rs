@@ -179,6 +179,8 @@ pub struct Viewport {
     pub filled: Option<MergedRange>,
     /// The cells that were picked for the formula that is being typed.
     pub pointed: Option<MergedRange>,
+    /// The cells that the formula names, each with its color.
+    pub named: Vec<(MergedRange, Color)>,
     /// A part of a printed page: text that starts on another page goes on here, however
     /// many empty cells it runs over.
     pub on_paper: bool,
@@ -200,6 +202,7 @@ impl Default for Viewport {
             current_find_match: None,
             filled: None,
             pointed: None,
+            named: Vec::new(),
             on_paper: false,
         }
     }
@@ -2004,11 +2007,14 @@ impl GridLayout {
             }
         }
 
-        let marked = [(vp.filled, false), (vp.pointed, true)];
-        let marked = marked
-            .into_iter()
-            .filter_map(|(area, is_pointed)| Some((area?, is_pointed)));
-        for (area, is_pointed) in marked.filter(|(area, _)| {
+        // The cells that are being picked have a frame of their own.
+        let named = (vp.named.iter())
+            .filter(|(area, _)| Some(*area) != vp.pointed)
+            .map(|&(area, color)| (area, Some((color, false))));
+        let marked = (vp.filled.map(|area| (area, None)).into_iter())
+            .chain(named)
+            .chain(vp.pointed.map(|area| (area, Some((POINTED, true)))));
+        for (area, frame) in marked.filter(|(area, _)| {
             area.start_row <= r_end
                 && area.end_row >= r_start
                 && area.start_col <= c_end
@@ -2025,23 +2031,23 @@ impl GridLayout {
             let end = x(area.end_col.min(c_end).saturating_add(1)) + beyond(area.end_col <= c_end);
             let (a, b) = (self.map_x(start, 0.0, vp), self.map_x(end, 0.0, vp));
             let rect = Rect::new(a.min(b), top, (a - b).abs(), bottom - top);
-            if !is_pointed {
+            let Some((color, dashed)) = frame else {
                 overlay_cmds.push(DisplayCommand::DrawSelectionBorder {
                     rect,
                     is_active: false,
                 });
                 continue;
-            }
+            };
             overlay_cmds.push(DisplayCommand::FillRect {
                 rect,
-                color: Color::rgba(POINTED.r, POINTED.g, POINTED.b, 40),
+                color: Color::rgba(color.r, color.g, color.b, 40),
             });
             // Within its cells, so that the sides at the edge of the grid are seen.
             overlay_cmds.push(DisplayCommand::StrokeRect {
                 rect: Rect::new(rect.x + 1., rect.y + 1., rect.w - 2., rect.h - 2.),
                 width: 2.,
-                color: POINTED,
-                dashed: true,
+                color,
+                dashed,
             });
         }
 

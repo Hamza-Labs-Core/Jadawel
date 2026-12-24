@@ -24,9 +24,12 @@ pub(crate) fn cells(table: &Table, row: u32, spec: &str) -> Option<(u32, u32, u3
     for item in parse_sref_items(spec)? {
         match item {
             SrefItem::Column(name) => {
-                let name = column_text(&name);
-                let mut names = table.columns.iter().map(|c| column_text(&c.name));
-                let index = names.position(|c| same(&c, &name))?;
+                let find = |name: &str| {
+                    let mut names = table.columns.iter().map(|c| column_text(&c.name));
+                    names.position(|c| same(&c, name))
+                };
+                // What is typed is what the header shows. Files can have `_x000a_` in it.
+                let index = find(&name).or_else(|| find(&column_text(&name)))?;
                 columns.push(table.range.start_col + index as u32);
             }
             SrefItem::Special(part) => {
