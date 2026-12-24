@@ -746,6 +746,28 @@ mod tests {
         assert!(jadawel_core::parse_file(&old, &Default::default()).is_ok());
     }
 
+    /// The mark is known from when the workbook was opened.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn a_copy_of_a_downloaded_workbook_that_is_gone_is_marked() {
+        use crate::download_mark::tests::{marked, put};
+        let folder = Folder::new("marked");
+        for downloaded in [true, false] {
+            let source = folder.file("source.csv");
+            let copy = folder.0.join(format!("copy-{downloaded}.xlsx"));
+            if downloaded {
+                put(&source);
+            }
+            let (win, _) = folder.window(Some(&source));
+            std::fs::remove_file(&source).unwrap();
+            let chosen = copy.clone();
+            files::stand_in_save(move |_| Answer::Files(vec![chosen.clone()]));
+            win.invoke_save_as();
+            assert!(copy.exists(), "{}", win.get_message());
+            assert_eq!(marked(&copy), downloaded);
+        }
+    }
+
     /// Where the version of another program is has to be read first.
     #[test]
     fn the_window_stays_open_once_when_another_version_was_kept() {

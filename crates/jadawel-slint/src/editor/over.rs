@@ -9,7 +9,7 @@ use jadawel_core::write::{same_file_identity, write_bytes_atomic};
 use jadawel_core::{ExcelKind, JadawelError, Result};
 use maktab_kit::store::{self, Refused};
 
-use crate::download_mark::{settle, settle_replaced};
+use crate::download_mark::Mark;
 
 /// Why nothing was written.
 #[derive(Debug)]
@@ -40,12 +40,14 @@ pub(crate) fn seen(path: &Path) -> Result<Option<String>> {
 }
 
 /// Write the file. Gives what to tell when another version was kept beside it.
-/// `source` is the open file, which only a plain save replaces.
+/// `source` is the open file, which only a plain save replaces, and `mark` its
+/// download mark.
 pub(super) fn write(
     path: &Path,
     bytes: &[u8],
     seen: Option<&str>,
     source: Option<&Path>,
+    mark: &Mark,
     replace: bool,
     rtl: bool,
 ) -> std::result::Result<Option<String>, Unwritten> {
@@ -55,11 +57,16 @@ pub(super) fn write(
         )));
     }
     // Only an Excel file holds what Excel would keep from running.
-    let origin = source.filter(|_| ExcelKind::of(path).is_some());
+    let none = Mark::default();
+    let mark = if ExcelKind::of(path).is_some() {
+        mark
+    } else {
+        &none
+    };
     let done = seen.map(|seen| {
         // The writer itself compares what it reads back with `bytes`.
         let done = store::replace(path, bytes, |now| stamp(now) == seen, |_| true, rtl);
-        settle_replaced(origin, path, bytes, &done);
+        mark.settle_replaced(path, bytes, &done);
         #[cfg(test)]
         let done = match tests::KEPT.take() {
             true => Err(Refused::Kept(path.with_extension("kept"))),
@@ -71,7 +78,7 @@ pub(super) fn write(
         // It is a new file, also when the old one went away since.
         None | Some(Err(Refused::Gone)) => match write_bytes_atomic(bytes, path, source, false) {
             Ok(()) => {
-                settle(origin, path);
+                mark.settle(path, bytes);
                 Ok(None)
             }
             // One came after the look.
@@ -148,12 +155,28 @@ pub(crate) mod tests {
             let look = seen(&path).unwrap();
             // Another program saves while the workbook is packed.
             fs::write(&path, "theirs").unwrap();
-            let refused = write(&path, b"ours", look.as_deref(), None, true, false);
+            let refused = write(
+                &path,
+                b"ours",
+                look.as_deref(),
+                None,
+                &Mark::default(),
+                true,
+                false,
+            );
             assert!(matches!(refused, Err(Unwritten::Changed)));
             assert_eq!(fs::read(&path).unwrap(), b"theirs");
             // Saving again has seen it.
             let look = seen(&path).unwrap();
-            let done = write(&path, b"ours", look.as_deref(), None, true, false);
+            let done = write(
+                &path,
+                b"ours",
+                look.as_deref(),
+                None,
+                &Mark::default(),
+                true,
+                false,
+            );
             assert_eq!(done.unwrap(), None);
             assert_eq!(fs::read(&path).unwrap(), b"ours");
         }
@@ -166,16 +189,25 @@ pub(crate) mod tests {
         let path = folder.path().join("book.xlsx");
         assert_eq!(seen(&path).unwrap(), None);
         fs::write(&path, "theirs").unwrap();
-        let refused = write(&path, b"ours", None, None, true, false);
+        let refused = write(&path, b"ours", None, None, &Mark::default(), true, false);
         assert!(matches!(refused, Err(Unwritten::Changed)));
         // A path that was typed never replaces one, and says so as before.
-        let refused = write(&path, b"ours", None, None, false, false);
+        let refused = write(&path, b"ours", None, None, &Mark::default(), false, false);
         assert!(matches!(refused, Err(Unwritten::Error(_))));
         assert_eq!(fs::read(&path).unwrap(), b"theirs");
         // One that went away since is a new file.
         let look = seen(&path).unwrap();
         fs::remove_file(&path).unwrap();
-        write(&path, b"ours", look.as_deref(), None, true, false).unwrap();
+        write(
+            &path,
+            b"ours",
+            look.as_deref(),
+            None,
+            &Mark::default(),
+            true,
+            false,
+        )
+        .unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"ours");
     }
 
@@ -187,7 +219,15 @@ pub(crate) mod tests {
         fs::hard_link(&path, folder.path().join("second.xlsx")).unwrap();
         let look = seen(&path).unwrap();
         for (rtl, end) in [(false, "Choose another name."), (true, "اختر اسمًا آخر.")] {
-            let refused = write(&path, b"ours", look.as_deref(), None, true, rtl);
+            let refused = write(
+                &path,
+                b"ours",
+                look.as_deref(),
+                None,
+                &Mark::default(),
+                true,
+                rtl,
+            );
             assert!(matches!(refused, Err(Unwritten::Told(text)) if text.ends_with(end)));
         }
         assert_eq!(fs::read(&path).unwrap(), b"theirs");
@@ -195,51 +235,50 @@ pub(crate) mod tests {
 
     /// Excel does not run the macros of a downloaded file, nor may a copy get
     /// around that when it takes the place of another file. And a workbook of
-    /// one's own does not get the mark of the file it replaces.
+    /// one's own does not get the mark of the file it replaces. The opened file
+    /// may be gone by then.
     #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn only_a_downloaded_workbook_is_marked() {
         use crate::download_mark::tests::{marked, put};
         let folder = tempfile::tempdir().unwrap();
-        let [downloaded, own, path, csv] =
-            ["downloaded.xlsm", "own.xlsm", "old.xlsm", "old.csv"].map(|n| folder.path().join(n));
-        for file in [&downloaded, &own, &path, &csv] {
-            fs::write(file, "before").unwrap();
-        }
-        put(&downloaded);
-        for (source, wanted) in [
-            (Some(&downloaded), true),
-            (Some(&own), false),
-            (Some(&downloaded), true),
-            (None, false),
-        ] {
-            let source = source.map(|path| path.as_path());
-            let look = seen(&path).unwrap();
-            write(&path, b"ours", look.as_deref(), source, true, false).unwrap();
-            assert_eq!(fs::read(&path).unwrap(), b"ours");
-            assert_eq!(marked(&path), wanted, "{source:?}");
-        }
-        put(&csv);
-        let look = seen(&csv).unwrap();
-        write(
-            &csv,
-            b"1,2",
-            look.as_deref(),
-            Some(&downloaded),
-            true,
-            false,
-        )
-        .unwrap();
-        assert!(!marked(&csv) && fs::read(&csv).unwrap() == b"1,2");
-        // The same under a name that is new.
-        for (name, source, wanted) in [
-            ("copy.xlsm", &downloaded, true),
-            ("own copy.xlsm", &own, false),
-            ("copy.csv", &downloaded, false),
-        ] {
-            let path = folder.path().join(name);
-            write(&path, b"ours", None, Some(source), true, false).unwrap();
-            assert_eq!(marked(&path), wanted, "{name}");
+        let source = folder.path().join("source.xlsm");
+        for downloaded in [true, false] {
+            for gone in [false, true] {
+                fs::write(&source, "before").unwrap();
+                if downloaded {
+                    put(&source);
+                }
+                let mark = Mark::of(&source);
+                if gone {
+                    fs::remove_file(&source).unwrap();
+                }
+                // Over a file that is marked or not, and under a new name.
+                for (name, old) in [
+                    ("old.xlsm", Some(false)),
+                    ("marked.xlsm", Some(true)),
+                    ("new.xlsm", None),
+                    ("old.csv", Some(false)),
+                    ("marked.csv", Some(true)),
+                    ("new.csv", None),
+                ] {
+                    let path = folder.path().join(name);
+                    if let Some(old) = old {
+                        fs::write(&path, "before").unwrap();
+                        if old {
+                            put(&path);
+                        }
+                    }
+                    let look = seen(&path).unwrap();
+                    let look = look.as_deref();
+                    write(&path, b"ours", look, Some(&source), &mark, true, false).unwrap();
+                    assert_eq!(fs::read(&path).unwrap(), b"ours");
+                    let wanted = downloaded && name.ends_with("xlsm");
+                    assert_eq!(marked(&path), wanted, "{name} {downloaded} {gone}");
+                    fs::remove_file(&path).unwrap();
+                }
+                let _ = fs::remove_file(&source);
+            }
         }
     }
 
@@ -249,7 +288,15 @@ pub(crate) mod tests {
         let path = folder.path().join("book.csv");
         fs::write(&path, "open").unwrap();
         let look = seen(&path).unwrap();
-        let refused = write(&path, b"ours", look.as_deref(), Some(&path), true, false);
+        let refused = write(
+            &path,
+            b"ours",
+            look.as_deref(),
+            Some(&path),
+            &Mark::default(),
+            true,
+            false,
+        );
         assert!(matches!(refused, Err(Unwritten::Error(_))));
         assert_eq!(fs::read(&path).unwrap(), b"open");
     }

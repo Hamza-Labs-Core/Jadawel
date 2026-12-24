@@ -43,6 +43,7 @@ use slint::{
     SharedString, VecModel,
 };
 
+use crate::download_mark::Mark;
 use crate::reopen::View;
 use crate::update::{UpdateBackend, UpdateHandle, UpdateInjection};
 use crate::{
@@ -255,7 +256,11 @@ pub(crate) fn bind_editor_inner(
         }
         None => crate::update::attach_editor(win),
     };
+    let mark = source.as_deref().map(Mark::of).unwrap_or_default();
     let recovered = document.take_recovery(win.get_ui_rtl());
+    if let Some(found) = &recovered {
+        mark.add_to(found.path());
+    }
     let mut state = Editor {
         recovered,
         layout: GridLayout::for_editor(sheet),
@@ -265,6 +270,7 @@ pub(crate) fn bind_editor_inner(
         old_page: 0,
         session,
         source,
+        mark,
         protected_install_dirs,
         sheet: first,
         viewport: Viewport::default(),
@@ -1184,6 +1190,9 @@ struct Editor {
     old_page: usize,
     session: EditSession,
     source: Option<PathBuf>,
+    /// The download mark of the file it was opened from, for its copies. It
+    /// stays after Save as: the new file has the same one.
+    mark: Mark,
     protected_install_dirs: Vec<PathBuf>,
     sheet: usize,
     layout: GridLayout,
@@ -1468,7 +1477,15 @@ impl Editor {
         let rtl = w.get_ui_rtl();
         let seen = w.get_replace_seen();
         let seen = Some(seen.as_str()).filter(|seen| replace && !seen.is_empty());
-        let why = match over::write(path, bytes, seen, self.source.as_deref(), replace, rtl) {
+        let why = match over::write(
+            path,
+            bytes,
+            seen,
+            self.source.as_deref(),
+            &self.mark,
+            replace,
+            rtl,
+        ) {
             Ok(kept) => {
                 self.notice = kept;
                 return Ok(());
