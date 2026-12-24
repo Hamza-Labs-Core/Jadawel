@@ -2730,9 +2730,11 @@ pub fn write_bytes_atomic(
             return Err(err.into());
         }
     } else {
-        let link_res = fs::hard_link(&temp, target);
-        let _ = fs::remove_file(&temp);
-        match link_res {
+        let published = crate::new_name::publish(&temp, target);
+        if published.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        match published {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                 return Err(JadawelError::SecurityLimit(

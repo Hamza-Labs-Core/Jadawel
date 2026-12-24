@@ -30,6 +30,8 @@ pub mod layout;
 pub mod logging;
 pub mod losses;
 pub mod model;
+#[cfg(not(target_arch = "wasm32"))]
+mod new_name;
 mod number_code;
 pub mod numfmt;
 pub mod page_setup;
