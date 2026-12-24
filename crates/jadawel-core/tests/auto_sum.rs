@@ -570,3 +570,34 @@ fn a_table_at_the_end_of_the_sheet_gets_no_total_row() {
     assert_eq!(s.workbook().sheets[0].tables[0].range, range);
     assert_eq!(shown(&s, "B1048576"), "");
 }
+
+#[test]
+fn new_rows_of_a_table_get_totals_like_the_others() {
+    let mut s = session(&[
+        ("A1", "Jan"),
+        ("B1", "Feb"),
+        ("C1", "Sum"),
+        ("A2", "1"),
+        ("B2", "10"),
+        ("A3", "2"),
+        ("B3", "20"),
+        ("A4", "3"),
+        ("B4", "30"),
+        ("A5", "4"),
+        ("B5", "40"),
+    ]);
+    s.format_as_table(0, at("A1:C5"), &sales()).unwrap();
+    fill(&mut s, "C2:C3").unwrap();
+    assert_eq!(formula(&s, "C3"), "SUM(A3:B3)");
+    fill(&mut s, "C4:C5").unwrap();
+    assert_eq!(formula(&s, "C5"), "SUM(A5:B5)");
+    let texts = ["C2", "C3", "C4", "C5"].map(|cell| shown(&s, cell));
+    assert_eq!(texts, ["11", "22", "33", "44"]);
+
+    // A number that was typed is one of the data.
+    assert!(s.undo());
+    put(&mut s, "C3", "22");
+    let refused = malformed(jadawel_core::edit::IN_TABLE_MESSAGE.into());
+    assert_eq!(fill(&mut s, "C4:C5").unwrap_err(), refused);
+    assert_eq!((shown(&s, "C4"), shown(&s, "C5")), ("".into(), "".into()));
+}

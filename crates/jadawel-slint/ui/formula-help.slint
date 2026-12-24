@@ -73,9 +73,11 @@ component Lines inherits Rectangle {
     in property <int> chosen;
     in property <bool> has-focus;
     in property <length> name-width: 128px;
+    /// What a function does stands below its name, with all of the width.
+    in property <bool> two-lines;
     callback pick(int);
     callback done(int);
-    private property <length> line: 28px;
+    private property <length> line: root.two-lines ? 42px : 28px;
     private property <int> count: root.lines.length;
     clip: true;
     accessible-role: list; accessible-item-count: root.count;
@@ -102,12 +104,15 @@ component Lines inherits Rectangle {
             accessible-item-index: self.i; accessible-item-selected: self.i == root.chosen;
             accessible-action-default => { root.pick(self.i); }
             Text {
-                x: Tokens.rtl ? parent.width - self.width - 8px : 8px; width: root.name-width; height: 100%;
+                x: Tokens.rtl ? parent.width - self.width - 8px : 8px; width: root.two-lines ? parent.width - 16px : root.name-width;
+                y: root.two-lines ? 3px : 0px; height: root.two-lines ? 18px : parent.height;
                 vertical-alignment: center; horizontal-alignment: Tokens.rtl ? right : left;
                 text: parent.name; font-size: 12.5px; font-weight: 600; color: Tokens.ink; overflow: elide; accessible-role: none;
             }
             Text {
-                x: Tokens.rtl ? 8px : root.name-width + 16px; width: max(0px, parent.width - root.name-width - 24px); height: 100%;
+                x: Tokens.rtl || root.two-lines ? 8px : root.name-width + 16px;
+                width: root.two-lines ? parent.width - 16px : max(0px, parent.width - root.name-width - 24px);
+                y: root.two-lines ? 20px : 0px; height: root.two-lines ? 19px : parent.height;
                 vertical-alignment: center; horizontal-alignment: Tokens.rtl ? right : left;
                 text: parent.note; font-size: 12px; color: Tokens.ink-body; overflow: elide; accessible-role: none;
             }
@@ -257,14 +262,14 @@ export component FunctionsDialog inherits Rectangle {
             accessible-label: (Tokens.rtl ? "الدوال" : "Functions")
                 + (root.chosen < FormulaHelp.functions.length ? " · " + FormulaHelp.functions[root.chosen].name : "");
             key-pressed(ev) => {
-                if (ev.text == Key.PageUp || ev.text == Key.PageDown) { root.choose(root.chosen + (ev.text == Key.PageUp ? -11 : 11)); return accept; }
+                if (ev.text == Key.PageUp || ev.text == Key.PageDown) { root.choose(root.chosen + (ev.text == Key.PageUp ? -7 : 7)); return accept; }
                 if (ev.text == Key.Home) { root.choose(0); return accept; }
                 if (ev.text == Key.End) { root.choose(FormulaHelp.functions.length - 1); return accept; }
                 if (ev.text == Key.Return) { root.insert(); return accept; }
                 reject
             }
             Lines {
-                width: 100%; height: 100%; lines: FormulaHelp.functions; chosen: root.chosen; has-focus: results.has-focus; name-width: 142px;
+                width: 100%; height: 100%; lines: FormulaHelp.functions; chosen: root.chosen; has-focus: results.has-focus; two-lines: true;
                 accessible-label: Tokens.rtl ? "الدوال" : "Functions";
                 pick(index) => { root.choose(index); }
                 done(index) => { root.choose(index); root.insert(); }

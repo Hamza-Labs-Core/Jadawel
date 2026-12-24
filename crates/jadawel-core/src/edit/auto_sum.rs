@@ -237,14 +237,15 @@ impl Finder<'_> {
         tables.position(|table| table.range.contains(row, col) && !table.is_total_row(row))
     }
 
-    /// Whether there are numbers or dates in the data of a column of a table. Totals of rows
-    /// are something else, and would be added up with them.
+    /// Whether there are numbers or dates in the data of a column of a table, other than
+    /// totals of rows. A new total of a row would be added up with them.
     fn has_numbers(&self, table: &Table, col: u32) -> bool {
         let rows = table.data_row_bounds().into_iter();
         let mut data = rows.flat_map(|(a, b)| a..=b);
         data.any(|row| {
             let content = self.content(row, col, Axis::Column);
             !matches!(content, Content::Empty | Content::Other)
+                && self.content(row, col, Axis::Row) != Content::Total
         })
     }
 
