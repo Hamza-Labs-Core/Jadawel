@@ -53,7 +53,10 @@ impl Book {
         }
     }
     fn part(mut self, path: &str, ty: &str, data: impl Into<Vec<u8>>) -> Self {
-        self.types += &format!(r#"<Override PartName="/{path}" ContentType="{ty}"/>"#);
+        // A part that is replaced already has its type. Two would make the file a damaged one.
+        if !self.parts.contains_key(path) {
+            self.types += &format!(r#"<Override PartName="/{path}" ContentType="{ty}"/>"#);
+        }
         self.file(path, data)
     }
     fn file(mut self, path: &str, data: impl Into<Vec<u8>>) -> Self {

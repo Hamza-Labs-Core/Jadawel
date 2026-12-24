@@ -153,7 +153,7 @@ Some pictures have a frame in their place, with their name:
 
 - an EMF or WMF drawing with something that Jadawel cannot draw, such as a color gradient or a pattern of lines
 - a damaged picture, one with more than 64 million pixels, or one whose file is larger than 32 MB
-- a picture that is too much for the workbook: all pictures and charts together can take 64 MB in the file, and 128 MB when they are unpacked. Charts are read before pictures.
+- a picture that is too much for the workbook: all pictures and charts together can take 64 MB in the file, and 128 MB when they are unpacked. On each sheet, charts are read before pictures.
 - on paper, some of the drawings, when a print has very many large SVG, EMF or WMF drawings. The print window then says that something is missing.
 - a picture that is not in the file but only linked. Jadawel does not fetch it.
 
