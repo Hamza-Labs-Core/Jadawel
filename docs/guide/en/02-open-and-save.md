@@ -109,14 +109,14 @@ Export writes a file and leaves the saved state of the workbook as it was.
 4. Choose the paper and the scale. **Fit to width** puts all columns on one page. **Repeat headings** prints the heading rows on every page. **Gridlines** prints the lines between the cells.
 5. Click **Print**, or click **Save as PDF** and choose a name.
 
-If something will not look right on paper, a line above the pages says so: results that may be out of date, numbers that do not fit their column, headers and footers in the file, or a print area made by a formula. A result that may be out of date has a small orange corner on paper too.
+If something will not look right on paper, a line above the pages says so: results that may be out of date, numbers that do not fit their column, headers and footers in the file, a print area made by a formula, or cells to print that are all hidden. A result that may be out of date has a small orange corner on paper too.
 
 The PDF keeps the text, so you can search and copy it, in Arabic too. A right-to-left sheet starts on the right.
 
 Limits of printing:
 
 - Hidden sheets, rows and columns are not printed.
-- Headers and footers of the workbook are not printed yet. A picture prints as an empty frame.
+- Headers and footers of the workbook are not printed yet. A picture prints as an empty frame. Shapes and text boxes are not printed.
 - On Windows, each page goes to the printer as a picture of up to 600 dots per inch. A PDF you save keeps the text as text.
 - On macOS and Linux, a print job uses one paper size: that of the first page, or the usual paper of the printer if it does not have that size. A larger page becomes smaller to fit.
 - The PDF has no accessibility tags. A screen reader can read its words, but does not learn the row and the column of a cell.

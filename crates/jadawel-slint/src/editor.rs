@@ -422,6 +422,8 @@ pub(crate) fn bind_editor_inner(
         if !w.get_no_question() || w.get_closing() || !opening.is_empty() {
             return;
         }
+        // The edge of a column that is being dragged stays where it was.
+        w.global::<crate::CellSize>().invoke_cancel();
         let (paper, suggested) = {
             let mut e = model.borrow_mut();
             let result = e.commit(&w);
@@ -622,7 +624,8 @@ pub(crate) fn bind_editor_inner(
                 return CloseRequestResponse::KeepWindowShown;
             }
             // A job on its way to the printer: the print window asks first.
-            if crate::print_window::hold_close(&w) {
+            // So does the system's window that asks where to save the PDF.
+            if crate::print_window::hold_close(&w) || crate::print::busy(&w) {
                 return CloseRequestResponse::KeepWindowShown;
             }
             if w.get_dirty() || w.get_draft() != w.get_original() {
@@ -659,6 +662,12 @@ pub(crate) fn bind_editor_inner(
         win.invoke_offer_recovered(message.into());
     }
     Ok(updater)
+}
+
+/// Whether the workbook takes changes: not during an update, and not behind the
+/// print window, which shows it as it was.
+fn can_change(w: &Window) -> bool {
+    !w.get_update_installing() && !w.global::<crate::PrintState>().get_open()
 }
 
 /// A blank page that stands in for a workbook whose sheets are all hidden. It

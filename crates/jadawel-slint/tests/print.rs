@@ -17,8 +17,8 @@ use jadawel_core::{
 use jadawel_render::{RenderTheme, Renderer};
 use jadawel_slint::print::{export, to_pdf, Desktop, Notes, Paper};
 use jadawel_slint::{
-    bind_editor_with_desktop, demo_workbook, ClipboardProvider, EditAction, JadawelEditor,
-    PrintState,
+    bind_editor_with_desktop, demo_workbook, CellFormat, CellSize, ClipboardProvider, EditAction,
+    JadawelEditor, PrintState, SheetTools,
 };
 use maktab_kit::files::{self, Answer};
 use maktab_kit::print::{
@@ -378,6 +378,142 @@ fn a_long_text_goes_on_over_the_pages() {
             }
         }
     }
+}
+
+/// Where a text goes on is decided as on screen: empty cells with a format do
+/// not stop it, in a sheet from right to left Latin text goes on too, and of
+/// centered text half of what does not fit is on each side.
+#[test]
+fn no_long_text_is_cut_off_after_the_last_column() {
+    for rtl in [false, true] {
+        for case in ["formatted", "direction", "centered"] {
+            let name = format!("{case}, rtl {rtl}");
+            // In the direction case, a text against the direction of its letters.
+            let arabic = rtl != (case == "direction");
+            let word = if arabic { "كلمة" } else { "word" };
+            let words: Vec<String> = (10..50).map(|i| format!("{word}{i}")).collect();
+            let mut book = Workbook::new("Long", SourceFormat::Xlsx);
+            let mut sheet = Sheet::new("Long");
+            sheet.right_to_left = rtl;
+            sheet.show_gridlines = false;
+            book.sheets.push(sheet);
+            let mut style = book.style(0).clone();
+            let col = match case {
+                "direction" => {
+                    style.alignment.reading_order = if rtl { 0 } else { 1 };
+                    0
+                }
+                "centered" => {
+                    style.alignment.horizontal = HorizontalAlign::Center;
+                    20
+                }
+                _ => 0,
+            };
+            let style = book.add_style(style);
+            let mut bold = book.style(0).clone();
+            bold.font.bold = true;
+            let bold = book.add_style(bold);
+            let sheet = &mut book.sheets[0];
+            let cell = Cell {
+                value: CellValue::Text(words.join(" ").into()),
+                style_id: style,
+                ..Cell::default()
+            };
+            sheet.set_cell(1, col, cell);
+            if case == "formatted" {
+                for col in 1..4 {
+                    let empty = Cell {
+                        style_id: bold,
+                        ..Cell::default()
+                    };
+                    sheet.set_cell(1, col, empty);
+                }
+            }
+
+            let grid = GridLayout::for_editor(sheet);
+            let view = Viewport {
+                width: grid.col_offset(60) as f32,
+                height: 100.,
+                show_headers: false,
+                selection: None,
+                on_paper: true,
+                ..Viewport::default()
+            };
+            let renderer = Renderer::new();
+            let list = grid.build_display_list(&book, &book.sheets[0], &view, renderer.shaper());
+            let shown = renderer.render(&list, &RenderTheme::light(), 1.);
+            let whole = shown.pixels().iter().filter(|p| p.red() < 128).count();
+            assert!(whole > 1000, "{name}: {whole}");
+            let paper = Paper::new(book, 0, Vec::new(), "Long");
+            let setup = Setup {
+                scale: Scale::Actual,
+                paper: Sized::A5,
+                orientation: Orientation::Portrait,
+                margins: Margins::None,
+                ..first(&paper)
+            };
+            let ink = ink(&build(&paper, &setup), 96. / 72.);
+            let printed: usize = ink.iter().sum();
+            assert!(
+                printed.abs_diff(whole) * 4 < whole,
+                "{name}: {ink:?} of {whole}"
+            );
+            // And not pages with nothing after it.
+            assert!(ink.iter().rev().take(2).any(|&n| n > 0), "{name}: {ink:?}");
+        }
+    }
+}
+
+/// An area whose cells are all hidden gives an empty page and says so. It does
+/// not print A1 in their place.
+#[test]
+fn a_hidden_print_area_prints_nothing() {
+    let mut book = ledger(8, 4, false);
+    book.sheets[0].columns.entry(2).or_default().hidden = true;
+    let mut session = EditSession::from_workbook(book);
+    session
+        .set_print_area(0, &[MergedRange::clamped(0, 2, 7, 2)])
+        .unwrap();
+    let paper = Paper::new(session.workbook().clone(), 0, Vec::new(), "Hidden");
+    let job = build(&paper, &first(&paper));
+    assert_eq!(ink(&job, 1.), [0]);
+    assert!(paper.notes().hidden);
+    let words = paper.notes().words(false);
+    assert_eq!(
+        words,
+        ["All of these cells are hidden, so the page is empty."]
+    );
+    assert!(!paper.notes().words(true)[0].contains("hidden"));
+    // The whole sheet has something to show, and an empty sheet hides nothing.
+    let mut whole = first(&paper);
+    whole.options.insert("what", 1);
+    assert!(ink(&build(&paper, &whole), 1.)[0] > 0);
+    assert!(!paper.notes().hidden);
+    let mut empty = Workbook::new("Empty", SourceFormat::Xlsx);
+    empty.sheets.push(Sheet::new("Empty"));
+    let paper = Paper::new(empty, 0, Vec::new(), "Empty");
+    build(&paper, &first(&paper));
+    assert!(!paper.notes().hidden);
+}
+
+/// "Center on page, vertically" of the file.
+#[test]
+fn a_sheet_is_centered_between_top_and_bottom_if_the_file_says_so() {
+    let middle = |parts: &str| {
+        let to = format!("</sheetData>{parts}");
+        let sheet = "xl/worksheets/sheet1.xml";
+        let book = with_part(&ledger(5, 3, false), sheet, "</sheetData>", &to);
+        let paper = Paper::new(book, 0, Vec::new(), "Ledger");
+        let job = build(&paper, &first(&paper));
+        let pdf = Preview::open(Arc::new(job.pdf)).unwrap();
+        let page = pdf.page(0, 1., &Cancel::default()).unwrap();
+        let dark = page.rgba.chunks(4).enumerate().filter(|(_, p)| p[0] < 128);
+        let rows: Vec<u32> = dark.map(|(i, _)| i as u32 / page.width).collect();
+        (rows[0] + rows[rows.len() - 1]) as f32 / 2. / page.height as f32
+    };
+    assert!(middle("") < 0.3);
+    let down = middle(r#"<printOptions verticalCentered="1"/>"#);
+    assert!((down - 0.5).abs() < 0.03, "{down}");
 }
 
 /// A1 is changed, and B1 needs a function that is not known here.
@@ -850,7 +986,18 @@ fn the_sheet_rests_behind_the_print_window() {
     ui.show().unwrap();
     ui.invoke_focus_grid();
     let state = ui.global::<PrintState>();
+    // The edge of a column that is being dragged is let go.
+    let sizes = ui.global::<CellSize>();
+    let edge = (0..ui.get_grid_width() as i32).find(|&x| sizes.invoke_place(x as f32, 4.) == 2);
+    let edge = edge.unwrap() as f32;
+    assert!(sizes.invoke_press(edge, 4., false));
+    sizes.invoke_drag(edge + 30., 4.);
+    assert!(sizes.get_sizing());
     ctrl_p(&ui);
+    assert!(state.get_open() && !sizes.get_sizing());
+    sizes.invoke_drag(edge + 60., 4.);
+    assert!(!sizes.get_sizing());
+    assert!(!sizes.invoke_press(edge, 4., false));
     wait(&ui, |s| !s.get_busy() && s.get_can_print());
     let told = "2 printed results may be out of date.";
     wait(&ui, |_| ui.get_print_notes() == told);
@@ -893,6 +1040,12 @@ fn the_sheet_rests_behind_the_print_window() {
         assert!(state.get_open() && ui.get_dialog().is_empty(), "at {x}");
     }
     assert!(!ui.invoke_action(EditAction::Bold, 0));
+    assert_eq!(kept(), before);
+    // Nor do the tools that have callbacks of their own.
+    let tools = ui.global::<SheetTools>();
+    assert!(!tools.invoke_move_to(0, 0) && !tools.invoke_run("duplicate".into(), "".into()));
+    let format = ui.global::<CellFormat>();
+    assert!(!format.invoke_apply("bold".into(), "".into()));
     assert_eq!(kept(), before);
     // Save, save as, find, a table, bold, and what gives the keyboard back.
     for id in [0, 101, 40, 78, 2, 110] {

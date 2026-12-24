@@ -60,7 +60,7 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
     let weak = win.as_weak();
     let model = editor.clone();
     tools.on_run(move |kind, value| {
-        let Some(w) = weak.upgrade().filter(|w| !w.get_update_installing()) else {
+        let Some(w) = weak.upgrade().filter(can_change) else {
             return false;
         };
         let mut e = model.borrow_mut();
@@ -70,7 +70,7 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
     let weak = win.as_weak();
     let model = editor.clone();
     tools.on_move_to(move |from, to| {
-        let Some(w) = weak.upgrade().filter(|w| !w.get_update_installing()) else {
+        let Some(w) = weak.upgrade().filter(can_change) else {
             return false;
         };
         let mut e = model.borrow_mut();

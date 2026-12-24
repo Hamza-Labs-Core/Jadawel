@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use jadawel_core::layout::{longest_text, DisplayCommand, GridLayout, Rect, Viewport};
 use jadawel_core::model::{
-    col_index_to_name, CellStyle, CellValue, Color, FreezePanes, HorizontalAlign, MergedRange,
-    Sheet, Workbook, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
+    col_index_to_name, CellStyle, CellValue, Color, FreezePanes, MergedRange, Sheet, Workbook,
+    MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
 };
 use jadawel_core::rules::SheetRules;
 use jadawel_core::text::{is_rtl_text, TextMeasurer, TextStyleSpec};
@@ -87,6 +87,8 @@ pub struct Notes {
     pub headers: bool,
     /// The file has a print area that is not a list of cells.
     pub other_area: bool,
+    /// All the cells to print are hidden, so there is only an empty page.
+    pub hidden: bool,
 }
 
 impl Notes {
@@ -122,6 +124,12 @@ impl Notes {
             out.push(match arabic {
                 false => "The print area in this file is a formula and is not used.".into(),
                 true => "ناحية الطباعة في هذا الملف صيغة، فلم تُستخدم.".into(),
+            });
+        }
+        if self.hidden {
+            out.push(match arabic {
+                false => "All of these cells are hidden, so the page is empty.".into(),
+                true => "كل هذه الخلايا مخفية، فالصفحة فارغة.".into(),
             });
         }
         out
@@ -334,6 +342,7 @@ impl Source for Paper {
             part.grid.set_old_results(index, self.book.old_results());
             notes.headers |= part.sheet.has_headers();
             notes.other_area |= what != What::Selection && part.sheet.has_other_print_area();
+            notes.hidden = true;
             let before = leaves.len();
             for (i, area) in areas.iter().enumerate() {
                 if part.shows(area) {
@@ -344,6 +353,8 @@ impl Source for Paper {
                 parts.push(part);
             }
         }
+        let blank = parts.is_empty() && notes.hidden;
+        notes.hidden = blank;
         if parts.is_empty() {
             // An empty sheet is an empty page.
             let nothing = [MergedRange::clamped(0, 0, 0, 0)];
@@ -370,6 +381,7 @@ impl Source for Paper {
                 cut: RefCell::default(),
                 parts,
                 leaves,
+                blank,
             };
         // The pages are laid out for their paper already.
         let whole = Setup {
@@ -444,7 +456,9 @@ fn used(
     let mut wide = edge;
     // Where the last text of each row can end.
     let mut ends: Vec<(f64, u32, u32)> = Vec::new();
-    let mut cells = sheet.cells.iter().peekable();
+    // An empty cell with a format does not stop a text.
+    let cells = sheet.cells.iter().filter(|(_, c)| !c.value.is_empty());
+    let mut cells = cells.peekable();
     while let Some((&(row, col), cell)) = cells.next() {
         let last = cells.peek().is_none_or(|(&(next, _), _)| next != row);
         if !last || sheet.is_row_hidden(row) || sheet.is_col_hidden(col) {
@@ -454,19 +468,12 @@ fn used(
         let Some(longest) = longest_text(&cell.value, style) else {
             continue;
         };
-        let end = grid.col_offset(col) + longest;
-        let align = &style.alignment;
-        if end <= wide || align.wrap_text || align.text_rotation != 0 {
+        let indent = f64::from(style.alignment.indent) * 9.;
+        if grid.col_offset(col) + indent + longest <= wide {
             continue;
         }
         let text = cell.value.to_plain_string();
-        let towards_end = match align.horizontal {
-            HorizontalAlign::General => is_rtl_text(&text) == sheet.right_to_left,
-            HorizontalAlign::Left => !sheet.right_to_left,
-            HorizontalAlign::Right => sheet.right_to_left,
-            _ => false,
-        };
-        if towards_end {
+        if let Some(end) = grid.text_end(col, cell, style, &text, longest) {
             ends.push((end, row, col));
         }
     }
@@ -480,7 +487,8 @@ fn used(
         let Some(cell) = sheet.get_cell(row, col) else {
             continue;
         };
-        let font = &book.style(cell.style_id).font;
+        let style = book.style(cell.style_id);
+        let font = &style.font;
         let mut spec = TextStyleSpec {
             font_family: font.family.to_string(),
             font_size_pt: font.size_pt,
@@ -494,10 +502,16 @@ fn used(
                 spec.bold |= own.bold;
             }
         }
-        let text = cell.value.to_plain_string();
+        let text = book.format_cell_styled(&cell.value, cell.style_id).text;
         spec.rtl = is_rtl_text(&text);
-        let width = measurer.measure(&text, &spec, None).width;
-        wide = wide.max(grid.col_offset(col) + 8. + f64::from(width));
+        let width = f64::from(measurer.measure(&text, &spec, None).width);
+        let Some(end) = grid.text_end(col, cell, style, &text, width) else {
+            continue;
+        };
+        // Merged cells stop it, also empty ones.
+        let mut after = col..=grid.col_at_x(end);
+        let stop = after.find(|&c| grid.merged_range_at(row, c).is_some());
+        wide = wide.max(stop.map_or(end, |c| end.min(grid.col_offset(c))));
     }
     let last_col = if wide > edge {
         grid.col_at_x(wide).max(last_col)
@@ -543,6 +557,7 @@ struct Part<'a> {
     margins: [f32; 4],
     scale: f64,
     centered: bool,
+    centered_down: bool,
     across_first: bool,
     /// The strips with the names of the columns and of the rows.
     names: (f64, f64),
@@ -679,6 +694,7 @@ impl<'a> Part<'a> {
             margins,
             scale: 1.,
             centered: file.centered,
+            centered_down: file.centered_down,
             across_first: file.across_first,
             names,
             titles,
@@ -857,6 +873,8 @@ struct Leaves<'a> {
     theme: RenderTheme,
     parts: Vec<Part<'a>>,
     leaves: Vec<Leaf>,
+    /// What there is to print is hidden: the one page has nothing on it.
+    blank: bool,
     partial: Cell<bool>,
     /// The printed cells whose result may be out of date, and those whose
     /// number does not fit: the part, the row and the column.
@@ -874,6 +892,9 @@ impl Pages for Leaves<'_> {
     }
 
     fn draw(&self, page: usize, canvas: &mut Canvas<'_>, cancel: &Cancel) -> Result<()> {
+        if self.blank {
+            return Ok(());
+        }
         let leaf = &self.leaves[page];
         let part = &self.parts[leaf.part];
         let rtl = part.sheet.right_to_left;
@@ -886,7 +907,14 @@ impl Pages for Leaves<'_> {
         let total = |spans: &[Span]| spans.iter().map(|s| s.1 - s.0).sum::<f64>();
         let width = part.names.0 + total(&cols);
         let points = POINTS * part.scale;
-        let [top, right, _, left] = part.margins;
+        let [top, right, bottom, left] = part.margins;
+        let height = part.names.1 + total(&rows);
+        let below = f64::from(part.size.1 - top - bottom) - height * points;
+        let down = if part.centered_down {
+            below.max(0.) / 2.
+        } else {
+            0.
+        };
         let spare = f64::from(part.size.0 - left - right) - width * points;
         let start = f64::from(left)
             + match (part.centered, rtl) {
@@ -896,7 +924,7 @@ impl Pages for Leaves<'_> {
                 (false, false) => 0.,
             };
         let k = points as f32;
-        canvas.push_transform([k, 0., 0., k, start as f32, top]);
+        canvas.push_transform([k, 0., 0., k, start as f32, top + down as f32]);
         // Places on the page from the start of the sheet's reading direction.
         let place = |from: f64, w: f64| if rtl { width - from - w } else { from };
         if part.names.0 > 0. {

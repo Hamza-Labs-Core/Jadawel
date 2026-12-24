@@ -318,7 +318,7 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
     let model = editor.clone();
     let open = target.clone();
     form.on_open(move || {
-        let Some(w) = weak.upgrade().filter(|w| !w.get_update_installing()) else {
+        let Some(w) = weak.upgrade().filter(can_change) else {
             return false;
         };
         let mut e = model.borrow_mut();
@@ -341,7 +341,7 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
     let weak = win.as_weak();
     let model = editor.clone();
     form.on_apply(move || {
-        let Some(w) = weak.upgrade().filter(|w| !w.get_update_installing()) else {
+        let Some(w) = weak.upgrade().filter(can_change) else {
             return false;
         };
         let open = target.borrow();
@@ -366,7 +366,7 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
     let weak = win.as_weak();
     let model = editor.clone();
     form.on_convert(move || {
-        let Some(w) = weak.upgrade().filter(|w| !w.get_update_installing()) else {
+        let Some(w) = weak.upgrade().filter(can_change) else {
             return false;
         };
         let mut e = model.borrow_mut();

@@ -2065,6 +2065,43 @@ impl GridLayout {
         cmds.extend(overlay_cmds);
     }
 
+    /// Where the text of a cell ends on the sheet when it is this wide, if it goes on over
+    /// empty cells towards the last column. It does so exactly as it is drawn. The cells
+    /// after it can still stop it.
+    pub fn text_end(
+        &self,
+        col: u32,
+        cell: &crate::model::Cell,
+        style: &crate::model::CellStyle,
+        text: &str,
+        width: f64,
+    ) -> Option<f64> {
+        let alignment = &style.alignment;
+        let is_number = matches!(cell.value, CellValue::Number(_));
+        if is_number || alignment.wrap_text || alignment.text_rotation != 0 {
+            return None;
+        }
+        let order = alignment.reading_order;
+        let h_align = resolve_h_align(
+            alignment.horizontal,
+            &cell.value,
+            self.right_to_left,
+            order,
+            resolve_base_rtl(&cell.value, text, order),
+        );
+        let (left, right) = goes_on(h_align);
+        if !(if self.right_to_left { left } else { right }) {
+            return None;
+        }
+        let (from, to) = (self.col_offset(col), self.col_offset(col + 1));
+        let start = match h_align {
+            // Half of what does not fit is on the other side.
+            HorizontalAlign::Center => (from + to - width) / 2.0,
+            _ => from + f64::from(f32::from(alignment.indent) * INDENT_PX),
+        };
+        Some(start + width + 8.0)
+    }
+
     /// The nearest cells beside these columns, if their text can be long enough to come
     /// as far as here.
     fn reaching(
@@ -2155,11 +2192,7 @@ impl GridLayout {
         let mut x0 = cell_rect.x;
         let mut x1 = cell_rect.right();
 
-        let expand_right = matches!(
-            h_align,
-            HorizontalAlign::Left | HorizontalAlign::Center | HorizontalAlign::General
-        );
-        let expand_left = matches!(h_align, HorizontalAlign::Right | HorizontalAlign::Center);
+        let (expand_left, expand_right) = goes_on(h_align);
 
         if expand_right {
             let mut cur = col;
@@ -2416,6 +2449,16 @@ fn resolve_base_rtl(value: &CellValue, text: &str, reading_order: u8) -> bool {
         2 => true,
         1 => false,
         _ => is_rtl_text(text),
+    }
+}
+
+/// Whether a text that is too long goes on over the cells to its left and to its right.
+fn goes_on(h_align: HorizontalAlign) -> (bool, bool) {
+    match h_align {
+        HorizontalAlign::Center => (true, true),
+        HorizontalAlign::Right => (true, false),
+        HorizontalAlign::Left | HorizontalAlign::General => (false, true),
+        HorizontalAlign::Justify | HorizontalAlign::Fill => (false, false),
     }
 }
 

@@ -62,7 +62,7 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
     let weak = win.as_weak();
     let model = editor.clone();
     sizes.on_apply(move |kind, value| {
-        let Some(w) = weak.upgrade().filter(|w| !w.get_update_installing()) else {
+        let Some(w) = weak.upgrade().filter(can_change) else {
             return false;
         };
         let mut e = model.borrow_mut();
@@ -85,7 +85,7 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
     let weak = win.as_weak();
     let model = editor.clone();
     sizes.on_press(move |x, y, extend| {
-        let Some(w) = weak.upgrade().filter(|w| !w.get_update_installing()) else {
+        let Some(w) = weak.upgrade().filter(can_change) else {
             return false;
         };
         let mut e = model.borrow_mut();
@@ -139,7 +139,7 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
     let weak = win.as_weak();
     let model = editor.clone();
     sizes.on_fit_at(move |x, y| {
-        let Some(w) = weak.upgrade().filter(|w| !w.get_update_installing()) else {
+        let Some(w) = weak.upgrade().filter(can_change) else {
             return false;
         };
         let mut e = model.borrow_mut();
@@ -171,7 +171,7 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
     let weak = win.as_weak();
     let model = editor.clone();
     sizes.on_menu_at(move |x, y| {
-        let Some(w) = weak.upgrade().filter(|w| !w.get_update_installing()) else {
+        let Some(w) = weak.upgrade().filter(can_change) else {
             return 0;
         };
         let mut e = model.borrow_mut();

@@ -32,6 +32,8 @@ pub struct PageSetup {
     pub gridlines: bool,
     pub headings: bool,
     pub centered: bool,
+    /// The sheet lies in the middle between the top and the bottom margin.
+    pub centered_down: bool,
     /// The pages go across the sheet before they go down.
     pub across_first: bool,
     /// A page ends before each of these rows, in order.
@@ -311,6 +313,7 @@ impl Sheet {
             gridlines: on(&parts.options, "gridLines"),
             headings: on(&parts.options, "headings"),
             centered: on(&parts.options, "horizontalCentered"),
+            centered_down: on(&parts.options, "verticalCentered"),
             across_first: get(page, "pageOrder") == Some("overThenDown"),
             row_breaks: parts.rows.clone(),
             col_breaks: parts.cols.clone(),
@@ -439,7 +442,11 @@ mod tests {
         let six = ["left", "right", "top", "bottom", "header", "footer"];
         book.sheets[0].page_parts = PageParts {
             fit: true,
-            options: pairs(&[("gridLines", "1"), ("horizontalCentered", "1")]),
+            options: pairs(&[
+                ("gridLines", "1"),
+                ("horizontalCentered", "1"),
+                ("verticalCentered", "1"),
+            ]),
             margins: pairs(&six.map(|side| (side, "0.5"))),
             page: pairs(&[
                 ("paperSize", "8"),
@@ -463,7 +470,8 @@ mod tests {
         assert_eq!(setup.landscape, Some(true));
         assert_eq!(setup.fit, Some((1, 0)));
         assert_eq!(setup.margins, Some([36.; 4]));
-        assert!(setup.gridlines && setup.centered && !setup.headings);
+        assert!(setup.gridlines && !setup.headings);
+        assert!(setup.centered && setup.centered_down);
         // The choice can be taken back.
         assert!(session.undo());
         assert!(session.workbook().sheets[0].print_areas().is_empty());

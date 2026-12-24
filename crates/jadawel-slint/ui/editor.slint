@@ -2270,6 +2270,7 @@ export component JadawelEditor inherits Window {
     if PrintState.open: VerticalLayout {
         // The pages are made again after each choice, and their notes too.
         property <bool> drawing: PrintState.busy;
+        init => { root.print-notes-wanted(); }
         changed drawing => { root.print-notes-wanted(); }
         property <bool> arabic: root.ui-rtl;
         changed arabic => { root.print-notes-wanted(); }
