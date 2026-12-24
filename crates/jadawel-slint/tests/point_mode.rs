@@ -250,7 +250,8 @@ fn f2_switches_between_the_text_and_the_cells() {
     press(&w, &[Key::LeftArrow]);
     write(&w, "1");
     assert_eq!(w.get_draft(), "=D15");
-    press(&w, &[Key::End]);
+    // Not End, which is not for the text on a Mac.
+    press(&w, &[Key::RightArrow]);
     write(&w, "+");
     press(&w, &[Key::F2]);
     press(&w, &[Key::DownArrow]);
