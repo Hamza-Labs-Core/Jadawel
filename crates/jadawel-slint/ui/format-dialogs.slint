@@ -2,6 +2,7 @@
 // The dialogs of the format pane: any colour, and any number format with a preview.
 import { Tokens } from "@maktab-kit/kit.slint";
 import { Label, DialogButton, Field } from "widgets.slint";
+import { SheetTools } from "sheet-list.slint";
 import { CellFormat, TypedColour, FormatSample } from "cell-format.slint";
 
 export component Card inherits Rectangle {
@@ -32,7 +33,7 @@ export component Entry inherits Rectangle {
 }
 
 export component ColourDialog inherits Rectangle {
-    /// "fill", "ink", "line", or a color of a formatting rule.
+    /// "fill", "ink", "line", "tab" for a sheet, or a color of a formatting rule.
     in property <string> target;
     /// The color of the rule.
     in property <color> start;
@@ -48,6 +49,7 @@ export component ColourDialog inherits Rectangle {
     private property <[color]> bases: [#6b7280, #b45309, #a16207, #4d7c0f, #047857, #0e7490, #1d4ed8, #6d28d9, #be185d, #b91c1c];
     private property <string> title: root.target == "fill" ? (Tokens.rtl ? "لون التعبئة" : "Fill color")
         : root.target == "ink" ? (Tokens.rtl ? "لون النص" : "Text color")
+        : root.target == "tab" ? (Tokens.rtl ? "لون الورقة" : "Sheet color")
         : root.target != "line" ? (Tokens.rtl ? "لون القاعدة" : "Color of the rule") : (Tokens.rtl ? "لون الحدود" : "Border color");
     pure function palette(index: int) -> color {
         return mod(index, 10) == 0 ? [#ffffff, #e5e7eb, #9ca3af, #6b7280, #374151, #000000][floor(index / 10)]
@@ -86,6 +88,7 @@ export component ColourDialog inherits Rectangle {
         root.cell = -1;
         root.show(root.target == "fill" ? (CellFormat.has-fill ? CellFormat.fill : #e7f0fd)
             : root.target == "ink" ? (CellFormat.has-ink ? CellFormat.ink : #080808)
+            : root.target == "tab" ? (SheetTools.has-color ? SheetTools.tab-color : #1d4ed8)
             : root.target == "line" ? CellFormat.line-colour : root.start);
         grid.focus();
     }
@@ -200,6 +203,10 @@ export component ColourDialog inherits Rectangle {
             accepted => { root.confirm(); }
         }
         if root.message != "": Label { x: 20px; y: 380px; width: 300px; height: 14px; font-size: 11px; color: Tokens.err-ink; text: root.message; }
+        if root.target == "tab" && SheetTools.has-color: DialogButton {
+            x: Tokens.rtl ? parent.width - 94px : 14px; y: 396px; width: 80px; ghost: true;
+            label: Tokens.rtl ? "بلا لون" : "No color"; clicked => { root.apply(""); }
+        }
         DialogButton { x: Tokens.rtl ? 132px : 98px; y: 396px; width: 110px; label: Tokens.rtl ? "إلغاء" : "Cancel"; clicked => { root.cancel(); } }
         ok := DialogButton { x: Tokens.rtl ? 18px : 212px; y: 396px; width: 110px; primary: true; label: Tokens.rtl ? "تطبيق" : "Apply"; clicked => { root.confirm(); } }
     }

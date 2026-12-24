@@ -1059,6 +1059,14 @@ fn finding_7_unreadable_and_overlapping_tables_preserved_verbatim_and_warn_on_co
         .delete_sheet(0)
         .expect_err("deleting sheet with opaque table must refuse");
     assert!(err_del_sheet.to_string().contains("Orders2"));
+    // A copy would not have the table.
+    for err in [
+        s.duplicate_sheet(0).expect_err("copying must refuse"),
+        s.copy_sheet(0, None).expect_err("copying must refuse"),
+    ] {
+        assert!(err.to_string().contains("Orders2"));
+    }
+    assert_eq!(s.workbook().sheets.len(), 2);
     // Non-colliding cell edits still succeed and keep the opaque table verbatim!
     s.set_cell_input(0, 5, 5, "ok").unwrap();
     assert_eq!(s.workbook().sheets[0].opaque_tables.len(), 1);

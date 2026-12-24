@@ -18,6 +18,7 @@ import { NameBox, PlaceList, Places } from "name-box.slint";
 import { TableForm, TableDialog } from "table-dialog.slint";
 import { RuleForm, RulesPane } from "rules-pane.slint";
 import { OldResults, OldResultsPane } from "old-results-pane.slint";
+import { SheetList, SheetTools } from "sheet-list.slint";
 import { ColourDialog, NumberFormatDialog } from "format-dialogs.slint";
 export { Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, RecentFile, RecentFiles }
 
@@ -222,9 +223,9 @@ export component JadawelEditor inherits Window {
     callback use-brush(string) -> bool;
     private property <string> brush-note: root.brush-cells == "" ? ""
         : root.brush-kept ? (root.ui-rtl ? "تنسيق \u{2066}" + root.brush-cells + "\u{2069} منسوخ لكل ما تحدده، حتى تضغط Esc."
-            : "Formatting of " + root.brush-cells + " copied for everything you select, until you press Esc.")
+            : "Formatting of \u{2066}" + root.brush-cells + "\u{2069} copied for everything you select, until you press Esc.")
         : (root.ui-rtl ? "نُسخ تنسيق \u{2066}" + root.brush-cells + "\u{2069}. حدد الخلايا التي تأخذه، أو اضغط Esc للإلغاء."
-            : "Formatting of " + root.brush-cells + " copied. Select the cells that get it, or press Esc to cancel.");
+            : "Formatting of \u{2066}" + root.brush-cells + "\u{2069} copied. Select the cells that get it, or press Esc to cancel.");
     /// The cells that were cut and move with the next paste.
     in property <string> cut-cells;
     private property <string> cut-note: root.cut-cells == "" ? ""
@@ -495,10 +496,16 @@ export component JadawelEditor inherits Window {
         colours.start = start;
         root.open-colours(target);
     }
-    private property <bool> coloring-rule: root.colour-target != "fill" && root.colour-target != "ink" && root.colour-target != "line";
+    private property <bool> coloring-rule: root.colour-target != "tab" && root.colour-target != "fill" && root.colour-target != "ink" && root.colour-target != "line";
     function leave-colours() {
         root.dismiss();
         if (root.coloring-rule && RuleForm.open) { root.in-pane = true; rules.focus-first(); }
+    }
+    /// For the sheet that is open.
+    public function run-sheet-tool(kind: string) {
+        if (root.update-installing) { return; }
+        if (kind == "color") { root.open-colours("tab"); return; }
+        root.leave-command(SheetTools.run(kind,""));
     }
     function run-format(kind: string, value: string) {
         if (root.update-installing) { return; }
@@ -746,7 +753,7 @@ export component JadawelEditor inherits Window {
             if (root.in-formula) { formula.focus(); } else { entry.focus(); }
         } else { root.focus-grid(); }
     }
-    function dismiss() {
+    public function dismiss() {
         if (root.update-asking) {
             // Cancel keeps the window open. In the save dialog it goes back to the question.
             root.message = "";
@@ -861,6 +868,11 @@ export component JadawelEditor inherits Window {
         { id: 18, ar: "تجميد الأجزاء أو إلغاء تجميدها", en: "Freeze or unfreeze panes", keys: "" },
         { id: 19, ar: "إضافة ورقة", en: "Add sheet", keys: "" },
         { id: 20, ar: "إعادة تسمية الورقة", en: "Rename sheet", keys: "" },
+        { id: 90, ar: "تكرار الورقة", en: "Duplicate sheet", keys: "" },
+        { id: 91, ar: "نقل الورقة إلى أعلى", en: "Move sheet up", keys: "" },
+        { id: 92, ar: "نقل الورقة إلى أسفل", en: "Move sheet down", keys: "" },
+        { id: 93, ar: "إخفاء الورقة", en: "Hide sheet", keys: "" },
+        { id: 94, ar: "لون الورقة", en: "Sheet color", keys: "" },
         { id: 21, ar: "حذف الورقة", en: "Delete sheet", keys: "" },
         { id: 22, ar: "تكبير العرض", en: "Zoom in", keys: "" },
         { id: 23, ar: "تصغير العرض", en: "Zoom out", keys: "" },
@@ -951,6 +963,10 @@ export component JadawelEditor inherits Window {
         if (id == 83) { root.open-name-box(); return; }
         if (id >= 84 && id <= 89) {
             root.go-to-special(["blanks","constants","formulas","errors","visible","last"][id - 84]);
+            return;
+        }
+        if (id >= 90 && id <= 94) {
+            root.run-sheet-tool(["duplicate","up","down","hide","color"][id - 90]);
             return;
         }
         if (id == 42) { root.open-about(); return; }
@@ -1176,6 +1192,7 @@ export component JadawelEditor inherits Window {
                 return reject;
             }
             if (root.menu != 0) { return reject; }
+            if (SheetTools.dragging && ev.text == Key.Escape) { SheetTools.let-go(); return accept; }
             if (CellSize.held && ev.text == Key.Escape) { CellSize.cancel(); return accept; }
             if (root.dialog == "size") {
                 if (ev.text == Key.Escape) { root.dismiss(); return accept; }
@@ -1493,8 +1510,10 @@ export component JadawelEditor inherits Window {
                         text: root.ui-rtl ? "البنية" : "Structure"; clicked => { root.structure = true; } }
                 }
                 Rectangle { y: 50px; width: 100%; height: 1px; background: Tokens.border-card; }
-                if !root.structure: Flickable {
+                if !root.structure: sheet-pane := Flickable {
                     x: 10px; y: 61px; width: 204px; height: parent.height - 151px;
+                    // Dragging with the mouse moves a sheet, and the wheel scrolls.
+                    interactive: !sheet-list.hovered;
                     private property <length> below: root.sheets.length * 36px;
                     private property <length> extra: root.hidden-sheets.length > 0 ? (1 + (root.showing-hidden ? root.hidden-sheets.length : 0)) * 36px : 0px;
                     content-width: self.width; content-height: max(self.height, self.below + self.extra + (root.very-hidden ? 54px : 0px));
@@ -1516,10 +1535,16 @@ export component JadawelEditor inherits Window {
                         text: root.ui-rtl ? "في المصنف أوراق مخفية لا يمكن إظهارها هنا." : "Very hidden sheets can’t be shown here.";
                         horizontal-alignment: root.ui-rtl ? right : left;
                     }
-                    for sheet[i] in root.sheets: Tool {
-                        x: 0px; y: i * 36px; width: 204px; height: 34px; size: 12px;
-                        label: sheet; list-item: true; active: i == root.active-sheet; available: !root.update-installing;
-                        clicked => { root.go-to-sheet(i); }
+                    sheet-list := SheetList {
+                        x: 0px; y: 0px; width: 204px; sheets: root.sheets; active: root.active-sheet; enabled: !root.update-installing;
+                        view-top: -sheet-pane.content-y; view-height: sheet-pane.height;
+                        scroll(to) => { sheet-pane.content-y = -to; }
+                        open(index) => { root.go-to-sheet(index); }
+                        moved-sheet(from,to) => { root.leave-command(SheetTools.move-to(from,to)); }
+                        reveal(at) => {
+                            if (at + sheet-pane.content-y < 0px) { sheet-pane.content-y = -at; }
+                            else if (at + 34px + sheet-pane.content-y > sheet-pane.height) { sheet-pane.content-y = sheet-pane.height - 34px - at; }
+                        }
                     }
                 }
                 if !root.structure: Rectangle {
@@ -1528,12 +1553,21 @@ export component JadawelEditor inherits Window {
                     // The pane's main action keeps its label.
                     Tool { x: 10px; y: 10px; width: 204px; ghost: true; available: !root.update-installing; label: root.ui-rtl ? "+  إضافة ورقة" : "+  Add sheet";
                         clicked => { root.run-action(EditAction.add-sheet,0); } }
-                    IconButton { x: root.ui-rtl ? 186px : 10px; y: 48px; icon: EditIcons.edit; enabled: !root.update-installing;
-                        text: root.ui-rtl ? "إعادة تسمية الورقة" : "Rename sheet";
-                        clicked => { root.open-dialog("rename",root.sheet-name); } }
-                    IconButton { x: root.ui-rtl ? 152px : 44px; y: 48px; icon: EditIcons.delete; destructive: true;
-                        text: root.ui-rtl ? "حذف الورقة" : "Delete sheet";
-                        enabled: !root.update-installing; clicked => { root.request-sheet-deletion(); } }
+                    // Everything for the sheet that is open. Deleting is at the end.
+                    for kind[i] in ["rename","duplicate","up","down","color","hide","delete"]: IconButton {
+                        x: root.ui-rtl ? 186px - i * 29px : 10px + i * 29px; y: 48px;
+                        icon: [EditIcons.edit,EditIcons.duplicate,EditIcons.move-up,EditIcons.move-down,JadawelIcons.palette,JadawelIcons.hide-sheet,EditIcons.delete][i];
+                        text: root.ui-rtl ? ["إعادة تسمية الورقة","تكرار الورقة","نقل الورقة إلى أعلى","نقل الورقة إلى أسفل","لون الورقة","إخفاء الورقة","حذف الورقة"][i]
+                            : ["Rename sheet","Duplicate sheet","Move sheet up","Move sheet down","Sheet color","Hide sheet","Delete sheet"][i];
+                        destructive: kind == "delete";
+                        enabled: !root.update-installing && (kind != "up" || root.active-sheet > 0)
+                            && (kind != "down" || root.active-sheet < root.sheets.length - 1);
+                        clicked => {
+                            if (kind == "rename") { root.open-dialog("rename",root.sheet-name); }
+                            else if (kind == "delete") { root.request-sheet-deletion(); }
+                            else { root.run-sheet-tool(kind); }
+                        }
+                    }
                 }
                 if root.structure: Flickable {
                     x: 10px; y: 61px; width: 204px; height: parent.height - 71px;
@@ -1900,7 +1934,7 @@ export component JadawelEditor inherits Window {
                     color: Tokens.ink-body; font-size: 12px; overflow: elide;
                     text: (root.mode-name == "" ? "" : root.mode-name + "   ·   ")
                         + (root.home-cell == "" ? "" : (root.ui-rtl ? "الصيغة في " : "Formula in ") + root.home-cell + "   ·   ")
-                        + (root.brush-note != "" ? root.brush-note : root.cut-note != "" ? root.cut-note : (root.areas-note != "" ? root.areas-note : root.sheet-name) + (root.filled-note == "" ? "" : "   ·   " + root.filled-note)
+                        + (root.brush-note != "" ? root.brush-note : root.cut-note != "" ? root.cut-note : (root.areas-note != "" ? root.areas-note : "\u{2068}" + root.sheet-name + "\u{2069}") + (root.filled-note == "" ? "" : "   ·   " + root.filled-note)
                         + (root.count == "" ? "" :
                         (root.ui-rtl ? "   ·   العدد: " : "   ·   Count: ") + root.count)
                         + (root.selection-sum == "" ? "" :
@@ -2054,7 +2088,9 @@ export component JadawelEditor inherits Window {
         colours := ColourDialog {
             visible: root.dialog == "colour"; width: 100%; height: 100%;
             target: root.colour-target; message: root.message;
-            apply(colour) => { if (CellFormat.apply(root.colour-target,colour)) { root.leave-colours(); } }
+            apply(colour) => {
+                if (root.colour-target == "tab" ? SheetTools.run("color",colour) : CellFormat.apply(root.colour-target,colour)) { root.leave-colours(); }
+            }
             cancel => { root.leave-colours(); }
         }
         number-formats := NumberFormatDialog {

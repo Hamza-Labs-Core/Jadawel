@@ -198,6 +198,18 @@ fn screenshots() {
         assert!(places.invoke_special("constants".into()));
         save(&editor, &folder.join(format!("special-cells-{name}.png")));
         assert!(places.invoke_go("A1".into()));
+        // A copy with a color, and the first sheet with another one.
+        let tools = editor.global::<jadawel_slint::SheetTools>();
+        assert!(tools.invoke_run("color".into(), "#047857".into()));
+        assert!(tools.invoke_run("duplicate".into(), "".into()));
+        assert!(tools.invoke_run("color".into(), "#b45309".into()));
+        save(&editor, &folder.join(format!("sheets-{name}.png")));
+        editor.invoke_run_command(94);
+        save(&editor, &folder.join(format!("sheet-color-{name}.png")));
+        editor.invoke_dismiss();
+        for _ in 0..3 {
+            assert!(editor.invoke_action(jadawel_slint::EditAction::Undo, 0));
+        }
     }
     editor.set_ui_rtl(false);
     editor.set_dark_theme(false);

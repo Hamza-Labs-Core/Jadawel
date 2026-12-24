@@ -90,6 +90,31 @@ fn the_save_starts_from_the_opened_file() {
 }
 
 #[test]
+fn a_copy_of_a_sheet_says_what_it_does_not_have() {
+    i_slint_backend_testing::init_no_event_loop();
+    let dir = tempfile::tempdir().unwrap();
+    let notes = r#"<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><authors><author>Team</author></authors><commentList><comment ref="A1" authorId="0"><text><t>x</t></text></comment></commentList></comments>"#;
+    let noted = Package::new()
+        .after(SALES, "</sheetData>", RULE)
+        .part("xl/comments1.xml", "comments", notes)
+        .link(SALES, "rId30", "comments", "../comments1.xml")
+        .bytes();
+    for (rtl, name) in [(false, "Notes and comments"), (true, "الملاحظات والتعليقات")]
+    {
+        let (ui, _) = open(dir.path(), "notes.xlsx", &noted);
+        ui.set_ui_rtl(rtl);
+        ui.invoke_run_command(90);
+        let text = ui.get_message();
+        assert!(text.ends_with(name), "{text}");
+        assert!(ui.get_can_undo());
+    }
+    // The rule alone goes along.
+    let (ui, _) = open(dir.path(), "book.xlsx", &book());
+    ui.invoke_run_command(90);
+    assert_eq!(ui.get_message(), "");
+}
+
+#[test]
 fn a_loss_is_named_with_its_sheet_before_it_happens() {
     i_slint_backend_testing::init_no_event_loop();
     let dir = tempfile::tempdir().unwrap();

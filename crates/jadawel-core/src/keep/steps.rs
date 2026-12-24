@@ -8,13 +8,14 @@
 //! them, there is no answer, and the caller leaves the rule out and names it.
 use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use super::carry::Carried;
 use crate::edit::{
     holds, map_references, ranges_intersect, replace_sheet_refs_in_formula, same_name,
     shift_formula_relative, Move, Moved,
 };
-use crate::model::{MergedRange, MAX_EXCEL_COLS, MAX_EXCEL_ROWS};
+use crate::model::{MergedRange, Sheet, Workbook, MAX_EXCEL_COLS, MAX_EXCEL_ROWS};
 
 /// The most cells that a rule is tried for.
 const MOST_SAMPLES: usize = 4096;
@@ -711,20 +712,82 @@ enum Way {
     Closely(Rule),
 }
 
+/// What happened to a copy of a sheet until it was one, with its new name as the last step.
+/// After that it goes its own way.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Copied {
+    steps: Vec<Arc<Step>>,
+    /// How many steps of the workbook were before the copy.
+    since: usize,
+}
+
+impl Copied {
+    /// For a copy of this sheet, which is made now and gets the name `new`.
+    pub fn of(wb: &Workbook, sheet: &Sheet, new: &str) -> Self {
+        let (before, since) = match sheet.copied.as_deref() {
+            Some(copied) => (&*copied.steps, copied.since),
+            None => (Default::default(), 0),
+        };
+        let after = wb.steps.get(since..).unwrap_or_default();
+        let name = Step::Rename {
+            old: sheet.name.clone(),
+            new: new.to_owned(),
+        };
+        let steps = before.iter().chain(after).cloned();
+        Self {
+            steps: steps.chain([Arc::new(name)]).collect(),
+            since: wb.steps.len(),
+        }
+    }
+
+    /// Whether the next step has to stay apart from the last one before this.
+    pub fn starts_at(&self, steps: usize) -> bool {
+        self.since == steps
+    }
+}
+
+/// How to follow what the opened file has on a sheet, or on the one that it is a copy of.
+pub(super) fn track_of<'a>(wb: &'a Workbook, sheet: &'a Sheet) -> Option<Track<'a>> {
+    let position = sheet.kept.as_deref()?.position;
+    let home = wb.source.as_ref()?.names.get(&position)?;
+    Some(match sheet.copied.as_deref() {
+        Some(copied) => Track {
+            before: &copied.steps,
+            steps: wb.steps.get(copied.since..)?,
+            home,
+        },
+        None => Track {
+            before: &[],
+            steps: &wb.steps,
+            home,
+        },
+    })
+}
+
 /// The steps from the opened file to now, for something on one of its sheets.
 #[derive(Clone, Copy)]
 pub(super) struct Track<'a> {
-    pub steps: &'a [std::sync::Arc<Step>],
+    /// Those that only a copy has, which come first.
+    pub before: &'a [Arc<Step>],
+    pub steps: &'a [Arc<Step>],
     /// The name of the sheet in the file.
     pub home: &'a str,
 }
 
 impl Track<'_> {
+    fn all(&self) -> impl Iterator<Item = &Arc<Step>> {
+        self.before.iter().chain(self.steps)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.before.is_empty() && self.steps.is_empty()
+    }
+
     /// Go through all steps, with the name that the sheet has at each of them.
     fn follow<T>(&self, start: T, mut next: impl FnMut(&Step, &str, T) -> Fate<T>) -> Fate<T> {
         let mut home = self.home.to_owned();
         let mut state = start;
-        for step in self.steps {
+        for step in self.all() {
             state = match next(step, &home, state) {
                 Fate::Stays(state) => state,
                 other => return other,
@@ -742,7 +805,7 @@ impl Track<'_> {
     /// The name of the sheet now.
     pub fn name(&self) -> Option<String> {
         let mut home = self.home.to_owned();
-        for step in self.steps {
+        for step in self.all() {
             home = step.name(&home)?;
         }
         Some(home)
@@ -752,7 +815,7 @@ impl Track<'_> {
     /// for all cells. Only a rule that looks at each cell alone can be split.
     pub fn parts(&self, rule: Rule) -> Fate<Vec<Rule>> {
         let one = self.rule(rule.clone());
-        let splits = |step: &std::sync::Arc<Step>| {
+        let splits = |step: &Arc<Step>| {
             matches!(
                 **step,
                 Step::Move {
@@ -764,7 +827,7 @@ impl Track<'_> {
         match one {
             Fate::Stays(rule) => return Fate::Stays(vec![rule]),
             Fate::Gone => return Fate::Gone,
-            Fate::Lost if !self.steps.iter().any(splits) => return Fate::Lost,
+            Fate::Lost if !self.all().any(splits) => return Fate::Lost,
             Fate::Lost => {}
         }
         self.follow(vec![rule], |step, home, rules| {
@@ -849,7 +912,7 @@ impl Track<'_> {
     pub fn range(&self, range: MergedRange) -> Option<(String, MergedRange)> {
         let mut home = self.home.to_owned();
         let mut range = range;
-        for step in self.steps {
+        for step in self.all() {
             range = match step.reference(&home, range) {
                 Moved::Stays(range) => range,
                 Moved::Follows(range) => {
@@ -931,7 +994,6 @@ pub(crate) fn write_areas(areas: &[MergedRange]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
     fn rows(at: u32, delta: i64) -> Step {
         Step::Shift {
@@ -994,7 +1056,13 @@ mod tests {
                 areas: read_areas(areas).unwrap(),
                 formulas: vec![formula.into()],
             };
-            match (Track { steps, home }).parts(rule) {
+            match (Track {
+                before: &[],
+                steps,
+                home,
+            })
+            .parts(rule)
+            {
                 Fate::Stays(rules) => rules
                     .iter()
                     .map(|rule| format!("{} {}", write_areas(&rule.areas), rule.formulas[0]))
@@ -1040,6 +1108,7 @@ mod tests {
     fn rule(steps: Vec<Step>, areas: &str, formula: &str) -> String {
         let steps: Vec<_> = steps.into_iter().map(Arc::new).collect();
         let track = Track {
+            before: &[],
             steps: &steps,
             home: "S",
         };
@@ -1127,6 +1196,7 @@ mod tests {
                         for next in &next {
                             let steps = [first.clone(), next.clone()];
                             let track = Track {
+                                before: &[],
                                 steps: &steps,
                                 home: "S",
                             };
