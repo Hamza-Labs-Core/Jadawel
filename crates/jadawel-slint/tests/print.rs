@@ -485,7 +485,6 @@ fn print_window_captures() {
     .unwrap();
     let desktop = || Desktop {
         printers: || Arc::new(Notes),
-        ..Default::default()
     };
     for arabic in [false, true] {
         let session = EditSession::from_workbook(ledger(60, 6, arabic));
