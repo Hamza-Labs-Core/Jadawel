@@ -152,9 +152,11 @@ fn window(root: &Path) {
         ..Default::default()
     };
     let config = || Ok(config(root, &version));
+    jadawel_slint::keep_unsaved_work_in(Some(root.join("recovery")));
     let ui = start_window(&opening, args.is_empty(), config, Some(updates)).unwrap();
     if name == "start" {
         let path = ui.get_workbook_path();
+        assert!(!ui.get_offer_open(), "saved before the update");
         // Ctrl+S saves a workbook that came back in its own file.
         assert_eq!(ui.get_can_replace(), !path.is_empty());
         let file = Path::new(path.as_str()).file_name().unwrap_or_default();
@@ -452,6 +454,10 @@ fn every_window_comes_back_once_and_any_cancel_keeps_them_all() {
         assert_eq!(app.log(name).last().unwrap(), "closed for the update");
     }
     assert_eq!(lines(&app.root.join("replaced")).len(), 1);
+    let copies = fs::read_dir(app.root.join("recovery")).unwrap().flatten();
+    let mut copies = copies.map(|file| file.path());
+    let copy = copies.find(|path| path.extension().is_some_and(|e| e == "xlsx"));
+    assert_eq!(copy, None, "the work is saved");
     // The empty window has nothing to bring back.
     assert_eq!(app.records(), 3);
 

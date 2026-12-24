@@ -7,7 +7,7 @@ import {
     UpdateBanner, UpdatePhase, MailIcons, PrintState, PrintRow, PrintRowKind, PrintPanel,
     SaveDialog, SaveQuestion, RecentFile, RecentFiles, MissingFile,
     OpeningFile, FileNames, UnsavedAnswer, UnsavedDialog, UnsavedOccasion,
-    MaktabSettings, MaktabHelp,
+    RecoveredAnswer, RecoveredDialog, MaktabSettings, MaktabHelp,
 } from "@maktab-kit/kit.slint";
 import { TitleBar } from "editor-caption.slint";
 import { JadawelIcons } from "icons.slint";
@@ -27,7 +27,7 @@ import { OldResults, OldResultsPane } from "old-results-pane.slint";
 import { SheetList, SheetTools } from "sheet-list.slint";
 import { ColourDialog, NumberFormatDialog } from "format-dialogs.slint";
 import { FormulaHelp, HelpCard, FunctionsDialog } from "formula-help.slint";
-export { Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, RecentFile, RecentFiles, PrintState, PrintRow, PrintRowKind, FileNames, UnsavedAnswer, UnsavedOccasion }
+export { Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, RecentFile, RecentFiles, PrintState, PrintRow, PrintRowKind, FileNames, UnsavedAnswer, UnsavedOccasion, RecoveredAnswer }
 
 export enum EditAction {
     commit, cancel, undo, redo, save, export, zoom, clear,
@@ -197,6 +197,25 @@ export component JadawelEditor inherits Window {
         root.dialog = "update";
         unsaved.ask();
     }
+    /// The session ends: have a copy of the unsaved work when this returns.
+    callback keep-now(duration) -> bool;
+    /// The window may close with what is not saved, so no copy of it stays.
+    callback let-work-go();
+    /// The copy of unsaved work that is on offer: its file, its age and what it lacks.
+    in property <string> offer-name;
+    in property <string> offer-when;
+    in property <string> offer-note;
+    out property <bool> offer-open: recovered.open;
+    // Says what is on offer, in the language that the window has now.
+    callback tell-offer();
+    callback answer-offer(RecoveredAnswer);
+    public function offer-work() {
+        root.formats-open = false;
+        root.dialog = "recover";
+        recovered.ask();
+    }
+    /// Whether no question and no window of the system is open.
+    out property <bool> nothing-asked: root.no-question;
     /// The question about unsaved changes shows.
     out property <bool> unsaved-open: unsaved.open;
     function answer-unsaved(chosen: UnsavedAnswer) {
@@ -215,6 +234,8 @@ export component JadawelEditor inherits Window {
     public function close-dialogs() {
         if (RecentFiles.missing != "") { RecentFiles.answer(false); }
         if (root.save-warning != "") { root.end-warning(); }
+        // Work on offer was not answered. It is on offer again when nothing else is asked.
+        if (root.dialog == "recover") { recovered.open = false; root.dialog = ""; }
         if (root.dialog != "") { root.dismiss(); }
     }
     out property <length> update-banner-height: update-banner.height;
@@ -325,7 +346,7 @@ export component JadawelEditor inherits Window {
     callback scroll-to(bool, float);
     private property <bool> file-dialog: root.dialog == "save" || root.dialog == "export";
     /// Save, Keep editing or Discard changes: before the window closes, and before an update.
-    private property <bool> asks-to-save: root.dialog == "discard" || root.dialog == "update";
+    private property <bool> asks-to-save: root.dialog == "discard" || root.dialog == "update" || root.dialog == "recover";
     private property <bool> buttons-only: root.dialog == "delete" || root.dialog == "online" || root.confirming-stale;
     out property <string> recalc-warning: !root.recalc-incomplete ? ""
         : root.unsupported-formulas ? (root.ui-rtl ? "قد تكون بعض النتائج قديمة." : "Some results may be out of date.")
@@ -498,7 +519,8 @@ export component JadawelEditor inherits Window {
         // The keys belong to the print window while it is open.
         if PrintState.open { return; }
         root.in-pane = false; CellFormat.typing = false;
-        if root.save-warning != "" { save-dialog.take-focus(); }
+        if root.dialog == "recover" { recovered.ask(); }
+        else if root.save-warning != "" { save-dialog.take-focus(); }
         else if (ChartBox.selected) { chart-keys.focus(); } else { grid-keys.focus(); }
     }
     public function open-palette() { titlebar.open-palette(); }
@@ -948,6 +970,11 @@ export component JadawelEditor inherits Window {
     }
     public function dismiss() {
         unsaved.open = false;
+        if (root.dialog == "recover") {
+            recovered.open = false;
+            root.end-offer(RecoveredAnswer.later);
+            return;
+        }
         if (root.update-asking) {
             // Cancel keeps the window open. In the save dialog it goes back to the question.
             root.message = "";
@@ -1025,7 +1052,7 @@ export component JadawelEditor inherits Window {
             root.page-chosen(root.white-page);
         }
     }
-    changed ui-rtl => { root.ui-rtl-changed(root.ui-rtl); }
+    changed ui-rtl => { root.ui-rtl-changed(root.ui-rtl); if recovered.open { root.tell-offer(); } }
     changed update-installing => {
         if (root.update-installing) {
             root.inline-edit = false;
@@ -2777,6 +2804,12 @@ export component JadawelEditor inherits Window {
         else if root.dirty || root.pending { root.show-update-question(); }
         else { root.update-answer(true); }
     }
+    function end-offer(chosen: RecoveredAnswer) {
+        root.dialog = "";
+        root.answer-offer(chosen);
+        // Another copy may be on offer now.
+        if root.dialog == "" { root.focus-work(false); }
+    }
     public function offer-recovered(text: string) {
         root.recovery = true;
         root.save-warning = text;
@@ -2808,6 +2841,12 @@ export component JadawelEditor inherits Window {
         answered => { root.focus-work(false); }
     }
     if RecentFiles.opening != "": OpeningFile { width: 100%; height: 100%; }
+    recovered := RecoveredDialog {
+        name: root.offer-name;
+        when: root.offer-when;
+        note: root.offer-note;
+        answered(chosen) => { root.end-offer(chosen); }
+    }
     // Last, over everything: before the window closes, and before an update.
     unsaved := UnsavedDialog {
         occasion: root.dialog == "update" ? UnsavedOccasion.update : UnsavedOccasion.close;

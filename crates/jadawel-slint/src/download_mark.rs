@@ -5,7 +5,8 @@
 //! mark of the document it was made from, and no other. The mark is remembered
 //! when the document opens: its file may be gone by the time of the save.
 //!
-//! Nosos, Shara2e7 and Jadawel have the same copy of this.
+//! Nosos, Shara2e7 and Jadawel have the same copy of this. Only the last two
+//! write the mark in the note of a recovery copy: Nosos marks the copy itself.
 use maktab_kit::store;
 use std::path::Path;
 
@@ -79,6 +80,26 @@ impl Mark {
         }
     }
 
+    /// The first save of restored work over its own file. That one may have lost
+    /// the mark, or be another one by now. The mark of the document comes back,
+    /// and nothing is taken away. Later saves leave the file as the user has it.
+    pub(crate) fn give_back(&self, file: &Path, bytes: &[u8], done: &Result<(), store::Refused>) {
+        if self.text.is_some() {
+            self.settle_replaced(file, bytes, done);
+        }
+    }
+
+    /// The mark for a recovery copy of a document that was saved to `file`: the
+    /// one that the file has now, as the user may have taken it away. This one
+    /// when the file does not tell, or is gone.
+    pub(crate) fn now(&self, file: &Path) -> Self {
+        let now = Self::of(file);
+        if now.unknown || !file.exists() {
+            return self.clone();
+        }
+        now
+    }
+
     /// Mark the version of the document that an interrupted save left at
     /// `file`, when the document has a mark.
     pub(crate) fn add_to(&self, file: &Path) {
@@ -87,6 +108,27 @@ impl Mark {
         }
         if let Ok(bytes) = std::fs::read(file) {
             self.settle(file, &bytes);
+        }
+    }
+
+    /// The mark in letters and digits, for the note beside a recovery copy.
+    /// Nothing when there is none.
+    pub(crate) fn noted(&self) -> String {
+        let bytes = self.text.iter().flatten();
+        bytes.map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    /// The mark of a document from a recovery copy, as it was `noted`. A note
+    /// without one leaves the mark that the file of the document has now.
+    pub(crate) fn recovered(noted: &str, path: Option<&Path>) -> Self {
+        let byte = |two: &[u8]| u8::from_str_radix(std::str::from_utf8(two).ok()?, 16).ok();
+        let text: Option<Vec<u8>> = noted.as_bytes().chunks(2).map(byte).collect();
+        match text.filter(|text| !text.is_empty()) {
+            Some(text) => Self {
+                text: Some(text),
+                unknown: false,
+            },
+            None => path.map(Self::of).unwrap_or_default(),
         }
     }
 }
@@ -243,8 +285,18 @@ pub(crate) mod tests {
         assert_eq!(own, Mark::default());
         put(&source);
         let downloaded = Mark::of(&source);
+        // A note without a mark that can be read leaves that of the file.
+        for noted in ["", "not a mark"] {
+            assert_eq!(Mark::recovered(noted, Some(&source)), downloaded);
+            assert_eq!(Mark::recovered(noted, None), own);
+        }
         // It is known of a file that is gone too.
         fs::remove_file(&source).unwrap();
+        assert_eq!(
+            Mark::recovered(&downloaded.noted(), Some(&source)),
+            downloaded
+        );
+        assert_eq!(own.noted(), "");
         for _ in 0..2 {
             downloaded.settle(&file, b"text");
             assert!(marked(&file));
@@ -262,6 +314,12 @@ pub(crate) mod tests {
         put(&file);
         own.settle(&file, b"ours");
         assert!(marked(&file));
+        // A copy has the mark that the file has now, if there is a file.
+        assert_eq!(own.now(&file), downloaded);
+        own.settle(&file, b"text");
+        assert_eq!(downloaded.now(&file), own);
+        assert_eq!(downloaded.now(&gone), downloaded);
+        put(&file);
         // And a file that was moved away does not come back as an empty one.
         for mark in [&downloaded, &own] {
             mark.settle(&gone, b"text");
@@ -294,6 +352,14 @@ pub(crate) mod tests {
         assert!(marked(&file));
         own.settle(&file, b"text");
         downloaded.add_to(&file);
+        assert!(marked(&file));
+        // What restored work gives back to its file, and never takes away.
+        own.give_back(&file, b"text", &Ok(()));
+        assert!(marked(&file));
+        own.settle(&file, b"text");
+        downloaded.give_back(&file, b"text", &changed);
+        assert!(!marked(&file));
+        downloaded.give_back(&file, b"text", &Err(store::Refused::Unverified));
         assert!(marked(&file));
         assert_eq!(fs::read(&file).unwrap(), b"text");
         fs::remove_dir_all(folder).unwrap();

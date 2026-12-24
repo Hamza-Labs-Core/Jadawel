@@ -18,6 +18,14 @@ pub(super) struct Home {
     address: SharedString,
 }
 
+impl Home {
+    /// The sheet of the formula, and its cell there.
+    pub(super) fn cell(&self) -> Option<(usize, (u32, u32))> {
+        let selection = self.shown.selection?;
+        Some((self.shown.sheet, (selection.focus_row, selection.focus_col)))
+    }
+}
+
 pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
     let weak = win.as_weak();
     let model = editor.clone();

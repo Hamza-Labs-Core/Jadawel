@@ -76,6 +76,20 @@ Jadawel refuses to save in its own program folder. Choose a folder such as Docum
 
 If the computer stops in the middle of a save, the file on the disk stays whole. The next time you open it, Jadawel tells you about the other version beside it, once. Click **Open it**, **Delete it** or **Keep it**.
 
+## Get unsaved work back
+
+While you work, Jadawel keeps a copy of what is not saved yet. It makes the copy when you pause for a few seconds, and at once when the computer shuts down or restarts, or when you sign out. Shutting down does not wait for a question. A formula you have not finished, and a field you are typing in for a chart, are in the copy too.
+
+The next time you start Jadawel without a file, or open the same file, it says **Unsaved work was found**, with the name of the file, the age of the copy and the folder of the file.
+
+- **Restore** shows the work again as unsaved changes. Your file stays as it is until you save. If another program changed the file in the meantime, Jadawel asks before it replaces it.
+- **Later** keeps the copy. Jadawel asks again the next time.
+- **Delete the copy** removes it for good.
+
+If the copy does not have everything that was in the workbook, the question names what is missing. A copy from a newer version of Jadawel stays as it is, and Jadawel tells you to update.
+
+Jadawel deletes the copy when you save, or when you choose **Discard changes**. The copies are on your computer only, in the `recovery` folder inside the [Jadawel data folder](11-fix-problems.md). On Linux that is `~/.local/state/Jadawel`. They do not replace saving: work from the last few seconds before a power cut can be missing, and so can text that a field does not accept.
+
 ## What a saved file loses
 
 Jadawel starts from the file you opened and changes only what you changed. What it cannot show, such as comments, pivot tables, sparklines and page setup, stays in the file. [Conditional formatting](06-sort-filter-and-charts.md#colors-bars-and-icons-from-rules) and [data validation](03-enter-and-edit.md#rules-for-what-may-be-typed) work here and stay in the file too. When you insert, delete, sort or move cells, or rename a sheet, these follow their cells.
@@ -131,7 +145,7 @@ When you close the window with changes that are not saved, Jadawel asks whether 
 - **Keep editing**, <kbd>Esc</kbd> or a click beside the question goes back to the workbook.
 - **Discard changes** closes the window without saving.
 
-On a Mac, **Quit Jadawel** (<kbd>Cmd</kbd>+<kbd>Q</kbd>) asks the same question.
+On a Mac, **Quit Jadawel** (<kbd>Cmd</kbd>+<kbd>Q</kbd>) and **Quit** in the Dock ask the same question.
 
 ## A file does not open
 

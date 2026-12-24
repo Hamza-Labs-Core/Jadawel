@@ -134,7 +134,7 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
 /// Serialize `wb` into an Excel file of this kind. Macros of the opened file stay as they
 /// are if the new file may have them. They are never run or read.
 pub fn write_excel(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
-    let rebuilt = rebuild(wb, kind)?;
+    let rebuilt = rebuild(wb, kind, Budget::SAVE)?;
     let saved = crate::keep::save(wb, kind, rebuilt)?;
     if crate::keep::is_opened(wb, &saved) {
         return Ok(saved);
@@ -142,8 +142,32 @@ pub fn write_excel(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
     Ok(crate::keep::add_results(wb, saved))
 }
 
+/// How large a new file may become, checked before anything is written.
+#[derive(Clone, Copy)]
+pub(crate) struct Budget {
+    part_bytes: usize,
+    total_bytes: usize,
+    /// XML nodes of one part, in whole millions.
+    nodes: usize,
+}
+
+impl Budget {
+    /// 32 MiB for a part, 64 MiB together and 2M nodes: what opens again.
+    const SAVE: Self = Self {
+        part_bytes: 32 * 1024 * 1024,
+        total_bytes: 64 * 1024 * 1024,
+        nodes: 2_000_000,
+    };
+    /// For a copy of unsaved work, which [`crate::recovery::open`] reads with limits to match.
+    pub(crate) const COPY: Self = Self {
+        part_bytes: 1 << 30,
+        total_bytes: 1 << 30,
+        nodes: 64_000_000,
+    };
+}
+
 /// A new file with everything the model holds and nothing else.
-fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
+pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<Vec<u8>> {
     if !wb.truncation_warnings.is_empty() || wb.sheets.iter().any(|s| s.truncated) {
         return Err(JadawelError::SecurityLimit(
             "refusing to serialize truncated workbook".to_string(),
@@ -155,19 +179,20 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
         ));
     }
 
-    // 1. Streaming budget writer into ZIP (enforces 32 MiB/part, 64 MiB total, and 2M XML nodes/part BEFORE writing).
-    const MAX_XLSX_PART_BYTES: usize = 32 * 1024 * 1024;
-    const MAX_XLSX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
-    const MAX_XLSX_XML_NODES: usize = 2_000_000;
+    // 1. Streaming budget writer into ZIP (enforces the budget BEFORE writing).
+    struct Written {
+        bytes: usize,
+        budget: Budget,
+    }
 
     struct BudgetZipWriter<'a> {
         zip: &'a mut ZipWriter<Cursor<Vec<u8>>>,
         part_written: usize,
         part_nodes: usize,
-        total_written: &'a mut usize,
+        total_written: &'a mut Written,
     }
     impl<'a> BudgetZipWriter<'a> {
-        fn new(zip: &'a mut ZipWriter<Cursor<Vec<u8>>>, total_written: &'a mut usize) -> Self {
+        fn new(zip: &'a mut ZipWriter<Cursor<Vec<u8>>>, total_written: &'a mut Written) -> Self {
             Self {
                 zip,
                 part_written: 0,
@@ -177,25 +202,27 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
         }
         fn charge_nodes(&mut self, count: usize) -> Result<()> {
             let next_nodes = self.part_nodes.saturating_add(count);
-            if next_nodes > MAX_XLSX_XML_NODES {
-                return Err(JadawelError::SecurityLimit(
-                    "serialized XML part exceeds 2,000,000 reader node limit".to_string(),
-                ));
+            if next_nodes > self.total_written.budget.nodes {
+                return Err(JadawelError::SecurityLimit(format!(
+                    "serialized XML part exceeds {},000,000 reader node limit",
+                    self.total_written.budget.nodes / 1_000_000
+                )));
             }
             self.part_nodes = next_nodes;
             Ok(())
         }
         fn write_bytes(&mut self, data: &[u8]) -> Result<()> {
             let next_part = self.part_written.saturating_add(data.len());
-            let next_total = self.total_written.saturating_add(data.len());
-            if next_part > MAX_XLSX_PART_BYTES || next_total > MAX_XLSX_TOTAL_BYTES {
+            let next_total = self.total_written.bytes.saturating_add(data.len());
+            let budget = self.total_written.budget;
+            if next_part > budget.part_bytes || next_total > budget.total_bytes {
                 return Err(JadawelError::SecurityLimit(
                     "serialized workbook exceeds 32 MiB part or 64 MiB expanded budget".to_string(),
                 ));
             }
             self.zip.write_all(data)?;
             self.part_written = next_part;
-            *self.total_written = next_total;
+            self.total_written.bytes = next_total;
             Ok(())
         }
         fn push_str(&mut self, s: &str) -> Result<()> {
@@ -780,9 +807,10 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
         rich_key_map: HashMap<Vec<RichRunKey<'a>>, usize>,
         total_count: usize,
         estimated_xml_bytes: usize,
+        most_bytes: usize,
     }
     impl<'a> SstBuilder<'a> {
-        fn new() -> Self {
+        fn new(most_bytes: usize) -> Self {
             Self {
                 entries: Vec::new(),
                 plain_map: HashMap::new(),
@@ -790,6 +818,7 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
                 rich_key_map: HashMap::new(),
                 total_count: 0,
                 estimated_xml_bytes: 256,
+                most_bytes,
             }
         }
         fn intern_str(&mut self, text: &'a str) -> Result<usize> {
@@ -799,7 +828,7 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
             }
             let added = 40usize.saturating_add(text.len());
             self.estimated_xml_bytes = self.estimated_xml_bytes.saturating_add(added);
-            if self.estimated_xml_bytes > MAX_XLSX_PART_BYTES {
+            if self.estimated_xml_bytes > self.most_bytes {
                 return Err(JadawelError::SecurityLimit(
                     "serialized sharedStrings.xml exceeds 32 MiB budget".to_string(),
                 ));
@@ -827,7 +856,7 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
                     })
                     .fold(0usize, usize::saturating_add),
             );
-            if self.estimated_xml_bytes.saturating_add(added) > MAX_XLSX_PART_BYTES {
+            if self.estimated_xml_bytes.saturating_add(added) > self.most_bytes {
                 return Err(JadawelError::SecurityLimit(
                     "serialized sharedStrings.xml exceeds 32 MiB budget".to_string(),
                 ));
@@ -887,7 +916,7 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
             texts
         })
         .collect();
-    let mut sst = SstBuilder::new();
+    let mut sst = SstBuilder::new(budget.part_bytes);
 
     // 3. Resolve custom number formats (consulting both inline `style.num_fmt_code` and `wb.number_formats`)
     //    using checked ID allocation starting at 164 (never loops infinitely even if `u32::MAX` is used).
@@ -950,7 +979,7 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
 
     let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     let mut zip = ZipWriter::new(Cursor::new(Vec::with_capacity(8192)));
-    let mut total_uncompressed = 0usize;
+    let mut total_uncompressed = Written { bytes: 0, budget };
     let mut property_rels = String::new();
     let mut property_types = String::new();
     for (index, (path, content_type, rel)) in

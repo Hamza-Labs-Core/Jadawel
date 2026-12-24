@@ -40,6 +40,7 @@ pub mod numfmt;
 pub mod page_setup;
 pub mod parser;
 pub mod picture;
+pub mod recovery;
 pub mod rules;
 mod search;
 pub mod security;

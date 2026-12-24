@@ -21,8 +21,10 @@ mod rules;
 mod sheets;
 mod size;
 mod table;
+mod unsaved_copy;
 
 use areas::Go;
+pub use unsaved_copy::{keep_last_copy, keep_unsaved_work_in};
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -233,8 +235,7 @@ pub(crate) fn bind_editor_inner(
     } else {
         session
     };
-    session.set_text_measurer(Arc::new(jadawel_render::NososShaper::new()));
-    session.set_region(crate::region::region());
+    set_up(&mut session);
     win.set_all_sheets_hidden(all_hidden);
     win.set_app_version(env!("CARGO_PKG_VERSION").into());
     let (first, sheet) = session
@@ -299,6 +300,7 @@ pub(crate) fn bind_editor_inner(
         brush: None,
         names: None,
         areas: areas::Areas::default(),
+        copies: unsaved_copy::Copies::default(),
         help: formula_help::State::default(),
         adds_up: false,
         charts: charts::State::default(),
@@ -310,32 +312,9 @@ pub(crate) fn bind_editor_inner(
             .map(|name| SharedString::from(*name))
             .collect::<Vec<_>>(),
     ))));
-    win.set_workbook_title(state.session.workbook().title.as_str().into());
     maktab_kit::install_unsaved! { ui: win, types: crate }
-    win.set_on_disk(state.source.is_some());
-    let opened = state
-        .source
-        .as_deref()
-        .filter(|_| state.document.imported());
-    let other = opened.is_some_and(|path| state.other_format(path).is_some());
-    let excel = opened.and_then(ExcelKind::of).is_some();
-    win.set_other_format(other);
-    win.set_can_replace(excel && !other);
-    win.set_workbook_path(
-        state
-            .source
-            .as_deref()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default()
-            .into(),
-    );
-    // The file was read just now, so its disk answers.
-    let real = state.source.as_deref().map(std::fs::canonicalize);
-    let real = real.and_then(|path| path.ok()).unwrap_or_default();
-    win.set_real_path(real.to_string_lossy().as_ref().into());
     crate::chrome::bind_chrome(win);
-    win.set_save_path(state.suggested_path("edited").into());
-    win.set_export_path(state.suggested_path("export").into());
+    state.describe_file(win);
     state.sync(win);
     if state.session.workbook().omitted_names {
         win.set_message(
@@ -607,11 +586,12 @@ pub(crate) fn bind_editor_inner(
         }
     });
     let weak = win.as_weak();
+    let shared = editor.clone();
     let model = editor.clone();
     win.on_file_omissions(move |name, arabic| {
         let e = model.borrow();
         let kind = ExcelKind::of(Path::new(name.as_str())).unwrap_or_default();
-        crate::loss_text::for_copy(e.session.workbook(), kind, arabic).into()
+        crate::loss_text::for_copy(e.session.workbook(), kind, e.missing(), arabic).into()
     });
     win.on_excel_kind(|name| {
         let kind = ExcelKind::of(Path::new(name.as_str())).unwrap_or_default();
@@ -632,6 +612,7 @@ pub(crate) fn bind_editor_inner(
     });
     let weak = win.as_weak();
     let updater_close = updater.clone();
+    let closing = shared.clone();
     let model = editor.clone();
     win.window().on_close_requested(move || {
         if let Some(w) = weak.upgrade() {
@@ -669,6 +650,7 @@ pub(crate) fn bind_editor_inner(
                 return CloseRequestResponse::KeepWindowShown;
             }
         }
+        closing.borrow_mut().close_copies();
         if let Some(updater) = &updater_close {
             updater.shutdown();
         }
@@ -676,12 +658,14 @@ pub(crate) fn bind_editor_inner(
     });
     let weak = win.as_weak();
     let updater_discard = updater.clone();
+    let discarded = shared.clone();
     win.on_discard(move || {
         if let Some(w) = weak.upgrade() {
             if w.get_update_installing() {
                 tracing::warn!("ignoring discard while update installation is in progress");
                 return;
             }
+            discarded.borrow_mut().close_copies();
             if let Some(updater) = &updater_discard {
                 updater.shutdown();
             }
@@ -691,7 +675,15 @@ pub(crate) fn bind_editor_inner(
     if let Some(message) = offer {
         win.invoke_offer_recovered(message.into());
     }
+    // Last: what an interrupted save left is asked about first.
+    unsaved_copy::bind(win, &shared);
     Ok(updater)
+}
+
+/// What every session of a window needs.
+fn set_up(session: &mut EditSession) {
+    session.set_text_measurer(Arc::new(jadawel_render::NososShaper::new()));
+    session.set_region(crate::region::region());
 }
 
 /// Whether the workbook takes changes: not during an update, and not behind the
@@ -1245,6 +1237,8 @@ struct Editor {
     told_picture: Option<((u32, u32), usize)>,
     /// The areas that are selected with the active one.
     areas: areas::Areas,
+    /// The copies of what is not saved yet.
+    copies: unsaved_copy::Copies,
     /// What is shown at a formula while it is typed.
     help: formula_help::State,
     /// AutoSum opened the formula that is typed.
@@ -1254,6 +1248,25 @@ struct Editor {
 }
 
 impl Editor {
+    /// Tell the window which file it has, and what can be done with it.
+    fn describe_file(&self, w: &Window) {
+        w.set_workbook_title(self.session.workbook().title.as_str().into());
+        w.set_on_disk(self.source.is_some());
+        let source = self.source.as_deref();
+        let opened = source.filter(|_| self.document.imported());
+        let other = opened.is_some_and(|path| self.other_format(path).is_some());
+        let excel = opened.and_then(ExcelKind::of).is_some();
+        w.set_other_format(other);
+        w.set_can_replace(excel && !other);
+        let path = source.map(|path| path.to_string_lossy().into_owned());
+        w.set_workbook_path(path.unwrap_or_default().into());
+        // The file was read just now, so its disk answers.
+        let real = source.and_then(|path| std::fs::canonicalize(path).ok());
+        w.set_real_path(real.unwrap_or_default().to_string_lossy().as_ref().into());
+        w.set_save_path(self.suggested_path("edited").into());
+        w.set_export_path(self.suggested_path("export").into());
+    }
+
     fn suggested_path(&self, suffix: &str) -> String {
         let stem = self
             .source
@@ -1349,7 +1362,10 @@ impl Editor {
         let book = self.session.workbook();
         let mut warning = String::new();
         if !self.accepted.cover(book, kind) {
-            warning = crate::loss_text::for_replacing(book, kind, rtl);
+            warning = crate::loss_text::for_replacing(book, kind, self.missing(), rtl);
+        } else if !self.missing().is_empty() {
+            let list = crate::loss_text::kinds(self.missing(), rtl);
+            warning = crate::save_text::replacing(&list, rtl);
         }
         let stale = self.session.recalc_report().incomplete();
         if stale && !self.accepted_stale {
@@ -1359,17 +1375,21 @@ impl Editor {
             warning.push_str(crate::save_text::stale(rtl));
         }
         let bytes = write_excel(book, kind)?;
+        let stamp = maktab_kit::recovery::stamp(&bytes);
         let sheets = book.sheets.len();
         let reads_back = |data: &[u8]| {
             EditSession::open(data, Some("book.xlsx"), &Default::default())
                 .is_ok_and(|saved| saved.workbook().sheets.len() == sheets)
         };
-        match self
+        let restored = self.restored_bytes(&bytes);
+        let done = self
             .document
-            .save(path, bytes, &warning, rtl, confirmed, reads_back)
-        {
+            .save(path, bytes, &warning, rtl, confirmed, reads_back);
+        self.give_mark(path, restored);
+        match done {
             Ok(()) => {
                 self.accept_losses();
+                self.is_in_file(stamp);
                 self.session.mark_saved();
             }
             Err(crate::store::Stop::Copy(message)) => {
@@ -1418,8 +1438,10 @@ impl Editor {
                 let bytes = write_excel(book, kind.unwrap_or_default())?;
                 EditSession::open(&bytes, Some("book.xlsx"), &Default::default())?;
                 self.put(path, &bytes, replace, w)?;
+                let stamp = maktab_kit::recovery::stamp(&bytes);
                 self.document.saved(path.to_owned(), bytes);
                 self.source = Some(path.to_owned());
+                self.is_in_file(stamp);
                 // The dialog has named them.
                 self.accept_losses();
                 w.set_can_replace(true);
@@ -3104,6 +3126,7 @@ impl Editor {
         self.sync_sizes(w);
         self.sync_table(w);
         self.viewport.filled = filled;
+        self.drop_needless_copy(w);
         self.paint(w);
     }
 
@@ -3280,10 +3303,22 @@ mod arabic_text_tests {
     }
 
     #[test]
+    fn what_is_lost_twice_is_named_once() {
+        use jadawel_core::losses::LossKind;
+        let demo = crate::demo_workbook();
+        let missing = [LossKind::Signature, LossKind::Links];
+        let text = crate::loss_text::for_copy(&demo, ExcelKind::Xlsx, &missing, false);
+        assert_eq!(text.matches("Links in cells").count(), 1, "{text}");
+        assert_eq!(text.matches("digital signature").count(), 1, "{text}");
+        let same = crate::loss_text::for_replacing(&demo, ExcelKind::Xlsx, &missing, false);
+        assert_eq!(same.matches("Links in cells").count(), 1, "{same}");
+    }
+
+    #[test]
     fn omissions_and_errors_keep_ascii_digits_and_parity() {
         let demo = crate::demo_workbook();
-        let en = crate::loss_text::for_copy(&demo, ExcelKind::Xlsx, false);
-        let ar = crate::loss_text::for_copy(&demo, ExcelKind::Xlsx, true);
+        let en = crate::loss_text::for_copy(&demo, ExcelKind::Xlsx, &[], false);
+        let ar = crate::loss_text::for_copy(&demo, ExcelKind::Xlsx, &[], true);
         assert!(
             en.contains("XLSX") && en.contains("Pictures") && en.contains("Links in cells"),
             "en={en}"

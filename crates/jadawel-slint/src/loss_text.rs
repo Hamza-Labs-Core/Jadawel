@@ -6,9 +6,15 @@ use jadawel_core::{ExcelKind, Workbook};
 /// Sheets named one by one. The others are counted.
 const NAMED_SHEETS: usize = 3;
 
-/// The message above a file name. Empty if nothing is lost.
-pub(crate) fn for_copy(book: &Workbook, kind: ExcelKind, arabic: bool) -> String {
-    let list = list(book, kind, arabic);
+/// The message above a file name. Empty if nothing is lost. `missing` is what restored work
+/// has lost already.
+pub(crate) fn for_copy(
+    book: &Workbook,
+    kind: ExcelKind,
+    missing: &[LossKind],
+    arabic: bool,
+) -> String {
+    let list = list(book, kind, missing, arabic);
     let macros = macros(book, kind, arabic);
     if list.is_empty() {
         return macros;
@@ -26,8 +32,13 @@ pub(crate) fn for_copy(book: &Workbook, kind: ExcelKind, arabic: bool) -> String
 }
 
 /// The question before the open file is replaced.
-pub(crate) fn for_replacing(book: &Workbook, kind: ExcelKind, arabic: bool) -> String {
-    let list = list(book, kind, arabic);
+pub(crate) fn for_replacing(
+    book: &Workbook,
+    kind: ExcelKind,
+    missing: &[LossKind],
+    arabic: bool,
+) -> String {
+    let list = list(book, kind, missing, arabic);
     let macros = macros(book, kind, arabic);
     if list.is_empty() {
         return macros;
@@ -57,23 +68,44 @@ pub(crate) fn for_sheet_copy(missing: &[LossKind], arabic: bool) -> Option<Strin
     if missing.is_empty() {
         return None;
     }
-    let names = missing.iter().map(|&kind| match name(kind) {
-        (_, ar) if arabic => ar,
-        (en, _) => en,
-    });
-    let names = names.collect::<Vec<_>>().join(" · ");
+    let names = names(missing, arabic).join(" · ");
     Some(match arabic {
         true => format!("ليس في النسخة كل ما في الورقة. ينقصها: {names}"),
         false => format!("The copy does not have everything. Missing: {names}"),
     })
 }
 
-/// A line for each kind of content that saving leaves out, with its sheets.
-pub(crate) fn list(book: &Workbook, kind: ExcelKind, arabic: bool) -> String {
-    let lines: Vec<_> = losses_on_save_as(book, kind)
-        .iter()
-        .map(|loss| line(loss, book, arabic))
-        .collect();
+/// What a copy of unsaved work does not have. Nothing if it has everything.
+pub(crate) fn for_recovered(missing: &[LossKind], arabic: bool) -> Option<String> {
+    let names = names(missing, arabic).join(" · ");
+    (!names.is_empty()).then(|| match arabic {
+        true => format!("ليس في النسخة كل ما في المصنف. ينقصها: {names}"),
+        false => format!("The copy does not have everything. Missing: {names}"),
+    })
+}
+
+/// A line for each of these kinds of content.
+pub(crate) fn kinds(missing: &[LossKind], arabic: bool) -> String {
+    let lines = names(missing, arabic).into_iter();
+    let lines: Vec<_> = lines.map(|name| format!("• {name}")).collect();
+    lines.join("\n")
+}
+
+fn names(kinds: &[LossKind], arabic: bool) -> Vec<&'static str> {
+    let names = kinds.iter().map(|&kind| name(kind));
+    names.map(|(en, ar)| if arabic { ar } else { en }).collect()
+}
+
+/// A line for each kind of content that saving leaves out, with its sheets, and for what is
+/// `missing` already. A kind that is in both is named once, without
+/// sheets: nobody knows which ones had it.
+fn list(book: &Workbook, kind: ExcelKind, missing: &[LossKind], arabic: bool) -> String {
+    let losses = losses_on_save_as(book, kind);
+    let losses = losses.iter().filter(|loss| !missing.contains(&loss.kind));
+    let mut lines: Vec<_> = losses.map(|loss| line(loss, book, arabic)).collect();
+    if !missing.is_empty() {
+        lines.push(kinds(missing, arabic));
+    }
     lines.join("\n")
 }
 
@@ -334,7 +366,7 @@ mod tests {
     fn sheets_are_named_and_the_rest_are_counted() {
         let names: Vec<_> = (1..=9).map(|n| format!("ورقة{n}")).collect();
         let names: Vec<_> = names.iter().map(String::as_str).collect();
-        let text = |linked, arabic| list(&book(&names, linked), ExcelKind::Xlsx, arabic);
+        let text = |linked, arabic| list(&book(&names, linked), ExcelKind::Xlsx, &[], arabic);
         assert_eq!(text(0, false), "");
         assert_eq!(text(1, false), "• Links in cells: \u{2068}ورقة1\u{2069}");
         assert!(!text(4, false).contains("more"));
@@ -365,7 +397,12 @@ mod tests {
 
     #[test]
     fn a_sheet_name_cannot_rearrange_the_message() {
-        let text = list(&book(&["a\n\u{202e}b\u{2069}"], 1), ExcelKind::Xlsx, false);
+        let text = list(
+            &book(&["a\n\u{202e}b\u{2069}"], 1),
+            ExcelKind::Xlsx,
+            &[],
+            false,
+        );
         assert_eq!(text, "• Links in cells: \u{2068}ab\u{2069}");
     }
 }

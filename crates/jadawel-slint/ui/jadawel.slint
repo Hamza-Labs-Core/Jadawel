@@ -1,7 +1,7 @@
 // What the library compiles: the editor window, and the types of the embeddable
 // viewer (`viewer.slint`), which a host imports into its own `.slint` files.
 import { SheetTabItem, JadawelTheme } from "viewer.slint";
-import { JadawelEditor, EditAction, PaletteItem, Tokens, Accents, KitText, TooltipState, UpdatePhase, RecentFile, RecentFiles, PrintState, PrintRow, PrintRowKind, FileNames, UnsavedAnswer, UnsavedOccasion } from "editor.slint";
+import { JadawelEditor, EditAction, PaletteItem, Tokens, Accents, KitText, TooltipState, UpdatePhase, RecentFile, RecentFiles, PrintState, PrintRow, PrintRowKind, FileNames, UnsavedAnswer, UnsavedOccasion, RecoveredAnswer } from "editor.slint";
 import { CaretKeys, PageView, PageSample, MaktabSettings, SettingsWindow, MaktabHelp, HelpWindow, GuideBlock, GuideRow, GuideLink, GuideHit } from "@maktab-kit/kit.slint";
 import { CellFormat, TypedColour, FormatSample } from "cell-format.slint";
 import { CellSize } from "cell-size.slint";
@@ -16,6 +16,6 @@ import { ChartBox, ChartForm, ChartRow } from "chart-pane.slint";
 import { FilterForm, FilterRow } from "filter-dialog.slint";
 import { OldResults, OldRow } from "old-results-pane.slint";
 import { FormulaHelp, HelpLine, HelpPart, HelpCells } from "formula-help.slint";
-export { SheetTabItem, JadawelTheme, JadawelEditor, EditAction, PaletteItem, Tokens, Accents, KitText, TooltipState, UpdatePhase, RecentFile, RecentFiles, PrintState, PrintRow, PrintRowKind, FileNames, UnsavedAnswer, UnsavedOccasion, CellFormat, TypedColour, FormatSample, CellSize, FindBar, Places, SheetTools, TableForm, TableTile, OldResults, OldRow, FormulaHelp, HelpLine, HelpPart, HelpCells, RuleForm, RuleRow, RuleField, RulePoint, RuleToggle, EntryForm, EntryRow, EntryPick, EntryCheck, EntryMark, ChartBox, ChartForm, ChartRow, FilterForm, FilterRow }
+export { SheetTabItem, JadawelTheme, JadawelEditor, EditAction, PaletteItem, Tokens, Accents, KitText, TooltipState, UpdatePhase, RecentFile, RecentFiles, PrintState, PrintRow, PrintRowKind, FileNames, UnsavedAnswer, UnsavedOccasion, RecoveredAnswer, CellFormat, TypedColour, FormatSample, CellSize, FindBar, Places, SheetTools, TableForm, TableTile, OldResults, OldRow, FormulaHelp, HelpLine, HelpPart, HelpCells, RuleForm, RuleRow, RuleField, RulePoint, RuleToggle, EntryForm, EntryRow, EntryPick, EntryCheck, EntryMark, ChartBox, ChartForm, ChartRow, FilterForm, FilterRow }
 // The Settings and help windows of the Kit, and what fills them.
 export { CaretKeys, PageView, PageSample, MaktabSettings, SettingsWindow, MaktabHelp, HelpWindow, GuideBlock, GuideRow, GuideLink, GuideHit }
