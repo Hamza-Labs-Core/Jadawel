@@ -109,21 +109,21 @@ fn a_chart_of_another_workbook_keeps_its_link() {
     }
 }
 
-/// Excel worked it out, and Jadawel cannot.
+/// Excel does not take this function for several sheets.
 #[test]
 fn the_result_of_the_file_stays_and_is_marked_after_an_end_is_deleted() {
     let mut s = session("SUM(1)");
     let mut wb = s.workbook().clone();
     let cell = Cell {
         value: CellValue::Number(15.),
-        formula: Some("SUM(Jan:Apr!B2)".into()),
+        formula: Some("MEDIAN(Jan:Apr!B2)".into()),
         ..Default::default()
     };
     wb.sheets[0].set_cell(0, 0, cell);
     s = EditSession::from_workbook(wb);
     assert!(s.old_result(0, 0, 0).is_none());
     s.delete_sheet(place(&s, "Apr")).unwrap();
-    assert_eq!(formula(&s), "SUM('Jan:Mar 3'!B2)");
+    assert_eq!(formula(&s), "MEDIAN('Jan:Mar 3'!B2)");
     let wb = s.workbook();
     assert_eq!(wb.sheets[0].formatted_cell_text(0, 0, wb), "15");
     assert!(s.old_result(0, 0, 0).is_some());

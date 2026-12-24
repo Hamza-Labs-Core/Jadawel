@@ -112,9 +112,21 @@ Excel 2021 and later, and Excel for Microsoft 365, open these formulas the same 
 - `=INDIRECT("'"&A1&"'!B2")`: cell B2 of the sheet whose name is in A1. Sheet names in Arabic work too.
 - `=SUM(OFFSET(B1,1,0,COUNT(B:B)))`: a total that grows with the list in column B.
 
-Jadawel does not read other workbooks. A formula with a link to one, such as `=[Prices.xlsx]Data!B2*A1`, keeps the result that Excel saved in the file, also after you change other cells. In a file from Excel, the formula bar shows a number in place of the name of the workbook: `[1]Data!B2`. A formula that adds up the same cell on several sheets, such as `=SUM('Jan 1:Mar 3'!B2)`, keeps its result too, and so does `INDIRECT` when it names another workbook. If you rename the first or the last of these sheets, the formula gets the new name. If you delete one of them, the next sheet between them takes its place. The formula stays in the file you save, and Excel works it out when you open it there. If the file has no result, or you type such a formula yourself, the cell shows `#UNKNOWN!`.
+Jadawel does not read other workbooks. A formula with a link to one, such as `=[Prices.xlsx]Data!B2*A1`, keeps the result that Excel saved in the file, also after you change other cells. In a file from Excel, the formula bar shows a number in place of the name of the workbook: `[1]Data!B2`. The same goes for `INDIRECT` when it names another workbook. The formula stays in the file you save, and Excel works it out when you open it there. If the file has no result, or you type such a formula yourself, the cell shows `#UNKNOWN!`.
 
 Some functions say something about a cell. `=ISFORMULA(A1)` tells you whether A1 has a formula, `=FORMULATEXT(A1)` shows that formula, and `=SHEETS()` counts the sheets. `INFO`, and `CELL` with a word such as `"filename"`, depend on the computer that Excel runs on. Jadawel keeps the result of the file for them, or shows `#UNKNOWN!` if there is none.
+
+## Add up several sheets
+
+`=SUM(Jan:Mar!B2)` adds up cell B2 of `Jan`, of `Mar` and of every sheet between them in the list. Ranges work too: `=SUM(Jan:Mar!B2:B20)`.
+
+- Put names with spaces or signs in quotes, both of them together: `=SUM('Jan 2026:Mar 2026'!B2)`. Arabic names work too.
+- You can use `SUM`, `AVERAGE`, `COUNT`, `COUNTA`, `MAX`, `MIN` and `PRODUCT` this way.
+- A hidden sheet between the two counts as well.
+- A sheet that you add at the end of the list counts once you move it between the two. A copy of one of the sheets counts at once if it is between them.
+- If you rename the first or the last sheet, the formula gets the new name. If you delete it, or move it past the other one, the next sheet takes its place.
+
+With another function, or a sheet name that does not exist, the cell shows `#UNKNOWN!`, or keeps the result that Excel saved in the file. The same goes for some of the formulas when many of them add up very long columns.
 
 ## Totals with conditions
 
