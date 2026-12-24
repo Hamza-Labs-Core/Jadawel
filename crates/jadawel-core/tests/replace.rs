@@ -192,6 +192,37 @@ fn a_replaced_number_shows_what_was_asked_for() {
     }
 }
 
+/// It gets the number and the format that typing gives it.
+#[test]
+fn a_replaced_time_does_not_become_a_text() {
+    for (code, value, query, with, wanted, number) in [
+        ("h:mm", "0.4166666666666667", "10", "30", "30:00", 1.25),
+        ("h:mm", "0.5", "12:00", "50%", "50%", 0.5),
+        ("0%", "0.5", "50%", "10:30", "10:30", 0.4375),
+        ("yyyy-mm-dd", "46022", "2025-12-31", "12:00", "12:00", 0.5),
+        ("h:mm", "0.5", "12:00", "2025-12-31", "2025-12-31", 46_022.),
+        ("0", "15", "15", "2025-12-31", "2025-12-31", 46_022.),
+    ] {
+        let mut s = session(&[&[value], &["=SUM(A1)"]]);
+        let patch = StylePatch {
+            num_fmt_id: Some(0),
+            num_fmt_code: Some(Some(code.into())),
+            ..StylePatch::default()
+        };
+        s.set_range_style(0, 0, 0, 0, 0, &patch).unwrap();
+        let before = shown(&s, 0, 0);
+        assert_eq!(swap(&mut s, query, with, VALUES, SHEET), report(1, 0));
+        assert_eq!(shown(&s, 0, 0), wanted, "{before}");
+        // The sum still has it.
+        for row in 0..2 {
+            let cell = s.workbook().sheets[0].get_cell(row, 0).unwrap();
+            assert_eq!(cell.value, CellValue::Number(number), "{before}");
+        }
+        assert!(s.undo());
+        assert_eq!(shown(&s, 0, 0), before);
+    }
+}
+
 #[test]
 fn an_undo_step_of_a_large_workbook_has_all_that_was_replaced() {
     let mut s = session(&[&["1"]]);
