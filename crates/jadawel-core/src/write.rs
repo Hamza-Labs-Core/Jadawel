@@ -62,6 +62,14 @@ pub fn col_index_to_letters(mut col: u32) -> String {
     chars.into_iter().rev().collect()
 }
 
+/// What comes after the name of a defined name.
+fn end_of_name(hidden: &std::collections::HashSet<String>, name: &str) -> &'static str {
+    match hidden.contains(&name.to_lowercase()) {
+        true => "\" hidden=\"1\">",
+        false => "\">",
+    }
+}
+
 /// The attributes of a row or column in an outline.
 fn outline(level: u8, collapsed: bool) -> String {
     let mut attributes = String::new();
@@ -2329,7 +2337,7 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
                 w.charge_nodes(2)?;
                 w.push_str("<definedName name=\"")?;
                 w.write_escaped_attr(name)?;
-                w.push_str("\">")?;
+                w.push_str(end_of_name(&wb.hidden_names, name))?;
                 w.write_escaped_text(&encode_formula(expr, &table_names, None, &wb.own_functions))?;
                 w.push_str("</definedName>")?;
             }
@@ -2339,7 +2347,7 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
                     w.charge_nodes(2)?;
                     w.push_str(&format!("<definedName localSheetId=\"{index}\" name=\""))?;
                     w.write_escaped_attr(name)?;
-                    w.push_str("\">")?;
+                    w.push_str(end_of_name(&sheet.hidden_names, name))?;
                     if renames.is_empty() {
                         w.write_escaped_text(&encode_formula(
                             expr,

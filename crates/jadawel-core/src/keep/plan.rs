@@ -9,7 +9,7 @@ use roxmltree::Node;
 use super::adjust::{self, Outcome};
 use super::package::{Archive, Link};
 use super::priorities;
-use super::steps::{Fate, Track};
+use super::steps::{track_of, Fate, Track};
 use super::xml::{child, elements, raw};
 use super::{print, Kept, Source, Special, R};
 use crate::excel_kind::ExcelKind;
@@ -325,7 +325,7 @@ impl<'a> Plan<'a> {
             let kept = sheet.kept.as_ref().filter(|kept| kept.model.is_some())?;
             Some(kept.path.to_ascii_lowercase())
         };
-        let originals = wb.sheets.iter().filter(|sheet| !sheet.is_copy);
+        let originals = wb.sheets.iter().filter(|sheet| sheet.copied.is_none());
         let originals: HashSet<String> = originals.filter_map(part).collect();
         let mut claimed = HashSet::new();
         for sheet in &wb.sheets {
@@ -335,7 +335,8 @@ impl<'a> Plan<'a> {
             };
             if let Some(kept) = own.kept {
                 let path = kept.path.to_ascii_lowercase();
-                own.copy = (sheet.is_copy && originals.contains(&path)) || !claimed.insert(path);
+                own.copy =
+                    (sheet.copied.is_some() && originals.contains(&path)) || !claimed.insert(path);
                 let old = kept.model.as_ref()?;
                 own.same_cells = kept.print == print(sheet)
                     && old.rows == sheet.rows
@@ -379,7 +380,7 @@ impl<'a> Plan<'a> {
         for (sheet, own) in self.wb.sheets.iter().zip(&self.sheets) {
             if let Some(kept) = own
                 .kept
-                .filter(|_| !sheet.is_copy && !own.copy && !sheet.moved)
+                .filter(|_| sheet.copied.is_none() && !own.copy && !sheet.moved)
             {
                 if names.get(&kept.position) == Some(&sheet.name) {
                     names.remove(&kept.position);
@@ -556,15 +557,16 @@ impl<'a> Plan<'a> {
         sheets.count() < self.source.names.len() || !known.is_subset(&here)
     }
 
-    /// How to follow what is on a sheet, if it is the one of the file.
+    /// How to follow what is on a sheet, if it is the one of the file or a copy of it.
     fn track(&self, index: usize) -> Option<Track<'a>> {
         let own = &self.sheets[index];
-        let kept = own.kept.filter(|_| !own.copy)?;
-        let track = Track {
-            steps: &self.wb.steps,
-            home: self.source.names.get(&kept.position)?,
-        };
-        (track.name()? == self.wb.sheets[index].name).then_some(track)
+        let wb = self.wb;
+        let sheet = &wb.sheets[index];
+        if own.kept.is_none() || (own.copy && sheet.copied.is_none()) {
+            return None;
+        }
+        let track = track_of(wb, sheet)?;
+        (track.name()? == sheet.name).then_some(track)
     }
 
     /// The parts with the notes of a sheet, for their new cells. `None` if there is
@@ -654,7 +656,8 @@ impl<'a> Plan<'a> {
         let mut undrawn = drawing
             .is_some_and(|id| own.copy || links.iter().any(|l| l.id == id && self.is_dropped(l)));
         if sheet.moved {
-            let notes = track.filter(|_| !undrawn);
+            // A copy has none, and the parts are those of its original.
+            let notes = track.filter(|_| !undrawn && !own.copy);
             match notes.and_then(|track| self.notes(track, &links, drawing)) {
                 Some(edited) => self.edited.extend(edited),
                 None => undrawn = true,

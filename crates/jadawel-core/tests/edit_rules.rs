@@ -374,6 +374,20 @@ fn a_copy_of_a_sheet_has_the_changed_rules() {
 }
 
 #[test]
+fn a_changed_rule_on_a_copy_reads_the_cells_of_the_copy() {
+    let mut s = book();
+    add(&mut s, "A1:A10", RuleTest::Formula("=Sales!$B$1>5".into()));
+    let copy = s.duplicate_sheet(0).unwrap();
+    s.insert_rows(copy, 0, 1).unwrap();
+    for (sheet, formula) in [(0, "=Sales!$B$1>5"), (copy, "='Sales (2)'!$B$2>5")] {
+        let test = s.format_rules(sheet)[0].spec.test.clone();
+        assert_eq!(test, RuleTest::Formula(formula.into()));
+    }
+    let (read, _) = again("copy-reads-its-own", &s);
+    assert_eq!(read.format_rules(copy).len(), 1);
+}
+
+#[test]
 fn rules_of_pivot_tables_stay_as_they_are() {
     let pivot = r#"<conditionalFormatting pivot="1" sqref="A1:A10"><cfRule type="cellIs" priority="1" operator="greaterThan"><formula>5</formula></cfRule></conditionalFormatting>"#;
     let mut s = with_rules(pivot);

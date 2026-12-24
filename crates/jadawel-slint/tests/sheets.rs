@@ -3,19 +3,25 @@
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 use jadawel_core::EditSession;
 use jadawel_slint::{bind_editor, EditAction as A, JadawelEditor, SheetTools};
-use slint::platform::{PointerEventButton, WindowEvent};
+use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model};
 
 /// `Jan`, `Feb` and `Mar`, with their number in A1.
 fn editor(rtl: bool) -> JadawelEditor {
+    editor_with(&["Jan", "Feb", "Mar"], rtl)
+}
+
+fn editor_with(names: &[&str], rtl: bool) -> JadawelEditor {
     thread_local!(static STARTED: () = i_slint_backend_testing::init_no_event_loop());
     STARTED.with(|()| ());
     let mut s = EditSession::new_blank(rtl);
-    s.rename_sheet(0, "Jan").unwrap();
-    s.add_sheet("Feb", rtl).unwrap();
-    s.add_sheet("Mar", rtl).unwrap();
-    for (sheet, number) in ["1", "2", "3"].into_iter().enumerate() {
-        s.set_cell_input(sheet, 0, 0, number).unwrap();
+    s.rename_sheet(0, names[0]).unwrap();
+    for name in &names[1..] {
+        s.add_sheet(name, rtl).unwrap();
+    }
+    for sheet in 0..names.len() {
+        let number = (sheet + 1).to_string();
+        s.set_cell_input(sheet, 0, 0, &number).unwrap();
     }
     let w = JadawelEditor::new().unwrap();
     bind_editor(&w, EditSession::from_workbook(s.workbook().clone()), None).unwrap();
@@ -163,6 +169,85 @@ fn a_sheet_is_dragged_to_another_place() {
         is_open(&w, "Mar", "3");
         assert!(w.invoke_action(A::Undo, 0) && w.invoke_action(A::Undo, 0));
         assert!(!w.get_can_undo());
+    }
+}
+
+fn send(w: &JadawelEditor, event: WindowEvent) {
+    w.window().dispatch_event(event);
+}
+
+#[test]
+fn escape_ends_a_drag_and_the_sheet_stays() {
+    let w = editor(false);
+    let [jan, mar] = ["Jan", "Mar"].map(|name| row(&w, name));
+    let button = PointerEventButton::Left;
+    let position = LogicalPosition::new(mar.x, mar.y + 15.);
+    send(&w, WindowEvent::PointerMoved { position: jan });
+    send(
+        &w,
+        WindowEvent::PointerPressed {
+            position: jan,
+            button,
+        },
+    );
+    send(&w, WindowEvent::PointerMoved { position });
+    assert!(w.global::<SheetTools>().get_dragging());
+    let text = Key::Escape;
+    send(&w, WindowEvent::KeyPressed { text: text.into() });
+    send(&w, WindowEvent::KeyReleased { text: text.into() });
+    assert!(!w.global::<SheetTools>().get_dragging());
+    send(&w, WindowEvent::PointerReleased { position, button });
+    assert_eq!(sheets(&w), ["Jan", "Feb", "Mar"]);
+    is_open(&w, "Jan", "1");
+    assert!(!w.get_can_undo());
+}
+
+#[test]
+fn the_list_goes_on_while_a_sheet_is_held_at_its_edge() {
+    let names: Vec<String> = (1..=40).map(|n| format!("Sheet {n}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let w = editor_with(&names, false);
+    let from = row(&w, "Sheet 1");
+    let position = LogicalPosition::new(from.x, 860.);
+    let button = PointerEventButton::Left;
+    send(&w, WindowEvent::PointerMoved { position: from });
+    send(
+        &w,
+        WindowEvent::PointerPressed {
+            position: from,
+            button,
+        },
+    );
+    send(&w, WindowEvent::PointerMoved { position });
+    for _ in 0..400 {
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(40));
+    }
+    send(&w, WindowEvent::PointerReleased { position, button });
+    let order = sheets(&w);
+    assert_eq!((&*order[0], &*order[39]), ("Sheet 2", "Sheet 1"));
+}
+
+#[test]
+fn a_screen_reader_hears_the_color_of_a_sheet() {
+    let w = editor(false);
+    assert!(w.invoke_action(A::SelectSheet, 1));
+    let tools = w.global::<SheetTools>();
+    assert!(tools.invoke_run("color".into(), "#c81e1e".into()));
+    row(&w, "Jan");
+    row(&w, "Feb, red");
+    w.set_ui_rtl(true);
+    row(&w, "Feb, أحمر");
+}
+
+#[test]
+fn a_name_in_two_languages_stays_whole_in_the_status_bar() {
+    let name = "المكتبة • Library";
+    let w = editor_with(&[name], false);
+    for rtl in [false, true] {
+        w.set_ui_rtl(rtl);
+        let whole = format!("\u{2068}{name}\u{2069}");
+        let found = ElementHandle::find_by_accessible_label(&w, &whole).count();
+        assert!(found > 0, "{rtl}");
     }
 }
 
