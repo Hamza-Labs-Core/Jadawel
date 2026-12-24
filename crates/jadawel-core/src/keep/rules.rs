@@ -25,6 +25,8 @@ pub(crate) struct OwnRules {
     home: String,
     /// How many steps there were before.
     since: usize,
+    /// The new name, for the rules of a copy: they may name the sheet that they come from.
+    copied: Vec<Arc<steps::Step>>,
     /// Whether a rule had already been left out, because it had no right place any more.
     lost: bool,
 }
@@ -66,30 +68,27 @@ fn now(wb: &Workbook, index: usize) -> Option<(Cow<'_, str>, bool)> {
     let own = sheet.rules.as_deref();
     let (xml, track) = if let Some(own) = own {
         let track = Track {
+            before: &own.copied,
             steps: wb.steps.get(own.since..)?,
             home: &own.home,
         };
         (&own.xml, Some(track))
     } else {
         let kept: &Kept = sheet.kept.as_deref()?;
-        let home = wb.source.as_ref().and_then(|s| s.names.get(&kept.position));
-        let track = home.map(|home| Track {
-            steps: &wb.steps,
-            home,
-        });
-        (&kept.shell, track)
+        (&kept.shell, steps::track_of(wb, sheet))
     };
     if !xml.contains(RULES) {
         return None;
     }
-    let is_still = match own {
-        Some(_) => track.is_some_and(|track| track.steps.is_empty()),
-        None => wb.steps.is_empty() && !sheet.moved,
+    let is_still = match (own, track) {
+        (Some(_), track) => track.is_some_and(|track| track.is_empty()),
+        (None, Some(track)) => track.is_empty() && !sheet.moved,
+        (None, None) => wb.steps.is_empty() && !sheet.moved,
     };
     if is_still {
         return Some((Cow::Borrowed(xml), own.is_some_and(|own| own.lost)));
     }
-    // A copy has another name.
+    // Nobody knows the steps of a sheet that has another name.
     let track = track.filter(|track| track.name().as_deref() == Some(&*sheet.name));
     if track.is_none() && sheet.moved {
         return None;
@@ -199,13 +198,31 @@ pub(crate) fn has_lost(wb: &Workbook, index: usize) -> bool {
 
 /// Rules in the form of [`alone`] for a sheet that has this name now. `lost` says whether one
 /// is missing.
-pub(crate) fn own(wb: &Workbook, name: &str, xml: String, lost: bool) -> Arc<OwnRules> {
+fn own(wb: &Workbook, name: &str, xml: String, lost: bool) -> Arc<OwnRules> {
     Arc::new(OwnRules {
         xml,
         home: name.to_owned(),
         since: wb.steps.len(),
+        copied: Vec::new(),
         lost,
     })
+}
+
+/// The rules that a sheet has of its own, for a copy of it that gets the name `new`.
+pub(crate) fn for_copy(wb: &Workbook, index: usize, new: &str) -> Option<Arc<OwnRules>> {
+    let sheet = &wb.sheets[index];
+    sheet.rules.as_ref()?;
+    let name = steps::Step::Rename {
+        old: sheet.name.clone(),
+        new: new.to_owned(),
+    };
+    Some(Arc::new(OwnRules {
+        xml: alone(wb, index),
+        home: sheet.name.clone(),
+        since: wb.steps.len(),
+        copied: vec![Arc::new(name)],
+        lost: has_lost(wb, index),
+    }))
 }
 
 /// Give a sheet these rules.

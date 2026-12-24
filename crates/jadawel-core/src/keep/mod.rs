@@ -45,11 +45,11 @@ pub(crate) use results::{
     add as add_results, own_parts, print as parts_print, read as read_results, List,
 };
 pub(crate) use rules::{
-    all_without, alone, can_sort, clear as clear_rules, has_lost as has_lost_rules,
-    own as own_rules, set as set_rules, sheet_with_rules, tidy as tidy_rules, written, OwnRules,
+    all_without, alone, can_sort, clear as clear_rules, for_copy as rules_for_copy,
+    has_lost as has_lost_rules, set as set_rules, sheet_with_rules, tidy as tidy_rules, written,
+    OwnRules,
 };
-pub(crate) use steps::Step;
-pub(crate) use steps::{anchor, read_areas, relative, write_areas};
+pub(crate) use steps::{anchor, read_areas, relative, write_areas, Copied, Step};
 pub(crate) use xml::{child, elements, is_on, raw, tag_name, Edits};
 
 const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";

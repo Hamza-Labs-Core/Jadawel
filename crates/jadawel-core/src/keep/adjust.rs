@@ -566,7 +566,12 @@ pub(super) fn pivot_source(
         }
         let home = node.attribute("sheet")?;
         let old = parse_range_ref(node.attribute("ref")?)?;
-        let (name, new) = Track { steps, home }.range(old)?;
+        let (name, new) = Track {
+            before: &[],
+            steps,
+            home,
+        }
+        .range(old)?;
         if name != home {
             edits.attribute(node, "sheet", Some(&name));
         }
