@@ -52,7 +52,7 @@ fn hex(color: slint::Color) -> String {
 }
 
 /// `#1D4ED8`, `1d4ed8` or `#14d`.
-fn parse_colour(text: &str) -> Option<Color> {
+pub(super) fn parse_colour(text: &str) -> Option<Color> {
     let digits = text.trim();
     let digits = digits.strip_prefix('#').unwrap_or(digits);
     if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {

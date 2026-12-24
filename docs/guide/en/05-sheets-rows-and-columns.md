@@ -20,6 +20,28 @@ Choose **+ Add sheet** at the bottom of the pane. The new sheet gets the next fr
 
 A sheet name has 1 to 31 characters. It must differ from the other names, and it cannot start or end with an apostrophe or contain `\ / ? * [ ] :`.
 
+### Duplicate a sheet
+
+Choose **Duplicate sheet** at the bottom of the pane. The copy comes right after the sheet, and it opens. It has everything that is on the sheet, with its own tables, names and print area. So January becomes February: duplicate it, rename the copy and type the new numbers.
+
+A sheet with some kinds of styled charts or diagrams cannot be duplicated. Jadawel says so and changes nothing.
+
+### Move a sheet
+
+- Drag the sheet up or down in the list. A line shows where it goes.
+- Or open the sheet and choose **Move sheet up** or **Move sheet down**.
+
+A formula such as `=SUM(Jan:Mar!B2)` adds up the sheets from `Jan` to `Mar` in the order of the list. When you move one of them out, its number is no longer in the sum. When you move `Jan` below `Mar`, the sum begins with the next sheet.
+
+### Hide and show a sheet
+
+- **Hide sheet** hides the open sheet. Formulas still use its cells. One sheet must stay visible.
+- To bring one back, choose **Show hidden sheets…** below the list, and then the sheet.
+
+### Color a sheet
+
+Choose **Sheet color**, pick a color and choose **Apply**. The list shows it beside the name, and Excel shows it on the tab of the sheet. **No color** takes it away.
+
 ### Delete a sheet
 
 1. Choose **Delete sheet**.
