@@ -33,7 +33,7 @@ export component Entry inherits Rectangle {
 }
 
 export component ColourDialog inherits Rectangle {
-    /// "fill", "ink", "line", "tab" for a sheet, or a color of a formatting rule.
+    /// "fill", "ink", "line", "tab" for a sheet, "chart", or a color of a formatting rule.
     in property <string> target;
     /// The color of the rule.
     in property <color> start;
@@ -50,6 +50,7 @@ export component ColourDialog inherits Rectangle {
     private property <string> title: root.target == "fill" ? (Tokens.rtl ? "لون التعبئة" : "Fill color")
         : root.target == "ink" ? (Tokens.rtl ? "لون النص" : "Text color")
         : root.target == "tab" ? (Tokens.rtl ? "لون الورقة" : "Sheet color")
+        : root.target == "chart" ? (Tokens.rtl ? "لون المخطط" : "Color in the chart")
         : root.target != "line" ? (Tokens.rtl ? "لون القاعدة" : "Color of the rule") : (Tokens.rtl ? "لون الحدود" : "Border color");
     pure function palette(index: int) -> color {
         return mod(index, 10) == 0 ? [#ffffff, #e5e7eb, #9ca3af, #6b7280, #374151, #000000][floor(index / 10)]

@@ -807,6 +807,7 @@ fn parse_ods_row(
                                 series: Vec::new(),
                                 show_legend: true,
                                 anchor,
+                                look: Default::default(),
                             });
                         } else {
                             sheet.images.push(ImagePlaceholder {

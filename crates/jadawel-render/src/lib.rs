@@ -20,6 +20,7 @@ use tiny_skia::{
 };
 use tracing::trace;
 
+use jadawel_core::chart_look::LegendPlace;
 use jadawel_core::layout::{DisplayCommand, DisplayList, GridLayout, Rect, Viewport};
 use jadawel_core::model::{ChartKind, ChartModel, Color, HorizontalAlign, VerticalAlign, Workbook};
 use jadawel_core::picture::{InCell, Picture};
@@ -684,7 +685,9 @@ impl Renderer {
             chart.kind,
             ChartKind::Pie | ChartKind::Area | ChartKind::Line
         ) || (chart.kind == ChartKind::Column
-            && (rect.h >= 180. * zoom || chart.series.len() > 1));
+            && (rect.h >= 180. * zoom
+                || chart.series.len() > 1
+                || (chart.look.legend != LegendPlace::Auto && rect.h >= 120. * zoom)));
         if full_plot {
             self.plot(
                 target,
@@ -704,7 +707,7 @@ impl Renderer {
         }
         target.fill_rect(rect, theme.placeholder_bg, scale);
         target.stroke_rect(rect, 1.5, theme.accent, false, scale);
-        let title = chart.title.as_deref().unwrap_or_else(|| chart.kind.label());
+        let title = charts::title_of(chart).unwrap_or_default();
         let title_rect = Rect::new(
             rect.x + 8.0,
             rect.y + 6.0,

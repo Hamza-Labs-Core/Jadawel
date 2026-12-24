@@ -198,6 +198,10 @@ impl Editor {
             "ink-swatch" => return self.execute(w, Action::Ink, index()),
             _ => {}
         }
+        if kind == "chart" {
+            self.commit_here(w)?;
+            return self.color_chart(w, value);
+        }
         if let Some(part) = kind.strip_prefix("rule-") {
             let colour = parse_colour(value).ok_or_else(|| invalid(COLOUR_MESSAGE))?;
             self.color_rule(part, colour);

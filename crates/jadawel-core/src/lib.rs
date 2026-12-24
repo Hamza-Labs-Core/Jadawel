@@ -10,7 +10,10 @@
 
 mod accepted;
 pub mod chart;
+pub mod chart_edit;
+pub mod chart_look;
 mod chart_parts;
+mod chart_xml;
 pub mod clipboard;
 pub mod clock;
 pub mod columns;

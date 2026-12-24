@@ -932,6 +932,24 @@ impl GridLayout {
         ]
     }
 
+    /// Where a chart or a picture with this place on the sheet is in the view.
+    pub fn on_screen(&self, place: [f64; 4], vp: &Viewport) -> Rect {
+        self.scrolled(place, (vp.scroll_x.max(0.), vp.scroll_y.max(0.)), vp)
+    }
+
+    fn scrolled(&self, [x, y, w, h]: [f64; 4], scroll: (f64, f64), vp: &Viewport) -> Rect {
+        let zoom = vp.zoom.clamp(0.25, 4.0);
+        let hdr_h = if vp.show_headers {
+            self.header_row_height * zoom
+        } else {
+            0.0
+        };
+        let y = hdr_h + ((y - scroll.1) as f32) * zoom;
+        let (w, h) = ((w as f32) * zoom, (h as f32) * zoom);
+        let x = self.map_x(((x - scroll.0) as f32) * zoom, w, vp);
+        Rect::new(x, y, w, h)
+    }
+
     pub fn row_at_y(&self, sheet_y: f64) -> u32 {
         self.rows.index_at(sheet_y)
     }
@@ -2293,18 +2311,8 @@ impl GridLayout {
         clip: Rect,
         cmds: &mut Vec<DisplayCommand>,
     ) {
-        let zoom = vp.zoom.clamp(0.25, 4.0);
-        let hdr_h = if vp.show_headers {
-            self.header_row_height * zoom
-        } else {
-            0.0
-        };
-
         let anchor_to_rect = |a: &crate::model::DrawingAnchor| -> Rect {
-            let [x, y, w, h] = self.place_of(a);
-            let y = hdr_h + ((y - scroll_y) as f32) * zoom;
-            let (w, h) = ((w as f32) * zoom, (h as f32) * zoom);
-            Rect::new(self.map_x(((x - scroll_x) as f32) * zoom, w, vp), y, w, h)
+            self.scrolled(self.place_of(a), (scroll_x, scroll_y), vp)
         };
 
         for img in sheet.images.iter().filter(|img| !img.is_hidden) {

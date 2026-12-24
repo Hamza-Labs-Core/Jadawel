@@ -3,6 +3,7 @@
 mod areas;
 mod auto_sum;
 mod brush;
+mod charts;
 mod cut_numbers;
 mod entry_rules;
 mod format;
@@ -291,6 +292,7 @@ pub(crate) fn bind_editor_inner(
         areas: areas::Areas::default(),
         help: formula_help::State::default(),
         adds_up: false,
+        charts: charts::State::default(),
     };
     state.normalize_selection();
     win.set_families(ModelRc::from(Rc::new(VecModel::from(
@@ -354,6 +356,7 @@ pub(crate) fn bind_editor_inner(
     point_sheets::bind(win, &editor);
     formula_help::bind(win, &editor);
     auto_sum::bind(win, &editor);
+    charts::bind(win, &editor);
 
     let weak = win.as_weak();
     let model = editor.clone();
@@ -418,7 +421,10 @@ pub(crate) fn bind_editor_inner(
         if let Some(w) = weak.upgrade() {
             let mut e = model.borrow_mut();
             let result = e.commit_here(&w);
-            if e.finish(&w, result) {
+            if e.has_chart() {
+                let result = result.and_then(|()| e.run_chart(&w, "copy"));
+                e.finish(&w, result);
+            } else if e.finish(&w, result) {
                 if let Some(message) = e.copy(w.get_ui_rtl(), false) {
                     w.set_message(message.into());
                 }
@@ -1053,6 +1059,7 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             r if brush::in_arabic(r).is_some() => brush::in_arabic(r).unwrap_or_default(),
             r if sheets::in_arabic(r).is_some() => sheets::in_arabic(r).unwrap_or_default(),
             r if auto_sum::in_arabic(r).is_some() => auto_sum::in_arabic(r).unwrap_or_default(),
+            r if charts::in_arabic(r).is_some() => charts::in_arabic(r).unwrap_or_default(),
             pictures::NO_PICTURES => "لا توجد صور في هذه الورقة.",
             r if go_to::in_arabic(r).is_some() => go_to::in_arabic(r).unwrap_or_default(),
             size::WIDTH_MESSAGE => "اكتب عرض عمود بين 0 و255.",
@@ -1228,6 +1235,8 @@ struct Editor {
     help: formula_help::State,
     /// AutoSum opened the formula that is typed.
     adds_up: bool,
+    /// The selected chart, and the pane that changes it.
+    charts: charts::State,
 }
 
 impl Editor {
@@ -1534,6 +1543,7 @@ impl Editor {
         if w.get_update_installing() {
             return Err(invalid("Update installation in progress"));
         }
+        self.commit_charts(w)?;
         self.go_home(w);
         if w.get_draft() != w.get_original() {
             if self.viewport.selection.is_none() {
@@ -1723,6 +1733,12 @@ impl Editor {
             return Ok(());
         }
         self.commit_here(w)?;
+        match action {
+            Action::Cut if self.has_chart() => return self.run_chart(w, "cut"),
+            Clear if self.has_chart() => return self.run_chart(w, "delete"),
+            Paste if arg != 1 && self.paste_chart()? => return Ok(()),
+            _ => {}
+        }
         if self.viewport.selection.is_none()
             && !matches!(
                 action,
@@ -2628,6 +2644,7 @@ impl Editor {
         };
         if result.is_ok() {
             self.copied = copied;
+            self.forget_copied_chart();
         }
         if let Err(error) = result {
             tracing::warn!(%error, "could not copy the selection");
@@ -2895,6 +2912,7 @@ impl Editor {
         self.sync_brush(w);
         self.sync_areas(w);
         self.sync_name(w);
+        self.sync_charts(w);
         let areas = match self.viewport.selection {
             Some(_) => self.selected_areas(),
             None => Vec::new(),
@@ -2938,18 +2956,7 @@ impl Editor {
             .iter()
             .take(16)
             .map(|ch| {
-                let kind = if w.get_ui_rtl() {
-                    use jadawel_core::model::ChartKind;
-                    match ch.kind {
-                        ChartKind::Line => "مخطط خطي",
-                        ChartKind::Pie => "مخطط دائري",
-                        ChartKind::Column => "مخطط أعمدة",
-                        ChartKind::Area => "مخطط مساحي",
-                        _ => "مخطط",
-                    }
-                } else {
-                    ch.kind.label()
-                };
+                let kind = charts::kind_name(ch.kind, w.get_ui_rtl());
                 let anchor = format_cell_ref(ch.anchor.from_row, ch.anchor.from_col);
                 format!(
                     "{kind} {} ({anchor})",
@@ -3174,6 +3181,7 @@ impl Editor {
         self.cut_numbers.clone_from(&dl.cut_numbers);
         self.sync_narrow_note(w);
         self.place_entries(w);
+        self.sync_chart_box(w);
         w.set_chart_hover("".into());
         let pixmap = self.renderer.render(
             &dl,
