@@ -89,7 +89,7 @@ fn a_cell_says_why_it_shows_hashes() {
 
         assert!(w.invoke_navigate(1, 1, false)); // B2
         assert_eq!(w.get_narrow_note(), "", "18,500.00 fits");
-        assert!(w.invoke_navigate(3, 1, false)); // B4
+        assert!(w.invoke_navigate(2, 0, false)); // B4
         let note = plain(w.get_narrow_note());
         assert!(note.contains("1,204,350.75"), "{note}");
         let command = ["Best fit columns", "ملاءمة عرض الأعمدة"][usize::from(rtl)];
