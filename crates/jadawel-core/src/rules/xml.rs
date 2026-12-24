@@ -42,7 +42,7 @@ fn quoted(text: &str) -> Result<String> {
 
 /// A formula as the file has it, if Excel takes it in a rule.
 fn formula(wb: &Workbook, text: &str) -> Result<String> {
-    let text = text.trim();
+    let text = &*wb.region.typed_formula(text.trim())?;
     if text.is_empty() {
         return Err(refuse(VALUE_MESSAGE));
     }
@@ -94,7 +94,7 @@ fn shown(wb: &Workbook, formula: &str, dates: bool) -> String {
     let formula = formula.trim().trim_start_matches('=');
     if let Some(n) = formula.parse().ok().filter(|n: &f64| n.is_finite()) {
         let date = if dates { date_text(wb, n) } else { None };
-        return date.unwrap_or_else(|| formula.to_owned());
+        return date.unwrap_or_else(|| wb.region.signs().of_plain(formula.to_owned()));
     }
     if ["TRUE", "FALSE"].contains(&formula) || CellError::from_code(formula).is_some() {
         return formula.to_owned();
@@ -104,7 +104,7 @@ fn shown(wb: &Workbook, formula: &str, dates: bool) -> String {
         let is_safe = is_text && !text.starts_with(['=', '\'']) && !text.trim().is_empty();
         return if is_safe { text } else { format!("'{text}") };
     }
-    format!("={}", wb.shown_formula(formula))
+    format!("={}", wb.typed_formula(formula))
 }
 
 /// The text of a formula that is nothing but a text.
@@ -552,7 +552,7 @@ fn read_test(
         }
         "expression" => {
             let formula = formulas.first()?.trim_start_matches('=');
-            return Some(RuleTest::Formula(format!("={}", wb.shown_formula(formula))));
+            return Some(RuleTest::Formula(format!("={}", wb.typed_formula(formula))));
         }
         "top10" => {
             return Some(RuleTest::Top {

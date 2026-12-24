@@ -685,14 +685,22 @@ impl<'a> Pasted<'a> {
             ClipContent::Shown(text) if code == "@" => CellValue::text(text.as_str()),
             ClipContent::Shown(text) => {
                 let typed = text.strip_prefix('=').map(str::trim);
+                let typed = typed.and_then(|e| wb.region.typed_formula(e).ok());
+                // As it would be written in a file. `None` for what is not a number here.
+                let standard = wb.region.shown_number(text);
                 if let Some(expr) = typed.filter(|e| parse_formula(e, 64).is_ok()) {
-                    formula = Some(expr.into());
+                    formula = Some(expr.as_ref().into());
                     CellValue::Empty
-                } else if let Some((number, shows)) = shown_value(text, wb.date_1904) {
+                } else if let Some((number, shows)) =
+                    (standard.as_deref()).and_then(|text| shown_value(text, wb.date_1904))
+                {
                     wanted = Some(shows);
                     CellValue::Number(number)
                 } else {
-                    parse_literal_input(text)
+                    match standard.as_deref().map(parse_literal_input) {
+                        None | Some(CellValue::Text(_)) => CellValue::text(text.as_str()),
+                        Some(value) => value,
+                    }
                 }
             }
         };

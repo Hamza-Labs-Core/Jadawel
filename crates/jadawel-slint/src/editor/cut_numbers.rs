@@ -16,7 +16,7 @@ impl Editor {
         let look = self.layout.look(book, row, col);
         let code = look.as_ref().and_then(|look| look.number_format(book));
         let text = match code {
-            Some(_) => jadawel_core::numfmt::format_value(&cell.value, code, book.date_1904),
+            Some(code) => book.format_with_code(&cell.value, code),
             None => book.format_cell_styled(&cell.value, cell.style_id),
         }
         .text;

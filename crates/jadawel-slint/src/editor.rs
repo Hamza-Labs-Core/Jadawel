@@ -237,6 +237,7 @@ pub(crate) fn bind_editor_inner(
         renderer: Renderer::new().with_selection_outline(SELECTION),
         category_hints: Vec::new(),
         cut_numbers: Vec::new(),
+        filter_values: Default::default(),
         clipboard,
         search: None,
         find_timer: slint::Timer::default(),
@@ -650,7 +651,8 @@ fn statistics(
         } else {
             "#,##0.00"
         };
-        jadawel_core::numfmt::format_value(&CellValue::Number(value), Some(code), false)
+        let signs = crate::region::region().signs();
+        jadawel_core::numfmt::format_value_with(&CellValue::Number(value), Some(code), false, signs)
             .text
             .into()
     };
@@ -670,6 +672,14 @@ fn copy_marker() -> String {
 
 fn invalid(message: &str) -> JadawelError {
     JadawelError::MalformedContent(message.into())
+}
+
+/// What a cell shows, with the signs of the region.
+fn shown_text(book: &jadawel_core::Workbook, sheet: usize, row: u32, col: u32) -> String {
+    let cell = book.sheets[sheet].get_cell(row, col);
+    cell.map_or_else(String::new, |cell| {
+        book.format_cell_value(&cell.value, cell.style_id)
+    })
 }
 
 const EXCEL_ONLY: &str = "Save requires .xlsx, .xlsm, .xltx or .xltm";
@@ -740,6 +750,9 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
         MalformedContent(reason) => match reason.as_str() {
             "Expected .xlsx, .csv or .tsv" => "اختر امتداد ‎.xlsx أو ‎.csv أو ‎.tsv للتصدير.",
             r if r == crate::store::failure(true) => crate::store::failure(true),
+            jadawel_core::typing::COMMA_MESSAGE => {
+                "اكتب الكسور بفاصلة، وضع ; بين وسائط الدالة، مثل ‎=ROUND(1,25;1)."
+            }
             EXCEL_ONLY => {
                 "يتطلب الحفظ امتداد ‎.xlsx أو ‎.xlsm أو ‎.xltx أو ‎.xltm."
             }
@@ -984,6 +997,8 @@ struct Editor {
     category_hints: Vec<jadawel_render::CategoryHint>,
     /// The visible cells that show `####`.
     cut_numbers: Vec<(u32, u32)>,
+    /// The values in the list of the filter, as the file has them.
+    filter_values: RefCell<Vec<String>>,
     clipboard: Arc<dyn ClipboardProvider>,
     search: Option<Search>,
     /// Continues a search that did not finish within one turn.
@@ -1392,9 +1407,15 @@ impl Editor {
         .clamp(range.start_col, range.end_col);
         let book = self.session.workbook();
         let text = |row| sheet.formatted_cell_text(row, col, book);
-        let mut values = (range.start_row + 1..=range.end_row)
-            .map(text)
-            .collect::<std::collections::BTreeSet<_>>();
+        let mut values = std::collections::BTreeSet::new();
+        // The file has the standard signs, and people see their own.
+        let mut shown = std::collections::HashMap::new();
+        for row in range.start_row + 1..=range.end_row {
+            let value = text(row);
+            if values.insert(value.clone()) {
+                shown.insert(value, shown_text(book, self.sheet, row, col));
+            }
+        }
         let existing = sheet
             .auto_filter
             .as_ref()
@@ -1414,7 +1435,7 @@ impl Editor {
         w.set_filter_heading(
             format!(
                 "{} · {}–{}",
-                text(range.start_row),
+                shown_text(book, self.sheet, range.start_row, col),
                 format_cell_ref(range.start_row, col),
                 format_cell_ref(range.end_row, col)
             )
@@ -1423,10 +1444,11 @@ impl Editor {
         w.set_filter_checked(ModelRc::from(Rc::new(VecModel::from(checked))));
         w.set_filter_values(ModelRc::from(Rc::new(VecModel::from(
             values
-                .into_iter()
-                .map(SharedString::from)
-                .collect::<Vec<_>>(),
+                .iter()
+                .map(|value| shown.get(value).unwrap_or(value).into())
+                .collect::<Vec<SharedString>>(),
         ))));
+        *self.filter_values.borrow_mut() = values.into_iter().collect();
         Ok(())
     }
 
@@ -1511,13 +1533,12 @@ impl Editor {
                     )?;
                 } else {
                     let checked = w.get_filter_checked();
-                    let selected = w
-                        .get_filter_values()
-                        .iter()
-                        .enumerate()
+                    let values = self.filter_values.borrow();
+                    let selected = (values.iter().enumerate())
                         .filter(|(i, _)| checked.row_data(*i) == Some(true))
-                        .map(|(_, v)| v.to_string())
+                        .map(|(_, value)| value.clone())
                         .collect();
+                    drop(values);
                     self.session.filter_values(sheet, range, col, selected)?;
                 }
                 self.viewport.selection = Some(SelectionRange::single(range.start_row, col));
@@ -2659,7 +2680,7 @@ impl Editor {
         w.set_draft(raw.as_str().into());
         w.set_original(raw.into());
         w.set_display_value(if self.viewport.selection.is_some() {
-            sheet.formatted_cell_text(r, c, book).into()
+            shown_text(book, self.sheet, r, c).into()
         } else {
             "".into()
         });

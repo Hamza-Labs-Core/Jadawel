@@ -42,6 +42,7 @@ fn of_computer() -> Region {
             _ => None,
         }),
         has_decimal_comma: value("sDecimal").and_then(|sign| is_comma(&sign)),
+        thousands: value("sThousand").and_then(|sign| one(&sign)),
     }
 }
 
@@ -66,6 +67,7 @@ fn of_computer() -> Region {
             }),
         // A language such as Arabic has it in some countries and not in others.
         has_decimal_comma: is_comma(&locale.decimalSeparator().to_string()),
+        thousands: one(&locale.groupingSeparator().to_string()),
     }
 }
 
@@ -76,14 +78,23 @@ fn is_comma(sign: &str) -> Option<bool> {
     (!sign.is_empty()).then_some(sign == ",")
 }
 
+/// A sign of one character. A space can be one.
+#[cfg(any(windows, target_os = "macos"))]
+fn one(sign: &str) -> Option<char> {
+    let mut signs = sign.chars();
+    signs.next().filter(|_| signs.next().is_none())
+}
+
 #[cfg(not(any(windows, target_os = "macos")))]
 fn of_computer() -> Region {
     let named = |names: [&str; 3]| {
         let mut names = names.iter().filter_map(|name| std::env::var(name).ok());
         names.find(|name| !name.is_empty()).unwrap_or_default()
     };
+    let numbers = of_locale(&named(["LC_ALL", "LC_NUMERIC", "LANG"]));
     Region {
-        has_decimal_comma: of_locale(&named(["LC_ALL", "LC_NUMERIC", "LANG"])).has_decimal_comma,
+        has_decimal_comma: numbers.has_decimal_comma,
+        thousands: numbers.thousands,
         ..of_locale(&named(["LC_ALL", "LC_TIME", "LANG"]))
     }
 }
@@ -121,6 +132,16 @@ fn of_locale(name: &str) -> Region {
             has_short_years: country != "SA",
         }),
         has_decimal_comma: has_decimal_comma(language, country),
+        thousands: match (language, country) {
+            ("de" | "it", "CH") | ("de", "LI") => Some('’'),
+            ("pt", "PT") => Some('\u{a0}'),
+            (
+                "bg" | "cs" | "et" | "fi" | "fr" | "hu" | "lt" | "lv" | "nb" | "nn" | "no" | "pl"
+                | "ru" | "sk" | "sv" | "uk",
+                _,
+            ) => Some('\u{a0}'),
+            _ => None,
+        },
     }
 }
 
@@ -195,6 +216,16 @@ mod tests {
         }
         assert_eq!(of_locale("").has_decimal_comma, None);
         assert_eq!(Region::default().has_decimal_comma, None);
+        let shown = |name: &str| {
+            let signs = of_locale(name).signs();
+            (signs.decimal, signs.thousands)
+        };
+        assert_eq!(shown("de_DE.UTF-8"), (',', '.'));
+        assert_eq!(shown("fr_FR.UTF-8"), (',', '\u{a0}'));
+        assert_eq!(shown("ar_MA"), (',', '.'));
+        assert_eq!(shown("de_CH"), ('.', '’'));
+        assert_eq!(shown("ar_EG"), ('.', ','));
+        assert_eq!(shown("en_US"), ('.', ','));
         // Whatever this computer says can be read.
         of_computer();
     }
