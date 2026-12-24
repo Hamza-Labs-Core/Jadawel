@@ -41,8 +41,7 @@ fn list_files(w: &JadawelEditor, arabic: bool) {
             name: (*name).into(),
             folder: format!("/home/me/{}", folders[i % 2]).into(),
             pinned: i == 0,
-            gone: false,
-            opening: false,
+            ..Default::default()
         })
         .collect();
     let recent = w.global::<RecentFiles>();

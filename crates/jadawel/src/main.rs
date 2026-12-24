@@ -196,6 +196,9 @@ USAGE:
   jadawel new [--rtl|--ltr] [--force] <OUT.xlsx>
   jadawel export [--format=xlsx|csv|tsv|pdf] [--sheet N] [--force] [--allow-partial] <IN> -o <OUT>
 
+--allow-partial writes a CSV, TSV or PDF file also when part of the workbook is
+missing in it: a workbook that is too large to load, or shapes that a PDF cannot show.
+
 Without a file, Jadawel opens a blank workbook. `jadawel edit [FILE]` does the same.
 Language and theme are in Settings, for all Maktab apps that use the shared Settings. --rtl (Arabic), --ltr (English)
 and --dark count for this start only.";
@@ -337,6 +340,7 @@ fn main() {
         .unwrap_or_else(|e| fail_window(&e));
     shared::install(&window);
     jadawel_slint::recent::remember(&window);
+    window.set_app_menu(cfg!(target_os = "macos"));
     // The window outlives the terminal the app was started from.
     console::detach();
     if let Err(e) = window.run() {

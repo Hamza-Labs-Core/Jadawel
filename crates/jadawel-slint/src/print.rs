@@ -1072,6 +1072,28 @@ fn solid(c: Color) -> Paint {
     Paint::Solid([c.r, c.g, c.b, c.a])
 }
 
+/// Whether the text of each glyph is on this part of the sheet, from its
+/// cluster, its place and its width. A letter on the edge is drawn on both
+/// pages, and its text is on the one with the middle of it. Dots, marks and
+/// joined shapes go with their letter, wherever they lie themselves.
+fn letters_within(glyphs: &[(usize, f32, f32)], left: f32, right: f32) -> Vec<bool> {
+    let mut within = Vec::with_capacity(glyphs.len());
+    for letter in glyphs.chunk_by(|a, b| a.0 == b.0) {
+        let wide = |g: &&(usize, f32, f32)| g.2 != 0.;
+        let flat = !letter.iter().any(|g| wide(&g));
+        let (from, to) = letter.iter().filter(|g| flat || wide(g)).fold(
+            (f32::MAX, f32::MIN),
+            |(from, to), &(_, x, advance)| {
+                (from.min(x).min(x + advance), to.max(x).max(x + advance))
+            },
+        );
+        let middle = (from + to) / 2.;
+        let is_here = middle >= left && middle < right;
+        within.extend(letter.iter().map(|_| is_here));
+    }
+    within
+}
+
 /// The drawing of the grid on a page of the PDF.
 struct OnCanvas<'a, 'b>(&'a mut Canvas<'b>);
 
@@ -1118,18 +1140,17 @@ impl jadawel_render::Page for OnCanvas<'_, '_> {
         ink: Ink<'_>,
     ) {
         let clusters = Clusters::new(line.glyphs.iter().map(|g| g.byte), line.range.end);
+        let places = line.glyphs.iter().map(|g| (g.byte, x + g.x, g.advance));
+        let mut here = letters_within(&places.collect::<Vec<_>>(), left, right).into_iter();
         for run in line.glyphs.chunk_by(|a, b| ink(a) == ink(b)) {
             let glyphs: Vec<Glyph> = run
                 .iter()
-                .filter(|g| {
+                .zip(here.by_ref())
+                .filter(|(g, _)| {
                     let at = x + g.x;
                     at + g.advance + g.size > left && at - g.size < right
                 })
-                .filter_map(|g| {
-                    // A letter on the edge is drawn on both pages, and its
-                    // text is on the one with the middle of it.
-                    let middle = x + g.x + g.advance / 2.;
-                    let is_here = middle >= left && middle < right;
+                .filter_map(|(g, is_here)| {
                     Some(Glyph {
                         face: g.font.try_face()?,
                         id: g.id,
@@ -1238,6 +1259,25 @@ pub(crate) fn told(outcome: &Outcome, arabic: bool) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The dots of a letter on the edge lie on the next page, and a letter of
+    /// two joined shapes is as long as both.
+    #[test]
+    fn a_letter_on_the_edge_is_on_one_page_with_all_its_parts() {
+        let glyphs = [
+            (4, 96.5, 0.),
+            (4, 88., 10.),
+            (2, 98., 3.),
+            (2, 101., 7.),
+            (0, 108., 5.),
+            (6, 100., 0.),
+        ];
+        let here = [true, true, false, false, false, false];
+        let next = here.map(|is_here| !is_here);
+        assert_eq!(letters_within(&glyphs, 0., 95.), here);
+        assert_eq!(letters_within(&glyphs, 95., 200.), next);
+        assert!(letters_within(&[], 0., 95.).is_empty());
+    }
 
     #[test]
     fn pages_end_between_rows() {

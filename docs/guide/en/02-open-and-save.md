@@ -20,7 +20,9 @@ The **File** menu lists the last ten files you opened or saved under a new name.
 - **Take a file off the list.** Go to it with the arrow keys and press <kbd>Delete</kbd>. The file itself stays where it is.
 - **Clear the list.** Choose **Clear list**. Pinned files stay.
 
-If a file was moved or deleted, Jadawel says so and offers to remove it from the list. The list holds only the paths of the files, and it stays on your computer.
+If a file was moved or deleted, Jadawel says so and offers to remove it from the list. The list holds only the paths of the files, and it stays on your computer. Files in the folder for temporary files, such as an attachment opened from a mail, are not listed.
+
+**Not found** beside a file means that it is no longer at its place, or that its drive is not connected. If a drive is slow to answer, a line at the bottom of the window names the file that is opening, and you can go on working.
 
 ## Read only
 
@@ -123,7 +125,13 @@ To always print the same cells, select them and run **Set print area** from the 
 
 ## Close with unsaved changes
 
-When you close the window with changes that are not saved, Jadawel asks: “Discard unsaved changes?” and says what would be lost. Choose **Discard changes** to close, or **Cancel** to go back.
+When you close the window with changes that are not saved, Jadawel asks whether to save them first.
+
+- **Save** saves the workbook, and then closes the window. A workbook without a file gets a name first, and you see what the file would lose, as with **Ctrl+S**. If you cancel the save, or it fails, the window stays open with your changes.
+- **Keep editing**, <kbd>Esc</kbd> or a click beside the question goes back to the workbook.
+- **Discard changes** closes the window without saving.
+
+On a Mac, **Quit Jadawel** (<kbd>Cmd</kbd>+<kbd>Q</kbd>) asks the same question.
 
 ## A file does not open
 

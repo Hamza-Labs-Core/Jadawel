@@ -16,7 +16,7 @@
 //! 4. Dirty/dialog/IME workbook -> save -> palette "Check for updates" restoring
 //!    `Available` (never auto-installing/exiting) until explicit "Update now"
 //! 5. The question about unsaved changes: Save (in the open file, or through the
-//!    save dialog; both name what the file would lose), Don't save and Cancel, and
+//!    save dialog; both name what the file would lose), Cancel update and Discard changes, and
 //!    what each leaves for the new version to open
 //! 6. Cooperative cancellation on dismiss, racing completion queued right before
 //!    dismissal staying dismissed, live `Checking -> Downloading` progress +
@@ -38,7 +38,7 @@ use jadawel_slint::update::{
     UpdateInjection, RELEASE_PUB_HEX,
 };
 use jadawel_slint::{
-    bind_editor_with_update_backend, EditAction, JadawelEditor, KitText, UpdatePhase,
+    bind_editor_with_update_backend, EditAction, JadawelEditor, KitText, PrintState, UpdatePhase,
 };
 use maktab_kit::update::{
     peers::{Handoff, Initiator, Progress, Stopped},
@@ -106,20 +106,22 @@ fn click_label(component: &impl ComponentHandle, label: &str) {
     );
 }
 
-/// The button, not the text on it or another element of that name.
-fn click_button(component: &impl ComponentHandle, label: &str) {
-    let button = ElementHandle::find_by_accessible_label(component, label)
-        .filter(|e| e.size().width > 0.)
-        .filter(|e| e.accessible_role() == Some(AccessibleRole::Button))
-        // A dialog is above the toolbar.
-        .last()
-        .unwrap_or_else(|| panic!("no button labelled {label:?}"));
-    let (at, size) = (button.absolute_position(), button.size());
-    tap(
-        component.window(),
-        at.x + size.width / 2.,
-        at.y + size.height / 2.,
-    );
+/// Answers the question as a screen reader does: at first it takes no pointer.
+fn answer(ui: &JadawelEditor, label: &str) {
+    let button = |label: &str| {
+        ElementHandle::find_by_accessible_label(ui, label)
+            .filter(|e| e.accessible_role() == Some(AccessibleRole::Button))
+            // The question is above the toolbar.
+            .last()
+    };
+    pump_until("the answers", || {
+        // An event brings the question up on a window that is not drawn.
+        ui.window().dispatch_event(WindowEvent::PointerExited);
+        ui.get_unsaved_open() && button("Discard changes").is_some()
+    });
+    button(label)
+        .unwrap_or_else(|| panic!("no answer {label:?}"))
+        .invoke_accessible_default_action();
 }
 
 fn press_key(window: &slint::Window, text: impl Into<SharedString>) {
@@ -746,6 +748,38 @@ fn cancelling_the_question_keeps_everything_as_it_was() {
     assert!(!ui.get_dirty());
 }
 
+/// The update waits for a job that is on its way to the printer, and asks
+/// about the changes once, after it.
+fn a_print_job_ends_before_the_question() {
+    let (ui, exits, backend, _) = unsaved_editor(EditSession::new_blank(false), None);
+    let wait = || {
+        let end = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < end {
+            pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let state = ui.global::<PrintState>();
+    state.set_open(true);
+    state.set_printing(true);
+    ui.invoke_install_update();
+    wait();
+    assert!(!ui.get_update_asking() && ui.get_dialog().is_empty());
+    assert!(state.get_open());
+    state.set_printing(false);
+    state.set_open(false);
+    pump_until("the question", || ui.get_update_asking());
+    assert_eq!(ui.get_dialog(), "update");
+    press_key(ui.window(), Key::Escape);
+    pump_until("the update is offered again", || {
+        ui.get_update_phase() == UpdatePhase::Available
+    });
+    wait();
+    assert!(!ui.get_update_asking() && ui.get_dialog().is_empty());
+    assert_eq!(backend.handoff_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(exits.load(Ordering::SeqCst), 0);
+}
+
 /// A workbook with a defined name that Jadawel cannot keep.
 fn workbook_with_losses() -> EditSession {
     use std::io::Write;
@@ -779,7 +813,7 @@ fn saving_shows_the_losses_and_brings_the_new_file_back() {
     ui.invoke_install_update();
     pump_until("the question", || ui.get_update_asking());
     if jadawel_slint::ui_has_debug_info() {
-        click_button(&ui, "Save");
+        answer(&ui, "Save");
     } else {
         press_key(ui.window(), Key::Return);
     }
@@ -943,7 +977,7 @@ fn not_saving_brings_back_only_what_was_saved() {
         ui.invoke_install_update();
         pump_until("the question", || ui.get_update_asking());
         if jadawel_slint::ui_has_debug_info() {
-            click_button(&ui, "Don’t save");
+            answer(&ui, "Discard changes");
         } else {
             ui.invoke_update_answer(true);
         }
@@ -1196,6 +1230,7 @@ fn production_update_controller_hardening_guarantees() {
     default_save_path_and_install_dir_save_and_handoff_guards();
     dirty_save_palette_check_stays_available_until_explicit_update_now();
     cancelling_the_question_keeps_everything_as_it_was();
+    a_print_job_ends_before_the_question();
     saving_shows_the_losses_and_brings_the_new_file_back();
     save_writes_the_open_file_and_updates();
     save_names_what_the_open_file_would_lose_before_the_update();

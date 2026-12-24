@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use i_slint_backend_testing::ElementHandle;
 use jadawel_core::model::{
     FreezePanes, HorizontalAlign, MergedRange, SourceFormat, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
 };
@@ -27,8 +28,8 @@ use maktab_kit::print::{
     system::{JobOptions, Printer},
     Cancel, Error, Printout, Result, Setup, Source,
 };
-use slint::platform::{Key, WindowEvent};
-use slint::{ComponentHandle, LogicalSize};
+use slint::platform::{Key, PointerEventButton, WindowEvent};
+use slint::{ComponentHandle, LogicalPosition, LogicalSize};
 
 fn build(paper: &Paper, setup: &Setup) -> Printout {
     paper.build(setup, &Cancel::default()).unwrap()
@@ -841,6 +842,7 @@ fn the_sheet_rests_behind_the_print_window() {
     };
     let mut session = with_old_results();
     session.set_cell_input(0, 0, 0, "6").unwrap();
+    session.mark_saved();
     let source = Some(Path::new("Ledger.xlsx").into());
     bind_editor_with_desktop(&ui, session, source, Arc::new(NoClipboard), desktop).unwrap();
     ui.window().set_size(LogicalSize::new(1360., 840.));
@@ -858,6 +860,40 @@ fn the_sheet_rests_behind_the_print_window() {
         window.dispatch_event(WindowEvent::KeyReleased { text });
     };
     let draft = ui.get_draft();
+    // The toolbar and the formula bar are behind the line with the notes.
+    let kept = || {
+        (
+            (ui.get_dirty(), ui.get_can_undo(), ui.get_draft()),
+            (ui.get_address(), ui.get_active_sheet(), ui.get_zoom()),
+            (ui.get_scroll_x_ratio(), ui.get_scroll_y_ratio()),
+        )
+    };
+    let before = kept();
+    assert!(!ui.get_dirty());
+    let line = ElementHandle::find_by_accessible_label(&ui, told)
+        .next()
+        .expect("the line with the notes");
+    let y = line.absolute_position().y + line.size().height / 2.;
+    for x in (10..1360).step_by(25) {
+        let position = LogicalPosition::new(x as f32, y);
+        let button = PointerEventButton::Left;
+        for event in [
+            WindowEvent::PointerMoved { position },
+            WindowEvent::PointerPressed { position, button },
+            WindowEvent::PointerReleased { position, button },
+            WindowEvent::PointerScrolled {
+                position,
+                delta_x: 0.,
+                delta_y: -60.,
+            },
+        ] {
+            ui.window().dispatch_event(event);
+        }
+        assert_eq!(kept(), before, "at {x}");
+        assert!(state.get_open() && ui.get_dialog().is_empty(), "at {x}");
+    }
+    assert!(!ui.invoke_action(EditAction::Bold, 0));
+    assert_eq!(kept(), before);
     // Save, save as, find, a table, bold, and what gives the keyboard back.
     for id in [0, 101, 40, 78, 2, 110] {
         ui.invoke_run_command(id);
@@ -885,6 +921,37 @@ fn the_sheet_rests_behind_the_print_window() {
     assert!(!STOPPED.load(Ordering::SeqCst));
     assert_eq!(ui.get_draft(), draft);
     assert!(ui.get_grid_has_focus());
+
+    // With changes that are not saved, a running job asks its own question
+    // first, and only that one.
+    GO.store(false, Ordering::SeqCst);
+    ui.set_draft("7".into());
+    assert!(ui.invoke_action(EditAction::Commit, 0) && ui.get_dirty());
+    ctrl_p(&ui);
+    wait(&ui, |s| !s.get_busy() && s.get_can_print());
+    state.invoke_print();
+    wait(&ui, |s| {
+        s.get_printing() && SLOW_JOBS.load(Ordering::SeqCst) == 2
+    });
+    ui.window().dispatch_event(WindowEvent::CloseRequested);
+    assert!(state.get_open() && state.get_asking());
+    assert!(!ui.get_unsaved_open() && ui.get_dialog().is_empty());
+    GO.store(true, Ordering::SeqCst);
+    wait(&ui, |s| !s.get_open());
+    assert!(!ui.get_unsaved_open() && ui.window().is_visible());
+
+    // An idle print window makes room for the question about the changes.
+    ctrl_p(&ui);
+    wait(&ui, |s| !s.get_busy() && s.get_can_print());
+    ui.window().dispatch_event(WindowEvent::CloseRequested);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(5));
+    assert!(!state.get_open() && ui.get_unsaved_open());
+    ui.invoke_print();
+    assert!(!state.get_open(), "nothing opens over the question");
+    press(Key::Escape.into());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(5));
+    assert!(!ui.get_unsaved_open() && ui.get_dirty());
+    assert!(ui.window().is_visible() && ui.get_grid_has_focus());
 }
 
 /// The print window at twice the size, in both languages and appearances.

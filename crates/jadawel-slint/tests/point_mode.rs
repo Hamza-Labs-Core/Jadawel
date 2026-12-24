@@ -417,31 +417,34 @@ fn a_refused_command_keeps_the_keyboard_in_the_formula() {
 }
 
 #[test]
-fn a_question_keeps_the_keyboard_when_the_formula_is_refused() {
+fn a_refused_formula_calls_the_update_off_and_gets_the_keyboard() {
     let w = editor(numbers(false), false);
     go(&w, 5, 3);
     write(&w, "=SUM(A1+)");
+    // As the updater does it.
+    let answers = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+    let (told, weak) = (answers.clone(), w.as_weak());
+    w.on_update_answer(move |agreed| {
+        told.borrow_mut().push(agreed);
+        weak.unwrap().invoke_ask_update(false);
+    });
     w.invoke_ask_update(true);
-    // Save has nowhere to go before the formula is finished, and the question says why.
-    press(&w, &[Key::Return]);
-    assert_eq!(w.get_dialog(), "update");
-    assert_ne!(w.get_message(), "");
     write(&w, "7");
-    assert_eq!(w.get_draft(), "=SUM(A1+)");
-    w.invoke_ask_update(false);
-    assert_eq!(w.get_dialog(), "");
+    assert_eq!(w.get_draft(), "=SUM(A1+)", "the question has the keyboard");
+    // Nothing can be saved before the formula is finished. It is not asked again and
+    // again: the window says why, and goes back to the formula.
+    press(&w, &[Key::Return]);
+    assert_eq!(answers.take(), [false]);
+    assert!(w.get_dialog().is_empty() && !w.get_unsaved_open() && !w.get_update_asking());
+    assert_ne!(w.get_message(), "");
     write(&w, "2");
     assert_eq!(w.get_draft(), "=SUM(A1+2)");
 }
 
 #[test]
-fn the_question_says_what_is_lost() {
+fn the_question_repeats_no_old_message() {
     i_slint_backend_testing::init_no_event_loop();
-    for (other, refused, wanted) in [
-        (true, false, "What you are typing and all other changes"),
-        (true, true, "What you are typing and all other changes"),
-        (false, true, "What you are typing will be lost"),
-    ] {
+    for (other, refused) in [(true, false), (true, true), (false, true)] {
         let w = window(EditSession::new_blank(false), false, 1.);
         if other {
             write(&w, "5");
@@ -457,7 +460,7 @@ fn the_question_says_what_is_lost() {
             (w.get_dialog(), w.get_message()),
             ("discard".into(), "".into())
         );
-        assert!(w.get_discard_note().starts_with(wanted));
+        assert!(w.get_unsaved_open());
     }
 }
 
