@@ -2819,11 +2819,13 @@ fn same_file_identity(a: &Path, b: &Path) -> bool {
 mod tests {
     use super::*;
     use crate::edit::{EditSession, StylePatch};
+    #[cfg(not(target_arch = "wasm32"))]
     use crate::new_name::stick;
     use crate::parser::parse_bytes;
     use crate::security::SecurityLimits;
 
     /// USB sticks with exFAT or FAT32 refuse every hard link.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_new_file_is_saved_without_hard_links() {
         let folder = std::env::temp_dir().join(format!("jadawel-stick-{}", std::process::id()));
