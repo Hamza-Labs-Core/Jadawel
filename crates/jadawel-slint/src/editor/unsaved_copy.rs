@@ -428,6 +428,9 @@ impl Editor {
         self.brush = None;
         self.names = None;
         self.areas = areas::Areas::default();
+        // These go by the revision too, and every workbook starts with the same one.
+        self.entries = entry_rules::State::default();
+        self.told_picture = None;
         self.normalize_selection();
     }
 
