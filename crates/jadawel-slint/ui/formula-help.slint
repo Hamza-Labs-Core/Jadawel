@@ -295,7 +295,7 @@ export component FunctionsDialog inherits Rectangle {
                 accessible-role: groupbox; accessible-label: Tokens.rtl ? "خلايا المثال" : "Cells of the example";
                 // From left to right like the formula, with the letters and the numbers.
                 for letter[i] in ["A", "B", "C", "D"]: Text {
-                    x: 24px + i * 67px; y: 1px; width: 67px; height: 20px; text: letter; font-size: 11px; color: Tokens.ink-body;
+                    x: 24px + i * 62px; y: 1px; width: i == 3 ? 82px : 62px; height: 20px; text: letter; font-size: 11px; color: Tokens.ink-body;
                     horizontal-alignment: center; vertical-alignment: center;
                 }
                 for row in 6: Text {
@@ -303,7 +303,8 @@ export component FunctionsDialog inherits Rectangle {
                     x: 0px; horizontal-alignment: center; vertical-alignment: center;
                 }
                 for content[i] in FormulaHelp.sample: Rectangle {
-                    x: 24px + mod(i, 4) * 67px; y: 21px + floor(i / 4) * 21px; width: 68px; height: 22px;
+                    // The dates need more room than the rest.
+                    x: 24px + mod(i, 4) * 62px; y: 21px + floor(i / 4) * 21px; width: mod(i, 4) == 3 ? 83px : 63px; height: 22px;
                     border-width: 1px; border-color: Tokens.border-card;
                     Text { x: 4px; width: parent.width - 8px; height: 100%; text: content; font-size: 11px; color: Tokens.ink;
                         font-weight: i < 4 ? 600 : 400; vertical-alignment: center; horizontal-alignment: left; overflow: elide; }
