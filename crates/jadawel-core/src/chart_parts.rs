@@ -203,8 +203,14 @@ pub(crate) fn drawing(sheet: &Sheet, paths: &[String]) -> Result<(String, String
             r#"<xdr:twoCellAnchor xmlns:xdr="{X}" xmlns:a="{A}" xmlns:r="{R}" xmlns:c="{C}">"#
         )
         .unwrap();
-        for (tag, row, col) in [("from", a.from_row, a.from_col), ("to", a.to_row, a.to_col)] {
-            write!(xml,"<xdr:{tag}><xdr:col>{col}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{row}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:{tag}>").unwrap();
+        let edges = [
+            ("from", a.from_row, a.from_col, a.from_offset),
+            ("to", a.to_row, a.to_col, a.to_offset),
+        ];
+        for (tag, row, col, offset) in edges {
+            let emu = |px: f32| (f64::from(px) * 9525.).round();
+            let (x, y) = (emu(offset.0), emu(offset.1));
+            write!(xml,"<xdr:{tag}><xdr:col>{col}</xdr:col><xdr:colOff>{x}</xdr:colOff><xdr:row>{row}</xdr:row><xdr:rowOff>{y}</xdr:rowOff></xdr:{tag}>").unwrap();
         }
         write!(xml,r#"<xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="{id}" name="Chart {id}"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="{C}"><c:chart r:id="rId{id}"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor>"#).unwrap();
         write!(

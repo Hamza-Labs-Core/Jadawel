@@ -509,6 +509,8 @@ pub struct Cell {
     pub spill: Option<Arc<Spill>>,
     pub worked_out: WorkedOut,
     pub inputs: InputsBefore,
+    /// What it shows in place of its value, as long as nobody changes that.
+    pub picture: Option<Arc<crate::picture::CellPicture>>,
 }
 
 impl Cell {
@@ -638,6 +640,12 @@ pub struct DrawingAnchor {
     pub to_col: u32,
     pub width_px: Option<f32>,
     pub height_px: Option<f32>,
+    /// How far into its first cell the object begins, to the side and down.
+    pub from_offset: (f32, f32),
+    /// How far into its last cell it ends.
+    pub to_offset: (f32, f32),
+    /// It has a place on the sheet, whatever the size of the cells.
+    pub is_absolute: bool,
 }
 
 impl DrawingAnchor {
@@ -652,13 +660,16 @@ impl DrawingAnchor {
     }
 }
 
-/// Placeholder for an embedded image in a worksheet.
-#[derive(Debug, Clone, PartialEq)]
+/// An embedded image in a worksheet.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct ImagePlaceholder {
     pub name: String,
     pub description: Option<String>,
     pub target_part: Option<String>,
     pub anchor: DrawingAnchor,
+    /// Without it, a frame shows where the image is.
+    pub picture: Option<crate::picture::Picture>,
+    pub is_hidden: bool,
 }
 
 /// Chart type modeled so Jadawel or Rosoom can render full charts later.
@@ -1268,6 +1279,7 @@ pub struct Workbook {
     /// Workbook-level `defaultTableStyle` attribute from `xl/styles.xml`.
     pub default_table_style: Option<String>,
     pub number_formats: HashMap<u32, Arc<str>>,
+    pub(crate) cell_pictures: Arc<crate::picture::CellPictures>,
     pub theme_colors: Vec<Color>,
     pub indexed_colors: Vec<Color>,
     pub defined_names: HashMap<String, String>,
@@ -1363,6 +1375,7 @@ impl Workbook {
             custom_table_styles: Vec::new(),
             default_table_style: None,
             number_formats: HashMap::new(),
+            cell_pictures: Default::default(),
             theme_colors: default_theme_colors(),
             indexed_colors: default_indexed_colors(),
             defined_names: HashMap::new(),

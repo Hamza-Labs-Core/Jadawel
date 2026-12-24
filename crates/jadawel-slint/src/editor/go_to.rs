@@ -73,9 +73,10 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
             return false;
         };
         let mut e = model.borrow_mut();
-        let result = e
-            .commit_here(&w)
-            .and_then(|()| e.go_to_special(kind.as_str()));
+        let result = e.commit_here(&w).and_then(|()| match kind.as_str() {
+            "picture" => e.next_picture(w.get_ui_rtl()),
+            kind => e.go_to_special(kind),
+        });
         e.finish(&w, result)
     });
 }
@@ -159,7 +160,7 @@ impl Editor {
 
     /// Select these areas of the sheet, each from its first cell on, as when somebody drags
     /// to it.
-    fn select_all_of(&mut self, areas: &[MergedRange]) {
+    pub(super) fn select_all_of(&mut self, areas: &[MergedRange]) {
         self.stop_adding();
         let mut areas = areas.iter().map(|area| SelectionRange {
             anchor_row: area.end_row,

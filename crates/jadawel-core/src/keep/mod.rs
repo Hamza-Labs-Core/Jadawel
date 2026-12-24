@@ -211,6 +211,10 @@ impl SpecialCell {
             if name == "cm" && cell.spill.is_some() {
                 continue;
             }
+            // So does a cell with a picture.
+            if name == "vm" && cell.picture().is_some() {
+                continue;
+            }
             let value = node.attribute(name).and_then(|v| v.parse::<u32>().ok());
             if let Some(value) = value.filter(|v| *v > 0) {
                 special.attributes += &format!(" {name}=\"{value}\"");
@@ -279,6 +283,7 @@ fn print(sheet: &Sheet) -> u64 {
         cell.array_range.hash(&mut state);
         cell.spill.is_some().hash(&mut state);
         std::mem::discriminant(&cell.value).hash(&mut state);
+        cell.picture().map(|own| own.index).hash(&mut state);
         match &cell.value {
             CellValue::Empty => {}
             CellValue::Number(n) => n.to_bits().hash(&mut state),

@@ -1030,6 +1030,7 @@ export component JadawelEditor inherits Window {
         { id: 87, ar: "تحديد خاص: الأخطاء", en: "Go to special: errors", keys: "" },
         { id: 88, ar: "تحديد خاص: الخلايا الظاهرة فقط", en: "Go to special: visible cells only", keys: "Alt+;" },
         { id: 89, ar: "تحديد خاص: آخر خلية", en: "Go to special: last cell", keys: "Ctrl+End" },
+        { id: 118, ar: "الصورة التالية", en: "Next picture", keys: "" },
         { id: 110, ar: "طباعة أو حفظ بصيغة PDF…", en: "Print or save as PDF…", keys: "Ctrl+P" },
         { id: 111, ar: "تعيين ناحية الطباعة", en: "Set print area", keys: "" },
         { id: 112, ar: "مسح ناحية الطباعة", en: "Clear print area", keys: "" },
@@ -1186,6 +1187,7 @@ export component JadawelEditor inherits Window {
             root.go-to-special(["blanks","constants","formulas","errors","visible","last"][id - 84]);
             return;
         }
+        if (id == 118) { root.go-to-special("picture"); return; }
         if (id >= 90 && id <= 94) {
             root.run-sheet-tool(["duplicate","up","down","hide","color"][id - 90]);
             return;

@@ -426,10 +426,9 @@ pub fn build_arabic_rtl_workbook() -> Workbook {
         anchor: DrawingAnchor {
             from_row: 8,
             from_col: 0,
-            to_row: 14,
-            to_col: 2,
-            width_px: None,
-            height_px: None,
+            to_row: 15,
+            to_col: 3,
+            ..Default::default()
         },
     });
 
@@ -440,11 +439,11 @@ pub fn build_arabic_rtl_workbook() -> Workbook {
         anchor: DrawingAnchor {
             from_row: 8,
             from_col: 3,
-            to_row: 12,
-            to_col: 4,
-            width_px: None,
-            height_px: None,
+            to_row: 13,
+            to_col: 5,
+            ..Default::default()
         },
+        ..Default::default()
     });
 
     wb.sheets.push(sheet);
@@ -840,10 +839,9 @@ pub fn build_english_ltr_workbook() -> Workbook {
         anchor: DrawingAnchor {
             from_row: 8,
             from_col: 0,
-            to_row: 14,
-            to_col: 3,
-            width_px: None,
-            height_px: None,
+            to_row: 15,
+            to_col: 4,
+            ..Default::default()
         },
     });
 
