@@ -1026,6 +1026,30 @@ fn parts_beyond_the_limit_are_left_out_when_opening() {
 }
 
 #[test]
+fn a_picture_does_not_take_the_place_of_a_chart() {
+    // The picture and the chart after it are too large to be there both.
+    let limits = SecurityLimits {
+        max_drawing_bytes: 2 << 20,
+        ..Default::default()
+    };
+    let note = format!("<!--{}-->", "x".repeat(1 << 20));
+    let source = three_objects("../media/image1.png")
+        .chart("Sheet1", &note)
+        .file("xl/media/image1.png", photo(1))
+        .build("a-chart-first");
+    let mut session = EditSession::open(&source, Some("book.xlsx"), &limits).unwrap();
+    let sheet = &session.workbook().sheets[0];
+    assert_eq!(sheet.charts.len(), 1);
+    assert!(sheet.images[0].picture.is_none());
+    assert!(sheet.images[1].picture.is_some());
+    // The chart is in the file after a change, too.
+    session.set_cell_input(0, 0, 0, "5").unwrap();
+    let saved = save(&session, "a-chart-first");
+    assert!(saved["xl/charts/chart1.xml"].len() > 1 << 20);
+    assert!(names(drawing(&saved, 1)).contains(&"Chart 4"));
+}
+
+#[test]
 fn a_picture_that_compresses_very_well_opens_again() {
     let source = three_objects("../media/image1.png").file("xl/media/image1.png", vec![0; 1 << 20]);
     let session = open(&source.build("blank-picture"));

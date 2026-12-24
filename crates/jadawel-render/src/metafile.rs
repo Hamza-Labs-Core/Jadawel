@@ -269,12 +269,12 @@ fn is_wmf_head(bytes: Bytes<'_>) -> bool {
 }
 
 /// The drawing with this many pixels on its longer side.
-pub(crate) fn draw(bytes: &[u8], edge: u32) -> Option<Pixmap> {
+pub(crate) fn draw(bytes: &[u8], edge: u32, stop: &dyn Fn() -> bool) -> Option<Pixmap> {
     let bytes = Bytes(bytes);
     if is_emf(bytes) {
-        draw_emf(bytes, edge)
+        draw_emf(bytes, edge, stop)
     } else {
-        draw_wmf(bytes, edge)
+        draw_wmf(bytes, edge, stop)
     }
 }
 
@@ -729,6 +729,9 @@ impl Painter {
         to: [f32; 4],
         as_stored: bool,
     ) -> Option<()> {
+        // To unpack it is work too, however small it is drawn.
+        let (across, down, _) = dib_size(head)?;
+        self.spend(across as u64 * down as u64)?;
         let (image, from_below) = read_dib(head, bits)?;
         let [mut left, mut top, mut w, mut h] = part;
         let [mut x, mut y, mut across, mut down] = to;
@@ -785,8 +788,12 @@ impl Painter {
         }
     }
 
-    fn text(&mut self, text: &str, at: Point, area: Option<[f32; 4]>) -> Option<()> {
+    /// `options` say what the box is for: 2 to fill it, 4 to cut the text off at its edges.
+    fn text(&mut self, text: &str, at: Point, area: Option<[f32; 4]>, options: u32) -> Option<()> {
         let place = self.place()?;
+        let cut = area.filter(|_| options & 4 != 0);
+        let cut = cut.map(|area| box_path(area, place));
+        let area = area.filter(|_| options & 2 != 0);
         if let Some(path) = area.and_then(|area| box_path(area, place)) {
             self.fill_with(&path, self.now.paper)?;
         }
@@ -845,7 +852,19 @@ impl Painter {
         } else {
             turn
         };
-        if self.now.has_paper && area.is_none() {
+        let is_upright = turn.rem_euclid(360.) < 0.1;
+        // Mostly the text is not larger than its box.
+        let cut = cut.filter(|path| {
+            let fits = |area: Area| {
+                area.left() <= start.x - back
+                    && area.right() >= start.x - back + wide
+                    && area.top() <= start.y + line - ABOVE * height
+                    && area.bottom() >= start.y + line + UNDER * height
+            };
+            !(is_upright && path.as_ref().is_some_and(|path| fits(path.bounds())))
+        });
+        let has_paper = self.now.has_paper && area.is_none();
+        if has_paper && cut.is_none() {
             let around = Transform::from_translate(start.x, start.y).pre_rotate(turn);
             let area = [
                 -back,
@@ -858,7 +877,7 @@ impl Painter {
             }
         }
         let color = self.now.ink;
-        if turn.rem_euclid(360.) < 0.1 && self.now.clip.is_none() {
+        if is_upright && self.now.clip.is_none() && cut.is_none() {
             let place = Point::from_xy(start.x - back, start.y + line);
             write(
                 &self.shaper,
@@ -878,6 +897,13 @@ impl Painter {
             }
             let mut sheet = Pixmap::new(w as u32, h as u32)?;
             let place = Point::from_xy(4., height);
+            if let (true, Some(_), Some(under)) = (
+                has_paper,
+                &cut,
+                Area::from_xywh(4., (1. - ABOVE) * height, wide, (ABOVE + UNDER) * height),
+            ) {
+                sheet.fill_rect(under, &solid(self.now.paper), Transform::identity(), None);
+            }
             write(
                 &self.shaper,
                 &mut sheet,
@@ -891,13 +917,42 @@ impl Painter {
             let to = Transform::from_translate(start.x, start.y)
                 .pre_rotate(turn)
                 .pre_translate(-back - place.x, line - place.y);
-            let paint = PixmapPaint {
-                opacity: 1.,
-                blend_mode: BlendMode::SourceOver,
-                quality: FilterQuality::Bilinear,
-            };
             let clip = self.now.clip.clone();
-            (self.pixels).draw_pixmap(0, 0, sheet.as_ref(), &paint, to, clip.as_deref());
+            match cut {
+                None => {
+                    let paint = PixmapPaint {
+                        opacity: 1.,
+                        blend_mode: BlendMode::SourceOver,
+                        quality: FilterQuality::Bilinear,
+                    };
+                    (self.pixels).draw_pixmap(0, 0, sheet.as_ref(), &paint, to, clip.as_deref());
+                }
+                // Around the letters, the sheet is empty. So is what goes on after its edge.
+                Some(Some(path)) => {
+                    self.spend(self.touched(path.bounds()))?;
+                    let shader = Pattern::new(
+                        sheet.as_ref(),
+                        SpreadMode::Pad,
+                        FilterQuality::Bilinear,
+                        1.,
+                        to,
+                    );
+                    let paint = Paint {
+                        shader,
+                        ..Paint::default()
+                    };
+                    let same = Transform::identity();
+                    (self.pixels).fill_path(
+                        &path,
+                        &paint,
+                        FillRule::Winding,
+                        same,
+                        clip.as_deref(),
+                    );
+                }
+                // The box has no room at all.
+                Some(None) => {}
+            }
         }
         if align & 1 != 0 {
             // The next text goes on after this one.
@@ -1023,18 +1078,22 @@ fn box_path([left, top, right, bottom]: [f32; 4], place: Transform) -> Option<Pa
     PathBuilder::from_rect(area).transform(place)
 }
 
+/// The width and the height of such an image, and whether its rows go from the bottom to the
+/// top.
+fn dib_size(head: &[u8]) -> Option<(f32, f32, bool)> {
+    let head = Bytes(head);
+    let (w, h) = match head.u32(0)? >= 40 {
+        true => (head.long(4)?, head.long(8)?),
+        false => (head.short(4)?, head.short(6)?),
+    };
+    let is_usable = w >= 1. && h != 0. && f64::from(w) * f64::from(h.abs()) <= MAX_IMAGE as f64;
+    is_usable.then_some((w, h.abs(), h > 0.))
+}
+
 /// An image as Windows keeps it: a head with the colors, and the pixels. Also whether its
 /// rows go from the bottom to the top.
 fn read_dib(head: &[u8], bits: &[u8]) -> Option<(Pixmap, bool)> {
-    let size = Bytes(head);
-    let long = size.u32(0)? >= 40;
-    let (w, h) = match long {
-        true => (size.long(4)?, size.long(8)?),
-        false => (size.short(4)?, size.short(6)?),
-    };
-    if w < 1. || h == 0. || f64::from(w) * f64::from(h.abs()) > MAX_IMAGE as f64 {
-        return None;
-    }
+    let (.., from_below) = dib_size(head)?;
     let mut file = Vec::with_capacity(head.len() + bits.len());
     file.extend_from_slice(head);
     file.extend_from_slice(bits);
@@ -1046,7 +1105,7 @@ fn read_dib(head: &[u8], bits: &[u8]) -> Option<(Pixmap, bool)> {
     for (to, from) in to.iter_mut().zip(image.pixels()) {
         *to = [from.0[0], from.0[1], from.0[2], 255];
     }
-    Some((pixels, h > 0.))
+    Some((pixels, from_below))
 }
 
 /// Text of the older format, and of fonts by the letters they are for.
@@ -1080,7 +1139,7 @@ fn wide_letters(bytes: &[u8]) -> Option<String> {
     String::from_utf16(&units.collect::<Vec<_>>()).ok()
 }
 
-fn draw_emf(file: Bytes<'_>, edge: u32) -> Option<Pixmap> {
+fn draw_emf(file: Bytes<'_>, edge: u32, stop: &dyn Fn() -> bool) -> Option<Pixmap> {
     let frame = file.long_box(24)?;
     // Millimeters and pixels of the device.
     let (device, mm) = (
@@ -1112,7 +1171,7 @@ fn draw_emf(file: Bytes<'_>, edge: u32) -> Option<Pixmap> {
     let mut at = 0usize;
     for _ in 0..MAX_RECORDS {
         let (kind, size) = (file.u32(at)?, file.size(at + 4)?);
-        if size < 8 || size % 4 != 0 {
+        if stop() || size < 8 || size % 4 != 0 {
             return None;
         }
         if kind == 14 {
@@ -1335,8 +1394,8 @@ impl Painter {
                     84 => wide_letters(r.part(r.size(48)?, count * 2)?)?,
                     _ => letters(r.part(r.size(48)?, count)?, self.now.font.charset)?,
                 };
-                let area = (options & 2 != 0).then(|| r.long_box(56)).flatten();
-                self.text(&text, point(36)?, area)?;
+                let area = (options & 6 != 0).then(|| r.long_box(56)).flatten();
+                self.text(&text, point(36)?, area, options)?;
             }
             108 => {
                 let (count, options) = (r.size(16)?, r.u32(20)?);
@@ -1354,7 +1413,7 @@ impl Painter {
                         .map(|b| char::from(*b))
                         .collect(),
                 };
-                self.text(&text, point(8)?, area.filter(|_| options & 2 != 0))?;
+                self.text(&text, point(8)?, area, options)?;
             }
             93 | 94 => self.put(r.size(8)?, Object::Brush(Brush::Other))?,
             95 => {
@@ -1409,7 +1468,7 @@ fn wmf_records(file: Bytes<'_>, start: usize) -> impl Iterator<Item = Option<(u1
     })
 }
 
-fn draw_wmf(file: Bytes<'_>, edge: u32) -> Option<Pixmap> {
+fn draw_wmf(file: Bytes<'_>, edge: u32, stop: &dyn Fn() -> bool) -> Option<Pixmap> {
     let mut start = 0;
     let mut window = None;
     if file.u32(0) == Some(PLACEABLE) {
@@ -1445,6 +1504,9 @@ fn draw_wmf(file: Bytes<'_>, edge: u32) -> Option<Pixmap> {
     let mut painter = Painter::new(pixels, Transform::identity(), one, map);
     for record in records() {
         let (kind, record) = record?;
+        if stop() {
+            return None;
+        }
         if kind == 0 {
             return Some(painter.pixels);
         }
@@ -1552,13 +1614,13 @@ impl Painter {
                     let side = |index: usize| r.short(8 + index * 2);
                     Some([side(0)?, side(1)?, side(2)?, side(3)?])
                 };
-                let area = (options & 2 != 0).then(area).flatten();
-                self.text(&text, point(0)?, area)?;
+                let area = has_box.then(area).flatten();
+                self.text(&text, point(0)?, area, options.into())?;
             }
             0x0521 => {
                 let count = usize::from(r.u16(0)?);
                 let text = letters(r.part(2, count)?, self.now.font.charset)?;
-                self.text(&text, point(2 + count.next_multiple_of(2))?, None)?;
+                self.text(&text, point(2 + count.next_multiple_of(2))?, None, 0)?;
             }
             0x061d => {
                 let to = [r.short(10)?, r.short(8)?, r.short(6)?, r.short(4)?];
@@ -1604,6 +1666,10 @@ impl Painter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn draw(bytes: &[u8], edge: u32) -> Option<Pixmap> {
+        super::draw(bytes, edge, &|| false)
+    }
 
     const RED: [i32; 1] = [0x0000_00ff];
     const BLUE: [i32; 1] = [0x00ff_0000];
@@ -1797,6 +1863,69 @@ mod tests {
         assert!((20..28).contains(&left.unwrap()), "{left:?}");
     }
 
+    #[cfg(feature = "bundled-fonts")]
+    #[test]
+    fn a_text_ends_at_the_edge_of_its_box() {
+        let mut font = longs(&[1, -40, 0, 0, 0, 400, 0, 0]);
+        font.extend("Arial\0".encode_utf16().flat_map(u16::to_le_bytes));
+        font.resize(8 * 4 + 64, 0);
+        // The box is 20 wide, and the letters are not.
+        let newer = |options: i32| {
+            let mut text = longs(&[0, 0, 0, 0, 1, 0, 0, 20, 30, 4, 76, options]);
+            text.extend(longs(&[20, 20, 40, 90, 0]));
+            text.extend("HHHH".encode_utf16().flat_map(u16::to_le_bytes));
+            let records = [(82, font.clone()), (37, longs(&[1])), (84, text)];
+            draw(&emf(&records), 200).unwrap()
+        };
+        let older = |options: i16| {
+            let mut face = shorts(&[-40, 0, 0, 0, 400, 0, 0, 0, 0]);
+            face.extend(b"Arial\0");
+            let mut text = shorts(&[30, 20, 4, options, 20, 20, 40, 90]);
+            text.extend(b"HHHH");
+            let records = [(0x02fb, face), (0x012d, shorts(&[0])), (0x0a32, text)];
+            draw(&wmf(&records), 200).unwrap()
+        };
+        let inked = |pixels: &Pixmap, columns: std::ops::Range<u32>| {
+            let places = columns.flat_map(|x| (0..100).map(move |y| (x, y)));
+            places.filter(|&(x, y)| at(pixels, x, y)[3] > 0).count()
+        };
+        for (cut, free) in [(newer(4), newer(0)), (older(4), older(0x2))] {
+            assert!(inked(&cut, 20..40) > 100);
+            assert_eq!(inked(&cut, 41..200), 0);
+            assert!(inked(&free, 41..200) > 100);
+        }
+        // Filled and cut off, it stands on the color of the paper.
+        let both = newer(6);
+        assert_eq!(at(&both, 21, 85), [255; 4]);
+        assert_eq!(inked(&both, 41..200), 0);
+    }
+
+    #[test]
+    fn an_image_is_paid_for_before_it_is_unpacked() {
+        // Four bytes that say "nothing more" stand for all 16 million pixels.
+        let image = |w: i32, h: i32| {
+            let mut record = longs(&[0, 0, 0, 0, 10, 10, 0, 0, w, h, 80, 44, 124, 4]);
+            record.extend(longs(&[0, COPY as i32, 1, 1]));
+            record.extend(longs(&[40, w, h, 1 | (8 << 16), 1, 4, 0, 0, 1, 0]));
+            record.extend(longs(&[0x00ff_0000]));
+            record.extend([0, 1, 0, 0]);
+            (81, record)
+        };
+        assert!(draw(&emf(&[image(40, 40)]), 100).is_some());
+        assert!(draw(&emf(&vec![image(4000, 4000); 5000]), 100).is_none());
+    }
+
+    #[test]
+    fn a_drawing_stops_when_nobody_waits() {
+        let asked = std::cell::Cell::new(0);
+        let stop = || {
+            asked.set(asked.get() + 1);
+            asked.get() > 3
+        };
+        assert!(super::draw(&sample(), 64, &stop).is_none());
+        assert_eq!(asked.get(), 4);
+    }
+
     /// A drawing with something that is not known gets no half picture.
     #[test]
     fn what_is_not_known_is_refused() {
@@ -1831,7 +1960,8 @@ mod tests {
     #[test]
     fn damaged_files_do_no_harm() {
         let file = sample();
-        for end in 0..file.len() {
+        // The last record has 20 bytes. When its kind and size are there, the picture is whole.
+        for end in 0..file.len() - 12 {
             assert!(draw(&file[..end], 64).is_none(), "{end}");
         }
         for at in 0..file.len() {

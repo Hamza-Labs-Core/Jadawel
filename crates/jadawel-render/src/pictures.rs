@@ -22,6 +22,10 @@ const MIN_EDGE: u32 = 64;
 const KEPT: usize = 256 * 1024 * 1024;
 /// Pictures in view that need more than this get a frame.
 const MOST: usize = 2 * KEPT;
+/// The pixels of all drawings of one print. The rest of them get a frame.
+const PAPER: usize = if cfg!(test) { 8 << 20 } else { KEPT };
+/// The sizes on paper are this many pixels apart, so that boxes of almost one size share.
+const PAPER_STEP: u32 = 64;
 
 /// Told when a picture is ready to be drawn.
 type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -38,6 +42,7 @@ pub(crate) enum Seen {
 #[derive(Default)]
 pub(crate) struct Pictures {
     shelf: Arc<Mutex<Shelf>>,
+    paper: Mutex<Paper>,
     wake: Option<Wake>,
 }
 
@@ -59,6 +64,8 @@ struct Held {
     has_more: bool,
     /// The last time that something was drawn with it.
     seen: u64,
+    /// So many bytes of it had no room beside the others in view.
+    missed: Option<usize>,
 }
 
 impl Held {
@@ -67,15 +74,36 @@ impl Held {
     }
 }
 
+/// A picture that somebody waits for.
+struct Wanted {
+    picture: Picture,
+    edge: u32,
+    seen: u64,
+}
+
+/// A drawing in pixels, premultiplied, with its width and its height.
+pub(crate) type Drawn = (Arc<[u8]>, (u32, u32));
+
+/// The drawings of one print. A picture is kept with its pixels, so that no other one can
+/// have its key.
+#[derive(Default)]
+struct Paper {
+    drawn: HashMap<(Key, u32), (Picture, Option<Drawn>)>,
+    size: usize,
+    is_full: bool,
+}
+
 #[derive(Default)]
 struct Shelf {
     held: HashMap<Key, Held>,
-    waiting: VecDeque<(Picture, u32)>,
+    waiting: VecDeque<Wanted>,
+    /// The one that is being read, and its size.
+    reading: Option<(Key, u32)>,
     is_working: bool,
     now: u64,
 }
 
-fn open(shelf: &Mutex<Shelf>) -> MutexGuard<'_, Shelf> {
+fn open<T>(shelf: &Mutex<T>) -> MutexGuard<'_, T> {
     shelf.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -88,9 +116,10 @@ impl Shelf {
             edge,
             has_more,
             seen: self.now,
+            missed: None,
         };
         let key = key(&held.picture);
-        self.held.remove(&key);
+        let before = self.held.remove(&key);
         let mut size = held.size() + self.held.values().map(Held::size).sum::<usize>();
         while size > KEPT {
             // What is in view stays. Otherwise it would be read again and again.
@@ -101,9 +130,48 @@ impl Shelf {
             size -= self.held.remove(&old).map_or(0, |held| held.size());
         }
         if size > MOST {
+            held.missed = Some(held.size());
             held.pixels = None;
+            // A smaller one is better than a frame.
+            if let Some(before) = before {
+                (held.pixels, held.edge) = (before.pixels, before.edge);
+            }
         }
         self.held.insert(key, held);
+    }
+
+    /// The first picture that waits and is still in view.
+    fn next(&mut self) -> Option<Wanted> {
+        let now = self.now;
+        self.waiting.retain(|wanted| wanted.seen >= now);
+        self.waiting.pop_front()
+    }
+
+    /// Pictures that had no room get another chance when there is some now. Returns whether
+    /// one of them does.
+    fn make_room(&mut self) -> bool {
+        let now = self.now;
+        let in_view = self.held.values().filter(|h| h.seen >= now);
+        let mut size: usize = in_view.map(Held::size).sum();
+        let mut fits = Vec::new();
+        for (key, held) in &self.held {
+            let Some(missed) = held.missed.filter(|_| held.seen >= now) else {
+                continue;
+            };
+            let more = missed.saturating_sub(held.size());
+            if size + more <= MOST {
+                size += more;
+                fits.push(*key);
+            }
+        }
+        self.held.retain(|key, held| {
+            let has_room = fits.contains(key);
+            if has_room {
+                held.missed = None;
+            }
+            !has_room || held.pixels.is_some()
+        });
+        !fits.is_empty()
     }
 }
 
@@ -121,6 +189,14 @@ impl Pictures {
         open(&self.shelf).now += 1;
     }
 
+    /// The view is complete, so it is known which pictures are in it.
+    pub fn end_page(&self) {
+        let has_room = open(&self.shelf).make_room();
+        if let Some(wake) = self.wake.as_ref().filter(|_| has_room) {
+            wake();
+        }
+    }
+
     /// The picture for a place of this many pixels on its longer side.
     pub fn get(&self, picture: &Picture, pixels: f32) -> Seen {
         let edge = (pixels.clamp(1., MAX_EDGE as f32).ceil() as u32)
@@ -133,7 +209,7 @@ impl Pictures {
             held.seen = now;
             match &held.pixels {
                 None => return Seen::Never,
-                Some(pixels) if held.edge >= edge || !held.has_more => {
+                Some(pixels) if held.edge >= edge || !held.has_more || held.missed.is_some() => {
                     return Seen::Ready(pixels.clone())
                 }
                 Some(pixels) => small = Some(pixels.clone()),
@@ -141,8 +217,16 @@ impl Pictures {
         }
         if let Some(wake) = &self.wake {
             let wanted = key(picture);
-            if !(shelf.waiting.iter()).any(|(p, size)| key(p) == wanted && *size >= edge) {
-                shelf.waiting.push_back((picture.clone(), edge));
+            let mut waiting = shelf.waiting.iter_mut();
+            let is_read = |(key, size): (Key, u32)| key == wanted && size >= edge;
+            if let Some(waits) = waiting.find(|w| key(&w.picture) == wanted) {
+                (waits.edge, waits.seen) = (waits.edge.max(edge), now);
+            } else if !shelf.reading.is_some_and(is_read) {
+                shelf.waiting.push_back(Wanted {
+                    picture: picture.clone(),
+                    edge,
+                    seen: now,
+                });
             }
             if shelf.is_working || self.work(wake.clone()) {
                 shelf.is_working = true;
@@ -152,16 +236,47 @@ impl Pictures {
             shelf.waiting.clear();
         }
         drop(shelf);
-        let read = read(picture, edge);
+        let read = read(picture, edge, &|| false);
         let mut shelf = open(&self.shelf);
         shelf.put(picture.clone(), edge, read);
         let pixels = shelf.held.get(&key(picture)).and_then(|h| h.pixels.clone());
         pixels.map_or(Seen::Never, Seen::Ready)
     }
 
-    /// The same for paper, which waits for it. Nothing is kept.
-    pub fn read_now(picture: &Picture) -> Option<Pixmap> {
-        read(picture, MAX_EDGE).map(|read| read.pixels)
+    /// A drawing for a place on paper of this many pixels on its longer side. Everything that
+    /// is printed with it at this size shares the same pixels.
+    pub fn on_paper(
+        &self,
+        picture: &Picture,
+        pixels: f32,
+        stop: &dyn Fn() -> bool,
+    ) -> Option<Drawn> {
+        let edge = (pixels.clamp(1., MAX_EDGE as f32).ceil() as u32).next_multiple_of(PAPER_STEP);
+        let key = (key(picture), edge);
+        let mut paper = open(&self.paper);
+        if let Some((_, drawn)) = paper.drawn.get(&key) {
+            return drawn.clone();
+        }
+        if paper.is_full {
+            return None;
+        }
+        let read = read(picture, edge, stop);
+        if stop() {
+            return None;
+        }
+        let mut drawn = read.map(|read| {
+            let size = (read.pixels.width(), read.pixels.height());
+            (Arc::from(read.pixels.take()), size)
+        });
+        let size = drawn.as_ref().map_or(0, |(data, _): &Drawn| data.len());
+        if paper.size + size > PAPER {
+            paper.is_full = true;
+            drawn = None;
+        } else {
+            paper.size += size;
+        }
+        paper.drawn.insert(key, (picture.clone(), drawn.clone()));
+        drawn
     }
 
     /// Start to read what waits. It stops when nothing is left.
@@ -170,18 +285,18 @@ impl Pictures {
         let work = move || loop {
             let next = {
                 let mut shelf = open(&shelf);
-                let next = shelf.waiting.front().cloned();
+                let next = shelf.next();
                 shelf.is_working = next.is_some();
+                shelf.reading = next.as_ref().map(|w| (key(&w.picture), w.edge));
                 next
             };
-            let Some((picture, edge)) = next else {
+            let Some(Wanted { picture, edge, .. }) = next else {
                 return;
             };
-            let read = read(&picture, edge);
+            let read = read(&picture, edge, &|| false);
             {
                 let mut shelf = open(&shelf);
-                // While it was being read, it stayed first, so that nobody asked again.
-                shelf.waiting.pop_front();
+                shelf.reading = None;
                 shelf.put(picture, edge, read);
             }
             wake();
@@ -196,7 +311,8 @@ struct Read {
     has_more: bool,
 }
 
-fn read(picture: &Picture, edge: u32) -> Option<Read> {
+/// `stop` says when nobody waits for it any more.
+fn read(picture: &Picture, edge: u32, stop: &dyn Fn() -> bool) -> Option<Read> {
     // Someone else's file must not end the app.
     let read = || {
         let svg = picture.svg.as_deref().and_then(|svg| svg::draw(svg, edge));
@@ -208,7 +324,7 @@ fn read(picture: &Picture, edge: u32) -> Option<Read> {
         svg.or_else(|| match metafile::is_metafile(&picture.bytes) {
             true => {
                 // Thin lines and small letters need more pixels than there is room for.
-                let pixels = metafile::draw(&picture.bytes, edge.max(MAX_EDGE / 2))?;
+                let pixels = metafile::draw(&picture.bytes, edge.max(MAX_EDGE / 2), stop)?;
                 let size = (pixels.width(), pixels.height());
                 shrink(pixels.take(), size, edge)
             }
@@ -281,12 +397,8 @@ pub(crate) fn is_drawing(picture: &Picture) -> bool {
     picture.svg.is_some() || svg::is_svg(bytes) || metafile::is_metafile(bytes)
 }
 
-/// The width and the height of a picture, as its file says.
+/// The width and the height of a picture with pixels, as its file says.
 pub(crate) fn size(picture: &Picture) -> Option<(f32, f32)> {
-    if is_drawing(picture) {
-        let read = read(picture, MIN_EDGE)?;
-        return Some((read.pixels.width() as f32, read.pixels.height() as f32));
-    }
     let reader = ImageReader::new(Cursor::new(&picture.bytes)).with_guessed_format();
     let (w, h) = reader.ok()?.into_dimensions().ok()?;
     Some((w as f32, h as f32))
@@ -366,6 +478,82 @@ mod tests {
         assert_eq!(size(pictures.get(&a, 200.)), (64, 64));
         told.recv_timeout(long).unwrap();
         assert_eq!(size(pictures.get(&a, 200.)), (256, 256));
+    }
+
+    fn drawing(id: usize) -> Picture {
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" id="d{id}" viewBox="0 0 8 8"><path d="M0 0h8v8z" fill="#1f6675"/></svg>"##
+        );
+        Picture::new(svg.into_bytes().into())
+    }
+
+    #[test]
+    fn copies_of_a_drawing_share_their_pixels_on_paper() {
+        let pictures = Pictures::default();
+        let icon = drawing(0);
+        // 20 by 20 on the sheet, with 300 dots per inch.
+        let drawn = || pictures.on_paper(&icon.clone(), 62.5, &|| false).unwrap();
+        let first = drawn();
+        assert_eq!(first.1, (64, 64));
+        assert!((0..200).all(|_| Arc::ptr_eq(&first.0, &drawn().0)));
+        assert_eq!(open(&pictures.paper).size, 64 * 64 * 4);
+        // Another size has its own pixels, with the largest one as the end.
+        let large = pictures.on_paper(&icon, 512., &|| false).unwrap();
+        assert_eq!(large.1, (512, 512));
+    }
+
+    #[test]
+    fn many_drawings_do_not_fill_the_memory() {
+        let pictures = Pictures::default();
+        let drawings: Vec<_> = (0..200).map(drawing).collect();
+        let is_there = |d: &Picture| pictures.on_paper(d, 512., &|| false).is_some();
+        // Each one takes a megabyte.
+        assert_eq!(drawings.iter().filter(|d| is_there(d)).count(), 8);
+        assert_eq!(open(&pictures.paper).size, PAPER);
+        assert!(is_there(&drawings[0]), "it is there already");
+    }
+
+    #[test]
+    fn a_print_that_was_stopped_keeps_nothing() {
+        let pictures = Pictures::default();
+        assert!(pictures.on_paper(&drawing(0), 64., &|| true).is_none());
+        assert!(pictures.on_paper(&drawing(0), 64., &|| false).is_some());
+    }
+
+    #[test]
+    fn a_picture_without_room_comes_when_there_is_some() {
+        let mut shelf = Shelf::default();
+        let (a, b) = (picture(4, 4), picture(5, 5));
+        let read = |p: &Picture| super::read(p, MIN_EDGE, &|| false);
+        shelf.put(a.clone(), 64, read(&a));
+        shelf.put(b.clone(), 64, None);
+        let missing = shelf.held.get_mut(&key(&b)).unwrap();
+        missing.missed = Some(MOST);
+        assert!(!shelf.make_room(), "the other one is in view");
+        shelf.now += 1;
+        shelf.held.get_mut(&key(&b)).unwrap().seen = shelf.now;
+        assert!(shelf.make_room());
+        assert!(!shelf.held.contains_key(&key(&b)), "it is read again");
+        // A damaged one is not.
+        shelf.put(b.clone(), 64, None);
+        assert!(!shelf.make_room());
+    }
+
+    #[test]
+    fn what_is_out_of_view_is_not_read() {
+        let mut shelf = Shelf::default();
+        let wanted = |picture: Picture, seen| Wanted {
+            picture,
+            edge: 64,
+            seen,
+        };
+        let (old, new) = (picture(4, 4), picture(5, 5));
+        shelf
+            .waiting
+            .extend([wanted(old, 0), wanted(new.clone(), 1)]);
+        shelf.now = 1;
+        assert!(shelf.next().is_some_and(|w| key(&w.picture) == key(&new)));
+        assert!(shelf.next().is_none());
     }
 
     #[test]

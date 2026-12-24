@@ -2270,7 +2270,13 @@ fn parse_drawing(
     preserved: &mut PreservedParts,
     limits: &SecurityLimits,
 ) {
-    for anchor_node in doc.root_element().children().filter(|n| n.is_element()) {
+    // All charts come before the first picture. Pictures may use up what is left of the limits
+    // that they share.
+    let anchors = || doc.root_element().children().filter(|n| n.is_element());
+    let anchors = anchors()
+        .map(|n| (n, false))
+        .chain(anchors().map(|n| (n, true)));
+    for (anchor_node, reads_pictures) in anchors {
         let tag = anchor_node.tag_name().name();
         if tag != "twoCellAnchor" && tag != "oneCellAnchor" && tag != "absoluteAnchor" {
             continue;
@@ -2278,6 +2284,9 @@ fn parse_drawing(
         let anchor = parse_drawing_anchor(anchor_node);
 
         for child in anchor_node.children().filter(|n| n.is_element()) {
+            if (child.tag_name().name() == "pic") != reads_pictures {
+                continue;
+            }
             match child.tag_name().name() {
                 "pic" => {
                     let mut img_name = "Image".to_string();

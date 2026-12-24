@@ -358,7 +358,9 @@ fn a_cell_says_what_its_picture_shows_and_looking_changes_nothing() {
         key(&w, Key::F2);
         key(&w, Key::Return);
         assert!(!w.get_can_undo());
-        assert!(w.invoke_navigate(1, 0, false));
+        // Return went one cell down.
+        assert_eq!(w.get_address(), "A3");
+        assert!(w.invoke_navigate(-1, 0, false));
         assert_eq!(w.get_display_value(), wanted.as_str());
         assert!(w.invoke_action(A::Clear, 0));
         assert_eq!(w.get_display_value(), "");
@@ -394,6 +396,32 @@ fn pictures_are_printed() {
                 .unwrap();
         }
     }
+}
+
+/// An EMF drawing with a color gradient, which cannot be drawn.
+fn gradient() -> Vec<u8> {
+    let mut file = Vec::new();
+    let head = [0, 0, 200, 100, 0, 0, 5000, 2500, 0x464d_4520, 0x10000];
+    let device = [0, 0, 0, 0, 0, 0, 800, 400, 200, 100];
+    let head: Vec<i32> = head.into_iter().chain(device).collect();
+    for (kind, data) in [(1, head), (118, vec![0; 6]), (14, vec![0, 0, 20])] {
+        let size = data.len() as i32 * 4 + 8;
+        let numbers = [kind, size].into_iter().chain(data);
+        file.extend(numbers.flat_map(i32::to_le_bytes));
+    }
+    file
+}
+
+#[test]
+fn a_print_says_when_a_picture_is_missing() {
+    let mut book = open(&boats(false)).workbook().clone();
+    let printed = to_pdf(book.clone(), None, "Boats").unwrap();
+    assert!(!printed.partial);
+    let mark = book.sheets[0].images[1].picture.as_mut().unwrap();
+    mark.bytes = gradient().into();
+    mark.svg = None;
+    let printed = to_pdf(book, None, "Boats").unwrap();
+    assert!(printed.partial);
 }
 
 #[test]

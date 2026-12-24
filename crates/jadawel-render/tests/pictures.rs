@@ -159,11 +159,12 @@ fn a_picture_in_a_cell_keeps_its_shape() {
     let picture = Picture::new(bytes.into());
     let paper = RenderTheme::light().paper;
     let paper = [paper.r, paper.g, paper.b];
-    let places = [(110, 80), (140, 80), (170, 80)];
+    // Half as wide as the cell, which goes from 100 to 180.
+    let places = [(110, 80), (130, 80), (150, 80), (170, 80)];
     for (across, wanted) in [
-        (HorizontalAlign::Left, [RED, paper, paper]),
-        (HorizontalAlign::General, [paper, RED, paper]),
-        (HorizontalAlign::Right, [paper, paper, RED]),
+        (HorizontalAlign::Left, [RED, RED, paper, paper]),
+        (HorizontalAlign::General, [paper, RED, RED, paper]),
+        (HorizontalAlign::Right, [paper, paper, RED, RED]),
     ] {
         let in_cell = InCell {
             across,
