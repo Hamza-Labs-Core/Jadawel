@@ -325,7 +325,11 @@ fn main() {
     jadawel_slint::recent::remember(&window);
     window.set_app_menu(cfg!(target_os = "macos"));
     // The computer shuts down, or the user signs out: the window gets no time to ask.
-    maktab_kit::session::install(&window, |window| window.invoke_keep_now());
+    maktab_kit::session::install(
+        &window,
+        |window, left| window.invoke_keep_now(left.as_millis() as i64),
+        |window| window.get_unsaved_open(),
+    );
     // The window outlives the terminal the app was started from.
     console::detach();
     if let Err(e) = window.run() {

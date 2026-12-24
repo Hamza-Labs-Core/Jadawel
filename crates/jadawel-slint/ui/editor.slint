@@ -189,7 +189,7 @@ export component JadawelEditor inherits Window {
         unsaved.ask();
     }
     /// The session ends: have a copy of the unsaved work when this returns.
-    callback keep-now();
+    callback keep-now(duration) -> bool;
     /// The window may close with what is not saved, so no copy of it stays.
     callback let-work-go();
     /// The copy of unsaved work that is on offer: its file, its age and what it lacks.
@@ -197,6 +197,8 @@ export component JadawelEditor inherits Window {
     in property <string> offer-when;
     in property <string> offer-note;
     out property <bool> offer-open: recovered.open;
+    // Says what is on offer, in the language that the window has now.
+    callback tell-offer();
     callback answer-offer(RecoveredAnswer);
     public function offer-work() {
         root.formats-open = false;
@@ -882,7 +884,7 @@ export component JadawelEditor inherits Window {
             root.page-chosen(root.white-page);
         }
     }
-    changed ui-rtl => { root.ui-rtl-changed(root.ui-rtl); }
+    changed ui-rtl => { root.ui-rtl-changed(root.ui-rtl); if recovered.open { root.tell-offer(); } }
     changed update-installing => {
         if (root.update-installing) {
             root.inline-edit = false;

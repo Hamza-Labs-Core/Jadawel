@@ -8,7 +8,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use jadawel_core::losses::LossKind;
 use jadawel_core::recovery as copy;
 use jadawel_core::SourceFormat;
-use maktab_kit::recovery::{self, About, Failure, Found, Kind, Made, Recovery, State, LAST_COPY};
+use maktab_kit::recovery::{self, About, Failure, Found, Kind, Made, Recovery, State};
 
 use super::*;
 use crate::{loss_text, RecoveredAnswer};
@@ -64,10 +64,21 @@ pub(super) struct Copies {
 pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
     let weak = win.as_weak();
     let model = editor.clone();
-    win.on_keep_now(move || {
+    win.on_keep_now(move |left| {
         // This can come in the middle of a command. The last copy has to do then.
-        if let (Some(w), Ok(mut e)) = (weak.upgrade(), model.try_borrow_mut()) {
-            e.copy_now(&w);
+        match (weak.upgrade(), model.try_borrow_mut()) {
+            (Some(w), Ok(mut e)) => {
+                let left = Duration::from_millis(left.try_into().unwrap_or_default());
+                e.copy_now(&w, left)
+            }
+            _ => false,
+        }
+    });
+    let weak = win.as_weak();
+    let model = editor.clone();
+    win.on_tell_offer(move || {
+        if let (Some(w), Ok(e)) = (weak.upgrade(), model.try_borrow()) {
+            e.tell_offer(&w);
         }
     });
     let model = editor.clone();
@@ -237,17 +248,20 @@ impl Editor {
         self.copies.recovery = Some(recovery);
     }
 
-    /// The session ends. Have a copy of everything when this returns.
-    fn copy_now(&mut self, w: &Window) {
+    /// The session ends. Whether nothing is missing in the copy when this returns, after no
+    /// longer than `left`.
+    fn copy_now(&mut self, w: &Window, left: Duration) -> bool {
         if self.work_may_go(w) || !self.has_unsaved_work(w) {
-            return;
+            return true;
         }
-        if let Some(mut recovery) = self.copies.recovery.take() {
-            let (state, about) = (self.work_state(w), self.about_work(w));
-            let kept = recovery.copy_now(state, about, LAST_COPY, || self.copy_maker());
-            tracing::info!(kept, "the session ends with unsaved work");
-            self.copies.recovery = Some(recovery);
-        }
+        let Some(mut recovery) = self.copies.recovery.take() else {
+            return false;
+        };
+        let (state, about) = (self.work_state(w), self.about_work(w));
+        let kept = recovery.copy_now(state, about, left, || self.copy_maker());
+        tracing::info!(kept, "the session ends with unsaved work");
+        self.copies.recovery = Some(recovery);
+        kept
     }
 
     /// The work is saved, or undone to what is saved.
@@ -291,8 +305,15 @@ impl Editor {
     /// Offer the first copy that was found, as soon as nothing else is asked. Not over work:
     /// it is restored in this window.
     fn offer(&mut self, w: &Window) {
+        if self.tell_offer(w) && w.get_nothing_asked() && !self.has_unsaved_work(w) {
+            w.invoke_offer_work();
+        }
+    }
+
+    /// What is on offer, in the language of the window. Whether there is anything.
+    fn tell_offer(&self, w: &Window) -> bool {
         let Some(found) = self.copies.found.offers.first() else {
-            return;
+            return false;
         };
         let arabic = w.get_ui_rtl();
         w.set_offer_name(found.name("").into());
@@ -301,9 +322,7 @@ impl Editor {
         let lost: Vec<_> = lost.map(|name| copy::loss_named(name)).collect();
         let note = loss_text::for_recovered(&lost, arabic).unwrap_or_default();
         w.set_offer_note(note.into());
-        if w.get_nothing_asked() && !self.has_unsaved_work(w) {
-            w.invoke_offer_work();
-        }
+        true
     }
 
     fn answer_offer(&mut self, w: &Window, answer: RecoveredAnswer) {

@@ -147,7 +147,7 @@ pub fn write_excel(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
 pub(crate) struct Budget {
     part_bytes: usize,
     total_bytes: usize,
-    /// XML nodes of one part.
+    /// XML nodes of one part, in whole millions.
     nodes: usize,
 }
 
@@ -203,9 +203,10 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
         fn charge_nodes(&mut self, count: usize) -> Result<()> {
             let next_nodes = self.part_nodes.saturating_add(count);
             if next_nodes > self.total_written.budget.nodes {
-                return Err(JadawelError::SecurityLimit(
-                    "serialized XML part exceeds the reader node limit".to_string(),
-                ));
+                return Err(JadawelError::SecurityLimit(format!(
+                    "serialized XML part exceeds {},000,000 reader node limit",
+                    self.total_written.budget.nodes / 1_000_000
+                )));
             }
             self.part_nodes = next_nodes;
             Ok(())
