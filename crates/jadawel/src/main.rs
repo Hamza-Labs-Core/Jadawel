@@ -22,6 +22,7 @@ use jadawel_core::{parse_file, SecurityLimits};
 use jadawel_render::{RenderTheme, Renderer};
 use jadawel_slint::demo_workbook;
 use jadawel_slint::reopen::{start_window, Opening};
+use jadawel_slint::shared;
 use jadawel_slint::update::default_update_config;
 
 /// The name of the app, for the title of a message box.
@@ -192,7 +193,9 @@ USAGE:
   jadawel new [--rtl|--ltr] [--force] <OUT.xlsx>
   jadawel export [--format=xlsx|csv|tsv|pdf] [--sheet N] [--force] [--allow-partial] <IN> -o <OUT>
 
-Without a file, Jadawel opens a blank workbook. `jadawel edit [FILE]` does the same.";
+Without a file, Jadawel opens a blank workbook. `jadawel edit [FILE]` does the same.
+Language and theme are in Settings, for all Maktab apps. --rtl (Arabic), --ltr (English)
+and --dark count for this start only.";
 
 /// What the app was started with: the shortcut passes nothing, and a file
 /// opened from the desktop comes as its path.
@@ -325,9 +328,10 @@ fn main() {
         }
         return;
     }
+    shared::start(&start.opening);
     let window = start_window(&start.opening, args.is_empty(), default_update_config, None)
         .unwrap_or_else(|e| fail_window(&e));
-    jadawel_slint::page::remember(&window);
+    shared::install(&window);
     jadawel_slint::recent::remember(&window);
     // The window outlives the terminal the app was started from.
     console::detach();
@@ -339,6 +343,8 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use maktab_kit::settings;
+    use maktab_kit::shared::{Choices, Language, Theme};
 
     #[test]
     fn cli_new_and_export_roundtrip() {
@@ -392,10 +398,19 @@ mod tests {
     fn start(args: &[&str]) -> Result<JadawelEditor, String> {
         init_platform();
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-        let win = Start::parse(&args)?
-            .expect("not a call for help")
-            .opening
-            .window()?;
+        let opening = Start::parse(&args)?.expect("not a call for help").opening;
+        // On a computer in Arabic, with the choices in memory only.
+        settings::start_in(
+            None,
+            Choices {
+                language: Some(Language::Arabic),
+                theme: Some(Theme::Light),
+                ..Choices::default()
+            },
+        );
+        shared::start(&opening);
+        let win = opening.window()?;
+        shared::install(&win);
         win.window().set_size(LogicalSize::new(1360., 840.));
         win.show().unwrap();
         Ok(win)
@@ -511,13 +526,16 @@ mod tests {
     /// A double-click, Open with, and a file dropped on the icon pass its path.
     #[test]
     fn a_new_workbook_follows_the_window_and_brings_nothing_back() {
+        let win = start(&[]).unwrap();
         for (rtl, dark) in [(false, false), (true, true)] {
-            let win = start(&[]).unwrap();
-            win.set_ui_rtl(rtl);
-            win.set_dark_theme(dark);
-            let args = jadawel_slint::reopen::look_args(&win);
-            assert!(!args.is_empty(), "a start without arguments is a plain one");
-            let new = start(&args).unwrap();
+            // The commands of the window change the choice for all Maktab apps.
+            if win.get_ui_rtl() != rtl {
+                win.invoke_switch_language();
+            }
+            if win.get_dark_theme() != dark {
+                win.invoke_switch_theme();
+            }
+            let new = start(&[jadawel_slint::reopen::NEW_WORKBOOK]).unwrap();
             assert_eq!((new.get_ui_rtl(), new.get_dark_theme()), (rtl, dark));
             assert_eq!(new.get_sheet_rtl(), rtl);
             assert!(new.get_workbook_path().is_empty() && !new.get_dirty());
@@ -540,7 +558,7 @@ mod tests {
                 assert_eq!(win.get_draft(), "first", "{file}");
                 assert_eq!(win.get_workbook_path(), file.as_str());
                 assert!(win.get_on_disk() && !win.get_read_only(), "{file}");
-                assert!(!win.get_ui_rtl(), "the window follows {file}");
+                assert!(win.get_ui_rtl(), "{file} does not change the language");
                 // Looking around changes nothing either.
                 assert!(win.invoke_navigate(1, 1, false));
                 closes_without_a_question(&win);
@@ -552,7 +570,7 @@ mod tests {
     }
 
     #[test]
-    fn the_window_follows_the_file_and_the_flags() {
+    fn the_window_follows_the_settings_and_the_flags() {
         let folder = Folder::new("flags");
         let file = xlsx(
             &folder,
@@ -560,7 +578,7 @@ mod tests {
             vec![sheet("أول", true, "واحد"), sheet("Two", false, "two")],
         );
         let win = start(&[&file]).unwrap();
-        assert!(win.get_ui_rtl());
+        assert!(win.get_ui_rtl() && !win.get_dark_theme());
         let win = start(&[&file, "--sheet", "1", "--ltr", "--dark"]).unwrap();
         assert_eq!(
             (win.get_active_sheet(), win.get_draft().as_str()),

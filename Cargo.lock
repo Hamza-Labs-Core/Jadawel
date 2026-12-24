@@ -1879,6 +1879,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "guide-build"
+version = "0.1.48"
+dependencies = [
+ "maktab-kit",
+]
+
+[[package]]
 name = "guillotiere"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2745,7 +2752,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jadawel"
-version = "0.1.46"
+version = "0.1.48"
 dependencies = [
  "i-slint-backend-testing",
  "jadawel-core",
@@ -2760,7 +2767,7 @@ dependencies = [
 
 [[package]]
 name = "jadawel-core"
-version = "0.1.46"
+version = "0.1.48"
 dependencies = [
  "chardetng",
  "chrono",
@@ -2777,7 +2784,7 @@ dependencies = [
 
 [[package]]
 name = "jadawel-render"
-version = "0.1.46"
+version = "0.1.48"
 dependencies = [
  "jadawel-core",
  "nosos-text",
@@ -2788,10 +2795,11 @@ dependencies = [
 
 [[package]]
 name = "jadawel-slint"
-version = "0.1.46"
+version = "0.1.48"
 dependencies = [
  "arboard",
  "clipboard-win",
+ "guide-build",
  "i-slint-backend-testing",
  "jadawel-core",
  "jadawel-render",
@@ -3102,8 +3110,8 @@ dependencies = [
 
 [[package]]
 name = "maktab-kit"
-version = "0.9.21"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?rev=ae265eafdf11d2d2a229167d5bf247cdf4c1336a#ae265eafdf11d2d2a229167d5bf247cdf4c1336a"
+version = "0.9.23"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?rev=b4905a71d0dc3ee2b713d1800bafa7a8cf4755e1#b4905a71d0dc3ee2b713d1800bafa7a8cf4755e1"
 dependencies = [
  "ed25519-dalek",
  "flate2",
@@ -3127,7 +3135,7 @@ dependencies = [
 [[package]]
 name = "maktab-print"
 version = "0.9.13"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?rev=ae265eafdf11d2d2a229167d5bf247cdf4c1336a#ae265eafdf11d2d2a229167d5bf247cdf4c1336a"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?rev=b4905a71d0dc3ee2b713d1800bafa7a8cf4755e1#b4905a71d0dc3ee2b713d1800bafa7a8cf4755e1"
 dependencies = [
  "hayro",
  "image",

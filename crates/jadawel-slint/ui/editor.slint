@@ -5,6 +5,7 @@ import {
     ResizeFrame, Tokens, Accents, KitText, PaletteItem, TooltipLayer, TooltipState,
     IconButton, StateIcon, StateKind, Icon, Tooltip, FormatIcons, InsertIcons, AppIcons, EditIcons,
     UpdateBanner, UpdatePhase, MailIcons, PrintState, PrintRow, PrintRowKind, PrintPanel, SaveDialog, SaveQuestion, RecentFile, RecentFiles, MissingFile,
+    MaktabSettings, MaktabHelp,
 } from "@maktab-kit/kit.slint";
 import { TitleBar } from "editor-caption.slint";
 import { JadawelIcons } from "icons.slint";
@@ -71,7 +72,7 @@ export component JadawelEditor inherits Window {
 
     init => {
         Tokens.document-chrome = true; Tokens.accent = Accents.jadawel;
-        // The editor opens light unless the app asks for dark.
+        // Until the app joins the window to the shared Settings.
         Tokens.dark = false;
     }
     /// True when the workbook on screen came from, or was saved to, a file on this device.
@@ -208,7 +209,7 @@ export component JadawelEditor inherits Window {
     in property <float> scroll-y-ratio;
     callback scroll-to(bool, float);
     private property <bool> file-dialog: root.dialog == "save" || root.dialog == "export";
-    private property <bool> buttons-only: root.dialog == "discard" || root.dialog == "update" || root.dialog == "delete" || root.confirming-stale;
+    private property <bool> buttons-only: root.dialog == "discard" || root.dialog == "update" || root.dialog == "delete" || root.dialog == "online" || root.confirming-stale;
     out property <string> recalc-warning: !root.recalc-incomplete ? ""
         : root.unsupported-formulas ? (root.ui-rtl ? "صيغ غير مدعومة · قد تكون النتائج المحفوظة قديمة" : "Unsupported formulas · cached results may be stale")
         : (root.ui-rtl ? "لم تكتمل إعادة الحساب · قد تكون بعض النتائج قديمة" : "Recalculation incomplete · some results may be stale");
@@ -375,6 +376,7 @@ export component JadawelEditor inherits Window {
     public function enter-pane() {
         if (root.update-installing || root.dialog != "" || !root.action(EditAction.commit,0)) { return; }
         root.inspector-open = true;
+        root.in-formula = false;
         root.in-pane = true;
         inspector.content-y = 0px;
         pane.start();
@@ -448,6 +450,7 @@ export component JadawelEditor inherits Window {
     public function open-find() {
         if (root.update-installing || root.dialog != "" || !root.action(EditAction.commit,0)) { return; }
         root.find-open = true;
+        root.in-formula = false;
         find-card.start();
         root.find-changed(root.find-query);
     }
@@ -486,6 +489,27 @@ export component JadawelEditor inherits Window {
             }
         }
     }
+    /// The page of the website that help wants to show.
+    in-out property <string> online-address;
+    /// The user agreed to open this address in the browser.
+    callback open-online(string);
+    /// The page to ask about once the question that is open now is answered.
+    private property <string> online-later;
+    private property <bool> no-question: root.dialog == "" && root.save-warning == "" && RecentFiles.missing == ""
+        && !root.update-asking && !root.update-installing && !PrintState.open;
+    changed no-question => {
+        if (root.no-question && root.online-later != "") { root.ask-online(root.online-later); }
+    }
+    /// Ask before a page of the website opens. Another open question comes first.
+    public function ask-online(address: string) {
+        if (!root.no-question && root.dialog != "online") { root.online-later = address; return; }
+        root.online-later = "";
+        root.formats-open = false;
+        root.message = "";
+        root.online-address = address;
+        root.dialog = "online";
+        cancel-button.focus-button();
+    }
     function cycle-dialog(backwards: bool) {
         if (root.dialog == "update") {
             if (cancel-button.has-focus) { if (backwards) { confirm-button.focus(); } else { skip-button.focus(); } }
@@ -509,6 +533,15 @@ export component JadawelEditor inherits Window {
     }
     /// How far down the list of losses is.
     out property <length> losses-scrolled: -losses.content-y;
+    /// The formula bar was used last, not the cell. It has no focus while another window has it.
+    private property <bool> in-formula;
+    /// Back to the text that is being typed, if there is one, or to the cells.
+    function focus-work(formula-bar: bool) {
+        if (root.save-warning == "" && (root.in-formula ? formula-bar || root.pending : root.inline-edit)) {
+            root.in-pane = false; CellFormat.typing = false;
+            if (root.in-formula) { formula.focus(); } else { entry.focus(); }
+        } else { root.focus-grid(); }
+    }
     function dismiss() {
         if (root.update-asking) {
             // Cancel keeps the window open. In the save dialog it goes back to the question.
@@ -516,12 +549,13 @@ export component JadawelEditor inherits Window {
             if (root.dialog == "update") { root.update-answer(false); } else { root.show-update-question(); }
             return;
         }
+        let online = root.dialog == "online";
         root.confirming-stale = false;
         root.omissions = "";
         root.replace-path = "";
         root.dialog = "";
         root.message = "";
-        root.focus-grid();
+        root.focus-work(online);
     }
     public function confirm() {
         if (root.update-installing) { return; }
@@ -531,6 +565,7 @@ export component JadawelEditor inherits Window {
             cancel-button.focus-button();
         } else if (root.dialog == "discard") { root.discard(); }
         else if (root.dialog == "update") { root.quick-save(false); }
+        else if (root.dialog == "online") { root.dismiss(); root.open-online(root.online-address); }
         else if (root.dialog == "open") {
             if (root.is-file(root.parameter)) { root.dismiss(); root.open-path(root.parameter); }
             else { root.message = root.ui-rtl ? "لا يوجد ملف بهذا المسار." : "There is no file with this path."; }
@@ -558,6 +593,14 @@ export component JadawelEditor inherits Window {
     /// Files, exports and print never use it.
     out property <bool> page-dark: root.dark-theme && !root.white-page;
     changed page-dark => { root.redraw(0,0); }
+    /// Which dark page: 1 Graphite, 2 Slate, 3 Warm charcoal.
+    in-out property <int> page-shade: 1;
+    changed page-shade => { root.redraw(0,0); }
+    /// The commands for theme and language. The shared Settings keep the choice.
+    callback switch-theme();
+    switch-theme => { root.dark-theme = !root.dark-theme; }
+    callback switch-language();
+    switch-language => { root.ui-rtl = !root.ui-rtl; }
     /// The user chose the page; `true` for white.
     callback page-chosen(bool);
     public function toggle-page() {
@@ -726,9 +769,9 @@ export component JadawelEditor inherits Window {
         else if (id == 26) { root.toggle-inspector(); root.focus-grid(); }
         else if (id == 28) { root.focus-grid(); root.start-inline(root.draft); }
         else if (id == 29) { root.focus-formula(); }
-        else if (id == 30) { root.dark-theme = !root.dark-theme; root.focus-grid(); }
+        else if (id == 30) { root.switch-theme(); root.focus-grid(); }
         else if (id == 48) { root.toggle-page(); root.focus-grid(); }
-        else if (id == 31) { root.ui-rtl = !root.ui-rtl; root.focus-grid(); }
+        else if (id == 31) { root.switch-language(); root.focus-grid(); }
         else if (id == 32) { root.focus-title-bar(); }
         else if (id == 43) { root.run-action(EditAction.paste,0); }
         else if (id == 44) { root.run-action(EditAction.paste,1); }
@@ -744,29 +787,33 @@ export component JadawelEditor inherits Window {
         focus-on-click: false;
         focus-on-tab-navigation: false;
     }
-    titlebar := TitleBar {
-        x: 0px; y: 0px; width: root.width;
-        app: 2;
-        document: root.workbook-title;
-        saved: root.on-disk && !root.dirty && !root.pending;
-        unsaved: root.dirty || root.pending;
-        show-save: !root.read-only && !root.update-installing;
-        busy: root.update-installing;
-        menu-closed => { root.focus-grid(); }
-        show-language: true;
-        can-rename: false;
-        maximized: root.maximized;
-        installed: root.installed;
-        commands: root.commands;
-        maximize-hovered: root.maximize-hovered;
-        maximize-pressed: root.maximize-pressed;
-        filter(items, query) => { return root.filter(items, query); }
-        chrome(action) => { root.chrome(action); }
-        launch(index) => { root.launch(index); }
-        save => { if (!root.update-installing) { root.quick-save(false); } }
-        toggle-theme => { root.dark-theme = !root.dark-theme; }
-        toggle-language => { root.ui-rtl = !root.ui-rtl; }
-        command(id) => { root.run-command(id); }
+    // F1 and Ctrl+, while a control of the title bar has the focus.
+    FocusScope {
+        x: 0px; y: 0px; width: root.width; height: titlebar.height;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        key-pressed(ev) => { if (titlebar.shared-key(ev)) { return accept; } reject }
+        titlebar := TitleBar {
+            x: 0px; y: 0px; width: root.width;
+            app: 2;
+            document: root.workbook-title;
+            saved: root.on-disk && !root.dirty && !root.pending;
+            unsaved: root.dirty || root.pending;
+            show-save: !root.read-only && !root.update-installing;
+            busy: root.update-installing;
+            menu-closed => { root.focus-grid(); }
+            can-rename: false;
+            maximized: root.maximized;
+            installed: root.installed;
+            commands: root.commands;
+            maximize-hovered: root.maximize-hovered;
+            maximize-pressed: root.maximize-pressed;
+            filter(items, query) => { return root.filter(items, query); }
+            chrome(action) => { root.chrome(action); }
+            launch(index) => { root.launch(index); }
+            save => { if (!root.update-installing) { root.quick-save(false); } }
+            command(id) => { root.run-command(id); }
+        }
     }
     // Not a Tab stop: Shift+F6 / Ctrl+Shift+U focuses the banner directly
     // without synthetic Tab traversal or modifier-release timing hazards.
@@ -790,6 +837,7 @@ export component JadawelEditor inherits Window {
             reject
         }
         key-pressed(ev) => {
+            if (titlebar.shared-key(ev)) { return accept; }
             if (ev.text == Key.Return || ev.text == " ") {
                 if (root.update-phase == UpdatePhase.available || root.update-phase == UpdatePhase.blocked) {
                     root.install-update();
@@ -872,6 +920,7 @@ export component JadawelEditor inherits Window {
                 if (ev.text == Key.F6 && root.update-cancellable) { root.focus-update-banner(); }
                 return accept;
             }
+            if (titlebar.shared-key(ev)) { return accept; }
             if root.dialog == "chart" {
                 if ev.text == Key.Escape {root.dismiss(); return accept;}
                 if ev.text == Key.Tab || ev.text == Key.Backtab {
@@ -1142,7 +1191,8 @@ export component JadawelEditor inherits Window {
                 Rectangle {
                     x: root.ui-rtl ? 12px : 134px; width: parent.width - 146px; y: 2px; height: 32px; clip: true;
                     formula := Field { horizontal-alignment: root.ui-rtl ? right : left; text <=> root.draft; width: 100%; height: 100%; read-only: root.read-only || root.update-installing; enabled: !root.update-installing;
-                        accessible-label: root.ui-rtl ? "شريط الصيغة" : "Formula bar"; }
+                        accessible-label: root.ui-rtl ? "شريط الصيغة" : "Formula bar";
+                        changed has-focus => { if (self.has-focus) { root.in-formula = true; } } }
                 }
                 Rectangle { y: 35px; height: 1px; width: 100%; background: formula.has-focus ? Tokens.accent : Tokens.border-stage; }
             }
@@ -1296,7 +1346,7 @@ export component JadawelEditor inherits Window {
                     accessible-role: groupbox;
                     accessible-label: root.address + " " + (root.filled-note == "" ? "" : root.filled-note + " ") + (root.rule-note == "" ? "" : root.rule-note + " ") + root.chart-summary;
                     width: 100%; height: 100%;
-                    changed has-focus => { if (self.has-focus) { root.in-pane = false; } }
+                    changed has-focus => { if (self.has-focus) { root.in-pane = false; root.in-formula = false; } }
                     key-pressed(ev) => {
                         if (root.update-installing) { return accept; }
                         if (root.dialog != "" || ev.modifiers.alt) { return reject; }
@@ -1419,6 +1469,7 @@ export component JadawelEditor inherits Window {
                     entry := Field {
                         x: 4px; y: 2px; width: parent.width - 8px; height: parent.height - 4px;
                         text <=> root.draft; accessible-label: root.address;
+                        changed has-focus => { if (self.has-focus) { root.in-formula = false; } }
                         color: root.dark-theme && root.white-page ? #080808 : Tokens.ink;
                         read-only: root.read-only || root.update-installing;
                         enabled: !root.update-installing;
@@ -1631,7 +1682,7 @@ export component JadawelEditor inherits Window {
             cancel => { root.dismiss(); }
         }
         tables := TableDialog {
-            visible: root.dialog == "table"; width: 100%; height: 100%;
+            visible: root.dialog == "table"; width: 100%; height: 100%; shade: root.page-shade;
             message: root.message;
             done => { root.dismiss(); }
             cancel => { root.dismiss(); }
@@ -1652,7 +1703,7 @@ export component JadawelEditor inherits Window {
                     text: root.ui-rtl ? "جداول حسابية بالعربية والإنجليزية" : "Spreadsheets in Arabic and English"; }
                 Label { x: 20px; y: 128px; width: 360px; height: 20px; horizontal-alignment: center; color: Tokens.ink-body;
                     text: root.ui-rtl ? "مفتوح المصدر برخصة MPL-2.0" : "Open source under the MPL-2.0 license"; }
-                // Plain text on purpose: nothing in the app opens a browser.
+                // Plain text on purpose: a link would need the question that help asks.
                 Label { x: 20px; y: 156px; width: 360px; height: 20px; horizontal-alignment: center;
                     text: (root.ui-rtl ? "صُنع باستخدام Slint" : "Made with Slint") + " · slint.dev"; }
                 about-update := DialogButton { x: root.ui-rtl ? 116px : 20px; y: parent.height - 50px; width: 264px; ghost: true;
@@ -1682,15 +1733,17 @@ export component JadawelEditor inherits Window {
                         : root.dialog == "open" ? (root.ui-rtl ? "اكتب مسار الملف الذي تريد فتحه" : "Type the path of the file to open")
                         : root.dialog == "rename" ? (root.ui-rtl ? "تسمية الورقة" : "Rename sheet")
                         : root.dialog == "delete" ? (root.ui-rtl ? "حذف الورقة؟" : "Delete sheet?")
+                        : root.dialog == "online" ? (root.ui-rtl ? "هل تريد فتح هذه الصفحة في المتصفح؟" : "Open this page in your browser?")
                         : root.dialog == "update" ? (root.ui-rtl ? "هل تريد حفظ تغييراتك قبل التحديث؟" : "Save your changes before updating?")
                         : (root.ui-rtl ? "تجاهل التغييرات غير المحفوظة؟" : "Discard unsaved changes?"); }
                 Rectangle {
                     x: 20px; y: 50px; width: 440px; height: 30px;
-                    visible: root.dialog != "delete" && root.dialog != "discard" && root.dialog != "update";
+                    visible: root.dialog != "delete" && root.dialog != "discard" && root.dialog != "update" && root.dialog != "online";
                     border-radius: 6px; background: Tokens.base; border-width: 1px; border-color: Tokens.border-control; clip: true;
                     parameter-field := Field { x: 8px; width: 424px; height: 100%; text <=> root.parameter; read-only: root.confirming-stale || root.update-installing; enabled: !root.update-installing; }
                 }
                 if root.dialog == "delete": Label { x: 20px; y: 50px; width: 440px; height: 30px; text: root.sheet-name; }
+                if root.dialog == "online": Label { x: 20px; y: 50px; width: 440px; height: 30px; text: "\u{2066}" + root.online-address + "\u{2069}"; }
                 if root.dialog == "export": HorizontalLayout {
                     x: 20px; y: 86px; width: 440px; height: 30px; spacing: 4px;
                     for ext in ["xlsx","csv","tsv"]: Tool { width: 144px; ghost: true; available: !root.confirming-stale;
@@ -1733,7 +1786,7 @@ export component JadawelEditor inherits Window {
                         : root.dialog == "discard" ? (root.ui-rtl ? "تجاهل التغييرات" : "Discard changes")
                         : root.dialog == "delete" ? (root.ui-rtl ? "حذف الورقة" : "Delete sheet")
                         : root.dialog == "export" ? (root.ui-rtl ? "تصدير" : "Export")
-                        : root.dialog == "open" ? (root.ui-rtl ? "فتح" : "Open")
+                        : root.dialog == "open" || root.dialog == "online" ? (root.ui-rtl ? "فتح" : "Open")
                         : root.dialog == "save" || root.dialog == "update" ? (root.ui-rtl ? "حفظ" : "Save") : (root.ui-rtl ? "تطبيق" : "Apply");
                     clicked => { root.confirm(); } }
             }

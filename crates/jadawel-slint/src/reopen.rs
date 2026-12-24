@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use jadawel_core::edit::EditSession;
 use jadawel_core::{parse_file, SecurityLimits, Workbook};
+use maktab_kit::settings;
 use maktab_kit::update::{reopen, UpdateConfig, UpdateError};
-use slint::ComponentHandle;
 
 use crate::update::UpdateInjection;
 use crate::{EditAction, JadawelEditor, OpenedFile, SystemClipboard};
@@ -22,7 +22,7 @@ pub struct Opening {
     /// Counts every sheet of the file; the window lists the visible ones.
     pub sheet: Option<usize>,
     pub dark: bool,
-    /// The language of the window. Without it, the window follows the file.
+    /// The language of the window. Without it, that of the shared settings.
     pub rtl: Option<bool>,
 }
 
@@ -59,17 +59,12 @@ impl Opening {
         opened: Option<OpenedFile>,
         updates: Option<UpdateInjection>,
     ) -> Result<JadawelEditor, String> {
-        let (session, source, document, rtl) = match opened {
-            Some(file) => {
-                let mut sheets = file.session.workbook().sheets.iter();
-                let first = sheets.find(|s| s.is_visible());
-                let rtl = self.rtl.unwrap_or(first.is_some_and(|s| s.right_to_left));
-                (file.session, Some(file.path), file.document, rtl)
-            }
-            None => {
-                let rtl = self.rtl.unwrap_or(true);
-                (EditSession::new_blank(rtl), None, Default::default(), rtl)
-            }
+        let look = settings::look();
+        let rtl = self.rtl.unwrap_or(look.is_some_and(|look| look.rtl));
+        let dark = self.dark || look.is_some_and(|look| look.dark);
+        let (session, source, document) = match opened {
+            Some(file) => (file.session, Some(file.path), file.document),
+            None => (EditSession::new_blank(rtl), None, Default::default()),
         };
         let sheets = &session.workbook().sheets;
         let sheet = self
@@ -78,7 +73,7 @@ impl Opening {
             .map(|i| sheets[..i].iter().filter(|s| s.is_visible()).count());
         let win = JadawelEditor::new().map_err(|e| format!("Failed to open the window: {e}"))?;
         win.set_ui_rtl(rtl);
-        win.set_dark_theme(self.dark);
+        win.set_dark_theme(dark);
         let clipboard = Arc::new(SystemClipboard);
         crate::editor::bind_editor_inner(
             &win,
@@ -91,17 +86,9 @@ impl Opening {
         )
         .map_err(|e| e.to_string())?;
         // Another file gets another window, as when it is opened on the desktop.
-        let weak = win.as_weak();
-        win.on_open_file(move |path| {
-            let mut args = weak.upgrade().as_ref().map(look_args).unwrap_or_default();
-            args.push(path.as_str());
-            start_app(&args)
-        });
-        let weak = win.as_weak();
-        win.on_new_workbook(move || {
-            weak.upgrade()
-                .is_some_and(|win| start_app(&look_args(&win)))
-        });
+        // It reads its language and its look from the shared settings.
+        win.on_open_file(|path| start_app(path.as_str()));
+        win.on_new_workbook(|| start_app(NEW_WORKBOOK));
         if let Some(index) = sheet {
             win.invoke_action(EditAction::SelectSheet, index as i32);
         }
@@ -110,22 +97,15 @@ impl Opening {
     }
 }
 
-fn start_app(args: &[&str]) -> bool {
+/// Starts the app on a blank workbook. A start without arguments brings back
+/// what an update closed.
+pub const NEW_WORKBOOK: &str = "edit";
+
+fn start_app(argument: &str) -> bool {
     std::env::current_exe()
-        .and_then(|app| std::process::Command::new(app).args(args).spawn())
+        .and_then(|app| std::process::Command::new(app).arg(argument).spawn())
         .map_err(|error| tracing::warn!(%error, "could not start another window"))
         .is_ok()
-}
-
-/// The arguments that start the app in the language and the look of `win`, on
-/// a blank workbook or, with a path after them, on a file. There is always
-/// one, so nothing else is brought back.
-pub fn look_args(win: &JadawelEditor) -> Vec<&'static str> {
-    let mut args = vec![if win.get_ui_rtl() { "--rtl" } else { "--ltr" }];
-    if win.get_dark_theme() {
-        args.push("--dark");
-    }
-    args
 }
 
 /// The window of a start of the app: on the file of `opening`, on a workbook
@@ -146,38 +126,7 @@ pub fn start_window(
     };
     let win = match closed {
         None => opening.window_on(opening.read()?, updates)?,
-        Some((path, view)) => {
-            let view = View::parse(&view);
-            let again = Opening {
-                file: Some(path.clone()),
-                rtl: view.as_ref().map(|view| view.rtl),
-                ..Default::default()
-            };
-            match again.read() {
-                Ok(file) => {
-                    let win = again.window_on(file, updates)?;
-                    if let Some(view) = view {
-                        win.invoke_restore_view(view.to_string().into());
-                    }
-                    win
-                }
-                Err(error) => {
-                    tracing::warn!(error, "a workbook did not come back after the update");
-                    let win = Opening::default().window_on(None, updates)?;
-                    if let Some(view) = view {
-                        view.restore_look(&win);
-                    }
-                    let name = path.file_name().unwrap_or(path.as_os_str());
-                    let name = name.to_string_lossy();
-                    win.set_message(if win.get_ui_rtl() {
-                        format!("تعذّر فتح «{name}» الذي كان مفتوحًا قبل التحديث. تحقّق من وجود الملف في مكانه.")
-                    } else {
-                        format!("Could not open “{name}”, which was open before the update. Check that the file is still in its place.")
-                    }.into());
-                    win
-                }
-            }
-        }
+        Some((path, view)) => window_after_update(path, &view, updates)?,
     };
     if failed && win.get_message().is_empty() {
         win.set_message(if win.get_ui_rtl() {
@@ -187,6 +136,46 @@ pub fn start_window(
         }.into());
     }
     Ok(win)
+}
+
+/// The window on a workbook that an update closed, as `view` says it was.
+fn window_after_update(
+    path: PathBuf,
+    view: &str,
+    updates: Option<UpdateInjection>,
+) -> Result<JadawelEditor, String> {
+    let view = View::parse(view);
+    if view.as_ref().is_some_and(|view| view.old_dark) {
+        crate::shared::hand_over_dark();
+    }
+    let again = Opening {
+        file: Some(path.clone()),
+        ..Default::default()
+    };
+    match again.read() {
+        Ok(file) => {
+            let win = again.window_on(file, updates)?;
+            if let Some(view) = view {
+                win.invoke_restore_view(view.to_string().into());
+            }
+            Ok(win)
+        }
+        Err(error) => {
+            tracing::warn!(error, "a workbook did not come back after the update");
+            let win = Opening::default().window_on(None, updates)?;
+            if let Some(view) = view {
+                view.restore_panes(&win);
+            }
+            let name = path.file_name().unwrap_or(path.as_os_str());
+            let name = name.to_string_lossy();
+            win.set_message(if win.get_ui_rtl() {
+                format!("تعذّر فتح «{name}» الذي كان مفتوحًا قبل التحديث. تحقّق من وجود الملف في مكانه.")
+            } else {
+                format!("Could not open “{name}”, which was open before the update. Check that the file is still in its place.")
+            }.into());
+            Ok(win)
+        }
+    }
 }
 
 fn log_opening(path: &Path) {
@@ -221,7 +210,8 @@ pub(crate) fn plain_path(path: &str) -> PathBuf {
     }
 }
 
-/// Where the window is in its workbook, and how it looks.
+/// Where the window is in its workbook, and which panes are open. Language and
+/// theme are in the shared settings.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct View {
     pub sheet: usize,
@@ -229,8 +219,8 @@ pub(crate) struct View {
     pub scroll: [f64; 2],
     /// The row and column where the selection starts, and those where it ends.
     pub selection: [u32; 4],
-    pub rtl: bool,
-    pub dark: bool,
+    /// A version without the shared settings wrote it, in the dark appearance.
+    pub old_dark: bool,
     pub rail: bool,
     pub inspector: bool,
 }
@@ -240,13 +230,8 @@ impl fmt::Display for View {
         let ([x, y], [r1, c1, r2, c2]) = (self.scroll, self.selection);
         write!(
             f,
-            "1 {} {} {x} {y} {r1} {c1} {r2} {c2} ",
-            self.sheet, self.zoom
-        )?;
-        write!(
-            f,
-            "{} {} {} {}",
-            self.rtl, self.dark, self.rail, self.inspector
+            "2 {} {} {x} {y} {r1} {c1} {r2} {c2} {} {}",
+            self.sheet, self.zoom, self.rail, self.inspector
         )
     }
 }
@@ -254,7 +239,17 @@ impl fmt::Display for View {
 impl View {
     pub fn parse(text: &str) -> Option<Self> {
         let parts: Vec<&str> = text.split(' ').collect();
-        let ["1", sheet, zoom, x, y, r1, c1, r2, c2, rtl, dark, rail, inspector] = parts[..] else {
+        // The first format had the language and the theme before the panes.
+        let (parts, old_dark) = match parts[..] {
+            ["2", ..] => (parts, false),
+            ["1", .., rtl, dark, _, _] if parts.len() == 13 => {
+                let _: bool = rtl.parse().ok()?;
+                let dark = dark.parse().ok()?;
+                ([&parts[..9], &parts[11..]].concat(), dark)
+            }
+            _ => return None,
+        };
+        let [_, sheet, zoom, x, y, r1, c1, r2, c2, rail, inspector] = parts[..] else {
             return None;
         };
         let number = |text: &str| text.parse::<f64>().ok().filter(|n| n.is_finite());
@@ -264,16 +259,13 @@ impl View {
             zoom: number(zoom)? as f32,
             scroll: [number(x)?, number(y)?],
             selection: [cell(r1)?, cell(c1)?, cell(r2)?, cell(c2)?],
-            rtl: rtl.parse().ok()?,
-            dark: dark.parse().ok()?,
+            old_dark,
             rail: rail.parse().ok()?,
             inspector: inspector.parse().ok()?,
         })
     }
 
-    pub fn restore_look(&self, win: &JadawelEditor) {
-        win.set_ui_rtl(self.rtl);
-        win.set_dark_theme(self.dark);
+    pub fn restore_panes(&self, win: &JadawelEditor) {
         win.set_rail_open(self.rail);
         win.set_inspector_open(self.inspector);
     }
@@ -282,6 +274,8 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use maktab_kit::shared::{Choices, Store, Theme};
+    use slint::ComponentHandle;
     use std::io::Write;
 
     fn window() -> JadawelEditor {
@@ -322,8 +316,6 @@ mod tests {
             assert!(win.invoke_navigate(1, 0, false));
         }
         assert!(win.invoke_navigate(2, 3, true));
-        win.set_ui_rtl(true);
-        win.set_dark_theme(true);
         win.set_rail_open(false);
         let saved = win.invoke_view_state();
         let view = View::parse(&saved).unwrap();
@@ -362,12 +354,81 @@ mod tests {
         for text in [
             "",
             "2 0 1 0 0 0 0 0 0 false false true true",
+            "3 0 1 0 0 0 0 0 0 true true",
+            "2 0 1 0 0 0 0 0 0 true",
+            "1 0 1 0 0 0 0 0 0 no false true true",
             "1 0 1 0 0 0 0 0 0 false false true",
             "1 0 NaN 0 0 0 0 0 0 false false true true",
             "1 0 1 0 0 -1 0 0 0 false false true true",
         ] {
             back.invoke_restore_view(text.into());
             assert_eq!(back.invoke_view_state(), before, "{text:?}");
+        }
+    }
+
+    /// What the versions before the shared settings wrote about a window:
+    /// Arabic and dark, and Arabic as a blank workbook always was.
+    const DARK: &str = "1 0 1 0 0 0 0 0 0 true true true true";
+    const UNTOUCHED: &str = "1 0 1 0 0 0 0 0 0 true false true true";
+    /// This version, whatever was on screen.
+    const SHARED: &str = "2 0 1 0 0 0 0 0 0 true true";
+
+    /// Start after an update with `chosen` in the shared settings. Returns
+    /// whether the window is dark, and what the settings say then.
+    fn start_after_update(
+        name: &str,
+        chosen: Option<Theme>,
+        view: &'static str,
+    ) -> (bool, Choices) {
+        let home = std::env::temp_dir().join(format!("jadawel-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let folder = home.clone();
+        // Settings are kept per thread, so each start of the app is a thread of its own.
+        let seen = std::thread::spawn(move || {
+            i_slint_backend_testing::init_no_event_loop();
+            let store = Store::at(&folder);
+            if chosen.is_some() {
+                store
+                    .change(&Choices {
+                        theme: chosen,
+                        ..Choices::default()
+                    })
+                    .unwrap();
+            }
+            settings::start_in(Some(Store::at(&folder)), Choices::default());
+            let system = settings::look().unwrap();
+            let win = window_after_update(folder.join("gone.xlsx"), view, None).unwrap();
+            assert!(win.get_message().contains("gone.xlsx"));
+            assert_eq!(
+                win.get_ui_rtl(),
+                system.rtl,
+                "the language stays the system's"
+            );
+            (win.get_dark_theme(), store.read().unwrap_or_default())
+        })
+        .join()
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+        seen
+    }
+
+    #[test]
+    fn dark_of_an_older_version_is_handed_over_once() {
+        let (dark, kept) = start_after_update("handed-over", None, DARK);
+        assert!(dark);
+        assert_eq!((kept.language, kept.theme), (None, Some(Theme::Dark)));
+
+        // A choice for all Maktab apps wins.
+        let (dark, kept) = start_after_update("chosen", Some(Theme::Light), DARK);
+        assert!(!dark);
+        assert_eq!((kept.language, kept.theme), (None, Some(Theme::Light)));
+    }
+
+    #[test]
+    fn the_defaults_of_an_older_version_are_not_a_choice() {
+        for (name, view) in [("untouched", UNTOUCHED), ("later", SHARED)] {
+            let (_, kept) = start_after_update(name, None, view);
+            assert_eq!((kept.language, kept.theme), (None, None), "{name}");
         }
     }
 

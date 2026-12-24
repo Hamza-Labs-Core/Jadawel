@@ -127,6 +127,7 @@ struct Sketch {
     size: (f32, f32),
     scale: f32,
     dark: bool,
+    shade: i32,
     rtl: bool,
 }
 
@@ -135,7 +136,7 @@ impl Sketch {
         let width = (self.size.0 * self.scale).round().max(1.) as u32;
         let height = (self.size.1 * self.scale).round().max(1.) as u32;
         let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(width, height);
-        let theme = editor_theme(self.dark);
+        let theme = editor_theme(self.dark, self.shade);
         let pixels = buffer.make_mut_slice();
         let mut fill = |x1: u32, y1: u32, x2: u32, y2: u32, c: Color| {
             for y in y1..y2.min(height) {
@@ -511,6 +512,7 @@ impl Editor {
             size,
             scale: w.window().scale_factor(),
             dark: w.get_dark_theme(),
+            shade: w.get_page_shade(),
             rtl: sheet.right_to_left,
         };
         if let Ok((mut session, id)) = little_table(book, &setup) {
@@ -565,7 +567,7 @@ impl Editor {
             };
             let layout = GridLayout::for_editor(&wb.sheets[0]);
             let dl = layout.build_display_list(&wb, &wb.sheets[0], &view, self.renderer.shaper());
-            let theme = editor_theme(w.get_dark_theme());
+            let theme = editor_theme(w.get_dark_theme(), w.get_page_shade());
             let pixmap = self.renderer.render(&dl, &theme, w.window().scale_factor());
             let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(pixmap.width(), pixmap.height());
             buffer.make_mut_bytes().copy_from_slice(pixmap.data());

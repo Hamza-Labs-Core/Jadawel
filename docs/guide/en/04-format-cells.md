@@ -71,7 +71,7 @@ The swatches are **No color**, **Black**, **Blue**, **Green**, **Orange**, **Lig
 
 For another color, choose **More fill colors** or **More text colors**. In the dialog, pick a color, or type its code, such as `#1D4ED8`.
 
-In the dark appearance, text and fills are shown in other shades. The colors stored in the file do not change.
+In the dark theme, text and fills are shown in other shades. The colors stored in the file do not change.
 
 ## With the keyboard
 

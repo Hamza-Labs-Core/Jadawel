@@ -6,7 +6,7 @@ Jadawel does not have these features in this version.
 - **Paste everything of a cell.** Column widths, conditional formatting, comments and data validation are not pasted.
 - **Add or change conditional formatting.** Jadawel shows the rules of a file and keeps them. See [Colors, bars and icons from rules](06-sort-filter-and-charts.md#colors-bars-and-icons-from-rules).
 - **Print headers, footers and pictures.** Headers and footers of an `.xlsx` file stay in the copy you save, but they are not printed. A picture prints as an empty frame, as on screen.
-- **Save as `.ods`.** Saving writes `.xlsx` only. To get CSV or TSV, use export. See [Open and save](02-open-and-save.md).
+- **Save as OpenDocument** (`.ods`). Saving writes `.xlsx` only. To get CSV or TSV, use export. See [Open and save](02-open-and-save.md).
 - **Show a very hidden sheet.** A sheet marked very hidden in the file stays hidden.
 - **Edit a workbook that is read only.** A workbook that is too large, or whose sheets are all hidden, opens for reading only.
 - **Move, resize, edit or delete a chart.** You can only insert one, and undo that.
