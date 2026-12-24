@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: MPL-2.0
+// The pane with the results that may be out of date, and why they are.
+import { Tokens, IconButton, AppIcons } from "@maktab-kit/kit.slint";
+import { Label, Caption } from "widgets.slint";
+import { JadawelIcons } from "icons.slint";
+
+export struct OldRow { cell: string, reason: string, value: string }
+
+export global OldResults {
+    /// The pane is there instead of the format pane.
+    in-out property <bool> open;
+    in property <[OldRow]> rows;
+    in property <int> count;
+    /// Every formula has a new result.
+    in property <bool> complete;
+    /// "201–400 of 5000", if the list has more than one page.
+    in property <string> place;
+    /// How many cells come before this page.
+    in property <int> start;
+    /// Go this many pages on, or back.
+    callback turn(int);
+    /// Go to the cell of a row.
+    callback go(int) -> bool;
+    /// Fill the list.
+    callback show();
+}
+
+export component OldResultsPane inherits VerticalLayout {
+    callback leave();
+    /// Something from here to there, in the window, should be seen.
+    callback reveal(length, length);
+
+    private property <int> selected;
+    /// Counts up whenever a row is selected, which should then be seen.
+    private property <int> turns;
+    private property <bool> has-row: root.selected >= 0 && root.selected < OldResults.rows.length;
+    private property <bool> is-rtl: Tokens.rtl;
+    changed is-rtl => { if (OldResults.open) { OldResults.show(); } }
+
+    public function enter() {
+        root.selected = 0;
+        OldResults.turn(-1000000);
+        OldResults.show();
+        cells.focus();
+    }
+    function select(row: int) {
+        if (OldResults.rows.length > 0) {
+            root.selected = clamp(row, 0, OldResults.rows.length - 1);
+            root.turns += 1;
+        }
+    }
+
+    function turn(by: int) {
+        OldResults.turn(by);
+        root.select(0);
+    }
+
+    VerticalLayout {
+        padding: 14px; padding-bottom: 8px; spacing: 6px;
+        Rectangle {
+            height: max(28px, title.preferred-height + 6px);
+            title := Label {
+                x: Tokens.rtl ? 32px : 0px; width: 184px; height: 100%; font-weight: 600; wrap: word-wrap;
+                text: Tokens.rtl ? "نتائج قد تكون قديمة" : "Results that may be out of date";
+            }
+            IconButton {
+                x: Tokens.rtl ? 0px : parent.width - 28px; icon: AppIcons.close; text: Tokens.rtl ? "إغلاق القائمة" : "Close list";
+                clicked => { root.leave(); }
+            }
+        }
+        Text {
+            width: 216px; wrap: word-wrap; font-size: 12px; color: Tokens.ink-body;
+            horizontal-alignment: Tokens.rtl ? right : left;
+            text: OldResults.count == 0
+                ? (OldResults.complete ? (Tokens.rtl ? "كل النتائج محسوبة." : "All results are up to date.")
+                    : (Tokens.rtl ? "لا توجد نتائج مميّزة." : "No results are marked."))
+                : (Tokens.rtl ? "يحسبها Excel كلها عندما تفتح الملف فيه." : "Excel works all of them out when you open the file there.");
+        }
+    }
+    cells := FocusScope {
+        height: cards.preferred-height;
+        focus-on-click: false;
+        accessible-role: list; accessible-item-count: OldResults.rows.length;
+        accessible-label: (Tokens.rtl ? "نتائج قد تكون قديمة" : "Results that may be out of date")
+            + (root.has-row ? " · " + OldResults.rows[root.selected].cell + " · " + OldResults.rows[root.selected].value + " · " + OldResults.rows[root.selected].reason : "");
+        key-pressed(ev) => {
+            if (ev.text == Key.UpArrow) {
+                if (root.selected == 0 && OldResults.start > 0) { root.turn(-1); root.select(OldResults.rows.length - 1); }
+                else { root.select(root.selected - 1); }
+                return accept;
+            }
+            if (ev.text == Key.DownArrow) {
+                if (root.selected == OldResults.rows.length - 1 && OldResults.start + OldResults.rows.length < OldResults.count) { root.turn(1); }
+                else { root.select(root.selected + 1); }
+                return accept;
+            }
+            if (ev.text == Key.PageUp) { root.turn(-1); return accept; }
+            if (ev.text == Key.PageDown) { root.turn(1); return accept; }
+            if (ev.text == Key.Home) { root.turn(-1000000); return accept; }
+            if (ev.text == Key.End) { root.turn(1000000); root.select(OldResults.rows.length - 1); return accept; }
+            if (ev.text == Key.Return) { if (root.has-row) { OldResults.go(root.selected); } return accept; }
+            reject
+        }
+        cards := VerticalLayout {
+            x: 14px; y: 0px; width: 216px; spacing: 4px; padding-bottom: 4px;
+            for row[i] in OldResults.rows: Rectangle {
+                property <int> called: root.selected == i ? root.turns : 0;
+                changed called => {
+                    if (self.called > 0) { root.reveal(self.absolute-position.y, self.absolute-position.y + self.height); }
+                }
+                width: 216px; height: reason.preferred-height + 31px; border-radius: 7px; clip: true;
+                background: root.selected == i ? Tokens.accent-soft : area.has-hover ? Tokens.surface : transparent;
+                border-width: root.selected == i ? 2px : 1px;
+                border-color: root.selected != i ? Tokens.border-card : cells.has-focus ? Tokens.focus : Tokens.accent-ink;
+                accessible-role: list-item; accessible-label: row.cell + " · " + row.value + " · " + row.reason; accessible-item-selected: root.selected == i;
+                accessible-action-default => { root.select(i); OldResults.go(i); }
+                Label {
+                    x: Tokens.rtl ? 96px : 8px; y: 4px; width: 112px; height: 18px; font-weight: 600; text: row.cell;
+                }
+                Label {
+                    x: Tokens.rtl ? 8px : 124px; y: 4px; width: 84px; height: 18px; color: Tokens.ink-body; text: row.value;
+                    horizontal-alignment: Tokens.rtl ? left : right;
+                }
+                reason := Text {
+                    x: 8px; y: 23px; width: 200px; height: self.preferred-height; wrap: word-wrap; font-size: 11px; color: Tokens.ink-body;
+                    horizontal-alignment: Tokens.rtl ? right : left; text: row.reason;
+                }
+                area := TouchArea { mouse-cursor: pointer; clicked => { root.select(i); OldResults.go(i); } }
+            }
+        }
+    }
+    if OldResults.place != "": Rectangle {
+        height: 40px;
+        Label {
+            x: Tokens.rtl ? 78px : 14px; y: 4px; width: 152px; height: 28px; color: Tokens.ink-body; text: OldResults.place;
+        }
+        IconButton {
+            x: Tokens.rtl ? 46px : 170px; y: 4px; icon: JadawelIcons.page-back; enabled: OldResults.start > 0;
+            text: Tokens.rtl ? "الخلايا السابقة" : "Previous cells";
+            clicked => { root.turn(-1); }
+        }
+        IconButton {
+            x: Tokens.rtl ? 14px : 202px; y: 4px; icon: JadawelIcons.page-on; enabled: OldResults.start + OldResults.rows.length < OldResults.count;
+            text: Tokens.rtl ? "الخلايا التالية" : "Next cells";
+            clicked => { root.turn(1); }
+        }
+    }
+}

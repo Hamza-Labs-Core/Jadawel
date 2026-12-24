@@ -366,9 +366,14 @@ impl EditSession {
     ) -> Option<Cell> {
         let depth = self.eval_limits.max_depth;
         let valid = |formula: &str| self.wb.parse_formula(formula, depth).is_ok();
+        let region = self.wb.region;
+        let typed_formula = |text: &str| {
+            let formula = region.typed_formula(text.trim()).ok();
+            formula.map(|formula| formula.into_owned())
+        };
         let formula = |text: &str| {
-            let formula = text.strip_prefix('=')?.trim();
-            (!formula.is_empty()).then(|| Arc::<str>::from(formula))
+            let formula = typed_formula(text.strip_prefix('=')?)?;
+            (!formula.is_empty()).then(|| Arc::<str>::from(&*formula))
         };
         let style = self.wb.style(cell.style_id);
         let is_text = matches!(cell.value, CellValue::Text(_) | CellValue::RichText(_));
@@ -379,6 +384,12 @@ impl EditSession {
                 || self.wb.format_code_for(cell.style_id) == Some("@")
                 || self.wb.text_needs_quote_prefix(old));
         if !literal {
+            if new
+                .strip_prefix('=')
+                .is_some_and(|f| typed_formula(f).is_none())
+            {
+                return None;
+            }
             if let Some(formula) = formula(new) {
                 let was_valid = cell.formula.as_deref().is_none_or(valid);
                 if was_valid && !valid(&formula) {

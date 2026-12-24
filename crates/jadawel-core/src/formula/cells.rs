@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Where the formulas are, and the ranges that many of them read.
 use super::ast::{CellCoord, Expr};
+use crate::model::MergedRange;
 use std::collections::{BTreeMap, HashMap};
 
 /// The rows with a formula, for each column of each sheet.
@@ -8,7 +9,12 @@ pub(super) struct FormulaCells {
     sheets: Vec<BTreeMap<u32, Vec<u32>>>,
     /// The ranges that formulas fill with their results.
     spilled: Vec<(RangeKey, CellCoord)>,
+    /// The areas of older array formulas in each column of a sheet, from top to bottom.
+    areas: BTreeMap<(usize, u32), Vec<Area>>,
 }
+
+/// The first and the last row of an area in one column, and the cell with its formula.
+type Area = (u32, u32, CellCoord);
 
 impl FormulaCells {
     pub(super) fn new(sheets: usize, parsed: &HashMap<CellCoord, Expr>) -> Self {
@@ -24,6 +30,52 @@ impl FormulaCells {
         Self {
             sheets: out,
             spilled: Vec::new(),
+            areas: BTreeMap::new(),
+        }
+    }
+
+    /// Formulas that cannot be read count too: what reads them has to be found.
+    pub(super) fn with_unread(mut self, unread: impl Iterator<Item = CellCoord>) -> Self {
+        for (sheet, row, col) in unread {
+            if let Some(columns) = self.sheets.get_mut(sheet) {
+                let rows = columns.entry(col).or_default();
+                if let Err(at) = rows.binary_search(&row) {
+                    rows.insert(at, row);
+                }
+            }
+        }
+        self
+    }
+
+    pub(super) fn with_areas(mut self, areas: &[(CellCoord, MergedRange)]) -> Self {
+        for &(at, area) in areas {
+            for col in area.start_col..=area.end_col {
+                let column = self.areas.entry((at.0, col)).or_default();
+                column.push((area.start_row, area.end_row, at));
+            }
+        }
+        for column in self.areas.values_mut() {
+            column.sort_unstable();
+        }
+        self
+    }
+
+    /// The array formulas that fill some of a range from a cell outside of it. The others
+    /// are found as formulas of the range.
+    pub(super) fn reaching_into(&self, range: RangeKey, out: &mut Vec<CellCoord>) {
+        if self.areas.is_empty() {
+            return;
+        }
+        let (sheet, r1, c1, r2, c2) = range;
+        for (&(_, col), column) in self.areas.range((sheet, c1.min(c2))..=(sheet, c1.max(c2))) {
+            // Areas have no cell in common, so only the first of these starts above.
+            let from = column.partition_point(|&(_, last, _)| last < r1);
+            let hits = column[from..].iter().take_while(|area| area.0 <= r2);
+            if col == c1 {
+                out.extend(hits.filter(|a| a.2 .1 < r1 || a.2 .2 < c1).map(|a| a.2));
+            } else {
+                out.extend(hits.take(1).filter(|a| a.2 .1 < r1).map(|a| a.2));
+            }
         }
     }
 
@@ -74,6 +126,8 @@ const SHARED_FROM: usize = 32;
 pub(super) struct SharedRanges {
     on: bool,
     nodes: HashMap<RangeKey, CellCoord>,
+    /// The array formulas that reach into what the formula in work reads.
+    pub(super) reaching: Vec<CellCoord>,
     /// The formulas in each of the ranges.
     pub(super) hits: Vec<(CellCoord, Vec<CellCoord>)>,
 }

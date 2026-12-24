@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
+use crate::edit::copy_rules::CopiedRules;
 use crate::edit::MAX_RANGE_EDIT_CELLS;
 use crate::model::{
     BorderEdge, BorderLineStyle, CellError, CellStyle, CellValue, Color, HorizontalAlign,
@@ -40,6 +41,9 @@ pub struct Clip {
     source_styles: Vec<usize>,
     /// Plain text has no formats, so the cells it lands on keep theirs.
     pub(crate) formatted: bool,
+    /// The formatting rules of the cells. `None` if the copy does not say, and then the
+    /// cells it lands on keep theirs.
+    pub(crate) rules: Option<CopiedRules>,
     /// Not from this workbook: names, tables and other sheets are not the same here.
     pub(crate) foreign: bool,
     /// Reading stopped at the most cells that one paste can take.
@@ -116,6 +120,7 @@ impl Clip {
             styles: vec![CellStyle::default()],
             source_styles: vec![0],
             formatted,
+            rules: None,
             foreign,
             too_large: false,
         }
@@ -161,6 +166,11 @@ impl Clip {
         self.cells.values().any(|cell| cell.formula.is_some())
     }
 
+    /// Whether a formatting rule of the cells has a formula.
+    pub fn has_rule_formulas(&self) -> bool {
+        self.rules.as_ref().is_some_and(CopiedRules::has_formulas)
+    }
+
     /// Whether a formula names a table or its columns.
     pub fn has_table_references(&self) -> bool {
         let mut formulas = self.cells.values().filter_map(|cell| cell.formula.as_ref());
@@ -185,6 +195,14 @@ impl Clip {
             .collect();
         clip.rows = rows.len() as u32;
         let place = |row: u32| rows.binary_search(&row).ok().map(|i| i as u32);
+        let index = wb.sheets.iter().position(|page| std::ptr::eq(page, sheet));
+        clip.rules = index.map(|index| {
+            CopiedRules::of(wb, index, range, |first, last| {
+                let start = rows.partition_point(|&row| row < first) as u32;
+                let end = rows.partition_point(|&row| row <= last) as u32;
+                (start < end).then(|| (start, end - 1))
+            })
+        });
         // An array formula is copied as one only if all of it is.
         let whole = |array: &MergedRange| {
             range.contains(array.start_row, array.start_col)

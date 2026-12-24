@@ -58,7 +58,7 @@ fn axis_tick(low: f64, step: f64, index: usize) -> f64 {
     jadawel_core::decimal::to_15_digits(raw)
 }
 
-fn formatted(value: f64, code: Option<&str>, date_1904: bool) -> String {
+fn formatted(value: f64, code: Option<&str>, date_1904: bool, signs: Signs) -> String {
     let fallback = if value != 0. && !(1e-6..1e12).contains(&value.abs()) {
         "0.######E+00"
     } else if value.fract() == 0. {
@@ -66,10 +66,11 @@ fn formatted(value: f64, code: Option<&str>, date_1904: bool) -> String {
     } else {
         "#,##0.######"
     };
-    numfmt::format_value(
+    numfmt::format_value_with(
         &CellValue::Number(value),
         Some(code.unwrap_or(fallback)),
         date_1904,
+        signs,
     )
     .text
 }
@@ -327,7 +328,14 @@ impl Plot<'_, '_> {
             }
         }
     }
-    fn cartesian(&mut self, rect: Rect, chart: &ChartModel, fmt: Option<&str>, date_1904: bool) {
+    fn cartesian(
+        &mut self,
+        rect: Rect,
+        chart: &ChartModel,
+        fmt: Option<&str>,
+        date_1904: bool,
+        signs: Signs,
+    ) {
         let n = chart
             .series
             .iter()
@@ -353,7 +361,7 @@ impl Plot<'_, '_> {
         let (low, step, intervals) = chart.axis();
         let high = low + step * intervals as f64;
         let labels: Vec<_> = (0..=intervals)
-            .map(|i| formatted(axis_tick(low, step, i), fmt, date_1904))
+            .map(|i| formatted(axis_tick(low, step, i), fmt, date_1904, signs))
             .collect();
         let max_chars = labels.iter().map(|s| s.chars().count()).max().unwrap_or(1);
         let gutter = ((max_chars as f32 * 8. + 16.) * z).min(rect.w * 0.35);
@@ -550,7 +558,7 @@ impl Plot<'_, '_> {
                     let r = Rect::new(x, y.min(zero), bar * 0.97, (zero - y).abs());
                     self.path(rounded(r, 3. * z, value >= 0., value < 0.), color, 0.);
                     if n * count <= 6 && bar > 32. * z {
-                        let text = formatted(value, fmt, date_1904);
+                        let text = formatted(value, fmt, date_1904, signs);
                         let ty = if value < 0. { y + z } else { y - 22. * z };
                         self.text(
                             Rect::new(x - bar * 0.2, ty, bar * 1.4, 20. * z),
@@ -604,6 +612,7 @@ impl Renderer {
         rtl: bool,
         fmt: Option<&str>,
         date_1904: bool,
+        signs: Signs,
         colors: &[Option<Color>],
         theme: &RenderTheme,
         z: f32,
@@ -665,7 +674,7 @@ impl Renderer {
         } else if chart.kind == ChartKind::Pie {
             p.pie(body, chart);
         } else {
-            p.cartesian(body, chart, fmt, date_1904);
+            p.cartesian(body, chart, fmt, date_1904, signs);
         }
     }
 }
@@ -708,6 +717,7 @@ pub fn category_hints(dl: &DisplayList) -> Vec<CategoryHint> {
             rtl,
             number_format,
             date_1904,
+            signs,
             ..
         } = command
         else {
@@ -741,7 +751,7 @@ pub fn category_hints(dl: &DisplayList) -> Vec<CategoryHint> {
                         text: format!(
                             "{} · {name} · {}",
                             i + 1,
-                            formatted(*value, number_format.as_deref(), *date_1904)
+                            formatted(*value, number_format.as_deref(), *date_1904, *signs)
                         ),
                     });
                     angle = end;
@@ -759,6 +769,7 @@ pub fn category_hints(dl: &DisplayList) -> Vec<CategoryHint> {
                     axis_tick(low, step, i),
                     number_format.as_deref(),
                     *date_1904,
+                    *signs,
                 )
                 .chars()
                 .count()
@@ -805,7 +816,7 @@ mod tests {
             (0.000_000_5, None, "5E-07"),
             (1.000_000_5, None, "1.000001"),
         ] {
-            assert_eq!(formatted(value, code, false), expected);
+            assert_eq!(formatted(value, code, false, Signs::default()), expected);
         }
     }
 
@@ -818,8 +829,11 @@ mod tests {
             (8e120, "8.00E+120"),
             (-1e-75, "-1.00E-75"),
         ] {
-            assert_eq!(formatted(value, Some("0.00E+00"), false), expected);
-            assert_ne!(formatted(value, None, false), "0");
+            assert_eq!(
+                formatted(value, Some("0.00E+00"), false, Signs::default()),
+                expected
+            );
+            assert_ne!(formatted(value, None, false, Signs::default()), "0");
         }
         assert_eq!(axis_tick(0., 0.1, 3), 0.3);
         assert_eq!(axis_tick(-0.3, 0.1, 3), 0.);

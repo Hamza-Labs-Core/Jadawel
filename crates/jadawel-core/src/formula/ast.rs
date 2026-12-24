@@ -7,7 +7,7 @@ use crate::error::Result;
 use crate::formula::cells::{is_shared, FormulaCells, RangeKey, SharedRanges};
 use crate::formula::tables;
 use crate::formula::EvalStart;
-use crate::model::{CellError, CellValue, Workbook};
+use crate::model::{CellError, CellValue, MergedRange, Workbook};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnaryOp {
@@ -184,6 +184,19 @@ pub struct DependencyGraph {
     pub dependents: HashMap<CellCoord, Vec<CellCoord>>,
     /// Ranges that stand for all the formulas in them.
     shared: SharedRanges,
+    /// More cells that depend on a cell. They have no part in the order of calculation.
+    pub(super) loose: HashMap<CellCoord, Vec<CellCoord>>,
+}
+
+/// Formulas that a graph needs for the cells that depend on them, and not for the order.
+#[derive(Default)]
+pub(crate) struct Loose<'a> {
+    /// Those that cannot be read.
+    pub(crate) unread: Vec<CellCoord>,
+    /// The areas of older array formulas.
+    pub(crate) areas: &'a [(CellCoord, MergedRange)],
+    /// Ranges that formulas read besides those that the graph finds itself.
+    pub(crate) reads: Vec<(CellCoord, Vec<RangeKey>)>,
 }
 
 impl DependencyGraph {
@@ -291,6 +304,7 @@ impl DependencyGraph {
             parsed,
             Vec::new(),
             &none,
+            &Loose::default(),
             &mut deadline,
             max_steps,
             false,
@@ -299,11 +313,13 @@ impl DependencyGraph {
 
     /// `spilled` are the ranges that some of the formulas fill, and the cells of those.
     /// `also` has what formulas read besides what they say.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn build_with_deadline(
         wb: &Workbook,
         parsed: &HashMap<CellCoord, Expr>,
         spilled: Vec<(RangeKey, CellCoord)>,
         also: &BTreeMap<CellCoord, Vec<Expr>>,
+        loose: &Loose<'_>,
         deadline: &mut MonotonicDeadline<'_>,
         max_steps: usize,
         share_ranges: bool,
@@ -312,7 +328,10 @@ impl DependencyGraph {
         let mut shared = SharedRanges::new(share_ranges);
         let mut steps: usize = 0;
 
-        let formula_cells = FormulaCells::new(wb.sheets.len(), parsed).with_spilled(spilled);
+        let formula_cells = FormulaCells::new(wb.sheets.len(), parsed)
+            .with_spilled(spilled)
+            .with_unread(loose.unread.iter().copied())
+            .with_areas(loose.areas);
 
         for (&coord, expr) in parsed {
             steps += 1;
@@ -344,6 +363,31 @@ impl DependencyGraph {
                 graph.dependents.entry(dep).or_default().push(coord);
             }
             graph.deps.insert(coord, cell_deps);
+            for array in shared.reaching.drain(..) {
+                graph.loose.entry(array).or_default().push(coord);
+            }
+        }
+        for (coord, ranges) in &loose.reads {
+            let mut cell_deps = Vec::new();
+            for &range in ranges {
+                if add_range_deps(
+                    &formula_cells,
+                    range,
+                    &mut cell_deps,
+                    &mut shared,
+                    &mut steps,
+                    max_steps,
+                    deadline,
+                )? {
+                    return Ok((graph, steps, true));
+                }
+            }
+            cell_deps.append(&mut shared.reaching);
+            cell_deps.sort_unstable();
+            cell_deps.dedup();
+            for dep in cell_deps {
+                graph.loose.entry(dep).or_default().push(*coord);
+            }
         }
         for (node, hits) in &shared.hits {
             for &hit in hits {
@@ -425,6 +469,38 @@ pub(super) fn asks_where(function: &str, args: &[Expr], index: usize) -> bool {
         }
         _ => false,
     }
+}
+
+/// Find the formulas in a range. Returns whether the steps or the time ran out.
+fn add_range_deps(
+    formula_cells: &FormulaCells,
+    range: RangeKey,
+    out: &mut Vec<CellCoord>,
+    shared: &mut SharedRanges,
+    steps: &mut usize,
+    max_steps: usize,
+    deadline: &mut MonotonicDeadline<'_>,
+) -> Result<bool> {
+    formula_cells.reaching_into(range, &mut shared.reaching);
+    if let Some(node) = shared.get(&range) {
+        out.push(node);
+        return Ok(false);
+    }
+    let from = out.len();
+    for (col, rows) in formula_cells.within(range) {
+        *steps += 1;
+        for &row in rows {
+            *steps += 1;
+            if *steps > max_steps || (steps.is_multiple_of(256) && deadline.check_expired()?) {
+                return Ok(true);
+            }
+            out.push((range.0, row, col));
+        }
+    }
+    *steps += formula_cells.spilled_steps();
+    out.extend(formula_cells.spilling_into(range));
+    shared.share(range, out, from);
+    Ok(false)
 }
 
 /// Whether an argument is nothing but such cells. The formula can be in one of them.
@@ -627,6 +703,7 @@ fn collect_expr_deps_with_deadline(
                 None => current_sheet,
             };
             out.push((s_idx, *row, *col));
+            formula_cells.reaching_into((s_idx, *row, *col, *row, *col), &mut shared.reaching);
             *steps += formula_cells.spilled_steps();
             out.extend(formula_cells.spilling_into((s_idx, *row, *col, *row, *col)));
             Ok(false)
@@ -646,27 +723,15 @@ fn collect_expr_deps_with_deadline(
                 None => current_sheet,
             };
             let range: RangeKey = (s_idx, *start_row, *start_col, *end_row, *end_col);
-            if let Some(node) = shared.get(&range) {
-                out.push(node);
-                return Ok(false);
-            }
-            let from = out.len();
-            for (col, rows) in formula_cells.within(range) {
-                *steps += 1;
-                for &row in rows {
-                    *steps += 1;
-                    if *steps > max_steps
-                        || (steps.is_multiple_of(256) && deadline.check_expired()?)
-                    {
-                        return Ok(true);
-                    }
-                    out.push((s_idx, row, col));
-                }
-            }
-            *steps += formula_cells.spilled_steps();
-            out.extend(formula_cells.spilling_into(range));
-            shared.share(range, out, from);
-            Ok(false)
+            add_range_deps(
+                formula_cells,
+                range,
+                out,
+                shared,
+                steps,
+                max_steps,
+                deadline,
+            )
         }
         Expr::Unary { expr, .. } | Expr::Spilled(expr) => collect_expr_deps_with_deadline(
             wb,

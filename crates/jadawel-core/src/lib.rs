@@ -20,6 +20,7 @@ pub mod edit;
 pub mod error;
 mod excel_kind;
 pub mod filter;
+mod fit;
 pub mod formula;
 pub mod hijri;
 mod keep;
@@ -55,7 +56,7 @@ pub use excel_kind::ExcelKind;
 pub use formula::{
     evaluate_formula_str, evaluate_formula_str_at, evaluate_formula_str_with_clock,
     recalculate_workbook, recalculate_workbook_at, recalculate_workbook_with_clock,
-    recalculate_workbook_with_date_and_clock, EvalLimits, RecalcReport,
+    recalculate_workbook_with_date_and_clock, EvalLimits, OldResult, OldResults, RecalcReport,
 };
 pub use layout::{DisplayCommand, DisplayList, GridLayout, Rect, SelectionRange, Viewport};
 pub use model::{Cell, CellError, CellStyle, CellValue, Sheet, SourceFormat, Workbook};

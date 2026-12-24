@@ -194,7 +194,7 @@ USAGE:
   jadawel export [--format=xlsx|csv|tsv|pdf] [--sheet N] [--force] [--allow-partial] <IN> -o <OUT>
 
 Without a file, Jadawel opens a blank workbook. `jadawel edit [FILE]` does the same.
-Language and theme are in Settings, for all Maktab apps. --rtl (Arabic), --ltr (English)
+Language and theme are in Settings, for all Maktab apps that use the shared Settings. --rtl (Arabic), --ltr (English)
 and --dark count for this start only.";
 
 /// What the app was started with: the shortcut passes nothing, and a file

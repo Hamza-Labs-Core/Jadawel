@@ -494,7 +494,7 @@ fn stale_exports_and_save_require_fresh_confirmation_each_time() {
     input(&w, "6");
     assert!(w.get_recalc_incomplete() && w.get_unsupported_formulas());
     w.set_ui_rtl(true);
-    assert!(w.get_recalc_warning().contains("غير مدعومة"));
+    assert!(w.get_recalc_warning().contains("قديمة"));
     w.set_ui_rtl(false);
     let dir = std::env::temp_dir().join(format!("jadawel-stale-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -2243,6 +2243,7 @@ fn toolbar_preserves_quick_commands() {
         (78, "Format as table"),
         (79, "Convert table to range"),
         (80, "Conditional formatting"),
+        (81, "Results that may be out of date"),
     ];
     for rtl in [false, true] {
         w.set_ui_rtl(rtl);

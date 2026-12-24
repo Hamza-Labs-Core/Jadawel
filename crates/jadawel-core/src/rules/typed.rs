@@ -80,8 +80,11 @@ pub(crate) fn has_thousands(text: &str, region: Region) -> bool {
 /// A number that somebody types, with commas between the thousands or not, in the digits of
 /// either language.
 pub fn typed_number(text: &str, region: Region) -> Option<f64> {
-    has_thousands(text, region)
-        .then(|| read_number(&plain(text)))
+    let plain = region.plain(text);
+    let standard = region.standard(&plain)?;
+    let is_comma = region.has_decimal_comma == Some(true);
+    (is_comma || has_thousands(text, region))
+        .then(|| read_number(&standard))
         .flatten()
 }
 
@@ -159,16 +162,18 @@ fn may_be_number(plain: &str) -> bool {
 /// What a value is that somebody types for a rule. It is read as in a cell, and a part of a
 /// hundred and a date count as numbers too.
 pub(super) fn typed(wb: &Workbook, text: &str) -> Result<CellValue> {
-    let plain = plain(text);
-    let number = || match plain.strip_suffix('%') {
+    let plain = wb.region.plain(text);
+    let standard = wb.region.standard(&plain).unwrap_or_default();
+    let number = || match standard.strip_suffix('%') {
         Some(share) => read_share(share.trim_end()),
-        None => read_number(&plain),
+        None => read_number(&standard),
     };
-    let number = has_thousands(text, wb.region).then(number).flatten();
+    let is_certain = wb.region.has_decimal_comma == Some(true) || has_thousands(text, wb.region);
+    let number = is_certain.then(number).flatten();
     if let Some(n) = number.or_else(|| read_date(&plain, wb.date_1904)) {
         return Ok(CellValue::Number(n));
     }
-    let value = parse_literal_input(&plain);
+    let value = parse_literal_input(&standard);
     if !matches!(value, CellValue::Text(_)) {
         return Ok(value);
     }

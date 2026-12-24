@@ -482,6 +482,17 @@ impl PartialEq for WorkedOut {
     }
 }
 
+/// A number for what the formula read when the file was opened, or 0 if nobody took it down
+/// yet. Two cells that only differ in this are the same.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InputsBefore(pub(crate) u64);
+
+impl PartialEq for InputsBefore {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 /// A single sparse cell in a worksheet.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Cell {
@@ -497,6 +508,7 @@ pub struct Cell {
     /// array). Without this, `array_range` was chosen by somebody and stays as it is.
     pub spill: Option<Arc<Spill>>,
     pub worked_out: WorkedOut,
+    pub inputs: InputsBefore,
 }
 
 impl Cell {
@@ -1018,12 +1030,14 @@ impl Sheet {
             .find(|t| t.name.to_lowercase() == lower || t.display_name.to_lowercase() == lower)
     }
 
-    /// Formats a cell's display text using its style number format and workbook settings.
+    /// Formats a cell's display text using its style number format and workbook settings, with
+    /// the signs that a file has. `Workbook::format_cell_value` has those of the region.
     pub fn formatted_cell_text(&self, row: u32, col: u32, wb: &Workbook) -> String {
         let Some(cell) = self.get_cell(row, col) else {
             return String::new();
         };
-        wb.format_cell_value(&cell.value, cell.style_id)
+        let code = wb.format_code_for(cell.style_id);
+        numfmt::format_value(&cell.value, code, wb.date_1904).text
     }
 
     /// Exports an inclusive cell range as TSV with explicit truncation reporting.
@@ -1063,7 +1077,9 @@ impl Sheet {
                 if c > c_min {
                     out.push('\t');
                 }
-                let text = self.formatted_cell_text(r, c, wb);
+                let text = self.get_cell(r, c).map_or_else(String::new, |cell| {
+                    wb.format_cell_value(&cell.value, cell.style_id)
+                });
                 if text.contains('\t') || text.contains('\n') || text.contains('\r') {
                     out.push('"');
                     for ch in text.chars() {
@@ -1242,6 +1258,8 @@ pub struct Workbook {
     /// Which state the references to cells and sheets are in, and those to tables.
     /// Undo brings back the state from before.
     pub(crate) references: (u64, u64),
+    /// The cells whose result may be out of date, which a save writes down.
+    pub(crate) old_results: crate::formula::OldResults,
     /// How numbers and dates are typed on this computer. It is not in the file.
     pub region: crate::typing::Region,
 }
@@ -1263,7 +1281,12 @@ impl Workbook {
         crate::formula::parse_formula(&self.own_functions.marked(formula), max_depth)
     }
 
-    /// A formula of this workbook as people read and type it.
+    /// A formula of this workbook as it is typed in the region of this computer.
+    pub fn typed_formula<'a>(&self, formula: &'a str) -> std::borrow::Cow<'a, str> {
+        self.region.formula(self.shown_formula(formula))
+    }
+
+    /// A formula of this workbook with the names of the functions as people know them.
     pub fn shown_formula<'a>(&self, formula: &'a str) -> std::borrow::Cow<'a, str> {
         crate::formula::excel_names::shown(formula, &self.own_functions)
     }
@@ -1303,6 +1326,7 @@ impl Workbook {
             steps: Vec::new(),
             drawing_change: DrawingChange::None,
             references: (0, 0),
+            old_results: Default::default(),
             region: Default::default(),
         }
     }
@@ -1360,17 +1384,23 @@ impl Workbook {
         }
     }
 
-    /// Formats a `CellValue` using the style's Excel number format code.
+    /// The same for another format code.
+    pub fn format_with_code(&self, value: &CellValue, code: &str) -> numfmt::FormattedCell {
+        numfmt::format_value_with(value, Some(code), self.date_1904, self.region.signs())
+    }
+
+    /// Formats a `CellValue` using the style's Excel number format code, with the signs of
+    /// the region.
     pub fn format_cell_value(&self, value: &CellValue, style_id: usize) -> String {
         let code = self.format_code_for(style_id);
-        numfmt::format_value(value, code, self.date_1904).text
+        numfmt::format_value_with(value, code, self.date_1904, self.region.signs()).text
     }
 
     /// Formats a `CellValue` and also returns any optional color override from
     /// the number format code (e.g. `[Red]`).
     pub fn format_cell_styled(&self, value: &CellValue, style_id: usize) -> numfmt::FormattedCell {
         let code = self.format_code_for(style_id);
-        numfmt::format_value(value, code, self.date_1904)
+        numfmt::format_value_with(value, code, self.date_1904, self.region.signs())
     }
 
     pub fn sheet_index_by_name(&self, name: &str) -> Option<usize> {

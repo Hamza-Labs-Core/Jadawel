@@ -389,6 +389,7 @@ impl ViewerState {
         // This is a read-only display snapshot. Never expose hidden sheets to
         // viewer navigation, search or clipboard actions.
         workbook.sheets.retain(Sheet::is_visible);
+        workbook.region = region::region();
         if workbook.sheets.is_empty() {
             workbook.sheets.push(Sheet::new("Sheet1"));
         }
@@ -1105,7 +1106,7 @@ impl ViewerState {
             if let Some(formula) = &cell.formula {
                 return (
                     cell_ref,
-                    format!("={}", self.workbook.shown_formula(formula)),
+                    format!("={}", self.workbook.typed_formula(formula)),
                     true,
                 );
             }
@@ -1139,7 +1140,9 @@ impl ViewerState {
                     format_cell_ref(r1, c1),
                     format_cell_ref(r2, c2),
                     num_count,
-                    jadawel_core::numfmt::format_general_number(sum)
+                    self.workbook
+                        .format_with_code(&CellValue::Number(sum), "General")
+                        .text
                 )
             } else {
                 format!(

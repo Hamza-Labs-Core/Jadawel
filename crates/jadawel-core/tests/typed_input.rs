@@ -8,6 +8,7 @@ fn region(pattern: &str) -> Region {
     Region {
         dates: DateStyle::from_pattern(pattern),
         has_decimal_comma: Some(false),
+        thousands: None,
     }
 }
 
@@ -188,8 +189,13 @@ fn a_comma_can_stand_before_the_parts_of_one() {
         s.set_cell_input(0, 0, 0, text).unwrap();
         value(&s)
     };
-    for text in ["1,500", "-1,500", "1,500%", "١,٥٠٠"] {
-        assert_eq!(with(Some(true), text), CellValue::text(text), "{text}");
+    for (text, number) in [
+        ("1,500", 1.5),
+        ("-1,500", -1.5),
+        ("1,500%", 0.015),
+        ("١,٥٠٠", 1.5),
+    ] {
+        assert_eq!(with(Some(true), text), CellValue::Number(number), "{text}");
         assert_eq!(with(None, text), CellValue::text(text), "{text}");
     }
     for (text, number) in [("1,234,567", 1_234_567.), ("1,234.5", 1234.5)] {
@@ -200,8 +206,18 @@ fn a_comma_can_stand_before_the_parts_of_one() {
     for region in [Some(true), Some(false), None] {
         assert_eq!(with(region, "١٬٥٠٠"), CellValue::Number(1500.));
         assert_eq!(with(region, "١٬٥٠٠٫٥"), CellValue::Number(1500.5));
-        assert_eq!(with(region, "1.5"), CellValue::Number(1.5));
+        assert_eq!(with(region, "1500"), CellValue::Number(1500.));
     }
+    // Not a number there, and not a guess.
+    for text in ["1.5", "0.25", "1.23", "=\"1.5\""] {
+        let value = with(Some(true), text);
+        assert_eq!(
+            value,
+            CellValue::text(text.trim_matches(['=', '"'])),
+            "{text}"
+        );
+    }
+    assert_eq!(with(None, "1.5"), CellValue::Number(1.5));
 }
 
 /// Type one after the other in the same cell.

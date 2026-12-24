@@ -21,6 +21,7 @@ use jadawel_core::layout::{DisplayCommand, DisplayList, GridLayout, Rect, Viewpo
 use jadawel_core::model::{ChartKind, ChartModel, Color, HorizontalAlign, VerticalAlign, Workbook};
 use jadawel_core::table_looks;
 use jadawel_core::text::TextStyleSpec;
+use jadawel_core::typing::Signs;
 
 /// Register runtime font bytes before rendering when bundled fonts are disabled.
 pub use nosos_text::{FontRegistry, Line};
@@ -199,6 +200,16 @@ impl Renderer {
                         behind: fill.unwrap_or(theme.paper),
                     };
                     rules::draw_bar(&mut pixmap, &bar, scale, mask);
+                }
+                DisplayCommand::DrawMark {
+                    rect,
+                    size,
+                    on_right,
+                    background,
+                } => {
+                    let mask = clip_mask(cur_clip, full_clip, pw, ph, scale, &mut mask_cache);
+                    let behind = background.map_or(theme.paper, screen);
+                    rules::draw_mark(&mut pixmap, *rect, *size, *on_right, behind, scale, mask);
                 }
                 DisplayCommand::DrawIcon {
                     rect,
@@ -465,6 +476,7 @@ impl Renderer {
                     rtl,
                     number_format,
                     date_1904,
+                    signs,
                     colors,
                 } => {
                     let mask = clip_mask(cur_clip, full_clip, pw, ph, scale, &mut mask_cache);
@@ -476,6 +488,7 @@ impl Renderer {
                         *rtl,
                         number_format.as_deref(),
                         *date_1904,
+                        *signs,
                         colors,
                         theme,
                         dl.zoom,
@@ -571,6 +584,7 @@ impl Renderer {
         rtl: bool,
         number_format: Option<&str>,
         date_1904: bool,
+        signs: Signs,
         colors: &[Option<Color>],
         theme: &RenderTheme,
         zoom: f32,
@@ -591,6 +605,7 @@ impl Renderer {
                 rtl,
                 number_format,
                 date_1904,
+                signs,
                 colors,
                 theme,
                 zoom,

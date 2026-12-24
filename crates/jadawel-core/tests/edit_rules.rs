@@ -690,9 +690,15 @@ fn a_number_is_never_taken_for_a_text() {
             has_decimal_comma,
             ..region
         };
-        assert_eq!(typed_number("1,500", region), None);
+        let is_comma = has_decimal_comma == Some(true);
+        assert_eq!(typed_number("1,500", region), is_comma.then_some(1.5));
         s.set_region(region);
-        for typed in ["1,500", "1,500%"] {
+        let unsure = if is_comma {
+            ["1.5", "1,234,567"]
+        } else {
+            ["1,500", "1,500%"]
+        };
+        for typed in unsure {
             let test = RuleTest::Compare(Compare::Less, typed.into(), String::new());
             let text = message(s.add_format_rule(0, &areas("A1:A10"), &spec(test)));
             assert!(text.contains(NUMBER_LIKE_MESSAGE), "{typed}: {text}");

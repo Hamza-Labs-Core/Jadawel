@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
+use super::copy_rules::Landing;
 use super::*;
 use crate::clipboard::{
     shown_value, Clip, ClipCell, ClipContent, ClipFormula, Lost, StyleIndex, DAYS_1904, NO_DAY,
 };
 use crate::formula::{is_newer, parse_formula, Expr};
 use crate::model::Hyperlink;
-use crate::numfmt::format_value;
+use crate::numfmt::format_value_with;
 use std::collections::BTreeSet;
 
 /// Shown when a paste would change part of a merged cell. Same wording as Excel.
@@ -48,6 +49,10 @@ pub struct PasteReport {
     pub formulas_as_values: usize,
     /// Cells of an array formula that was not copied whole, pasted as their results.
     pub arrays_as_values: usize,
+    /// Formatting rules that could not go along.
+    pub rules_left: usize,
+    /// The cells keep the formatting rules they had, because these could not be changed.
+    pub rules_kept: bool,
 }
 
 /// The format of a pasted cell, before it has a number in this workbook.
@@ -97,7 +102,8 @@ impl Headers {
 fn header_text(copied: &ClipCell, style: &CellStyle, wb: &Workbook) -> ClipCell {
     let built_in = crate::numfmt::builtin_format_code(style.num_fmt_id);
     let code = style.num_fmt_code.as_deref().or(built_in);
-    let show = |value: &CellValue| format_value(value, code, wb.date_1904).text;
+    let signs = wb.region.signs();
+    let show = |value: &CellValue| format_value_with(value, code, wb.date_1904, signs).text;
     let shown = match &copied.content {
         ClipContent::Shown(text) => text.clone(),
         ClipContent::Date(iso) => date_value(iso, wb).map_or(iso.clone(), |value| show(&value)),
@@ -325,6 +331,29 @@ impl EditSession {
             ));
         }
 
+        // One cell on a merged one is all of it.
+        let whole = self.wb.sheets[sheet_idx]
+            .merged_cells
+            .iter()
+            .find(|m| on_merge && m.contains(target.start_row, target.start_col));
+        let landing = match whole {
+            Some(m) => Landing {
+                rows: (0..).zip(m.start_row..=m.end_row).collect(),
+                cols: (0..).zip(m.start_col..=m.end_col).collect(),
+                height: 1,
+                width: 1,
+            },
+            None => Landing {
+                rows: (0..).zip(rows.iter().copied()).collect(),
+                cols: (0..).zip(cols.clone()).collect(),
+                height: clip.rows,
+                width: clip.cols,
+            },
+        };
+        let rules = clip.rules.as_ref().filter(|_| formatted);
+        let rules = rules.map(|rules| self.plan_rules(sheet_idx, rules, &landing));
+        let rules_left = rules.as_ref().map_or(0, |rules| rules.left);
+        let rules_kept = rules.as_ref().is_some_and(|rules| rules.kept);
         let projection = ArrayBudgetProjection::FillRange {
             sheet: sheet_idx,
             r_lo: target.start_row,
@@ -373,6 +402,9 @@ impl EditSession {
                 formatted && target.contains(row, col)
             });
             recompute_sheet_extents(&mut wb.sheets[sheet_idx]);
+            if let Some(rules) = rules {
+                rules.put(wb, sheet_idx);
+            }
         })?;
         self.refit_rows(sheet_idx, target.start_row..=target.end_row);
         let last_row = (rows.len() as u32 - 1) / clip.rows * clip.rows + filled_rows - 1;
@@ -385,6 +417,8 @@ impl EditSession {
             },
             formulas_as_values: as_values,
             arrays_as_values,
+            rules_left,
+            rules_kept,
         })
     }
 
@@ -656,14 +690,22 @@ impl<'a> Pasted<'a> {
             ClipContent::Shown(text) if code == "@" => CellValue::text(text.as_str()),
             ClipContent::Shown(text) => {
                 let typed = text.strip_prefix('=').map(str::trim);
+                let typed = typed.and_then(|e| wb.region.typed_formula(e).ok());
+                // As it would be written in a file. `None` for what is not a number here.
+                let standard = wb.region.shown_number(text);
                 if let Some(expr) = typed.filter(|e| parse_formula(e, 64).is_ok()) {
-                    formula = Some(expr.into());
+                    formula = Some(expr.as_ref().into());
                     CellValue::Empty
-                } else if let Some((number, shows)) = shown_value(text, wb.date_1904) {
+                } else if let Some((number, shows)) =
+                    (standard.as_deref()).and_then(|text| shown_value(text, wb.date_1904))
+                {
                     wanted = Some(shows);
                     CellValue::Number(number)
                 } else {
-                    parse_literal_input(text)
+                    match standard.as_deref().map(parse_literal_input) {
+                        None | Some(CellValue::Text(_)) => CellValue::text(text.as_str()),
+                        Some(value) => value,
+                    }
                 }
             }
         };

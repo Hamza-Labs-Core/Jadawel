@@ -149,6 +149,7 @@ impl EditSession {
             !sheet.skip_row(r, true) && sheet.get_cell(r, key).is_some_and(|c| c.formula.is_some())
         });
         if has_formulas {
+            self.note_inputs();
             let report = self.recalculate()?;
             let sh = &self.wb.sheets[index];
             if (first..=last).any(|r| {
@@ -216,6 +217,7 @@ impl EditSession {
         order: Vec<u32>,
         apply: impl FnOnce(&mut Sheet),
     ) -> Result<RecalcReport> {
+        self.note_inputs();
         let sheet = &mut self.wb.sheets[index];
         let mut change = RowChange::capture(sheet, index, first, &order);
         if change.size() > MAX_HISTORY_BYTES {
@@ -241,6 +243,7 @@ impl EditSession {
             Ok(r) if self.total_cells() <= MAX_EDIT_WORKBOOK_CELLS => r,
             other => {
                 change.swap(&mut self.wb);
+                self.wb.old_results = self.recalc.old_results.clone();
                 return Err(other
                     .err()
                     .unwrap_or_else(|| invalid("Recalculation exceeded the cell limit.")));

@@ -2081,6 +2081,7 @@ fn parse_cell_node(
             array_range,
             spill: None,
             worked_out: Default::default(),
+            inputs: Default::default(),
         },
         pending_si,
     ))

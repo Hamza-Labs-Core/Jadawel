@@ -12,7 +12,7 @@ Jadawel is part of an Arabic-native office suite alongside **Nosos** (documents 
 
 ## Desktop editor
 
-Run `jadawel` for a blank workbook or `jadawel report.xlsx` to open a file; double-clicking a file does the same. There is one window, and it edits. Language, theme and dark page are in **Settings** (Ctrl+,), one choice for all Maktab apps, and follow the system until you choose. `--rtl` (Arabic), `--ltr` (English) and `--dark` count for one start only, and `--sheet 2` starts on another sheet. F1 opens the user guide in the app, without internet. `jadawel edit` and `jadawel --edit` still work and do the same.
+Run `jadawel` for a blank workbook or `jadawel report.xlsx` to open a file; double-clicking a file does the same. There is one window, and it edits. Language, theme and dark page are in **Settings** (Ctrl+,), one choice for all Maktab apps that use the shared Settings, and follow the system until you choose. `--rtl` (Arabic), `--ltr` (English) and `--dark` count for one start only, and `--sheet 2` starts on another sheet. F1 opens the user guide in the app, without internet. `jadawel edit` and `jadawel --edit` still work and do the same.
 
 - Click a cell and type, double-click, press F2, or use the formula bar. Enter moves down. Tab moves to the next column in sheet order. Escape cancels the draft.
 - Drag or use Shift with the arrow keys to select a range. Delete clears values and formulas while preserving formatting. Use Ctrl+B and Ctrl+I for bold and italic, Ctrl+Z to undo, and Ctrl+Y or Ctrl+Shift+Z to redo.

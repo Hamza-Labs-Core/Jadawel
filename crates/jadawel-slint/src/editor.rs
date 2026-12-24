@@ -1,6 +1,8 @@
 //! Window-owned editor state. Only the journal owns a workbook. Grid layout and
 //! the on-screen raster are derived from its current revision.
+mod cut_numbers;
 mod format;
+mod old_results;
 mod replace;
 mod rules;
 mod size;
@@ -247,6 +249,7 @@ pub(crate) fn bind_editor_inner(
         document,
         accepted: AcceptedLosses::default(),
         accepted_stale: false,
+        old_page: 0,
         session,
         source,
         protected_install_dirs,
@@ -254,6 +257,8 @@ pub(crate) fn bind_editor_inner(
         viewport: Viewport::default(),
         renderer: Renderer::new().with_selection_outline(SELECTION),
         category_hints: Vec::new(),
+        cut_numbers: Vec::new(),
+        filter_values: Default::default(),
         clipboard,
         search: None,
         find_timer: slint::Timer::default(),
@@ -316,6 +321,7 @@ pub(crate) fn bind_editor_inner(
     replace::bind(win, &editor);
     table::bind(win, &editor);
     rules::bind(win, &editor);
+    old_results::bind(win, &editor);
 
     let weak = win.as_weak();
     let model = editor.clone();
@@ -503,14 +509,26 @@ pub(crate) fn bind_editor_inner(
         }
     });
     let hover = editor.clone();
+    let weak = win.as_weak();
     win.on_chart_tip(move |x, y| {
-        hover
-            .borrow()
+        let editor = hover.borrow();
+        let old = || {
+            let (row, col) = editor.layout.hit_test(x, y, &editor.viewport)?;
+            let ar = weak.upgrade()?.get_ui_rtl();
+            let notes = [
+                editor.narrow_note(row, col, ar),
+                editor.old_note(row, col, ar),
+            ];
+            let notes: Vec<String> = notes.into_iter().flatten().collect();
+            (!notes.is_empty()).then(|| SharedString::from(notes.join(" ")))
+        };
+        editor
             .category_hints
             .iter()
             .rev()
             .find(|hint| hint.contains(x, y))
             .map(|hint| SharedString::from(hint.text.as_str()))
+            .or_else(old)
             .unwrap_or_default()
     });
     let weak = win.as_weak();
@@ -680,7 +698,8 @@ fn statistics(
         } else {
             "#,##0.00"
         };
-        jadawel_core::numfmt::format_value(&CellValue::Number(value), Some(code), false)
+        let signs = crate::region::region().signs();
+        jadawel_core::numfmt::format_value_with(&CellValue::Number(value), Some(code), false, signs)
             .text
             .into()
     };
@@ -702,12 +721,30 @@ fn invalid(message: &str) -> JadawelError {
     JadawelError::MalformedContent(message.into())
 }
 
+/// What a cell shows, with the signs of the region.
+fn shown_text(book: &jadawel_core::Workbook, sheet: usize, row: u32, col: u32) -> String {
+    let cell = book.sheets[sheet].get_cell(row, col);
+    cell.map_or_else(String::new, |cell| {
+        book.format_cell_value(&cell.value, cell.style_id)
+    })
+}
+
 const EXCEL_ONLY: &str = "Save requires .xlsx, .xlsm, .xltx or .xltm";
 
 /// When formulas could not stay formulas, in English and Arabic.
 const FORMULAS_AS_RESULTS: (&str, &str) = (
     "Some formulas became their results, because they cannot work in their new place.",
     "حلّت النتائج محل بعض الصيغ، لأنها لا تعمل في مكانها الجديد.",
+);
+
+/// When a rule of conditional formatting could not go along with the cells.
+const RULES_LEFT: (&str, &str) = (
+    "Some conditional formatting rules could not be copied.",
+    "تعذّر نسخ بعض قواعد التنسيق الشرطي.",
+);
+const RULES_KEPT: (&str, &str) = (
+    "The cells kept the conditional formatting that they had, because it could not be changed here.",
+    "بقي للخلايا تنسيقها الشرطي السابق، لأنه تعذّر تغييره هنا.",
 );
 
 fn editor_error(err: &JadawelError, arabic: bool) -> String {
@@ -764,12 +801,16 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
         MalformedContent(reason) => match reason.as_str() {
             "Expected .xlsx, .csv or .tsv" => "اختر امتداد ‎.xlsx أو ‎.csv أو ‎.tsv للتصدير.",
             r if r == crate::store::failure(true) => crate::store::failure(true),
+            jadawel_core::typing::COMMA_MESSAGE => {
+                "اكتب الكسور بفاصلة، وضع ; بين وسائط الدالة، مثل ‎=ROUND(1,25;1)."
+            }
             EXCEL_ONLY => {
                 "يتطلب الحفظ امتداد ‎.xlsx أو ‎.xlsm أو ‎.xltx أو ‎.xltm."
             }
             "Confirm use of potentially stale formula results" => {
                 "أكّد استخدام نتائج الصيغ التي قد تكون قديمة."
             }
+            "This cell is on a hidden sheet." => "هذه الخلية في ورقة مخفية.",
             "Select a range to merge" => "حدّد خليتين أو أكثر للدمج.",
             "merged range overlaps an existing merge" => {
                 "يتداخل النطاق مع خلايا مدمجة. ألغِ الدمج أولًا."
@@ -845,7 +886,7 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
                 "لا يمكن وضع صيغة الصفيف هذه داخل جدول."
             }
             STALE_COPY_MESSAGE => {
-                "تغيّرت الورقة بعد نسخ هذه الخلايا، فلم تعد صيغها صالحة. انسخها من جديد، أو الصق قيمها فقط."
+                "تغيّرت الورقة بعد نسخ هذه الخلايا، فلم تعد صيغها أو قواعد تنسيقها صالحة. انسخها من جديد، أو الصق قيمها فقط."
             }
             UNREADABLE_COPY_MESSAGE => {
                 "تعذّرت قراءة الخلايا المنسوخة. انسخ عددًا أقل من الخلايا في كل مرة."
@@ -947,7 +988,7 @@ fn open_beside(w: &Window, path: &Path) -> bool {
 }
 
 /// A copied formula would refer to other cells than it did when it was copied.
-const STALE_COPY_MESSAGE: &str = "The sheet changed after these cells were copied, so their formulas no longer fit. Copy them again, or paste only their values.";
+const STALE_COPY_MESSAGE: &str = "The sheet changed after these cells were copied, so their formulas or formatting rules no longer fit. Copy them again, or paste only their values.";
 const UNREADABLE_COPY_MESSAGE: &str =
     "The copied cells could not be read. Copy fewer cells at a time.";
 
@@ -995,6 +1036,8 @@ struct Editor {
     /// What the file on disk has lost already, and the user knows about.
     accepted: AcceptedLosses,
     accepted_stale: bool,
+    /// Which part of the list of old results is shown.
+    old_page: usize,
     session: EditSession,
     source: Option<PathBuf>,
     protected_install_dirs: Vec<PathBuf>,
@@ -1003,6 +1046,10 @@ struct Editor {
     viewport: Viewport,
     renderer: Renderer,
     category_hints: Vec<jadawel_render::CategoryHint>,
+    /// The visible cells that show `####`.
+    cut_numbers: Vec<(u32, u32)>,
+    /// The values in the list of the filter, as the file has them.
+    filter_values: RefCell<Vec<String>>,
     clipboard: Arc<dyn ClipboardProvider>,
     search: Option<Search>,
     /// Continues a search that did not finish within one turn.
@@ -1431,9 +1478,15 @@ impl Editor {
         .clamp(range.start_col, range.end_col);
         let book = self.session.workbook();
         let text = |row| sheet.formatted_cell_text(row, col, book);
-        let mut values = (range.start_row + 1..=range.end_row)
-            .map(text)
-            .collect::<std::collections::BTreeSet<_>>();
+        let mut values = std::collections::BTreeSet::new();
+        // The file has the standard signs, and people see their own.
+        let mut shown = std::collections::HashMap::new();
+        for row in range.start_row + 1..=range.end_row {
+            let value = text(row);
+            if values.insert(value.clone()) {
+                shown.insert(value, shown_text(book, self.sheet, row, col));
+            }
+        }
         let existing = sheet
             .auto_filter
             .as_ref()
@@ -1453,7 +1506,7 @@ impl Editor {
         w.set_filter_heading(
             format!(
                 "{} · {}–{}",
-                text(range.start_row),
+                shown_text(book, self.sheet, range.start_row, col),
                 format_cell_ref(range.start_row, col),
                 format_cell_ref(range.end_row, col)
             )
@@ -1462,10 +1515,11 @@ impl Editor {
         w.set_filter_checked(ModelRc::from(Rc::new(VecModel::from(checked))));
         w.set_filter_values(ModelRc::from(Rc::new(VecModel::from(
             values
-                .into_iter()
-                .map(SharedString::from)
-                .collect::<Vec<_>>(),
+                .iter()
+                .map(|value| shown.get(value).unwrap_or(value).into())
+                .collect::<Vec<SharedString>>(),
         ))));
+        *self.filter_values.borrow_mut() = values.into_iter().collect();
         Ok(())
     }
 
@@ -1550,13 +1604,12 @@ impl Editor {
                     )?;
                 } else {
                     let checked = w.get_filter_checked();
-                    let selected = w
-                        .get_filter_values()
-                        .iter()
-                        .enumerate()
+                    let values = self.filter_values.borrow();
+                    let selected = (values.iter().enumerate())
                         .filter(|(i, _)| checked.row_data(*i) == Some(true))
-                        .map(|(_, v)| v.to_string())
+                        .map(|(_, value)| value.clone())
                         .collect();
+                    drop(values);
                     self.session.filter_values(sheet, range, col, selected)?;
                 }
                 self.viewport.selection = Some(SelectionRange::single(range.start_row, col));
@@ -1592,9 +1645,16 @@ impl Editor {
                     FillDirection::Right
                 };
                 let report = self.session.fill_range(sheet, r, c, r2, c2, direction)?;
-                if report.formulas_as_values > 0 {
-                    let (en, ar) = FORMULAS_AS_RESULTS;
-                    self.notice = Some(if w.get_ui_rtl() { ar } else { en }.into());
+                let notices = [
+                    (report.formulas_as_values > 0).then_some(FORMULAS_AS_RESULTS),
+                    (report.rules_left > 0).then_some(RULES_LEFT),
+                    report.rules_kept.then_some(RULES_KEPT),
+                ];
+                let notices = notices.into_iter().flatten();
+                let notices = notices.map(|(en, ar)| if w.get_ui_rtl() { ar } else { en });
+                let notices: Vec<&str> = notices.collect();
+                if !notices.is_empty() {
+                    self.notice = Some(notices.join(" "));
                 }
             }
             InsertRow => {
@@ -2127,6 +2187,14 @@ impl Editor {
                         "نُسخ جزء فقط من صيغة صفيف، فلُصقت نتائجه بدل الصيغة.",
                     ));
                 }
+                if report.rules_left > 0 {
+                    let (en, ar) = RULES_LEFT;
+                    notices.push(say(en, ar));
+                }
+                if report.rules_kept {
+                    let (en, ar) = RULES_KEPT;
+                    notices.push(say(en, ar));
+                }
                 if unread {
                     notices.push(say(
                         "The full copy could not be read, so only what the cells show was pasted, without any formulas.",
@@ -2203,7 +2271,8 @@ impl Editor {
             if still_there {
                 let (cells, tables) = self.session.reference_state();
                 let clip = &copied.clip;
-                let stale = (cells != copied.references.0 && clip.has_formulas())
+                let has_formulas = clip.has_formulas() || clip.has_rule_formulas();
+                let stale = (cells != copied.references.0 && has_formulas)
                     || (tables != copied.references.1 && clip.has_table_references());
                 return Ok(ToPaste {
                     clip: clip.clone(),
@@ -2560,6 +2629,7 @@ impl Editor {
         self.refresh_find(w);
         self.layout.set_rules(self.session.rules(self.sheet));
         self.sync_rules(w);
+        self.sync_old_results(w);
         let sheet = self.current();
         let book = self.session.workbook();
         self.sync_revision(w);
@@ -2647,6 +2717,10 @@ impl Editor {
         w.set_rule_icon(place.into());
         w.set_rule_icons(count.into());
         w.set_by_rule(look.is_some());
+        let old = self.viewport.selection;
+        let old = old.and_then(|_| self.old_note(r, c, w.get_ui_rtl()));
+        w.set_old_note(old.unwrap_or_default().into());
+        self.sync_narrow_note(w);
         let filled = self.viewport.selection.and_then(|_| sheet.filled_by(r, c));
         let from = filled.filter(|area| (area.start_row, area.start_col) != (r, c));
         w.set_filled_from(
@@ -2689,7 +2763,7 @@ impl Editor {
         w.set_draft(raw.as_str().into());
         w.set_original(raw.into());
         w.set_display_value(if self.viewport.selection.is_some() {
-            sheet.formatted_cell_text(r, c, book).into()
+            shown_text(book, self.sheet, r, c).into()
         } else {
             "".into()
         });
@@ -2726,13 +2800,31 @@ impl Editor {
         self.paint(w);
     }
 
+    /// Where the active cell starts and ends on the sheet, from top to bottom.
+    fn active_rows(&self) -> (f64, f64) {
+        let s = self.selection();
+        let merged = self.layout.merged_range_at(s.focus_row, s.focus_col);
+        let (first, last) = merged.map_or((s.focus_row, s.focus_row), |m| (m.start_row, m.end_row));
+        let end = self.layout.row_offset(last.saturating_add(1));
+        (self.layout.row_offset(first), end)
+    }
+
     fn paint(&mut self, w: &Window) {
+        let (top, bottom) = self.active_rows();
+        let (old, at) = (self.grid_size().1, self.viewport.scroll_y);
+        let was_seen = bottom > at && top < at + old;
         self.viewport.width = w.get_grid_width().clamp(1., 8192.);
         self.viewport.height = w.get_grid_height().clamp(1., 8192.);
         let (width, height) = self.grid_size();
+        // A message under the grid makes it lower. The active cell stays on the screen.
+        if was_seen && height < old && top >= self.layout.frozen_height() {
+            self.viewport.scroll_y = at.max(bottom - height);
+        }
         let (used_w, used_h) = self.used_size();
         let s = self.selection();
         self.layout.set_rules(self.session.rules(self.sheet));
+        let old = &self.session.recalc_report().old_results;
+        self.layout.set_old_results(self.sheet, old);
         let l = &self.layout;
         let v = &mut self.viewport;
         v.scroll_x = v.scroll_x.clamp(0., (l.total_width() - width).max(0.));
@@ -2797,6 +2889,8 @@ impl Editor {
         w.set_cell_y(y);
         let dl = l.build_display_list(book, sheet, v, self.renderer.shaper());
         self.category_hints = jadawel_render::category_hints(&dl);
+        self.cut_numbers.clone_from(&dl.cut_numbers);
+        self.sync_narrow_note(w);
         w.set_chart_hover("".into());
         let pixmap = self.renderer.render(
             &dl,

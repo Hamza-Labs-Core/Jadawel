@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Adapted from the Shara2e7 editor caption and Maktab-Kit 7061336. Keep the shared command,
 // accessibility, suite and native window protocols while the kit is frozen.
-import { Tokens, KitText, Suite, SuiteApp, PaletteItem, IconPaths, Glyph, Tooltip,
+import { Tokens, KitText, Field, Suite, SuiteApp, PaletteItem, IconPaths, Glyph, Tooltip,
     Icon, IconButton, AppIcons, FileMenu, RecentFiles,
     MaktabSettings, SettingsButton, MaktabHelp, HelpButton, } from "@maktab-kit/kit.slint";
 
@@ -300,7 +300,7 @@ export component TitleBar inherits Rectangle {
                 mouse-cursor: root.can-rename ? text : default;
                 clicked => { root.start-rename(); }
             }
-            if root.editing: title-input := TextInput {
+            if root.editing: title-input := Field {
                 x: 6px;
                 width: parent.width - 12px;
                 init => { self.text = root.document; self.select-all(); self.focus(); }
@@ -315,7 +315,7 @@ export component TitleBar inherits Rectangle {
                     root.editing = false;
                     if self.text != "" && self.text != root.document { root.rename(self.text); }
                 }
-                key-pressed(e) => {
+                pressed(e) => {
                     if e.text == Key.Escape { root.editing = false; return accept; }
                     return reject;
                 }
@@ -577,7 +577,7 @@ export component TitleBar inherits Rectangle {
                             Rectangle {
                                 width: parent.width - 23px;
                                 height: 30px;
-                                input := TextInput {
+                                input := Field {
                                     init => { self.focus(); }
                                     text <=> root.query;
                                     edited => {

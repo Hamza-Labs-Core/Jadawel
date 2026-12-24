@@ -10,6 +10,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tracing::trace;
 
+use crate::fit::{Room, Shown};
+use crate::formula::OldResults;
 use crate::model::{
     col_index_to_name, visible_size_px, BorderEdge, BorderLineStyle, CellValue, ChartModel, Color,
     HorizontalAlign, MergedRange, RichTextRun, Sheet, VerticalAlign, Workbook, MAX_CELL_TEXT_CHARS,
@@ -219,6 +221,15 @@ pub enum DisplayCommand {
         pale_left: Option<bool>,
         background: Option<Color>,
     },
+    /// The corner of a cell whose result may be out of date.
+    DrawMark {
+        /// The cell.
+        rect: Rect,
+        /// How long the sides of the corner are.
+        size: f32,
+        on_right: bool,
+        background: Option<Color>,
+    },
     /// The icon of a rule.
     DrawIcon {
         rect: Rect,
@@ -277,6 +288,8 @@ pub enum DisplayCommand {
         colors: Vec<Option<Color>>,
         number_format: Option<String>,
         date_1904: bool,
+        /// Of the numbers on its axis.
+        signs: crate::typing::Signs,
         rtl: bool,
     },
     DrawFreezeDivider {
@@ -316,14 +329,18 @@ pub struct DisplayList {
     /// `true` when the frame hit [`MAX_FRAME_CELLS`] and the remaining visible cells
     /// were left out.
     pub cells_truncated: bool,
+    /// Cells that show `####`, because their number does not fit. A merged cell is there
+    /// with its first one.
+    pub cut_numbers: Vec<(u32, u32)>,
     pub commands: Vec<DisplayCommand>,
 }
 
 /// Remaining per-frame cell allowance shared by the freeze-pane quadrants.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct FrameBudget {
     cells_left: usize,
     truncated: bool,
+    cut_numbers: Vec<(u32, u32)>,
 }
 
 /// Piecewise constant custom-size span `(start..=end)` for `SparseAxis`.
@@ -671,9 +688,26 @@ pub struct GridLayout {
     header_col_width: f32,
     header_row_height: f32,
     rules: Option<Arc<SheetRules>>,
+    /// The results that may be out of date, and which sheet this is.
+    old_results: Option<(usize, OldResults)>,
 }
 
 impl GridLayout {
+    /// Mark the cells of the sheet with this index whose result may be out of date.
+    pub fn set_old_results(&mut self, sheet: usize, old: &OldResults) {
+        self.old_results = (!old.is_empty()).then(|| (sheet, old.clone()));
+    }
+
+    fn is_old(&self, sheet: &Sheet, row: u32, col: u32) -> bool {
+        let Some((index, old)) = &self.old_results else {
+            return false;
+        };
+        let is_old = |row, col| old.contains_key(&(*index, row, col));
+        is_old(row, col)
+            || (sheet.filled_by(row, col))
+                .is_some_and(|area| is_old(area.start_row, area.start_col))
+    }
+
     /// Show what the formatting rules of the sheet make of its cells.
     pub fn set_rules(&mut self, rules: Option<Arc<SheetRules>>) {
         self.rules = rules;
@@ -746,6 +780,7 @@ impl GridLayout {
             header_col_width,
             header_row_height: 24.0,
             rules: None,
+            old_results: None,
         }
     }
 
@@ -1060,6 +1095,7 @@ impl GridLayout {
         let mut budget = FrameBudget {
             cells_left: MAX_FRAME_CELLS,
             truncated: false,
+            cut_numbers: Vec::new(),
         };
 
         let body_clip = Rect::new(
@@ -1330,6 +1366,7 @@ impl GridLayout {
             visible_row_range: (scroll_row_start, scroll_row_end),
             visible_col_range: (scroll_col_start, scroll_col_end),
             cells_truncated: budget.truncated,
+            cut_numbers: budget.cut_numbers,
             commands: cmds,
         }
     }
@@ -1376,7 +1413,7 @@ impl GridLayout {
         scroll_x: f64,
         scroll_y: f64,
         find_set: &HashSet<(u32, u32)>,
-        _measurer: &dyn TextMeasurer,
+        measurer: &dyn TextMeasurer,
         budget: &mut FrameBudget,
         cmds: &mut Vec<DisplayCommand>,
     ) {
@@ -1711,9 +1748,17 @@ impl GridLayout {
                     if let Some(cell) = cell_opt {
                         let code = look.and_then(|look| look.number_format(wb));
                         let mut formatted = match code {
-                            Some(_) => crate::numfmt::format_value(&cell.value, code, wb.date_1904),
+                            Some(code) => wb.format_with_code(&cell.value, code),
                             None => wb.format_cell_styled(&cell.value, cell.style_id),
                         };
+                        if self.is_old(sheet, r, c) {
+                            text_cmds.push(DisplayCommand::DrawMark {
+                                rect,
+                                size: (7.0 * zoom).min(rect.w / 2.0).min(rect.h / 2.0),
+                                on_right: self.right_to_left,
+                                background: style.fill.background,
+                            });
+                        }
                         let mut rect = rect;
                         if let Some(icon) = look.and_then(|look| look.icon) {
                             let alone = look.is_some_and(|look| look.hides_value);
@@ -1721,7 +1766,7 @@ impl GridLayout {
                             if !self.right_to_left {
                                 rect.x = place.right();
                             }
-                            rect.w = (rect.w - place.w).max(0.0);
+                            rect.w = (rect.w - place.w - ICON_GAP_PX * zoom).max(0.0);
                             text_cmds.push(DisplayCommand::DrawIcon {
                                 rect: place,
                                 icon,
@@ -1733,7 +1778,7 @@ impl GridLayout {
                         }
                         if !formatted.text.is_empty() {
                             // Cap text length to Excel's 32,767 char limit before display list emission.
-                            let text = truncate_chars(formatted.text, MAX_CELL_TEXT_CHARS);
+                            let mut text = truncate_chars(formatted.text, MAX_CELL_TEXT_CHARS);
                             let text_is_rtl =
                                 resolve_base_rtl(&cell.value, &text, style.alignment.reading_order);
                             let h_align = resolve_h_align(
@@ -1759,8 +1804,13 @@ impl GridLayout {
                             };
 
                             // Compute overflow clip rect into empty neighboring cells when
-                            // unwrapped, unrotated, and non-merged.
-                            let clip_rect = if !style.alignment.wrap_text
+                            // unwrapped, unrotated, and non-merged. A number stays in its cell.
+                            let number = match cell.value {
+                                CellValue::Number(number) => Some(number),
+                                _ => None,
+                            };
+                            let clip_rect = if number.is_none()
+                                && !style.alignment.wrap_text
                                 && style.alignment.text_rotation == 0
                                 && merge.is_none()
                             {
@@ -1792,18 +1842,57 @@ impl GridLayout {
                                 _ => {}
                             }
 
+                            let mut font = TextStyleSpec {
+                                font_family: style.font.family.to_string(),
+                                font_size_pt: style.font.size_pt,
+                                bold: style.font.bold,
+                                italic: style.font.italic,
+                                rtl: text_is_rtl,
+                            };
+                            let mut wrap = style.alignment.wrap_text;
+                            if let Some(number) = number {
+                                wrap &= text.contains('\n');
+                                let room = Room {
+                                    measurer,
+                                    style: font.clone(),
+                                    width: rect.w / zoom,
+                                    height: rect.h / zoom,
+                                    degrees: style.alignment.text_rotation,
+                                    signs: wb.region.signs(),
+                                };
+                                if !room.is_ample(&text, TEXT_PADDING_PX / zoom) {
+                                    let mut share = 1.0;
+                                    let in_force =
+                                        code.or_else(|| wb.format_code_for(cell.style_id));
+                                    let is_general = crate::numfmt::is_general(in_force);
+                                    match room.show(number, &text, is_general) {
+                                        Shown::Whole(part) => share = part,
+                                        Shown::Rounded(shorter) => text = shorter,
+                                        Shown::Cut(hashes) => {
+                                            text = hashes;
+                                            budget.cut_numbers.push((anchor_r, anchor_c));
+                                        }
+                                    }
+                                    font.font_size_pt *= share;
+                                    // Text keeps away from the edges of its cell. If a number
+                                    // only fits without that, it is in the middle.
+                                    let length = room.measure(&text) * share * zoom;
+                                    let needed = length + TEXT_PADDING_PX;
+                                    let more = needed - rect.w;
+                                    if room.is_level() && more > 0.0 {
+                                        rect.x -= more / 2.0;
+                                        rect.w += more;
+                                    }
+                                }
+                            }
+                            font.font_size_pt *= zoom;
+
                             text_cmds.push(DisplayCommand::DrawText {
                                 rect,
                                 clip_rect,
                                 text,
                                 runs,
-                                style: TextStyleSpec {
-                                    font_family: style.font.family.to_string(),
-                                    font_size_pt: style.font.size_pt * zoom,
-                                    bold: style.font.bold,
-                                    italic: style.font.italic,
-                                    rtl: text_is_rtl,
-                                },
+                                style: font,
                                 color: number_color.or(style.font.color),
                                 theme_text: number_color.is_none() && style.font.theme_text,
                                 background: style.fill.background,
@@ -1811,7 +1900,7 @@ impl GridLayout {
                                     || look.is_some_and(|look| look.bar.is_some()),
                                 h_align,
                                 v_align: style.alignment.vertical,
-                                wrap: style.alignment.wrap_text,
+                                wrap,
                                 underline: style.font.underline || cell.hyperlink.is_some(),
                                 strikethrough: style.font.strikethrough,
                                 rotation_deg: style.alignment.text_rotation,
@@ -2015,6 +2104,7 @@ impl GridLayout {
                     chart: ch.resolved(wb, sheet),
                     colors: sheet.chart_colors.get(ordinal).cloned().unwrap_or_default(),
                     date_1904: wb.date_1904,
+                    signs: wb.region.signs(),
                     number_format: ch.number_format(wb, sheet).map(str::to_owned),
                     rtl: sheet.right_to_left,
                 });
@@ -2035,6 +2125,19 @@ fn truncate_chars(s: String, max_chars: usize) -> String {
 
 /// One step of indent.
 pub(crate) const INDENT_PX: f32 = 9.0;
+
+/// Room between the text and the left and right edges of its cell together, at any zoom.
+pub(crate) const TEXT_PADDING_PX: f32 = 10.0;
+
+/// Room between the icon of a rule and the edge of its cell.
+const ICON_GAP_PX: f32 = 2.0;
+/// The size of an icon in pixels for each point of the font size.
+const ICON_SHARE: f32 = 1.35;
+
+/// How much of a cell the icon of a rule takes.
+pub(crate) fn icon_width(font_size_pt: f32) -> f32 {
+    font_size_pt * ICON_SHARE + ICON_GAP_PX
+}
 
 fn without_color(run: &crate::model::RichTextRun) -> crate::model::RichTextRun {
     let mut run = run.clone();
@@ -2095,8 +2198,8 @@ impl GridLayout {
         zoom: f32,
         alone: bool,
     ) -> Rect {
-        let gap = 2.0 * zoom;
-        let size = (style.font.size_pt * 1.35 * zoom)
+        let gap = ICON_GAP_PX * zoom;
+        let size = (style.font.size_pt * ICON_SHARE * zoom)
             .min(cell.h - gap)
             .min(cell.w)
             .max(0.0);
