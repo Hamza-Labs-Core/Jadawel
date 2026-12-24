@@ -9,7 +9,7 @@ use crate::clock::{CalcClock, CivilDate, ClockError, MonotonicDeadline, SystemCl
 use crate::decimal::{self, Rounding};
 use crate::error::Result;
 use crate::formula::ast::{BinaryOp, CellCoord, DependencyGraph, Expr, Grid, UnaryOp};
-use crate::formula::cells::RangeKey;
+use crate::formula::cells::{FormulaCells, RangeKey};
 use crate::formula::tables;
 use crate::hijri::{self, HijriDate, HijriLang};
 use crate::model::{
@@ -21,10 +21,13 @@ use crate::numfmt;
 mod arrays;
 mod conditions;
 mod dates;
+mod info;
 mod lines;
 mod lookup;
+mod moving;
 mod rules;
 pub(crate) mod spill;
+mod text_order;
 pub(crate) use arrays::{gives_block, is_newer};
 use arrays::{has_blocks, known_gaps, literal, unknown};
 use lines::{array_cells, settle_lines};
@@ -266,6 +269,7 @@ fn recalculate_once(
                 match wb.parse_formula(formula, limits.max_depth) {
                     Ok(mut expr) => {
                         tables::resolve(wb, (s_idx, r, c), &mut expr);
+                        spills.moving.hold(wb, (s_idx, r, c), &expr);
                         // One that fills other cells works with blocks as it is.
                         if !spills.holds((s_idx, r, c)) {
                             settle_lines(wb, (s_idx, r, c), &mut expr, array_cells(cell));
@@ -304,10 +308,15 @@ fn recalculate_once(
         return Ok(report);
     }
 
+    if !spills.moving.guessed {
+        preflight_steps += moving::guess(wb, limits, deadline, now, &mut spills.moving);
+    }
+
     let (graph, graph_steps, graph_timed_out) = DependencyGraph::build_with_deadline(
         wb,
         &parsed,
         spills.expected(),
+        &spills.moving.told(wb),
         deadline,
         limits.max_steps.saturating_sub(preflight_steps),
         true,
@@ -409,6 +418,7 @@ fn recalculate_once(
         totals: Some(HashMap::new()),
         blocks: HashMap::new(),
         too_long: Vec::new(),
+        fillers: HashMap::new(),
         circular: &circular,
         seed,
     };
@@ -481,6 +491,8 @@ fn recalculate_once(
         };
         ctx.unsupported = false;
         ctx.limit_hit = false;
+        let placed = ctx.placed(wb, coord, spills, cells_of(wb, coord));
+        let expr = placed.as_ref().unwrap_or(expr);
         let val = if spills.holds(coord) {
             ctx.eval_spill(wb, coord, expr, spills)
         } else {
@@ -608,6 +620,9 @@ fn recalculate_once(
                         // The older way to enter such a function: a range with its result.
                         ctx.unsupported = false;
                         ctx.limit_hit = false;
+                        let placed =
+                            ctx.placed(wb, (s, ar_r, ar_c), spills, cells_of(wb, (s, ar_r, ar_c)));
+                        let base_expr = placed.as_ref().unwrap_or(base_expr);
                         let whole =
                             has_blocks(base_expr).then(|| ctx.grid(wb, (s, ar_r, ar_c), base_expr));
                         let whole_missing = (ctx.unsupported, ctx.limit_hit);
@@ -638,7 +653,7 @@ fn recalculate_once(
                                 ctx.unsupported = false;
                                 ctx.limit_hit = false;
                                 let val = ctx.eval_cell(wb, (s, r, c), &elem_expr);
-                                if whole.is_some() {
+                                if whole.is_some() || placed.is_some() {
                                     ctx.unsupported |= whole_missing.0;
                                     ctx.limit_hit |= whole_missing.1;
                                 }
@@ -742,6 +757,8 @@ fn recalculate_once(
                         let was_limited = ctx.limit_coords.contains(&coord);
                         ctx.unsupported = false;
                         ctx.limit_hit = false;
+                        let placed = ctx.placed(wb, coord, spills, cells_of(wb, coord));
+                        let expr = placed.as_ref().unwrap_or(expr);
                         let val = if spills.holds(coord) {
                             let val = ctx.eval_spill(wb, coord, expr, spills);
                             any_ordinary_changed |= spills.touched;
@@ -836,6 +853,12 @@ fn recalculate_once(
         return Err(clock_err.into());
     }
 
+    if spills.moving.possible {
+        let expected = spills.expected();
+        let formulas = FormulaCells::new(wb.sheets.len(), &parsed).with_spilled(expected);
+        ctx.find_late(&mut spills.moving, &formulas, &order);
+    }
+
     let report = RecalcReport {
         evaluated_cells: evaluated,
         circular_cells: circular.len(),
@@ -850,6 +873,12 @@ fn recalculate_once(
     };
     debug!(?report, "recalculated workbook");
     Ok(report)
+}
+
+/// The cells of an older array formula in this cell.
+fn cells_of(wb: &Workbook, at: CellCoord) -> Option<u64> {
+    let cell = wb.sheets.get(at.0)?.get_cell(at.1, at.2)?;
+    array_cells(cell)
 }
 
 fn restore_pre_pass_snapshot(
@@ -903,7 +932,9 @@ pub fn evaluate_formula_str_at(
         Err(_) => return CellValue::Error(CellError::Value),
     };
     tables::resolve(wb, (sheet_idx, row, col), &mut expr);
-    settle_lines(wb, (sheet_idx, row, col), &mut expr, None);
+    let at = (sheet_idx, row, col);
+    let written = moving::moves(wb, sheet_idx, &expr, true).then(|| expr.clone());
+    settle_lines(wb, at, &mut expr, None);
     let Ok(mut deadline) = MonotonicDeadline::start(&SystemClock, limits.max_duration) else {
         return CellValue::Error(CellError::Limit);
     };
@@ -925,9 +956,14 @@ pub fn evaluate_formula_str_at(
         totals: Some(HashMap::new()),
         blocks: HashMap::new(),
         too_long: Vec::new(),
+        fillers: HashMap::new(),
         circular: &empty,
         seed: random_seed(),
     };
+    if let Some(written) = written {
+        expr = ctx.place(wb, at, &written, true).0;
+        settle_lines(wb, at, &mut expr, None);
+    }
     ctx.eval_expr(wb, sheet_idx, row, col, &expr)
 }
 
@@ -958,7 +994,9 @@ pub fn evaluate_formula_str_with_clock(
         Err(_) => return Ok(CellValue::Error(CellError::Value)),
     };
     tables::resolve(wb, (sheet_idx, row, col), &mut expr);
-    settle_lines(wb, (sheet_idx, row, col), &mut expr, None);
+    let at = (sheet_idx, row, col);
+    let written = moving::moves(wb, sheet_idx, &expr, true).then(|| expr.clone());
+    settle_lines(wb, at, &mut expr, None);
     let empty = HashSet::new();
     let mut ctx = EvalCtx {
         limits,
@@ -977,9 +1015,14 @@ pub fn evaluate_formula_str_with_clock(
         totals: Some(HashMap::new()),
         blocks: HashMap::new(),
         too_long: Vec::new(),
+        fillers: HashMap::new(),
         circular: &empty,
         seed: random_seed(),
     };
+    if let Some(written) = written {
+        expr = ctx.place(wb, at, &written, true).0;
+        settle_lines(wb, at, &mut expr, None);
+    }
     let value = ctx.eval_expr(wb, sheet_idx, row, col, &expr);
     if let Some(err) = ctx.deadline.clock_error() {
         return Err(err.into());
@@ -1061,6 +1104,8 @@ struct EvalCtx<'a, 'c> {
     blocks: HashMap<(usize, u32, u32), conditions::Blocks>,
     /// Ranges with more cells than conditions may read, so that they are only tried once.
     too_long: Vec<RangeKey>,
+    /// By sheet, the cells whose formulas fill other cells or may do so.
+    fillers: HashMap<usize, Arc<[(u32, u32)]>>,
     circular: &'a HashSet<CellCoord>,
     /// See [`random_seed`].
     seed: u64,
@@ -2647,10 +2692,12 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             }
 
             // === Lookup & Reference ===
-            "VLOOKUP" | "INDEX" | "MATCH" => {
+            "VLOOKUP" | "HLOOKUP" | "LOOKUP" | "INDEX" | "MATCH" => {
                 let at = (sheet_idx, cur_row, cur_col);
                 let result = match name {
-                    "VLOOKUP" => self.vlookup(wb, at, args),
+                    "VLOOKUP" => self.table_lookup(wb, at, args, true),
+                    "HLOOKUP" => self.table_lookup(wb, at, args, false),
+                    "LOOKUP" => self.lookup(wb, at, args),
                     "MATCH" => self.match_position(wb, at, args),
                     _ => self.index(wb, at, args).map(|grid| {
                         self.unsupported |= !grid.is_one();
@@ -2735,7 +2782,17 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 }
             }
 
+            // What could be said about them was put in their place.
+            "INDIRECT" | "OFFSET" => {
+                self.unsupported = true;
+                CellValue::Error(CellError::Value)
+            }
+
             // === Information ===
+            name if info::FUNCTIONS.contains(&name) => {
+                let result = self.about(wb, (sheet_idx, cur_row, cur_col), name, args);
+                result.unwrap_or_else(CellValue::Error)
+            }
             "ISBLANK" => CellValue::Bool(
                 args.first()
                     .map(|a| {

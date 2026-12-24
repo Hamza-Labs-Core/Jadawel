@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! `VLOOKUP` and `MATCH`.
+//! `VLOOKUP`, `HLOOKUP`, `LOOKUP` and `MATCH`.
 use super::arrays::{unknown, Source};
+use super::text_order::TextOrder;
 use super::*;
 
 pub(super) type Attempt<T> = std::result::Result<T, CellError>;
@@ -40,6 +41,34 @@ pub(super) enum Near {
     Below,
     /// The smallest one above it, in a list from large to small.
     Above,
+}
+
+/// One column of a table if `down`, or else one row.
+fn edge(table: &Source, down: bool, index: usize) -> Source {
+    match table {
+        Source::Cells((sheet, r1, c1, r2, _)) if down => {
+            let col = c1 + index as u32;
+            Source::Cells((*sheet, *r1, col, *r2, col))
+        }
+        Source::Cells((sheet, r1, c1, _, c2)) => {
+            let row = r1 + index as u32;
+            Source::Cells((*sheet, row, *c1, row, *c2))
+        }
+        Source::Block(grid) if down => {
+            let column = (0..grid.rows).map(|row| grid.repeated(row, index));
+            Source::Block(Grid {
+                more_rows: grid.more_rows,
+                ..Grid::new(grid.rows, 1, column.collect())
+            })
+        }
+        Source::Block(grid) => {
+            let row = (0..grid.cols).map(|col| grid.repeated(index, col));
+            Source::Block(Grid {
+                more_cols: grid.more_cols,
+                ..Grid::new(1, grid.cols, row.collect())
+            })
+        }
+    }
 }
 
 impl EvalCtx<'_, '_> {
@@ -117,6 +146,26 @@ impl EvalCtx<'_, '_> {
         }
     }
 
+    /// [`compare_same_type`] with texts in the order that sorting gives them. The order of
+    /// their characters is another one: there `é` comes after `z`, and `إ` after `أ`.
+    pub(super) fn compare_keys(
+        &mut self,
+        a: &CellValue,
+        b: &CellValue,
+        texts: &TextOrder,
+    ) -> Option<i32> {
+        let order = compare_same_type(a, b)?;
+        if type_rank(a) != 2 {
+            return Some(order);
+        }
+        let (a, b) = (a.to_plain_string(), b.to_plain_string());
+        let sorted = texts.compare(&a, &b);
+        // Two spellings of one text, as only one of the two ways sees them.
+        self.unsupported |= sorted.is_eq() != (order == 0);
+        self.unsupported |= sorted.is_ne() && !texts.is_sure(&a, &b);
+        Some(sorted as i32)
+    }
+
     /// Where a value is in a list, as `VLOOKUP` and `MATCH` look for it.
     fn position(
         &mut self,
@@ -148,7 +197,9 @@ impl EvalCtx<'_, '_> {
             _ => None,
         };
         let mut best: Option<(usize, CellValue)> = None;
+        let texts = TextOrder::new();
         let mut passed = false;
+        let mut is_there = false;
         let mut sorted = true;
         for index in 0..line.len {
             if let Some(error) = self.tick() {
@@ -162,8 +213,6 @@ impl EvalCtx<'_, '_> {
                 self.unsupported |= is_block && values_equal(&key, &value);
                 continue;
             }
-            // Which one of many like it is not known.
-            self.unsupported |= is_cut && index + 1 == line.len && near != Near::Exact;
             if near == Near::Exact {
                 let found = match &pattern {
                     Some(pattern) => type_rank(&key) == 2 && self.is_like(pattern, &key)?,
@@ -174,7 +223,7 @@ impl EvalCtx<'_, '_> {
                 }
                 continue;
             }
-            let Some(order) = compare_same_type(&key, &value) else {
+            let Some(order) = self.compare_keys(&key, &value, &texts) else {
                 continue;
             };
             let on_its_side = if near == Near::Below {
@@ -186,7 +235,12 @@ impl EvalCtx<'_, '_> {
                 passed = true;
                 continue;
             }
-            sorted &= !passed;
+            // Which one of many like it is not known.
+            self.unsupported |= is_cut && index + 1 == line.len;
+            // After the value itself, the list may not go back. Otherwise it may, so that a
+            // number above all others finds the last one.
+            sorted &= !passed && !(is_there && order != 0);
+            is_there |= order == 0;
             if near == Near::Above {
                 sorted &= !best.is_some_and(|(_, best)| values_equal(&best, &key));
             }
@@ -210,18 +264,21 @@ impl EvalCtx<'_, '_> {
         })
     }
 
-    pub(super) fn vlookup(
+    /// `VLOOKUP` if `down`, which looks in the first column, or else `HLOOKUP`.
+    pub(super) fn table_lookup(
         &mut self,
         wb: &Workbook,
         at: CellCoord,
         args: &[Expr],
+        down: bool,
     ) -> Attempt<CellValue> {
         let ([value, from, column] | [value, from, column, _]) = args else {
             return Err(CellError::Value);
         };
         let value = self.value(wb, at, value)?;
         let table = self.table_arg(wb, at, from)?;
-        let (_, width) = table.size();
+        let (height, width) = table.size();
+        let width = if down { width } else { height };
         let column = self.number(wb, at, column)?.trunc();
         if column < 1. {
             return Err(CellError::Value);
@@ -233,20 +290,66 @@ impl EvalCtx<'_, '_> {
             Some(arg) if !coerce_bool(&self.value(wb, at, arg)?)? => Near::Exact,
             _ => Near::Below,
         };
-        let keys = match &table {
-            Source::Cells((sheet, r1, c1, r2, _)) => Source::Cells((*sheet, *r1, *c1, *r2, *c1)),
-            Source::Block(grid) => {
-                let keys = (0..grid.rows).map(|row| grid.at(row, 0).clone()).collect();
-                Source::Block(Grid {
-                    more_rows: grid.more_rows,
-                    ..Grid::new(grid.rows, 1, keys)
-                })
+        let line = Line::of(wb, edge(&table, down, 0)).ok_or(CellError::Ref)?;
+        let index = self.position(wb, value, &line, near)?;
+        let index = index.ok_or(CellError::Na)?;
+        let column = column as usize - 1;
+        let place = if down {
+            (index, column)
+        } else {
+            (column, index)
+        };
+        Ok(self.entry(wb, &table, place))
+    }
+
+    /// A list for `LOOKUP`, which can be worked out first.
+    fn list_arg(&mut self, wb: &Workbook, at: CellCoord, arg: &Expr) -> Attempt<Source> {
+        let list = self.whole(wb, at, "LOOKUP", arg, false);
+        self.table_arg(wb, at, &list)
+    }
+
+    pub(super) fn lookup(
+        &mut self,
+        wb: &Workbook,
+        at: CellCoord,
+        args: &[Expr],
+    ) -> Attempt<CellValue> {
+        let ([value, from] | [value, from, _]) = args else {
+            return Err(CellError::Value);
+        };
+        let value = self.value(wb, at, value)?;
+        let from = self.list_arg(wb, at, from)?;
+        let (rows, cols) = from.size();
+        let (keys, results) = match args.get(2) {
+            Some(results) => {
+                let results = self.list_arg(wb, at, results)?;
+                let is_line = |(rows, cols): (usize, usize)| rows == 1 || cols == 1;
+                let is_known = is_line((rows, cols))
+                    && is_line(results.size())
+                    && rows * cols == results.size().0 * results.size().1;
+                if !is_known {
+                    // What it does with lists of another size is not described.
+                    self.unsupported = true;
+                    return Err(CellError::Na);
+                }
+                (from, results)
+            }
+            // The first and the last column, or row if there are more columns than rows.
+            None => {
+                let down = rows >= cols;
+                let last = if down { cols } else { rows } - 1;
+                (edge(&from, down, 0), edge(&from, down, last))
             }
         };
-        let line = Line::of(wb, keys).ok_or(CellError::Ref)?;
-        let row = self.position(wb, value, &line, near)?;
-        let row = row.ok_or(CellError::Na)?;
-        Ok(self.entry(wb, &table, (row, column as usize - 1)))
+        let line = Line::of(wb, keys).ok_or(CellError::Na)?;
+        let index = self.position(wb, value, &line, Near::Below)?;
+        let index = index.ok_or(CellError::Na)?;
+        let place = if results.size().1 == 1 {
+            (index, 0)
+        } else {
+            (0, index)
+        };
+        Ok(self.entry(wb, &results, place))
     }
 
     pub(super) fn match_position(

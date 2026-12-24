@@ -2,11 +2,10 @@
 //! Formulas that give a block of values: `FILTER`, `SORT`, `UNIQUE`, `SEQUENCE`, `LET`,
 //! `XLOOKUP` and what is worked out with their results, one value at a time.
 use super::lookup::Attempt;
+use super::moving::is_moving;
+use super::text_order::TextOrder;
 use super::*;
 use crate::formula::ast::Grid;
-use icu_collator::options::{CollatorOptions, Strength};
-use icu_collator::Collator;
-use icu_locale_core::locale;
 
 /// Functions whose result can be more than one cell. The second half is not worked out
 /// here, but is saved so that Excel spills it.
@@ -66,6 +65,7 @@ const OLDER: &[&str] = &[
 /// among their other arguments are in here too.
 const EACH: &[&str] = &[
     "ABS",
+    "ADDRESS",
     "AVERAGEIF",
     "AVERAGEIFS",
     "CEILING",
@@ -79,10 +79,12 @@ const EACH: &[&str] = &[
     "DAY",
     "DAYS",
     "DAYS360",
+    "ERROR.TYPE",
     "EXACT",
     "EXP",
     "FIND",
     "FLOOR",
+    "HLOOKUP",
     "HOUR",
     "IF",
     "IFERROR",
@@ -90,8 +92,11 @@ const EACH: &[&str] = &[
     "IFS",
     "INT",
     "ISBLANK",
+    "ISERR",
     "ISERROR",
+    "ISLOGICAL",
     "ISNA",
+    "ISNONTEXT",
     "ISNUMBER",
     "ISOWEEKNUM",
     "ISTEXT",
@@ -100,6 +105,7 @@ const EACH: &[&str] = &[
     "LN",
     "LOG",
     "LOG10",
+    "LOOKUP",
     "LOWER",
     "MATCH",
     "MAXIFS",
@@ -141,11 +147,13 @@ const NOT_IN_PRODUCTS: &[&str] = &[
     "AVERAGEIF",
     "AVERAGEIFS",
     "CHOOSE",
+    "HLOOKUP",
     "IF",
     "IFERROR",
     "IFNA",
     "IFS",
     "ISOWEEKNUM",
+    "LOOKUP",
     "MAXIFS",
     "MINIFS",
     "REPT",
@@ -156,8 +164,10 @@ const NOT_IN_PRODUCTS: &[&str] = &[
 /// Functions that can have an argument with nothing in it, as in `INDEX(A1:C9,,2)`, and what
 /// that means is known.
 const WITH_GAPS: &[&str] = &[
+    "ADDRESS",
     "CHOOSE",
     "FILTER",
+    "HLOOKUP",
     "IF",
     "IFERROR",
     "IFNA",
@@ -219,7 +229,9 @@ pub(super) fn takes_whole(name: &str, index: usize) -> bool {
         "SUMIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => index == 0 || index % 2 == 1,
         "NETWORKDAYS" | "WORKDAY" => index == 2,
         "NETWORKDAYS.INTL" | "WORKDAY.INTL" => index == 3,
-        "VLOOKUP" | "MATCH" => index == 1,
+        "VLOOKUP" | "HLOOKUP" | "MATCH" | "CELL" => index == 1,
+        "LOOKUP" => index > 0,
+        "AREAS" | "FORMULATEXT" | "ISFORMULA" | "ISREF" | "SHEET" | "SHEETS" | "TYPE" => index == 0,
         _ => false,
     }
 }
@@ -339,6 +351,8 @@ fn block(
         Expr::Binary { left, right, .. } => {
             block(wb, at, left, names, depth, inside) || block(wb, at, right, names, depth, inside)
         }
+        // How many cells they mean is not known before.
+        _ if is_moving(expr) => true,
         Expr::Call { name, args } => match name.as_str() {
             "LET" => {
                 let known = names.len();
@@ -363,6 +377,7 @@ fn block(
                 let wide = |arg: &Expr| {
                     matches!(arg, Expr::RangeRef { start_row, start_col, end_row, end_col, .. }
                         if start_row != end_row && start_col != end_col)
+                        || is_moving(arg)
                 };
                 args.iter().any(has_spilling_call)
                     || args
@@ -382,7 +397,9 @@ fn block(
             name if is_spilling(name) => true,
             _ => args.iter().enumerate().any(|(i, arg)| {
                 // `SUM(A1:A3)` is one value and no work for this, `SUM(A1:A3*2)` is.
-                let plain = is_reference(arg) || matches!(arg, Expr::Name(_) | Expr::Array(_));
+                let plain = is_reference(arg)
+                    || is_moving(arg)
+                    || matches!(arg, Expr::Name(_) | Expr::Array(_));
                 !(plain && takes_whole(name, i) && !matches!(arg, Expr::Spilled(_)))
                     && !is_one_number(name, arg)
                     && block(wb, at, arg, names, depth, true)
@@ -472,7 +489,7 @@ pub(super) fn literal(value: &CellValue) -> Expr {
 }
 
 /// Cells as a part of a formula.
-fn reference(wb: &Workbook, (sheet, r1, c1, r2, c2): RangeKey) -> Expr {
+pub(super) fn reference(wb: &Workbook, (sheet, r1, c1, r2, c2): RangeKey) -> Expr {
     let sheet = wb.sheets.get(sheet).map(|sheet| sheet.name.clone());
     if (r1, c1) == (r2, c2) {
         return Expr::CellRef {
@@ -582,18 +599,11 @@ impl SortKey {
 
 /// The rows of a block in the order of their keys, the first key first.
 fn sorted(rows: usize, keys: &[(Vec<SortKey>, bool)]) -> Vec<usize> {
-    // As the sort button does, but upper and lower case are the same.
-    let mut options = CollatorOptions::default();
-    options.strength = Some(Strength::Secondary);
-    let collator = Collator::try_new(locale!("ar").into(), options).ok();
-    let texts = |a: &str, b: &str| match &collator {
-        Some(collator) => collator.compare(a, b),
-        None => a.to_lowercase().cmp(&b.to_lowercase()),
-    };
+    let texts = TextOrder::new();
     let mut order: Vec<usize> = (0..rows).collect();
     order.sort_by(|&a, &b| {
         keys.iter()
-            .map(|(key, down)| key[a].order(&key[b], *down, texts))
+            .map(|(key, down)| key[a].order(&key[b], *down, |a, b| texts.compare(a, b)))
             .find(|order| order.is_ne())
             .unwrap_or(std::cmp::Ordering::Equal)
     });
@@ -791,7 +801,7 @@ impl EvalCtx<'_, '_> {
                 [arg] => Ok(self.grid(wb, at, arg).transposed()),
                 _ => Err(CellError::Value),
             },
-            "LET" => match self.without_names(wb, at, args) {
+            "LET" => match self.without_names(wb, at, args, None) {
                 Ok(expr) => Ok(self.grid(wb, at, &expr)),
                 Err(error) => Err(error),
             },
@@ -973,7 +983,7 @@ impl EvalCtx<'_, '_> {
     }
 
     /// An argument that a function takes as a whole, as a reference or a block.
-    fn whole(
+    pub(super) fn whole(
         &mut self,
         wb: &Workbook,
         at: CellCoord,
@@ -1007,7 +1017,10 @@ impl EvalCtx<'_, '_> {
         if grid.is_one() && !from_block(arg) {
             return literal(&grid.first());
         }
-        if matches!(name, "INDEX" | "MATCH" | "VLOOKUP" | "SINGLE") {
+        if matches!(
+            name,
+            "INDEX" | "MATCH" | "VLOOKUP" | "HLOOKUP" | "LOOKUP" | "SINGLE"
+        ) {
             return Expr::Array(Arc::new(grid));
         }
         // A blank that is passed on is the zero that it shows.
@@ -1061,7 +1074,13 @@ impl EvalCtx<'_, '_> {
                 given.push(self.whole(wb, at, name, arg, skips));
                 continue;
             }
-            let grid = if name == "IF" || name == "CHOOSE" {
+            let chooses = name == "IF" || name == "CHOOSE";
+            if *arg == Expr::Missing && !chooses {
+                // The function knows what that means. It is not the same as a blank cell.
+                given.push(Expr::Missing);
+                continue;
+            }
+            let grid = if chooses {
                 self.chosen(wb, at, arg)
             } else {
                 self.grid(wb, at, arg)
@@ -1352,12 +1371,14 @@ impl EvalCtx<'_, '_> {
     }
 
     /// `LET(x,1,y,x+1,x*y)` with the values in the place of the names. A reference stays
-    /// one, so `LET(sales,B2:B9,SUM(sales))` reads the cells as `SUM` always does.
+    /// one, so `LET(sales,B2:B9,SUM(sales))` reads the cells as `SUM` always does. `placing`
+    /// if a value can be made of a text, as in `LET(x,INDIRECT("A1"),x)`.
     pub(super) fn without_names(
         &mut self,
         wb: &Workbook,
         at: CellCoord,
         args: &[Expr],
+        mut placing: Option<&mut moving::Placing>,
     ) -> Attempt<Expr> {
         if args.len() < 3 || args.len().is_multiple_of(2) {
             return Err(CellError::Value);
@@ -1370,6 +1391,9 @@ impl EvalCtx<'_, '_> {
             let mut earlier = args[..i].iter().step_by(2);
             if earlier.any(|arg| matches!(arg, Expr::Name(n) if same_name(n, &name))) {
                 return Err(CellError::Value);
+            }
+            if let Some(placing) = placing.as_deref_mut() {
+                self.walk(wb, at, &mut args[i + 1], false, placing);
             }
             let value = if is_reference(&args[i + 1]) {
                 args[i + 1].clone()
@@ -1522,10 +1546,11 @@ impl EvalCtx<'_, '_> {
             return Err(error);
         }
         self.unsupported |= unknown(value) || list.cells.iter().any(unknown);
+        let texts = TextOrder::new();
         if by_halves {
             // Where it looks in a list that is not sorted is not described.
             let in_order = list.cells.windows(2).all(|pair| {
-                compare_same_type(&pair[1], &pair[0])
+                self.compare_keys(&pair[1], &pair[0], &texts)
                     .is_some_and(|order| f64::from(order) * direction > 0.)
             });
             let same_type = compare_same_type(value, &list.cells[0]).is_some();
@@ -1579,10 +1604,11 @@ impl EvalCtx<'_, '_> {
                 break;
             }
             if kind == -1. || kind == 1. {
-                let on_its_side =
-                    compare_same_type(candidate, value).is_some_and(|o| f64::from(o) * kind > 0.);
+                let on_its_side = self
+                    .compare_keys(candidate, value, &texts)
+                    .is_some_and(|o| f64::from(o) * kind > 0.);
                 let nearer = near.is_none_or(|near| {
-                    compare_same_type(candidate, &list.cells[near])
+                    self.compare_keys(candidate, &list.cells[near], &texts)
                         .is_some_and(|o| f64::from(o) * kind < 0.)
                 });
                 if on_its_side && nearer {

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -285,14 +285,25 @@ impl DependencyGraph {
         max_steps: usize,
     ) -> Result<(Self, usize, bool)> {
         let mut deadline = MonotonicDeadline::start(clock, max_duration)?;
-        Self::build_with_deadline(wb, parsed, Vec::new(), &mut deadline, max_steps, false)
+        let none = BTreeMap::new();
+        Self::build_with_deadline(
+            wb,
+            parsed,
+            Vec::new(),
+            &none,
+            &mut deadline,
+            max_steps,
+            false,
+        )
     }
 
     /// `spilled` are the ranges that some of the formulas fill, and the cells of those.
+    /// `also` has what formulas read besides what they say.
     pub(crate) fn build_with_deadline(
         wb: &Workbook,
         parsed: &HashMap<CellCoord, Expr>,
         spilled: Vec<(RangeKey, CellCoord)>,
+        also: &BTreeMap<CellCoord, Vec<Expr>>,
         deadline: &mut MonotonicDeadline<'_>,
         max_steps: usize,
         share_ranges: bool,
@@ -310,19 +321,22 @@ impl DependencyGraph {
             }
 
             let mut cell_deps = Vec::new();
-            if collect_expr_deps_with_deadline(
-                wb,
-                &formula_cells,
-                coord.0,
-                expr,
-                &mut cell_deps,
-                &mut shared,
-                &mut steps,
-                max_steps,
-                deadline,
-                0,
-            )? {
-                return Ok((graph, steps, true));
+            let also = also.get(&coord).into_iter().flatten();
+            for expr in std::iter::once(expr).chain(also) {
+                if collect_expr_deps_with_deadline(
+                    wb,
+                    &formula_cells,
+                    coord.0,
+                    expr,
+                    &mut cell_deps,
+                    &mut shared,
+                    &mut steps,
+                    max_steps,
+                    deadline,
+                    0,
+                )? {
+                    return Ok((graph, steps, true));
+                }
             }
             cell_deps.sort_unstable();
             cell_deps.dedup();
@@ -398,14 +412,41 @@ const MAX_NAME_DEPTH: usize = 8;
 /// Parser nesting allowed inside a defined name's definition.
 const NAME_PARSE_DEPTH: usize = 64;
 
-/// Whether a function only asks where these cells are, as `COLUMN(B:B)` does. It can be
-/// in one of them.
-fn is_only_located(function: &str, arg: &Expr) -> bool {
-    matches!(function, "ROW" | "COLUMN" | "ROWS" | "COLUMNS")
-        && matches!(
-            arg,
-            Expr::CellRef { .. } | Expr::RangeRef { .. } | Expr::Name(_)
-        )
+/// Whether a function only asks where these cells are, as `COLUMN(B:B)` does, and not what
+/// their values are.
+pub(super) fn asks_where(function: &str, args: &[Expr], index: usize) -> bool {
+    match function {
+        "ROW" | "COLUMN" | "ROWS" | "COLUMNS" | "AREAS" | "FORMULATEXT" | "ISFORMULA" | "ISREF"
+        | "OFFSET" | "SHEET" | "SHEETS" => index == 0,
+        "CELL" => {
+            index == 1
+                && matches!(&args[0], Expr::Text(what)
+                    if ["address", "col", "row"].iter().any(|w| what.eq_ignore_ascii_case(w)))
+        }
+        _ => false,
+    }
+}
+
+/// Whether an argument is nothing but such cells. The formula can be in one of them.
+fn is_only_located(
+    wb: &Workbook,
+    sheet: usize,
+    function: &str,
+    args: &[Expr],
+    index: usize,
+) -> bool {
+    asks_where(function, args, index)
+        && match &args[index] {
+            Expr::CellRef { .. } | Expr::RangeRef { .. } => true,
+            Expr::Name(name) => wb.resolve_name(sheet, name).is_some_and(|(scope, def)| {
+                wb.parse_formula(def, NAME_PARSE_DEPTH)
+                    .is_ok_and(|mut def| {
+                        tables::resolve(wb, (scope, u32::MAX, u32::MAX), &mut def);
+                        matches!(def, Expr::CellRef { .. } | Expr::RangeRef { .. })
+                    })
+            }),
+            _ => false,
+        }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -507,7 +548,10 @@ fn collect_expr_deps_budgeted(
             )
         }
         Expr::Call { name, args } => {
-            for a in args.iter().filter(|arg| !is_only_located(name, arg)) {
+            for (index, a) in args.iter().enumerate() {
+                if is_only_located(wb, current_sheet, name, args, index) {
+                    continue;
+                }
                 if collect_expr_deps_budgeted(
                     wb,
                     formula_cells,
@@ -665,7 +709,10 @@ fn collect_expr_deps_with_deadline(
             )
         }
         Expr::Call { name, args } => {
-            for a in args.iter().filter(|arg| !is_only_located(name, arg)) {
+            for (index, a) in args.iter().enumerate() {
+                if is_only_located(wb, current_sheet, name, args, index) {
+                    continue;
+                }
                 if collect_expr_deps_with_deadline(
                     wb,
                     formula_cells,
