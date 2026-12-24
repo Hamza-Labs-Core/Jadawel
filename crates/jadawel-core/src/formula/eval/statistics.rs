@@ -94,12 +94,22 @@ pub(super) fn counts_text(name: &str) -> bool {
     )
 }
 
-/// The numbers of ranges from small to large. Many formulas ask for the same range, as
-/// `RANK` does in a column of a thousand rows.
+/// The numbers of ranges from small to large, and what was worked out with ranges. Many
+/// formulas ask for the same range, as `RANK` does in a column of a thousand rows.
 #[derive(Default)]
 pub(super) struct Ranks {
     by_range: HashMap<RangeKey, Ranked>,
     held: usize,
+    /// By the ranges and the place of the function in [`FUNCTIONS`].
+    results: HashMap<(Vec<RangeKey>, usize), Held<f64>>,
+    lines: HashMap<Vec<RangeKey>, Held<Line>>,
+}
+
+#[derive(Clone, Copy)]
+struct Held<T> {
+    /// Whether there is a cell with no known result, or this is not described.
+    unsure: bool,
+    result: Attempt<T>,
 }
 
 #[derive(Clone)]
@@ -143,6 +153,7 @@ impl Spread {
 }
 
 /// The sums that every straight line through some points needs.
+#[derive(Clone, Copy)]
 struct Line {
     count: f64,
     mean: (f64, f64),
@@ -316,7 +327,13 @@ impl EvalCtx<'_, '_> {
             }
             ("QUARTILE" | "QUARTILE.INC" | "QUARTILE.EXC", [list, quarter]) => {
                 let list = self.ranked_numbers(wb, at, list)?;
-                let quarter = self.single_number(wb, at, quarter)?.trunc();
+                let told = self.single_number(wb, at, quarter)?;
+                let quarter = told.trunc();
+                let is_quarter = |number: f64| (0. ..=4.).contains(&number);
+                if is_quarter(quarter) && !is_quarter(told) {
+                    // Whether 4.5 is too large or the same as 4 is not described.
+                    return self.not_described();
+                }
                 percentile(&list, quarter / 4., name == "QUARTILE.EXC")
             }
             (
@@ -344,6 +361,9 @@ impl EvalCtx<'_, '_> {
                 let count = list.len();
                 let cut = (to_15_digits(count as f64 * part) / 2.) as usize;
                 let kept = &list[cut..count - cut];
+                if let Some(error) = self.charge_work(kept.len() as u64) {
+                    return Err(error);
+                }
                 Ok(kept.iter().sum::<f64>() / kept.len() as f64)
             }
             ("FORECAST" | "FORECAST.LINEAR", [x, ys, xs]) => {
@@ -356,11 +376,9 @@ impl EvalCtx<'_, '_> {
                 let correlation = self.line_through(wb, at, ys, xs)?.correlation()?;
                 Ok(correlation * correlation)
             }
-            ("CORREL" | "PEARSON", [a, b]) => {
-                Line::of(self.pairs_of(wb, at, a, b)?.into_iter()).correlation()
-            }
+            ("CORREL" | "PEARSON", [a, b]) => self.line_of(wb, at, a, b)?.correlation(),
             ("COVAR" | "COVARIANCE.P" | "COVARIANCE.S", [a, b]) => {
-                let line = Line::of(self.pairs_of(wb, at, a, b)?.into_iter());
+                let line = self.line_of(wb, at, a, b)?;
                 let count = match name {
                     "COVARIANCE.S" => line.count - 1.,
                     _ => line.count,
@@ -370,25 +388,102 @@ impl EvalCtx<'_, '_> {
                 }
                 Ok(line.products / count)
             }
-            ("MODE" | "MODE.SNGL", args) => {
-                let modes = self.most_frequent(wb, at, args)?;
-                // Which one comes first in a block with rows and columns is not described.
-                if modes.len() > 1 && args.iter().any(|arg| self.is_table(wb, at, arg)) {
-                    return self.not_described();
+            ("MODE" | "MODE.SNGL", args) => self.once(wb, at, name, args, |ctx| {
+                let modes = ctx.most_frequent(wb, at, args)?;
+                // Whether the first one or the smallest one counts is not described.
+                let is_known = modes.iter().all(|mode| *mode >= modes[0]);
+                if !is_known {
+                    return ctx.not_described();
                 }
                 modes.first().copied().ok_or(CellError::Na)
-            }
+            }),
             _ if takes_whole(name, 0) && takes_whole(name, 2) => {
-                let numbers = if counts_text(name) {
-                    self.counted_numbers(wb, at, args)?
-                } else {
-                    self.numeric_args(wb, at.0, at.1, at.2, args)?
-                };
-                of_numbers(name, &numbers)
+                self.once(wb, at, name, args, |ctx| {
+                    let numbers = if counts_text(name) {
+                        ctx.counted_numbers(wb, at, args)?
+                    } else {
+                        ctx.numeric_args(wb, at.0, at.1, at.2, args)?
+                    };
+                    if numbers.is_empty()
+                        && matches!(name, "AVEDEV" | "DEVSQ" | "GEOMEAN" | "HARMEAN")
+                    {
+                        return ctx.not_described();
+                    }
+                    of_numbers(name, &numbers)
+                })
             }
             // Excel does not take such a formula.
             _ => self.not_described(),
         }
+    }
+
+    /// The ranges, if all arguments are such. Without totals the cells may have other values
+    /// by now.
+    fn ranges_of<'e>(
+        &mut self,
+        wb: &Workbook,
+        at: CellCoord,
+        args: impl IntoIterator<Item = &'e Expr>,
+    ) -> Option<Vec<RangeKey>> {
+        self.totals.as_ref()?;
+        let range = |arg: &Expr| match arg {
+            Expr::RangeRef { .. } | Expr::Name(_) => self.resolve_range_bounds(wb, at.0, arg),
+            _ => None,
+        };
+        args.into_iter().map(range).collect()
+    }
+
+    /// Work something out, and say whether it is unsure.
+    fn held<T>(&mut self, work: impl FnOnce(&mut Self) -> Attempt<T>) -> Held<T> {
+        let before = std::mem::take(&mut self.unsupported);
+        let result = work(self);
+        let unsure = self.unsupported;
+        self.unsupported |= before;
+        Held { unsure, result }
+    }
+
+    /// The result of a function, which is only worked out once for the same ranges.
+    fn once(
+        &mut self,
+        wb: &Workbook,
+        at: CellCoord,
+        name: &str,
+        args: &[Expr],
+        work: impl FnOnce(&mut Self) -> Attempt<f64>,
+    ) -> Attempt<f64> {
+        let ranges = self.ranges_of(wb, at, args);
+        let key = ranges.zip(FUNCTIONS.binary_search(&name).ok());
+        if let Some(&known) = key.as_ref().and_then(|key| self.ranks.results.get(key)) {
+            self.unsupported |= known.unsure;
+            return known.result;
+        }
+        let found = self.held(work);
+        // A limit has to be met again by each formula that reads the ranges.
+        if let Some(key) = key.filter(|_| !self.limit_hit) {
+            self.ranks.results.insert(key, found);
+        }
+        found.result
+    }
+
+    /// The line through the points of two ranges or blocks.
+    fn line_of(&mut self, wb: &Workbook, at: CellCoord, a: &Expr, b: &Expr) -> Attempt<Line> {
+        let key = self.ranges_of(wb, at, [a, b]);
+        if let Some(&known) = key.as_ref().and_then(|key| self.ranks.lines.get(key)) {
+            self.unsupported |= known.unsure;
+            return known.result;
+        }
+        let found = self.held(|ctx| {
+            let line = Line::of(ctx.pairs_of(wb, at, a, b)?.into_iter());
+            let sums = [line.squares.0, line.squares.1, line.products];
+            if sums.iter().any(|sum| !sum.is_finite()) {
+                return ctx.not_described();
+            }
+            Ok(line)
+        });
+        if let Some(key) = key.filter(|_| !self.limit_hit) {
+            self.ranks.lines.insert(key, found);
+        }
+        found.result
     }
 
     /// Keep the result that the file has.
@@ -585,12 +680,12 @@ impl EvalCtx<'_, '_> {
         ys: &Expr,
         xs: &Expr,
     ) -> Attempt<Line> {
-        let points = self.pairs_of(wb, at, ys, xs)?;
-        if points.is_empty() {
+        let line = self.line_of(wb, at, ys, xs)?;
+        if line.count == 0. {
             // Nothing in either of them, or never in the same place.
             return self.not_described();
         }
-        Ok(Line::of(points.into_iter()))
+        Ok(line)
     }
 
     /// Whether an argument has several rows and several columns.
@@ -604,7 +699,8 @@ impl EvalCtx<'_, '_> {
         }
     }
 
-    /// The numbers that are there most often, the first one first.
+    /// The numbers that are there most often, the first one first. Which one that is in a
+    /// block with rows and columns is not described.
     fn most_frequent(&mut self, wb: &Workbook, at: CellCoord, args: &[Expr]) -> Attempt<Vec<f64>> {
         let mut numbers = self.numeric_args(wb, at.0, at.1, at.2, args)?;
         if let Some(error) = self.charge_work(numbers.len() as u64) {
@@ -618,12 +714,20 @@ impl EvalCtx<'_, '_> {
             return Err(CellError::Na);
         }
         let modes = found.into_iter().filter(|&(_, times)| times == most);
-        Ok(modes.map(|(number, _)| number).collect())
+        let modes: Vec<f64> = modes.map(|(number, _)| number).collect();
+        if modes.len() > 1 && args.iter().any(|arg| self.is_table(wb, at, arg)) {
+            return self.not_described();
+        }
+        Ok(modes)
     }
 
     /// `MODE.MULT`: all of them, below each other.
     pub(super) fn modes(&mut self, wb: &Workbook, at: CellCoord, args: &[Expr]) -> Attempt<Grid> {
-        let modes = self.most_frequent(wb, at, args)?;
+        let args: Vec<Expr> = args
+            .iter()
+            .map(|arg| self.whole(wb, at, "MODE.MULT", arg, false))
+            .collect();
+        let modes = self.most_frequent(wb, at, &args)?;
         // In which order they come is not described.
         self.unsupported |= !modes.is_sorted();
         let cells: Vec<_> = modes.into_iter().map(CellValue::Number).collect();
@@ -640,7 +744,8 @@ impl EvalCtx<'_, '_> {
         let [numbers, limits] = args else {
             return self.not_described();
         };
-        let numbers = match self.ranked_numbers(wb, at, numbers) {
+        let numbers = self.whole(wb, at, "FREQUENCY", numbers, false);
+        let numbers = match self.ranked_numbers(wb, at, &numbers) {
             Ok(numbers) => numbers,
             Err(CellError::Limit) => return Err(CellError::Limit),
             Err(_) => return self.not_described(),
@@ -701,7 +806,8 @@ impl EvalCtx<'_, '_> {
     /// The straight line through some points, at other places. Lines through points with
     /// several values each keep the result of the file.
     pub(super) fn trend(&mut self, wb: &Workbook, at: CellCoord, args: &[Expr]) -> Attempt<Grid> {
-        if args.is_empty() || args.len() > 4 {
+        // `TREND(B1:B9,A1:A9,C1,)`: nothing says what the last one is then.
+        if args.is_empty() || args.len() > 4 || args.get(3) == Some(&Expr::Missing) {
             return self.not_described();
         }
         let given = |index: usize| args.get(index).filter(|arg| **arg != Expr::Missing);
@@ -764,7 +870,6 @@ fn of_numbers(name: &str, numbers: &[f64]) -> Attempt<f64> {
         "STDEVP" | "STDEV.P" | "STDEVPA" => spread.variance(false).map(f64::sqrt),
         "VAR" | "VAR.S" | "VARA" => spread.variance(true),
         "VARP" | "VAR.P" | "VARPA" => spread.variance(false),
-        _ if numbers.is_empty() => Err(CellError::Num),
         "DEVSQ" => Ok(spread.squares),
         "AVEDEV" => {
             let distances = numbers.iter().map(|n| (n - spread.mean).abs());

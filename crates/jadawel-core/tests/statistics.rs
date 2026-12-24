@@ -3,7 +3,7 @@
 //! and results are those that Microsoft has in the description of each function. The digits
 //! after them were worked out apart, with fractions.
 use jadawel_core::model::CellValue;
-use jadawel_core::{Cell, EditSession};
+use jadawel_core::{Cell, EditSession, Sheet, SourceFormat, Workbook};
 
 mod cells;
 use cells::*;
@@ -208,8 +208,22 @@ fn the_result_of_the_file_stays_where_nobody_knows() {
         "TREND(A1:A3,B1:C3)",
         "LARGE(A1:A3)",
         "MODE.MULT({3,3,1,1})",
+        // The first one of those that are there most often, or the smallest one?
+        "MODE({3,3,1,1})",
+        "MODE.SNGL(D1:D4)",
+        "MODE.MULT(D1:E4)",
+        "QUARTILE(A1:A3,4.5)",
+        "QUARTILE.INC(A1:A3,-0.5)",
+        "QUARTILE.EXC(A1:A3,-0.5)",
+        "AVEDEV(F1:F3)",
+        "DEVSQ(F1:F3)",
+        "GEOMEAN(F1:F3)",
+        "HARMEAN(F1:F3)",
+        "CORREL({1E200,-1E200,5},{1,2,3})",
+        "SLOPE({1,2,3},{1E200,-1E200,5})",
+        "TREND(A1:A3,B1:B3,4,)",
     ] {
-        let mut s = lists(&["1 2 4", "1 2 3", "3 5 4"]);
+        let mut s = lists(&["1 2 4", "1 2 3", "3 5 4", "3 3 1 1", "1 1 3 3"]);
         put(&mut s, "H1", &format!("={formula}"));
         assert_eq!(shown(&s, "H1"), "#UNKNOWN!", "{formula}");
         let mut wb = s.workbook().clone();
@@ -223,6 +237,104 @@ fn the_result_of_the_file_stays_where_nobody_knows() {
         put(&mut s, "G9", "1");
         assert_eq!(shown(&s, "H1"), "99", "{formula}");
     }
+}
+
+#[test]
+fn the_most_frequent_number_is_known_if_it_is_the_first_and_the_smallest() {
+    for (list, wanted) in [("1 1 3 3", 1.), ("5 1 3 1 3 2", 1.), ("3 1 3 1 3", 3.)] {
+        let found = result(&[list], "MODE.SNGL(A1:A9)");
+        assert_eq!(found, CellValue::Number(wanted), "{list}");
+    }
+}
+
+/// What is worked out from a list counts in full, not only its first number.
+#[test]
+fn a_list_can_be_worked_out_first() {
+    let mut s = lists(&["1 2 3 4", "2"]);
+    put(&mut s, "D1", "=FREQUENCY(A1:A4*1,B1)");
+    assert_eq!(column(&s, "D", 1..=3), ["2", "2", ""]);
+    put(&mut s, "A1", "9");
+    assert_eq!(column(&s, "D", 1..=3), ["1", "3", ""]);
+
+    let mut s = lists(&["2 2 5 5 7 1"]);
+    put(&mut s, "D1", "=MODE.MULT(A1:A6*1)");
+    assert_eq!(column(&s, "D", 1..=3), ["2", "5", ""]);
+
+    let mut s = lists(&["-3 -3 -3 4 6 4 6 8 0"]);
+    put(&mut s, "D1", "=MODE.MULT(IF(A1:A9>0,A1:A9))");
+    assert_eq!(column(&s, "D", 1..=3), ["4", "6", ""]);
+}
+
+/// How many different texts a list has, as many workbooks count them.
+#[test]
+fn different_texts_can_be_counted() {
+    let formula = "SUM(--(FREQUENCY(MATCH(A2:A9,A2:A9,0),ROW(A2:A9)-ROW(A2)+1)>0))";
+    let list = "title a b a c b a d c";
+    assert_eq!(result(&[list], formula), CellValue::Number(4.));
+
+    // In a file, with Ctrl+Shift+Enter and the result that Excel saved.
+    let mut wb = lists(&[list]).workbook().clone();
+    let cell = Cell {
+        value: CellValue::Number(4.),
+        formula: Some(formula.into()),
+        array_range: Some(at("H1")),
+        ..Default::default()
+    };
+    wb.sheets[0].set_cell(0, 7, cell);
+    let mut s = EditSession::from_workbook(reopened(&wb));
+    put(&mut s, "G9", "1");
+    assert_eq!(shown(&s, "H1"), "4");
+    put(&mut s, "A9", "e");
+    assert_eq!(shown(&s, "H1"), "5");
+}
+
+/// Each of 800 rows asks for the spread of all of them, and for the line through them.
+#[test]
+fn a_long_column_leaves_time_for_other_formulas() {
+    let mut wb = Workbook::new("Grades", SourceFormat::Xlsx);
+    let mut sheet = Sheet::new("Grades");
+    let formula = |text: String| Cell {
+        value: CellValue::Number(-9.),
+        formula: Some(text.into()),
+        ..Default::default()
+    };
+    for row in 1..=800 {
+        let cell = Cell {
+            value: CellValue::Number(f64::from(row)),
+            ..Default::default()
+        };
+        sheet.set_cell(row, 0, cell);
+        let n = row + 1;
+        let texts = [
+            format!("(A{n}-AVERAGE(A$2:A$801))/STDEV.S(A$2:A$801)"),
+            format!("FORECAST(A{n},A$2:A$801,A$2:A$801)"),
+        ];
+        for (col, text) in (1..).zip(texts) {
+            sheet.set_cell(row, col, formula(text));
+        }
+    }
+    wb.sheets.push(sheet);
+    let mut other = Sheet::new("Other");
+    other.set_cell(0, 3, formula("C1+1".into()));
+    wb.sheets.push(other);
+    let mut s = EditSession::from_workbook(wb);
+    let report = s.set_cell_input(1, 0, 2, "41").unwrap();
+    assert!(!report.timed_out);
+    let other = s.workbook().sheets[1].get_cell(0, 3).unwrap();
+    assert_eq!(other.value, CellValue::Number(42.));
+    let spread = (800_f64 * 801. / 12.).sqrt();
+    for (cell, wanted) in [
+        ("B2", (1. - 400.5) / spread),
+        ("B801", (800. - 400.5) / spread),
+        ("C2", 1.),
+        ("C801", 800.),
+    ] {
+        let found = value(&s, cell);
+        assert!(is_near(&found, wanted), "{cell}: {found:?}, not {wanted}");
+    }
+    // The next calculation has the new numbers.
+    put(&mut s, "A2", "801");
+    assert!(is_near(&value(&s, "B2"), (801. - 401.5) / spread));
 }
 
 /// Every row asks for the same list, which is only sorted once for each calculation.
