@@ -853,6 +853,12 @@ impl EditSession {
                         .get_cell(row, col)
                         .is_some_and(|cell| cell.formula.is_some()))
         });
+        let formula = formula.map(|formula| {
+            crate::formula::sheet_range::with_quotes(formula, |name| {
+                format_sheet_qualifier(name).starts_with('\'')
+            })
+        });
+        let formula = formula.as_deref();
         if let Some(formula) = formula {
             check_formula_length(formula)?;
         }
