@@ -2216,7 +2216,7 @@ export component JadawelEditor inherits Window {
         // The pages are made again after each choice, and their notes too.
         property <bool> drawing: PrintState.busy;
         changed drawing => { root.print-notes-wanted(); }
-        property <bool> arabic: PrintState.arabic;
+        property <bool> arabic: root.ui-rtl;
         changed arabic => { root.print-notes-wanted(); }
         y: titlebar.height;
         width: parent.width;
