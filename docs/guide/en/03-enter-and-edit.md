@@ -49,6 +49,37 @@ You do not have to type `B2` yourself. Type `=`, and then point at the cell:
 
 If something is missing in a formula, <kbd>Enter</kbd> does not store it. The cell stays open, the caret goes to that place, and a line at the bottom of the grid says what is missing. Brackets that are only missing at the end are added for you: `=SUM(A1:A5` becomes `=SUM(A1:A5)`. After a comma, a value comes first. To leave without the formula, press <kbd>Esc</kbd>.
 
+## Get help with a formula
+
+You do not have to know the names of the functions. Type `=` and the first letters, such as `=su`:
+
+1. A list shows the functions, names and tables that fit, with a short note.
+2. Press <kbd>Tab</kbd> for the first one. For another one, press <kbd>↓</kbd> and then <kbd>Tab</kbd> or <kbd>Enter</kbd>, or click it.
+3. After the bracket, a card shows what the function needs. The part you are typing is in bold, and parts in `[ ]` can be left out.
+
+- For some parts there is a list of values to choose from, for example `FALSE` for an exact match in `VLOOKUP`.
+- The cells of the formula get colored frames on the grid. The card shows which color belongs to which cells.
+- <kbd>Enter</kbd> stores the formula as you typed it, unless you chose something in the list. <kbd>Esc</kbd> leaves the cell, also when there is a list.
+- To type without the help, click the **Hide help** button in the card. It comes back with the next cell.
+
+To look for a function, click **Insert function** beside the formula bar, or press <kbd>Shift+F3</kbd>. Type a name, or what you want to do, such as `average`. For each function there is a note and an example with its result. **Insert** writes it in the formula.
+
+The list has only functions that Jadawel can work out.
+
+## Add up numbers
+
+1. Select the cell under a column of numbers, or at the end of a row.
+2. Click **AutoSum** on the toolbar, or press <kbd>Alt+=</kbd> (<kbd>Option+=</kbd> on a Mac).
+3. A dashed frame shows which numbers are added up. If they are not the right ones, pick others with the mouse or the arrow keys.
+4. Press <kbd>Enter</kbd>.
+
+- Select several columns or rows of numbers, and the totals are written at once in the empty cells below or beside them. One <kbd>Ctrl+Z</kbd> takes them back.
+- Under a table, **AutoSum** adds its total row.
+- Rows that a filter hides are left out of the total. Dates are not added up.
+- If there is something in the cells for the totals already, Jadawel says so and changes nothing.
+
+To see a sum without a formula, select the numbers. The status bar shows their sum, average, smallest and largest number.
+
 ## What the text becomes
 
 - A number such as `42`, `3.5`, `1,000` or `5%` becomes a number. Arabic digits work too. If Jadawel cannot read the region of your computer, `1,500` stays text. See [Decimals with a comma](03-enter-and-edit.md#decimals-with-a-comma) for regions that write `1,5`.

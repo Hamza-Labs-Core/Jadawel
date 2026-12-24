@@ -1,9 +1,11 @@
 //! Window-owned editor state. Only the journal owns a workbook. Grid layout and
 //! the on-screen raster are derived from its current revision.
 mod areas;
+mod auto_sum;
 mod brush;
 mod cut_numbers;
 mod format;
+mod formula_help;
 mod go_to;
 mod missing;
 mod old_results;
@@ -262,6 +264,7 @@ pub(crate) fn bind_editor_inner(
         brush: None,
         names: None,
         areas: areas::Areas::default(),
+        help: formula_help::State::default(),
     };
     state.normalize_selection();
     win.set_families(ModelRc::from(Rc::new(VecModel::from(
@@ -321,6 +324,8 @@ pub(crate) fn bind_editor_inner(
     old_results::bind(win, &editor);
     point::bind(win, &editor);
     point_sheets::bind(win, &editor);
+    formula_help::bind(win, &editor);
+    auto_sum::bind(win, &editor);
 
     let weak = win.as_weak();
     let model = editor.clone();
@@ -633,13 +638,23 @@ fn corners(area: jadawel_core::model::MergedRange) -> (u32, u32, u32, u32) {
 }
 
 // Walk populated cells only. A selection can span the entire worksheet.
-/// Count, sum and average for the status bar. The count is that of the filled cells, and
-/// rows that a filter hides are left out.
+/// For the status bar. Without numbers there is only the count.
+#[derive(Default)]
+struct Statistics {
+    /// Of the filled cells.
+    count: SharedString,
+    sum: SharedString,
+    average: SharedString,
+    smallest: SharedString,
+    largest: SharedString,
+}
+
+/// What the status bar says about the selected cells. Rows that a filter hides are left out.
 fn statistics(
     book: &jadawel_core::Workbook,
     sheet: &Sheet,
     areas: &[jadawel_core::model::MergedRange],
-) -> (SharedString, SharedString, SharedString) {
+) -> Statistics {
     if let [area] = areas {
         if (area.start_row, area.start_col) == (area.end_row, area.end_col) {
             return Default::default();
@@ -648,6 +663,7 @@ fn statistics(
     let mut filled = 0_u32;
     let mut count = 0_u32;
     let mut sum = 0.;
+    let (mut smallest, mut largest) = (f64::INFINITY, f64::NEG_INFINITY);
     let cells = areas.iter().enumerate().flat_map(|(at, area)| {
         let (top, left, bottom, right) = corners(*area);
         let cells = sheet.cells.range((top, left)..=(bottom, right));
@@ -677,6 +693,7 @@ fn statistics(
                 continue;
             }
             sum += value;
+            (smallest, largest) = (smallest.min(value), largest.max(value));
             count += 1;
         }
     }
@@ -686,7 +703,10 @@ fn statistics(
         slint::format!("{filled}")
     };
     if count == 0 || !sum.is_finite() {
-        return (filled, Default::default(), Default::default());
+        return Statistics {
+            count: filled,
+            ..Statistics::default()
+        };
     }
     let display = |value: f64| {
         let code = if value.fract() == 0. {
@@ -699,7 +719,13 @@ fn statistics(
             .text
             .into()
     };
-    (filled, display(sum), display(sum / f64::from(count)))
+    Statistics {
+        count: filled,
+        sum: display(sum),
+        average: display(sum / f64::from(count)),
+        smallest: display(smallest),
+        largest: display(largest),
+    }
 }
 
 /// A name for one copy that no other window uses.
@@ -915,6 +941,7 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             r if areas::in_arabic(r).is_some() => areas::in_arabic(r).unwrap_or_default(),
             r if brush::in_arabic(r).is_some() => brush::in_arabic(r).unwrap_or_default(),
             r if sheets::in_arabic(r).is_some() => sheets::in_arabic(r).unwrap_or_default(),
+            r if auto_sum::in_arabic(r).is_some() => auto_sum::in_arabic(r).unwrap_or_default(),
             r if go_to::in_arabic(r).is_some() => go_to::in_arabic(r).unwrap_or_default(),
             size::WIDTH_MESSAGE => "اكتب عرض عمود بين 0 و255.",
             size::HEIGHT_MESSAGE => "اكتب ارتفاع صف بين 0 و409.5.",
@@ -1078,6 +1105,8 @@ struct Editor {
     names: Option<go_to::Names>,
     /// The areas that are selected with the active one.
     areas: areas::Areas,
+    /// What is shown at a formula while it is typed.
+    help: formula_help::State,
 }
 
 impl Editor {
@@ -2664,6 +2693,7 @@ impl Editor {
     fn sync(&mut self, w: &Window) {
         // Whatever was typed is done.
         self.forget_pick(w);
+        self.clear_help(w);
         self.home = None;
         w.set_home_cell("".into());
         w.set_writes_formula(false);
@@ -2782,10 +2812,12 @@ impl Editor {
         } else {
             "".into()
         });
-        let (count, sum, average) = statistics(book, sheet, &areas);
-        w.set_selection_sum(sum);
-        w.set_selection_average(average);
-        w.set_count(count);
+        let statistics = statistics(book, sheet, &areas);
+        w.set_selection_sum(statistics.sum);
+        w.set_selection_average(statistics.average);
+        w.set_selection_smallest(statistics.smallest);
+        w.set_selection_largest(statistics.largest);
+        w.set_count(statistics.count);
         let raw = self
             .viewport
             .selection

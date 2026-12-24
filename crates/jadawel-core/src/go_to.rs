@@ -60,6 +60,32 @@ pub fn find_places(wb: &Workbook, sheet: usize, typed: &str) -> Result<Vec<Place
     }
 }
 
+/// The names and the tables that a formula on this sheet can use. `true` is for a table.
+pub fn names_for_formulas(wb: &Workbook, sheet: usize) -> Vec<(String, bool)> {
+    let mut found = BTreeMap::new();
+    let mut add = |name: &String, is_hidden: bool, is_table: bool| {
+        // The first one stands in front of the others, also when Excel hides it.
+        let one = (!is_hidden).then(|| (name.clone(), is_table));
+        found.entry(key(name)).or_insert(one);
+    };
+    if let Some(on) = wb.sheets.get(sheet) {
+        for name in on.local_names().keys() {
+            add(name, on.hidden_names.contains(&name.to_lowercase()), false);
+        }
+    }
+    let mut global: Vec<_> = wb.defined_names.keys().collect();
+    global.sort();
+    for name in global {
+        add(name, wb.hidden_names.contains(&name.to_lowercase()), false);
+    }
+    for table in wb.sheets.iter().flat_map(|sheet| &sheet.tables) {
+        add(&table.display_name, false, true);
+    }
+    let own = |key: &str| key.starts_with("_xl");
+    let found = found.into_iter().filter(|(key, _)| !own(key));
+    found.filter_map(|(_, one)| one).collect()
+}
+
 /// The names that lead to cells, the tables and the sheets, with where they lead. Only those
 /// that can be shown.
 pub fn named_places(wb: &Workbook, sheet: usize) -> Vec<(String, Vec<Place>)> {

@@ -216,6 +216,29 @@ impl Editor {
         std::mem::replace(&mut self.viewport.selection, own).unwrap_or(from)
     }
 
+    /// Write this area at a place in the formula, as if it was picked. Returns where the caret
+    /// goes.
+    pub(super) fn pick_area(
+        &mut self,
+        w: &Window,
+        draft: &str,
+        at: usize,
+        area: MergedRange,
+    ) -> i32 {
+        let target = Target {
+            start: at,
+            end: at,
+            picked: None,
+        };
+        let cells = SelectionRange {
+            anchor_row: area.start_row,
+            anchor_col: area.start_col,
+            focus_row: area.end_row,
+            focus_col: area.end_col,
+        };
+        self.put_pick(w, draft, &target, cells, None)
+    }
+
     /// Write the cells in the formula and mark them.
     fn put_pick(
         &mut self,
