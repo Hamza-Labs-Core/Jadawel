@@ -233,7 +233,7 @@ fn lists_come_from_the_rule_or_from_cells() {
     let mut read = again(&s);
     for s in [&mut s, &mut read] {
         assert_eq!(listed(s, "D1"), ["Yes", "No", "a \"b\""]);
-        assert_eq!(listed(s, "D2"), ["تفاح", "موز", "7"]);
+        assert_eq!(listed(s, "D2"), ["تفاح", "موز", "007"]);
         assert_eq!(listed(s, "D3"), ["20", "30"]);
         assert_eq!(listed(s, "D4"), ["1", "10"], "a row works as well");
         assert!(s.entry_list(0, 8, 3).is_none());
@@ -241,7 +241,7 @@ fn lists_come_from_the_rule_or_from_cells() {
     }
     // The cells are read each time.
     put(&mut s, "F2", "عنب");
-    assert_eq!(listed(&mut s, "D2"), ["تفاح", "عنب", "موز", "7"]);
+    assert_eq!(listed(&mut s, "D2"), ["تفاح", "عنب", "موز", "007"]);
     // Cells do not care for capitals, items of the rule do.
     put(&mut s, "F1", "Apple");
     assert!(fits(&mut s, "D2", "apple"));

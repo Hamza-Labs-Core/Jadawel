@@ -1,0 +1,339 @@
+// SPDX-License-Identifier: MPL-2.0
+// The pane for data validation: the rules of the sheet, or the form for one rule, and the
+// values that do not fit.
+import { Tokens, IconButton, AppIcons, EditIcons } from "@maktab-kit/kit.slint";
+import { Label, DialogButton, Caption } from "widgets.slint";
+import { CellFormat } from "cell-format.slint";
+import { Check } from "table-dialog.slint";
+import { Entry } from "rules-pane.slint";
+
+export struct EntryRow { id: int, text: string, cells: string, can-edit: bool }
+
+export global EntryForm {
+    /// The pane is there instead of the format pane.
+    in-out property <bool> open;
+    /// The form is there instead of the list.
+    in property <bool> editing;
+    in property <string> message;
+
+    in property <[EntryRow]> rows;
+    /// "and 12 more"
+    in property <string> more;
+    /// The row whose rule the active cell has, or -1.
+    in property <int> active: -1;
+
+    /// The values that do not fit have circles.
+    in property <bool> circled;
+    in property <[EntryRow]> misfits;
+    in property <string> misfits-note;
+
+    in property <string> cells;
+    in property <[string]> kinds;
+    in property <int> kind;
+    in property <[string]> compares;
+    /// -1 when nothing is compared.
+    in property <int> compare: -1;
+    /// Empty when there is no such field.
+    in property <string> one-name;
+    in property <string> one;
+    in property <string> two-name;
+    in property <string> two;
+    in property <string> help;
+    in property <bool> has-test;
+    in property <bool> is-list;
+    in property <bool> allows-blank;
+    in property <bool> has-button;
+    in property <bool> shows-hint;
+    in property <string> hint-title;
+    in property <string> hint-text;
+    in property <bool> shows-error;
+    in property <[string]> severities;
+    in property <int> severity;
+    in property <string> error-title;
+    in property <string> error-text;
+
+    /// Do `kind` with the row, choice or field `index`. `false` when it did not work.
+    callback run(string, int, string) -> bool;
+}
+
+component Line inherits Rectangle { height: 1px; background: Tokens.border-card; }
+
+/// A button with the choices under it.
+component Choice inherits VerticalLayout {
+    in property <string> title;
+    in property <[string]> options;
+    in property <int> current;
+    in property <bool> available: true;
+    in property <bool> keys;
+    callback pick(int);
+    private property <bool> choosing;
+    private property <string> now: root.current >= 0 && root.current < root.options.length ? root.options[root.current] : "";
+    button := DialogButton {
+        width: 216px; ghost: true; available: root.available;
+        label: root.now + "   ⌄"; description: root.title + ": " + root.now;
+        clicked => { root.choosing = !root.choosing; }
+    }
+    if root.choosing: VerticalLayout {
+        for option[i] in root.options: DialogButton {
+            width: 216px; list-item: true; label: option; active: i == root.current; available: root.available;
+            clicked => { root.pick(i); if (root.keys) { button.focus(); } root.choosing = false; }
+        }
+    }
+}
+
+/// Rows with the cells that they are about. The arrow keys go from one to the next.
+component Rows inherits FocusScope {
+    in property <string> title;
+    in property <[EntryRow]> rows;
+    in-out property <int> selected;
+    /// Counts up whenever a row is selected, which should then be seen.
+    private property <int> turns;
+    private property <bool> has-row: root.selected >= 0 && root.selected < root.rows.length;
+    callback opened(int);
+    callback deleted(int);
+    callback single(int);
+    callback reveal(length, length);
+    public function select(row: int) {
+        if (root.rows.length > 0) {
+            root.selected = clamp(row, 0, root.rows.length - 1);
+            root.turns += 1;
+        }
+    }
+    height: root.rows.length * 46px; focus-on-click: false;
+    accessible-role: list; accessible-item-count: root.rows.length;
+    accessible-label: root.title + (root.has-row ? " · " + root.rows[root.selected].text + " · " + root.rows[root.selected].cells : "");
+    key-pressed(ev) => {
+        if (ev.text == Key.UpArrow) { root.select(root.selected - 1); return accept; }
+        if (ev.text == Key.DownArrow) { root.select(root.selected + 1); return accept; }
+        if (ev.text == Key.Home) { root.select(0); return accept; }
+        if (ev.text == Key.End) { root.select(root.rows.length - 1); return accept; }
+        if (ev.text == Key.Return) { if (root.has-row) { root.opened(root.selected); } return accept; }
+        if (ev.text == Key.Delete) { if (root.has-row) { root.deleted(root.selected); } return accept; }
+        reject
+    }
+    for row[i] in root.rows: Rectangle {
+        property <int> called: root.selected == i ? root.turns : 0;
+        changed called => { if (self.called > 0) { root.reveal(self.absolute-position.y, self.absolute-position.y + self.height); } }
+        x: 0px; y: i * 46px; width: 216px; height: 42px; border-radius: 7px;
+        background: root.selected == i ? Tokens.accent-soft : area.has-hover ? Tokens.surface : transparent;
+        border-width: root.selected == i ? 2px : 1px;
+        border-color: root.selected != i ? Tokens.border-card : root.has-focus ? Tokens.focus : Tokens.accent-ink;
+        accessible-role: list-item; accessible-label: row.text + " · " + row.cells; accessible-item-selected: root.selected == i;
+        accessible-action-default => { root.select(i); root.single(i); }
+        Label {
+            x: 8px; y: 4px; width: parent.width - 16px; height: 18px; text: row.text;
+            font-weight: root.selected == i ? 600 : 500;
+        }
+        Label {
+            x: 8px; y: 21px; width: parent.width - 16px; height: 16px; font-size: 11px; color: Tokens.ink-body;
+            text: "\u{2066}" + row.cells + "\u{2069}";
+        }
+        area := TouchArea { mouse-cursor: pointer; clicked => { root.select(i); root.single(i); } double-clicked => { root.opened(i); } }
+    }
+}
+
+export component ValidationPane inherits VerticalLayout {
+    in property <bool> enabled: true;
+    /// The keyboard is in the pane.
+    in property <bool> keys;
+    callback leave();
+    /// A field has the keyboard now.
+    callback entered();
+    /// Something from here to there, in the window, should be seen.
+    callback reveal(length, length);
+
+    private property <int> selected;
+    private property <bool> has-row: root.selected >= 0 && root.selected < EntryForm.rows.length;
+    private property <bool> is-rtl: Tokens.rtl;
+    changed is-rtl => { if (EntryForm.open) { EntryForm.run("show", 0, ""); } }
+    // The rule of the cell that was just selected.
+    private property <int> active: EntryForm.active;
+    changed active => { if (root.active >= 0) { root.selected = root.active; } }
+
+    public function focus-first() { close-button.focus-button(); }
+    public function enter() {
+        EntryForm.run("show", 0, "");
+        root.selected = max(0, EntryForm.active);
+        root.focus-first();
+    }
+    /// Do something that changes what is in the pane.
+    function turn(kind: string, index: int) {
+        // The field that is typed in keeps the keyboard when something is wrong.
+        if (EntryForm.run(kind, index, "")) {
+            CellFormat.typing = false;
+            if (root.keys) { root.focus-first(); }
+        }
+    }
+    function act(kind: string, row: int) {
+        if (row >= 0 && row < EntryForm.rows.length && (kind != "edit" || EntryForm.rows[row].can-edit)) {
+            root.turn(kind, EntryForm.rows[row].id);
+            root.selected = min(root.selected, max(0, EntryForm.rows.length - 1));
+        }
+    }
+
+    VerticalLayout {
+        padding: 14px; padding-bottom: 10px; spacing: 6px;
+        Rectangle {
+            height: 28px;
+            Label {
+                x: Tokens.rtl ? 32px : 0px; width: parent.width - 32px; height: 100%; font-weight: 600;
+                text: Tokens.rtl ? "التحقق من صحة البيانات" : "Data validation";
+            }
+            close-button := IconButton {
+                x: Tokens.rtl ? 0px : parent.width - 28px; icon: AppIcons.close; text: Tokens.rtl ? "إغلاق اللوحة" : "Close pane";
+                clicked => { EntryForm.run("cancel", 0, ""); root.leave(); }
+            }
+        }
+        if !EntryForm.editing: DialogButton {
+            width: 216px; ghost: true; available: root.enabled;
+            label: Tokens.rtl ? "قاعدة للخلايا المحددة" : "Rule for the selected cells";
+            clicked => { root.turn("new", 0); }
+        }
+        if !EntryForm.editing && EntryForm.message != "": Text {
+            width: 216px; wrap: word-wrap; font-size: 11.5px; color: Tokens.err-ink; text: EntryForm.message;
+            horizontal-alignment: Tokens.rtl ? right : left; accessible-live-region: assertive;
+        }
+    }
+    Line { }
+
+    if !EntryForm.editing: VerticalLayout {
+        padding: 14px; spacing: 6px;
+        Caption { height: 18px; text: Tokens.rtl ? "قواعد هذه الورقة" : "Rules in this sheet"; }
+        if EntryForm.rows.length == 0: Label {
+            height: 24px; color: Tokens.ink-body; text: Tokens.rtl ? "لا توجد قواعد بعد." : "There are no rules yet.";
+        }
+        if EntryForm.rows.length > 0: HorizontalLayout {
+            spacing: 4px; alignment: Tokens.rtl ? end : start;
+            IconButton { icon: EditIcons.edit; text: Tokens.rtl ? "تعديل القاعدة" : "Edit rule";
+                enabled: root.enabled && root.has-row && EntryForm.rows[root.selected].can-edit;
+                clicked => { root.act("edit", root.selected); } }
+            IconButton { icon: EditIcons.delete; destructive: true; text: Tokens.rtl ? "حذف القاعدة" : "Delete rule";
+                enabled: root.enabled && root.has-row;
+                clicked => { root.act("delete", root.selected); } }
+        }
+        if EntryForm.rows.length > 0: Rows {
+            title: Tokens.rtl ? "القواعد" : "Rules"; rows: EntryForm.rows; selected <=> root.selected;
+            opened(i) => { root.act("edit", i); }
+            deleted(i) => { if (root.enabled) { root.act("delete", i); } }
+            reveal(top, bottom) => { root.reveal(top, bottom); }
+        }
+        if EntryForm.more != "": Label { height: 20px; color: Tokens.ink-body; text: EntryForm.more; }
+        if EntryForm.rows.length > 0: DialogButton {
+            width: 216px; ghost: true; available: root.enabled; label: Tokens.rtl ? "مسح القواعد من الخلايا المحددة" : "Clear rules from selected cells";
+            clicked => { root.turn("clear-cells", 0); }
+        }
+    }
+    if !EntryForm.editing && EntryForm.rows.length > 0: Line { }
+    if !EntryForm.editing && EntryForm.rows.length > 0: VerticalLayout {
+        padding: 14px; spacing: 6px;
+        Caption { height: 18px; text: Tokens.rtl ? "القيم المخالفة" : "Values that do not fit"; }
+        DialogButton {
+            width: 216px; ghost: true; available: !EntryForm.circled || root.enabled;
+            label: EntryForm.circled ? (Tokens.rtl ? "إزالة الدوائر" : "Clear circles") : (Tokens.rtl ? "وضع دوائر حولها" : "Circle them");
+            clicked => { root.turn(EntryForm.circled ? "clear-circles" : "circle", 0); }
+        }
+        if EntryForm.circled: Text {
+            width: 216px; wrap: word-wrap; font-size: 12px; color: Tokens.ink-body; text: EntryForm.misfits-note;
+            horizontal-alignment: Tokens.rtl ? right : left;
+        }
+        if EntryForm.circled && EntryForm.misfits.length > 0: Rows {
+            title: Tokens.rtl ? "القيم المخالفة" : "Values that do not fit"; rows: EntryForm.misfits;
+            opened(i) => { EntryForm.run("go", i, ""); }
+            single(i) => { EntryForm.run("go", i, ""); }
+            reveal(top, bottom) => { root.reveal(top, bottom); }
+        }
+    }
+
+    if EntryForm.editing: VerticalLayout {
+        padding: 14px; spacing: 6px;
+        Caption { height: 18px; text: Tokens.rtl ? "الخلايا" : "Cells"; }
+        Entry {
+            name: Tokens.rtl ? "خلايا القاعدة" : "Cells of the rule"; value: EntryForm.cells; code: true;
+            typed(text) => { EntryForm.run("cells", 0, text); }
+            entered => { root.entered(); } accepted => { root.turn("apply", 0); }
+        }
+        Caption { height: 18px; text: Tokens.rtl ? "المسموح به" : "Allowed"; }
+        Choice {
+            title: Tokens.rtl ? "المسموح به" : "Allowed"; options: EntryForm.kinds; current: EntryForm.kind;
+            available: root.enabled; keys: root.keys;
+            pick(i) => { EntryForm.run("kind", i, ""); }
+        }
+        if EntryForm.compare >= 0: Choice {
+            title: Tokens.rtl ? "المقارنة" : "Comparison"; options: EntryForm.compares; current: EntryForm.compare;
+            available: root.enabled; keys: root.keys;
+            pick(i) => { EntryForm.run("compare", i, ""); }
+        }
+        if EntryForm.one-name != "": Caption { height: 18px; text: EntryForm.one-name; }
+        if EntryForm.one-name != "": Entry {
+            name: EntryForm.one-name; value: EntryForm.one;
+            typed(text) => { EntryForm.run("one", 0, text); }
+            entered => { root.entered(); } accepted => { root.turn("apply", 0); }
+        }
+        if EntryForm.two-name != "": Caption { height: 18px; text: EntryForm.two-name; }
+        if EntryForm.two-name != "": Entry {
+            name: EntryForm.two-name; value: EntryForm.two;
+            typed(text) => { EntryForm.run("two", 0, text); }
+            entered => { root.entered(); } accepted => { root.turn("apply", 0); }
+        }
+        if EntryForm.help != "": Text {
+            width: 216px; wrap: word-wrap; font-size: 11px; color: Tokens.ink-body; text: EntryForm.help;
+            horizontal-alignment: Tokens.rtl ? right : left;
+        }
+        if EntryForm.has-test: Check {
+            text: Tokens.rtl ? "تجاهل الخلايا الفارغة" : "Ignore empty cells"; checked: EntryForm.allows-blank; available: root.enabled;
+            toggled => { EntryForm.run("blank", 0, ""); }
+        }
+        if EntryForm.is-list: Check {
+            text: Tokens.rtl ? "زر القائمة في الخلية" : "List button in the cell"; checked: EntryForm.has-button; available: root.enabled;
+            toggled => { EntryForm.run("button", 0, ""); }
+        }
+        Caption { height: 18px; text: Tokens.rtl ? "عند تحديد الخلية" : "When the cell is selected"; }
+        Check {
+            text: Tokens.rtl ? "إظهار تلميح" : "Show a hint"; checked: EntryForm.shows-hint; available: root.enabled;
+            toggled => { EntryForm.run("hint", 0, ""); }
+        }
+        if EntryForm.shows-hint: Caption { height: 18px; text: Tokens.rtl ? "عنوان التلميح" : "Title of the hint"; }
+        if EntryForm.shows-hint: Entry {
+            name: Tokens.rtl ? "عنوان التلميح" : "Title of the hint"; value: EntryForm.hint-title;
+            typed(text) => { EntryForm.run("hint-title", 0, text); }
+            entered => { root.entered(); } accepted => { root.turn("apply", 0); }
+        }
+        if EntryForm.shows-hint: Caption { height: 18px; text: Tokens.rtl ? "نص التلميح" : "Text of the hint"; }
+        if EntryForm.shows-hint: Entry {
+            name: Tokens.rtl ? "نص التلميح" : "Text of the hint"; value: EntryForm.hint-text;
+            typed(text) => { EntryForm.run("hint-text", 0, text); }
+            entered => { root.entered(); } accepted => { root.turn("apply", 0); }
+        }
+        if EntryForm.has-test: Caption { height: 18px; text: Tokens.rtl ? "عند كتابة قيمة أخرى" : "When another value is typed"; }
+        if EntryForm.has-test: Check {
+            text: Tokens.rtl ? "إظهار رسالة" : "Show a message"; checked: EntryForm.shows-error; available: root.enabled;
+            toggled => { EntryForm.run("error", 0, ""); }
+        }
+        if EntryForm.has-test && EntryForm.shows-error: Choice {
+            title: Tokens.rtl ? "القيمة الأخرى" : "Another value"; options: EntryForm.severities; current: EntryForm.severity;
+            available: root.enabled; keys: root.keys;
+            pick(i) => { EntryForm.run("severity", i, ""); }
+        }
+        if EntryForm.has-test && EntryForm.shows-error: Caption { height: 18px; text: Tokens.rtl ? "عنوان الرسالة" : "Title of the message"; }
+        if EntryForm.has-test && EntryForm.shows-error: Entry {
+            name: Tokens.rtl ? "عنوان الرسالة" : "Title of the message"; value: EntryForm.error-title;
+            typed(text) => { EntryForm.run("error-title", 0, text); }
+            entered => { root.entered(); } accepted => { root.turn("apply", 0); }
+        }
+        if EntryForm.has-test && EntryForm.shows-error: Caption { height: 18px; text: Tokens.rtl ? "نص الرسالة" : "Text of the message"; }
+        if EntryForm.has-test && EntryForm.shows-error: Entry {
+            name: Tokens.rtl ? "نص الرسالة" : "Text of the message"; value: EntryForm.error-text;
+            typed(text) => { EntryForm.run("error-text", 0, text); }
+            entered => { root.entered(); } accepted => { root.turn("apply", 0); }
+        }
+        if EntryForm.message != "": Text {
+            width: 216px; wrap: word-wrap; font-size: 11.5px; color: Tokens.err-ink; text: EntryForm.message;
+            horizontal-alignment: Tokens.rtl ? right : left; accessible-live-region: assertive;
+        }
+        HorizontalLayout {
+            spacing: 8px; padding-top: 6px;
+            DialogButton { width: 104px; ghost: true; label: Tokens.rtl ? "إلغاء" : "Cancel"; clicked => { root.turn("cancel", 0); } }
+            DialogButton { width: 104px; primary: true; available: root.enabled; label: Tokens.rtl ? "تطبيق" : "Apply"; clicked => { root.turn("apply", 0); } }
+        }
+    }
+}
