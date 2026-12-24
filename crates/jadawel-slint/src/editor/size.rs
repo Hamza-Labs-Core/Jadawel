@@ -503,7 +503,7 @@ impl Editor {
     }
 
     fn size_cells(&mut self, w: &Window, kind: &str, value: &str) -> Result<()> {
-        self.commit(w)?;
+        self.commit_here(w)?;
         let sheet = self.sheet;
         let none = self.viewport.selection.is_none();
         if none && !matches!(kind, "show-cols" | "show-rows") {

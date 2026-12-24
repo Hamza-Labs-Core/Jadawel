@@ -6,7 +6,7 @@ use jadawel_core::model::MergedRange;
 use jadawel_core::EditSession;
 use jadawel_slint::{bind_editor, EditAction as A, JadawelEditor};
 use slint::platform::{Key, PointerEventButton, WindowEvent};
-use slint::{ComponentHandle, LogicalPosition, LogicalSize, SharedString};
+use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model, SharedString};
 use std::io::Write;
 
 /// 1 to 4 in column A, 10 to 40 in column B, and 5 on a second sheet.
@@ -642,6 +642,104 @@ fn a_formula_from_another_sheet_is_stored_in_its_cell() {
     assert!(w.invoke_action(A::SelectSheet, 0));
     go(&w, 3, 2);
     assert_eq!(w.get_draft(), "=A1");
+}
+
+/// `=` in B6, and B2 of the second sheet picked for it.
+fn picks_elsewhere(w: &JadawelEditor) {
+    go(w, 5, 1);
+    write(w, "=");
+    press(w, &[Key::Control, Key::PageDown]);
+    press(w, &[Key::DownArrow]);
+    press(w, &[Key::RightArrow]);
+    assert_eq!(w.get_draft(), "='ورقة'!B2");
+}
+
+/// Its first sheet still has the formula.
+fn has_formula(w: &JadawelEditor) {
+    assert!(w.invoke_action(A::SelectSheet, 0));
+    go(w, 5, 1);
+    assert!(w.get_draft().starts_with('='), "{}", w.get_draft());
+}
+
+#[test]
+fn rename_and_delete_are_for_the_sheet_that_is_shown() {
+    i_slint_backend_testing::init_no_event_loop();
+    let w = window(numbers(false), false, 1.);
+    let first = w.get_sheet_name();
+    picks_elsewhere(&w);
+    w.invoke_open_dialog("rename".into(), w.get_sheet_name());
+    assert_eq!(w.get_parameter(), "ورقة");
+    w.set_parameter("Prices".into());
+    w.invoke_confirm();
+    assert_eq!((w.get_dialog(), w.get_message()), ("".into(), "".into()));
+    assert_eq!(w.get_sheet_name(), "Prices");
+    has_formula(&w);
+    assert_eq!(w.get_sheet_name(), first);
+    assert_eq!(w.get_draft(), "=Prices!B2");
+
+    let w = window(numbers(false), false, 1.);
+    picks_elsewhere(&w);
+    w.invoke_open_dialog("delete".into(), "".into());
+    assert_eq!(w.get_sheet_name(), "ورقة");
+    w.invoke_confirm();
+    assert_eq!(w.get_sheets().row_count(), 1);
+    assert_eq!(w.get_sheet_name(), first);
+    has_formula(&w);
+}
+
+#[test]
+fn commands_are_for_the_sheet_that_is_shown() {
+    i_slint_backend_testing::init_no_event_loop();
+    let second = || {
+        let w = window(numbers(false), false, 1.);
+        picks_elsewhere(&w);
+        w
+    };
+    // The picked cell is the selected one then.
+    for (action, moved) in [
+        (A::InsertRow, "='ورقة'!B3"),
+        (A::InsertCol, "='ورقة'!C2"),
+        (A::Freeze, "='ورقة'!B2"),
+        (A::Direction, "='ورقة'!B2"),
+        (A::Bold, "='ورقة'!B2"),
+    ] {
+        let w = second();
+        assert!(w.invoke_action(action, 0), "{action:?}");
+        assert_eq!((w.get_active_sheet(), w.get_address()), (1, "B2".into()));
+        let state = |w: &JadawelEditor| (w.get_frozen(), w.get_sheet_rtl(), w.get_bold());
+        let there = state(&w);
+        has_formula(&w);
+        assert_eq!(w.get_draft(), moved, "{action:?}");
+        let here = state(&w);
+        assert_eq!(here, (false, false, false), "{action:?}");
+        let is_seen = matches!(action, A::Freeze | A::Direction | A::Bold);
+        assert_eq!(there != here, is_seen, "{action:?}");
+    }
+    // The search looks there, too.
+    let w = second();
+    w.invoke_open_find();
+    assert_eq!(w.get_active_sheet(), 1);
+    // Enter still goes back.
+    let w = second();
+    press(&w, &[Key::Return]);
+    assert_eq!((w.get_active_sheet(), w.get_address()), (0, "B7".into()));
+}
+
+#[test]
+fn an_arrow_does_not_split_a_finished_term() {
+    let w = editor(numbers(false), false);
+    go(&w, 5, 3);
+    // The arrow goes through the text, and what is not finished stays open.
+    for (text, answer) in [("=SUM(-A1)", -1), ("=SUM( +A1", -3), ("=-A1", -1)] {
+        write(&w, text);
+        let at = if text.contains('(') { 5 } else { 1 };
+        assert_eq!(
+            w.invoke_point_key("up".into(), false, false, at, at),
+            answer
+        );
+        assert_eq!(w.get_draft(), text);
+        press(&w, &[Key::Escape]);
+    }
 }
 
 #[test]
