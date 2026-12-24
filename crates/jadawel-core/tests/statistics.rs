@@ -2,7 +2,7 @@
 //! `LARGE`, `RANK`, `STDEV`, `PERCENTILE`, `CORREL`, `TREND` and the like. Most of the lists
 //! and results are those that Microsoft has in the description of each function. The digits
 //! after them were worked out apart, with fractions.
-use jadawel_core::model::CellValue;
+use jadawel_core::model::{CellError, CellValue};
 use jadawel_core::{Cell, EditSession, Sheet, SourceFormat, Workbook};
 
 mod cells;
@@ -335,6 +335,22 @@ fn a_long_column_leaves_time_for_other_formulas() {
     // The next calculation has the new numbers.
     put(&mut s, "A2", "801");
     assert!(is_near(&value(&s, "B2"), (801. - 401.5) / spread));
+}
+
+/// The squares of these are too small for a number. That is no list without a spread.
+#[test]
+fn very_small_numbers_have_no_wrong_result() {
+    for formula in [
+        "CORREL(A1:A3,B1:B3)",
+        "SLOPE(B1:B3,A1:A3)",
+        "STDEV.S(A1:A3)",
+        "VAR.P(A1:A3)",
+    ] {
+        let found = result(&["1E-200 2E-200 4E-200", "1 2 4"], formula);
+        assert_eq!(found, CellValue::Error(CellError::Unknown), "{formula}");
+    }
+    let same = result(&["1E-200 1E-200", "1 2"], "CORREL(A1:A2,B1:B2)");
+    assert_eq!(same, CellValue::Error(CellError::Div0));
 }
 
 /// Every row asks for the same list, which is only sorted once for each calculation.

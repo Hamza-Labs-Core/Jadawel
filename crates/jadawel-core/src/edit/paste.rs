@@ -917,8 +917,8 @@ pub(super) fn rename_table_headers(wb: &mut Workbook, sheet_idx: usize, written:
             let old = sheet.cells.get(&at);
             let text = old.map_or(String::new(), |cell| cell.value.to_plain_string());
             let style_id = old.map_or(0, |cell| cell.style_id);
-            let wanted = (!text.trim().is_empty()).then_some(text.as_str());
-            let name = unique_column_name_against(wanted, &used);
+            let wanted = (!text.trim().is_empty()).then(|| to_column(&text));
+            let name = unique_column_name_against(wanted.as_deref(), &used);
             used.insert(name.to_lowercase());
             let column = &mut table.columns[i];
             if column.name != name {

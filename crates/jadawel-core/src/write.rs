@@ -248,6 +248,10 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             }
             Ok(())
         }
+        /// The text of a cell.
+        fn write_cell_text(&mut self, text: &str) -> Result<()> {
+            self.write_escaped_text(&crate::xml_text::to_file(text))
+        }
         fn write_namespaces(&mut self, raw: &crate::filter::PreservedRule) -> Result<()> {
             for (prefix, uri) in raw.namespaces.iter() {
                 self.push_str(&format!(" xmlns:{prefix}=\""))?;
@@ -600,7 +604,8 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                         if tbl.header_row {
                             let c_idx = range.start_col.saturating_add(i as u32);
                             let txt = sheet.formatted_cell_text(range.start_row, c_idx, wb);
-                            (!txt.trim().is_empty()).then_some(txt)
+                            (!txt.trim().is_empty())
+                                .then(|| crate::xml_text::to_column(&txt).into_owned())
                         } else {
                             None
                         }
@@ -1736,13 +1741,13 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                         }
                         CellValue::Text(t) => {
                             w.push_str("<v>")?;
-                            w.write_escaped_text(t)?;
+                            w.write_cell_text(t)?;
                             w.push_str("</v>")?;
                         }
                         CellValue::RichText(runs) => {
                             w.push_str("<v>")?;
                             for rr in runs.iter() {
-                                w.write_escaped_text(&rr.text)?;
+                                w.write_cell_text(&rr.text)?;
                             }
                             w.push_str("</v>")?;
                         }
@@ -1849,7 +1854,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                         for value in values.iter().filter(|v| !v.is_empty()) {
                             w.charge_nodes(1)?;
                             w.push_str("<filter val=\"")?;
-                            w.write_escaped_attr(value)?;
+                            w.write_escaped_attr(&crate::xml_text::to_attribute(value))?;
                             w.push_str("\"/>")?;
                         }
                         w.push_str("</filters></filterColumn>")?;
@@ -2268,7 +2273,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                 SstEntry::Plain(s) => {
                     w.charge_nodes(3)?;
                     w.push_str("<si><t xml:space=\"preserve\">")?;
-                    w.write_escaped_text(s)?;
+                    w.write_cell_text(s)?;
                     w.push_str("</t></si>")?;
                 }
                 SstEntry::Rich(runs) => {
@@ -2308,7 +2313,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
                             w.push_str("</rPr>")?;
                         }
                         w.push_str("<t xml:space=\"preserve\">")?;
-                        w.write_escaped_text(&rr.text)?;
+                        w.write_cell_text(&rr.text)?;
                         w.push_str("</t></r>")?;
                     }
                     w.push_str("</si>")?;

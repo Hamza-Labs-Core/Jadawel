@@ -15,6 +15,7 @@ pub(crate) struct Shared {
     too_long: Vec<RangeKey>,
     fillers: HashMap<usize, Arc<[(u32, u32)]>>,
     ranks: statistics::Ranks,
+    patterns: patterns::Patterns,
     /// The cells that have no known result, once they were looked for.
     in_doubt: Option<BTreeSet<CellCoord>>,
     /// There are too many of them to look at.
@@ -172,6 +173,7 @@ impl<'a> Checks<'a> {
             too_long: std::mem::take(&mut self.shared.too_long),
             fillers: std::mem::take(&mut self.shared.fillers),
             ranks: std::mem::take(&mut self.shared.ranks),
+            patterns: std::mem::take(&mut self.shared.patterns),
             circular: &self.none,
             seed: random_seed(),
         };
@@ -199,6 +201,7 @@ impl<'a> Checks<'a> {
         self.shared.too_long = std::mem::take(&mut ctx.too_long);
         self.shared.fillers = std::mem::take(&mut ctx.fillers);
         self.shared.ranks = std::mem::take(&mut ctx.ranks);
+        self.shared.patterns = std::mem::take(&mut ctx.patterns);
         // Excel has no such errors, or has a value where there is no sheet here.
         let is_ours = matches!(
             value,
