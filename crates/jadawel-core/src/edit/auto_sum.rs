@@ -292,7 +292,7 @@ impl EditSession {
                 .is_none_or(|code| code.eq_ignore_ascii_case("General"));
             if let Some(format) = format.filter(|_| is_plain) {
                 let patch = StylePatch {
-                    num_fmt_code: Some(Some(format)),
+                    num_fmt_code: Some(Some(format.into())),
                     ..StylePatch::default()
                 };
                 edit.set_range_style(sheet, row, col, row, col, &patch)?;
