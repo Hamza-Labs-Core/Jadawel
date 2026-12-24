@@ -107,19 +107,19 @@ component FilterList inherits FocusScope {
     }
     Rectangle { border-radius: 6px; background: Tokens.base; border-width: 1px; border-color: Tokens.border-card; }
     for i in root.shown: Rectangle {
-        private property <int> row: root.top + i;
-        private property <bool> has-row: self.row < root.count;
-        private property <FilterRow> own: root.rows[self.row];
+        private property <int> line: root.top + i;
+        private property <bool> has-row: self.line < root.count;
+        private property <FilterRow> own: root.rows[self.line];
         private property <length> inset: 6px + self.own.level * 20px;
-        private property <bool> is-current: root.current == self.row;
+        private property <bool> is-current: root.current == self.line;
         visible: self.has-row;
         x: 0px; y: i * 28px; width: root.width; height: 28px; border-radius: 6px;
         background: self.is-current ? Tokens.accent-soft : transparent;
         border-width: self.is-current && root.has-focus ? 2px : 0px; border-color: Tokens.focus;
-        accessible-role: list-item; accessible-label: root.text(self.row);
+        accessible-role: list-item; accessible-label: root.text(self.line);
         accessible-item-selected: self.is-current;
         accessible-checkable: root.ticks; accessible-checked: root.ticks && self.own.state == 1;
-        accessible-action-default => { root.go(self.row); if (root.ticks) { root.toggled(self.row); } }
+        accessible-action-default => { root.go(self.line); if (root.ticks) { root.toggled(self.line); } }
         if self.own.branch: Label {
             x: Tokens.rtl ? root.width - parent.inset - 16px : parent.inset; width: 16px; height: 28px;
             horizontal-alignment: center; text: parent.own.open ? "⌄" : Tokens.rtl ? "‹" : "›";
@@ -131,7 +131,7 @@ component FilterList inherits FocusScope {
         Label {
             private property <length> before: parent.own.painted ? 40px : parent.inset + (root.ticks ? 20px : 4px);
             x: Tokens.rtl ? 32px : self.before; width: root.width - self.before - 32px; height: 28px;
-            font-weight: parent.is-current ? 600 : 500; text: root.text(parent.row);
+            font-weight: parent.is-current ? 600 : 500; text: root.text(parent.line);
         }
         if root.ticks || self.is-current: Label {
             x: Tokens.rtl ? 6px : root.width - 26px; width: 20px; height: 28px; horizontal-alignment: center;
@@ -140,12 +140,12 @@ component FilterList inherits FocusScope {
         }
     }
     area := TouchArea {
-        private property <int> row: root.top + floor(self.mouse-y / 28px);
+        private property <int> line: root.top + floor(self.mouse-y / 28px);
         private property <length> across: Tokens.rtl ? self.width - self.mouse-x : self.mouse-x;
         clicked => {
-            if (self.row < root.count) {
+            if (self.line < root.count) {
                 root.focus();
-                root.go(self.row);
+                root.go(self.line);
                 if (root.ticks) {
                     if (root.rows[root.current].branch && self.across < 26px + root.rows[root.current].level * 20px) {
                         root.fold(root.current, !root.rows[root.current].open);

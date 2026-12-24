@@ -140,16 +140,18 @@ impl EditSession {
                         .collect::<Vec<_>>(),
                 )
         };
-        let mut rows = vec![list.start_row..=list.start_row];
+        let mut rows = vec![list.start_row];
         for row in list.start_row + 1..=list.end_row {
             let matches = |all: &Conditions| all.iter().all(|one| is_true(row, one));
             if !sheet.filtered_out(row) && any.iter().any(matches) && is_new(row) {
-                rows.push(row..=row);
+                rows.push(row);
             }
         }
         let target = self.copy_target(index, [list, criteria], to, rows.len() as u32)?;
-        let cols = [list.start_col..=list.end_col];
-        let mut clip = Clip::copy_areas(&self.wb, &self.wb.sheets[index], &rows, &cols);
+        let lines: Vec<_> = rows.iter().map(|&row| row..=row).collect();
+        let cols = list.start_col..=list.end_col;
+        let cols = std::slice::from_ref(&cols);
+        let mut clip = Clip::copy_areas(&self.wb, &self.wb.sheets[index], &lines, cols);
         clip.keep_values();
         self.paste(index, target, &clip, PasteMode::All)?;
         Ok(rows.len() - 1)
