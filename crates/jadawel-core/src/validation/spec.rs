@@ -75,13 +75,7 @@ pub fn split_items(text: &str, marks: &[char]) -> Vec<String> {
     let mut items = Vec::new();
     let mut rest = text;
     loop {
-        let quoted = in_quotes(rest.trim_start())
-            .map(|(item, after)| (item, after.trim_start()))
-            .filter(|(_, after)| after.is_empty() || after.starts_with(marks));
-        let (item, after) = quoted.unwrap_or_else(|| {
-            let end = rest.find(marks).unwrap_or(rest.len());
-            (rest[..end].to_owned(), &rest[end..])
-        });
+        let (item, after) = next_item(rest, marks);
         let item = item.trim();
         if !item.is_empty() {
             items.push(item.to_owned());
@@ -92,6 +86,30 @@ pub fn split_items(text: &str, marks: &[char]) -> Vec<String> {
         }
         rest = after.as_str();
     }
+}
+
+/// Whether this one of the marks is between two items, and not only in quotes.
+pub fn has_mark(text: &str, mark: char, marks: &[char]) -> bool {
+    let mut rest = text;
+    loop {
+        let mut after = next_item(rest, marks).1.chars();
+        match after.next() {
+            Some(found) if found == mark => return true,
+            Some(_) => rest = after.as_str(),
+            None => return false,
+        }
+    }
+}
+
+/// The first item, and the text from the mark after it.
+fn next_item<'a>(text: &'a str, marks: &[char]) -> (String, &'a str) {
+    let quoted = in_quotes(text.trim_start())
+        .map(|(item, after)| (item, after.trim_start()))
+        .filter(|(_, after)| after.is_empty() || after.starts_with(marks));
+    quoted.unwrap_or_else(|| {
+        let end = text.find(marks).unwrap_or(text.len());
+        (text[..end].to_owned(), &text[end..])
+    })
 }
 
 /// The text in the quotes that this begins with, and what comes after them.

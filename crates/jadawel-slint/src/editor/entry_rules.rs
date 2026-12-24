@@ -147,7 +147,7 @@ fn read_items(typed: &str) -> ListSource {
     if typed.starts_with('=') {
         return ListSource::Cells(typed.to_owned());
     }
-    let marks: &[char] = match typed.contains(',') {
+    let marks: &[char] = match has_mark(typed, ',', &MARKS) {
         true => &MARKS[..1],
         false => &MARKS[1..],
     };
@@ -1074,6 +1074,7 @@ mod tests {
         assert!(items(" ").is_empty());
         // An item in quotes can have a comma, and is shown like that again.
         assert_eq!(items(r#"Yes, "No, thanks""#), ["Yes", "No, thanks"]);
+        assert_eq!(items(r#"نعم، "a, b""#), ["نعم", "a, b"]);
         assert_eq!(items(r#""a, ""b""",c"#), [r#"a, "b""#, "c"]);
         assert_eq!(items(r#"5" pipe, 6"#), [r#"5" pipe"#, "6"]);
         for all in [vec!["Yes", "No, thanks"], vec!["a;b"], vec![r#""x""#, "y"]] {

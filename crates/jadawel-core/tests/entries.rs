@@ -561,6 +561,19 @@ fn a_rule_with_unknown_parts_is_never_emptied() {
 }
 
 #[test]
+fn a_known_rule_with_an_unknown_part_works_but_is_not_edited() {
+    let odd = r#"<dataValidation type="list" showErrorMessage="1" sqref="D1:D3"><formula1>"x"</formula1><x:new xmlns:x="urn:x">a</x:new></dataValidation>"#;
+    let mut s = with(odd);
+    assert!(fits(&mut s, "D1", "x") && !fits(&mut s, "D1", "y"));
+    let error = s.change_entry_rule(0, 0, &areas("D1:D3"), &items(&["y"]));
+    let error = error.unwrap_err().to_string();
+    assert!(error.contains(OTHER_ENTRY_MESSAGE), "{error}");
+    let clip = copy(&s, "D1");
+    assert_eq!(paste(&mut s, "F1", &clip).entries_left, 1);
+    assert!(sheet(&s).contains(odd));
+}
+
+#[test]
 fn a_rule_that_gives_an_error_refuses_nothing() {
     let mut s = book();
     put(&mut s, "G2", "text");

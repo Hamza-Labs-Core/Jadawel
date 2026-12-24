@@ -124,14 +124,10 @@ fn quoted_items(node: Node<'_, '_>) -> Option<Vec<String>> {
 
 /// The same element for these items.
 fn quoted_list(items: &[String], own: &str) -> String {
-    let list = escape_xml_text(&crate::xml_text::to_file(&items_text(
-        items,
-        ",",
-        &[',', '"'],
-    )))
-    .into_owned();
+    let list = items_text(items, ",", &[',', '"']);
+    let list = escape_xml_text(&crate::xml_text::to_file(&list));
     let plain = format!("\"{}\"", items.join(",").replace('"', "\"\""));
-    let plain = escape_xml_text(&crate::xml_text::to_file(&plain)).into_owned();
+    let plain = escape_xml_text(&crate::xml_text::to_file(&plain));
     format!(
         "<mc:AlternateContent xmlns:mc=\"{COMPATIBILITY}\" xmlns:x12ac=\"{QUOTED}\">\
          <mc:Choice Requires=\"x12ac\"><x12ac:list>{list}</x12ac:list></mc:Choice>\
@@ -141,12 +137,16 @@ fn quoted_list(items: &[String], own: &str) -> String {
 }
 
 /// What a rule has besides its cells and formulas, which only its own program understands.
-fn others<'a, 'i>(node: Node<'a, 'i>) -> impl Iterator<Item = Node<'a, 'i>> {
-    elements(node).filter(|part| match part.tag_name().name() {
-        "sqref" => false,
-        "formula1" | "formula2" => elements(*part).any(|n| n.tag_name().name() != "f"),
-        _ => true,
-    })
+fn others<'a, 'i>(node: Node<'a, 'i>) -> Vec<Node<'a, 'i>> {
+    let is_quoted = quoted_items(node).is_some();
+    elements(node)
+        .filter(|part| match part.tag_name().name() {
+            "sqref" => false,
+            "formula1" | "formula2" => elements(*part).any(|n| n.tag_name().name() != "f"),
+            "AlternateContent" => !is_quoted,
+            _ => true,
+        })
+        .collect()
 }
 
 pub(super) fn compare(node: Node<'_, '_>) -> Option<Compare> {
@@ -536,6 +536,10 @@ impl Draft {
                 let parts = parts(wb, sheet, rule, first)?;
                 // Two rules cannot have the same mark.
                 let old = old.filter(|_| index == 0);
+                // What is not known would be lost.
+                if old.is_some_and(|old| !others(old).is_empty()) {
+                    return Err(refuse(OTHER_ENTRY_MESSAGE));
+                }
                 if parts.quoted.is_some() && old.is_some_and(|old| child(old, "sqref").is_some()) {
                     return Err(refuse(ITEM_COMMA_MESSAGE));
                 }
@@ -696,10 +700,8 @@ fn look(node: Node<'_, '_>) -> String {
         let moved = anchor.map(|anchor| relative(&written, anchor, SOMEWHERE));
         marks.push(moved.unwrap_or(written));
     }
-    match quoted_items(node) {
-        Some(items) => marks.push(items_text(&items, ",", &[',', '"'])),
-        None => marks.extend(others(node).map(|part| raw(part).to_owned())),
-    }
+    marks.extend(quoted_items(node).map(|items| items_text(&items, ",", &[',', '"'])));
+    marks.extend(others(node).into_iter().map(|part| raw(part).to_owned()));
     marks.join("\n")
 }
 
@@ -728,7 +730,7 @@ impl Copied {
             .map(|a| format!(" {}", &source[a.range()]))
             .collect();
         let quoted = quoted_items(node);
-        let is_known = quoted.is_some() || others(node).next().is_none();
+        let is_known = others(node).is_empty();
         let mut xml = format!("<{ITEM}{attributes}>");
         if let Some(items) = quoted {
             xml.push_str(&quoted_list(&items, ""));
