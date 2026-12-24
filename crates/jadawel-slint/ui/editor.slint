@@ -516,6 +516,16 @@ export component JadawelEditor inherits Window {
             entry.clear-selection();
         }
     }
+    /// Go on with the text at this place, where something is missing.
+    public function show-caret(at: int) {
+        if (formula.has-focus || (!entry.has-focus && (root.in-formula || !root.inline-edit))) {
+            if (!formula.has-focus) { formula.focus(); }
+            formula.set-selection-offsets(at,at);
+        } else {
+            if (!entry.has-focus) { entry.focus(); }
+            entry.set-selection-offsets(at,at);
+        }
+    }
     function place-caret(at: int) {
         if (formula.has-focus) { formula.set-selection-offsets(at,at); } else { entry.set-selection-offsets(at,at); }
     }

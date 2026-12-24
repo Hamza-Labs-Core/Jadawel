@@ -2,7 +2,7 @@
 //! The arrows and the mouse while a cell is typed: they go to the next cell, or pick the
 //! cells of a formula.
 use jadawel_core::model::MergedRange;
-use jadawel_core::EditSession;
+use jadawel_core::{EditSession, StylePatch};
 use jadawel_slint::{bind_editor, EditAction as A, JadawelEditor};
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize, SharedString};
@@ -202,6 +202,116 @@ fn an_arrow_does_not_store_an_unfinished_formula() {
     assert_eq!(w.get_address(), "D7");
     go(&w, 5, 3);
     assert_eq!(w.get_draft(), "7");
+}
+
+/// It stays open with the caret where something is missing, and says what.
+#[test]
+fn an_unfinished_formula_is_not_stored() {
+    i_slint_backend_testing::init_no_event_loop();
+    for rtl in [false, true] {
+        let w = window(numbers(rtl), rtl, 1.);
+        let b3 = middle(&w, 2, 1);
+        let is_open = |text: &str| {
+            assert_eq!((w.get_address(), w.get_draft()), ("D6".into(), text.into()));
+        };
+        for (text, english, arabic, rest, whole) in [
+            (
+                "=\"hello ",
+                "a \" at the end",
+                "علامة \"",
+                "\"",
+                "=\"hello \"",
+            ),
+            (
+                "='ورقة!A1",
+                "a ' at the end",
+                "علامة '",
+                "'!A1",
+                "='ورقة!A1'!A1",
+            ),
+            ("=ورقة!", "a cell after", "خلية بعد اسم", "A1", "=ورقة!A1"),
+            (
+                "=SUM(A1+)",
+                "a cell or a number",
+                "خلية أو رقم",
+                "B1",
+                "=SUM(A1+B1)",
+            ),
+        ] {
+            let message = if rtl { arabic } else { english };
+            for key in [Key::Return, Key::Tab] {
+                go(&w, 5, 3);
+                write(&w, text);
+                press(&w, &[key]);
+                is_open(text);
+                assert!(w.get_inline_edit());
+                let said = w.get_message();
+                assert!(said.contains(message), "{text}: {said}");
+                press(&w, &[Key::Escape]);
+                assert_eq!(w.get_draft(), "", "nothing is stored");
+                w.set_message("".into());
+            }
+            // Typing goes on at the caret.
+            go(&w, 5, 3);
+            write(&w, text);
+            press(&w, &[Key::Return]);
+            write(&w, rest);
+            assert_eq!(w.get_draft(), whole);
+            press(&w, &[Key::Escape]);
+        }
+
+        // A click where no cell can stand, and what stores the text first.
+        go(&w, 5, 3);
+        write(&w, "=A1+B1)");
+        click(&w, b3);
+        is_open("=A1+B1)");
+        assert!(!w.invoke_action(A::Save, 0));
+        is_open("=A1+B1)");
+        assert!(!w.invoke_action(A::Commit, 0));
+        is_open("=A1+B1)");
+        assert_ne!(w.get_message(), "");
+        // The caret is before the bracket that is too much.
+        press(&w, &[Key::Delete]);
+        press(&w, &[Key::Return]);
+        go(&w, 5, 3);
+        assert_eq!(w.get_draft(), "=A1+B1");
+        press(&w, &[Key::Delete]);
+
+        // In the formula bar.
+        w.invoke_focus_formula();
+        write(&w, "=SUM(A1+)");
+        press(&w, &[Key::Return]);
+        is_open("=SUM(A1+)");
+        write(&w, "2");
+        press(&w, &[Key::Return]);
+        go(&w, 5, 3);
+        assert_eq!(w.get_draft(), "=SUM(A1+2)");
+
+        // Brackets at the end are added.
+        write(&w, "=ROUND(SUM(A1:A4");
+        press(&w, &[Key::Return]);
+        go(&w, 5, 3);
+        assert_eq!(w.get_draft(), "=ROUND(SUM(A1:A4))");
+
+        // What Jadawel does not know is whole, and stored.
+        write(&w, "=NEW.FUNCTION(A1)");
+        press(&w, &[Key::Return]);
+        go(&w, 5, 3);
+        assert_eq!(w.get_draft(), "=NEW.FUNCTION(A1)");
+    }
+    // In a cell for text it is a text.
+    let mut session = numbers(false);
+    let patch = StylePatch {
+        num_fmt_code: Some(Some("@".into())),
+        ..Default::default()
+    };
+    session.set_range_style(0, 5, 3, 5, 3, &patch).unwrap();
+    let w = window(session, false, 1.);
+    go(&w, 5, 3);
+    write(&w, "=A1+");
+    press(&w, &[Key::Return]);
+    go(&w, 5, 3);
+    assert_eq!(w.get_display_value(), "=A1+");
 }
 
 #[test]
