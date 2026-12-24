@@ -109,6 +109,12 @@ Export writes a file and leaves the saved state of the workbook as it was.
 
 The PDF keeps the text, so you can search and copy it, in Arabic too. A right-to-left sheet starts on the right.
 
+Limits of printing:
+
+- Headers and footers of the workbook are not printed. A picture prints as an empty frame.
+- On Windows, each page goes to the printer as a picture of up to 600 dots per inch. A PDF you save keeps the text as text.
+- The PDF has no accessibility tags. A screen reader can read its words, but does not learn the row and the column of a cell.
+
 To always print the same cells, select them and run **Set print area** from the command field. **Clear print area** removes it. Jadawel follows the page setup, the print area and the page breaks of an `.xlsx` file, and keeps them in the copy you save.
 
 ## Close with unsaved changes
