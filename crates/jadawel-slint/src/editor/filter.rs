@@ -4,7 +4,7 @@ use super::*;
 use crate::{FilterForm, FilterRow};
 use jadawel_core::edit::{read_rule_areas, used_part};
 use jadawel_core::filter::{
-    ColorRule, Condition, DateGroup, FilterRule, FilterTest, MovingKind, MovingRule, TopRule,
+    Condition, DateGroup, FilterRule, FilterTest, MovingKind, MovingRule, TopRule,
 };
 use jadawel_core::model::MergedRange;
 use jadawel_core::numfmt::month_name;
