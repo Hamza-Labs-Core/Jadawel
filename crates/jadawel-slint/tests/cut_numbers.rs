@@ -101,6 +101,15 @@ fn a_cell_says_why_it_shows_hashes() {
         );
         assert_eq!(plain(w.invoke_chart_tip(at.0, at.1)), note);
 
+        // No line runs through the bar with the message.
+        let picture = w.window().take_snapshot().unwrap();
+        let pixels = picture.as_slice();
+        let column = if rtl { 560 } else { 2_300 };
+        let color = |row: u32| pixels[(row * picture.width() + column) as usize];
+        let middle = color(1_690);
+        assert_ne!(middle, color(1_600), "the bar is there");
+        assert!((1_690..1_710).all(|row| color(row) == middle));
+
         if let Some(dir) = &pictures {
             std::fs::create_dir_all(dir).unwrap();
             for dark in [false, true] {
