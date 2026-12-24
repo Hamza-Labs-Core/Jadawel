@@ -135,10 +135,11 @@ pub(crate) fn page_bar(page: &mut dyn Page, bar: &Bar) {
         rect(x, y + h - line, w, line),
         rect(x, y, line, h),
         rect(x + w - line, y, line, h),
-    ] {
-        if let Some(side) = side {
-            page.fill(&side, border);
-        }
+    ]
+    .into_iter()
+    .flatten()
+    {
+        page.fill(&side, border);
     }
 }
 
