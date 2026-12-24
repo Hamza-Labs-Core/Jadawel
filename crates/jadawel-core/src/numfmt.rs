@@ -98,7 +98,7 @@ pub fn plain_number(v: f64) -> String {
 }
 
 /// All digits of `number` with the sign of `v`.
-fn plain(v: f64, number: Decimal) -> String {
+pub(crate) fn plain(v: f64, number: Decimal) -> String {
     let text = number.fixed(number.places());
     if v < 0.0 && !number.is_zero() {
         format!("-{text}")
@@ -108,7 +108,7 @@ fn plain(v: f64, number: Decimal) -> String {
 }
 
 /// `1.23457E+11`, with the sign of `v`.
-fn exponential(v: f64, number: Decimal) -> String {
+pub(crate) fn exponential(v: f64, number: Decimal) -> String {
     let sign = if v < 0.0 { "-" } else { "" };
     let exponent = number.exponent();
     let digits = number.shifted(-exponent);

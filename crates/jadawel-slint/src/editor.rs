@@ -1,5 +1,6 @@
 //! Window-owned editor state. Only the journal owns a workbook. Grid layout and
 //! the on-screen raster are derived from its current revision.
+mod cut_numbers;
 mod format;
 mod old_results;
 mod replace;
@@ -235,6 +236,7 @@ pub(crate) fn bind_editor_inner(
         viewport: Viewport::default(),
         renderer: Renderer::new().with_selection_outline(SELECTION),
         category_hints: Vec::new(),
+        cut_numbers: Vec::new(),
         clipboard,
         search: None,
         find_timer: slint::Timer::default(),
@@ -470,7 +472,9 @@ pub(crate) fn bind_editor_inner(
         let old = || {
             let (row, col) = editor.layout.hit_test(x, y, &editor.viewport)?;
             let ar = weak.upgrade()?.get_ui_rtl();
-            editor.old_note(row, col, ar).map(SharedString::from)
+            let notes = [editor.cut_note(row, col, ar), editor.old_note(row, col, ar)];
+            let notes: Vec<String> = notes.into_iter().flatten().collect();
+            (!notes.is_empty()).then(|| SharedString::from(notes.join(" ")))
         };
         editor
             .category_hints
@@ -969,6 +973,8 @@ struct Editor {
     viewport: Viewport,
     renderer: Renderer,
     category_hints: Vec<jadawel_render::CategoryHint>,
+    /// The visible cells that show `####`.
+    cut_numbers: Vec<(u32, u32)>,
     clipboard: Arc<dyn ClipboardProvider>,
     search: Option<Search>,
     /// Continues a search that did not finish within one turn.
@@ -2591,6 +2597,7 @@ impl Editor {
         let old = self.viewport.selection;
         let old = old.and_then(|_| self.old_note(r, c, w.get_ui_rtl()));
         w.set_old_note(old.unwrap_or_default().into());
+        self.sync_cut_note(w);
         let filled = self.viewport.selection.and_then(|_| sheet.filled_by(r, c));
         let from = filled.filter(|area| (area.start_row, area.start_col) != (r, c));
         w.set_filled_from(
@@ -2743,6 +2750,8 @@ impl Editor {
         w.set_cell_y(y);
         let dl = l.build_display_list(book, sheet, v, self.renderer.shaper());
         self.category_hints = jadawel_render::category_hints(&dl);
+        self.cut_numbers.clone_from(&dl.cut_numbers);
+        self.sync_cut_note(w);
         w.set_chart_hover("".into());
         let pixmap = self.renderer.render(
             &dl,
