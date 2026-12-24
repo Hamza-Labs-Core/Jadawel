@@ -3,6 +3,7 @@
 mod brush;
 mod cut_numbers;
 mod format;
+mod go_to;
 mod missing;
 mod old_results;
 mod point;
@@ -305,6 +306,7 @@ pub(crate) fn bind_editor_inner(
     format::bind(win, &editor);
     size::bind(win, &editor);
     brush::bind(win, &editor);
+    go_to::bind(win, &editor);
     replace::bind(win, &editor);
     table::bind(win, &editor);
     rules::bind(win, &editor);
@@ -880,6 +882,7 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             jadawel_core::edit::HIDE_ALL_MESSAGE => "اترك صفًا واحدًا وعمودًا واحدًا ظاهرين على الأقل.",
             r if missing::in_arabic(r).is_some() => missing::in_arabic(r).unwrap_or_default(),
             r if brush::in_arabic(r).is_some() => brush::in_arabic(r).unwrap_or_default(),
+            r if go_to::in_arabic(r).is_some() => go_to::in_arabic(r).unwrap_or_default(),
             size::WIDTH_MESSAGE => "اكتب عرض عمود بين 0 و255.",
             size::HEIGHT_MESSAGE => "اكتب ارتفاع صف بين 0 و409.5.",
             format::SIZE_MESSAGE => "اكتب حجم خط بين 1 و409.",

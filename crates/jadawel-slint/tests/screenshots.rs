@@ -188,6 +188,9 @@ fn screenshots() {
         assert!(editor.invoke_use_brush("".into()));
         save(&editor, &folder.join(format!("copy-format-{name}.png")));
         assert!(editor.invoke_use_brush("stop".into()));
+        editor.invoke_open_name_box();
+        save(&editor, &folder.join(format!("name-box-{name}.png")));
+        editor.invoke_focus_grid();
     }
     editor.set_ui_rtl(false);
     editor.set_dark_theme(false);

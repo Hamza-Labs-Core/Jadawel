@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: MPL-2.0
+import { Tokens, Field } from "widgets.slint";
+
+export global Places {
+    /// Names, tables and sheets that go with what is typed.
+    in property <[string]> names;
+    /// The one that the arrows are on, or -1.
+    in-out property <int> chosen: -1;
+    /// Find the names for this text. All of them for an empty one.
+    callback refresh(string);
+    /// Go there. `false` when there is no such place.
+    callback go(string) -> bool;
+}
+
+/// Shows the address of the cell, and goes to the one that is typed.
+export component NameBox inherits Rectangle {
+    in property <string> address;
+    in property <bool> enabled: true;
+    out property <bool> has-focus: field.has-focus;
+    /// Before typing: the open cell has to be stored first.
+    callback open();
+    callback go();
+
+    public function start() {
+        field.text = root.address;
+        Places.chosen = -1;
+        Places.refresh("");
+        field.focus();
+        field.select-all();
+    }
+    /// The place to go to.
+    public function typed() -> string {
+        return Places.chosen >= 0 && Places.chosen < Places.names.length ? Places.names[Places.chosen] : field.text;
+    }
+    public function choose(step: int) {
+        if (Places.names.length > 0) {
+            Places.chosen = Places.chosen < 0 ? (step > 0 ? 0 : Places.names.length - 1)
+                : mod(Places.chosen + step, Places.names.length);
+        }
+    }
+    changed address => { if (!field.has-focus) { field.text = root.address; } }
+
+    height: 26px;
+    background: Tokens.surface; border-radius: 4px; border-width: 1px;
+    border-color: root.has-focus ? Tokens.accent : Tokens.border-control;
+    field := Field {
+        x: 6px; width: parent.width - 12px; height: 100%; enabled: root.enabled;
+        horizontal-alignment: root.has-focus ? (Tokens.rtl ? right : left) : center;
+        font-weight: 600;
+        color: root.has-focus ? Tokens.ink : transparent;
+        accessible-label: Tokens.rtl ? "مربع الاسم" : "Name box";
+        edited => { Places.chosen = -1; Places.refresh(self.text); }
+    }
+    // Always the cell of now, also right after it changed.
+    if !root.has-focus: Text {
+        width: 100%; height: 100%; horizontal-alignment: center; vertical-alignment: center;
+        text: root.address; font-size: 12.5px; font-weight: 600; color: Tokens.ink; overflow: elide;
+        accessible-role: none;
+    }
+    if !root.has-focus && root.enabled: TouchArea {
+        mouse-cursor: text;
+        clicked => { root.open(); }
+    }
+}
+
+/// The names under the box.
+export component PlaceList inherits Rectangle {
+    callback pick(int);
+    private property <length> row: 28px;
+    private property <int> shown: min(8, Places.names.length);
+    width: 232px; height: root.shown * root.row + 8px;
+    background: Tokens.popover; border-width: 1px; border-color: Tokens.border-control; border-radius: 8px;
+    drop-shadow-blur: 16px; drop-shadow-offset-y: 4px; drop-shadow-color: Tokens.dark ? #00000073 : #1118271f;
+    accessible-role: list;
+    accessible-label: Tokens.rtl ? "الأسماء والأوراق" : "Names and sheets";
+    TouchArea { scroll-event(ev) => { accept } }
+    property <int> chosen: Places.chosen;
+    // The chosen one stays in view.
+    changed chosen => {
+        if (root.chosen >= 0) {
+            list.viewport-y = min(0px - (root.chosen + 1 - root.shown) * root.row, max(0px - root.chosen * root.row, list.viewport-y));
+            list.viewport-y = min(0px, list.viewport-y);
+        }
+    }
+    list := Flickable {
+        x: 4px; y: 4px; width: parent.width - 8px; height: root.shown * root.row;
+        viewport-height: Places.names.length * root.row;
+        for name[i] in Places.names: Rectangle {
+            y: i * root.row; height: root.row; border-radius: 4px;
+            background: i == Places.chosen ? Tokens.control : area.has-hover ? Tokens.surface : transparent;
+            accessible-role: list-item;
+            accessible-label: name;
+            accessible-item-index: i;
+            accessible-item-selected: i == Places.chosen;
+            Text {
+                x: 8px; width: parent.width - 16px; height: 100%; vertical-alignment: center;
+                horizontal-alignment: Tokens.rtl ? right : left;
+                text: name; font-size: 12.5px; color: Tokens.ink; overflow: elide; accessible-role: none;
+            }
+            area := TouchArea { clicked => { root.pick(i); } }
+        }
+    }
+}
