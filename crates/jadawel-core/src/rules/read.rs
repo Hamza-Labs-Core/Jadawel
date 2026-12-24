@@ -92,15 +92,13 @@ fn rule(wb: &Workbook, node: Node<'_, '_>, areas: &Arc<[MergedRange]>) -> Rule {
         .filter(|n| matches!(n.tag_name().name(), "formula" | "f"))
         .filter_map(text)
         .collect();
-    let format = format.unwrap_or_default();
-    let test = test(wb, node, &formulas).filter(|_| !format.has_other_fill);
     Rule {
-        test: test.unwrap_or(Test::Unknown),
+        test: test(wb, node, &formulas).unwrap_or(Test::Unknown),
         areas: Arc::clone(areas),
         anchor: crate::keep::anchor(areas),
         priority: priority.unwrap_or(i64::MAX),
         stop: is_on(node.attribute("stopIfTrue")),
-        format,
+        format: format.unwrap_or_default(),
     }
 }
 
