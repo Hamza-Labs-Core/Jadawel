@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 use super::*;
-use jadawel_core::{chart::series_color, model::CellValue, numfmt, text::TextMeasurer};
+use jadawel_core::{
+    chart::{series_color, Scale},
+    chart_look::LegendPlace,
+    model::CellValue,
+    numfmt,
+    text::TextMeasurer,
+};
 use tiny_skia::{GradientStop, LinearGradient, Point, SpreadMode};
 
 fn rounded(rect: Rect, radius: f32, top: bool, bottom: bool) -> Option<tiny_skia::Path> {
@@ -107,6 +113,220 @@ fn fade(
     }
 }
 
+/// The names of the series or slices, in rows of the same height.
+struct Legend {
+    area: Rect,
+    columns: usize,
+    rows: usize,
+}
+
+const LEGEND_ROW: f32 = 22.;
+
+impl Legend {
+    /// Cut it off one side of `rest`.
+    fn cut(rest: &mut Rect, chart: &ChartModel, z: f32, rtl: bool) -> Option<Self> {
+        let pie = chart.kind == ChartKind::Pie;
+        let count = match pie {
+            true => chart.series.first()?.cached_values.len(),
+            false => chart.series.len(),
+        };
+        let place = match (chart.look.legend, rtl) {
+            (LegendPlace::Auto, _) if !pie && count < 2 => LegendPlace::Hidden,
+            (LegendPlace::Auto, _) if !pie => LegendPlace::Bottom,
+            (LegendPlace::Auto, true) => LegendPlace::Left,
+            (LegendPlace::Auto, false) => LegendPlace::Right,
+            (place, _) => place,
+        };
+        if place == LegendPlace::Hidden || count == 0 {
+            return None;
+        }
+        let row = LEGEND_ROW * z;
+        if matches!(place, LegendPlace::Top | LegendPlace::Bottom) {
+            let least = if pie { 150. } else { 110. };
+            let columns = ((rest.w / (least * z)) as usize).max(1).min(count);
+            let most = ((rest.h * 0.4 / row) as usize).max(1);
+            let rows = count.div_ceil(columns).min(most);
+            let h = rows as f32 * row;
+            let mut area = Rect::new(rest.x, rest.y, rest.w, h);
+            rest.h -= h;
+            if place == LegendPlace::Top {
+                // The labels of the highest points need some room below it.
+                let gap = 12. * z;
+                rest.y += h + gap;
+                rest.h -= gap;
+            } else {
+                area.y = rest.y + rest.h;
+            }
+            return Some(Self {
+                area,
+                columns,
+                rows,
+            });
+        }
+        let (w, gap) = match pie {
+            true => ((175. * z).min(rest.w * 0.45), 22. * z),
+            false => ((130. * z).min(rest.w * 0.3), 12. * z),
+        };
+        let rows = count.min(((rest.h / row).floor() as usize).max(1));
+        let h = rows as f32 * row;
+        let mut area = Rect::new(rest.x, rest.y + (rest.h - h) * 0.5, w, h);
+        rest.w -= w + gap;
+        if place == LegendPlace::Left {
+            rest.x += w + gap;
+        } else {
+            area.x = rest.x + rest.w + gap;
+        }
+        Some(Self {
+            area,
+            columns: 1,
+            rows,
+        })
+    }
+
+    fn cell(&self, index: usize, rtl: bool) -> Rect {
+        let Rect { x, y, w, h } = self.area;
+        let (w, h) = (w / self.columns as f32, h / self.rows as f32);
+        let column = index % self.columns;
+        let column = if rtl {
+            self.columns - 1 - column
+        } else {
+            column
+        };
+        let gap = if self.columns > 1 { w * 0.04 } else { 0. };
+        let row = index / self.columns;
+        Rect::new(x + w * column as f32, y + h * row as f32, w - gap, h)
+    }
+}
+
+/// Where the parts of a chart with axes are.
+struct Room {
+    plot: Rect,
+    /// The numbers beside the plot.
+    gutter: f32,
+    legend: Option<Legend>,
+    across_title: Option<Rect>,
+    up_title: Option<Rect>,
+    has_categories: bool,
+}
+
+/// The least height of a plot that says something.
+const LEAST_PLOT: f32 = 25.;
+const AXIS_TITLE: f32 = 22.;
+
+impl Room {
+    /// `gutter` is the width that the numbers need, and `at_right` the side they are on.
+    fn new(
+        body: Rect,
+        chart: &ChartModel,
+        gutter: f32,
+        (at_right, rtl): (bool, bool),
+        z: f32,
+    ) -> Option<Self> {
+        // When it gets tight, the plot stays and the rest goes.
+        (0..4).find_map(|less| {
+            let mut rest = body;
+            let legend = match less < 2 {
+                true => Legend::cut(&mut rest, chart, z, rtl),
+                false => None,
+            };
+            let look = &chart.look;
+            let is_shown = |title: &Option<String>| title.is_some() && less < 1;
+            let across_title = is_shown(&look.across.title).then(|| {
+                rest.h -= AXIS_TITLE * z;
+                Rect::new(rest.x, rest.y + rest.h, rest.w, AXIS_TITLE * z)
+            });
+            let has_categories = !look.across.is_hidden && less < 3;
+            rest.h -= if has_categories { 30. * z } else { 8. * z };
+            let up_title = is_shown(&look.up.title).then(|| {
+                let w = AXIS_TITLE * z;
+                let x = if at_right {
+                    rest.x + rest.w - w
+                } else {
+                    rest.x
+                };
+                let area = Rect::new(x, rest.y, w, rest.h);
+                rest.w -= w;
+                rest.x += if at_right { 0. } else { w };
+                area
+            });
+            let gutter = match look.up.is_hidden {
+                true => 0.,
+                false => gutter.min(rest.w * 0.35),
+            };
+            rest.w -= gutter;
+            rest.x += if at_right { 0. } else { gutter };
+            (rest.h >= LEAST_PLOT * z).then_some(Self {
+                plot: rest,
+                gutter,
+                legend,
+                across_title: across_title.map(|r| Rect::new(rest.x, r.y, rest.w, r.h)),
+                up_title,
+                has_categories,
+            })
+        })
+    }
+}
+
+/// The text of a title, or `None` for a chart without one.
+pub(crate) fn title_of(chart: &ChartModel) -> Option<&str> {
+    match &chart.title {
+        Some(title) => Some(title),
+        None => (!chart.look.has_no_title).then(|| chart.kind.label()),
+    }
+}
+
+/// The part of a chart below its title.
+fn body(rect: Rect, chart: &ChartModel, z: f32) -> Rect {
+    let top = if title_of(chart).is_some() { 54. } else { 28. };
+    Rect::new(
+        rect.x + 18. * z,
+        rect.y + top * z,
+        rect.w - 36. * z,
+        rect.h - (top + 14.) * z,
+    )
+}
+
+fn is_from_right(chart: &ChartModel, rtl: bool) -> bool {
+    chart.look.from_right.unwrap_or(rtl)
+}
+
+/// The numbers on the axis of the values.
+fn ticks(
+    chart: &ChartModel,
+    format: Option<&str>,
+    date_1904: bool,
+    signs: Signs,
+) -> (Scale, Vec<String>) {
+    let scale = chart.scale();
+    let text = |i| {
+        let tick = axis_tick(scale.low, scale.step, i);
+        formatted(tick, format, date_1904, signs)
+    };
+    let labels = (0..=scale.intervals()).map(text).collect();
+    (scale, labels)
+}
+
+fn gutter(labels: &[String], z: f32) -> f32 {
+    let longest = labels.iter().map(|s| s.chars().count()).max().unwrap_or(1);
+    (longest as f32 * 8. + 16.) * z
+}
+
+/// The part of a line between two values: from and to, as parts of its length.
+fn part_between((a, b): (f64, f64), low: f64, high: f64) -> Option<(f64, f64)> {
+    let (mut from, mut to) = (0_f64, 1_f64);
+    for (start, end) in [(a - low, b - low), (high - a, high - b)] {
+        if start < 0. && end < 0. {
+            return None;
+        }
+        if start < 0. {
+            from = from.max(start / (start - end));
+        } else if end < 0. {
+            to = to.min(start / (start - end));
+        }
+    }
+    (from <= to).then_some((from, to))
+}
+
 struct Plot<'a, 't> {
     target: Target<'t>,
     renderer: &'a Renderer,
@@ -145,7 +365,19 @@ impl Plot<'_, '_> {
         self.path(PathBuilder::from_circle(x, y, r * self.z), color, 0.);
     }
     fn text(&mut self, rect: Rect, text: &str, size: f32, bold: bool, align: HorizontalAlign) {
-        if rect.w < 8. * self.z || text.is_empty() {
+        self.turned_text(rect, text, size, bold, align, 0);
+    }
+    fn turned_text(
+        &mut self,
+        rect: Rect,
+        text: &str,
+        size: f32,
+        bold: bool,
+        align: HorizontalAlign,
+        turn: i16,
+    ) {
+        let room = if turn == 0 { rect.w } else { rect.h };
+        if room < 8. * self.z || text.is_empty() {
             return;
         }
         let style = TextStyleSpec {
@@ -157,14 +389,14 @@ impl Plot<'_, '_> {
         };
         let width = |t: &str| self.renderer.shaper.measure(t, &style, None).width;
         let mut shown: String = text.chars().take(160).collect();
-        if width(&shown) > rect.w - 3. * self.z || shown.len() < text.len() {
+        if width(&shown) > room - 3. * self.z || shown.len() < text.len() {
             let mut low = 0;
             let mut high = shown.chars().count();
             while low < high {
                 let n = (low + high).div_ceil(2);
                 let mut candidate: String = shown.chars().take(n).collect();
                 candidate.push('…');
-                if width(&candidate) <= rect.w - 3. * self.z {
+                if width(&candidate) <= room - 3. * self.z {
                     low = n;
                 } else {
                     high = n - 1;
@@ -187,7 +419,7 @@ impl Plot<'_, '_> {
             false,
             false,
             false,
-            0,
+            turn,
             self.scale,
         );
     }
@@ -223,6 +455,35 @@ impl Plot<'_, '_> {
             self.start(),
         );
     }
+    /// All names, each with its color and, in a pie, its part of the whole.
+    fn names(&mut self, legend: &Legend, count: usize, name: impl Fn(usize) -> Name) {
+        let z = self.z;
+        let most = legend.columns * legend.rows;
+        for i in 0..count.min(most) {
+            let r = legend.cell(i, self.rtl);
+            if i + 1 == most && count > most {
+                self.text(r, &format!("+{}", count - i), 9., false, self.start());
+                break;
+            }
+            let (text, color, part) = name(i);
+            let Some(part) = part else {
+                self.legend(r, &text, color);
+                continue;
+            };
+            let offset = if self.rtl { 44. * z } else { 0. };
+            self.legend(
+                Rect::new(r.x + offset, r.y, r.w - 44. * z, r.h),
+                &text,
+                color,
+            );
+            let x = r.x + if self.rtl { 0. } else { r.w - 42. * z };
+            let align = match self.rtl {
+                true => HorizontalAlign::Left,
+                false => HorizontalAlign::Right,
+            };
+            self.text(Rect::new(x, r.y, 42. * z, r.h), &part, 9., false, align);
+        }
+    }
     fn pie(&mut self, rect: Rect, chart: &ChartModel) {
         let Some(series) = chart.series.first() else {
             return;
@@ -230,15 +491,13 @@ impl Plot<'_, '_> {
         let values = &series.cached_values;
         let z = self.z;
         let n = values.len();
-        let rows = ((rect.h / (22. * z)).floor() as usize).max(1);
-        let visible = n.min(rows);
-        let legend_w = (175. * z).min(rect.w * 0.45);
-        let (cx, cy, radius, lx) = pie_layout(rect, z, self.rtl);
+        let (cx, cy, radius, legend) = pie_layout(rect, chart, z, self.rtl);
         if radius < 5. * z {
             return;
         }
         let total: f64 = values.iter().map(|n| n.abs()).sum();
         let pct = percentages(values);
+        let has_parts = chart.look.labels != Some(false);
         let mut angle = -std::f32::consts::FRAC_PI_2;
         if total <= 0. {
             self.dot(cx, cy, radius / z, self.theme.gridline);
@@ -266,66 +525,36 @@ impl Plot<'_, '_> {
                     },
                     if self.theme.dark { 1.0 } else { 1.6 },
                 );
-                if n > 12 && sweep * radius > 24. * z {
+                // The number leads to the legend. Without one, the slice says its part itself.
+                let (mark, half) = match legend.is_some() {
+                    true if n > 12 => ((i + 1).to_string(), 10.),
+                    false if has_parts => (format!("{}%", pct[i]), 17.),
+                    _ => (String::new(), 0.),
+                };
+                if !mark.is_empty() && sweep * radius > 2.4 * half * z {
                     let mid = angle + sweep / 2.;
                     let tx = cx + 0.76 * radius * mid.cos();
                     let ty = cy + 0.76 * radius * mid.sin();
-                    self.dot(tx, ty, 10., self.theme.paper);
-                    self.text(
-                        Rect::new(tx - 10. * z, ty - 10. * z, 20. * z, 20. * z),
-                        &(i + 1).to_string(),
-                        7.,
-                        true,
-                        HorizontalAlign::Center,
-                    );
+                    let pill = Rect::new(tx - half * z, ty - 10. * z, 2. * half * z, 20. * z);
+                    self.path(rounded(pill, 10. * z, true, true), self.theme.paper, 0.);
+                    self.text(pill, &mark, 7., true, HorizontalAlign::Center);
                 }
                 angle += sweep;
             }
-            if i < visible {
-                let y = cy + (i as f32 - visible as f32 * 0.5) * 22. * z;
-                if i + 1 == visible && n > visible {
-                    self.text(
-                        Rect::new(lx, y, legend_w, 22. * z),
-                        &format!("+{}", n - i),
-                        9.,
-                        false,
-                        self.start(),
-                    );
+        }
+        if let Some(legend) = legend {
+            let colors: Vec<_> = (0..n).map(|i| self.color(i, true)).collect();
+            self.names(&legend, n, |i| {
+                let label = series.cached_categories.get(i).cloned();
+                let label = label.unwrap_or_else(|| (i + 1).to_string());
+                let label = if n > 12 {
+                    format!("{}  {label}", i + 1)
                 } else {
-                    let label = series
-                        .cached_categories
-                        .get(i)
-                        .cloned()
-                        .unwrap_or_else(|| (i + 1).to_string());
-                    let label = if n > 12 {
-                        format!("{}  {label}", i + 1)
-                    } else {
-                        label
-                    };
-                    let offset = if self.rtl { 44. * z } else { 0. };
-                    self.legend(
-                        Rect::new(lx + offset, y, legend_w - 44. * z, 22. * z),
-                        &label,
-                        color,
-                    );
-                    self.text(
-                        Rect::new(
-                            lx + if self.rtl { 0. } else { legend_w - 42. * z },
-                            y,
-                            42. * z,
-                            22. * z,
-                        ),
-                        &format!("{}%", pct[i]),
-                        9.,
-                        false,
-                        if self.rtl {
-                            HorizontalAlign::Left
-                        } else {
-                            HorizontalAlign::Right
-                        },
-                    );
-                }
-            }
+                    label
+                };
+                let part = has_parts.then(|| format!("{}%", pct[i]));
+                (label, colors[i], part)
+            });
         }
     }
     fn cartesian(
@@ -347,32 +576,40 @@ impl Plot<'_, '_> {
         }
         let z = self.z;
         let count = chart.series.len();
-        let legend_cols = ((rect.w / (110. * z)) as usize).max(1).min(count);
-        let legend_rows = if count > 1 {
-            count.div_ceil(legend_cols)
-        } else {
-            0
-        };
-        let legend_h = legend_rows as f32 * 22. * z;
-        let h = rect.h - legend_h - 30. * z;
-        if h < 25. * z {
+        let rtl = is_from_right(chart, self.rtl);
+        let (scale, labels) = ticks(chart, fmt, date_1904, signs);
+        let Scale { low, high, step } = scale;
+        let intervals = scale.intervals();
+        let sides = (rtl, self.rtl);
+        let Some(room) = Room::new(rect, chart, gutter(&labels, z), sides, z) else {
             return;
-        }
-        let (low, step, intervals) = chart.axis();
-        let high = low + step * intervals as f64;
-        let labels: Vec<_> = (0..=intervals)
-            .map(|i| formatted(axis_tick(low, step, i), fmt, date_1904, signs))
-            .collect();
-        let max_chars = labels.iter().map(|s| s.chars().count()).max().unwrap_or(1);
-        let gutter = ((max_chars as f32 * 8. + 16.) * z).min(rect.w * 0.35);
-        let left = rect.x + if self.rtl { 0. } else { gutter };
-        let width = rect.w - gutter;
-        let top = rect.y;
+        };
+        let Rect {
+            x: left,
+            y: top,
+            w: width,
+            h,
+        } = room.plot;
+        let gutter = room.gutter;
         let slot = width / n as f32;
-        let rtl = self.rtl;
         let pos = |i: usize| left + slot * ((if rtl { n - i - 1 } else { i }) as f32 + 0.5);
-        let level = |v: f64| top + h * ((high - v) / (high - low)) as f32;
+        // What is beyond the axis ends at its edge.
+        let level = |v: f64| top + h * ((high - v.clamp(low, high)) / (high - low)) as f32;
+        let is_on = |v: f64| (low..=high).contains(&v);
         let zero = level(0.);
+        if let Some(legend) = &room.legend {
+            let colors: Vec<_> = (0..count).map(|j| self.color(j, false)).collect();
+            self.names(legend, count, |j| {
+                let name = chart.series[j].name.clone().unwrap_or_default();
+                (name, colors[j], None)
+            });
+        }
+        if let (Some(area), Some(title)) = (room.across_title, &chart.look.across.title) {
+            self.text(area, title, 9., true, HorizontalAlign::Center);
+        }
+        if let (Some(area), Some(title)) = (room.up_title, &chart.look.up.title) {
+            self.turned_text(area, title, 9., true, HorizontalAlign::Center, 90);
+        }
         if chart.kind == ChartKind::Area && n > 1 {
             // Each interval is split at crossings. Within a sub-interval,
             // fill the visible bands between successive lines.
@@ -395,7 +632,9 @@ impl Plot<'_, '_> {
                     .collect();
                 let mut splits = vec![0., 1.];
                 for (k, &(_, a, b)) in segments.iter().enumerate() {
-                    for &(_, c, d) in segments[..k].iter().chain(std::iter::once(&(0, 0., 0.))) {
+                    // The other lines, the axis, and the edges of the plot.
+                    let edges = [(0, 0., 0.), (0, low, low), (0, high, high)];
+                    for &(_, c, d) in segments[..k].iter().chain(&edges) {
                         let t = (a - c) / ((a - c) - (b - d));
                         if t > 0. && t < 1. {
                             splits.push(t);
@@ -457,13 +696,17 @@ impl Plot<'_, '_> {
                 }
             }
         }
+        let has_axis_line = !chart.look.across.is_hidden;
+        // Lines and numbers that would touch each other are left out.
+        let every = (19. * z / (h * (step / (high - low)) as f32)).ceil();
+        let every = (every as usize).clamp(1, intervals.max(1));
         for (i, label) in labels.iter().enumerate() {
             let value = axis_tick(low, step, i);
             let row = level(value);
-            if h / (intervals as f32) < 19. * z && i % 2 != 0 {
+            if i % every != 0 {
                 continue;
             }
-            if value != 0. {
+            if (value != 0. || !has_axis_line) && !chart.look.has_no_grid {
                 self.target.line(
                     (left, row),
                     (left + width, row),
@@ -472,30 +715,35 @@ impl Plot<'_, '_> {
                     self.scale,
                 );
             }
-            let x = if self.rtl {
+            if chart.look.up.is_hidden {
+                continue;
+            }
+            let x = if rtl {
                 left + width + 7. * z
             } else {
-                rect.x
+                left - gutter
             };
             self.text(
                 Rect::new(x, row - 10. * z, gutter - 7. * z, 20. * z),
                 label,
                 8.5,
                 false,
-                if self.rtl {
+                if rtl {
                     HorizontalAlign::Left
                 } else {
                     HorizontalAlign::Right
                 },
             );
         }
-        self.target.line(
-            (left, zero),
-            (left + width, zero),
-            1.15 * z,
-            self.theme.header_border,
-            self.scale,
-        );
+        if has_axis_line {
+            self.target.line(
+                (left, zero),
+                (left + width, zero),
+                1.15 * z,
+                self.theme.header_border,
+                self.scale,
+            );
+        }
         let categories = &chart.series[0].cached_categories;
         let long = categories.iter().any(|s| s.chars().count() > 14);
         let target = if long { 210. } else { 42. };
@@ -505,7 +753,8 @@ impl Plot<'_, '_> {
             ((target * z / slot).ceil() as usize).clamp(1, n)
         };
         let skip = if long { stride / 2 } else { 0 };
-        for i in (skip..n).step_by(stride) {
+        let shown = if room.has_categories { n } else { 0 };
+        for i in (skip..shown).step_by(stride) {
             let value = categories
                 .get(i)
                 .cloned()
@@ -523,26 +772,10 @@ impl Plot<'_, '_> {
                 HorizontalAlign::Center,
             );
         }
+        // On top of all columns and lines.
+        let mut labels_above = Vec::new();
         for (j, s) in chart.series.iter().enumerate() {
             let color = self.color(j, false);
-            if count > 1 {
-                let w = rect.w / legend_cols as f32;
-                let column = if self.rtl {
-                    legend_cols - 1 - j % legend_cols
-                } else {
-                    j % legend_cols
-                };
-                self.legend(
-                    Rect::new(
-                        rect.x + w * column as f32,
-                        top + h + 30. * z + (j / legend_cols) as f32 * 22. * z,
-                        w - 6. * z,
-                        22. * z,
-                    ),
-                    s.name.as_deref().unwrap_or(""),
-                    color,
-                );
-            }
             let values = &s.cached_values;
             if values.is_empty() {
                 continue;
@@ -557,7 +790,11 @@ impl Plot<'_, '_> {
                     let x = pos(i) - slot * 0.30 + bar * j as f32;
                     let r = Rect::new(x, y.min(zero), bar * 0.97, (zero - y).abs());
                     self.path(rounded(r, 3. * z, value >= 0., value < 0.), color, 0.);
-                    if n * count <= 6 && bar > 32. * z {
+                    if chart.look.labels.is_none()
+                        && n * count <= 6
+                        && bar > 32. * z
+                        && is_on(value)
+                    {
                         let text = formatted(value, fmt, date_1904, signs);
                         let ty = if value < 0. { y + z } else { y - 22. * z };
                         self.text(
@@ -569,37 +806,102 @@ impl Plot<'_, '_> {
                         );
                     }
                 }
+                if chart.look.labels == Some(true) {
+                    let at = |i| pos(i) - slot * 0.30 + bar * (j as f32 + 0.485);
+                    let texts = self.labels(s, at, level, is_on, slot, |v| {
+                        formatted(v, fmt, date_1904, signs)
+                    });
+                    labels_above.extend(texts);
+                }
                 continue;
             }
             let mut line = PathBuilder::new();
-            let mut connected = false;
+            // The last point, and whether the line goes on from there.
+            let mut last: Option<(usize, bool)> = None;
             for (i, &v) in values.iter().enumerate() {
                 if s.missing.contains(&i) {
                     if s.blanks != jadawel_core::model::ChartBlanks::Span {
-                        connected = false;
+                        last = None;
                     }
                     continue;
                 }
-                if connected {
-                    line.line_to(pos(i), level(v));
-                } else {
+                let mut goes_on = false;
+                if let Some((from, is_there)) = last {
+                    let (a, b) = (values[from], v);
+                    if let Some((start, end)) = part_between((a, b), low, high) {
+                        let x = |t: f64| pos(from) + (pos(i) - pos(from)) * t as f32;
+                        let y = |t: f64| level(a + (b - a) * t);
+                        if !(is_there && start == 0.) {
+                            line.move_to(x(start), y(start));
+                        }
+                        line.line_to(x(end), y(end));
+                        goes_on = end == 1.;
+                    }
+                } else if is_on(v) {
                     line.move_to(pos(i), level(v));
+                    goes_on = true;
                 }
-                connected = true;
+                last = Some((i, goes_on));
             }
             self.path(line.finish(), color, 2.3);
             if slot >= 16. * z {
                 for (i, &value) in values.iter().enumerate() {
-                    if s.missing.contains(&i) {
+                    if s.missing.contains(&i) || !is_on(value) {
                         continue;
                     }
                     self.dot(pos(i), level(value), 4.1, self.theme.paper);
                     self.dot(pos(i), level(value), 3., color);
                 }
             }
+            if chart.look.labels == Some(true) {
+                let texts = self.labels(s, pos, level, is_on, slot, |v| {
+                    formatted(v, fmt, date_1904, signs)
+                });
+                labels_above.extend(texts);
+            }
+        }
+        for (area, text) in labels_above {
+            self.text(area, &text, 8.5, true, HorizontalAlign::Center);
         }
     }
+    /// The values at the points. When they are too close, only every second one, and so on.
+    fn labels(
+        &self,
+        series: &jadawel_core::model::ChartSeries,
+        at: impl Fn(usize) -> f32,
+        level: impl Fn(f64) -> f32,
+        is_on: impl Fn(f64) -> bool,
+        slot: f32,
+        text: impl Fn(f64) -> String,
+    ) -> Vec<(Rect, String)> {
+        let z = self.z;
+        let values = &series.cached_values;
+        // More than one label for four pixels is never readable.
+        let least = ((4. * z / slot).ceil() as usize).max(1);
+        let texts: Vec<_> = (0..values.len())
+            .step_by(least)
+            .filter(|i| !series.missing.contains(i) && is_on(values[*i]))
+            .map(|i| (i, text(values[i])))
+            .collect();
+        let longest = texts.iter().map(|(_, t)| t.chars().count()).max();
+        let width = (longest.unwrap_or(0) as f32 * 7.5 + 8.) * z;
+        let every = ((width / slot).ceil() as usize).max(1);
+        let texts = texts.into_iter().filter(|(i, _)| i % every == 0);
+        let place = |(i, text): (usize, String)| {
+            let y = level(values[i]);
+            let y = if values[i] < 0. {
+                y + 2. * z
+            } else {
+                y - 23. * z
+            };
+            (Rect::new(at(i) - width * 0.5, y, width, 20. * z), text)
+        };
+        texts.map(place).collect()
+    }
 }
+
+/// A name in the legend, its color, and the part of a pie.
+type Name = (String, Color, Option<String>);
 
 impl Renderer {
     #[allow(clippy::too_many_arguments)]
@@ -637,7 +939,6 @@ impl Renderer {
         let card = Rect::new(rect.x + z, rect.y + z, rect.w - 2. * z, rect.h - 2. * z);
         p.path(rounded(card, 8. * z, true, true), theme.paper, 0.);
         p.path(rounded(card, 8. * z, true, true), theme.header_border, 0.9);
-        let title = chart.title.as_deref().unwrap_or_else(|| chart.kind.label());
         p.text(
             Rect::new(
                 rect.x + 18. * z,
@@ -645,17 +946,12 @@ impl Renderer {
                 rect.w - 36. * z,
                 28. * z,
             ),
-            title,
+            title_of(chart).unwrap_or_default(),
             12.,
             true,
             p.start(),
         );
-        let body = Rect::new(
-            rect.x + 18. * z,
-            rect.y + 54. * z,
-            rect.w - 36. * z,
-            rect.h - 68. * z,
-        );
+        let body = body(rect, chart, z);
         if body.w < 40. * z || body.h < 40. * z {
             return;
         }
@@ -728,13 +1024,7 @@ pub fn category_hints(dl: &DisplayList) -> Vec<CategoryHint> {
         };
         let n = first.cached_categories.len();
         if chart.kind == ChartKind::Pie {
-            let body = Rect::new(
-                rect.x + 18. * z,
-                rect.y + 54. * z,
-                rect.w - 36. * z,
-                rect.h - 68. * z,
-            );
-            let (cx, cy, radius, _) = pie_layout(body, z, *rtl);
+            let (cx, cy, radius, _) = pie_layout(body(*rect, chart, z), chart, z, *rtl);
             let total: f64 = first.cached_values.iter().map(|n| n.abs()).sum();
             if total > 0. {
                 let mut angle = 0.;
@@ -762,26 +1052,16 @@ pub fn category_hints(dl: &DisplayList) -> Vec<CategoryHint> {
         if n == 0 {
             continue;
         }
-        let (low, step, intervals) = chart.axis();
-        let max_chars = (0..=intervals)
-            .map(|i| {
-                formatted(
-                    axis_tick(low, step, i),
-                    number_format.as_deref(),
-                    *date_1904,
-                    *signs,
-                )
-                .chars()
-                .count()
-            })
-            .max()
-            .unwrap_or(1);
-        let inner = rect.w - 36. * z;
-        let gutter = ((max_chars as f32 * 8. + 16.) * z).min(inner * 0.35);
-        let left = rect.x + 18. * z + if *rtl { 0. } else { gutter };
-        let width = (inner - gutter) / n as f32;
+        let from_right = is_from_right(chart, *rtl);
+        let (_, labels) = ticks(chart, number_format.as_deref(), *date_1904, *signs);
+        let body = body(*rect, chart, z);
+        let sides = (from_right, *rtl);
+        let Some(room) = Room::new(body, chart, gutter(&labels, z), sides, z) else {
+            continue;
+        };
+        let (left, width) = (room.plot.x, room.plot.w / n as f32);
         for (i, name) in first.cached_categories.iter().enumerate() {
-            let x = left + width * (if *rtl { n - i - 1 } else { i }) as f32;
+            let x = left + width * (if from_right { n - i - 1 } else { i }) as f32;
             hints.push(CategoryHint {
                 bounds: Rect::new(x, rect.y + 48. * z, width, rect.h - 60. * z),
                 sector: None,
@@ -792,20 +1072,122 @@ pub fn category_hints(dl: &DisplayList) -> Vec<CategoryHint> {
     hints
 }
 
-fn pie_layout(rect: Rect, z: f32, rtl: bool) -> (f32, f32, f32, f32) {
-    let legend_w = (175. * z).min(rect.w * 0.45);
-    let gap = 22. * z;
-    let radius = rect.h.min(rect.w - legend_w - gap) * 0.48;
-    let x = rect.x + (rect.w - 2. * radius - legend_w - gap) * 0.5;
-    let cx = x + radius + if rtl { legend_w + gap } else { 0. };
-    let cy = rect.y + rect.h / 2.;
-    let lx = if rtl { x } else { x + 2. * radius + gap };
-    (cx, cy, radius, lx)
+/// The middle and the radius of a pie, and its legend.
+fn pie_layout(
+    rect: Rect,
+    chart: &ChartModel,
+    z: f32,
+    rtl: bool,
+) -> (f32, f32, f32, Option<Legend>) {
+    let mut rest = rect;
+    let mut legend = Legend::cut(&mut rest, chart, z, rtl);
+    let radius = rest.h.min(rest.w).max(0.) * 0.48;
+    if let Some(legend) = legend.as_mut().filter(|_| rest.w < rect.w) {
+        // The two stand together in the middle.
+        let spare = (rest.w - 2. * radius) * 0.5;
+        let is_before = legend.area.x < rest.x;
+        let towards = if is_before { 1. } else { -1. };
+        legend.area.x += towards * spare;
+    }
+    let (cx, cy) = (rest.x + rest.w * 0.5, rest.y + rest.h * 0.5);
+    (cx, cy, radius, legend)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_ends_where_the_axis_does() {
+        assert_eq!(part_between((1., 3.), 0., 4.), Some((0., 1.)));
+        assert_eq!(part_between((-1., 3.), 0., 4.), Some((0.25, 1.)));
+        assert_eq!(part_between((2., 6.), 0., 4.), Some((0., 0.5)));
+        assert_eq!(part_between((6., -2.), 0., 4.), Some((0.25, 0.75)));
+        assert_eq!(part_between((5., 9.), 0., 4.), None);
+        assert_eq!(part_between((5., 5.), 0., 4.), None);
+    }
+
+    fn chart(kind: ChartKind, look: jadawel_core::chart_look::ChartLook) -> ChartModel {
+        let series = |name: &str, values: [f64; 3]| jadawel_core::model::ChartSeries {
+            name: Some(name.into()),
+            cached_values: values.to_vec(),
+            cached_categories: vec!["a".into(), "b".into(), "c".into()],
+            ..Default::default()
+        };
+        ChartModel {
+            kind,
+            look,
+            series: vec![series("One", [1., 5., 9.]), series("Two", [2., 3., 4.])],
+            ..Default::default()
+        }
+    }
+
+    /// Nothing leaves the chart, and nothing is on top of something else.
+    #[test]
+    fn every_part_of_a_chart_has_its_own_place() {
+        use jadawel_core::chart_look::{AxisLook, ChartLook};
+        let axis = AxisLook {
+            is_hidden: false,
+            title: Some("Tons".into()),
+        };
+        let whole = Rect::new(10., 20., 480., 300.);
+        for legend in [
+            LegendPlace::Top,
+            LegendPlace::Bottom,
+            LegendPlace::Left,
+            LegendPlace::Right,
+        ] {
+            for from_right in [false, true] {
+                let look = ChartLook {
+                    legend,
+                    across: axis.clone(),
+                    up: axis.clone(),
+                    ..Default::default()
+                };
+                let chart = chart(ChartKind::Line, look);
+                let sides = (from_right, false);
+                let room = Room::new(whole, &chart, 40., sides, 1.).unwrap();
+                let areas = [
+                    room.plot,
+                    room.legend.unwrap().area,
+                    room.across_title.unwrap(),
+                    room.up_title.unwrap(),
+                ];
+                for (at, a) in areas.iter().enumerate() {
+                    assert!(a.x >= whole.x && a.right() <= whole.right() + 0.01);
+                    assert!(a.y >= whole.y && a.bottom() <= whole.bottom() + 0.01);
+                    for b in &areas[..at] {
+                        assert!(
+                            a.right() <= b.x + 0.01
+                                || b.right() <= a.x + 0.01
+                                || a.bottom() <= b.y + 0.01
+                                || b.bottom() <= a.y + 0.01,
+                            "{legend:?} {from_right} {a:?} {b:?}"
+                        );
+                    }
+                }
+                // The numbers are on the side where the first category is.
+                let numbers = room.gutter;
+                assert_eq!(numbers, 40.);
+            }
+        }
+        let small = Rect::new(0., 0., 200., 60.);
+        let look = ChartLook {
+            legend: LegendPlace::Bottom,
+            across: axis.clone(),
+            up: axis,
+            ..Default::default()
+        };
+        let room = Room::new(
+            small,
+            &chart(ChartKind::Line, look),
+            40.,
+            (false, false),
+            1.,
+        );
+        let room = room.unwrap();
+        assert!(room.legend.is_none() && room.up_title.is_none());
+    }
 
     #[test]
     fn labels_round_halves_like_the_cells() {

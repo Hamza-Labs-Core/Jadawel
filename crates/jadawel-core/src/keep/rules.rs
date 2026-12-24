@@ -11,7 +11,7 @@ use std::sync::Arc;
 use roxmltree::{Document, Node};
 
 use super::steps::Track;
-use super::xml::{child, elements, raw, tag_len, tag_name, Edits};
+use super::xml::{child, declares, elements, raw, tag_len, tag_name, Edits};
 use super::{adjust, priorities, steps, Kept, MAIN};
 use crate::model::{MergedRange, Sheet, Workbook};
 
@@ -419,10 +419,7 @@ fn with_names(node: Node<'_, '_>) -> String {
             Some(prefix) => format!("xmlns:{prefix}"),
             None => "xmlns".to_owned(),
         };
-        let is_there = [" ", "\n", "\t"]
-            .iter()
-            .any(|gap| tag.contains(&format!("{gap}{name}=")));
-        (!is_there).then(|| format!(r#" {name}="{}""#, super::xml::escape(space.uri())))
+        (!declares(tag, &name)).then(|| format!(r#" {name}="{}""#, super::xml::escape(space.uri())))
     });
     let names: String = names.collect();
     // Marks for people who edit together, which need more than their names.

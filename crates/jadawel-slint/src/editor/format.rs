@@ -119,6 +119,7 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
         let result = e.format_cells(&w, &kind, &value);
         e.finish(&w, result)
     });
+    format.on_reads_right(|text| !text.starts_with('=') && jadawel_core::text::is_rtl_text(&text));
     format.on_hex(|color| hex(color).into());
     format.on_typed(|text| {
         let color = parse_colour(&text);
@@ -197,6 +198,10 @@ impl Editor {
             "fill-swatch" => return self.execute(w, Action::Fill, index()),
             "ink-swatch" => return self.execute(w, Action::Ink, index()),
             _ => {}
+        }
+        if kind == "chart" {
+            self.commit_here(w)?;
+            return self.color_chart(w, value);
         }
         if let Some(part) = kind.strip_prefix("rule-") {
             let colour = parse_colour(value).ok_or_else(|| invalid(COLOUR_MESSAGE))?;

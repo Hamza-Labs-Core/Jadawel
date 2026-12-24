@@ -955,7 +955,8 @@ trait UpdateHost: ComponentHandle + 'static {
     /// Something is on its way to the printer or to a PDF.
     fn is_printing(&self) -> bool;
     /// Closes the dialogs and enters what is being typed.
-    fn settle(&self);
+    /// `false`: something typed does not fit, the window says why and has to stay.
+    fn settle(&self) -> bool;
     /// Something would be lost if the window closed now.
     fn is_dirty(&self) -> bool;
     /// The file of the window and its view, as they come back.
@@ -980,11 +981,17 @@ impl UpdateHost for JadawelEditor {
     fn is_printing(&self) -> bool {
         crate::print::busy(self)
     }
-    fn settle(&self) {
+    fn settle(&self) -> bool {
         crate::print::dismiss(self);
+        // Before the dialogs close, so that the pane keeps what it says.
+        let chart = self.global::<crate::ChartForm>();
+        if chart.get_open() && !chart.invoke_store() {
+            return false;
+        }
         self.invoke_close_dialogs();
         // What cannot be entered stays as it is, and the question says why.
         self.invoke_action(crate::EditAction::Commit, 0);
+        true
     }
     fn is_dirty(&self) -> bool {
         self.get_dirty() || self.get_pending_edit()
@@ -1159,7 +1166,13 @@ impl<W: UpdateHost> UpdateRuntime<W> {
             });
             return;
         }
-        ui.settle();
+        if !ui.settle() {
+            if let Some(answer) = self.answer.take() {
+                tracing::info!("something typed does not fit; this window stays open");
+                answer.refuse();
+            }
+            return;
+        }
         if ui.is_dirty() {
             tracing::info!("asking to save before the update");
             ui.ask_to_save(true);
@@ -1653,7 +1666,7 @@ mod tests {
         assert!(ui.is_printing());
         state.set_saving(false);
         assert!(!ui.is_printing());
-        ui.settle();
+        assert!(ui.settle());
         assert!(!state.get_open(), "the question would be under it");
     }
 

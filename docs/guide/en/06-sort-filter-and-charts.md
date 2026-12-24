@@ -131,12 +131,50 @@ With the keyboard: <kbd>Tab</kbd> moves through the pane. In the list, use the a
 
 A pie chart takes one column of numbers, and none of them may be negative.
 
-- A new chart takes up to 12 columns of numbers and up to 4,096 rows.
+- A new chart takes up to 12 columns of numbers and up to 4,096 rows. You can give it more cells later: up to 64 series of 32,000 values. See **Change a chart** below.
 - The chart changes when you change the numbers it reads.
-- You cannot move, resize, edit or delete a chart. If it is not what you want, press <kbd>Ctrl+Z</kbd> right after you insert it.
 - Save as XLSX to keep the chart in the file. See [Open and save](02-open-and-save.md).
 
 If the selection does not fit, the dialog says: “Select headings, labels and numeric values for the chart.”
+
+## Move, resize, copy or delete a chart
+
+Click a chart to select it. It gets an outline with handles.
+
+- Drag the chart to move it.
+- Drag an edge or a corner to resize it. <kbd>Esc</kbd> while you drag puts it back.
+- Copy, cut and paste it with <kbd>Ctrl+C</kbd>, <kbd>Ctrl+X</kbd> and <kbd>Ctrl+V</kbd>. <kbd>Ctrl+D</kbd> makes a copy right beside it.
+- Press <kbd>Delete</kbd> to delete it. <kbd>Ctrl+Z</kbd> brings it back.
+
+A copied chart can be pasted on any sheet of the same window, and the copy shows the same cells. Another program gets the names and numbers of the chart. If you insert, delete or move cells after you copied it, copy it again.
+
+With the keyboard, run **Next chart** from the command field. A screen reader says the type and the title of the chart. The arrow keys move it, and <kbd>Shift</kbd> with an arrow key resizes it. With <kbd>Ctrl</kbd> too, the steps are smaller. <kbd>Tab</kbd> goes to the next chart, and <kbd>Esc</kbd> back to the cells.
+
+## Change a chart
+
+Double-click a chart, or select it and press <kbd>Enter</kbd>. You can also run **Change chart** from the command field. The settings open in the side pane:
+
+| Setting | What it does |
+| --- | --- |
+| **Type** | Column, line, area or pie |
+| **Title** | The text above the chart. Leave it empty for no title |
+| **Legend** | Where the names of the series are, or none |
+| **Show values on the chart** | Writes the number at every point. A pie chart shows percentages |
+| **Data range** | The cells of the chart, with names in the first row and column. **Use the selected cells** fills it in |
+| **Series** | Add, delete, reorder and color the lines, columns or areas, and choose the cells of their names and values |
+| **Horizontal axis** and **Vertical axis** | Show or hide an axis and its grid lines, give it a title, and set the smallest and largest value and the step |
+| **Start from the right** | Puts the first category on the right, as in a new chart on a right-to-left sheet |
+| **Number format** | How the numbers of the axis look. The last choice writes Arabic digits |
+
+What you type is in the chart when you press <kbd>Enter</kbd> or leave the field. If Jadawel does not know whether the comma in a number like `1,500` separates thousands, it asks you to write the number without it.
+
+The name of a series is a text or a cell. For a cell, start with an equal sign: `=B1`.
+
+### Good to know
+
+- Jadawel changes only the settings that you change. Others that the file has, such as trend lines or rounded corners, stay in it, even if Jadawel does not draw them. When you change the type of a chart, the colors and the values at the points stay, and so do the width and dashes of lines in line and area charts. Settings that the new type does not have go away, and so do shadows and other effects of the series. In a line or area chart, the colors of single points go away, too.
+- In a chart of another type, such as a doughnut or points, you can change the title and the legend, but not the data or the type. The same is true of a chart with two types in one, and of a pivot chart.
+- A chart that two sheets of a file share can be moved, but not changed. Copy it, and change the copy.
 
 ## Pictures
 
@@ -153,7 +191,7 @@ Some pictures have a frame in their place, with their name:
 
 - an EMF or WMF drawing with something that Jadawel cannot draw, such as a color gradient or a pattern of lines
 - a damaged picture, one with more than 64 million pixels, or one whose file is larger than 32 MB
-- a picture that is too much for the workbook: all pictures and charts together can take 64 MB in the file, and 128 MB when they are unpacked. On each sheet, charts are read before pictures.
+- a picture that is too much for the workbook: all pictures and charts together can take 64 MB in the file, and 128 MB when they are unpacked. The charts of all sheets are read before the first picture.
 - on paper, some of the drawings, when a print has very many large SVG, EMF or WMF drawings. The print window then says that something is missing.
 - a picture that is not in the file but only linked. Jadawel does not fetch it.
 

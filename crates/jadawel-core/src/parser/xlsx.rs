@@ -276,8 +276,25 @@ pub fn parse_xlsx_from_zip(
     let date_1904 = wb.date_1904;
     let theme_colors = wb.theme_colors.clone();
     let indexed_colors = wb.indexed_colors.clone();
-    let mut preserved = PreservedParts::default();
+    let mut preserved = PreservedParts {
+        theme: wb.theme_colors.clone(),
+        ..PreservedParts::default()
+    };
     let mut read_sheets = HashSet::new();
+
+    // The charts of all sheets come before the first picture. Pictures may use up what is left
+    // of the limits that they share.
+    let mut read_rels = HashMap::new();
+    for (_, sheet_path, ..) in &sheet_entries {
+        if read_rels.contains_key(sheet_path) {
+            continue;
+        }
+        // If they cannot be read, that is said below.
+        if let Ok(rels) = load_part_rels(zip, sheet_path, limits) {
+            preserved.sheet_charts(zip, sheet_path, &rels, limits);
+            read_rels.insert(sheet_path.clone(), rels);
+        }
+    }
 
     for (sheet_name, sheet_path, index, visibility) in sheet_entries {
         let names = local_names.remove(&index).unwrap_or_default();
@@ -299,7 +316,10 @@ pub fn parse_xlsx_from_zip(
         };
 
         read_sheets.insert(sheet_path.to_ascii_lowercase());
-        let sheet_rels = load_part_rels(zip, &sheet_path, limits)?;
+        let sheet_rels = match read_rels.remove(&sheet_path) {
+            Some(rels) => rels,
+            None => load_part_rels(zip, &sheet_path, limits)?,
+        };
         let mut sheet = parse_worksheet(
             zip,
             &sheet_name,
@@ -2267,8 +2287,7 @@ fn parse_drawing(
     preserved: &mut PreservedParts,
     limits: &SecurityLimits,
 ) {
-    // All charts come before the first picture. Pictures may use up what is left of the limits
-    // that they share.
+    // Charts come before pictures here too: a file can call their links something else.
     let anchors = || doc.root_element().children().filter(|n| n.is_element());
     let anchors = anchors()
         .map(|n| (n, false))
@@ -2353,7 +2372,14 @@ fn parse_drawing(
                                         sheet.undrawn = true;
                                         continue;
                                     };
-                                    let mut colors = chart_colors(&xml, model.kind);
+                                    let doc = roxmltree::Document::parse(&xml).ok();
+                                    let mut colors = doc.map_or_else(Vec::new, |doc| {
+                                        crate::chart_look::colors(
+                                            &doc,
+                                            model.kind,
+                                            &preserved.theme,
+                                        )
+                                    });
                                     let size = colors.len() * std::mem::size_of::<Option<Color>>();
                                     if !account_optional(&mut preserved.extras, size, limits) {
                                         colors.clear();
@@ -2374,7 +2400,7 @@ fn parse_drawing(
     }
 }
 
-fn parse_drawing_anchor(node: Node<'_, '_>) -> DrawingAnchor {
+pub(crate) fn parse_drawing_anchor(node: Node<'_, '_>) -> DrawingAnchor {
     let mut a = DrawingAnchor::default();
     let px = |emu: f64| ((emu / 9525.0) as f32).clamp(0.0, 1_000_000.0);
     let offset = |edge: Node<'_, '_>| {
@@ -2421,42 +2447,7 @@ fn parse_drawing_anchor(node: Node<'_, '_>) -> DrawingAnchor {
     a.clamped()
 }
 
-fn chart_colors(xml: &str, kind: ChartKind) -> Vec<Option<Color>> {
-    let Ok(doc) = roxmltree::Document::parse(xml) else {
-        return Vec::new();
-    };
-    let mut colors = Vec::new();
-    let pie = kind == ChartKind::Pie;
-    for node in doc
-        .descendants()
-        .filter(|n| n.has_tag_name(if pie { "dPt" } else { "ser" }))
-    {
-        let Some(id) = node
-            .children()
-            .find(|c| c.has_tag_name("idx"))
-            .and_then(|n| n.attribute("val"))
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&i| i < 4096)
-        else {
-            continue;
-        };
-        if let Some(color) = node
-            .children()
-            .find(|c| c.has_tag_name("spPr"))
-            .and_then(|n| n.descendants().find(|c| c.has_tag_name("srgbClr")))
-            .and_then(|n| n.attribute("val"))
-            .and_then(Color::from_hex)
-        {
-            if id >= colors.len() {
-                colors.resize(id + 1, None);
-            }
-            colors[id] = Some(color);
-        }
-    }
-    colors
-}
-
-fn parse_chart_xml(
+pub(crate) fn parse_chart_xml(
     part_path: &str,
     xml: &str,
     anchor: DrawingAnchor,
@@ -2470,19 +2461,6 @@ fn parse_chart_xml(
 
     for node in doc.descendants().filter(|n| n.is_element()) {
         match node.tag_name().name() {
-            "title" => {
-                if model.title.is_none() {
-                    let text: String = node
-                        .descendants()
-                        .filter(|n| n.tag_name().name() == "t")
-                        .filter_map(|n| n.text())
-                        .collect();
-                    if !text.trim().is_empty() {
-                        model.title = Some(text.trim().to_string());
-                    }
-                }
-            }
-            "legend" => model.show_legend = true,
             "barChart" | "bar3DChart" => {
                 let is_col = node
                     .children()
@@ -2524,6 +2502,15 @@ fn parse_chart_xml(
             _ => {}
         }
     }
+    let names: Vec<_> = {
+        let names = model.series.iter().map(|s| s.name.clone());
+        names.take(2).collect()
+    };
+    (model.title, model.look) = crate::chart_look::read(&doc, &names);
+    if model.title.is_none() && model.series.iter().all(|s| s.name_formula.is_none()) {
+        model.look.has_no_title = true;
+    }
+    model.show_legend = model.look.legend != crate::chart_look::LegendPlace::Hidden;
     let setting = |tag: &str| {
         doc.descendants()
             .find(|n| n.has_tag_name(tag))
@@ -3051,6 +3038,8 @@ struct PreservedPart {
 /// has an unusable name or does not fit the limits is left out.
 #[derive(Default)]
 struct PreservedParts {
+    /// The colors that charts refer to.
+    theme: Vec<Color>,
     /// By entry number, because names that differ in case are the same part.
     contents: HashMap<usize, Option<PartContent>>,
     parts: HashMap<String, Option<Rc<PreservedPart>>>,
@@ -3277,6 +3266,35 @@ impl PreservedParts {
                 warn!(part = %path, err = %e, "damaged chart; skipping");
                 self.damaged_charts.insert(path.to_owned());
                 None
+            }
+        }
+    }
+
+    /// Read the charts of a sheet, before anything else takes their place.
+    fn sheet_charts(
+        &mut self,
+        zip: &mut SafeZip,
+        sheet_path: &str,
+        rels: &HashMap<String, RelEntry>,
+        limits: &SecurityLimits,
+    ) {
+        let targets = |rels: &HashMap<String, RelEntry>, path: &str, kind: &str| {
+            let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+            let rels = rels.values();
+            let rels = rels.filter(|rel| !rel.external && rel.rel_type.ends_with(kind));
+            let paths = rels.filter_map(|rel| resolve_ooxml_target(dir, &rel.target).ok());
+            let mut paths: Vec<String> = paths.collect();
+            paths.sort_unstable();
+            paths
+        };
+        for drawing in targets(rels, sheet_path, "/drawing") {
+            if self.read(zip, &drawing, limits).is_none() {
+                continue;
+            }
+            let rels = self.read(zip, &rels_path_of(&drawing), limits);
+            let rels = rels.and_then(|c| parse_rels(&c.text?, limits).ok());
+            for chart in targets(&rels.unwrap_or_default(), &drawing, "/chart") {
+                self.part(zip, &chart, limits);
             }
         }
     }

@@ -489,6 +489,16 @@ impl EditSession {
         self.wb.sheets[index].charts.push(chart);
     }
 
+    /// Change something on a sheet that no formula depends on, as one step.
+    pub(crate) fn replace_sheet(
+        &mut self,
+        index: usize,
+        change: impl FnOnce(&mut crate::model::Sheet),
+    ) {
+        self.push_undo_checkpoint();
+        change(&mut self.wb.sheets[index]);
+    }
+
     pub fn workbook(&self) -> &Workbook {
         &self.wb
     }

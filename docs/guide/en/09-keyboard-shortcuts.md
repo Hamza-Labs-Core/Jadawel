@@ -75,6 +75,23 @@ On a Mac, use <kbd>Cmd</kbd> instead of <kbd>Ctrl</kbd>.
 | <kbd>Esc</kbd> | Cancel what you typed, or cancel a cut |
 | <kbd>Ctrl</kbd> + mouse wheel | Zoom in or out |
 
+## When a chart is selected
+
+| Keys | What it does |
+| --- | --- |
+| Arrow keys | Move the chart |
+| <kbd>Shift</kbd> + arrow keys | Make the chart larger or smaller |
+| <kbd>Ctrl</kbd> with these keys | Smaller steps |
+| <kbd>Tab</kbd>, <kbd>Shift+Tab</kbd> | Go to the next or the previous chart |
+| <kbd>Enter</kbd> or <kbd>F2</kbd> | Change the chart |
+| <kbd>Ctrl+C</kbd>, <kbd>Ctrl+X</kbd>, <kbd>Ctrl+V</kbd> | Copy, cut and paste the chart |
+| <kbd>Ctrl+D</kbd> | Make a copy beside it |
+| <kbd>Delete</kbd> or <kbd>Backspace</kbd> | Delete the chart |
+| <kbd>Ctrl+PageUp</kbd>, <kbd>Ctrl+PageDown</kbd> | Go to the previous or the next sheet |
+| <kbd>Esc</kbd> | Go back to the cells |
+
+Keys that change cells do nothing while a chart is selected.
+
 ## While you edit a cell
 
 | Keys | What it does |

@@ -12,7 +12,7 @@ use std::{
     sync::Arc,
 };
 
-const EMU_PER_PX: f64 = 9525.;
+pub(crate) const EMU_PER_PX: f64 = 9525.;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Shift {
@@ -24,9 +24,9 @@ pub(crate) struct Shift {
 
 /// A position inside a row or column: its index and the distance from its start.
 #[derive(Clone, Copy, PartialEq, Debug)]
-struct Edge {
-    index: u32,
-    offset: i64,
+pub(crate) struct Edge {
+    pub index: u32,
+    pub offset: i64,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -88,13 +88,13 @@ impl Axis {
         }
     }
 
-    fn position(&self, edge: Edge) -> i64 {
+    pub(crate) fn position(&self, edge: Edge) -> i64 {
         let i = self.runs.partition_point(|r| r.0 <= edge.index) - 1;
         let (first, start, size) = self.runs[i];
         start + i64::from(edge.index - first) * size + edge.offset.clamp(0, size)
     }
 
-    fn edge(&self, position: i64) -> Edge {
+    pub(crate) fn edge(&self, position: i64) -> Edge {
         let position = position.max(0);
         let i = self.runs.partition_point(|r| r.1 <= position) - 1;
         let (first, start, size) = self.runs[i];
@@ -205,7 +205,7 @@ fn read_edge(node: Node<'_, '_>, rows: bool, last: u32) -> Edge {
     }
 }
 
-type Edits = Vec<(Range<usize>, String)>;
+pub(crate) type Edits = Vec<(Range<usize>, String)>;
 
 fn write_edge(node: Node<'_, '_>, rows: bool, old: Edge, new: Edge, edits: &mut Edits) {
     let (index, offset) = names(rows);
@@ -433,7 +433,11 @@ fn shift_preserved(sheet: &mut Sheet, raw: &DrawingParts, before: Option<Axis>, 
 }
 
 /// Remove relationships used only by deleted objects.
-fn drop_relationships(doc: &Document<'_>, rels: &str, removed: &[Range<usize>]) -> String {
+pub(crate) fn drop_relationships(
+    doc: &Document<'_>,
+    rels: &str,
+    removed: &[Range<usize>],
+) -> String {
     let (mut gone, mut kept) = (HashSet::new(), HashSet::new());
     for node in doc.descendants().filter(Node::is_element) {
         let start = node.range().start;
@@ -464,7 +468,7 @@ fn drop_relationships(doc: &Document<'_>, rels: &str, removed: &[Range<usize>]) 
 }
 
 /// Forget preserved parts that no relationship leads to any more.
-fn drop_unreachable(parts: &mut DrawingParts) {
+pub(crate) fn drop_unreachable(parts: &mut DrawingParts) {
     let targets = |dir: &str, rels: &str| -> Vec<String> {
         let Ok(doc) = Document::parse(rels) else {
             return Vec::new();

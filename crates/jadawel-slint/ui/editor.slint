@@ -21,6 +21,7 @@ import { TableForm, TableDialog } from "table-dialog.slint";
 import { RuleForm, RulesPane } from "rules-pane.slint";
 import { EntryForm, ValidationPane, ValidationFoot } from "validation-pane.slint";
 import { EntryPick, EntryCheck, EntryListButton, EntryCircles, EntryHint, EntryListCard, EntryQuestion } from "entry-list.slint";
+import { ChartBox, ChartForm, ChartOutline, ChartPane } from "chart-pane.slint";
 import { OldResults, OldResultsPane } from "old-results-pane.slint";
 import { SheetList, SheetTools } from "sheet-list.slint";
 import { ColourDialog, NumberFormatDialog } from "format-dialogs.slint";
@@ -524,7 +525,8 @@ export component JadawelEditor inherits Window {
         if PrintState.open { return; }
         root.in-pane = false; CellFormat.typing = false;
         if root.dialog == "recover" { recovered.ask(); }
-        else if root.save-warning != "" { save-dialog.take-focus(); } else { grid-keys.focus(); }
+        else if root.save-warning != "" { save-dialog.take-focus(); }
+        else if (ChartBox.selected) { chart-keys.focus(); } else { grid-keys.focus(); }
     }
     public function open-palette() { titlebar.open-palette(); }
     public function focus-formula() {
@@ -569,7 +571,9 @@ export component JadawelEditor inherits Window {
             RuleForm.open = false;
         }
         root.close-validation();
+        root.close-chart();
     }
+    function close-chart() { if (ChartForm.open) { ChartForm.run("close",0,""); } }
     function close-validation() {
         if (EntryForm.open) {
             EntryForm.run("cancel",0,"");
@@ -642,6 +646,57 @@ export component JadawelEditor inherits Window {
         root.entering = false;
         if (root.in-formula || !root.inline-edit) { formula.focus(); formula.select-all(); } else { entry.focus(); entry.select-all(); }
     }
+    /// Change the selected chart, or the first one, instead of the format pane.
+    public function open-chart() {
+        if (root.update-installing || root.dialog != "" || !root.action(EditAction.commit,0)) { return; }
+        if (!ChartForm.open) { root.close-rules(); }
+        if (!ChartForm.run("open",0,"")) { root.message = ChartForm.message; root.focus-work(false); return; }
+        root.inspector-open = true;
+        root.in-pane = true;
+        inspector.content-y = 0px;
+        chart-pane.focus-first();
+    }
+    function run-chart(kind: string) {
+        if (root.update-installing || root.dialog != "") { return; }
+        ChartBox.run(kind);
+        root.focus-work(false);
+    }
+    /// A key for the selected chart. `false` for one that does something else.
+    function chart-key(text: string, command: bool, shift: bool) -> bool {
+        if (text == Key.Escape) { if (ChartBox.held) { ChartBox.cancel(); } else { root.run-chart("leave"); } return true; }
+        if (text == Key.LeftArrow || text == Key.RightArrow || text == Key.UpArrow || text == Key.DownArrow) {
+            ChartBox.run((text == Key.LeftArrow ? "left" : text == Key.RightArrow ? "right" : text == Key.UpArrow ? "up" : "down")
+                + (shift ? "-size" : "") + (command ? "-fine" : ""));
+            return true;
+        }
+        if (command) {
+            if (text == Key.PageUp || text == Key.PageDown) {
+                let next = root.active-sheet + (text == Key.PageUp ? -1 : 1);
+                if (next >= 0 && next < root.sheets.length) {
+                    root.run-action(EditAction.select-sheet,next);
+                    root.focus-work(false);
+                }
+                return true;
+            }
+            if (Keyboard.is(text,"c","ؤ")) { root.run-chart("copy"); return true; }
+            if (Keyboard.is(text,"x","ء")) { root.run-chart("cut"); return true; }
+            if (Keyboard.is(text,"v","ر")) { root.run-chart("paste"); return true; }
+            if (Keyboard.is(text,"d","ي")) { root.run-chart("duplicate"); return true; }
+            // Only what is about the whole workbook or the window goes on. The others would
+            // change the cells, and nobody looks at those now.
+            let goes-on = Keyboard.is(text,"s","س") || Keyboard.is(text,"z","ئ") || Keyboard.is(text,"y","غ") || Keyboard.is(text,"k","ن")
+                || Keyboard.is(text,"f","ب") || Keyboard.is(text,"h","ا") || Keyboard.is(text,"g","ل")
+                || Keyboard.is(text,"n","ى") || Keyboard.is(text,"o","خ") || Keyboard.is(text,"p","ح")
+                || (shift && (Keyboard.is(text,"u","ع") || text == "9" || text == "٩" || text == "(" || text == ")"))
+                || text == Key.F3 || text == Key.F5 || text == Key.F6 || text == Key.F12
+                || text == Key.Control || text == Key.Shift || text == Key.Alt || text == Key.Meta;
+            return !goes-on;
+        }
+        if (text == Key.Return || text == Key.F2) { root.open-chart(); return true; }
+        if (text == Key.Tab || text == Key.Backtab) { root.run-chart(shift || text == Key.Backtab ? "previous" : "next"); return true; }
+        if (text == Key.Delete || text == Key.Backspace) { root.run-chart("delete"); return true; }
+        return false;
+    }
     /// The results that may be out of date, instead of the format pane.
     public function open-old-results() {
         if (root.update-installing || root.dialog != "" || !root.action(EditAction.commit,0)) { return; }
@@ -657,6 +712,7 @@ export component JadawelEditor inherits Window {
         if (root.update-installing || root.read-only || root.dialog != "" || !root.action(EditAction.commit,0)) { return; }
         OldResults.open = false;
         root.close-validation();
+        root.close-chart();
         RuleForm.open = true;
         root.inspector-open = true;
         root.in-pane = true;
@@ -668,10 +724,11 @@ export component JadawelEditor inherits Window {
         colours.start = start;
         root.open-colours(target);
     }
-    private property <bool> coloring-rule: root.colour-target != "tab" && root.colour-target != "fill" && root.colour-target != "ink" && root.colour-target != "line";
+    private property <bool> coloring-rule: root.colour-target != "chart" && root.colour-target != "tab" && root.colour-target != "fill" && root.colour-target != "ink" && root.colour-target != "line";
     function leave-colours() {
         root.dismiss();
-        if (root.coloring-rule && RuleForm.open) { root.in-pane = true; rules.focus-first(); }
+        if (root.colour-target == "chart" && ChartForm.open) { root.in-pane = true; chart-pane.focus-first(); }
+        else if (root.coloring-rule && RuleForm.open) { root.in-pane = true; rules.focus-first(); }
     }
     /// For the sheet that is open.
     public function run-sheet-tool(kind: string) {
@@ -1059,6 +1116,8 @@ export component JadawelEditor inherits Window {
         { id: 33, ar: Tokens.rtl ? KitText.check-for-updates : "التحقق من وجود تحديثات", en: Tokens.rtl ? "Check for updates" : KitText.check-for-updates, keys: "" },
         { id: 34, ar: "فرز وتصفية", en: "Sort and filter", keys: "Ctrl+Shift+L" },
         { id: 35, ar: "إدراج مخطط", en: "Insert chart", keys: "Alt+F1" },
+        { id: 119, ar: "المخطط التالي", en: "Next chart", keys: "" },
+        { id: 120, ar: "تغيير المخطط", en: "Change chart", keys: "" },
         { id: 40, ar: "بحث في الورقة", en: "Find in sheet", keys: "Ctrl+F" },
         { id: 83, ar: "الانتقال إلى خلية أو اسم", en: "Go to a cell or name", keys: "F5" },
         { id: 84, ar: "تحديد خاص: الخلايا الفارغة", en: "Go to special: blank cells", keys: "" },
@@ -1224,6 +1283,8 @@ export component JadawelEditor inherits Window {
             root.go-to-special(["blanks","constants","formulas","errors","visible","last"][id - 84]);
             return;
         }
+        if (id == 119) { root.run-chart("next"); return; }
+        if (id == 120) { root.open-chart(); return; }
         if (id == 118) { root.go-to-special("picture"); return; }
         if (id >= 90 && id <= 94) {
             root.run-sheet-tool(["duplicate","up","down","hide","color"][id - 90]);
@@ -1457,6 +1518,7 @@ export component JadawelEditor inherits Window {
             }
             if (root.menu != 0) { return reject; }
             if (SheetTools.dragging && ev.text == Key.Escape) { SheetTools.let-go(); return accept; }
+            if (ChartBox.held && ev.text == Key.Escape) { ChartBox.cancel(); return accept; }
             if (CellSize.held && ev.text == Key.Escape) { CellSize.cancel(); return accept; }
             if (root.dialog == "size") {
                 if (ev.text == Key.Escape) { root.dismiss(); return accept; }
@@ -1522,6 +1584,8 @@ export component JadawelEditor inherits Window {
                 }
                 return reject;
             }
+            if (chart-keys.has-focus && !ev.modifiers.alt
+                && root.chart-key(ev.text,ev.modifiers.control || ev.modifiers.meta,ev.modifiers.shift)) { return accept; }
             // The list has the keys, until it is closed.
             if (EntryPick.open) { return reject; }
             if (ev.modifiers.alt && !ev.modifiers.control && !ev.modifiers.meta && ev.text == Key.DownArrow
@@ -1939,9 +2003,9 @@ export component JadawelEditor inherits Window {
                 Rectangle { x: root.ui-rtl ? 243px : 0px; width: 1px; height: 100%; background: Tokens.border-stage; }
                 inspector := Flickable {
                     width: 100%; height: parent.height - foot.height; content-width: self.width;
-                    content-height: max(self.height,sections.height + rules.height + old-results.height + validation.height);
+                    content-height: max(self.height,sections.height + rules.height + old-results.height + validation.height + chart-pane.height);
                     sections := VerticalLayout {
-                        x: 0px; y: 0px; width: 244px; height: RuleForm.open || OldResults.open || EntryForm.open ? 0px : self.preferred-height; visible: !RuleForm.open && !OldResults.open && !EntryForm.open;
+                        x: 0px; y: 0px; width: 244px; height: RuleForm.open || OldResults.open || EntryForm.open || ChartForm.open ? 0px : self.preferred-height; visible: !RuleForm.open && !OldResults.open && !EntryForm.open && !ChartForm.open;
                         pane := FormatPane {
                             enabled: !root.update-installing;
                             format-index: root.format-index;
@@ -1977,6 +2041,14 @@ export component JadawelEditor inherits Window {
                     old-results := OldResultsPane {
                         x: 0px; y: 0px; width: 244px; height: OldResults.open ? self.preferred-height : 0px; visible: OldResults.open;
                         leave => { OldResults.open = false; root.focus-work(false); }
+                        reveal(top, bottom) => { panel.reveal(top,bottom); }
+                    }
+                    chart-pane := ChartPane {
+                        x: 0px; y: 0px; width: 244px; height: ChartForm.open ? self.preferred-height : 0px; visible: ChartForm.open;
+                        enabled: !root.update-installing && !root.read-only; keys: root.in-pane;
+                        entered => { root.in-pane = true; }
+                        leave => { root.focus-work(false); }
+                        more-colors(start) => { root.open-rule-color("chart",start); }
                         reveal(top, bottom) => { panel.reveal(top,bottom); }
                     }
                     validation := ValidationPane {
@@ -2068,14 +2140,35 @@ export component JadawelEditor inherits Window {
                         reject
                     }
                 }
+                chart-keys := FocusScope {
+                    accessible-role: groupbox; accessible-label: ChartBox.name;
+                    width: 100%; height: 100%; focus-on-click: false; focus-on-tab-navigation: false; enabled: ChartBox.selected;
+                    changed has-focus => { if (self.has-focus) { root.in-pane = false; root.in-formula = false; } }
+                    key-released(ev) => {
+                        // The chart goes where the arrow keys brought it.
+                        if (ChartBox.note != "" && !ChartBox.held && ev.text != Key.Shift && ev.text != Key.Control) { ChartBox.run("commit"); return accept; }
+                        reject
+                    }
+                }
                 grid-pointer := TouchArea {
+                    /// A chart was moved since the button went down.
+                    private property <bool> has-moved-chart;
+                    private property <int> chart: !self.has-hover || root.dialog != "" || root.pointed != "" ? 0 : ChartBox.spot(self.mouse-x / 1px,self.mouse-y / 1px);
                     private property <int> place: !self.has-hover || root.dialog != "" ? 0 : CellSize.place(self.mouse-x / 1px,self.mouse-y / 1px);
                     mouse-cursor: (CellSize.sizing ? CellSize.guide-column : self.place == 2) ? MouseCursor.col-resize
-                        : CellSize.sizing || self.place == 3 ? MouseCursor.row-resize : MouseCursor.default;
+                        : CellSize.sizing || self.place == 3 ? MouseCursor.row-resize
+                        : self.chart == 1 ? MouseCursor.move : self.chart == 2 ? MouseCursor.ns-resize : self.chart == 3 ? MouseCursor.ew-resize
+                        : self.chart == 4 ? MouseCursor.nwse-resize : self.chart == 5 ? MouseCursor.nesw-resize : MouseCursor.default;
                     pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.down) { self.has-moved-chart = false; }
                         if (root.update-installing) { return; }
                         if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
                             root.open-header-menu(self.mouse-x,self.mouse-y);
+                            return;
+                        }
+                        if (ev.kind != PointerEventKind.down && ChartBox.held) {
+                            if (ev.kind == PointerEventKind.up) { ChartBox.release(); root.focus-grid(); }
+                            if (ev.kind == PointerEventKind.cancel) { ChartBox.cancel(); }
                             return;
                         }
                         if (ev.kind != PointerEventKind.down && CellSize.held) {
@@ -2087,6 +2180,13 @@ export component JadawelEditor inherits Window {
                             && root.click-in-formula(self.mouse-x,self.mouse-y,ev.modifiers.shift)) {
                             root.formats-open = false;
                             root.selecting = true;
+                            return;
+                        }
+                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left
+                            && ChartBox.press(self.mouse-x / 1px,self.mouse-y / 1px)) {
+                            root.formats-open = false;
+                            root.selecting = false;
+                            root.focus-work(false);
                             return;
                         }
                         if (ev.kind == PointerEventKind.down) { root.adds-area = ev.modifiers.control && !ev.modifiers.alt; }
@@ -2115,11 +2215,18 @@ export component JadawelEditor inherits Window {
                             if (root.pointed != "") { root.click-in-formula(self.mouse-x,self.mouse-y,true); }
                             else { root.pick(self.mouse-x / 1px,self.mouse-y / 1px,true); }
                         }
+                        if (self.pressed && ChartBox.held) {
+                            ChartBox.drag(self.mouse-x / 1px,self.mouse-y / 1px);
+                            if (ChartBox.note != "") { self.has-moved-chart = true; }
+                        }
                         if (!root.update-installing && self.pressed && CellSize.held) { CellSize.drag(self.mouse-x / 1px,self.mouse-y / 1px); }
                     }
                     double-clicked => {
                         // Both clicks were for the formula.
                         if (root.pointed != "") { return; }
+                        // A click, and then a drag from the same place: not a double click. The chart is put down after this.
+                        if (self.has-moved-chart) { return; }
+                        if (ChartBox.selected && ChartBox.spot(self.mouse-x / 1px,self.mouse-y / 1px) != 0) { ChartBox.cancel(); root.open-chart(); return; }
                         if (!root.update-installing && !CellSize.fit-at(self.mouse-x / 1px,self.mouse-y / 1px)) { root.start-inline(root.draft,false); }
                     }
                     scroll-event(ev) => {
@@ -2138,6 +2245,7 @@ export component JadawelEditor inherits Window {
                     mirrored: root.sheet-rtl; room: parent.width - (root.thumb-y < 1 && !root.sheet-rtl ? 12px : 0px);
                     open => { root.open-list(); }
                 }
+                if ChartBox.selected: ChartOutline { keys: chart-keys.has-focus; }
                 Tooltip { width: 100%; height: 100%; hovered: grid-pointer.has-hover && root.chart-hover != "" && root.dialog == ""; text: root.chart-hover; }
                 if CellSize.sizing: Rectangle {
                     x: CellSize.guide-column ? CellSize.guide - 1px : 0px; y: CellSize.guide-column ? 0px : CellSize.guide - 1px;
@@ -2237,6 +2345,12 @@ export component JadawelEditor inherits Window {
                     accessible-role: text;
                     accessible-label: !entry-hint.visible ? "" : EntryCheck.hint-title == "" ? EntryCheck.hint-text
                         : EntryCheck.hint-title + (EntryCheck.hint-text == "" ? "" : ". " + EntryCheck.hint-text);
+                    accessible-live-region: self.accessible-label == "" ? AccessibleLiveness.off : AccessibleLiveness.polite;
+                }
+                Rectangle {
+                    width: 1px; height: 1px;
+                    accessible-role: text;
+                    accessible-label: ChartBox.selected ? ChartBox.note : "";
                     accessible-live-region: self.accessible-label == "" ? AccessibleLiveness.off : AccessibleLiveness.polite;
                 }
                 // The chosen line of the list, or the argument that is typed now.
