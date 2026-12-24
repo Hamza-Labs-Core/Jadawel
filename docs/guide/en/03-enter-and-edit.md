@@ -19,7 +19,7 @@ To leave a cell without keeping what you typed, press <kbd>Esc</kbd>. <kbd>Ctrl+
 ## What the text becomes
 
 - A number such as `42`, `3.5`, `1,000` or `5%` becomes a number. Arabic digits work too. If Jadawel cannot read the region of your computer, `1,500` stays text. See [Decimals with a comma](03-enter-and-edit.md#decimals-with-a-comma) for regions that write `1,5`.
-- `31/12/2026` becomes a date, with the day and the month in the order of your computer's region. `2026-12-31` and `31 Dec 2026` are the same everywhere. An impossible date, such as `30/2/2026`, stays text.
+- `31/12/2026` becomes a date, with the day and the month in the order of your computer's region. `2026-12-31` and `31 Dec 2026` are the same everywhere. An impossible date, such as `30/2/2026`, stays text. If your computer uses the Hijri calendar, `31/12/26` stays text too, so write the year with four digits. With another calendar that is not Gregorian, such as the Buddhist one, write the year first or the name of the month, and use the Gregorian year.
 - `8:30`, `20:30` or `8:30 pm` becomes a time.
 - A cell without a number format gets one that suits what you typed: `1,000` keeps its comma and `5%` its sign. Numbers with a comma show at most two decimals, so `1,234.567` shows `1,234.57`. The cell keeps the whole number.
 - A column grows if a number, a date or a time that you type does not fit in it. Decimals of a number without a format do not count, because they are rounded to the width. A width that you set yourself stays. See [Numbers in a narrow column](05-sheets-rows-and-columns.md#numbers-in-a-narrow-column).
