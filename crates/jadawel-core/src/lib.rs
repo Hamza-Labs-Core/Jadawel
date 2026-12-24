@@ -22,6 +22,7 @@ mod excel_kind;
 pub mod filter;
 mod fit;
 pub mod formula;
+mod go_to;
 pub mod hijri;
 mod keep;
 pub mod layout;
@@ -57,6 +58,7 @@ pub use formula::{
     recalculate_workbook, recalculate_workbook_at, recalculate_workbook_with_clock,
     recalculate_workbook_with_date_and_clock, EvalLimits, OldResult, OldResults, RecalcReport,
 };
+pub use go_to::{find_place, named_places, search_key, shown_part, NoPlace, Place};
 pub use layout::{DisplayCommand, DisplayList, GridLayout, Rect, SelectionRange, Viewport};
 pub use model::{Cell, CellError, CellStyle, CellValue, Sheet, SourceFormat, Workbook};
 pub use parser::parse_bytes;

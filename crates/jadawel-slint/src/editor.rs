@@ -3,6 +3,7 @@
 mod brush;
 mod cut_numbers;
 mod format;
+mod go_to;
 mod missing;
 mod old_results;
 mod point;
@@ -255,6 +256,7 @@ pub(crate) fn bind_editor_inner(
         pick: None,
         home: None,
         brush: None,
+        names: None,
     };
     state.normalize_selection();
     win.set_families(ModelRc::from(Rc::new(VecModel::from(
@@ -305,6 +307,7 @@ pub(crate) fn bind_editor_inner(
     format::bind(win, &editor);
     size::bind(win, &editor);
     brush::bind(win, &editor);
+    go_to::bind(win, &editor);
     replace::bind(win, &editor);
     table::bind(win, &editor);
     rules::bind(win, &editor);
@@ -880,6 +883,7 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             jadawel_core::edit::HIDE_ALL_MESSAGE => "اترك صفًا واحدًا وعمودًا واحدًا ظاهرين على الأقل.",
             r if missing::in_arabic(r).is_some() => missing::in_arabic(r).unwrap_or_default(),
             r if brush::in_arabic(r).is_some() => brush::in_arabic(r).unwrap_or_default(),
+            r if go_to::in_arabic(r).is_some() => go_to::in_arabic(r).unwrap_or_default(),
             size::WIDTH_MESSAGE => "اكتب عرض عمود بين 0 و255.",
             size::HEIGHT_MESSAGE => "اكتب ارتفاع صف بين 0 و409.5.",
             format::SIZE_MESSAGE => "اكتب حجم خط بين 1 و409.",
@@ -1038,6 +1042,8 @@ struct Editor {
     home: Option<point_sheets::Home>,
     /// The formatting that the next cells get.
     brush: Option<brush::Brush>,
+    /// For the name box.
+    names: Option<go_to::Names>,
 }
 
 impl Editor {
@@ -2589,6 +2595,7 @@ impl Editor {
         self.sync_revision(w);
         self.sync_cut(w);
         self.sync_brush(w);
+        self.sync_name(w);
         let sheet = self.current();
         let book = self.session.workbook();
         w.set_no_visible_cells(self.viewport.selection.is_none());

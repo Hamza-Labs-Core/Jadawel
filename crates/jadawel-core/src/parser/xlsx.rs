@@ -166,6 +166,7 @@ pub fn parse_xlsx_from_zip(
 
     let mut sheet_entries = Vec::new();
     let mut local_names = HashMap::<usize, std::collections::BTreeMap<String, String>>::new();
+    let mut hidden_names = HashMap::new();
     let mut sheet_index = 0;
     for node in wb_doc.descendants() {
         match node.tag_name().name() {
@@ -177,6 +178,7 @@ pub fn parse_xlsx_from_zip(
             "definedName" => {
                 if let Some(name) = node.attribute("name") {
                     if let Some(text) = node.text() {
+                        let is_hidden = is_xml_true(node.attribute("hidden"));
                         if let Some(scope) = node.attribute("localSheetId") {
                             let Ok(index) = scope.parse::<usize>() else {
                                 wb.omitted_names = true;
@@ -186,7 +188,15 @@ pub fn parse_xlsx_from_zip(
                                 .entry(index)
                                 .or_default()
                                 .insert(name.to_owned(), text.to_owned());
+                            if is_hidden {
+                                let names: &mut HashSet<String> =
+                                    hidden_names.entry(index).or_default();
+                                names.insert(name.to_lowercase());
+                            }
                             continue;
+                        }
+                        if is_hidden {
+                            wb.hidden_names.insert(name.to_lowercase());
                         }
                         wb.defined_names
                             .insert(name.to_string(), text.trim().to_string());
@@ -266,11 +276,12 @@ pub fn parse_xlsx_from_zip(
 
     for (sheet_name, sheet_path, index, visibility) in sheet_entries {
         let names = local_names.remove(&index).unwrap_or_default();
+        let hidden = hidden_names.remove(&index).unwrap_or_default();
         let Some(sheet_xml) = zip.read_utf8(&sheet_path)? else {
             warn!(part = %sheet_path, "worksheet XML missing, creating empty sheet");
             let mut sheet = Sheet::new(sheet_name);
             sheet.visibility = visibility;
-            sheet.local_names = names;
+            (sheet.local_names, sheet.hidden_names) = (names, hidden);
             sheet.unkept.missing(&sheet_path);
             let mut unread = zip.ignored_active_parts.iter();
             if unread.any(|part| part.eq_ignore_ascii_case(&sheet_path)) {
@@ -302,7 +313,7 @@ pub fn parse_xlsx_from_zip(
         )?;
         crate::filter::visibility(&wb, &sheet, crate::filter::Visibility::Open).apply(&mut sheet);
         sheet.visibility = visibility;
-        sheet.local_names = names;
+        (sheet.local_names, sheet.hidden_names) = (names, hidden);
         if let Some(kept) = sheet.kept.as_mut().and_then(Arc::get_mut) {
             kept.position = index;
         }

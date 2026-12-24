@@ -14,6 +14,7 @@ import { CellFormat } from "cell-format.slint";
 import { CellSize, SizeDialog, HeaderMenu } from "cell-size.slint";
 import { FormatPane } from "format-pane.slint";
 import { FindBar, FindCard } from "find-card.slint";
+import { NameBox, PlaceList, Places } from "name-box.slint";
 import { TableForm, TableDialog } from "table-dialog.slint";
 import { RuleForm, RulesPane } from "rules-pane.slint";
 import { OldResults, OldResultsPane } from "old-results-pane.slint";
@@ -309,6 +310,8 @@ export component JadawelEditor inherits Window {
     in property <string> sheet-name;
     in property <string> workbook-title;
     in property <string> address;
+    /// The name of the selected cells, if they have one.
+    in property <string> place-name;
     // The cell whose formula fills the active one, if that is another cell.
     in property <string> filled-from;
     property <string> filled-note: root.filled-from == "" ? "" :
@@ -597,6 +600,16 @@ export component JadawelEditor inherits Window {
         find-card.start();
         root.find-changed(root.find-query);
     }
+    /// Type where to go.
+    public function open-name-box() {
+        if (root.update-installing || root.dialog != "" || !root.action(EditAction.commit,0)) { return; }
+        root.in-formula = false;
+        root.in-pane = false; CellFormat.typing = false;
+        name-box.start();
+    }
+    function go-to-place() {
+        if (Places.go(name-box.typed())) { root.focus-grid(); }
+    }
     public function open-replace() {
         find-card.replacing = true;
         root.open-find();
@@ -817,6 +830,7 @@ export component JadawelEditor inherits Window {
         { id: 34, ar: "فرز وتصفية", en: "Sort and filter", keys: "Ctrl+Shift+L" },
         { id: 35, ar: "إدراج مخطط", en: "Insert chart", keys: "Alt+F1" },
         { id: 40, ar: "بحث في الورقة", en: "Find in sheet", keys: "Ctrl+F" },
+        { id: 83, ar: "الانتقال إلى خلية أو اسم", en: "Go to a cell or name", keys: "F5" },
         { id: 47, ar: "قص الخلايا المحددة", en: "Cut selected cells", keys: "Ctrl+X" },
         { id: 41, ar: "نسخ الخلايا المحددة", en: "Copy selected cells", keys: "Ctrl+C" },
         { id: 82, ar: "نسخ التنسيق", en: "Copy formatting", keys: "Ctrl+Shift+C" },
@@ -880,6 +894,7 @@ export component JadawelEditor inherits Window {
         if (id == 79) { TableForm.convert(); root.focus-work(false); return; }
         if (id == 41) { root.copy-selection(); root.focus-work(false); return; }
         if (id == 82) { root.press-brush(); return; }
+        if (id == 83) { root.open-name-box(); return; }
         if (id == 42) { root.open-about(); return; }
         if (id == 50) { root.run-format("underline",""); return; }
         if (id == 51) { root.run-format("strikethrough",""); return; }
@@ -1148,6 +1163,10 @@ export component JadawelEditor inherits Window {
             if ev.text == Key.F12 { root.save-as(); return accept; }
             if ((ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.shift && !ev.modifiers.alt && Keyboard.is(ev.text,"n","ى")) { root.start-new(); return accept; }
             if ((ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.shift && !ev.modifiers.alt && Keyboard.is(ev.text,"o","خ")) { root.start-open(); return accept; }
+            if (ev.text == Key.F5 || ((ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.shift && !ev.modifiers.alt && Keyboard.is(ev.text,"g","ل"))) {
+                root.open-name-box();
+                return accept;
+            }
             // The font and size fields keep their own editing keys.
             if (CellFormat.typing && ev.text != Key.F6 && !((ev.modifiers.control || ev.modifiers.meta) && Keyboard.is(ev.text,"s","س"))) {
                 if (ev.text == Key.Escape) { root.focus-work(false); return accept; }
@@ -1161,6 +1180,14 @@ export component JadawelEditor inherits Window {
             if ((ev.modifiers.control || ev.modifiers.meta) && (Keyboard.is(ev.text,"f","ب"))) { root.open-find(); return accept; }
             if (ev.modifiers.control && !ev.modifiers.alt && Keyboard.is(ev.text,"h","ا")) { root.open-replace(); return accept; }
             if (root.find-open && ev.text == Key.F3) { root.find-step(!ev.modifiers.shift); return accept; }
+            if (name-box.has-focus) {
+                if (ev.text == Key.Escape) { root.message = ""; root.focus-grid(); return accept; }
+                if (ev.text == Key.Return) { root.go-to-place(); return accept; }
+                if (ev.text == Key.DownArrow || ev.text == Key.UpArrow) { name-box.choose(ev.text == Key.DownArrow ? 1 : -1); return accept; }
+                if (ev.text == Key.Tab || ev.text == Key.Backtab) { root.focus-grid(); return accept; }
+                if (ev.text != Key.F6 && !((ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.alt
+                    && (Keyboard.is(ev.text,"s","س") || Keyboard.is(ev.text,"k","ن")))) { return reject; }
+            }
             // The find field keeps its own editing keys, such as Ctrl+Z.
             if (find-card.has-focus) {
                 if (ev.text == Key.Escape) { root.close-find(); return accept; }
@@ -1366,10 +1393,10 @@ export component JadawelEditor inherits Window {
 
             Rectangle {
                 y: 44px; height: 36px; width: 100%;
-                Rectangle {
-                    x: root.ui-rtl ? parent.width - 92px : 14px; y: 5px; width: 78px; height: 26px;
-                    background: Tokens.surface; border-radius: 4px; border-width: 1px; border-color: Tokens.border-control;
-                    Label { horizontal-alignment: center; text: root.address; font-weight: 600; }
+                name-box := NameBox {
+                    x: root.ui-rtl ? parent.width - 92px : 14px; y: 5px; width: 78px;
+                    address: root.place-name != "" ? root.place-name : root.address; enabled: !root.update-installing;
+                    open => { root.open-name-box(); }
                 }
                 Label { x: root.ui-rtl ? parent.width - 134px : 92px; width: 42px; height: 100%; horizontal-alignment: center;
                     text: "ƒx"; font-size: 14px; font-italic: true; color: formula.has-focus ? Tokens.accent-ink : Tokens.ink-body; }
@@ -1828,6 +1855,18 @@ export component JadawelEditor inherits Window {
                         text: root.ui-rtl ? "تكبير العرض" : "Zoom in";
                         clicked => { root.run-action(EditAction.zoom,root.zoom + 10); } }
                 }
+            }
+            // Over the pane and the grid.
+            if name-box.has-focus && Places.names.length > 0: PlaceList {
+                x: root.ui-rtl ? parent.width - 14px - self.width : 14px; y: 76px;
+                pick(index) => { Places.chosen = index; root.go-to-place(); }
+            }
+            // The chosen name, which has no focus of its own.
+            Rectangle {
+                width: 1px; height: 1px;
+                accessible-role: text;
+                accessible-label: name-box.has-focus && Places.chosen >= 0 && Places.chosen < Places.names.length ? Places.names[Places.chosen] : "";
+                accessible-live-region: self.accessible-label == "" ? AccessibleLiveness.off : AccessibleLiveness.polite;
             }
         }
 
