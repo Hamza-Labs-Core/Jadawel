@@ -761,19 +761,35 @@ pub fn sheet_rules(wb: &Workbook, index: usize) -> Vec<RuleInfo> {
     let Some(xml) = crate::keep::sheet_with_rules(wb, index) else {
         return Vec::new();
     };
-    let Ok(doc) = Document::parse(&xml) else {
+    let all = with_priorities(wb, index, &xml, MAX_DATE_CELLS);
+    all.into_iter().map(|(_, info)| info).collect()
+}
+
+/// The rules in the XML of a sheet, each after its priority. Dates are numbers in them, so
+/// that a rule says the same wherever it is.
+pub(crate) fn rules_of(wb: &Workbook, index: usize, xml: &str) -> Vec<(i64, RuleInfo)> {
+    with_priorities(wb, index, xml, 0)
+}
+
+/// `left` is how many cells may be looked at to find dates.
+fn with_priorities(
+    wb: &Workbook,
+    index: usize,
+    xml: &str,
+    mut left: usize,
+) -> Vec<(i64, RuleInfo)> {
+    let Ok(doc) = Document::parse(xml) else {
         return Vec::new();
     };
     let entries = entries(doc.root_element());
     if entries.len() > MAX_RULES {
         return Vec::new();
     }
-    let mut left = MAX_DATE_CELLS;
     let mut all: Vec<(i64, RuleInfo)> = (entries.iter().enumerate())
         .map(|(id, entry)| (entry.priority(), info(wb, index, id, entry, &mut left)))
         .collect();
     all.sort_by_key(|(priority, _)| *priority);
-    all.into_iter().map(|(_, info)| info).collect()
+    all
 }
 
 /// The rules of a sheet on their own, as they are changed.

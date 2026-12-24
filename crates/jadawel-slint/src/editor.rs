@@ -680,6 +680,12 @@ const FORMULAS_AS_RESULTS: (&str, &str) = (
     "حلّت النتائج محل بعض الصيغ، لأنها لا تعمل في مكانها الجديد.",
 );
 
+/// When a rule of conditional formatting could not go along with the cells.
+const RULES_LEFT: (&str, &str) = (
+    "Some conditional formatting rules could not be copied.",
+    "تعذّر نسخ بعض قواعد التنسيق الشرطي.",
+);
+
 fn editor_error(err: &JadawelError, arabic: bool) -> String {
     use JadawelError::*;
     if let SecurityLimit(reason) = err {
@@ -1547,9 +1553,15 @@ impl Editor {
                     FillDirection::Right
                 };
                 let report = self.session.fill_range(sheet, r, c, r2, c2, direction)?;
-                if report.formulas_as_values > 0 {
-                    let (en, ar) = FORMULAS_AS_RESULTS;
-                    self.notice = Some(if w.get_ui_rtl() { ar } else { en }.into());
+                let notices = [
+                    (report.formulas_as_values > 0).then_some(FORMULAS_AS_RESULTS),
+                    (report.rules_left > 0).then_some(RULES_LEFT),
+                ];
+                let notices = notices.into_iter().flatten();
+                let notices = notices.map(|(en, ar)| if w.get_ui_rtl() { ar } else { en });
+                let notices: Vec<&str> = notices.collect();
+                if !notices.is_empty() {
+                    self.notice = Some(notices.join(" "));
                 }
             }
             InsertRow => {
@@ -2075,6 +2087,10 @@ impl Editor {
                         "Only part of an array formula was copied, so its results were pasted instead.",
                         "نُسخ جزء فقط من صيغة صفيف، فلُصقت نتائجه بدل الصيغة.",
                     ));
+                }
+                if report.rules_left > 0 {
+                    let (en, ar) = RULES_LEFT;
+                    notices.push(say(en, ar));
                 }
                 if unread {
                     notices.push(say(

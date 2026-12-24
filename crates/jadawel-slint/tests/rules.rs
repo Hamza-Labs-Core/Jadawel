@@ -343,6 +343,22 @@ fn a_rule_is_added_changed_moved_and_deleted_in_the_pane() {
 }
 
 #[test]
+fn filled_cells_get_the_rules_too() {
+    let w = numbers();
+    w.invoke_open_rules();
+    assert!(run(&w, "new", 0, "") && run(&w, "field", 0, "3") && run(&w, "apply", 0, ""));
+    assert_eq!(listed(&w), [row("Greater than 3", "A1:A5")]);
+    w.invoke_focus_grid();
+    // From A1:A5 to A1:C5.
+    assert!(w.invoke_navigate(0, 2, true));
+    assert!(w.invoke_action(A::FillRight, 0));
+    assert_eq!(listed(&w), [row("Greater than 3", "A1:C5")]);
+    assert_eq!(w.get_message(), "");
+    assert!(w.invoke_action(A::Undo, 0));
+    assert_eq!(listed(&w), [row("Greater than 3", "A1:A5")]);
+}
+
+#[test]
 fn the_pane_works_with_the_keyboard_alone() {
     let w = numbers();
     let form = w.global::<RuleForm>();
@@ -661,5 +677,10 @@ fn pictures_of_rules() {
             save(&format!("rules-{what}"));
             assert!(run(&w, "cancel", 0, ""));
         }
+        // Three more rows get the rules of the last one.
+        w.invoke_focus_grid();
+        assert!(w.invoke_navigate(8, -3, false) && w.invoke_navigate(3, 6, true));
+        assert!(w.invoke_action(A::FillDown, 0));
+        save("rules-filled");
     }
 }

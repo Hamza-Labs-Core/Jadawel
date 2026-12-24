@@ -25,7 +25,7 @@ pub use icons::{set_icons, Icon, Shape, SETS};
 pub use spec::*;
 pub use typed::typed_number;
 pub use xml::sheet_rules;
-pub(crate) use xml::{depends_on_place, moved, refuse, Draft};
+pub(crate) use xml::{depends_on_place, moved, refuse, rules_of, Draft};
 
 /// How many cells are remembered while somebody scrolls.
 const MAX_CELLS: usize = 200_000;

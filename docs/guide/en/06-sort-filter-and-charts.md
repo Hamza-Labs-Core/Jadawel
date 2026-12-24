@@ -106,7 +106,8 @@ A rule covers all the cells you selected, also those that a filter hides.
 
 Choose **Conditional formatting** without a new rule to see the rules of the sheet. Click a rule, and use the buttons above the list to edit it, move it up or down, or delete it. When two rules disagree, the upper one wins.
 
-- To use a rule for more cells, edit it and type the cells, for example `A2:A50, C2:C50`.
+- To use a rule for more cells, edit it and type the cells, for example `A2:A50, C2:C50`. You can also copy a cell that has the rule and paste it there, or fill from it with <kbd>Ctrl+D</kbd>.
+- A copied rule usually stays one rule with more cells. Rules that compare cells with each other, such as color scales, bars, icons and top values, start again as a rule of their own when the copy is not right beside the cells of the rule.
 - **Clear rules from selected cells** takes only these cells out of the rules.
 - **Clear all rules in the sheet** removes all of them. Undo brings them back.
 - **Skip later rules** in the form keeps the rules under this one away from the cells that it formats.
