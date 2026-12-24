@@ -38,10 +38,23 @@ const VOLATILE: &[&str] = &[
 pub(super) struct Reads {
     pub(super) ranges: Vec<RangeKey>,
     is_volatile: bool,
+    /// The formula cannot be read, only the references in its text.
+    is_unread: bool,
     /// It reads something else too, and nobody knows what.
     has_gap: bool,
     /// Whether a row is hidden matters to it.
     sees_hidden: bool,
+    /// The names that `LET` and `LAMBDA` around this part give to their values.
+    given: Vec<String>,
+}
+
+/// The name without what a file puts before one of `LET` or `LAMBDA`, and whether that was
+/// there.
+fn given_name(name: &str) -> (&str, bool) {
+    let plain = name
+        .strip_prefix("_xlpm.")
+        .or_else(|| name.strip_prefix("_xlop."));
+    (plain.unwrap_or(name), plain.is_some())
 }
 
 impl Reads {
@@ -56,7 +69,7 @@ impl Reads {
             self.parsed(wb, at, expr, names);
             return;
         }
-        self.has_gap = true;
+        self.is_unread = true;
         let (pieces, functions) = pieces(formula);
         for function in functions {
             self.function(function);
@@ -71,8 +84,9 @@ impl Reads {
             };
             // `A1:INDEX` is no range, but A1 is a cell.
             for part in parts {
-                if let Ok(expr) = wb.parse_formula(part, MAX_DEPTH) {
-                    self.parsed(wb, at, expr, names);
+                match wb.parse_formula(part, MAX_DEPTH) {
+                    Ok(expr) => self.parsed(wb, at, expr, names),
+                    Err(_) => self.has_gap = true,
                 }
             }
         }
@@ -87,6 +101,11 @@ impl Reads {
         let name = plain_function(name).to_ascii_uppercase();
         self.is_volatile |= VOLATILE.contains(&&*name);
         self.sees_hidden |= matches!(&*name, "SUBTOTAL" | "AGGREGATE");
+    }
+
+    fn is_given(&self, name: &str) -> bool {
+        let (plain, is_marked) = given_name(name);
+        is_marked || !self.given.is_empty() && self.given.contains(&plain.to_lowercase())
     }
 
     fn walk(&mut self, wb: &Workbook, at: CellCoord, expr: &Expr, names: usize) {
@@ -114,6 +133,8 @@ impl Reads {
                 });
                 self.ranges.extend(area);
             }
+            // Its value is in the formula too.
+            Expr::Name(name) if self.is_given(name) => {}
             Expr::Name(name) => match wb.resolve_name(at.0, name) {
                 Some((scope, def)) if names < MAX_NAMES => {
                     self.text(wb, (scope, at.1, at.2), def, names + 1);
@@ -128,6 +149,20 @@ impl Reads {
             }
             Expr::Call { name, args } => {
                 self.function(name);
+                let outside = self.given.len();
+                let last = args.len().saturating_sub(1);
+                let step = match &**name {
+                    "LET" => 2,
+                    "LAMBDA" => 1,
+                    _ => 0,
+                };
+                if step > 0 {
+                    let names = args[..last].iter().step_by(step);
+                    self.given.extend(names.filter_map(|arg| match arg {
+                        Expr::Name(name) => Some(given_name(name).0.to_lowercase()),
+                        _ => None,
+                    }));
+                }
                 for (index, arg) in args.iter().enumerate() {
                     let is_place = matches!(arg, Expr::CellRef { .. } | Expr::RangeRef { .. })
                         && asks_where(name, args, index);
@@ -135,6 +170,7 @@ impl Reads {
                         self.walk(wb, at, arg, names);
                     }
                 }
+                self.given.truncate(outside);
             }
             // No edit here changes another workbook.
             Expr::ExternalInert(_)
@@ -317,7 +353,8 @@ impl<'a> Inputs<'a> {
             return ANY_EDIT;
         }
         let reads = Reads::of(self.wb, at, formula);
-        if reads.is_volatile || reads.has_gap && reads.ranges.is_empty() {
+        // A mark too many is better than an old number without one.
+        if reads.is_volatile || reads.has_gap || reads.is_unread && reads.ranges.is_empty() {
             return ANY_EDIT;
         }
         let mut hash = 0;
@@ -439,15 +476,40 @@ pub(super) fn has_changed(inputs: &mut Inputs<'_>, at: CellCoord) -> bool {
     }
 }
 
+/// Whether the formula names several sheets at once, or has a name that could.
+fn may_span_sheets(expr: &Expr) -> bool {
+    match expr {
+        Expr::Name(_) => true,
+        Expr::CellRef { sheet, .. } | Expr::RangeRef { sheet, .. } => {
+            sheet.as_deref().is_some_and(|name| name.contains(':'))
+        }
+        Expr::Spilled(expr) | Expr::Unary { expr, .. } => may_span_sheets(expr),
+        Expr::Binary { left, right, .. } => may_span_sheets(left) || may_span_sheets(right),
+        Expr::Call { args, .. } => args.iter().any(may_span_sheets),
+        _ => false,
+    }
+}
+
 /// Cells that a formula reads without saying so in a way that the graph can follow: those
 /// of a formula that cannot be read, and those of several sheets at once.
-pub(super) fn loose(wb: &Workbook, at: CellCoord, formula: &str, is_read: bool) -> Vec<RangeKey> {
-    // Only the name of several sheets has a colon in quotes.
-    if is_read && !(formula.contains('\'') && formula.contains(':')) {
-        return Vec::new();
-    }
-    let mut ranges = Reads::of(wb, at, formula).ranges;
-    if is_read {
+/// `read` is the formula if it can be read.
+pub(super) fn loose(
+    wb: &Workbook,
+    at: CellCoord,
+    formula: &str,
+    read: Option<&Expr>,
+) -> Vec<RangeKey> {
+    let reads = match read {
+        Some(expr) if !may_span_sheets(expr) => return Vec::new(),
+        Some(expr) => {
+            let mut reads = Reads::default();
+            reads.parsed(wb, at, expr.clone(), 0);
+            reads
+        }
+        None => Reads::of(wb, at, formula),
+    };
+    let mut ranges = reads.ranges;
+    if read.is_some() {
         let mut sheets: Vec<usize> = ranges.iter().map(|range| range.0).collect();
         sheets.sort_unstable();
         sheets.dedup();
