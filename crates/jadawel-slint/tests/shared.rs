@@ -10,7 +10,7 @@ use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 use jadawel_core::EditSession;
 use jadawel_slint::{
     bind_editor, reopen::Opening, shared, HelpWindow, JadawelEditor, KitText, MaktabHelp,
-    MaktabSettings, SettingsWindow,
+    MaktabSettings, SettingsWindow, UpdatePhase,
 };
 use maktab_kit::settings;
 use maktab_kit::shared::{Choices, DarkPage, Language, Store, Theme};
@@ -146,9 +146,12 @@ fn settings_and_help_open_from_buttons_keys_and_commands() {
         run_command(&ui, words[1]);
         assert!(shows::<HelpWindow>(), "the Help command, {language:?}");
     }
-    // Alt+F1 still inserts a chart.
-    press(&ui, &[Key::Alt.into(), Key::F1.into()]);
-    assert!(!shows::<HelpWindow>());
+    // With another key, F1 is not help. Alt+F1 still inserts a chart.
+    for key in [Key::Control, Key::Shift, Key::Alt] {
+        press(&ui, &[key.into(), Key::F1.into()]);
+        assert!(!shows::<HelpWindow>());
+    }
+    assert_eq!(ui.get_dialog(), "chart");
 }
 
 #[test]
@@ -264,10 +267,129 @@ fn help_asks_in_jadawel_before_it_opens_the_website() {
         help.hide().unwrap();
     }
 
-    // A question about the workbook is not replaced.
+    // A question about the workbook comes first, then the one about the page.
     ui.invoke_open_dialog("discard".into(), "".into());
     ui.invoke_ask_online(site.into());
+    wait(1);
     assert_eq!(ui.get_dialog(), "discard");
+    press(&ui, &[Key::Escape.into()]);
+    assert_eq!(ui.get_dialog(), "online");
+    assert_eq!(ui.get_online_address(), site);
+    press(&ui, &[Key::Escape.into()]);
+    assert_eq!(ui.get_dialog(), "", "it is asked once");
+    assert!(opened.borrow().is_empty());
+}
+
+/// Every way the keys can go: the cells, the title bar, the command field and
+/// the bar of an update.
+#[test]
+fn the_keys_of_settings_and_help_work_all_over_the_window() {
+    i_slint_backend_testing::init_no_event_loop();
+    settings::start_in(None, choose(Language::English, Theme::Light));
+    let ui = window();
+    ui.set_update_phase(UpdatePhase::Available);
+    wait(1);
+    let places: [(&str, &dyn Fn()); 4] = [
+        ("cells", &|| ui.invoke_focus_grid()),
+        ("title bar", &|| {
+            ui.invoke_focus_grid();
+            press(&ui, &[Key::F6.into()]);
+            assert!(!ui.get_grid_has_focus());
+        }),
+        ("command field", &|| {
+            ui.invoke_focus_grid();
+            press(&ui, &[Key::Control.into(), "k".into()]);
+        }),
+        ("update bar", &|| {
+            ui.invoke_enter_update_banner();
+            wait(1);
+            assert!(ui.get_update_banner_has_focus());
+        }),
+    ];
+    for (place, go) in places {
+        go();
+        press(&ui, &[Key::F1.into()]);
+        assert!(shows::<HelpWindow>(), "F1, {place}");
+        go();
+        press(&ui, &[Key::Control.into(), ",".into()]);
+        assert!(shows::<SettingsWindow>(), "Ctrl+,, {place}");
+    }
+}
+
+#[test]
+fn the_online_question_keeps_what_is_being_typed() {
+    i_slint_backend_testing::init_no_event_loop();
+    settings::start_in(None, choose(Language::English, Theme::Light));
+    let ui = window();
+    ui.on_open_online(|_| {});
+    for formula_bar in [false, true] {
+        for open in [false, true] {
+            ui.invoke_focus_grid();
+            if formula_bar {
+                ui.invoke_focus_formula();
+            }
+            wait(1);
+            for c in ["a", "b"] {
+                press(&ui, &[c.into()]);
+            }
+            ui.invoke_ask_online("https://jadawel.hamzalabs.dev/guide/start-here".into());
+            wait(1);
+            if open {
+                ui.invoke_confirm();
+            } else {
+                press(&ui, &[Key::Escape.into()]);
+            }
+            assert_eq!(ui.get_inline_edit(), !formula_bar);
+            assert_eq!(ui.get_formula_has_focus(), formula_bar);
+            press(&ui, &["c".into()]);
+            assert_eq!(ui.get_draft(), "abc", "{formula_bar} {open}");
+            press(&ui, &[Key::Escape.into()]);
+            assert_eq!(ui.get_draft(), "");
+        }
+    }
+    // The formula bar without a text yet: what is typed next goes there too.
+    ui.invoke_focus_formula();
+    wait(1);
+    ui.invoke_ask_online("https://jadawel.hamzalabs.dev/guide/start-here".into());
+    wait(1);
+    press(&ui, &[Key::Escape.into()]);
+    assert!(ui.get_formula_has_focus());
+}
+
+#[test]
+fn settings_and_help_leave_a_cell_edit_open() {
+    i_slint_backend_testing::init_no_event_loop();
+    let folder = Folder::new("edit");
+    settings::start_in(
+        Some(Store::at(&folder.0)),
+        choose(Language::English, Theme::Light),
+    );
+    let ui = window();
+    for (n, c) in ["a", "b"].into_iter().enumerate() {
+        press(&ui, &[c.into()]);
+        assert_eq!(ui.get_draft().len(), n + 1);
+    }
+    press(&ui, &[Key::F1.into()]);
+    assert!(shows::<HelpWindow>());
+    press(&ui, &["c".into()]);
+    press(&ui, &[Key::Control.into(), ",".into()]);
+    assert!(shows::<SettingsWindow>());
+    press(&ui, &["d".into()]);
+    // Another app changes everything at once.
+    Store::at(&folder.0)
+        .change(&Choices {
+            dark_page: Some(DarkPage::WarmCharcoal),
+            ..choose(Language::Arabic, Theme::Dark)
+        })
+        .unwrap();
+    settings::refresh();
+    wait(1);
+    assert!(ui.get_ui_rtl() && ui.get_dark_theme());
+    assert!(ui.get_inline_edit());
+    press(&ui, &["e".into()]);
+    assert_eq!(ui.get_draft(), "abcde");
+    press(&ui, &[Key::Return.into()]);
+    assert!(!ui.get_inline_edit() && ui.get_dirty());
 }
 
 /// The window as it looks at 2x. Settings has a height of its own.

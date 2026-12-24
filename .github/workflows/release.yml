@@ -37,6 +37,9 @@ jobs:
       package: jadawel
       icon: assets/jadawel.ico
       logo: assets/logo.png
+      extra-files: |
+        LICENSE
+        THIRD-PARTY-NOTICES.txt
       accent: '#10b981'
       # Recent files, logs and updates are all in `%LOCALAPPDATA%\Jadawel`
       # (`data_folder` in data.rs), and no workbook is.

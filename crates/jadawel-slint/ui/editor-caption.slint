@@ -171,6 +171,20 @@ export component TitleBar inherits Rectangle {
         palette.show();
     }
 
+    /// Open help with F1 and Settings with Ctrl+, (Cmd on a Mac). False when
+    /// the key is for something else, such as Alt+F1.
+    public function shared-key(e: KeyEvent) -> bool {
+        if root.busy || e.modifiers.alt || e.modifiers.shift { return false; }
+        let command = e.modifiers.control || e.modifiers.meta;
+        if MaktabHelp.ready && !command && e.text == Key.F1 { MaktabHelp.open(""); return true; }
+        // The comma, and what the same key types in Arabic.
+        if MaktabSettings.ready && command && (e.text == "," || e.text == "،" || e.text == "و") {
+            MaktabSettings.open();
+            return true;
+        }
+        return false;
+    }
+
     /// Open the suite switcher.
     public function open-switcher() {
         suite.show();
@@ -526,6 +540,7 @@ export component TitleBar inherits Rectangle {
                     palette.close();
                     return accept;
                 }
+                if root.shared-key(e) { palette.close(); return accept; }
                 if e.text == Key.DownArrow {
                     root.chosen = min(root.results.length - 1, root.chosen + 1);
                     self.reveal();

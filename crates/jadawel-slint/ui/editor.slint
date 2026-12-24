@@ -371,6 +371,7 @@ export component JadawelEditor inherits Window {
     public function enter-pane() {
         if (root.update-installing || root.dialog != "" || !root.action(EditAction.commit,0)) { return; }
         root.inspector-open = true;
+        root.in-formula = false;
         root.in-pane = true;
         inspector.content-y = 0px;
         pane.start();
@@ -444,6 +445,7 @@ export component JadawelEditor inherits Window {
     public function open-find() {
         if (root.update-installing || root.dialog != "" || !root.action(EditAction.commit,0)) { return; }
         root.find-open = true;
+        root.in-formula = false;
         find-card.start();
         root.find-changed(root.find-query);
     }
@@ -486,10 +488,17 @@ export component JadawelEditor inherits Window {
     in-out property <string> online-address;
     /// The user agreed to open this address in the browser.
     callback open-online(string);
-    /// Ask before a page of the website opens. Another question comes first.
+    /// The page to ask about once the question that is open now is answered.
+    private property <string> online-later;
+    private property <bool> no-question: root.dialog == "" && root.save-warning == "" && RecentFiles.missing == ""
+        && !root.update-asking && !root.update-installing;
+    changed no-question => {
+        if (root.no-question && root.online-later != "") { root.ask-online(root.online-later); }
+    }
+    /// Ask before a page of the website opens. Another open question comes first.
     public function ask-online(address: string) {
-        if (root.update-installing || root.update-asking || root.save-warning != ""
-            || (root.dialog != "" && root.dialog != "online")) { return; }
+        if (!root.no-question && root.dialog != "online") { root.online-later = address; return; }
+        root.online-later = "";
         root.formats-open = false;
         root.message = "";
         root.online-address = address;
@@ -519,6 +528,15 @@ export component JadawelEditor inherits Window {
     }
     /// How far down the list of losses is.
     out property <length> losses-scrolled: -losses.content-y;
+    /// The formula bar was used last, not the cell. It has no focus while another window has it.
+    private property <bool> in-formula;
+    /// Back to the text that is being typed, if there is one, or to the cells.
+    function focus-work(formula-bar: bool) {
+        if (root.save-warning == "" && (root.in-formula ? formula-bar || root.pending : root.inline-edit)) {
+            root.in-pane = false; CellFormat.typing = false;
+            if (root.in-formula) { formula.focus(); } else { entry.focus(); }
+        } else { root.focus-grid(); }
+    }
     function dismiss() {
         if (root.update-asking) {
             // Cancel keeps the window open. In the save dialog it goes back to the question.
@@ -526,12 +544,13 @@ export component JadawelEditor inherits Window {
             if (root.dialog == "update") { root.update-answer(false); } else { root.show-update-question(); }
             return;
         }
+        let online = root.dialog == "online";
         root.confirming-stale = false;
         root.omissions = "";
         root.replace-path = "";
         root.dialog = "";
         root.message = "";
-        root.focus-grid();
+        root.focus-work(online);
     }
     public function confirm() {
         if (root.update-installing) { return; }
@@ -757,26 +776,33 @@ export component JadawelEditor inherits Window {
         focus-on-click: false;
         focus-on-tab-navigation: false;
     }
-    titlebar := TitleBar {
-        x: 0px; y: 0px; width: root.width;
-        app: 2;
-        document: root.workbook-title;
-        saved: root.on-disk && !root.dirty && !root.pending;
-        unsaved: root.dirty || root.pending;
-        show-save: !root.read-only && !root.update-installing;
-        busy: root.update-installing;
-        menu-closed => { root.focus-grid(); }
-        can-rename: false;
-        maximized: root.maximized;
-        installed: root.installed;
-        commands: root.commands;
-        maximize-hovered: root.maximize-hovered;
-        maximize-pressed: root.maximize-pressed;
-        filter(items, query) => { return root.filter(items, query); }
-        chrome(action) => { root.chrome(action); }
-        launch(index) => { root.launch(index); }
-        save => { if (!root.update-installing) { root.quick-save(false); } }
-        command(id) => { root.run-command(id); }
+    // F1 and Ctrl+, while a control of the title bar has the focus.
+    FocusScope {
+        x: 0px; y: 0px; width: root.width; height: titlebar.height;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        key-pressed(ev) => { if (titlebar.shared-key(ev)) { return accept; } reject }
+        titlebar := TitleBar {
+            x: 0px; y: 0px; width: root.width;
+            app: 2;
+            document: root.workbook-title;
+            saved: root.on-disk && !root.dirty && !root.pending;
+            unsaved: root.dirty || root.pending;
+            show-save: !root.read-only && !root.update-installing;
+            busy: root.update-installing;
+            menu-closed => { root.focus-grid(); }
+            can-rename: false;
+            maximized: root.maximized;
+            installed: root.installed;
+            commands: root.commands;
+            maximize-hovered: root.maximize-hovered;
+            maximize-pressed: root.maximize-pressed;
+            filter(items, query) => { return root.filter(items, query); }
+            chrome(action) => { root.chrome(action); }
+            launch(index) => { root.launch(index); }
+            save => { if (!root.update-installing) { root.quick-save(false); } }
+            command(id) => { root.run-command(id); }
+        }
     }
     // Not a Tab stop: Shift+F6 / Ctrl+Shift+U focuses the banner directly
     // without synthetic Tab traversal or modifier-release timing hazards.
@@ -800,6 +826,7 @@ export component JadawelEditor inherits Window {
             reject
         }
         key-pressed(ev) => {
+            if (titlebar.shared-key(ev)) { return accept; }
             if (ev.text == Key.Return || ev.text == " ") {
                 if (root.update-phase == UpdatePhase.available || root.update-phase == UpdatePhase.blocked) {
                     root.install-update();
@@ -882,11 +909,7 @@ export component JadawelEditor inherits Window {
                 if (ev.text == Key.F6 && root.update-cancellable) { root.focus-update-banner(); }
                 return accept;
             }
-            // Alt+F1 inserts a chart.
-            if (MaktabHelp.ready && ev.text == Key.F1 && !ev.modifiers.alt) { MaktabHelp.open(""); return accept; }
-            // The comma, and what the same key types in Arabic.
-            if (MaktabSettings.ready && (ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.alt && !ev.modifiers.shift
-                && (ev.text == "," || ev.text == "،" || ev.text == "و")) { MaktabSettings.open(); return accept; }
+            if (titlebar.shared-key(ev)) { return accept; }
             if root.dialog == "chart" {
                 if ev.text == Key.Escape {root.dismiss(); return accept;}
                 if ev.text == Key.Tab || ev.text == Key.Backtab {
@@ -1152,7 +1175,8 @@ export component JadawelEditor inherits Window {
                 Rectangle {
                     x: root.ui-rtl ? 12px : 134px; width: parent.width - 146px; y: 2px; height: 32px; clip: true;
                     formula := Field { horizontal-alignment: root.ui-rtl ? right : left; text <=> root.draft; width: 100%; height: 100%; read-only: root.read-only || root.update-installing; enabled: !root.update-installing;
-                        accessible-label: root.ui-rtl ? "شريط الصيغة" : "Formula bar"; }
+                        accessible-label: root.ui-rtl ? "شريط الصيغة" : "Formula bar";
+                        changed has-focus => { if (self.has-focus) { root.in-formula = true; } } }
                 }
                 Rectangle { y: 35px; height: 1px; width: 100%; background: formula.has-focus ? Tokens.accent : Tokens.border-stage; }
             }
@@ -1306,7 +1330,7 @@ export component JadawelEditor inherits Window {
                     accessible-role: groupbox;
                     accessible-label: root.address + " " + (root.filled-note == "" ? "" : root.filled-note + " ") + (root.rule-note == "" ? "" : root.rule-note + " ") + root.chart-summary;
                     width: 100%; height: 100%;
-                    changed has-focus => { if (self.has-focus) { root.in-pane = false; } }
+                    changed has-focus => { if (self.has-focus) { root.in-pane = false; root.in-formula = false; } }
                     key-pressed(ev) => {
                         if (root.update-installing) { return accept; }
                         if (root.dialog != "" || ev.modifiers.alt) { return reject; }
@@ -1429,6 +1453,7 @@ export component JadawelEditor inherits Window {
                     entry := Field {
                         x: 4px; y: 2px; width: parent.width - 8px; height: parent.height - 4px;
                         text <=> root.draft; accessible-label: root.address;
+                        changed has-focus => { if (self.has-focus) { root.in-formula = false; } }
                         color: root.dark-theme && root.white-page ? #080808 : Tokens.ink;
                         read-only: root.read-only || root.update-installing;
                         enabled: !root.update-installing;
@@ -1641,7 +1666,7 @@ export component JadawelEditor inherits Window {
             cancel => { root.dismiss(); }
         }
         tables := TableDialog {
-            visible: root.dialog == "table"; width: 100%; height: 100%;
+            visible: root.dialog == "table"; width: 100%; height: 100%; shade: root.page-shade;
             message: root.message;
             done => { root.dismiss(); }
             cancel => { root.dismiss(); }
