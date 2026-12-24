@@ -2679,3 +2679,30 @@ fn insert_chart_from_keyboard_in_both_languages() {
         assert!(w.invoke_navigate(-100, -100, false));
     }
 }
+
+#[test]
+fn a_column_that_grew_is_drawn_wider_at_once() {
+    for is_frozen in [false, true] {
+        let w = editor(EditSession::new_blank(false));
+        if is_frozen {
+            press(&w, Key::RightArrow);
+            act(&w, A::Freeze, 0);
+            assert!(w.get_frozen());
+            press(&w, Key::LeftArrow);
+        }
+        press(&w, Key::RightArrow);
+        let before = w.get_cell_x();
+        press(&w, Key::LeftArrow);
+        for c in "31 December 2026".chars() {
+            press(&w, SharedString::from(c));
+        }
+        press(&w, Key::Tab);
+        assert_eq!(w.get_address(), "B1");
+        assert!(w.get_cell_x() > before, "{is_frozen}");
+        // Taking it back makes the column narrow again.
+        act(&w, A::Undo, 0);
+        assert!(w.invoke_navigate(-100, -100, false));
+        press(&w, Key::RightArrow);
+        assert_eq!(w.get_cell_x(), before, "{is_frozen}");
+    }
+}

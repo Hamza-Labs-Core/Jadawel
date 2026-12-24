@@ -11,7 +11,7 @@ use crate::rules::typed::{has_thousands, plain, read_number, read_share};
 
 /// Years of two digits belong to the time from 1930 to 2029.
 const FIRST_SHORT_YEAR: u32 = 30;
-const SECONDS_OF_DAY: u32 = 86_400;
+pub(crate) const SECONDS_OF_DAY: u32 = 86_400;
 
 /// Which part of a date comes first where it is written in digits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,8 +128,8 @@ pub(crate) fn typed(wb: &Workbook, style_id: usize, raw: &str) -> (CellValue, Op
     let needs_format = match read.kind {
         Kind::Number => is_general,
         Kind::Share => is_general || is_moment,
-        Kind::Day => !is_calendar_date(code),
-        Kind::Time => !is_moment || is_calendar_date(code),
+        Kind::Day => !shows_days(code),
+        Kind::Time => !is_moment || shows_days(code),
     };
     let number = match read.kind {
         Kind::Number => in_cell(read.number),
@@ -183,7 +183,15 @@ fn read(raw: &str, region: Region, date_1904: bool) -> Option<Read> {
     })
 }
 
-fn part_of_day(seconds: u32) -> f64 {
+/// Whether a format shows something of a date, if only its month.
+fn shows_days(code: &str) -> bool {
+    is_calendar_date(code)
+        || date_pattern(code).is_some_and(|(pattern, is_elapsed)| {
+            !is_elapsed && !pattern.contains(['h', 'H', 's', 'S'])
+        })
+}
+
+pub(crate) fn part_of_day(seconds: u32) -> f64 {
     f64::from(seconds) / f64::from(SECONDS_OF_DAY)
 }
 
@@ -194,7 +202,7 @@ fn digits(text: &str, most: usize) -> Option<u32> {
 }
 
 /// A time such as `8:30`, `20:30:15` or `8:30 pm`, in seconds, and its format.
-fn read_time(text: &str) -> Option<(u32, &'static str)> {
+pub(crate) fn read_time(text: &str) -> Option<(u32, &'static str)> {
     let lower = text.to_lowercase();
     let half = |ends: &[&str]| {
         let mut ends = ends.iter();
@@ -352,15 +360,14 @@ pub(crate) fn number_text(wb: &Workbook, n: f64, code: &str) -> Option<String> {
     if is_percent(code) {
         return n.is_finite().then(|| share_text(n));
     }
-    let (pattern, _) = date_pattern(code)?;
+    date_pattern(code)?;
     let reads = |text: &str| {
         let read = read(text, wb.region, wb.date_1904);
         read.is_some_and(|read| read.number == n)
     };
     let seconds = (n.fract() * f64::from(SECONDS_OF_DAY)).round();
-    if !is_calendar_date(code) {
-        let has_time = pattern.contains(['h', 'H', 's', 'S']);
-        if !has_time || !(0. ..=9999.).contains(&n) {
+    if !shows_days(code) {
+        if !(0. ..=9999.).contains(&n) {
             return None;
         }
         let seconds = (n * f64::from(SECONDS_OF_DAY)).round() as u32;
@@ -374,7 +381,7 @@ pub(crate) fn number_text(wb: &Workbook, n: f64, code: &str) -> Option<String> {
     let iso = format!("{:04}-{:02}-{:02}{time}", date.0, date.1, date.2);
     let own = wb.region.dates.map(|style| style.write(date) + &time);
     own.filter(|text| reads(text))
-        .or_else(|| (time.is_empty() || reads(&iso)).then_some(iso))
+        .or_else(|| reads(&iso).then_some(iso))
 }
 
 fn time_text(seconds: u32) -> String {

@@ -890,6 +890,16 @@ impl EditSession {
             );
         }
 
+        // The first cell of a new row in a table is read like the ones above it.
+        let sheet = &self.wb.sheets[sheet_idx];
+        let style_above = (existing_style == 0 && !raw.is_empty())
+            .then(|| table_to_extend(sheet, row, col))
+            .flatten()
+            .filter(|&table| !sheet.tables[table].is_header_row(row - 1))
+            .and_then(|_| sheet.get_cell(row - 1, col))
+            .map(|cell| cell.style_id)
+            .filter(|&id| id < self.wb.styles.len());
+        let existing_style = style_above.unwrap_or(existing_style);
         let report = self.run_recalc_transaction_with_rollback(
             ArrayBudgetProjection::SetCell {
                 sheet: sheet_idx,
@@ -3443,16 +3453,14 @@ fn next_row_of_table(sheet: &Sheet, row: u32, col: u32) -> impl Iterator<Item = 
         .flatten()
 }
 
-/// Whether the table got the row.
-fn maybe_extend_table_for_cell(sheet: &mut Sheet, row: u32, col: u32) -> bool {
-    let Some(t_idx) = sheet.tables.iter().position(|t| {
+/// The table that gets this row when something is typed in the cell.
+fn table_to_extend(sheet: &Sheet, row: u32, col: u32) -> Option<usize> {
+    let t_idx = sheet.tables.iter().position(|t| {
         !t.total_row
             && t.range.end_row.checked_add(1) == Some(row)
             && col >= t.range.start_col
             && col <= t.range.end_col
-    }) else {
-        return false;
-    };
+    })?;
     let candidate = MergedRange::clamped(
         row,
         sheet.tables[t_idx].range.start_col,
@@ -3468,9 +3476,15 @@ fn maybe_extend_table_for_cell(sheet: &mut Sheet, row: u32, col: u32) -> bool {
         .merged_cells
         .iter()
         .any(|&m| ranges_intersect(m, candidate));
-    if overlaps_other_table || overlaps_merge || touches_array(sheet, candidate) {
+    let is_free = !overlaps_other_table && !overlaps_merge && !touches_array(sheet, candidate);
+    is_free.then_some(t_idx)
+}
+
+/// Whether the table got the row.
+fn maybe_extend_table_for_cell(sheet: &mut Sheet, row: u32, col: u32) -> bool {
+    let Some(t_idx) = table_to_extend(sheet, row, col) else {
         return false;
-    }
+    };
     extend_table(&mut sheet.tables[t_idx], row);
     true
 }

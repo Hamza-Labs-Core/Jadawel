@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! What becomes of numbers, dates and times that somebody types in a cell.
+use jadawel_core::table::TableCreateOptions;
 use jadawel_core::typing::{DateStyle, Region};
 use jadawel_core::{CellValue, EditSession, MetricTextMeasurer, StylePatch};
 
@@ -351,6 +352,14 @@ fn a_cell_keeps_the_format_that_it_has() {
         with("d mmmm yyyy", "31/12/2025"),
         (number(DAY), own("d mmmm yyyy"))
     );
+    for code in ["mmm", "mmmm"] {
+        assert_eq!(with(code, "31/12/2025"), (number(DAY), own(code)));
+    }
+    assert_eq!(with("mmm", "18:00"), (number(0.75), own("h:mm")));
+    assert_eq!(
+        with("mm:ss", "31/12/2025"),
+        (number(DAY), own("dd/mm/yyyy"))
+    );
     assert_eq!(with("0.00", "31/12/2025"), (number(DAY), own("dd/mm/yyyy")));
     assert_eq!(with("@", "1,000"), (CellValue::text("1,000"), own("@")));
     assert_eq!(
@@ -392,6 +401,69 @@ fn what_is_shown_while_editing_is_read_as_the_same_value() {
     assert_eq!(draft(&s), "04/05/2026");
     s.set_cell_input(0, 0, 0, "8:07 pm").unwrap();
     assert_eq!(draft(&s), "20:07");
+}
+
+/// Day 0 has no date that can be typed, so it is shown as a number.
+#[test]
+fn the_day_before_the_first_one_stays() {
+    for pattern in ["dd/MM/yyyy", ""] {
+        for code in ["dd/mm/yyyy", "mmm", "h:mm"] {
+            let mut s = book(pattern);
+            let patch = StylePatch {
+                num_fmt_code: Some(Some(code.into())),
+                ..Default::default()
+            };
+            s.set_range_style(0, 0, 0, 0, 0, &patch).unwrap();
+            for number in ["0", "0.5", "1", "59", "60", "61"] {
+                s.set_cell_input(0, 0, 0, number).unwrap();
+                let before = (value(&s), format(&s));
+                let typed = draft(&s);
+                s.set_cell_input(0, 0, 0, &typed).unwrap();
+                assert_eq!((value(&s), format(&s)), before, "{code}: {number}, {typed}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_new_row_of_a_table_is_read_like_the_rows_above() {
+    for (code, text, wanted, format) in [
+        ("@", "10-11-12", CellValue::text("10-11-12"), "@"),
+        ("0%", "10", CellValue::Number(0.1), "0%"),
+        ("0.00", "5", CellValue::Number(5.), "0.00"),
+        // A new format does not take the rest of the look.
+        (
+            "General",
+            "31-12-2025",
+            CellValue::Number(DAY),
+            "dd-mm-yyyy",
+        ),
+        ("h:mm", "31-12-2025", CellValue::Number(DAY), "dd-mm-yyyy"),
+        ("General", "5%", CellValue::Number(0.05), "0%"),
+    ] {
+        let mut s = book("dd-MM-yyyy");
+        s.set_cell_input(0, 0, 0, "Head").unwrap();
+        s.set_cell_input(0, 1, 0, "x").unwrap();
+        let patch = StylePatch {
+            num_fmt_code: Some(Some(code.into())),
+            bold: Some(true),
+            ..Default::default()
+        };
+        s.set_range_style(0, 1, 0, 1, 0, &patch).unwrap();
+        s.create_table(0, 0, 0, 1, 0, TableCreateOptions::default())
+            .unwrap();
+        s.set_cell_input(0, 2, 0, text).unwrap();
+        let book = s.workbook();
+        assert_eq!(book.sheets[0].tables[0].range.end_row, 2);
+        let cell = book.sheets[0].get_cell(2, 0).unwrap();
+        assert_eq!(cell.value, wanted, "{text}");
+        assert!(book.style(cell.style_id).font.bold, "{text}");
+        assert_eq!(book.format_code_for(cell.style_id), Some(format), "{text}");
+        // It is one step.
+        assert!(s.undo());
+        assert!(s.workbook().sheets[0].get_cell(2, 0).is_none());
+        assert_eq!(s.workbook().sheets[0].tables[0].range.end_row, 1);
+    }
 }
 
 /// A text of an opened file that looks like a number does not become one by itself.

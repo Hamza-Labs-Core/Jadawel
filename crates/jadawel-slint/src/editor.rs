@@ -1261,11 +1261,12 @@ impl Editor {
             }
             let before = self.place();
             let (row, col) = self.active();
-            let height = self.current().row_height_px(row);
+            let size = |sheet: &Sheet| (sheet.row_height_px(row), sheet.col_width_px(col));
+            let before_size = size(self.current());
             self.session
                 .set_cell_input(self.sheet, row, col, draft.as_str())?;
             self.remember_place(before);
-            if self.current().row_height_px(row) != height {
+            if size(self.current()) != before_size {
                 self.lay_out();
             }
             w.set_confirming_stale(false);

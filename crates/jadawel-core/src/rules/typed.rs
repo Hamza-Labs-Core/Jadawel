@@ -6,7 +6,7 @@ use super::xml::refuse;
 use crate::edit::parse_literal_input;
 use crate::formula::names_month;
 use crate::model::{CellValue, Workbook};
-use crate::typing::Region;
+use crate::typing::{part_of_day, read_time, Region, SECONDS_OF_DAY};
 use crate::Result;
 
 /// The text with the digits and signs of a formula. Marks for the direction are left out.
@@ -98,17 +98,21 @@ fn read_date(plain: &str, date_1904: bool) -> Option<f64> {
             (1..=most).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_digit())
         })
     };
-    if time.is_some_and(|time| time.bytes().any(|b| !(b.is_ascii_digit() || b == b':'))) {
-        return None;
-    }
+    let time = match time {
+        Some(time) => {
+            read_time(time)
+                .filter(|(seconds, _)| *seconds < SECONDS_OF_DAY)?
+                .0
+        }
+        None => 0,
+    };
     let has_year = date.find('-') == Some(4) && is_part(parts.next(), 4);
     if !(has_year && is_part(parts.next(), 2) && is_part(parts.next(), 2) && parts.next().is_none())
     {
         return None;
     }
-    let text = time.map_or_else(|| date.clone(), |time| format!("{date} {time}"));
-    let serial = crate::hijri::parse_iso_datetime_to_serial(&text, date_1904);
-    serial.filter(|serial| *serial >= 0.)
+    let day = crate::hijri::parse_iso_datetime_to_serial(&date, date_1904)?;
+    (day >= 0.).then(|| day + part_of_day(time))
 }
 
 /// Whether Excel may take a text for a number, a date or a time.
@@ -126,6 +130,17 @@ fn may_be_number(plain: &str) -> bool {
     let is_sign =
         |c: char| c.is_ascii_digit() || c.is_whitespace() || "+-.,/:%()،$€£¥₺₹₪₩﷼".contains(c);
     if time.unwrap_or(&lower).chars().all(is_sign) {
+        return true;
+    }
+    // A date with a time that is written in another way, as in `2025-12-31T08:00Z`.
+    let is_time = |text: &str| {
+        text.starts_with(|c: char| c.is_ascii_digit())
+            && text
+                .chars()
+                .all(|c| c.is_ascii_digit() || " +-.:z".contains(c))
+    };
+    let day = lower.split_once([' ', 't']);
+    if day.is_some_and(|(day, time)| read_date(day, false).is_some() && is_time(time)) {
         return true;
     }
     // A date with the name of the month.
