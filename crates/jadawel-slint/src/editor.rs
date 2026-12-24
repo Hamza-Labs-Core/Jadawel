@@ -285,6 +285,7 @@ pub(crate) fn bind_editor_inner(
         this: Weak::new(),
         copied: None,
         notice: None,
+        info: None,
         told: None,
         used: None,
         held: None,
@@ -1212,6 +1213,8 @@ struct Editor {
     copied: Option<Copied>,
     /// Something to say about an action that worked.
     notice: Option<String>,
+    /// What the user asked for, which is no warning.
+    info: Option<String>,
     /// Why an action failed, in the words for the person.
     told: Option<String>,
     /// The revision and sheet of the last used area, and its rows and columns.
@@ -1635,6 +1638,7 @@ impl Editor {
     fn finish(&mut self, w: &Window, result: Result<()>) -> bool {
         w.set_notice("".into());
         let notice = self.notice.take().unwrap_or_default();
+        w.set_info(self.info.take().unwrap_or_default().into());
         let told = self.told.take();
         if let Err(err) = result {
             // The question says it, unless it has to make way for the one before an update.
