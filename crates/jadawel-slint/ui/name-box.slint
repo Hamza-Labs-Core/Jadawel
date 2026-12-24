@@ -80,16 +80,16 @@ export component PlaceList inherits Rectangle {
     // The chosen one stays in view.
     changed chosen => {
         if (root.chosen >= 0) {
-            list.content-y = min(0px, min(0px - (root.chosen + 1 - root.shown) * root.line, max(0px - root.chosen * root.line, list.content-y)));
+            scroller.content-y = min(0px, min(0px - (root.chosen + 1 - root.shown) * root.line, max(0px - root.chosen * root.line, scroller.content-y)));
         }
     }
-    changed count => { if (root.chosen < 0) { list.content-y = 0px; } }
-    list := Flickable {
+    changed count => { if (root.chosen < 0) { scroller.content-y = 0px; } }
+    scroller := Flickable {
         x: 4px; y: 4px; width: parent.width - 8px; height: root.shown * root.line;
         content-height: root.count * root.line;
         // Only the lines that show, because there can be thousands of names.
         for slot in root.shown + 1: Rectangle {
-            property <int> i: slot + max(0, floor(-1 * list.content-y / root.line));
+            property <int> i: slot + max(0, floor(-1 * scroller.content-y / root.line));
             property <string> name: self.i < root.count ? Places.names[self.i] : "";
             visible: self.i < root.count;
             y: self.i * root.line; height: root.line; border-radius: 4px;

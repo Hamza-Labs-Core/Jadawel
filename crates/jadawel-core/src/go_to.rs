@@ -57,14 +57,20 @@ pub fn named_places(wb: &Workbook, sheet: usize) -> Vec<(String, Place)> {
     }
     let find = |name: &str| sheets.get(&key(name)).copied();
     let mut all: Vec<(&String, Option<Place>)> = Vec::new();
-    let local = wb.sheets.get(sheet).map(|sheet| sheet.local_names());
-    for (name, value) in local.into_iter().flatten() {
-        all.push((name, named_cells(sheet, value, find).ok()));
+    // One that Excel hides is not listed, and nor is another one that it stands in front of.
+    if let Some(on) = wb.sheets.get(sheet) {
+        for (name, value) in on.local_names() {
+            let is_hidden = on.hidden_names.contains(&name.to_lowercase());
+            let place = named_cells(sheet, value, find).ok();
+            all.push((name, place.filter(|_| !is_hidden)));
+        }
     }
     let mut global: Vec<_> = wb.defined_names.iter().collect();
     global.sort();
     for (name, value) in global {
-        all.push((name, named_cells(0, value, find).ok()));
+        let is_hidden = wb.hidden_names.contains(&name.to_lowercase());
+        let place = named_cells(0, value, find).ok();
+        all.push((name, place.filter(|_| !is_hidden)));
     }
     for (index, other) in wb.sheets.iter().enumerate() {
         for table in &other.tables {
@@ -85,8 +91,8 @@ pub fn named_places(wb: &Workbook, sheet: usize) -> Vec<(String, Place)> {
     let mut names: Vec<(String, Place)> = found
         .iter()
         .filter(|(key, (name, _))| {
-            // Excel's own names, those that it hides, and those that are taken for a cell.
-            !key.starts_with("_xl") && !wb.hidden_names.contains(*key) && cells(name).is_none()
+            // Excel's own names, and those that are taken for a cell.
+            !key.starts_with("_xl") && cells(name).is_none()
         })
         .filter_map(|(_, (name, place))| Some(((*name).clone(), (*place)?)))
         .filter(|(_, place)| is_shown(place))
@@ -382,6 +388,15 @@ mod tests {
         wb.hidden_names.insert("rates".into());
         assert!(!listed(&wb, 0).contains(&"Rates".to_owned()));
         assert_eq!(find_place(&wb, 0, "Rates"), at(1, 1, 1, 4, 2));
+        // One with the same name on a sheet is another one.
+        let rates = ("Rates".to_owned(), "$B$1".to_owned());
+        wb.sheets[2].local_names.extend([rates]);
+        assert!(!listed(&wb, 0).contains(&"Rates".to_owned()));
+        assert!(listed(&wb, 2).contains(&"Rates".to_owned()));
+        wb.hidden_names.clear();
+        wb.sheets[2].hidden_names.insert("rates".into());
+        assert!(listed(&wb, 0).contains(&"Rates".to_owned()));
+        assert!(!listed(&wb, 2).contains(&"Rates".to_owned()));
         wb.defined_names
             .insert("Two".into(), "Data!$A$1,Data!$C$3".into());
         assert_eq!(find_place(&wb, 0, "Two"), Err(NoPlace::Several));
