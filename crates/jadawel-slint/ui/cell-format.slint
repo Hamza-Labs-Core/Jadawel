@@ -39,6 +39,8 @@ export global CellFormat {
     /// Do `kind` with `value` to the selection. `false` when it did not work.
     callback apply(string, string) -> bool;
     pure callback hex(color) -> string;
+    /// Whether a text begins at the right. A formula or a reference begins at the left.
+    pure callback reads-right(string) -> bool;
     pure callback typed(string) -> TypedColour;
     /// The current value in a format, or an example when the cell has no number.
     pure callback sample(string, int) -> FormatSample;
