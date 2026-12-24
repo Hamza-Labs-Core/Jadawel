@@ -32,7 +32,7 @@ The copy does not get:
 - data connections. The numbers stay.
 - pictures in headers and footers
 
-If something is missing, Jadawel tells you right after it makes the copy. The original sheet keeps everything.
+If something is missing, Jadawel tells you right after it makes the copy. The original sheet does not change.
 
 A sheet with some kinds of styled charts or diagrams cannot be duplicated, and neither can one with a table that Jadawel cannot read. Jadawel says so and changes nothing.
 
@@ -41,7 +41,7 @@ A sheet with some kinds of styled charts or diagrams cannot be duplicated, and n
 - Drag the sheet up or down in the list. A line shows where it goes. In a long list, hold it at the top or bottom edge to scroll. Press Esc to cancel.
 - Or open the sheet and choose **Move sheet up** or **Move sheet down**.
 
-A formula such as `=SUM(Jan:Mar!B2)` adds up the sheets from `Jan` to `Mar` in the order of the list. When you move one of them out, its number is no longer in the sum. When you move `Jan` below `Mar`, the sum begins with the next sheet.
+A formula such as `=SUM(Jan:Mar!B2)` [adds up the sheets](03-enter-and-edit.md#add-up-several-sheets) from `Jan` to `Mar` in the order of the list. When you move one of them out, its number is no longer in the sum. When you move `Jan` below `Mar`, the sum begins with the next sheet.
 
 ### Hide and show a sheet
 

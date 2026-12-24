@@ -4,6 +4,7 @@ pub mod eval;
 pub(crate) mod excel_names;
 pub mod lexer;
 mod missing;
+mod over_sheets;
 pub mod parser;
 pub(crate) mod point;
 pub(crate) mod sheet_range;

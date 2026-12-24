@@ -97,7 +97,7 @@ impl Editor {
         match kind {
             "duplicate" => {
                 let copy = self.session.duplicate_sheet(sheet)?;
-                let missing = self.session.missing_on_copy(sheet, copy);
+                let missing = self.session.missing_on_copy(copy);
                 self.notice = crate::loss_text::for_sheet_copy(&missing, w.get_ui_rtl());
                 self.open_sheet(copy);
             }

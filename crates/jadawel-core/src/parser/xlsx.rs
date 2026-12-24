@@ -282,6 +282,7 @@ pub fn parse_xlsx_from_zip(
             let mut sheet = Sheet::new(sheet_name);
             sheet.visibility = visibility;
             (sheet.local_names, sheet.hidden_names) = (names, hidden);
+            sheet.is_unread = true;
             sheet.unkept.missing(&sheet_path);
             let mut unread = zip.ignored_active_parts.iter();
             if unread.any(|part| part.eq_ignore_ascii_case(&sheet_path)) {

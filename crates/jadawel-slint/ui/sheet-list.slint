@@ -81,7 +81,7 @@ export component SheetList inherits Rectangle {
     for sheet[i] in root.sheets: Tool {
         x: 0px; y: i * root.step; width: root.width; height: 34px; size: 12px;
         private property <int> word: i < SheetTools.color-words.length ? SheetTools.color-words[i] : -1;
-        label: sheet; description: self.word < 0 ? sheet : sheet + ", " + SheetTools.words(self.word); list-item: true; active: i == root.active; available: root.enabled;
+        label: sheet; description: self.word < 0 ? sheet : sheet + (Tokens.rtl ? "، " : ", ") + SheetTools.words(self.word); list-item: true; active: i == root.active; available: root.enabled;
         opacity: SheetTools.dragging && i == SheetTools.held ? 0.5 : self.available ? 1 : 0.38;
         clicked => { root.open(i); }
         if i < SheetTools.colors.length && SheetTools.colors[i].alpha > 0: Rectangle {

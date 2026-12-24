@@ -794,7 +794,7 @@ fn sheets_can_be_deleted_added_and_copied() {
     session.copy_sheet(1, None).unwrap();
     // The notes belong to the first of the two.
     assert_eq!(losses(&session), [(K::Comments, vec![2])]);
-    assert_eq!(session.missing_on_copy(1, 2), [K::Comments]);
+    assert_eq!(session.missing_on_copy(2), [K::Comments]);
     let saved = save("copied", &package, &session);
     let copy = saved
         .parts
@@ -818,11 +818,25 @@ fn copy_in(saved: &Package) -> String {
     saved.text(part).replace("&apos;", "'")
 }
 
+#[test]
+fn a_copy_also_names_what_its_original_has_lost() {
+    let package = Package::new()
+        .part("xl/ctrlProps/ctrlProp1.xml", "application/xml", "<x/>")
+        .link(SALES, "rId40", "ctrlProp", "../ctrlProps/ctrlProp1.xml");
+    let mut s = open(&package);
+    s.insert_rows(0, 0, 1).unwrap();
+    assert_eq!(losses(&s), [(K::Controls, vec![0])]);
+    assert_eq!(s.duplicate_sheet(0).unwrap(), 1);
+    assert_eq!(s.missing_on_copy(1), [K::Controls]);
+}
+
 /// Rows can move before a sheet is copied, on the copy, and on the original.
 #[test]
 fn a_copy_keeps_its_rules_when_rows_move() {
     let package = everything();
-    let insert = |s: &mut EditSession, sheet: usize| s.insert_rows(sheet, 0, 1).unwrap();
+    let insert = |s: &mut EditSession, sheet: usize| {
+        s.insert_rows(sheet, 0, 1).unwrap();
+    };
     for (name, before, on_copy, on_original) in [
         ("copy-as-it-is", 0, 0, 0),
         ("copy-of-moved", 1, 0, 0),

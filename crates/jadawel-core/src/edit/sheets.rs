@@ -52,11 +52,12 @@ impl EditSession {
         })
     }
 
-    /// What a copy does not get from its sheet, such as notes. Saving names it again.
-    pub fn missing_on_copy(&self, sheet: usize, copy: usize) -> Vec<LossKind> {
+    /// What a copy of a sheet does not have, such as notes. The original can lack some of it
+    /// too, after rows have moved. Saving names it again.
+    pub fn missing_on_copy(&self, copy: usize) -> Vec<LossKind> {
         let losses = losses_on_save(&self.wb).into_iter();
-        let is_new = |loss: &Loss| loss.sheets.contains(&copy) && !loss.sheets.contains(&sheet);
-        losses.filter(is_new).map(|loss| loss.kind).collect()
+        let is_there = |loss: &Loss| loss.sheets.contains(&copy);
+        losses.filter(is_there).map(|loss| loss.kind).collect()
     }
 
     /// Hide a sheet. One of them has to stay visible.
@@ -143,39 +144,29 @@ mod tests {
         }
     }
 
-    /// Jadawel does not work out such sums. The result of the file stays, and it is marked
-    /// when another sheet is between the ends.
     #[test]
     fn sums_over_sheets_follow_a_moved_sheet() {
-        for (sum, from, to, wanted, is_old) in [
+        for (sum, from, to, wanted, result) in [
             // Past the other end: the next sheet takes its place.
-            ("SUM(Jan:Apr!B2)", 1, 4, "SUM(Feb:Apr!B2)", true),
-            ("SUM(Jan:Apr!B2)", 4, 1, "SUM('Jan:Mar 3'!B2)", true),
+            ("SUM(Jan:Apr!B2)", 1, 4, "SUM(Feb:Apr!B2)", 14.),
+            ("SUM(Jan:Apr!B2)", 4, 1, "SUM('Jan:Mar 3'!B2)", 7.),
             // On the same side of it, or in the middle.
-            ("SUM(Jan:Apr!B2)", 1, 2, "SUM(Jan:Apr!B2)", true),
-            ("SUM(Jan:Feb!B2)", 4, 2, "SUM(Jan:Feb!B2)", true),
-            ("SUM(Jan:Feb!B2)", 4, 3, "SUM(Jan:Feb!B2)", false),
+            ("SUM(Jan:Apr!B2)", 1, 2, "SUM(Jan:Apr!B2)", 13.),
+            ("SUM(Jan:Feb!B2)", 4, 2, "SUM(Jan:Feb!B2)", 11.),
+            ("SUM(Jan:Feb!B2)", 4, 3, "SUM(Jan:Feb!B2)", 3.),
         ] {
-            let mut wb = book().wb;
-            let cell = Cell {
-                value: CellValue::Number(15.),
-                formula: Some(sum.into()),
-                ..Default::default()
-            };
-            wb.sheets[0].set_cell(0, 0, cell);
-            let mut s = EditSession::from_workbook(wb);
+            let mut s = book();
+            s.set_cell_input(0, 0, 0, &format!("={sum}")).unwrap();
+            let before = number(&s, "Total", 0, 0);
             s.move_sheet(from, to).unwrap();
             let cell = s.wb.sheets[0].get_cell(0, 0).unwrap();
             assert_eq!(cell.formula.as_deref(), Some(wanted), "{sum} {from} {to}");
-            assert_eq!(number(&s, "Total", 0, 0), 15., "{sum} {from} {to}");
-            let old = s.old_result(0, 0, 0).is_some();
-            assert_eq!(old, is_old, "{sum} {from} {to}");
+            assert_eq!(number(&s, "Total", 0, 0), result, "{sum} {from} {to}");
             assert!(s.undo());
             assert_eq!(names(&s), ["Total", "Jan", "Feb", "Mar 3", "Apr"]);
-            assert_eq!(number(&s, "Total", 0, 0), 15.);
-            assert!(s.old_result(0, 0, 0).is_none(), "{sum} {from} {to}");
+            assert_eq!(number(&s, "Total", 0, 0), before);
         }
-        // With one sheet left there is a result.
+        // With one sheet left.
         let mut s = book();
         s.set_cell_input(0, 0, 0, "=SUM(Jan:Feb!B2)").unwrap();
         s.move_sheet(1, 2).unwrap();
