@@ -148,8 +148,9 @@ fn a_replaced_number_shows_what_was_asked_for() {
     for (code, value, query, with, wanted) in [
         ("0%", "0.05", "5", "15", "15%"),
         ("0%", "0.15", "15", "5", "5%"),
-        // Shown as 5%, but there is more in it.
-        ("0%", "0.0512", "5", "15", "5%"),
+        // Shown as 5%, but typed as 5.12% and 4.55%.
+        ("0%", "0.0512", "5", "15", "15%"),
+        ("0%", "0.0455", "5", "15", "5%"),
         // 2025-08-12, Hijri 1447-02-18.
         ("[$-1170000]yyyy-mm-dd", "45881", "02", "03", "1447-02-18"),
         // A time is typed as it is shown, so 16:00 becomes the time that was asked for.

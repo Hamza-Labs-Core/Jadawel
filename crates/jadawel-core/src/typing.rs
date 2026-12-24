@@ -6,8 +6,8 @@ use crate::edit::parse_literal_input;
 use crate::formula::{month_named, MonthName};
 use crate::hijri::{excel_serial_to_date_parts, parse_iso_datetime_to_serial};
 use crate::model::{CellValue, Workbook};
-use crate::numfmt::{date_pattern, is_calendar_date};
-use crate::rules::typed::{plain, read_number};
+use crate::numfmt::{date_pattern, is_calendar_date, is_percent};
+use crate::rules::typed::{has_thousands, plain, read_number, read_share};
 
 /// Years of two digits belong to the time from 1930 to 2029.
 const FIRST_SHORT_YEAR: u32 = 30;
@@ -78,8 +78,9 @@ impl DateStyle {
 pub struct Region {
     /// `None` if it is not known. Then only dates that are the same everywhere are read.
     pub dates: Option<DateStyle>,
-    /// `1,5` is one and a half there, so a comma does not stand between thousands.
-    pub has_decimal_comma: bool,
+    /// `1,5` is one and a half there, so a comma does not stand between thousands. `None` if
+    /// it is not known. Then `1,500` is not certain.
+    pub has_decimal_comma: Option<bool>,
 }
 
 /// A value, and the format that a cell without one gets for it.
@@ -93,7 +94,11 @@ struct Read {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Kind {
     Number,
-    Moment,
+    /// A part of a hundred.
+    Share,
+    /// With a time or without one.
+    Day,
+    Time,
 }
 
 /// What is typed in a cell with the style `style_id`, and the format that the cell gets.
@@ -103,68 +108,78 @@ pub(crate) fn typed(wb: &Workbook, style_id: usize, raw: &str) -> (CellValue, Op
         // A cell for text keeps what is typed, such as 007.
         return (CellValue::text(raw), None);
     }
-    if raw.contains('-') && is_calendar_date(code) {
-        if let Some(n) = parse_iso_datetime_to_serial(raw, wb.date_1904) {
-            return (CellValue::Number(n), None);
-        }
-    }
-    let value = parse_literal_input(raw);
-    if !matches!(value, CellValue::Text(_)) {
-        return (value, None);
-    }
-    let Some(read) = read(&plain(raw), wb.region, wb.date_1904) else {
+    let in_cell = |n: f64| match is_percent(code) && n.abs() >= 1. {
+        // As in Excel, 10 and 0.1 are both 10% there.
+        true => read_share(&plain(raw)).unwrap_or(n / 100.),
+        false => n,
+    };
+    let value = match parse_literal_input(raw) {
+        CellValue::Number(n) => return (CellValue::Number(in_cell(n)), None),
+        CellValue::Text(text) => CellValue::Text(text),
+        value => return (value, None),
+    };
+    let Some(read) = read(raw, wb.region, wb.date_1904) else {
         return (value, None);
     };
+    let is_general = code.eq_ignore_ascii_case("General");
+    let is_moment = date_pattern(code).is_some();
+    // A date in a cell for times would be shown as 0:00, and a time in one for dates as a day
+    // in 1900.
     let needs_format = match read.kind {
-        Kind::Number => code.eq_ignore_ascii_case("General"),
-        Kind::Moment => date_pattern(code).is_none(),
+        Kind::Number => is_general,
+        Kind::Share => is_general || is_moment,
+        Kind::Day => !is_calendar_date(code),
+        Kind::Time => !is_moment || is_calendar_date(code),
+    };
+    let number = match read.kind {
+        Kind::Number => in_cell(read.number),
+        _ => read.number,
     };
     let format = (needs_format && !read.format.is_empty()).then_some(read.format);
-    (CellValue::Number(read.number), format)
+    (CellValue::Number(number), format)
 }
 
-fn read(plain: &str, region: Region, date_1904: bool) -> Option<Read> {
-    let number = |number: f64, format: &str| {
-        Some(Read {
-            number,
-            format: format.into(),
-            kind: Kind::Number,
-        })
+fn read(raw: &str, region: Region, date_1904: bool) -> Option<Read> {
+    let plain = plain(raw);
+    let plain = plain.as_str();
+    let is = |kind: Kind, number: f64, format: String| Read {
+        number,
+        format,
+        kind,
     };
     if !plain.contains(|c: char| c.is_ascii_digit()) {
         return None;
     }
     let share = plain.strip_suffix('%').map(str::trim_end);
     let digits = share.unwrap_or(plain);
-    let has_comma = digits.contains(',');
-    if !(has_comma && region.has_decimal_comma) {
-        if let Some(n) = read_number(digits) {
-            let has_part = digits.contains('.');
-            return match (share.is_some(), has_comma, has_part) {
-                (true, _, false) => number(n / 100., "0%"),
-                (true, _, true) => number(n / 100., "0.00%"),
-                (_, true, false) => number(n, "#,##0"),
-                (_, true, true) => number(n, "#,##0.00"),
-                _ => number(n, ""),
+    if has_thousands(raw, region) {
+        let has_part = digits.contains('.');
+        if share.is_some() {
+            if let Some(n) = read_share(digits) {
+                let format = if has_part { "0.00%" } else { "0%" };
+                return Some(is(Kind::Share, n, format.into()));
+            }
+        } else if let Some(n) = read_number(digits) {
+            let format = match (digits.contains(','), has_part) {
+                (true, false) => "#,##0",
+                (true, true) => "#,##0.00",
+                _ => "",
             };
+            return Some(is(Kind::Number, n, format.into()));
         }
     }
-    let moment = |number: f64, format: String| Read {
-        number,
-        format,
-        kind: Kind::Moment,
-    };
     if let Some((n, format)) = read_date(plain, region.dates, date_1904) {
-        return Some(moment(n, format));
+        return Some(is(Kind::Day, n, format));
     }
     if let Some((seconds, format)) = read_time(plain) {
-        return Some(moment(part_of_day(seconds), format.into()));
+        return Some(is(Kind::Time, part_of_day(seconds), format.into()));
     }
     plain.match_indices([' ', 'T']).find_map(|(at, _)| {
         let (day, format) = read_date(&plain[..at], region.dates, date_1904)?;
         let (seconds, time) = read_time(plain[at + 1..].trim_start())?;
         let is_time = seconds < SECONDS_OF_DAY;
-        is_time.then(|| moment(day + part_of_day(seconds), format!("{format} {time}")))
+        let format = format!("{format} {time}");
+        is_time.then(|| is(Kind::Day, day + part_of_day(seconds), format))
     })
 }
 
@@ -315,9 +330,28 @@ fn named_date(text: &str) -> Option<(DateParts, String)> {
     Some(((year, month, day), format.into()))
 }
 
+/// `0.0512` as `5.12%`. The digits are moved, so that nothing is rounded.
+fn share_text(n: f64) -> String {
+    let text = n.abs().to_string();
+    let (whole, part) = text.split_once('.').unwrap_or((&text, ""));
+    let part = format!("{part:0<2}");
+    let (hundredths, rest) = part.split_at(2);
+    let whole = format!("{whole}{hundredths}");
+    let whole = match whole.trim_start_matches('0') {
+        "" => "0",
+        whole => whole,
+    };
+    let sign = if n < 0. { "-" } else { "" };
+    let point = if rest.is_empty() { "" } else { "." };
+    format!("{sign}{whole}{point}{rest}%")
+}
+
 /// What is typed to get the number `n` in a cell with this format. `None` if that is the
 /// number itself.
-pub(crate) fn moment_text(wb: &Workbook, n: f64, code: &str) -> Option<String> {
+pub(crate) fn number_text(wb: &Workbook, n: f64, code: &str) -> Option<String> {
+    if is_percent(code) {
+        return Some(share_text(n)).filter(|_| n.is_finite());
+    }
     let (pattern, _) = date_pattern(code)?;
     let reads = |text: &str| {
         let read = read(text, wb.region, wb.date_1904);
@@ -332,12 +366,7 @@ pub(crate) fn moment_text(wb: &Workbook, n: f64, code: &str) -> Option<String> {
         let seconds = (n * f64::from(SECONDS_OF_DAY)).round() as u32;
         return Some(time_text(seconds)).filter(|text| reads(text));
     }
-    let Some(date) = excel_serial_to_date_parts(n.floor(), wb.date_1904) else {
-        // A time that was typed in a cell for dates has no day.
-        return (n > 0. && n < 1.)
-            .then(|| time_text(seconds as u32))
-            .filter(|text| reads(text));
-    };
+    let date = excel_serial_to_date_parts(n.floor(), wb.date_1904)?;
     let time = match n.fract() == 0. {
         true => String::new(),
         false => format!(" {}", time_text(seconds as u32)),

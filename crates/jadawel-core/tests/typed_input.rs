@@ -6,7 +6,7 @@ use jadawel_core::{CellValue, EditSession, StylePatch};
 fn region(pattern: &str) -> Region {
     Region {
         dates: DateStyle::from_pattern(pattern),
-        ..Default::default()
+        has_decimal_comma: Some(false),
     }
 }
 
@@ -173,13 +173,130 @@ fn what_is_not_certain_stays_a_text() {
         let text = text.trim_start_matches('\'');
         assert_eq!(value(&s), CellValue::text(text), "{text}");
     }
-    // A comma before the parts of one.
-    s.set_region(Region {
-        has_decimal_comma: true,
-        ..region("dd/MM/yyyy")
-    });
-    s.set_cell_input(0, 0, 0, "1,000").unwrap();
-    assert_eq!(value(&s), CellValue::text("1,000"));
+}
+
+/// `1,500` is one and a half in some regions.
+#[test]
+fn a_comma_can_stand_before_the_parts_of_one() {
+    let with = |has_decimal_comma: Option<bool>, text: &str| {
+        let mut s = book("dd/MM/yyyy");
+        s.set_region(Region {
+            has_decimal_comma,
+            ..region("dd/MM/yyyy")
+        });
+        s.set_cell_input(0, 0, 0, text).unwrap();
+        value(&s)
+    };
+    for text in ["1,500", "-1,500", "1,500%", "١,٥٠٠"] {
+        assert_eq!(with(Some(true), text), CellValue::text(text), "{text}");
+        assert_eq!(with(None, text), CellValue::text(text), "{text}");
+    }
+    for (text, number) in [("1,234,567", 1_234_567.), ("1,234.5", 1234.5)] {
+        assert_eq!(with(Some(true), text), CellValue::text(text), "{text}");
+        assert_eq!(with(None, text), CellValue::Number(number), "{text}");
+    }
+    // The Arabic signs are the same everywhere.
+    for region in [Some(true), Some(false), None] {
+        assert_eq!(with(region, "١٬٥٠٠"), CellValue::Number(1500.));
+        assert_eq!(with(region, "١٬٥٠٠٫٥"), CellValue::Number(1500.5));
+        assert_eq!(with(region, "1.5"), CellValue::Number(1.5));
+    }
+}
+
+/// Type one after the other in the same cell.
+fn after(pattern: &str, first: &str, second: &str) -> (CellValue, String, String) {
+    let mut s = book(pattern);
+    s.set_cell_input(0, 0, 0, first).unwrap();
+    s.set_cell_input(0, 0, 0, second).unwrap();
+    let shown = s.workbook().sheets[0].formatted_cell_text(0, 0, s.workbook());
+    (value(&s), shown.to_string(), draft(&s))
+}
+
+#[test]
+fn a_date_in_a_cell_with_a_date_is_read_as_in_an_empty_one() {
+    let number = CellValue::Number;
+    let own = |text: &str| text.to_owned();
+    assert_eq!(
+        after("dd-MM-yyyy", "31-12-2025", "4-5-26"),
+        (number(46_146.), own("04-05-2026"), own("04-05-2026"))
+    );
+    assert_eq!(
+        after("yyyy-MM-dd", "2025-12-30", "25-12-31"),
+        (number(DAY), own("2025-12-31"), own("2025-12-31"))
+    );
+    for text in ["2025-12-31 8-10", "2025-12-31 8", "4-5-6-7"] {
+        let left = after("yyyy-MM-dd", "2025-12-30", text);
+        assert_eq!(left.0, CellValue::text(text), "{text}");
+    }
+}
+
+#[test]
+fn numbers_in_a_cell_for_percentages_are_percentages() {
+    for (text, number, shown, draft) in [
+        ("10", 0.1, "10%", "10%"),
+        ("0.1", 0.1, "10%", "10%"),
+        ("1", 0.01, "1%", "1%"),
+        ("-7", -0.07, "-7%", "-7%"),
+        ("7%", 0.07, "7%", "7%"),
+        ("٢٥", 0.25, "25%", "25%"),
+        ("1,000", 10., "1000%", "1000%"),
+        ("0", 0., "0%", "0%"),
+        ("5.12", 0.0512, "5%", "5.12%"),
+        ("0.5%", 0.005, "1%", "0.5%"),
+        ("123.456", 1.23456, "123%", "123.456%"),
+    ] {
+        let wanted = (CellValue::Number(number), shown.into(), draft.into());
+        assert_eq!(after("dd/MM/yyyy", "5%", text), wanted, "{text}");
+        // Committing it again does not change it.
+        assert_eq!(after("dd/MM/yyyy", "5%", draft), wanted, "{draft}");
+    }
+    // Every number comes back as itself.
+    for n in [
+        0.07,
+        0.29,
+        1.1,
+        1.005,
+        12_345.678_9,
+        1e-7,
+        3e14,
+        1e20,
+        1. / 3.,
+        2. / 3.,
+    ] {
+        let mut s = book("dd/MM/yyyy");
+        s.set_cell_input(0, 0, 0, &n.to_string()).unwrap();
+        let patch = StylePatch {
+            num_fmt_code: Some(Some("0.0%".into())),
+            ..Default::default()
+        };
+        s.set_range_style(0, 0, 0, 0, 0, &patch).unwrap();
+        let before = value(&s);
+        if before != CellValue::Number(n) {
+            continue; // Too many digits for a number that is typed.
+        }
+        let text = draft(&s);
+        s.set_cell_input(0, 0, 0, &text).unwrap();
+        assert_eq!(value(&s), before, "{text}");
+    }
+}
+
+#[test]
+fn a_date_and_a_time_do_not_keep_the_format_of_the_other() {
+    for (first, second, shown) in [
+        ("8:30", "31/12/2026", "31/12/2026"),
+        ("8:30", "31/12/2026 18:00", "31/12/2026 18:00"),
+        ("31/12/2026", "8:30", "8:30"),
+        ("31/12/2026", "8:30 pm", "8:30 PM"),
+        ("31/12/2026 18:00", "8:30", "8:30"),
+        ("5%", "8:30", "8:30"),
+        ("31/12/2026", "5%", "5%"),
+        // The same kind keeps the format of the cell.
+        ("31 Dec 2026", "30/12/2026", "30 Dec 2026"),
+        ("8:30 pm", "18:00", "6:00 PM"),
+    ] {
+        let shows = after("dd/MM/yyyy", first, second).1;
+        assert_eq!(shows, shown, "{first}, then {second}");
+    }
 }
 
 #[test]

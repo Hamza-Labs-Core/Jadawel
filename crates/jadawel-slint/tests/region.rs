@@ -49,7 +49,7 @@ fn what_is_typed_becomes_what_it_says() {
     .unwrap();
     use_region(Region {
         dates: DateStyle::from_pattern("dd/MM/yyyy"),
-        ..Default::default()
+        has_decimal_comma: Some(false),
     });
     let pictures = std::env::var_os("JADAWEL_SNAPSHOT_DIR").map(std::path::PathBuf::from);
     for rtl in [false, true] {
@@ -58,7 +58,7 @@ fn what_is_typed_becomes_what_it_says() {
         let typed = [
             ("1,000", "1,000", "1000"),
             ("٥٠", "50", "50"),
-            ("5%", "5%", "0.05"),
+            ("5%", "5%", "5%"),
             ("31/12/2026", "31/12/2026", "31/12/2026"),
             (named, named, "31/12/2026"),
             ("18:30", "18:30", "18:30"),

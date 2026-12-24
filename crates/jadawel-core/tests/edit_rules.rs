@@ -5,6 +5,7 @@ use jadawel_core::losses::losses_on_save;
 use jadawel_core::model::{Color, MergedRange};
 use jadawel_core::rules::*;
 use jadawel_core::table::DxfStyle;
+use jadawel_core::typing::Region;
 use jadawel_core::{
     read_rule_areas, rule_areas_text, write_xlsx, EditSession, ExcelKind, SourceFormat, Workbook,
 };
@@ -18,7 +19,17 @@ fn open(package: &Package) -> EditSession {
 
 /// A is 1 to 10 and B is 10 to 100.
 fn book() -> EditSession {
-    open(&Package::new())
+    let mut s = open(&Package::new());
+    s.set_region(with_point());
+    s
+}
+
+/// Where a comma stands between thousands.
+fn with_point() -> Region {
+    Region {
+        has_decimal_comma: Some(false),
+        ..Default::default()
+    }
 }
 
 fn with_rules(rules: &str) -> EditSession {
@@ -620,6 +631,7 @@ fn a_lost_rule_is_still_named_after_another_is_added() {
 #[test]
 fn a_lost_rule_is_named_in_a_workbook_that_was_never_a_file() {
     let mut s = EditSession::new_blank(false);
+    s.set_region(with_point());
     s.add_sheet("Two", false).unwrap();
     add(&mut s, "A1:A10", RuleTest::Formula("=$B1>5".into()));
     assert!(losses_on_save(s.workbook()).is_empty());
@@ -646,6 +658,7 @@ fn a_number_is_never_taken_for_a_text() {
         "1,00,000",
         "1،000",
         "12:30",
+        "2025-12-31 8-10",
         "5 PM",
         "$5",
         "(5)",
@@ -662,10 +675,27 @@ fn a_number_is_never_taken_for_a_text() {
         add(&mut s, "A1:A10", greater(&quoted));
         assert_eq!(told(&s)[0].0.test, greater(&quoted));
     }
+    let region = with_point();
     for (typed, number) in [("1,000", 1000.), ("٥٠", 50.), (" 7 ", 7.), ("1.5", 1.5)] {
-        assert_eq!(typed_number(typed), Some(number), "{typed}");
+        assert_eq!(typed_number(typed, region), Some(number), "{typed}");
     }
-    assert_eq!(typed_number("1,5"), None);
+    assert_eq!(typed_number("1,5", region), None);
+    // Where a comma may stand before the parts of one, it is not a thousand.
+    for has_decimal_comma in [Some(true), None] {
+        let region = Region {
+            has_decimal_comma,
+            ..region
+        };
+        assert_eq!(typed_number("1,500", region), None);
+        s.set_region(region);
+        for typed in ["1,500", "1,500%"] {
+            let test = RuleTest::Compare(Compare::Less, typed.into(), String::new());
+            let text = message(s.add_format_rule(0, &areas("A1:A10"), &spec(test)));
+            assert!(text.contains(NUMBER_LIKE_MESSAGE), "{typed}: {text}");
+        }
+        add(&mut s, "A1:A10", greater("١٬٥٠٠"));
+        assert_eq!(told(&s)[0].0.test, greater("1500"));
+    }
 }
 
 #[test]

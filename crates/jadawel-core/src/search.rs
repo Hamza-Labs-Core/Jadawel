@@ -318,8 +318,8 @@ impl FindMatcher {
 }
 
 impl Workbook {
-    /// What is typed to get this cell: its formula with the `=`, a date or a time by its digits, or
-    /// the plain value.
+    /// What is typed to get this cell: its formula with the `=`, a date or a time by its digits,
+    /// a percentage with its sign, or the plain value.
     pub fn input_text(&self, cell: &Cell) -> String {
         if let Some(formula) = &cell.formula {
             return format!("={}", self.shown_formula(formula));
@@ -328,7 +328,7 @@ impl Workbook {
             return cell.value.to_plain_string();
         };
         self.format_code_for(cell.style_id)
-            .and_then(|code| crate::typing::moment_text(self, *n, code))
+            .and_then(|code| crate::typing::number_text(self, *n, code))
             .unwrap_or_else(|| n.to_string())
     }
 }

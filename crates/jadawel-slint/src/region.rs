@@ -41,7 +41,7 @@ fn of_computer() -> Region {
             // Others have years that could be ours.
             _ => None,
         }),
-        has_decimal_comma: value("sDecimal").is_some_and(|sign| sign == ","),
+        has_decimal_comma: value("sDecimal").and_then(|sign| is_comma(&sign)),
     }
 }
 
@@ -64,8 +64,16 @@ fn of_computer() -> Region {
                 has_short_years: own.dates.is_some_and(|own| own.has_short_years),
                 ..style
             }),
-        ..own
+        // A language such as Arabic has it in some countries and not in others.
+        has_decimal_comma: is_comma(&locale.decimalSeparator().to_string()),
     }
+}
+
+/// Whether this sign before the parts of one is a comma. `None` if there is no sign.
+#[cfg(any(windows, target_os = "macos"))]
+fn is_comma(sign: &str) -> Option<bool> {
+    let sign = sign.trim();
+    (!sign.is_empty()).then_some(sign == ",")
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -106,18 +114,42 @@ fn of_locale(name: &str) -> Region {
         _ => (DateOrder::DayFirst, '/'),
     };
     let has_own_calendar = matches!(country, "TH" | "IR" | "AF" | "TW" | "ET" | "NP");
-    let has_point = matches!(
-        language,
-        "en" | "ar" | "zh" | "ja" | "ko" | "th" | "he" | "hi" | "ur" | "fa" | "bn" | "ms" | "fil"
-    );
     Region {
         dates: (!has_own_calendar).then_some(DateStyle {
             order,
             separator,
             has_short_years: country != "SA",
         }),
-        has_decimal_comma: !has_point && !matches!(country, "US" | "MX" | "CH"),
+        has_decimal_comma: has_decimal_comma(language, country),
     }
+}
+
+/// Whether `1,5` is one and a half, by the Unicode data of the languages and countries.
+/// `None` where it is not sure, or has changed.
+fn has_decimal_comma(language: &str, country: &str) -> Option<bool> {
+    Some(match (language, country) {
+        ("ar", "DZ" | "LY" | "MA" | "TN") => true,
+        ("ar", "LB" | "MR") => return None,
+        ("ar", _) => false,
+        ("en", "AT" | "BE" | "DE" | "DK" | "FI" | "ID" | "NL" | "SE" | "SI") => true,
+        (
+            "en",
+            "AU" | "BW" | "CA" | "CH" | "GB" | "GH" | "HK" | "IE" | "IL" | "IN" | "JM" | "KE"
+            | "MT" | "MY" | "NG" | "NZ" | "PH" | "PK" | "SG" | "TZ" | "UG" | "US" | "ZM" | "ZW",
+        ) => false,
+        ("de" | "it", "CH") | ("de", "LI") => false,
+        ("es", "AR" | "BO" | "CL" | "CO" | "CR" | "EC" | "ES" | "PY" | "UY" | "VE") => true,
+        ("es", "DO" | "GT" | "HN" | "MX" | "NI" | "PA" | "PE" | "PR" | "SV" | "US") => false,
+        (
+            "bg" | "ca" | "cs" | "da" | "de" | "el" | "et" | "eu" | "fi" | "fr" | "gl" | "hr"
+            | "hu" | "id" | "is" | "it" | "lt" | "lv" | "nb" | "nl" | "nn" | "no" | "pl" | "pt"
+            | "ro" | "ru" | "sk" | "sl" | "sr" | "sv" | "tr" | "uk" | "vi",
+            _,
+        ) => true,
+        ("ms", "MY" | "SG") => false,
+        ("bn" | "fil" | "he" | "hi" | "ja" | "ko" | "th" | "ur" | "zh", _) => false,
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -140,8 +172,29 @@ mod tests {
         ] {
             assert_eq!(order(name), wanted, "{name}");
         }
-        assert!(of_locale("de_DE.UTF-8").has_decimal_comma);
-        assert!(!of_locale("ar_EG").has_decimal_comma);
+    }
+
+    #[test]
+    fn locales_say_whether_a_comma_stands_before_the_parts_of_one() {
+        for (names, wanted) in [
+            (
+                "ar_MA ar_DZ ar_TN ar_LY en_DE en_NL en_AT en_ID fr_CH fr_FR.UTF-8 de_DE@euro \
+                 pt_BR es_ES tr_TR",
+                Some(true),
+            ),
+            (
+                "ar_EG ar_SA ar_AE en_US.UTF-8 en_GB de_CH it_CH es_MX he_IL zh-Hans-CN",
+                Some(false),
+            ),
+            // Not sure, or not a region at all.
+            ("ar_LB en_FR en_ZA xx_YY de C.UTF-8 POSIX", None),
+        ] {
+            for name in names.split_whitespace() {
+                assert_eq!(of_locale(name).has_decimal_comma, wanted, "{name}");
+            }
+        }
+        assert_eq!(of_locale("").has_decimal_comma, None);
+        assert_eq!(Region::default().has_decimal_comma, None);
         // Whatever this computer says can be read.
         of_computer();
     }
