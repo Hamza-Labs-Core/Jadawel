@@ -501,3 +501,72 @@ fn a_total_row_is_the_sum_that_was_asked_for() {
         );
     }
 }
+
+#[test]
+fn totals_of_rows_stay_out_of_a_column_of_numbers() {
+    let mut s = session(&[
+        ("A1", "ID"),
+        ("B1", "Amount"),
+        ("C1", "Pieces"),
+        ("A2", "1"),
+        ("B2", "5"),
+        ("C2", "1"),
+        ("A3", "2"),
+        ("B3", "7"),
+        ("C3", "2"),
+        ("A4", "3"),
+        ("A5", "4"),
+    ]);
+    s.format_as_table(0, at("A1:C5"), &sales()).unwrap();
+    put(&mut s, "H1", "=SUM(Sales[Amount])");
+    let refused = malformed(jadawel_core::edit::IN_TABLE_MESSAGE.into());
+    for area in ["B4:C5", "B4:B5"] {
+        assert_eq!(fill(&mut s, area).unwrap_err(), refused, "{area}");
+    }
+    let shown = ["B4", "C4", "B5", "C5", "H1"].map(|cell| shown(&s, cell));
+    assert_eq!(shown, ["", "", "", "", "12"]);
+
+    // An empty column is for them.
+    for area in ["C2:C4", "B2:C4"] {
+        let mut s = session(&[
+            ("A1", "Name"),
+            ("B1", "Amount"),
+            ("C1", "Sum"),
+            ("A2", "Mona"),
+            ("B2", "5"),
+            ("A3", "Omar"),
+            ("B3", "7"),
+            ("A4", "Sara"),
+            ("B4", "8"),
+        ]);
+        s.format_as_table(0, at("A1:C4"), &sales()).unwrap();
+        put(&mut s, "H1", "=SUM(Sales[Amount])");
+        fill(&mut s, area).unwrap();
+        let shown = ["C2", "C3", "C4", "C5", "H1"].map(|cell| shown(&s, cell));
+        assert_eq!(shown, ["5", "7", "8", "", "20"], "{area}");
+    }
+}
+
+#[test]
+fn a_table_at_the_end_of_the_sheet_gets_no_total_row() {
+    let mut s = session(&[
+        ("A1048574", "Name"),
+        ("B1048574", "Amount"),
+        ("A1048575", "Mona"),
+        ("B1048575", "5"),
+        ("A1048576", "Omar"),
+    ]);
+    let range = at("A1048574:B1048576");
+    s.format_as_table(0, range, &sales()).unwrap();
+    let found = auto_sum(s.workbook(), 0, at("B1048575:B1048576")).unwrap();
+    let AutoSum::TableTotal { table, columns } = found else {
+        panic!("{found:?}");
+    };
+    let error = s.add_total_row(0, table, &columns, "Total").unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        malformed(jadawel_core::edit::SHEET_END_MESSAGE.into())
+    );
+    assert_eq!(s.workbook().sheets[0].tables[0].range, range);
+    assert_eq!(shown(&s, "B1048576"), "");
+}

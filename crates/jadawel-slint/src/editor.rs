@@ -976,6 +976,9 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             jadawel_core::edit::TABLE_ROOM_MESSAGE => {
                 "لا مكان لهذا الصف. أضف صفًا فارغًا بجوار الجدول أولًا."
             }
+            jadawel_core::edit::SHEET_END_MESSAGE => {
+                "ينتهي الجدول في آخر صف من الورقة، فلا مكان لصف الإجمالي."
+            }
             jadawel_core::edit::CELL_FORMATS_MESSAGE => {
                 "سيصبح في المصنف من تنسيقات الخلايا أكثر مما يتسع له Excel. استخدم تنسيقات موجودة فيه."
             }
@@ -3100,6 +3103,14 @@ mod arabic_text_tests {
 
         let undo_err = JadawelError::MalformedContent("Undo unavailable".into());
         let ar_undo = editor_error(&undo_err, true);
+        for (message, arabic) in [
+            (jadawel_core::edit::IN_TABLE_MESSAGE, "لا يوضع المجموع"),
+            (jadawel_core::edit::SHEET_END_MESSAGE, "ينتهي الجدول"),
+        ] {
+            let error = JadawelError::MalformedContent(message.into());
+            assert!(editor_error(&error, true).starts_with(arabic));
+            assert_eq!(editor_error(&error, false), message);
+        }
         assert!(
             ar_undo.contains("128") && ar_undo.contains("16 MiB"),
             "ar={ar_undo}"

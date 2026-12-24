@@ -17,6 +17,9 @@ pub const TABLE_ROWS_MESSAGE: &str = "A table needs a row under its header.";
 /// Shown when a header or total row would split the cells beside a table.
 pub const TABLE_ROOM_MESSAGE: &str =
     "There is no room for this row. Make an empty row next to the table first.";
+/// Shown when a table that ends in the last row of a sheet is to get a total row.
+pub const SHEET_END_MESSAGE: &str =
+    "The table ends in the last row of the sheet, so there is no room for a total row.";
 
 /// The totals that a column can have, as files name them, with their code in `SUBTOTAL`.
 const TOTALS: [(&str, u32); 8] = [
@@ -595,7 +598,10 @@ impl EditSession {
         let table = self.table(sheet, id)?.clone();
         let row = if on {
             let row = table.range.end_row + 1;
-            if row < MAX_EXCEL_ROWS && !self.is_free(sheet, row, &table) {
+            if row >= MAX_EXCEL_ROWS {
+                return Err(JadawelError::MalformedContent(SHEET_END_MESSAGE.into()));
+            }
+            if !self.is_free(sheet, row, &table) {
                 self.make_room(sheet, row, &table, true)?;
             }
             row

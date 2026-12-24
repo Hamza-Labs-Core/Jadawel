@@ -237,6 +237,17 @@ impl Finder<'_> {
         tables.position(|table| table.range.contains(row, col) && !table.is_total_row(row))
     }
 
+    /// Whether there are numbers or dates in the data of a column of a table. Totals of rows
+    /// are something else, and would be added up with them.
+    fn has_numbers(&self, table: &Table, col: u32) -> bool {
+        let rows = table.data_row_bounds().into_iter();
+        let mut data = rows.flat_map(|(a, b)| a..=b);
+        data.any(|row| {
+            let content = self.content(row, col, Axis::Column);
+            !matches!(content, Content::Empty | Content::Other)
+        })
+    }
+
     /// Whether the total row of a table can add up a column. It takes all of the column, so
     /// there can be no dates in it.
     fn adds_up(&self, table: &Table, col: u32) -> Result<bool> {
@@ -259,8 +270,17 @@ impl Finder<'_> {
     fn table_total(&self, totals: &[(u32, u32, MergedRange)]) -> Result<Option<AutoSum>> {
         let page = self.sheet;
         let mut tables = Vec::with_capacity(totals.len());
+        // The column that totals of rows were found to fit in. It is looked at once.
+        let mut free = None;
         for &(row, col, cells) in totals {
             if cells.start_col != col {
+                let inside = self.table_with(row, col).map(|index| (index, col));
+                if let Some((index, _)) = inside.filter(|_| inside != free) {
+                    if self.has_numbers(&page.tables[index], col) {
+                        return Err(refuse(IN_TABLE_MESSAGE));
+                    }
+                    free = inside;
+                }
                 tables.push(None);
                 continue;
             }
