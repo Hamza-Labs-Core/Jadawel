@@ -162,9 +162,12 @@ pub(crate) fn from_comma(formula: &str) -> Option<Cow<'_, str>> {
     let chars: Vec<char> = formula.chars().collect();
     let mut out = String::with_capacity(formula.len());
     let (mut is_known, mut has_decimals, mut has_commas) = (true, false, false);
-    // The last piece that is not a space.
+    // The last piece that is not a space, and whether it is a number with a comma.
     let mut last = None;
+    let mut ends_in_decimal = false;
     pieces(&chars, ',', |piece, text| {
+        // `3,5:7` is no range of rows.
+        is_known &= !(ends_in_decimal && text == [':']);
         match (piece, text) {
             (Piece::Number, text) => {
                 let has_decimal = text.contains(&',');
@@ -189,6 +192,7 @@ pub(crate) fn from_comma(formula: &str) -> Option<Cow<'_, str>> {
         }
         if !text[0].is_whitespace() {
             last = Some((piece, text[0]));
+            ends_in_decimal = piece == Piece::Number && text.contains(&',');
         }
     });
     (is_known && !(has_decimals && has_commas)).then(|| out.into())
@@ -236,6 +240,7 @@ mod tests {
             "SUM(1, 5,2)",
             "ROUND(A1,2)+1,5",
             "SUM(1:3,5)",
+            "SUM(3,5:7)",
         ] {
             assert_eq!(from_comma(typed), None, "{typed}");
         }
@@ -258,6 +263,7 @@ mod tests {
             "SUM({1;2},5)",
             "IFERROR(#REF!,0)",
             "COUNTIF(A1:A9,5)",
+            "SUM(A1,5:7)",
             "IF(A1=\"x\",1)",
             "ROUND('a b'!A1,2)",
         ] {

@@ -80,6 +80,23 @@ fn every_place_is_replaced_in_one_undo_step() {
     assert_eq!(s.revision(), revision);
 }
 
+/// A space that does not break a line is replaced alone, and never the usual ones with it.
+#[test]
+fn special_spaces_are_not_the_usual_ones() {
+    let rows: &[&[&str]] = &[&["John Smith"], &["a\u{a0}b"]];
+    for (query, wanted) in [
+        ("\u{a0}", ["John Smith", "ab"]),
+        (" ", ["JohnSmith", "a\u{a0}b"]),
+    ] {
+        let mut s = session(rows);
+        assert_eq!(swap(&mut s, query, "", VALUES, SHEET), report(1, 0));
+        assert_eq!([typed(&s, 0, 0, 0), typed(&s, 0, 1, 0)], wanted);
+    }
+    // Between words, the usual one finds both.
+    let mut s = session(&[&["1\u{a0}234 m"], &["1 234 m"]]);
+    assert_eq!(swap(&mut s, "1 234", "5", VALUES, SHEET), report(2, 0));
+}
+
 #[test]
 fn arabic_is_replaced_with_its_marks() {
     let mut s = session(&[&["الأُسْتاذ أحمد"], &["احمد"], &["كتـاب"]]);
