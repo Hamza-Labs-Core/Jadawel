@@ -91,7 +91,8 @@ impl Totals {
                     let plain = !text.is_empty()
                         && text.chars().count() <= 255
                         && !text.chars().any(char::is_control);
-                    (plain.then_some(text), None, None)
+                    let label = plain.then(|| crate::xml_text::to_attribute(&text).into_owned());
+                    (label, None, None)
                 }
                 (None, Content::Formula(_)) => (None, None, None),
             };

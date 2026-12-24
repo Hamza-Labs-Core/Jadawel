@@ -58,6 +58,8 @@ const FUNCTIONS: &[&str] = &[
 
 /// How many numbers may be kept for the formulas that come next.
 const MAX_HELD: usize = 2_000_000;
+/// Sums of squares below this have lost digits.
+const SMALLEST: f64 = 1e-290;
 
 pub(super) fn is_known(name: &str) -> bool {
     FUNCTIONS.binary_search(&name).is_ok()
@@ -130,6 +132,7 @@ struct Spread {
     count: f64,
     mean: f64,
     squares: f64,
+    is_lost: bool,
 }
 
 impl Spread {
@@ -139,6 +142,7 @@ impl Spread {
             count: line.count,
             mean: line.mean.0,
             squares: line.products,
+            is_lost: line.is_lost,
         }
     }
 
@@ -160,6 +164,8 @@ struct Line {
     /// The squares of the distances from the mean, for both sides.
     squares: (f64, f64),
     products: f64,
+    /// Whether there are distances whose squares are too small for a number.
+    is_lost: bool,
 }
 
 impl Line {
@@ -179,16 +185,20 @@ impl Line {
             (0., 0.)
         };
         let (mut squares, mut products) = ((0., 0.), 0.);
+        let (mut far_a, mut far_b) = (false, false);
         for (a, b) in points {
             let (a, b) = (a - mean.0, b - mean.1);
             squares = (squares.0 + a * a, squares.1 + b * b);
             products += a * b;
+            far_a |= a != 0.;
+            far_b |= b != 0.;
         }
         Self {
             count,
             mean: (first.0 + mean.0, first.1 + mean.1),
             squares,
             products,
+            is_lost: (far_a && squares.0 < SMALLEST) || (far_b && squares.1 < SMALLEST),
         }
     }
 
@@ -409,6 +419,11 @@ impl EvalCtx<'_, '_> {
                     {
                         return ctx.not_described();
                     }
+                    let is_spread =
+                        name == "DEVSQ" || name.starts_with("STDEV") || name.starts_with("VAR");
+                    if is_spread && Spread::of(&numbers).is_lost {
+                        return ctx.not_described();
+                    }
                     of_numbers(name, &numbers)
                 })
             }
@@ -475,7 +490,7 @@ impl EvalCtx<'_, '_> {
         let found = self.held(|ctx| {
             let line = Line::of(ctx.pairs_of(wb, at, a, b)?.into_iter());
             let sums = [line.squares.0, line.squares.1, line.products];
-            if sums.iter().any(|sum| !sum.is_finite()) {
+            if line.is_lost || sums.iter().any(|sum| !sum.is_finite()) {
                 return ctx.not_described();
             }
             Ok(line)
@@ -487,12 +502,17 @@ impl EvalCtx<'_, '_> {
     }
 
     /// Keep the result that the file has.
-    fn not_described<T>(&mut self) -> Attempt<T> {
+    pub(super) fn not_described<T>(&mut self) -> Attempt<T> {
         self.unsupported = true;
         Err(CellError::Value)
     }
 
-    fn single_number(&mut self, wb: &Workbook, at: CellCoord, arg: &Expr) -> Attempt<f64> {
+    pub(super) fn single_number(
+        &mut self,
+        wb: &Workbook,
+        at: CellCoord,
+        arg: &Expr,
+    ) -> Attempt<f64> {
         let value = self.value(wb, at, arg)?;
         self.unsupported |= unknown(&value);
         coerce_number(&value)
@@ -840,7 +860,7 @@ impl EvalCtx<'_, '_> {
         let line = Line::of(ys.iter().copied().zip(xs.iter().copied()));
         let squares: f64 = xs.iter().map(|x| x * x).sum();
         let products: f64 = xs.iter().zip(&ys).map(|(x, y)| x * y).sum();
-        if (has_constant && line.squares.1 == 0.) || squares == 0. {
+        if line.is_lost || (has_constant && line.squares.1 == 0.) || squares == 0. {
             // There is more than one such line.
             return self.not_described();
         }

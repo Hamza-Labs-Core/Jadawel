@@ -137,6 +137,7 @@ fn settle(wb: &Workbook, at: CellCoord, expr: &mut Expr, asked: Asked, names: us
                                 || settle(wb, at, &mut arg.clone(), Asked::Inside, names)
                         });
                 }
+                "REGEXEXTRACT" if texts::is_one_match(args) => {}
                 name if is_spilling(name) && matches!(asked, Asked::Inside | Asked::Element) => {
                     return false;
                 }
