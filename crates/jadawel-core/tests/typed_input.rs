@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! What becomes of numbers, dates and times that somebody types in a cell.
 use jadawel_core::typing::{DateStyle, Region};
-use jadawel_core::{CellValue, EditSession, StylePatch};
+use jadawel_core::{CellValue, EditSession, MetricTextMeasurer, StylePatch};
 
 fn region(pattern: &str) -> Region {
     Region {
@@ -278,6 +278,39 @@ fn numbers_in_a_cell_for_percentages_are_percentages() {
         s.set_cell_input(0, 0, 0, &text).unwrap();
         assert_eq!(value(&s), before, "{text}");
     }
+}
+
+/// `31 Dec 2026` without its first digits would be `Dec 2026`.
+#[test]
+fn a_column_grows_for_what_is_typed() {
+    let mut s = book("dd/MM/yyyy");
+    s.set_text_measurer(std::sync::Arc::new(MetricTextMeasurer));
+    let width = |s: &EditSession, col: u32| s.workbook().sheets[0].col_width_px(col);
+    let usual = width(&s, 0);
+    s.set_cell_input(0, 0, 0, "5%").unwrap();
+    assert_eq!(width(&s, 0), usual);
+    s.set_cell_input(0, 1, 0, "31 Dec 2026").unwrap();
+    let wide = width(&s, 0);
+    assert!(wide > usual);
+    // It can grow again, and it does not shrink.
+    s.set_cell_input(0, 2, 0, "31 December 2026 18:00:00")
+        .unwrap();
+    assert!(width(&s, 0) > wide);
+    let widest = width(&s, 0);
+    s.set_cell_input(0, 3, 0, "31/12/2026").unwrap();
+    assert_eq!(width(&s, 0), widest);
+    // It is a part of the edit.
+    assert!(s.undo() && s.undo());
+    assert_eq!(width(&s, 0), wide);
+    assert!(s.undo());
+    assert_eq!(width(&s, 0), usual);
+    // Texts and widths that somebody chose stay as they are.
+    s.set_cell_input(0, 0, 1, "A text that is wider than its column")
+        .unwrap();
+    assert_eq!(width(&s, 1), usual);
+    s.set_col_widths(0, 2..=2, 30.).unwrap();
+    s.set_cell_input(0, 0, 2, "31/12/2026").unwrap();
+    assert_eq!(width(&s, 2), 30.);
 }
 
 #[test]

@@ -350,7 +350,7 @@ fn share_text(n: f64) -> String {
 /// number itself.
 pub(crate) fn number_text(wb: &Workbook, n: f64, code: &str) -> Option<String> {
     if is_percent(code) {
-        return Some(share_text(n)).filter(|_| n.is_finite());
+        return n.is_finite().then(|| share_text(n));
     }
     let (pattern, _) = date_pattern(code)?;
     let reads = |text: &str| {

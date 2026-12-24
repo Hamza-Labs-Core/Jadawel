@@ -110,7 +110,7 @@ fn ranges_styles_and_structure() {
         act(&w, insert, 0);
         assert_eq!(w.get_draft(), "");
         act(&w, delete, 0);
-        assert_eq!(w.get_draft(), "0.5");
+        assert_eq!(w.get_draft(), "50%");
     }
     act(&w, A::Freeze, 0);
     assert!(w.get_frozen());

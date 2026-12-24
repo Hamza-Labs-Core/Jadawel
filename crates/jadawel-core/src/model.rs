@@ -586,6 +586,8 @@ impl MergedRange {
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ColumnSpec {
     pub width_px: Option<f32>,
+    /// The width came from a number that was typed, not from the user, and can still grow.
+    pub fitted: bool,
     pub hidden: bool,
     pub default_style_id: Option<usize>,
     /// Depth in the outline, from 1 to 7 in a group.

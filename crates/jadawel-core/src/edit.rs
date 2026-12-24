@@ -995,6 +995,7 @@ impl EditSession {
         if wraps || sheet.rows.get(&row).is_some_and(|spec| spec.fitted) {
             self.refit_rows(sheet_idx, row..=row);
         }
+        self.widen_for_number(sheet_idx, row, col);
         Ok(report)
     }
 
@@ -2342,6 +2343,7 @@ impl EditSession {
             entry.hidden = false;
             // Excel max column width is 255 characters = 255 * 7 + 5 = 1790 logical px.
             entry.width_px = Some(width_px.clamp(MIN_CELL_SIZE_PX, 1790.0));
+            entry.fitted = false;
         }
         Ok(())
     }
