@@ -7,6 +7,7 @@ use super::plan::Plan;
 use super::xml::{elements, raw, Edits};
 use super::{address, MAIN};
 use crate::model::CellValue;
+use crate::xml_text::from_file;
 
 pub(super) struct Strings {
     /// The strings of the file, by the address of their `Arc`.
@@ -49,7 +50,7 @@ impl Strings {
                     text: elements(si)
                         .next()
                         .filter(|part| part.tag_name().name() == "t")
-                        .map(|part| part.text().unwrap_or_default().to_owned()),
+                        .map(|part| from_file(part.text().unwrap_or_default()).into_owned()),
                     place: None,
                 })
                 .collect(),
@@ -63,7 +64,7 @@ impl Strings {
             let mut parts = elements(item);
             if let (Some(text), None) = (parts.next(), parts.next()) {
                 if text.tag_name().name() == "t" {
-                    let text = text.text().unwrap_or_default().to_owned();
+                    let text = from_file(text.text().unwrap_or_default()).into_owned();
                     strings.plain.entry(text).or_insert(index);
                 }
             }

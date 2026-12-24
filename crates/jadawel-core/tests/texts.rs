@@ -1,14 +1,33 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Functions for texts. Most of the texts and results are those that Microsoft has in the
 //! description of each function.
+use jadawel_core::typing::Region;
 use jadawel_core::{model::CellValue, parse_bytes, EditSession, SecurityLimits};
+use std::time::{Duration, Instant};
 
 mod cells;
 use cells::*;
 
+/// A computer that writes `1,234.5`, and one that writes `1.234,5`.
+const POINT: Region = Region {
+    dates: None,
+    has_decimal_comma: Some(false),
+    thousands: Some(','),
+};
+const COMMA: Region = Region {
+    dates: None,
+    has_decimal_comma: Some(true),
+    thousands: Some('.'),
+};
+
 /// What a formula shows beside some texts in A1, A2 and so on.
 fn result(texts: &[&str], formula: &str) -> String {
+    result_in(POINT, texts, formula)
+}
+
+fn result_in(region: Region, texts: &[&str], formula: &str) -> String {
     let mut s = session(&[]);
+    s.set_region(region);
     for (row, text) in (1..).zip(texts) {
         put(&mut s, &format!("A{row}"), &format!("'{text}"));
     }
@@ -68,6 +87,7 @@ fn results_are_those_of_excel() {
         ("FIXED(-1234.567,-1,TRUE)", "-1230"),
         ("FIXED(44.332)", "44.33"),
         ("NUMBERVALUE(\"2.500,27\",\",\",\".\")", "2500.27"),
+        ("NUMBERVALUE(\"1 234,5\",\",\",\" \")", "1234.5"),
         ("NUMBERVALUE(\"3.5%\")", "0.035"),
         ("NUMBERVALUE(\"9%%\")", "0.0009"),
         ("NUMBERVALUE(\" 3 000  \")", "3000"),
@@ -285,12 +305,110 @@ fn patterns_find_and_replace() {
     ] {
         assert_eq!(result(&[text], formula), wanted, "{formula} of {text}");
     }
-    let found = filled(
-        "DylanWilliams",
-        "REGEXEXTRACT(A1,\"[A-Z][a-z]+\",1)",
-        "C1:C3",
-    );
-    assert_eq!(found, "Dylan;Williams;");
+}
+
+/// Microsoft does not say where they go. Two others do: "Multiple matches are returned in an
+/// array that spills to the right" (<https://exceljet.net/functions/regexextract-function>),
+/// and "in the adjacent cells"
+/// (<https://www.ablebits.com/office-addins-blog/excel-regexextract-function/>).
+#[test]
+fn all_matches_of_a_pattern_are_beside_each_other() {
+    let formula = "REGEXEXTRACT(A1,\"[A-Z][a-z]+\",1)";
+    let found = filled("DylanWilliams", formula, "C1:E2");
+    assert_eq!(found, "Dylan,Williams,;,,");
+}
+
+/// The signs that are left out are those of the computer.
+#[test]
+fn numbers_in_texts_have_the_signs_of_the_region() {
+    let swiss = Region {
+        thousands: Some('’'),
+        ..POINT
+    };
+    let french = Region {
+        thousands: Some('\u{202f}'),
+        ..COMMA
+    };
+    let unknown = Region::default();
+    for (region, formula, wanted) in [
+        (POINT, "NUMBERVALUE(\"1,5\")", "15"),
+        (COMMA, "NUMBERVALUE(\"1,5\")", "1,5"),
+        (COMMA, "NUMBERVALUE(\"1.234,5\")", "1234,5"),
+        (french, "NUMBERVALUE(\"1\u{202f}234,5\")", "1234,5"),
+        (unknown, "NUMBERVALUE(\"1,5\")", "#UNKNOWN!"),
+        (unknown, "NUMBERVALUE(\"15%\")", "0.15"),
+        (unknown, "NUMBERVALUE(\"2.500,27\",\",\",\".\")", "2500.27"),
+        (COMMA, "FIXED(1234567/1000;1)", "1.234,6"),
+        (swiss, "FIXED(1234.567,1)", "1’234.6"),
+        (french, "FIXED(1234567/1000;1)", "1\u{202f}234,6"),
+        (unknown, "FIXED(1234.567,1)", "#UNKNOWN!"),
+        (unknown, "FIXED(1234.567,0)", "#UNKNOWN!"),
+        (unknown, "FIXED(1234.567,0,TRUE)", "1235"),
+        (unknown, "FIXED(12.6,0)", "13"),
+    ] {
+        assert_eq!(result_in(region, &[], formula), wanted, "{formula}");
+    }
+}
+
+/// Each of these ran far longer than a formula may.
+#[test]
+fn many_matches_in_a_long_text_end_in_time() {
+    for formula in [
+        "LEN(REGEXREPLACE(REPT(\"A\",32767),\".*[^A-Z]|[A-Z]\",\"x\"))",
+        "LEN(REGEXREPLACE(REPT(\"A\",32767),\".*[^A-Z]|[A-Z]\",\"x\",-1))",
+        "COLUMNS(REGEXEXTRACT(REPT(\"A\",32767),\".*[^A-Z]|[A-Z]\",1))",
+    ] {
+        let start = Instant::now();
+        let shown = result(&[], formula);
+        let taken = start.elapsed();
+        assert!(taken < Duration::from_secs(8), "{formula} took {taken:?}");
+        // A fast computer may work it out.
+        assert!(
+            ["#LIMIT!", "32767"].contains(&&*shown),
+            "{formula}: {shown}"
+        );
+    }
+    // One search alone would be too long.
+    let formula = "REGEXTEST(REPT(\"a\",32767),\"[a-z]{1000}b\")";
+    assert_eq!(result(&[], formula), "#LIMIT!");
+}
+
+/// What Excel's file format has for letters that XML does not allow.
+#[test]
+fn letters_without_a_place_in_xml_come_back_from_a_file() {
+    let s = session(&[
+        ("A1", "=\"a\"&CHAR(1)&\"b\""),
+        ("A2", "=CHAR(8)&CHAR(13)&CHAR(10)"),
+        ("A3", "'_x0001_ and _x005F_"),
+        ("A4", "=REPLACE(A3,1,0,\"\")"),
+        ("A5", "plain_text"),
+    ]);
+    let bytes = saved(&s);
+    let part = |name: &str| {
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+        let mut out = String::new();
+        std::io::Read::read_to_string(&mut zip.by_name(name).unwrap(), &mut out).unwrap();
+        out
+    };
+    let cells = part("xl/worksheets/sheet1.xml");
+    assert!(cells.contains("<v>a_x0001_b</v>"), "{cells}");
+    assert!(cells.contains("<v>_x0008__x000D_\n</v>"), "{cells}");
+    let strings = part("xl/sharedStrings.xml");
+    let escaped = "_x005F_x0001_ and _x005F_x005F_";
+    assert!(strings.contains(escaped), "{strings}");
+    assert!(strings.contains("plain_text"), "{strings}");
+    let open =
+        |bytes: &[u8]| parse_bytes(bytes, Some("a.xlsx"), &SecurityLimits::default()).unwrap();
+    let mut again = EditSession::from_workbook(open(&bytes));
+    for cell in ["A1", "A2", "A3", "A4", "A5"] {
+        assert_eq!(value(&again, cell), value(&s, cell), "{cell}");
+    }
+    // Saved once more after a change, with the strings that the file has already.
+    put(&mut again, "B1", "new");
+    let last = EditSession::from_workbook(open(&saved(&again)));
+    for cell in ["A1", "A2", "A3", "A4", "A5"] {
+        assert_eq!(value(&last, cell), value(&s, cell), "{cell}");
+    }
 }
 
 /// Each of these depends on something that Microsoft does not describe.
@@ -304,6 +422,11 @@ fn what_is_not_described_is_not_known() {
         "REGEXREPLACE(\"abc\",\"b\",\"$1\")",
         "REGEXEXTRACT(\"محمد\",\"\\w+\")",
         "REGEXEXTRACT(\"ab\",\"(a)(b)\",2)",
+        "REGEXREPLACE(\"10 m²\",\"\\W\",\"\")",
+        "REGEXEXTRACT(\"مُحَمَّد\",\"\\w+\")",
+        "FIND(\"\",\"abc\",4)",
+        "SEARCH(\"\",\"abc\",9)",
+        "VALUE(\"5\"&CHAR(160))",
         "CODE(\"é\")",
         "CHAR(200)",
         "UPPER(\"straße\")",
@@ -380,6 +503,8 @@ fn errors_and_counts_are_not_passed_over() {
         ("RIGHT(\"abc\",-1)", "#VALUE!"),
         ("RIGHT(\"abc\",0)", ""),
         ("FIND(\"a\",\"abc\",0)", "#VALUE!"),
+        ("FIND(\"\",\"abc\",3)", "3"),
+        ("FIND(\"\",\"\")", "1"),
         ("SUBSTITUTE(\"aaa\",\"a\",\"b\",0)", "#VALUE!"),
         ("SUBSTITUTE(\"aaa\",\"a\",\"b\",9)", "aaa"),
         ("SEARCH(\"b?d\",\"abcd\")", "2"),

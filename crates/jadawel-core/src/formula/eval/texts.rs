@@ -207,6 +207,23 @@ fn written(value: &CellValue, is_strict: bool) -> Option<String> {
     }
 }
 
+/// Whether something stands between the letters that only looks like a space, as the fixed
+/// space of web pages. How it counts in a number is not described.
+fn has_odd_space(text: &str) -> bool {
+    text.contains(|c: char| c != ' ' && (c.is_whitespace() || c == '\u{feff}'))
+}
+
+/// The signs of a number on this computer, as far as they are known.
+fn own_signs(wb: &Workbook) -> [Option<char>; 2] {
+    let Some(is_comma) = wb.region.has_decimal_comma else {
+        return [None, None];
+    };
+    let decimal = if is_comma { ',' } else { '.' };
+    // The Arabic one goes with Arabic digits.
+    let thousands = wb.region.thousands.filter(|c| *c != decimal && *c != '٬');
+    [Some(decimal), thousands]
+}
+
 /// The number that `NUMBERVALUE` reads.
 fn number_value(text: &str, decimal: char, group: char) -> Attempt<Option<f64>> {
     let text: String = text.chars().filter(|&c| c != ' ').collect();
@@ -531,6 +548,9 @@ impl EvalCtx<'_, '_> {
                     CellValue::Bool(_) => Err(CellError::Value),
                     text => {
                         let text = text.to_plain_string();
+                        if has_odd_space(&text) {
+                            return self.not_described();
+                        }
                         match dates::read(&text, wb.date_1904) {
                             dates::Meant::Number(number) => Ok(CellValue::Number(number)),
                             dates::Meant::Text => Err(CellError::Value),
@@ -544,18 +564,25 @@ impl EvalCtx<'_, '_> {
             }
             ("NUMBERVALUE", [text] | [text, _] | [text, _, _]) => {
                 let text = self.text_arg(wb, at, text)?;
-                let mut signs = ['.', ','];
+                let mut signs = own_signs(wb);
                 for (sign, arg) in signs.iter_mut().zip(&args[1..]) {
                     match self.text_arg(wb, at, arg)?.chars().next() {
-                        Some(first) => *sign = first,
+                        Some(first) => *sign = Some(first),
                         None => return self.not_described(),
                     }
                 }
-                let is_odd = |c: char| c.is_ascii_digit() || matches!(c, ' ' | '%' | '+' | '-');
-                if signs[0] == signs[1] || signs.into_iter().any(is_odd) {
+                // One that is not known matters only if the text can have it.
+                let can_be_one = |c: char| matches!(c, '.' | ',') && !signs.contains(&Some(c));
+                if signs.contains(&None) && text.contains(can_be_one) {
                     return self.not_described();
                 }
-                match number_value(&text, signs[0], signs[1])? {
+                let decimal = signs[0].unwrap_or('.');
+                let group = signs[1].unwrap_or(if decimal == ',' { '.' } else { ',' });
+                let is_odd = |c: char| c.is_ascii_digit() || matches!(c, '%' | '+' | '-');
+                if decimal == group || decimal == ' ' || is_odd(decimal) || is_odd(group) {
+                    return self.not_described();
+                }
+                match number_value(&text, decimal, group)? {
                     Some(number) => Ok(CellValue::Number(number)),
                     None => self.not_described(),
                 }
@@ -587,8 +614,19 @@ impl EvalCtx<'_, '_> {
                     format.push('.');
                     format.push_str(&"0".repeat(places as usize));
                 }
+                // The signs are those of the computer, not of the file.
+                let [decimal, thousands] = own_signs(wb);
+                let has_group = !is_plain && rounded.abs() >= 1_000.;
+                if (places >= 1. && decimal.is_none()) || (has_group && thousands.is_none()) {
+                    return self.not_described();
+                }
+                let usual = crate::typing::Signs::default();
+                let signs = crate::typing::Signs {
+                    decimal: decimal.unwrap_or(usual.decimal),
+                    thousands: thousands.unwrap_or(usual.thousands),
+                };
                 let rounded = CellValue::Number(rounded);
-                let shown = numfmt::format_value(&rounded, Some(&format), wb.date_1904);
+                let shown = numfmt::format_value_with(&rounded, Some(&format), wb.date_1904, signs);
                 Ok(bounded_text(shown.text))
             }
             ("TEXT", [value, format]) => {
@@ -619,7 +657,7 @@ impl EvalCtx<'_, '_> {
             }
             ("REGEXTEST", [text, pattern] | [text, pattern, _]) => {
                 let (text, pattern) = self.pattern_of(wb, at, text, pattern, args.get(2))?;
-                match pattern.is_match(&text) {
+                match pattern.is_match(&text)? {
                     Some(found) => Ok(CellValue::Bool(found)),
                     None => self.not_described(),
                 }
@@ -630,7 +668,7 @@ impl EvalCtx<'_, '_> {
                     return self.not_described();
                 }
                 let (text, pattern) = self.pattern_of(wb, at, text, pattern, args.get(3))?;
-                match pattern.find(&text) {
+                match pattern.find(&text)? {
                     Some(Some(found)) if !found.is_empty() => Ok(bounded_text(found)),
                     Some(None) => Err(CellError::Na),
                     _ => self.not_described(),
@@ -646,7 +684,9 @@ impl EvalCtx<'_, '_> {
                     return self.not_described();
                 }
                 let (text, pattern) = self.pattern_of(wb, at, text, pattern, args.get(4))?;
-                match pattern.replace(&text, &new, which as i64, MAX_CELL_TEXT_CHARS) {
+                let longest = MAX_CELL_TEXT_CHARS;
+                let mut work = |work| self.charge_work(work);
+                match pattern.replace(&text, &new, which as i64, longest, &mut work)? {
                     Some(Some(text)) => Ok(bounded_text(text)),
                     Some(None) => Err(CellError::Value),
                     None => self.not_described(),
@@ -664,6 +704,10 @@ impl EvalCtx<'_, '_> {
         mut text: Vec<char>,
         start: f64,
     ) -> Attempt<CellValue> {
+        if wanted.is_empty() && start > units(&text).max(1.) {
+            // Nothing is everywhere, but whether also after the end is not described.
+            return self.not_described();
+        }
         if start < 1. || start - 1. > units(&text) {
             return Err(CellError::Value);
         }
@@ -914,7 +958,7 @@ impl EvalCtx<'_, '_> {
         Ok(Grid::new(rows.len(), cols, cells))
     }
 
-    /// `REGEXEXTRACT` with a third argument that is no 0: all matches below each other, or
+    /// `REGEXEXTRACT` with a third argument that is no 0: all matches beside each other, or
     /// the group of the first one.
     pub(super) fn extracted(
         &mut self,
@@ -928,10 +972,10 @@ impl EvalCtx<'_, '_> {
         let [text, pattern] = [text, pattern].map(|value| Expr::Text(value.to_plain_string()));
         let (text, pattern) = self.pattern_of(wb, at, &text, &pattern, args.get(3))?;
         let found = if mode == 1. {
-            pattern.find_all(&text)
+            pattern.find_all(&text, &mut |work| self.charge_work(work))?
         } else if mode == 2. {
             // Whether several groups are below or beside each other is not described.
-            pattern.only_group(&text)
+            pattern.only_group(&text)?
         } else {
             return self.not_described();
         };
@@ -939,7 +983,7 @@ impl EvalCtx<'_, '_> {
             Some(found) if found.is_empty() => Err(CellError::Na),
             Some(found) => {
                 let cells: Vec<CellValue> = found.into_iter().map(bounded_text).collect();
-                Ok(Grid::new(cells.len(), 1, cells))
+                Ok(Grid::new(1, cells.len(), cells))
             }
             None => self.not_described(),
         }
@@ -958,15 +1002,20 @@ impl EvalCtx<'_, '_> {
         let pattern = self.text_arg(wb, at, pattern)?;
         let ignores_case: Vec<Expr> = ignores_case.into_iter().cloned().collect();
         let ignores_case = self.is_set(wb, at, &ignores_case, 0)?;
-        let (found, is_new) = self.patterns.get(pattern, ignores_case);
-        let reading = if is_new { 200_000 } else { 0 };
-        let work = reading + 16 * text.len() as u64;
-        if let Some(error) = self.charge_work(work) {
+        let (found, reading) = self.patterns.get(pattern, ignores_case);
+        if let Some(error) = self.charge_work(reading + 16 * text.len() as u64) {
             return Err(error);
         }
-        match found.filter(|pattern| pattern.is_for(&text)) {
-            Some(pattern) => Ok((text, pattern)),
-            None => self.not_described(),
+        let Some(pattern) = found.filter(|pattern| pattern.is_for(&text)) else {
+            return self.not_described();
+        };
+        // Once a search began, nothing can stop it.
+        if !pattern.is_quick(&text) {
+            return Err(self.hit_limit());
+        }
+        match self.charge_work(pattern.work_in(&text)) {
+            Some(error) => Err(error),
+            None => Ok((text, pattern)),
         }
     }
 }

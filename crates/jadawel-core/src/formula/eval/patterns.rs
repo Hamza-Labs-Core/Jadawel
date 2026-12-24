@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Regular expressions for `REGEXTEST`, `REGEXEXTRACT` and `REGEXREPLACE`. Excel has those
 //! of PCRE2. Here a pattern is read first and only what means the same in both is used, so
-//! that a result is either the one of Excel or not known. The search cannot take long: its
-//! time grows with the text and the pattern, whatever they are.
+//! that a result is either the one of Excel or not known.
+//!
+//! One search takes at most as long as the text times the pattern, and [`Pattern::is_quick`]
+//! says whether that is little enough. All matches of a text can still take far longer,
+//! because each search may read to the end of it. So every match is counted as work.
+use super::lookup::Attempt;
+use crate::model::CellError;
 use regex::{Captures, Regex, RegexBuilder};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::ops::Range;
+use std::sync::{Arc, OnceLock};
 
 /// Patterns with more letters are not read.
 const MAX_LETTERS: usize = 2_000;
@@ -14,29 +20,46 @@ const MAX_REPEATS: u32 = 1_000;
 /// In bytes, for one pattern.
 const MAX_SIZE: usize = 1 << 20;
 /// How many patterns are kept for the formulas that come next.
-const MAX_HELD: usize = 16;
+const MAX_HELD: usize = 200;
+/// In bytes, for what each of them learns while it searches.
+const MAX_LEARNED: usize = 1 << 18;
+/// The steps of one pattern, see [`Reader::size`].
+const MAX_STEPS: u64 = 50_000;
+/// The steps of a pattern times the letters of a text, for one search.
+const MAX_SEARCH: u64 = 20_000_000;
+/// The work of a match, and that of one after which the search can read much more text.
+const MATCH: u64 = 64;
+const LONG_MATCH: u64 = 1_024;
+const LONG_SEARCH: u64 = 16_384;
+
+/// What a search found. `None` is not known, and an error ends the formula.
+pub(super) type Found<T> = Attempt<Option<T>>;
+/// Counts work, and says when it is too much.
+pub(super) type Work<'a> = &'a mut dyn FnMut(u64) -> Option<CellError>;
 
 /// The patterns that were read, and those that could not be.
 #[derive(Default)]
 pub(super) struct Patterns(HashMap<(String, bool), Option<Arc<Pattern>>>);
 
 impl Patterns {
-    /// A pattern, and whether it had to be read.
+    /// A pattern, and the work of reading it.
     pub(super) fn get(
         &mut self,
         pattern: String,
         ignores_case: bool,
-    ) -> (Option<Arc<Pattern>>, bool) {
+    ) -> (Option<Arc<Pattern>>, u64) {
         let key = (pattern, ignores_case);
         if let Some(known) = self.0.get(&key) {
-            return (known.clone(), false);
+            return (known.clone(), 0);
         }
         if self.0.len() >= MAX_HELD {
             self.0.clear();
         }
         let read = Pattern::read(&key.0, ignores_case).map(Arc::new);
+        let letters = key.0.chars().count().min(MAX_LETTERS) as u64;
+        let steps = read.as_ref().map_or(0, |read| read.steps).max(letters);
         self.0.insert(key, read.clone());
-        (read, true)
+        (read, 10_000 + 2_000 * steps)
     }
 }
 
@@ -45,9 +68,29 @@ pub(super) struct Pattern {
     /// language in the other one. Which of them Excel has is not described.
     readings: [Regex; 2],
     groups: usize,
+    /// How much there is to do for each letter of a text, at most.
+    steps: u64,
     /// Whether it matters where a line ends.
     has_lines: bool,
+    /// Whether it matters what a word is, or a space.
+    has_words: bool,
+    has_spaces: bool,
+    ignores_case: bool,
     can_be_empty: bool,
+}
+
+/// Whether some versions of PCRE2 take this for a part of a word, and other versions or
+/// [`Regex`] do not, as with `²` or the vowel marks of Arabic.
+fn has_doubtful(text: &str) -> bool {
+    static DOUBTFUL: OnceLock<Option<Regex>> = OnceLock::new();
+    let doubtful = DOUBTFUL.get_or_init(|| {
+        let all = r"[\p{Alphabetic}\p{M}\p{N}\p{Pc}\p{Join_Control}]";
+        Regex::new(&format!(r"[{all}&&[^\p{{L}}\p{{Nd}}\x00-\x7F]]")).ok()
+    });
+    match doubtful {
+        Some(doubtful) => doubtful.is_match(text),
+        None => !text.is_ascii(),
+    }
 }
 
 /// Something in a replacement.
@@ -65,75 +108,133 @@ impl Pattern {
             plain: String::new(),
             wide: String::new(),
             groups: 0,
+            steps: 0,
             has_lines: false,
+            has_words: false,
+            has_spaces: false,
         };
         if reader.chars.is_empty() || reader.chars.len() > MAX_LETTERS {
             return None;
         }
         let can_be_empty = reader.choices(0)?;
-        if reader.at < reader.chars.len() {
+        if reader.at < reader.chars.len() || reader.steps > MAX_STEPS {
             return None;
         }
         let build = |pattern: &str| {
             RegexBuilder::new(pattern)
                 .case_insensitive(ignores_case)
                 .size_limit(MAX_SIZE)
+                .dfa_size_limit(MAX_LEARNED)
                 .build()
                 .ok()
         };
         Some(Self {
             readings: [build(&reader.plain)?, build(&reader.wide)?],
             groups: reader.groups,
+            // The place of every group is kept, too.
+            steps: reader.steps.saturating_mul(reader.groups as u64 + 1),
             has_lines: reader.has_lines,
+            has_words: reader.has_words,
+            has_spaces: reader.has_spaces,
+            ignores_case,
             can_be_empty,
         })
     }
 
     /// Whether a text has nothing that makes a difference between Excel and this.
     pub(super) fn is_for(&self, text: &str) -> bool {
-        let ends_line = |c: char| matches!(c, '\n'..='\r' | '\u{85}' | '\u{2028}' | '\u{2029}');
-        !text.contains(|c: char| c > '\u{FFFF}' || (self.has_lines && ends_line(c)))
+        let is_odd = |c: char| match c {
+            '\n'..='\r' | '\u{85}' | '\u{2028}' | '\u{2029}' => self.has_lines,
+            // No space any more since Unicode 6.3.
+            '\u{180E}' => self.has_spaces,
+            // The small forms of these are `s` and `k`, but only in Unicode.
+            '\u{17F}' | '\u{212A}' => self.ignores_case,
+            c => c > '\u{FFFF}',
+        };
+        !text.contains(is_odd) && !(self.has_words && has_doubtful(text))
+    }
+
+    /// The work of one search in this text, at most.
+    pub(super) fn work_in(&self, text: &str) -> u64 {
+        self.steps.saturating_mul(text.len() as u64 + 1)
+    }
+
+    /// Whether one search in this text cannot take long.
+    pub(super) fn is_quick(&self, text: &str) -> bool {
+        self.work_in(text) <= MAX_SEARCH
+    }
+
+    /// Count a match that was found from `from` on and ends at `to`.
+    fn count(&self, text: &str, from: usize, to: usize, work: Work<'_>) -> Attempt<()> {
+        // The search may have read to the end of the text.
+        let ahead = self.work_in(&text[from..]);
+        let own = if ahead > LONG_SEARCH {
+            LONG_MATCH
+        } else {
+            MATCH
+        };
+        match work(own + self.steps.saturating_mul((to - from) as u64)) {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// What both ways to read the pattern find.
-    fn both<T: PartialEq>(&self, find: impl Fn(&Regex) -> Option<T>) -> Option<T> {
+    fn both<T: PartialEq>(&self, mut find: impl FnMut(&Regex) -> Found<T>) -> Found<T> {
         let [plain, wide] = &self.readings;
-        let found = find(plain)?;
-        (find(wide)? == found).then_some(found)
+        let Some(found) = find(plain)? else {
+            return Ok(None);
+        };
+        Ok(find(wide)?.filter(|other| *other == found))
     }
 
-    pub(super) fn is_match(&self, text: &str) -> Option<bool> {
-        self.both(|regex| Some(regex.is_match(text)))
+    pub(super) fn is_match(&self, text: &str) -> Found<bool> {
+        self.both(|regex| Ok(Some(regex.is_match(text))))
     }
 
     /// The first match, if there is one.
-    pub(super) fn find(&self, text: &str) -> Option<Option<String>> {
-        let place = self.both(|regex| Some(regex.find(text).map(|found| found.range())))?;
-        Some(place.map(|place| text[place].to_owned()))
+    pub(super) fn find(&self, text: &str) -> Found<Option<String>> {
+        let place = self.both(|regex| Ok(Some(regex.find(text).map(|found| found.range()))))?;
+        Ok(place.map(|place| place.map(|at| text[at].to_owned())))
     }
 
-    pub(super) fn find_all(&self, text: &str) -> Option<Vec<String>> {
+    /// Where all matches are.
+    fn places(&self, regex: &Regex, text: &str, work: Work<'_>) -> Attempt<Vec<Range<usize>>> {
+        let mut places = Vec::new();
+        let mut from = 0;
+        for found in regex.find_iter(text) {
+            self.count(text, from, found.end(), work)?;
+            from = found.end();
+            places.push(found.range());
+        }
+        Ok(places)
+    }
+
+    pub(super) fn find_all(&self, text: &str, work: Work<'_>) -> Found<Vec<String>> {
         // Where the next search starts after a match without letters is not the same.
         if self.can_be_empty {
-            return None;
+            return Ok(None);
         }
-        let places = self.both(|regex| {
-            let found = regex.find_iter(text).map(|found| found.range());
-            Some(found.collect::<Vec<_>>())
-        })?;
-        Some(places.into_iter().map(|at| text[at].to_owned()).collect())
+        let places = self.both(|regex| self.places(regex, text, work).map(Some))?;
+        let texts = |places: Vec<Range<usize>>| {
+            let texts = places.into_iter().map(|at| text[at].to_owned());
+            texts.collect()
+        };
+        Ok(places.map(texts))
     }
 
     /// What is in the brackets of the first match, if there is only one pair of them.
-    pub(super) fn only_group(&self, text: &str) -> Option<Vec<String>> {
+    pub(super) fn only_group(&self, text: &str) -> Found<Vec<String>> {
         if self.groups != 1 {
-            return None;
+            return Ok(None);
         }
-        let place = self.both(|regex| match regex.captures(text) {
-            Some(found) => Some(Some(found.get(1)?.range())),
-            None => Some(None),
+        let place = self.both(|regex| {
+            Ok(match regex.captures(text) {
+                Some(found) => found.get(1).map(|group| Some(group.range())),
+                None => Some(None),
+            })
         })?;
-        Some(place.map(|at| text[at].to_owned()).into_iter().collect())
+        Ok(place.map(|place| place.map(|at| text[at].to_owned()).into_iter().collect()))
     }
 
     /// Put `new` in the place of one match or, with 0, of all. `Some(None)` if the result is
@@ -144,39 +245,59 @@ impl Pattern {
         new: &str,
         which: i64,
         longest: usize,
-    ) -> Option<Option<String>> {
+        work: Work<'_>,
+    ) -> Found<Option<String>> {
         if self.can_be_empty {
-            return None;
+            return Ok(None);
         }
-        let pieces = self.pieces(new)?;
+        let Some(pieces) = self.pieces(new) else {
+            return Ok(None);
+        };
         self.both(|regex| {
-            let count = regex.find_iter(text).count();
             let only = match which {
                 0 => None,
-                _ if count == 0 => None,
                 1.. => Some(which as usize - 1),
-                _ => Some(count.checked_sub(which.unsigned_abs() as usize)?),
+                _ => {
+                    let count = self.places(regex, text, work)?.len();
+                    let from_start = count.checked_sub(which.unsigned_abs() as usize);
+                    // What happens if there are not so many is not described.
+                    if count > 0 && from_start.is_none() {
+                        return Ok(None);
+                    }
+                    from_start
+                }
             };
-            // What happens if there are not so many is not described.
-            if only.is_some_and(|only| only >= count) {
-                return None;
-            }
             let mut out = String::new();
-            let mut from = 0;
-            for (index, found) in regex.captures_iter(text).enumerate() {
-                if only.is_some_and(|only| only != index) {
+            // The end of the last match, and of the text that is in the result.
+            let (mut searched, mut from) = (0, 0);
+            let mut count = 0;
+            for found in regex.captures_iter(text) {
+                let Some(whole) = found.get(0).map(|whole| whole.range()) else {
+                    return Ok(None);
+                };
+                self.count(text, searched, whole.end, work)?;
+                searched = whole.end;
+                count += 1;
+                if only.is_some_and(|only| only + 1 != count) {
                     continue;
                 }
-                let whole = found.get(0)?.range();
                 out.push_str(&text[from..whole.start]);
-                fill(&mut out, &pieces, &found)?;
+                if fill(&mut out, &pieces, &found).is_none() {
+                    return Ok(None);
+                }
                 from = whole.end;
                 if out.len() > 4 * longest {
-                    return Some(None);
+                    return Ok(Some(None));
+                }
+                if only.is_some() {
+                    break;
                 }
             }
+            if count > 0 && only.is_some_and(|only| only >= count) {
+                return Ok(None);
+            }
             out.push_str(&text[from..]);
-            Some(Some(out))
+            Ok(Some(Some(out)))
         })
     }
 
@@ -229,7 +350,12 @@ struct Reader {
     plain: String,
     wide: String,
     groups: usize,
+    /// The letters, lists and sets of the pattern once it is written out without numbers in
+    /// `{}`. A list or a set counts for a few of them.
+    steps: u64,
     has_lines: bool,
+    has_words: bool,
+    has_spaces: bool,
 }
 
 /// The letters that `\d`, `\w` or `\s` has in English, for a list in square brackets.
@@ -263,6 +389,12 @@ impl Reader {
         self.wide.push_str(text);
     }
 
+    /// Remember what a set needs to know about a text.
+    fn note(&mut self, set: char) {
+        self.has_words |= matches!(set, 'w' | 'W' | 'b');
+        self.has_spaces |= matches!(set, 's' | 'S');
+    }
+
     /// A letter that only stands for itself. Not every program knows the capital forms of
     /// other alphabets.
     fn is_plain(&self, c: char) -> bool {
@@ -291,7 +423,8 @@ impl Reader {
 
     /// One letter, list or group, and how often it is there.
     fn part(&mut self, depth: usize) -> Option<bool> {
-        let groups = self.groups;
+        let (groups, before) = (self.groups, self.steps);
+        self.steps += 1;
         // Whether it can match without a letter, and whether it can be repeated.
         let (is_empty, repeats) = match self.next()? {
             '(' => {
@@ -319,6 +452,7 @@ impl Reader {
             }
             '.' => {
                 self.has_lines = true;
+                self.steps += 3;
                 self.write(".");
                 (false, true)
             }
@@ -344,6 +478,12 @@ impl Reader {
                 self.at += 1;
                 let (least, most) = self.times()?;
                 if least == 0 && self.groups > groups {
+                    return None;
+                }
+                let times = u64::from(most.unwrap_or(least + 1));
+                let own = (self.steps - before).saturating_mul(times);
+                self.steps = before.saturating_add(own);
+                if self.steps > MAX_STEPS {
                     return None;
                 }
                 self.write(&match most {
@@ -402,15 +542,20 @@ impl Reader {
     fn after_backslash(&mut self) -> Option<(bool, bool)> {
         match self.next()? {
             set @ ('d' | 'w' | 's') => {
+                self.note(set);
+                self.steps += 3;
                 self.plain.push_str(&format!("[{}]", english(set)));
                 self.wide.push_str(&format!("\\{set}"));
             }
             other @ ('D' | 'W' | 'S') => {
+                self.note(other);
+                self.steps += 3;
                 let set = english(other.to_ascii_lowercase());
                 self.plain.push_str(&format!("[^{set}]"));
                 self.wide.push_str(&format!("\\{other}"));
             }
             'b' => {
+                self.note('b');
                 self.plain.push_str(r"(?-u:\b)");
                 self.wide.push_str(r"\b");
                 return Some((true, false));
@@ -459,6 +604,8 @@ impl Reader {
             let first = match self.item()? {
                 Item::Letter(c) => c,
                 Item::Set(set) => {
+                    self.note(set);
+                    self.steps += 3;
                     self.plain.push_str(english(set));
                     self.wide.push_str(&format!("\\{set}"));
                     // A `-` after it only stands for itself at the end.
@@ -468,6 +615,7 @@ impl Reader {
                     continue;
                 }
             };
+            self.steps += 1;
             self.write_in_list(first)?;
             if self.peek() == Some('-') && !self.is_last_dash() {
                 self.at += 1;
@@ -518,6 +666,12 @@ mod tests {
 
     fn read(pattern: &str) -> Option<Pattern> {
         Pattern::read(pattern, false)
+    }
+
+    /// The first match, or `None` if it is not known.
+    fn find(pattern: &str, text: &str) -> Option<Option<String>> {
+        let pattern = read(pattern).unwrap();
+        pattern.find(text).unwrap().filter(|_| pattern.is_for(text))
     }
 
     #[test]
@@ -572,28 +726,83 @@ mod tests {
             (r"\x41\x{0628}", "Aب"),
             ("a}", "a}"),
         ] {
-            let found = read(pattern).unwrap().find(text);
-            assert_eq!(found, Some(Some(text.to_owned())), "{pattern}");
+            assert_eq!(
+                find(pattern, text),
+                Some(Some(text.to_owned())),
+                "{pattern}"
+            );
         }
     }
 
     #[test]
     fn letters_of_other_languages_are_only_known_where_they_make_no_difference() {
-        let words = read(r"\w+").unwrap();
-        assert_eq!(words.find("محمد"), None);
-        assert_eq!(words.find("abc"), Some(Some("abc".into())));
-        assert_eq!(
-            read(r"\d+").unwrap().find("شارع 15"),
-            Some(Some("15".into()))
-        );
-        assert_eq!(read(r"\bab").unwrap().is_match("éab"), None);
+        assert_eq!(find(r"\w+", "محمد"), None);
+        assert_eq!(find(r"\w+", "abc"), Some(Some("abc".into())));
+        assert_eq!(find(r"\d+", "شارع 15"), Some(Some("15".into())));
+        assert_eq!(read(r"\bab").unwrap().is_match("éab"), Ok(None));
+    }
+
+    /// In Excel some of these can be parts of a word that are none here.
+    #[test]
+    fn what_a_word_is_has_to_be_certain() {
+        for pattern in [r"\w", r"\W", r"\bm", r"[\w-]"] {
+            let words = read(pattern).unwrap();
+            for text in ["m²", "½", "①", "Ⅳ", "ⓐ", "مُ", "a‿b", "نمی\u{200c}خواهم"]
+            {
+                assert!(!words.is_for(text), "{pattern} in {text}");
+            }
+            for text in ["m2_", "é", "محمد", "٣", "5 €", "a\u{a0}b"] {
+                assert!(words.is_for(text), "{pattern} in {text}");
+            }
+        }
+        assert!(read(r"[0-9]+").unwrap().is_for("10 m²"));
+        assert!(!read(r"\s").unwrap().is_for("a\u{180e}"));
+        assert!(!Pattern::read("k", true).unwrap().is_for("5 \u{212a}"));
     }
 
     #[test]
     fn a_pattern_that_takes_others_forever_is_quick() {
         let pattern = read("(a+)+b").unwrap();
-        assert_eq!(pattern.is_match(&"a".repeat(32_767)), Some(false));
+        assert_eq!(pattern.is_match(&"a".repeat(32_767)), Ok(Some(false)));
         // Too large once it is written out.
         assert!(read(&format!("{}a{}", "(".repeat(5), "{1000})".repeat(5))).is_none());
+    }
+
+    #[test]
+    fn a_long_pattern_is_only_for_short_texts() {
+        let long = read("[a-z]{1000}").unwrap();
+        assert!(long.is_quick(&"a".repeat(2_000)));
+        assert!(!long.is_quick(&"a".repeat(32_767)));
+        assert!(read(r"(\w+)@(\w+)\.com")
+            .unwrap()
+            .is_quick(&"a".repeat(32_767)));
+    }
+
+    #[test]
+    fn every_match_is_counted() {
+        // Every search but the last one reads the whole text.
+        let pattern = read(".*[^A-Z]|[A-Z]").unwrap();
+        let text = "A".repeat(20_000);
+        let mut all = 0;
+        let mut count = |work: u64| {
+            all += work;
+            (all > 1_000_000).then_some(CellError::Limit)
+        };
+        let found = pattern.find_all(&text, &mut count);
+        assert_eq!(found, Err(CellError::Limit));
+        let replaced = pattern.replace(&text, "x", 0, 32_767, &mut count);
+        assert_eq!(replaced, Err(CellError::Limit));
+    }
+
+    #[test]
+    fn many_patterns_are_kept() {
+        let mut patterns = Patterns::default();
+        for turn in 0..2 {
+            for number in 0..100 {
+                let (found, work) = patterns.get(format!("a{{{}}}", number + 1), false);
+                assert!(found.is_some());
+                assert_eq!(work == 0, turn == 1, "{number}");
+            }
+        }
     }
 }
