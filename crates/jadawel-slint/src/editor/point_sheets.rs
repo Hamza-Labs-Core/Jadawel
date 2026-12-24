@@ -109,8 +109,12 @@ impl Editor {
             here
         });
         self.commit(w)?;
+        // What is stored is not open any more, also when the command fails.
+        w.set_inline_edit(false);
         if let Some(here) = here {
             self.show(here);
+            // The window still has the address and the text of the formula's cell.
+            self.sync(w);
         }
         Ok(())
     }

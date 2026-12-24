@@ -1007,6 +1007,49 @@ fn commands_are_for_the_sheet_that_is_shown() {
 }
 
 #[test]
+fn a_failed_command_shows_the_cell_it_was_for() {
+    let w = editor(numbers(false), false);
+    picks_elsewhere(&w);
+    assert!(!w.invoke_action(A::Merge, 0)); // one cell cannot be merged
+    assert_ne!(w.get_message(), "");
+    assert_eq!((w.get_active_sheet(), w.get_address()), (1, "B2".into()));
+    assert_eq!(w.get_draft(), "", "not the formula of B6");
+    // What is typed now is for this cell.
+    w.invoke_focus_grid();
+    write(&w, "7");
+    press(&w, &[Key::Return]);
+    assert_eq!((w.get_active_sheet(), w.get_address()), (1, "B3".into()));
+    has_formula(&w);
+    assert_eq!(w.get_draft(), "='ورقة'!B2");
+    assert_eq!(w.get_display_value(), "7");
+}
+
+#[test]
+fn the_picked_cells_stay_selected_on_their_sheet() {
+    i_slint_backend_testing::init_no_event_loop();
+    // After more typing, a command is still for them.
+    let w = window(numbers(false), false, 1.);
+    picks_elsewhere(&w);
+    write(&w, "*2");
+    assert!(w.invoke_action(A::InsertRow, 0));
+    assert_eq!((w.get_active_sheet(), w.get_address()), (1, "B2".into()));
+    has_formula(&w);
+    assert_eq!(w.get_draft(), "='ورقة'!B3*2");
+
+    // The next arrow goes on from there, and not from the first cell.
+    let w = window(numbers(false), false, 1.);
+    picks_elsewhere(&w);
+    write(&w, "+");
+    press(&w, &[Key::DownArrow]);
+    assert_eq!(w.get_draft(), "='ورقة'!B2+'ورقة'!B3");
+    // On its own sheet it starts at the cell that is typed.
+    write(&w, "+");
+    press(&w, &[Key::Control, Key::PageUp]);
+    press(&w, &[Key::UpArrow]);
+    assert_eq!(w.get_draft(), "='ورقة'!B2+'ورقة'!B3+B5");
+}
+
+#[test]
 fn an_arrow_does_not_split_a_finished_term() {
     let w = editor(numbers(false), false);
     go(&w, 5, 3);
