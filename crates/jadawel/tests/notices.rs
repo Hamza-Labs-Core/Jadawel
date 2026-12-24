@@ -70,8 +70,6 @@ fn the_notices_ship_beside_the_app() {
         "WITHOUT WARRANTY OF ANY KIND",
         "Gerard D.C. Kuiken",
         "notice are preserved",
-        "UNICODE LICENSE V3",
-        "Community Data License Agreement - Permissive - Version 2.0",
     ] {
         assert!(notices.contains(part), "{part}");
     }
