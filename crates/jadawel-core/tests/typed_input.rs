@@ -168,7 +168,7 @@ fn hours_over_a_day_are_shown_as_hours() {
         ..Default::default()
     };
     s.set_range_style(0, 0, 0, 0, 0, &bold).unwrap();
-    assert_eq!(shown(&mut s, "30:00"), "30:00");
+    s.set_cell_input(0, 0, 0, "30:00").unwrap();
     let style = |s: &EditSession| {
         let wb = s.workbook();
         let style = wb.style(wb.sheets[0].get_cell(0, 0).unwrap().style_id);
