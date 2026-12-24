@@ -283,6 +283,46 @@ fn pages_follow_the_choices() {
     }
 }
 
+/// What is in a hidden row or column leaves no trace on paper, and an area
+/// with nothing else has no page.
+#[test]
+fn hidden_rows_and_columns_are_not_printed() {
+    for rtl in [false, true] {
+        let pages = |secret: &str| {
+            let mut book = ledger(12, 5, rtl);
+            let sheet = &mut book.sheets[0];
+            for (row, col) in [(4, 1), (7, 0), (2, 3)] {
+                let cell = Cell {
+                    value: CellValue::Text(secret.into()),
+                    ..Cell::default()
+                };
+                sheet.set_cell(row, col, cell);
+            }
+            // By hand, by a filter, and a column.
+            sheet.rows.entry(4).or_default().hidden = true;
+            sheet.hidden_row_ranges.push((7, 8));
+            sheet.columns.entry(3).or_default().hidden = true;
+            let areas = vec![
+                MergedRange::clamped(0, 0, 11, 4),
+                MergedRange::clamped(7, 0, 8, 4),
+                MergedRange::clamped(0, 3, 11, 3),
+            ];
+            let paper = Paper::new(book, 0, areas, "Ledger");
+            let mut setup = first(&paper);
+            setup.options.insert("names", 1);
+            let sheet = build(&paper, &setup);
+            setup.options.insert("what", 1);
+            let selection = build(&paper, &setup);
+            assert_eq!((sheet.sheets.len(), selection.sheets.len()), (1, 1));
+            [sheet, selection].map(|job| {
+                let pdf = Preview::open(Arc::new(job.pdf)).unwrap();
+                pdf.page(0, 1., &Cancel::default()).unwrap().rgba
+            })
+        };
+        assert!(pages("Secret") == pages("Other words"), "rtl {rtl}");
+    }
+}
+
 /// A sheet from right to left starts at the right margin, the other at the left.
 #[test]
 fn a_sheet_starts_on_its_own_side() {

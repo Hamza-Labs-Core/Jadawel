@@ -209,10 +209,13 @@ impl Source for Paper {
             };
             let mut part = Part::new(&self.book, index, &areas, setup);
             part.grid.set_rules(self.rules(index));
-            for area in &areas {
+            let before = leaves.len();
+            for area in areas.iter().filter(|area| part.shows(area)) {
                 part.cut(area, parts.len(), &mut leaves)?;
             }
-            parts.push(part);
+            if leaves.len() > before {
+                parts.push(part);
+            }
         }
         if parts.is_empty() {
             // An empty sheet is an empty page.
@@ -505,6 +508,13 @@ impl Part {
             f64::from(self.size.0 - left - right) / POINTS,
             f64::from(self.size.1 - top - bottom) / POINTS,
         )
+    }
+
+    /// Whether any row and column of a range is not hidden.
+    fn shows(&self, area: &MergedRange) -> bool {
+        let grid = &self.grid;
+        grid.row_offset(area.end_row + 1) > grid.row_offset(area.start_row)
+            && grid.col_offset(area.end_col + 1) > grid.col_offset(area.start_col)
     }
 
     /// The pages of a range.
