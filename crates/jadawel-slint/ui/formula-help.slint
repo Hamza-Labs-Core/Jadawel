@@ -177,8 +177,8 @@ export component FunctionsDialog inherits Rectangle {
     private property <int> kind;
     private property <int> chosen;
     private property <bool> arabic: Tokens.rtl;
-    changed arabic => { if (root.visible) { root.list(); } }
-    function list() {
+    changed arabic => { if (root.visible) { root.refill(); } }
+    function refill() {
         FormulaHelp.search(input.text, root.kind);
         root.chosen = 0;
         FormulaHelp.show(0);
@@ -190,7 +190,7 @@ export component FunctionsDialog inherits Rectangle {
     }
     function choose-kind(kind: int) {
         root.kind = clamp(kind, 0, FormulaHelp.kinds.length - 1);
-        root.list();
+        root.refill();
     }
     function insert() {
         if (root.chosen < FormulaHelp.functions.length) { root.done(FormulaHelp.functions[root.chosen].name); }
@@ -198,7 +198,7 @@ export component FunctionsDialog inherits Rectangle {
     public function open() {
         input.text = "";
         root.kind = 0;
-        root.list();
+        root.refill();
         input.focus();
     }
     /// Keep Tab inside the dialog. `true` when the focus went round.
@@ -226,7 +226,7 @@ export component FunctionsDialog inherits Rectangle {
                 x: 8px; width: parent.width - 16px; height: 100%;
                 horizontal-alignment: Tokens.rtl ? right : left;
                 accessible-label: Tokens.rtl ? "البحث عن دالة" : "Search for a function";
-                edited => { root.list(); }
+                edited => { root.refill(); }
                 accepted => { root.insert(); }
             }
             if input.text == "": Label { x: 10px; width: parent.width - 20px; height: 100%; color: Tokens.ink-muted; accessible-role: none;
