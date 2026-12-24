@@ -17,7 +17,7 @@ pub enum Missing {
     Brace,
     /// After the name of a sheet.
     Cell,
-    /// After an operator such as `+`.
+    /// After an operator such as `+`, or after a `,` or a `(` at the end.
     Value,
 }
 
@@ -98,6 +98,15 @@ pub fn missing(formula: &str) -> Option<(Missing, usize)> {
     if in_braces {
         return Some((Missing::Brace, end));
     }
+    // A `)` here would add an empty argument, which counts as zero.
+    let is_empty = match last {
+        ',' | ';' => true,
+        '(' => !works_without_arguments(&formula[..end - 1]),
+        _ => false,
+    };
+    if open > 0 && is_empty {
+        return Some((Missing::Value, end));
+    }
     (open > 0).then_some((Missing::Closing(open), end))
 }
 
@@ -107,6 +116,17 @@ fn wants_more(last: char) -> Option<Missing> {
         '+' | '-' | '*' | '/' | '^' | '&' | '=' | '<' | '>' | ':' => Some(Missing::Value),
         _ => None,
     }
+}
+
+/// The text before a `(` ends with such a function.
+fn works_without_arguments(before: &str) -> bool {
+    let is_name = |c: char| c.is_alphanumeric() || matches!(c, '.' | '_');
+    let name = &before[before.trim_end_matches(is_name).len()..];
+    [
+        "COLUMN", "FALSE", "NA", "NOW", "PI", "RAND", "ROW", "SHEET", "SHEETS", "TODAY", "TRUE",
+    ]
+    .iter()
+    .any(|function| name.eq_ignore_ascii_case(function))
 }
 
 #[cfg(test)]
@@ -152,6 +172,13 @@ mod tests {
             ("=SUM(A1:A5|", Missing::Closing(1)),
             ("=ROUND(SUM(A1|  ", Missing::Closing(2)),
             ("=SUM(\"(\"|", Missing::Closing(1)),
+            ("=YEAR(today(|", Missing::Closing(2)),
+            ("=SUM(A1,PI(|", Missing::Closing(2)),
+            ("=AVERAGE(A1:A5,|", Missing::Value),
+            ("=AVERAGE(A1:A5;|  ", Missing::Value),
+            ("=SUM(|", Missing::Value),
+            ("=(|", Missing::Value),
+            ("=NEW.TODAY(|", Missing::Value),
             ("=A1+B1|)", Missing::Opening),
             ("=T[a|", Missing::SquareBracket),
             ("={1,2|", Missing::Brace),

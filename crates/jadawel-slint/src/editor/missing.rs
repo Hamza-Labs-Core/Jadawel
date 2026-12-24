@@ -46,6 +46,9 @@ impl Editor {
         let cell = self.current().get_cell(row, col);
         // There a formula is a text, unless the cell has one already.
         let is_text = self.format_code() == "@" && cell.is_none_or(|cell| cell.formula.is_none());
+        // The name of a column is a text, too.
+        let table = self.current().table_at(row, col);
+        let is_text = is_text || table.is_some_and(|table| table.is_header_row(row));
         let draft = w.get_draft();
         let Some((what, at)) = missing(&draft).filter(|_| !is_text) else {
             return Ok(());
