@@ -338,7 +338,7 @@ fn parse_ods_database_ranges(
         for (i, c) in (range.start_col..=range.end_col).enumerate() {
             let header_text = if header_row {
                 let t = wb.sheets[sheet_idx].formatted_cell_text(range.start_row, c, wb);
-                (!t.trim().is_empty()).then_some(t)
+                (!t.trim().is_empty()).then(|| crate::xml_text::to_column(&t).into_owned())
             } else {
                 None
             };

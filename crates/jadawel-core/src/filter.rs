@@ -115,7 +115,8 @@ impl AutoFilter {
             }) {
                 let mut values: BTreeSet<_> = list
                     .children()
-                    .filter_map(|n| n.attribute("val").map(str::to_owned))
+                    .filter_map(|n| n.attribute("val"))
+                    .map(|text| crate::xml_text::from_file(text).into_owned())
                     .collect();
                 if matches!(list.attribute("blank"), Some("1" | "true")) {
                     values.insert(String::new());
@@ -279,7 +280,7 @@ impl FilterParts {
         for value in values.iter().filter(|v| !v.is_empty()) {
             column.push_str(&format!(
                 r#"<filter val="{}"/>"#,
-                crate::table_xml::escape_xml_attr(value)
+                crate::table_xml::escape_xml_attr(&crate::xml_text::to_attribute(value))
             ));
         }
         column.push_str("</filters></filterColumn>");

@@ -665,7 +665,7 @@ impl EditSession {
                     col,
                     Cell {
                         value: match (&formula, text) {
-                            (None, Some(text)) => CellValue::text(text),
+                            (None, Some(text)) => CellValue::text(column_text(&text)),
                             _ => CellValue::Empty,
                         },
                         formula: formula.map(Arc::from),

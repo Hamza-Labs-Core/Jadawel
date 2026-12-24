@@ -48,6 +48,7 @@ use crate::table_xml::{
     remap_autofilter_xml, shift_autofilter_nested_sort, shift_sort_state_xml, FilterColOp,
     ShiftAxis, StructuredRefRewrite,
 };
+use crate::xml_text::to_column;
 
 use copy_rules::{CopiedRules, Landing};
 pub(crate) use cut::{holds, map_references, same_name, Move, Moved};
@@ -2969,7 +2970,7 @@ impl EditSession {
         for (i, c) in (range.start_col..=range.end_col).enumerate() {
             let preferred = if opts.header_row {
                 let txt = shown_text(&self.wb, sheet_idx, range.start_row, c);
-                (!txt.trim().is_empty()).then_some(txt)
+                (!txt.trim().is_empty()).then(|| to_column(&txt).into_owned())
             } else {
                 None
             };
@@ -3250,9 +3251,9 @@ impl EditSession {
                     let c = next.range.start_col.saturating_add(i as u32);
                     let txt = shown_text(wb, sheet_idx, next.range.start_row, c);
                     let pref = (!txt.trim().is_empty())
-                        .then_some(txt.as_str())
-                        .or_else(|| (!col.name.trim().is_empty()).then_some(col.name.as_str()));
-                    let cname = unique_column_name_against(pref, &used);
+                        .then(|| to_column(&txt))
+                        .or_else(|| (!col.name.trim().is_empty()).then(|| (&*col.name).into()));
+                    let cname = unique_column_name_against(pref.as_deref(), &used);
                     used.insert(cname.to_lowercase());
                     col.name = cname.clone();
                     let style_id = wb.sheets[sheet_idx]
@@ -3262,7 +3263,7 @@ impl EditSession {
                         next.range.start_row,
                         c,
                         Cell {
-                            value: CellValue::text(cname),
+                            value: CellValue::text(column_text(&cname)),
                             formula: None,
                             style_id,
                             ..Cell::default()
@@ -4065,8 +4066,8 @@ fn rename_table_header(
     let tbl_display_name = tbl.display_name.clone();
     let tbl_internal_name = tbl.name.clone();
     let tbl_range = tbl.range;
-    let preferred = (!raw_text.trim().is_empty()).then_some(raw_text);
-    let unique_name = tbl.unique_column_name(preferred, Some(col_idx));
+    let preferred = (!raw_text.trim().is_empty()).then(|| to_column(raw_text));
+    let unique_name = tbl.unique_column_name(preferred.as_deref(), Some(col_idx));
     if let Some(tc) = tbl.columns.get_mut(col_idx) {
         if tc.name != unique_name {
             tc.name = unique_name.clone();

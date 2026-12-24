@@ -152,6 +152,14 @@ fn a_total_makes_room_and_leaves_no_trace() {
     assert_eq!(number(s.workbook(), 4, 1), 4.0);
     assert_eq!(text(&s, 5, 0), "A note");
 
+    // Text that looks like a letter in a file stays what it is.
+    s.set_cell_input(0, 4, 0, "'_x0041_").unwrap();
+    let label = column(&s, 0).totals_row_label;
+    assert_eq!(label.as_deref(), Some("_x005F_x0041_"));
+    s.change_table(0, id, &setup(None)).unwrap();
+    s.change_table(0, id, &on).unwrap();
+    assert_eq!(text(&s, 4, 0), "_x0041_");
+
     s.set_cell_input(0, 4, 1, "=SUM([Units])*2").unwrap();
     assert_eq!(column(&s, 1).totals_row_function.as_deref(), Some("custom"));
     assert_eq!(

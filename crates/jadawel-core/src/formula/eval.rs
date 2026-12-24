@@ -28,10 +28,12 @@ mod lines;
 mod lookup;
 mod moving;
 mod old_results;
+mod patterns;
 mod rules;
 pub(crate) mod spill;
 mod statistics;
 mod text_order;
+mod texts;
 pub(crate) use arrays::{gives_block, is_newer};
 use arrays::{has_blocks, known_gaps, literal, unknown};
 pub(crate) use dates::{month_named, names_month, MonthName};
@@ -480,6 +482,7 @@ fn recalculate_once(
         too_long: Vec::new(),
         fillers: HashMap::new(),
         ranks: Default::default(),
+        patterns: Default::default(),
         circular: &circular,
         seed,
     };
@@ -1035,6 +1038,7 @@ pub fn evaluate_formula_str_at(
         too_long: Vec::new(),
         fillers: HashMap::new(),
         ranks: Default::default(),
+        patterns: Default::default(),
         circular: &empty,
         seed: random_seed(),
     };
@@ -1096,6 +1100,7 @@ pub fn evaluate_formula_str_with_clock(
         too_long: Vec::new(),
         fillers: HashMap::new(),
         ranks: Default::default(),
+        patterns: Default::default(),
         circular: &empty,
         seed: random_seed(),
     };
@@ -1189,6 +1194,7 @@ struct EvalCtx<'a, 'c> {
     fillers: HashMap<usize, Arc<[(u32, u32)]>>,
     /// Kept as long as there are totals.
     ranks: statistics::Ranks,
+    patterns: patterns::Patterns,
     circular: &'a HashSet<CellCoord>,
     /// See [`random_seed`].
     seed: u64,
@@ -2622,61 +2628,6 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             }
 
             // === Text (all bounded at MAX_CELL_TEXT_CHARS = 32,767) ===
-            "LEN" => {
-                let s = self.eval_text_arg(wb, sheet_idx, cur_row, cur_col, args, 0);
-                CellValue::Number(s.chars().count() as f64)
-            }
-            "LEFT" => {
-                let s = self.eval_text_arg(wb, sheet_idx, cur_row, cur_col, args, 0);
-                let n = self
-                    .eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 1)
-                    .unwrap_or(1.0)
-                    .max(0.0) as usize;
-                bounded_text(s.chars().take(n).collect())
-            }
-            "RIGHT" => {
-                let s = self.eval_text_arg(wb, sheet_idx, cur_row, cur_col, args, 0);
-                let n = self
-                    .eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 1)
-                    .unwrap_or(1.0)
-                    .max(0.0) as usize;
-                let chars: Vec<char> = s.chars().collect();
-                let start = chars.len().saturating_sub(n);
-                bounded_text(chars[start..].iter().collect())
-            }
-            "MID" => {
-                let s = self.eval_text_arg(wb, sheet_idx, cur_row, cur_col, args, 0);
-                let start1 = self
-                    .eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 1)
-                    .unwrap_or(1.0)
-                    .trunc();
-                let count = self
-                    .eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 2)
-                    .unwrap_or(0.0)
-                    .trunc();
-                if start1 < 1.0 || count < 0.0 {
-                    return CellValue::Error(CellError::Value);
-                }
-                bounded_text(
-                    s.chars()
-                        .skip((start1 - 1.0) as usize)
-                        .take(count as usize)
-                        .collect(),
-                )
-            }
-            "TRIM" => {
-                let s = self.eval_text_arg(wb, sheet_idx, cur_row, cur_col, args, 0);
-                let collapsed: Vec<&str> = s.split_whitespace().collect();
-                bounded_text(collapsed.join(" "))
-            }
-            "UPPER" => {
-                let s = self.eval_text_arg(wb, sheet_idx, cur_row, cur_col, args, 0);
-                bounded_text(s.to_uppercase())
-            }
-            "LOWER" => {
-                let s = self.eval_text_arg(wb, sheet_idx, cur_row, cur_col, args, 0);
-                bounded_text(s.to_lowercase())
-            }
             "CONCAT" | "CONCATENATE" => {
                 let mut out = String::new();
                 let mut char_count = 0usize;
@@ -2699,11 +2650,17 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 if args.len() < 3 {
                     return CellValue::Error(CellError::Value);
                 }
-                let delim = self.eval_text_arg(wb, sheet_idx, cur_row, cur_col, args, 0);
+                let at = (sheet_idx, cur_row, cur_col);
+                let told = self.value(wb, at, &args[0]).and_then(|delim| {
+                    self.unsupported |= unknown(&delim);
+                    let ignore_empty = coerce_bool(&self.value(wb, at, &args[1])?)?;
+                    Ok((delim.to_plain_string(), ignore_empty))
+                });
+                let (delim, ignore_empty) = match told {
+                    Ok(told) => told,
+                    Err(error) => return CellValue::Error(error),
+                };
                 let delim_chars = delim.chars().count();
-                let ignore_empty =
-                    coerce_bool(&self.eval_expr(wb, sheet_idx, cur_row, cur_col, &args[1]))
-                        .unwrap_or(true);
                 let mut out = String::new();
                 let mut char_count = 0usize;
                 let mut first = true;
@@ -2734,95 +2691,8 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 }
                 CellValue::Text(Arc::from(out))
             }
-            "REPT" => {
-                if args.len() != 2 {
-                    return CellValue::Error(CellError::Value);
-                }
-                let s = self.eval_text_arg(wb, sheet_idx, cur_row, cur_col, args, 0);
-                let Some(n) = self.eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 1) else {
-                    return CellValue::Error(CellError::Value);
-                };
-                if n < 0.0 || !n.is_finite() {
-                    return CellValue::Error(CellError::Value);
-                }
-                let count = n.trunc() as usize;
-                if s.chars().count().saturating_mul(count) > MAX_CELL_TEXT_CHARS {
-                    return CellValue::Error(CellError::Value);
-                }
-                CellValue::Text(Arc::from(s.repeat(count)))
-            }
-            "FIND" | "SEARCH" => {
-                if args.len() < 2 {
-                    return CellValue::Error(CellError::Value);
-                }
-                let needle = self.eval_text_arg(wb, sheet_idx, cur_row, cur_col, args, 0);
-                let hay = self.eval_text_arg(wb, sheet_idx, cur_row, cur_col, args, 1);
-                let start1 = self
-                    .eval_num_arg(wb, sheet_idx, cur_row, cur_col, args, 2)
-                    .unwrap_or(1.0)
-                    .max(1.0) as usize;
-                if start1 - 1 > hay.chars().count() {
-                    return CellValue::Error(CellError::Value);
-                }
-                let hay_tail: String = hay.chars().skip(start1 - 1).collect();
-                let pos = if name == "SEARCH" {
-                    hay_tail
-                        .to_lowercase()
-                        .find(&needle.to_lowercase())
-                        .map(|byte_idx| chars_before_lower(&hay_tail, byte_idx))
-                } else {
-                    hay_tail
-                        .find(&needle)
-                        .map(|byte_idx| hay_tail[..byte_idx].chars().count())
-                };
-                match pos {
-                    Some(offset) => CellValue::Number((start1 + offset) as f64),
-                    None => CellValue::Error(CellError::Value),
-                }
-            }
-            "SUBSTITUTE" => {
-                if args.len() < 3 {
-                    return CellValue::Error(CellError::Value);
-                }
-                let text = self.eval_text_arg(wb, sheet_idx, cur_row, cur_col, args, 0);
-                let old = self.eval_text_arg(wb, sheet_idx, cur_row, cur_col, args, 1);
-                let new_s = self.eval_text_arg(wb, sheet_idx, cur_row, cur_col, args, 2);
-                if old.is_empty() {
-                    return bounded_text(text);
-                }
-                let matches = text.matches(&old).count();
-                let est = text
-                    .chars()
-                    .count()
-                    .saturating_sub(matches.saturating_mul(old.chars().count()))
-                    .saturating_add(matches.saturating_mul(new_s.chars().count()));
-                if est > MAX_CELL_TEXT_CHARS {
-                    return CellValue::Error(CellError::Value);
-                }
-                bounded_text(text.replace(&old, &new_s))
-            }
-            "VALUE" => {
-                let s = self.eval_text_arg(wb, sheet_idx, cur_row, cur_col, args, 0);
-                match s.trim().replace(',', "").parse::<f64>() {
-                    Ok(n) if n.is_finite() => CellValue::Number(n),
-                    _ => CellValue::Error(CellError::Value),
-                }
-            }
-            "TEXT" => {
-                if args.len() != 2 {
-                    return CellValue::Error(CellError::Value);
-                }
-                let v = self.eval_expr(wb, sheet_idx, cur_row, cur_col, &args[0]);
-                let fmt = self.eval_text_arg(wb, sheet_idx, cur_row, cur_col, args, 1);
-                bounded_text(numfmt::format_value(&v, Some(&fmt), wb.date_1904).text)
-            }
-            "EXACT" => {
-                if args.len() != 2 {
-                    return CellValue::Error(CellError::Value);
-                }
-                let a = self.eval_text_arg(wb, sheet_idx, cur_row, cur_col, args, 0);
-                let b = self.eval_text_arg(wb, sheet_idx, cur_row, cur_col, args, 1);
-                CellValue::Bool(a == b)
+            name if texts::is_known(name) => {
+                self.text_function(wb, (sheet_idx, cur_row, cur_col), name, args)
             }
 
             // === Lookup & Reference ===
@@ -3447,18 +3317,6 @@ fn numbers_with_commas(text: &str) -> Vec<f64> {
 struct Criteria {
     op: CriteriaOp,
     target: CriteriaTarget,
-}
-
-/// How many letters of `text` stand before the byte `at` of `text.to_lowercase()`. A letter
-/// such as `İ` is longer there.
-fn chars_before_lower(text: &str, at: usize) -> usize {
-    let mut end = 0;
-    text.chars()
-        .take_while(|ch| {
-            end += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
-            end <= at
-        })
-        .count()
 }
 
 fn lower_chars(s: &str) -> Vec<char> {

@@ -456,7 +456,7 @@ fn functions_that_are_not_worked_out_here_keep_the_result_of_the_file() {
     let name = "xl/worksheets/sheet1.xml";
     let bytes = with_part(&saved(&s), name, |xml| {
         assert!(xml.contains("_xlfn.SEQUENCE(1,3)"));
-        xml.replace("_xlfn.SEQUENCE(1,3)", "_xlfn.TEXTSPLIT(A1,\" \")")
+        xml.replace("_xlfn.SEQUENCE(1,3)", "_xlfn.WRAPROWS(A1,3)")
     });
     let wb = parse_bytes(&bytes, Some("a.xlsx"), &SecurityLimits::default()).unwrap();
     let mut s = EditSession::from_workbook(wb);
@@ -464,7 +464,7 @@ fn functions_that_are_not_worked_out_here_keep_the_result_of_the_file() {
     assert_eq!(region(&s, "A1:H1"), "a b c,,1,2,3,6,,2");
     let again = saved(&s);
     let sheet = part(&again, name);
-    assert!(sheet.contains("ref=\"C1:E1\"") && sheet.contains("_xlfn.TEXTSPLIT("));
+    assert!(sheet.contains("ref=\"C1:E1\"") && sheet.contains("_xlfn.WRAPROWS("));
     assert!(s.undo());
     assert_eq!(region(&s, "A1:H1"), "a b c,,1,2,3,6");
 }
