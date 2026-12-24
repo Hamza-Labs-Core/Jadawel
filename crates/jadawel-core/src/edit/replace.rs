@@ -61,6 +61,31 @@ fn too_long() -> JadawelError {
     JadawelError::SecurityLimit("cell text exceeds maximum character limit".to_string())
 }
 
+/// Whether a text is a phone number or a code, such as `007`, `+966 50 123 4567` or
+/// `050-123-4567`. It stays a text, whatever is replaced in it. `0.5` and `05-12-2025` are not
+/// codes: somebody may want to make a number or a date of them.
+fn is_code(text: &str) -> bool {
+    let is_digit = |c: char| c.is_ascii_digit() || matches!(c, '٠'..='٩' | '۰'..='۹');
+    let text = text.trim();
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    if !digits.is_empty() && digits.chars().all(is_digit) {
+        return true;
+    }
+    let is_part = |c: char| is_digit(c) || c.is_whitespace() || "-.()\u{2010}\u{2011}".contains(c);
+    let starts =
+        text.starts_with('+') || (digits.trim_start_matches('(')).starts_with(['0', '٠', '۰']);
+    if !starts || !digits.chars().all(is_part) {
+        return false;
+    }
+    let parts = digits
+        .split(|c| !is_digit(c))
+        .filter(|part| !part.is_empty());
+    let lengths: Vec<usize> = parts.map(|part| part.chars().count()).collect();
+    let is_decimal = lengths.len() == 2 && digits.contains('.');
+    let is_date = matches!(lengths[..], [1 | 2, 1 | 2, 2 | 4] | [4, 1 | 2, 1 | 2]);
+    lengths.len() > 1 && !is_decimal && !is_date
+}
+
 fn replaced(text: &str, found: &[Range<usize>], with: &str) -> String {
     let removed: usize = found.iter().map(|r| r.len()).sum();
     let mut out = String::with_capacity(text.len() - removed + found.len() * with.len());
@@ -392,6 +417,7 @@ impl EditSession {
             && is_text
             && (style.quote_prefix
                 || self.wb.format_code_for(cell.style_id) == Some("@")
+                || is_code(old)
                 || self.wb.text_needs_quote_prefix(old));
         if !literal {
             if new

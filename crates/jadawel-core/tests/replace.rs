@@ -3,6 +3,7 @@ use jadawel_core::edit::{ReplaceIn, ReplaceReport, StylePatch};
 use jadawel_core::model::{
     CellValue, FindMatcher, FindOptions, FontStyle, MergedRange, RichTextRun, MAX_CELL_TEXT_CHARS,
 };
+use jadawel_core::typing::Region;
 use jadawel_core::write::write_xlsx;
 use jadawel_core::{parse_bytes, EditSession, SecurityLimits, TableCreateOptions};
 
@@ -220,6 +221,54 @@ fn a_replaced_time_does_not_become_a_text() {
         }
         assert!(s.undo());
         assert_eq!(shown(&s, 0, 0), before);
+    }
+}
+
+#[test]
+fn a_phone_number_or_a_code_stays_a_text() {
+    for (old, query, with, new) in [
+        ("0501234567", "05", "9665", "966501234567"),
+        ("007", "00", "", "7"),
+        ("٠٠٧", "٠٠", "", "٧"),
+        ("050 123 4567", " ", "", "0501234567"),
+        ("+966 50 123 4567", "+966 50 123 ", "", "4567"),
+        ("050-123-4567", "050-123-", "", "4567"),
+        ("(050) 123.4567", "(050) 123.", "", "4567"),
+    ] {
+        let mut s = session(&[&[old]]);
+        let cell = |s: &EditSession| s.workbook().sheets[0].get_cell(0, 0).unwrap().clone();
+        assert_eq!(cell(&s).value, CellValue::text(old));
+        assert_eq!(swap(&mut s, query, with, VALUES, SHEET), report(1, 0));
+        assert_eq!(cell(&s).value, CellValue::text(new), "{old}");
+    }
+}
+
+/// As if it was typed.
+#[test]
+fn a_replaced_text_can_become_a_number_or_a_date() {
+    for (old, query, with, wanted, number) in [
+        ("SAR 1,500", "SAR ", "", "1,500", 1_500.),
+        ("on 2025-12-31", "on ", "", "2025-12-31", 46_022.),
+        (
+            "05-12-2025",
+            "05-12-2025",
+            "2025-12-05",
+            "2025-12-05",
+            45_996.,
+        ),
+    ] {
+        let mut s = EditSession::new_blank(false);
+        s.set_region(Region {
+            has_decimal_comma: Some(false),
+            thousands: Some(','),
+            ..Default::default()
+        });
+        fill(&mut s, 0, &[&[old]]);
+        let cell = |s: &EditSession| s.workbook().sheets[0].get_cell(0, 0).unwrap().clone();
+        assert_eq!(cell(&s).value, CellValue::text(old));
+        assert_eq!(swap(&mut s, query, with, VALUES, SHEET), report(1, 0));
+        assert_eq!(cell(&s).value, CellValue::Number(number), "{old}");
+        assert_eq!(shown(&s, 0, 0), wanted);
     }
 }
 

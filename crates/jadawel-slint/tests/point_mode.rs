@@ -184,6 +184,16 @@ fn an_arrow_does_not_store_an_unfinished_formula() {
             }
         }
     }
+    // Once it is finished, an arrow leaves the cell.
+    go(&w, 5, 3);
+    write(&w, "=SUM(A1");
+    press(&w, &[Key::LeftArrow]);
+    press(&w, &[Key::End]);
+    write(&w, ")");
+    press(&w, &[Key::DownArrow]);
+    assert_eq!(w.get_address(), "D7");
+    go(&w, 5, 3);
+    assert_eq!(w.get_draft(), "=SUM(A1)");
     // Shift keeps a finished text and selects from there.
     go(&w, 5, 3);
     write(&w, "7");
