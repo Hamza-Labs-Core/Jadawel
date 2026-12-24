@@ -30,6 +30,7 @@ mod moving;
 mod old_results;
 mod rules;
 pub(crate) mod spill;
+mod statistics;
 mod text_order;
 pub(crate) use arrays::{gives_block, is_newer};
 use arrays::{has_blocks, known_gaps, literal, unknown};
@@ -478,6 +479,7 @@ fn recalculate_once(
         blocks: HashMap::new(),
         too_long: Vec::new(),
         fillers: HashMap::new(),
+        ranks: Default::default(),
         circular: &circular,
         seed,
     };
@@ -1032,6 +1034,7 @@ pub fn evaluate_formula_str_at(
         blocks: HashMap::new(),
         too_long: Vec::new(),
         fillers: HashMap::new(),
+        ranks: Default::default(),
         circular: &empty,
         seed: random_seed(),
     };
@@ -1092,6 +1095,7 @@ pub fn evaluate_formula_str_with_clock(
         blocks: HashMap::new(),
         too_long: Vec::new(),
         fillers: HashMap::new(),
+        ranks: Default::default(),
         circular: &empty,
         seed: random_seed(),
     };
@@ -1183,6 +1187,8 @@ struct EvalCtx<'a, 'c> {
     too_long: Vec<RangeKey>,
     /// By sheet, the cells whose formulas fill other cells or may do so.
     fillers: HashMap<usize, Arc<[(u32, u32)]>>,
+    /// Kept as long as there are totals.
+    ranks: statistics::Ranks,
     circular: &'a HashSet<CellCoord>,
     /// See [`random_seed`].
     seed: u64,
@@ -2908,6 +2914,11 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 } else {
                     CellValue::Error(CellError::Ref)
                 }
+            }
+
+            // === Statistics ===
+            name if statistics::is_known(name) => {
+                self.statistic(wb, (sheet_idx, cur_row, cur_col), name, args)
             }
 
             // What could be said about them was put in their place.

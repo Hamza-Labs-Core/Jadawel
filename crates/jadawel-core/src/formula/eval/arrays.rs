@@ -84,6 +84,8 @@ const EACH: &[&str] = &[
     "EXP",
     "FIND",
     "FLOOR",
+    "FORECAST",
+    "FORECAST.LINEAR",
     "HLOOKUP",
     "HOUR",
     "IF",
@@ -100,6 +102,7 @@ const EACH: &[&str] = &[
     "ISNUMBER",
     "ISOWEEKNUM",
     "ISTEXT",
+    "LARGE",
     "LEFT",
     "LEN",
     "LN",
@@ -115,7 +118,19 @@ const EACH: &[&str] = &[
     "MOD",
     "MONTH",
     "NOT",
+    "PERCENTILE",
+    "PERCENTILE.EXC",
+    "PERCENTILE.INC",
+    "PERCENTRANK",
+    "PERCENTRANK.EXC",
+    "PERCENTRANK.INC",
     "POWER",
+    "QUARTILE",
+    "QUARTILE.EXC",
+    "QUARTILE.INC",
+    "RANK",
+    "RANK.AVG",
+    "RANK.EQ",
     "REPT",
     "RIGHT",
     "ROUND",
@@ -124,6 +139,7 @@ const EACH: &[&str] = &[
     "SEARCH",
     "SECOND",
     "SIGN",
+    "SMALL",
     "SQRT",
     "SUBSTITUTE",
     "SUMIF",
@@ -133,6 +149,7 @@ const EACH: &[&str] = &[
     "TIME",
     "TIMEVALUE",
     "TRIM",
+    "TRIMMEAN",
     "TRUNC",
     "UPPER",
     "VALUE",
@@ -183,6 +200,7 @@ const WITH_GAPS: &[&str] = &[
     "SORTBY",
     "SUBSTITUTE",
     "SUM",
+    "TREND",
     "UNIQUE",
     "VLOOKUP",
     "WORKDAY.INTL",
@@ -232,7 +250,7 @@ pub(super) fn takes_whole(name: &str, index: usize) -> bool {
         "VLOOKUP" | "HLOOKUP" | "MATCH" | "CELL" => index == 1,
         "LOOKUP" => index > 0,
         "AREAS" | "FORMULATEXT" | "ISFORMULA" | "ISREF" | "SHEET" | "SHEETS" | "TYPE" => index == 0,
-        _ => false,
+        _ => statistics::takes_whole(name, index),
     }
 }
 
@@ -458,7 +476,7 @@ fn needs_one(name: &str) -> bool {
             | "AVERAGEIFS"
             | "MAXIFS"
             | "MINIFS"
-    )
+    ) || statistics::has_several(name)
 }
 
 fn has_spilling_call(expr: &Expr) -> bool {
@@ -797,6 +815,9 @@ impl EvalCtx<'_, '_> {
             "UNIQUE" => self.unique(wb, at, args),
             "SEQUENCE" => self.sequence(wb, at, args),
             "RANDARRAY" => self.rand_array(wb, at, args),
+            "FREQUENCY" => self.frequency(wb, at, args),
+            "MODE.MULT" => self.modes(wb, at, args),
+            "TREND" => self.trend(wb, at, args),
             "TRANSPOSE" => match args {
                 [arg] => Ok(self.grid(wb, at, arg).transposed()),
                 _ => Err(CellError::Value),
@@ -1045,6 +1066,7 @@ impl EvalCtx<'_, '_> {
             let same = match (name, value) {
                 (_, value) if unknown(value) => false,
                 ("COUNTA" | "XOR", _) => false,
+                (name, _) if statistics::counts_text(name) => false,
                 (_, CellValue::Error(_)) => true,
                 ("TEXTJOIN" | "CONCAT", CellValue::Text(t)) => {
                     t.is_empty() && (skips_blanks || name == "CONCAT")
@@ -1117,7 +1139,7 @@ impl EvalCtx<'_, '_> {
     }
 
     /// A number that a function is told, or what it is without one.
-    fn setting(
+    pub(super) fn setting(
         &mut self,
         wb: &Workbook,
         at: CellCoord,
