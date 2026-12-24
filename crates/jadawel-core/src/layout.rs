@@ -1862,7 +1862,10 @@ impl GridLayout {
                                 };
                                 if !room.is_ample(&text, TEXT_PADDING_PX / zoom) {
                                     let mut share = 1.0;
-                                    match room.show(number, &text) {
+                                    let in_force =
+                                        code.or_else(|| wb.format_code_for(cell.style_id));
+                                    let is_general = crate::numfmt::is_general(in_force);
+                                    match room.show(number, &text, is_general) {
                                         Shown::Whole(part) => share = part,
                                         Shown::Rounded(shorter) => text = shorter,
                                         Shown::Cut(hashes) => {

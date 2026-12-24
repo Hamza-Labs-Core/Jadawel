@@ -10,7 +10,7 @@ use jadawel_core::{
 mod cells;
 mod package;
 use cells::{at, copy, filter, paste, put, saved};
-use package::{Package, SALES};
+use package::{Package, ARABIC_NAME, SALES};
 
 fn open(package: &Package) -> EditSession {
     EditSession::open(&package.bytes(), Some("a.xlsx"), &Default::default()).unwrap()
@@ -220,16 +220,144 @@ fn rows_that_a_filter_hides_keep_their_rules() {
     assert_eq!(told(&s), [one(greater("0"), "A3, A5, A9")]);
 }
 
+fn block(cells: &str, rule: &str) -> String {
+    format!(r#"<conditionalFormatting sqref="{cells}">{rule}</conditionalFormatting>"#)
+}
+
+fn with_rules(rules: &str) -> EditSession {
+    open(&Package::new().after(SALES, "</sheetData>", rules))
+}
+
+/// The sheet with the rules as a save writes it.
+fn sheet_text(s: &EditSession) -> String {
+    let bytes = jadawel_core::write_excel(s.workbook(), ExcelKind::Xlsx).unwrap();
+    Package::read(&bytes).text(SALES).to_string()
+}
+
 /// A kind of rule that Jadawel does not know stays where it is, and the report says so.
 #[test]
 fn an_unknown_rule_is_not_copied_and_not_lost() {
-    let rule = r#"<conditionalFormatting sqref="B2:B4"><cfRule type="somethingNew" priority="4" text="a"/></conditionalFormatting>"#;
-    let package = Package::new().after(SALES, "</sheetData>", rule);
-    let mut s = open(&package);
+    let rule = block(
+        "B2:B4",
+        r#"<cfRule type="somethingNew" priority="4" text="a"/>"#,
+    );
+    let mut s = with_rules(&rule);
     let clip = copy(&s, "B2:B3");
     assert_eq!(paste(&mut s, "D2", &clip).rules_left, 1);
+    // B5 and B6 do not get it.
     assert_eq!(fill(&mut s, "B4:B6", FillDirection::Down), 1);
     assert_eq!(told(&s), [one(RuleTest::Other, "B2:B4")]);
-    let bytes = jadawel_core::write_excel(s.workbook(), ExcelKind::Xlsx).unwrap();
-    assert!(Package::read(&bytes).text(SALES).contains(rule));
+    assert!(sheet_text(&s).contains(&rule));
+}
+
+/// The cells had the rule before and would get it back, so nothing is lost and there is
+/// nothing to say.
+#[test]
+fn a_rule_that_cannot_be_written_stays_on_its_cells() {
+    let unknown = r#"<cfRule type="somethingNew" priority="4" text="a"/>"#;
+    let elsewhere = format!(
+        r#"<cfRule type="expression" priority="4"><formula>B2&gt;'{ARABIC_NAME}'!$B$1</formula></cfRule>"#
+    );
+    for rule in [unknown, &elsewhere] {
+        let text = block("B2:B10", rule);
+        let mut s = with_rules(&text);
+        let before = told(&s);
+        assert_eq!(before.len(), 1);
+        assert_eq!(fill(&mut s, "B2:B10", FillDirection::Down), 0);
+        assert_eq!(told(&s), before, "{rule}");
+        let clip = copy(&s, "B2");
+        assert_eq!(paste(&mut s, "B5", &clip).rules_left, 0);
+        assert_eq!(told(&s), before, "{rule}");
+        assert!(sheet_text(&s).contains(&text), "{rule}");
+        // Partly on cells that have it.
+        let clip = copy(&s, "B2:B4");
+        assert_eq!(paste(&mut s, "B9", &clip).rules_left, 1);
+        assert_eq!(told(&s), before, "{rule}");
+        // A copy of a cell without the rule still takes it away.
+        let clip = copy(&s, "D2");
+        assert_eq!(paste(&mut s, "B10", &clip).rules_left, 0);
+        assert_eq!(told(&s), [one(before[0].0.clone(), "B2:B9")], "{rule}");
+    }
+}
+
+#[test]
+fn other_rules_are_cleared_beside_one_that_stays() {
+    let rules = block(
+        "B2:B10",
+        r#"<cfRule type="somethingNew" priority="4" text="a"/>"#,
+    );
+    let mut s = with_rules(&rules);
+    add(&mut s, "B5:B6", greater("0"));
+    let clip = copy(&s, "B2");
+    assert_eq!(paste(&mut s, "B5", &clip).rules_left, 0);
+    let mut rules = told(&s);
+    rules.sort_by(|a, b| a.1.cmp(&b.1));
+    let wanted = [one(RuleTest::Other, "B2:B10"), one(greater("0"), "B6")];
+    assert_eq!(rules, wanted);
+}
+
+/// A rule for a whole block of cells without a first one cannot lose some of them.
+#[test]
+fn the_report_says_when_the_cells_keep_their_rules() {
+    let rule = r#"<cfRule type="aboveAverage" priority="1"/>"#;
+    let rule = rule.replace("/>", "><formula>B2</formula></cfRule>");
+    let mut s = with_rules(&block("B2:C9", &rule));
+    let before = told(&s);
+    let clip = copy(&s, "E1");
+    let report = paste(&mut s, "B2", &clip);
+    assert_eq!((report.rules_left, report.rules_kept), (0, true));
+    assert_eq!(told(&s), before);
+    let report = paste(&mut s, "E5", &clip);
+    assert_eq!((report.rules_left, report.rules_kept), (0, false));
+}
+
+/// Files that were edited for years have a small rule for almost every cell.
+#[test]
+fn thousands_of_small_rules_are_copied_in_time() {
+    const COUNT: usize = 3000;
+    let rules = (1..=COUNT).map(|row| {
+        let (kind, formula) = match row % 2 {
+            0 => (r#"type="cellIs" operator="greaterThan""#, row.to_string()),
+            _ => (r#"type="expression""#, format!("$F{row}&gt;{row}")),
+        };
+        let rule =
+            format!(r#"<cfRule {kind} priority="{row}"><formula>{formula}</formula></cfRule>"#);
+        block(&format!("A{row}"), &rule)
+    });
+    let rules: String = rules.collect();
+    let mut s = with_rules(&rules);
+    assert_eq!(told(&s).len(), COUNT);
+    let start = std::time::Instant::now();
+    let clip = copy(&s, &format!("A1:A{COUNT}"));
+    let there = paste_on(&mut s, 0, "D1", &clip);
+    let elsewhere = paste_on(&mut s, 1, "D1", &clip);
+    let taken = start.elapsed();
+    assert_eq!((there.rules_left, elsewhere.rules_left), (0, 0));
+    for (sheet, first, last) in [
+        (0, "A1, D1", format!("A{COUNT}, D{COUNT}")),
+        (1, "D1", format!("D{COUNT}")),
+    ] {
+        let rules = on(&s, sheet);
+        assert_eq!(rules.len(), COUNT);
+        assert_eq!((&*rules[0].1, &rules[COUNT - 1].1), (first, &last));
+    }
+    // It took minutes when the rules were read again for each one that is copied.
+    assert!(taken.as_secs() < 20, "{taken:?}");
+}
+
+/// The window refuses such a copy after rows or columns have moved.
+#[test]
+fn a_copy_knows_whether_its_rules_have_formulas() {
+    for (test, wanted) in [
+        (greater("7"), false),
+        (greater("=$F$1"), true),
+        (formula("=A1>$F$1"), true),
+        (scale(), false),
+        (RuleTest::Same(true), false),
+    ] {
+        let mut s = book();
+        add(&mut s, "A1:A10", test.clone());
+        assert_eq!(copy(&s, "A3").has_rule_formulas(), wanted, "{test:?}");
+        assert!(!copy(&s, "C3").has_rule_formulas());
+    }
 }

@@ -108,6 +108,7 @@ Choose **Conditional formatting** without a new rule to see the rules of the she
 
 - To use a rule for more cells, edit it and type the cells, for example `A2:A50, C2:C50`. You can also copy a cell that has the rule and paste it there, or fill from it with <kbd>Ctrl+D</kbd>.
 - A copied rule usually stays one rule with more cells. Rules that compare cells with each other, such as color scales, bars, icons and top values, start again as a rule of their own when the copy is not right beside the cells of the rule.
+- Some rules cannot be copied: those of a kind that Jadawel does not know, and those with a formula that names another sheet. Cells that already have such a rule keep it, and a message says when other cells did not get it. The same is true when a copy lands in more than 1,000 separate places, for example between rows that a filter hides.
 - **Clear rules from selected cells** takes only these cells out of the rules.
 - **Clear all rules in the sheet** removes all of them. Undo brings them back.
 - **Skip later rules** in the form keeps the rules under this one away from the cells that it formats.
