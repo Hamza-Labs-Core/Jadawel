@@ -16,6 +16,7 @@ use jadawel_slint::{
     bind_editor_with_desktop, demo_workbook, ClipboardProvider, EditAction, JadawelEditor,
     PrintState,
 };
+use maktab_kit::files::{self, Answer};
 use maktab_kit::print::{
     preview::Preview,
     session::Printers,
@@ -396,13 +397,13 @@ fn wait(ui: &JadawelEditor, ready: impl Fn(&PrintState<'_>) -> bool) {
 #[test]
 fn ctrl_p_prints_and_saves() {
     i_slint_backend_testing::init_no_event_loop();
+    files::stand_in_save(|save| {
+        assert_eq!(save.name, "Ledger.pdf");
+        assert_eq!(save.title, "Save as PDF");
+        Answer::Files(vec![saved_to()])
+    });
     let ui = JadawelEditor::new().unwrap();
     let desktop = Desktop {
-        save_pdf: |suggested, arabic| {
-            assert_eq!(suggested.file_name().unwrap(), "Ledger.pdf");
-            assert!(!arabic);
-            Some(saved_to())
-        },
         printers: || Arc::new(Notes),
     };
     let session = EditSession::from_workbook(ledger(5, 3, false));

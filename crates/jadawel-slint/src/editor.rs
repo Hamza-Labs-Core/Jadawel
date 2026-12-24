@@ -578,6 +578,10 @@ pub(crate) fn bind_editor_inner(
                 );
                 return CloseRequestResponse::KeepWindowShown;
             }
+            // A job on its way to the printer: the print window asks first.
+            if crate::print_window::hold_close(&w) {
+                return CloseRequestResponse::KeepWindowShown;
+            }
             if w.get_dirty() || w.get_draft() != w.get_original() {
                 // The question must not end up under the print window.
                 let print = w.global::<crate::PrintState>();

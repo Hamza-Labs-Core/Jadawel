@@ -35,15 +35,12 @@ const PAGES: usize = 20_000;
 /// nothing reaches a real printer.
 #[derive(Clone, Copy)]
 pub struct Desktop {
-    /// Asks where to save a PDF, in Arabic or English, starting from this path.
-    pub save_pdf: fn(&Path, bool) -> Option<PathBuf>,
     pub printers: fn() -> Arc<dyn Printers>,
 }
 
 impl Default for Desktop {
     fn default() -> Self {
         Self {
-            save_pdf: maktab_kit::print::ask_for_pdf,
             printers: || Arc::new(System),
         }
     }
@@ -879,7 +876,6 @@ pub(crate) fn open(
     let config = paper.config(ui.get_ui_rtl());
     let hooks = crate::print_window::Hooks {
         suggest: Box::new(move |_| suggested.clone()),
-        save_as: Box::new(desktop.save_pdf),
         closed: Box::new(closed),
         printers: (desktop.printers)(),
     };
