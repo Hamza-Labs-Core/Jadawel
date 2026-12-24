@@ -359,7 +359,12 @@ fn wrong_input_is_named_and_changes_nothing() {
             NO_TIME_MESSAGE,
         ),
         (items(&["", " "]), NO_ITEMS_MESSAGE),
-        (items(&["a,b"]), ITEM_COMMA_MESSAGE),
+        (formula(&long_formula(250)), FORMULA_LENGTH_MESSAGE),
+        (
+            limit(Kind::Whole, Compare::Less, &long_formula(250), ""),
+            FORMULA_LENGTH_MESSAGE,
+        ),
+        (source(&long_formula(250)), FORMULA_LENGTH_MESSAGE),
         (items(&[&long]), ITEMS_LENGTH_MESSAGE),
         (source("=$A$1:$B$2"), LIST_SHAPE_MESSAGE),
         (source("=1+1"), LIST_CELLS_MESSAGE),
@@ -468,6 +473,149 @@ fn rules_go_along_with_copied_and_filled_cells() {
     let text = Package::read(&saved(&s)).text(ARABIC).to_owned();
     assert!(text.contains(r#"<dataValidations count="2">"#), "{text}");
     assert_eq!(told(&mut again(&s), 1), told(&mut s, 1));
+}
+
+/// `D1<>"xxx"` with this many letters, which is six characters more.
+fn long_formula(letters: usize) -> String {
+    format!("=D1<>\"{}\"", "x".repeat(letters))
+}
+
+#[test]
+fn a_formula_can_have_255_characters() {
+    let mut s = book();
+    add(&mut s, "D1", &formula(&long_formula(249)));
+    assert_eq!(told(&mut again(&s), 0).len(), 1);
+    // On another sheet the copy is written for its own first cell. For D10 it is longer.
+    let clip = copy(&s, "D1");
+    for (cell, left) in [("D10", 1), ("D9", 0)] {
+        let report = s.paste(1, at(cell), &clip, PasteMode::All).unwrap();
+        assert_eq!(report.entries_left, left, "{cell}");
+        assert_eq!(told(&mut s, 1).len(), 1 - left);
+    }
+}
+
+const QUOTED: &str = r#"<dataValidation type="list" allowBlank="1" showErrorMessage="1" sqref="D1:D3"><mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:x12ac="http://schemas.microsoft.com/office/spreadsheetml/2011/1/ac"><mc:Choice Requires="x12ac"><x12ac:list>Yes,"No, thanks"</x12ac:list></mc:Choice><mc:Fallback><formula1>"Yes,No, thanks"</formula1></mc:Fallback></mc:AlternateContent></dataValidation>"#;
+
+#[test]
+fn items_with_commas_are_read_and_copied() {
+    let other = QUOTED.replace("D1:D3", "E1:E3").replace("Yes", "Later");
+    let whole = |s: &EditSession| {
+        let text = sheet(s);
+        let count = |part: &str| text.matches(part).count();
+        assert_eq!(count("<x12ac:list>"), count("<dataValidation "), "{text}");
+        assert_eq!(count("Requires=\"x12ac\""), count("<mc:Fallback>"));
+    };
+    for by_fill in [false, true] {
+        let mut s = with(&format!("{QUOTED}{other}"));
+        assert_eq!(listed(&mut s, "D1"), ["Yes", "No, thanks"]);
+        assert!(fits(&mut s, "D1", "No, thanks") && !fits(&mut s, "D1", "No"));
+        if by_fill {
+            s.fill_range(0, 0, 3, 5, 4, FillDirection::Down).unwrap();
+        } else {
+            let clip = copy(&s, "D1:E1");
+            assert_eq!(paste(&mut s, "F1", &clip).entries_left, 0);
+        }
+        for s in [&mut again(&s), &mut s] {
+            whole(s);
+            for cell in ["D1", "D3", if by_fill { "D6" } else { "F1" }] {
+                assert_eq!(listed(s, cell), ["Yes", "No, thanks"], "{cell}");
+            }
+            for cell in ["E1", if by_fill { "E6" } else { "G1" }] {
+                assert_eq!(listed(s, cell), ["Later", "No, thanks"], "{cell}");
+            }
+        }
+        // Nobody touched the other sheet or these rules, and so nothing else is written.
+        assert!(sheet(&with(QUOTED)).contains(QUOTED));
+        // It can be changed, and new ones can have commas too.
+        let mut new = items(&["Yes", "No, thanks", "5\" pipe"]);
+        new.hint.text = "Pick".into();
+        let rules = told(&mut s, 0);
+        let id = rules.iter().position(|(_, cells)| cells.starts_with("D1"));
+        s.change_entry_rule(0, id.unwrap(), &areas("D1:D2"), &new)
+            .unwrap();
+        assert_eq!(
+            listed(&mut again(&s), "D2"),
+            ["Yes", "No, thanks", "5\" pipe"]
+        );
+        add(&mut s, "H1", &items(&["a,b"]));
+        assert_eq!(listed(&mut again(&s), "H1"), ["a,b"]);
+    }
+}
+
+#[test]
+fn a_rule_with_unknown_parts_is_never_emptied() {
+    let odd = r#"<dataValidation type="list" sqref="D1:D3"><x:new xmlns:x="urn:x">a</x:new></dataValidation>"#;
+    let two = odd.replace("D1:D3", "E1:E3").replace(">a<", ">b<");
+    let known =
+        r#"<dataValidation type="list" sqref="F1"><formula1>"x"</formula1></dataValidation>"#;
+    let mut s = with(&format!("{odd}{two}{known}"));
+    let clip = copy(&s, "D1:E1");
+    assert_eq!(paste(&mut s, "F1", &clip).entries_left, 2);
+    let text = sheet(&s);
+    for rule in [odd, &two, known] {
+        assert!(text.contains(rule), "{text}");
+    }
+    s.fill_range(0, 0, 3, 5, 4, FillDirection::Down).unwrap();
+    let text = sheet(&s);
+    assert!(text.contains(odd) && text.contains(&two), "{text}");
+}
+
+#[test]
+fn a_rule_that_gives_an_error_refuses_nothing() {
+    let mut s = book();
+    put(&mut s, "G2", "text");
+    add(&mut s, "D1", &formula("=1/$G$1>0"));
+    add(
+        &mut s,
+        "D2",
+        &limit(Kind::Whole, Compare::Less, "=$G$2", ""),
+    );
+    add(
+        &mut s,
+        "D3",
+        &limit(Kind::Whole, Compare::Less, "=1/$G$1", ""),
+    );
+    for cell in ["D1", "D2", "D3"] {
+        assert!(fits(&mut s, cell, "5"), "{cell}");
+    }
+    put(&mut s, "G1", "-1");
+    put(&mut s, "G2", "3");
+    for cell in ["D1", "D2", "D3"] {
+        assert!(!fits(&mut s, cell, "5"), "{cell}");
+    }
+}
+
+#[test]
+fn many_blanks_or_warnings_hide_no_wrong_value() {
+    let mut must = items(&["x"]);
+    must.allows_blank = false;
+    let mut s = book();
+    add(&mut s, "D1:D6000", &must);
+    let tried = s.try_entries(0, |s| {
+        s.set_cell_input(0, 5_001, 3, "wrong")?;
+        Ok(vec![at("D1:D5002")])
+    });
+    let tried = tried.unwrap();
+    let rows: Vec<u32> = tried.cells.iter().map(|cell| cell.row).collect();
+    assert!(!tried.is_cut);
+    assert_eq!(rows, [5_001]);
+
+    // Behind more warnings than are counted, there is one that refuses.
+    let mut s = book();
+    let mut warns = items(&["x"]);
+    warns.severity = Severity::Warning;
+    add(&mut s, "D1:D5005", &warns);
+    add(&mut s, "D5006", &items(&["x"]));
+    put(&mut s, "G1", "y");
+    let clip = copy(&s, "G1");
+    let tried = s.try_entries(0, |s| {
+        s.paste(0, at("D1:D5006"), &clip, PasteMode::Values)?;
+        Ok(vec![at("D1:D5006")])
+    });
+    let tried = tried.unwrap();
+    assert!(tried.is_cut);
+    let last = tried.cells.last().unwrap();
+    assert_eq!((last.row, last.severity), (5_005, Some(Severity::Stop)));
 }
 
 #[test]

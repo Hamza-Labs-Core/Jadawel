@@ -333,7 +333,7 @@ When you paste or fill, Jadawel looks at all the new values first. If a rule ref
 | Allowed | What the cells take |
 | --- | --- |
 | **Any value** | Everything. Use it to show only a hint |
-| **List** | One of the items. Type them with commas between them, such as `Yes, No`, or type the cells that have them, such as `=$F$1:$F$9` |
+| **List** | One of the items. Type them with commas between them, such as `Yes, No`. Put an item that has a comma in quotes, such as `Yes, "No, thanks"`. Or type the cells that have them, such as `=$F$1:$F$9` |
 | **Whole number** | Numbers without decimals |
 | **Number** | All numbers |
 | **Date** | Dates. Type the year first, such as `2026-12-31` |
@@ -341,7 +341,7 @@ When you paste or fill, Jadawel looks at all the new values first. If a rule ref
 | **Text length** | Texts with as many characters as you say |
 | **Formula** | Values for which the formula gives `TRUE`. Write it for the first cell: for the cells A2:A20, `=COUNTIF($A$2:$A$20,A2)=1` takes every value only once |
 
-A limit can also be a formula, such as `=TODAY()`. With **Ignore empty cells**, a cell may stay empty.
+A limit can also be a formula, such as `=TODAY()`. With **Ignore empty cells**, a cell may stay empty. A formula can have up to 255 characters.
 
 ### Change or remove rules
 
@@ -356,7 +356,8 @@ A new rule does not change the values that are there already. Choose **Circle th
 ### Good to know
 
 - Rules of a kind that Jadawel does not know stay in the file. They refuse nothing here, and you can only delete them.
-- If Jadawel cannot work out a rule, it refuses nothing. A value without a circle is therefore not always right.
+- If Jadawel cannot work out a rule, it refuses nothing. This also applies while the formula of a rule gives an error, or while the cell with a limit has a text. A value without a circle is therefore not always right.
+- If a list comes from a name and one of its cells is empty, Jadawel still takes only the items of the list. With **Ignore empty cells**, Excel accepts every value there.
 - In a very large sheet, the circles go away with the next change. Choose **Circle them** again.
 - A screen reader says that the active cell has a list, reads its hint, and says when its value does not fit.
 

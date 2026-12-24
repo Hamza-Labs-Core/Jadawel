@@ -236,13 +236,15 @@ impl SheetEntries {
     }
 
     /// The filled cells in these areas that do not fit, and the empty ones where a rule asks
-    /// for a value. Those are looked for in the rows that have something in them.
+    /// for a value. Those are looked for in the rows that have something in them. With a
+    /// workbook `before`, only the filled cells that are not the same there count.
     pub fn misfits(
         &self,
         wb: &Workbook,
         areas: &[MergedRange],
         now: Option<NaiveDateTime>,
         most: usize,
+        before: Option<&Workbook>,
     ) -> Misfits {
         let mut found = Misfits {
             is_cut: self.is_too_much,
@@ -250,6 +252,11 @@ impl SheetEntries {
         };
         let Some(page) = wb.sheets.get(self.sheet) else {
             return found;
+        };
+        let old = before.and_then(|wb| wb.sheets.get(self.sheet));
+        let is_new = |at: (u32, u32), cell: &crate::model::Cell| {
+            let old = old.and_then(|page| page.get_cell(at.0, at.1));
+            old.is_none_or(|old| old.value != cell.value || old.formula != cell.formula)
         };
         let last_row = page.cells.last_key_value().map(|((row, _), _)| *row);
         let mut places: Vec<(u32, u32, usize)> = Vec::new();
@@ -273,13 +280,18 @@ impl SheetEntries {
                                 at = (row + 1, area.start_col);
                                 continue 'rows;
                             }
-                            if !cell.value.is_empty() && seen.insert((row, col)) {
+                            if !cell.value.is_empty()
+                                && is_new((row, col), cell)
+                                && seen.insert((row, col))
+                            {
                                 places.push((row, col, index));
                             }
                         }
                         break;
                     }
-                    let Some(last_row) = last_row.filter(|_| !entry.info.rule.allows_blank) else {
+                    let Some(last_row) =
+                        last_row.filter(|_| before.is_none() && !entry.info.rule.allows_blank)
+                    else {
                         continue;
                     };
                     for row in area.start_row..=area.end_row.min(last_row) {
@@ -315,12 +327,19 @@ impl SheetEntries {
                 }
                 left = rest;
                 if fits == Some(false) {
-                    if found.cells.len() >= most {
-                        found.is_cut = true;
+                    let misfit = entry.misfit(row, col);
+                    if found.cells.len() < most {
+                        found.cells.push(misfit);
+                        continue;
+                    }
+                    found.is_cut = true;
+                    // An edit is refused for the first value that may not stay.
+                    let stops = misfit.severity == Some(Severity::Stop);
+                    if before.is_none() || stops {
+                        found.cells.extend(stops.then_some(misfit));
                         left = &[];
                         break;
                     }
-                    found.cells.push(entry.misfit(row, col));
                 }
             }
             if left.is_empty() {
@@ -350,7 +369,7 @@ impl SheetEntries {
             Test::Formula(formula) => match checks.value(place, &entry.moved(formula, at)?)? {
                 CellValue::Number(n) => Some(n != 0.),
                 CellValue::Bool(is) => Some(is),
-                CellValue::Error(_) => Some(false),
+                // As long as there is an error, nobody knows.
                 _ => None,
             },
             Test::Items(items) => {
@@ -395,6 +414,11 @@ impl SheetEntries {
                 if is_blank && entry.info.rule.allows_blank {
                     return Some(true);
                 }
+                let is_known =
+                    |limit: &CellValue| limit.is_empty() || matches!(limit, CellValue::Number(_));
+                if !is_known(&low) || !is_known(&high) {
+                    return None;
+                }
                 let number = match (kind, &value) {
                     (Kind::Length, CellValue::Error(_)) => return Some(false),
                     (Kind::Length, value) => value.to_plain_string().encode_utf16().count() as f64,
@@ -402,13 +426,6 @@ impl SheetEntries {
                     (_, CellValue::Number(n)) => *n,
                     _ => return Some(false),
                 };
-                let limits = [&low, &high];
-                if limits
-                    .iter()
-                    .any(|limit| matches!(limit, CellValue::Error(_)))
-                {
-                    return None;
-                }
                 let number = CellValue::Number(number);
                 let is = |op, limit: &CellValue| holds(&number, op, limit);
                 let is_inside = is(BinaryOp::Gte, &low) && is(BinaryOp::Lte, &high);

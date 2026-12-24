@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The rules of a sheet in the form of the file. An element is only written again when its
 //! own rule changes.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use roxmltree::{Document, Node};
 
 use super::spec::*;
-use crate::edit::check_formula_length;
 use crate::formula::eval::{Checks, Shared};
 use crate::keep::{
     child, elements, is_on, raw, read_areas, relative, tag_name, write_areas, Edits, Family,
@@ -25,6 +24,10 @@ const LIST: &str = "dataValidations";
 pub(crate) const MAX_ENTRIES: usize = 65_534;
 /// What Excel takes for a list that is typed.
 const MAX_ITEMS: usize = 255;
+/// What Excel takes for a formula in such a rule.
+const MAX_FORMULA: usize = 255;
+const COMPATIBILITY: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+const QUOTED: &str = "http://schemas.microsoft.com/office/spreadsheetml/2011/1/ac";
 /// The attributes that say what a rule does. All others stay when it is changed.
 const KNOWN: [&str; 13] = [
     "type",
@@ -100,6 +103,52 @@ pub(super) fn items_in(formula: &str) -> Option<Vec<String>> {
     Some(items.map(str::to_owned).collect())
 }
 
+/// The items of a list that has some in quotes, because they have commas. Excel keeps it in an
+/// element of its own, with a text for older programs beside it.
+fn quoted_items(node: Node<'_, '_>) -> Option<Vec<String>> {
+    if node.attribute("type") != Some("list") || child(node, "formula1").is_some() {
+        return None;
+    }
+    let is = |n: &Node<'_, '_>, space: &str, name: &str| {
+        n.tag_name().namespace() == Some(space) && n.tag_name().name() == name
+    };
+    let both = elements(node).find(|n| is(n, COMPATIBILITY, "AlternateContent"))?;
+    let choices = elements(both).filter(|n| is(n, COMPATIBILITY, "Choice"));
+    let list = choices
+        .flat_map(elements)
+        .find(|n| is(n, QUOTED, "list"))
+        .and_then(text)?;
+    let items = split_items(&list, &[',']);
+    (!items.is_empty()).then_some(items)
+}
+
+/// The same element for these items.
+fn quoted_list(items: &[String], own: &str) -> String {
+    let list = escape_xml_text(&crate::xml_text::to_file(&items_text(
+        items,
+        ",",
+        &[',', '"'],
+    )))
+    .into_owned();
+    let plain = format!("\"{}\"", items.join(",").replace('"', "\"\""));
+    let plain = escape_xml_text(&crate::xml_text::to_file(&plain)).into_owned();
+    format!(
+        "<mc:AlternateContent xmlns:mc=\"{COMPATIBILITY}\" xmlns:x12ac=\"{QUOTED}\">\
+         <mc:Choice Requires=\"x12ac\"><x12ac:list>{list}</x12ac:list></mc:Choice>\
+         <mc:Fallback><{own}formula1>{plain}</{own}formula1></mc:Fallback>\
+         </mc:AlternateContent>"
+    )
+}
+
+/// What a rule has besides its cells and formulas, which only its own program understands.
+fn others<'a, 'i>(node: Node<'a, 'i>) -> impl Iterator<Item = Node<'a, 'i>> {
+    elements(node).filter(|part| match part.tag_name().name() {
+        "sqref" => false,
+        "formula1" | "formula2" => elements(*part).any(|n| n.tag_name().name() != "f"),
+        _ => true,
+    })
+}
+
 pub(super) fn compare(node: Node<'_, '_>) -> Option<Compare> {
     let name = node.attribute("operator").unwrap_or("between");
     Compare::ALL.into_iter().find(|c| c.name() == name)
@@ -125,6 +174,9 @@ pub(super) fn read(wb: &Workbook, node: Node<'_, '_>) -> EntryRule {
         Some(match node.attribute("type").unwrap_or("none") {
             "none" => EntryTest::Any,
             "list" => {
+                if let Some(items) = quoted_items(node) {
+                    return Some(EntryTest::List(ListSource::Items(items)));
+                }
                 let formula = one()?;
                 EntryTest::List(match items_in(&formula) {
                     Some(items) => ListSource::Items(items),
@@ -171,11 +223,20 @@ pub(super) fn read(wb: &Workbook, node: Node<'_, '_>) -> EntryRule {
     }
 }
 
+/// A typed formula as the file has it.
+fn own_formula(wb: &Workbook, typed: &str) -> Result<String> {
+    let formula = rule_formula(wb, typed, true)?;
+    match is_long(&formula) {
+        true => Err(refuse(FORMULA_LENGTH_MESSAGE)),
+        false => Ok(formula),
+    }
+}
+
 /// A limit as the file has it.
 fn limit(wb: &Workbook, kind: Kind, typed: &str) -> Result<String> {
     let typed = typed.trim();
     if let Some(formula) = typed.strip_prefix('=') {
-        return rule_formula(wb, formula, true);
+        return own_formula(wb, formula);
     }
     if typed.is_empty() {
         return Err(refuse(NO_VALUE_MESSAGE));
@@ -208,11 +269,13 @@ struct Parts {
     attributes: String,
     one: Option<String>,
     two: Option<String>,
+    /// The items of a list instead, if some have commas.
+    quoted: Option<Vec<String>>,
 }
 
 fn parts(wb: &Workbook, sheet: usize, rule: &EntryRule, first: (u32, u32)) -> Result<Parts> {
     let (mut name, mut compare) = (None, None);
-    let (mut one, mut two) = (None, None);
+    let (mut one, mut two, mut quoted) = (None, None, None);
     match &rule.test {
         EntryTest::Other => return Err(refuse(OTHER_ENTRY_MESSAGE)),
         EntryTest::Any if !rule.shows_hint || rule.hint.is_empty() => {
@@ -234,30 +297,35 @@ fn parts(wb: &Workbook, sheet: usize, rule: &EntryRule, first: (u32, u32)) -> Re
         }
         EntryTest::List(ListSource::Items(items)) => {
             name = Some("list");
-            let items: Vec<&str> = items.iter().map(|item| item.trim()).collect();
-            let items: Vec<&str> = items.into_iter().filter(|item| !item.is_empty()).collect();
+            let items = items.iter().map(|item| item.trim().to_owned());
+            let items: Vec<String> = items.filter(|item| !item.is_empty()).collect();
             if items.is_empty() {
                 return Err(refuse(NO_ITEMS_MESSAGE));
             }
-            if items.iter().any(|item| item.contains(',')) {
-                return Err(refuse(ITEM_COMMA_MESSAGE));
-            }
-            let items = items.join(",");
-            if items.encode_utf16().count() > MAX_ITEMS {
+            let has_comma = items.iter().any(|item| item.contains(','));
+            let text = match has_comma {
+                true => items_text(&items, ",", &[',', '"']),
+                false => items.join(","),
+            };
+            if text.encode_utf16().count() > MAX_ITEMS {
                 return Err(refuse(ITEMS_LENGTH_MESSAGE));
             }
-            one = Some(format!("\"{}\"", items.replace('"', "\"\"")));
+            if has_comma {
+                quoted = Some(items);
+            } else {
+                one = Some(format!("\"{}\"", text.replace('"', "\"\"")));
+            }
         }
         EntryTest::List(ListSource::Cells(typed)) => {
             name = Some("list");
-            let formula = rule_formula(wb, typed.trim().trim_start_matches('='), true)?;
+            let formula = own_formula(wb, typed.trim().trim_start_matches('='))?;
             check_list(wb, (sheet, first.0, first.1), &formula)?;
             one = Some(formula);
         }
         EntryTest::Formula(typed) => {
             name = Some("custom");
             let typed = typed.trim().trim_start_matches('=');
-            one = Some(rule_formula(wb, typed, true)?);
+            one = Some(own_formula(wb, typed)?);
         }
     }
     for (note, most, message) in [
@@ -312,7 +380,12 @@ fn parts(wb: &Workbook, sheet: usize, rule: &EntryRule, first: (u32, u32)) -> Re
         attributes,
         one,
         two,
+        quoted,
     })
+}
+
+fn is_long(formula: &str) -> bool {
+    formula.encode_utf16().count() > MAX_FORMULA
 }
 
 /// Excel takes only cells in one row or column. While the formula has no result, as with a
@@ -376,6 +449,9 @@ fn write(parts: &Parts, areas: &[MergedRange], old: Option<Node<'_, '_>>, prefix
         }
         None => {
             out.push_str(&format!(" sqref=\"{areas}\">"));
+            if let Some(items) = &parts.quoted {
+                out.push_str(&quoted_list(items, own));
+            }
             for (name, text) in formulas {
                 out.push_str(&format!("<{own}{name}>{}</{own}{name}>", formula(text)));
             }
@@ -460,6 +536,9 @@ impl Draft {
                 let parts = parts(wb, sheet, rule, first)?;
                 // Two rules cannot have the same mark.
                 let old = old.filter(|_| index == 0);
+                if parts.quoted.is_some() && old.is_some_and(|old| child(old, "sqref").is_some()) {
+                    return Err(refuse(ITEM_COMMA_MESSAGE));
+                }
                 texts.push_str(&write(&parts, areas, old, &prefix));
             }
             match old {
@@ -513,9 +592,9 @@ impl Draft {
     }
 
     /// Give copied rules the cells where they land, which no other rule has any more. One
-    /// that says the same gets more cells. Returns how many had no place.
-    pub fn land(&mut self, copied: &[(&Copied, Vec<MergedRange>)]) -> Result<usize> {
-        let mut left = 0;
+    /// that says the same gets more cells. Returns the looks of those that had no place.
+    pub fn land(&mut self, copied: &[(&Copied, Vec<MergedRange>)]) -> Result<HashSet<String>> {
+        let mut left = HashSet::new();
         self.change(|root, edits| {
             let all = entries(root);
             let mut known: HashMap<String, usize> = HashMap::new();
@@ -549,7 +628,7 @@ impl Draft {
                 let written = groups.iter().map(|areas| rule.at(areas, &prefix));
                 let Some(written) = written.collect::<Option<Vec<String>>>() else {
                     // The cells of the other rule stay with it.
-                    left += 1;
+                    left.insert(rule.look.clone());
                     continue;
                 };
                 if let Some(id) = id {
@@ -617,15 +696,20 @@ fn look(node: Node<'_, '_>) -> String {
         let moved = anchor.map(|anchor| relative(&written, anchor, SOMEWHERE));
         marks.push(moved.unwrap_or(written));
     }
+    match quoted_items(node) {
+        Some(items) => marks.push(items_text(&items, ",", &[',', '"'])),
+        None => marks.extend(others(node).map(|part| raw(part).to_owned())),
+    }
     marks.join("\n")
 }
 
 /// A rule that goes along with copied cells.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Copied {
-    /// The element, in the older form.
-    xml: String,
-    look: String,
+    /// The element, in the older form. `None` if it has something that is not known, which
+    /// would be lost.
+    xml: Option<String>,
+    pub look: String,
     anchor: Option<(u32, u32)>,
     is_relative: bool,
     /// Where it applies in the copy, counted from its first row and column.
@@ -643,7 +727,12 @@ impl Copied {
             .filter(|a| a.name() != "sqref")
             .map(|a| format!(" {}", &source[a.range()]))
             .collect();
+        let quoted = quoted_items(node);
+        let is_known = quoted.is_some() || others(node).next().is_none();
         let mut xml = format!("<{ITEM}{attributes}>");
+        if let Some(items) = quoted {
+            xml.push_str(&quoted_list(&items, ""));
+        }
         for (name, formula) in ["formula1", "formula2"].iter().zip(&formulas) {
             if let Some(formula) = formula {
                 xml.push_str(&format!("<{name}>{}</{name}>", escape_xml_text(formula)));
@@ -651,7 +740,7 @@ impl Copied {
         }
         xml.push_str(&format!("</{ITEM}>"));
         Self {
-            xml,
+            xml: is_known.then_some(xml),
             look: look(node),
             anchor: crate::keep::anchor(&areas_of(node)),
             is_relative,
@@ -662,20 +751,22 @@ impl Copied {
     /// The element for these cells. `None` if a formula would leave the sheet.
     fn at(&self, areas: &[MergedRange], prefix: &str) -> Option<String> {
         let first = areas.first().map(|a| (a.start_row, a.start_col))?;
-        let doc = Document::parse(&self.xml).ok()?;
+        let xml = self.xml.as_deref()?;
+        let doc = Document::parse(xml).ok()?;
         let node = doc.root_element();
-        let mut edits = Edits::new(&self.xml);
+        let mut edits = Edits::new(xml);
         edits.attribute(node, "sqref", Some(&write_areas(areas)));
         if !prefix.is_empty() {
             edits.attribute(node, "xmlns", Some(crate::keep::MAIN));
         }
-        if self.is_relative {
-            for part in elements(node) {
-                let old = text(part)?;
+        for part in elements(node).filter(|n| n.tag_name().name() != "AlternateContent") {
+            let old = text(part)?;
+            if items_in(&old).is_none() && is_long(&old) {
+                return None;
+            }
+            if self.is_relative {
                 let new = relative(&old, self.anchor?, first);
-                if new.matches("#REF!").count() > old.matches("#REF!").count()
-                    || check_formula_length(&new).is_err()
-                {
+                if new.matches("#REF!").count() > old.matches("#REF!").count() || is_long(&new) {
                     return None;
                 }
                 edits.text(part, &new);

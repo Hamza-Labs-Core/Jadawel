@@ -12,6 +12,7 @@ pub const ORDER_MESSAGE: &str = "The first value has to be the smaller one.";
 pub const NO_ITEMS_MESSAGE: &str = "Type the items of the list, or the cells that have them.";
 pub const ITEM_COMMA_MESSAGE: &str =
     "An item cannot have a comma. Write the items in cells, and give those cells here, such as =$A$1:$A$9.";
+pub const FORMULA_LENGTH_MESSAGE: &str = "A formula in a rule can have up to 255 characters.";
 pub const ITEMS_LENGTH_MESSAGE: &str =
     "The list is too long to be typed here. Write the items in cells, and give those cells here, such as =$A$1:$A$9.";
 pub const LIST_CELLS_MESSAGE: &str =
@@ -52,6 +53,61 @@ impl Kind {
             Self::Date => "date",
             Self::Time => "time",
             Self::Length => "textLength",
+        }
+    }
+}
+
+/// Items as one text. One that has a sign of `needs` is written in quotes, so that
+/// [`split_items`] finds it again.
+pub fn items_text(items: &[String], between: &str, needs: &[char]) -> String {
+    let items = items.iter().map(|item| {
+        if item.contains(needs) || item.starts_with('"') {
+            format!("\"{}\"", item.replace('"', "\"\""))
+        } else {
+            item.clone()
+        }
+    });
+    items.collect::<Vec<_>>().join(between)
+}
+
+/// The items of a text with one of these marks between them. An item in quotes can have marks.
+pub fn split_items(text: &str, marks: &[char]) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut rest = text;
+    loop {
+        let quoted = in_quotes(rest.trim_start())
+            .map(|(item, after)| (item, after.trim_start()))
+            .filter(|(_, after)| after.is_empty() || after.starts_with(marks));
+        let (item, after) = quoted.unwrap_or_else(|| {
+            let end = rest.find(marks).unwrap_or(rest.len());
+            (rest[..end].to_owned(), &rest[end..])
+        });
+        let item = item.trim();
+        if !item.is_empty() {
+            items.push(item.to_owned());
+        }
+        let mut after = after.chars();
+        if after.next().is_none() {
+            return items;
+        }
+        rest = after.as_str();
+    }
+}
+
+/// The text in the quotes that this begins with, and what comes after them.
+fn in_quotes(text: &str) -> Option<(String, &str)> {
+    let mut rest = text.strip_prefix('"')?;
+    let mut inner = String::new();
+    loop {
+        let end = rest.find('"')?;
+        inner.push_str(&rest[..end]);
+        rest = &rest[end + 1..];
+        match rest.strip_prefix('"') {
+            Some(more) => {
+                inner.push('"');
+                rest = more;
+            }
+            None => return Some((inner, rest)),
         }
     }
 }

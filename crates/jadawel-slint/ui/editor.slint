@@ -176,6 +176,8 @@ export component JadawelEditor inherits Window {
     out property <bool> closing;
     /// The window can close when nothing is left to save.
     function close-saved() {
+        // A value that does not fit is asked about first. The window closes after that.
+        if (root.dialog == "entry") { return; }
         root.closing = false;
         if (root.dirty || root.pending) { root.focus-work(false); } else { root.discard(); }
     }
@@ -580,12 +582,21 @@ export component JadawelEditor inherits Window {
         root.in-formula = false;
         root.focus-grid();
     }
-    changed dialog => { if (root.dialog == "entry") { entry-question.enter(); } }
+    /// What was saved or exported when the question about a value came up, and the file for it.
+    private property <string> entry-next;
+    private property <string> entry-path;
+    changed dialog => { if (root.dialog == "entry") { entry-question.enter(); } else { root.entry-next = ""; } }
+    function after-entry(next: string, path: string) {
+        if (root.dialog == "entry") { root.entry-next = next; root.entry-path = path; }
+    }
     /// What to do with a value that does not fit: "again", "keep" or "cancel".
     function answer-entry(kind: string) {
+        let later = root.entry-next;
         root.dialog = "";
+        root.entry-next = "";
         root.message = "";
         if (kind == "cancel") {
+            root.closing = false;
             root.action(EditAction.cancel,0);
             root.focus-grid();
             return;
@@ -593,10 +604,15 @@ export component JadawelEditor inherits Window {
         if (kind == "keep") {
             let next = EntryCheck.keep();
             if (next != "failed") {
-                if (next == "save") { root.quick-save(false); } else { root.focus-grid(); }
+                if (next == "save") { root.quick-save(false); }
+                else if (later == "save-as") { root.save-as(); }
+                else if (later == "export") { root.export(); }
+                else if (later == "save-to" || later == "export-to") { root.save-to(root.entry-path,later == "export-to"); }
+                else { root.focus-grid(); }
                 return;
             }
         }
+        root.closing = false;
         root.entering = false;
         if (root.in-formula || !root.inline-edit) { formula.focus(); formula.select-all(); } else { entry.focus(); entry.select-all(); }
     }
@@ -2636,17 +2652,19 @@ export component JadawelEditor inherits Window {
             root.refused = root.message;
             root.dialog = "";
             root.update-answer(false);
-        } else { root.save-cancelled(); }
+        } else if (root.dialog != "entry") { root.save-cancelled(); }
         return false;
     }
     public function save-as() {
-        if root.update-installing || !root.commit-to-save() { return; }
+        if root.update-installing { return; }
+        if !root.commit-to-save() { root.after-entry("save-as",""); return; }
         // The field of the cell is gone when the system's window closes.
         if !root.update-asking { root.leave-command(true); }
         if !root.ask-save(false) { root.open-dialog("save",root.save-path); }
     }
     public function export() {
-        if root.update-installing || root.update-asking || !root.action(EditAction.commit,0) { return; }
+        if root.update-installing || root.update-asking { return; }
+        if !root.action(EditAction.commit,0) { root.after-entry("export",""); return; }
         root.leave-command(true);
         if !root.ask-save(true) { root.open-dialog("export",root.export-path); }
     }
@@ -2654,7 +2672,8 @@ export component JadawelEditor inherits Window {
     /// would lose, and results that may be old, are shown first.
     public function save-to(path: string, exporting: bool) {
         // Something may have been typed while the system's window was open.
-        if root.update-installing || !root.commit-to-save() { return; }
+        if root.update-installing { return; }
+        if !root.commit-to-save() { root.after-entry(exporting ? "export-to" : "save-to",path); return; }
         if root.recalc-incomplete || root.file-omissions(path,root.ui-rtl) != "" {
             root.open-dialog(exporting ? "export" : "save",path);
             return;

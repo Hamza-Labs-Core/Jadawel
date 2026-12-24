@@ -80,7 +80,7 @@ impl EditSession {
             .entry_rules(sheet)
             .filter(|entries| !entries.is_empty());
         entries.map_or_else(Misfits::default, |entries| {
-            entries.misfits(&self.wb, areas, now, MAX_MISFITS)
+            entries.misfits(&self.wb, areas, now, MAX_MISFITS, None)
         })
     }
 
@@ -105,19 +105,12 @@ impl EditSession {
     ) -> Result<Misfits> {
         let mut trial = self.trial();
         let areas = edit(&mut trial)?;
-        let mut found = trial.misfits(sheet, &areas);
-        let value = |edit: &Self, cell: &Misfit| {
-            let page = edit.wb.sheets.get(sheet)?;
-            let cell = page.get_cell(cell.row, cell.col)?;
-            Some((cell.value.clone(), cell.formula.clone()))
-        };
-        found.cells.retain(|cell| {
-            // Emptying a cell is always allowed.
-            let new = value(&trial, cell);
-            let is_blank = new.as_ref().is_none_or(|(value, _)| value.is_empty());
-            !is_blank && new != value(self, cell)
-        });
-        Ok(found)
+        let now = trial.local_time();
+        // Emptying a cell is always allowed.
+        let found = trial
+            .entry_rules(sheet)
+            .map(|entries| entries.misfits(&trial.wb, &areas, now, MAX_MISFITS, Some(&self.wb)));
+        Ok(found.unwrap_or_default())
     }
 
     /// Whether what somebody types in a cell fits its rule. Nothing changes yet.
@@ -325,22 +318,25 @@ impl EditSession {
                 None => left += 1,
             }
         }
-        let all: Vec<MergedRange> = landed
-            .iter()
-            .flat_map(|(_, areas)| areas)
-            .copied()
-            .collect();
         let old = crate::keep::alone_of(&self.wb, sheet, Family::Entries);
-        let Ok(cleared) = crate::keep::clear_of(&old, &all, &[], Family::Entries) else {
-            return none(copied.0.len());
-        };
-        let mut draft = Draft(cleared);
-        match draft.land(&landed) {
-            Ok(more) => NewEntries {
-                xml: (draft.0 != old).then_some(draft.0),
-                left: left + more,
-            },
-            Err(_) => none(copied.0.len()),
+        loop {
+            let all = landed.iter().flat_map(|(_, areas)| areas);
+            let all: Vec<MergedRange> = all.copied().collect();
+            let Ok(cleared) = crate::keep::clear_of(&old, &all, &[], Family::Entries) else {
+                return none(copied.0.len());
+            };
+            let mut draft = Draft(cleared);
+            let Ok(lost) = draft.land(&landed) else {
+                return none(copied.0.len());
+            };
+            if lost.is_empty() {
+                let xml = (draft.0 != old).then_some(draft.0);
+                return NewEntries { xml, left };
+            }
+            // Where a rule cannot go, the cells keep the one that they have.
+            let before = landed.len();
+            landed.retain(|(rule, _)| !lost.contains(&rule.look));
+            left += before - landed.len();
         }
     }
 

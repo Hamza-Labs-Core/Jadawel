@@ -7,8 +7,8 @@ use jadawel_core::rules::Compare;
 use jadawel_core::validation::{EntryRule, EntryTest, Kind, ListSource, Note, Severity};
 use jadawel_core::{read_rule_areas, write_xlsx, EditSession, SecurityLimits};
 use jadawel_slint::{
-    bind_editor_with_clipboard, EditAction as A, EntryCheck, EntryForm, EntryPick, JadawelEditor,
-    MemoryClipboard,
+    bind_editor_with_clipboard, open_editor_file, EditAction as A, EntryCheck, EntryForm,
+    EntryPick, JadawelEditor, MemoryClipboard,
 };
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model, SharedString};
@@ -234,6 +234,85 @@ fn a_value_can_stay_after_a_question() {
     click(&w, "Keep value");
     assert_eq!((w.get_dialog(), w.get_address()), ("".into(), "D2".into()));
     assert_eq!(value(&w, 1, 2), "901");
+}
+
+/// The orders in a file, with 90 boxes typed in C2, which asks first.
+fn asked() -> (tempfile::TempDir, std::path::PathBuf, JadawelEditor) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("orders.xlsx");
+    std::fs::write(&file, write_xlsx(orders(false).workbook()).unwrap()).unwrap();
+    let w = shown(false);
+    open_editor_file(&w, file.clone()).unwrap();
+    w.set_ui_rtl(false);
+    go(&w, 1, 2);
+    write(&w, "90");
+    (dir, file, w)
+}
+
+#[test]
+fn a_window_closes_after_the_question_about_a_value() {
+    let boxes = |file: &std::path::Path| {
+        let bytes = std::fs::read(file).unwrap();
+        let s = EditSession::open(&bytes, None, &SecurityLimits::default()).unwrap();
+        let cell = s.workbook().sheets[0].get_cell(1, 2).unwrap();
+        cell.value.to_plain_string()
+    };
+    let wait =
+        |ms| i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(ms));
+    let (_dir, file, w) = asked();
+    for answer in ["Edit again", "Cancel", "Keep value"] {
+        w.window().dispatch_event(WindowEvent::CloseRequested);
+        wait(1);
+        assert!(w.get_unsaved_open());
+        wait(600);
+        // Save is the first answer.
+        key(&w, Key::Return);
+        wait(1);
+        assert_eq!((w.get_dialog(), w.get_closing()), ("entry".into(), true));
+        assert_eq!(boxes(&file), "7");
+        click(&w, answer);
+        wait(1);
+        assert_eq!(w.get_dialog(), "", "{answer}");
+        assert!(!w.get_closing(), "{answer}");
+        assert_eq!(w.window().is_visible(), answer != "Keep value");
+        if answer == "Cancel" {
+            go(&w, 1, 2);
+            write(&w, "90");
+        }
+    }
+    assert_eq!(boxes(&file), "90");
+}
+
+#[test]
+fn saving_as_and_exporting_go_on_after_the_question() {
+    for dialog in ["save", "export"] {
+        for answer in ["Keep value", "Cancel"] {
+            let (_dir, _, w) = asked();
+            if dialog == "save" {
+                w.invoke_save_as();
+            } else {
+                w.invoke_export();
+            }
+            assert_eq!(w.get_dialog(), "entry");
+            click(&w, answer);
+            let next = if answer == "Cancel" { "" } else { dialog };
+            assert_eq!(w.get_dialog(), next, "{dialog}, {answer}");
+            // Nothing of it is left for the next question.
+            w.invoke_close_dialogs();
+            go(&w, 2, 2);
+            write(&w, "91");
+            key(&w, Key::Return);
+            click(&w, "Keep value");
+            assert_eq!(w.get_dialog(), "");
+        }
+    }
+    // The file was chosen already.
+    let (dir, _, w) = asked();
+    let copy = dir.path().join("copy.xlsx");
+    w.invoke_save_to(copy.to_str().unwrap().into(), false);
+    assert!(w.get_dialog() == "entry" && !copy.exists());
+    click(&w, "Keep value");
+    assert!(w.get_dialog() == "" && copy.exists());
 }
 
 #[test]

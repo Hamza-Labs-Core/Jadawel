@@ -123,7 +123,7 @@ fn describe(test: &EntryTest, ar: bool) -> String {
             }
         }
         EntryTest::List(ListSource::Items(items)) => {
-            let mut text = items.join(if ar { "، " } else { ", " });
+            let mut text = items_text(items, if ar { "، " } else { ", " }, &MARKS);
             if let Some((at, _)) = text.char_indices().nth(120) {
                 text.truncate(at);
                 text.push('…');
@@ -137,6 +137,9 @@ fn describe(test: &EntryTest, ar: bool) -> String {
     }
 }
 
+/// What can be between items. An item that has one itself is in quotes.
+const MARKS: [char; 4] = [',', '،', ';', '؛'];
+
 /// The items of a list as somebody types them. A comma always parts them. Where there is
 /// none, a semicolon or an Arabic comma does.
 fn read_items(typed: &str) -> ListSource {
@@ -145,12 +148,10 @@ fn read_items(typed: &str) -> ListSource {
         return ListSource::Cells(typed.to_owned());
     }
     let marks: &[char] = match typed.contains(',') {
-        true => &[','],
-        false => &['،', ';', '؛'],
+        true => &MARKS[..1],
+        false => &MARKS[1..],
     };
-    let items = typed.split(marks).map(str::trim);
-    let items = items.filter(|item| !item.is_empty()).map(Into::into);
-    ListSource::Items(items.collect())
+    ListSource::Items(split_items(typed, marks))
 }
 
 /// The form for a rule, while it is open.
@@ -408,7 +409,15 @@ impl Editor {
         }
         let told = found.cells.iter().filter(|cell| cell.severity.is_some());
         let told: Vec<&Misfit> = told.collect();
-        Ok((!told.is_empty()).then(|| count_text(&told, found.is_cut, ar)))
+        let mut text = (!told.is_empty()).then(|| count_text(&told, found.is_cut, ar));
+        if found.is_cut {
+            let more = match ar {
+                false => "Not all new values could be checked. Circle the values that do not fit to look at them again.",
+                true => "تعذّر فحص كل القيم الجديدة. ضع دوائر حول القيم المخالفة لفحصها من جديد.",
+            };
+            text = Some(text.map_or_else(|| more.to_owned(), |text| format!("{text} {more}")));
+        }
+        Ok(text)
     }
 
     /// Say something more about an action that worked.
@@ -975,7 +984,7 @@ fn show_form(pane: &EntryForm<'_>, form: &Form, ar: bool) {
             names[0] = pick("Items", "العناصر");
             values[0] = match (&form.items, source) {
                 (Some(typed), _) => typed.clone(),
-                (None, ListSource::Items(items)) => items.join(", "),
+                (None, ListSource::Items(items)) => items_text(items, ", ", &MARKS),
                 (None, ListSource::Cells(typed)) => typed.clone(),
             };
             help = pick(
@@ -1031,6 +1040,7 @@ pub(super) fn arabic(message: &str) -> Option<&'static str> {
         ITEMS_LENGTH_MESSAGE => {
             "القائمة أطول من أن تُكتب هنا. اكتب العناصر في خلايا، ثم اكتب هذه الخلايا هنا، مثل \u{2068}=$A$1:$A$9\u{2069}."
         }
+        FORMULA_LENGTH_MESSAGE => "أقصى طول للصيغة في القاعدة 255 حرفًا.",
         LIST_CELLS_MESSAGE => {
             "تحتاج القائمة إلى خلايا مثل \u{2068}=$A$1:$A$9\u{2069}، أو إلى اسم أو صيغة تعطي خلايا."
         }
@@ -1062,5 +1072,13 @@ mod tests {
         assert_eq!(items("a;b, c"), ["a;b", "c"]);
         assert_eq!(items(" =$A$1:$A$3"), ["cells =$A$1:$A$3"]);
         assert!(items(" ").is_empty());
+        // An item in quotes can have a comma, and is shown like that again.
+        assert_eq!(items(r#"Yes, "No, thanks""#), ["Yes", "No, thanks"]);
+        assert_eq!(items(r#""a, ""b""",c"#), [r#"a, "b""#, "c"]);
+        assert_eq!(items(r#"5" pipe, 6"#), [r#"5" pipe"#, "6"]);
+        for all in [vec!["Yes", "No, thanks"], vec!["a;b"], vec![r#""x""#, "y"]] {
+            let all: Vec<String> = all.into_iter().map(Into::into).collect();
+            assert_eq!(items(&items_text(&all, ", ", &MARKS)), all);
+        }
     }
 }
