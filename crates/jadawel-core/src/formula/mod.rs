@@ -4,6 +4,7 @@ pub mod eval;
 pub(crate) mod excel_names;
 pub mod lexer;
 pub mod parser;
+pub(crate) mod sheet_range;
 pub(crate) mod tables;
 
 pub use ast::{CellCoord, DependencyGraph, Expr, Grid};
