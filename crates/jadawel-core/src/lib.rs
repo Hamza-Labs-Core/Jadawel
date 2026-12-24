@@ -63,9 +63,11 @@ pub use formula::{
     recalculate_workbook, recalculate_workbook_at, recalculate_workbook_with_clock,
     recalculate_workbook_with_date_and_clock, EvalLimits, OldResult, OldResults, RecalcReport,
 };
-pub use go_to::{find_places, named_places, search_key, shown_part, NoPlace, Place};
+pub use go_to::{
+    find_places, named_places, names_for_formulas, search_key, shown_part, NoPlace, Place,
+};
 pub use layout::{
-    longest_text, DisplayCommand, DisplayList, GridLayout, Rect, SelectionRange, Viewport,
+    DisplayCommand, DisplayList, GridLayout, LongText, Rect, SelectionRange, Viewport,
 };
 pub use model::{Cell, CellError, CellStyle, CellValue, Sheet, SourceFormat, Workbook};
 pub use parser::parse_bytes;

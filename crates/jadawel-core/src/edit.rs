@@ -2,6 +2,7 @@
 //! Reversible spreadsheet editing session (`EditSession`), live formula recalculation,
 //! structural row/column shifting with A1 reference rewriting, and bounded undo/redo.
 
+mod auto_sum;
 mod axis;
 mod cell_change;
 pub(crate) mod copy_rules;
@@ -50,6 +51,10 @@ use crate::table_xml::{
 };
 use crate::xml_text::to_column;
 
+pub use auto_sum::{
+    auto_sum, AutoSum, DATES_MESSAGE, HAS_TOTALS_MESSAGE, HIDDEN_TOTALS_MESSAGE, IN_TABLE_MESSAGE,
+    NO_NUMBERS_MESSAGE, PARTLY_TABLE_MESSAGE, TOO_MANY_TOTALS_MESSAGE, TOTAL_SPACE_MESSAGE,
+};
 use copy_rules::{CopiedRules, Landing};
 pub(crate) use cut::{holds, map_references, same_name, Move, Moved};
 pub use cut::{MOVE_FILTER_MESSAGE, MOVE_HEADER_MESSAGE, MOVE_SPACE_MESSAGE};
@@ -72,7 +77,7 @@ pub use rules::{read_rule_areas, rule_areas_text};
 pub use sheets::HIDE_LAST_SHEET_MESSAGE;
 pub use size::{HIDE_ALL_MESSAGE, MAX_COL_WIDTH_PX, MAX_ROW_HEIGHT_PX};
 pub use sort_filter::SORT_RULES_MESSAGE;
-pub use tables::{TableSetup, TABLE_ROOM_MESSAGE, TABLE_ROWS_MESSAGE};
+pub use tables::{TableSetup, SHEET_END_MESSAGE, TABLE_ROOM_MESSAGE, TABLE_ROWS_MESSAGE};
 
 /// Shown when merged cells make a fill impossible. Same wording as Excel.
 pub const MERGE_SIZE_MESSAGE: &str = "To do this, all the merged cells need to be the same size.";
@@ -878,6 +883,18 @@ impl EditSession {
         col: u32,
         raw: &str,
     ) -> Result<RecalcReport> {
+        self.put_input(sheet_idx, row, col, raw, true)
+    }
+
+    /// The same. With `grows_table`, a table right above the cell gets its row.
+    fn put_input(
+        &mut self,
+        sheet_idx: usize,
+        row: u32,
+        col: u32,
+        raw: &str,
+        grows_table: bool,
+    ) -> Result<RecalcReport> {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, row, col)?;
         self.check_array_edit(sheet_idx, MergedRange::clamped(row, col, row, col))?;
@@ -950,7 +967,7 @@ impl EditSession {
 
         // The first cell of a new row in a table is read like the ones above it.
         let sheet = &self.wb.sheets[sheet_idx];
-        let style_above = (existing_style == 0 && !raw.is_empty())
+        let style_above = (grows_table && existing_style == 0 && !raw.is_empty())
             .then(|| table_to_extend(sheet, row, col))
             .flatten()
             .filter(|&table| !sheet.tables[table].is_header_row(row - 1))
@@ -1043,6 +1060,7 @@ impl EditSession {
                 // Typing directly under a table (without a total row) extends the table
                 // and its autofilter, unless the new row would overlap another table or a merge.
                 if header_table_idx.is_none()
+                    && grows_table
                     && !raw.is_empty()
                     && maybe_extend_table_for_cell(&mut wb.sheets[sheet_idx], row, col)
                 {

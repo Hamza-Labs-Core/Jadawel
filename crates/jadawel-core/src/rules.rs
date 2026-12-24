@@ -131,8 +131,15 @@ impl Look {
 
     /// The number format of the rules, if they have one.
     pub fn number_format<'a>(&'a self, wb: &'a Workbook) -> Option<&'a str> {
-        let id = self.format.num_fmt_id;
-        let code = self.format.num_fmt_code.as_deref();
+        self.format.number_format(wb)
+    }
+}
+
+impl DxfStyle {
+    /// Its number format, if it has one.
+    pub fn number_format<'a>(&'a self, wb: &'a Workbook) -> Option<&'a str> {
+        let id = self.num_fmt_id;
+        let code = self.num_fmt_code.as_deref();
         code.or_else(|| wb.number_formats.get(&id?).map(AsRef::as_ref))
             .or_else(|| crate::numfmt::builtin_format_code(id?))
     }
@@ -443,6 +450,11 @@ impl SheetRules {
             state: Mutex::new(state),
             rules,
         }))
+    }
+
+    /// The formats that the rules can give a cell.
+    pub(crate) fn formats(&self) -> impl Iterator<Item = &DxfStyle> {
+        self.rules.list.iter().map(|rule| &rule.format)
     }
 
     /// What the rules make of a cell, if anything.

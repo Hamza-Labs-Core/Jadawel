@@ -10,7 +10,8 @@ use i_slint_backend_testing::ElementHandle;
 use jadawel_core::model::{
     FreezePanes, HorizontalAlign, MergedRange, SourceFormat, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
 };
-use jadawel_core::rules::SheetRules;
+use jadawel_core::rules::{RuleSpec, RuleTest, SheetRules};
+use jadawel_core::table::{DxfStyle, TableCreateOptions};
 use jadawel_core::{
     write_xlsx, Cell, CellValue, EditSession, GridLayout, Sheet, Viewport, Workbook,
 };
@@ -18,7 +19,7 @@ use jadawel_render::{RenderTheme, Renderer};
 use jadawel_slint::print::{export, to_pdf, Desktop, Notes, Paper};
 use jadawel_slint::{
     bind_editor_with_desktop, demo_workbook, CellFormat, CellSize, ClipboardProvider, EditAction,
-    JadawelEditor, PrintState, SheetTools,
+    FormulaHelp, JadawelEditor, PrintState, SheetTools,
 };
 use maktab_kit::files::{self, Answer};
 use maktab_kit::print::{
@@ -460,6 +461,94 @@ fn no_long_text_is_cut_off_after_the_last_column() {
             );
             // And not pages with nothing after it.
             assert!(ink.iter().rev().take(2).any(|&n| n > 0), "{name}: {ink:?}");
+        }
+    }
+}
+
+/// A table and a rule make a text bold, and a format adds words. The pages are
+/// as wide as the text that is drawn, for every length it can have.
+#[test]
+fn a_text_is_measured_as_it_is_drawn() {
+    // With another text far away nothing can be cut off. The pages are the same
+    // up to there.
+    let book = |case: &str, rtl: bool, text: &str, far: bool| -> Workbook {
+        let mut sheet = Sheet::new("Drawn");
+        sheet.right_to_left = rtl;
+        sheet.show_gridlines = false;
+        let mut book = Workbook::new("Drawn", SourceFormat::Xlsx);
+        book.sheets.push(sheet);
+        let mut style = book.style(0).clone();
+        if case == "format" {
+            style.num_fmt_code = Some("@\" (draft)\"".into());
+        }
+        let style_id = book.add_style(style);
+        let mut set = |row, col, text: &str| {
+            let cell = Cell {
+                value: CellValue::Text(text.into()),
+                style_id,
+                ..Cell::default()
+            };
+            book.sheets[0].set_cell(row, col, cell);
+        };
+        set(0, 7, text);
+        if far {
+            set(3, 40, "x");
+        }
+        let mut session = EditSession::from_workbook(book);
+        if case == "table" {
+            let look = TableCreateOptions {
+                style_id: Some("TableStyleLight1".into()),
+                ..Default::default()
+            };
+            session.create_table(0, 0, 5, 2, 7, look).unwrap();
+        }
+        if case == "rule" {
+            let spec = RuleSpec {
+                test: RuleTest::Formula("=TRUE".into()),
+                format: DxfStyle {
+                    bold: Some(true),
+                    font_size_pt: Some(16.),
+                    ..DxfStyle::default()
+                },
+                stop: false,
+            };
+            let area = [MergedRange::clamped(0, 7, 0, 7)];
+            session.add_format_rule(0, &area, &spec).unwrap();
+        }
+        session.workbook().clone()
+    };
+    for rtl in [false, true] {
+        let word = if rtl {
+            "عنوان طويل "
+        } else {
+            "Heading WM "
+        };
+        for case in ["table", "rule", "format"] {
+            let mut most = 0;
+            for length in (4..44).step_by(3) {
+                let text: String = word.chars().cycle().take(length).collect();
+                let print = |far| {
+                    let paper = Paper::new(book(case, rtl, text.trim(), far), 0, vec![], "Drawn");
+                    let setup = Setup {
+                        scale: Scale::Actual,
+                        paper: Sized::A5,
+                        orientation: Orientation::Portrait,
+                        margins: Margins::None,
+                        ..first(&paper)
+                    };
+                    ink(&build(&paper, &setup), 96. / 72.)
+                };
+                let (own, whole) = (print(false), print(true));
+                let name = format!("{case}, rtl {rtl}, {length}: {own:?} of {whole:?}");
+                let shown = own.len();
+                assert_eq!(own[..], whole[..shown], "{name}");
+                // The last page has the other text.
+                let rest = &whole[shown..whole.len() - 1];
+                assert!(rest.iter().all(|&n| n == 0), "{name}");
+                assert!(own.iter().sum::<usize>() > 20, "{name}");
+                most = most.max(shown);
+            }
+            assert!(most > 1, "{case}, rtl {rtl}: the text goes on");
         }
     }
 }
@@ -1105,6 +1194,82 @@ fn the_sheet_rests_behind_the_print_window() {
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(5));
     assert!(!ui.get_unsaved_open() && ui.get_dirty());
     assert!(ui.window().is_visible() && ui.get_grid_has_focus());
+}
+
+/// The help at a formula and the window with the functions make room for the print window.
+#[test]
+fn the_help_makes_room_for_the_print_window() {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = JadawelEditor::new().unwrap();
+    let desktop = Desktop {
+        printers: || Arc::new(Notebook),
+    };
+    let session = EditSession::from_workbook(ledger(5, 3, false));
+    let source = Some(Path::new("Ledger.xlsx").into());
+    bind_editor_with_desktop(&ui, session, source, Arc::new(NoClipboard), desktop).unwrap();
+    ui.window().set_size(LogicalSize::new(1360., 840.));
+    ui.set_ui_rtl(false);
+    ui.show().unwrap();
+    ui.invoke_focus_grid();
+    let state = ui.global::<PrintState>();
+    let help = ui.global::<FormulaHelp>();
+    let turn = || i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(5));
+    let press = |text: slint::SharedString| {
+        let window = ui.window();
+        window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        window.dispatch_event(WindowEvent::KeyReleased { text });
+        turn();
+    };
+    let write = |text: &str| text.chars().for_each(|c| press(c.into()));
+    let leave = || {
+        wait(&ui, |s| !s.get_busy() && s.get_can_print());
+        press(Key::Escape.into());
+        assert!(!state.get_open() && ui.get_dialog().is_empty());
+        assert!(ui.get_grid_has_focus());
+    };
+
+    // What is typed is stored first.
+    write("=SUM(B2:B3)");
+    press(Key::F2.into());
+    press(Key::LeftArrow.into());
+    assert_eq!(help.get_called(), "SUM");
+    ctrl_p(&ui);
+    turn();
+    assert!(state.get_open() && !ui.get_inline_edit());
+    assert_eq!(help.get_called(), "");
+    // Neither of them comes up behind it.
+    ui.invoke_open_functions();
+    ui.invoke_auto_sum();
+    for id in [95, 96] {
+        ui.invoke_run_command(id);
+    }
+    assert!(ui.get_dialog().is_empty() && !ui.get_inline_edit());
+    assert_eq!(ui.get_draft(), "=SUM(B2:B3)");
+    leave();
+
+    // The window closes, with the keys and with the command.
+    ui.invoke_open_functions();
+    assert_eq!(ui.get_dialog(), "functions");
+    ctrl_p(&ui);
+    assert!(state.get_open() && ui.get_dialog().is_empty());
+    leave();
+    ui.invoke_open_functions();
+    ui.invoke_run_command(110);
+    assert!(state.get_open() && ui.get_dialog().is_empty());
+    leave();
+
+    // A formula that is not finished keeps the keyboard, and says why.
+    write("=1+");
+    ui.invoke_open_functions();
+    assert_eq!(ui.get_dialog(), "functions");
+    ctrl_p(&ui);
+    turn();
+    assert!(!state.get_open() && ui.get_dialog().is_empty());
+    assert_ne!(ui.get_message(), "");
+    write("2");
+    assert_eq!(ui.get_draft(), "=1+2");
+    press(Key::Escape.into());
+    assert_eq!(ui.get_draft(), "=SUM(B2:B3)");
 }
 
 /// The print window at twice the size, in both languages and appearances.

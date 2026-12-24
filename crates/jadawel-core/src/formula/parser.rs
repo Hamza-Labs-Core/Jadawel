@@ -277,7 +277,18 @@ impl Parser {
                 .whole_axis(&Token::Number(n), &None)
                 .unwrap_or(Expr::Number(n))),
             Token::String(s) => Ok(Expr::Text(s)),
-            Token::Bool(b) => Ok(Expr::Bool(b)),
+            Token::Bool(b) => {
+                // `TRUE()` is the same value, and takes no arguments.
+                if matches!(self.peek(), Token::LParen) {
+                    self.advance();
+                    if !matches!(self.advance(), Token::RParen) {
+                        return Err(JadawelError::FormulaParse(
+                            "expected ')' after TRUE( or FALSE(".into(),
+                        ));
+                    }
+                }
+                Ok(Expr::Bool(b))
+            }
             Token::Error(e) => Ok(Expr::Error(e)),
             Token::Array(cols, cells) => Ok(Expr::Array(std::sync::Arc::new(Grid::new(
                 cells.len() / cols,

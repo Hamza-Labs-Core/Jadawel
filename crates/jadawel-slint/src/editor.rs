@@ -1,9 +1,11 @@
 //! Window-owned editor state. Only the journal owns a workbook. Grid layout and
 //! the on-screen raster are derived from its current revision.
 mod areas;
+mod auto_sum;
 mod brush;
 mod cut_numbers;
 mod format;
+mod formula_help;
 mod go_to;
 mod missing;
 mod old_results;
@@ -283,6 +285,8 @@ pub(crate) fn bind_editor_inner(
         brush: None,
         names: None,
         areas: areas::Areas::default(),
+        help: formula_help::State::default(),
+        adds_up: false,
     };
     state.normalize_selection();
     win.set_families(ModelRc::from(Rc::new(VecModel::from(
@@ -343,6 +347,8 @@ pub(crate) fn bind_editor_inner(
     old_results::bind(win, &editor);
     point::bind(win, &editor);
     point_sheets::bind(win, &editor);
+    formula_help::bind(win, &editor);
+    auto_sum::bind(win, &editor);
 
     let weak = win.as_weak();
     let model = editor.clone();
@@ -705,13 +711,23 @@ fn corners(area: jadawel_core::model::MergedRange) -> (u32, u32, u32, u32) {
 }
 
 // Walk populated cells only. A selection can span the entire worksheet.
-/// Count, sum and average for the status bar. The count is that of the filled cells, and
-/// rows that a filter hides are left out.
+/// For the status bar. Without numbers there is only the count.
+#[derive(Default)]
+struct Statistics {
+    /// Of the filled cells.
+    count: SharedString,
+    sum: SharedString,
+    average: SharedString,
+    smallest: SharedString,
+    largest: SharedString,
+}
+
+/// What the status bar says about the selected cells. Rows that a filter hides are left out.
 fn statistics(
     book: &jadawel_core::Workbook,
     sheet: &Sheet,
     areas: &[jadawel_core::model::MergedRange],
-) -> (SharedString, SharedString, SharedString) {
+) -> Statistics {
     if let [area] = areas {
         if (area.start_row, area.start_col) == (area.end_row, area.end_col) {
             return Default::default();
@@ -720,6 +736,9 @@ fn statistics(
     let mut filled = 0_u32;
     let mut count = 0_u32;
     let mut sum = 0.;
+    // With the number format of their cells.
+    let mut smallest = (f64::INFINITY, None);
+    let mut largest = (f64::NEG_INFINITY, None);
     let cells = areas.iter().enumerate().flat_map(|(at, area)| {
         let (top, left, bottom, right) = corners(*area);
         let cells = sheet.cells.range((top, left)..=(bottom, right));
@@ -742,13 +761,17 @@ fn statistics(
             filled += 1;
         }
         if let CellValue::Number(value) = cell.value {
-            if book
-                .format_code_for(cell.style_id)
-                .is_some_and(jadawel_core::numfmt::is_calendar_date)
-            {
+            let code = book.format_code_for(cell.style_id);
+            if code.is_some_and(jadawel_core::numfmt::is_calendar_date) {
                 continue;
             }
             sum += value;
+            if value < smallest.0 {
+                smallest = (value, code);
+            }
+            if value > largest.0 {
+                largest = (value, code);
+            }
             count += 1;
         }
     }
@@ -758,20 +781,42 @@ fn statistics(
         slint::format!("{filled}")
     };
     if count == 0 || !sum.is_finite() {
-        return (filled, Default::default(), Default::default());
-    }
-    let display = |value: f64| {
-        let code = if value.fract() == 0. {
-            "#,##0"
-        } else {
-            "#,##0.00"
+        return Statistics {
+            count: filled,
+            ..Statistics::default()
         };
+    }
+    let show = |value: f64, code: &str| -> SharedString {
         let signs = crate::region::region().signs();
-        jadawel_core::numfmt::format_value_with(&CellValue::Number(value), Some(code), false, signs)
+        let value = CellValue::Number(value);
+        jadawel_core::numfmt::format_value_with(&value, Some(code), book.date_1904, signs)
             .text
             .into()
     };
-    (filled, display(sum), display(sum / f64::from(count)))
+    let display = |value: f64| match value.fract() == 0. {
+        true => show(value, "#,##0"),
+        // Two decimals would make a zero of it.
+        false if value.abs() < 0.01 => show(value, "General"),
+        false => show(value, "#,##0.00"),
+    };
+    // As its cell shows it, or with all its digits.
+    let own = |(value, code): (f64, Option<&str>)| {
+        let code = code.filter(|code| !code.eq_ignore_ascii_case("General") && *code != "@");
+        let shown = code.map(|code| show(value, code));
+        // Some formats hide the number.
+        match shown.filter(|text| !text.trim().is_empty()) {
+            Some(text) => text,
+            None if value.fract() == 0. => show(value, "#,##0"),
+            None => show(value, "General"),
+        }
+    };
+    Statistics {
+        count: filled,
+        sum: display(sum),
+        average: display(sum / f64::from(count)),
+        smallest: own(smallest),
+        largest: own(largest),
+    }
 }
 
 /// A name for one copy that no other window uses.
@@ -987,6 +1032,7 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             r if areas::in_arabic(r).is_some() => areas::in_arabic(r).unwrap_or_default(),
             r if brush::in_arabic(r).is_some() => brush::in_arabic(r).unwrap_or_default(),
             r if sheets::in_arabic(r).is_some() => sheets::in_arabic(r).unwrap_or_default(),
+            r if auto_sum::in_arabic(r).is_some() => auto_sum::in_arabic(r).unwrap_or_default(),
             r if go_to::in_arabic(r).is_some() => go_to::in_arabic(r).unwrap_or_default(),
             size::WIDTH_MESSAGE => "اكتب عرض عمود بين 0 و255.",
             size::HEIGHT_MESSAGE => "اكتب ارتفاع صف بين 0 و409.5.",
@@ -996,6 +1042,9 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             jadawel_core::edit::TABLE_ROWS_MESSAGE => "يحتاج الجدول إلى صف تحت صف العناوين.",
             jadawel_core::edit::TABLE_ROOM_MESSAGE => {
                 "لا مكان لهذا الصف. أضف صفًا فارغًا بجوار الجدول أولًا."
+            }
+            jadawel_core::edit::SHEET_END_MESSAGE => {
+                "ينتهي الجدول في آخر صف من الورقة، فلا مكان لصف الإجمالي."
             }
             jadawel_core::edit::CELL_FORMATS_MESSAGE => {
                 "سيصبح في المصنف من تنسيقات الخلايا أكثر مما يتسع له Excel. استخدم تنسيقات موجودة فيه."
@@ -1150,6 +1199,10 @@ struct Editor {
     names: Option<go_to::Names>,
     /// The areas that are selected with the active one.
     areas: areas::Areas,
+    /// What is shown at a formula while it is typed.
+    help: formula_help::State,
+    /// AutoSum opened the formula that is typed.
+    adds_up: bool,
 }
 
 impl Editor {
@@ -1468,8 +1521,14 @@ impl Editor {
             let (row, col) = self.active();
             let size = |sheet: &Sheet| (sheet.row_height_px(row), sheet.col_width_px(col));
             let before_size = size(self.current());
-            self.session
-                .set_cell_input(self.sheet, row, col, draft.as_str())?;
+            if self.adds_up {
+                self.session
+                    .set_total_input(self.sheet, row, col, draft.as_str())?;
+            } else {
+                self.session
+                    .set_cell_input(self.sheet, row, col, draft.as_str())?;
+            }
+            self.adds_up = false;
             self.remember_place(before);
             if size(self.current()) != before_size {
                 self.lay_out();
@@ -2767,6 +2826,8 @@ impl Editor {
     fn sync(&mut self, w: &Window) {
         // Whatever was typed is done.
         self.forget_pick(w);
+        self.clear_help(w);
+        self.adds_up = false;
         self.home = None;
         w.set_home_cell("".into());
         w.set_writes_formula(false);
@@ -2885,10 +2946,12 @@ impl Editor {
         } else {
             "".into()
         });
-        let (count, sum, average) = statistics(book, sheet, &areas);
-        w.set_selection_sum(sum);
-        w.set_selection_average(average);
-        w.set_count(count);
+        let statistics = statistics(book, sheet, &areas);
+        w.set_selection_sum(statistics.sum);
+        w.set_selection_average(statistics.average);
+        w.set_selection_smallest(statistics.smallest);
+        w.set_selection_largest(statistics.largest);
+        w.set_count(statistics.count);
         let raw = self
             .viewport
             .selection
@@ -3138,6 +3201,14 @@ mod arabic_text_tests {
 
         let undo_err = JadawelError::MalformedContent("Undo unavailable".into());
         let ar_undo = editor_error(&undo_err, true);
+        for (message, arabic) in [
+            (jadawel_core::edit::IN_TABLE_MESSAGE, "لا يوضع المجموع"),
+            (jadawel_core::edit::SHEET_END_MESSAGE, "ينتهي الجدول"),
+        ] {
+            let error = JadawelError::MalformedContent(message.into());
+            assert!(editor_error(&error, true).starts_with(arabic));
+            assert_eq!(editor_error(&error, false), message);
+        }
         assert!(
             ar_undo.contains("128") && ar_undo.contains("16 MiB"),
             "ar={ar_undo}"

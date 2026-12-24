@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use jadawel_core::layout::{longest_text, DisplayCommand, GridLayout, Rect, Viewport};
+use jadawel_core::layout::{DisplayCommand, GridLayout, LongText, Rect, Viewport};
 use jadawel_core::model::{
     col_index_to_name, CellStyle, CellValue, Color, FreezePanes, MergedRange, Sheet, Workbook,
     MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
@@ -276,7 +276,9 @@ impl Paper {
         };
         let sheet = &self.book.sheets[index];
         let cancel = cancel.unwrap_or(&quick);
-        let found = used(&self.book, sheet, renderer.shaper(), most, cancel)?;
+        let mut grid = GridLayout::for_editor(sheet);
+        grid.set_rules(self.rules(index));
+        let found = used(&self.book, sheet, &grid, renderer.shaper(), most, cancel)?;
         if most == usize::MAX {
             let _ = self.used[index].set(found);
         }
@@ -413,11 +415,11 @@ fn theme() -> RenderTheme {
 fn used(
     book: &Workbook,
     sheet: &Sheet,
+    grid: &GridLayout,
     measurer: &dyn TextMeasurer,
     most: usize,
     cancel: &Cancel,
 ) -> Result<Option<MergedRange>> {
-    let grid = GridLayout::for_editor(sheet);
     let mut end: Option<(u32, u32)> = None;
     let mut include = |row: u32, col: u32| {
         let (r, c) = end.unwrap_or_default();
@@ -454,6 +456,7 @@ fn used(
     };
     let edge = grid.col_offset(last_col + 1);
     let mut wide = edge;
+    let long = LongText::new(grid, book, sheet);
     // Where the last text of each row can end.
     let mut ends: Vec<(f64, u32, u32)> = Vec::new();
     // An empty cell with a format does not stop a text.
@@ -465,14 +468,14 @@ fn used(
             continue;
         }
         let style = book.style(cell.style_id);
-        let Some(longest) = longest_text(&cell.value, style) else {
+        let Some(longest) = long.most(book, cell) else {
             continue;
         };
         let indent = f64::from(style.alignment.indent) * 9.;
         if grid.col_offset(col) + indent + longest <= wide {
             continue;
         }
-        let text = cell.value.to_plain_string();
+        let text = book.format_cell_styled(&cell.value, cell.style_id).text;
         if let Some(end) = grid.text_end(col, cell, style, &text, longest) {
             ends.push((end, row, col));
         }
@@ -487,7 +490,13 @@ fn used(
         let Some(cell) = sheet.get_cell(row, col) else {
             continue;
         };
-        let style = book.style(cell.style_id);
+        // In the font of its table and rules, with the words of its format.
+        let Some((style, text)) = grid.drawn(book, sheet, row, col) else {
+            continue;
+        };
+        if text.is_empty() {
+            continue;
+        }
         let font = &style.font;
         let mut spec = TextStyleSpec {
             font_family: font.family.to_string(),
@@ -502,10 +511,9 @@ fn used(
                 spec.bold |= own.bold;
             }
         }
-        let text = book.format_cell_styled(&cell.value, cell.style_id).text;
         spec.rtl = is_rtl_text(&text);
         let width = f64::from(measurer.measure(&text, &spec, None).width);
-        let Some(end) = grid.text_end(col, cell, style, &text, width) else {
+        let Some(end) = grid.text_end(col, cell, &style, &text, width) else {
             continue;
         };
         // Merged cells stop it, also empty ones.

@@ -595,8 +595,26 @@ fn format_number(value: f64, code: &str, date_1904: bool, signs: Signs) -> Forma
 
 /// Calendar dates, excluding time-only and elapsed-time formats.
 pub fn is_calendar_date(code: &str) -> bool {
-    let (clean, ..) = extract_brackets(code.split(';').next().unwrap_or_default());
-    is_date_time_format(&clean) && clean.contains(['y', 'Y', 'd', 'D'])
+    let first = code.split(';').next().unwrap_or_default();
+    let (clean, ..) = extract_brackets(first);
+    if !is_date_time_format(&clean) {
+        return false;
+    }
+    let (mut in_quotes, mut escaped) = (false, false);
+    let mut signs = String::new();
+    for ch in clean.chars() {
+        match ch {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            _ if in_quotes => {}
+            _ => signs.push(ch.to_ascii_lowercase()),
+        }
+    }
+    // Without hours or seconds an `m` is a month, unless it counts minutes.
+    let first = first.to_ascii_lowercase();
+    let is_month = !signs.contains(['h', 's']) && !first.contains("[m]") && !first.contains("[mm]");
+    signs.contains(['y', 'd']) || (is_month && signs.contains('m'))
 }
 
 /// The part of `code` for positive numbers without its brackets, if it is for dates or
