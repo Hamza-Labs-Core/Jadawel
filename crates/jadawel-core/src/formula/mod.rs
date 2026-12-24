@@ -3,7 +3,9 @@ mod cells;
 pub mod eval;
 pub(crate) mod excel_names;
 pub mod lexer;
+mod missing;
 pub mod parser;
+pub(crate) mod point;
 pub(crate) mod sheet_range;
 pub(crate) mod signs;
 pub(crate) mod tables;
@@ -19,7 +21,9 @@ pub(crate) use eval::{
     WAS_OLD,
 };
 pub use excel_names::to_shown as shown_formula;
+pub use missing::{missing, Missing};
 pub use parser::parse_formula;
+pub use point::{reference_on_sheet, reference_text, takes_reference};
 
 // Keep the native build_budgeted API compatible with std::time::Instant.
 #[cfg(not(target_arch = "wasm32"))]

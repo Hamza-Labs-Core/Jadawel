@@ -1,6 +1,6 @@
 # Format cells
 
-Select one cell or a range first. The formatting applies to everything selected.
+Select one cell or a range first, or [several areas](03-enter-and-edit.md#select-several-areas). The formatting applies to everything selected.
 
 ## Bold, italic, underline and strikethrough
 
@@ -72,6 +72,23 @@ The swatches are **No color**, **Black**, **Blue**, **Green**, **Orange**, **Lig
 For another color, choose **More fill colors** or **More text colors**. In the dialog, pick a color, or type its code, such as `#1D4ED8`.
 
 In the dark theme, text and fills are shown in other shades. The colors stored in the file do not change.
+
+## Copy formatting to other cells
+
+1. Select the cells with the format you want.
+2. Choose **Copy formatting** on the toolbar, or press <kbd>Ctrl+Shift+C</kbd>. The cells get a frame, and the status bar says what to do next.
+3. Click or drag over the cells that should look the same. With the keyboard, select them and press <kbd>Enter</kbd>.
+
+To format several places, choose **Copy formatting** twice. It stays on until you press <kbd>Esc</kbd> or choose it once more. Any other change to the workbook ends it too.
+
+- The values and formulas of the cells do not change. One <kbd>Ctrl+Z</kbd> takes the format back.
+- One cell stands for as many cells as you copied from. A larger selection is filled by repeating the formats.
+- The cells also get the rules of conditional formatting, and lose their own.
+- Merged cells are merged there too, unless that would hide something. Jadawel tells you when it leaves them.
+- To copy the width of columns or the height of rows, select whole columns or rows by their headers before you start.
+- It works from one sheet to another, but not in another window.
+
+In a narrow window, **Copy formatting** is in the **Structure** tab of the sheets pane. It is in the command field too.
 
 ## With the keyboard
 

@@ -383,13 +383,14 @@ fn the_arrows_home_and_end_follow_arabic_text_in_a_cell_and_the_formula_bar() {
     ui.invoke_focus_formula();
     press(&ui, &[Key::End.into()]);
     write(" 12");
-    // By a word: over the number, and over the word before it.
+    // By a word: over the number to the word before it, and over that word.
     press(&ui, &[by_word.into(), Key::RightArrow.into()]);
-    write("+");
+    write("ن");
+    assert_eq!(ui.get_draft(), "مبوحرن 12");
     press(&ui, &[by_word.into(), Key::RightArrow.into()]);
     press(&ui, &[Key::Shift.into(), Key::LeftArrow.into()]);
     write("ن");
-    assert_eq!(ui.get_draft(), "نبوحر +12");
+    assert_eq!(ui.get_draft(), "نبوحرن 12");
 }
 
 #[test]

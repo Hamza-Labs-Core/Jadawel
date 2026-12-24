@@ -66,7 +66,7 @@ impl Editor {
         if query.is_empty() {
             return;
         }
-        if let Err(error) = self.commit(w) {
+        if let Err(error) = self.commit_here(w) {
             self.finish(w, Err(error));
             return;
         }

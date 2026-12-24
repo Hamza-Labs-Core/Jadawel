@@ -949,8 +949,20 @@ fn reading_takes_time_in_proportion_to_the_size() {
             }
             println!("{kind} {what}: {:.1} ms, {:.1} ms", a * 1e3, b * 1e3);
             // Very short times say little.
-            if b > 0.05 && b / a > 9.0 {
-                slow.push(format!("{kind} {what}: {a:.3} s, then {b:.3} s"));
+            if b <= 0.05 || b / a <= 9.0 {
+                continue;
+            }
+            // The small input can fit in the cache of the processor when the large one does
+            // not. That makes one step slow, but not the next one, which is slow as well if
+            // the time grows faster than the size. If it hardly takes longer, then a limit
+            // was reached, and that says nothing about the step before.
+            let larger = make(16 * size);
+            let c = best(&larger);
+            println!("{kind} {what}, four times as much again: {:.1} ms", c * 1e3);
+            if !(3.0..=9.0).contains(&(c / b)) {
+                slow.push(format!(
+                    "{kind} {what}: {a:.3} s, then {b:.3} s, then {c:.3} s"
+                ));
             }
         }
     }

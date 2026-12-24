@@ -26,8 +26,11 @@ pub struct ReplaceReport {
     pub left: usize,
 }
 
+/// A cell with something else typed in it, and the format that it gets for it.
+type Typed = (Cell, Option<String>);
+
 enum Change {
-    Cell(Cell),
+    Cell(Typed),
     /// The text of a table header, which names a column.
     Header(usize, String),
 }
@@ -58,12 +61,29 @@ fn too_long() -> JadawelError {
     JadawelError::SecurityLimit("cell text exceeds maximum character limit".to_string())
 }
 
-/// What is typed, in a cell that keeps its format. What would need another one stays a text.
-fn typed_with_style(wb: &Workbook, style_id: usize, text: &str) -> CellValue {
-    match crate::typing::typed(wb, style_id, text) {
-        (value, None) => value,
-        _ => CellValue::text(text),
+/// Whether a text is a phone number or a code, such as `007`, `+966 50 123 4567` or
+/// `050-123-4567`. It stays a text, whatever is replaced in it. `0.5` and `05-12-2025` are not
+/// codes: somebody may want to make a number or a date of them.
+fn is_code(text: &str) -> bool {
+    let is_digit = |c: char| c.is_ascii_digit() || matches!(c, '٠'..='٩' | '۰'..='۹');
+    let text = text.trim();
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    if !digits.is_empty() && digits.chars().all(is_digit) {
+        return true;
     }
+    let is_part = |c: char| is_digit(c) || c.is_whitespace() || "-.()\u{2010}\u{2011}".contains(c);
+    let starts =
+        text.starts_with('+') || (digits.trim_start_matches('(')).starts_with(['0', '٠', '۰']);
+    if !starts || !digits.chars().all(is_part) {
+        return false;
+    }
+    let parts = digits
+        .split(|c| !is_digit(c))
+        .filter(|part| !part.is_empty());
+    let lengths: Vec<usize> = parts.map(|part| part.chars().count()).collect();
+    let is_decimal = lengths.len() == 2 && digits.contains('.');
+    let is_date = matches!(lengths[..], [1 | 2, 1 | 2, 2 | 4] | [4, 1 | 2, 1 | 2]);
+    lengths.len() > 1 && !is_decimal && !is_date
 }
 
 fn replaced(text: &str, found: &[Range<usize>], with: &str) -> String {
@@ -162,7 +182,7 @@ impl EditSession {
                 } else {
                     self.replace_in(cell, &matcher, with, options)?
                 };
-                let Some(mut change) = change else {
+                let Some((mut change, format)) = change else {
                     report.left += 1;
                     continue;
                 };
@@ -196,7 +216,7 @@ impl EditSession {
                         let text = replaced(&text, &found, with);
                         Change::Header(table, format!("'{text}"))
                     }
-                    None => Change::Cell(change),
+                    None => Change::Cell((change, format)),
                 };
                 report.cells += 1;
                 plan.push(((index, row, col), change));
@@ -216,9 +236,17 @@ impl EditSession {
         let history = self.keep_history();
         let result = self.run_recalc_transaction(projection, |wb| {
             let mut headers = Vec::new();
+            // Many cells usually get the same few formats.
+            let mut styles = BTreeMap::new();
             for ((sheet, row, col), change) in plan {
                 match change {
-                    Change::Cell(cell) => {
+                    Change::Cell((mut cell, format)) => {
+                        if let Some(format) = format {
+                            let old = cell.style_id;
+                            cell.style_id = *styles
+                                .entry((old, format))
+                                .or_insert_with_key(|(old, format)| with_format(wb, *old, format));
+                        }
                         wb.sheets[sheet].set_cell(row, col, cell);
                     }
                     Change::Header(table, text) => headers.push((sheet, table, row, col, text)),
@@ -309,7 +337,7 @@ impl EditSession {
         matcher: &FindMatcher,
         with: &str,
         options: FindOptions,
-    ) -> Result<Option<Cell>> {
+    ) -> Result<Option<Typed>> {
         if cell.formula.is_some() && !options.formulas {
             return Ok(None);
         }
@@ -322,16 +350,23 @@ impl EditSession {
         }
         // A number is found by what it shows, which may be far from what is typed: 5% is
         // 0.05, and a Hijri date is typed as another one. It must show what was asked for.
-        let show = |value: &CellValue| self.wb.format_cell_value(value, cell.style_id);
-        let shown = show(&cell.value);
+        let shown = self.wb.format_cell_value(&cell.value, cell.style_id);
         let places = matcher.ranges(&shown);
         check_size(&shown, &places, with)?;
         let wanted = replaced(&shown, &places, with);
         let typed = new.and_then(|new| self.typed_again(cell, &old, &found, &new, with));
-        let fits = |new: &Cell| new.formula.is_some() || show(&new.value) == wanted;
-        Ok(typed
-            .filter(fits)
-            .or_else(|| self.percent_again(cell, &shown, &wanted).filter(fits)))
+        let show = |(new, format): &Typed| {
+            let wb = &self.wb;
+            let code = format.as_deref().or(wb.format_code_for(new.style_id));
+            let signs = wb.region.signs();
+            crate::numfmt::format_value_with(&new.value, code, wb.date_1904, signs).text
+        };
+        let fits = |new: &Typed| new.0.formula.is_some() || show(new) == wanted;
+        let percent = || {
+            let cell = self.percent_again(cell, &shown, &wanted)?;
+            Some((cell, None))
+        };
+        Ok(typed.filter(fits).or_else(|| percent().filter(fits)))
     }
 
     /// Excel types a percentage as it is shown. That is right here if nothing of the number
@@ -363,7 +398,7 @@ impl EditSession {
         found: &[Range<usize>],
         new: &str,
         with: &str,
-    ) -> Option<Cell> {
+    ) -> Option<Typed> {
         let depth = self.eval_limits.max_depth;
         let valid = |formula: &str| self.wb.parse_formula(formula, depth).is_ok();
         let region = self.wb.region;
@@ -382,6 +417,7 @@ impl EditSession {
             && is_text
             && (style.quote_prefix
                 || self.wb.format_code_for(cell.style_id) == Some("@")
+                || is_code(old)
                 || self.wb.text_needs_quote_prefix(old));
         if !literal {
             if new
@@ -395,35 +431,39 @@ impl EditSession {
                 if was_valid && !valid(&formula) {
                     return None;
                 }
-                return Some(Cell {
+                let cell = Cell {
                     value: CellValue::Empty,
                     formula: Some(formula),
                     ..cell.clone()
-                });
+                };
+                return Some((cell, None));
             }
             if cell.formula.is_some() && cell.fixed_array().is_some() {
                 // The other cells of the array would be left without their formula.
                 return None;
             }
         }
-        let value = match &cell.value {
-            _ if new.is_empty() => CellValue::Empty,
+        // A number gets the format that it gets when it is typed: 30:00 in a cell with 10:00.
+        let typed = || crate::typing::typed(&self.wb, cell.style_id, new);
+        let (value, format) = match &cell.value {
+            _ if new.is_empty() => (CellValue::Empty, None),
             CellValue::RichText(runs) if cell.formula.is_none() => {
                 let runs = replaced_runs(runs, found, with);
-                match typed_with_style(&self.wb, cell.style_id, new) {
-                    CellValue::Text(_) => CellValue::RichText(runs.into()),
-                    _ if literal => CellValue::RichText(runs.into()),
+                match typed() {
+                    (CellValue::Text(_), _) => (CellValue::RichText(runs.into()), None),
+                    _ if literal => (CellValue::RichText(runs.into()), None),
                     typed => typed,
                 }
             }
-            _ if literal => CellValue::text(new),
-            _ => typed_with_style(&self.wb, cell.style_id, new),
+            _ if literal => (CellValue::text(new), None),
+            _ => typed(),
         };
-        Some(Cell {
+        let cell = Cell {
             value,
             formula: None,
             ..cell.clone()
-        })
+        };
+        Some((cell, format))
     }
 }
 

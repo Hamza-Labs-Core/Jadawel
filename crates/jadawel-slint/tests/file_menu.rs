@@ -41,6 +41,8 @@ fn list_files(w: &JadawelEditor, arabic: bool) {
             name: (*name).into(),
             folder: format!("/home/me/{}", folders[i % 2]).into(),
             pinned: i == 0,
+            gone: false,
+            opening: false,
         })
         .collect();
     let recent = w.global::<RecentFiles>();
@@ -55,6 +57,8 @@ fn list_files(w: &JadawelEditor, arabic: bool) {
                 name: row.name.to_string(),
                 folder: row.folder.to_string(),
                 pinned: row.pinned,
+                gone: row.gone,
+                opening: row.opening,
             }
             .line();
             PaletteItem {

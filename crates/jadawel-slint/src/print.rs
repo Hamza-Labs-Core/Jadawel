@@ -52,7 +52,7 @@ enum What {
     /// The print areas saved in the file.
     Area,
     Sheet,
-    Selection(MergedRange),
+    Selection,
     Workbook,
 }
 
@@ -61,6 +61,7 @@ pub struct Paper {
     book: Workbook,
     sheet: usize,
     title: String,
+    selection: Vec<MergedRange>,
     what: Vec<What>,
     /// The formatting rules of every sheet, once they are needed.
     rules: Vec<OnceLock<Option<Arc<SheetRules>>>>,
@@ -71,14 +72,16 @@ impl Paper {
     pub fn new(
         book: Workbook,
         sheet: usize,
-        selection: Option<MergedRange>,
+        selection: Vec<MergedRange>,
         title: impl Into<String>,
     ) -> Self {
         let mut what = vec![What::Sheet];
         if !book.sheets[sheet].print_areas().is_empty() {
             what.insert(0, What::Area);
         }
-        what.extend(selection.map(What::Selection));
+        if !selection.is_empty() {
+            what.push(What::Selection);
+        }
         if book.sheets.iter().filter(|s| s.is_visible()).count() > 1 {
             what.push(What::Workbook);
         }
@@ -87,6 +90,7 @@ impl Paper {
             book,
             sheet,
             title: title.into(),
+            selection,
             what,
         }
     }
@@ -114,7 +118,7 @@ impl Paper {
         let words = |what: &What| match what {
             What::Area => ("Print area", "ناحية الطباعة"),
             What::Sheet => ("This sheet", "هذه الورقة"),
-            What::Selection(_) => ("Selection", "التحديد"),
+            What::Selection => ("Selection", "التحديد"),
             What::Workbook => ("All sheets", "كل الأوراق"),
         };
         if self.what.len() > 1 {
@@ -160,7 +164,7 @@ impl Paper {
     fn areas(&self, what: What, index: usize, renderer: &Renderer) -> Option<Vec<MergedRange>> {
         let sheet = &self.book.sheets[index];
         let mut areas = match what {
-            What::Selection(range) => vec![range],
+            What::Selection => self.selection.clone(),
             What::Sheet => vec![],
             What::Area | What::Workbook => sheet.print_areas(),
         };
@@ -856,7 +860,7 @@ impl jadawel_render::Page for OnCanvas<'_, '_> {
 /// A sheet, or with `None` the whole workbook, as a PDF for the command line.
 pub fn to_pdf(book: Workbook, sheet: Option<usize>, title: &str) -> Result<Printout> {
     let first = book.sheets.iter().position(|s| s.is_visible()).unwrap_or(0);
-    let paper = Paper::new(book, sheet.unwrap_or(first), None, title);
+    let paper = Paper::new(book, sheet.unwrap_or(first), Vec::new(), title);
     let mut setup = paper.config(false).setup;
     if sheet.is_none() {
         let all = paper.what.iter().position(|w| *w == What::Workbook);

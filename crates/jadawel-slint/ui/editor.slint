@@ -4,7 +4,7 @@
 import {
     ResizeFrame, Tokens, Accents, KitText, PaletteItem, TooltipLayer, TooltipState,
     IconButton, StateIcon, StateKind, Icon, Tooltip, FormatIcons, InsertIcons, AppIcons, EditIcons,
-    UpdateBanner, UpdatePhase, MailIcons, PrintState, PrintRow, PrintRowKind, PrintPanel, SaveDialog, SaveQuestion, RecentFile, RecentFiles, MissingFile,
+    UpdateBanner, UpdatePhase, MailIcons, PrintState, PrintRow, PrintRowKind, PrintPanel, SaveDialog, SaveQuestion, RecentFile, RecentFiles, MissingFile, OpeningFile,
     MaktabSettings, MaktabHelp,
 } from "@maktab-kit/kit.slint";
 import { TitleBar } from "editor-caption.slint";
@@ -14,6 +14,7 @@ import { CellFormat } from "cell-format.slint";
 import { CellSize, SizeDialog, HeaderMenu } from "cell-size.slint";
 import { FormatPane } from "format-pane.slint";
 import { FindBar, FindCard } from "find-card.slint";
+import { NameBox, PlaceList, Places } from "name-box.slint";
 import { TableForm, TableDialog } from "table-dialog.slint";
 import { RuleForm, RulesPane } from "rules-pane.slint";
 import { OldResults, OldResultsPane } from "old-results-pane.slint";
@@ -169,11 +170,48 @@ export component JadawelEditor inherits Window {
     in-out property <bool> inspector-open: true;
     in-out property <bool> inline-edit;
     in-out property <string> draft;
+    /// Somebody types over the cell. Then the arrows leave it, and do not go through the text.
+    in-out property <bool> entering;
+    /// With F2, and not by typing. Then the arrows leave the cell from anywhere in the text.
+    private property <bool> entering-chosen;
+    /// The cells that were just picked for the formula, such as `B2:C5`.
+    in property <string> pointed;
+    in property <bool> writes-formula;
+    /// An arrow in the text of a cell: which one, with Ctrl, with Shift, the caret and the other
+    /// end of the selection. Returns where the caret goes, -1 if the arrow is for the text,
+    /// -2 if it leaves the cell, or -3 if it must not, because the formula is not finished.
+    callback point-key(string, bool, bool, int, int) -> int;
+    /// A press on the grid while a cell is typed, in the same way. -1: it is not for the formula.
+    callback point-at(float, float, bool, int, int) -> int;
+    /// Another sheet while a formula is typed: its place in the list, the caret and the other end
+    /// of the selection. Returns where the caret goes, or -1 if no cell can stand there.
+    callback visit-sheet(int, int, int) -> int;
+    /// The cell of the formula, with its sheet, while another sheet is shown.
+    in property <string> home-cell;
+    /// What was picked stays as it is.
+    callback end-pointing();
+    pure callback has-lines(string) -> bool;
+    /// What the keys do now, as the status bar says it.
+    out property <string> mode-name: root.read-only || !(root.inline-edit || formula.has-focus) ? ""
+        : root.pointed != "" ? (root.ui-rtl ? "اختيار خلايا" : "Point")
+        : root.entering ? (root.ui-rtl ? "إدخال" : "Enter") : (root.ui-rtl ? "تحرير" : "Edit");
     in-out property <string> parameter;
     in-out property <string> dialog;
     in-out property <string> message;
     /// Good news in the status bar, until the next command.
     in property <string> notice;
+    /// The cells whose formatting the next ones get, and whether it stays on after that.
+    in property <string> brush-cells;
+    in property <bool> brush-kept;
+    /// The cells that just got it, for screen readers.
+    in property <string> brush-done;
+    /// The button (""), and "apply" or "stop".
+    callback use-brush(string) -> bool;
+    private property <string> brush-note: root.brush-cells == "" ? ""
+        : root.brush-kept ? (root.ui-rtl ? "تنسيق \u{2066}" + root.brush-cells + "\u{2069} منسوخ لكل ما تحدده، حتى تضغط Esc."
+            : "Formatting of " + root.brush-cells + " copied for everything you select, until you press Esc.")
+        : (root.ui-rtl ? "نُسخ تنسيق \u{2066}" + root.brush-cells + "\u{2069}. حدد الخلايا التي تأخذه، أو اضغط Esc للإلغاء."
+            : "Formatting of " + root.brush-cells + " copied. Select the cells that get it, or press Esc to cancel.");
     /// The cells that were cut and move with the next paste.
     in property <string> cut-cells;
     private property <string> cut-note: root.cut-cells == "" ? ""
@@ -247,11 +285,12 @@ export component JadawelEditor inherits Window {
         columns-chart.focus();
     }
     function show-filter(offset: int) {
-        if !root.update-asking && root.action(EditAction.prepare-filter,offset) {
+        if root.update-asking { return; }
+        if root.action(EditAction.prepare-filter,offset) {
             root.dialog = "filter";
             root.value-index = 0;
             if root.filter-preserved { clear-filter.focus(); } else { choices.focus(); }
-        }
+        } else { root.leave-command(false); }
     }
     function apply-data(action: EditAction, arg: int) {
         if root.action(action,arg) { root.dismiss(); }
@@ -264,7 +303,7 @@ export component JadawelEditor inherits Window {
             root.open-dialog("delete", root.sheet-name);
         } else {
             root.message = root.ui-rtl ? "يجب أن تبقى ورقة واحدة ظاهرة على الأقل." : "Keep at least one sheet visible.";
-            root.focus-grid();
+            root.focus-work(false);
         }
     }
     in property <[string]> hidden-sheets;
@@ -276,6 +315,8 @@ export component JadawelEditor inherits Window {
     in property <string> sheet-name;
     in property <string> workbook-title;
     in property <string> address;
+    /// The name of the selected cells, if they have one.
+    in property <string> place-name;
     // The cell whose formula fills the active one, if that is another cell.
     in property <string> filled-from;
     property <string> filled-note: root.filled-from == "" ? "" :
@@ -356,6 +397,19 @@ export component JadawelEditor inherits Window {
     callback action(EditAction, int) -> bool;
     callback navigate(int, int, bool) -> bool;
     callback pick(float, float, bool) -> bool;
+    /// Ctrl is held: what is picked next is selected as well.
+    in-out property <bool> adds-area;
+    /// How many areas are selected, or 0 when it is only one.
+    in property <int> area-count;
+    /// Shift+F8: the next cells are selected as well.
+    in property <bool> adding-areas;
+    callback add-areas(bool);
+    private property <string> areas-count: root.area-count == 0 ? ""
+        : (root.ui-rtl ? "النطاقات المحددة: " : "Areas selected: ") + root.area-count;
+    private property <string> areas-note: root.adding-areas
+        ? (root.areas-count == "" ? "" : root.areas-count + "   ·   ") + (root.ui-rtl ? "إضافة إلى التحديد: انتقل إلى الخلايا التالية. Shift+F8 يبقيها محددة، وEsc ينهي الإضافة."
+            : "Adding to the selection: go to the next cells. Shift+F8 keeps them, and Esc finishes.")
+        : root.areas-count;
     callback redraw(float, float);
     callback chart-tip(float,float) -> string;
     in-out property <string> chart-hover;
@@ -367,17 +421,21 @@ export component JadawelEditor inherits Window {
         if root.save-warning != "" { save-dialog.take-focus(); } else { grid-keys.focus(); }
     }
     public function open-palette() { titlebar.open-palette(); }
-    public function focus-formula() { if (!root.update-installing) { formula.focus(); } }
+    public function focus-formula() { if (!root.update-installing) { root.entering = false; formula.focus(); } }
     public function toggle-rail() { root.rail-open = !root.rail-open; }
     public function toggle-inspector() {
         root.inspector-open = !root.inspector-open;
         root.close-rules();
         if (root.in-pane) { root.focus-work(false); }
     }
+    /// To the cells after a command. A text that could not be stored stays open.
+    function leave-command(worked: bool) {
+        if (!root.in-pane && (worked || !(root.inline-edit || root.pending))) { root.focus-grid(); }
+    }
     function run-action(a: EditAction, arg: int) {
         if (root.update-installing) { return; }
         root.formats-open = false;
-        if (root.action(a,arg) && !root.in-pane) { root.focus-grid(); }
+        root.leave-command(root.action(a,arg));
     }
     /// The keyboard moves through the format pane, not through the cells.
     out property <bool> in-pane;
@@ -430,7 +488,7 @@ export component JadawelEditor inherits Window {
     }
     function run-format(kind: string, value: string) {
         if (root.update-installing) { return; }
-        if (CellFormat.apply(kind,value) && !root.in-pane) { root.focus-grid(); }
+        root.leave-command(CellFormat.apply(kind,value));
     }
     public function open-colours(target: string) {
         if (root.update-installing || !root.action(EditAction.commit,0)) { return; }
@@ -440,7 +498,8 @@ export component JadawelEditor inherits Window {
     }
     /// The table of the active cell, or a new one of the selected cells.
     public function open-table() {
-        if (root.update-installing || root.read-only || root.dialog != "" || !TableForm.open()) { return; }
+        if (root.update-installing || root.read-only || root.dialog != "") { return; }
+        if (!TableForm.open()) { root.leave-command(false); return; }
         root.dialog = "table";
         tables.open();
     }
@@ -456,7 +515,7 @@ export component JadawelEditor inherits Window {
     private property <length> menu-y;
     function run-size(kind: string, value: string) {
         if (root.update-installing) { return; }
-        if (CellSize.apply(kind,value)) { root.focus-grid(); }
+        if (CellSize.apply(kind,value) || !(root.inline-edit || root.pending)) { root.focus-grid(); }
     }
     public function open-size(column: bool) {
         if (root.update-installing || !root.action(EditAction.commit,0)) { return; }
@@ -472,7 +531,7 @@ export component JadawelEditor inherits Window {
     function pick-menu(kind: string) {
         root.picked-column = root.menu == 1;
         root.menu = 0;
-        root.focus-grid();
+        root.focus-work(false);
         if (kind == "insert") { root.run-action(root.picked-column ? EditAction.insert-col : EditAction.insert-row,0); }
         else if (kind == "delete") { root.run-action(root.picked-column ? EditAction.delete-col : EditAction.delete-row,0); }
         else if (kind == "size") { root.open-size(root.picked-column); }
@@ -485,14 +544,72 @@ export component JadawelEditor inherits Window {
         root.menu-y = y;
         header-menu.open();
     }
-    function start-inline(value: string) {
+    function start-inline(value: string, entering: bool) {
         if (!root.read-only && !root.update-installing) {
             root.inline-edit = true;
+            root.entering = entering;
+            root.entering-chosen = false;
             root.draft = value;
+            root.end-pointing();
             entry.focus();
             entry.select-all();
             entry.clear-selection();
         }
+    }
+    /// Go on with the text at this place, where something is missing.
+    public function show-caret(at: int) {
+        if (formula.has-focus || (!entry.has-focus && (root.in-formula || !root.inline-edit))) {
+            // Who types in the search field goes on there.
+            if (!formula.has-focus && !find-card.has-focus) { formula.focus(); }
+            formula.set-selection-offsets(at,at);
+        } else {
+            if (!entry.has-focus && !find-card.has-focus) { entry.focus(); }
+            entry.set-selection-offsets(at,at);
+        }
+    }
+    function place-caret(at: int) {
+        if (formula.has-focus) { formula.set-selection-offsets(at,at); } else { entry.set-selection-offsets(at,at); }
+    }
+    /// `false` if the arrow is for the text.
+    function arrow-in-text(kind: string, jump: bool, extend: bool) -> bool {
+        let to = formula.has-focus
+            ? root.point-key(kind,jump,extend,formula.cursor-position-byte-offset,formula.anchor-position-byte-offset)
+            : root.point-key(kind,jump,extend,entry.cursor-position-byte-offset,entry.anchor-position-byte-offset);
+        if (to >= 0) { root.place-caret(to); return true; }
+        // When it is finished, the arrows leave the cell again.
+        if (to == -3) { return false; }
+        if (to == -1 && !(root.entering && root.entering-chosen)) { root.entering = false; return false; }
+        if (jump) { root.jump-cell(kind,extend); }
+        else if (kind == "up" || kind == "down") { root.move-cell(kind == "up" ? -1 : 1,0,extend); }
+        else { root.move-cell(0,(kind == "left") == root.sheet-rtl ? 1 : -1,extend); }
+        return true;
+    }
+    /// `false` if the click is not for the formula.
+    function click-in-formula(x: length, y: length, extend: bool) -> bool {
+        if (!formula.has-focus && !entry.has-focus) { return false; }
+        let to = formula.has-focus
+            ? root.point-at(x / 1px,y / 1px,extend,formula.cursor-position-byte-offset,formula.anchor-position-byte-offset)
+            : root.point-at(x / 1px,y / 1px,extend,entry.cursor-position-byte-offset,entry.anchor-position-byte-offset);
+        if (to < 0) { return false; }
+        root.place-caret(to);
+        return true;
+    }
+    function go-to-sheet(index: int) {
+        if (root.writes-formula && !root.update-installing && (root.inline-edit || root.pending)) {
+            // A click on the list takes the focus, but not the caret.
+            let to = formula.has-focus || (!entry.has-focus && root.in-formula)
+                ? root.visit-sheet(index,formula.cursor-position-byte-offset,formula.anchor-position-byte-offset)
+                : root.visit-sheet(index,entry.cursor-position-byte-offset,entry.anchor-position-byte-offset);
+            if (to >= 0) {
+                // The cell is on the other sheet, so the formula goes on in the formula bar.
+                root.in-formula = true;
+                root.inline-edit = false;
+                formula.focus();
+                formula.set-selection-offsets(to,to);
+                return;
+            }
+        }
+        root.run-action(EditAction.select-sheet,index);
     }
     public function open-find() {
         if (root.update-installing || root.dialog != "" || !root.action(EditAction.commit,0)) { return; }
@@ -501,6 +618,20 @@ export component JadawelEditor inherits Window {
         find-card.start();
         root.find-changed(root.find-query);
     }
+    /// Type where to go.
+    public function open-name-box() {
+        if (root.update-installing || root.dialog != "" || !root.action(EditAction.commit,0)) { return; }
+        root.in-formula = false;
+        root.in-pane = false; CellFormat.typing = false;
+        name-box.start();
+    }
+    function go-to-place() {
+        if (Places.go(name-box.typed())) { root.focus-grid(); }
+    }
+    function go-to-special(kind: string) {
+        Places.special(kind);
+        root.focus-work(false);
+    }
     public function open-replace() {
         find-card.replacing = true;
         root.open-find();
@@ -508,7 +639,7 @@ export component JadawelEditor inherits Window {
     public function close-find() {
         root.find-open = false;
         root.find-changed("");
-        root.focus-grid();
+        root.focus-work(false);
     }
     public function open-about() {
         if (root.update-installing || root.update-asking || !root.action(EditAction.commit,0)) { return; }
@@ -518,11 +649,19 @@ export component JadawelEditor inherits Window {
     function jump-cell(kind: string, extend: bool) {
         if (!root.update-installing && root.jump(kind,extend)) { root.focus-grid(); }
     }
+    /// What goes when the window closes now.
+    out property <string> discard-note: !root.pending
+        ? (root.ui-rtl ? "ستفقد كل التغييرات غير المحفوظة." : "All changes that are not saved will be lost.")
+        : root.dirty
+        ? (root.ui-rtl ? "ستفقد ما تكتبه الآن وكل التغييرات الأخرى غير المحفوظة." : "What you are typing and all other changes that are not saved will be lost.")
+        : (root.ui-rtl ? "ستفقد ما تكتبه الآن." : "What you are typing will be lost.");
     public function open-dialog(kind: string, value: string) {
         if (root.update-installing || (root.update-asking && kind != "save")) { return; }
         if (kind == "discard" || root.action(EditAction.commit,0)) {
             root.confirming-stale = false;
             losses.content-y = 0px;
+            // What was wrong with a formula is not what this asks.
+            if (kind == "discard") { root.message = ""; }
             root.dialog = kind;
             root.omissions = kind == "save" || kind == "export" ? root.file-omissions(value, root.ui-rtl) : "";
             root.omissions-kind = root.excel-kind(value);
@@ -713,11 +852,19 @@ export component JadawelEditor inherits Window {
         { id: 34, ar: "فرز وتصفية", en: "Sort and filter", keys: "Ctrl+Shift+L" },
         { id: 35, ar: "إدراج مخطط", en: "Insert chart", keys: "Alt+F1" },
         { id: 40, ar: "بحث في الورقة", en: "Find in sheet", keys: "Ctrl+F" },
+        { id: 83, ar: "الانتقال إلى خلية أو اسم", en: "Go to a cell or name", keys: "F5" },
+        { id: 84, ar: "تحديد خاص: الخلايا الفارغة", en: "Go to special: blank cells", keys: "" },
+        { id: 85, ar: "تحديد خاص: القيم المكتوبة", en: "Go to special: constants", keys: "" },
+        { id: 86, ar: "تحديد خاص: الصيغ", en: "Go to special: formulas", keys: "" },
+        { id: 87, ar: "تحديد خاص: الأخطاء", en: "Go to special: errors", keys: "" },
+        { id: 88, ar: "تحديد خاص: الخلايا الظاهرة فقط", en: "Go to special: visible cells only", keys: "Alt+;" },
+        { id: 89, ar: "تحديد خاص: آخر خلية", en: "Go to special: last cell", keys: "Ctrl+End" },
         { id: 110, ar: "طباعة أو حفظ بصيغة PDF…", en: "Print or save as PDF…", keys: "Ctrl+P" },
         { id: 111, ar: "تعيين ناحية الطباعة", en: "Set print area", keys: "" },
         { id: 112, ar: "مسح ناحية الطباعة", en: "Clear print area", keys: "" },
         { id: 47, ar: "قص الخلايا المحددة", en: "Cut selected cells", keys: "Ctrl+X" },
         { id: 41, ar: "نسخ الخلايا المحددة", en: "Copy selected cells", keys: "Ctrl+C" },
+        { id: 82, ar: "نسخ التنسيق", en: "Copy formatting", keys: "Ctrl+Shift+C" },
         { id: 43, ar: "لصق", en: "Paste", keys: "Ctrl+V" },
         { id: 44, ar: "لصق القيم فقط", en: "Paste values only", keys: "Ctrl+Shift+V" },
         { id: 45, ar: "تعبئة إلى الأسفل", en: "Fill down", keys: "Ctrl+D" },
@@ -756,12 +903,17 @@ export component JadawelEditor inherits Window {
         { id: 80, ar: "التنسيق الشرطي", en: "Conditional formatting", keys: "" },
         { id: 81, ar: "نتائج قد تكون قديمة", en: "Results that may be out of date", keys: "" },
     ];
-    function run-command(id: int) {
+    function press-brush() {
+        if (root.update-installing) { return; }
+        root.use-brush("");
+        root.focus-work(false);
+    }
+    public function run-command(id: int) {
         if id == 35 { root.show-chart(); return; }
         if id == 34 { root.show-filter(0); return; }
         if (id == 33) {
             root.check-updates();
-            if (!root.update-installing) { root.focus-grid(); }
+            if (!root.update-installing) { root.focus-work(false); }
             return;
         }
         if (root.update-installing) { return; }
@@ -770,8 +922,14 @@ export component JadawelEditor inherits Window {
         if (id == 78) { root.open-table(); return; }
         if (id == 80) { root.open-rules(); return; }
         if (id == 81) { root.open-old-results(); return; }
-        if (id == 79) { TableForm.convert(); root.focus-grid(); return; }
-        if (id == 41) { root.copy-selection(); root.focus-grid(); return; }
+        if (id == 79) { TableForm.convert(); root.focus-work(false); return; }
+        if (id == 41) { root.copy-selection(); root.focus-work(false); return; }
+        if (id == 82) { root.press-brush(); return; }
+        if (id == 83) { root.open-name-box(); return; }
+        if (id >= 84 && id <= 89) {
+            root.go-to-special(["blanks","constants","formulas","errors","visible","last"][id - 84]);
+            return;
+        }
         if (id == 42) { root.open-about(); return; }
         if (id == 110) { root.print(); return; }
         if (id == 111) { root.run-action(EditAction.set-print-area,0); return; }
@@ -817,20 +975,20 @@ export component JadawelEditor inherits Window {
         else if (id == 22) { root.run-action(EditAction.zoom,min(200,root.zoom + 10)); }
         else if (id == 23) { root.run-action(EditAction.zoom,max(50,root.zoom - 10)); }
         else if (id == 24) { root.run-action(EditAction.zoom,100); }
-        else if (id == 25) { root.toggle-rail(); root.focus-grid(); }
-        else if (id == 26) { root.toggle-inspector(); root.focus-grid(); }
-        else if (id == 28) { root.focus-grid(); root.start-inline(root.draft); }
+        else if (id == 25) { root.toggle-rail(); root.focus-work(false); }
+        else if (id == 26) { root.toggle-inspector(); root.focus-work(false); }
+        else if (id == 28) { root.focus-grid(); root.start-inline(root.draft,false); }
         else if (id == 29) { root.focus-formula(); }
-        else if (id == 30) { root.switch-theme(); root.focus-grid(); }
-        else if (id == 48) { root.toggle-page(); root.focus-grid(); }
-        else if (id == 31) { root.switch-language(); root.focus-grid(); }
+        else if (id == 30) { root.switch-theme(); root.focus-work(false); }
+        else if (id == 48) { root.toggle-page(); root.focus-work(false); }
+        else if (id == 31) { root.switch-language(); root.focus-work(false); }
         else if (id == 32) { root.focus-title-bar(); }
         else if (id == 43) { root.run-action(EditAction.paste,0); }
         else if (id == 44) { root.run-action(EditAction.paste,1); }
         else if (id == 45) { root.run-action(EditAction.fill-down,0); }
         else if (id == 46) { root.run-action(EditAction.fill-right,0); }
         else if (id == 47) { root.run-action(EditAction.cut,0); }
-        else { root.focus-grid(); }
+        else { root.focus-work(false); }
     }
 
     // Not a Tab stop: F6 focuses it, and the next stop is the title bar's first button.
@@ -853,7 +1011,7 @@ export component JadawelEditor inherits Window {
             unsaved: root.dirty || root.pending;
             show-save: !root.read-only && !root.update-installing;
             busy: root.update-installing;
-            menu-closed => { root.focus-grid(); }
+            menu-closed => { root.focus-work(false); }
             can-rename: false;
             maximized: root.maximized;
             installed: root.installed;
@@ -883,7 +1041,7 @@ export component JadawelEditor inherits Window {
                 if (root.can-cancel-update) {
                     root.dismiss-update();
                 }
-                root.focus-grid();
+                root.focus-work(false);
                 return accept;
             }
             reject
@@ -901,7 +1059,7 @@ export component JadawelEditor inherits Window {
                 }
                 if (root.update-phase == UpdatePhase.latest || root.can-cancel-update) {
                     root.dismiss-update();
-                    root.focus-grid();
+                    root.focus-work(false);
                     return accept;
                 }
             }
@@ -925,7 +1083,7 @@ export component JadawelEditor inherits Window {
             install-update => { root.install-update(); }
             dismiss => {
                 root.dismiss-update();
-                root.focus-grid();
+                root.focus-work(false);
             }
         }
         Rectangle {
@@ -945,7 +1103,7 @@ export component JadawelEditor inherits Window {
                 enabled: root.can-cancel-update;
                 clicked => {
                     root.dismiss-update();
-                    root.focus-grid();
+                    root.focus-work(false);
                 }
             }
         }
@@ -983,6 +1141,9 @@ export component JadawelEditor inherits Window {
                 return reject;
             }
             if root.dialog == "" && ev.modifiers.alt && ev.text == Key.F1 {root.show-chart();return accept;}
+            // On a Mac, Option with this key is an ellipsis.
+            if (root.dialog == "" && ev.modifiers.alt && !ev.modifiers.control && !ev.modifiers.meta && !root.update-installing
+                && grid-keys.has-focus && (Keyboard.is(ev.text,";","ك") || ev.text == "…")) { root.go-to-special("visible"); return accept; }
             if root.dialog == "filter" {
                 if ev.text == Key.Escape { root.dismiss(); return accept; }
                 if ev.text == Key.Tab || ev.text == Key.Backtab {
@@ -1045,19 +1206,31 @@ export component JadawelEditor inherits Window {
             if ((ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.alt && !ev.modifiers.shift
                 && Keyboard.is(ev.text,"p","ح")) { root.print(); return accept; }
             if ((ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.shift && !ev.modifiers.alt && Keyboard.is(ev.text,"o","خ")) { root.start-open(); return accept; }
+            if (ev.text == Key.F5 || ((ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.shift && !ev.modifiers.alt && Keyboard.is(ev.text,"g","ل"))) {
+                root.open-name-box();
+                return accept;
+            }
             // The font and size fields keep their own editing keys.
             if (CellFormat.typing && ev.text != Key.F6 && !((ev.modifiers.control || ev.modifiers.meta) && Keyboard.is(ev.text,"s","س"))) {
-                if (ev.text == Key.Escape) { root.focus-grid(); return accept; }
+                if (ev.text == Key.Escape) { root.focus-work(false); return accept; }
                 if (ev.text == Key.Tab || ev.text == Key.Backtab) { root.in-pane = true; }
                 return reject;
             }
             if (root.in-pane) {
-                if (ev.text == Key.Escape) { root.formats-open = false; root.focus-grid(); return accept; }
+                if (ev.text == Key.Escape) { root.formats-open = false; root.focus-work(false); return accept; }
                 if (ev.text == Key.Tab || ev.text == Key.Backtab || ev.text == Key.Return) { return reject; }
             }
             if ((ev.modifiers.control || ev.modifiers.meta) && (Keyboard.is(ev.text,"f","ب"))) { root.open-find(); return accept; }
             if (ev.modifiers.control && !ev.modifiers.alt && Keyboard.is(ev.text,"h","ا")) { root.open-replace(); return accept; }
             if (root.find-open && ev.text == Key.F3) { root.find-step(!ev.modifiers.shift); return accept; }
+            if (name-box.has-focus) {
+                if (ev.text == Key.Escape) { root.message = ""; root.focus-grid(); return accept; }
+                if (ev.text == Key.Return) { root.go-to-place(); return accept; }
+                if (ev.text == Key.DownArrow || ev.text == Key.UpArrow) { name-box.choose(ev.text == Key.DownArrow ? 1 : -1); return accept; }
+                if (ev.text == Key.Tab || ev.text == Key.Backtab) { root.focus-grid(); return accept; }
+                if (ev.text != Key.F6 && !((ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.alt
+                    && (Keyboard.is(ev.text,"s","س") || Keyboard.is(ev.text,"k","ن")))) { return reject; }
+            }
             // The find field keeps its own editing keys, such as Ctrl+Z.
             if (find-card.has-focus) {
                 if (ev.text == Key.Escape) { root.close-find(); return accept; }
@@ -1069,6 +1242,28 @@ export component JadawelEditor inherits Window {
                 // Save, bold, italic and the command search work from here too.
                 if (ev.text != Key.F6 && !((ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.alt
                     && (Keyboard.is(ev.text,"s","س") || Keyboard.is(ev.text,"b","لا") || Keyboard.is(ev.text,"i","ه") || Keyboard.is(ev.text,"k","ن")))) { return reject; }
+            }
+            if ((entry.has-focus || formula.has-focus) && !ev.modifiers.alt) {
+                if (ev.text == Key.F2) {
+                    root.entering = !root.entering && root.pointed == "";
+                    root.entering-chosen = true;
+                    root.end-pointing();
+                    return accept;
+                }
+                if (root.writes-formula && (ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.shift
+                    && (ev.text == Key.PageUp || ev.text == Key.PageDown)) {
+                    let next = root.active-sheet + (ev.text == Key.PageUp ? -1 : 1);
+                    if (next >= 0 && next < root.sheets.length) { root.go-to-sheet(next); }
+                    return accept;
+                }
+                if ((root.entering || root.pointed != "") && (ev.text == Key.UpArrow || ev.text == Key.DownArrow
+                    || ev.text == Key.LeftArrow || ev.text == Key.RightArrow)) {
+                    if (root.arrow-in-text(ev.text == Key.UpArrow ? "up" : ev.text == Key.DownArrow ? "down"
+                        : ev.text == Key.LeftArrow ? "left" : "right",
+                        ev.modifiers.control || ev.modifiers.meta,ev.modifiers.shift)) { return accept; }
+                }
+                // Without a line above or below, the field would go to the start or the end.
+                if ((ev.text == Key.UpArrow || ev.text == Key.DownArrow) && !root.has-lines(root.draft)) { return accept; }
             }
             if (ev.modifiers.control || ev.modifiers.meta) {
                 if ev.modifiers.shift && (Keyboard.is(ev.text,"l","م")) { root.show-filter(0); return accept; }
@@ -1106,6 +1301,11 @@ export component JadawelEditor inherits Window {
                 }
                 return accept;
             }
+            if (root.adding-areas && grid-keys.has-focus && ev.text == Key.Escape) { root.add-areas(false); return accept; }
+            if (root.brush-cells != "" && grid-keys.has-focus) {
+                if (ev.text == Key.Escape) { root.use-brush("stop"); return accept; }
+                if (ev.text == Key.Return) { root.use-brush("apply"); return accept; }
+            }
             if (ev.text == Key.Escape) { root.run-action(EditAction.cancel,0); return accept; }
             if (ev.text == Key.Return) { root.move-cell(ev.modifiers.shift ? -1 : 1,0,false); return accept; }
             if (ev.text == Key.Tab || ev.text == Key.Backtab) {
@@ -1123,7 +1323,7 @@ export component JadawelEditor inherits Window {
             IconButton { x: 8px; y: 53px; size: 32px; checked: !root.rail-open && !root.inspector-open;
                 icon: JadawelIcons.focus-grid;
                 text: root.ui-rtl ? "تركيز" : "Focus grid";
-                clicked => { root.rail-open = self.checked; root.inspector-open = root.rail-open; root.focus-grid(); } }
+                clicked => { root.rail-open = self.checked; root.inspector-open = root.rail-open; root.focus-work(false); } }
             IconButton { x: 8px; y: 95px; size: 32px; checked: root.inspector-open;
                 icon: AppIcons.inspector;
                 text: root.ui-rtl ? "تنسيق" : "Inspector"; clicked => { root.toggle-inspector(); } }
@@ -1206,20 +1406,23 @@ export component JadawelEditor inherits Window {
                     clicked => { root.run-action(EditAction.cut,0); } }
                 if tools.width >= 998px: IconButton { x: tools.start(648px,28px); y: 8px; icon: EditIcons.copy; enabled: !root.update-installing;
                     text: root.ui-rtl ? "نسخ" : "Copy";
-                    clicked => { root.copy-selection(); root.focus-grid(); } }
+                    clicked => { root.copy-selection(); root.focus-work(false); } }
                 if tools.width >= 998px: IconButton { x: tools.start(682px,28px); y: 8px; icon: JadawelIcons.paste; enabled: !root.update-installing && !root.read-only;
                     text: root.ui-rtl ? "لصق" : "Paste";
                     clicked => { root.run-action(EditAction.paste,0); } }
-                if tools.width >= 998px: IconButton { x: tools.start(716px,28px); y: 8px; icon: JadawelIcons.fill-down; enabled: !root.update-installing && !root.read-only;
+                if tools.width >= 998px: IconButton { x: tools.start(716px,28px); y: 8px; icon: JadawelIcons.brush; checked: root.brush-cells != ""; enabled: !root.update-installing && !root.read-only;
+                    text: root.ui-rtl ? "نسخ التنسيق" : "Copy formatting";
+                    clicked => { root.press-brush(); } }
+                if tools.width >= 998px: IconButton { x: tools.start(750px,28px); y: 8px; icon: JadawelIcons.fill-down; enabled: !root.update-installing && !root.read-only;
                     text: root.ui-rtl ? "تعبئة إلى الأسفل" : "Fill down";
                     clicked => { root.run-action(EditAction.fill-down,0); } }
-                if tools.width >= 998px: IconButton { x: tools.start(750px,28px); y: 8px; icon: root.sheet-rtl ? JadawelIcons.fill-left : JadawelIcons.fill-right; enabled: !root.update-installing && !root.read-only;
+                if tools.width >= 998px: IconButton { x: tools.start(784px,28px); y: 8px; icon: root.sheet-rtl ? JadawelIcons.fill-left : JadawelIcons.fill-right; enabled: !root.update-installing && !root.read-only;
                     text: root.ui-rtl ? root.fill-across-ar : root.fill-across-en;
                     clicked => { root.run-action(EditAction.fill-right,0); } }
                 // The page and the quick formats are at the opposite end.
                 if root.dark-theme: IconButton { x: tools.start(parent.width - 168px,28px); y: 8px; icon: root.page-dark ? AppIcons.white-page : AppIcons.dark-page; checked: root.page-dark; enabled: !root.update-installing;
                     text: root.page-dark ? (root.ui-rtl ? "صفحة بيضاء" : "White page") : (root.ui-rtl ? "صفحة داكنة" : "Dark page");
-                    clicked => { root.toggle-page(); root.focus-grid(); } }
+                    clicked => { root.toggle-page(); root.focus-work(false); } }
                 if root.dark-theme: Rectangle {
                     x: tools.start(parent.width - 132px,1px); y: 12px; width: 1px; height: 20px; background: Tokens.border-control;
                 }
@@ -1237,18 +1440,26 @@ export component JadawelEditor inherits Window {
 
             Rectangle {
                 y: 44px; height: 36px; width: 100%;
-                Rectangle {
-                    x: root.ui-rtl ? parent.width - 92px : 14px; y: 5px; width: 78px; height: 26px;
-                    background: Tokens.surface; border-radius: 4px; border-width: 1px; border-color: Tokens.border-control;
-                    Label { horizontal-alignment: center; text: root.address; font-weight: 600; }
+                name-box := NameBox {
+                    x: root.ui-rtl ? parent.width - 92px : 14px; y: 5px; width: 78px;
+                    address: root.place-name != "" ? root.place-name : root.address; enabled: !root.update-installing;
+                    open => { root.open-name-box(); }
                 }
                 Label { x: root.ui-rtl ? parent.width - 134px : 92px; width: 42px; height: 100%; horizontal-alignment: center;
                     text: "ƒx"; font-size: 14px; font-italic: true; color: formula.has-focus ? Tokens.accent-ink : Tokens.ink-body; }
                 Rectangle {
                     x: root.ui-rtl ? 12px : 134px; width: parent.width - 146px; y: 2px; height: 32px; clip: true;
                     formula := Field { horizontal-alignment: root.ui-rtl ? right : left; text <=> root.draft; width: 100%; height: 100%; read-only: root.read-only || root.update-installing; enabled: !root.update-installing;
-                        accessible-label: root.ui-rtl ? "شريط الصيغة" : "Formula bar";
-                        changed has-focus => { if (self.has-focus) { root.in-formula = true; root.in-pane = false; } } }
+                        accessible-label: (root.ui-rtl ? "شريط الصيغة" : "Formula bar") + (root.home-cell == "" ? "" : " " + root.home-cell);
+                        edited => { root.end-pointing(); }
+                        changed has-focus => {
+                            if (self.has-focus) {
+                                // From the cell or the grid. After another window it goes on as it was.
+                                if (!root.in-formula) { root.entering = false; }
+                                root.in-formula = true;
+                                root.in-pane = false;
+                            }
+                        } }
                 }
                 Rectangle { y: 35px; height: 1px; width: 100%; background: formula.has-focus ? Tokens.accent : Tokens.border-stage; }
             }
@@ -1292,7 +1503,7 @@ export component JadawelEditor inherits Window {
                     for sheet[i] in root.sheets: Tool {
                         x: 0px; y: i * 36px; width: 204px; height: 34px; size: 12px;
                         label: sheet; list-item: true; active: i == root.active-sheet; available: !root.update-installing;
-                        clicked => { root.run-action(EditAction.select-sheet,i); }
+                        clicked => { root.go-to-sheet(i); }
                     }
                 }
                 if !root.structure: Rectangle {
@@ -1334,16 +1545,17 @@ export component JadawelEditor inherits Window {
                             : ["Column width","Best fit columns","Hide columns","Unhide columns","Row height","Best fit rows","Hide rows","Unhide rows"][i];
                         clicked => { if (mod(i, 4) == 0) { root.open-size(i == 0); } else { root.run-size(kind,""); } }
                     }
-                    // Cut, copy, paste and paste values, then fill down and fill across.
-                    for id[i] in [47,41,43,44,45,46]: IconButton {
+                    // Cut, copy, paste and paste values, then copy formatting, fill down and fill across.
+                    for id[i] in [47,41,43,44,82,45,46]: IconButton {
                         private property <int> column: mod(i, 4);
                         x: root.ui-rtl ? 204px - 32px - self.column * 38px : self.column * 38px;
                         y: i < 4 ? 200px : 240px; size: 32px;
                         enabled: !root.update-installing && (id == 41 || !root.read-only);
-                        icon: [JadawelIcons.cut,EditIcons.copy,JadawelIcons.paste,JadawelIcons.paste-values,JadawelIcons.fill-down,
+                        icon: [JadawelIcons.cut,EditIcons.copy,JadawelIcons.paste,JadawelIcons.paste-values,JadawelIcons.brush,JadawelIcons.fill-down,
                             root.sheet-rtl ? JadawelIcons.fill-left : JadawelIcons.fill-right][i];
-                        text: root.ui-rtl ? ["قص","نسخ","لصق","لصق القيم فقط","تعبئة إلى الأسفل",root.fill-across-ar][i]
-                            : ["Cut","Copy","Paste","Paste values only","Fill down",root.fill-across-en][i];
+                        text: root.ui-rtl ? ["قص","نسخ","لصق","لصق القيم فقط","نسخ التنسيق","تعبئة إلى الأسفل",root.fill-across-ar][i]
+                            : ["Cut","Copy","Paste","Paste values only","Copy formatting","Fill down",root.fill-across-en][i];
+                        checked: id == 82 && root.brush-cells != "";
                         clicked => { root.run-command(id); }
                     }
                 }
@@ -1426,7 +1638,7 @@ export component JadawelEditor inherits Window {
                         if (root.update-installing) { return accept; }
                         if (root.dialog != "" || ev.modifiers.alt) { return reject; }
                         if (ev.modifiers.control || ev.modifiers.meta) {
-                            if (Keyboard.is(ev.text,"c","ؤ")) { root.copy-selection(); return accept; }
+                            if (Keyboard.is(ev.text,"c","ؤ")) { if (ev.modifiers.shift) { root.press-brush(); } else { root.copy-selection(); } return accept; }
                             if (Keyboard.is(ev.text,"x","ء")) { root.run-action(EditAction.cut,0); return accept; }
                             if (Keyboard.is(ev.text,"v","ر")) { root.run-action(EditAction.paste,ev.modifiers.shift ? 1 : 0); return accept; }
                             if (Keyboard.is(ev.text,"d","ي")) { root.run-action(EditAction.fill-down,0); return accept; }
@@ -1469,8 +1681,9 @@ export component JadawelEditor inherits Window {
                             return accept;
                         }
                         if (ev.text == " " && ev.modifiers.shift) { root.run-size("select-rows",""); return accept; }
-                        if (ev.text == Key.F2) { root.start-inline(root.draft); return accept; }
-                        if (root.printable(ev.text)) { root.start-inline(ev.text); return accept; }
+                        if (ev.text == Key.F8 && ev.modifiers.shift) { root.add-areas(true); return accept; }
+                        if (ev.text == Key.F2) { root.start-inline(root.draft,false); return accept; }
+                        if (root.printable(ev.text)) { root.start-inline(ev.text,true); return accept; }
                         reject
                     }
                 }
@@ -1485,36 +1698,54 @@ export component JadawelEditor inherits Window {
                             return;
                         }
                         if (ev.kind != PointerEventKind.down && CellSize.held) {
-                            if (ev.kind == PointerEventKind.up) { CellSize.release(); }
+                            if (ev.kind == PointerEventKind.up && CellSize.release() && root.brush-cells != "") { root.use-brush("apply"); }
                             if (ev.kind == PointerEventKind.cancel) { CellSize.cancel(); }
                             return;
                         }
                         if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left
+                            && root.click-in-formula(self.mouse-x,self.mouse-y,ev.modifiers.shift)) {
+                            root.formats-open = false;
+                            root.selecting = true;
+                            return;
+                        }
+                        if (ev.kind == PointerEventKind.down) { root.adds-area = ev.modifiers.control && !ev.modifiers.alt; }
+                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left
                             && CellSize.press(self.mouse-x / 1px,self.mouse-y / 1px,ev.modifiers.shift)) {
                             root.formats-open = false;
                             root.selecting = false;
-                            root.focus-grid();
+                            root.focus-work(false);
+                            // The corner is not held, and selects the whole sheet.
+                            if (root.brush-cells != "" && !CellSize.held && grid-keys.has-focus) { root.use-brush("apply"); }
                             return;
                         }
                         if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
                             root.formats-open = false;
                             root.selecting = root.pick(self.mouse-x / 1px,self.mouse-y / 1px,ev.modifiers.shift);
                             if (root.selecting) { root.focus-grid(); }
-                        } else if (ev.kind == PointerEventKind.up) { root.selecting = false; }
+                        } else if (ev.kind == PointerEventKind.up) {
+                            // Not in an open cell: a click there, or the end of the double click that opened it.
+                            if (root.selecting && grid-keys.has-focus && root.pointed == "" && root.brush-cells != "") { root.use-brush("apply"); }
+                            root.selecting = false;
+                        }
                     }
                     moved => {
                         root.chart-hover = self.pressed ? "" : root.chart-tip(self.mouse-x / 1px, self.mouse-y / 1px);
-                        if (!root.update-installing && self.pressed && root.selecting) { root.pick(self.mouse-x / 1px,self.mouse-y / 1px,true); }
+                        if (!root.update-installing && self.pressed && root.selecting) {
+                            if (root.pointed != "") { root.click-in-formula(self.mouse-x,self.mouse-y,true); }
+                            else { root.pick(self.mouse-x / 1px,self.mouse-y / 1px,true); }
+                        }
                         if (!root.update-installing && self.pressed && CellSize.held) { CellSize.drag(self.mouse-x / 1px,self.mouse-y / 1px); }
                     }
                     double-clicked => {
-                        if (!root.update-installing && !CellSize.fit-at(self.mouse-x / 1px,self.mouse-y / 1px)) { root.start-inline(root.draft); }
+                        // Both clicks were for the formula.
+                        if (root.pointed != "") { return; }
+                        if (!root.update-installing && !CellSize.fit-at(self.mouse-x / 1px,self.mouse-y / 1px)) { root.start-inline(root.draft,false); }
                     }
                     scroll-event(ev) => {
                         if (root.update-installing) { return accept; }
                         if (ev.modifiers.control || ev.modifiers.meta) {
                             root.run-action(EditAction.zoom,root.zoom + (ev.delta-y > 0px ? 10 : -10));
-                        } else if (!root.inline-edit) {
+                        } else if (!root.inline-edit || root.writes-formula) {
                             root.redraw((root.sheet-rtl ? -1 : 1) * (ev.modifiers.shift ? ev.delta-y : ev.delta-x) / 1px,
                                 ev.modifiers.shift ? 0 : ev.delta-y / 1px);
                         }
@@ -1544,6 +1775,7 @@ export component JadawelEditor inherits Window {
                     entry := Field {
                         x: 4px; y: 2px; width: parent.width - 8px; height: parent.height - 4px;
                         text <=> root.draft; accessible-label: root.address;
+                        edited => { root.end-pointing(); }
                         changed has-focus => { if (self.has-focus) { root.in-formula = false; root.in-pane = false; } }
                         color: root.dark-theme && root.white-page ? #080808 : Tokens.ink;
                         read-only: root.read-only || root.update-installing;
@@ -1572,7 +1804,7 @@ export component JadawelEditor inherits Window {
                     visible: root.menu != 0; width: 100%; height: 100%; enabled: root.menu != 0;
                     focus-on-click: false; focus-on-tab-navigation: false;
                     column: root.menu == 1; at-x: root.menu-x; at-y: root.menu-y;
-                    close => { root.menu = 0; root.focus-grid(); }
+                    close => { root.menu = 0; root.focus-work(false); }
                     pick(kind) => { root.pick-menu(kind); }
                 }
                 // Always here, so that a screen reader says each message as it appears.
@@ -1581,6 +1813,33 @@ export component JadawelEditor inherits Window {
                     accessible-role: text;
                     accessible-label: root.warning != "" ? root.warning : root.cut-note;
                     accessible-live-region: AccessibleLiveness.polite;
+                }
+                Rectangle {
+                    width: 1px; height: 1px;
+                    accessible-role: text;
+                    accessible-label: root.areas-note;
+                    accessible-live-region: root.areas-note == "" ? AccessibleLiveness.off : AccessibleLiveness.polite;
+                }
+                Rectangle {
+                    width: 1px; height: 1px;
+                    accessible-role: text;
+                    accessible-label: root.brush-note;
+                    accessible-live-region: root.brush-note == "" ? AccessibleLiveness.off : AccessibleLiveness.polite;
+                }
+                Rectangle {
+                    width: 1px; height: 1px;
+                    accessible-role: text;
+                    accessible-label: root.brush-done == "" ? "" : root.ui-rtl ? "أخذت الخلايا \u{2066}" + root.brush-done + "\u{2069} التنسيق."
+                        : "Formatting applied to " + root.brush-done + ".";
+                    accessible-live-region: root.brush-done == "" ? AccessibleLiveness.off : AccessibleLiveness.polite;
+                }
+                Rectangle {
+                    width: 1px; height: 1px;
+                    accessible-role: text;
+                    accessible-label: root.pointed == "" ? ""
+                        : (root.ui-rtl ? "الخلايا المختارة: " : "Cells picked: ") + root.pointed;
+                    // Off without cells, or the end of the picking would be said as an empty text.
+                    accessible-live-region: root.pointed == "" ? AccessibleLiveness.off : AccessibleLiveness.polite;
                 }
             }
             // Under the grid and not on it, so that it hides no cells.
@@ -1623,12 +1882,14 @@ export component JadawelEditor inherits Window {
                     x: root.ui-rtl ? 300px : 14px; width: parent.width - 314px; height: 100%;
                     horizontal-alignment: root.ui-rtl ? right : left;
                     color: Tokens.ink-body; font-size: 12px; overflow: elide;
-                    text: root.cut-note != "" ? root.cut-note : root.notice != "" ? root.notice : root.sheet-name + (root.filled-note == "" ? "" : "   ·   " + root.filled-note)
+                    text: (root.mode-name == "" ? "" : root.mode-name + "   ·   ")
+                        + (root.home-cell == "" ? "" : (root.ui-rtl ? "الصيغة في " : "Formula in ") + root.home-cell + "   ·   ")
+                        + (root.brush-note != "" ? root.brush-note : root.cut-note != "" ? root.cut-note : root.notice != "" ? root.notice : (root.areas-note != "" ? root.areas-note : root.sheet-name) + (root.filled-note == "" ? "" : "   ·   " + root.filled-note)
                         + (root.count == "" ? "" :
                         (root.ui-rtl ? "   ·   العدد: " : "   ·   Count: ") + root.count)
                         + (root.selection-sum == "" ? "" :
                         (root.ui-rtl ? "   ·   المجموع: " : "   ·   Sum: ") + root.selection-sum
-                        + (root.ui-rtl ? "   ·   المتوسط: " : "   ·   Average: ") + root.selection-average);
+                        + (root.ui-rtl ? "   ·   المتوسط: " : "   ·   Average: ") + root.selection-average));
                 }
                 Label {
                     x: root.ui-rtl ? 134px : parent.width - 294px; width: 160px; height: 100%;
@@ -1649,6 +1910,18 @@ export component JadawelEditor inherits Window {
                         text: root.ui-rtl ? "تكبير العرض" : "Zoom in";
                         clicked => { root.run-action(EditAction.zoom,root.zoom + 10); } }
                 }
+            }
+            // Over the pane and the grid.
+            if name-box.has-focus && Places.names.length > 0: PlaceList {
+                x: root.ui-rtl ? parent.width - 14px - self.width : 14px; y: 76px;
+                pick(index) => { Places.chosen = index; root.go-to-place(); }
+            }
+            // The chosen name, which has no focus of its own.
+            Rectangle {
+                width: 1px; height: 1px;
+                accessible-role: text;
+                accessible-label: name-box.has-focus && Places.chosen >= 0 && Places.chosen < Places.names.length ? Places.names[Places.chosen] : "";
+                accessible-live-region: self.accessible-label == "" ? AccessibleLiveness.off : AccessibleLiveness.polite;
             }
         }
 
@@ -1856,7 +2129,8 @@ export component JadawelEditor inherits Window {
                         : root.file-dialog && root.replace-path != "" && root.parameter == root.replace-path
                         ? (root.ui-rtl ? "سيُستبدل الملف الذي اخترته." : "This replaces the file you chose.")
                         : root.file-dialog
-                        ? (root.ui-rtl ? "أدخل مسار ملف جديد. لن يُستبدل أي ملف موجود." : "Enter a new file path. Existing files are never replaced.") : ""; }
+                        ? (root.ui-rtl ? "أدخل مسار ملف جديد. لن يُستبدل أي ملف موجود." : "Enter a new file path. Existing files are never replaced.")
+                        : root.dialog == "discard" ? root.discard-note : ""; }
                 losses := Flickable {
                     x: 20px; y: parent.below-message; width: 440px; height: parent.loss-height; visible: root.omissions != "";
                     content-width: self.width; content-height: max(self.height, loss-text.preferred-height + 12px);
@@ -1936,26 +2210,36 @@ export component JadawelEditor inherits Window {
         if !root.new-workbook() {
             root.message = root.ui-rtl ? "تعذّر فتح نافذة جديدة." : "Could not open a new window.";
         }
-        root.focus-grid();
+        root.focus-work(false);
     }
     /// Ask with the system's window where to save, or to export (true). False
     /// where nothing can ask.
     callback ask-save(bool) -> bool;
     /// The file that the user chose to replace, in the system's window.
     in-out property <string> replace-path;
+    /// Store what is typed before a save. What is refused leaves an update's question open,
+    /// with the reason.
+    function commit-to-save() -> bool {
+        if (root.action(EditAction.commit,0)) { return true; }
+        if (root.update-asking) { root.show-update-question(); }
+        return false;
+    }
     public function save-as() {
-        if root.update-installing || !root.action(EditAction.commit,0) { return; }
+        if root.update-installing || !root.commit-to-save() { return; }
+        // The field of the cell is gone when the system's window closes.
+        if !root.update-asking { root.leave-command(true); }
         if !root.ask-save(false) { root.open-dialog("save",root.save-path); }
     }
     public function export() {
         if root.update-installing || root.update-asking || !root.action(EditAction.commit,0) { return; }
+        root.leave-command(true);
         if !root.ask-save(true) { root.open-dialog("export",root.export-path); }
     }
     /// Save as, or export to, the file chosen in the system's window. What it
     /// would lose, and results that may be old, are shown first.
     public function save-to(path: string, exporting: bool) {
         // Something may have been typed while the system's window was open.
-        if root.update-installing || !root.action(EditAction.commit,0) { return; }
+        if root.update-installing || !root.commit-to-save() { return; }
         if root.recalc-incomplete || root.file-omissions(path,root.ui-rtl) != "" {
             root.open-dialog(exporting ? "export" : "save",path);
             return;
@@ -1963,7 +2247,7 @@ export component JadawelEditor inherits Window {
         root.parameter = path;
         let saved = root.action(exporting ? EditAction.export : EditAction.save,0);
         root.replace-path = "";
-        if !root.update-asking { root.focus-grid(); }
+        if !root.update-asking { root.focus-work(false); }
         else if saved { root.update-answer(true); }
         // The question stays open, with the reason.
         else { root.show-update-question(); }
@@ -1978,7 +2262,7 @@ export component JadawelEditor inherits Window {
         if root.save-warning != "" {
             if root.update-asking { root.dialog = ""; }
             save-dialog.take-focus();
-        } else if !root.update-asking { root.focus-grid(); }
+        } else if !root.update-asking { root.focus-work(false); }
         // A save that failed leaves the question open, with the reason.
         else if root.dirty || root.pending { root.show-update-question(); }
         else { root.update-answer(true); }
@@ -1991,7 +2275,7 @@ export component JadawelEditor inherits Window {
     function end-warning() {
         root.save-warning = "";
         root.recovery = false;
-        if root.update-asking { root.show-update-question(); } else { root.focus-grid(); }
+        if root.update-asking { root.show-update-question(); } else { root.focus-work(false); }
     }
     save-dialog := SaveDialog {
         visible: root.save-warning != "";
@@ -2003,8 +2287,9 @@ export component JadawelEditor inherits Window {
         delete-recovered => { root.end-warning(); root.answer-recovered(false); }
         dismissed => { root.end-warning(); }
     }
+    if RecentFiles.opening != "": OpeningFile { width: 100%; height: 100%; }
     if RecentFiles.missing != "": MissingFile {
         width: 100%; height: 100%;
-        answered => { root.focus-grid(); }
+        answered => { root.focus-work(false); }
     }
 }

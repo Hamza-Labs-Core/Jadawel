@@ -317,6 +317,26 @@ impl EditSession {
         result
     }
 
+    /// Do the same with each of these, such as the areas that are selected, as one step.
+    /// Nothing changes when one of them fails.
+    pub fn for_each<T: Clone>(
+        &mut self,
+        items: &[T],
+        mut run: impl FnMut(&mut Self, T) -> Result<()>,
+    ) -> Result<()> {
+        if let [one] = items {
+            return run(self, one.clone());
+        }
+        let before = self.wb.styles.len();
+        self.as_one_step(|edit| {
+            let outer = std::mem::replace(&mut edit.in_step, true);
+            let result = items.iter().try_for_each(|item| run(edit, item.clone()));
+            edit.in_step = outer;
+            result?;
+            edit.check_formats(before)
+        })
+    }
+
     fn table(&self, sheet: usize, id: u32) -> Result<&Table> {
         self.wb
             .sheets

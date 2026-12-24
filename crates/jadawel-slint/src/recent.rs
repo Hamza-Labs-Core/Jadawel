@@ -39,7 +39,7 @@ fn remember_in(win: &JadawelEditor, folder: Option<PathBuf>) {
         recent.opened(Path::new(own.as_str()));
     }
     let list = recent.clone();
-    win.on_saved_as(move |path| list.opened(Path::new(path.as_str())));
+    win.on_saved_as(move |path| list.saved(Path::new(path.as_str())));
     let weak = win.as_weak();
     win.on_open_files(move || {
         if let Some(win) = weak.upgrade() {
@@ -294,6 +294,8 @@ mod tests {
             let folder = std::env::temp_dir().join(name);
             let _ = std::fs::remove_dir_all(&folder);
             std::fs::create_dir_all(&folder).unwrap();
+            // The list leaves out what is in the folder for temporary files.
+            maktab_kit::recent::stand_in_temporary(folder.join("none"));
             Self(folder)
         }
         fn file(&self, name: &str) -> PathBuf {

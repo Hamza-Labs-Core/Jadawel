@@ -14,6 +14,7 @@ On a Mac, use <kbd>Cmd</kbd> instead of <kbd>Ctrl</kbd>.
 | <kbd>Ctrl+S</kbd> | Save |
 | <kbd>Ctrl+Shift+S</kbd>, <kbd>F12</kbd> | Save as |
 | <kbd>Ctrl+P</kbd> | Print or save as PDF |
+| <kbd>F5</kbd> or <kbd>Ctrl+G</kbd> | Go to a cell, a name, a table or a sheet |
 | <kbd>Ctrl+F</kbd> | Find in sheet |
 | <kbd>Ctrl+H</kbd> | Find and replace |
 | <kbd>Ctrl+Shift+L</kbd> | Sort and filter |
@@ -50,6 +51,7 @@ On a Mac, use <kbd>Cmd</kbd> instead of <kbd>Ctrl</kbd>.
 | <kbd>PageUp</kbd>, <kbd>PageDown</kbd> | Scroll one screen up or down |
 | <kbd>Ctrl+PageUp</kbd>, <kbd>Ctrl+PageDown</kbd> | Switch to the sheet before or after |
 | <kbd>Ctrl+C</kbd> | Copy the selected cells |
+| <kbd>Ctrl+Shift+C</kbd> | Copy formatting |
 | <kbd>Ctrl+X</kbd> | Cut the selected cells |
 | <kbd>Ctrl+V</kbd> | Paste |
 | <kbd>Ctrl+Shift+V</kbd> | Paste values only |
@@ -57,6 +59,9 @@ On a Mac, use <kbd>Cmd</kbd> instead of <kbd>Ctrl</kbd>.
 | <kbd>Ctrl+R</kbd> | Fill right, or left in a right-to-left sheet |
 | <kbd>Delete</kbd> or <kbd>Backspace</kbd> | Clear contents |
 | <kbd>Ctrl+A</kbd> | Select the whole sheet |
+| <kbd>Ctrl</kbd> + click or drag | Select more cells, and keep the ones that are selected |
+| <kbd>Shift+F8</kbd> | The same with the arrow keys. <kbd>Esc</kbd> finishes |
+| <kbd>Alt+;</kbd> (<kbd>Option+;</kbd> on a Mac) | Select only the visible cells |
 | <kbd>Ctrl+Space</kbd> | Select the column |
 | <kbd>Shift+Space</kbd> | Select the row |
 | <kbd>Ctrl+9</kbd> | Hide rows |
@@ -73,6 +78,17 @@ On a Mac, use <kbd>Cmd</kbd> instead of <kbd>Ctrl</kbd>.
 | --- | --- |
 | <kbd>Enter</kbd> | Keep the change and move down |
 | <kbd>Tab</kbd> | Keep the change and move to the next column |
+| Arrow keys after you type in a cell | Keep the text and go to the next cell on that side |
+| Arrow keys in a formula, where a cell can stand | Pick a cell |
+| <kbd>Shift</kbd> with an arrow, after you pick a cell | Pick more cells |
+| <kbd>Ctrl</kbd> with an arrow, while you pick cells | Go to the edge of the filled cells |
+| <kbd>Ctrl+Page Up</kbd>, <kbd>Ctrl+Page Down</kbd> in a formula | Pick cells on the sheet before or after |
+| <kbd>F2</kbd> | Switch the arrow keys between the cells and the text |
+
+When the arrow keys move through the text, which the status bar shows as **Edit**:
+
+| Keys | What it does |
+| --- | --- |
 | <kbd>←</kbd>, <kbd>→</kbd> | Move one character, to that side |
 | <kbd>Ctrl+←</kbd>, <kbd>Ctrl+→</kbd> | Move one word (<kbd>Option</kbd> on a Mac) |
 | <kbd>Home</kbd>, <kbd>End</kbd> | Go to the start or the end of the text. In Arabic text the start is on the right |

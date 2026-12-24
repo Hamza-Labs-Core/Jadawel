@@ -62,7 +62,7 @@ impl CopiedRules {
         range: MergedRange,
         rows: impl Fn(u32, u32) -> Option<(u32, u32)>,
     ) -> Self {
-        let part = |area: &MergedRange| {
+        Self::placed(wb, sheet, |area| {
             if !ranges_intersect(*area, range) {
                 return None;
             }
@@ -76,7 +76,15 @@ impl CopiedRules {
                 start_col: area.start_col.max(range.start_col) - range.start_col,
                 end_col: area.end_col.min(range.end_col) - range.start_col,
             })
-        };
+        })
+    }
+
+    /// `place` gives the part of an area that is copied, where it is in the copy.
+    pub fn placed(
+        wb: &Workbook,
+        sheet: usize,
+        place: impl Fn(&MergedRange) -> Option<MergedRange>,
+    ) -> Self {
         let xml = crate::keep::sheet_with_rules(wb, sheet);
         let rules = xml.map_or_else(Vec::new, |xml| {
             let texts = in_text(&xml, SOMEWHERE);
@@ -92,7 +100,7 @@ impl CopiedRules {
                 .filter(|(_, info)| !info.is_pivot)
                 .map(|(says, info)| CopiedRule {
                     says,
-                    parts: info.areas.iter().filter_map(part).collect(),
+                    parts: info.areas.iter().filter_map(&place).collect(),
                     info,
                 })
                 .filter(|rule| !rule.parts.is_empty())

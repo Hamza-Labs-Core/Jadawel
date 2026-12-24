@@ -156,18 +156,24 @@ impl EditSession {
         run: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<()> {
         let before = self.wb.styles.len();
-        // A command makes less than 30 formats out of each that there is.
-        if before < MAX_CELL_FORMATS / 32 {
+        // A command makes less than 30 formats out of each that there is. With several areas
+        // the step looks at it once, at the end.
+        if before < MAX_CELL_FORMATS / 32 || self.in_step {
             return run(self);
         }
         self.as_one_step(|edit| {
             run(edit)?;
-            let after = edit.wb.styles.len();
-            if after > before && after > MAX_CELL_FORMATS {
-                return Err(too_many_formats());
-            }
-            Ok(())
+            edit.check_formats(before)
         })
+    }
+
+    /// Whether Excel can keep all formats, when there were so many before.
+    pub(super) fn check_formats(&self, before: usize) -> Result<()> {
+        let after = self.wb.styles.len();
+        if after > before && after > MAX_CELL_FORMATS {
+            return Err(too_many_formats());
+        }
+        Ok(())
     }
 
     /// Set the lines around and between the cells of a range, in one undo step. Rows
@@ -372,11 +378,32 @@ impl EditSession {
         range: MergedRange,
         patch: &StylePatch,
     ) -> Result<()> {
+        let mut known: HashMap<usize, usize> = HashMap::new();
+        let by_col = size::is_all_rows(&(range.start_row..=range.end_row));
+        self.restyle_lines(sheet_idx, range, by_col, |session, old, _| {
+            let id = *known.entry(old).or_insert_with(|| {
+                let mut style = session.wb.style(old).clone();
+                patch.apply_to(&mut style);
+                session.intern_style(style)
+            });
+            Some(id)
+        })
+    }
+
+    /// Give whole columns (`by_col`) or rows, and the cells they have, another style.
+    /// `restyle` gets the one that there is, and the row and column. A line has only one of
+    /// these, and may get no style.
+    pub(super) fn restyle_lines(
+        &mut self,
+        sheet_idx: usize,
+        range: MergedRange,
+        by_col: bool,
+        mut restyle: impl FnMut(&mut Self, usize, (Option<u32>, Option<u32>)) -> Option<usize>,
+    ) -> Result<()> {
         self.ensure_editable()?;
         let sheet = &self.wb.sheets[sheet_idx];
         let rows = range.start_row..=range.end_row;
         let cols = range.start_col..=range.end_col;
-        let by_col = size::is_all_rows(&rows);
         let every = by_col && size::is_all_cols(&cols);
 
         let mut cells: Vec<(u32, u32)> = sheet
@@ -432,14 +459,6 @@ impl EditSession {
         }
 
         self.push_undo_checkpoint();
-        let mut known: HashMap<usize, usize> = HashMap::new();
-        let mut patched = |session: &mut Self, old: usize| {
-            *known.entry(old).or_insert_with(|| {
-                let mut style = session.wb.style(old).clone();
-                patch.apply_to(&mut style);
-                session.intern_style(style)
-            })
-        };
         for (row, col) in keep {
             let style_id = base_style(&self.wb, &self.wb.sheets[sheet_idx], row, col);
             let cell = Cell {
@@ -450,7 +469,7 @@ impl EditSession {
         }
         for (row, col) in cells {
             let old = base_style(&self.wb, &self.wb.sheets[sheet_idx], row, col);
-            let id = patched(self, old);
+            let id = restyle(self, old, (Some(row), Some(col))).unwrap_or(old);
             let sheet = &mut self.wb.sheets[sheet_idx];
             if let Some(cell) = sheet.get_cell_mut(row, col) {
                 cell.style_id = id;
@@ -464,22 +483,18 @@ impl EditSession {
         }
         for row in styled_rows {
             let old = self.wb.sheets[sheet_idx].rows.get(&row);
-            let id = patched(
-                self,
-                old.and_then(|spec| spec.default_style_id).unwrap_or(0),
-            );
+            let old = old.and_then(|spec| spec.default_style_id).unwrap_or(0);
+            let id = restyle(self, old, (Some(row), None));
             let sheet = &mut self.wb.sheets[sheet_idx];
-            sheet.rows.entry(row).or_default().default_style_id = Some(id);
+            sheet.rows.entry(row).or_default().default_style_id = id;
         }
         if by_col {
             for col in cols {
                 let old = self.wb.sheets[sheet_idx].columns.get(&col);
-                let id = patched(
-                    self,
-                    old.and_then(|spec| spec.default_style_id).unwrap_or(0),
-                );
+                let old = old.and_then(|spec| spec.default_style_id).unwrap_or(0);
+                let id = restyle(self, old, (None, Some(col)));
                 let sheet = &mut self.wb.sheets[sheet_idx];
-                sheet.columns.entry(col).or_default().default_style_id = Some(id);
+                sheet.columns.entry(col).or_default().default_style_id = id;
             }
         }
         Ok(())

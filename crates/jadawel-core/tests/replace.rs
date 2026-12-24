@@ -3,6 +3,7 @@ use jadawel_core::edit::{ReplaceIn, ReplaceReport, StylePatch};
 use jadawel_core::model::{
     CellValue, FindMatcher, FindOptions, FontStyle, MergedRange, RichTextRun, MAX_CELL_TEXT_CHARS,
 };
+use jadawel_core::typing::Region;
 use jadawel_core::write::write_xlsx;
 use jadawel_core::{parse_bytes, EditSession, SecurityLimits, TableCreateOptions};
 
@@ -189,6 +190,88 @@ fn a_replaced_number_shows_what_was_asked_for() {
         assert_eq!(shown(&s, 0, 0), wanted, "{code}: {before}");
         let changes = usize::from(before != wanted);
         assert_eq!(found, report(changes, 1 - changes), "{code}: {before}");
+    }
+}
+
+/// It gets the number and the format that typing gives it.
+#[test]
+fn a_replaced_time_does_not_become_a_text() {
+    for (code, value, query, with, wanted, number) in [
+        ("h:mm", "0.4166666666666667", "10", "30", "30:00", 1.25),
+        ("h:mm", "0.5", "12:00", "50%", "50%", 0.5),
+        ("0%", "0.5", "50%", "10:30", "10:30", 0.4375),
+        ("yyyy-mm-dd", "46022", "2025-12-31", "12:00", "12:00", 0.5),
+        ("h:mm", "0.5", "12:00", "2025-12-31", "2025-12-31", 46_022.),
+        ("0", "15", "15", "2025-12-31", "2025-12-31", 46_022.),
+    ] {
+        let mut s = session(&[&[value], &["=SUM(A1)"]]);
+        let patch = StylePatch {
+            num_fmt_id: Some(0),
+            num_fmt_code: Some(Some(code.into())),
+            ..StylePatch::default()
+        };
+        s.set_range_style(0, 0, 0, 0, 0, &patch).unwrap();
+        let before = shown(&s, 0, 0);
+        // Only this cell: the result of the sum can have the same text.
+        let cell = ReplaceIn::Cell(0, 0, 0);
+        let found = swap(&mut s, query, with, VALUES, cell);
+        assert_eq!(found, report(1, 0), "{before}");
+        assert_eq!(shown(&s, 0, 0), wanted, "{before}");
+        // The sum still has it.
+        for row in 0..2 {
+            let cell = s.workbook().sheets[0].get_cell(row, 0).unwrap();
+            assert_eq!(cell.value, CellValue::Number(number), "{before}");
+        }
+        assert!(s.undo());
+        assert_eq!(shown(&s, 0, 0), before);
+    }
+}
+
+#[test]
+fn a_phone_number_or_a_code_stays_a_text() {
+    for (old, query, with, new) in [
+        ("0501234567", "05", "9665", "966501234567"),
+        ("007", "00", "", "7"),
+        ("٠٠٧", "٠٠", "", "٧"),
+        ("050 123 4567", " ", "", "0501234567"),
+        ("+966 50 123 4567", "+966 50 123 ", "", "4567"),
+        ("050-123-4567", "050-123-", "", "4567"),
+        ("(050) 123.4567", "(050) 123.", "", "4567"),
+    ] {
+        let mut s = session(&[&[old]]);
+        let cell = |s: &EditSession| s.workbook().sheets[0].get_cell(0, 0).unwrap().clone();
+        assert_eq!(cell(&s).value, CellValue::text(old));
+        assert_eq!(swap(&mut s, query, with, VALUES, SHEET), report(1, 0));
+        assert_eq!(cell(&s).value, CellValue::text(new), "{old}");
+    }
+}
+
+/// As if it was typed.
+#[test]
+fn a_replaced_text_can_become_a_number_or_a_date() {
+    for (old, query, with, wanted, number) in [
+        ("SAR 1,500", "SAR ", "", "1,500", 1_500.),
+        ("on 2025-12-31", "on ", "", "2025-12-31", 46_022.),
+        (
+            "05-12-2025",
+            "05-12-2025",
+            "2025-12-05",
+            "2025-12-05",
+            45_996.,
+        ),
+    ] {
+        let mut s = EditSession::new_blank(false);
+        s.set_region(Region {
+            has_decimal_comma: Some(false),
+            thousands: Some(','),
+            ..Default::default()
+        });
+        fill(&mut s, 0, &[&[old]]);
+        let cell = |s: &EditSession| s.workbook().sheets[0].get_cell(0, 0).unwrap().clone();
+        assert_eq!(cell(&s).value, CellValue::text(old));
+        assert_eq!(swap(&mut s, query, with, VALUES, SHEET), report(1, 0));
+        assert_eq!(cell(&s).value, CellValue::Number(number), "{old}");
+        assert_eq!(shown(&s, 0, 0), wanted);
     }
 }
 

@@ -35,8 +35,9 @@ The second row of the box has five options:
 - To change formulas, turn on **Look in formulas**. A formula that would no longer be valid stays as it was.
 - The result of a formula cannot be replaced. The box says how many cells stayed as they were.
 - A number, percentage or date changes only if it then shows exactly what you asked for. Otherwise it stays as it was.
+- A text can become a number or a date, as if you typed it: remove `SAR` from `SAR 1,500`. Phone numbers and codes, such as `0501234567` or `007`, stay text.
 - Rows hidden by a filter and hidden sheets are not changed.
-- A cell keeps its format, and a text with several fonts keeps them.
+- A cell keeps its format, unless the new number needs another one. Replace `10` with `30` in a cell with 10:00, and it shows 30:00. A text with several fonts keeps them.
 
 ## Copy and paste
 
@@ -47,8 +48,10 @@ The second row of the box has five options:
 Values, formulas, formats, merged cells and the rules of conditional formatting are pasted together. References such as `A1` in a formula move with the cells. References with `$` stay. One undo takes the whole paste back.
 
 - To paste values without formulas or formats, press <kbd>Ctrl+Shift+V</kbd>.
+- To copy only the formats, see [Copy formatting to other cells](04-format-cells.md#copy-formatting-to-other-cells).
 - To repeat the copy, select an area that is a whole number of times larger, such as four rows for a copy of two.
 - The cells get the rules of the copied cells and lose their own. A copy from another window or program brings no rules, and the cells keep theirs. See [Change or remove rules](06-sort-filter-and-charts.md#change-or-remove-rules).
+- [Several areas](03-enter-and-edit.md#select-several-areas) can be copied together if they are in the same rows or the same columns. They are pasted next to each other, without the cells between them.
 - Rows hidden by a filter are not copied, and pasting does not change them.
 - You can also paste in another program. It gets the text, and a table with formats if it can use one.
 
@@ -92,8 +95,52 @@ If you select a whole column, it is filled down to the last row that has somethi
 
 ## Jump to a cell
 
+1. Click the name box at the start of the formula bar, or press <kbd>F5</kbd> or <kbd>Ctrl+G</kbd>.
+2. Type where to go.
+3. Press <kbd>Enter</kbd>. <kbd>Esc</kbd> leaves you where you were.
+
+| Type | To go to |
+| --- | --- |
+| `AZ4000` | A cell |
+| `B2:D20`, `B:D` or `2:20` | A range, whole columns or whole rows, and select them |
+| `A1:A5,C3` | [Several areas](03-enter-and-edit.md#select-several-areas), and select them together |
+| `Prices!B2` | A cell of another sheet |
+| `Rates` | A name in the workbook that stands for cells |
+| `Table1` | The data of a table, without its headings and totals |
+| `Prices` | A sheet |
+
+The names, tables and sheets are listed under the box and narrow down as you type. Click one, or choose it with the arrow keys and press <kbd>Enter</kbd>. Capitals make no difference, and Arabic digits work too.
+
+- When the selected cells have a name, the box shows it instead of the address.
+- Hidden rows and columns at the edge of a range are not selected. If all of it is hidden, you stay where you are.
+- Several areas have to be on the same sheet.
+- You cannot create a name here. In Excel, typing a new name in this box gives it to the selected cells; Jadawel only goes to names that are in the workbook.
+
+Or use the keys:
+
 - Press <kbd>Ctrl+Home</kbd> for `A1`.
 - Press <kbd>Ctrl+End</kbd> for the last cell with data.
 - Hold <kbd>Ctrl</kbd> and press an arrow key to jump to the edge of the filled cells.
+
+## Select cells of one kind
+
+Open the command field with <kbd>Ctrl+K</kbd> and type “special”. Then choose what to select:
+
+| Command | What it selects |
+| --- | --- |
+| **Go to special: blank cells** | Cells with nothing in them, up to the last filled row and column |
+| **Go to special: constants** | Numbers, text and dates that were typed |
+| **Go to special: formulas** | Formulas, and the cells that they fill |
+| **Go to special: errors** | Cells that show an error, such as `#N/A` |
+| **Go to special: visible cells only** | All cells, without hidden rows and columns. Or press <kbd>Alt+;</kbd> (<kbd>Option+;</kbd> on a Mac) |
+| **Go to special: last cell** | The last cell with data |
+
+- Select a range first to look only there. If one cell is selected, the whole sheet counts.
+- Hidden rows and columns are always left out.
+- To copy a range without its hidden rows and columns, select it, press <kbd>Alt+;</kbd> and then <kbd>Ctrl+C</kbd>.
+- What you type goes into the active cell only, not into all of them.
+- If the cells are in more than 5,000 separate places, Jadawel asks you to select a smaller range.
+
+What you can do with them is in [Select several areas](03-enter-and-edit.md#select-several-areas).
 
 More keys are in [Keyboard shortcuts](09-keyboard-shortcuts.md).

@@ -1,12 +1,20 @@
 //! Window-owned editor state. Only the journal owns a workbook. Grid layout and
 //! the on-screen raster are derived from its current revision.
+mod areas;
+mod brush;
 mod cut_numbers;
 mod format;
+mod go_to;
+mod missing;
 mod old_results;
+mod point;
+mod point_sheets;
 mod replace;
 mod rules;
 mod size;
 mod table;
+
+use areas::Go;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -269,6 +277,11 @@ pub(crate) fn bind_editor_inner(
         held: None,
         places: BTreeMap::new(),
         rules: rules::Pane::default(),
+        pick: None,
+        home: None,
+        brush: None,
+        names: None,
+        areas: areas::Areas::default(),
     };
     state.normalize_selection();
     win.set_families(ModelRc::from(Rc::new(VecModel::from(
@@ -318,17 +331,22 @@ pub(crate) fn bind_editor_inner(
     editor.borrow_mut().this = Rc::downgrade(&editor);
     format::bind(win, &editor);
     size::bind(win, &editor);
+    brush::bind(win, &editor);
+    areas::bind(win, &editor);
+    go_to::bind(win, &editor);
     replace::bind(win, &editor);
     table::bind(win, &editor);
     rules::bind(win, &editor);
     old_results::bind(win, &editor);
+    point::bind(win, &editor);
+    point_sheets::bind(win, &editor);
 
     let weak = win.as_weak();
     let model = editor.clone();
     win.on_save_current(move |confirmed| {
         let Some(w) = weak.upgrade() else { return };
         let mut e = model.borrow_mut();
-        let result = e.commit(&w).and_then(|_| e.overwrite(&w, confirmed));
+        let result = e.commit_here(&w).and_then(|_| e.overwrite(&w, confirmed));
         e.finish(&w, result);
     });
     let weak = win.as_weak();
@@ -357,7 +375,9 @@ pub(crate) fn bind_editor_inner(
             return false;
         }
         let mut e = model.borrow_mut();
-        let result = e.commit(&w).map(|()| e.jump(kind.as_str(), extend));
+        let result = e
+            .commit(&w)
+            .map(|()| e.choose(extend, Go::Move, |e| e.jump(kind.as_str(), extend)));
         e.finish(&w, result)
     });
     let weak = win.as_weak();
@@ -380,7 +400,7 @@ pub(crate) fn bind_editor_inner(
     win.on_copy_selection(move || {
         if let Some(w) = weak.upgrade() {
             let mut e = model.borrow_mut();
-            let result = e.commit(&w);
+            let result = e.commit_here(&w);
             if e.finish(&w, result) {
                 if let Some(message) = e.copy(w.get_ui_rtl(), false) {
                     w.set_message(message.into());
@@ -469,7 +489,9 @@ pub(crate) fn bind_editor_inner(
             return false;
         }
         let mut e = model.borrow_mut();
-        let result = e.commit(&w).map(|()| e.step(dr, dc, extend));
+        let result = e
+            .commit(&w)
+            .map(|()| e.choose(extend, Go::Move, |e| e.step(dr, dc, extend)));
         e.finish(&w, result)
     });
     let weak = win.as_weak();
@@ -494,7 +516,14 @@ pub(crate) fn bind_editor_inner(
         {
             return true;
         }
-        let result = e.commit(&w).map(|()| e.select(row, col, extend));
+        let how = if w.get_adds_area() {
+            Go::Add
+        } else {
+            Go::Click
+        };
+        let result = e
+            .commit_here(&w)
+            .map(|()| e.choose(extend, how, |e| e.select(row, col, extend)));
         e.finish(&w, result)
     });
     let weak = win.as_weak();
@@ -658,22 +687,34 @@ fn corners(area: jadawel_core::model::MergedRange) -> (u32, u32, u32, u32) {
 fn statistics(
     book: &jadawel_core::Workbook,
     sheet: &Sheet,
-    selection: Option<SelectionRange>,
+    areas: &[jadawel_core::model::MergedRange],
 ) -> (SharedString, SharedString, SharedString) {
-    let Some(selection) = selection else {
-        return Default::default();
-    };
-    let (top, left, bottom, right) = corners(selection.area_on(sheet));
-    if top == bottom && left == right {
-        return Default::default();
+    if let [area] = areas {
+        if (area.start_row, area.start_col) == (area.end_row, area.end_col) {
+            return Default::default();
+        }
     }
     let mut filled = 0_u32;
     let mut count = 0_u32;
     let mut sum = 0.;
-    for (&(row, column), cell) in sheet.cells.range((top, left)..=(bottom, right)) {
-        if sheet.filtered_out(row) || !(left..=right).contains(&column) {
-            continue;
-        }
+    let cells = areas.iter().enumerate().flat_map(|(at, area)| {
+        let (top, left, bottom, right) = corners(*area);
+        let cells = sheet.cells.range((top, left)..=(bottom, right));
+        // A cell in several areas counts once.
+        let before = areas[..at].iter().filter(|other| {
+            other.start_row <= bottom
+                && other.end_row >= top
+                && other.start_col <= right
+                && other.end_col >= left
+        });
+        let before: Vec<_> = before.collect();
+        cells.filter(move |(&(row, column), _)| {
+            (left..=right).contains(&column)
+                && !sheet.filtered_out(row)
+                && !before.iter().any(|area| area.contains(row, column))
+        })
+    });
+    for (_, cell) in cells {
         if !cell.value.is_empty() || cell.formula.is_some() {
             filled += 1;
         }
@@ -919,6 +960,10 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             "Invalid swatch" => "اللون المحدد غير صالح.",
             jadawel_core::edit::NUMBER_FORMAT_MESSAGE => "تنسيق الأرقام غير صالح.",
             jadawel_core::edit::HIDE_ALL_MESSAGE => "اترك صفًا واحدًا وعمودًا واحدًا ظاهرين على الأقل.",
+            r if missing::in_arabic(r).is_some() => missing::in_arabic(r).unwrap_or_default(),
+            r if areas::in_arabic(r).is_some() => areas::in_arabic(r).unwrap_or_default(),
+            r if brush::in_arabic(r).is_some() => brush::in_arabic(r).unwrap_or_default(),
+            r if go_to::in_arabic(r).is_some() => go_to::in_arabic(r).unwrap_or_default(),
             size::WIDTH_MESSAGE => "اكتب عرض عمود بين 0 و255.",
             size::HEIGHT_MESSAGE => "اكتب ارتفاع صف بين 0 و409.5.",
             format::SIZE_MESSAGE => "اكتب حجم خط بين 1 و409.",
@@ -1071,6 +1116,16 @@ struct Editor {
     places: BTreeMap<u64, (Option<Place>, Option<Place>)>,
     /// The pane for conditional formatting.
     rules: rules::Pane,
+    /// The cells that were picked for the formula that is being typed.
+    pick: Option<point::Pick>,
+    /// Its cell, while it picks cells on another sheet.
+    home: Option<point_sheets::Home>,
+    /// The formatting that the next cells get.
+    brush: Option<brush::Brush>,
+    /// For the name box.
+    names: Option<go_to::Names>,
+    /// The areas that are selected with the active one.
+    areas: areas::Areas,
 }
 
 impl Editor {
@@ -1116,7 +1171,13 @@ impl Editor {
         let several = (top, left) != (bottom, right);
         let range = jadawel_core::model::MergedRange::clamped(top, left, bottom, right);
         let single = self.layout.merged_range_at(top, left) == Some(range);
-        let selection = (several && !single).then_some(range);
+        // One cell is no part to print, but several areas are.
+        let chosen = !self.other_areas().is_empty() || (several && !single);
+        let selection = if chosen {
+            self.printed_areas()
+        } else {
+            Vec::new()
+        };
         let book = self.session.workbook().clone();
         let paper = crate::print::Paper::new(book, self.sheet, selection, title);
         let name = stem.unwrap_or("Jadawel".as_ref()).to_string_lossy();
@@ -1306,7 +1367,7 @@ impl Editor {
 
     /// The first and last row and column that an action is for.
     fn selected_cells(&self) -> (u32, u32, u32, u32) {
-        corners(self.selection().area_on(self.current()))
+        corners(self.viewport.cells_of(self.selection(), self.current()))
     }
 
     /// The cell that typing goes to: of a merged cell, the one that holds its value.
@@ -1371,11 +1432,14 @@ impl Editor {
         if w.get_update_installing() {
             return Err(invalid("Update installation in progress"));
         }
-        let draft = w.get_draft();
-        if draft != w.get_original() {
+        self.go_home(w);
+        if w.get_draft() != w.get_original() {
             if self.viewport.selection.is_none() {
                 return Err(invalid("No visible cells"));
             }
+            self.finish_formula(w)?;
+            let draft = w.get_draft();
+            self.stop_adding();
             let before = self.place();
             let (row, col) = self.active();
             let size = |sheet: &Sheet| (sheet.row_height_px(row), sheet.col_width_px(col));
@@ -1535,12 +1599,16 @@ impl Editor {
         if action == Cancel
             || (action == Undo && (w.get_inline_edit() || w.get_draft() != w.get_original()))
         {
+            self.go_home(w);
             if action == Cancel && !w.get_inline_edit() && w.get_draft() == w.get_original() {
                 self.keep_cut_cells();
+            } else {
+                // Back from the cells that were picked for a formula.
+                self.reveal();
             }
             return Ok(());
         }
-        self.commit(w)?;
+        self.commit_here(w)?;
         if self.viewport.selection.is_none()
             && !matches!(
                 action,
@@ -1560,8 +1628,29 @@ impl Editor {
         {
             return Err(invalid("No visible cells"));
         }
+        if matches!(
+            action,
+            InsertChart
+                | PrepareFilter
+                | ApplyFilter
+                | SortRows
+                | Action::Cut
+                | Paste
+                | FillDown
+                | FillRight
+                | InsertRow
+                | DeleteRow
+                | InsertCol
+                | DeleteCol
+        ) {
+            self.one_area()?;
+        }
+        if !matches!(action, Commit | Save | Export | Zoom) {
+            self.stop_adding();
+        }
         let sheet = self.sheet;
         let before = self.place();
+        let areas = self.selected_areas();
         let (r, c, r2, c2) = self.selected_cells();
         // Whole rows and columns come and go as many as are selected.
         let lines = |lines: Option<std::ops::RangeInclusive<u32>>, one: u32| {
@@ -1635,7 +1724,7 @@ impl Editor {
                 }
             }
             Clear => {
-                self.session.clear_range(sheet, r, c, r2, c2)?;
+                self.session.clear_areas(sheet, &areas)?;
             }
             Action::Cut => {
                 self.session.ensure_editable()?;
@@ -1674,20 +1763,28 @@ impl Editor {
                 self.session.delete_cols(sheet, col, cols)?;
             }
             Merge => {
-                if (r, c) == (r2, c2) {
-                    return Err(invalid("Select a range to merge"));
-                }
-                self.session.merge_cells(sheet, r, c, r2, c2)?;
+                self.session.for_each(&areas, |session, area| {
+                    let (r, c, r2, c2) = corners(area);
+                    if (r, c) == (r2, c2) {
+                        return Err(invalid("Select a range to merge"));
+                    }
+                    session.merge_cells(sheet, r, c, r2, c2)
+                })?;
+                // The other areas stay selected.
+                let others = self.other_areas().to_vec();
                 self.select(r, c, false);
+                self.select_others(others);
             }
-            Unmerge => self.session.unmerge_cells(sheet, r, c, r2, c2)?,
+            Unmerge => self.session.for_each(&areas, |session, area| {
+                let (r, c, r2, c2) = corners(area);
+                session.unmerge_cells(sheet, r, c, r2, c2)
+            })?,
             Direction => self.session.set_sheet_rtl(sheet, !rtl)?,
             SetPrintArea => {
-                use jadawel_core::model::MergedRange;
-                let area = MergedRange::clamped(r, c, r2, c2);
-                self.session.set_print_area(sheet, Some(area))?;
+                let areas = self.printed_areas();
+                self.session.set_print_area(sheet, &areas)?;
             }
-            ClearPrintArea => self.session.set_print_area(sheet, None)?,
+            ClearPrintArea => self.session.set_print_area(sheet, &[])?,
             Freeze => {
                 let (rows, cols) = if self.frozen() {
                     (0, 0)
@@ -1778,7 +1875,10 @@ impl Editor {
                     }
                     _ => unreachable!(),
                 }
-                self.session.set_range_style(sheet, r, c, r2, c2, &patch)?;
+                self.session.for_each(&areas, |session, area| {
+                    let (r, c, r2, c2) = corners(area);
+                    session.set_range_style(sheet, r, c, r2, c2, &patch)
+                })?;
             }
         }
         self.sheet = self.sheet.min(self.session.workbook().sheets.len() - 1);
@@ -2311,27 +2411,37 @@ impl Editor {
     /// is to say about it.
     fn copy(&mut self, arabic: bool, cut: bool) -> Option<String> {
         self.viewport.selection?;
-        let (r1, c1, mut r2, mut c2) = self.selected_cells();
-        let whole = jadawel_core::model::MergedRange::clamped(r1, c1, r2, c2);
-        let area = |r2: u32, c2: u32| u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1);
-        if area(r2, c2) > COPY_CELLS as u64 {
+        let whole = match self.copied_block(arabic) {
+            Ok(block) => block,
+            Err(message) => return Some(message),
+        };
+        let (mut rows, mut cols) = whole.clone();
+        let up_to = |lines: &mut Vec<std::ops::RangeInclusive<u32>>, last: u32| {
+            for lines in lines {
+                let from = *lines.start();
+                *lines = from..=last.max(from).min(*lines.end());
+            }
+        };
+        let count = |lines: &[std::ops::RangeInclusive<u32>]| -> u64 {
+            let counts = lines.iter().map(|l| u64::from(l.end() - l.start()) + 1);
+            counts.sum()
+        };
+        if count(&rows) * count(&cols) > COPY_CELLS as u64 {
             // Whole rows and columns are mostly empty.
-            let (rows, cols) = self.used_cells();
-            r2 = r2.min(rows.saturating_sub(1).max(r1));
-            c2 = c2.min(cols.saturating_sub(1).max(c1));
+            let used = self.used_cells();
+            up_to(&mut rows, used.0.saturating_sub(1));
+            up_to(&mut cols, used.1.saturating_sub(1));
         }
         let book = self.session.workbook();
         // Whole rows and columns end with the last filled cell.
         let sheet = self.current();
         if self.whole(true).is_some() {
-            r2 = r2.min(sheet.max_row.max(r1));
+            up_to(&mut rows, sheet.max_row);
         }
         if self.whole(false).is_some() {
-            c2 = c2.min(sheet.max_col.max(c1));
+            up_to(&mut cols, sheet.max_col);
         }
-        let export = self
-            .current()
-            .range_to_tsv_ex(r1, c1, r2, c2, book, COPY_CELLS, COPY_BYTES);
+        let export = sheet.areas_to_tsv(&rows, &cols, book, COPY_CELLS, COPY_BYTES);
         if cut && export.truncated {
             return Some(
                 if arabic {
@@ -2346,16 +2456,15 @@ impl Editor {
         let result = if export.truncated {
             self.clipboard.set_text(&export.text)
         } else {
-            let range = jadawel_core::model::MergedRange::clamped(r1, c1, r2, c2);
             // What is pasted here also clears cells next to whole rows and columns.
-            let clip = Clip::copy(book, self.current(), whole);
+            let clip = Clip::copy_areas(book, sheet, &whole.0, &whole.1);
             let marker = copy_marker();
-            let small = area(r2, c2) <= COPY_TABLE_CELLS;
+            let small = count(&rows) * count(&cols) <= COPY_TABLE_CELLS;
             let result = if small {
-                let html = if range == whole {
+                let html = if (&rows, &cols) == (&whole.0, &whole.1) {
                     clip.to_html(book, &marker)
                 } else {
-                    Clip::copy(book, self.current(), range).to_html(book, &marker)
+                    Clip::copy_areas(book, sheet, &rows, &cols).to_html(book, &marker)
                 };
                 self.clipboard.set_table(&export.text, &html)
             } else {
@@ -2367,9 +2476,11 @@ impl Editor {
                 clip: Rc::new(clip),
                 references: self.session.reference_state(),
                 cut: if cut {
+                    // Only one area can be cut.
+                    let (r1, c1, r2, c2) = self.selected_cells();
                     Cut::Pending {
                         sheet: self.sheet,
-                        range: whole,
+                        range: jadawel_core::model::MergedRange::clamped(r1, c1, r2, c2),
                         revision: self.session.revision(),
                     }
                 } else {
@@ -2405,7 +2516,7 @@ impl Editor {
 
     /// Search the active sheet for `query`. An empty query ends the search.
     fn find(&mut self, w: &Window, query: &str) {
-        if let Err(error) = self.commit(w) {
+        if let Err(error) = self.commit_here(w) {
             self.finish(w, Err(error));
             return;
         }
@@ -2512,7 +2623,7 @@ impl Editor {
     }
 
     fn find_step(&mut self, w: &Window, forward: bool) {
-        if let Err(error) = self.commit(w) {
+        if let Err(error) = self.commit_here(w) {
             self.finish(w, Err(error));
             return;
         }
@@ -2630,14 +2741,26 @@ impl Editor {
     }
 
     fn sync(&mut self, w: &Window) {
+        // Whatever was typed is done.
+        self.forget_pick(w);
+        self.home = None;
+        w.set_home_cell("".into());
+        w.set_writes_formula(false);
         self.refresh_find(w);
         self.layout.set_rules(self.session.rules(self.sheet));
         self.sync_rules(w);
         self.sync_old_results(w);
-        let sheet = self.current();
-        let book = self.session.workbook();
         self.sync_revision(w);
         self.sync_cut(w);
+        self.sync_brush(w);
+        self.sync_areas(w);
+        self.sync_name(w);
+        let areas = match self.viewport.selection {
+            Some(_) => self.selected_areas(),
+            None => Vec::new(),
+        };
+        let sheet = self.current();
+        let book = self.session.workbook();
         w.set_no_visible_cells(self.viewport.selection.is_none());
         w.set_read_only(
             self.viewport.selection.is_none() || self.session.ensure_editable().is_err(),
@@ -2737,7 +2860,7 @@ impl Editor {
         } else {
             "".into()
         });
-        let (count, sum, average) = statistics(book, sheet, self.viewport.selection);
+        let (count, sum, average) = statistics(book, sheet, &areas);
         w.set_selection_sum(sum);
         w.set_selection_average(average);
         w.set_count(count);

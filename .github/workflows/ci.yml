@@ -161,6 +161,10 @@ jobs:
             ${{ runner.temp }}/website/cell-text-*-2x.png
             ${{ runner.temp }}/website/editor-??-dark.png
             ${{ runner.temp }}/website/update-question-*.png
+            ${{ runner.temp }}/website/copy-format-??-*.png
+            ${{ runner.temp }}/website/name-box-??-*.png
+            ${{ runner.temp }}/website/several-areas-??-*.png
+            ${{ runner.temp }}/website/special-cells-??-*.png
             ${{ runner.temp }}/website/editor-??-light.png
             ${{ runner.temp }}/website/sales-??-*.xlsx
             ${{ runner.temp }}/website/detail-??-*.png
@@ -227,7 +231,7 @@ jobs:
       # The same check as in the release, with the Kit of release.yml.
       - name: Every library in the app has its license text
         if: ${{ !cancelled() }}
-        uses: Hamza-Labs-Core/Maktab-Kit/.github/actions/library-notices@v0.9.27
+        uses: Hamza-Labs-Core/Maktab-Kit/.github/actions/library-notices@v0.9.34
         with:
           package: jadawel
           title: Jadawel

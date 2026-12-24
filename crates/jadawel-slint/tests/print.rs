@@ -156,7 +156,7 @@ fn same_as_on_screen(name: &str, mut book: Workbook) {
     }
     let renderer = Renderer::new();
     for index in 0..book.sheets.len() {
-        let paper = Paper::new(book.clone(), index, None, "Demo");
+        let paper = Paper::new(book.clone(), index, Vec::new(), "Demo");
         let mut setup = first(&paper);
         setup.scale = Scale::Actual;
         setup.paper = Sized::A3;
@@ -230,7 +230,7 @@ fn same_as_on_screen(name: &str, mut book: Workbook) {
 fn pages_follow_the_choices() {
     for rtl in [false, true] {
         let book = ledger(120, 14, rtl);
-        let paper = Paper::new(book.clone(), 0, None, "Ledger");
+        let paper = Paper::new(book.clone(), 0, Vec::new(), "Ledger");
         let mut setup = first(&paper);
         setup.orientation = Orientation::Portrait;
         // All columns on each page.
@@ -263,7 +263,7 @@ fn pages_follow_the_choices() {
 
         // Only what is selected.
         let selection = MergedRange::clamped(3, 1, 8, 2);
-        let paper = Paper::new(book, 0, Some(selection), "Ledger");
+        let paper = Paper::new(book.clone(), 0, vec![selection], "Ledger");
         let mut setup = first(&paper);
         setup.options.insert("what", 1);
         assert_eq!(build(&paper, &setup).sheets.len(), 1);
@@ -273,6 +273,13 @@ fn pages_follow_the_choices() {
         cancel.cancel();
         setup.pages.clear();
         assert_eq!(paper.build(&setup, &cancel), Err(Error::Cancelled));
+
+        // Each selected area starts a page.
+        let areas = vec![selection, MergedRange::clamped(20, 3, 21, 3)];
+        let paper = Paper::new(book, 0, areas, "Ledger");
+        let mut setup = first(&paper);
+        setup.options.insert("what", 1);
+        assert_eq!(build(&paper, &setup).sheets.len(), 2);
     }
 }
 
@@ -280,7 +287,7 @@ fn pages_follow_the_choices() {
 #[test]
 fn a_sheet_starts_on_its_own_side() {
     for rtl in [false, true] {
-        let paper = Paper::new(ledger(4, 2, rtl), 0, None, "Ledger");
+        let paper = Paper::new(ledger(4, 2, rtl), 0, Vec::new(), "Ledger");
         let job = build(&paper, &first(&paper));
         let pdf = Preview::open(Arc::new(job.pdf)).unwrap();
         let page = pdf.page(0, 1., &Cancel::default()).unwrap();
@@ -300,7 +307,7 @@ fn a_sheet_starts_on_its_own_side() {
 fn empty_and_strange_sheets_print() {
     let mut book = ledger(3, 3, false);
     book.sheets.push(Sheet::new("Empty"));
-    let paper = Paper::new(book.clone(), 1, None, "Empty");
+    let paper = Paper::new(book.clone(), 1, Vec::new(), "Empty");
     assert_eq!(build(&paper, &first(&paper)).sheets.len(), 1);
 
     // One row far higher than a page, one hidden, one merged over pages.
@@ -309,7 +316,7 @@ fn empty_and_strange_sheets_print() {
     session.set_row_height(0, 2, 0.).unwrap();
     session.merge_cells(0, 3, 0, 90, 2).unwrap();
     session.set_cell_input(0, 3, 0, "Tall").unwrap();
-    let paper = Paper::new(session.workbook().clone(), 0, None, "Strange");
+    let paper = Paper::new(session.workbook().clone(), 0, Vec::new(), "Strange");
     for scale in [
         Scale::Fit,
         Scale::Width,
@@ -331,7 +338,7 @@ fn empty_and_strange_sheets_print() {
     session
         .set_cell_input(0, MAX_EXCEL_ROWS - 1, MAX_EXCEL_COLS - 1, "x")
         .unwrap();
-    let paper = Paper::new(session.workbook().clone(), 0, None, "Far");
+    let paper = Paper::new(session.workbook().clone(), 0, Vec::new(), "Far");
     let result = paper.build(&first(&paper), &Cancel::default());
     assert_eq!(result.err(), Some(Error::TooManyPages));
 }

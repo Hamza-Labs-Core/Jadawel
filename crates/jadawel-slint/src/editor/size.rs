@@ -92,7 +92,16 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
         let Some(hit) = e.layout.header_at(x, y, &e.viewport) else {
             return false;
         };
-        let result = e.commit(&w).map(|()| e.press_header(hit, x, y, extend));
+        let how = if w.get_adds_area() {
+            Go::Add
+        } else {
+            Go::Click
+        };
+        let result = e.commit_here(&w).map(|()| match hit {
+            // These select nothing.
+            HeaderHit::ColumnEdge(_) | HeaderHit::RowEdge(_) => e.press_header(hit, x, y, extend),
+            _ => e.choose(extend, how, |e| e.press_header(hit, x, y, extend)),
+        });
         e.finish(&w, result);
         e.show_held(&w);
         true
@@ -107,13 +116,16 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
     let weak = win.as_weak();
     let model = editor.clone();
     sizes.on_release(move || {
-        if let Some(w) = weak.upgrade() {
-            let mut e = model.borrow_mut();
-            if let Some(result) = e.release_header() {
-                e.finish(&w, result);
-            }
-            e.show_held(&w);
+        let Some(w) = weak.upgrade() else {
+            return false;
+        };
+        let mut e = model.borrow_mut();
+        let is_selected = matches!(e.held, Some(Held::Select { .. }));
+        if let Some(result) = e.release_header() {
+            e.finish(&w, result);
         }
+        e.show_held(&w);
+        is_selected
     });
     let weak = win.as_weak();
     let model = editor.clone();
@@ -142,12 +154,14 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
         };
         let lines = e.held_lines(column, index);
         let sheet = e.sheet;
-        let result = e.commit(&w).and_then(|()| {
-            if column {
-                e.session.fit_cols(sheet, lines)
-            } else {
-                e.session.fit_rows(sheet, lines)
-            }
+        let result = e.commit_here(&w).and_then(|()| {
+            e.session.for_each(&lines, |session, lines| {
+                if column {
+                    session.fit_cols(sheet, lines)
+                } else {
+                    session.fit_rows(sheet, lines)
+                }
+            })
         });
         e.lay_out();
         e.finish(&w, result);
@@ -169,9 +183,9 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
             HeaderHit::Column(index) | HeaderHit::ColumnEdge(index) => (true, index),
             HeaderHit::Row(index) | HeaderHit::RowEdge(index) => (false, index),
         };
-        let result = e.commit(&w).map(|()| {
+        let result = e.commit_here(&w).map(|()| {
             // The menu is for the selected lines when the pointer is on one of them.
-            if e.whole(column).is_none_or(|lines| !lines.contains(&index)) {
+            if !e.is_whole(column, index) {
                 e.select_lines(column, index, false);
             }
         });
@@ -192,8 +206,12 @@ impl Editor {
 
     /// The selected columns (or rows) when they are selected from end to end.
     pub(super) fn whole(&self, column: bool) -> Option<RangeInclusive<u32>> {
+        self.whole_of(self.viewport.selection?, column)
+    }
+
+    fn whole_of(&self, area: SelectionRange, column: bool) -> Option<RangeInclusive<u32>> {
         let l = &self.layout;
-        let (r1, c1, r2, c2) = self.viewport.selection?.normalized();
+        let (r1, c1, r2, c2) = area.normalized();
         // Hidden rows at either end cannot be selected, but belong to it.
         let (lines, before, after) = if column {
             let after = l.total_height() - l.row_offset(r2.saturating_add(1));
@@ -245,12 +263,25 @@ impl Editor {
         self.normalize_selection();
     }
 
+    /// The lines that are selected from end to end, in all areas.
+    fn whole_lines(&self, column: bool) -> Vec<RangeInclusive<u32>> {
+        let areas = self.viewport.selection.iter().chain(self.other_areas());
+        areas
+            .filter_map(|area| self.whole_of(*area, column))
+            .collect()
+    }
+
+    fn is_whole(&self, column: bool, index: u32) -> bool {
+        let lines = self.whole_lines(column);
+        lines.iter().any(|lines| lines.contains(&index))
+    }
+
     /// The lines that a held edge sizes: all the selected ones when it is one of them.
-    fn held_lines(&self, column: bool, index: u32) -> RangeInclusive<u32> {
-        let whole = self.whole(column);
-        whole
-            .filter(|lines| lines.contains(&index))
-            .unwrap_or(index..=index)
+    fn held_lines(&self, column: bool, index: u32) -> Vec<RangeInclusive<u32>> {
+        match self.is_whole(column, index) {
+            true => self.whole_lines(column),
+            false => std::iter::once(index..=index).collect(),
+        }
     }
 
     /// The distance of a pointer from where the headers begin, along columns or rows.
@@ -313,7 +344,7 @@ impl Editor {
                 };
                 let s = self.selection();
                 if index != if column { s.focus_col } else { s.focus_row } {
-                    self.select_lines(column, index, true);
+                    self.choose(true, Go::Click, |e| e.select_lines(column, index, true));
                     self.sync(w);
                 }
             }
@@ -354,18 +385,19 @@ impl Editor {
             return None;
         }
         let lines = self.held_lines(column, index);
-        Some(self.resize(column, lines, to))
+        Some(self.resize(column, &lines, to))
     }
 
     /// A size of nothing hides, as it does in Excel.
-    fn resize(&mut self, column: bool, lines: RangeInclusive<u32>, px: f32) -> Result<()> {
+    fn resize(&mut self, column: bool, lines: &[RangeInclusive<u32>], px: f32) -> Result<()> {
         let sheet = self.sheet;
-        match (column, px >= 0.5) {
-            (true, true) => self.session.set_col_widths(sheet, lines, px)?,
-            (true, false) => self.session.hide_cols(sheet, lines)?,
-            (false, true) => self.session.set_row_heights(sheet, lines, px)?,
-            (false, false) => self.session.hide_rows(sheet, lines)?,
-        }
+        self.session
+            .for_each(lines, |session, lines| match (column, px >= 0.5) {
+                (true, true) => session.set_col_widths(sheet, lines, px),
+                (true, false) => session.hide_cols(sheet, lines),
+                (false, true) => session.set_row_heights(sheet, lines, px),
+                (false, false) => session.hide_rows(sheet, lines),
+            })?;
         self.lay_out();
         Ok(())
     }
@@ -420,13 +452,17 @@ impl Editor {
     pub(super) fn sync_sizes(&self, w: &Window) {
         let sizes = w.global::<CellSize>();
         let sheet = self.current();
-        let (r1, c1, r2, c2) = self.selection().normalized();
-        let width = same((c1..=c2).map(|c| sheet.col_width_px(c)));
-        // Most rows of a long selection have no height of their own.
-        let own = sheet.rows.range(r1..=r2);
-        let usual = (own.clone().count() as u64) < u64::from(r2 - r1) + 1;
-        let usual = usual.then_some(sheet.default_row_height_px);
-        let height = same(own.map(|(&r, _)| sheet.row_height_px(r)).chain(usual));
+        let areas = self.picked_areas();
+        let cols = areas.iter().flat_map(|area| area.start_col..=area.end_col);
+        let width = same(cols.map(|c| sheet.col_width_px(c)));
+        let height = same(areas.iter().flat_map(|area| {
+            // Most rows of a long selection have no height of their own.
+            let own = sheet.rows.range(area.start_row..=area.end_row);
+            let count = u64::from(area.end_row - area.start_row) + 1;
+            let usual = (own.clone().count() as u64) < count;
+            let usual = usual.then_some(sheet.default_row_height_px);
+            own.map(move |(&r, _)| sheet.row_height_px(r)).chain(usual)
+        }));
         let text = |size: Option<f32>| size.map(|s| s.to_string()).unwrap_or_default().into();
         sizes.set_width(text(width.map(width_in_chars)));
         sizes.set_height(text(height.map(height_in_points)));
@@ -501,13 +537,15 @@ impl Editor {
     }
 
     fn size_cells(&mut self, w: &Window, kind: &str, value: &str) -> Result<()> {
-        self.commit(w)?;
+        self.commit_here(w)?;
         let sheet = self.sheet;
         let none = self.viewport.selection.is_none();
         if none && !matches!(kind, "show-cols" | "show-rows") {
             return Err(invalid("No visible cells"));
         }
-        let (r1, c1, r2, c2) = self.selection().normalized();
+        let areas = self.picked_areas();
+        let rows: Vec<_> = areas.iter().map(|a| a.start_row..=a.end_row).collect();
+        let cols: Vec<_> = areas.iter().map(|a| a.start_col..=a.end_col).collect();
         let focus = self.selection();
         match kind {
             "select-cols" | "select-rows" => {
@@ -517,30 +555,47 @@ impl Editor {
                 } else {
                     (focus.anchor_row, focus.focus_row)
                 };
-                self.select_lines(column, anchor, false);
-                self.select_lines(column, end, true);
+                self.choose(false, Go::Move, |e| {
+                    e.select_lines(column, anchor, false);
+                    e.select_lines(column, end, true);
+                });
                 return Ok(());
             }
             "select-all" => {
-                self.select_everything();
+                self.stop_adding();
+                self.choose(false, Go::Move, Self::select_everything);
                 return Ok(());
             }
             "width" => {
                 let chars = number(value).filter(|c| (0.0..=255.0).contains(c));
                 let chars = chars.ok_or_else(|| invalid(WIDTH_MESSAGE))?;
-                return self.resize(true, c1..=c2, width_in_px(chars));
+                return self.resize(true, &cols, width_in_px(chars));
             }
             "height" => {
                 let points = number(value).filter(|p| (0.0..=409.5).contains(p));
                 let points = points.ok_or_else(|| invalid(HEIGHT_MESSAGE))?;
-                return self.resize(false, r1..=r2, points / 0.75);
+                return self.resize(false, &rows, points / 0.75);
             }
-            "fit-cols" => self.session.fit_cols(sheet, c1..=c2)?,
-            "fit-rows" => self.session.fit_rows(sheet, r1..=r2)?,
-            "hide-cols" => self.session.hide_cols(sheet, c1..=c2)?,
-            "hide-rows" => self.session.hide_rows(sheet, r1..=r2)?,
-            "show-cols" => self.session.show_cols(sheet, self.hidden_lines(true))?,
-            "show-rows" => self.session.show_rows(sheet, self.hidden_lines(false))?,
+            "fit-cols" => self
+                .session
+                .for_each(&cols, |s, lines| s.fit_cols(sheet, lines))?,
+            "fit-rows" => self
+                .session
+                .for_each(&rows, |s, lines| s.fit_rows(sheet, lines))?,
+            "hide-cols" => self
+                .session
+                .for_each(&cols, |s, lines| s.hide_cols(sheet, lines))?,
+            "hide-rows" => self
+                .session
+                .for_each(&rows, |s, lines| s.hide_rows(sheet, lines))?,
+            "show-cols" => {
+                self.one_area()?;
+                self.session.show_cols(sheet, self.hidden_lines(true))?;
+            }
+            "show-rows" => {
+                self.one_area()?;
+                self.session.show_rows(sheet, self.hidden_lines(false))?;
+            }
             _ => return Err(invalid("Invalid alignment")),
         }
         self.lay_out();

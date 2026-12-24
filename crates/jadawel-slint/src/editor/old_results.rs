@@ -44,7 +44,7 @@ fn plain_name(name: &str) -> &str {
 }
 
 /// Keeps a name or an address whole in a sentence of the other direction.
-fn whole(text: &str) -> String {
+pub(super) fn whole(text: &str) -> String {
     format!("\u{2068}{text}\u{2069}")
 }
 

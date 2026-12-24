@@ -322,9 +322,12 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
             return false;
         };
         let mut e = model.borrow_mut();
-        let result = e.commit(&w).and_then(|()| e.table_target(&w)).map(|t| {
-            *open.borrow_mut() = Some(t);
-        });
+        let result = e
+            .commit_here(&w)
+            .and_then(|()| e.table_target(&w))
+            .map(|t| {
+                *open.borrow_mut() = Some(t);
+            });
         e.finish(&w, result)
     });
     let weak = win.as_weak();
@@ -367,7 +370,7 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
             return false;
         };
         let mut e = model.borrow_mut();
-        let result = e.commit(&w).and_then(|()| {
+        let result = e.commit_here(&w).and_then(|()| {
             let (row, col) = e.active();
             let table = e.current().table_at(row, col);
             let id = table.ok_or_else(|| invalid(NO_TABLE_MESSAGE))?.id;
@@ -396,6 +399,7 @@ impl Editor {
         if self.viewport.selection.is_none() {
             return Err(invalid("No visible cells"));
         }
+        self.one_area()?;
         let form = w.global::<TableForm>();
         let (row, col) = self.active();
         let used = self.used_cells();

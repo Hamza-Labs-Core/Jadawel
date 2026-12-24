@@ -775,6 +775,8 @@ pub struct Sheet {
     pub(crate) protection: Option<Vec<(String, String)>>,
     pub(crate) local_names: BTreeMap<String, String>,
     pub(crate) page_parts: crate::page_setup::PageParts,
+    /// Those of them that the file keeps out of lists, in small letters.
+    pub(crate) hidden_names: std::collections::HashSet<String>,
     /// Data was left out while loading (a cell, row, column or range cap was reached).
     /// Viewers show a warning for this.
     pub truncated: bool,
@@ -856,6 +858,7 @@ impl Sheet {
             protection: None,
             local_names: BTreeMap::new(),
             page_parts: Default::default(),
+            hidden_names: Default::default(),
             truncated: false,
             formatting_truncated: false,
             tab_color: None,
@@ -1052,16 +1055,27 @@ impl Sheet {
         max_cells: usize,
         max_bytes: usize,
     ) -> TsvExport {
-        let (r_min, r_max) = (r1.min(r2), r1.max(r2));
-        let (c_min, c_max) = (c1.min(c2), c1.max(c2));
+        let rows = r1.min(r2)..=r1.max(r2);
+        let cols = c1.min(c2)..=c1.max(c2);
+        self.areas_to_tsv(&[rows], &[cols], wb, max_cells, max_bytes)
+    }
 
+    /// The same for the cells of all these rows and columns, one after the other.
+    pub fn areas_to_tsv(
+        &self,
+        rows: &[std::ops::RangeInclusive<u32>],
+        cols: &[std::ops::RangeInclusive<u32>],
+        wb: &Workbook,
+        max_cells: usize,
+        max_bytes: usize,
+    ) -> TsvExport {
         let mut out = String::new();
         let mut exported_cells = 0usize;
         let mut truncated = false;
         let mut rows_exported = 0usize;
         let mut cols_exported = 0usize;
 
-        'outer: for r in r_min..=r_max {
+        'outer: for r in rows.iter().cloned().flatten() {
             if self.filtered_out(r) {
                 continue;
             }
@@ -1069,12 +1083,12 @@ impl Sheet {
             if rows_exported > 0 {
                 out.push('\n');
             }
-            for c in c_min..=c_max {
+            for c in cols.iter().cloned().flatten() {
                 if exported_cells >= max_cells || out.len() >= max_bytes {
                     truncated = true;
                     break 'outer;
                 }
-                if c > c_min {
+                if row_cols > 0 {
                     out.push('\t');
                 }
                 let text = self.get_cell(r, c).map_or_else(String::new, |cell| {
@@ -1239,6 +1253,8 @@ pub struct Workbook {
     pub theme_colors: Vec<Color>,
     pub indexed_colors: Vec<Color>,
     pub defined_names: HashMap<String, String>,
+    /// Those of the workbook's names that the file keeps out of lists, in small letters.
+    pub(crate) hidden_names: std::collections::HashSet<String>,
     pub(crate) properties: Vec<(&'static str, String)>,
     pub external_references: Vec<ExternalReference>,
     pub ignored_active_parts: Vec<String>,
@@ -1281,6 +1297,18 @@ impl Workbook {
         crate::formula::parse_formula(&self.own_functions.marked(formula), max_depth)
     }
 
+    /// Whether this is a whole formula that is typed here, such as `=SUM(A1)`, and not the
+    /// start of one or something that Jadawel does not know.
+    pub fn reads_as_formula(&self, typed: &str) -> bool {
+        let depth = crate::formula::EvalLimits::default().max_depth;
+        let formula = typed.strip_prefix('=').map(str::trim);
+        let formula = formula.and_then(|formula| self.region.typed_formula(formula).ok());
+        formula.is_some_and(|formula| {
+            crate::formula::point::is_closed(&formula)
+                && self.parse_formula(&formula, depth).is_ok()
+        })
+    }
+
     /// A formula of this workbook as it is typed in the region of this computer.
     pub fn typed_formula<'a>(&self, formula: &'a str) -> std::borrow::Cow<'a, str> {
         self.region.formula(self.shown_formula(formula))
@@ -1315,6 +1343,7 @@ impl Workbook {
             theme_colors: default_theme_colors(),
             indexed_colors: default_indexed_colors(),
             defined_names: HashMap::new(),
+            hidden_names: Default::default(),
             properties: Vec::new(),
             external_references: Vec::new(),
             ignored_active_parts: Vec::new(),

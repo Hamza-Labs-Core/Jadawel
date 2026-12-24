@@ -56,19 +56,33 @@ fn of_computer() -> Region {
         Some(&locale),
     );
     let style = pattern.and_then(|pattern| DateStyle::from_pattern(&pattern.to_string()));
-    let own = of_locale(&locale.localeIdentifier().to_string());
+    let name = locale.localeIdentifier().to_string();
+    // The name of the locale has the calendar only if somebody chose another one.
+    let calendar = locale.calendarIdentifier().to_string();
     Region {
-        dates: style
-            .or(own.dates)
-            .filter(|_| own.dates.is_some())
-            .map(|style| DateStyle {
-                has_short_years: own.dates.is_some_and(|own| own.has_short_years),
-                ..style
-            }),
+        dates: dates_in(&calendar, &name, style),
         // A language such as Arabic has it in some countries and not in others.
         has_decimal_comma: is_comma(&locale.decimalSeparator().to_string()),
         thousands: one(&locale.groupingSeparator().to_string()),
     }
+}
+
+/// How dates are read with this calendar of a Mac. `style` is how the Mac writes them, if
+/// that is clear. `None` reads only dates that begin with the year.
+#[cfg(any(test, target_os = "macos"))]
+fn dates_in(calendar: &str, locale: &str, style: Option<DateStyle>) -> Option<DateStyle> {
+    let own = of_locale(locale).dates;
+    let has_short_years = match calendar {
+        "gregorian" | "iso8601" => own.is_none_or(|own| own.has_short_years),
+        // The Hijri years are far from ours, unless they have only two digits.
+        _ if calendar == "islamic" || calendar.starts_with("islamic-") => false,
+        // Others have years that could be ours.
+        _ => return None,
+    };
+    style.or(own).map(|style| DateStyle {
+        has_short_years,
+        ..style
+    })
 }
 
 /// Whether this sign before the parts of one is a comma. `None` if there is no sign.
@@ -193,6 +207,41 @@ mod tests {
         ] {
             assert_eq!(order(name), wanted, "{name}");
         }
+    }
+
+    #[test]
+    fn another_calendar_on_a_mac_does_not_give_a_wrong_year() {
+        let day_first = DateStyle::from_pattern("dd/MM/y G");
+        assert!(day_first.is_some());
+        let years = |calendar: &str, locale: &str| {
+            dates_in(calendar, locale, day_first).map(|style| style.has_short_years)
+        };
+        for (calendar, locale, wanted) in [
+            ("gregorian", "en_US@calendar=gregorian", Some(true)),
+            ("gregorian", "en_GB", Some(true)),
+            ("iso8601", "en_GB@calendar=iso8601", Some(true)),
+            // Chosen in a country that has its own.
+            ("gregorian", "th_TH@calendar=gregorian", Some(true)),
+            ("gregorian", "ar_SA@calendar=gregorian", Some(false)),
+            ("islamic-umalqura", "ar_SA", Some(false)),
+            (
+                "islamic-umalqura",
+                "en_US@calendar=islamic-umalqura",
+                Some(false),
+            ),
+            ("islamic", "en_US@calendar=islamic", Some(false)),
+            ("buddhist", "en_US@calendar=buddhist", None),
+            ("buddhist", "th_TH", None),
+            ("japanese", "ja_JP@calendar=japanese", None),
+            ("persian", "fa_IR", None),
+            ("", "en_US", None),
+        ] {
+            assert_eq!(years(calendar, locale), wanted, "{calendar}, {locale}");
+        }
+        // Without a clear pattern, the country says which part comes first.
+        let own = dates_in("gregorian", "en_US", None);
+        assert_eq!(own.map(|style| style.order), Some(DateOrder::MonthFirst));
+        assert_eq!(dates_in("gregorian", "th_TH", None), None);
     }
 
     #[test]

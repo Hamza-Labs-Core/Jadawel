@@ -103,7 +103,7 @@ Export writes a file and leaves the saved state of the workbook as it was.
 
 1. Press <kbd>Ctrl+P</kbd>, click **Print** on the side rail, or press <kbd>Ctrl+K</kbd> and run **Print or save as PDF…**.
 2. Look at the pages. They are the pages that will come out.
-3. Choose what to print: this sheet, the print area, the selection or every sheet.
+3. Choose what to print: this sheet, the print area, the selection or every sheet. Each [selected area](03-enter-and-edit.md#select-several-areas) starts a new page.
 4. Choose the paper and the scale. **Fit to width** puts all columns on one page. **Repeat headings** prints the heading rows on every page. **Gridlines** prints the lines between the cells.
 5. Click **Print**, or click **Save as PDF** and choose a name.
 
@@ -120,7 +120,7 @@ To always print the same cells, select them and run **Set print area** from the 
 
 ## Close with unsaved changes
 
-When you close the window with changes that are not saved, Jadawel asks: “Discard unsaved changes?” Choose **Discard changes** to close, or **Cancel** to go back.
+When you close the window with changes that are not saved, Jadawel asks: “Discard unsaved changes?” and says what would be lost. Choose **Discard changes** to close, or **Cancel** to go back.
 
 ## A file does not open
 

@@ -181,6 +181,26 @@ fn screenshots() {
             "{extension} changed with the theme"
         );
     }
+    // The format of the headings, for the next cells.
+    for (name, rtl, dark) in [("en-light", false, false), ("ar-dark", true, true)] {
+        editor.set_ui_rtl(rtl);
+        editor.set_dark_theme(dark);
+        assert!(editor.invoke_use_brush("".into()));
+        save(&editor, &folder.join(format!("copy-format-{name}.png")));
+        assert!(editor.invoke_use_brush("stop".into()));
+        editor.invoke_open_name_box();
+        save(&editor, &folder.join(format!("name-box-{name}.png")));
+        editor.invoke_focus_grid();
+        let places = editor.global::<jadawel_slint::Places>();
+        assert!(places.invoke_go("B2:B4,D2:D4,A7".into()));
+        save(&editor, &folder.join(format!("several-areas-{name}.png")));
+        assert!(places.invoke_go("A1".into()));
+        assert!(places.invoke_special("constants".into()));
+        save(&editor, &folder.join(format!("special-cells-{name}.png")));
+        assert!(places.invoke_go("A1".into()));
+    }
+    editor.set_ui_rtl(false);
+    editor.set_dark_theme(false);
     hover(&editor, &["Bold", "B"]);
     save(&editor, &folder.join("editor-en-light-tooltip.png"));
     editor.window().dispatch_event(WindowEvent::PointerExited);

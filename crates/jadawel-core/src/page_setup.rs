@@ -335,18 +335,21 @@ impl Sheet {
         (rows, cols)
     }
 
-    pub(crate) fn name_print_area(&mut self, area: Option<MergedRange>) {
+    pub(crate) fn name_print_area(&mut self, areas: &[MergedRange]) {
         self.local_names
             .retain(|name, _| !name.eq_ignore_ascii_case(AREA));
-        if let Some(r) = area {
-            let text = format!(
-                "'{}'!${}${}:${}${}",
-                self.name.replace('\'', "''"),
+        let sheet = self.name.replace('\'', "''");
+        let one = |r: &MergedRange| {
+            format!(
+                "'{sheet}'!${}${}:${}${}",
                 col_index_to_name(r.start_col),
                 r.start_row + 1,
                 col_index_to_name(r.end_col),
                 r.end_row + 1,
-            );
+            )
+        };
+        if !areas.is_empty() {
+            let text = areas.iter().map(one).collect::<Vec<_>>().join(",");
             self.local_names.insert(AREA.into(), text);
         }
     }
@@ -414,9 +417,12 @@ mod tests {
         };
         let mut session = crate::EditSession::new_blank(false);
         session.set_cell_input(0, 0, 0, "1").unwrap();
-        session
-            .set_print_area(0, Some(MergedRange::clamped(0, 0, 9, 3)))
-            .unwrap();
+        // Two areas, on a sheet whose name has the marks around it.
+        let areas = [
+            MergedRange::clamped(0, 0, 9, 3),
+            MergedRange::clamped(12, 1, 12, 1),
+        ];
+        session.set_print_area(0, &areas).unwrap();
         let mut book = session.workbook().clone();
         let six = ["left", "right", "top", "bottom", "header", "footer"];
         book.sheets[0].page_parts = PageParts {
@@ -440,7 +446,7 @@ mod tests {
         let again = crate::parse_bytes(&bytes, Some("a.xlsx"), &limits).unwrap();
         let sheet = &again.sheets[0];
         assert_eq!(sheet.page_parts, book.sheets[0].page_parts);
-        assert_eq!(sheet.print_areas(), [MergedRange::clamped(0, 0, 9, 3)]);
+        assert_eq!(sheet.print_areas(), areas);
         let setup = sheet.page_setup();
         assert_eq!(setup.landscape, Some(true));
         assert_eq!(setup.fit, Some((1, 0)));

@@ -89,7 +89,7 @@ impl Rect {
 
 /// Active selection state passed into layout so selection highlights are
 /// emitted directly in the display list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SelectionRange {
     pub anchor_row: u32,
     pub anchor_col: u32,
@@ -164,10 +164,17 @@ pub struct Viewport {
     pub zoom: f32,
     pub show_headers: bool,
     pub selection: Option<SelectionRange>,
+    /// More areas that are selected with it.
+    pub more: Vec<SelectionRange>,
+    /// Those of them, or of `selection`, that are only the cells they say. The rest of a
+    /// merged cell does not come along, because it may be hidden.
+    pub exact: HashSet<SelectionRange>,
     pub find_matches: Vec<(u32, u32)>,
     pub current_find_match: Option<(u32, u32)>,
     /// The cells that one formula fills, if the active cell is among them.
     pub filled: Option<MergedRange>,
+    /// The cells that were picked for the formula that is being typed.
+    pub pointed: Option<MergedRange>,
 }
 
 impl Default for Viewport {
@@ -180,12 +187,36 @@ impl Default for Viewport {
             zoom: 1.0,
             show_headers: true,
             selection: Some(SelectionRange::single(0, 0)),
+            more: Vec::new(),
+            exact: HashSet::new(),
             find_matches: Vec::new(),
             current_find_match: None,
             filled: None,
+            pointed: None,
         }
     }
 }
+
+impl Viewport {
+    /// All selected areas, with the merged cells that are partly in them as a whole.
+    fn selected(&self, sheet: &Sheet) -> Vec<MergedRange> {
+        let more = self.more.iter().filter(|_| self.selection.is_some());
+        let areas = self.selection.iter().chain(more);
+        areas.map(|&area| self.cells_of(area, sheet)).collect()
+    }
+
+    /// The cells of one selected area.
+    pub fn cells_of(&self, area: SelectionRange, sheet: &Sheet) -> MergedRange {
+        if self.exact.contains(&area) {
+            let (r1, c1, r2, c2) = area.normalized();
+            return MergedRange::clamped(r1, c1, r2, c2);
+        }
+        area.area_on(sheet)
+    }
+}
+
+/// Around the cells that are picked for a formula. It is seen on white and on dark pages.
+const POINTED: Color = Color::rgb(38, 134, 235);
 
 /// Renderer-agnostic drawing command emitted by [`GridLayout::build_display_list`].
 #[derive(Debug, Clone, PartialEq)]
@@ -1030,9 +1061,9 @@ impl GridLayout {
     ) -> DisplayList {
         let zoom = vp.zoom.clamp(0.25, 4.0);
         let z = zoom as f64;
-        let selected = vp.selection.map(|s| s.area_on(sheet));
-        let selected_row = |r| selected.is_some_and(|s| s.contains(r, s.start_col));
-        let selected_col = |c| selected.is_some_and(|s| s.contains(s.start_row, c));
+        let selected = vp.selected(sheet);
+        let selected_row = |r| selected.iter().any(|s| s.contains(r, s.start_col));
+        let selected_col = |c| selected.iter().any(|s| s.contains(s.start_row, c));
         let hdr_w = if vp.show_headers {
             self.header_col_width * zoom
         } else {
@@ -1424,11 +1455,20 @@ impl GridLayout {
             0.0
         };
 
-        let selected = vp.selection.map(|s| s.area_on(sheet));
         let r_start = *row_range.start();
         let r_end = *row_range.end();
         let c_start = *col_range.start();
         let c_end = *col_range.end();
+        // There can be thousands of areas. A single cell can be a merged one that begins
+        // before this part of the sheet.
+        let mut selected = vp.selected(sheet);
+        selected.retain(|s| {
+            let is_near = s.start_row <= r_end
+                && s.end_row >= r_start
+                && s.start_col <= c_end
+                && s.end_col >= c_start;
+            is_near || (s.start_row, s.start_col) == (s.end_row, s.end_col)
+        });
         let pane_col_max = if pane_col_min == 0 && self.frozen_cols > 0 {
             self.frozen_cols.saturating_sub(1)
         } else {
@@ -1920,7 +1960,7 @@ impl GridLayout {
                 }
 
                 if let Some(sel) = vp.selection {
-                    if selected.is_some_and(|s| s.contains(anchor_r, anchor_c)) {
+                    if selected.iter().any(|s| s.contains(anchor_r, anchor_c)) {
                         overlay_cmds.push(DisplayCommand::DrawSelectionFill { rect });
                     }
                     if sel.focus_row == anchor_r && sel.focus_col == anchor_c {
@@ -1933,7 +1973,11 @@ impl GridLayout {
             }
         }
 
-        if let Some(area) = vp.filled.filter(|area| {
+        let marked = [(vp.filled, false), (vp.pointed, true)];
+        let marked = marked
+            .into_iter()
+            .filter_map(|(area, is_pointed)| Some((area?, is_pointed)));
+        for (area, is_pointed) in marked.filter(|(area, _)| {
             area.start_row <= r_end
                 && area.end_row >= r_start
                 && area.start_col <= c_end
@@ -1949,9 +1993,24 @@ impl GridLayout {
             let start = x(area.start_col.max(c_start)) - beyond(area.start_col >= c_start);
             let end = x(area.end_col.min(c_end).saturating_add(1)) + beyond(area.end_col <= c_end);
             let (a, b) = (self.map_x(start, 0.0, vp), self.map_x(end, 0.0, vp));
-            overlay_cmds.push(DisplayCommand::DrawSelectionBorder {
-                rect: Rect::new(a.min(b), top, (a - b).abs(), bottom - top),
-                is_active: false,
+            let rect = Rect::new(a.min(b), top, (a - b).abs(), bottom - top);
+            if !is_pointed {
+                overlay_cmds.push(DisplayCommand::DrawSelectionBorder {
+                    rect,
+                    is_active: false,
+                });
+                continue;
+            }
+            overlay_cmds.push(DisplayCommand::FillRect {
+                rect,
+                color: Color::rgba(POINTED.r, POINTED.g, POINTED.b, 40),
+            });
+            // Within its cells, so that the sides at the edge of the grid are seen.
+            overlay_cmds.push(DisplayCommand::StrokeRect {
+                rect: Rect::new(rect.x + 1., rect.y + 1., rect.w - 2., rect.h - 2.),
+                width: 2.,
+                color: POINTED,
+                dashed: true,
             });
         }
 

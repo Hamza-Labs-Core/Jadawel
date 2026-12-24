@@ -22,6 +22,7 @@ mod excel_kind;
 pub mod filter;
 mod fit;
 pub mod formula;
+mod go_to;
 pub mod hijri;
 mod keep;
 pub mod layout;
@@ -37,6 +38,7 @@ pub mod rules;
 mod search;
 pub mod security;
 mod shown;
+mod special;
 pub mod table;
 pub mod table_looks;
 pub mod table_xml;
@@ -48,8 +50,8 @@ pub use accepted::AcceptedLosses;
 pub use clipboard::Clip;
 pub use clock::{CalcClock, CalcContext, CivilDate, ClockError, SystemClock};
 pub use edit::{
-    read_rule_areas, rule_areas_text, BorderPatch, EditSession, FillDirection, PasteMode,
-    PasteReport, StylePatch,
+    read_rule_areas, rule_areas_text, BorderPatch, CellLook, EditSession, FillDirection,
+    PaintReport, PasteMode, PasteReport, StylePatch,
 };
 pub use error::{JadawelError, Result};
 pub use excel_kind::ExcelKind;
@@ -58,12 +60,14 @@ pub use formula::{
     recalculate_workbook, recalculate_workbook_at, recalculate_workbook_with_clock,
     recalculate_workbook_with_date_and_clock, EvalLimits, OldResult, OldResults, RecalcReport,
 };
+pub use go_to::{find_places, named_places, search_key, shown_part, NoPlace, Place};
 pub use layout::{DisplayCommand, DisplayList, GridLayout, Rect, SelectionRange, Viewport};
 pub use model::{Cell, CellError, CellStyle, CellValue, Sheet, SourceFormat, Workbook};
 pub use parser::parse_bytes;
 #[cfg(not(target_arch = "wasm32"))]
 pub use parser::parse_file;
 pub use security::SecurityLimits;
+pub use special::{special_cells, NoSpecial, Special};
 pub use table::{
     effective_cell_style, ods_table_loss_warning, resolve_builtin_excel_table_style,
     validate_table_name, wcag_contrast_ratio, workbook_has_tables, DxfStyle, OpaqueTablePart,

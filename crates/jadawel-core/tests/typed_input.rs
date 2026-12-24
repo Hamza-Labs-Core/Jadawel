@@ -142,6 +142,78 @@ fn times_are_parts_of_a_day() {
     }
 }
 
+/// In a cell for times of the day, 30:00 would look like 6:00.
+#[test]
+fn hours_over_a_day_are_shown_as_hours() {
+    for (first, second, wanted) in [
+        ("8:30", "30:00", "30:00"),
+        ("8:30", "30:00:15", "30:00:15"),
+        ("8:30:00", "30:00", "30:00:00"),
+        ("8:30 pm", "30:00", "30:00"),
+        ("8:30", "23:59", "23:59"),
+        // It counts hours already, and goes on with that.
+        ("30:00", "8:30", "8:30:00"),
+        ("30:00", "24:00", "24:00:00"),
+        ("31/12/2025", "30:00", "30:00:00"),
+    ] {
+        let (_, shown, draft) = after("dd/MM/yyyy", first, second);
+        assert_eq!(shown, wanted, "{first}, then {second}");
+        // Editing it gives the same time again.
+        assert_eq!(after("dd/MM/yyyy", first, &draft).1, wanted, "{draft}");
+    }
+    // Only the format of the number changes, and one undo takes both back.
+    let mut s = book("dd/MM/yyyy");
+    s.set_cell_input(0, 0, 0, "8:30").unwrap();
+    let bold = StylePatch {
+        bold: Some(true),
+        ..Default::default()
+    };
+    s.set_range_style(0, 0, 0, 0, 0, &bold).unwrap();
+    s.set_cell_input(0, 0, 0, "30:00").unwrap();
+    let style = |s: &EditSession| {
+        let wb = s.workbook();
+        let style = wb.style(wb.sheets[0].get_cell(0, 0).unwrap().style_id);
+        (
+            style.font.bold,
+            style.num_fmt_code.as_deref().map(str::to_owned),
+        )
+    };
+    assert_eq!(style(&s), (true, Some("[h]:mm".into())));
+    assert!(s.undo());
+    assert_eq!(style(&s), (true, Some("h:mm".into())));
+    // A format that counts in another way is one that somebody chose.
+    for code in ["[h]:mm", "[hh]:mm:ss", "[mm]:ss"] {
+        let chosen = StylePatch {
+            num_fmt_code: Some(Some(code.into())),
+            ..Default::default()
+        };
+        s.set_range_style(0, 0, 0, 0, 0, &chosen).unwrap();
+        s.set_cell_input(0, 0, 0, "30:00").unwrap();
+        assert_eq!(style(&s).1.as_deref(), Some(code));
+        assert_eq!(value(&s), CellValue::Number(1.25));
+    }
+    // The cell can have the same number already, and show it as something else.
+    for (code, typed, wanted) in [
+        ("h:mm", "30:00", "30:00"),
+        ("[Magenta]h:mm", "30:00", "30:00"),
+        ("h:mm", "50%", "50%"),
+    ] {
+        let mut s = book("dd/MM/yyyy");
+        let number = if typed == "50%" { "0.5" } else { "1.25" };
+        s.set_cell_input(0, 0, 0, number).unwrap();
+        let format = StylePatch {
+            num_fmt_code: Some(Some(code.into())),
+            ..Default::default()
+        };
+        s.set_range_style(0, 0, 0, 0, 0, &format).unwrap();
+        let before = value(&s);
+        s.set_cell_input(0, 0, 0, typed).unwrap();
+        let shown = s.workbook().sheets[0].formatted_cell_text(0, 0, s.workbook());
+        assert_eq!(shown, wanted, "{code}");
+        assert_eq!(value(&s), before);
+    }
+}
+
 #[test]
 fn what_is_not_certain_stays_a_text() {
     let mut s = book("dd/MM/yyyy");
@@ -429,13 +501,17 @@ fn the_day_before_the_first_one_stays() {
                 num_fmt_code: Some(Some(code.into())),
                 ..Default::default()
             };
-            s.set_range_style(0, 0, 0, 0, 0, &patch).unwrap();
             for number in ["0", "0.5", "1", "59", "60", "61"] {
+                s.set_range_style(0, 0, 0, 0, 0, &patch).unwrap();
                 s.set_cell_input(0, 0, 0, number).unwrap();
-                let before = (value(&s), format(&s));
+                let before = value(&s);
                 let typed = draft(&s);
                 s.set_cell_input(0, 0, 0, &typed).unwrap();
-                assert_eq!((value(&s), format(&s)), before, "{code}: {number}, {typed}");
+                assert_eq!(value(&s), before, "{code}: {number}, {typed}");
+                // Who types 24:00 sees that, and not 0:00.
+                let is_long = code == "h:mm" && !["0", "0.5"].contains(&number);
+                let wanted = if is_long { "[h]:mm" } else { code };
+                assert_eq!(format(&s), wanted, "{number}, {typed}");
             }
         }
     }
