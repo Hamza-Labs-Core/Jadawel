@@ -79,7 +79,7 @@ impl CopiedRules {
         };
         let xml = crate::keep::sheet_with_rules(wb, sheet);
         let rules = xml.map_or_else(Vec::new, |xml| {
-            let texts = in_text(&xml);
+            let texts = in_text(&xml, SOMEWHERE);
             let rules = rules_of(wb, sheet, &xml).into_iter();
             let rules = rules.map(|(_, info)| (Says::of(&info, &texts), info));
             rules.collect()
@@ -115,7 +115,13 @@ impl CopiedRules {
             RuleTest::Scale(points) => points.iter().any(|(limit, _)| is_limit(limit)),
             RuleTest::Bar { low, high, .. } => is_limit(low) || is_limit(high),
             RuleTest::Icons { limits, .. } => limits.iter().any(|(limit, _)| is_limit(limit)),
-            _ => false,
+            _ => matches!(
+                rule.says,
+                Says::Unknown {
+                    has_formulas: true,
+                    ..
+                }
+            ),
         })
     }
 }
@@ -238,9 +244,11 @@ fn test_at(info: &RuleInfo, at: (u32, u32)) -> Option<RuleTest> {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Says {
     Known(String),
-    /// Of a kind that is not known. Its formulas are left out, so two of them can look the
-    /// same and be different.
-    Unknown(String),
+    /// Of a kind that is not known.
+    Unknown {
+        text: String,
+        has_formulas: bool,
+    },
 }
 
 impl Says {
@@ -256,7 +264,10 @@ impl Says {
             }
             None => {
                 let text = texts.get(info.id);
-                Self::Unknown(text.map_or_else(String::new, |text| text.look.clone()))
+                Self::Unknown {
+                    text: text.map_or_else(String::new, |text| text.look.clone()),
+                    has_formulas: text.is_some_and(|text| text.has_formulas),
+                }
             }
         }
     }
@@ -328,7 +339,7 @@ struct Plan {
 
 impl Plan {
     fn of(wb: &Workbook, sheet: usize, xml: &str) -> Self {
-        let texts = in_text(xml);
+        let texts = in_text(xml, SOMEWHERE);
         let mut plan = Self {
             all: Vec::new(),
             order: Vec::new(),
@@ -385,6 +396,18 @@ impl Plan {
             other.is_changed = true;
         }
         Some(other.priority)
+    }
+
+    /// The priority of a rule that stayed on some of these cells, if it comes after `after`.
+    fn staying(&self, says: &Says, cells: &[MergedRange], after: i64) -> Option<i64> {
+        let is_there = |info: &RuleInfo| {
+            let mut areas = info.areas.iter();
+            !info.is_pivot && areas.any(|a| cells.iter().any(|b| ranges_intersect(*a, *b)))
+        };
+        let same = self.by_text.get(says)?.iter().map(|&at| &self.all[at]);
+        same.filter(|rule| rule.priority > after && is_there(&rule.info))
+            .map(|rule| rule.priority)
+            .min()
     }
 
     /// Add a rule after this priority. Returns its own, or `None` if there is no place.
@@ -533,14 +556,19 @@ impl EditSession {
         let ready = copied.rules.iter();
         let ready: Vec<_> = ready.map(|rule| rule.ready(&self.wb, landing)).collect();
 
-        let texts = in_text(&old);
+        let texts = in_text(&old, SOMEWHERE);
         let there = rules_of(&self.wb, sheet, &old).into_iter();
         let there: Vec<_> = there
             .filter(|(_, info)| !info.is_pivot)
             .map(|(_, info)| (Says::of(&info, &texts), info))
             .collect();
         let (mut spared, mut left) = (Vec::new(), 0);
-        for (rule, _) in (copied.rules.iter().zip(&ready)).filter(|(_, ready)| ready.is_none()) {
+        // For each copied rule, the cells where it stays.
+        let mut staying = vec![Vec::new(); copied.rules.len()];
+        for (at, rule) in copied.rules.iter().enumerate() {
+            if ready[at].is_some() {
+                continue;
+            }
             let own = landing.areas(&rule.parts).or_else(|| cells.clone());
             let mut missing = own.clone();
             for (says, info) in &there {
@@ -552,6 +580,7 @@ impl EditSession {
                 }
                 let blocks = texts.get(info.id).map_or(&[][..], |text| &text.blocks[..]);
                 spared.extend(blocks.iter().map(|block| (*block, own.clone())));
+                staying[at].clone_from(own);
                 *missing = all_without(missing, &info.areas);
             }
             left += usize::from(missing.is_none_or(|missing| !missing.is_empty()));
@@ -581,10 +610,12 @@ impl EditSession {
                 draft.number().ok()?;
                 let mut plan = Plan::of(&self.wb, sheet, &draft.0);
                 let mut after = 0;
-                for (rule, ready) in copied.rules.iter().zip(ready) {
-                    if let Some(ready) = ready {
-                        after = plan.put(rule, ready, after, is_home)?;
-                    }
+                for ((rule, ready), cells) in copied.rules.iter().zip(ready).zip(&staying) {
+                    after = match ready {
+                        Some(ready) => plan.put(rule, ready, after, is_home)?,
+                        // The next ones still come after it.
+                        None => plan.staying(&rule.says, cells, after).unwrap_or(after),
+                    };
                 }
                 plan.write(&mut self.wb, &mut draft)
             })();
