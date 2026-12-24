@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Gives a finished file its name, without ever replacing one that is there.
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::Path;
+#[cfg(windows)]
 use std::time::{Duration, Instant};
 
 /// Move `temp` to `target`. When a file is there, even one that came just now,
@@ -23,20 +24,16 @@ fn publish_by(
         }
         Err(err) if err.kind() == ErrorKind::AlreadyExists => Err(err),
         // USB sticks, memory cards and some network folders have no hard links.
-        Err(_) => take_name(temp, target),
+        Err(_) => move_new(temp, target),
     }
 }
 
 /// Take the name with an empty file, which fails when there is one, and then
 /// replace that empty file.
-fn take_name(temp: &Path, target: &Path) -> io::Result<()> {
-    drop(
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(target)?,
-    );
-    move_over(temp, target).inspect_err(|_| {
+#[cfg(not(windows))]
+fn move_new(temp: &Path, target: &Path) -> io::Result<()> {
+    drop(fs::File::create_new(target)?);
+    fs::rename(temp, target).inspect_err(|_| {
         // Only the empty file from above is ours to remove.
         if fs::metadata(target).is_ok_and(|file| file.len() == 0) {
             let _ = fs::remove_file(target);
@@ -44,14 +41,14 @@ fn take_name(temp: &Path, target: &Path) -> io::Result<()> {
     })
 }
 
-/// A virus scanner opens new files, and Windows does not replace an open one.
-fn move_over(temp: &Path, target: &Path) -> io::Result<()> {
+/// A virus scanner opens new files, and Windows does not move an open one.
+#[cfg(windows)]
+fn move_new(temp: &Path, target: &Path) -> io::Result<()> {
     let start = Instant::now();
     loop {
-        match fs::rename(temp, target) {
+        match move_once(temp, target) {
             Err(err)
-                if cfg!(windows)
-                    && matches!(err.raw_os_error(), Some(5 | 32 | 33))
+                if matches!(err.raw_os_error(), Some(5 | 32 | 33))
                     && start.elapsed() < Duration::from_millis(800) =>
             {
                 std::thread::sleep(Duration::from_millis(20));
@@ -59,6 +56,20 @@ fn move_over(temp: &Path, target: &Path) -> io::Result<()> {
             done => return done,
         }
     }
+}
+
+/// Windows can move without replacing on every drive.
+#[cfg(windows)]
+fn move_once(temp: &Path, target: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let wide = |path: &Path| -> Vec<u16> { path.as_os_str().encode_wide().chain([0]).collect() };
+    // SAFETY: both names end in a zero and live for the call. Without flags it
+    // replaces nothing.
+    if unsafe { MoveFileExW(wide(temp).as_ptr(), wide(target).as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
