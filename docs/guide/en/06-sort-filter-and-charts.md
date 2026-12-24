@@ -72,7 +72,7 @@ A table cannot hold merged cells or lie over another table.
 
 ## Colors, bars and icons from rules
 
-A rule formats cells by their values. This is called *conditional formatting*. When you change a value, its format changes with it.
+A rule formats cells by their values. This is called conditional formatting. When you change a value, its format changes with it.
 
 ### Add a rule
 

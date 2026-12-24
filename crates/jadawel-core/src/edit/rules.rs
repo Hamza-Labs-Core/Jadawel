@@ -192,7 +192,7 @@ impl EditSession {
     ) -> Result<()> {
         // A rule that is refused leaves no format behind.
         let formats = self.wb.dxf_styles.len();
-        let result = (|| {
+        let result = (|| -> Result<()> {
             let format = match spec.test.has_format() {
                 true => format_id(&mut self.wb, &spec.format)?,
                 false => None,

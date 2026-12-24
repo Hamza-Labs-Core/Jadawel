@@ -117,12 +117,12 @@ export component RulesPane inherits VerticalLayout {
     changed is-dark => { root.refresh(); }
     function refresh() { if (RuleForm.open) { RuleForm.run("show", 0, ""); } }
 
-    public function start() { kind-button.focus(); }
+    public function focus-first() { kind-button.focus(); }
     public function enter() {
         root.selected = 0;
         RuleForm.run("show", 0, "");
         root.kinds-open = !RuleForm.editing && RuleForm.rows.length == 0;
-        root.start();
+        root.focus-first();
     }
     /// Do something that changes what is in the pane.
     function turn(kind: string, index: int) {
@@ -130,13 +130,13 @@ export component RulesPane inherits VerticalLayout {
         if (RuleForm.run(kind, index, "")) {
             root.open-point = -1;
             root.kinds-open = false;
-            if (root.keys) { root.start(); }
+            if (root.keys) { root.focus-first(); }
         }
     }
     function select(row: int) {
         if (RuleForm.rows.length > 0) {
             root.selected = clamp(row, 0, RuleForm.rows.length - 1);
-            root.reveal(list.absolute-position.y + root.selected * 46px, list.absolute-position.y + root.selected * 46px + 46px);
+            root.reveal(rule-list.absolute-position.y + root.selected * 46px, rule-list.absolute-position.y + root.selected * 46px + 46px);
         }
     }
     function act(kind: string) {
@@ -203,7 +203,7 @@ export component RulesPane inherits VerticalLayout {
                 clicked => { root.act("delete"); } }
         }
     }
-    list := FocusScope {
+    rule-list := FocusScope {
         height: RuleForm.editing ? 0px : RuleForm.rows.length * 46px;
         visible: !RuleForm.editing && RuleForm.rows.length > 0;
         focus-on-click: false;
@@ -224,7 +224,7 @@ export component RulesPane inherits VerticalLayout {
             x: 14px; y: i * 46px; width: 216px; height: 42px; border-radius: 7px;
             background: root.selected == i ? Tokens.accent-soft : area.has-hover ? Tokens.surface : transparent;
             border-width: root.selected == i ? 2px : 1px;
-            border-color: root.selected != i ? Tokens.border-card : list.has-focus ? Tokens.focus : Tokens.accent-ink;
+            border-color: root.selected != i ? Tokens.border-card : rule-list.has-focus ? Tokens.focus : Tokens.accent-ink;
             accessible-role: list-item; accessible-label: row.text + " · " + row.cells; accessible-item-selected: root.selected == i;
             accessible-action-default => { root.select(i); }
             Label {
