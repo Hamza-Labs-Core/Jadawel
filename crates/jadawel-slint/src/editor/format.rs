@@ -203,7 +203,7 @@ impl Editor {
             self.color_rule(part, colour);
             return Ok(());
         }
-        self.commit(w)?;
+        self.commit_here(w)?;
         if self.viewport.selection.is_none() {
             return Err(invalid("No visible cells"));
         }

@@ -314,7 +314,7 @@ pub(crate) fn bind_editor_inner(
     win.on_save_current(move |confirmed| {
         let Some(w) = weak.upgrade() else { return };
         let mut e = model.borrow_mut();
-        let result = e.commit(&w).and_then(|_| e.overwrite(&w, confirmed));
+        let result = e.commit_here(&w).and_then(|_| e.overwrite(&w, confirmed));
         e.finish(&w, result);
     });
     let weak = win.as_weak();
@@ -366,7 +366,7 @@ pub(crate) fn bind_editor_inner(
     win.on_copy_selection(move || {
         if let Some(w) = weak.upgrade() {
             let mut e = model.borrow_mut();
-            let result = e.commit(&w);
+            let result = e.commit_here(&w);
             if e.finish(&w, result) {
                 if let Some(message) = e.copy(w.get_ui_rtl(), false) {
                     w.set_message(message.into());
@@ -1487,7 +1487,7 @@ impl Editor {
             }
             return Ok(());
         }
-        self.commit(w)?;
+        self.commit_here(w)?;
         if self.viewport.selection.is_none()
             && !matches!(
                 action,
@@ -2346,7 +2346,7 @@ impl Editor {
 
     /// Search the active sheet for `query`. An empty query ends the search.
     fn find(&mut self, w: &Window, query: &str) {
-        if let Err(error) = self.commit(w) {
+        if let Err(error) = self.commit_here(w) {
             self.finish(w, Err(error));
             return;
         }
@@ -2453,7 +2453,7 @@ impl Editor {
     }
 
     fn find_step(&mut self, w: &Window, forward: bool) {
-        if let Err(error) = self.commit(w) {
+        if let Err(error) = self.commit_here(w) {
             self.finish(w, Err(error));
             return;
         }

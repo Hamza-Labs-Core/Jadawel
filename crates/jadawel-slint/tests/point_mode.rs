@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The arrows and the mouse while a cell is typed: they go to the next cell, or pick the
 //! cells of a formula.
+use i_slint_backend_testing::{AccessibleLiveness, ElementHandle};
 use jadawel_core::model::MergedRange;
 use jadawel_core::{EditSession, StylePatch};
 use jadawel_slint::{bind_editor, EditAction as A, JadawelEditor};
 use slint::platform::{Key, PointerEventButton, WindowEvent};
-use slint::{ComponentHandle, LogicalPosition, LogicalSize, SharedString};
+use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model, SharedString};
 use std::io::Write;
 
 /// 1 to 4 in column A, 10 to 40 in column B, and 5 on a second sheet.
@@ -179,6 +180,10 @@ fn an_arrow_does_not_store_an_unfinished_formula() {
                 assert_eq!(w.get_address(), "D6", "{text}");
                 assert_eq!(w.get_draft(), text);
                 assert!(w.get_inline_edit());
+                if matches!(key, Key::UpArrow | Key::DownArrow) {
+                    write(&w, "x");
+                    assert_eq!(w.get_draft(), format!("{text}x"), "the caret stays");
+                }
                 press(&w, &[Key::Escape]);
                 assert_eq!(w.get_draft(), "", "nothing is stored");
             }
@@ -383,6 +388,11 @@ fn f2_switches_between_the_text_and_the_cells() {
     // Down does not leave the text either.
     press(&w, &[Key::DownArrow]);
     assert!(w.get_inline_edit());
+    // The caret stays between the 5 and the 0.
+    press(&w, &[Key::UpArrow]);
+    write(&w, "1");
+    assert_eq!(w.get_draft(), "2510");
+    press(&w, &[Key::Backspace]);
     press(&w, &[Key::F2]);
     assert_eq!(w.get_mode_name(), "Enter");
     press(&w, &[Key::LeftArrow]);
@@ -437,6 +447,33 @@ fn f2_switches_between_the_text_and_the_cells() {
     go(&w, 5, 1);
     assert_eq!(w.get_draft(), "=B4*2");
     assert_eq!(w.get_display_value(), "80");
+}
+
+#[test]
+fn a_screen_reader_is_told_the_picked_cells() {
+    i_slint_backend_testing::init_no_event_loop();
+    if !jadawel_slint::ui_has_debug_info() {
+        assert!(std::env::var_os("CI").is_none());
+        return;
+    }
+    for (rtl, text) in [(false, "Cells picked: B5"), (true, "الخلايا المختارة: B5")]
+    {
+        let w = window(numbers(rtl), rtl, 1.);
+        let said = |text: &str| {
+            ElementHandle::find_by_accessible_label(&w, text)
+                .filter(|e| e.accessible_live_region() == Some(AccessibleLiveness::Polite))
+                .count()
+        };
+        let empty = said("");
+        go(&w, 5, 1);
+        write(&w, "=");
+        press(&w, &[Key::UpArrow]);
+        assert_eq!((said(text), said("")), (1, empty));
+        // The end of the picking is not said as an empty text.
+        write(&w, "+");
+        assert_eq!((said(text), said("")), (0, empty));
+        press(&w, &[Key::Escape]);
+    }
 }
 
 #[test]
@@ -768,6 +805,104 @@ fn a_formula_from_another_sheet_is_stored_in_its_cell() {
     assert!(w.invoke_action(A::SelectSheet, 0));
     go(&w, 3, 2);
     assert_eq!(w.get_draft(), "=A1");
+}
+
+/// `=` in B6, and B2 of the second sheet picked for it.
+fn picks_elsewhere(w: &JadawelEditor) {
+    go(w, 5, 1);
+    write(w, "=");
+    press(w, &[Key::Control, Key::PageDown]);
+    press(w, &[Key::DownArrow]);
+    press(w, &[Key::RightArrow]);
+    assert_eq!(w.get_draft(), "='ورقة'!B2");
+}
+
+/// Its first sheet still has the formula.
+fn has_formula(w: &JadawelEditor) {
+    assert!(w.invoke_action(A::SelectSheet, 0));
+    go(w, 5, 1);
+    assert!(w.get_draft().starts_with('='), "{}", w.get_draft());
+}
+
+#[test]
+fn rename_and_delete_are_for_the_sheet_that_is_shown() {
+    i_slint_backend_testing::init_no_event_loop();
+    let w = window(numbers(false), false, 1.);
+    let first = w.get_sheet_name();
+    picks_elsewhere(&w);
+    w.invoke_open_dialog("rename".into(), w.get_sheet_name());
+    assert_eq!(w.get_parameter(), "ورقة");
+    w.set_parameter("Prices".into());
+    w.invoke_confirm();
+    assert_eq!((w.get_dialog(), w.get_message()), ("".into(), "".into()));
+    assert_eq!(w.get_sheet_name(), "Prices");
+    has_formula(&w);
+    assert_eq!(w.get_sheet_name(), first);
+    assert_eq!(w.get_draft(), "=Prices!B2");
+
+    let w = window(numbers(false), false, 1.);
+    picks_elsewhere(&w);
+    w.invoke_open_dialog("delete".into(), "".into());
+    assert_eq!(w.get_sheet_name(), "ورقة");
+    w.invoke_confirm();
+    assert_eq!(w.get_sheets().row_count(), 1);
+    assert_eq!(w.get_sheet_name(), first);
+    has_formula(&w);
+}
+
+#[test]
+fn commands_are_for_the_sheet_that_is_shown() {
+    i_slint_backend_testing::init_no_event_loop();
+    let second = || {
+        let w = window(numbers(false), false, 1.);
+        picks_elsewhere(&w);
+        w
+    };
+    // The picked cell is the selected one then.
+    for (action, moved) in [
+        (A::InsertRow, "='ورقة'!B3"),
+        (A::InsertCol, "='ورقة'!C2"),
+        (A::Freeze, "='ورقة'!B2"),
+        (A::Direction, "='ورقة'!B2"),
+        (A::Bold, "='ورقة'!B2"),
+    ] {
+        let w = second();
+        assert!(w.invoke_action(action, 0), "{action:?}");
+        assert_eq!((w.get_active_sheet(), w.get_address()), (1, "B2".into()));
+        let state = |w: &JadawelEditor| (w.get_frozen(), w.get_sheet_rtl(), w.get_bold());
+        let there = state(&w);
+        has_formula(&w);
+        assert_eq!(w.get_draft(), moved, "{action:?}");
+        let here = state(&w);
+        assert_eq!(here, (false, false, false), "{action:?}");
+        let is_seen = matches!(action, A::Freeze | A::Direction | A::Bold);
+        assert_eq!(there != here, is_seen, "{action:?}");
+    }
+    // The search looks there, too.
+    let w = second();
+    w.invoke_open_find();
+    assert_eq!(w.get_active_sheet(), 1);
+    // Enter still goes back.
+    let w = second();
+    press(&w, &[Key::Return]);
+    assert_eq!((w.get_active_sheet(), w.get_address()), (0, "B7".into()));
+}
+
+#[test]
+fn an_arrow_does_not_split_a_finished_term() {
+    let w = editor(numbers(false), false);
+    go(&w, 5, 3);
+    // The arrow goes through the text, and what is not finished stays open.
+    for (text, answer) in [("=SUM(-A1)", -1), ("=SUM( +A1", -3), ("=-A1", -1)] {
+        write(&w, text);
+        let at = if text.contains('(') { 5 } else { 1 };
+        assert_eq!(
+            w.invoke_point_key("up".into(), false, false, at, at),
+            answer
+        );
+        assert_eq!(w.get_draft(), text);
+        press(&w, &[Key::Escape]);
+    }
 }
 
 #[test]

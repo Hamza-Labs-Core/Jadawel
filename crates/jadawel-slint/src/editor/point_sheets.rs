@@ -98,9 +98,16 @@ impl Editor {
         }
     }
 
-    /// Store what is typed, for something that is done where the pointer is.
+    /// Store what is typed, for something that is done with the sheet that is shown. The cells
+    /// that have the frame are selected then.
     pub(super) fn commit_here(&mut self, w: &Window) -> Result<()> {
-        let here = self.home.is_some().then(|| self.shown());
+        let here = self.home.is_some().then(|| {
+            let mut here = self.shown();
+            if let Some(pick) = self.pick.as_ref().filter(|pick| pick.sheet == self.sheet) {
+                here.selection = Some(pick.cells);
+            }
+            here
+        });
         self.commit(w)?;
         if let Some(here) = here {
             self.show(here);

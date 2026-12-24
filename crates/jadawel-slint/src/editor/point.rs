@@ -21,7 +21,7 @@ pub(super) struct Pick {
     pub(super) start: usize,
     pub(super) end: usize,
     pub(super) sheet: usize,
-    cells: SelectionRange,
+    pub(super) cells: SelectionRange,
     /// Whole columns (`true`) or rows, picked by their headers.
     lines: Option<bool>,
     /// What has the frame: all of a merged cell.
@@ -53,6 +53,7 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
             e.point_at(&w, (x, y), extend, (caret, anchor))
         })
     });
+    win.on_has_lines(|text| text.contains('\n'));
     let weak = win.as_weak();
     let model = editor.clone();
     win.on_end_pointing(move || {
@@ -117,7 +118,11 @@ impl Editor {
             if !w.get_entering() {
                 return NOT_HERE;
             }
-            if !can_stand(&draft, &target) {
+            // Between `(` and `-A1` something is finished already.
+            let is_before_sign = draft
+                .get(target.end..)
+                .is_some_and(|rest| rest.trim_start().starts_with(['+', '-']));
+            if is_before_sign || !can_stand(&draft, &target) {
                 let book = self.session.workbook();
                 if draft.starts_with('=') && !book.reads_as_formula(&draft) {
                     return UNFINISHED;
