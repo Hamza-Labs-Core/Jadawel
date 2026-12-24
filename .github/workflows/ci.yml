@@ -107,6 +107,23 @@ jobs:
           JADAWEL_CELL_SHOTS: ${{ runner.temp }}/website
           JADAWEL_PRINT_OUT: ${{ runner.temp }}/print
         run: cargo test --release --locked -j 4 --no-fail-fast
+      # USB sticks have exFAT or FAT32, which know no hard links and more.
+      - name: Make a drive with exFAT and one with FAT32
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: bash .github/scripts/usb-sticks.sh
+      - name: Save and export on exFAT
+        if: ${{ !cancelled() && env.STICK_EXFAT }}
+        env:
+          SLINT_EMIT_DEBUG_INFO: "1"
+          STICK_DIR: ${{ env.STICK_EXFAT }}
+        run: cargo test --release --locked -j 4 -p jadawel-slint --test usb_stick
+      - name: Save and export on FAT32
+        if: ${{ !cancelled() && env.STICK_FAT32 }}
+        env:
+          SLINT_EMIT_DEBUG_INFO: "1"
+          STICK_DIR: ${{ env.STICK_FAT32 }}
+        run: cargo test --release --locked -j 4 -p jadawel-slint --test usb_stick
       # Text, fonts and links as programs that share no code with ours read them.
       - name: Read the PDFs with Poppler and PDFium
         if: runner.os == 'Linux'
