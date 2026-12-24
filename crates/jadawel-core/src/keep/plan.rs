@@ -319,6 +319,14 @@ impl<'a> Plan<'a> {
             views_dropped: false,
             lost: KindSet::default(),
         };
+        // The part of the file belongs to the sheet that was in it, also when a copy comes
+        // before it. Without that sheet, the first copy gets it.
+        let part = |sheet: &Sheet| {
+            let kept = sheet.kept.as_ref().filter(|kept| kept.model.is_some())?;
+            Some(kept.path.to_ascii_lowercase())
+        };
+        let originals = wb.sheets.iter().filter(|sheet| !sheet.is_copy);
+        let originals: HashSet<String> = originals.filter_map(part).collect();
         let mut claimed = HashSet::new();
         for sheet in &wb.sheets {
             let mut own = SheetPlan {
@@ -326,7 +334,8 @@ impl<'a> Plan<'a> {
                 ..Default::default()
             };
             if let Some(kept) = own.kept {
-                own.copy = !claimed.insert(kept.path.to_ascii_lowercase());
+                let path = kept.path.to_ascii_lowercase();
+                own.copy = (sheet.is_copy && originals.contains(&path)) || !claimed.insert(path);
                 let old = kept.model.as_ref()?;
                 own.same_cells = kept.print == print(sheet)
                     && old.rows == sheet.rows
@@ -363,11 +372,15 @@ impl<'a> Plan<'a> {
         (!plan.archive.exhausted).then_some(plan)
     }
 
-    /// The sheets that the model has under the same name and with all cells in place.
+    /// The sheets that the model does not have under the same name with all cells in place. A
+    /// copy is not the sheet of the file, even if it has the old name of that one.
     fn changed(&self) -> Changed {
         let mut names = self.source.names.clone();
         for (sheet, own) in self.wb.sheets.iter().zip(&self.sheets) {
-            if let Some(kept) = own.kept.filter(|_| !own.copy && !sheet.moved) {
+            if let Some(kept) = own
+                .kept
+                .filter(|_| !sheet.is_copy && !own.copy && !sheet.moved)
+            {
                 if names.get(&kept.position) == Some(&sheet.name) {
                     names.remove(&kept.position);
                 }

@@ -12,6 +12,7 @@ mod paste;
 mod replace;
 mod rules;
 mod sheet_ranges;
+mod sheets;
 mod size;
 mod sort_filter;
 mod tables;
@@ -67,6 +68,7 @@ use sheet_ranges::{Ends, SheetChange};
 
 pub use replace::{ReplaceIn, ReplaceReport};
 pub use rules::{read_rule_areas, rule_areas_text};
+pub use sheets::HIDE_LAST_SHEET_MESSAGE;
 pub use size::{HIDE_ALL_MESSAGE, MAX_COL_WIDTH_PX, MAX_ROW_HEIGHT_PX};
 pub use sort_filter::SORT_RULES_MESSAGE;
 pub use tables::{TableSetup, TABLE_ROOM_MESSAGE, TABLE_ROWS_MESSAGE};
@@ -2638,6 +2640,11 @@ impl EditSession {
                 wb.drawing_change = DrawingChange::Rewritten;
             }
             dup.name = target_name.clone();
+            dup.is_copy = true;
+            // Its print area, for example, is on the copy.
+            for expr in dup.local_names.values_mut() {
+                *expr = replace_sheet_refs_in_formula(expr, &source_name, Some(&target_name));
+            }
             if dup.rules.is_some() {
                 let rules = crate::keep::alone(wb, sheet_idx);
                 let lost = crate::keep::has_lost_rules(wb, sheet_idx);
@@ -2790,6 +2797,25 @@ impl EditSession {
                     }
                 });
                 drawings.finish(wb);
+            }
+            let names = sheets::names_for_copy(wb, sheet_idx, &dup.local_names, |expr| {
+                let mut new = replace_sheet_refs_in_formula(expr, &source_name, Some(&target_name));
+                for (old_disp, old_internal, new_table) in &renames {
+                    for old_table in [old_disp, old_internal] {
+                        let act = StructuredRefRewrite::RenameTable {
+                            old_table,
+                            new_table,
+                        };
+                        new = rewrite_copy(&new, &act);
+                    }
+                }
+                new
+            });
+            for (name, expr) in names {
+                if wb.hidden_names.contains(&name.to_lowercase()) {
+                    dup.hidden_names.insert(name.to_lowercase());
+                }
+                dup.local_names.insert(name, expr);
             }
             new_idx = wb.sheets.len();
             wb.sheets.push(dup);
@@ -4690,6 +4716,7 @@ fn rewrite_sheet_name_in_formulas(wb: &mut Workbook, old_name: &str, change: She
     let new_name = match change {
         SheetChange::Renamed(new) => Some(new),
         SheetChange::Deleted(_) => None,
+        SheetChange::Moved { .. } => Some(old_name),
     };
     let names: Vec<String> = wb.sheets.iter().map(|sheet| sheet.name.clone()).collect();
     let rewrite = |formula: &str| {
@@ -4697,13 +4724,15 @@ fn rewrite_sheet_name_in_formulas(wb: &mut Workbook, old_name: &str, change: She
             sheet_ranges::follow(&names, old_name, change, first, last)
         })
     };
-    wb.record(match new_name {
-        Some(new) => Step::Rename {
+    match change {
+        SheetChange::Renamed(new) => wb.record(Step::Rename {
             old: old_name.to_owned(),
             new: new.to_owned(),
-        },
-        None => Step::Delete(old_name.to_owned()),
-    });
+        }),
+        SheetChange::Deleted(_) => wb.record(Step::Delete(old_name.to_owned())),
+        // Its cells keep their names.
+        SheetChange::Moved { .. } => {}
+    }
     wb.references.0 = new_reference_state();
     let mut drawings = crate::chart_parts::Rewriter::default();
     for sheet in wb.sheets.iter_mut() {

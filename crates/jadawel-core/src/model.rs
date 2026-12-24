@@ -802,6 +802,8 @@ pub struct Sheet {
     pub(crate) special: Arc<crate::keep::Special>,
     /// Cells have changed places, so what is kept may point to the wrong ones.
     pub(crate) moved: bool,
+    /// This is a copy of another sheet, wherever the two are now.
+    pub(crate) is_copy: bool,
     pub auto_filter: Option<crate::filter::AutoFilter>,
     pub(crate) filter_parts: crate::filter::FilterParts,
     /// Union of records hidden by worksheet and table criteria, excluding manual hides.
@@ -872,6 +874,7 @@ impl Sheet {
             kept: None,
             special: Default::default(),
             moved: false,
+            is_copy: false,
             auto_filter: None,
             filter_parts: Default::default(),
             table_filter_active: false,

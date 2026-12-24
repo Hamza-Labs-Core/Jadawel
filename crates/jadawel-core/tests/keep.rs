@@ -816,6 +816,37 @@ fn sheets_can_be_deleted_added_and_copied() {
     assert!(saved.text(ARABIC).contains(r#"sqref="A2:A11""#));
 }
 
+/// The copy comes first, and has the name that the sheet has in the file.
+#[test]
+fn a_copy_before_its_sheet_does_not_take_its_place_in_the_file() {
+    let package = full();
+    let mut session = open(&package);
+    let copy = session.duplicate_sheet(1).unwrap();
+    session.move_sheet(copy, 1).unwrap();
+    assert_eq!(
+        losses(&session),
+        [(K::Comments, vec![1]), (K::Sparklines, vec![1])]
+    );
+    let saved = save("copy-first", &package, &session);
+    assert_eq!(saved.text(ARABIC), package.text(ARABIC));
+
+    session.rename_sheet(2, "Before").unwrap();
+    session.rename_sheet(1, ARABIC_NAME).unwrap();
+    let mut alone = open(&package);
+    alone.rename_sheet(1, "Before").unwrap();
+    // The sheet of the file loses the same as without a copy.
+    let mut with_copy = losses(&session);
+    for (_, sheets) in &mut with_copy {
+        sheets.retain(|&sheet| sheet != 1);
+        sheets.iter_mut().for_each(|sheet| *sheet = (*sheet).min(1));
+    }
+    let in_sheets = |lost: Vec<(K, Vec<usize>)>| -> Vec<(K, Vec<usize>)> {
+        lost.into_iter().filter(|(_, s)| !s.is_empty()).collect()
+    };
+    assert_eq!(in_sheets(with_copy), in_sheets(losses(&alone)));
+    save("copy-with-the-old-name", &package, &session);
+}
+
 #[test]
 fn links_in_cells_stay_and_follow_the_cells() {
     let package = full();
