@@ -28,8 +28,17 @@ pub struct CellLook {
     others: Vec<((u32, u32), usize)>,
     /// The size of each column or row that has its own.
     sizes: Vec<Option<f32>>,
+    /// Rows with a format or a height of their own. Only of the whole sheet.
+    rows_own: Vec<OwnRow>,
     merges: Vec<MergedRange>,
     rules: CopiedRules,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OwnRow {
+    row: u32,
+    style: Option<usize>,
+    height: Option<f32>,
 }
 
 /// What painting did.
@@ -39,6 +48,8 @@ pub struct PaintReport {
     pub range: MergedRange,
     /// Merged cells that could not be made, because they would hide something.
     pub merges_left: usize,
+    /// None were made, because there would be too many.
+    pub too_many_merges: bool,
     /// Formatting rules that could not go along.
     pub rules_left: usize,
     /// The cells keep the formatting rules they had, because these could not be changed.
@@ -102,22 +113,10 @@ impl CellLook {
         let Some(sheet) = wb.sheets.get(sheet_idx) else {
             return refuse("sheet index out of bounds");
         };
-        let mut range = size::over_hidden_edges(sheet, range);
+        let range = size::over_hidden_edges(sheet, range);
         let by_col = size::is_all_rows(&(range.start_row..=range.end_row));
         let by_row = size::is_all_cols(&(range.start_col..=range.end_col));
-        if by_col && by_row {
-            // Of the whole sheet, the part that is used.
-            let used = |last: Option<u32>| last.unwrap_or(0);
-            let merges = &sheet.merged_cells;
-            let last_row = used(sheet.cells.keys().map(|at| at.0).max());
-            let last_col = used(sheet.cells.keys().map(|at| at.1).max());
-            range = MergedRange {
-                start_row: 0,
-                start_col: 0,
-                end_row: last_row.max(used(merges.iter().map(|m| m.end_row).max())),
-                end_col: last_col.max(used(merges.iter().map(|m| m.end_col).max())),
-            };
-        } else if by_col || by_row {
+        if by_col || by_row {
             return Self::of_lines(wb, sheet_idx, range, by_col);
         }
         let rows: Vec<u32> = (range.start_row..=range.end_row)
@@ -151,6 +150,7 @@ impl CellLook {
             cells,
             others: Vec::new(),
             sizes: Vec::new(),
+            rows_own: Vec::new(),
             merges: merges_in(sheet, range, place),
             rules,
         })
@@ -159,6 +159,9 @@ impl CellLook {
     /// Of whole columns or rows, whose empty cells have a format too.
     fn of_lines(wb: &Workbook, sheet_idx: usize, range: MergedRange, by_col: bool) -> Result<Self> {
         let sheet = &wb.sheets[sheet_idx];
+        let is_sheet = by_col && size::is_all_cols(&(range.start_col..=range.end_col));
+        // A hidden line may have the size 0, which is not its own.
+        let shown_size = |size: &f32| *size > 0.0;
         let (rows, cols) = (
             range.start_row..=range.end_row,
             range.start_col..=range.end_col,
@@ -173,7 +176,10 @@ impl CellLook {
             specs
                 .map(|spec| {
                     let style = line(spec.and_then(|spec| spec.default_style_id));
-                    (style, spec.and_then(|spec| spec.width_px))
+                    (
+                        style,
+                        spec.and_then(|spec| spec.width_px).filter(shown_size),
+                    )
                 })
                 .unzip()
         } else {
@@ -185,13 +191,34 @@ impl CellLook {
                 let spec = sheet.rows.get(&row);
                 let style = line(spec.and_then(|spec| spec.default_style_id));
                 let own = spec.filter(|spec| !spec.fitted);
-                (style, own.and_then(|spec| spec.height_px))
+                (
+                    style,
+                    own.and_then(|spec| spec.height_px).filter(shown_size),
+                )
             })
             .unzip()
         };
         if cells.is_empty() {
             return refuse("Select a visible row.");
         }
+        let mut rows_own = Vec::new();
+        if is_sheet {
+            for (&row, spec) in &sheet.rows {
+                if sheet.filtered_out(row) {
+                    continue;
+                }
+                let height = spec.height_px.filter(|_| !spec.fitted).filter(shown_size);
+                let style = spec.default_style_id.filter(|&id| id < wb.styles.len());
+                let style = style.map(|id| styles.number(wb, id));
+                if style.is_some() || height.is_some() {
+                    rows_own.push(OwnRow { row, style, height });
+                }
+            }
+        }
+        let row_style: HashMap<u32, usize> = rows_own
+            .iter()
+            .filter_map(|own| own.style.map(|style| (own.row, style)))
+            .collect();
         // Cells with a format of their own, or that of a line in the other direction.
         let mut at: BTreeSet<(u32, u32)> = sheet
             .cells
@@ -202,7 +229,7 @@ impl CellLook {
         if by_col {
             let has_style = |spec: &RowSpec| spec.default_style_id.is_some();
             for (&row, spec) in &sheet.rows {
-                if !has_style(spec) {
+                if is_sheet || !has_style(spec) {
                     continue;
                 }
                 at.extend(cols.clone().map(|col| (row, col)));
@@ -243,7 +270,8 @@ impl CellLook {
             let key = (at, col - range.start_col);
             let style = styles.number(wb, format::base_style(wb, sheet, row, col));
             let line = if by_col { key.1 } else { key.0 };
-            let own = cells[line as usize];
+            let own = row_style.get(&row).copied();
+            let own = own.unwrap_or(cells[line as usize]);
             if style != own {
                 others.push((key, style));
             }
@@ -265,6 +293,7 @@ impl CellLook {
             cells,
             others,
             sizes,
+            rows_own,
             merges: merges_in(sheet, range, place),
             rules,
         })
@@ -426,11 +455,13 @@ impl EditSession {
         }
         rules.put(&mut self.wb, sheet_idx);
         let merges_left = self.paint_merges(sheet_idx, &landing, target.range, look);
+        let too_many_merges = merges_left.is_none();
         self.refit_rows(sheet_idx, target.range.start_row..=target.range.end_row);
         recompute_sheet_extents(&mut self.wb.sheets[sheet_idx]);
         Ok(PaintReport {
             range: target.range,
-            merges_left,
+            merges_left: merges_left.unwrap_or(0),
+            too_many_merges,
             rules_left,
             rules_kept,
         })
@@ -526,8 +557,20 @@ impl EditSession {
             } else if size.is_some() {
                 let spec = sheet.rows.entry(line).or_default();
                 (spec.height_px, spec.fitted) = (size, false);
+            } else if let Some(spec) = sheet.rows.get_mut(&line) {
+                // Back to the height that its contents need.
+                if !spec.fitted && !spec.hidden {
+                    spec.height_px = None;
+                }
+            }
+            if !by_col {
+                let points = look.styles[look.cells[i % count]].font.size_pt;
+                if points > CellStyle::default().font.size_pt {
+                    format::grow_rows(sheet, line..=line, points);
+                }
             }
         }
+        self.paint_own_rows(sheet_idx, target, look, &mut known)?;
         for start in (0..lines).step_by(count) {
             for &((row, col), style) in &look.others {
                 let (row, col) = if by_col {
@@ -550,25 +593,73 @@ impl EditSession {
         Ok(())
     }
 
-    /// Merge cells as in the copy, where that hides nothing. Returns how many it could not.
+    /// The rows of a whole sheet, whose formats are over those of its columns.
+    fn paint_own_rows(
+        &mut self,
+        sheet_idx: usize,
+        target: &Target,
+        look: &CellLook,
+        known: &mut HashMap<(usize, bool), usize>,
+    ) -> Result<()> {
+        let is_sheet = size::is_all_cols(&(target.cols.start..=target.cols.end - 1));
+        if look.cols < MAX_EXCEL_COLS || look.whole != Some(true) {
+            return Ok(());
+        }
+        if is_sheet {
+            for spec in self.wb.sheets[sheet_idx].rows.values_mut() {
+                if !spec.fitted && !spec.hidden {
+                    spec.height_px = None;
+                }
+            }
+        } else if look.rows_own.len() * target.cols.len() > MAX_RANGE_EDIT_CELLS {
+            return refuse(PAINT_SIZE_MESSAGE);
+        }
+        for own in &look.rows_own {
+            let row = own.row;
+            if self.wb.sheets[sheet_idx].filtered_out(row) {
+                continue;
+            }
+            if let Some(height) = own.height.filter(|_| is_sheet) {
+                let spec = self.wb.sheets[sheet_idx].rows.entry(row).or_default();
+                (spec.height_px, spec.fitted) = (Some(height), false);
+            }
+            let Some(style) = own.style else { continue };
+            let cols: Vec<u32> = if is_sheet {
+                let id = self.painted(look, style, 0, known);
+                let sheet = &mut self.wb.sheets[sheet_idx];
+                sheet.rows.entry(row).or_default().default_style_id = Some(id);
+                let cells = sheet.cells.range((row, 0)..=(row, u32::MAX));
+                cells.map(|(at, _)| at.1).collect()
+            } else {
+                target.cols.clone().collect()
+            };
+            for col in cols {
+                let old = format::base_style(&self.wb, &self.wb.sheets[sheet_idx], row, col);
+                let id = self.painted(look, style, old, known);
+                self.set_style_id(sheet_idx, row, col, id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Merge cells as in the copy, where that hides nothing. Returns how many it could not,
+    /// or `None` when there would be too many.
     fn paint_merges(
         &mut self,
         sheet_idx: usize,
         landing: &Landing,
         target: MergedRange,
         look: &CellLook,
-    ) -> usize {
+    ) -> Option<usize> {
         if look.merges.is_empty() {
-            return 0;
+            return Some(0);
         }
-        let Some(&(last_row, _)) = landing.rows.last() else {
-            return 0;
-        };
+        let &(last_row, _) = landing.rows.last()?;
         // Whole columns would get one in each row.
         let across = (landing.cols.len() as u64).div_ceil(u64::from(landing.width));
         let down = u64::from(last_row / landing.height + 1);
         if down * across * look.merges.len() as u64 > MAX_RANGE_EDIT_CELLS as u64 {
-            return look.merges.len();
+            return None;
         }
         let row_at = |number: u32| {
             let at = landing.rows.binary_search_by_key(&number, |line| line.0);
@@ -606,7 +697,7 @@ impl EditSession {
             }
         }
         self.wb.sheets[sheet_idx].merged_cells.extend(merges);
-        left
+        Some(left)
     }
 }
 

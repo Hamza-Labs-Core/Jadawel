@@ -168,6 +168,69 @@ fn whole_rows_go_on_rows() {
 }
 
 #[test]
+fn a_row_without_a_height_of_its_own_gives_the_usual_one_back() {
+    let mut s = session(&[("A1", "1"), ("A4", "2")]);
+    restyle(&mut s, "A1:XFD1", bold());
+    s.set_row_height(0, 3, 61.).unwrap();
+    let row = look(&s, "A1:XFD1");
+    paint(&mut s, "A4", &row);
+    let sheet = &s.workbook().sheets[0];
+    assert_eq!(sheet.row_height_px(3), sheet.row_height_px(0));
+}
+
+#[test]
+fn a_whole_sheet_goes_on_a_whole_sheet() {
+    const ALL: &str = "A1:XFD1048576";
+    let mut s = session(&[("A1", "1"), ("C3", "2")]);
+    restyle(&mut s, "F1:F1048576", bold());
+    restyle(&mut s, "A3:XFD3", italic());
+    restyle(&mut s, "C3", bold());
+    s.set_row_height(0, 2, 61.).unwrap();
+    s.set_col_width(0, 5, 151.).unwrap();
+    let second = s.add_sheet("Other", true).unwrap();
+    s.set_cell_input(second, 2, 1, "x").unwrap();
+    s.set_cell_input(second, 8, 5, "y").unwrap();
+    s.set_row_height(second, 7, 77.).unwrap();
+    let sheet = look(&s, ALL);
+    let report = s.paint(second, at(ALL), &sheet).unwrap();
+    assert_eq!(report.range, at(ALL));
+    // Empty cells far from the ones that are used too.
+    let all = ["A1", "F1", "F9", "F900000", "B3", "C3", "F3", "XFD3", "G9"];
+    let expected = ["", "B", "B", "B", "I", "BI", "I", "I", ""];
+    let first = looks(&s, 0, &all);
+    assert_eq!(first[4..6], ["I", "BI"]);
+    assert_eq!(looks(&s, second, &all), first);
+    assert_eq!(first[..4], expected[..4]);
+    let [one, other] = [0, second].map(|sheet| {
+        let sheet = &s.workbook().sheets[sheet];
+        let heights = [2, 7].map(|row| sheet.row_height_px(row));
+        (heights, sheet.col_width_px(5))
+    });
+    assert_eq!(one, other);
+    // One cell stands for the sheet, if it is the first one.
+    assert!(s.undo());
+    assert_eq!(looks(&s, second, &all), [""; 9]);
+    s.paint(second, at("A1"), &sheet).unwrap();
+    assert_eq!(looks(&s, second, &all), first);
+    // On some columns, the formats of the rows are those of cells.
+    assert!(s.undo());
+    s.paint(second, at("B1:C1"), &sheet).unwrap();
+    assert_eq!(
+        looks(&s, second, &["A3", "B3", "C3", "D3"]),
+        ["", "I", "I", ""]
+    );
+}
+
+#[test]
+fn too_many_merged_cells_are_not_called_hidden() {
+    let mut s = session(&[("A1", "Title")]);
+    merge(&mut s, "A1:B1");
+    let title = look(&s, "A1:B1");
+    let report = paint(&mut s, "D1:E1048576", &title);
+    assert_eq!((report.merges_left, report.too_many_merges), (0, true));
+}
+
+#[test]
 fn there_must_be_room_for_it() {
     let mut s = session(&[("A1", "1")]);
     restyle(&mut s, "A1", bold());
