@@ -332,7 +332,12 @@ pub(crate) fn moment_text(wb: &Workbook, n: f64, code: &str) -> Option<String> {
         let seconds = (n * f64::from(SECONDS_OF_DAY)).round() as u32;
         return Some(time_text(seconds)).filter(|text| reads(text));
     }
-    let date = excel_serial_to_date_parts(n.floor(), wb.date_1904)?;
+    let Some(date) = excel_serial_to_date_parts(n.floor(), wb.date_1904) else {
+        // A time that was typed in a cell for dates has no day.
+        return (n > 0. && n < 1.)
+            .then(|| time_text(seconds as u32))
+            .filter(|text| reads(text));
+    };
     let time = match n.fract() == 0. {
         true => String::new(),
         false => format!(" {}", time_text(seconds as u32)),
