@@ -9,6 +9,7 @@ mod format;
 mod paste;
 mod replace;
 mod rules;
+mod sheet_ranges;
 mod size;
 mod sort_filter;
 mod tables;
@@ -56,6 +57,7 @@ pub use paste::{
     PASTE_CELL_FORMATS_MESSAGE, PASTE_FILTER_MESSAGE, PASTE_MERGE_MESSAGE,
     PASTE_NUMBER_FORMATS_MESSAGE, PASTE_SPACE_MESSAGE,
 };
+use sheet_ranges::{Ends, SheetChange};
 
 pub use replace::{ReplaceIn, ReplaceReport};
 pub use rules::{read_rule_areas, rule_areas_text};
@@ -2569,7 +2571,7 @@ impl EditSession {
                     }
                 }
             }
-            rewrite_sheet_name_in_formulas(wb, &removed_name, None);
+            rewrite_sheet_name_in_formulas(wb, &removed_name, SheetChange::Deleted(sheet_idx));
             for (disp, internal) in removed_tables {
                 rewrite_workbook_structured_refs(
                     wb,
@@ -2820,7 +2822,7 @@ impl EditSession {
         let clean = validate_sheet_name(new_name, &self.wb.sheets, Some(sheet_idx))?;
         self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
             let old_name = std::mem::replace(&mut wb.sheets[sheet_idx].name, clean.clone());
-            rewrite_sheet_name_in_formulas(wb, &old_name, Some(&clean));
+            rewrite_sheet_name_in_formulas(wb, &old_name, SheetChange::Renamed(&clean));
         })?;
         Ok(())
     }
@@ -4572,11 +4574,11 @@ pub(crate) fn quote_sheet_names(formula: &str) -> std::borrow::Cow<'_, str> {
             continue;
         }
         let before = formula[..i].chars().next_back();
-        // The last sheet of `Jan:Q1!A1` cannot be in quotes alone.
+        // In `Jan:Q1!A1` both names are in the same quotes.
         let starts = before
             .is_none_or(|c| !(c.is_alphanumeric() || matches!(c, '_' | '!' | '.' | '$' | ':')));
         if let Some((len, name)) = parse_sheet_prefix(&formula[i..]).filter(|_| starts) {
-            if ch != '\'' && looks_like_a_cell(&name) {
+            if ch != '\'' && name.split(':').any(looks_like_a_cell) {
                 out.push_str(&formula[done..i]);
                 out.push_str(&format_sheet_qualifier(&name));
                 done = i + len;
@@ -4605,7 +4607,18 @@ fn format_sheet_qualifier(name: &str) -> String {
     }
 }
 
-fn rewrite_sheet_name_in_formulas(wb: &mut Workbook, old_name: &str, new_name: Option<&str>) {
+/// Follow a sheet that has another name now, or that was deleted.
+fn rewrite_sheet_name_in_formulas(wb: &mut Workbook, old_name: &str, change: SheetChange<'_>) {
+    let new_name = match change {
+        SheetChange::Renamed(new) => Some(new),
+        SheetChange::Deleted(_) => None,
+    };
+    let names: Vec<String> = wb.sheets.iter().map(|sheet| sheet.name.clone()).collect();
+    let rewrite = |formula: &str| {
+        replace_sheet_names(formula, old_name, new_name, &|first, last| {
+            sheet_ranges::follow(&names, old_name, change, first, last)
+        })
+    };
     wb.record(match new_name {
         Some(new) => Step::Rename {
             old: old_name.to_owned(),
@@ -4616,15 +4629,11 @@ fn rewrite_sheet_name_in_formulas(wb: &mut Workbook, old_name: &str, new_name: O
     wb.references.0 = new_reference_state();
     let mut drawings = crate::chart_parts::Rewriter::default();
     for sheet in wb.sheets.iter_mut() {
-        drawings.sheet(sheet, |f| {
-            replace_sheet_refs_in_formula(f, old_name, new_name)
-        });
+        drawings.sheet(sheet, rewrite);
         for cell in sheet.cells.values_mut() {
-            rewrite_link(cell, |place| {
-                replace_sheet_refs_in_formula(place, old_name, new_name)
-            });
+            rewrite_link(cell, rewrite);
             if let Some(ref f) = cell.formula {
-                let updated = replace_sheet_refs_in_formula(f, old_name, new_name);
+                let updated = rewrite(f);
                 if updated != f.as_ref() {
                     cell.formula = Some(Arc::from(updated));
                 }
@@ -4634,11 +4643,11 @@ fn rewrite_sheet_name_in_formulas(wb: &mut Workbook, old_name: &str, new_name: O
     drawings.finish(wb);
     for sheet in &mut wb.sheets {
         for expr in sheet.local_names.values_mut() {
-            *expr = replace_sheet_refs_in_formula(expr, old_name, new_name);
+            *expr = rewrite(expr);
         }
     }
     for expr in wb.defined_names.values_mut() {
-        let updated = replace_sheet_refs_in_formula(expr, old_name, new_name);
+        let updated = rewrite(expr);
         if updated != *expr {
             *expr = updated;
         }
@@ -4675,12 +4684,14 @@ fn parse_sheet_prefix(slice: &str) -> Option<(usize, String)> {
         while i < bytes.len() {
             let b = bytes[i];
             if b == b'!' {
-                if i == 0 {
+                if i == 0 || slice[..i].ends_with(':') {
                     return None;
                 }
                 return Some((i + 1, slice[..i].to_string()));
             }
-            if b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || !b.is_ascii() {
+            // `Jan:Mar!` is several sheets.
+            let is_second = b == b':' && i > 0 && !slice[..i].contains(':');
+            if b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || !b.is_ascii() || is_second {
                 let ch = slice[i..].chars().next()?;
                 i += ch.len_utf8();
             } else {
@@ -4747,10 +4758,21 @@ fn external_ref_len(formula: &str, start: usize) -> Option<usize> {
     Some(end + 1 + cells - start)
 }
 
+/// References to one sheet get another name, or `#REF!` without one. Those to several
+/// sheets stay.
 pub(crate) fn replace_sheet_refs_in_formula(
     formula: &str,
     old_name: &str,
     new_name: Option<&str>,
+) -> String {
+    replace_sheet_names(formula, old_name, new_name, &|_, _| Ends::Same)
+}
+
+fn replace_sheet_names(
+    formula: &str,
+    old_name: &str,
+    new_name: Option<&str>,
+    ends: &dyn Fn(&str, &str) -> Ends,
 ) -> String {
     let bytes = formula.as_bytes();
     let n = bytes.len();
@@ -4790,7 +4812,19 @@ pub(crate) fn replace_sheet_refs_in_formula(
         };
         if prev_ok {
             if let Some((prefix_len, ref_sheet)) = parse_sheet_prefix(&formula[i..]) {
-                if ref_sheet.to_lowercase() == old_name.to_lowercase() {
+                let mut is_gone = false;
+                if let Some((first, last)) = ref_sheet.split_once(':') {
+                    match ends(first, last) {
+                        Ends::Same => {}
+                        Ends::Now(prefix) => {
+                            out.push_str(&prefix);
+                            i += prefix_len;
+                            continue;
+                        }
+                        Ends::Gone => is_gone = true,
+                    }
+                }
+                if is_gone || ref_sheet.to_lowercase() == old_name.to_lowercase() {
                     if let Some(nn) = new_name {
                         out.push_str(&format_sheet_qualifier(nn));
                         i += prefix_len;
