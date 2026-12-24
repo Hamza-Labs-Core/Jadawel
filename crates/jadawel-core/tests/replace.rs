@@ -212,7 +212,10 @@ fn a_replaced_time_does_not_become_a_text() {
         };
         s.set_range_style(0, 0, 0, 0, 0, &patch).unwrap();
         let before = shown(&s, 0, 0);
-        assert_eq!(swap(&mut s, query, with, VALUES, SHEET), report(1, 0));
+        // Only this cell: the result of the sum can have the same text.
+        let cell = ReplaceIn::Cell(0, 0, 0);
+        let found = swap(&mut s, query, with, VALUES, cell);
+        assert_eq!(found, report(1, 0), "{before}");
         assert_eq!(shown(&s, 0, 0), wanted, "{before}");
         // The sum still has it.
         for row in 0..2 {

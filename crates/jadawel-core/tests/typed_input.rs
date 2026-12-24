@@ -207,7 +207,9 @@ fn hours_over_a_day_are_shown_as_hours() {
         };
         s.set_range_style(0, 0, 0, 0, 0, &format).unwrap();
         let before = value(&s);
-        assert_eq!(shown(&mut s, typed), wanted, "{code}");
+        s.set_cell_input(0, 0, 0, typed).unwrap();
+        let shown = s.workbook().sheets[0].formatted_cell_text(0, 0, s.workbook());
+        assert_eq!(shown, wanted, "{code}");
         assert_eq!(value(&s), before);
     }
 }
@@ -499,13 +501,17 @@ fn the_day_before_the_first_one_stays() {
                 num_fmt_code: Some(Some(code.into())),
                 ..Default::default()
             };
-            s.set_range_style(0, 0, 0, 0, 0, &patch).unwrap();
             for number in ["0", "0.5", "1", "59", "60", "61"] {
+                s.set_range_style(0, 0, 0, 0, 0, &patch).unwrap();
                 s.set_cell_input(0, 0, 0, number).unwrap();
-                let before = (value(&s), format(&s));
+                let before = value(&s);
                 let typed = draft(&s);
                 s.set_cell_input(0, 0, 0, &typed).unwrap();
-                assert_eq!((value(&s), format(&s)), before, "{code}: {number}, {typed}");
+                assert_eq!(value(&s), before, "{code}: {number}, {typed}");
+                // Who types 24:00 sees that, and not 0:00.
+                let is_long = code == "h:mm" && !["0", "0.5"].contains(&number);
+                let wanted = if is_long { "[h]:mm" } else { code };
+                assert_eq!(format(&s), wanted, "{number}, {typed}");
             }
         }
     }
