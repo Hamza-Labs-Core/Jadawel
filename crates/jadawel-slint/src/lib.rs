@@ -1115,6 +1115,13 @@ impl ViewerState {
                     true,
                 );
             }
+            if let Some(picture) = cell.picture() {
+                return (
+                    cell_ref,
+                    picture.description.clone().unwrap_or_default(),
+                    false,
+                );
+            }
             return (
                 cell_ref,
                 self.workbook.format_cell_value(&cell.value, cell.style_id),
@@ -1655,10 +1662,9 @@ pub fn demo_workbook() -> Workbook {
         anchor: DrawingAnchor {
             from_row: 7,
             from_col: 0,
-            to_row: 13,
-            to_col: 2,
-            width_px: None,
-            height_px: None,
+            to_row: 14,
+            to_col: 3,
+            ..Default::default()
         },
     });
     ar.images.push(ImagePlaceholder {
@@ -1668,11 +1674,11 @@ pub fn demo_workbook() -> Workbook {
         anchor: DrawingAnchor {
             from_row: 7,
             from_col: 3,
-            to_row: 11,
-            to_col: 4,
-            width_px: None,
-            height_px: None,
+            to_row: 12,
+            to_col: 5,
+            ..Default::default()
         },
+        ..Default::default()
     });
 
     // Sheet 2: English LTR

@@ -34,6 +34,7 @@ mod number_code;
 pub mod numfmt;
 pub mod page_setup;
 pub mod parser;
+pub mod picture;
 pub mod rules;
 mod search;
 pub mod security;

@@ -27,6 +27,8 @@ use crate::table::{
 };
 use crate::xml_text::from_file;
 
+mod cell_pictures;
+
 /// Most cells a single `<hyperlink ref="A1:Z99">` range is applied to.
 pub const MAX_HYPERLINK_RANGE_CELLS: usize = 4096;
 
@@ -155,6 +157,8 @@ pub fn parse_xlsx_from_zip(
         // Without it, or when it is damaged, the formulas keep the cells that they fill now.
         if let Ok(doc) = parse_xml_safe("xl/metadata.xml", &metadata, limits) {
             lost_content.metadata(doc.root_element());
+            let pictures = cell_pictures::read(zip, &wb_rels, doc.root_element(), limits);
+            wb.cell_pictures = Arc::new(pictures.unwrap_or_default());
         }
     }
 
@@ -310,6 +314,7 @@ pub fn parse_xlsx_from_zip(
             &mut link_visits,
             &mut total_bytes,
             &lost_content,
+            &wb.cell_pictures,
             &mut preserved,
             limits,
         )?;
@@ -1337,6 +1342,7 @@ fn parse_worksheet(
     link_visits: &mut usize,
     total_bytes: &mut usize,
     lost_content: &CellContent,
+    cell_pictures: &crate::picture::CellPictures,
     preserved: &mut PreservedParts,
     limits: &SecurityLimits,
 ) -> Result<Sheet> {
@@ -1582,6 +1588,13 @@ fn parse_worksheet(
                                 let starts = (range.start_row, range.start_col) == (r_idx, c_idx);
                                 cell.array_range = starts.then_some(range);
                             }
+                        }
+                        if cell.formula.is_none() && pending_si.is_none() {
+                            let index = c_node.attribute("vm").and_then(|vm| vm.parse().ok());
+                            let picture = index.and_then(|index: u32| cell_pictures.get(&index));
+                            cell.picture = picture.cloned();
+                            // It is only told apart from a value by the error beside it.
+                            cell.picture = cell.picture().cloned();
                         }
                         if let Some(extra) = crate::keep::SpecialCell::read(c_node, &cell) {
                             special.insert((r_idx, c_idx), extra);
@@ -2095,6 +2108,7 @@ fn parse_cell_node(
             spill: None,
             worked_out: Default::default(),
             inputs: Default::default(),
+            picture: None,
         },
         pending_si,
     ))
@@ -2266,28 +2280,44 @@ fn parse_drawing(
                     let mut img_name = "Image".to_string();
                     let mut descr = None;
                     let mut target_part = None;
+                    let mut vector_part = None;
+                    let mut is_hidden = false;
+                    let part = |node: Node<'_, '_>| {
+                        let rel = rels.get(attr_any_ns(node, "embed")?)?;
+                        let is_ours = !rel.external;
+                        is_ours.then(|| resolve_ooxml_target(base_dir, &rel.target).ok())?
+                    };
                     for d in child.descendants().filter(|n| n.is_element()) {
                         if d.tag_name().name() == "cNvPr" {
                             if let Some(n) = d.attribute("name") {
                                 img_name = n.to_string();
                             }
                             descr = d.attribute("descr").map(String::from);
+                            is_hidden = matches!(d.attribute("hidden"), Some("1" | "true"));
                         } else if d.tag_name().name() == "blip" {
-                            if let Some(rid) = attr_any_ns(d, "embed") {
-                                if let Some(rel) = rels.get(rid) {
-                                    if !rel.external {
-                                        target_part =
-                                            resolve_ooxml_target(base_dir, &rel.target).ok();
-                                    }
-                                }
-                            }
+                            target_part = part(d);
+                        } else if d.tag_name().name() == "svgBlip" {
+                            vector_part = part(d);
                         }
                     }
+                    let mut bytes = |path: &Option<String>| {
+                        let content = preserved.read(zip, path.as_deref()?, limits);
+                        content.map(|content| content.bytes)
+                    };
+                    let svg = bytes(&vector_part);
+                    let picture = bytes(&target_part).or_else(|| svg.clone()).map(|bytes| {
+                        let mut picture = crate::picture::Picture::new(bytes);
+                        picture.svg = svg;
+                        picture.read_look(child);
+                        picture
+                    });
                     sheet.images.push(ImagePlaceholder {
                         name: img_name,
                         description: descr,
                         target_part,
                         anchor: anchor.clone(),
+                        picture,
+                        is_hidden,
                     });
                 }
                 "sp" | "cxnSp" | "grpSp" | "contentPart" | "AlternateContent" => {
@@ -2337,11 +2367,30 @@ fn parse_drawing(
 
 fn parse_drawing_anchor(node: Node<'_, '_>) -> DrawingAnchor {
     let mut a = DrawingAnchor::default();
+    let px = |emu: f64| ((emu / 9525.0) as f32).clamp(0.0, 1_000_000.0);
+    let offset = |edge: Node<'_, '_>| {
+        let side = |name: &str| {
+            let node = edge.children().find(|n| n.tag_name().name() == name);
+            let emu = node.and_then(|n| n.text()?.trim().parse::<f64>().ok());
+            emu.filter(|emu| emu.is_finite()).map_or(0.0, px)
+        };
+        (side("colOff"), side("rowOff"))
+    };
+    if let Some(pos) = node.children().find(|n| n.tag_name().name() == "pos") {
+        let side = |name: &str| {
+            let emu = pos.attribute(name).and_then(|s| s.parse::<f64>().ok());
+            emu.filter(|emu| emu.is_finite()).map_or(0.0, px)
+        };
+        a.from_offset = (side("x"), side("y"));
+        a.is_absolute = true;
+    }
     if let Some(from) = node.children().find(|n| n.tag_name().name() == "from") {
+        a.from_offset = offset(from);
         a.from_col = child_u32(from, "col").unwrap_or(0);
         a.from_row = child_u32(from, "row").unwrap_or(0);
     }
     if let Some(to) = node.children().find(|n| n.tag_name().name() == "to") {
+        a.to_offset = offset(to);
         a.to_col = child_u32(to, "col").unwrap_or_else(|| a.from_col.saturating_add(4));
         a.to_row = child_u32(to, "row").unwrap_or_else(|| a.from_row.saturating_add(10));
     } else {
@@ -2351,12 +2400,12 @@ fn parse_drawing_anchor(node: Node<'_, '_>) -> DrawingAnchor {
     if let Some(ext) = node.children().find(|n| n.tag_name().name() == "ext") {
         if let Some(cx) = ext.attribute("cx").and_then(|s| s.parse::<f64>().ok()) {
             if cx.is_finite() && cx >= 0.0 {
-                a.width_px = Some(((cx / 9525.0) as f32).clamp(0.0, 4096.0));
+                a.width_px = Some(px(cx));
             }
         }
         if let Some(cy) = ext.attribute("cy").and_then(|s| s.parse::<f64>().ok()) {
             if cy.is_finite() && cy >= 0.0 {
-                a.height_px = Some(((cy / 9525.0) as f32).clamp(0.0, 4096.0));
+                a.height_px = Some(px(cy));
             }
         }
     }

@@ -276,6 +276,7 @@ pub fn parse_delimited(
                 spill: None,
                 worked_out: Default::default(),
                 inputs: Default::default(),
+                picture: None,
             },
         );
         Ok(())

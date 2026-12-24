@@ -1262,6 +1262,7 @@ impl EditSession {
                             spill: src.spill.as_ref().map(|_| Arc::default()),
                             worked_out: Default::default(),
                             inputs: Default::default(),
+                            picture: src.picture().cloned(),
                         })
                     }
                 };

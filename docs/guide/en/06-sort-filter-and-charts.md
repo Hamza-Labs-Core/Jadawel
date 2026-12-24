@@ -137,3 +137,22 @@ A pie chart takes one column of numbers, and none of them may be negative.
 - Save as XLSX to keep the chart in the file. See [Open and save](02-open-and-save.md).
 
 If the selection does not fit, the dialog says: “Select headings, labels and numeric values for the chart.”
+
+## Pictures
+
+Jadawel shows the pictures of a workbook where the file puts them, over the cells or in a cell. They keep their size, and they are cropped, turned, mirrored and faded as the file says. PNG, JPEG, GIF, BMP, WebP and SVG pictures are shown. They are printed too.
+
+- To go to the pictures of the sheet one after another, run **Next picture** from the command field. Jadawel selects the cell where the picture begins and says what it shows.
+- A picture in a cell is shown whole, as large as the cell allows. Make the row or the column larger to see more of it. The cell can be copied, moved and sorted like others. What you type there takes the place of the picture.
+- For a picture in a cell, the formula field shows the word “Picture” and its description.
+- A large picture can take a moment to appear. You can go on working.
+
+You cannot insert, move, resize or edit pictures. The file you save keeps the original ones.
+
+Some pictures have a frame in their place, with their name:
+
+- EMF and WMF drawings
+- a damaged picture, or one with more than 64 million pixels
+- a picture that is not in the file but only linked. Jadawel does not fetch it.
+
+An animated GIF shows its first picture. An SVG drawing with text shows the picture that Excel keeps beside it. Borders, shadows and crops to a shape are not shown, and neither are pictures in a group. A formula that brings a picture from another cell shows `#VALUE!`.

@@ -216,6 +216,9 @@ impl Strings {
                 let mark = format!(" cm=\"{}\"", self.spills);
                 cell = cell[..tag].replacen(" cm=\"1\"", &mark, 1) + &cell[tag..];
             }
+            if let Some(own) = model.and_then(|cell| cell.picture()) {
+                cell.insert_str(6 + name.len() + 1, &format!(" vm=\"{}\"", own.index));
+            }
             if let Some(extra) = extra {
                 if let Some(table) = &extra.table {
                     let at = super::xml::tag_len(&cell);

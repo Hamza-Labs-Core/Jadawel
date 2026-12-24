@@ -27,7 +27,10 @@ arboard = { version = "3.7", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 chardetng = "1.0"
 encoding_rs = "0.8"
+image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 nosos-text = { git = "https://github.com/Hamza-Labs-Core/Nosos", rev = "dd99505fecb474f29cdb7685ac7dfb56e2e451c0", default-features = false }
+# Only shapes: an SVG picture with text or pictures inside is not drawn.
+resvg = { version = "0.49", default-features = false }
 roxmltree = "0.21"
 thiserror = "2"
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd", "png-format"] }

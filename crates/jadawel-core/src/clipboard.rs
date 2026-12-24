@@ -66,6 +66,7 @@ pub(crate) struct ClipCell {
     pub lost: Option<Lost>,
     /// A result of a copied formula in another cell, which fills this one again.
     pub spilled: bool,
+    pub picture: Option<Arc<crate::picture::CellPicture>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -343,6 +344,7 @@ impl Clip {
                     hyperlink: cell.hyperlink.clone(),
                     lost: None,
                     spilled: false,
+                    picture: cell.picture().cloned(),
                 },
             );
         }
@@ -1097,6 +1099,7 @@ fn read_xml_spreadsheet(xml: &str, text: Option<&str>) -> Option<Clip> {
                     hyperlink: link.and_then(|target| external_link(&target)),
                     lost,
                     spilled: false,
+                    picture: None,
                 },
             );
             if !room {
@@ -2215,6 +2218,7 @@ impl HtmlTable {
                 array: None,
                 lost,
                 spilled: attribute(&cell.attrs, SPILLED).is_some(),
+                picture: None,
             },
         );
     }

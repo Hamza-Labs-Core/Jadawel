@@ -444,12 +444,13 @@ fn used(
     for table in &sheet.tables {
         include(table.range.end_row, table.range.end_col);
     }
-    let anchors = sheet.images.iter().map(|i| &i.anchor);
+    let images = sheet.images.iter().filter(|i| !i.is_hidden);
+    let anchors = images.map(|i| &i.anchor);
     for a in anchors.chain(sheet.charts.iter().map(|c| &c.anchor)) {
-        let after = |start: f64, size: Option<f32>| size.map(|s| start + f64::from(s) - 0.5);
-        let row = after(grid.row_offset(a.from_row), a.height_px).map(|y| grid.row_at_y(y));
-        let col = after(grid.col_offset(a.from_col), a.width_px).map(|x| grid.col_at_x(x));
-        include(row.unwrap_or(a.to_row), col.unwrap_or(a.to_col));
+        let [x, y, w, h] = grid.place_of(a);
+        if w > 0. && h > 0. {
+            include(grid.row_at_y(y + h - 0.5), grid.col_at_x(x + w - 0.5));
+        }
     }
     let Some((last_row, last_col)) = end else {
         return Ok(None);
@@ -1009,11 +1010,9 @@ impl Leaves<'_> {
             into.borrow_mut()
                 .extend(here.map(|&(row, col)| (index, row, col)));
         }
-        let missing = |a: &jadawel_core::model::DrawingAnchor| {
-            let y = part.grid.row_offset(a.from_row);
-            y < rows.1 && part.grid.row_offset(a.to_row + 1) > rows.0
-        };
-        if list.cells_truncated || part.sheet.images.iter().any(|i| missing(&i.anchor)) {
+        let is_frame =
+            |c: &DisplayCommand| matches!(c, DisplayCommand::DrawImagePlaceholder { .. });
+        if list.cells_truncated || list.commands.iter().any(is_frame) {
             self.partial.set(true);
         }
         self.renderer
@@ -1204,6 +1203,18 @@ impl jadawel_render::Page for OnCanvas<'_, '_> {
 
     fn push_clip(&mut self, r: Rect) {
         self.0.push_clip_rect(r.x, r.y, r.w, r.h);
+    }
+
+    fn push_opacity(&mut self, opacity: f32) {
+        self.0.push_opacity(opacity);
+    }
+
+    fn picture(&mut self, file: &Arc<[u8]>, r: Rect) -> bool {
+        self.0.picture(file, r.x, r.y, r.w, r.h)
+    }
+
+    fn pixels(&mut self, data: &Arc<[u8]>, size: (u32, u32), r: Rect) -> bool {
+        self.0.pixels(data, size, true, r.x, r.y, r.w, r.h)
     }
 
     fn push_transform(&mut self, t: Transform) {

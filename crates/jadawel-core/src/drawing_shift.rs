@@ -246,19 +246,34 @@ fn set_model(anchor: &mut DrawingAnchor, rows: bool, from: Edge, to: Option<Edge
     };
     *start = from.index;
     *end = to.map_or(from.index.saturating_add(span), |e| e.index);
+    let px = |edge: Edge| (edge.offset.max(0) as f64 / EMU_PER_PX) as f32;
+    let (from_offset, to_offset) = match rows {
+        true => (&mut anchor.from_offset.1, &mut anchor.to_offset.1),
+        false => (&mut anchor.from_offset.0, &mut anchor.to_offset.0),
+    };
+    (*from_offset, *to_offset) = (px(from), to.map_or(0., px));
     *anchor = anchor.clone().clamped();
 }
 
 /// Objects without a preserved drawing move and size with cells.
 /// Returns false if the object is deleted with its cells.
 fn shift_model(anchor: &mut DrawingAnchor, shift: Shift) -> bool {
-    let (from, to) = if shift.rows {
-        (anchor.from_row, anchor.to_row)
-    } else {
-        (anchor.from_col, anchor.to_col)
+    let edge = |index, offset| Edge {
+        index,
+        offset: (f64::from(offset) * EMU_PER_PX).round() as i64,
     };
-    let edge = |index| Edge { index, offset: 0 };
-    let moved = shift.object(Placement::MoveAndSize, edge(from), edge(to), None);
+    let (from, to) = if shift.rows {
+        (
+            edge(anchor.from_row, anchor.from_offset.1),
+            edge(anchor.to_row, anchor.to_offset.1),
+        )
+    } else {
+        (
+            edge(anchor.from_col, anchor.from_offset.0),
+            edge(anchor.to_col, anchor.to_offset.0),
+        )
+    };
+    let moved = shift.object(Placement::MoveAndSize, from, to, None);
     if let Some((from, to)) = moved {
         set_model(anchor, shift.rows, from, Some(to));
     }

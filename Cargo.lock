@@ -2799,8 +2799,10 @@ dependencies = [
 name = "jadawel-render"
 version = "0.1.78"
 dependencies = [
+ "image",
  "jadawel-core",
  "nosos-text",
+ "resvg",
  "tiny-skia 0.12.0",
  "tracing",
  "zip",

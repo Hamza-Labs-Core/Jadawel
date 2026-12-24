@@ -13,8 +13,10 @@ default = ["bundled-fonts"]
 bundled-fonts = ["nosos-text/bundled-fonts"]
 
 [dependencies]
+image.workspace = true
 jadawel-core.workspace = true
 nosos-text = { workspace = true, default-features = false }
+resvg.workspace = true
 tiny-skia.workspace = true
 tracing.workspace = true
 
