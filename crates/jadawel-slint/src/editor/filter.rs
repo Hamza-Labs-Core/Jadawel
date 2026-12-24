@@ -13,6 +13,8 @@ use std::collections::BTreeSet;
 pub(super) const VALUE_MESSAGE: &str = "Type a value for the condition.";
 pub(super) const COUNT_MESSAGE: &str = "Type a whole number in this range.";
 pub(super) const COLOR_MESSAGE: &str = "This column has no colors.";
+pub(super) const COLOR_TIME_MESSAGE: &str = "Not all colors could be found in time.";
+pub(super) const COLOR_CHOICE_MESSAGE: &str = "Choose a color.";
 pub(super) const PLACES_MESSAGE: &str = "Type cells of this sheet, such as A1:D20.";
 
 /// The parts of the dialog, as in `ui/filter-dialog.slint`.
@@ -29,6 +31,8 @@ pub(super) fn in_arabic(message: &str) -> Option<&'static str> {
         COUNT_MESSAGE => "اكتب عددًا صحيحًا ضمن هذا المجال.",
         e::CONDITION_LENGTH_MESSAGE => "لا يزيد طول الشرط على 255 حرفًا.",
         COLOR_MESSAGE => "لا توجد ألوان في هذا العمود.",
+        COLOR_TIME_MESSAGE => "لم يكفِ الوقت للعثور على كل الألوان.",
+        COLOR_CHOICE_MESSAGE => "اختر لونًا.",
         PLACES_MESSAGE => "اكتب خلايا من هذه الورقة، مثل \u{2068}A1:D20\u{2069}.",
         e::FILTER_NUMBERS_MESSAGE => "لا توجد أرقام في هذا العمود.",
         e::FILTER_KEPT_MESSAGE => {
@@ -466,6 +470,7 @@ impl Editor {
         form.set_has_dates(has_dates);
         form.set_rows(self.filter.model.clone().into());
         form.set_colors(Default::default());
+        form.set_more_colors(false);
         form.set_color(0);
         self.show_filter_rule(w, rule.as_ref(), has_dates);
         form.set_list(jadawel_core::edit::rule_areas_text(&[range]).into());
@@ -536,16 +541,9 @@ impl Editor {
         };
         form.set_period(period.unwrap_or(0) as i32);
 
-        let Some(FilterRule::Color(rule)) = rule else {
-            return;
-        };
-        let chosen = rule.color(book).flatten();
-        self.show_filter_colors(w);
-        let mut colors = self.filter.colors.iter().flatten();
-        let chosen = chosen.and_then(|color| {
-            colors.position(|(one, font)| *font == rule.font && is_same_color(*one, color))
-        });
-        form.set_color(chosen.unwrap_or(0) as i32);
+        if part == COLOR {
+            self.show_filter_colors(w);
+        }
     }
 
     /// Look for the colors of the column, which can take a while, when they are wanted.
@@ -553,10 +551,33 @@ impl Editor {
         let (None, Some((range, col))) = (&self.filter.colors, self.filter.place) else {
             return;
         };
-        let [cells, texts] = self.session.filter_colors(self.sheet, range, col);
-        let cells = cells.into_iter().map(|color| (color, false));
-        let colors = cells.chain(texts.into_iter().map(|color| (color, true)));
-        let colors: Vec<_> = colors.collect();
+        let found = self.session.filter_colors(self.sheet, range, col);
+        let cells = found.cells.into_iter().map(|color| (color, false));
+        let colors = cells.chain(found.texts.into_iter().map(|color| (color, true)));
+        let mut colors: Vec<_> = colors.collect();
+        let filter = self.current().auto_filter.as_ref();
+        let rule = filter.and_then(|f| f.columns.get(&(col - range.start_col)));
+        let active = match rule {
+            Some(FilterRule::Color(rule)) => {
+                let color = rule.color(self.session.workbook()).flatten();
+                color.map(|color| (color, rule.font))
+            }
+            _ => None,
+        };
+        let chosen = match active {
+            Some((color, font)) => {
+                let is_active = |one: &(Color, bool)| one.1 == font && is_same_color(one.0, color);
+                let at = colors.iter().position(is_active);
+                // No cell has it now, or it was not found in time.
+                at.unwrap_or_else(|| {
+                    colors.push((color, font));
+                    colors.len() - 1
+                }) as i32
+            }
+            // Another filter is only replaced when somebody chooses a color.
+            None if rule.is_some() => -1,
+            None => 0,
+        };
         let arabic = self.filter.arabic;
         let rows = colors.iter().map(|&(color, font)| {
             let what = match (arabic, font) {
@@ -572,7 +593,10 @@ impl Editor {
                 ..row(format!("{what} \u{2066}#{code}\u{2069}"))
             }
         });
-        w.global::<FilterForm>().set_colors(model(rows.collect()));
+        let form = w.global::<FilterForm>();
+        form.set_colors(model(rows.collect()));
+        form.set_more_colors(found.has_more);
+        form.set_color(chosen);
         self.filter.colors = Some(colors);
     }
 
@@ -633,10 +657,17 @@ impl Editor {
                 FilterRule::Moving(MovingRule::new(kind))
             }
             COLOR => {
-                let at = usize::try_from(form.get_color()).unwrap_or(0);
                 self.show_filter_colors(w);
-                let color = self.filter.colors.iter().flatten().nth(at).copied();
-                let (color, font) = color.ok_or_else(|| invalid(COLOR_MESSAGE))?;
+                let colors = self.filter.colors.as_deref().unwrap_or_default();
+                let at = usize::try_from(form.get_color()).ok();
+                let color = at.and_then(|at| colors.get(at)).copied();
+                let (color, font) = color.ok_or_else(|| {
+                    invalid(match (colors.is_empty(), form.get_more_colors()) {
+                        (false, _) => COLOR_CHOICE_MESSAGE,
+                        (true, true) => COLOR_TIME_MESSAGE,
+                        (true, false) => COLOR_MESSAGE,
+                    })
+                })?;
                 return (self.session).filter_color(self.sheet, range, col, color, font);
             }
             _ => self.filter.rule(),

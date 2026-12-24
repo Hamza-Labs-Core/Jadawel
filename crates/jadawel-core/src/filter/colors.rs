@@ -118,23 +118,31 @@ impl Painted {
     }
 }
 
-/// The colors of the cells and those of the text in a column of a filter, as far as there is
-/// time to look for them.
+/// The colors in a column of a filter.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FilterColors {
+    pub cells: Vec<Color>,
+    pub texts: Vec<Color>,
+    /// There was no time for the formatting rules of some cells, which can have more colors.
+    pub has_more: bool,
+}
+
+/// The colors of the cells and those of the text in a column of a filter. Of cells for whose
+/// formatting rules there is no time, it has the colors without the rules.
 pub(crate) fn colors_in(
     wb: &Workbook,
     index: usize,
     range: MergedRange,
     col: u32,
     pass: &mut Pass,
-) -> [Vec<Color>; 2] {
-    let mut found = [Vec::new(), Vec::new()];
+) -> FilterColors {
+    let mut found = FilterColors::default();
     let Some(sheet) = wb.sheets.get(index) else {
         return found;
     };
     let mut painted = Painted::new(wb, index, pass);
     // Most cells of a column have the same format.
-    let is_plain =
-        painted.rules.is_none() && !sheet.tables.iter().any(|t| t.range.start_col <= col);
+    let has_table = sheet.tables.iter().any(|t| t.range.start_col <= col);
     let mut known = HashSet::new();
     let rows: Vec<u32> = (range.start_row + 1..=range.end_row).collect();
     for rows in rows.chunks(Painted::BLOCK) {
@@ -144,11 +152,15 @@ pub(crate) fn colors_in(
             let Some(cell) = sheet.get_cell(at.0, col) else {
                 continue;
             };
-            if is_plain && !known.insert(cell.style_id) {
+            let has_look = painted.looks.contains_key(&at);
+            if !has_look && !has_table && !known.insert(cell.style_id) {
                 continue;
             }
-            for (list, font) in found.iter_mut().zip([false, true]) {
-                let color = painted.color(wb, sheet, at, font).flatten();
+            for (list, font) in [(&mut found.cells, false), (&mut found.texts, true)] {
+                let color = painted.color(wb, sheet, at, font).unwrap_or_else(|| {
+                    let style = effective_cell_style(wb, sheet, at.0, at.1);
+                    color_of(&style, font)
+                });
                 let is_new = color.is_some() && !list.iter().any(|c| is_same(Some(*c), color));
                 if is_new && list.len() < MAX_COLORS {
                     list.extend(color);
@@ -156,5 +168,42 @@ pub(crate) fn colors_in(
             }
         }
     }
+    found.has_more = !pass.is_whole();
     found
+}
+
+#[test]
+fn colors_by_hand_are_found_without_time_for_the_rules() {
+    use crate::rules::{Compare, ReadyLook, RuleSpec, RuleTest};
+    use std::time::Duration;
+    let red = Color::rgb(200, 0, 0);
+    let range = MergedRange::clamped(0, 0, 600, 0);
+    let mut s = crate::EditSession::new_blank(false);
+    s.set_cell_input(0, 1, 0, "5").unwrap();
+    s.set_cell_input(0, 600, 0, "5").unwrap();
+    let fill = crate::StylePatch {
+        fill_color: Some(Some(red)),
+        ..Default::default()
+    };
+    s.set_range_style(0, 600, 0, 600, 0, &fill).unwrap();
+    let colors = |s: &crate::EditSession, time| {
+        let mut pass = Pass::new(None, &Default::default(), time);
+        colors_in(s.workbook(), 0, range, 0, &mut pass)
+    };
+    // Without rules there is nothing to wait for.
+    let found = colors(&s, Duration::ZERO);
+    assert_eq!((found.cells, found.has_more), (vec![red], false));
+
+    let spec = RuleSpec {
+        test: RuleTest::Compare(Compare::Greater, "1".into(), String::new()),
+        format: ReadyLook::GreenFillDarkText.format(),
+        stop: false,
+    };
+    let green = spec.format.fill_color.unwrap();
+    let first = MergedRange::clamped(1, 0, 1, 0);
+    s.add_format_rule(0, &[first], &spec).unwrap();
+    let found = colors(&s, Duration::ZERO);
+    assert_eq!((found.cells, found.has_more), (vec![red], true));
+    let found = colors(&s, Duration::from_secs(600));
+    assert_eq!((found.cells, found.has_more), (vec![green, red], false));
 }

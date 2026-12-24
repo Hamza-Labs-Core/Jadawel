@@ -36,7 +36,7 @@ Type in the field above the list. The search does not tell apart letters with an
 
 ### Bring a filter up to date
 
-After an edit, a hidden row appears if it now matches the filter. A visible row that no longer matches stays until you choose **Reapply** in the dialog, or run **Reapply filter** from the command field. Inserting or deleting rows or columns also looks at all rows again.
+After an edit, a hidden row appears if it now matches the filter. A visible row that no longer matches stays until you choose **Reapply** in the dialog, or run **Reapply filter** from the command field. Inserting or deleting rows or columns also looks at all rows again. With a heavy filter, such as one over very many rows or long texts, a hidden row may stay hidden until you choose **Reapply**.
 
 Filters by the largest or smallest numbers, by the average, or by a period such as **Last month** keep the limits they had when you applied them. Choose **Reapply** to use the current numbers and date.
 

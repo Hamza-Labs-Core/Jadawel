@@ -7,12 +7,14 @@ use jadawel_core::edit::{
     FILTER_TIME_MESSAGE, LIST_MESSAGE, TARGET_MESSAGE,
 };
 use jadawel_core::filter::{
-    is_date, Condition, DateGroup, FilterCompare, FilterRule, FilterTest, MovingKind, MovingRule,
-    TopRule,
+    is_date, AutoFilter, Condition, DateGroup, FilterCompare, FilterRule, FilterTest, MovingKind,
+    MovingRule, TopRule,
 };
 use jadawel_core::model::{Cell, CellValue, Color, MergedRange};
 use jadawel_core::rules::{Compare, Period, ReadyLook, RuleSpec, RuleTest};
-use jadawel_core::{write_xlsx, CivilDate, EditSession, SecurityLimits, StylePatch};
+use jadawel_core::{
+    write_xlsx, CivilDate, EditSession, SecurityLimits, StylePatch, TableAutoFilter,
+};
 use std::collections::BTreeSet;
 use FilterTest as T;
 use MovingKind as M;
@@ -325,8 +327,9 @@ fn rows_are_shown_by_the_color_of_a_cell_or_its_text() {
     paint(&mut s, 2, Some(red), None);
     paint(&mut s, 4, Some(red), None);
     paint(&mut s, 5, Some(blue), Some(red));
-    let [cells, texts] = s.filter_colors(0, all(), TONS);
-    assert_eq!((cells, texts), (vec![red, blue], vec![red]));
+    let found = s.filter_colors(0, all(), TONS);
+    assert_eq!((found.cells, found.texts), (vec![red, blue], vec![red]));
+    assert!(!found.has_more);
 
     let formats = s.workbook().dxf_styles.len();
     s.filter_color(0, all(), TONS, red, false).unwrap();
@@ -364,7 +367,7 @@ fn the_color_of_a_formatting_rule_counts() {
     let green = spec.format.fill_color.unwrap();
     let cells = MergedRange::clamped(1, TONS, 6, TONS);
     s.add_format_rule(0, &[cells], &spec).unwrap();
-    assert_eq!(s.filter_colors(0, all(), TONS)[0], [green]);
+    assert_eq!(s.filter_colors(0, all(), TONS).cells, [green]);
     s.filter_color(0, all(), TONS, green, false).unwrap();
     assert_eq!(shown(&s), [2, 3]);
 }
@@ -737,6 +740,83 @@ fn a_word_is_found_in_a_quarter_of_a_million_long_texts() {
     for row in [1, 2, 3, last - 2, last - 1, last] {
         assert_eq!(sheet.is_row_hidden(row), row % 3 == 2, "{row}");
     }
+}
+
+#[test]
+fn a_filter_from_a_file_with_too_many_rows_is_not_applied_in_part() {
+    let last = 130_000;
+    let over = || {
+        let s = orders();
+        conditions(&s, true, &[(T::Greater, "10")])
+    };
+    // The numbers are in the first and the last row, and the last one should be hidden.
+    let book = |columns: &[u32], last_cell: u32| {
+        let mut book = EditSession::new_blank(false).workbook().clone();
+        let sheet = &mut book.sheets[0];
+        for (row, number) in [(1, 20.), (last_cell, 5.)] {
+            for col in 0..4 {
+                let cell = Cell {
+                    value: CellValue::Number(number),
+                    ..Default::default()
+                };
+                sheet.set_cell(row, col, cell);
+            }
+        }
+        let mut filter = AutoFilter::new(MergedRange::clamped(0, 0, last, 1));
+        filter.columns = columns.iter().map(|col| (*col, over())).collect();
+        sheet.auto_filter = Some(filter);
+        book
+    };
+    let is_refused = |s: &mut EditSession| {
+        let error = s.reapply_filter(0).unwrap_err().to_string();
+        assert!(error.contains(FILTER_TIME_MESSAGE), "{error}");
+        assert!(!s.can_undo());
+        assert!(!s.workbook().sheets[0].is_row_hidden(last));
+    };
+
+    let mut s = EditSession::from_workbook(book(&[0], last));
+    s.reapply_filter(0).unwrap();
+    assert!(s.workbook().sheets[0].is_row_hidden(last));
+    let mut s = EditSession::from_workbook(book(&[0, 1], last));
+    is_refused(&mut s);
+    // Another edit does not care.
+    put(&mut s, 1, 0, "30");
+    assert!(!s.workbook().sheets[0].is_row_hidden(1));
+    // The empty rows at the end of a long filter are no reason to refuse it.
+    let mut s = EditSession::from_workbook(book(&[0, 1], 1_000));
+    s.reapply_filter(0).unwrap();
+    assert!(s.workbook().sheets[0].is_row_hidden(1_000));
+
+    // The filter of a table on the same rows needs its part of the work.
+    let mut s = EditSession::from_workbook(book(&[0], last));
+    s.create_table(0, 0, 2, last, 3, Default::default())
+        .unwrap();
+    let mut both = s.workbook().clone();
+    let table = &mut both.sheets[0].tables[0];
+    table.autofilter = Some(TableAutoFilter {
+        raw_inner_xml: Some(
+            r#"<filterColumn colId="0"><customFilters><customFilter operator="greaterThan" val="10"/></customFilters></filterColumn>"#.into(),
+        ),
+        ..TableAutoFilter::simple(table.range)
+    });
+    is_refused(&mut EditSession::from_workbook(both));
+}
+
+#[test]
+fn a_condition_from_a_file_that_is_too_long_is_not_passed_over() {
+    let long = "a".repeat(256);
+    let file = filtered(&format!(
+        r#"<filterColumn colId="0"><customFilters><customFilter val="{long}"/></customFilters></filterColumn>"#
+    ));
+    let mut s = open(&file.bytes());
+    let before = shown(&s);
+    let error = s.reapply_filter(0).unwrap_err().to_string();
+    assert!(error.contains(CONDITION_LENGTH_MESSAGE), "{error}");
+    assert_eq!((shown(&s), s.can_undo()), (before, false));
+    // Another rule for the column takes its place.
+    let rule = conditions(&s, true, &[(T::Greater, "3")]);
+    s.filter_column(0, MergedRange::clamped(0, 0, 9, 1), 0, rule)
+        .unwrap();
 }
 
 #[test]

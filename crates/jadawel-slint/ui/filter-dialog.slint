@@ -37,7 +37,10 @@ export global FilterForm {
     in property <[FilterRow]> periods;
     in-out property <int> period;
     in property <[FilterRow]> colors;
+    /// -1 when none is chosen.
     in-out property <int> color;
+    /// There was no time to look for all of them.
+    in property <bool> more-colors;
     in-out property <string> list;
     in-out property <string> criteria;
     in-out property <string> target;
@@ -59,6 +62,7 @@ component FilterList inherits FocusScope {
     in property <[string]> names;
     /// The rows are chosen one by one, not one of them.
     in property <bool> ticks;
+    /// -1 for none, until a key or a click chooses one.
     in-out property <int> current;
     callback toggled(int);
     callback folded(int, bool) -> int;
@@ -84,14 +88,14 @@ component FilterList inherits FocusScope {
         else { root.scroll(root.top); }
     }
     public function start() {
-        root.go(root.current);
+        if (root.current < 0) { root.scroll(0); } else { root.go(root.current); }
         root.focus();
     }
     function fold(row: int, open: bool) { root.go(root.folded(row, open)); }
 
     focus-on-click: false;
     accessible-role: list; accessible-item-count: root.count;
-    accessible-label: root.title + (root.count > 0 ? " · " + root.text(root.current) + root.state-name(root.current) : "");
+    accessible-label: root.title + (root.count > 0 && root.current >= 0 ? " · " + root.text(root.current) + root.state-name(root.current) : "");
     key-pressed(ev) => {
         if (ev.text == Key.UpArrow) { root.go(root.current - 1); return accept; }
         if (ev.text == Key.DownArrow) { root.go(root.current + 1); return accept; }
@@ -194,13 +198,13 @@ export component FilterDialog inherits Rectangle {
             "اكتب التاريخ مثل \u{2068}2026-12-31\u{2069}. تحل \u{2068}*\u{2069} محل أي نص، و\u{2068}?\u{2069} محل حرف واحد.",
             "تُحسب كل صفوف العمود، حتى التي تخفيها تصفية عمود آخر.",
             "يبدأ الأسبوع يوم الأحد. اختر «إعادة التطبيق» في يوم آخر لتحديث الصفوف.",
-            FilterForm.colors.length == 0 ? "لا توجد ألوان في هذا العمود." : "تشمل الألوان ألوان الجداول وقواعد التنسيق.",
+            FilterForm.more-colors ? "لم يكفِ الوقت للعثور على كل الألوان." : FilterForm.colors.length == 0 ? "لا توجد ألوان في هذا العمود." : "تشمل الألوان ألوان الجداول وقواعد التنسيق.",
             "اكتب الشروط في خلايا أولًا: عنوان عمود من القائمة، وتحته شرط مثل \u{2068}>1000\u{2069}."]
         : ["Use the arrow keys to move and Space to select. Left and Right close and open years and months.",
             "Type a date as 2026-12-31. * stands for any text and ? for one character.",
             "All rows of the column count, also those that the filter of another column hides.",
             "Weeks begin on Sunday. Choose Reapply on another day to bring the rows up to date.",
-            FilterForm.colors.length == 0 ? "This column has no colors." : "The colors of tables and formatting rules count too.",
+            FilterForm.more-colors ? "Not all colors could be found in time." : FilterForm.colors.length == 0 ? "This column has no colors." : "The colors of tables and formatting rules count too.",
             "Type the conditions in cells first: a column title of the list, and under it a condition such as >1000."];
     pure function start(p: length, w: length) -> length { return Tokens.rtl ? 564px - p - w : p; }
     pure function has-part(part: int) -> bool {

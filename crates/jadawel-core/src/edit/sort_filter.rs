@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 use super::*;
-use crate::filter::{AutoFilter, ColorRule, FilterParts, FilterRule, Pass};
+use crate::filter::{AutoFilter, ColorRule, FilterColors, FilterParts, FilterRule, Pass};
 use icu_collator::Collator;
 use icu_locale_core::locale;
 use std::collections::BTreeSet;
@@ -141,7 +141,7 @@ impl EditSession {
     }
 
     /// The colors of the cells and those of the text in a column, without its title.
-    pub fn filter_colors(&self, index: usize, range: MergedRange, column: u32) -> [Vec<Color>; 2] {
+    pub fn filter_colors(&self, index: usize, range: MergedRange, column: u32) -> FilterColors {
         crate::filter::colors_in(
             &self.wb,
             index,
@@ -315,7 +315,7 @@ impl EditSession {
         })
     }
 
-    /// With `whole`, nothing changes when a filter takes too long for all rows.
+    /// With `whole`, nothing changes when a filter cannot be applied to all rows.
     fn change_rows(
         &mut self,
         index: usize,
@@ -344,9 +344,10 @@ impl EditSession {
         }
         if order.is_empty() {
             let pass = self.filter_pass(Pass::ON_REQUEST);
-            if !refresh_visibility(&mut self.wb, index, pass) && whole {
+            let problem = refresh_visibility(&mut self.wb, index, pass);
+            if let Some(problem) = problem.filter(|_| whole) {
                 change.swap(&mut self.wb);
-                return Err(invalid(FILTER_TIME_MESSAGE));
+                return Err(invalid(problem));
             }
         }
         let result = self.recalculate();
@@ -485,11 +486,15 @@ fn permute(sheet: &mut Sheet, first: u32, order: &[u32]) {
     recompute_sheet_extents(sheet);
 }
 
-/// Returns whether all rows were looked at. The others stay as they were.
-pub(super) fn refresh_visibility(wb: &mut Workbook, index: usize, mut pass: Pass) -> bool {
+/// Returns why some rows stay as they were, if there are any.
+pub(super) fn refresh_visibility(
+    wb: &mut Workbook,
+    index: usize,
+    mut pass: Pass,
+) -> Option<&'static str> {
     use crate::filter::{visibility, Visibility::Reapply};
     visibility(wb, &wb.sheets[index], Reapply, &mut pass).apply(&mut wb.sheets[index]);
-    pass.is_whole()
+    pass.problem()
 }
 
 enum Key {

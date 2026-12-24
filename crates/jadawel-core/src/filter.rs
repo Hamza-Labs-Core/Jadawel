@@ -13,8 +13,8 @@ mod colors;
 mod dates;
 mod moving;
 mod rule;
-pub use colors::ColorRule;
 pub(crate) use colors::{colors_in, Painted};
+pub use colors::{ColorRule, FilterColors};
 pub use dates::{is_date, DateGroup};
 pub use moving::{MovingKind, MovingRule};
 pub(crate) use rule::ReadyCondition;
@@ -386,6 +386,13 @@ impl AutoFilter {
             })
             .collect()
     }
+    /// Excel does not write such a condition, and no pattern is made for it.
+    fn has_long_condition(&self) -> bool {
+        self.columns.values().any(|rule| match rule {
+            FilterRule::Conditions { list, .. } => !list.iter().all(Condition::is_short),
+            _ => false,
+        })
+    }
     fn has_colors(&self) -> bool {
         let mut rules = self.columns.values();
         rules.any(|rule| matches!(rule, FilterRule::Color(_)))
@@ -747,6 +754,8 @@ pub(crate) struct Pass {
     work: u64,
     /// Some rows stay as they were because there was too much to do.
     ran_out: bool,
+    /// Some rows stay as they were because a condition from a file is too long.
+    is_too_long: bool,
 }
 
 impl Pass {
@@ -765,9 +774,18 @@ impl Pass {
         }
     }
 
-    /// Whether all rows were looked at.
+    /// Whether all was looked at.
     pub(crate) fn is_whole(&self) -> bool {
-        !self.ran_out && self.work <= rule::MAX_WORK
+        self.problem().is_none()
+    }
+
+    /// Why some rows stay as they were.
+    pub(crate) fn problem(&self) -> Option<&'static str> {
+        if self.is_too_long {
+            return Some(CONDITION_LENGTH_MESSAGE);
+        }
+        let is_whole = !self.ran_out && self.work <= rule::MAX_WORK;
+        (!is_whole).then_some(crate::edit::FILTER_TIME_MESSAGE)
     }
 
     fn has_time(&mut self) -> bool {
@@ -838,6 +856,7 @@ pub(crate) fn visibility(
             return;
         }
         let preserved = filter.is_preserved();
+        pass.is_too_long |= !preserved && filter.has_long_condition();
         let mut ready = None;
         // Opening trusts the file, which does not say which rows were hidden for their color.
         let mut painted = (needs_colors && filter.has_colors())
@@ -872,6 +891,8 @@ pub(crate) fn visibility(
                     _ => own.contains(&row),
                 };
                 let stays = if preserved || remaining < cost {
+                    // Nothing is missed in the empty rows under the last cell of the sheet.
+                    pass.ran_out |= !preserved && row <= sheet.max_row;
                     None
                 } else {
                     remaining -= cost;

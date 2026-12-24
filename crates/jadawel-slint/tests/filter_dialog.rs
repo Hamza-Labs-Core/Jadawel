@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The filter of a column in its dialog: what it lists, the keyboard, and both languages.
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
-use jadawel_core::model::Color;
+use jadawel_core::filter::FilterRule;
+use jadawel_core::model::{Color, MergedRange};
 use jadawel_core::{parse_bytes, EditSession, SecurityLimits, StylePatch, Workbook};
 use jadawel_slint::{bind_editor, EditAction as A, FilterForm, JadawelEditor};
 use slint::platform::{Key, PointerEventButton, WindowEvent};
@@ -306,6 +307,78 @@ fn colors_are_looked_up_when_their_part_opens() {
     assert_eq!((form.get_part(), form.get_colors().row_count()), (4, 1));
     press(&w, Key::Return);
     assert_eq!((w.get_dialog().as_str(), shown(&w)), ("", vec![3]));
+}
+
+#[test]
+fn a_filter_is_not_replaced_by_a_color_that_nobody_chose() {
+    let [red, blue] = [Color::rgb(200, 0, 0), Color::rgb(0, 0, 200)];
+    let paint = |session: &mut EditSession, row, color| {
+        let fill = StylePatch {
+            fill_color: Some(Some(color)),
+            ..Default::default()
+        };
+        session.set_range_style(0, row, 2, row, 2, &fill).unwrap();
+    };
+    let list = MergedRange::clamped(0, 0, 4, 2);
+    let color = |w: &JadawelEditor| {
+        let form = w.global::<FilterForm>();
+        (form.get_colors().row_count(), form.get_color())
+    };
+
+    // No cell is red now, but the filter still looks for it.
+    let mut session = orders();
+    paint(&mut session, 3, red);
+    session.filter_color(0, list, 2, red, false).unwrap();
+    paint(&mut session, 3, blue);
+    let w = window(session, false);
+    assert!(w.invoke_navigate(0, 2, false));
+    w.invoke_run_command(FILTER);
+    assert_eq!(color(&w), (2, 1));
+    click(&w, "Apply");
+    let filter = saved(&w).sheets[0].auto_filter.clone().unwrap();
+    let FilterRule::Color(rule) = &filter.columns[&2] else {
+        panic!("{filter:?}");
+    };
+    assert_eq!(rule.color(&saved(&w)), Some(Some(red)));
+
+    // A list of values stays until a color is chosen.
+    for rtl in [false, true] {
+        let mut session = orders();
+        paint(&mut session, 3, red);
+        let values = std::collections::BTreeSet::from(["500".to_owned()]);
+        session.filter_values(0, list, 2, values).unwrap();
+        let w = window(session, rtl);
+        assert!(w.invoke_navigate(0, 2, false));
+        w.invoke_run_command(FILTER);
+        click(&w, ["Color", "اللون"][usize::from(rtl)]);
+        assert_eq!(color(&w), (1, -1));
+        press(&w, Key::Return);
+        assert_eq!(
+            w.get_message(),
+            ["Choose a color.", "اختر لونًا."][usize::from(rtl)]
+        );
+        assert_eq!(w.get_dialog(), "filter");
+        press(&w, Key::DownArrow);
+        press(&w, Key::Return);
+        assert_eq!((w.get_dialog().as_str(), shown(&w)), ("", vec![3]));
+    }
+}
+
+#[test]
+fn a_list_of_colors_that_is_not_whole_says_so() {
+    for (rtl, text) in [
+        (false, "Not all colors could be found in time."),
+        (true, "لم يكفِ الوقت للعثور على كل الألوان."),
+    ] {
+        let w = opened(rtl, 2);
+        click(&w, ["Color", "اللون"][usize::from(rtl)]);
+        w.global::<FilterForm>().set_more_colors(true);
+        let mut help = ElementHandle::find_by_element_id(&w, "FilterDialog::help");
+        assert_eq!(help.next().unwrap().accessible_label().unwrap(), text);
+        // The list is empty, and Apply does not claim more than that either.
+        press(&w, Key::Return);
+        assert_eq!(w.get_message(), text);
+    }
 }
 
 #[test]
