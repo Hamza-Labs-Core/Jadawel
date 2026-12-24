@@ -14,6 +14,7 @@ import { CellSize, SizeDialog, HeaderMenu } from "cell-size.slint";
 import { FormatPane } from "format-pane.slint";
 import { FindBar, FindCard } from "find-card.slint";
 import { TableForm, TableDialog } from "table-dialog.slint";
+import { RuleForm, RulesPane } from "rules-pane.slint";
 import { ColourDialog, NumberFormatDialog } from "format-dialogs.slint";
 export { Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, RecentFile, RecentFiles }
 
@@ -357,6 +358,7 @@ export component JadawelEditor inherits Window {
     public function toggle-rail() { root.rail-open = !root.rail-open; }
     public function toggle-inspector() {
         root.inspector-open = !root.inspector-open;
+        root.close-rules();
         if (root.in-pane) { root.focus-grid(); }
     }
     function run-action(a: EditAction, arg: int) {
@@ -369,10 +371,36 @@ export component JadawelEditor inherits Window {
     private property <string> colour-target;
     public function enter-pane() {
         if (root.update-installing || root.dialog != "" || !root.action(EditAction.commit,0)) { return; }
+        root.close-rules();
         root.inspector-open = true;
         root.in-pane = true;
         inspector.content-y = 0px;
         pane.start();
+    }
+    function close-rules() {
+        if (RuleForm.open) {
+            RuleForm.run("cancel",0,"");
+            RuleForm.open = false;
+        }
+    }
+    /// The rules for conditional formatting, instead of the format pane.
+    public function open-rules() {
+        if (root.update-installing || root.read-only || root.dialog != "" || !root.action(EditAction.commit,0)) { return; }
+        RuleForm.open = true;
+        root.inspector-open = true;
+        root.in-pane = true;
+        inspector.content-y = 0px;
+        rules.enter();
+    }
+    /// A color of the rule in the form.
+    function open-rule-color(target: string, start: color) {
+        colours.start = start;
+        root.open-colours(target);
+    }
+    private property <bool> coloring-rule: root.colour-target != "fill" && root.colour-target != "ink" && root.colour-target != "line";
+    function leave-colours() {
+        root.dismiss();
+        if (root.coloring-rule && RuleForm.open) { root.in-pane = true; rules.start(); }
     }
     function run-format(kind: string, value: string) {
         if (root.update-installing) { return; }
@@ -542,6 +570,7 @@ export component JadawelEditor inherits Window {
     }
     function choose-format() {
         if (root.update-installing) { return; }
+        root.close-rules();
         root.inspector-open = true;
         root.formats-open = !root.formats-open;
         inspector.content-y = 0px;
@@ -654,6 +683,7 @@ export component JadawelEditor inherits Window {
         { id: 77, ar: "بحث واستبدال", en: "Find and replace", keys: "Ctrl+H" },
         { id: 78, ar: "تنسيق كجدول", en: "Format as table", keys: "Ctrl+T" },
         { id: 79, ar: "تحويل الجدول إلى نطاق", en: "Convert table to range", keys: "" },
+        { id: 80, ar: "التنسيق الشرطي", en: "Conditional formatting", keys: "" },
     ];
     function run-command(id: int) {
         if id == 35 { root.show-chart(); return; }
@@ -667,6 +697,7 @@ export component JadawelEditor inherits Window {
         if (id == 40) { root.open-find(); return; }
         if (id == 77) { root.open-replace(); return; }
         if (id == 78) { root.open-table(); return; }
+        if (id == 80) { root.open-rules(); return; }
         if (id == 79) { TableForm.convert(); root.focus-grid(); return; }
         if (id == 41) { root.copy-selection(); root.focus-grid(); return; }
         if (id == 42) { root.open-about(); return; }
@@ -899,7 +930,7 @@ export component JadawelEditor inherits Window {
                 return reject;
             }
             if (root.dialog == "colour" || root.dialog == "number-format") {
-                if (ev.text == Key.Escape) { root.dismiss(); return accept; }
+                if (ev.text == Key.Escape) { if (root.dialog == "colour") { root.leave-colours(); } else { root.dismiss(); } return accept; }
                 if (ev.text == Key.Tab || ev.text == Key.Backtab) {
                     if (root.dialog == "colour") {
                         if (colours.wrap(ev.modifiers.shift || ev.text == Key.Backtab)) { return accept; }
@@ -1076,23 +1107,27 @@ export component JadawelEditor inherits Window {
                     visible: tools.width >= 740px; enabled: self.visible && !root.update-installing && !root.read-only;
                     text: root.ui-rtl ? "تنسيق كجدول" : "Format as table";
                     clicked => { root.open-table(); } }
+                IconButton { x: tools.start(570px,28px); y: 8px; icon: JadawelIcons.rules; directional: true; checked: RuleForm.open && root.inspector-open;
+                    visible: tools.width >= 774px; enabled: self.visible && !root.update-installing && !root.read-only;
+                    text: root.ui-rtl ? "التنسيق الشرطي" : "Conditional formatting";
+                    clicked => { if (self.checked) { root.close-rules(); root.focus-grid(); } else { root.open-rules(); } } }
                 // Where there is no room for these, the structure pane has them.
-                if tools.width >= 964px: Rectangle {
-                    x: tools.start(572px,1px); y: 12px; width: 1px; height: 20px; background: Tokens.border-control;
+                if tools.width >= 998px: Rectangle {
+                    x: tools.start(606px,1px); y: 12px; width: 1px; height: 20px; background: Tokens.border-control;
                 }
-                if tools.width >= 964px: IconButton { x: tools.start(580px,28px); y: 8px; icon: JadawelIcons.cut; enabled: !root.update-installing && !root.read-only;
+                if tools.width >= 998px: IconButton { x: tools.start(614px,28px); y: 8px; icon: JadawelIcons.cut; enabled: !root.update-installing && !root.read-only;
                     text: root.ui-rtl ? "قص" : "Cut";
                     clicked => { root.run-action(EditAction.cut,0); } }
-                if tools.width >= 964px: IconButton { x: tools.start(614px,28px); y: 8px; icon: EditIcons.copy; enabled: !root.update-installing;
+                if tools.width >= 998px: IconButton { x: tools.start(648px,28px); y: 8px; icon: EditIcons.copy; enabled: !root.update-installing;
                     text: root.ui-rtl ? "نسخ" : "Copy";
                     clicked => { root.copy-selection(); root.focus-grid(); } }
-                if tools.width >= 964px: IconButton { x: tools.start(648px,28px); y: 8px; icon: JadawelIcons.paste; enabled: !root.update-installing && !root.read-only;
+                if tools.width >= 998px: IconButton { x: tools.start(682px,28px); y: 8px; icon: JadawelIcons.paste; enabled: !root.update-installing && !root.read-only;
                     text: root.ui-rtl ? "لصق" : "Paste";
                     clicked => { root.run-action(EditAction.paste,0); } }
-                if tools.width >= 964px: IconButton { x: tools.start(682px,28px); y: 8px; icon: JadawelIcons.fill-down; enabled: !root.update-installing && !root.read-only;
+                if tools.width >= 998px: IconButton { x: tools.start(716px,28px); y: 8px; icon: JadawelIcons.fill-down; enabled: !root.update-installing && !root.read-only;
                     text: root.ui-rtl ? "تعبئة إلى الأسفل" : "Fill down";
                     clicked => { root.run-action(EditAction.fill-down,0); } }
-                if tools.width >= 964px: IconButton { x: tools.start(716px,28px); y: 8px; icon: root.sheet-rtl ? JadawelIcons.fill-left : JadawelIcons.fill-right; enabled: !root.update-installing && !root.read-only;
+                if tools.width >= 998px: IconButton { x: tools.start(750px,28px); y: 8px; icon: root.sheet-rtl ? JadawelIcons.fill-left : JadawelIcons.fill-right; enabled: !root.update-installing && !root.read-only;
                     text: root.ui-rtl ? root.fill-across-ar : root.fill-across-en;
                     clicked => { root.run-action(EditAction.fill-right,0); } }
                 // The page and the quick formats are at the opposite end.
@@ -1234,9 +1269,9 @@ export component JadawelEditor inherits Window {
                 Rectangle { x: root.ui-rtl ? 243px : 0px; width: 1px; height: 100%; background: Tokens.border-stage; }
                 inspector := Flickable {
                     width: 100%; height: 100%; content-width: self.width;
-                    content-height: max(self.height,sections.height);
+                    content-height: max(self.height,sections.height + rules.height);
                     sections := VerticalLayout {
-                        x: 0px; y: 0px; width: 244px; height: self.preferred-height;
+                        x: 0px; y: 0px; width: 244px; height: RuleForm.open ? 0px : self.preferred-height; visible: !RuleForm.open;
                         pane := FormatPane {
                             enabled: !root.update-installing;
                             format-index: root.format-index;
@@ -1268,6 +1303,16 @@ export component JadawelEditor inherits Window {
                             }
                         }
                         Rectangle { height: 1px; background: Tokens.border-card; }
+                    }
+                    rules := RulesPane {
+                        x: 0px; y: 0px; width: 244px; height: RuleForm.open ? self.preferred-height : 0px; visible: RuleForm.open;
+                        enabled: !root.update-installing && !root.read-only; keys: root.in-pane;
+                        leave => { RuleForm.open = false; root.focus-grid(); }
+                        more-colors(target, start) => { root.open-rule-color(target,start); }
+                        reveal(top, bottom) => {
+                            if (top < panel.absolute-position.y) { inspector.content-y += panel.absolute-position.y - top; }
+                            else if (bottom > panel.absolute-position.y + panel.height) { inspector.content-y -= bottom - panel.absolute-position.y - panel.height; }
+                        }
                     }
                 }
             }
@@ -1599,8 +1644,8 @@ export component JadawelEditor inherits Window {
         colours := ColourDialog {
             visible: root.dialog == "colour"; width: 100%; height: 100%;
             target: root.colour-target; message: root.message;
-            apply(colour) => { if (CellFormat.apply(root.colour-target,colour)) { root.dismiss(); } }
-            cancel => { root.dismiss(); }
+            apply(colour) => { if (CellFormat.apply(root.colour-target,colour)) { root.leave-colours(); } }
+            cancel => { root.leave-colours(); }
         }
         number-formats := NumberFormatDialog {
             visible: root.dialog == "number-format"; width: 100%; height: 100%;

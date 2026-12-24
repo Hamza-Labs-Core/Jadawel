@@ -11,6 +11,7 @@ fn main() {
     println!("cargo:rerun-if-changed=ui/cell-size.slint");
     println!("cargo:rerun-if-changed=ui/find-card.slint");
     println!("cargo:rerun-if-changed=ui/table-dialog.slint");
+    println!("cargo:rerun-if-changed=ui/rules-pane.slint");
     println!("cargo:rerun-if-changed=tests/embed_host.slint");
     println!("cargo:rerun-if-changed=../../assets/logo.png");
     // The UI tests find elements in the accessibility tree with the testing backend's

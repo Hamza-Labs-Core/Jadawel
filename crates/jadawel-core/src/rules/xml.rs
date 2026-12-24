@@ -1,0 +1,916 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Formatting rules in the form of the file: read one so that it can be changed, and write
+//! it as Excel does. A rule that would lose something on the way is [`RuleTest::Other`].
+use roxmltree::{Document, Node};
+
+use super::spec::*;
+use crate::edit::{check_formula_length, parse_literal_input, shift_formula_relative};
+use crate::keep::{child, elements, is_on, raw, tag_name, write_areas, Edits};
+use crate::model::{CellValue, Color, MergedRange, Workbook};
+use crate::parser::xlsx::parse_color_node;
+use crate::table::DxfStyle;
+use crate::table_xml::{escape_xml_attr, escape_xml_text};
+use crate::write::{argb_hex, cell_ref_a1, number};
+use crate::{JadawelError, Result};
+
+const BLOCK: &str = "conditionalFormatting";
+/// The extensions with rules in the newer form, and with the name of the newer half of one.
+const NEW_RULES: &str = "{78C0D931-6437-407d-A8EE-F0AAD7539E65}";
+const LINK: &str = "{B025F937-C7B1-47D3-B67F-A62EFF666E3E}";
+const X14: &str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main";
+const XM: &str = "http://schemas.microsoft.com/office/excel/2006/main";
+/// More rules than this are not looked at.
+const MAX_RULES: usize = 20_000;
+/// Excel's limit for a text in a formula.
+const MAX_TEXT: usize = 255;
+
+pub(crate) fn refuse(message: &str) -> JadawelError {
+    JadawelError::MalformedContent(message.into())
+}
+
+/// What a value is that somebody types for a rule. It is read as in a cell, and a part of a
+/// hundred and a date count as numbers too.
+fn typed(wb: &Workbook, text: &str) -> CellValue {
+    let share = text.trim().strip_suffix('%').map(str::trim_end);
+    if let Some(share) = share
+        .and_then(|n| n.parse().ok())
+        .filter(|n: &f64| n.is_finite())
+    {
+        return CellValue::Number(share / 100.);
+    }
+    match parse_literal_input(text) {
+        CellValue::Text(text) => {
+            let date = Some(&text).filter(|text| text.matches('-').count() >= 2);
+            let date =
+                date.and_then(|t| crate::hijri::parse_iso_datetime_to_serial(t, wb.date_1904));
+            date.map_or(CellValue::Text(text), CellValue::Number)
+        }
+        value => value,
+    }
+}
+
+fn quoted(text: &str) -> Result<String> {
+    if text.encode_utf16().count() > MAX_TEXT {
+        return Err(refuse(TEXT_LENGTH_MESSAGE));
+    }
+    Ok(format!("\"{}\"", text.replace('"', "\"\"")))
+}
+
+/// A formula as the file has it, if Excel takes it in a rule.
+fn formula(wb: &Workbook, text: &str) -> Result<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(refuse(VALUE_MESSAGE));
+    }
+    check_formula_length(text)?;
+    let depth = crate::formula::EvalLimits::default().max_depth;
+    if wb.parse_formula(text, depth).is_err() {
+        return Err(refuse(FORMULA_MESSAGE));
+    }
+    // What is left when the texts are out. A name of a sheet in quotes is never one.
+    let bare: String = text.split('"').step_by(2).collect();
+    const ERRORS: [&str; 7] = [
+        "#REF!", "#NULL!", "#DIV/0!", "#NUM!", "#VALUE!", "#NAME?", "#N/A",
+    ];
+    let bare = (ERRORS.iter()).fold(bare.to_uppercase(), |bare, error| bare.replace(error, ""));
+    if bare.contains('!') {
+        return Err(refuse(OTHER_SHEET_MESSAGE));
+    }
+    if bare.contains('[') {
+        return Err(refuse(TABLE_NAME_MESSAGE));
+    }
+    if bare.contains(['{', '#']) {
+        return Err(refuse(FORMULA_MESSAGE));
+    }
+    Ok(crate::formula::excel_names::to_file(text, &wb.own_functions).into_owned())
+}
+
+/// A typed value as the file has it.
+fn operand(wb: &Workbook, text: &str) -> Result<String> {
+    if let Some(text) = text.trim_start().strip_prefix('=') {
+        return formula(wb, text);
+    }
+    if text.trim().is_empty() {
+        return Err(refuse(VALUE_MESSAGE));
+    }
+    if let Some(text) = text.strip_prefix('\'') {
+        return quoted(text);
+    }
+    match typed(wb, text) {
+        CellValue::Number(n) => Ok(number(n)),
+        CellValue::Bool(b) => Ok(if b { "TRUE" } else { "FALSE" }.into()),
+        CellValue::Error(_) => Ok(text.trim().to_uppercase()),
+        _ => quoted(text),
+    }
+}
+
+/// The way back: how somebody would type what the file has.
+fn shown(wb: &Workbook, formula: &str) -> String {
+    let formula = formula.trim().trim_start_matches('=');
+    let is_plain = |f: &str| f.parse().is_ok_and(|n: f64| n.is_finite());
+    if is_plain(formula) || ["TRUE", "FALSE"].contains(&formula) {
+        return formula.to_owned();
+    }
+    if let Some(text) = text_in(formula) {
+        let is_text = matches!(typed(wb, &text), CellValue::Text(_));
+        let is_safe = is_text && !text.starts_with(['=', '\'']) && !text.trim().is_empty();
+        return if is_safe { text } else { format!("'{text}") };
+    }
+    format!("={}", wb.shown_formula(formula))
+}
+
+/// The text of a formula that is nothing but a text.
+fn text_in(formula: &str) -> Option<String> {
+    let inner = formula.strip_prefix('"')?.strip_suffix('"')?;
+    let is_one = !inner.replace("\"\"", "").contains('"');
+    is_one.then(|| inner.replace("\"\"", "\""))
+}
+
+/// The formula that says what a rule with a name says, as Excel writes it. `cell` is the
+/// first one of the rule.
+fn named_formula(test: &RuleTest, cell: &str) -> Result<Option<String>> {
+    let c = cell;
+    let formula = match test {
+        RuleTest::Text(kind, text) => {
+            if text.is_empty() {
+                return Err(refuse(VALUE_MESSAGE));
+            }
+            let text = quoted(text)?;
+            match kind {
+                TextTest::Contains => format!("NOT(ISERROR(SEARCH({text},{c})))"),
+                TextTest::NotContains => format!("ISERROR(SEARCH({text},{c}))"),
+                TextTest::Begins => format!("LEFT({c},LEN({text}))={text}"),
+                TextTest::Ends => format!("RIGHT({c},LEN({text}))={text}"),
+            }
+        }
+        RuleTest::Blank(true) => format!("LEN(TRIM({c}))=0"),
+        RuleTest::Blank(false) => format!("LEN(TRIM({c}))>0"),
+        RuleTest::Error(true) => format!("ISERROR({c})"),
+        RuleTest::Error(false) => format!("NOT(ISERROR({c}))"),
+        RuleTest::Date(period) => {
+            let month = |step: &str| {
+                format!("AND(MONTH({c})=MONTH(EDATE(TODAY(),{step})),YEAR({c})=YEAR(EDATE(TODAY(),{step})))")
+            };
+            match period {
+                Period::Yesterday => format!("FLOOR({c},1)=TODAY()-1"),
+                Period::Today => format!("FLOOR({c},1)=TODAY()"),
+                Period::Tomorrow => format!("FLOOR({c},1)=TODAY()+1"),
+                Period::Last7Days => {
+                    format!("AND(TODAY()-FLOOR({c},1)<=6,FLOOR({c},1)<=TODAY())")
+                }
+                Period::LastWeek => format!("AND(TODAY()-ROUNDDOWN({c},0)>=(WEEKDAY(TODAY())),TODAY()-ROUNDDOWN({c},0)<(WEEKDAY(TODAY())+7))"),
+                Period::ThisWeek => format!("AND(TODAY()-ROUNDDOWN({c},0)<=WEEKDAY(TODAY())-1,ROUNDDOWN({c},0)-TODAY()<=7-WEEKDAY(TODAY()))"),
+                Period::NextWeek => format!("AND(ROUNDDOWN({c},0)-TODAY()>(7-WEEKDAY(TODAY())),ROUNDDOWN({c},0)-TODAY()<(15-WEEKDAY(TODAY())))"),
+                Period::LastMonth => month("0-1"),
+                Period::ThisMonth => {
+                    format!("AND(MONTH({c})=MONTH(TODAY()),YEAR({c})=YEAR(TODAY()))")
+                }
+                Period::NextMonth => month("0+1"),
+            }
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(formula))
+}
+
+/// The type of such a rule, and its operator if it has one.
+fn type_of(test: &RuleTest) -> (&'static str, Option<&'static str>) {
+    match test {
+        RuleTest::Text(TextTest::Contains, _) => ("containsText", Some("containsText")),
+        RuleTest::Text(TextTest::NotContains, _) => ("notContainsText", Some("notContains")),
+        RuleTest::Text(TextTest::Begins, _) => ("beginsWith", Some("beginsWith")),
+        RuleTest::Text(TextTest::Ends, _) => ("endsWith", Some("endsWith")),
+        RuleTest::Blank(true) => ("containsBlanks", None),
+        RuleTest::Blank(false) => ("notContainsBlanks", None),
+        RuleTest::Error(true) => ("containsErrors", None),
+        RuleTest::Error(false) => ("notContainsErrors", None),
+        RuleTest::Date(_) => ("timePeriod", None),
+        RuleTest::Same(true) => ("duplicateValues", None),
+        RuleTest::Same(false) => ("uniqueValues", None),
+        RuleTest::Top { .. } => ("top10", None),
+        RuleTest::Average { .. } => ("aboveAverage", None),
+        RuleTest::Compare(compare, ..) => ("cellIs", Some(compare.name())),
+        RuleTest::Formula(_) | RuleTest::Other => ("expression", None),
+        RuleTest::Scale(_) => ("colorScale", None),
+        RuleTest::Bar { .. } => ("dataBar", None),
+        RuleTest::Icons { .. } => ("iconSet", None),
+    }
+}
+
+/// The type and the value of a limit in the file.
+fn limit(wb: &Workbook, limit: &Limit, is_high: bool) -> Result<(&'static str, Option<String>)> {
+    let share = |text: &str| {
+        let text = text.trim().trim_end_matches('%');
+        let share = text.trim_end().parse().ok();
+        let share = share.filter(|n: &f64| (0. ..=100.).contains(n));
+        share
+            .map(|n| Some(number(n)))
+            .ok_or_else(|| refuse(PERCENT_MESSAGE))
+    };
+    Ok(match limit {
+        Limit::Lowest => ("min", None),
+        Limit::Highest => ("max", None),
+        Limit::Automatic if is_high => ("autoMax", None),
+        Limit::Automatic => ("autoMin", None),
+        Limit::Percent(text) => ("percent", share(text)?),
+        Limit::Percentile(text) => ("percentile", share(text)?),
+        Limit::Number(text) => {
+            let value = operand(wb, text)?;
+            let is_formula = text.trim_start().starts_with('=');
+            if is_formula && shift_formula_relative(&value, 1, 1) != value {
+                return Err(refuse(ABSOLUTE_MESSAGE));
+            }
+            if !is_formula && value.parse::<f64>().is_err() {
+                return Err(refuse(NUMBER_MESSAGE));
+            }
+            ("num", Some(value))
+        }
+    })
+}
+
+/// The two halves of a rule. Only bars have a newer one.
+struct Written {
+    old: String,
+    new: Option<String>,
+}
+
+/// Write a rule whose formulas are for the cell `first`. `p` is the prefix of the file.
+fn write(
+    wb: &Workbook,
+    spec: &RuleSpec,
+    first: (u32, u32),
+    format: Option<usize>,
+    priority: i64,
+    p: &str,
+    id: &str,
+) -> Result<Written> {
+    let (kind, operator) = type_of(&spec.test);
+    let mut tag = format!(r#"<{p}cfRule type="{kind}""#);
+    let mut inner = String::new();
+    let mut new = None;
+    let mut attribute = |name: &str, value: &str| {
+        tag.push_str(&format!(r#" {name}="{}""#, escape_xml_attr(value)));
+    };
+    if let Some(format) = format.filter(|_| spec.test.has_format()) {
+        attribute("dxfId", &format.to_string());
+    }
+    attribute("priority", &priority.to_string());
+    if spec.stop && spec.test.has_format() {
+        attribute("stopIfTrue", "1");
+    }
+    if let Some(operator) = operator {
+        attribute("operator", operator);
+    }
+    let mut formulas = Vec::new();
+    let cfvo = |(kind, value): (&str, Option<String>), equal: bool| {
+        let value = value.map(|v| format!(r#" val="{}""#, escape_xml_attr(&v)));
+        let gte = if equal { "" } else { r#" gte="0""# };
+        format!(
+            r#"<{p}cfvo type="{kind}"{}{gte}/>"#,
+            value.unwrap_or_default()
+        )
+    };
+    let color_of = |name: &str, color: Color| format!(r#"<{name} rgb="{}"/>"#, argb_hex(color));
+    match &spec.test {
+        RuleTest::Other => return Err(refuse(OTHER_RULE_MESSAGE)),
+        RuleTest::Compare(compare, one, two) => {
+            formulas.push(operand(wb, one)?);
+            if compare.needs_two() {
+                formulas.push(operand(wb, two)?);
+                let numbers: Vec<f64> = formulas.iter().filter_map(|f| f.parse().ok()).collect();
+                if matches!(numbers[..], [low, high] if low > high) {
+                    formulas.reverse();
+                }
+            }
+        }
+        RuleTest::Formula(text) => {
+            let text = text.trim_start();
+            formulas.push(formula(wb, text.strip_prefix('=').unwrap_or(text))?);
+        }
+        RuleTest::Text(_, text) => attribute("text", text),
+        RuleTest::Date(period) => attribute("timePeriod", period.name()),
+        RuleTest::Blank(_) | RuleTest::Error(_) | RuleTest::Same(_) => {}
+        RuleTest::Top {
+            rank,
+            is_percent,
+            is_bottom,
+        } => {
+            let (most, message) = match is_percent {
+                true => (100, PERCENT_RANK_MESSAGE),
+                false => (1000, RANK_MESSAGE),
+            };
+            if !(1..=most).contains(rank) {
+                return Err(refuse(message));
+            }
+            if *is_percent {
+                attribute("percent", "1");
+            }
+            if *is_bottom {
+                attribute("bottom", "1");
+            }
+            attribute("rank", &rank.to_string());
+        }
+        RuleTest::Average {
+            is_above,
+            or_equal,
+            deviations,
+        } => {
+            if !is_above {
+                attribute("aboveAverage", "0");
+            }
+            if *or_equal {
+                attribute("equalAverage", "1");
+            }
+            if *deviations > 0 {
+                attribute("stdDev", &deviations.to_string());
+            }
+        }
+        RuleTest::Scale(points) => {
+            if !(2..=3).contains(&points.len()) {
+                return Err(refuse(VALUE_MESSAGE));
+            }
+            let mut colors = String::new();
+            inner = format!("<{p}colorScale>");
+            for (at, (point, color)) in points.iter().enumerate() {
+                inner.push_str(&cfvo(limit(wb, point, at > 0)?, true));
+                colors.push_str(&color_of(&format!("{p}color"), *color));
+            }
+            inner.push_str(&format!("{colors}</{p}colorScale>"));
+        }
+        RuleTest::Bar {
+            low,
+            high,
+            color,
+            fades,
+            hides_value,
+        } => {
+            let ends = [limit(wb, low, false)?, limit(wb, high, true)?];
+            let shown = if *hides_value {
+                r#" showValue="0""#
+            } else {
+                ""
+            };
+            // Programs that do not know the newer half take these.
+            let old = ends.clone().map(|(kind, value)| match kind {
+                "autoMin" => ("min", None),
+                "autoMax" => ("max", None),
+                _ => (kind, value),
+            });
+            let old: String = old.into_iter().map(|end| cfvo(end, true)).collect();
+            let main = color_of(&format!("{p}color"), *color);
+            inner = format!(
+                r#"<{p}dataBar{shown}>{old}{main}</{p}dataBar><{p}extLst><{p}ext xmlns:x14="{X14}" uri="{LINK}"><x14:id>{id}</x14:id></{p}ext></{p}extLst>"#
+            );
+            let ends = ends.map(|(kind, value)| match value {
+                Some(value) => format!(
+                    r#"<x14:cfvo type="{kind}"><xm:f>{}</xm:f></x14:cfvo>"#,
+                    escape_xml_text(&value)
+                ),
+                None => format!(r#"<x14:cfvo type="{kind}"/>"#),
+            });
+            let red = Color::rgb(255, 0, 0);
+            let (style, line, negative_line) = match fades {
+                true => (
+                    r#" border="1" negativeBarBorderColorSameAsPositive="0""#,
+                    color_of("x14:borderColor", *color),
+                    color_of("x14:negativeBorderColor", red),
+                ),
+                false => (r#" gradient="0""#, String::new(), String::new()),
+            };
+            new = Some(format!(
+                r#"<x14:cfRule type="dataBar" id="{id}"><x14:dataBar minLength="0" maxLength="100"{style}{shown}>{}{line}{}{negative_line}{}</x14:dataBar></x14:cfRule>"#,
+                ends.concat(),
+                color_of("x14:negativeFillColor", red),
+                color_of("x14:axisColor", Color::rgb(0, 0, 0)),
+            ));
+        }
+        RuleTest::Icons {
+            set,
+            limits,
+            is_reversed,
+            hides_value,
+        } => {
+            if !super::SETS.contains(&&**set) || limits.len() + 1 != super::set_icons(set).len() {
+                return Err(refuse(VALUE_MESSAGE));
+            }
+            let shown = if *hides_value {
+                r#" showValue="0""#
+            } else {
+                ""
+            };
+            let reverse = if *is_reversed { r#" reverse="1""# } else { "" };
+            inner = format!(r#"<{p}iconSet iconSet="{set}"{shown}{reverse}>"#);
+            inner.push_str(&cfvo(("percent", Some("0".into())), true));
+            for (point, equal) in limits {
+                if matches!(point, Limit::Automatic | Limit::Lowest | Limit::Highest) {
+                    return Err(refuse(NUMBER_MESSAGE));
+                }
+                inner.push_str(&cfvo(limit(wb, point, true)?, *equal));
+            }
+            inner.push_str(&format!("</{p}iconSet>"));
+        }
+    }
+    formulas.extend(named_formula(&spec.test, &cell_ref_a1(first.0, first.1))?);
+    for formula in formulas {
+        inner.push_str(&format!(
+            "<{p}formula>{}</{p}formula>",
+            escape_xml_text(&formula)
+        ));
+    }
+    let old = match inner.is_empty() {
+        true => format!("{tag}/>"),
+        false => format!("{tag}>{inner}</{p}cfRule>"),
+    };
+    Ok(Written { old, new })
+}
+
+/// A rule in the file.
+struct Entry<'a, 'i> {
+    node: Node<'a, 'i>,
+    /// The newer half of a rule in the older form.
+    linked: Option<Node<'a, 'i>>,
+    /// It is only there in the newer form.
+    is_new: bool,
+}
+
+impl Entry<'_, '_> {
+    fn priority(&self) -> i64 {
+        let priority = self.node.attribute("priority");
+        priority
+            .and_then(|p| p.trim().parse().ok())
+            .unwrap_or(i64::MAX)
+    }
+
+    fn is_pivot(&self) -> bool {
+        let block = self.node.parent_element();
+        block.is_some_and(|block| is_on(block.attribute("pivot")))
+    }
+}
+
+fn text(node: Node<'_, '_>) -> Option<String> {
+    let text: String = node.children().filter_map(|n| n.text()).collect();
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+fn is_rule(node: &Node<'_, '_>) -> bool {
+    node.tag_name().name() == "cfRule"
+}
+
+fn entries<'a, 'i>(root: Node<'a, 'i>) -> Vec<Entry<'a, 'i>> {
+    let list = child(root, "extLst")
+        .into_iter()
+        .flat_map(|n| n.descendants());
+    let mut newer: Vec<Node<'a, 'i>> = list.filter(is_rule).collect();
+    let blocks = elements(root).filter(|n| n.tag_name().name() == BLOCK);
+    let mut all: Vec<Entry<'a, 'i>> = Vec::new();
+    for node in blocks.flat_map(elements).filter(is_rule) {
+        let id = node.descendants().find(|n| n.tag_name().name() == "id");
+        let id = id.and_then(text);
+        let is_half = |n: &Node<'_, '_>| id.is_some() && n.attribute("id") == id.as_deref();
+        let linked = newer.iter().position(is_half).map(|at| newer.remove(at));
+        all.push(Entry {
+            node,
+            linked,
+            is_new: false,
+        });
+    }
+    all.extend(newer.into_iter().map(|node| Entry {
+        node,
+        linked: None,
+        is_new: true,
+    }));
+    all
+}
+
+fn areas_of(node: Node<'_, '_>) -> Vec<MergedRange> {
+    let Some(block) = node.parent_element() else {
+        return Vec::new();
+    };
+    let areas = match child(block, "sqref") {
+        Some(list) => text(list),
+        None => block.attribute("sqref").map(str::to_owned),
+    };
+    let areas = areas.as_deref().and_then(crate::keep::read_areas);
+    areas.unwrap_or_default()
+}
+
+/// A limit as it would be typed.
+fn read_limit(wb: &Workbook, node: Node<'_, '_>) -> Option<Limit> {
+    let value = node.attribute("val").map(str::to_owned);
+    let value = value.or_else(|| child(node, "f").and_then(text));
+    let share = || {
+        let value = value.clone()?;
+        let is_share = value
+            .trim()
+            .parse()
+            .is_ok_and(|n: f64| (0. ..=100.).contains(&n));
+        is_share.then(|| value.trim().to_owned())
+    };
+    Some(match node.attribute("type")? {
+        "min" => Limit::Lowest,
+        "max" => Limit::Highest,
+        "autoMin" | "autoMax" => Limit::Automatic,
+        "percent" => Limit::Percent(share()?),
+        "percentile" => Limit::Percentile(share()?),
+        "num" | "formula" => Limit::Number(shown(wb, value.as_deref()?)),
+        _ => return None,
+    })
+}
+
+fn named<'a, 'i>(node: Node<'a, 'i>, name: &'a str) -> impl Iterator<Item = Node<'a, 'i>> {
+    elements(node).filter(move |n| n.tag_name().name() == name)
+}
+
+/// What a rule looks for. `None` if it says more than can be written again.
+fn read_test(wb: &Workbook, entry: &Entry<'_, '_>, first: Option<(u32, u32)>) -> Option<RuleTest> {
+    let node = entry.node;
+    if entry.is_new {
+        return None;
+    }
+    let is_off = |node: Node<'_, '_>, name: &str| {
+        node.attribute(name)
+            .is_some_and(|value| !is_on(Some(value)))
+    };
+    let color = |node| parse_color_node(node, &wb.theme_colors, &wb.indexed_colors);
+    let formulas: Vec<String> = named(node, "formula").filter_map(text).collect();
+    let mut tests = Vec::new();
+    match node.attribute("type")? {
+        "cellIs" => {
+            let name = node.attribute("operator")?;
+            let compare = Compare::ALL.into_iter().find(|c| c.name() == name)?;
+            let mut values = formulas.iter().map(|f| shown(wb, f));
+            let one = values.next()?;
+            let two = match compare.needs_two() {
+                true => values.next()?,
+                false => String::new(),
+            };
+            return Some(RuleTest::Compare(compare, one, two));
+        }
+        "expression" => {
+            let formula = formulas.first()?.trim_start_matches('=');
+            return Some(RuleTest::Formula(format!("={}", wb.shown_formula(formula))));
+        }
+        "top10" => {
+            return Some(RuleTest::Top {
+                rank: node.attribute("rank")?.parse().ok()?,
+                is_percent: is_on(node.attribute("percent")),
+                is_bottom: is_on(node.attribute("bottom")),
+            })
+        }
+        "aboveAverage" => {
+            return Some(RuleTest::Average {
+                is_above: !is_off(node, "aboveAverage"),
+                or_equal: is_on(node.attribute("equalAverage")),
+                deviations: node.attribute("stdDev").map_or(Ok(0), str::parse).ok()?,
+            })
+        }
+        "duplicateValues" => return Some(RuleTest::Same(true)),
+        "uniqueValues" => return Some(RuleTest::Same(false)),
+        "colorScale" => {
+            let node = child(node, "colorScale")?;
+            let limits: Option<Vec<Limit>> =
+                named(node, "cfvo").map(|n| read_limit(wb, n)).collect();
+            let colors: Option<Vec<Color>> = named(node, "color").map(color).collect();
+            let (limits, colors) = (limits?, colors?);
+            let is_whole = limits.len() == colors.len() && (2..=3).contains(&limits.len());
+            return is_whole.then(|| RuleTest::Scale(limits.into_iter().zip(colors).collect()));
+        }
+        "dataBar" => return read_bar(wb, entry),
+        "iconSet" => {
+            let node = child(node, "iconSet")?;
+            let set = node.attribute("iconSet").unwrap_or("3TrafficLights1");
+            let limits = named(node, "cfvo").skip(1);
+            let limits: Option<Vec<(Limit, bool)>> = limits
+                .map(|n| Some((read_limit(wb, n)?, !is_off(n, "gte"))))
+                .collect();
+            let limits = limits?;
+            let is_whole = limits.len() + 1 == super::set_icons(set).len();
+            let is_plain = super::SETS.contains(&set) && !is_on(node.attribute("custom"));
+            return (is_whole && is_plain).then(|| RuleTest::Icons {
+                set: set.to_owned(),
+                limits,
+                is_reversed: is_on(node.attribute("reverse")),
+                hides_value: is_off(node, "showValue"),
+            });
+        }
+        // The rest is a name for a formula. Other programs may write another one, which
+        // then says what is really meant.
+        "containsText" | "notContainsText" | "beginsWith" | "endsWith" => {
+            let text = node.attribute("text")?;
+            tests.extend(TextTest::ALL.map(|kind| RuleTest::Text(kind, text.to_owned())));
+        }
+        "timePeriod" => {
+            let name = node.attribute("timePeriod")?;
+            let period = Period::ALL.into_iter().find(|p| p.name() == name)?;
+            tests.push(RuleTest::Date(period));
+        }
+        _ => tests.extend(
+            [true, false]
+                .into_iter()
+                .flat_map(|is_so| [RuleTest::Blank(is_so), RuleTest::Error(is_so)]),
+        ),
+    }
+    let kind = node.attribute("type")?;
+    let test = tests.into_iter().find(|test| type_of(test).0 == kind)?;
+    let (row, col) = first?;
+    let expected = named_formula(&test, &cell_ref_a1(row, col)).ok()??;
+    formulas
+        .first()?
+        .eq_ignore_ascii_case(&expected)
+        .then_some(test)
+}
+
+fn read_bar(wb: &Workbook, entry: &Entry<'_, '_>) -> Option<RuleTest> {
+    let node = child(entry.node, "dataBar")?;
+    let color = |node: Node<'_, '_>, name: &str| {
+        parse_color_node(child(node, name)?, &wb.theme_colors, &wb.indexed_colors)
+    };
+    let main = color(node, "color")?;
+    let mut fades = true;
+    let mut ends = node;
+    if let Some(half) = entry.linked {
+        ends = child(half, "dataBar")?;
+        fades = ends.attribute("gradient").is_none_or(|v| is_on(Some(v)));
+        let has = |name: &str, usual: &[Option<&str>]| usual.contains(&ends.attribute(name));
+        let is_or_none = |name: &str, usual: Color| color(ends, name).is_none_or(|c| c == usual);
+        let red = Color::rgb(255, 0, 0);
+        let has_line = is_on(ends.attribute("border"));
+        let is_usual = has("minLength", &[Some("0")])
+            && has("maxLength", &[Some("100")])
+            && has("axisPosition", &[None, Some("automatic")])
+            && has("direction", &[None, Some("context")])
+            && !is_on(ends.attribute("negativeBarColorSameAsPositive"))
+            && has_line == fades
+            && is_or_none("fillColor", main)
+            && is_or_none("borderColor", main)
+            && is_or_none("negativeFillColor", red)
+            && is_or_none("negativeBorderColor", red)
+            && is_or_none("axisColor", Color::rgb(0, 0, 0));
+        if !is_usual {
+            return None;
+        }
+    } else if node.has_attribute("minLength") || node.has_attribute("maxLength") {
+        return None;
+    }
+    let limits: Option<Vec<Limit>> = named(ends, "cfvo").map(|n| read_limit(wb, n)).collect();
+    let [low, high] = <[Limit; 2]>::try_from(limits?).ok()?;
+    let hides = |node: Node<'_, '_>| {
+        let shown = node.attribute("showValue");
+        shown.is_some_and(|value| !is_on(Some(value)))
+    };
+    Some(RuleTest::Bar {
+        low,
+        high,
+        color: main,
+        fades,
+        hides_value: hides(node) || hides(ends),
+    })
+}
+
+fn info(wb: &Workbook, id: usize, entry: &Entry<'_, '_>) -> RuleInfo {
+    let node = entry.node;
+    let areas = areas_of(node);
+    let anchor = crate::keep::anchor(&areas);
+    let format = node.attribute("dxfId").and_then(|id| id.parse().ok());
+    let known = format.map_or(Some(DxfStyle::default()), |id: usize| {
+        wb.dxf_styles.get(id).cloned()
+    });
+    let is_relative = |node: Node<'_, '_>| {
+        let mut formulas = named(node, "formula").filter_map(text);
+        formulas.any(|f| !shift_formula_relative(&f, 1, 1).eq_ignore_ascii_case(&f))
+    };
+    let is_known = known.as_ref().is_some_and(|format| !format.has_other_fill)
+        && !areas.is_empty()
+        && (anchor.is_some() || !is_relative(node));
+    let test = read_test(wb, entry, anchor).filter(|_| is_known);
+    RuleInfo {
+        id,
+        spec: RuleSpec {
+            test: test.unwrap_or(RuleTest::Other),
+            format: known.unwrap_or_default(),
+            stop: is_on(node.attribute("stopIfTrue")),
+        },
+        areas,
+        anchor,
+        is_pivot: entry.is_pivot(),
+    }
+}
+
+/// The rules of a sheet, in the order in which they are looked at. Their numbers hold until
+/// one of them changes.
+pub fn sheet_rules(wb: &Workbook, index: usize) -> Vec<RuleInfo> {
+    let Some(xml) = crate::keep::sheet_with_rules(wb, index) else {
+        return Vec::new();
+    };
+    let Ok(doc) = Document::parse(&xml) else {
+        return Vec::new();
+    };
+    let entries = entries(doc.root_element());
+    if entries.len() > MAX_RULES {
+        return Vec::new();
+    }
+    let mut all: Vec<(i64, RuleInfo)> = (entries.iter().enumerate())
+        .map(|(id, entry)| (entry.priority(), info(wb, id, entry)))
+        .collect();
+    all.sort_by_key(|(priority, _)| *priority);
+    all.into_iter().map(|(_, info)| info).collect()
+}
+
+/// The rules of a sheet on their own, as they are changed.
+pub(crate) struct Draft(pub String);
+
+impl Draft {
+    /// Change the text with what `edit` finds in it.
+    fn change(
+        &mut self,
+        edit: impl FnOnce(Node<'_, '_>, &mut Edits<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let doc = Document::parse(&self.0).map_err(|_| refuse(RULE_GONE_MESSAGE))?;
+        let mut edits = Edits::new(&self.0);
+        edit(doc.root_element(), &mut edits)?;
+        let new = edits.finish();
+        drop(doc);
+        self.0 = new;
+        Ok(())
+    }
+
+    /// Add a rule for `areas`, whose formulas are written for the cell `first`.
+    pub fn add(
+        &mut self,
+        wb: &Workbook,
+        spec: &RuleSpec,
+        areas: &[MergedRange],
+        first: (u32, u32),
+        format: Option<usize>,
+        priority: i64,
+    ) -> Result<()> {
+        let id = crate::keep::part_id(&self.0, 0);
+        self.change(|root, edits| {
+            let name = tag_name(&raw(root)[1..]);
+            let p = name.strip_suffix("worksheet").unwrap_or_default();
+            let rule = write(wb, spec, first, format, priority, p, &id)?;
+            let sqref = write_areas(areas);
+            let old = format!(r#"<{p}{BLOCK} sqref="{sqref}">{}</{p}{BLOCK}>"#, rule.old);
+            let list = child(root, "extLst");
+            let new = rule.new.map(|new| {
+                format!(
+                    r#"<x14:{BLOCK} xmlns:x14="{X14}" xmlns:xm="{XM}">{new}<xm:sqref>{sqref}</xm:sqref></x14:{BLOCK}>"#
+                )
+            });
+            let Some(new) = new else {
+                match list {
+                    Some(list) => edits.replace(list.range().start..list.range().start, old),
+                    None => edits.append(root, &old),
+                }
+                return Ok(());
+            };
+            let mut lists = list.into_iter().flat_map(|n| n.descendants());
+            let newer = lists.find(|n| n.tag_name().name() == "conditionalFormattings");
+            let ext = format!(
+                r#"<{p}ext xmlns:x14="{X14}" uri="{NEW_RULES}"><x14:conditionalFormattings>{new}</x14:conditionalFormattings></{p}ext>"#
+            );
+            match (list, newer) {
+                (Some(list), Some(newer)) => {
+                    edits.replace(list.range().start..list.range().start, old);
+                    edits.append(newer, &new);
+                }
+                (Some(list), None) => {
+                    edits.replace(list.range().start..list.range().start, old);
+                    edits.append(list, &ext);
+                }
+                _ => edits.append(root, &format!("{old}<{p}extLst>{ext}</{p}extLst>")),
+            }
+            Ok(())
+        })
+    }
+
+    /// Make room for a rule with this priority: the ones from there on come after it. Those
+    /// of a pivot table cannot, so then it goes behind all of them. Returns the priority
+    /// that it can have.
+    pub fn make_room(&mut self, mut priority: i64) -> Result<i64> {
+        let wanted = priority;
+        self.change(|root, edits| {
+            let all = entries(root);
+            if all.len() >= MAX_RULES {
+                return Err(refuse(TOO_MANY_MESSAGE));
+            }
+            if all.iter().all(|entry| entry.priority() != wanted) {
+                return Ok(());
+            }
+            let numbers = all.iter().map(Entry::priority).filter(|p| *p < i64::MAX);
+            if all.iter().any(Entry::is_pivot) {
+                priority = numbers.max().map_or(1, |last| last.saturating_add(1));
+                return Ok(());
+            }
+            let after = all.iter().filter(|entry| entry.priority() >= wanted);
+            for entry in after.filter(|entry| entry.priority() < i64::MAX) {
+                let next = (entry.priority() + 1).to_string();
+                edits.attribute(entry.node, "priority", Some(&next));
+            }
+            Ok(())
+        })?;
+        Ok(priority)
+    }
+
+    /// Take rules out. Returns the priority of the last one.
+    pub fn remove(&mut self, ids: &[usize]) -> Result<i64> {
+        let mut priority = 1;
+        self.change(|root, edits| {
+            let all = entries(root);
+            for id in ids {
+                let entry = all.get(*id).ok_or_else(|| refuse(RULE_GONE_MESSAGE))?;
+                priority = entry.priority();
+                edits.remove(entry.node);
+                if let Some(half) = entry.linked {
+                    edits.remove(half);
+                }
+            }
+            Ok(())
+        })?;
+        self.0 = crate::keep::tidy_rules(std::mem::take(&mut self.0));
+        Ok(priority)
+    }
+
+    /// Put a rule one place earlier or later. Returns whether there was a place.
+    pub fn shift(&mut self, id: usize, is_up: bool) -> Result<bool> {
+        let mut moved = false;
+        self.change(|root, edits| {
+            let all = entries(root);
+            let mut order: Vec<usize> = (0..all.len()).collect();
+            order.sort_by_key(|id| all[*id].priority());
+            let at = order.iter().position(|other| *other == id);
+            let at = at.ok_or_else(|| refuse(RULE_GONE_MESSAGE))?;
+            let other = if is_up {
+                at.checked_sub(1)
+            } else {
+                Some(at + 1)
+            };
+            let Some(other) = other.filter(|other| *other < order.len()) else {
+                return Ok(());
+            };
+            moved = true;
+            order.swap(at, other);
+            let (one, two) = (&all[order[at]], &all[order[other]]);
+            if one.is_pivot() || two.is_pivot() {
+                return Err(refuse(PIVOT_MESSAGE));
+            }
+            let mut set = |entry: &Entry<'_, '_>, priority: i64| {
+                edits.attribute(entry.node, "priority", Some(&priority.to_string()));
+            };
+            let numbers = [one.priority(), two.priority()];
+            if numbers[0] != numbers[1] && !numbers.contains(&i64::MAX) {
+                set(one, numbers[1]);
+                set(two, numbers[0]);
+                return Ok(());
+            }
+            // Some have the same number, or none. Then all of them get new ones.
+            if all.iter().any(Entry::is_pivot) {
+                return Err(refuse(PIVOT_MESSAGE));
+            }
+            for (at, id) in order.iter().enumerate() {
+                set(&all[*id], at as i64 + 1);
+            }
+            Ok(())
+        })?;
+        Ok(moved)
+    }
+}
+
+/// Whether the formulas of a rule count from its first cell.
+pub(crate) fn depends_on_place(test: &RuleTest) -> bool {
+    let is_relative = |typed: &String| {
+        let formula = typed.trim_start().strip_prefix('=');
+        formula.is_some_and(|f| !shift_formula_relative(f, 1, 1).eq_ignore_ascii_case(f))
+    };
+    match test {
+        RuleTest::Text(..) | RuleTest::Date(_) | RuleTest::Blank(_) | RuleTest::Error(_) => true,
+        RuleTest::Compare(_, one, two) => is_relative(one) || is_relative(two),
+        RuleTest::Formula(text) => {
+            is_relative(&format!("={}", text.trim_start().trim_start_matches('=')))
+        }
+        _ => false,
+    }
+}
+
+/// The same rule for another first cell. `None` if a formula would leave the sheet.
+pub(crate) fn moved(test: &RuleTest, from: (u32, u32), to: (u32, u32)) -> Option<RuleTest> {
+    let moved = |typed: &String| {
+        let Some(formula) = typed.trim_start().strip_prefix('=') else {
+            return Some(typed.clone());
+        };
+        let new = crate::keep::relative(formula, from, to);
+        let lost = |text: &str| text.matches("#REF!").count();
+        (lost(&new) == lost(formula)).then(|| format!("={new}"))
+    };
+    Some(match test {
+        RuleTest::Compare(compare, one, two) => {
+            RuleTest::Compare(*compare, moved(one)?, moved(two)?)
+        }
+        RuleTest::Formula(text) => {
+            let text = text.trim_start().trim_start_matches('=');
+            RuleTest::Formula(moved(&format!("={text}"))?)
+        }
+        test => test.clone(),
+    })
+}

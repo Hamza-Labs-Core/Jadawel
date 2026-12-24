@@ -12,13 +12,18 @@ use chrono::NaiveDateTime;
 use crate::edit::shift_formula_relative;
 use crate::formula::ast::BinaryOp;
 use crate::formula::eval::{holds, Checks, Shared};
-use crate::keep::{Kept, Step};
+use crate::keep::{Kept, OwnRules, Step};
 use crate::model::{BorderEdge, CellStyle, CellValue, Color, MergedRange, Workbook};
 use crate::table::DxfStyle;
 
 mod icons;
 mod read;
-pub use icons::{Icon, Shape};
+mod spec;
+mod xml;
+pub use icons::{set_icons, Icon, Shape, SETS};
+pub use spec::*;
+pub use xml::sheet_rules;
+pub(crate) use xml::{depends_on_place, moved, refuse, Draft};
 
 /// How many cells are remembered while somebody scrolls.
 const MAX_CELLS: usize = 200_000;
@@ -332,10 +337,19 @@ enum Found {
 struct Rules {
     list: Vec<Rule>,
     fails: Vec<AtomicU8>,
-    kept: Arc<Kept>,
+    kept: Option<Arc<Kept>>,
+    own: Option<Arc<OwnRules>>,
     steps: Vec<Arc<Step>>,
     name: String,
     moved: bool,
+}
+
+fn same<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 impl Rules {
@@ -347,8 +361,8 @@ impl Rules {
                 .iter()
                 .zip(&wb.steps)
                 .all(|(a, b)| Arc::ptr_eq(a, b));
-        let kept = sheet.kept.as_ref();
-        kept.is_some_and(|kept| Arc::ptr_eq(kept, &self.kept))
+        same(&sheet.kept, &self.kept)
+            && same(&sheet.rules, &self.own)
             && same_steps
             && self.name == *sheet.name
             && self.moved == sheet.moved
@@ -389,7 +403,10 @@ impl SheetRules {
         now: Option<NaiveDateTime>,
         before: Option<&Self>,
     ) -> Option<Arc<Self>> {
-        let kept = wb.sheets.get(sheet)?.kept.as_ref()?;
+        let page = wb.sheets.get(sheet)?;
+        if page.kept.is_none() && page.rules.is_none() {
+            return None;
+        }
         let same = before.filter(|before| before.rules.is_for(wb, sheet));
         let rules = match same {
             Some(before) => Arc::clone(&before.rules),
@@ -398,7 +415,8 @@ impl SheetRules {
                 Arc::new(Rules {
                     fails: list.iter().map(|_| AtomicU8::new(0)).collect(),
                     list,
-                    kept: Arc::clone(kept),
+                    kept: page.kept.clone(),
+                    own: page.rules.clone(),
                     steps: wb.steps.clone(),
                     name: wb.sheets[sheet].name.to_string(),
                     moved: wb.sheets[sheet].moved,

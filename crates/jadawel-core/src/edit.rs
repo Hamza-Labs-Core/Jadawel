@@ -8,6 +8,7 @@ mod cut;
 mod format;
 mod paste;
 mod replace;
+mod rules;
 mod size;
 mod sort_filter;
 mod tables;
@@ -57,7 +58,9 @@ pub use paste::{
 };
 
 pub use replace::{ReplaceIn, ReplaceReport};
+pub use rules::{read_rule_areas, rule_areas_text};
 pub use size::{HIDE_ALL_MESSAGE, MAX_COL_WIDTH_PX, MAX_ROW_HEIGHT_PX};
+pub use sort_filter::SORT_RULES_MESSAGE;
 pub use tables::{TableSetup, TABLE_ROOM_MESSAGE, TABLE_ROWS_MESSAGE};
 
 /// Shown when merged cells make a fill impossible. Same wording as Excel.
@@ -2589,6 +2592,10 @@ impl EditSession {
                 wb.drawing_change = DrawingChange::Rewritten;
             }
             dup.name = target_name.clone();
+            if dup.rules.is_some() {
+                let rules = crate::keep::alone(wb, sheet_idx);
+                dup.rules = Some(crate::keep::own_rules(wb, &target_name, rules));
+            }
             dup.opaque_tables.clear();
 
             let mut next_id = wb.next_table_id();
@@ -3484,7 +3491,7 @@ const MAX_FORMULA_CHARS: usize = 8_192;
 /// Shown when a formula is longer than that.
 pub const FORMULA_LENGTH_MESSAGE: &str = "This formula is too long. Excel allows 8,192 characters.";
 
-fn check_formula_length(formula: &str) -> Result<()> {
+pub(crate) fn check_formula_length(formula: &str) -> Result<()> {
     let long = |text: &str| text.encode_utf16().count() > MAX_FORMULA_CHARS;
     // Prefixes make a function name less than ten times as long.
     if long(formula)
@@ -4063,7 +4070,7 @@ fn typed_value(wb: &Workbook, style_id: usize, raw: &str) -> CellValue {
         .map_or_else(|| parse_literal_input(raw), CellValue::Number)
 }
 
-fn parse_literal_input(raw: &str) -> CellValue {
+pub(crate) fn parse_literal_input(raw: &str) -> CellValue {
     let trimmed = raw.trim();
     if trimmed.eq_ignore_ascii_case("TRUE") {
         return CellValue::Bool(true);
@@ -4156,6 +4163,9 @@ fn approx_workbook_bytes(wb: &Workbook) -> usize {
             .saturating_add(192)
             .saturating_add(st.font.family.len())
             .saturating_add(st.num_fmt_code.as_ref().map_or(0, |s| s.len()));
+    }
+    for sheet in &wb.sheets {
+        total = total.saturating_add(sheet.rules.as_ref().map_or(0, |rules| rules.len()));
     }
     for d in &wb.dxf_styles {
         total = total

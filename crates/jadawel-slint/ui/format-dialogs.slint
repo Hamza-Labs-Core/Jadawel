@@ -32,8 +32,10 @@ export component Entry inherits Rectangle {
 }
 
 export component ColourDialog inherits Rectangle {
-    /// "fill", "ink" or "line".
+    /// "fill", "ink", "line", or a color of a formatting rule.
     in property <string> target;
+    /// The color of the rule.
+    in property <color> start;
     in property <string> message;
     callback apply(string);
     callback cancel();
@@ -45,7 +47,8 @@ export component ColourDialog inherits Rectangle {
     private property <int> cell: -1;
     private property <[color]> bases: [#6b7280, #b45309, #a16207, #4d7c0f, #047857, #0e7490, #1d4ed8, #6d28d9, #be185d, #b91c1c];
     private property <string> title: root.target == "fill" ? (Tokens.rtl ? "لون التعبئة" : "Fill color")
-        : root.target == "ink" ? (Tokens.rtl ? "لون النص" : "Text color") : (Tokens.rtl ? "لون الحدود" : "Border color");
+        : root.target == "ink" ? (Tokens.rtl ? "لون النص" : "Text color")
+        : root.target != "line" ? (Tokens.rtl ? "لون القاعدة" : "Color of the rule") : (Tokens.rtl ? "لون الحدود" : "Border color");
     pure function palette(index: int) -> color {
         return mod(index, 10) == 0 ? [#ffffff, #e5e7eb, #9ca3af, #6b7280, #374151, #000000][floor(index / 10)]
             : index < 10 ? root.bases[mod(index, 10)].mix(white, 0.12)
@@ -82,7 +85,8 @@ export component ColourDialog inherits Rectangle {
     public function open() {
         root.cell = -1;
         root.show(root.target == "fill" ? (CellFormat.has-fill ? CellFormat.fill : #e7f0fd)
-            : root.target == "ink" ? (CellFormat.has-ink ? CellFormat.ink : #080808) : CellFormat.line-colour);
+            : root.target == "ink" ? (CellFormat.has-ink ? CellFormat.ink : #080808)
+            : root.target == "line" ? CellFormat.line-colour : root.start);
         grid.focus();
     }
     /// Keep Tab inside the dialog. `true` when the focus went round.

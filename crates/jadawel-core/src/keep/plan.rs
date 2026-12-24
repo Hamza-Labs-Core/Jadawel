@@ -53,6 +53,8 @@ pub(super) struct SheetPlan<'a> {
     pub special: Option<Special>,
     /// Links to other parts that are written, without tables and the drawing.
     pub links: Vec<Link>,
+    /// The formatting rules, or `None` if they are the ones in the file.
+    pub rules: Option<super::rules::Written>,
     /// The links in cells, or `None` if they are the ones in the file.
     pub hyperlinks: Option<String>,
     pub lost: KindSet,
@@ -593,6 +595,9 @@ impl<'a> Plan<'a> {
             // A new sheet, or one without a part in the file.
             let mut own = std::mem::take(&mut self.sheets[index]);
             own.lost.add(sheet.unkept.kinds());
+            if super::written(wb, index, true).is_some_and(|rules| rules.lost) {
+                own.lost.insert(K::ConditionalFormatting);
+            }
             own.hyperlinks = hyperlinks(None, sheet, &[], &mut own, changed);
             self.sheets[index] = own;
             return Some(());
@@ -685,6 +690,10 @@ impl<'a> Plan<'a> {
                 }
                 continue;
             }
+            if is_rule(node) && sheet.rules.is_some() {
+                own.dropped.insert(node.range().start);
+                continue;
+            }
             let mut outcome = Outcome::default();
             if points_to_cells(node) && (sheet.moved || elsewhere.in_text(raw(node))) {
                 outcome = track.map_or_else(Outcome::lost, |track| adjust::element(track, node));
@@ -758,6 +767,10 @@ impl<'a> Plan<'a> {
             } else {
                 own.lost.add(losses::relationship(&link.kind));
             }
+        }
+        own.rules = super::written(wb, index, false);
+        if own.rules.as_ref().is_some_and(|rules| rules.lost) {
+            own.lost.insert(K::ConditionalFormatting);
         }
         own.hyperlinks = hyperlinks(Some(root), sheet, &links, &mut own, changed);
 
@@ -838,6 +851,7 @@ impl<'a> Plan<'a> {
             && !sheet.moved
             && own.dropped.is_empty()
             && own.edits.is_empty()
+            && own.rules.is_none()
             && own.hyperlinks.is_none();
         self.sheets[index] = own;
         Some(())

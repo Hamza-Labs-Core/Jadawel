@@ -93,7 +93,7 @@ pub(crate) fn saved_error(error: CellError) -> &'static str {
 
 /// A number as Excel reads it. It refuses a file with a very large or small one that is
 /// written out digit by digit.
-fn number(n: f64) -> String {
+pub(crate) fn number(n: f64) -> String {
     if n != 0.0 && !(1e-7..1e21).contains(&n.abs()) {
         format!("{n:E}")
     } else {
@@ -101,7 +101,7 @@ fn number(n: f64) -> String {
     }
 }
 
-fn argb_hex(c: Color) -> String {
+pub(crate) fn argb_hex(c: Color) -> String {
     format!("{:02X}{:02X}{:02X}{:02X}", c.a, c.r, c.g, c.b)
 }
 
@@ -1840,6 +1840,11 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
             }
             w.push_str("</mergeCells>")?;
         }
+        let rules = crate::keep::written(wb, idx, true);
+        if let Some(rules) = &rules {
+            w.charge_nodes(rules.old.matches('<').count())?;
+            w.push_str(&rules.old)?;
+        }
         if sheet.drawing_parts.is_some() || !sheet.charts.is_empty() {
             w.charge_nodes(1)?;
             w.push_str(&format!(r#"<drawing r:id="{drawing_id}"/>"#))?;
@@ -1861,9 +1866,20 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
             }
             w.push_str("</tableParts>")?;
         }
+        let new_rules = rules.map_or(String::new(), |rules| rules.new);
+        w.charge_nodes(new_rules.matches('<').count())?;
         if let Some(raw) = &sheet.filter_parts.extensions {
             w.charge_nodes(raw.matches('<').count())?;
-            w.push_str(raw)?;
+            // Into the same list, in front of the others.
+            let at = match raw.find("</").and_then(|_| raw.find('>')) {
+                Some(end) if !new_rules.is_empty() => end + 1,
+                _ => 0,
+            };
+            w.push_str(&raw[..at])?;
+            w.push_str(if at > 0 { &new_rules } else { "" })?;
+            w.push_str(&raw[at..])?;
+        } else if !new_rules.is_empty() {
+            w.push_str(&format!("<extLst>{new_rules}</extLst>"))?;
         }
         w.push_str("</worksheet>")?;
 

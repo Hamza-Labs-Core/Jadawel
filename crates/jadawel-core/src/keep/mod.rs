@@ -38,15 +38,18 @@ use crate::formula::excel_names::OwnFunctions;
 use crate::losses::{KindSet, LossKind};
 use crate::model::{Cell, CellValue, Sheet, Workbook};
 use crate::security::SecurityLimits;
+pub(crate) use adjust::part_id;
 use package::Archive;
 pub(crate) use results::{
     add as add_results, own_parts, print as parts_print, read as read_results, List,
 };
-pub(crate) use rules::sheet_with_rules;
+pub(crate) use rules::{
+    alone, can_sort, clear as clear_rules, own as own_rules, set as set_rules, sheet_with_rules,
+    tidy as tidy_rules, written, OwnRules,
+};
 pub(crate) use steps::Step;
-pub(crate) use steps::{anchor, read_areas};
-use xml::raw;
-pub(crate) use xml::{child, elements, is_on};
+pub(crate) use steps::{anchor, read_areas, relative, write_areas};
+pub(crate) use xml::{child, elements, is_on, raw, tag_name, Edits};
 
 const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";

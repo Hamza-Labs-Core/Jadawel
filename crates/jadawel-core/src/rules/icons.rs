@@ -46,6 +46,34 @@ const PINK: Color = Color::rgb(238, 156, 146);
 const BLACK: Color = Color::rgb(52, 56, 62);
 const BLUE: Color = Color::rgb(72, 126, 190);
 
+/// The sets that a rule can be given. Three more need the newer form of a rule, which is
+/// only read.
+pub const SETS: [&str; 17] = [
+    "3Arrows",
+    "3ArrowsGray",
+    "4Arrows",
+    "4ArrowsGray",
+    "5Arrows",
+    "5ArrowsGray",
+    "3TrafficLights1",
+    "3TrafficLights2",
+    "4TrafficLights",
+    "4RedToBlack",
+    "3Signs",
+    "3Symbols",
+    "3Symbols2",
+    "3Flags",
+    "4Rating",
+    "5Rating",
+    "5Quarters",
+];
+
+/// The icons of a set, from the lowest values to the highest.
+pub fn set_icons(set: &str) -> Vec<(Shape, Color)> {
+    let all = 0..len(set).unwrap_or(0);
+    all.filter_map(|index| icon(set, index)).collect()
+}
+
 /// How many icons a set has.
 pub(super) fn len(set: &str) -> Option<usize> {
     let known = [
