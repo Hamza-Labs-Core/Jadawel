@@ -208,6 +208,11 @@ fn shows_days(code: &str) -> bool {
         })
 }
 
+/// Whether a format shows a time and nothing of a date.
+pub(crate) fn shows_only_time(code: &str) -> bool {
+    date_pattern(code).is_some() && !shows_days(code)
+}
+
 pub(crate) fn part_of_day(seconds: u32) -> f64 {
     f64::from(seconds) / f64::from(SECONDS_OF_DAY)
 }
