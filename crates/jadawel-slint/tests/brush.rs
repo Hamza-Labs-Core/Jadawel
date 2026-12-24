@@ -198,7 +198,8 @@ fn the_mouse_does_not_use_it_in_an_open_formula() {
     go(&w, 0, 0);
     copy_format(&w, "c");
     assert!(w.invoke_navigate(5, 0, false) && w.invoke_navigate(0, 3, false));
-    write(&w, "=SUM(1,");
+    // Closing its bracket would make it a finished formula.
+    write(&w, "=TODAY(");
     assert_eq!(w.get_brush_cells(), "A1");
     let corner = LogicalPosition::new(w.get_grid_x() + 3., w.get_grid_y() + 3.);
     i_slint_backend_testing::mock_elapsed_time(Duration::from_secs(2));
@@ -206,7 +207,7 @@ fn the_mouse_does_not_use_it_in_an_open_formula() {
     button(&w, corner, false);
     assert_eq!(
         (w.get_draft(), w.get_inline_edit()),
-        ("=SUM(1,".into(), true)
+        ("=TODAY(".into(), true)
     );
     press(&w, &[Key::Escape.into()]);
     assert_eq!((w.get_address(), w.get_draft()), ("D6".into(), "7".into()));
