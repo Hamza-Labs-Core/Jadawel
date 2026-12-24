@@ -121,7 +121,7 @@ Some functions say something about a cell. `=ISFORMULA(A1)` tells you whether A1
 `=SUM(Jan:Mar!B2)` adds up cell B2 of `Jan`, of `Mar` and of every sheet between them in the list. Ranges work too: `=SUM(Jan:Mar!B2:B20)`.
 
 - Put names with spaces or signs in quotes, both of them together: `=SUM('Jan 2026:Mar 2026'!B2)`. Arabic names work too.
-- You can use `SUM`, `AVERAGE`, `COUNT`, `COUNTA`, `MAX`, `MIN`, `PRODUCT`, `HSTACK` and `VSTACK` this way.
+- You can use `SUM`, `AVERAGE`, `COUNT`, `COUNTA`, `MAX`, `MIN`, `PRODUCT`, `HSTACK` and `VSTACK` this way, and also `AVERAGEA`, `MAXA`, `MINA`, `STDEV`, `STDEVA`, `STDEVP`, `STDEVPA`, `VAR`, `VARA`, `VARP` and `VARPA`.
 - A hidden sheet between the two counts as well.
 - A sheet that you add at the end of the list counts once you move it between the two. A copy of one of the sheets counts at once if it is between them.
 - If you rename the first or the last sheet, the formula gets the new name. If you delete it, or move it past the other one, the next sheet takes its place.
@@ -145,6 +145,22 @@ A condition can be:
 - `"="` for blank cells and `"<>"` for cells that are not blank.
 
 All ranges have to be the same size. Otherwise the formula shows `#VALUE!`.
+
+## Ranks, averages and trends
+
+- `=LARGE(B2:B20,3)`: the third largest number. `=SMALL(B2:B20,3)` gives the third smallest.
+- `=RANK.EQ(B2,B$2:B$20)`: the place of B2 in the list, the largest number first. Add `,1` for the smallest first. Equal numbers get the same place. With `RANK.AVG` they share the average of their places.
+- `=STDEV.S(B2:B20)`: how far the numbers are spread around their average, for a sample. Use `STDEV.P` when the list has everything. `VAR.S` and `VAR.P` give the variance.
+- `=PERCENTILE.INC(B2:B20,0.9)`: the number that 90% of the list does not go above. `=QUARTILE.INC(B2:B20,1)` does this for a quarter, and `=PERCENTRANK.INC(B2:B20,B2)` tells how high B2 is in the list, from 0 to 1.
+- `=MODE.SNGL(B2:B20)`: the number that is there most often. `=MODE.MULT(B2:B20)` lists all of them if there are several.
+- `=FREQUENCY(B2:B20,D2:D5)`: how many numbers there are up to each limit in D2:D5. One more cell counts those above the last limit.
+- `=TRIMMEAN(B2:B20,0.2)`: the average without the highest and lowest 10%.
+- `=CORREL(A2:A20,B2:B20)`: how closely two lists go together, from -1 to 1. `SLOPE`, `INTERCEPT` and `RSQ` describe the straight line through them.
+- `=FORECAST.LINEAR(13,B2:B13,A2:A13)`: the value of that line at 13. `=TREND(B2:B13,A2:A13,A14:A16)` gives several at once.
+
+There are also `AVERAGEA`, `MAXA`, `MINA`, `AVEDEV`, `DEVSQ`, `GEOMEAN`, `HARMEAN`, `COVARIANCE.S`, `COVARIANCE.P`, `PERCENTILE.EXC`, `QUARTILE.EXC` and `PERCENTRANK.EXC`. Older names such as `RANK`, `STDEV`, `STDEVP`, `PERCENTILE`, `QUARTILE`, `MODE` and `FORECAST` work too.
+
+Jadawel cannot work out `TREND` with several columns of known x values. The cell keeps the result of the file, or shows `#UNKNOWN!`.
 
 ## Dates, times and working days
 
