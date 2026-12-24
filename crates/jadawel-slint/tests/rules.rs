@@ -367,8 +367,12 @@ fn the_pane_works_with_the_keyboard_alone() {
     for _ in 0..6 {
         press(&w, Key::Tab);
         press(&w, Key::Delete);
+        if listed(&w).is_empty() {
+            break;
+        }
     }
     assert!(listed(&w).is_empty(), "Delete works in the list");
+    // The list is gone, and the keyboard is still in the pane.
     press(&w, Key::Escape);
     assert!(!w.get_in_pane());
     press(&w, Key::DownArrow);

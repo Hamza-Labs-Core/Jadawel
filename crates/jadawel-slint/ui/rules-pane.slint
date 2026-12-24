@@ -142,6 +142,8 @@ export component RulesPane inherits VerticalLayout {
     function act(kind: string) {
         if (root.has-row && RuleForm.run(kind, RuleForm.rows[root.selected].id, "")) {
             root.select(root.selected + (kind == "up" ? -1 : kind == "down" ? 1 : 0));
+            // The list and its buttons are gone, and the keyboard has to be somewhere.
+            if (RuleForm.rows.length == 0 && root.keys) { root.focus-first(); }
         }
     }
     function edit() {
