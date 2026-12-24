@@ -58,6 +58,8 @@ fn editor() -> JadawelEditor {
     i_slint_backend_testing::init_no_event_loop();
     let w = JadawelEditor::new().unwrap();
     bind_editor(&w, EditSession::new_blank(true), None).unwrap();
+    maktab_kit::settings::start_in(None, Default::default());
+    jadawel_slint::shared::install(&w);
     w.window().set_size(LogicalSize::new(1360., 840.));
     w.show().unwrap();
     w.invoke_focus_grid();
@@ -97,8 +99,8 @@ fn editor_buttons_are_named_by_their_tooltips_in_both_languages() {
                 "ريال سعودي",
                 "ملف",
                 "حفظ",
-                "المظهر",
-                "اللغة",
+                "المساعدة",
+                "الإعدادات",
                 "تراجع",
                 "إعادة",
                 "غامق",
@@ -141,8 +143,8 @@ fn editor_buttons_are_named_by_their_tooltips_in_both_languages() {
                 "Saudi riyal",
                 "File",
                 "Save",
-                "Appearance",
-                "Language",
+                "Help",
+                "Settings",
                 "Undo",
                 "Redo",
                 "Bold",

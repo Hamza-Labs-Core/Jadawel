@@ -7,7 +7,7 @@ use jadawel_core::logging::is_log;
 pub const FILE: &str = "jadawel.log";
 
 pub fn folder() -> Option<PathBuf> {
-    Some(jadawel_slint::page::data_folder()?.join("logs"))
+    Some(jadawel_slint::data::data_folder()?.join("logs"))
 }
 
 /// Removes the logs that versions before 0.1.45 left in the temporary folder.

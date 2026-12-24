@@ -185,6 +185,29 @@ fn the_styles_of_excel_are_listed_and_kept() {
 }
 
 #[test]
+fn the_pictures_follow_the_dark_page() {
+    let w = editor(sales());
+    w.set_dark_theme(true);
+    w.invoke_open_table();
+    let paper = |w: &JadawelEditor| {
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(1));
+        let form = w.global::<TableForm>();
+        let layout = form.get_layouts().row_data(0).unwrap().picture;
+        [form.get_preview(), layout].map(|picture| picture.to_rgba8_premultiplied().unwrap())
+    };
+    let has = |pixels: &slint::SharedPixelBuffer<slint::Rgba8Pixel>, color: [u8; 3]| {
+        let bytes = pixels.as_bytes().as_chunks::<4>().0;
+        bytes.iter().any(|pixel| pixel[..3] == color)
+    };
+    for (shade, color) in [(1, [57, 58, 60]), (2, [52, 61, 72])] {
+        w.set_page_shade(shade);
+        for picture in paper(&w) {
+            assert!(has(&picture, color), "page {shade}");
+        }
+    }
+}
+
+#[test]
 fn tab_stays_in_the_dialog() {
     let w = editor(sales());
     with(&w, Key::Control, "t");

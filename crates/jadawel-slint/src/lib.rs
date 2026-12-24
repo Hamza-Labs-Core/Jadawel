@@ -10,12 +10,13 @@ fn register_document_font() {
 }
 
 pub mod chrome;
+pub mod data;
 mod editor;
 mod loss_text;
-pub mod page;
 pub mod recent;
 pub mod reopen;
 mod save_text;
+pub mod shared;
 use maktab_kit::store;
 pub mod update;
 pub use editor::{
@@ -1247,12 +1248,16 @@ struct RasterFrame {
     cells_truncated: bool,
 }
 
-fn graphite_theme() -> RenderTheme {
+/// One of the dark pages that all Maktab apps share: 1 Graphite, 2 Slate, 3 Warm charcoal.
+fn dark_page_theme(shade: i32) -> RenderTheme {
+    let page = maktab_kit::paper::theme(shade).unwrap_or(maktab_kit::paper::THEMES[0]);
+    let color = |[r, g, b]: [u8; 3]| Color::rgb(r, g, b);
+    let [r, g, b] = page.page;
     RenderTheme {
-        paper: Color::rgb(57, 58, 60),
-        ink: Color::rgb(233, 230, 223),
-        gridline: Color::rgb(84, 86, 90),
-        hyperlink: Color::rgb(166, 212, 244),
+        paper: color(page.page),
+        ink: color(page.text),
+        gridline: Color::rgb(r + 27, g + 28, b + 30),
+        hyperlink: color(page.link),
         ..RenderTheme::dark()
     }
 }
@@ -1278,7 +1283,7 @@ fn rasterize_snapshot(
     let sheet = &workbook.sheets[active_sheet];
     let dl = layout.build_display_list(workbook, sheet, viewport, renderer.shaper());
     let theme = if dark_theme {
-        graphite_theme()
+        dark_page_theme(1)
     } else {
         RenderTheme::light()
     };
