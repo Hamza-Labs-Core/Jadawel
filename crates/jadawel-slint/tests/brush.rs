@@ -22,7 +22,9 @@ fn book(rtl: bool) -> EditSession {
 }
 
 fn window(session: EditSession, rtl: bool) -> JadawelEditor {
-    i_slint_backend_testing::init_no_event_loop();
+    // Once for each test, however many windows it opens.
+    thread_local!(static STARTED: () = i_slint_backend_testing::init_no_event_loop());
+    STARTED.with(|()| ());
     let w = JadawelEditor::new().unwrap();
     bind_editor(&w, session, None).unwrap();
     let size = LogicalSize::new(1440., 900.);
@@ -283,6 +285,33 @@ fn what_cannot_be_done_is_said_and_other_cells_may_do() {
         go(&w, 3, 2);
         assert_eq!(w.get_draft(), "y");
     }
+}
+
+#[test]
+fn a_merged_cell_is_copied_and_gets_the_format_as_a_whole() {
+    let mut s = book(false);
+    s.merge_cells(0, 0, 0, 0, 1).unwrap();
+    let w = window(s, false);
+    // To cells that are free: they are merged too.
+    go(&w, 0, 0);
+    copy_format(&w, "c");
+    go(&w, 8, 2);
+    press(&w, &[Key::Return.into()]);
+    assert_eq!(w.get_message(), "");
+    assert!(is_bold(&w, 8, 2));
+    assert!(w.invoke_navigate(0, 1, false));
+    assert_eq!(w.get_address(), "E9");
+    // One plain cell to a merged one, which stays merged.
+    go(&w, 0, 0);
+    assert!(w.invoke_navigate(0, 1, false));
+    assert_eq!(w.get_address(), "C1");
+    copy_format(&w, "c");
+    assert_eq!(w.get_brush_cells(), "C1");
+    go(&w, 8, 2);
+    press(&w, &[Key::Return.into()]);
+    assert!(!is_bold(&w, 8, 2));
+    assert!(w.invoke_navigate(0, 1, false));
+    assert_eq!(w.get_address(), "E9");
 }
 
 #[test]
