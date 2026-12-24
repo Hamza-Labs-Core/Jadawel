@@ -244,6 +244,8 @@ pub struct SafeZip {
     /// Names of active/dangerous payloads (macros, OLE, ActiveX) that were
     /// detected and deliberately skipped.
     pub ignored_active_parts: Vec<String>,
+    /// The lists of results of Jadawel, once somebody looked for them.
+    pub(crate) lists: Option<Vec<crate::keep::List>>,
 }
 
 impl SafeZip {
@@ -344,6 +346,7 @@ impl SafeZip {
             limits,
             total_read_bytes: 0,
             ignored_active_parts,
+            lists: None,
         })
     }
 
@@ -366,6 +369,11 @@ impl SafeZip {
     /// Whether there is a part with this name, as it is.
     pub(crate) fn has_exactly(&self, path: &str) -> bool {
         self.index_by_lower.contains_key(&path.to_ascii_lowercase())
+    }
+
+    /// A number that changes with every part but these, which have lower-case names.
+    pub(crate) fn print(&mut self, without: &[String]) -> Option<String> {
+        crate::keep::parts_print(&mut self.archive, without)
     }
 
     pub fn entry_names(&self) -> Vec<String> {

@@ -105,18 +105,37 @@ fn the_log_has_no_folders() {
     let temp = root.join("temp");
     // One without a space and one with, as both are common.
     let folder = root.join("Zubayda").join("Secret plan خاص");
-    std::fs::create_dir_all(&temp).unwrap();
+    let data = root.join("data");
+    let logs = if cfg!(target_os = "macos") {
+        data.join("Library/Application Support/Jadawel/logs")
+    } else {
+        data.join("Jadawel").join("logs")
+    };
+    std::fs::create_dir_all(&data).unwrap();
     std::fs::create_dir_all(&folder).unwrap();
+    // The log of an earlier version.
+    let old = temp.join("jadawel-logs");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join("jadawel.log.2026-12-20"), "pay.xlsx").unwrap();
     let run = |args: &[&OsStr], level: &str| {
         let mut app = Command::new(EXE);
         app.args(args).env("RUST_LOG", level);
         for name in ["TMPDIR", "TEMP", "TMP"] {
             app.env(name, &temp);
         }
+        for name in [
+            "LOCALAPPDATA",
+            "APPDATA",
+            "XDG_DATA_HOME",
+            "XDG_CONFIG_HOME",
+            "HOME",
+        ] {
+            app.env(name, &data);
+        }
         finish(&mut app)
     };
     let logged = || -> String {
-        let files = std::fs::read_dir(temp.join("jadawel-logs")).unwrap();
+        let files = std::fs::read_dir(&logs).unwrap();
         files
             .map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap())
             .collect()
@@ -156,6 +175,7 @@ fn the_log_has_no_folders() {
             assert!(shown.contains("Zubayda"), "{shown}");
         }
     }
+    assert!(!old.exists(), "the old log stays behind");
     let log = logged();
     assert!(log.contains("opening spreadsheet file"), "{log}");
     assert!(log.contains("could not open the window"), "{log}");

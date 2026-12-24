@@ -2,7 +2,6 @@
 //! The system's own windows for opening and saving, and the workbooks opened
 //! last. The Kit keeps the list and shows it; here each file gets a window of
 //! its own.
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -22,24 +21,10 @@ const ENDINGS: [&str; 7] = ["xlsx", "xlsm", "xltx", "xltm", "ods", "csv", "tsv"]
 const OPENING: Duration = Duration::from_millis(300);
 const SAVING: Duration = Duration::from_secs(2);
 
-/// The app's own data folder: the one that "Delete my data" in Maktab Setup
-/// removes on macOS and Linux.
-fn data_folder(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    let var = |name: &str| var(name).map(PathBuf::from).filter(|p| p.is_absolute());
-    let root = if cfg!(windows) {
-        var("LOCALAPPDATA")
-    } else if cfg!(target_os = "macos") {
-        var("HOME").map(|home| home.join("Library/Application Support"))
-    } else {
-        var("XDG_DATA_HOME").or_else(|| var("HOME").map(|home| home.join(".local/share")))
-    }?;
-    Some(root.join("Jadawel"))
-}
-
 /// Join the window to the list of the workbooks opened last, and put its own
 /// workbook first there.
 pub fn remember(win: &JadawelEditor) {
-    remember_in(win, data_folder(|name| std::env::var_os(name)));
+    remember_in(win, crate::data::data_folder());
 }
 
 fn remember_in(win: &JadawelEditor, folder: Option<PathBuf>) {
@@ -462,30 +447,6 @@ mod tests {
             assert_eq!(std::fs::read(path).ok(), before);
         }
         quick();
-    }
-
-    #[test]
-    fn the_list_is_in_the_folder_that_delete_my_data_removes() {
-        let home = std::env::temp_dir();
-        let only = |name: &'static str| {
-            let home = home.clone();
-            move |var: &str| (var == name).then(|| home.clone().into_os_string())
-        };
-        // As in Maktab Setup: `profile` in its `unix.rs`.
-        let (name, inside) = if cfg!(windows) {
-            ("LOCALAPPDATA", "Jadawel")
-        } else if cfg!(target_os = "macos") {
-            ("HOME", "Library/Application Support/Jadawel")
-        } else {
-            assert_eq!(
-                data_folder(only("XDG_DATA_HOME")),
-                Some(home.join("Jadawel"))
-            );
-            ("HOME", ".local/share/Jadawel")
-        };
-        assert_eq!(data_folder(only(name)), Some(home.join(inside)));
-        assert_eq!(data_folder(|_| Some("relative".into())), None);
-        assert_eq!(data_folder(|_| None), None);
     }
 
     #[test]

@@ -11,7 +11,6 @@ use jadawel_core::edit::EditSession;
 use jadawel_core::{parse_file, SecurityLimits, Workbook};
 use maktab_kit::settings;
 use maktab_kit::update::{reopen, UpdateConfig, UpdateError};
-use slint::ComponentHandle;
 
 use crate::update::UpdateInjection;
 use crate::{EditAction, JadawelEditor, OpenedFile, SystemClipboard};
@@ -268,6 +267,7 @@ impl View {
 mod tests {
     use super::*;
     use maktab_kit::shared::{Choices, Store, Theme};
+    use slint::ComponentHandle;
     use std::io::Write;
 
     fn window() -> JadawelEditor {

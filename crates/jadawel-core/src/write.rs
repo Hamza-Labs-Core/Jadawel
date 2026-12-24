@@ -80,11 +80,13 @@ pub(crate) fn cell_ref_a1(row: u32, col: u32) -> String {
 
 /// The error as Excel knows it. Excel refuses a file with an error of our own in it,
 /// and works out the formula itself when it opens the file.
-fn saved_error(error: CellError) -> &'static str {
+pub(crate) fn saved_error(error: CellError) -> &'static str {
     match error {
-        CellError::Circular | CellError::Limit | CellError::Spill | CellError::Calc => {
-            CellError::Value.as_str()
-        }
+        CellError::Circular
+        | CellError::Limit
+        | CellError::Spill
+        | CellError::Calc
+        | CellError::Unknown => CellError::Value.as_str(),
         known => known.as_str(),
     }
 }
@@ -125,7 +127,11 @@ pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>> {
 /// are if the new file may have them. They are never run or read.
 pub fn write_excel(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
     let rebuilt = rebuild(wb, kind)?;
-    crate::keep::save(wb, kind, rebuilt)
+    let saved = crate::keep::save(wb, kind, rebuilt)?;
+    if crate::keep::is_opened(wb, &saved) {
+        return Ok(saved);
+    }
+    Ok(crate::keep::add_results(wb, saved))
 }
 
 /// A new file with everything the model holds and nothing else.
@@ -2348,6 +2354,9 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
             }
             w.push_str("</definedNames>")?;
         }
+        // Excel works out what Jadawel could not.
+        w.charge_nodes(1)?;
+        w.push_str("<calcPr fullCalcOnLoad=\"1\"/>")?;
         w.push_str("</workbook>")?;
     }
     {

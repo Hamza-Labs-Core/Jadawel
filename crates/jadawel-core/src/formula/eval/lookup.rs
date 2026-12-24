@@ -63,9 +63,7 @@ impl EvalCtx<'_, '_> {
         if self.circular.contains(&(sheet, row, col)) {
             return CellValue::Error(CellError::Circular);
         }
-        if self.limit_coords.contains(&(sheet, row, col)) {
-            self.limit_hit = true;
-        }
+        self.reads((sheet, row, col));
         wb.sheets
             .get(sheet)
             .and_then(|sheet| sheet.get_cell(row, col))

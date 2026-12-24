@@ -275,6 +275,18 @@ export component JadawelEditor inherits Window {
         root.ui-rtl ? "تملؤها صيغة " + root.filled-from : "Filled by the formula in " + root.filled-from;
     in property <string> count;
     in property <string> display-value;
+    /// The error in the active cell, such as `#UNKNOWN!`.
+    in property <string> cell-error;
+    out property <string> cell-note:
+        root.cell-error == "#UNKNOWN!" ? (root.ui-rtl
+            ? "لا يستطيع جداول حساب هذه الصيغة أو خلية تقرؤها. يحسبها Excel عندما تفتح الملف فيه."
+            : "Jadawel cannot work out this formula, or a cell it reads. Excel does when you open the file there.")
+        : root.cell-error == "#LIMIT!" ? (root.ui-rtl
+            ? "هذه الصيغة، أو خلية تقرؤها، أكبر من أن يحسبها جداول. يحسبها Excel عندما تفتح الملف فيه."
+            : "This formula, or a cell it reads, is too large for Jadawel to work out. Excel does when you open the file there.")
+        : root.cell-error == "#NAME?" ? (root.ui-rtl
+            ? "في هذه الصيغة دالة أو اسم لا يعرفه جداول."
+            : "Jadawel does not know a function or name in this formula.") : "";
     in property <string> save-path;
     in property <string> export-path;
     in property <image> grid-image;
@@ -300,6 +312,7 @@ export component JadawelEditor inherits Window {
         : root.read-only ? (root.all-sheets-hidden
             ? (root.ui-rtl ? "للقراءة فقط: جميع أوراق هذا المصنف مخفية." : "Read only: every sheet in this workbook is hidden.")
             : (root.ui-rtl ? "للقراءة فقط: هذا المصنف أكبر من أن يُحرَّر في جداول." : "Read only: this workbook is too large to edit in Jadawel."))
+        : root.cell-note != "" ? root.cell-note
         : root.recalc-incomplete ? root.recalc-warning
         : root.history-limited ? (root.ui-rtl ? "التراجع غير متاح · حدّ السجل 128 خطوة أو 16 MiB، أيهما أسبق" : "Undo unavailable · History is limited to 128 steps or 16 MiB, whichever comes first.")
         : root.frame-truncated ? (root.ui-rtl ? "عرض جزئي · كبّر الورقة" : "Incomplete grid · zoom in") : "";

@@ -2615,6 +2615,11 @@ impl Editor {
         } else {
             "".into()
         });
+        let error = match sheet.get_cell(r, c).map(|cell| &cell.value) {
+            Some(CellValue::Error(error)) if self.viewport.selection.is_some() => error.as_str(),
+            _ => "",
+        };
+        w.set_cell_error(error.into());
         w.set_zoom((self.viewport.zoom * 100.).round() as i32);
         let style = self.style();
         w.set_bold(style.font.bold);

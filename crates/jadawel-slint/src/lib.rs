@@ -10,6 +10,7 @@ fn register_document_font() {
 }
 
 pub mod chrome;
+pub mod data;
 mod editor;
 mod loss_text;
 pub mod recent;
