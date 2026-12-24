@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Copy how cells look, without what is in them.
+use super::copy_rules::{CopiedRules, Landing};
 use super::*;
 use crate::model::{ColumnSpec, RowSpec};
 use std::ops::Range;

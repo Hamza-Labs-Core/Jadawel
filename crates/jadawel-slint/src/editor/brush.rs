@@ -25,7 +25,7 @@ pub(super) struct Brush {
 pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
     let weak = win.as_weak();
     let model = editor.clone();
-    win.on_brush(move |what| {
+    win.on_use_brush(move |what| {
         let Some(w) = weak.upgrade().filter(|w| !w.get_update_installing()) else {
             return false;
         };

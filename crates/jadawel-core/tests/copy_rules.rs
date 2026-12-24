@@ -4,7 +4,7 @@ use jadawel_core::model::{Color, MergedRange};
 use jadawel_core::rules::*;
 use jadawel_core::table::DxfStyle;
 use jadawel_core::{
-    rule_areas_text, Clip, EditSession, ExcelKind, FillDirection, PasteMode, PasteReport,
+    rule_areas_text, CellLook, Clip, EditSession, ExcelKind, FillDirection, PasteMode, PasteReport,
 };
 
 mod cells;
@@ -419,4 +419,20 @@ fn a_copy_knows_whether_its_rules_have_formulas() {
         assert_eq!(copy(&s, "A3").has_rule_formulas(), wanted, "{test:?}");
         assert!(!copy(&s, "C3").has_rule_formulas());
     }
+}
+
+#[test]
+fn a_copied_format_brings_its_rules() {
+    let mut s = book();
+    add(&mut s, "A1:A10", greater("7"));
+    let look = CellLook::of(s.workbook(), 0, at("A7:A9")).unwrap();
+    let report = s.paint(0, at("D1"), &look).unwrap();
+    assert_eq!((report.rules_left, report.rules_kept), (0, false));
+    assert_eq!(told(&s), [one(greater("7"), "A1:A10, D1:D3")]);
+    // A format without rules takes them away.
+    let look = CellLook::of(s.workbook(), 0, at("F1")).unwrap();
+    s.paint(0, at("D1:D3"), &look).unwrap();
+    assert_eq!(told(&s), [one(greater("7"), "A1:A10")]);
+    assert!(s.undo());
+    assert_eq!(told(&again(&s)), [one(greater("7"), "A1:A10, D1:D3")]);
 }

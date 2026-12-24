@@ -181,6 +181,16 @@ fn screenshots() {
             "{extension} changed with the theme"
         );
     }
+    // The format of the headings, for the next cells.
+    for (name, rtl, dark) in [("en-light", false, false), ("ar-dark", true, true)] {
+        editor.set_ui_rtl(rtl);
+        editor.set_dark_theme(dark);
+        assert!(editor.invoke_use_brush("".into()));
+        save(&editor, &folder.join(format!("copy-format-{name}.png")));
+        assert!(editor.invoke_use_brush("stop".into()));
+    }
+    editor.set_ui_rtl(false);
+    editor.set_dark_theme(false);
     hover(&editor, &["Bold", "B"]);
     save(&editor, &folder.join("editor-en-light-tooltip.png"));
     editor.window().dispatch_event(WindowEvent::PointerExited);

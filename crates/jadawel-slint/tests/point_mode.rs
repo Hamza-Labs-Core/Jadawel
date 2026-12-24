@@ -1025,6 +1025,28 @@ fn a_failed_command_shows_the_cell_it_was_for() {
 }
 
 #[test]
+fn the_keyboard_works_after_a_refused_command() {
+    let w = editor(EditSession::new_blank(false), false);
+    go(&w, 5, 3);
+    write(&w, "5");
+    let keys: [SharedString; 3] = [Key::Control.into(), Key::Shift.into(), "l".into()];
+    for text in keys.iter().cloned() {
+        w.window().dispatch_event(WindowEvent::KeyPressed { text });
+    }
+    for text in keys.into_iter().rev() {
+        w.window().dispatch_event(WindowEvent::KeyReleased { text });
+    }
+    assert_ne!(w.get_message(), "", "there is nothing to filter");
+    assert_eq!(w.get_dialog(), "");
+    press(&w, &[Key::DownArrow]);
+    assert_eq!(w.get_address(), "D7");
+    write(&w, "6");
+    press(&w, &[Key::Return]);
+    go(&w, 6, 3);
+    assert_eq!(w.get_draft(), "6");
+}
+
+#[test]
 fn the_picked_cells_stay_selected_on_their_sheet() {
     i_slint_backend_testing::init_no_event_loop();
     // After more typing, a command is still for them.

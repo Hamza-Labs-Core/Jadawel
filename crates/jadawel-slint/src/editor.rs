@@ -879,6 +879,7 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             jadawel_core::edit::NUMBER_FORMAT_MESSAGE => "تنسيق الأرقام غير صالح.",
             jadawel_core::edit::HIDE_ALL_MESSAGE => "اترك صفًا واحدًا وعمودًا واحدًا ظاهرين على الأقل.",
             r if missing::in_arabic(r).is_some() => missing::in_arabic(r).unwrap_or_default(),
+            r if brush::in_arabic(r).is_some() => brush::in_arabic(r).unwrap_or_default(),
             size::WIDTH_MESSAGE => "اكتب عرض عمود بين 0 و255.",
             size::HEIGHT_MESSAGE => "اكتب ارتفاع صف بين 0 و409.5.",
             format::SIZE_MESSAGE => "اكتب حجم خط بين 1 و409.",
