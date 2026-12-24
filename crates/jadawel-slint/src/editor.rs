@@ -4,6 +4,7 @@ mod cut_numbers;
 mod format;
 mod old_results;
 mod point;
+mod point_sheets;
 mod replace;
 mod rules;
 mod size;
@@ -250,6 +251,7 @@ pub(crate) fn bind_editor_inner(
         places: BTreeMap::new(),
         rules: rules::Pane::default(),
         pick: None,
+        home: None,
     };
     state.normalize_selection();
     win.set_families(ModelRc::from(Rc::new(VecModel::from(
@@ -304,13 +306,14 @@ pub(crate) fn bind_editor_inner(
     rules::bind(win, &editor);
     old_results::bind(win, &editor);
     point::bind(win, &editor);
+    point_sheets::bind(win, &editor);
 
     let weak = win.as_weak();
     let model = editor.clone();
     win.on_save_current(move |confirmed| {
         let Some(w) = weak.upgrade() else { return };
         let mut e = model.borrow_mut();
-        let result = e.commit(&w).and_then(|_| e.overwrite(&w, confirmed));
+        let result = e.commit_here(&w).and_then(|_| e.overwrite(&w, confirmed));
         e.finish(&w, result);
     });
     let weak = win.as_weak();
@@ -362,7 +365,7 @@ pub(crate) fn bind_editor_inner(
     win.on_copy_selection(move || {
         if let Some(w) = weak.upgrade() {
             let mut e = model.borrow_mut();
-            let result = e.commit(&w);
+            let result = e.commit_here(&w);
             if e.finish(&w, result) {
                 if let Some(message) = e.copy(w.get_ui_rtl(), false) {
                     w.set_message(message.into());
@@ -455,7 +458,7 @@ pub(crate) fn bind_editor_inner(
         {
             return true;
         }
-        let result = e.commit(&w).map(|()| e.select(row, col, extend));
+        let result = e.commit_here(&w).map(|()| e.select(row, col, extend));
         e.finish(&w, result)
     });
     let weak = win.as_weak();
@@ -1025,6 +1028,8 @@ struct Editor {
     rules: rules::Pane,
     /// The cells that were picked for the formula that is being typed.
     pick: Option<point::Pick>,
+    /// Its cell, while it picks cells on another sheet.
+    home: Option<point_sheets::Home>,
 }
 
 impl Editor {
@@ -1306,6 +1311,7 @@ impl Editor {
         if w.get_update_installing() {
             return Err(invalid("Update installation in progress"));
         }
+        self.go_home(w);
         let draft = w.get_draft();
         if draft != w.get_original() {
             if self.viewport.selection.is_none() {
@@ -1469,6 +1475,7 @@ impl Editor {
         if action == Cancel
             || (action == Undo && (w.get_inline_edit() || w.get_draft() != w.get_original()))
         {
+            self.go_home(w);
             if action == Cancel && !w.get_inline_edit() && w.get_draft() == w.get_original() {
                 self.keep_cut_cells();
             } else {
@@ -1477,7 +1484,7 @@ impl Editor {
             }
             return Ok(());
         }
-        self.commit(w)?;
+        self.commit_here(w)?;
         if self.viewport.selection.is_none()
             && !matches!(
                 action,
@@ -2336,7 +2343,7 @@ impl Editor {
 
     /// Search the active sheet for `query`. An empty query ends the search.
     fn find(&mut self, w: &Window, query: &str) {
-        if let Err(error) = self.commit(w) {
+        if let Err(error) = self.commit_here(w) {
             self.finish(w, Err(error));
             return;
         }
@@ -2443,7 +2450,7 @@ impl Editor {
     }
 
     fn find_step(&mut self, w: &Window, forward: bool) {
-        if let Err(error) = self.commit(w) {
+        if let Err(error) = self.commit_here(w) {
             self.finish(w, Err(error));
             return;
         }
@@ -2563,6 +2570,8 @@ impl Editor {
     fn sync(&mut self, w: &Window) {
         // Whatever was typed is done.
         self.forget_pick(w);
+        self.home = None;
+        w.set_home_cell("".into());
         w.set_writes_formula(false);
         self.refresh_find(w);
         self.layout.set_rules(self.session.rules(self.sheet));

@@ -76,6 +76,7 @@ On a Mac, use <kbd>Cmd</kbd> instead of <kbd>Ctrl</kbd>.
 | Arrow keys in a formula, where a cell can stand | Pick a cell |
 | <kbd>Shift</kbd> with an arrow, after you pick a cell | Pick more cells |
 | <kbd>Ctrl</kbd> with an arrow, while you pick cells | Go to the edge of the filled cells |
+| <kbd>Ctrl+Page Up</kbd>, <kbd>Ctrl+Page Down</kbd> in a formula | Pick cells on the sheet before or after |
 | <kbd>F2</kbd> | Switch the arrow keys between the cells and the text |
 
 When the arrow keys move through the text, which the status bar shows as **Edit**:

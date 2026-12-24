@@ -704,7 +704,7 @@ impl Editor {
     }
 
     fn run_rules(&mut self, w: &Window, kind: &str, index: i32) -> Result<()> {
-        self.commit(w)?;
+        self.commit_here(w)?;
         if self.viewport.selection.is_none() {
             return Err(invalid("No visible cells"));
         }

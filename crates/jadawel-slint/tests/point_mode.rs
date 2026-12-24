@@ -6,7 +6,8 @@ use jadawel_core::model::MergedRange;
 use jadawel_core::EditSession;
 use jadawel_slint::{bind_editor, EditAction as A, JadawelEditor};
 use slint::platform::{Key, PointerEventButton, WindowEvent};
-use slint::{ComponentHandle, LogicalPosition, LogicalSize, SharedString};
+use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model, SharedString};
+use std::io::Write;
 
 /// 1 to 4 in column A, 10 to 40 in column B, and 5 on a second sheet.
 fn numbers(rtl: bool) -> EditSession {
@@ -188,6 +189,16 @@ fn an_arrow_does_not_store_an_unfinished_formula() {
             }
         }
     }
+    // Once it is finished, an arrow leaves the cell.
+    go(&w, 5, 3);
+    write(&w, "=SUM(A1");
+    press(&w, &[Key::LeftArrow]);
+    press(&w, &[Key::RightArrow]);
+    write(&w, ")");
+    press(&w, &[Key::DownArrow]);
+    assert_eq!(w.get_address(), "D7");
+    go(&w, 5, 3);
+    assert_eq!(w.get_draft(), "=SUM(A1)");
     // Shift keeps a finished text and selects from there.
     go(&w, 5, 3);
     write(&w, "7");
@@ -500,6 +511,281 @@ fn the_mouse_picks_cells_too() {
     }
 }
 
+/// `=SUM(` in B6 and three cells of the second sheet.
+fn other_sheet(w: &JadawelEditor, rtl: bool) {
+    go(w, 5, 1);
+    write(w, "=SUM(");
+    press(w, &[Key::Control, Key::PageDown]);
+    assert_eq!(w.get_sheet_name(), "ورقة");
+    press(w, &[Key::DownArrow]);
+    press(w, &[Key::Shift, Key::DownArrow]);
+    press(w, &[Key::Shift, sides(rtl).1]);
+    assert_eq!(w.get_draft(), "=SUM('ورقة'!A2:B3");
+}
+
+#[test]
+fn cells_of_another_sheet_are_picked() {
+    i_slint_backend_testing::init_no_event_loop();
+    // The second sheet goes the other way.
+    for (rtl, second_rtl) in [(false, true), (true, false), (true, true)] {
+        let mut session = numbers(rtl);
+        session.set_sheet_rtl(1, second_rtl).unwrap();
+        let w = window(session, rtl, 1.);
+        other_sheet(&w, second_rtl);
+        assert_eq!(w.get_sheet_rtl(), second_rtl);
+        assert_eq!(w.get_pointed(), "'ورقة'!A2:B3");
+        // The cell of the formula has not changed.
+        assert_eq!(w.get_address(), "B6");
+        assert!(w.get_home_cell().contains("!B6"));
+        assert!(!w.get_inline_edit());
+        // The next ones take their place, and an operator keeps them.
+        press(&w, &[Key::Control, Key::UpArrow]);
+        assert_eq!(w.get_draft(), "=SUM('ورقة'!B1");
+        write(&w, ",");
+        // Back on the first sheet, cells have no name of a sheet.
+        press(&w, &[Key::Control, Key::PageUp]);
+        assert_eq!(w.get_home_cell(), "");
+        press(&w, &[Key::UpArrow]);
+        press(&w, &[Key::UpArrow]);
+        assert_eq!(w.get_draft(), "=SUM('ورقة'!B1,B4");
+        write(&w, ")+");
+        press(&w, &[Key::Control, Key::PageDown]);
+        press(&w, &[Key::DownArrow]);
+        press(&w, &[Key::UpArrow]);
+        assert_eq!(w.get_draft(), "=SUM('ورقة'!B1,B4)+'ورقة'!A1");
+        press(&w, &[Key::Return]);
+        // It is stored where it began, and the selection goes on from there.
+        assert_eq!((w.get_active_sheet(), w.get_address()), (0, "B7".into()));
+        assert_eq!(w.get_home_cell(), "");
+        go(&w, 5, 1);
+        assert_eq!(w.get_draft(), "=SUM('ورقة'!B1,B4)+'ورقة'!A1");
+        assert_eq!(w.get_display_value(), "45");
+        assert!(w.invoke_action(A::Undo, 0));
+        go(&w, 5, 1);
+        assert_eq!(w.get_draft(), "");
+
+        // Esc drops the formula and goes back too.
+        other_sheet(&w, second_rtl);
+        press(&w, &[Key::Escape]);
+        assert_eq!((w.get_active_sheet(), w.get_address()), (0, "B6".into()));
+        assert_eq!((w.get_draft(), w.get_home_cell()), ("".into(), "".into()));
+        // Nothing was written on the other sheet.
+        assert!(w.invoke_action(A::SelectSheet, 1));
+        assert_eq!((w.get_address(), w.get_draft()), ("A1".into(), "5".into()));
+        assert!(w.invoke_navigate(1, 0, false));
+        assert_eq!(w.get_draft(), "");
+    }
+}
+
+#[test]
+fn a_formula_from_another_sheet_is_stored_in_its_cell() {
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    let sheets = r#"<sheet name="Data"/><sheet name="ورقة"/><sheet name="Away" state="hidden"/><sheet name="Bob's"/>"#;
+    zip.start_file("xl/workbook.xml", options).unwrap();
+    let book = format!("<workbook><sheets>{sheets}</sheets></workbook>");
+    zip.write_all(book.as_bytes()).unwrap();
+    for i in 1..=4 {
+        let name = format!("xl/worksheets/sheet{i}.xml");
+        zip.start_file(name, options).unwrap();
+        zip.write_all(b"<worksheet><sheetData/></worksheet>")
+            .unwrap();
+    }
+    let data = zip.finish().unwrap().into_inner();
+    let session = EditSession::open(&data, Some("sheets.xlsx"), &Default::default()).unwrap();
+    let w = editor(session, false);
+    // Hidden sheets are passed over.
+    go(&w, 2, 2);
+    write(&w, "=");
+    press(&w, &[Key::Control, Key::PageDown]);
+    press(&w, &[Key::Control, Key::PageDown]);
+    // There is no sheet after the last one.
+    press(&w, &[Key::Control, Key::PageDown]);
+    assert_eq!(w.get_sheet_name(), "Bob's");
+    let b2 = LogicalPosition::new(w.get_grid_x() + 130., w.get_grid_y() + 50.);
+    click(&w, b2);
+    let picked = w.get_pointed();
+    assert!(picked.starts_with("'Bob''s'!"), "{picked}");
+    assert_eq!(w.get_draft(), format!("={picked}"));
+    // A click where no cell can stand stores the formula in its own cell and goes there.
+    write(&w, "+1");
+    click(&w, b2);
+    assert_eq!(w.get_sheet_name(), "Bob's");
+    assert_eq!(w.get_draft(), "", "nothing is written here");
+    assert!(picked.ends_with(w.get_address().as_str()));
+    assert!(w.invoke_action(A::SelectSheet, 0));
+    go(&w, 2, 2);
+    assert_eq!(w.get_draft(), format!("={picked}+1"));
+
+    // What cannot be stored stays open at its cell.
+    go(&w, 3, 2);
+    write(&w, "=");
+    press(&w, &[Key::Control, Key::PageDown]);
+    press(&w, &[Key::DownArrow]);
+    // Longer than a formula can be.
+    let long = format!("{}&\"{}\"", w.get_draft(), "x".repeat(8_200));
+    w.set_draft(long.into());
+    press(&w, &[Key::Return]);
+    assert_ne!(w.get_message(), "");
+    assert_eq!((w.get_active_sheet(), w.get_address()), (0, "C4".into()));
+    assert!(w.get_draft().starts_with("='ورقة'!A2&"));
+    press(&w, &[Key::Escape]);
+    assert_eq!(w.get_draft(), "");
+
+    // A finished formula is stored, and the sheet is only shown.
+    write(&w, "=A1");
+    press(&w, &[Key::Control, Key::PageDown]);
+    assert_eq!(
+        (w.get_sheet_name(), w.get_address()),
+        ("ورقة".into(), "A1".into())
+    );
+    assert_eq!(w.get_home_cell(), "");
+    assert!(w.invoke_action(A::SelectSheet, 0));
+    go(&w, 3, 2);
+    assert_eq!(w.get_draft(), "=A1");
+}
+
+/// `=` in B6, and B2 of the second sheet picked for it.
+fn picks_elsewhere(w: &JadawelEditor) {
+    go(w, 5, 1);
+    write(w, "=");
+    press(w, &[Key::Control, Key::PageDown]);
+    press(w, &[Key::DownArrow]);
+    press(w, &[Key::RightArrow]);
+    assert_eq!(w.get_draft(), "='ورقة'!B2");
+}
+
+/// Its first sheet still has the formula.
+fn has_formula(w: &JadawelEditor) {
+    assert!(w.invoke_action(A::SelectSheet, 0));
+    go(w, 5, 1);
+    assert!(w.get_draft().starts_with('='), "{}", w.get_draft());
+}
+
+#[test]
+fn rename_and_delete_are_for_the_sheet_that_is_shown() {
+    i_slint_backend_testing::init_no_event_loop();
+    let w = window(numbers(false), false, 1.);
+    let first = w.get_sheet_name();
+    picks_elsewhere(&w);
+    w.invoke_open_dialog("rename".into(), w.get_sheet_name());
+    assert_eq!(w.get_parameter(), "ورقة");
+    w.set_parameter("Prices".into());
+    w.invoke_confirm();
+    assert_eq!((w.get_dialog(), w.get_message()), ("".into(), "".into()));
+    assert_eq!(w.get_sheet_name(), "Prices");
+    has_formula(&w);
+    assert_eq!(w.get_sheet_name(), first);
+    assert_eq!(w.get_draft(), "=Prices!B2");
+
+    let w = window(numbers(false), false, 1.);
+    picks_elsewhere(&w);
+    w.invoke_open_dialog("delete".into(), "".into());
+    assert_eq!(w.get_sheet_name(), "ورقة");
+    w.invoke_confirm();
+    assert_eq!(w.get_sheets().row_count(), 1);
+    assert_eq!(w.get_sheet_name(), first);
+    has_formula(&w);
+}
+
+#[test]
+fn commands_are_for_the_sheet_that_is_shown() {
+    i_slint_backend_testing::init_no_event_loop();
+    let second = || {
+        let w = window(numbers(false), false, 1.);
+        picks_elsewhere(&w);
+        w
+    };
+    // The picked cell is the selected one then.
+    for (action, moved) in [
+        (A::InsertRow, "='ورقة'!B3"),
+        (A::InsertCol, "='ورقة'!C2"),
+        (A::Freeze, "='ورقة'!B2"),
+        (A::Direction, "='ورقة'!B2"),
+        (A::Bold, "='ورقة'!B2"),
+    ] {
+        let w = second();
+        assert!(w.invoke_action(action, 0), "{action:?}");
+        assert_eq!((w.get_active_sheet(), w.get_address()), (1, "B2".into()));
+        let state = |w: &JadawelEditor| (w.get_frozen(), w.get_sheet_rtl(), w.get_bold());
+        let there = state(&w);
+        has_formula(&w);
+        assert_eq!(w.get_draft(), moved, "{action:?}");
+        let here = state(&w);
+        assert_eq!(here, (false, false, false), "{action:?}");
+        let is_seen = matches!(action, A::Freeze | A::Direction | A::Bold);
+        assert_eq!(there != here, is_seen, "{action:?}");
+    }
+    // The search looks there, too.
+    let w = second();
+    w.invoke_open_find();
+    assert_eq!(w.get_active_sheet(), 1);
+    // Enter still goes back.
+    let w = second();
+    press(&w, &[Key::Return]);
+    assert_eq!((w.get_active_sheet(), w.get_address()), (0, "B7".into()));
+}
+
+#[test]
+fn a_failed_command_shows_the_cell_it_was_for() {
+    let w = editor(numbers(false), false);
+    picks_elsewhere(&w);
+    assert!(!w.invoke_action(A::Merge, 0)); // one cell cannot be merged
+    assert_ne!(w.get_message(), "");
+    assert_eq!((w.get_active_sheet(), w.get_address()), (1, "B2".into()));
+    assert_eq!(w.get_draft(), "", "not the formula of B6");
+    // What is typed now is for this cell.
+    w.invoke_focus_grid();
+    write(&w, "7");
+    press(&w, &[Key::Return]);
+    assert_eq!((w.get_active_sheet(), w.get_address()), (1, "B3".into()));
+    has_formula(&w);
+    assert_eq!(w.get_draft(), "='ورقة'!B2");
+    assert_eq!(w.get_display_value(), "7");
+}
+
+#[test]
+fn the_picked_cells_stay_selected_on_their_sheet() {
+    i_slint_backend_testing::init_no_event_loop();
+    // After more typing, a command is still for them.
+    let w = window(numbers(false), false, 1.);
+    picks_elsewhere(&w);
+    write(&w, "*2");
+    assert!(w.invoke_action(A::InsertRow, 0));
+    assert_eq!((w.get_active_sheet(), w.get_address()), (1, "B2".into()));
+    has_formula(&w);
+    assert_eq!(w.get_draft(), "='ورقة'!B3*2");
+
+    // The next arrow goes on from there, and not from the first cell.
+    let w = window(numbers(false), false, 1.);
+    picks_elsewhere(&w);
+    write(&w, "+");
+    press(&w, &[Key::DownArrow]);
+    assert_eq!(w.get_draft(), "='ورقة'!B2+'ورقة'!B3");
+    // On its own sheet it starts at the cell that is typed.
+    write(&w, "+");
+    press(&w, &[Key::Control, Key::PageUp]);
+    press(&w, &[Key::UpArrow]);
+    assert_eq!(w.get_draft(), "='ورقة'!B2+'ورقة'!B3+B5");
+}
+
+#[test]
+fn an_arrow_does_not_split_a_finished_term() {
+    let w = editor(numbers(false), false);
+    go(&w, 5, 3);
+    // The arrow goes through the text, and what is not finished stays open.
+    for (text, answer) in [("=SUM(-A1)", -1), ("=SUM( +A1", -3), ("=-A1", -1)] {
+        write(&w, text);
+        let at = if text.contains('(') { 5 } else { 1 };
+        assert_eq!(
+            w.invoke_point_key("up".into(), false, false, at, at),
+            answer
+        );
+        assert_eq!(w.get_draft(), text);
+        press(&w, &[Key::Escape]);
+    }
+}
+
 #[test]
 fn the_picked_cells_are_marked() {
     slint::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
@@ -535,6 +821,12 @@ fn the_picked_cells_are_marked() {
                 let language = ["en", "ar"][usize::from(rtl)];
                 let page = ["light", "dark"][usize::from(dark)];
                 let name = format!("point-mode-{language}-{page}-2x.png");
+                image.save_png(dir.join(name)).unwrap();
+                press(&w, &[Key::Escape]);
+                other_sheet(&w, rtl);
+                let picture = w.window().take_snapshot().unwrap();
+                image.data_mut().copy_from_slice(picture.as_bytes());
+                let name = format!("point-mode-sheet-{language}-{page}-2x.png");
                 image.save_png(dir.join(name)).unwrap();
             }
             // Typing goes on, and the mark is gone.
