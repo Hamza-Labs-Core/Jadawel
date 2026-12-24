@@ -31,3 +31,6 @@ zip.workspace = true
 chrono = { workspace = true, features = ["clock"] }
 tracing-appender = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
