@@ -626,32 +626,34 @@ impl EditSession {
             let last = table.columns.len() - 1;
             for (index, column) in table.columns.iter().enumerate() {
                 let col = table.range.start_col + index as u32;
-                let (text, function) =
-                    if sums.contains(&col) && column.totals_row_function.is_none() {
-                        (None, Some("sum".to_string()))
-                    } else if remembered {
-                        (
-                            column.totals_row_label.clone(),
-                            column.totals_row_function.clone(),
-                        )
-                    } else if index == last && sums.is_empty() {
-                        let mut data = table.data_row_bounds().into_iter().flat_map(|(a, b)| a..=b);
-                        let numbers = data.any(|row| {
-                            let cell = wb.sheets[sheet].get_cell(row, col);
-                            cell.is_some_and(|cell| {
-                                matches!(cell.value, CellValue::Number(_))
-                                    && !wb
-                                        .format_code_for(cell.style_id)
-                                        .is_some_and(crate::numfmt::is_calendar_date)
-                            })
-                        });
-                        (
-                            None,
-                            Some(if numbers { "sum" } else { "count" }.to_string()),
-                        )
-                    } else {
-                        ((index == 0).then(|| label.to_string()), None)
-                    };
+                let (text, function) = if sums.contains(&col) {
+                    (None, Some("sum".to_string()))
+                } else if remembered {
+                    (
+                        column.totals_row_label.clone(),
+                        column.totals_row_function.clone(),
+                    )
+                } else if index == last && sums.is_empty() {
+                    // Dates among the numbers would be added up too.
+                    let (mut numbers, mut dates) = (false, false);
+                    for row in table.data_row_bounds().into_iter().flat_map(|(a, b)| a..=b) {
+                        let cell = wb.sheets[sheet].get_cell(row, col);
+                        let number = |cell: &&Cell| matches!(cell.value, CellValue::Number(_));
+                        if let Some(cell) = cell.filter(number) {
+                            let code = wb.format_code_for(cell.style_id);
+                            let is_date = code.is_some_and(crate::numfmt::is_calendar_date);
+                            numbers |= !is_date;
+                            dates |= is_date;
+                        }
+                    }
+                    let numbers = numbers && !dates;
+                    (
+                        None,
+                        Some(if numbers { "sum" } else { "count" }.to_string()),
+                    )
+                } else {
+                    ((index == 0).then(|| label.to_string()), None)
+                };
                 let formula = match function.as_deref() {
                     Some("custom") => column.totals_row_formula.clone(),
                     Some(name) => TOTALS

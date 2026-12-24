@@ -730,8 +730,10 @@ fn statistics(
     // As its cell shows it, or with all its digits.
     let own = |(value, code): (f64, Option<&str>)| {
         let code = code.filter(|code| !code.eq_ignore_ascii_case("General") && *code != "@");
-        match code {
-            Some(code) => show(value, code),
+        let shown = code.map(|code| show(value, code));
+        // Some formats hide the number.
+        match shown.filter(|text| !text.trim().is_empty()) {
+            Some(text) => text,
             None if value.fract() == 0. => show(value, "#,##0"),
             None => show(value, "General"),
         }

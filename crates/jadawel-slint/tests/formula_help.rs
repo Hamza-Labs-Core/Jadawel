@@ -584,4 +584,17 @@ fn small_numbers_keep_their_digits_in_the_status_bar() {
     assert_eq!(w.get_selection_sum(), "0.009");
     assert!(w.invoke_navigate(2, 0, true));
     assert_eq!(w.get_selection_largest(), "5%");
+
+    // A format that hides the numbers.
+    let mut session = numbers(false);
+    let hidden = jadawel_core::StylePatch {
+        num_fmt_code: Some(Some(";;;".into())),
+        ..Default::default()
+    };
+    session.set_range_style(0, 0, 0, 3, 0, &hidden).unwrap();
+    let w = window(session, false);
+    go(&w, 0, 0);
+    assert!(w.invoke_navigate(3, 0, true));
+    assert_eq!(w.get_selection_smallest(), "1");
+    assert_eq!(w.get_selection_largest(), "4");
 }

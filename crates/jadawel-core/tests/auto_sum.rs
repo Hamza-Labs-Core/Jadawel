@@ -408,4 +408,96 @@ fn the_format_for_text_is_not_taken() {
     assert_eq!(value(&s, "B5"), jadawel_core::CellValue::Number(6.));
     fill(&mut s, "C2:C4").unwrap();
     assert_eq!(value(&s, "C5"), jadawel_core::CellValue::Number(60.));
+    // The total of the totals has the format too.
+    let mut s = block();
+    let money = jadawel_core::StylePatch {
+        num_fmt_code: Some(Some("#,##0.00".into())),
+        ..Default::default()
+    };
+    s.set_range_style(0, 1, 1, 3, 2, &money).unwrap();
+    fill(&mut s, "B2:D5").unwrap();
+    assert_eq!(shown(&s, "D5"), "66.00");
+}
+
+/// Add the total row that is offered for these cells.
+fn total_row(s: &mut EditSession, area: &str) {
+    match auto_sum(s.workbook(), 0, at(area)).unwrap() {
+        AutoSum::TableTotal { table, columns } => {
+            s.add_total_row(0, table, &columns, "Total").unwrap();
+        }
+        other => panic!("{area}: {other:?}"),
+    }
+}
+
+#[test]
+fn an_empty_row_of_a_table_gets_no_total() {
+    let table = |cells: &[(&str, &str)]| {
+        let mut s = session(cells);
+        s.format_as_table(0, at("A1:C4"), &sales()).unwrap();
+        put(&mut s, "H1", "=SUM(Sales[Amount])");
+        assert_eq!(shown(&s, "H1"), "12");
+        s
+    };
+    let cells = [
+        ("A1", "Name"),
+        ("B1", "Amount"),
+        ("C1", "Pieces"),
+        ("A2", "Mona"),
+        ("B2", "5"),
+        ("C2", "1"),
+        ("A3", "Omar"),
+        ("B3", "7"),
+        ("C3", "2"),
+        ("A4", "Sara"),
+    ];
+    for area in ["B2:B4", "B4:C4", "B2:C4"] {
+        let mut s = table(&cells);
+        total_row(&mut s, area);
+        let shown = ["B4", "B5", "H1"].map(|cell| shown(&s, cell));
+        assert_eq!(shown, ["", "12", "12"], "{area}");
+    }
+    // One cell in there: only numbers beside it are offered.
+    assert_eq!(offered(&table(&cells), "B4"), "SUM(");
+
+    // Between the rows there is no place for a total.
+    let mut between = cells.to_vec();
+    between.retain(|(cell, _)| !["B3", "C3"].contains(cell));
+    between.push(("B4", "7"));
+    let mut s = table(&between);
+    let message = fill(&mut s, "B3:C3").unwrap_err();
+    assert_eq!(
+        message,
+        malformed(jadawel_core::edit::IN_TABLE_MESSAGE.into())
+    );
+    assert_eq!((shown(&s, "B3"), shown(&s, "H1")), ("".into(), "12".into()));
+}
+
+#[test]
+fn a_total_row_is_the_sum_that_was_asked_for() {
+    let mut s = block();
+    let id = s.format_as_table(0, at("A1:C4"), &sales()).unwrap();
+    total_row(&mut s, "C5");
+    put(&mut s, "C5", "=SUBTOTAL(101,Sales[Feb])");
+    assert_eq!(shown(&s, "C5"), "20");
+    s.change_table(0, id, &sales()).unwrap();
+    assert_eq!(shown(&s, "C5"), "");
+    total_row(&mut s, "C5");
+    assert_eq!(shown(&s, "C5"), "60");
+
+    // The total row takes the whole column, so a date in it is refused.
+    let mut s = session(&[
+        ("A1", "Amount"),
+        ("A2", "5"),
+        ("A3", "2026-01-05"),
+        ("A4", "7"),
+    ]);
+    s.format_as_table(0, at("A1:A4"), &sales()).unwrap();
+    for area in ["A5", "A4:A5"] {
+        let message = auto_sum(s.workbook(), 0, at(area)).unwrap_err();
+        assert_eq!(
+            message.to_string(),
+            malformed(jadawel_core::edit::DATES_MESSAGE.into()),
+            "{area}"
+        );
+    }
 }

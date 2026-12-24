@@ -3,7 +3,7 @@
 use super::*;
 use crate::FormulaHelp;
 use jadawel_core::edit::{
-    auto_sum, AutoSum, DATES_MESSAGE, HAS_TOTALS_MESSAGE, HIDDEN_TOTALS_MESSAGE,
+    auto_sum, AutoSum, DATES_MESSAGE, HAS_TOTALS_MESSAGE, HIDDEN_TOTALS_MESSAGE, IN_TABLE_MESSAGE,
     NO_NUMBERS_MESSAGE, PARTLY_TABLE_MESSAGE, TOO_MANY_TOTALS_MESSAGE, TOTAL_SPACE_MESSAGE,
 };
 use jadawel_core::model::MergedRange;
@@ -22,6 +22,7 @@ pub(super) fn in_arabic(message: &str) -> Option<&'static str> {
         }
         DATES_MESSAGE => "بين الأرقام تواريخ. حدّد الأرقام التي تُجمع معًا فقط.",
         PARTLY_TABLE_MESSAGE => "التحديد يتجاوز الجدول. حدّد خلايا الجدول وحدها.",
+        IN_TABLE_MESSAGE => "لا يوضع المجموع بين صفوف الجدول. مكانه صف الإجمالي.",
         HIDDEN_TOTALS_MESSAGE => "خلايا المجاميع مخفية. أظهرها أولًا.",
         _ => return None,
     })

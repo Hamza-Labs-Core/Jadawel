@@ -14,6 +14,8 @@ pub const DATES_MESSAGE: &str =
     "There are dates between the numbers. Select only the numbers that belong together.";
 pub const PARTLY_TABLE_MESSAGE: &str =
     "The selection goes beyond the table. Select only cells of the table.";
+pub const IN_TABLE_MESSAGE: &str =
+    "A total cannot stand between the rows of a table. Its place is the total row.";
 pub const HIDDEN_TOTALS_MESSAGE: &str = "The cells for the totals are hidden. Show them first.";
 
 /// What AutoSum does with a selection.
@@ -191,8 +193,10 @@ impl Finder<'_> {
         }
         let mut found = Vec::new();
         let has_col = last > first && self.is_blank(MergedRange::clamped(top, last, bottom, last));
-        let has_row =
-            bottom > top && self.is_blank(MergedRange::clamped(bottom, first, bottom, last));
+        // An empty row of a table is one of its data, and no place for a total.
+        let has_row = bottom > top
+            && self.is_blank(MergedRange::clamped(bottom, first, bottom, last))
+            && !(first..=last).any(|col| self.table_with(bottom, col).is_some());
         let data_bottom = if has_row { bottom - 1 } else { bottom };
         let data_last = if has_col { last - 1 } else { last };
         let is_row = top == bottom && last > first;
@@ -227,24 +231,67 @@ impl Finder<'_> {
         Ok(found)
     }
 
-    /// The table that ends right above these totals, with their columns. They cannot stand
-    /// there without it: the table would take them for its data.
-    fn table_above(&self, totals: &[(u32, u32, MergedRange)]) -> Result<Option<AutoSum>> {
+    /// The table that has this cell among its data or in its header.
+    fn table_with(&self, row: u32, col: u32) -> Option<usize> {
+        let mut tables = self.sheet.tables.iter();
+        tables.position(|table| table.range.contains(row, col) && !table.is_total_row(row))
+    }
+
+    /// Whether the total row of a table can add up a column. It takes all of the column, so
+    /// there can be no dates in it.
+    fn adds_up(&self, table: &Table, col: u32) -> Result<bool> {
+        let (mut has_numbers, mut has_dates) = (false, false);
+        for row in table.data_row_bounds().into_iter().flat_map(|(a, b)| a..=b) {
+            match self.content(row, col, Axis::Column) {
+                Content::Number | Content::Total => has_numbers = true,
+                Content::Date => has_dates = true,
+                Content::Empty | Content::Other => {}
+            }
+        }
+        if has_numbers && has_dates {
+            return Err(refuse(DATES_MESSAGE));
+        }
+        Ok(has_numbers)
+    }
+
+    /// The total row of the table that these totals are for, if they are for one. They stand
+    /// right under it, where it would take them for its data, or in its last row.
+    fn table_total(&self, totals: &[(u32, u32, MergedRange)]) -> Result<Option<AutoSum>> {
         let page = self.sheet;
-        let above = totals.iter().map(|&(row, col, cells)| {
-            let is_below = cells.start_col == col;
-            table_to_extend(page, row, col).filter(|_| is_below)
-        });
-        let above: Vec<Option<usize>> = above.collect();
-        let Some(table) = above.iter().copied().flatten().next() else {
+        let mut tables = Vec::with_capacity(totals.len());
+        for &(row, col, cells) in totals {
+            if cells.start_col != col {
+                tables.push(None);
+                continue;
+            }
+            let Some(inside) = self.table_with(row, col) else {
+                tables.push(table_to_extend(page, row, col));
+                continue;
+            };
+            let has_room = row == page.tables[inside].range.end_row
+                && self.content(row, col, Axis::Column) == Content::Empty
+                && table_to_extend(page, row + 1, col) == Some(inside);
+            if !has_room {
+                return Err(refuse(IN_TABLE_MESSAGE));
+            }
+            tables.push(Some(inside));
+        }
+        let Some(index) = tables.iter().copied().flatten().next() else {
             return Ok(None);
         };
-        if above.iter().any(|one| *one != Some(table)) {
+        if tables.iter().any(|one| *one != Some(index)) {
             return Err(refuse(PARTLY_TABLE_MESSAGE));
         }
+        let table = &page.tables[index];
+        let mut columns = Vec::new();
+        for &(_, col, _) in totals {
+            if self.adds_up(table, col)? {
+                columns.push(col);
+            }
+        }
         Ok(Some(AutoSum::TableTotal {
-            table: page.tables[table].id,
-            columns: totals.iter().map(|&(_, col, _)| col).collect(),
+            table: table.id,
+            columns,
         }))
     }
 }
@@ -286,16 +333,17 @@ pub fn auto_sum(wb: &Workbook, sheet: usize, area: MergedRange) -> Result<AutoSu
         let is_empty = finder.content(row, col, Axis::Column) == Content::Empty;
         if let Some(index) = table_to_extend(page, row, col).filter(|_| is_empty) {
             let table = &page.tables[index];
-            let data = table.data_row_bounds();
-            let has_numbers = data.is_some_and(|(top, last)| {
-                (top..=last).any(|row| finder.content(row, col, Axis::Column) == Content::Number)
-            });
+            let has_numbers = finder.adds_up(table, col)?;
             return Ok(AutoSum::TableTotal {
                 table: table.id,
                 columns: has_numbers.then_some(col).into_iter().collect(),
             });
         }
-        let cells = finder.before(row, col);
+        let cells = match finder.table_with(row, col) {
+            // The numbers above it are other data of the same column.
+            Some(_) => finder.numbers_before(row, col, Axis::Row, false),
+            None => finder.before(row, col),
+        };
         let is_comma = wb.region.has_decimal_comma == Some(true);
         let start = start(page, cells, is_comma);
         return Ok(AutoSum::Open { start, cells });
@@ -309,7 +357,7 @@ pub fn auto_sum(wb: &Workbook, sheet: usize, area: MergedRange) -> Result<AutoSu
     if totals.is_empty() {
         return Err(refuse(NO_NUMBERS_MESSAGE));
     }
-    if let Some(total) = finder.table_above(&totals)? {
+    if let Some(total) = finder.table_total(&totals)? {
         return Ok(total);
     }
     let is_free = |&(row, col, _): &(u32, u32, MergedRange)| {
@@ -363,7 +411,10 @@ fn format_for(
     let first = (area.start_row, area.start_col);
     let mut cells = sheet.cells.range(first..=(area.end_row, area.end_col));
     let (_, number) = cells.find(|(&(_, col), cell)| {
-        (area.start_col..=area.end_col).contains(&col) && matches!(cell.value, CellValue::Number(_))
+        // The totals that were written just now have no value yet.
+        let is_new = cell.formula.is_some() && cell.value.is_empty();
+        let is_number = is_new || matches!(cell.value, CellValue::Number(_));
+        (area.start_col..=area.end_col).contains(&col) && is_number
     })?;
     let code = wb.format_code_for(number.style_id)?;
     // A formula in a cell for text would be a text.
@@ -430,12 +481,18 @@ impl EditSession {
             if edit.wb.styles.len() > formats && edit.wb.styles.len() > format::MAX_CELL_FORMATS {
                 return Err(format::too_many_formats());
             }
-            let rows: BTreeSet<u32> = totals.iter().map(|&(row, ..)| row).collect();
-            for row in rows {
-                let spec = edit.wb.sheets[sheet].rows.get(&row);
-                if spec.is_some_and(|spec| spec.fitted) {
-                    edit.refit_rows(sheet, row..=row);
-                }
+            let rows = totals.iter().map(|&(row, ..)| row);
+            let is_fitted = |row: &u32| {
+                let spec = edit.wb.sheets[sheet].rows.get(row);
+                spec.is_some_and(|spec| spec.fitted)
+            };
+            let fitted = rows.filter(is_fitted);
+            let ends = fitted.fold(None, |ends: Option<(u32, u32)>, row| {
+                let (first, last) = ends.unwrap_or((row, row));
+                Some((first.min(row), last.max(row)))
+            });
+            if let Some((first, last)) = ends {
+                edit.refit_rows(sheet, first..=last);
             }
             Ok(())
         })
