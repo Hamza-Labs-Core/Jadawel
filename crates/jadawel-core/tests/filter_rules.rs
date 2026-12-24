@@ -15,6 +15,9 @@ use std::collections::BTreeSet;
 use FilterTest as T;
 use MovingKind as M;
 
+mod package;
+use package::{Package, SALES};
+
 const DATE: u32 = 0;
 const CITY: u32 = 1;
 const TONS: u32 = 2;
@@ -168,6 +171,42 @@ fn every_rule_shows_its_rows_and_is_the_same_after_a_save() {
         assert!(s.redo());
         assert_eq!(shown(&s), rows, "{rule:?}");
     }
+}
+
+#[test]
+fn one_condition_from_a_file_stays_as_it_was_written() {
+    // Whether one condition is joined with "and" makes no difference.
+    let columns = [r#" and="1""#, r#" and="0""#, ""].map(|and| {
+        let filter = format!(
+            r#"<autoFilter ref="A1:B10"><filterColumn colId="0"><customFilters{and}><customFilter operator="greaterThan" val="5"/></customFilters></filterColumn></autoFilter>"#
+        );
+        let file = Package::new().after(SALES, "</sheetData>", &filter);
+        let mut s = open(&file.bytes());
+        let is_kept = |s: &EditSession| {
+            let saved = Package::read(&write_xlsx(s.workbook()).unwrap());
+            assert!(saved.text(SALES).contains(&filter), "{}", saved.text(SALES));
+        };
+        is_kept(&s);
+        s.set_cell_input(0, 20, 5, "x").unwrap();
+        is_kept(&s);
+        s.reapply_filter(0).unwrap();
+        assert_eq!(shown(&s), [5, 6]);
+        is_kept(&s);
+        s.workbook().sheets[0].auto_filter.clone().unwrap().columns
+    });
+    assert_eq!(columns[0], columns[1]);
+    assert_eq!(columns[0], columns[2]);
+
+    // A condition that somebody makes has the same form.
+    let list = all();
+    let made = [false, true].map(|all| {
+        let mut s = orders();
+        let rule = conditions(&s, all, &[(T::Greater, "5")]);
+        s.filter_column(0, list, 0, rule).unwrap();
+        s.workbook().sheets[0].auto_filter.clone().unwrap().columns
+    });
+    assert_eq!(made[0], made[1]);
+    assert_eq!(made[0], columns[0]);
 }
 
 #[test]

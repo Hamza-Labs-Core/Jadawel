@@ -37,7 +37,7 @@ pub enum FilterRule {
         values: BTreeSet<String>,
         groups: BTreeSet<DateGroup>,
     },
-    /// One condition, or two of which `all` or any must be true.
+    /// One condition, or two of which `all` or any must be true. One alone has `all`.
     Conditions {
         list: Vec<Condition>,
         all: bool,
@@ -133,6 +133,14 @@ impl FilterRule {
             Self::Moving(_) | Self::Color(_) => true,
             Self::Preserved(_) => false,
         }
+    }
+
+    /// The same rule in the form in which it is read from a file.
+    pub(crate) fn settled(mut self) -> Self {
+        if let Self::Conditions { list, all } = &mut self {
+            *all |= list.len() == 1;
+        }
+        self
     }
 
     /// Whether the limits of the rule are known, if it has any.
@@ -231,7 +239,7 @@ impl FilterRule {
                         })
                     })
                     .collect::<Option<Vec<_>>>()?;
-                let all = is_on(rule.attribute("and"));
+                let all = list.len() == 1 || is_on(rule.attribute("and"));
                 (1..=2)
                     .contains(&list.len())
                     .then_some(Self::Conditions { list, all })

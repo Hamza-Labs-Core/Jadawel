@@ -47,8 +47,9 @@ impl EditSession {
         index: usize,
         range: MergedRange,
         column: u32,
-        mut rule: FilterRule,
+        rule: FilterRule,
     ) -> Result<()> {
+        let mut rule = rule.settled();
         self.ensure_editable()?;
         self.check_coords(index, range.end_row, range.end_col)?;
         if range.start_row >= range.end_row
