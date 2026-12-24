@@ -423,6 +423,7 @@ pub fn build_arabic_rtl_workbook() -> Workbook {
             ..Default::default()
         }],
         show_legend: true,
+        look: Default::default(),
         anchor: DrawingAnchor {
             from_row: 8,
             from_col: 0,
@@ -836,6 +837,7 @@ pub fn build_english_ltr_workbook() -> Workbook {
             ..Default::default()
         }],
         show_legend: true,
+        look: Default::default(),
         anchor: DrawingAnchor {
             from_row: 8,
             from_col: 0,

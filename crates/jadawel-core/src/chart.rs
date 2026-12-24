@@ -4,7 +4,7 @@ use crate::{model::*, EditSession, JadawelError, Result};
 
 const MAX_POINTS: u32 = 4096;
 
-fn source<'a>(
+pub(crate) fn source<'a>(
     book: &'a Workbook,
     sheet: &'a Sheet,
     formula: &str,
@@ -54,7 +54,54 @@ fn source<'a>(
         (sheet, formula)
     };
     let range = parse_range_ref(address)?;
-    (range.start_col == range.end_col).then_some((source, range))
+    let is_line = range.start_col == range.end_col || range.start_row == range.end_row;
+    is_line.then_some((source, range))
+}
+
+/// The cells of a series, one under or beside the other.
+#[derive(Clone, Copy)]
+struct Line {
+    row: u32,
+    col: u32,
+    count: u32,
+    is_row: bool,
+}
+
+impl Line {
+    fn of(range: MergedRange) -> Self {
+        let is_row = range.start_row == range.end_row && range.start_col < range.end_col;
+        Self {
+            row: range.start_row,
+            col: range.start_col,
+            count: match is_row {
+                true => range.end_col - range.start_col + 1,
+                false => range.end_row - range.start_row + 1,
+            },
+            is_row,
+        }
+    }
+
+    fn at(self, index: u32) -> (u32, u32) {
+        match self.is_row {
+            true => (self.row, self.col + index),
+            false => (self.row + index, self.col),
+        }
+    }
+
+    /// Whether the whole line is hidden.
+    fn is_hidden(self, sheet: &Sheet) -> bool {
+        match self.is_row {
+            true => sheet.is_row_hidden(self.row),
+            false => sheet.is_col_hidden(self.col),
+        }
+    }
+
+    fn hides(self, sheet: &Sheet, index: u32) -> bool {
+        match self.is_row {
+            true => sheet.is_col_hidden(self.col + index),
+            false => sheet.is_row_hidden(self.row + index),
+        }
+    }
 }
 
 // Apostrophes inside quoted sheet names are doubled, so each pair
@@ -69,6 +116,9 @@ fn broken_ref(formula: &str) -> bool {
 impl ChartModel {
     /// Resolve local ranges for display and export. Unsupported sources retain Excel's cache.
     pub fn display_title(&self, book: &Workbook, sheet: &Sheet) -> Option<String> {
+        if self.look.has_no_title {
+            return None;
+        }
         if let Some(first) = self.series.first() {
             if self.title == first.name {
                 if let Some(f) = &first.name_formula {
@@ -120,7 +170,9 @@ impl ChartModel {
                 series.cached_categories.clear();
             }
             if let Some((src, range)) = values.or(labels) {
-                let count = (range.end_row - range.start_row + 1) as usize;
+                let line = Line::of(range);
+                let labels = labels.map(|(sheet, range)| (sheet, Line::of(range)));
+                let count = line.count as usize;
                 if values.is_some() {
                     series.cached_values.clear();
                     series.missing.clear();
@@ -133,15 +185,16 @@ impl ChartModel {
                     break;
                 };
                 points_left = left;
-                if !include_hidden && !series.plot_hidden && src.is_col_hidden(range.start_col) {
+                if !include_hidden && !series.plot_hidden && line.is_hidden(src) {
                     continue;
                 }
-                for row in range.start_row..=range.end_row {
-                    if !include_hidden && !series.plot_hidden && src.is_row_hidden(row) {
+                for index in 0..line.count {
+                    if !include_hidden && !series.plot_hidden && line.hides(src, index) {
                         continue;
                     }
                     if values.is_some() {
-                        let cell = src.get_cell(row, range.start_col).map(|c| &c.value);
+                        let (row, col) = line.at(index);
+                        let cell = src.get_cell(row, col).map(|c| &c.value);
                         let number = cell.and_then(|v| v.as_f64()).filter(|v| v.is_finite());
                         if number.is_none()
                             && (series.blanks != ChartBlanks::Zero
@@ -151,10 +204,10 @@ impl ChartModel {
                         }
                         series.cached_values.push(number.unwrap_or_default());
                     }
-                    if let Some((ls, r)) = labels {
-                        let index = r.start_row + (row - range.start_row);
-                        let label = if index <= r.end_row {
-                            ls.formatted_cell_text(index, r.start_col, book)
+                    if let Some((ls, names)) = labels {
+                        let label = if index < names.count {
+                            let (row, col) = names.at(index);
+                            ls.formatted_cell_text(row, col, book)
                         } else {
                             String::new()
                         };
@@ -174,11 +227,79 @@ impl ChartModel {
                 s.cached_categories.clear();
             }
         }
-        if self.title.is_some() && self.title == self.series.first().and_then(|s| s.name.clone()) {
+        // Without a title of its own, a chart has that of its first series.
+        let named = self.series.first().map(|s| &s.name);
+        if !self.look.has_no_title && named == Some(&self.title) {
             result.title = result.series.first().and_then(|s| s.name.clone());
         }
         result
     }
+}
+
+/// `'Sheet'!$A$1:$A$5`, or a single cell.
+pub(crate) fn cells_text(sheet: &Sheet, range: MergedRange) -> String {
+    let cell = |row: u32, col: u32| format!("${}${}", col_index_to_name(col), row + 1);
+    let first = cell(range.start_row, range.start_col);
+    let last = cell(range.end_row, range.end_col);
+    let name = sheet.name.replace('\'', "''");
+    match first == last {
+        true => format!("'{name}'!{first}"),
+        false => format!("'{name}'!{first}:{last}"),
+    }
+}
+
+/// The series in a range whose first row has their names and whose first column has the
+/// categories, or the other way round for series in rows. `None` without numbers for each.
+pub(crate) fn series_of(
+    book: &Workbook,
+    sheet: &Sheet,
+    range: MergedRange,
+    kind: ChartKind,
+    in_rows: bool,
+) -> Option<Vec<ChartSeries>> {
+    let (top, left) = (range.start_row, range.start_col);
+    let (bottom, right) = (range.end_row, range.end_col);
+    if top >= bottom || left >= right {
+        return None;
+    }
+    let area = |r1, c1, r2, c2| MergedRange::clamped(r1, c1, r2, c2);
+    let categories = match in_rows {
+        true => area(top, left + 1, top, right),
+        false => area(top + 1, left, bottom, left),
+    };
+    let lines = match in_rows {
+        true => top + 1..=bottom,
+        false => left + 1..=right,
+    };
+    let mut series = Vec::new();
+    for line in lines {
+        let (name, values) = match in_rows {
+            true => ((line, left), area(line, left + 1, line, right)),
+            false => ((top, line), area(top + 1, line, bottom, line)),
+        };
+        let mut any = false;
+        let cells = Line::of(values);
+        for index in 0..cells.count {
+            let (row, col) = cells.at(index);
+            if let Some(n) = sheet.get_cell(row, col).and_then(|c| c.value.as_f64()) {
+                if kind == ChartKind::Pie && n < 0. {
+                    return None;
+                }
+                any |= kind != ChartKind::Pie || n > 0.;
+            }
+        }
+        if !any {
+            return None;
+        }
+        series.push(ChartSeries {
+            name: Some(sheet.formatted_cell_text(name.0, name.1, book)),
+            name_formula: Some(cells_text(sheet, area(name.0, name.1, name.0, name.1))),
+            categories_formula: Some(cells_text(sheet, categories)),
+            values_formula: Some(cells_text(sheet, values)),
+            ..Default::default()
+        });
+    }
+    Some(series)
 }
 
 impl EditSession {
@@ -214,42 +335,7 @@ impl EditSession {
         if !crate::chart_parts::has_room_for_chart(book) {
             return Err(crate::edit::drawings_too_large());
         }
-        let formula = |col| {
-            let col = col_index_to_name(col);
-            format!(
-                "'{}'!${col}${}:${col}${}",
-                sheet.name.replace('\'', "''"),
-                range.start_row + 2,
-                range.end_row + 1
-            )
-        };
-        let mut series = Vec::new();
-        for col in range.start_col + 1..=range.end_col {
-            let mut any = false;
-            for r in range.start_row + 1..=range.end_row {
-                if let Some(n) = sheet.get_cell(r, col).and_then(|c| c.value.as_f64()) {
-                    if kind == ChartKind::Pie && n < 0. {
-                        return Err(invalid());
-                    }
-                    any |= kind != ChartKind::Pie || n > 0.;
-                }
-            }
-            if !any {
-                return Err(invalid());
-            }
-            series.push(ChartSeries {
-                name: Some(sheet.formatted_cell_text(range.start_row, col, book)),
-                name_formula: Some(format!(
-                    "'{}'!${}${}",
-                    sheet.name.replace("'", "''"),
-                    col_index_to_name(col),
-                    range.start_row + 1
-                )),
-                categories_formula: Some(formula(range.start_col)),
-                values_formula: Some(formula(col)),
-                ..Default::default()
-            });
-        }
+        let series = series_of(book, sheet, range, kind, false).ok_or_else(invalid)?;
         let wide = range.end_row - range.start_row > 6 || series.len() > 1;
         let rows = if wide { 17 } else { 13 };
         let cols = if wide { 10 } else { 5 };
@@ -267,6 +353,7 @@ impl EditSession {
                 to_col: from_col + cols,
                 ..Default::default()
             },
+            ..Default::default()
         };
         while sheet
             .charts
@@ -302,10 +389,16 @@ pub fn series_color(i: usize, pie: bool) -> Color {
 }
 
 impl ChartModel {
-    pub fn number_format<'a>(&self, book: &'a Workbook, sheet: &'a Sheet) -> Option<&'a str> {
+    /// The format of the numbers on the axis: the one of the chart, or that of the cells.
+    pub fn number_format<'a>(&'a self, book: &'a Workbook, sheet: &'a Sheet) -> Option<&'a str> {
+        if let Some(own) = &self.look.format {
+            return Some(own);
+        }
         let (src, range) = source(book, sheet, self.series.first()?.values_formula.as_deref()?)?;
-        let cell = (range.start_row..=range.end_row).find_map(|r| {
-            src.get_cell(r, range.start_col)
+        let line = Line::of(range);
+        let cell = (0..line.count).find_map(|index| {
+            let (row, col) = line.at(index);
+            src.get_cell(row, col)
                 .filter(|c| c.value.as_f64().is_some())
         })?;
         book.format_code_for(cell.style_id)
@@ -322,16 +415,9 @@ impl ChartModel {
         if low == high {
             return (0., 1., 4);
         }
-        let target = (high - low) / 4.;
-        let scale = 10_f64.powf(target.log10().floor());
-        let step = [1., 2., 2.5, 5., 10.]
-            .into_iter()
-            .map(|k| k * scale)
-            .find(|&v| v >= target)
-            .unwrap_or(scale * 10.);
-        if !step.is_finite() || step <= 0. {
+        let Some(step) = round_step((high - low) / 4.) else {
             return (0., 1., 4);
-        }
+        };
         let first = if low < 0. {
             (low / step).ceil() - 1.
         } else {
@@ -344,6 +430,81 @@ impl ChartModel {
         };
         (first * step, step, (last - first) as usize)
     }
+
+    /// The axis of the values: as the chart says, and otherwise as the values need it.
+    pub fn scale(&self) -> Scale {
+        let (low, step, intervals) = self.axis();
+        let auto = Scale {
+            low,
+            high: low + step * intervals as f64,
+            step,
+        };
+        let own = |value: Option<f64>| value.filter(|v| v.is_finite());
+        let (min, max) = (own(self.look.min), own(self.look.max));
+        let given = own(self.look.step).filter(|step| *step > 0.);
+        if min.is_none() && max.is_none() && given.is_none() {
+            return auto;
+        }
+        let (mut low, mut high) = (min.unwrap_or(auto.low), max.unwrap_or(auto.high));
+        // One end can be beyond all values.
+        if low >= high {
+            match (min, max) {
+                (Some(min), None) => high = min + auto.step * 4.,
+                (None, Some(max)) => low = max - auto.step * 4.,
+                _ => return auto,
+            }
+        }
+        let has_ends = min.is_some() || max.is_some();
+        let round = round_step((high - low) / 4.).filter(|_| has_ends);
+        let round = round.unwrap_or(auto.step);
+        let step = given
+            .filter(|step| (high - low) / step <= MAX_TICKS)
+            .unwrap_or(round);
+        if min.is_none() {
+            low = (low / step + 1e-9).floor() * step;
+        }
+        if max.is_none() {
+            // From a given start, the steps may not hit a round end.
+            let start = min.unwrap_or(low);
+            high = start + ((high - start) / step - 1e-9).ceil() * step;
+        }
+        let scale = Scale { low, high, step };
+        let is_usable = low < high && low.is_finite() && high.is_finite() && low + step > low;
+        if is_usable {
+            scale
+        } else {
+            auto
+        }
+    }
+}
+
+/// More numbers than this on an axis are not a scale.
+pub const MAX_TICKS: f64 = 1000.;
+
+/// Where the axis of the values begins and ends, and how far its numbers are apart.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Scale {
+    pub low: f64,
+    pub high: f64,
+    pub step: f64,
+}
+
+impl Scale {
+    /// How many steps fit. The last one can end before the axis does.
+    pub fn intervals(&self) -> usize {
+        ((self.high - self.low) / self.step + 1e-9).floor().max(0.) as usize
+    }
+}
+
+/// The next step of 1, 2, 2.5 or 5 that is not smaller.
+fn round_step(target: f64) -> Option<f64> {
+    let scale = 10_f64.powf(target.log10().floor());
+    let step = [1., 2., 2.5, 5., 10.]
+        .into_iter()
+        .map(|k| k * scale)
+        .find(|&v| v >= target)
+        .unwrap_or(scale * 10.);
+    (step.is_finite() && step > 0.).then_some(step)
 }
 
 /// Derived screen colours only. Chart XML always uses the workbook palette.

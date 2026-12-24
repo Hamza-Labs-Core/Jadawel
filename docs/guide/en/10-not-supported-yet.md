@@ -8,7 +8,7 @@ Jadawel does not have these features in this version.
 - **Save as OpenDocument** (`.ods`). Saving writes `.xlsx` only. To get CSV or TSV, use export. See [Open and save](02-open-and-save.md).
 - **Show a very hidden sheet.** A sheet marked very hidden in the file stays hidden.
 - **Edit a workbook that is read only.** A workbook that is too large, or whose sheets are all hidden, opens for reading only.
-- **Move, resize, edit or delete a chart.** You can only insert one, and undo that.
+- **Change every kind of chart.** In a column, line, area or pie chart you can change the data, the type and the look. In others, only the title and the legend. See [Change a chart](06-sort-filter-and-charts.md#change-a-chart).
 - **Insert, move or change a picture.** Pictures are shown and printed. A few kinds have a frame in their place. See [Pictures](06-sort-filter-and-charts.md#pictures).
 - **Change everything in an Excel file.** Jadawel does not show comments, pivot tables, sparklines and more. It keeps them in the file you save, and they follow their cells when you move them. If something has no right place any more, Jadawel names it before it saves. Read [What a saved file loses](02-open-and-save.md#what-a-saved-file-loses).
 - **Macros.** They do not run. They stay in the file only if you save it as `.xlsm` or `.xltm`.

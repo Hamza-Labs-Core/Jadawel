@@ -1,0 +1,1138 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Charts on the grid: select, move, resize, copy and delete them, and the pane that changes
+//! what they show.
+use super::format::{parse_colour, shown, COLOUR_MESSAGE};
+use super::*;
+use crate::{ChartBox, ChartForm, ChartRow};
+use jadawel_core::chart_edit::*;
+use jadawel_core::chart_look::LegendPlace;
+use jadawel_core::edit::{number_format_is_valid, NUMBER_FORMAT_MESSAGE};
+use jadawel_core::layout::Rect;
+use jadawel_core::model::ChartKind;
+use jadawel_core::rules::typed_number;
+
+pub(super) const NO_CHARTS: &str = "There are no charts on this sheet.";
+const NUMBER_MESSAGE: &str = "Type a number such as 1500.5, or leave the field empty.";
+const STALE_CHART_MESSAGE: &str =
+    "The sheet changed after this chart was copied, so it would show other cells. Copy it again.";
+
+/// The kinds that can be drawn and changed, in the order of the list.
+const KINDS: [ChartKind; 4] = [
+    ChartKind::Column,
+    ChartKind::Line,
+    ChartKind::Area,
+    ChartKind::Pie,
+];
+const LEGENDS: [LegendPlace; 5] = [
+    LegendPlace::Hidden,
+    LegendPlace::Top,
+    LegendPlace::Bottom,
+    LegendPlace::Left,
+    LegendPlace::Right,
+];
+/// The formats of the axis. The first one is that of the cells.
+const FORMATS: [Option<&str>; 6] = [
+    None,
+    Some("#,##0"),
+    Some("#,##0.00"),
+    Some("0%"),
+    Some("#,##0,\"K\""),
+    Some("[$-2000401]#,##0"),
+];
+
+/// How far a key moves an edge, in pixels at 100%, and how far with Ctrl.
+const STEP: f64 = 10.;
+/// The pointer is on a handle when it is this near.
+const NEAR: f32 = 7.;
+/// A press that moves less than this only selects.
+const CLICK_PX: f32 = 3.;
+const LEAST_SIZE: f64 = 32.;
+/// A copy in the same place goes this far beside the first one.
+const BESIDE: f64 = 20.;
+
+/// What the pointer holds of a chart: all of it, or an edge or a corner.
+#[derive(Clone, Copy, PartialEq)]
+struct Grip {
+    /// -1 for the side where the sheet starts, 1 for the other, 0 for neither.
+    across: i8,
+    down: i8,
+}
+
+const WHOLE: Grip = Grip { across: 0, down: 0 };
+
+/// A chart on its way to another place or size.
+#[derive(Clone, Copy)]
+struct Moving {
+    chart: usize,
+    grip: Grip,
+    /// Where the pointer took it, or `None` for the keys.
+    from: Option<(f32, f32)>,
+    was: [f64; 4],
+    now: [f64; 4],
+    has_moved: bool,
+}
+
+struct Copied {
+    chart: ChartCopy,
+    text: String,
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    selected: Option<usize>,
+    /// The one that the pane is about.
+    shown: Option<usize>,
+    /// The sheet, how many charts it had, and the selected cells.
+    of: (usize, usize, Option<SelectionRange>),
+    moving: Option<Moving>,
+    copied: Option<Copied>,
+    /// What was typed in the pane and is not in the chart yet.
+    typed: Option<(String, i32, String)>,
+    /// The selected series, or slice of a pie.
+    row: usize,
+    /// The form for a new series, while it is open: its name and its values.
+    new: Option<(String, String)>,
+}
+
+pub(super) fn in_arabic(message: &str) -> Option<&'static str> {
+    Some(match message {
+            NO_CHARTS => "لا توجد مخططات في هذه الورقة.",
+            NUMBER_MESSAGE => "اكتب رقمًا مثل 1500.5، أو اترك الحقل فارغًا.",
+            STALE_CHART_MESSAGE => {
+                "تغيّرت الورقة بعد نسخ هذا المخطط، فسيعرض خلايا أخرى. انسخه من جديد."
+            }
+            CHART_GONE_MESSAGE => "لم يعد هذا المخطط موجودًا.",
+            CHART_FIXED_MESSAGE => "لا يستطيع جداول بعد تغيير هذا الإعداد في هذا النوع من المخططات.",
+            CHART_SHARED_MESSAGE => "تشترك ورقتان في هذا المخطط، فلا يمكن تغييره.",
+            CHART_CELLS_MESSAGE => {
+                "اكتب خلايا في صف واحد أو عمود واحد، مثل B2:B10، فيها رقم واحد على الأقل."
+            }
+            CHART_LABELS_MESSAGE => {
+                "اكتب خلايا في صف واحد أو عمود واحد، مثل A2:A10، أو اترك الحقل فارغًا."
+            }
+            CHART_RANGE_MESSAGE => {
+                "اكتب نطاقًا في صفه الأول وعموده الأول أسماء، وفي باقي خلاياه أرقام."
+            }
+            CHART_NEGATIVE_MESSAGE => "لا يعرض المخطط الدائري قيمًا سالبة.",
+            CHART_SCALE_MESSAGE => {
+                "يجب أن تكون أصغر قيمة للمحور أقل من أكبر قيمة، وأن تكون الخطوة أكبر من 0 وغير صغيرة جدًا."
+            }
+            CHART_LAST_SERIES_MESSAGE => "يحتاج المخطط إلى سلسلة واحدة على الأقل.",
+            CHARTS_FULL_MESSAGE => "تتسع الورقة إلى 128 مخططًا.",
+            _ => return None,
+        })
+}
+
+pub(super) fn kind_name(kind: ChartKind, ar: bool) -> &'static str {
+    if !ar {
+        return kind.label();
+    }
+    match kind {
+        ChartKind::Line => "مخطط خطي",
+        ChartKind::Pie => "مخطط دائري",
+        ChartKind::Column => "مخطط أعمدة",
+        ChartKind::Area => "مخطط مساحي",
+        _ => "مخطط",
+    }
+}
+
+fn model<T: Clone + 'static>(rows: Vec<T>) -> ModelRc<T> {
+    ModelRc::from(Rc::new(VecModel::from(rows)))
+}
+
+fn names(texts: &[&str]) -> ModelRc<SharedString> {
+    model(texts.iter().map(|text| SharedString::from(*text)).collect())
+}
+
+pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
+    let chart_box = win.global::<ChartBox>();
+    let weak = win.as_weak();
+    let e = editor.clone();
+    chart_box.on_press(move |x, y| {
+        let Some(w) = weak.upgrade().filter(can_change) else {
+            return false;
+        };
+        let mut e = e.borrow_mut();
+        e.press_chart(&w, x, y)
+    });
+    let weak = win.as_weak();
+    let e = editor.clone();
+    chart_box.on_drag(move |x, y| {
+        if let Some(w) = weak.upgrade() {
+            e.borrow_mut().drag_chart(&w, x, y);
+        }
+    });
+    let weak = win.as_weak();
+    let e = editor.clone();
+    chart_box.on_release(move || {
+        if let Some(w) = weak.upgrade() {
+            let mut e = e.borrow_mut();
+            if e.charts.moving.is_some() {
+                let result = e.commit_here(&w);
+                e.finish(&w, result);
+            }
+        }
+    });
+    let weak = win.as_weak();
+    let e = editor.clone();
+    chart_box.on_cancel(move || {
+        if let Some(w) = weak.upgrade() {
+            let mut e = e.borrow_mut();
+            e.charts.moving = None;
+            e.sync_chart_box(&w);
+        }
+    });
+    let e = editor.clone();
+    chart_box.on_spot(move |x, y| {
+        // The window can ask while an edit is under way.
+        let Ok(e) = e.try_borrow() else { return 0 };
+        let Some((_, grip)) = e.chart_at(x, y) else {
+            return 0;
+        };
+        let rtl = e.current().right_to_left;
+        match (grip.across, grip.down) {
+            (0, 0) => 1,
+            (0, _) => 2,
+            (_, 0) => 3,
+            // From the left at the top to the right at the bottom, or the other way.
+            (a, d) if (a == d) != rtl => 4,
+            _ => 5,
+        }
+    });
+    let weak = win.as_weak();
+    let e = editor.clone();
+    chart_box.on_run(move |kind| {
+        let Some(w) = weak.upgrade().filter(can_change) else {
+            return false;
+        };
+        let mut e = e.borrow_mut();
+        // An arrow only shows where the chart goes. It is there when the key is let go.
+        if e.nudge_chart(&kind) {
+            e.sync_chart_box(&w);
+            return true;
+        }
+        let result = e.commit_here(&w);
+        let result = result.and_then(|()| e.run_chart(&w, &kind));
+        e.finish(&w, result)
+    });
+
+    let form = win.global::<ChartForm>();
+    let weak = win.as_weak();
+    let e = editor.clone();
+    form.on_store(move || {
+        let Some(w) = weak.upgrade() else { return true };
+        let mut e = e.borrow_mut();
+        e.commit_chart_pane(&w)
+    });
+    let weak = win.as_weak();
+    let e = editor.clone();
+    form.on_run(move |kind, index, value| {
+        let Some(w) = weak.upgrade().filter(can_change) else {
+            return false;
+        };
+        let mut e = e.borrow_mut();
+        let form = w.global::<ChartForm>();
+        if let Some(field) = kind.strip_prefix("type-") {
+            // A letter in a field changes nothing else.
+            form.set_message("".into());
+            let is_other = |typed: &(String, i32, String)| typed.0 != field || typed.1 != index;
+            if e.charts.typed.as_ref().is_some_and(is_other) {
+                // The other field was left.
+                let result = e.commit_here(&w);
+                e.finish(&w, result);
+            }
+            let charts = &mut e.charts;
+            match (field, &mut charts.new) {
+                ("new-name", Some((name, _))) => *name = value.into(),
+                ("new-values", Some((_, values))) => *values = value.into(),
+                _ => charts.typed = Some((field.to_owned(), index, value.into())),
+            }
+            return true;
+        }
+        if kind == "close" {
+            e.charts.new = None;
+        }
+        let result = e.commit_here(&w);
+        let result = result.and_then(|()| e.run_chart_form(&w, &kind, index, &value));
+        form.set_message(match &result {
+            Err(error) => editor_error(error, w.get_ui_rtl()).into(),
+            Ok(()) => "".into(),
+        });
+        // The fields show what the chart has.
+        form.set_turns(form.get_turns().wrapping_add(1));
+        let done = e.finish(&w, result);
+        e.sync_charts(&w);
+        done
+    });
+}
+
+impl Editor {
+    pub(super) fn has_chart(&self) -> bool {
+        self.charts.selected.is_some()
+    }
+
+    fn chart_rect(&self, chart: usize) -> Option<Rect> {
+        let moving = self.charts.moving.filter(|m| m.chart == chart);
+        let place = match moving {
+            Some(moving) => moving.now,
+            None => self.chart_place(chart)?,
+        };
+        Some(self.layout.on_screen(place, &self.viewport))
+    }
+
+    fn chart_place(&self, chart: usize) -> Option<[f64; 4]> {
+        let chart = self.current().charts.get(chart)?;
+        Some(self.layout.place_of(&chart.anchor))
+    }
+
+    /// The chart under the pointer, and where it would be held.
+    fn chart_at(&self, x: f32, y: f32) -> Option<(usize, Grip)> {
+        let (l, v) = (&self.layout, &self.viewport);
+        let (side, top) = (
+            l.header_col_width() * v.zoom,
+            l.header_row_height() * v.zoom,
+        );
+        let rtl = self.current().right_to_left;
+        let is_on_header = if rtl { x > v.width - side } else { x < side };
+        if is_on_header || y < top {
+            return None;
+        }
+        // The handles of the selected one are above all others.
+        if let Some(chart) = self.charts.selected {
+            if let Some(grip) = self.chart_rect(chart).and_then(|r| grip_at(r, x, y, rtl)) {
+                return Some((chart, grip));
+            }
+        }
+        let charts = (0..self.current().charts.len()).rev();
+        let mut charts = charts.filter(|chart| {
+            self.chart_rect(*chart)
+                .is_some_and(|r| r.w >= 1. && r.h >= 1. && holds(r, x, y))
+        });
+        charts.next().map(|chart| (chart, WHOLE))
+    }
+
+    fn press_chart(&mut self, w: &Window, x: f32, y: f32) -> bool {
+        // In the last selection a formula may still pick cells.
+        let Some((chart, grip)) = self.chart_at(x, y) else {
+            if self.charts.selected.is_some() {
+                let result = self.commit_here(w);
+                self.charts.selected = None;
+                self.finish(w, result);
+            }
+            return false;
+        };
+        let result = self.commit_here(w);
+        if self.finish(w, result) {
+            self.select_chart(chart);
+            if self.session.ensure_editable().is_ok() {
+                self.charts.moving = self.chart_place(chart).map(|place| Moving {
+                    chart,
+                    grip,
+                    from: Some((x, y)),
+                    was: place,
+                    now: place,
+                    has_moved: false,
+                });
+            }
+            self.sync_charts(w);
+        }
+        true
+    }
+
+    fn select_chart(&mut self, chart: usize) {
+        if self.charts.shown.is_some_and(|shown| shown != chart) {
+            self.charts.shown = Some(chart);
+            self.charts.row = 0;
+            self.charts.new = None;
+        }
+        self.charts.selected = Some(chart);
+        self.charts.of = self.charts_of();
+    }
+
+    fn charts_of(&self) -> (usize, usize, Option<SelectionRange>) {
+        let count = self.current().charts.len();
+        (self.sheet, count, self.viewport.selection)
+    }
+
+    fn drag_chart(&mut self, w: &Window, x: f32, y: f32) {
+        let rtl = self.current().right_to_left;
+        let zoom = self.viewport.zoom;
+        let Some(moving) = &mut self.charts.moving else {
+            return;
+        };
+        let Some((from_x, from_y)) = moving.from else {
+            return;
+        };
+        let (dx, dy) = (x - from_x, y - from_y);
+        if !moving.has_moved && dx.hypot(dy) < CLICK_PX {
+            return;
+        }
+        moving.has_moved = true;
+        let dx = if rtl { -dx } else { dx };
+        let by = (f64::from(dx / zoom), f64::from(dy / zoom));
+        moving.now = moved(moving.was, moving.grip, by);
+        self.sync_chart_box(w);
+    }
+
+    /// Move or size the selected chart with a key. `false` for other commands.
+    fn nudge_chart(&mut self, kind: &str) -> bool {
+        let mut words = kind.split('-');
+        let (is_size, is_fine) = (kind.contains("size"), kind.contains("fine"));
+        let (dx, dy) = match words.next() {
+            Some("left") => (-1., 0.),
+            Some("right") => (1., 0.),
+            Some("up") => (0., -1.),
+            Some("down") => (0., 1.),
+            _ => return false,
+        };
+        let Some(chart) = self.charts.selected else {
+            return true;
+        };
+        // Then the reason is said below, once.
+        if self.session.ensure_editable().is_err() {
+            return false;
+        }
+        let Some(place) = self.chart_place(chart) else {
+            return true;
+        };
+        let grip = match is_size {
+            true => Grip { across: 1, down: 1 },
+            false => WHOLE,
+        };
+        let old = self.charts.moving.filter(|m| m.chart == chart);
+        let mut moving = old.unwrap_or(Moving {
+            chart,
+            grip,
+            from: None,
+            was: place,
+            now: place,
+            has_moved: true,
+        });
+        let step = if is_fine { 1. } else { STEP };
+        let dx = if self.current().right_to_left {
+            -dx
+        } else {
+            dx
+        };
+        moving.now = moved(moving.now, grip, (dx * step, dy * step));
+        moving.has_moved = true;
+        self.charts.moving = Some(moving);
+        true
+    }
+
+    /// Put a chart where it was moved, and what was typed in the pane in its chart. Both come
+    /// before anything else that is done.
+    pub(super) fn commit_charts(&mut self, w: &Window) -> Result<()> {
+        let result = self.store_charts();
+        if result.is_err() {
+            let form = w.global::<ChartForm>();
+            form.set_turns(form.get_turns().wrapping_add(1));
+        }
+        result
+    }
+
+    /// Put what was typed in the pane in the chart before the window closes. `false` if it
+    /// does not fit. Then the pane says why.
+    pub(super) fn commit_chart_pane(&mut self, w: &Window) -> bool {
+        if self.charts.typed.is_none() && self.charts.moving.is_none() {
+            return true;
+        }
+        let result = self.commit_charts(w);
+        w.global::<ChartForm>().set_message(match &result {
+            Err(error) => editor_error(error, w.get_ui_rtl()).into(),
+            Ok(()) => "".into(),
+        });
+        let is_done = result.is_ok();
+        if is_done && w.get_draft() != w.get_original() {
+            // What is typed in a cell is asked about next, so it has to stay.
+            self.sync_revision(w);
+            self.paint(w);
+        } else {
+            self.finish(w, result);
+        }
+        self.sync_charts(w);
+        is_done
+    }
+
+    fn store_charts(&mut self) -> Result<()> {
+        let moving = self.charts.moving.take();
+        let moving = moving.filter(|m| m.has_moved && m.now != m.was);
+        let typed = self.charts.typed.take();
+        if moving.is_none() && typed.is_none() {
+            return Ok(());
+        }
+        let before = self.place();
+        let sheet = self.sheet;
+        if let Some(Moving { chart, now, .. }) = moving {
+            self.session.place_chart(sheet, chart, now)?;
+            self.show_chart_place(chart);
+        }
+        if let (Some((field, index, text)), Some(chart)) = (typed, self.charts.shown) {
+            if let Some(change) = self.typed_change(chart, &field, index as usize, &text)? {
+                self.session.change_chart(sheet, chart, &change)?;
+            }
+        }
+        self.remember_place(before);
+        Ok(())
+    }
+
+    /// What a text in a field of the pane stands for. `None` when it is what the chart has.
+    fn typed_change(
+        &self,
+        chart: usize,
+        field: &str,
+        index: usize,
+        text: &str,
+    ) -> Result<Option<ChartChange>> {
+        use ChartChange as C;
+        let info = self.session.chart_info(self.sheet, chart);
+        let info = info.ok_or_else(|| invalid(CHART_GONE_MESSAGE))?;
+        let own = || Some(text.trim().to_owned()).filter(|text| !text.is_empty());
+        let numeric = || match text.trim() {
+            "" => Ok(None),
+            text => match typed_number(text, crate::region::region()) {
+                Some(number) => Ok(Some(number)),
+                None => Err(invalid(NUMBER_MESSAGE)),
+            },
+        };
+        let look = &info.look;
+        let (min, max, step) = (look.min, look.max, look.step);
+        let series = info.series.get(index);
+        Ok(match field {
+            "title" => (own() != info.title).then(|| C::Title(own())),
+            "across-title" => (own() != look.across.title).then(|| C::AxisTitle(false, own())),
+            "up-title" => (own() != look.up.title).then(|| C::AxisTitle(true, own())),
+            "min" => {
+                let min = numeric()?;
+                (min != look.min).then_some(C::Scale { min, max, step })
+            }
+            "max" => {
+                let max = numeric()?;
+                (max != look.max).then_some(C::Scale { min, max, step })
+            }
+            "step" => {
+                let step = numeric()?;
+                (step != look.step).then_some(C::Scale { min, max, step })
+            }
+            "format" => {
+                let code = own();
+                if !code.as_deref().is_none_or(number_format_is_valid) {
+                    return Err(invalid(NUMBER_FORMAT_MESSAGE));
+                }
+                (code != look.format).then_some(C::Format(code))
+            }
+            "range" => (own() != info.range).then(|| C::Range {
+                cells: text.to_owned(),
+                in_rows: info.in_rows,
+            }),
+            "categories" => {
+                (text.trim() != info.categories).then(|| C::Categories(text.to_owned()))
+            }
+            "name" => series
+                .filter(|series| series.name_source != text.trim())
+                .map(|_| C::SeriesName(index, text.to_owned())),
+            "values" => series
+                .filter(|series| series.values != text.trim())
+                .map(|_| C::SeriesValues(index, text.to_owned())),
+            _ => None,
+        })
+    }
+
+    pub(super) fn run_chart(&mut self, w: &Window, kind: &str) -> Result<()> {
+        let ar = w.get_ui_rtl();
+        let count = self.current().charts.len();
+        let chosen = self.charts.selected.filter(|chart| *chart < count);
+        match kind {
+            "leave" => {
+                self.charts.selected = None;
+                return Ok(());
+            }
+            "next" | "previous" | "first" => {
+                if count == 0 {
+                    return Err(invalid(NO_CHARTS));
+                }
+                let next = match (chosen, kind) {
+                    (Some(chart), "next") => (chart + 1) % count,
+                    (Some(chart), "previous") => (chart + count - 1) % count,
+                    (Some(chart), _) => chart,
+                    (None, _) => 0,
+                };
+                self.select_chart(next);
+                self.show_chart_place(next);
+                return Ok(());
+            }
+            _ => {}
+        }
+        let Some(chart) = chosen else {
+            return Err(invalid(match count {
+                0 => NO_CHARTS,
+                _ => CHART_GONE_MESSAGE,
+            }));
+        };
+        match kind {
+            // A key that was let go: the chart is in its place already.
+            "commit" => {}
+            "copy" => self.copy_chart(chart, ar)?,
+            "cut" => {
+                self.session.ensure_editable()?;
+                self.copy_chart(chart, ar)?;
+                self.remove_chart(chart)?;
+            }
+            "delete" => self.remove_chart(chart)?,
+            "duplicate" => {
+                let [x, y, width, height] = self.chart_place(chart).unwrap_or_default();
+                let copy = self
+                    .session
+                    .copy_chart(self.sheet, chart, (width, height))?;
+                self.put_chart(&copy, (x + BESIDE, y + BESIDE))?;
+            }
+            "paste" => {
+                if !self.paste_chart()? {
+                    return Err(invalid("Nothing to paste."));
+                }
+            }
+            // Nothing in the workbook can change, and this says why.
+            _ => self.session.ensure_editable()?,
+        }
+        Ok(())
+    }
+
+    fn remove_chart(&mut self, chart: usize) -> Result<()> {
+        let before = self.place();
+        self.session.delete_chart(self.sheet, chart)?;
+        self.charts.selected = None;
+        self.charts.shown = None;
+        self.remember_place(before);
+        Ok(())
+    }
+
+    fn put_chart(&mut self, copy: &ChartCopy, at: (f64, f64)) -> Result<()> {
+        let before = self.place();
+        let chart = self.session.paste_chart(self.sheet, copy, at)?;
+        self.select_chart(chart);
+        self.show_chart_place(chart);
+        self.remember_place(before);
+        Ok(())
+    }
+
+    /// Other apps get the names and numbers of the chart.
+    fn copy_chart(&mut self, chart: usize, ar: bool) -> Result<()> {
+        let [_, _, width, height] = self.chart_place(chart).unwrap_or_default();
+        let copy = self
+            .session
+            .copy_chart(self.sheet, chart, (width, height))?;
+        let sheet = self.current();
+        let shown = sheet.charts[chart].resolved(self.session.workbook(), sheet);
+        let mut text = String::new();
+        let clean = |text: &str| text.replace(['\t', '\n', '\r'], " ");
+        for series in &shown.series {
+            text.push('\t');
+            text.push_str(&clean(series.name.as_deref().unwrap_or_default()));
+        }
+        let first = shown.series.first();
+        let points = shown.series.iter().map(|s| s.cached_values.len()).max();
+        for at in 0..points.unwrap_or(0) {
+            text.push('\n');
+            let name = first.and_then(|series| series.cached_categories.get(at));
+            text.push_str(&clean(name.map_or("", String::as_str)));
+            for series in &shown.series {
+                text.push('\t');
+                let value = series.cached_values.get(at);
+                if let Some(value) = value.filter(|_| !series.missing.contains(&at)) {
+                    text.push_str(&value.to_string());
+                }
+            }
+        }
+        if let Err(error) = self.clipboard.set_text(&text) {
+            tracing::warn!(%error, "could not copy the chart");
+            // It is still copied for this window, but not over what is on the clipboard.
+            return Err(invalid(match ar {
+                true => "تعذّر النسخ. الحافظة غير متاحة الآن.",
+                false => "Could not copy. The clipboard is not available right now.",
+            }));
+        }
+        self.copied = None;
+        self.charts.copied = Some(Copied { chart: copy, text });
+        Ok(())
+    }
+
+    /// Cells were copied, so the chart is not what the next paste is about.
+    pub(super) fn forget_copied_chart(&mut self) {
+        self.charts.copied = None;
+    }
+
+    /// Paste the chart that was copied here last. `false` if something else is on the
+    /// clipboard now.
+    pub(super) fn paste_chart(&mut self) -> Result<bool> {
+        let Some(copied) = &self.charts.copied else {
+            return Ok(false);
+        };
+        let content = self.clipboard.read().unwrap_or_default();
+        let plain = |text: &str| text.replace('\r', "");
+        let is_there = content.html.is_none()
+            && content.spreadsheet.is_none()
+            && content.text.as_deref().map(plain) == Some(plain(&copied.text));
+        if !is_there {
+            return Ok(false);
+        }
+        if !copied.chart.fits(&self.session) {
+            return Err(invalid(STALE_CHART_MESSAGE));
+        }
+        let chart = copied.chart.clone();
+        let at = match self
+            .charts
+            .selected
+            .and_then(|chart| self.chart_place(chart))
+        {
+            Some([x, y, ..]) => (x + BESIDE, y + BESIDE),
+            None => {
+                let (row, col) = self.active();
+                (self.layout.col_offset(col), self.layout.row_offset(row))
+            }
+        };
+        self.put_chart(&chart, at)?;
+        Ok(true)
+    }
+
+    /// Scroll to a chart. Of one that is larger than the grid, its start is seen.
+    fn show_chart_place(&mut self, chart: usize) {
+        let Some([x, y, width, height]) = self.chart_place(chart) else {
+            return;
+        };
+        let (view_w, view_h) = self.grid_size();
+        let v = &mut self.viewport;
+        let to = |old: f64, start: f64, size: f64, view: f64| {
+            old.max(start + size - view).min(start).max(0.)
+        };
+        v.scroll_x = to(v.scroll_x, x, width, view_w);
+        v.scroll_y = to(v.scroll_y, y, height, view_h);
+    }
+
+    fn run_chart_form(&mut self, w: &Window, kind: &str, index: i32, value: &str) -> Result<()> {
+        use ChartChange as C;
+        match kind {
+            "open" => {
+                if self.charts.selected.is_none() {
+                    self.run_chart(w, "first")?;
+                }
+                self.charts.shown = self.charts.selected;
+                self.charts.row = 0;
+                self.charts.new = None;
+                return Ok(());
+            }
+            "close" => {
+                self.charts.shown = None;
+                return Ok(());
+            }
+            // What was typed is in the chart now.
+            "apply" | "show" => return Ok(()),
+            _ => {}
+        }
+        let sheet = self.sheet;
+        let chart = self.charts.shown;
+        let info = chart.and_then(|chart| self.session.chart_info(sheet, chart));
+        let (chart, info) = (chart.zip(info)).ok_or_else(|| invalid(CHART_GONE_MESSAGE))?;
+        let at = index as usize;
+        let row = self.charts.row;
+        let look = &info.look;
+        let count = info.series.len();
+        let mut next_row = row;
+        let change = match kind {
+            "row" => {
+                self.charts.row = at;
+                return Ok(());
+            }
+            "new" => {
+                self.session.ensure_editable()?;
+                self.charts.new = Some(self.series_from_cells());
+                return Ok(());
+            }
+            "no-new" => {
+                self.charts.new = None;
+                return Ok(());
+            }
+            "add" => {
+                let (name, values) = self.charts.new.clone().unwrap_or_default();
+                next_row = count;
+                C::AddSeries { name, values }
+            }
+            "remove" => {
+                next_row = row.min(count.saturating_sub(2));
+                C::RemoveSeries(row)
+            }
+            "up" if row > 0 => {
+                next_row = row - 1;
+                C::SwapSeries(row - 1)
+            }
+            "down" if row + 1 < count => {
+                next_row = row + 1;
+                C::SwapSeries(row)
+            }
+            "kind" => match KINDS.get(at) {
+                Some(kind) if *kind != info.kind => C::Kind(*kind),
+                _ => return Ok(()),
+            },
+            "legend" => match LEGENDS.get(at) {
+                Some(place) if *place != look.legend => C::Legend(*place),
+                _ => return Ok(()),
+            },
+            "labels" => C::Labels(!self.has_labels(&info)),
+            "across" => C::AxisShown(false, look.across.is_hidden),
+            "up-axis" => C::AxisShown(true, look.up.is_hidden),
+            "grid" => C::Grid(look.has_no_grid),
+            "from-right" => C::FromRight(!self.is_from_right(&info)),
+            "format" => match FORMATS.get(at) {
+                Some(code) => C::Format(code.map(str::to_owned)),
+                None => return Ok(()),
+            },
+            "rows" => {
+                let in_rows = at == 1;
+                let Some(cells) = info.range.clone() else {
+                    return Err(invalid(CHART_RANGE_MESSAGE));
+                };
+                if in_rows == info.in_rows {
+                    return Ok(());
+                }
+                next_row = 0;
+                C::Range { cells, in_rows }
+            }
+            "selected-cells" => {
+                self.one_area()?;
+                let (top, left, bottom, right) = self.selected_cells();
+                let area = jadawel_core::model::MergedRange::clamped(top, left, bottom, right);
+                let area = jadawel_core::edit::used_part(self.current(), area);
+                next_row = 0;
+                C::Range {
+                    cells: range_text(area),
+                    in_rows: info.in_rows,
+                }
+            }
+            "color" => {
+                let color = parse_colour(value).ok_or_else(|| invalid(COLOUR_MESSAGE))?;
+                C::Color(row, color)
+            }
+            _ => return Ok(()),
+        };
+        let before = self.place();
+        self.session.change_chart(sheet, chart, &change)?;
+        if kind == "add" {
+            self.charts.new = None;
+        }
+        self.charts.row = next_row;
+        self.remember_place(before);
+        Ok(())
+    }
+
+    /// A color for the selected series, from the dialog.
+    pub(super) fn color_chart(&mut self, w: &Window, value: &str) -> Result<()> {
+        self.run_chart_form(w, "color", 0, value)
+    }
+
+    /// The selected cells as a new series: its name, if they begin with one, and its values.
+    fn series_from_cells(&self) -> (String, String) {
+        let (top, left, bottom, right) = self.selected_cells();
+        let area = jadawel_core::model::MergedRange::clamped(top, left, bottom, right);
+        let area = jadawel_core::edit::used_part(self.current(), area);
+        let is_line = area.start_row == area.end_row || area.start_col == area.end_col;
+        let is_one = (area.start_row, area.start_col) == (area.end_row, area.end_col);
+        if !is_line || is_one {
+            return Default::default();
+        }
+        let first = (self.current().get_cell(area.start_row, area.start_col))
+            .is_some_and(|cell| matches!(cell.value, CellValue::Text(_) | CellValue::RichText(_)));
+        if !first {
+            return (String::new(), range_text(area));
+        }
+        let mut values = area;
+        if area.start_row == area.end_row {
+            values.start_col += 1;
+        } else {
+            values.start_row += 1;
+        }
+        let name = format_cell_ref(area.start_row, area.start_col);
+        (format!("={name}"), range_text(values))
+    }
+
+    /// Whether the numbers are at the points, also when the file does not say it.
+    fn has_labels(&self, info: &ChartInfo) -> bool {
+        let points = info.series.len() * self.points(info);
+        let by_itself =
+            info.kind == ChartKind::Pie || (info.kind == ChartKind::Column && points <= 6);
+        info.look.labels.unwrap_or(by_itself)
+    }
+
+    fn points(&self, info: &ChartInfo) -> usize {
+        let chart = self
+            .charts
+            .shown
+            .and_then(|at| self.current().charts.get(at));
+        let first = chart.and_then(|chart| chart.series.first());
+        let count = first.map_or(0, |series| series.cached_values.len());
+        count.max(info.slices.len())
+    }
+
+    fn is_from_right(&self, info: &ChartInfo) -> bool {
+        (info.look.from_right).unwrap_or(self.current().right_to_left)
+    }
+
+    /// The outline of the selected chart, and what a screen reader says about it.
+    pub(super) fn sync_chart_box(&self, w: &Window) {
+        let chart_box = w.global::<ChartBox>();
+        let ar = w.get_ui_rtl();
+        let sheet = self.current();
+        let chosen = self.charts.selected.and_then(|at| {
+            let chart = sheet.charts.get(at)?;
+            Some((at, chart, self.chart_rect(at)?))
+        });
+        chart_box.set_held(self.charts.moving.is_some_and(|m| m.from.is_some()));
+        let Some((at, chart, rect)) = chosen else {
+            chart_box.set_selected(false);
+            chart_box.set_name("".into());
+            chart_box.set_note("".into());
+            return;
+        };
+        chart_box.set_at_x(rect.x);
+        chart_box.set_at_y(rect.y);
+        chart_box.set_width(rect.w);
+        chart_box.set_height(rect.h);
+        let kind = kind_name(chart.kind, ar);
+        let title = chart.display_title(self.session.workbook(), sheet);
+        let title = title.map_or_else(String::new, |t| format!(" \u{2068}{t}\u{2069}"));
+        let (at, all) = (at + 1, sheet.charts.len());
+        chart_box.set_name(match ar {
+            true => slint::format!("{kind}{title}، {at} من {all}"),
+            false => slint::format!("{kind}{title}, {at} of {all}"),
+        });
+        let note = self.charts.moving.filter(|m| m.has_moved).map(|moving| {
+            let [x, y, width, height] = moving.now;
+            let cell = format_cell_ref(self.layout.row_at_y(y), self.layout.col_at_x(x));
+            format!("\u{2066}{cell} · {width:.0} × {height:.0}\u{2069}")
+        });
+        chart_box.set_note(note.unwrap_or_default().into());
+        chart_box.set_selected(true);
+    }
+
+    pub(super) fn sync_charts(&mut self, w: &Window) {
+        let now = self.charts_of();
+        let old = self.charts.of;
+        if (now.0, now.1) != (old.0, old.1) {
+            // It could be another chart that has the number now.
+            self.charts = State {
+                copied: self.charts.copied.take(),
+                ..State::default()
+            };
+        } else if now.2 != old.2 {
+            // Somebody went to other cells. The pane stays, so that they can be used in it.
+            self.charts.selected = None;
+        }
+        self.charts.of = now;
+        self.sync_chart_box(w);
+        self.sync_chart_form(w);
+    }
+
+    fn sync_chart_form(&mut self, w: &Window) {
+        let form = w.global::<ChartForm>();
+        let info = self.charts.shown;
+        let info = info.and_then(|chart| self.session.chart_info(self.sheet, chart));
+        let Some(info) = info else {
+            self.charts.shown = None;
+            form.set_open(false);
+            return;
+        };
+        let ar = w.get_ui_rtl();
+        let say = |en: &'static str, arabic: &'static str| if ar { arabic } else { en };
+        form.set_kinds(match ar {
+            true => names(&["أعمدة", "خطي", "مساحي", "دائري"]),
+            false => names(&["Column", "Line", "Area", "Pie"]),
+        });
+        let kind = KINDS.iter().position(|kind| *kind == info.kind);
+        form.set_kind(kind.map_or(-1, |at| at as i32));
+        form.set_kind_name(kind_name(info.kind, ar).into());
+        form.set_has_data(info.changeable.data);
+        form.set_has_axes(info.changeable.axes);
+        let is_pie = info.kind == ChartKind::Pie;
+        form.set_is_pie(is_pie);
+        form.set_title(info.title.clone().unwrap_or_default().into());
+        form.set_range(info.range.clone().unwrap_or_default().into());
+        form.set_has_range(info.range.is_some());
+        form.set_sides(names(&[
+            say("Series in columns", "السلاسل في الأعمدة"),
+            say("Series in rows", "السلاسل في الصفوف"),
+        ]));
+        form.set_side(i32::from(info.in_rows));
+        form.set_categories(info.categories.as_str().into());
+
+        let rows: Vec<ChartRow> = match is_pie {
+            true => {
+                let slices = info.slices.iter().take(200);
+                let row = |(name, color): &(String, Color)| ChartRow {
+                    text: name.as_str().into(),
+                    cells: "".into(),
+                    color: shown(*color),
+                };
+                slices.map(row).collect()
+            }
+            false => {
+                let row = |(at, series): (usize, &SeriesInfo)| ChartRow {
+                    text: match series.name.trim() {
+                        "" if ar => slint::format!("السلسلة {}", at + 1),
+                        "" => slint::format!("Series {}", at + 1),
+                        name => name.into(),
+                    },
+                    cells: series.values.as_str().into(),
+                    color: shown(series.color),
+                };
+                info.series.iter().enumerate().map(row).collect()
+            }
+        };
+        self.charts.row = self.charts.row.min(rows.len().saturating_sub(1));
+        let row = self.charts.row;
+        form.set_row(row as i32);
+        form.set_rows(model(rows));
+        form.set_series_count(info.series.len() as i32);
+        // A pie shows its first series only.
+        let series = info.series.get(if is_pie { 0 } else { row });
+        form.set_name(series.map_or("", |s| s.name_source.as_str()).into());
+        form.set_values(series.map_or("", |s| s.values.as_str()).into());
+        form.set_adding(self.charts.new.is_some());
+        let (new_name, new_values) = self.charts.new.clone().unwrap_or_default();
+        form.set_new_name(new_name.into());
+        form.set_new_values(new_values.into());
+
+        let look = &info.look;
+        form.set_legends(match ar {
+            true => names(&[
+                "بلا وسيلة إيضاح",
+                "في الأعلى",
+                "في الأسفل",
+                "على اليسار",
+                "على اليمين",
+            ]),
+            false => names(&["None", "Top", "Bottom", "Left", "Right"]),
+        });
+        let rtl = self.current().right_to_left;
+        // Where it is when the file does not say it.
+        let legend = match look.legend {
+            LegendPlace::Auto if is_pie && rtl => LegendPlace::Left,
+            LegendPlace::Auto if is_pie => LegendPlace::Right,
+            LegendPlace::Auto if info.series.len() > 1 => LegendPlace::Bottom,
+            LegendPlace::Auto => LegendPlace::Hidden,
+            place => place,
+        };
+        let legend = LEGENDS.iter().position(|place| *place == legend);
+        form.set_legend(legend.map_or(0, |at| at as i32));
+        form.set_labels(self.has_labels(&info));
+        form.set_from_right(self.is_from_right(&info));
+        form.set_across_shown(!look.across.is_hidden);
+        form.set_across_title(look.across.title.clone().unwrap_or_default().into());
+        form.set_up_shown(!look.up.is_hidden);
+        form.set_up_title(look.up.title.clone().unwrap_or_default().into());
+        let text = |value: Option<f64>| {
+            let value = value.map(|value| value.to_string());
+            SharedString::from(value.unwrap_or_default())
+        };
+        form.set_min(text(look.min));
+        form.set_max(text(look.max));
+        form.set_step(text(look.step));
+        form.set_grid(!look.has_no_grid);
+        let as_cells = say("As in the cells", "كما في الخلايا");
+        form.set_formats(names(&[
+            as_cells,
+            "1,234",
+            "1,234.50",
+            "12%",
+            "12K",
+            "١٬٢٣٤",
+        ]));
+        let format = FORMATS
+            .iter()
+            .position(|code| *code == look.format.as_deref());
+        form.set_format(format.map_or(-1, |at| at as i32));
+        form.set_code(look.format.clone().unwrap_or_default().into());
+        form.set_open(true);
+    }
+}
+
+fn range_text(area: jadawel_core::model::MergedRange) -> String {
+    let first = format_cell_ref(area.start_row, area.start_col);
+    let last = format_cell_ref(area.end_row, area.end_col);
+    if first == last {
+        first
+    } else {
+        format!("{first}:{last}")
+    }
+}
+
+fn holds(r: Rect, x: f32, y: f32) -> bool {
+    x >= r.x && x < r.right() && y >= r.y && y < r.bottom()
+}
+
+fn grip_at(r: Rect, x: f32, y: f32, rtl: bool) -> Option<Grip> {
+    let around = Rect::new(r.x - NEAR, r.y - NEAR, r.w + 2. * NEAR, r.h + 2. * NEAR);
+    if !holds(around, x, y) {
+        return None;
+    }
+    let side = |at: f32, start: f32, size: f32| -> i8 {
+        // The middle handle of an edge is only near its middle.
+        if (at - start).abs() <= NEAR {
+            -1
+        } else if (at - start - size).abs() <= NEAR {
+            1
+        } else {
+            0
+        }
+    };
+    let (across, down) = (side(x, r.x, r.w), side(y, r.y, r.h));
+    let across = if rtl { -across } else { across };
+    if (across, down) == (0, 0) && !holds(r, x, y) {
+        return None;
+    }
+    Some(Grip { across, down })
+}
+
+/// Another place or size. `by` counts from the start of the sheet.
+fn moved([x, y, w, h]: [f64; 4], grip: Grip, (dx, dy): (f64, f64)) -> [f64; 4] {
+    if grip == WHOLE {
+        return [(x + dx).max(0.), (y + dy).max(0.), w, h];
+    }
+    let edge = |start: f64, size: f64, by: f64, side: i8| match side {
+        -1 => {
+            let to = (start + by).clamp(0., (start + size - LEAST_SIZE).max(0.));
+            (to, start + size - to)
+        }
+        1 => (start, (size + by).max(LEAST_SIZE)),
+        _ => (start, size),
+    };
+    let (x, w) = edge(x, w, dx, grip.across);
+    let (y, h) = edge(y, h, dy, grip.down);
+    [x, y, w, h]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_edge_moves_and_the_other_one_stays() {
+        let start = Grip {
+            across: -1,
+            down: 0,
+        };
+        let place = [100., 50., 200., 100.];
+        assert_eq!(moved(place, start, (30., 9.)), [130., 50., 170., 100.]);
+        assert_eq!(moved(place, start, (500., 0.)), [268., 50., 32., 100.]);
+        let corner = Grip { across: 1, down: 1 };
+        assert_eq!(moved(place, corner, (-20., 10.)), [100., 50., 180., 110.]);
+        assert_eq!(moved(place, WHOLE, (-500., 5.)), [0., 55., 200., 100.]);
+    }
+
+    #[test]
+    fn the_handle_at_the_left_is_the_end_of_an_arabic_sheet() {
+        let r = Rect::new(100., 100., 200., 100.);
+        let grip = |rtl| grip_at(r, 102., 150., rtl).unwrap();
+        assert_eq!((grip(false).across, grip(false).down), (-1, 0));
+        assert_eq!((grip(true).across, grip(true).down), (1, 0));
+        assert!(grip_at(r, 200., 150., false) == Some(WHOLE));
+        assert!(grip_at(r, 90., 150., false).is_none());
+    }
+}

@@ -734,6 +734,7 @@ pub struct ChartModel {
     pub series: Vec<ChartSeries>,
     pub show_legend: bool,
     pub anchor: DrawingAnchor,
+    pub look: crate::chart_look::ChartLook,
 }
 
 /// Inert representation of external workbook links, data connections, or web

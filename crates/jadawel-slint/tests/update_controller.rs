@@ -31,14 +31,16 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
-use jadawel_core::EditSession;
+use jadawel_core::model::{ChartKind, MergedRange};
+use jadawel_core::{write_xlsx, EditSession, SecurityLimits};
 use jadawel_slint::reopen::{start_window, Opening};
 use jadawel_slint::update::{
     install_dir_blocked_error, is_path_inside_dir, parse_release_public_key, UpdateBackend,
     UpdateInjection, RELEASE_PUB_HEX,
 };
 use jadawel_slint::{
-    bind_editor_with_update_backend, EditAction, JadawelEditor, KitText, PrintState, UpdatePhase,
+    bind_editor_with_update_backend, ChartForm, EditAction, JadawelEditor, KitText, PrintState,
+    UpdatePhase,
 };
 use maktab_kit::update::{
     peers::{Handoff, Initiator, Progress, Stopped},
@@ -1022,6 +1024,48 @@ fn what_is_being_typed_is_entered_before_the_question() {
     }
 }
 
+fn a_wrong_value_in_the_chart_pane_keeps_the_window() {
+    let mut session = EditSession::new_blank(false);
+    for (row, name, tons) in [(0, "Month", "Olives"), (1, "Jan", "4"), (2, "Feb", "6")] {
+        session.set_cell_input(0, row, 0, name).unwrap();
+        session.set_cell_input(0, row, 1, tons).unwrap();
+    }
+    let cells = MergedRange::clamped(0, 0, 2, 1);
+    session.insert_chart(0, cells, ChartKind::Column).unwrap();
+    // As it comes from a file: nothing is unsaved.
+    let bytes = write_xlsx(session.workbook()).unwrap();
+    let limits = SecurityLimits::default();
+    let session = EditSession::open(&bytes, Some("chart.xlsx"), &limits).unwrap();
+    let backend = MockBackend::new(CheckMode::Immediate(Ok(Some(sample_staged("0.2.0")))));
+    let (ui, exits) = editor_on(session, backend.clone(), default_test_config(), None);
+    ui.invoke_check_updates();
+    pump_until("Available banner", || {
+        ui.get_update_phase() == UpdatePhase::Available
+    });
+    let form = ui.global::<ChartForm>();
+    let run = |kind: &str, text: &str| form.invoke_run(kind.into(), 0, text.into());
+    assert!(run("open", "") && run("type-min", "many"));
+    assert!(!ui.get_dirty());
+    ui.invoke_install_update();
+    pump_until("the pane says why", || !form.get_message().is_empty());
+    pump_until("the update is offered again", || {
+        ui.get_update_phase() != UpdatePhase::Waiting && !ui.get_update_installing()
+    });
+    assert!(ui.window().is_visible() && !ui.get_update_asking());
+    assert!(!form.get_message().is_empty());
+    assert_eq!(backend.handoff_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(exits.load(Ordering::SeqCst), 0);
+    // A value that fits is in the chart, and there is something to save.
+    assert!(run("type-min", "2"));
+    ui.invoke_install_update();
+    pump_until("the question", || ui.get_update_asking());
+    assert!(ui.get_dirty());
+    press_key(ui.window(), Key::Escape);
+    pump_until("the update is offered once more", || {
+        ui.get_update_phase() == UpdatePhase::Available
+    });
+}
+
 fn cooperative_cancellation_queued_completion_race_and_close_shutdown() {
     // 1. Live Downloading phase + user-reachable Cancel button / Escape cancels active check.
     let backend = MockBackend::new(CheckMode::DownloadingThenWaitForCancel);
@@ -1237,6 +1281,7 @@ fn production_update_controller_hardening_guarantees() {
     a_save_that_fails_keeps_the_question_and_says_why();
     not_saving_brings_back_only_what_was_saved();
     what_is_being_typed_is_entered_before_the_question();
+    a_wrong_value_in_the_chart_pane_keeps_the_window();
     cooperative_cancellation_queued_completion_race_and_close_shutdown();
     update_banner_keyboard_shortcuts_survive_held_modifiers();
     unix_in_place_replacement_supersedes_process_and_hides_dead_retry();

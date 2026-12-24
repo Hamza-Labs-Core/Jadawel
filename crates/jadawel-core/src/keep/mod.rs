@@ -50,7 +50,7 @@ pub(crate) use rules::{
     sheet_with_rules, tidy as tidy_rules, written, Basis, Family, OwnRules,
 };
 pub(crate) use steps::{anchor, read_areas, relative, write_areas, Copied, Step};
-pub(crate) use xml::{child, elements, is_on, raw, tag_name, Edits};
+pub(crate) use xml::{child, declares, elements, is_on, raw, tag_len, tag_name, Edits};
 
 pub(crate) const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";

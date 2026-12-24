@@ -120,6 +120,8 @@ export component RulesPane inherits VerticalLayout {
     changed is-dark => { root.refresh(); }
     function refresh() { if (RuleForm.open) { RuleForm.run("show", 0, ""); } }
 
+    /// Where something of this width is that begins so far from the start of a line.
+    pure function start(place: length, width: length) -> length { return Tokens.rtl ? 216px - place - width : place; }
     public function focus-first() { kind-button.focus(); }
     public function enter() {
         root.selected = 0;
@@ -193,18 +195,18 @@ export component RulesPane inherits VerticalLayout {
         if RuleForm.rows.length == 0: Label {
             height: 24px; color: Tokens.ink-body; text: Tokens.rtl ? "لا توجد قواعد بعد." : "There are no rules yet.";
         }
-        if RuleForm.rows.length > 0: HorizontalLayout {
-            spacing: 4px; alignment: Tokens.rtl ? end : start;
-            IconButton { icon: EditIcons.edit; text: Tokens.rtl ? "تعديل القاعدة" : "Edit rule";
+        if RuleForm.rows.length > 0: Rectangle {
+            height: 28px;
+            IconButton { x: root.start(0px, 28px); y: 0px; icon: EditIcons.edit; text: Tokens.rtl ? "تعديل القاعدة" : "Edit rule";
                 enabled: root.enabled && root.has-row && RuleForm.rows[root.selected].can-edit;
                 clicked => { root.edit(); } }
-            IconButton { icon: EditIcons.move-up; text: Tokens.rtl ? "نقل القاعدة إلى الأعلى" : "Move rule up";
+            IconButton { x: root.start(32px, 28px); y: 0px; icon: EditIcons.move-up; text: Tokens.rtl ? "نقل القاعدة إلى الأعلى" : "Move rule up";
                 enabled: root.enabled && root.has-row && RuleForm.rows[root.selected].can-rise;
                 clicked => { root.act("up"); } }
-            IconButton { icon: EditIcons.move-down; text: Tokens.rtl ? "نقل القاعدة إلى الأسفل" : "Move rule down";
+            IconButton { x: root.start(64px, 28px); y: 0px; icon: EditIcons.move-down; text: Tokens.rtl ? "نقل القاعدة إلى الأسفل" : "Move rule down";
                 enabled: root.enabled && root.has-row && RuleForm.rows[root.selected].can-sink;
                 clicked => { root.act("down"); } }
-            IconButton { icon: EditIcons.delete; destructive: true; text: Tokens.rtl ? "حذف القاعدة" : "Delete rule";
+            IconButton { x: root.start(96px, 28px); y: 0px; icon: EditIcons.delete; destructive: true; text: Tokens.rtl ? "حذف القاعدة" : "Delete rule";
                 enabled: root.enabled && root.has-row && RuleForm.rows[root.selected].can-delete;
                 clicked => { root.act("delete"); } }
         }
@@ -356,13 +358,13 @@ export component RulesPane inherits VerticalLayout {
             pick(i) => { RuleForm.run("look", i, ""); }
             done => { root.turn("apply", 0); }
         }
-        if RuleForm.has-format: HorizontalLayout {
-            spacing: 4px; alignment: Tokens.rtl ? end : start;
-            IconButton { icon: FormatIcons.bold; checked: RuleForm.bold; enabled: root.enabled; text: Tokens.rtl ? "غامق في القاعدة" : "Bold in the rule";
+        if RuleForm.has-format: Rectangle {
+            height: 28px;
+            IconButton { x: root.start(0px, 28px); y: 0px; icon: FormatIcons.bold; checked: RuleForm.bold; enabled: root.enabled; text: Tokens.rtl ? "غامق في القاعدة" : "Bold in the rule";
                 clicked => { RuleForm.run("bold", 0, ""); } }
-            IconButton { icon: FormatIcons.italic; checked: RuleForm.italic; enabled: root.enabled; text: Tokens.rtl ? "مائل في القاعدة" : "Italic in the rule";
+            IconButton { x: root.start(32px, 28px); y: 0px; icon: FormatIcons.italic; checked: RuleForm.italic; enabled: root.enabled; text: Tokens.rtl ? "مائل في القاعدة" : "Italic in the rule";
                 clicked => { RuleForm.run("italic", 0, ""); } }
-            IconButton { icon: JadawelIcons.borders-outside; checked: RuleForm.border; enabled: root.enabled; text: Tokens.rtl ? "حدود في القاعدة" : "Border in the rule";
+            IconButton { x: root.start(64px, 28px); y: 0px; icon: JadawelIcons.borders-outside; checked: RuleForm.border; enabled: root.enabled; text: Tokens.rtl ? "حدود في القاعدة" : "Border in the rule";
                 clicked => { RuleForm.run("border", 0, ""); } }
         }
         if RuleForm.has-format: ColourCaption {
@@ -390,10 +392,10 @@ export component RulesPane inherits VerticalLayout {
             width: 216px; wrap: word-wrap; font-size: 11.5px; color: Tokens.err-ink; text: RuleForm.message;
             horizontal-alignment: Tokens.rtl ? right : left; accessible-live-region: assertive;
         }
-        HorizontalLayout {
-            spacing: 8px; padding-top: 6px;
-            DialogButton { width: 104px; ghost: true; label: Tokens.rtl ? "إلغاء" : "Cancel"; clicked => { root.turn("cancel", 0); } }
-            DialogButton { width: 104px; primary: true; available: root.enabled; label: Tokens.rtl ? "تطبيق" : "Apply"; clicked => { root.turn("apply", 0); } }
+        Rectangle {
+            height: 36px;
+            DialogButton { x: root.start(0px, 104px); y: 6px; width: 104px; ghost: true; label: Tokens.rtl ? "إلغاء" : "Cancel"; clicked => { root.turn("cancel", 0); } }
+            DialogButton { x: root.start(112px, 104px); y: 6px; width: 104px; primary: true; available: root.enabled; label: Tokens.rtl ? "تطبيق" : "Apply"; clicked => { root.turn("apply", 0); } }
         }
     }
 }

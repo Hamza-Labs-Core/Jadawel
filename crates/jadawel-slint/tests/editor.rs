@@ -2262,6 +2262,8 @@ fn toolbar_preserves_quick_commands() {
         (88, "Go to special: visible cells only"),
         (89, "Go to special: last cell"),
         (118, "Next picture"),
+        (119, "Next chart"),
+        (120, "Change chart"),
         (95, "AutoSum"),
         (96, "Insert function"),
         (113, "Data validation"),

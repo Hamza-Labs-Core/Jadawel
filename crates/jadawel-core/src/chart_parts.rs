@@ -28,9 +28,10 @@ fn new_chart_bytes(chart: &ChartModel) -> usize {
 const C: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
 const A: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
 const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const RELS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
 const X: &str = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing";
 
-fn escape(text: &str) -> String {
+pub(crate) fn escape(text: &str) -> String {
     text.chars()
         .filter(|&c| c >= ' ' || matches!(c, '\n' | '\t' | '\r'))
         .collect::<String>()
@@ -41,7 +42,7 @@ fn escape(text: &str) -> String {
 
 /// Reserve every imported path before allocating any new part. Sheet ordinals
 /// change on deletion, while relationships in preserved drawings stay intact.
-fn reserved(wb: &Workbook) -> std::collections::HashSet<String> {
+pub(crate) fn reserved(wb: &Workbook) -> std::collections::HashSet<String> {
     let mut used = std::collections::HashSet::new();
     // The opened file may have parts that no sheet here knows about.
     used.extend(wb.source.iter().flat_map(|s| s.part_names()).cloned());
@@ -75,7 +76,7 @@ fn reserved(wb: &Workbook) -> std::collections::HashSet<String> {
     used
 }
 
-fn allocate(
+pub(crate) fn allocate(
     used: &mut std::collections::HashSet<String>,
     prefix: &str,
     next: &mut usize,
@@ -148,16 +149,56 @@ fn open_root(xml: &str) -> Option<(String, String, String)> {
     }
 }
 
+/// A chart that is added to a drawing.
+pub(crate) struct Frame<'a> {
+    pub anchor: &'a DrawingAnchor,
+    /// Its part in the file.
+    pub path: &'a str,
+    /// Without it, the number of the object names it.
+    pub name: Option<&'a str>,
+    pub description: Option<&'a str>,
+}
+
 pub(crate) fn drawing(sheet: &Sheet, paths: &[String]) -> Result<(String, String)> {
     let raw = sheet.drawing_parts.as_deref();
     let without_lost = raw
         .filter(|_| sheet.lost_drawings)
         .and_then(|p| without_lost(&p.xml, &p.rels));
-    let mut xml = without_lost
+    let xml = without_lost
         .or_else(|| raw.map(|p| p.xml.to_string()))
-        .unwrap_or_else(|| format!(r#"<xdr:wsDr xmlns:xdr="{X}"></xdr:wsDr>"#));
-    let mut rels=raw.filter(|p|!p.rels.is_empty()).map(|p|p.rels.to_string()).unwrap_or_else(||r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#.into());
-    if sheet.charts.len() == sheet.chart_paths.len() {
+        .unwrap_or_else(|| empty_drawing().0);
+    let rels = raw
+        .map(|p| p.rels.to_string())
+        .filter(|rels| !rels.is_empty())
+        .unwrap_or_else(|| empty_drawing().1);
+    let added = sheet.charts.iter().zip(paths);
+    let frames: Vec<Frame<'_>> = added
+        .skip(sheet.chart_paths.len())
+        .map(|(chart, path)| Frame {
+            anchor: &chart.anchor,
+            path,
+            name: None,
+            description: None,
+        })
+        .collect();
+    append_frames(xml, rels, &frames)
+}
+
+/// A drawing without anything in it, and its relationships.
+pub(crate) fn empty_drawing() -> (String, String) {
+    (
+        format!(r#"<xdr:wsDr xmlns:xdr="{X}"></xdr:wsDr>"#),
+        format!(r#"<Relationships xmlns="{RELS}"></Relationships>"#),
+    )
+}
+
+/// Add charts to a drawing and to its relationships.
+pub(crate) fn append_frames(
+    mut xml: String,
+    mut rels: String,
+    frames: &[Frame<'_>],
+) -> Result<(String, String)> {
+    if frames.is_empty() {
         return Ok((xml, rels));
     }
     let invalid = || {
@@ -187,17 +228,12 @@ pub(crate) fn drawing(sheet: &Sheet, paths: &[String]) -> Result<(String, String
     xml = head;
     let (head, rel_tail, prefix) = open_root(&rels).ok_or_else(invalid)?;
     rels = head;
-    for (i, chart) in sheet
-        .charts
-        .iter()
-        .enumerate()
-        .skip(sheet.chart_paths.len())
-    {
+    for frame in frames {
         id += 1;
         while used.contains(&id) || rel_ids.contains(&format!("rid{id}")) {
             id += 1;
         }
-        let a = chart.anchor.clone().clamped();
+        let a = frame.anchor.clone().clamped();
         write!(
             xml,
             r#"<xdr:twoCellAnchor xmlns:xdr="{X}" xmlns:a="{A}" xmlns:r="{R}" xmlns:c="{C}">"#
@@ -212,11 +248,17 @@ pub(crate) fn drawing(sheet: &Sheet, paths: &[String]) -> Result<(String, String
             let (x, y) = (emu(offset.0), emu(offset.1));
             write!(xml,"<xdr:{tag}><xdr:col>{col}</xdr:col><xdr:colOff>{x}</xdr:colOff><xdr:row>{row}</xdr:row><xdr:rowOff>{y}</xdr:rowOff></xdr:{tag}>").unwrap();
         }
-        write!(xml,r#"<xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="{id}" name="Chart {id}"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="{C}"><c:chart r:id="rId{id}"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor>"#).unwrap();
+        let attr = crate::table_xml::escape_xml_attr;
+        let name = frame.name.map_or_else(|| format!("Chart {id}"), attr);
+        let description = frame
+            .description
+            .map(|text| format!(r#" descr="{}""#, attr(text)));
+        let description = description.unwrap_or_default();
+        write!(xml,r#"<xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="{id}" name="{name}"{description}/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="{C}"><c:chart r:id="rId{id}"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor>"#).unwrap();
         write!(
             rels,
             r#"<{prefix}Relationship Id="rId{id}" Type="{R}/chart" Target="../{}"/>"#,
-            paths[i].trim_start_matches("xl/")
+            frame.path.trim_start_matches("xl/")
         )
         .unwrap();
     }
@@ -250,7 +292,7 @@ fn points(series: &ChartSeries, numeric: bool, format: &str) -> String {
     body
 }
 
-fn reference(series: &ChartSeries, numeric: bool, format: &str) -> String {
+pub(crate) fn reference(series: &ChartSeries, numeric: bool, format: &str) -> String {
     let (tag, kind, f) = if numeric {
         ("val", "num", &series.values_formula)
     } else {
@@ -264,14 +306,111 @@ fn reference(series: &ChartSeries, numeric: bool, format: &str) -> String {
     }
 }
 
+/// The name of a series: from a cell, or typed.
+pub(crate) fn name_xml(series: &ChartSeries) -> Option<String> {
+    let name = escape(series.name.as_deref()?);
+    Some(match &series.name_formula {
+        Some(f) => format!(
+            r#"<c:tx><c:strRef><c:f>{}</c:f><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>{name}</c:v></c:pt></c:strCache></c:strRef></c:tx>"#,
+            escape(f)
+        ),
+        None => format!("<c:tx><c:v>{name}</c:v></c:tx>"),
+    })
+}
+
+pub(crate) fn rgb(color: Color) -> String {
+    format!("{:02X}{:02X}{:02X}", color.r, color.g, color.b)
+}
+
+/// How the slice of a pie looks.
+pub(crate) fn slice_xml(index: usize, fill: &str) -> String {
+    format!(
+        r#"<c:dPt><c:idx val="{index}"/><c:spPr>{fill}<a:ln w="12700"><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill></a:ln></c:spPr></c:dPt>"#
+    )
+}
+
+/// The color of a series in a chart of this kind. `fill` is a `solidFill`, and `color` what
+/// is in it. For a line, that includes its points.
+pub(crate) fn series_look(kind: ChartKind, color: &str) -> String {
+    let fill = format!("<a:solidFill>{color}</a:solidFill>");
+    match kind {
+        ChartKind::Line => format!(
+            r#"<c:spPr><a:ln w="21431">{fill}<a:round/></a:ln></c:spPr><c:marker><c:symbol val="circle"/><c:size val="5"/><c:spPr>{fill}<a:ln><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill></a:ln></c:spPr></c:marker>"#
+        ),
+        ChartKind::Area => {
+            format!(
+                "<c:spPr>{}<a:ln w=\"21431\">{fill}</a:ln></c:spPr>",
+                fade(color)
+            )
+        }
+        _ => format!("<c:spPr>{fill}</c:spPr>"),
+    }
+}
+
+/// A fill that fades out downwards.
+pub(crate) fn fade(color: &str) -> String {
+    let stop = |at: u32, alpha: u32| {
+        // The color is one element, with or without something in it.
+        let inner = format!(r#"<a:alpha val="{alpha}"/>"#);
+        let color = match color.strip_suffix("/>") {
+            Some(open) => {
+                let name = open[1..].split(' ').next().unwrap_or_default();
+                format!("{open}>{inner}</{name}>")
+            }
+            None => match color.rfind("</") {
+                Some(end) => format!("{}{inner}{}", &color[..end], &color[end..]),
+                None => color.to_owned(),
+            },
+        };
+        format!(r#"<a:gs pos="{at}">{color}</a:gs>"#)
+    };
+    format!(
+        r#"<a:gradFill><a:gsLst>{}{}</a:gsLst><a:lin ang="5400000" scaled="0"/></a:gradFill>"#,
+        stop(0, 72_000),
+        stop(100_000, 8_000)
+    )
+}
+
+/// A color of our own as the file has it.
+pub(crate) fn own_color(index: usize, pie: bool) -> String {
+    let color = rgb(crate::chart::series_color(index, pie));
+    format!(r#"<a:srgbClr val="{color}"/>"#)
+}
+
+/// A whole series. `id` is its number in the file and `order` its place among the others.
+pub(crate) fn series_xml(
+    kind: ChartKind,
+    id: usize,
+    order: usize,
+    series: &ChartSeries,
+    format: &str,
+) -> String {
+    let mut xml = format!(r#"<c:ser><c:idx val="{id}"/><c:order val="{order}"/>"#);
+    xml.extend(name_xml(series));
+    if kind == ChartKind::Pie {
+        for i in 0..series.cached_values.len() {
+            let fill = format!("<a:solidFill>{}</a:solidFill>", own_color(i, true));
+            xml.push_str(&slice_xml(i, &fill));
+        }
+    } else {
+        xml.push_str(&series_look(kind, &own_color(id, false)));
+    }
+    xml.push_str(&reference(series, false, format));
+    xml.push_str(&reference(series, true, format));
+    xml.push_str("</c:ser>");
+    xml
+}
+
 fn original(xml: &str, chart: &ChartModel, stored: &ChartModel) -> Result<String> {
     let doc = roxmltree::Document::parse(xml)
         .map_err(|e| JadawelError::MalformedContent(e.to_string()))?;
     let mut edits = Vec::new();
     if chart.title != stored.title {
         if let Some(text) = doc
-            .descendants()
-            .find(|n| n.has_tag_name((C, "title")))
+            .root_element()
+            .children()
+            .find(|n| n.has_tag_name((C, "chart")))
+            .and_then(|n| n.children().find(|n| n.has_tag_name((C, "title"))))
             .and_then(|n| n.descendants().find(|t| t.has_tag_name((A, "t"))))
             .and_then(|t| t.first_child())
         {
@@ -491,7 +630,12 @@ pub(crate) fn has_room_for_chart(wb: &Workbook) -> bool {
     stored_bytes(wb) + NEW_CHART_BYTES <= MAX_STORED_BYTES
 }
 
-fn generate(book: &Workbook, sheet: &Sheet, i: usize, with_values: bool) -> Result<String> {
+pub(crate) fn generate(
+    book: &Workbook,
+    sheet: &Sheet,
+    i: usize,
+    with_values: bool,
+) -> Result<String> {
     let stored = &sheet.charts[i];
     let mut chart = stored.workbook_cache(book, sheet);
     if !with_values {
@@ -509,7 +653,7 @@ fn generate(book: &Workbook, sheet: &Sheet, i: usize, with_values: bool) -> Resu
             .unwrap_or(stored);
         return original(raw, &chart, original_chart);
     }
-    let fmt = chart.number_format(book, sheet).unwrap_or("#,##0.##");
+    let fmt = chart.number_format(book, sheet).unwrap_or("General");
     let (tag, options) = match chart.kind {
         ChartKind::Line => ("lineChart", r#"<c:grouping val="standard"/>"#),
         ChartKind::Area => ("areaChart", r#"<c:grouping val="standard"/>"#),
@@ -529,36 +673,7 @@ fn generate(book: &Workbook, sheet: &Sheet, i: usize, with_values: bool) -> Resu
     }
     write!(xml, "<c:plotArea><c:layout/><c:{tag}>{options}").unwrap();
     for (id, s) in chart.series.iter().enumerate() {
-        write!(xml, r#"<c:ser><c:idx val="{id}"/><c:order val="{id}"/>"#).unwrap();
-        if let Some(name) = &s.name {
-            if let Some(f) = &s.name_formula {
-                write!(xml,r#"<c:tx><c:strRef><c:f>{}</c:f><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>{}</c:v></c:pt></c:strCache></c:strRef></c:tx>"#,escape(f),escape(name)).unwrap();
-            } else {
-                write!(xml, "<c:tx><c:v>{}</c:v></c:tx>", escape(name)).unwrap();
-            }
-        }
-        let rgb = |i, pie| {
-            let c = crate::chart::series_color(i, pie);
-            format!("{:02X}{:02X}{:02X}", c.r, c.g, c.b)
-        };
-        if chart.kind == ChartKind::Pie {
-            for i in 0..s.cached_values.len() {
-                write!(xml,r#"<c:dPt><c:idx val="{i}"/><c:spPr><a:solidFill><a:srgbClr val="{}"/></a:solidFill><a:ln w="12700"><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill></a:ln></c:spPr></c:dPt>"#,rgb(i,true)).unwrap();
-            }
-        } else {
-            let color = rgb(id, false);
-            let fill = format!(r#"<a:solidFill><a:srgbClr val="{color}"/></a:solidFill>"#);
-            if chart.kind == ChartKind::Line {
-                write!(xml,r#"<c:spPr><a:ln w="21431">{fill}<a:round/></a:ln></c:spPr><c:marker><c:symbol val="circle"/><c:size val="5"/><c:spPr>{fill}<a:ln><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill></a:ln></c:spPr></c:marker>"#).unwrap();
-            } else if chart.kind == ChartKind::Area {
-                write!(xml,r#"<c:spPr><a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="{color}"><a:alpha val="72000"/></a:srgbClr></a:gs><a:gs pos="100000"><a:srgbClr val="{color}"><a:alpha val="8000"/></a:srgbClr></a:gs></a:gsLst><a:lin ang="5400000" scaled="0"/></a:gradFill><a:ln w="21431">{fill}</a:ln></c:spPr>"#).unwrap();
-            } else {
-                write!(xml, "<c:spPr>{fill}</c:spPr>").unwrap();
-            }
-        }
-        xml.push_str(&reference(s, false, fmt));
-        xml.push_str(&reference(s, true, fmt));
-        xml.push_str("</c:ser>");
+        xml.push_str(&series_xml(chart.kind, id, id, s, fmt));
         if xml.len() > MAX_PART_BYTES {
             return Err(JadawelError::SecurityLimit(
                 "Chart exceeds part budget".into(),
@@ -586,11 +701,21 @@ fn generate(book: &Workbook, sheet: &Sheet, i: usize, with_values: bool) -> Resu
         };
         let code = escape(fmt).replace('"', "&quot;");
         let axis = if sheet.right_to_left { "r" } else { "l" };
-        write!(xml,r#"<c:catAx><c:axId val="1"/><c:scaling><c:orientation val="{dir}"/></c:scaling><c:axPos val="b"/><c:crossAx val="2"/></c:catAx><c:valAx><c:axId val="2"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:axPos val="{axis}"/><c:majorGridlines/><c:numFmt formatCode="{code}" sourceLinked="0"/><c:crossAx val="1"/><c:crosses val="autoZero"/></c:valAx>"#).unwrap();
+        write!(xml,r#"<c:catAx><c:axId val="1"/><c:scaling><c:orientation val="{dir}"/></c:scaling><c:delete val="0"/><c:axPos val="b"/><c:crossAx val="2"/></c:catAx><c:valAx><c:axId val="2"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="{axis}"/><c:majorGridlines/><c:numFmt formatCode="{code}" sourceLinked="1"/><c:crossAx val="1"/><c:crosses val="autoZero"/></c:valAx>"#).unwrap();
     }
     xml.push_str("</c:plotArea>");
     if chart.show_legend {
-        xml.push_str(r#"<c:legend><c:legendPos val="b"/></c:legend>"#);
+        // The one of a pie is beside it.
+        let place = match (chart.kind, sheet.right_to_left) {
+            (ChartKind::Pie, false) => "r",
+            (ChartKind::Pie, true) => "l",
+            _ => "b",
+        };
+        write!(
+            xml,
+            r#"<c:legend><c:legendPos val="{place}"/><c:overlay val="0"/></c:legend>"#
+        )
+        .unwrap();
     }
     if let Some(s) = chart.series.first() {
         let blanks = match s.blanks {

@@ -103,7 +103,7 @@ pub(crate) fn tag_name(xml: &str) -> &str {
 }
 
 /// The length of the tag at the start.
-pub(super) fn tag_len(xml: &str) -> usize {
+pub(crate) fn tag_len(xml: &str) -> usize {
     let mut quote = None;
     for (at, byte) in xml.bytes().enumerate() {
         match (quote, byte) {
@@ -116,9 +116,18 @@ pub(super) fn tag_len(xml: &str) -> usize {
     xml.len()
 }
 
+/// Whether a tag says itself what a namespace is. XML does not allow it twice.
+pub(crate) fn declares(tag: &str, name: &str) -> bool {
+    tag.match_indices(name).any(|(at, _)| {
+        tag[..at].ends_with(|c: char| c.is_ascii_whitespace())
+            && tag[at + name.len()..].trim_start().starts_with('=')
+    })
+}
+
 /// Make an element without a prefix right for a place inside `root`.
 pub(super) fn adopt(xml: &str, root: Node<'_, '_>) -> String {
-    if root.default_namespace() == Some(super::MAIN) || xml.is_empty() {
+    let is_known = root.default_namespace() == Some(super::MAIN);
+    if is_known || xml.is_empty() || declares(&xml[..tag_len(xml)], "xmlns") {
         return xml.to_owned();
     }
     let at = 1 + tag_name(&xml[1..]).len();

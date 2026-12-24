@@ -150,6 +150,8 @@ export component ValidationPane inherits VerticalLayout {
     private property <int> active: EntryForm.active;
     changed active => { if (root.active >= 0) { root.selected = root.active; } }
 
+    /// Where something of this width is that begins so far from the start of a line.
+    pure function start(place: length, width: length) -> length { return Tokens.rtl ? 216px - place - width : place; }
     public function focus-first() { close-button.focus-button(); }
     public function enter() {
         EntryForm.run("show", 0, "");
@@ -202,12 +204,12 @@ export component ValidationPane inherits VerticalLayout {
         if EntryForm.rows.length == 0: Label {
             height: 24px; color: Tokens.ink-body; text: Tokens.rtl ? "لا توجد قواعد بعد." : "There are no rules yet.";
         }
-        if EntryForm.rows.length > 0: HorizontalLayout {
-            spacing: 4px; alignment: Tokens.rtl ? end : start;
-            IconButton { icon: EditIcons.edit; text: Tokens.rtl ? "تعديل القاعدة" : "Edit rule";
+        if EntryForm.rows.length > 0: Rectangle {
+            height: 28px;
+            IconButton { x: root.start(0px, 28px); y: 0px; icon: EditIcons.edit; text: Tokens.rtl ? "تعديل القاعدة" : "Edit rule";
                 enabled: root.enabled && root.has-row && EntryForm.rows[root.selected].can-edit;
                 clicked => { root.act("edit", root.selected); } }
-            IconButton { icon: EditIcons.delete; destructive: true; text: Tokens.rtl ? "حذف القاعدة" : "Delete rule";
+            IconButton { x: root.start(32px, 28px); y: 0px; icon: EditIcons.delete; destructive: true; text: Tokens.rtl ? "حذف القاعدة" : "Delete rule";
                 enabled: root.enabled && root.has-row;
                 clicked => { root.act("delete", root.selected); } }
         }
@@ -340,10 +342,10 @@ export component ValidationFoot inherits VerticalLayout {
             width: 216px; wrap: word-wrap; font-size: 11.5px; color: Tokens.err-ink; text: EntryForm.message;
             horizontal-alignment: Tokens.rtl ? right : left; accessible-live-region: assertive;
         }
-        HorizontalLayout {
-            spacing: 8px;
-            DialogButton { width: 104px; ghost: true; label: Tokens.rtl ? "إلغاء" : "Cancel"; clicked => { root.turn("cancel"); } }
-            DialogButton { width: 104px; primary: true; available: root.enabled; label: Tokens.rtl ? "تطبيق" : "Apply"; clicked => { root.turn("apply"); } }
+        Rectangle {
+            height: 30px;
+            DialogButton { x: Tokens.rtl ? 112px : 0px; y: 0px; width: 104px; ghost: true; label: Tokens.rtl ? "إلغاء" : "Cancel"; clicked => { root.turn("cancel"); } }
+            DialogButton { x: Tokens.rtl ? 0px : 112px; y: 0px; width: 104px; primary: true; available: root.enabled; label: Tokens.rtl ? "تطبيق" : "Apply"; clicked => { root.turn("apply"); } }
         }
     }
 }
