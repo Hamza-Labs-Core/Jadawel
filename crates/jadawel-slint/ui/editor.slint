@@ -404,10 +404,14 @@ export component JadawelEditor inherits Window {
         root.close-rules();
         if (root.in-pane) { root.focus-work(false); }
     }
+    /// To the cells after a command. A text that could not be stored stays open.
+    function leave-command(worked: bool) {
+        if (!root.in-pane && (worked || !(root.inline-edit || root.pending))) { root.focus-grid(); }
+    }
     function run-action(a: EditAction, arg: int) {
         if (root.update-installing) { return; }
         root.formats-open = false;
-        if (root.action(a,arg) && !root.in-pane) { root.focus-grid(); }
+        root.leave-command(root.action(a,arg));
     }
     /// The keyboard moves through the format pane, not through the cells.
     out property <bool> in-pane;
@@ -460,7 +464,7 @@ export component JadawelEditor inherits Window {
     }
     function run-format(kind: string, value: string) {
         if (root.update-installing) { return; }
-        if (CellFormat.apply(kind,value) && !root.in-pane) { root.focus-grid(); }
+        root.leave-command(CellFormat.apply(kind,value));
     }
     public function open-colours(target: string) {
         if (root.update-installing || !root.action(EditAction.commit,0)) { return; }
@@ -486,7 +490,7 @@ export component JadawelEditor inherits Window {
     private property <length> menu-y;
     function run-size(kind: string, value: string) {
         if (root.update-installing) { return; }
-        if (CellSize.apply(kind,value)) { root.focus-grid(); }
+        if (CellSize.apply(kind,value) || !(root.inline-edit || root.pending)) { root.focus-grid(); }
     }
     public function open-size(column: bool) {
         if (root.update-installing || !root.action(EditAction.commit,0)) { return; }

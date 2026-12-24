@@ -123,7 +123,19 @@ fn works_without_arguments(before: &str) -> bool {
     let is_name = |c: char| c.is_alphanumeric() || matches!(c, '.' | '_');
     let name = &before[before.trim_end_matches(is_name).len()..];
     [
-        "COLUMN", "FALSE", "NA", "NOW", "PI", "RAND", "ROW", "SHEET", "SHEETS", "TODAY", "TRUE",
+        "COLUMN",
+        "FALSE",
+        "HIJRI.TODAY",
+        "HIJRI_TODAY",
+        "NA",
+        "NOW",
+        "PI",
+        "RAND",
+        "ROW",
+        "SHEET",
+        "SHEETS",
+        "TODAY",
+        "TRUE",
     ]
     .iter()
     .any(|function| name.eq_ignore_ascii_case(function))
@@ -179,6 +191,7 @@ mod tests {
             ("=SUM(|", Missing::Value),
             ("=(|", Missing::Value),
             ("=NEW.TODAY(|", Missing::Value),
+            ("=HIJRI.TODAY(|", Missing::Closing(1)),
             ("=A1+B1|)", Missing::Opening),
             ("=T[a|", Missing::SquareBracket),
             ("={1,2|", Missing::Brace),

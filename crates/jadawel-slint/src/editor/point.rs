@@ -72,7 +72,14 @@ impl Editor {
     pub(super) fn forget_pick(&mut self, w: &Window) -> bool {
         self.viewport.pointed = None;
         w.set_pointed("".into());
-        self.pick.take().is_some()
+        let Some(pick) = self.pick.take() else {
+            return false;
+        };
+        // On another sheet than the formula's they stay selected, for the next arrow or a command.
+        if self.home.is_some() && pick.sheet == self.sheet {
+            self.viewport.selection = Some(pick.cells);
+        }
+        true
     }
 
     pub(super) fn target(&self, w: &Window, caret: (i32, i32)) -> Target {
