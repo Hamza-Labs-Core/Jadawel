@@ -370,8 +370,16 @@ fn read(raw: &str, region: Region, date_1904: bool) -> Option<Read> {
 /// The format for `30:00` in a cell that has the format `code` for a time of the day, where it
 /// would look like 6:00. `None` if the cell counts hours or minutes already.
 fn longer_than_a_day(code: &str, number: f64) -> Option<&'static str> {
-    let lower = code.to_ascii_lowercase();
-    if ["[h", "[m", "[s"].iter().any(|unit| lower.contains(unit)) {
+    // `[h]` and `[mm]`, but not `[Magenta]`.
+    let counts = |inside: &str| {
+        let is = |unit: char| inside.chars().all(|c| c.eq_ignore_ascii_case(&unit));
+        !inside.is_empty() && ['h', 'm', 's'].into_iter().any(is)
+    };
+    let mut brackets = code.split('[').skip(1);
+    if brackets.any(|part| {
+        part.split_once(']')
+            .is_some_and(|(inside, _)| counts(inside))
+    }) {
         return None;
     }
     let (pattern, _) = date_pattern(code)?;
@@ -386,11 +394,6 @@ fn shows_days(code: &str) -> bool {
         || date_pattern(code).is_some_and(|(pattern, is_elapsed)| {
             !is_elapsed && !pattern.contains(['h', 'H', 's', 'S'])
         })
-}
-
-/// Whether a format shows a time and nothing of a date.
-pub(crate) fn shows_only_time(code: &str) -> bool {
-    date_pattern(code).is_some() && !shows_days(code)
 }
 
 pub(crate) fn part_of_day(seconds: u32) -> f64 {

@@ -192,6 +192,24 @@ fn hours_over_a_day_are_shown_as_hours() {
         assert_eq!(style(&s).1.as_deref(), Some(code));
         assert_eq!(value(&s), CellValue::Number(1.25));
     }
+    // The cell can have the same number already, and show it as something else.
+    for (code, typed, wanted) in [
+        ("h:mm", "30:00", "30:00"),
+        ("[Magenta]h:mm", "30:00", "30:00"),
+        ("h:mm", "50%", "50%"),
+    ] {
+        let mut s = book("dd/MM/yyyy");
+        let number = if typed == "50%" { "0.5" } else { "1.25" };
+        s.set_cell_input(0, 0, 0, number).unwrap();
+        let format = StylePatch {
+            num_fmt_code: Some(Some(code.into())),
+            ..Default::default()
+        };
+        s.set_range_style(0, 0, 0, 0, 0, &format).unwrap();
+        let before = value(&s);
+        assert_eq!(shown(&mut s, typed), wanted, "{code}");
+        assert_eq!(value(&s), before);
+    }
 }
 
 #[test]
