@@ -45,7 +45,7 @@ impl EvalCtx<'_, '_> {
             ("ADDRESS", [_, _, ..]) if args.len() <= 5 => self.address(wb, at, args),
             ("AREAS", [arg]) => {
                 // A reference to several areas is not read here at all.
-                self.cells_arg(wb, at, name, arg)?;
+                self.place_arg(wb, at, name, arg)?;
                 Ok(number(1))
             }
             ("CELL", [what, arg]) => self.about_cell(wb, at, what, arg),
@@ -73,7 +73,7 @@ impl EvalCtx<'_, '_> {
                 }))
             }
             ("FORMULATEXT", [arg]) => {
-                let range = self.cells_arg(wb, at, name, arg)?;
+                let range = self.place_arg(wb, at, name, arg)?;
                 self.formula_text(wb, range)
             }
             ("HYPERLINK", [link]) => self.value(wb, at, link),
@@ -112,7 +112,7 @@ impl EvalCtx<'_, '_> {
                 ))
             }
             ("ISFORMULA", [arg]) => {
-                let (sheet, r1, c1, r2, c2) = self.cells_arg(wb, at, name, arg)?;
+                let (sheet, r1, c1, r2, c2) = self.place_arg(wb, at, name, arg)?;
                 self.unsupported |= (r1, c1) != (r2, c2);
                 let sheet = wb.sheets.get(sheet).ok_or(CellError::Ref)?;
                 let has_one = sheet.get_cell(r1, c1).is_some_and(|c| c.formula.is_some());
@@ -149,7 +149,7 @@ impl EvalCtx<'_, '_> {
                 Ok(number(wb.sheets.len()))
             }
             ("SHEETS", [arg]) => {
-                self.cells_arg(wb, at, name, arg)?;
+                self.place_arg(wb, at, name, arg)?;
                 Ok(number(1))
             }
             ("TYPE", [arg]) => Ok(number(match self.one_value(wb, at, arg) {
@@ -182,7 +182,7 @@ impl EvalCtx<'_, '_> {
     }
 
     /// The cells that an argument means, whatever is in them.
-    fn cells_arg(
+    fn place_arg(
         &mut self,
         wb: &Workbook,
         at: CellCoord,
@@ -244,7 +244,7 @@ impl EvalCtx<'_, '_> {
         arg: &Expr,
     ) -> Attempt<CellValue> {
         let what = self.value(wb, at, what)?.to_plain_string();
-        let (sheet, row, col, _, _) = self.cells_arg(wb, at, "CELL", arg)?;
+        let (sheet, row, col, _, _) = self.place_arg(wb, at, "CELL", arg)?;
         let number = |n: u32| Ok(CellValue::Number(f64::from(n) + 1.));
         match what.to_ascii_lowercase().as_str() {
             "row" => number(row),
