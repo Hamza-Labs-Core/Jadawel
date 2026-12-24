@@ -79,6 +79,30 @@ export component JadawelEditor inherits Window {
         // Until the app joins the window to the shared Settings.
         Tokens.dark = false;
     }
+    /// The app menu of macOS. Without it, Cmd+Q ends the app past the question
+    /// about unsaved changes.
+    in property <bool> app-menu;
+    if root.app-menu: MenuBar {
+        Menu {
+            title: root.ui-rtl ? "جداول" : "Jadawel";
+            MenuItem {
+                title: KitText.settings;
+                activated => { MaktabSettings.open(); }
+            }
+            MenuItem {
+                title: KitText.help;
+                activated => { MaktabHelp.open(""); }
+            }
+            MenuSeparator {}
+            MenuItem {
+                title: root.ui-rtl ? "إنهاء جداول" : "Quit Jadawel";
+                role: quit;
+                activated => { root.quit(); }
+            }
+        }
+    }
+    /// Quit, as the close button does it.
+    public function quit() { root.chrome("close"); }
     /// True when the workbook on screen came from, or was saved to, a file on this device.
     in property <bool> on-disk;
     /// Which Maktab suite apps were found on this device, in switcher order.
@@ -718,7 +742,9 @@ export component JadawelEditor inherits Window {
     callback open-online(string);
     /// The page to ask about once the question that is open now is answered.
     private property <string> online-later;
-    private property <bool> no-question: root.dialog == "" && root.save-warning == "" && RecentFiles.missing == ""
+    /// The system's window asks for a file, or where to save.
+    in property <bool> choosing;
+    private property <bool> no-question: !root.choosing && root.dialog == "" && root.save-warning == "" && RecentFiles.missing == ""
         && !root.update-asking && !root.update-installing;
     changed no-question => {
         if (root.no-question && root.online-later != "") { root.ask-online(root.online-later); }

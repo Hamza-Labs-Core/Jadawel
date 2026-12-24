@@ -80,6 +80,7 @@ fn ask(win: &JadawelEditor, recent: &Shown) {
         many: true,
     };
     let weak = win.as_weak();
+    win.set_choosing(true);
     files::open(win.window(), question, move |answer| {
         let Some(win) = weak.upgrade() else { return };
         match answer {
@@ -92,7 +93,10 @@ fn ask(win: &JadawelEditor, recent: &Shown) {
                 win.invoke_open_dialog("open".into(), start.into());
             }
         }
+        win.set_choosing(files::asking());
     });
+    // Answered already, or another one is open.
+    win.set_choosing(files::asking());
 }
 
 /// Ask where to save, or to export, with the system's window, or for a path
@@ -137,6 +141,7 @@ fn ask_save(win: &JadawelEditor, export: bool) {
             .into_owned(),
     };
     let weak = win.as_weak();
+    win.set_choosing(true);
     files::save(win.window(), question, move |answer| {
         let Some(win) = weak.upgrade() else { return };
         match answer {
@@ -153,7 +158,10 @@ fn ask_save(win: &JadawelEditor, export: bool) {
                 win.invoke_open_dialog(kind.into(), suggested);
             }
         }
+        win.set_choosing(files::asking());
     });
+    // Answered already, or another one is open.
+    win.set_choosing(files::asking());
 }
 
 fn kind_name(kind: ExcelKind, rtl: bool) -> &'static str {

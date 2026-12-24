@@ -97,6 +97,24 @@ fn a_double_click_on_close_answers_nothing() {
     assert_eq!(std::fs::read(&file).unwrap(), b"a,1\n");
 }
 
+/// Cmd+Q on macOS ends in `quit`, from the app menu.
+#[test]
+fn quitting_asks_like_the_close_button() {
+    let (_dir, file, ui) = changed("plan.csv");
+    ui.invoke_quit();
+    wait(1);
+    assert!(ui.get_unsaved_open() && ui.window().is_visible());
+    press(&ui, Key::Escape);
+    assert!(ui.window().is_visible() && ui.get_dirty());
+    ui.invoke_quit();
+    wait(1);
+    for key in [Key::Tab, Key::Tab, Key::Return] {
+        press(&ui, key);
+    }
+    assert!(!ui.window().is_visible());
+    assert_eq!(std::fs::read(&file).unwrap(), b"a,1\n");
+}
+
 #[test]
 fn long_names_and_names_from_right_to_left_fit() {
     let long = "a very long name of a workbook ".repeat(3);

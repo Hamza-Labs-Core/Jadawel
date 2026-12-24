@@ -278,6 +278,17 @@ fn help_asks_in_jadawel_before_it_opens_the_website() {
     press(&ui, &[Key::Escape.into()]);
     assert_eq!(ui.get_dialog(), "", "it is asked once");
     assert!(opened.borrow().is_empty());
+
+    // It waits for the system's own window too.
+    ui.set_choosing(true);
+    ui.invoke_ask_online(site.into());
+    wait(1);
+    assert_eq!(ui.get_dialog(), "");
+    ui.set_choosing(false);
+    wait(1);
+    assert_eq!(ui.get_dialog(), "online");
+    press(&ui, &[Key::Escape.into()]);
+    assert_eq!(ui.get_dialog(), "");
 }
 
 /// Every way the keys can go: the cells, the title bar, the command field and
