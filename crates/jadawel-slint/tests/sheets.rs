@@ -236,7 +236,7 @@ fn a_screen_reader_hears_the_color_of_a_sheet() {
     row(&w, "Jan");
     row(&w, "Feb, red");
     w.set_ui_rtl(true);
-    row(&w, "Feb, أحمر");
+    row(&w, "Feb، أحمر");
 }
 
 #[test]

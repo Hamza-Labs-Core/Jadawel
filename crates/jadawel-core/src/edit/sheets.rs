@@ -52,11 +52,12 @@ impl EditSession {
         })
     }
 
-    /// What a copy does not get from its sheet, such as notes. Saving names it again.
-    pub fn missing_on_copy(&self, sheet: usize, copy: usize) -> Vec<LossKind> {
+    /// What a copy of a sheet does not have, such as notes. The original can lack some of it
+    /// too, after rows have moved. Saving names it again.
+    pub fn missing_on_copy(&self, copy: usize) -> Vec<LossKind> {
         let losses = losses_on_save(&self.wb).into_iter();
-        let is_new = |loss: &Loss| loss.sheets.contains(&copy) && !loss.sheets.contains(&sheet);
-        losses.filter(is_new).map(|loss| loss.kind).collect()
+        let is_there = |loss: &Loss| loss.sheets.contains(&copy);
+        losses.filter(is_there).map(|loss| loss.kind).collect()
     }
 
     /// Hide a sheet. One of them has to stay visible.
