@@ -2561,6 +2561,9 @@ impl Editor {
     }
 
     fn sync(&mut self, w: &Window) {
+        // Whatever was typed is done.
+        self.forget_pick(w);
+        w.set_writes_formula(false);
         self.refresh_find(w);
         self.layout.set_rules(self.session.rules(self.sheet));
         self.sync_rules(w);
@@ -2695,9 +2698,6 @@ impl Editor {
                 }
             })
             .unwrap_or_default();
-        // Whatever was typed is done.
-        self.forget_pick(w);
-        w.set_writes_formula(false);
         w.set_draft(raw.as_str().into());
         w.set_original(raw.into());
         w.set_display_value(if self.viewport.selection.is_some() {
