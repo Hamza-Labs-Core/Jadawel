@@ -71,6 +71,8 @@ pub(super) struct Copies {
     missing: Vec<LossKind>,
     /// Restored work that was not saved yet. Its file may have lost the download mark.
     restored: bool,
+    /// The work was saved since it was opened or restored.
+    in_file: bool,
     /// The window was closed, and its changes are saved or discarded.
     closed: bool,
 }
@@ -191,7 +193,7 @@ impl Editor {
         });
         let more = More {
             is_ods: format.is_some(),
-            mark: self.mark.noted(),
+            mark: self.mark_of_work().noted(),
             view: self.view_state(w),
             typed,
         };
@@ -211,10 +213,13 @@ impl Editor {
         // A chart that is being moved, or a text in its pane.
         let charts = self.waiting_in_charts();
         move || {
-            let book = charts.put_in(book);
+            let (book, has_charts) = charts.put_in(book);
             let copy = copy::write(book, kind.unwrap_or_default(), &accepted)
                 .map_err(|error| error.to_string())?;
             lost.extend(copy.lost);
+            if !has_charts {
+                lost.push(LossKind::Other);
+            }
             lost.sort_unstable();
             lost.dedup();
             Ok(Made {
@@ -332,19 +337,34 @@ impl Editor {
         self.copies.stamp = Some(stamp);
         self.copies.missing.clear();
         self.copies.restored = false;
+        self.copies.in_file = true;
     }
 
-    /// Restored work goes to its own file, at `path`, with these bytes. Call what this gives
-    /// after the save, whatever became of it: the file may have lost the download mark since,
-    /// and gets it back if it has these bytes. Later saves leave the file as the user has it.
-    pub(super) fn mark_giver(&self, path: &Path, bytes: &[u8]) -> impl FnOnce() {
-        let is_restored = self.copies.restored;
-        let work = is_restored.then(|| (self.mark.clone(), path.to_owned(), bytes.to_vec()));
-        move || {
-            if let Some((mark, path, bytes)) = work {
-                mark.give_back(&path, &bytes, &Ok(()));
+    /// The bytes that restored work puts in its own file, for [`give_mark`](Self::give_mark)
+    /// after the save.
+    pub(super) fn restored_bytes(&self, bytes: &[u8]) -> Option<Vec<u8>> {
+        self.copies.restored.then(|| bytes.to_vec())
+    }
+
+    /// After a save over the own file at `path`, whatever became of it. The file of `restored`
+    /// work may have lost the download mark since, and gets it back if it has these bytes.
+    /// Later saves leave it as the user has it. If the file was deleted during the save, the
+    /// new version is beside its place and is marked as after Save as.
+    pub(super) fn give_mark(&self, path: &Path, restored: Option<Vec<u8>>) {
+        if let Some(bytes) = restored {
+            self.mark.give_back(path, &bytes, &Ok(()));
+        }
+        if !path.exists() {
+            for file in self.document.recovery_files() {
+                self.mark.add_to(&file);
             }
         }
+    }
+
+    /// The download mark for a copy. Once the work was saved, the file knows it better.
+    fn mark_of_work(&self) -> Mark {
+        let file = self.source.as_deref().filter(|_| self.copies.in_file);
+        file.map_or_else(|| self.mark.clone(), |file| self.mark.now(file))
     }
 
     /// What the file has and the copy that was restored had not.
@@ -432,6 +452,7 @@ impl Editor {
         self.copies.missing = lost.map(|name| copy::loss_named(name)).collect();
         self.mark = Mark::recovered(&more.mark, path.as_deref());
         self.copies.restored = true;
+        self.copies.in_file = false;
         self.copies.stamp = stamp;
         self.copies.seen = None;
         self.copies.recovery = Some(found.adopt());

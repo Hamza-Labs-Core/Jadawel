@@ -89,6 +89,17 @@ impl Mark {
         }
     }
 
+    /// The mark for a recovery copy of a document that was saved to `file`: the
+    /// one that the file has now, as the user may have taken it away. This one
+    /// when the file does not tell, or is gone.
+    pub(crate) fn now(&self, file: &Path) -> Self {
+        let now = Self::of(file);
+        if now.unknown || !file.exists() {
+            return self.clone();
+        }
+        now
+    }
+
     /// Mark the version of the document that an interrupted save left at
     /// `file`, when the document has a mark.
     pub(crate) fn add_to(&self, file: &Path) {
@@ -303,6 +314,11 @@ pub(crate) mod tests {
         put(&file);
         own.settle(&file, b"ours");
         assert!(marked(&file));
+        // A copy has the mark that the file has now, if there is a file.
+        assert_eq!(own.now(&file), downloaded);
+        own.settle(&file, b"text");
+        assert_eq!(downloaded.now(&file), own);
+        assert_eq!(downloaded.now(&gone), downloaded);
         // And a file that was moved away does not come back as an empty one.
         for mark in [&downloaded, &own] {
             mark.settle(&gone, b"text");

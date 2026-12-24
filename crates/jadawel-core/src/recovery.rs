@@ -30,15 +30,13 @@ fn tried<T>(what: impl FnOnce() -> Result<T>) -> Result<T> {
     catch_unwind(AssertUnwindSafe(what)).unwrap_or_else(|_| Err(failed()))
 }
 
-/// Read a copy again, and see that it is all of `wb`. What nobody can read is no copy.
-fn check(bytes: &[u8], wb: &Workbook) -> Result<()> {
-    let again = open(bytes, "")?;
-    let is_cut = |wb: &Workbook| wb.sheets.iter().any(|sheet| sheet.truncated);
-    if again.sheets.len() != wb.sheets.len() || (is_cut(&again) && !is_cut(wb)) {
-        let less = "a part is missing when it is read again";
-        return Err(JadawelError::MalformedContent(less.into()));
-    }
-    Ok(())
+/// Read a copy again. Whether it is all of `wb`. What nobody can read is no copy.
+fn is_whole(bytes: &[u8], wb: &Workbook) -> Result<bool> {
+    let again = read(bytes)?;
+    let is_cut = |wb: &Workbook| {
+        !wb.truncation_warnings.is_empty() || wb.sheets.iter().any(|sheet| sheet.truncated)
+    };
+    Ok(again.sheets.len() == wb.sheets.len() && (is_cut(wb) || !is_cut(&again)))
 }
 
 /// Write a copy of `wb`. `accepted` is what the user agreed to lose at the last save. It
@@ -53,7 +51,10 @@ pub fn write(mut wb: Workbook, kind: ExcelKind, accepted: &AcceptedLosses) -> Re
     };
     let whole = tried(|| {
         let bytes = write_excel(&wb, kind)?;
-        check(&bytes, &wb)?;
+        if !is_whole(&bytes, &wb)? {
+            let less = "a part is missing when it is read again";
+            return Err(JadawelError::MalformedContent(less.into()));
+        }
         Ok(bytes)
     });
     match whole {
@@ -65,18 +66,33 @@ pub fn write(mut wb: Workbook, kind: ExcelKind, accepted: &AcceptedLosses) -> Re
         Err(error) => tracing::info!(%error, "the copy of unsaved work is a plain one"),
     }
     wb.source = None;
-    let bytes = tried(|| {
+    // Nothing comes after this one. A part of the work, and saying so, is better than nothing.
+    let (bytes, has_all) = tried(|| {
         let bytes = rebuild(&wb, kind, Budget::COPY)?;
-        check(&bytes, &wb)?;
-        Ok(bytes)
+        let has_all = is_whole(&bytes, &wb)?;
+        Ok((bytes, has_all))
     })?;
-    let lost = lost(&wb);
+    let mut lost = lost(&wb);
+    if !has_all && !lost.contains(&LossKind::Other) {
+        lost.push(LossKind::Other);
+    }
     Ok(WorkCopy { bytes, lost })
 }
 
 /// Read a copy again. It is our own file, and may be larger than one that a save writes.
-/// `title` is the name of the workbook.
+/// `title` is the name of the workbook. What the copy has not is in its note, so the
+/// workbook can be edited all the same.
 pub fn open(bytes: &[u8], title: &str) -> Result<Workbook> {
+    let mut wb = read(bytes)?;
+    wb.title = title.to_owned();
+    wb.truncation_warnings.clear();
+    for sheet in &mut wb.sheets {
+        sheet.truncated = false;
+    }
+    Ok(wb)
+}
+
+fn read(bytes: &[u8]) -> Result<Workbook> {
     let usual = SecurityLimits::default();
     let limits = SecurityLimits {
         max_input_bytes: 1 << 30,
@@ -92,9 +108,7 @@ pub fn open(bytes: &[u8], title: &str) -> Result<Workbook> {
         max_sheets: usual.max_sheets * 4,
         ..usual
     };
-    let mut wb = crate::parser::parse_bytes(bytes, Some("copy.xlsx"), &limits)?;
-    wb.title = title.to_owned();
-    Ok(wb)
+    crate::parser::parse_bytes(bytes, Some("copy.xlsx"), &limits)
 }
 
 /// The name of a loss in the note beside a copy. It never changes.
@@ -118,10 +132,10 @@ mod tests {
     fn what_cannot_be_read_again_is_no_copy() {
         let mut book = crate::EditSession::new_blank(false).workbook().clone();
         let bytes = write_excel(&book, ExcelKind::Xlsx).unwrap();
-        check(&bytes, &book).unwrap();
-        assert!(check(&bytes[..bytes.len() / 2], &book).is_err());
+        assert!(is_whole(&bytes, &book).unwrap());
+        assert!(is_whole(&bytes[..bytes.len() / 2], &book).is_err());
         book.sheets.push(crate::Sheet::new("Second"));
-        assert!(check(&bytes, &book).is_err(), "a sheet is missing");
+        assert!(!is_whole(&bytes, &book).unwrap(), "a sheet is missing");
         assert!(tried(|| -> Result<()> { panic!("a mistake") }).is_err());
     }
 }

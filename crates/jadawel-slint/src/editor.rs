@@ -1392,11 +1392,11 @@ impl Editor {
             EditSession::open(data, Some("book.xlsx"), &Default::default())
                 .is_ok_and(|saved| saved.workbook().sheets.len() == sheets)
         };
-        let give_mark = self.mark_giver(path, &bytes);
+        let restored = self.restored_bytes(&bytes);
         let done = self
             .document
             .save(path, bytes, &warning, rtl, confirmed, reads_back);
-        give_mark();
+        self.give_mark(path, restored);
         match done {
             Ok(()) => {
                 self.accept_losses();

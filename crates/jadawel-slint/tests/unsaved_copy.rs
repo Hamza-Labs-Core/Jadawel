@@ -243,6 +243,23 @@ fn restored_work_keeps_the_download_mark() {
     assert!(!ui.get_dirty(), "{}", ui.get_save_warning());
     assert_ne!(std::fs::read(&file).unwrap(), BOOK);
     assert_eq!(std::fs::read(&stream).unwrap(), MARK);
+
+    // The user takes it away. Neither a save nor another crash brings it back.
+    std::fs::remove_file(&stream).unwrap();
+    type_in_cell(&ui, "second");
+    ui.invoke_quick_save(false);
+    assert!(!ui.get_dirty(), "{}", ui.get_save_warning());
+    assert!(std::fs::read(&stream).is_err());
+    type_in_cell(&ui, "third");
+    assert!(ui.invoke_keep_now(60_000));
+    let left = after_crash(&left.path());
+    ui.invoke_discard();
+    let ui = window(&left.path(), None);
+    press(&ui, Key::Return);
+    assert!(ui.get_dirty());
+    ui.invoke_quick_save(false);
+    assert!(!ui.get_dirty(), "{}", ui.get_save_warning());
+    assert!(std::fs::read(&stream).is_err());
 }
 
 /// The work is all there is then, and a save says so before it writes anything.
@@ -298,10 +315,8 @@ fn chart_in_copy(folder: &Path) -> ChartInfo {
     book.chart_info(0, 0).unwrap()
 }
 
-/// What is typed in the pane of a chart is not in the workbook until the field is left.
-#[test]
-fn charts_and_what_is_typed_for_them_are_unsaved_work() {
-    let dir = tempfile::tempdir().unwrap();
+/// A file with the numbers for a chart in A1 to B3, and the chart if wanted.
+fn chart_file(dir: &tempfile::TempDir, has_chart: bool) -> PathBuf {
     let file = dir.path().join("chart.xlsx");
     let mut session = EditSession::new_blank(false);
     for (row, (name, number)) in (0..).zip([("Month", "Tons"), ("Jan", "3"), ("Feb", "5")]) {
@@ -309,10 +324,27 @@ fn charts_and_what_is_typed_for_them_are_unsaved_work() {
         session.set_cell_input(0, row, 1, number).unwrap();
     }
     let cells = MergedRange::clamped(0, 0, 2, 1);
-    session.insert_chart(0, cells, ChartKind::Column).unwrap();
+    if has_chart {
+        session.insert_chart(0, cells, ChartKind::Column).unwrap();
+    }
     let bytes = jadawel_core::write_xlsx(session.workbook()).unwrap();
     std::fs::write(&file, bytes).unwrap();
+    file
+}
 
+/// The column where the first chart of a file begins, and how far down.
+fn chart_place(file: &Path) -> (u32, (u32, f32)) {
+    let bytes = std::fs::read(file).unwrap();
+    let book = EditSession::open(&bytes, Some("copy.xlsx"), &Default::default()).unwrap();
+    let anchor = &book.workbook().sheets[0].charts[0].anchor;
+    (anchor.from_col, (anchor.from_row, anchor.from_offset.1))
+}
+
+/// What is typed in the pane of a chart is not in the workbook until the field is left.
+#[test]
+fn charts_and_what_is_typed_for_them_are_unsaved_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = chart_file(&dir, true);
     let folder = Folder::new();
     let ui = window(&folder.path(), Some(&file));
     ui.invoke_run_command(120);
@@ -339,7 +371,9 @@ fn charts_and_what_is_typed_for_them_are_unsaved_work() {
     assert_eq!(kept.title.as_deref(), Some("Harvest in tons"));
     // This one stands for no number. The rest is kept, and the window has to say it.
     assert!(form.invoke_run("type-min".into(), 0, "many".into()));
+    let turns = form.get_turns();
     assert!(!ui.invoke_keep_now(60_000));
+    assert_eq!(form.get_turns(), turns, "the text stays in its field");
     let kept = chart_in_copy(&folder.path());
     assert_eq!(kept.title.as_deref(), Some("Harvest in tons"));
     ui.window().dispatch_event(WindowEvent::CloseRequested);
@@ -356,25 +390,38 @@ fn charts_and_what_is_typed_for_them_are_unsaved_work() {
 /// A chart that is moved with the keys is in its place when the key is let go.
 #[test]
 fn a_chart_on_its_way_is_in_the_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = chart_file(&dir, true);
+    let (col, start) = chart_place(&file);
     let folder = Folder::new();
-    let ui = window(&folder.path(), None);
-    for (row, col, text) in [(0, 0, "Month"), (0, 1, "Tons"), (1, 0, "Jan"), (1, 1, "3")] {
-        assert!(ui.invoke_navigate(row, col, false));
-        type_in_cell(&ui, text);
-    }
-    assert!(ui.invoke_keep_now(60_000));
-    let before = std::fs::read(&copies(&folder.path())[0]).unwrap();
-    assert!(ui.invoke_navigate(0, 0, false));
-    assert!(ui.invoke_navigate(1, 1, true));
-    assert!(ui.invoke_action(A::InsertChart, 0), "{}", ui.get_message());
-    assert!(ui.invoke_keep_now(60_000));
-    let made = std::fs::read(&copies(&folder.path())[0]).unwrap();
-    assert_ne!(made, before);
+    let ui = window(&folder.path(), Some(&file));
     ui.invoke_run_command(119);
     let chart = ui.global::<ChartBox>();
     assert!(chart.get_selected() && chart.invoke_run("down".into()));
+    // A crash comes without a warning, so the regular copy has to have it.
+    until_copied(&folder.path());
+    assert!(!ui.get_dirty(), "the key is still held");
+    let once = chart_place(&copies(&folder.path())[0]);
+    assert!(once.0 == col && once.1 > start, "{once:?} {start:?}");
+
+    assert!(chart.invoke_run("down".into()));
     assert!(ui.invoke_keep_now(60_000));
-    assert_ne!(std::fs::read(&copies(&folder.path())[0]).unwrap(), made);
+    let twice = chart_place(&copies(&folder.path())[0]);
+    assert!(twice.0 == col && twice.1 > once.1, "{twice:?} {once:?}");
+    ui.invoke_discard();
+}
+
+#[test]
+fn a_new_chart_is_in_the_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = chart_file(&dir, false);
+    let folder = Folder::new();
+    let ui = window(&folder.path(), Some(&file));
+    // From A1 to B3: names above and beside the numbers.
+    assert!(ui.invoke_navigate(2, 1, true));
+    assert!(ui.invoke_action(A::InsertChart, 0), "{}", ui.get_message());
+    until_copied(&folder.path());
+    assert_eq!(chart_in_copy(&folder.path()).kind, ChartKind::Column);
     ui.invoke_discard();
 }
 
