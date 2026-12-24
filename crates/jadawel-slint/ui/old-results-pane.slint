@@ -31,6 +31,8 @@ export component OldResultsPane inherits VerticalLayout {
     callback reveal(length, length);
 
     private property <int> selected;
+    /// Counts up whenever a row is selected, which should then be seen.
+    private property <int> turns;
     private property <bool> has-row: root.selected >= 0 && root.selected < OldResults.rows.length;
     private property <bool> is-rtl: Tokens.rtl;
     changed is-rtl => { if (OldResults.open) { OldResults.show(); } }
@@ -44,7 +46,7 @@ export component OldResultsPane inherits VerticalLayout {
     function select(row: int) {
         if (OldResults.rows.length > 0) {
             root.selected = clamp(row, 0, OldResults.rows.length - 1);
-            root.reveal(cells.absolute-position.y + root.selected * 62px, cells.absolute-position.y + root.selected * 62px + 62px);
+            root.turns += 1;
         }
     }
 
@@ -56,9 +58,9 @@ export component OldResultsPane inherits VerticalLayout {
     VerticalLayout {
         padding: 14px; padding-bottom: 8px; spacing: 6px;
         Rectangle {
-            height: 28px;
-            Label {
-                x: Tokens.rtl ? 32px : 0px; width: parent.width - 32px; height: 100%; font-weight: 600;
+            height: max(28px, title.preferred-height + 6px);
+            title := Label {
+                x: Tokens.rtl ? 32px : 0px; width: 184px; height: 100%; font-weight: 600; wrap: word-wrap;
                 text: Tokens.rtl ? "نتائج قد تكون قديمة" : "Results that may be out of date";
             }
             IconButton {
@@ -76,7 +78,7 @@ export component OldResultsPane inherits VerticalLayout {
         }
     }
     cells := FocusScope {
-        height: OldResults.rows.length * 62px;
+        height: cards.preferred-height;
         focus-on-click: false;
         accessible-role: list; accessible-item-count: OldResults.rows.length;
         accessible-label: (Tokens.rtl ? "نتائج قد تكون قديمة" : "Results that may be out of date")
@@ -99,25 +101,32 @@ export component OldResultsPane inherits VerticalLayout {
             if (ev.text == Key.Return) { if (root.has-row) { OldResults.go(root.selected); } return accept; }
             reject
         }
-        for row[i] in OldResults.rows: Rectangle {
-            x: 14px; y: i * 62px; width: 216px; height: 58px; border-radius: 7px; clip: true;
-            background: root.selected == i ? Tokens.accent-soft : area.has-hover ? Tokens.surface : transparent;
-            border-width: root.selected == i ? 2px : 1px;
-            border-color: root.selected != i ? Tokens.border-card : cells.has-focus ? Tokens.focus : Tokens.accent-ink;
-            accessible-role: list-item; accessible-label: row.cell + " · " + row.value + " · " + row.reason; accessible-item-selected: root.selected == i;
-            accessible-action-default => { root.select(i); OldResults.go(i); }
-            Label {
-                x: Tokens.rtl ? 96px : 8px; y: 4px; width: 112px; height: 18px; font-weight: 600; text: row.cell;
+        cards := VerticalLayout {
+            x: 14px; y: 0px; width: 216px; spacing: 4px; padding-bottom: 4px;
+            for row[i] in OldResults.rows: Rectangle {
+                property <int> called: root.selected == i ? root.turns : 0;
+                changed called => {
+                    if (self.called > 0) { root.reveal(self.absolute-position.y, self.absolute-position.y + self.height); }
+                }
+                width: 216px; height: reason.preferred-height + 31px; border-radius: 7px; clip: true;
+                background: root.selected == i ? Tokens.accent-soft : area.has-hover ? Tokens.surface : transparent;
+                border-width: root.selected == i ? 2px : 1px;
+                border-color: root.selected != i ? Tokens.border-card : cells.has-focus ? Tokens.focus : Tokens.accent-ink;
+                accessible-role: list-item; accessible-label: row.cell + " · " + row.value + " · " + row.reason; accessible-item-selected: root.selected == i;
+                accessible-action-default => { root.select(i); OldResults.go(i); }
+                Label {
+                    x: Tokens.rtl ? 96px : 8px; y: 4px; width: 112px; height: 18px; font-weight: 600; text: row.cell;
+                }
+                Label {
+                    x: Tokens.rtl ? 8px : 124px; y: 4px; width: 84px; height: 18px; color: Tokens.ink-body; text: row.value;
+                    horizontal-alignment: Tokens.rtl ? left : right;
+                }
+                reason := Text {
+                    x: 8px; y: 23px; width: 200px; height: self.preferred-height; wrap: word-wrap; font-size: 11px; color: Tokens.ink-body;
+                    horizontal-alignment: Tokens.rtl ? right : left; text: row.reason;
+                }
+                area := TouchArea { mouse-cursor: pointer; clicked => { root.select(i); OldResults.go(i); } }
             }
-            Label {
-                x: Tokens.rtl ? 8px : 124px; y: 4px; width: 84px; height: 18px; color: Tokens.ink-body; text: row.value;
-                horizontal-alignment: Tokens.rtl ? left : right;
-            }
-            Text {
-                x: 8px; y: 23px; width: 200px; height: 32px; wrap: word-wrap; overflow: elide; font-size: 11px; color: Tokens.ink-body;
-                horizontal-alignment: Tokens.rtl ? right : left; text: row.reason;
-            }
-            area := TouchArea { mouse-cursor: pointer; clicked => { root.select(i); OldResults.go(i); } }
         }
     }
     if OldResults.place != "": Rectangle {

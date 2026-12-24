@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Row heights and column widths: exact, fitted to the content, and hidden.
 use super::*;
-use crate::layout::INDENT_PX;
+use crate::layout::{icon_width, INDENT_PX, TEXT_PADDING_PX as PADDING_PX};
 use crate::model::{Alignment, ColumnSpec, RowSpec, DEFAULT_ROW_HEIGHT_PX};
+use crate::rules::Look;
 use crate::text::{MetricTextMeasurer, TextMeasurer, TextStyleSpec};
 use std::cmp::Reverse;
 use std::ops::RangeInclusive;
@@ -13,13 +14,22 @@ pub const MAX_ROW_HEIGHT_PX: f32 = 546.0;
 pub const MAX_COL_WIDTH_PX: f32 = 1790.0;
 /// Shown when a command would leave nothing on the sheet to select.
 pub const HIDE_ALL_MESSAGE: &str = "Keep at least one row and one column visible.";
-/// Room between the text and the left and right edges of its cell.
-const PADDING_PX: f32 = 10.0;
 /// Texts of one column that are measured, the longest first.
 const MAX_MEASURED: usize = 4_000;
+/// Numbers of the columns to fit that the formatting rules are asked about.
+const MAX_RULED: usize = 20_000;
 
 /// Everything that decides how wide a text is, so that equal ones are measured once.
-type Sample = (String, usize, bool);
+#[derive(PartialEq, Eq, Hash)]
+struct Sample {
+    text: String,
+    style_id: usize,
+    is_header: bool,
+    /// A number stays on one line.
+    is_number: bool,
+    /// Whether an icon of a rule is beside it.
+    has_icon: bool,
+}
 
 pub(super) fn is_all_rows(rows: &RangeInclusive<u32>) -> bool {
     *rows.start() == 0 && *rows.end() >= MAX_EXCEL_ROWS - 1
@@ -169,7 +179,8 @@ impl Fitter<'_> {
     }
 
     /// The width that shows every visible cell of these columns.
-    fn widths(&self, cols: &RangeInclusive<u32>) -> BTreeMap<u32, f32> {
+    fn widths(&self, rules: Option<&SheetRules>, cols: &RangeInclusive<u32>) -> BTreeMap<u32, f32> {
+        let looks = rules.map_or_else(HashMap::new, |rules| self.looks(rules, cols));
         let mut texts: BTreeMap<u32, HashSet<Sample>> = BTreeMap::new();
         for (&(row, col), cell) in &self.sheet.cells {
             if !cols.contains(&col) || cell.value.is_empty() || self.sheet.is_row_hidden(row) {
@@ -181,8 +192,15 @@ impl Fitter<'_> {
             }) {
                 continue;
             }
-            let mut text = self.wb.format_cell_styled(&cell.value, cell.style_id).text;
-            if matches!(cell.value, CellValue::Number(_)) {
+            let look = looks.get(&(row, col)).filter(|look| !look.hides_value);
+            let code = look.and_then(|look| look.number_format(self.wb));
+            let mut text = match code {
+                Some(_) => crate::numfmt::format_value(&cell.value, code, self.wb.date_1904),
+                None => self.wb.format_cell_styled(&cell.value, cell.style_id),
+            }
+            .text;
+            let is_number = matches!(cell.value, CellValue::Number(_));
+            if is_number {
                 // Digits are equally wide.
                 text = text
                     .chars()
@@ -190,11 +208,13 @@ impl Fitter<'_> {
                     .collect();
             }
             if !text.is_empty() {
-                let header = self.is_table_header(row, col);
-                texts
-                    .entry(col)
-                    .or_default()
-                    .insert((text, cell.style_id, header));
+                texts.entry(col).or_default().insert(Sample {
+                    text,
+                    style_id: cell.style_id,
+                    is_header: self.is_table_header(row, col),
+                    is_number,
+                    has_icon: look.is_some_and(|look| look.icon.is_some()),
+                });
             }
         }
         texts
@@ -203,25 +223,50 @@ impl Fitter<'_> {
             .collect()
     }
 
+    /// What the formatting rules make of the numbers: they can have an icon or another
+    /// format there, and need more room for it.
+    fn looks(
+        &self,
+        rules: &SheetRules,
+        cols: &RangeInclusive<u32>,
+    ) -> HashMap<(u32, u32), Arc<Look>> {
+        let is_number = |cell: &Cell| matches!(cell.value, CellValue::Number(_));
+        let numbers: Vec<(u32, u32)> = self
+            .sheet
+            .cells
+            .iter()
+            .filter(|(&(_, col), cell)| cols.contains(&col) && is_number(cell))
+            .map(|(&at, _)| at)
+            .take(MAX_RULED)
+            .collect();
+        rules.looks(self.wb, &numbers)
+    }
+
     fn width(&self, col: u32, samples: HashSet<Sample>) -> f32 {
         let current = (self.sheet.col_width_px(col) - PADDING_PX).max(1.0);
         let size = |s: &Sample| {
-            let longest = s.0.lines().map(|line| line.chars().count()).max();
-            (longest.unwrap_or(0) as f32 * self.wb.style(s.1).font.size_pt) as u32
+            let longest = s.text.lines().map(|line| line.chars().count()).max();
+            // An icon is as wide as about three digits.
+            let longest = longest.unwrap_or(0) + 3 * usize::from(s.has_icon);
+            (longest as f32 * self.wb.style(s.style_id).font.size_pt) as u32
         };
         let mut samples: Vec<Sample> = samples.into_iter().collect();
         samples.sort_by_cached_key(|s| Reverse(size(s)));
         let mut widest = 0.0_f32;
-        for (text, style_id, header) in samples.iter().take(MAX_MEASURED) {
-            let alignment = &self.wb.style(*style_id).alignment;
-            let spec = self.spec(&Cell::default(), *style_id, *header, text);
-            let wraps = alignment.wrap_text && !is_rotated(alignment);
+        for sample in samples.iter().take(MAX_MEASURED) {
+            let text = &sample.text;
+            let alignment = &self.wb.style(sample.style_id).alignment;
+            let spec = self.spec(&Cell::default(), sample.style_id, sample.is_header, text);
+            let wraps = alignment.wrap_text && !is_rotated(alignment) && !sample.is_number;
             // Text on more lines keeps its lines, as Excel does.
             let limit = (wraps && current > 1.0).then_some(current);
             let metrics = self.measurer.measure(text, &spec, limit);
             let mut width = metrics.width;
             if is_rotated(alignment) {
                 width = turned(alignment.text_rotation, metrics.width, metrics.height).0;
+            }
+            if sample.has_icon {
+                width += icon_width(spec.font_size_pt);
             }
             widest = widest.max(width + f32::from(alignment.indent) * INDENT_PX);
         }
@@ -269,7 +314,8 @@ impl Fitter<'_> {
             let height = turned(alignment.text_rotation, metrics.width, metrics.height).1;
             return one_line.max(height.ceil() + PADDING_PX);
         }
-        if !alignment.wrap_text {
+        let is_number = matches!(cell.value, CellValue::Number(_));
+        if !alignment.wrap_text || (is_number && !text.contains('\n')) {
             return one_line;
         }
         let indent = f32::from(alignment.indent) * INDENT_PX;
@@ -494,7 +540,8 @@ impl EditSession {
     /// Make columns as wide as their content. Empty and hidden columns stay as they are.
     pub fn fit_cols(&mut self, sheet_idx: usize, cols: RangeInclusive<u32>) -> Result<()> {
         self.check_cols(sheet_idx, &cols)?;
-        let mut widths = self.fitter(sheet_idx).widths(&cols);
+        let rules = self.rules(sheet_idx);
+        let mut widths = self.fitter(sheet_idx).widths(rules.as_deref(), &cols);
         let sheet = &self.wb.sheets[sheet_idx];
         widths.retain(|&col, _| !sheet.is_col_hidden(col));
         self.push_undo_checkpoint();
@@ -536,20 +583,36 @@ impl EditSession {
             return;
         };
         let code = self.wb.format_code_for(cell.style_id);
-        let has_format = code.is_some_and(|code| !code.eq_ignore_ascii_case("General"));
+        let is_general = code.is_none_or(|code| code.eq_ignore_ascii_case("General"));
         let is_number = matches!(cell.value, CellValue::Number(_)) && cell.formula.is_none();
         let can_grow = sheet
             .columns
             .get(&col)
             .is_none_or(|spec| !spec.hidden && (spec.fitted || spec.width_px.is_none()));
         let is_merged = || sheet.merged_cells.iter().any(|m| m.contains(row, col));
-        if !(is_number && has_format && can_grow) || is_merged() {
+        if !(is_number && can_grow) {
             return;
         }
-        let text = self.wb.format_cell_styled(&cell.value, cell.style_id).text;
+        let mut text = self.wb.format_cell_styled(&cell.value, cell.style_id).text;
+        if let Some(point) = text.find('.').filter(|_| is_general && !text.contains('E')) {
+            // It is rounded to the width, so only the digits before the point need room.
+            text.truncate(point);
+        }
+        // Most numbers are short, whatever the font is.
+        let size = self.wb.style(cell.style_id).font.size_pt * (96.0 / 72.0);
+        let is_short = text.len() as f32 * size + PADDING_PX <= sheet.col_width_px(col);
+        if is_short || is_merged() {
+            return;
+        }
         let fitter = self.fitter(sheet_idx);
-        let header = fitter.is_table_header(row, col);
-        let width = fitter.width(col, HashSet::from([(text, cell.style_id, header)]));
+        let sample = Sample {
+            text,
+            style_id: cell.style_id,
+            is_header: fitter.is_table_header(row, col),
+            is_number,
+            has_icon: false,
+        };
+        let width = fitter.width(col, HashSet::from([sample]));
         if width > sheet.col_width_px(col) {
             let spec = self.wb.sheets[sheet_idx].columns.entry(col).or_default();
             (spec.width_px, spec.fitted) = (Some(width), true);
