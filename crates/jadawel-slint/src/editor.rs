@@ -3,6 +3,7 @@
 mod cut_numbers;
 mod format;
 mod old_results;
+mod point;
 mod replace;
 mod rules;
 mod size;
@@ -248,6 +249,7 @@ pub(crate) fn bind_editor_inner(
         held: None,
         places: BTreeMap::new(),
         rules: rules::Pane::default(),
+        pick: None,
     };
     state.normalize_selection();
     win.set_families(ModelRc::from(Rc::new(VecModel::from(
@@ -301,6 +303,7 @@ pub(crate) fn bind_editor_inner(
     table::bind(win, &editor);
     rules::bind(win, &editor);
     old_results::bind(win, &editor);
+    point::bind(win, &editor);
 
     let weak = win.as_weak();
     let model = editor.clone();
@@ -1020,6 +1023,8 @@ struct Editor {
     places: BTreeMap<u64, (Option<Place>, Option<Place>)>,
     /// The pane for conditional formatting.
     rules: rules::Pane,
+    /// The cells that were picked for the formula that is being typed.
+    pick: Option<point::Pick>,
 }
 
 impl Editor {
@@ -1466,6 +1471,9 @@ impl Editor {
         {
             if action == Cancel && !w.get_inline_edit() && w.get_draft() == w.get_original() {
                 self.keep_cut_cells();
+            } else {
+                // Back from the cells that were picked for a formula.
+                self.reveal();
             }
             return Ok(());
         }
@@ -2687,6 +2695,9 @@ impl Editor {
                 }
             })
             .unwrap_or_default();
+        // Whatever was typed is done.
+        self.forget_pick(w);
+        w.set_writes_formula(false);
         w.set_draft(raw.as_str().into());
         w.set_original(raw.into());
         w.set_display_value(if self.viewport.selection.is_some() {

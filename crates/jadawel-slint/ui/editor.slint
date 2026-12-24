@@ -168,6 +168,25 @@ export component JadawelEditor inherits Window {
     in-out property <bool> inspector-open: true;
     in-out property <bool> inline-edit;
     in-out property <string> draft;
+    /// Somebody types over the cell. Then the arrows leave it, and do not go through the text.
+    in-out property <bool> entering;
+    /// With F2, and not by typing. Then the arrows leave the cell from anywhere in the text.
+    private property <bool> entering-chosen;
+    /// The cells that were just picked for the formula, such as `B2:C5`.
+    in property <string> pointed;
+    in property <bool> writes-formula;
+    /// An arrow in the text of a cell: which one, with Ctrl, with Shift, the caret and the other
+    /// end of the selection. Returns where the caret goes, -1 if the arrow is for the text, or
+    /// -2 if it leaves the cell.
+    callback point-key(string, bool, bool, int, int) -> int;
+    /// A press on the grid while a cell is typed, in the same way. -1: it is not for the formula.
+    callback point-at(float, float, bool, int, int) -> int;
+    /// What was picked stays as it is.
+    callback end-pointing();
+    /// What the keys do now, as the status bar says it.
+    out property <string> mode-name: root.read-only || !(root.inline-edit || formula.has-focus) ? ""
+        : root.pointed != "" ? (root.ui-rtl ? "اختيار خلايا" : "Point")
+        : root.entering ? (root.ui-rtl ? "إدخال" : "Enter") : (root.ui-rtl ? "تحرير" : "Edit");
     in-out property <string> parameter;
     in-out property <string> dialog;
     in-out property <string> message;
@@ -362,7 +381,7 @@ export component JadawelEditor inherits Window {
         if root.save-warning != "" { save-dialog.take-focus(); } else { grid-keys.focus(); }
     }
     public function open-palette() { titlebar.open-palette(); }
-    public function focus-formula() { if (!root.update-installing) { formula.focus(); } }
+    public function focus-formula() { if (!root.update-installing) { root.entering = false; formula.focus(); } }
     public function toggle-rail() { root.rail-open = !root.rail-open; }
     public function toggle-inspector() {
         root.inspector-open = !root.inspector-open;
@@ -480,14 +499,42 @@ export component JadawelEditor inherits Window {
         root.menu-y = y;
         header-menu.open();
     }
-    function start-inline(value: string) {
+    function start-inline(value: string, entering: bool) {
         if (!root.read-only && !root.update-installing) {
             root.inline-edit = true;
+            root.entering = entering;
+            root.entering-chosen = false;
             root.draft = value;
+            root.end-pointing();
             entry.focus();
             entry.select-all();
             entry.clear-selection();
         }
+    }
+    function place-caret(at: int) {
+        if (formula.has-focus) { formula.set-selection-offsets(at,at); } else { entry.set-selection-offsets(at,at); }
+    }
+    /// `false` if the arrow is for the text.
+    function arrow-in-text(kind: string, jump: bool, extend: bool) -> bool {
+        let to = formula.has-focus
+            ? root.point-key(kind,jump,extend,formula.cursor-position-byte-offset,formula.anchor-position-byte-offset)
+            : root.point-key(kind,jump,extend,entry.cursor-position-byte-offset,entry.anchor-position-byte-offset);
+        if (to >= 0) { root.place-caret(to); return true; }
+        if (to == -1 && !(root.entering && root.entering-chosen)) { root.entering = false; return false; }
+        if (jump) { root.jump-cell(kind,extend); }
+        else if (kind == "up" || kind == "down") { root.move-cell(kind == "up" ? -1 : 1,0,extend); }
+        else { root.move-cell(0,(kind == "left") == root.sheet-rtl ? 1 : -1,extend); }
+        return true;
+    }
+    /// `false` if the click is not for the formula.
+    function click-in-formula(x: length, y: length, extend: bool) -> bool {
+        if (!formula.has-focus && !entry.has-focus) { return false; }
+        let to = formula.has-focus
+            ? root.point-at(x / 1px,y / 1px,extend,formula.cursor-position-byte-offset,formula.anchor-position-byte-offset)
+            : root.point-at(x / 1px,y / 1px,extend,entry.cursor-position-byte-offset,entry.anchor-position-byte-offset);
+        if (to < 0) { return false; }
+        root.place-caret(to);
+        return true;
     }
     public function open-find() {
         if (root.update-installing || root.dialog != "" || !root.action(EditAction.commit,0)) { return; }
@@ -808,7 +855,7 @@ export component JadawelEditor inherits Window {
         else if (id == 24) { root.run-action(EditAction.zoom,100); }
         else if (id == 25) { root.toggle-rail(); root.focus-grid(); }
         else if (id == 26) { root.toggle-inspector(); root.focus-grid(); }
-        else if (id == 28) { root.focus-grid(); root.start-inline(root.draft); }
+        else if (id == 28) { root.focus-grid(); root.start-inline(root.draft,false); }
         else if (id == 29) { root.focus-formula(); }
         else if (id == 30) { root.switch-theme(); root.focus-grid(); }
         else if (id == 48) { root.toggle-page(); root.focus-grid(); }
@@ -1057,6 +1104,20 @@ export component JadawelEditor inherits Window {
                 if (ev.text != Key.F6 && !((ev.modifiers.control || ev.modifiers.meta) && !ev.modifiers.alt
                     && (Keyboard.is(ev.text,"s","س") || Keyboard.is(ev.text,"b","لا") || Keyboard.is(ev.text,"i","ه") || Keyboard.is(ev.text,"k","ن")))) { return reject; }
             }
+            if ((entry.has-focus || formula.has-focus) && !ev.modifiers.alt) {
+                if (ev.text == Key.F2) {
+                    root.entering = !root.entering && root.pointed == "";
+                    root.entering-chosen = true;
+                    root.end-pointing();
+                    return accept;
+                }
+                if ((root.entering || root.pointed != "") && (ev.text == Key.UpArrow || ev.text == Key.DownArrow
+                    || ev.text == Key.LeftArrow || ev.text == Key.RightArrow)) {
+                    return root.arrow-in-text(ev.text == Key.UpArrow ? "up" : ev.text == Key.DownArrow ? "down"
+                        : ev.text == Key.LeftArrow ? "left" : "right",
+                        ev.modifiers.control || ev.modifiers.meta,ev.modifiers.shift) ? accept : reject;
+                }
+            }
             if (ev.modifiers.control || ev.modifiers.meta) {
                 if ev.modifiers.shift && (Keyboard.is(ev.text,"l","م")) { root.show-filter(0); return accept; }
                 if (!ev.modifiers.shift && !ev.modifiers.alt && (Keyboard.is(ev.text,"t","ف") || Keyboard.is(ev.text,"l","م"))) { root.open-table(); return accept; }
@@ -1232,7 +1293,15 @@ export component JadawelEditor inherits Window {
                     x: root.ui-rtl ? 12px : 134px; width: parent.width - 146px; y: 2px; height: 32px; clip: true;
                     formula := Field { horizontal-alignment: root.ui-rtl ? right : left; text <=> root.draft; width: 100%; height: 100%; read-only: root.read-only || root.update-installing; enabled: !root.update-installing;
                         accessible-label: root.ui-rtl ? "شريط الصيغة" : "Formula bar";
-                        changed has-focus => { if (self.has-focus) { root.in-formula = true; root.in-pane = false; } } }
+                        edited => { root.end-pointing(); }
+                        changed has-focus => {
+                            if (self.has-focus) {
+                                // From the cell or the grid. After another window it goes on as it was.
+                                if (!root.in-formula) { root.entering = false; }
+                                root.in-formula = true;
+                                root.in-pane = false;
+                            }
+                        } }
                 }
                 Rectangle { y: 35px; height: 1px; width: 100%; background: formula.has-focus ? Tokens.accent : Tokens.border-stage; }
             }
@@ -1453,8 +1522,8 @@ export component JadawelEditor inherits Window {
                             return accept;
                         }
                         if (ev.text == " " && ev.modifiers.shift) { root.run-size("select-rows",""); return accept; }
-                        if (ev.text == Key.F2) { root.start-inline(root.draft); return accept; }
-                        if (root.printable(ev.text)) { root.start-inline(ev.text); return accept; }
+                        if (ev.text == Key.F2) { root.start-inline(root.draft,false); return accept; }
+                        if (root.printable(ev.text)) { root.start-inline(ev.text,true); return accept; }
                         reject
                     }
                 }
@@ -1474,6 +1543,12 @@ export component JadawelEditor inherits Window {
                             return;
                         }
                         if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left
+                            && root.click-in-formula(self.mouse-x,self.mouse-y,ev.modifiers.shift)) {
+                            root.formats-open = false;
+                            root.selecting = true;
+                            return;
+                        }
+                        if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left
                             && CellSize.press(self.mouse-x / 1px,self.mouse-y / 1px,ev.modifiers.shift)) {
                             root.formats-open = false;
                             root.selecting = false;
@@ -1488,17 +1563,22 @@ export component JadawelEditor inherits Window {
                     }
                     moved => {
                         root.chart-hover = self.pressed ? "" : root.chart-tip(self.mouse-x / 1px, self.mouse-y / 1px);
-                        if (!root.update-installing && self.pressed && root.selecting) { root.pick(self.mouse-x / 1px,self.mouse-y / 1px,true); }
+                        if (!root.update-installing && self.pressed && root.selecting) {
+                            if (root.pointed != "") { root.click-in-formula(self.mouse-x,self.mouse-y,true); }
+                            else { root.pick(self.mouse-x / 1px,self.mouse-y / 1px,true); }
+                        }
                         if (!root.update-installing && self.pressed && CellSize.held) { CellSize.drag(self.mouse-x / 1px,self.mouse-y / 1px); }
                     }
                     double-clicked => {
-                        if (!root.update-installing && !CellSize.fit-at(self.mouse-x / 1px,self.mouse-y / 1px)) { root.start-inline(root.draft); }
+                        // Both clicks were for the formula.
+                        if (root.pointed != "") { return; }
+                        if (!root.update-installing && !CellSize.fit-at(self.mouse-x / 1px,self.mouse-y / 1px)) { root.start-inline(root.draft,false); }
                     }
                     scroll-event(ev) => {
                         if (root.update-installing) { return accept; }
                         if (ev.modifiers.control || ev.modifiers.meta) {
                             root.run-action(EditAction.zoom,root.zoom + (ev.delta-y > 0px ? 10 : -10));
-                        } else if (!root.inline-edit) {
+                        } else if (!root.inline-edit || root.writes-formula) {
                             root.redraw((root.sheet-rtl ? -1 : 1) * (ev.modifiers.shift ? ev.delta-y : ev.delta-x) / 1px,
                                 ev.modifiers.shift ? 0 : ev.delta-y / 1px);
                         }
@@ -1528,6 +1608,7 @@ export component JadawelEditor inherits Window {
                     entry := Field {
                         x: 4px; y: 2px; width: parent.width - 8px; height: parent.height - 4px;
                         text <=> root.draft; accessible-label: root.address;
+                        edited => { root.end-pointing(); }
                         changed has-focus => { if (self.has-focus) { root.in-formula = false; root.in-pane = false; } }
                         color: root.dark-theme && root.white-page ? #080808 : Tokens.ink;
                         read-only: root.read-only || root.update-installing;
@@ -1564,6 +1645,13 @@ export component JadawelEditor inherits Window {
                     width: 1px; height: 1px;
                     accessible-role: text;
                     accessible-label: root.warning != "" ? root.warning : root.cut-note;
+                    accessible-live-region: AccessibleLiveness.polite;
+                }
+                Rectangle {
+                    width: 1px; height: 1px;
+                    accessible-role: text;
+                    accessible-label: root.pointed == "" ? ""
+                        : (root.ui-rtl ? "الخلايا المختارة: " : "Cells picked: ") + root.pointed;
                     accessible-live-region: AccessibleLiveness.polite;
                 }
             }
@@ -1607,12 +1695,13 @@ export component JadawelEditor inherits Window {
                     x: root.ui-rtl ? 300px : 14px; width: parent.width - 314px; height: 100%;
                     horizontal-alignment: root.ui-rtl ? right : left;
                     color: Tokens.ink-body; font-size: 12px; overflow: elide;
-                    text: root.cut-note != "" ? root.cut-note : root.sheet-name + (root.filled-note == "" ? "" : "   ·   " + root.filled-note)
+                    text: (root.mode-name == "" ? "" : root.mode-name + "   ·   ")
+                        + (root.cut-note != "" ? root.cut-note : root.sheet-name + (root.filled-note == "" ? "" : "   ·   " + root.filled-note)
                         + (root.count == "" ? "" :
                         (root.ui-rtl ? "   ·   العدد: " : "   ·   Count: ") + root.count)
                         + (root.selection-sum == "" ? "" :
                         (root.ui-rtl ? "   ·   المجموع: " : "   ·   Sum: ") + root.selection-sum
-                        + (root.ui-rtl ? "   ·   المتوسط: " : "   ·   Average: ") + root.selection-average);
+                        + (root.ui-rtl ? "   ·   المتوسط: " : "   ·   Average: ") + root.selection-average));
                 }
                 Label {
                     x: root.ui-rtl ? 134px : parent.width - 294px; width: 160px; height: 100%;
