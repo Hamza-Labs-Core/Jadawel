@@ -201,6 +201,8 @@ fn the_mouse_selects_moves_and_resizes_a_chart() {
         let [l, t, wide, high] = first;
         let second = [l + 44., t + 60., wide, high];
         assert_near(outline(&w), second);
+        // This soon after a click it is still a drag, and not a double click.
+        assert!(!w.global::<ChartForm>().get_open());
         // The right edge is the start of an Arabic sheet, and moves alone all the same.
         pointer.drag((l + 44. + wide - 1., t + 60. + high / 2.), (-30., 0.));
         assert_near(outline(&w), [l + 44., t + 60., wide - 30., high]);
@@ -566,6 +568,10 @@ fn everything_in_the_pane_has_a_name_in_both_languages() {
     ];
     for rtl in [false, true] {
         let w = shown(rtl);
+        // The search leaves out what is scrolled away, so the window has room for the whole pane.
+        let size = LogicalSize::new(1440., 2400.);
+        w.window().set_size(size.to_physical(1.));
+        w.window().dispatch_event(WindowEvent::Resized { size });
         // Without a selected chart, the command takes the first one.
         w.invoke_run_command(CHANGE);
         assert!(w.global::<ChartForm>().get_open());

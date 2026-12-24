@@ -2114,6 +2114,8 @@ export component JadawelEditor inherits Window {
                     }
                 }
                 grid-pointer := TouchArea {
+                    /// A chart was moved since the button went down.
+                    private property <bool> has-moved-chart;
                     private property <int> chart: !self.has-hover || root.dialog != "" || root.pointed != "" ? 0 : ChartBox.spot(self.mouse-x / 1px,self.mouse-y / 1px);
                     private property <int> place: !self.has-hover || root.dialog != "" ? 0 : CellSize.place(self.mouse-x / 1px,self.mouse-y / 1px);
                     mouse-cursor: (CellSize.sizing ? CellSize.guide-column : self.place == 2) ? MouseCursor.col-resize
@@ -2121,6 +2123,7 @@ export component JadawelEditor inherits Window {
                         : self.chart == 1 ? MouseCursor.move : self.chart == 2 ? MouseCursor.ns-resize : self.chart == 3 ? MouseCursor.ew-resize
                         : self.chart == 4 ? MouseCursor.nwse-resize : self.chart == 5 ? MouseCursor.nesw-resize : MouseCursor.default;
                     pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.down) { self.has-moved-chart = false; }
                         if (root.update-installing) { return; }
                         if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
                             root.open-header-menu(self.mouse-x,self.mouse-y);
@@ -2175,12 +2178,17 @@ export component JadawelEditor inherits Window {
                             if (root.pointed != "") { root.click-in-formula(self.mouse-x,self.mouse-y,true); }
                             else { root.pick(self.mouse-x / 1px,self.mouse-y / 1px,true); }
                         }
-                        if (self.pressed && ChartBox.held) { ChartBox.drag(self.mouse-x / 1px,self.mouse-y / 1px); }
+                        if (self.pressed && ChartBox.held) {
+                            ChartBox.drag(self.mouse-x / 1px,self.mouse-y / 1px);
+                            if (ChartBox.note != "") { self.has-moved-chart = true; }
+                        }
                         if (!root.update-installing && self.pressed && CellSize.held) { CellSize.drag(self.mouse-x / 1px,self.mouse-y / 1px); }
                     }
                     double-clicked => {
                         // Both clicks were for the formula.
                         if (root.pointed != "") { return; }
+                        // A click, and then a drag from the same place: not a double click. The chart is put down after this.
+                        if (self.has-moved-chart) { return; }
                         if (ChartBox.selected && ChartBox.spot(self.mouse-x / 1px,self.mouse-y / 1px) != 0) { ChartBox.cancel(); root.open-chart(); return; }
                         if (!root.update-installing && !CellSize.fit-at(self.mouse-x / 1px,self.mouse-y / 1px)) { root.start-inline(root.draft,false); }
                     }
