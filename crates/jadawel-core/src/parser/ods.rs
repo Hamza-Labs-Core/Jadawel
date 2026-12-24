@@ -832,6 +832,7 @@ fn parse_ods_row(
                                 array_range: None,
                                 spill: None,
                                 worked_out: Default::default(),
+                                inputs: Default::default(),
                             },
                         );
                     }

@@ -24,7 +24,7 @@ use crate::drawing_shift;
 use crate::error::{JadawelError, Result};
 use crate::formula::{
     gives_block, recalculate_workbook_with_clock, recalculate_workbook_with_date_and_clock, spill,
-    CellCoord, EvalLimits, RecalcReport,
+    CellCoord, EvalLimits, OldResult, RecalcReport,
 };
 use crate::keep::Step;
 use crate::model::{
@@ -247,13 +247,18 @@ impl EditSession {
 
     /// Wrap an already-loaded [`Workbook`] in an editing session.
     pub fn from_workbook(wb: Workbook) -> Self {
+        let recalc = RecalcReport {
+            // Those that were out of date when the file was saved.
+            old_results: wb.old_results.clone(),
+            ..Default::default()
+        };
         Self {
             wb,
             eval_limits: EvalLimits::default(),
             eval_time: None,
             civil_date: None,
             clock: Arc::new(SystemClock),
-            recalc: RecalcReport::default(),
+            recalc,
             revision: 0,
             next_revision: 1,
             saved_revision: 0,
@@ -301,6 +306,12 @@ impl EditSession {
         let rules = SheetRules::for_sheet(&self.wb, sheet, now, before.as_deref());
         self.shown_rules = Some((self.revision, sheet, rules.clone()));
         rules
+    }
+
+    /// Take down what the formulas read before an edit changes it.
+    fn note_inputs(&mut self) {
+        let old = &self.recalc.old_results;
+        crate::formula::note_inputs(&mut self.wb, |at| old.contains_key(&at));
     }
 
     fn recalculate(&mut self) -> Result<RecalcReport> {
@@ -383,6 +394,7 @@ impl EditSession {
     ) -> Result<RecalcReport> {
         let prev_date = self.civil_date;
         self.civil_date = date;
+        self.note_inputs();
         let res = self.recalculate();
         self.civil_date = prev_date;
         match res {
@@ -466,6 +478,20 @@ impl EditSession {
         &self.recalc
     }
 
+    /// Why the result in a cell may be out of date, if it may be, and the cell with the
+    /// formula. That is another one if the formula fills more cells.
+    pub fn old_result(&self, sheet: usize, row: u32, col: u32) -> Option<(CellCoord, &OldResult)> {
+        let old = &self.recalc.old_results;
+        if old.is_empty() {
+            return None;
+        }
+        let find = |at: CellCoord| old.get(&at).map(|why| (at, why));
+        find((sheet, row, col)).or_else(|| {
+            let area = self.wb.sheets.get(sheet)?.filled_by(row, col)?;
+            find((sheet, area.start_row, area.start_col))
+        })
+    }
+
     /// Changes when cells or sheets that formulas refer to move, are renamed or go away
     /// (first), or tables and their columns do (second). A formula that was copied
     /// before that no longer fits.
@@ -545,6 +571,7 @@ impl EditSession {
             .apply(&mut self.wb.sheets[i]);
         }
         std::mem::swap(&mut entry.recalc, &mut self.recalc);
+        self.wb.old_results = self.recalc.old_results.clone();
         std::mem::swap(&mut entry.revision, &mut self.revision);
         let target = if redo {
             &mut self.undo_stack
@@ -685,6 +712,7 @@ impl EditSession {
         M: FnOnce(&mut Workbook, bool) -> T,
         R: FnOnce(&mut Workbook, T),
     {
+        self.note_inputs();
         let cur_bytes = approx_workbook_bytes(&self.wb);
         let totals = totals::Totals::of(&self.wb);
         if cur_bytes <= MAX_HISTORY_BYTES {
@@ -755,6 +783,7 @@ impl EditSession {
                 Ok(_) => {
                     rollback(&mut self.wb, rollback_token);
                     spill::put_back(&mut self.wb);
+                    self.wb.old_results = self.recalc.old_results.clone();
                     Err(JadawelError::SecurityLimit(
                         "recalculation exceeded session cell budget".to_string(),
                     ))
@@ -762,6 +791,7 @@ impl EditSession {
                 Err(e) => {
                     rollback(&mut self.wb, rollback_token);
                     spill::put_back(&mut self.wb);
+                    self.wb.old_results = self.recalc.old_results.clone();
                     Err(e)
                 }
             }
@@ -1184,6 +1214,7 @@ impl EditSession {
                             array_range: None,
                             spill: src.spill.as_ref().map(|_| Arc::default()),
                             worked_out: Default::default(),
+                            inputs: Default::default(),
                         })
                     }
                 };
@@ -1597,6 +1628,7 @@ impl EditSession {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, at_row, 0)?;
         if count == 0 {
+            self.note_inputs();
             self.recalc = self.recalculate()?;
             return Ok(self.recalc.clone());
         }
@@ -1745,6 +1777,7 @@ impl EditSession {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, at_row, 0)?;
         if count == 0 {
+            self.note_inputs();
             self.recalc = self.recalculate()?;
             return Ok(self.recalc.clone());
         }
@@ -1944,6 +1977,7 @@ impl EditSession {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, 0, at_col)?;
         if count == 0 {
+            self.note_inputs();
             self.recalc = self.recalculate()?;
             return Ok(self.recalc.clone());
         }
@@ -2135,6 +2169,7 @@ impl EditSession {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, 0, at_col)?;
         if count == 0 {
+            self.note_inputs();
             self.recalc = self.recalculate()?;
             return Ok(self.recalc.clone());
         }
@@ -3226,6 +3261,7 @@ impl EditSession {
                 sort_filter::refresh_visibility(wb, sheet_idx);
             })?;
         } else {
+            self.note_inputs();
             self.push_undo_checkpoint();
             let totals = totals::Totals::of(&self.wb);
             self.wb.sheets[sheet_idx].tables[pos] = next;

@@ -165,6 +165,7 @@ impl<'a> Checks<'a> {
             no_clock: false,
             limit_coords: BTreeSet::new(),
             unknown_coords: self.shared.in_doubt.take().unwrap_or_default(),
+            lacks: Default::default(),
             totals: Some(std::mem::take(&mut self.shared.totals)),
             blocks: std::mem::take(&mut self.shared.blocks),
             too_long: std::mem::take(&mut self.shared.too_long),

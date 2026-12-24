@@ -1,0 +1,522 @@
+// SPDX-License-Identifier: MPL-2.0
+//! What a formula reads, as one number. A result that cannot be worked out here belongs to
+//! the values that the formula read when the file was opened, and is out of date once these
+//! are others.
+use std::collections::{BTreeMap, HashMap};
+
+use crate::formula::ast::{asks_where, CellCoord, Expr};
+use crate::formula::cells::RangeKey;
+use crate::formula::excel_names::plain_function;
+use crate::formula::tables;
+use crate::model::{Cell, CellValue, Workbook, MAX_EXCEL_COLS, MAX_EXCEL_ROWS};
+
+/// Nobody knows what the formula reads, so any edit can make its result old.
+const ANY_EDIT: u64 = 1;
+/// The result was out of date when the file was opened.
+pub(crate) const WAS_OLD: u64 = 2;
+
+/// How much work the numbers of all formulas may take.
+const MAX_WORK: usize = 4_000_000;
+const MAX_DEPTH: usize = 64;
+const MAX_NAMES: usize = 8;
+
+/// Functions with another result each time, or one that depends on more than cells.
+const VOLATILE: &[&str] = &[
+    "CELL",
+    "INDIRECT",
+    "INFO",
+    "NOW",
+    "OFFSET",
+    "RAND",
+    "RANDARRAY",
+    "RANDBETWEEN",
+    "TODAY",
+];
+
+/// The cells that a formula names.
+#[derive(Debug, Default)]
+pub(super) struct Reads {
+    pub(super) ranges: Vec<RangeKey>,
+    is_volatile: bool,
+    /// The formula cannot be read, only the references in its text.
+    is_unread: bool,
+    /// It reads something else too, and nobody knows what.
+    has_gap: bool,
+    /// Whether a row is hidden matters to it.
+    sees_hidden: bool,
+    /// The names that `LET` and `LAMBDA` around this part give to their values.
+    given: Vec<String>,
+}
+
+/// The name without what a file puts before one of `LET` or `LAMBDA`, and whether that was
+/// there.
+fn given_name(name: &str) -> (&str, bool) {
+    let plain = name
+        .strip_prefix("_xlpm.")
+        .or_else(|| name.strip_prefix("_xlop."));
+    (plain.unwrap_or(name), plain.is_some())
+}
+
+impl Reads {
+    pub(super) fn of(wb: &Workbook, at: CellCoord, formula: &str) -> Self {
+        let mut reads = Self::default();
+        reads.text(wb, at, formula, 0);
+        reads
+    }
+
+    fn text(&mut self, wb: &Workbook, at: CellCoord, formula: &str, names: usize) {
+        if let Ok(expr) = wb.parse_formula(formula, MAX_DEPTH) {
+            self.parsed(wb, at, expr, names);
+            return;
+        }
+        self.is_unread = true;
+        let (pieces, functions) = pieces(formula);
+        for function in functions {
+            self.function(function);
+        }
+        for piece in pieces {
+            let parts = match wb.parse_formula(piece, MAX_DEPTH) {
+                Ok(expr) => {
+                    self.parsed(wb, at, expr, names);
+                    continue;
+                }
+                Err(_) => piece.split(':'),
+            };
+            // `A1:INDEX` is no range, but A1 is a cell.
+            for part in parts {
+                match wb.parse_formula(part, MAX_DEPTH) {
+                    Ok(expr) => self.parsed(wb, at, expr, names),
+                    Err(_) => self.has_gap = true,
+                }
+            }
+        }
+    }
+
+    fn parsed(&mut self, wb: &Workbook, at: CellCoord, mut expr: Expr, names: usize) {
+        tables::resolve(wb, at, &mut expr);
+        self.walk(wb, at, &expr, names);
+    }
+
+    fn function(&mut self, name: &str) {
+        let name = plain_function(name).to_ascii_uppercase();
+        self.is_volatile |= VOLATILE.contains(&&*name);
+        self.sees_hidden |= matches!(&*name, "SUBTOTAL" | "AGGREGATE");
+    }
+
+    fn is_given(&self, name: &str) -> bool {
+        let (plain, is_marked) = given_name(name);
+        is_marked || !self.given.is_empty() && self.given.contains(&plain.to_lowercase())
+    }
+
+    fn walk(&mut self, wb: &Workbook, at: CellCoord, expr: &Expr, names: usize) {
+        match expr {
+            Expr::CellRef { sheet, row, col } => {
+                self.add(wb, at.0, sheet.as_deref(), (*row, *col, *row, *col));
+            }
+            Expr::RangeRef {
+                sheet,
+                start_row,
+                start_col,
+                end_row,
+                end_col,
+            } => {
+                let area = (*start_row, *start_col, *end_row, *end_col);
+                self.add(wb, at.0, sheet.as_deref(), area);
+            }
+            Expr::Spilled(cell) => {
+                self.walk(wb, at, cell, names);
+                // The cells that the formula there fills now.
+                let from = self.ranges.last().copied();
+                let area = from.and_then(|(s, r, c, ..)| {
+                    let area = wb.sheets.get(s)?.get_cell(r, c)?.array_range?;
+                    Some((s, r, c, area.end_row, area.end_col))
+                });
+                self.ranges.extend(area);
+            }
+            // Its value is in the formula too.
+            Expr::Name(name) if self.is_given(name) => {}
+            Expr::Name(name) => match wb.resolve_name(at.0, name) {
+                Some((scope, def)) if names < MAX_NAMES => {
+                    self.text(wb, (scope, at.1, at.2), def, names + 1);
+                }
+                _ => self.has_gap = true,
+            },
+            Expr::StructuredRef(_) => self.has_gap = true,
+            Expr::Unary { expr, .. } => self.walk(wb, at, expr, names),
+            Expr::Binary { left, right, .. } => {
+                self.walk(wb, at, left, names);
+                self.walk(wb, at, right, names);
+            }
+            Expr::Call { name, args } => {
+                self.function(name);
+                let outside = self.given.len();
+                let last = args.len().saturating_sub(1);
+                let step = match &**name {
+                    "LET" => 2,
+                    "LAMBDA" => 1,
+                    _ => 0,
+                };
+                if step > 0 {
+                    let names = args[..last].iter().step_by(step);
+                    self.given.extend(names.filter_map(|arg| match arg {
+                        Expr::Name(name) => Some(given_name(name).0.to_lowercase()),
+                        _ => None,
+                    }));
+                }
+                for (index, arg) in args.iter().enumerate() {
+                    let is_place = matches!(arg, Expr::CellRef { .. } | Expr::RangeRef { .. })
+                        && asks_where(name, args, index);
+                    if !is_place {
+                        self.walk(wb, at, arg, names);
+                    }
+                }
+                self.given.truncate(outside);
+            }
+            // No edit here changes another workbook.
+            Expr::ExternalInert(_)
+            | Expr::Number(_)
+            | Expr::Text(_)
+            | Expr::Bool(_)
+            | Expr::Error(_)
+            | Expr::Array(_)
+            | Expr::Missing => {}
+        }
+    }
+
+    fn add(
+        &mut self,
+        wb: &Workbook,
+        home: usize,
+        sheet: Option<&str>,
+        (r1, c1, r2, c2): (u32, u32, u32, u32),
+    ) {
+        let sheets = match sheet {
+            None => home..=home,
+            Some(name) => match wb.sheet_index_by_name(name) {
+                Some(index) => index..=index,
+                // `'Jan 1:Mar 3'!B2` is a cell of each sheet from one to the other.
+                None => {
+                    let ends = name.split_once(':').and_then(|(first, last)| {
+                        let first = wb.sheet_index_by_name(first)?;
+                        Some((first, wb.sheet_index_by_name(last)?))
+                    });
+                    let Some((first, last)) = ends else {
+                        self.has_gap = true;
+                        return;
+                    };
+                    first.min(last)..=first.max(last)
+                }
+            },
+        };
+        let (rows, cols) = ((r1.min(r2), r1.max(r2)), (c1.min(c2), c1.max(c2)));
+        self.ranges
+            .extend(sheets.map(|sheet| (sheet, rows.0, cols.0, rows.1, cols.1)));
+    }
+}
+
+/// What looks like a reference or a name in a formula that cannot be read, and the
+/// functions in it.
+fn pieces(formula: &str) -> (Vec<&str>, Vec<&str>) {
+    let (mut found, mut functions) = (Vec::new(), Vec::new());
+    let mut at = 0;
+    while let Some(c) = formula[at..].chars().next() {
+        if c == '"' {
+            at = closed(formula, at, '"');
+            continue;
+        }
+        if !starts(c) {
+            at += c.len_utf8();
+            continue;
+        }
+        let mut end = part(formula, at);
+        let is_call = |end: usize| formula[end..].starts_with('(');
+        if is_call(end) {
+            functions.push(&formula[at..end]);
+            at = end;
+            continue;
+        }
+        let second = formula[end..].strip_prefix(':');
+        if second.is_some_and(|rest| rest.starts_with(starts)) {
+            let last = part(formula, end + 1);
+            // Of `A1:INDEX(` the function comes next.
+            if !is_call(last) {
+                end = last;
+            }
+        }
+        found.push(&formula[at..end]);
+        at = end;
+    }
+    (found, functions)
+}
+
+fn starts(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '$' | '\'' | '[' | '\\')
+}
+
+/// Where the text in quotes that starts at `at` ends.
+fn closed(formula: &str, at: usize, quote: char) -> usize {
+    let inside = at + quote.len_utf8();
+    let end = formula[inside..].find(quote);
+    end.map_or(formula.len(), |end| inside + end + quote.len_utf8())
+}
+
+/// Where a name or a reference that starts at `at` ends, with its sheet.
+fn part(formula: &str, mut at: usize) -> usize {
+    while let Some(c) = formula[at..].chars().next() {
+        at = match c {
+            '\'' => closed(formula, at, '\''),
+            '[' => {
+                let mut depth = 0usize;
+                let end = formula[at..].char_indices().find(|&(_, c)| {
+                    match c {
+                        '[' => depth += 1,
+                        ']' => depth -= 1,
+                        _ => {}
+                    }
+                    depth == 0
+                });
+                end.map_or(formula.len(), |(end, _)| at + end + 1)
+            }
+            _ if starts(c) || matches!(c, '.' | '!' | '?' | '#') => at + c.len_utf8(),
+            _ => return at,
+        };
+    }
+    at
+}
+
+/// The rows of a column that have a value, each with the sum of the numbers up to there.
+type Column = Vec<(u32, u64)>;
+
+/// The numbers for what formulas read. The one of a range comes from sums over its
+/// columns, so ten thousand ranges that grow by a row each are read once.
+pub(super) struct Inputs<'a> {
+    wb: &'a Workbook,
+    sheets: HashMap<(usize, bool), BTreeMap<u32, Column>>,
+    left: usize,
+}
+
+/// Odd, so that no two rows give the same factor and each factor has an inverse.
+const FACTOR: u64 = 0x9E37_79B9_7F4A_7C15;
+const INVERSE: u64 = {
+    let mut inverse = FACTOR;
+    let mut round = 0;
+    while round < 6 {
+        inverse = inverse.wrapping_mul(2u64.wrapping_sub(FACTOR.wrapping_mul(inverse)));
+        round += 1;
+    }
+    inverse
+};
+
+fn mixed(n: u64) -> u64 {
+    let n = (n ^ (n >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let n = (n ^ (n >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    n ^ (n >> 31)
+}
+
+/// The same number each time and on each computer, since a file has some of them.
+pub(crate) fn text_number(text: &str) -> u64 {
+    let bytes = text.bytes();
+    mixed(bytes.fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    }))
+}
+
+fn value_number(value: &CellValue) -> u64 {
+    match value {
+        CellValue::Empty => 0,
+        // Excel and Jadawel may differ in the last digits of a number that they work out.
+        CellValue::Number(n) if *n == 0. => mixed(1),
+        CellValue::Number(n) => mixed((n.to_bits().wrapping_add(1 << 11) >> 12) ^ (1 << 60)),
+        CellValue::Bool(b) => mixed(2 + u64::from(*b)),
+        CellValue::Error(error) => mixed(text_number(error.as_str()) ^ 4),
+        CellValue::Text(_) | CellValue::RichText(_) => text_number(&value.to_plain_string()),
+    }
+}
+
+impl<'a> Inputs<'a> {
+    pub(super) fn new(wb: &'a Workbook) -> Self {
+        Self {
+            wb,
+            sheets: HashMap::new(),
+            left: MAX_WORK,
+        }
+    }
+
+    fn spend(&mut self, work: usize) -> bool {
+        self.left = self.left.saturating_sub(work);
+        self.left > 0
+    }
+
+    /// The number for the formula in a cell.
+    pub(super) fn number(&mut self, at: CellCoord, formula: &str) -> u64 {
+        if !self.spend(4 + formula.len() / 4) {
+            return ANY_EDIT;
+        }
+        let reads = Reads::of(self.wb, at, formula);
+        // A mark too many is better than an old number without one.
+        if reads.is_volatile || reads.has_gap || reads.is_unread && reads.ranges.is_empty() {
+            return ANY_EDIT;
+        }
+        let mut hash = 0;
+        for &range in &reads.ranges {
+            let Some(number) = self.range(range, reads.sees_hidden) else {
+                return ANY_EDIT;
+            };
+            hash = mixed(hash ^ number);
+        }
+        // Three numbers have a meaning of their own.
+        hash.max(WAS_OLD + 1)
+    }
+
+    fn range(&mut self, (sheet, r1, c1, r2, c2): RangeKey, sees_hidden: bool) -> Option<u64> {
+        let key = (sheet, sees_hidden);
+        if !self.sheets.contains_key(&key) {
+            let cells = self
+                .wb
+                .sheets
+                .get(sheet)
+                .map_or(0, |sheet| sheet.cells.len());
+            if !self.spend(cells / 4) {
+                return None;
+            }
+            self.sheets
+                .insert(key, columns(self.wb, sheet, sees_hidden));
+        }
+        let columns = self.sheets.get(&key)?.range(c1..=c2);
+        let mut hash = mixed(u64::from(r2 - r1) << 32 | u64::from(c2 - c1));
+        let back = INVERSE.wrapping_pow(r1);
+        let mut work = 1;
+        for (&col, rows) in columns {
+            work += 1;
+            let from = rows.partition_point(|&(row, _)| row < r1);
+            let to = rows.partition_point(|&(row, _)| row <= r2);
+            if from == to {
+                continue;
+            }
+            let before = from.checked_sub(1).map_or(0, |last| rows[last].1);
+            let sum = rows[to - 1].1.wrapping_sub(before).wrapping_mul(back);
+            hash = mixed(hash ^ mixed(sum).wrapping_add(u64::from(col - c1)));
+        }
+        self.spend(work).then_some(hash)
+    }
+}
+
+fn columns(wb: &Workbook, sheet: usize, sees_hidden: bool) -> BTreeMap<u32, Column> {
+    let mut out = BTreeMap::<u32, Column>::new();
+    let Some(sheet) = wb.sheets.get(sheet) else {
+        return out;
+    };
+    let mut now = (0, 1u64, false);
+    for (&(row, col), cell) in &sheet.cells {
+        if row != now.0 {
+            let factor = now.1.wrapping_mul(FACTOR.wrapping_pow(row - now.0));
+            now = (row, factor, false);
+            now.2 = sees_hidden && sheet.skip_row(row, true);
+        } else if row == 0 && sees_hidden {
+            now.2 = sheet.skip_row(0, true);
+        }
+        let mut number = value_number(&cell.value);
+        if number == 0 {
+            continue;
+        }
+        if now.2 {
+            number = mixed(number);
+        }
+        let rows = out.entry(col).or_default();
+        let sum = rows.last().map_or(0, |&(_, sum)| sum);
+        rows.push((row, sum.wrapping_add(number.wrapping_mul(now.1))));
+    }
+    out
+}
+
+/// Whether this formula fills several cells that somebody chose.
+fn is_array(cell: &Cell) -> bool {
+    let area = cell.fixed_array();
+    area.is_some_and(|a| (a.start_row, a.start_col) != (a.end_row, a.end_col))
+}
+
+/// Take down what the formulas of a file read, before an edit changes it. This happens once
+/// for each formula. `old` says whether the result of a cell is out of date now.
+pub(crate) fn note(wb: &mut Workbook, old: impl Fn(CellCoord) -> bool) {
+    let mut inputs = Inputs::new(wb);
+    let mut found = Vec::new();
+    for (index, sheet) in wb.sheets.iter().enumerate() {
+        for (&(row, col), cell) in &sheet.cells {
+            let Some(formula) = &cell.formula else {
+                continue;
+            };
+            let at = (index, row, col);
+            let is_new = match cell.inputs.0 {
+                0 => is_array(cell) || !cell.worked_out.0 && !cell.value.is_empty(),
+                // It had a new result since.
+                WAS_OLD => !old(at),
+                _ => false,
+            };
+            if is_new {
+                found.push((at, inputs.number(at, formula)));
+            }
+        }
+    }
+    for ((sheet, row, col), number) in found {
+        if let Some(cell) = wb.sheets[sheet].cells.get_mut(&(row, col)) {
+            cell.inputs.0 = number;
+        }
+    }
+}
+
+/// Whether a formula reads something else than it did when the file was opened.
+pub(super) fn has_changed(inputs: &mut Inputs<'_>, at: CellCoord) -> bool {
+    let cell = inputs.wb.sheets.get(at.0);
+    let Some(cell) = cell.and_then(|sheet| sheet.get_cell(at.1, at.2)) else {
+        return true;
+    };
+    match (&cell.formula, cell.inputs.0) {
+        (Some(formula), before) if before > WAS_OLD => inputs.number(at, formula) != before,
+        _ => true,
+    }
+}
+
+/// Whether the formula names several sheets at once, or has a name that could.
+fn may_span_sheets(expr: &Expr) -> bool {
+    match expr {
+        Expr::Name(_) => true,
+        Expr::CellRef { sheet, .. } | Expr::RangeRef { sheet, .. } => {
+            sheet.as_deref().is_some_and(|name| name.contains(':'))
+        }
+        Expr::Spilled(expr) | Expr::Unary { expr, .. } => may_span_sheets(expr),
+        Expr::Binary { left, right, .. } => may_span_sheets(left) || may_span_sheets(right),
+        Expr::Call { args, .. } => args.iter().any(may_span_sheets),
+        _ => false,
+    }
+}
+
+/// Cells that a formula reads without saying so in a way that the graph can follow: those
+/// of a formula that cannot be read, and those of several sheets at once.
+/// `read` is the formula if it can be read.
+pub(super) fn loose(
+    wb: &Workbook,
+    at: CellCoord,
+    formula: &str,
+    read: Option<&Expr>,
+) -> Vec<RangeKey> {
+    let reads = match read {
+        Some(expr) if !may_span_sheets(expr) => return Vec::new(),
+        Some(expr) => {
+            let mut reads = Reads::default();
+            reads.parsed(wb, at, expr.clone(), 0);
+            reads
+        }
+        None => Reads::of(wb, at, formula),
+    };
+    let mut ranges = reads.ranges;
+    if read.is_some() {
+        let mut sheets: Vec<usize> = ranges.iter().map(|range| range.0).collect();
+        sheets.sort_unstable();
+        sheets.dedup();
+        if sheets.len() < 2 {
+            return Vec::new();
+        }
+    }
+    ranges.retain(|&(_, r1, c1, ..)| r1 < MAX_EXCEL_ROWS && c1 < MAX_EXCEL_COLS);
+    ranges
+}

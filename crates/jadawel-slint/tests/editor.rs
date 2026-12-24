@@ -2240,6 +2240,7 @@ fn toolbar_preserves_quick_commands() {
         (78, "Format as table"),
         (79, "Convert table to range"),
         (80, "Conditional formatting"),
+        (81, "Results that may be out of date"),
     ];
     for rtl in [false, true] {
         w.set_ui_rtl(rtl);

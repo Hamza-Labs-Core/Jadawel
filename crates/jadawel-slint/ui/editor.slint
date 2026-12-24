@@ -16,6 +16,7 @@ import { FormatPane } from "format-pane.slint";
 import { FindBar, FindCard } from "find-card.slint";
 import { TableForm, TableDialog } from "table-dialog.slint";
 import { RuleForm, RulesPane } from "rules-pane.slint";
+import { OldResults, OldResultsPane } from "old-results-pane.slint";
 import { ColourDialog, NumberFormatDialog } from "format-dialogs.slint";
 export { Tokens, Accents, KitText, PaletteItem, TooltipState, UpdatePhase, RecentFile, RecentFiles }
 
@@ -296,6 +297,8 @@ export component JadawelEditor inherits Window {
         : root.cell-error == "#NAME?" ? (root.ui-rtl
             ? "في هذه الصيغة دالة أو اسم لا يعرفه جداول."
             : "Jadawel does not know a function or name in this formula.") : "";
+    /// Why the result in the active cell may be out of date.
+    in property <string> old-note;
     in property <string> save-path;
     in property <string> export-path;
     in property <image> grid-image;
@@ -322,6 +325,7 @@ export component JadawelEditor inherits Window {
             ? (root.ui-rtl ? "للقراءة فقط: جميع أوراق هذا المصنف مخفية." : "Read only: every sheet in this workbook is hidden.")
             : (root.ui-rtl ? "للقراءة فقط: هذا المصنف أكبر من أن يُحرَّر في جداول." : "Read only: this workbook is too large to edit in Jadawel."))
         : root.cell-note != "" ? root.cell-note
+        : root.old-note != "" ? root.old-note
         : root.recalc-incomplete ? root.recalc-warning
         : root.history-limited ? (root.ui-rtl ? "التراجع غير متاح · حدّ السجل 128 خطوة أو 16 MiB، أيهما أسبق" : "Undo unavailable · History is limited to 128 steps or 16 MiB, whichever comes first.")
         : root.frame-truncated ? (root.ui-rtl ? "عرض جزئي · كبّر الورقة" : "Incomplete grid · zoom in") : "";
@@ -380,14 +384,26 @@ export component JadawelEditor inherits Window {
         pane.start();
     }
     function close-rules() {
+        OldResults.open = false;
         if (RuleForm.open) {
             RuleForm.run("cancel",0,"");
             RuleForm.open = false;
         }
     }
+    /// The results that may be out of date, instead of the format pane.
+    public function open-old-results() {
+        if (root.update-installing || root.dialog != "" || !root.action(EditAction.commit,0)) { return; }
+        root.close-rules();
+        OldResults.open = true;
+        root.inspector-open = true;
+        root.in-pane = true;
+        inspector.content-y = 0px;
+        old-results.enter();
+    }
     /// The rules for conditional formatting, instead of the format pane.
     public function open-rules() {
         if (root.update-installing || root.read-only || root.dialog != "" || !root.action(EditAction.commit,0)) { return; }
+        OldResults.open = false;
         RuleForm.open = true;
         root.inspector-open = true;
         root.in-pane = true;
@@ -727,6 +743,7 @@ export component JadawelEditor inherits Window {
         { id: 78, ar: "تنسيق كجدول", en: "Format as table", keys: "Ctrl+T" },
         { id: 79, ar: "تحويل الجدول إلى نطاق", en: "Convert table to range", keys: "" },
         { id: 80, ar: "التنسيق الشرطي", en: "Conditional formatting", keys: "" },
+        { id: 81, ar: "نتائج قد تكون قديمة", en: "Results that may be out of date", keys: "" },
     ];
     function run-command(id: int) {
         if id == 35 { root.show-chart(); return; }
@@ -741,6 +758,7 @@ export component JadawelEditor inherits Window {
         if (id == 77) { root.open-replace(); return; }
         if (id == 78) { root.open-table(); return; }
         if (id == 80) { root.open-rules(); return; }
+        if (id == 81) { root.open-old-results(); return; }
         if (id == 79) { TableForm.convert(); root.focus-grid(); return; }
         if (id == 41) { root.copy-selection(); root.focus-grid(); return; }
         if (id == 42) { root.open-about(); return; }
@@ -1316,12 +1334,16 @@ export component JadawelEditor inherits Window {
                 x: root.ui-rtl ? 0px : parent.width - self.width; y: 80px; background: Tokens.panel;
                 width: root.inspector-open ? 244px : 0px; height: parent.height - 112px;
                 visible: root.inspector-open; clip: true;
+                function reveal(top: length, bottom: length) {
+                    if (top < self.absolute-position.y) { inspector.content-y += self.absolute-position.y - top; }
+                    else if (bottom > self.absolute-position.y + self.height) { inspector.content-y -= bottom - self.absolute-position.y - self.height; }
+                }
                 Rectangle { x: root.ui-rtl ? 243px : 0px; width: 1px; height: 100%; background: Tokens.border-stage; }
                 inspector := Flickable {
                     width: 100%; height: 100%; content-width: self.width;
-                    content-height: max(self.height,sections.height + rules.height);
+                    content-height: max(self.height,sections.height + rules.height + old-results.height);
                     sections := VerticalLayout {
-                        x: 0px; y: 0px; width: 244px; height: RuleForm.open ? 0px : self.preferred-height; visible: !RuleForm.open;
+                        x: 0px; y: 0px; width: 244px; height: RuleForm.open || OldResults.open ? 0px : self.preferred-height; visible: !RuleForm.open && !OldResults.open;
                         pane := FormatPane {
                             enabled: !root.update-installing;
                             format-index: root.format-index;
@@ -1354,6 +1376,11 @@ export component JadawelEditor inherits Window {
                         }
                         Rectangle { height: 1px; background: Tokens.border-card; }
                     }
+                    old-results := OldResultsPane {
+                        x: 0px; y: 0px; width: 244px; height: OldResults.open ? self.preferred-height : 0px; visible: OldResults.open;
+                        leave => { OldResults.open = false; root.focus-work(false); }
+                        reveal(top, bottom) => { panel.reveal(top,bottom); }
+                    }
                     rules := RulesPane {
                         x: 0px; y: 0px; width: 244px; height: RuleForm.open ? self.preferred-height : 0px; visible: RuleForm.open;
                         enabled: !root.update-installing && !root.read-only; keys: root.in-pane;
@@ -1361,8 +1388,7 @@ export component JadawelEditor inherits Window {
                         leave => { RuleForm.open = false; root.focus-work(false); }
                         more-colors(target, start) => { root.open-rule-color(target,start); }
                         reveal(top, bottom) => {
-                            if (top < panel.absolute-position.y) { inspector.content-y += panel.absolute-position.y - top; }
-                            else if (bottom > panel.absolute-position.y + panel.height) { inspector.content-y -= bottom - panel.absolute-position.y - panel.height; }
+                            panel.reveal(top,bottom);
                         }
                     }
                 }
@@ -1374,7 +1400,7 @@ export component JadawelEditor inherits Window {
                 Image { source: root.grid-image; width: 100%; height: 100%; image-fit: ImageFit.fill; }
                 grid-keys := FocusScope {
                     accessible-role: groupbox;
-                    accessible-label: root.address + " " + (root.filled-note == "" ? "" : root.filled-note + " ") + (root.rule-note == "" ? "" : root.rule-note + " ") + root.chart-summary;
+                    accessible-label: root.address + " " + (root.filled-note == "" ? "" : root.filled-note + " ") + (root.rule-note == "" ? "" : root.rule-note + " ") + (root.old-note == "" ? "" : root.old-note + " ") + root.chart-summary;
                     width: 100%; height: 100%;
                     changed has-focus => { if (self.has-focus) { root.in-pane = false; root.in-formula = false; } }
                     key-pressed(ev) => {
@@ -1544,6 +1570,8 @@ export component JadawelEditor inherits Window {
                     Label { x: 36px; height: 100%; width: parent.width - 76px; text: root.warning; color: Tokens.warn-ink; accessible-role: none; }
                     if root.message != "": IconButton { icon: AppIcons.close; x: root.ui-rtl ? 4px : parent.width - 32px; y: 4px;
                         text: root.ui-rtl ? "إغلاق الرسالة" : "Dismiss"; clicked => { root.message = ""; } }
+                    if root.message == "" && OldResults.count > 0 && !OldResults.open: IconButton { icon: JadawelIcons.old-results; directional: true; x: root.ui-rtl ? 4px : parent.width - 32px; y: 4px;
+                        text: root.ui-rtl ? "نتائج قد تكون قديمة" : "Results that may be out of date"; clicked => { root.open-old-results(); } }
                 }
             }
 
