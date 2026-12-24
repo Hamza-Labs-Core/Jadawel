@@ -358,7 +358,9 @@ fn a_cell_says_what_its_picture_shows_and_looking_changes_nothing() {
         key(&w, Key::F2);
         key(&w, Key::Return);
         assert!(!w.get_can_undo());
-        assert!(w.invoke_navigate(1, 0, false));
+        // Return went one cell down.
+        assert_eq!(w.get_address(), "A3");
+        assert!(w.invoke_navigate(-1, 0, false));
         assert_eq!(w.get_display_value(), wanted.as_str());
         assert!(w.invoke_action(A::Clear, 0));
         assert_eq!(w.get_display_value(), "");
