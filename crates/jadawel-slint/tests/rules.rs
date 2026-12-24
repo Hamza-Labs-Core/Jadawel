@@ -375,8 +375,16 @@ fn a_copied_rule_is_not_pasted_after_its_cells_have_moved() {
         w.invoke_navigate(row, col, false);
         assert_eq!(w.get_address(), at);
     };
+    let copy = || {
+        let control: SharedString = Key::Control.into();
+        let text = control.clone();
+        w.window().dispatch_event(WindowEvent::KeyPressed { text });
+        press(&w, "c");
+        w.window()
+            .dispatch_event(WindowEvent::KeyReleased { text: control });
+    };
     go_to("A3");
-    assert!(w.invoke_action(A::Copy, 0));
+    copy();
     go_to("A1");
     assert!(w.invoke_action(A::InsertRow, 0));
     assert_eq!(listed(&w), [row("Greater than =$F$2", "A2:A6")]);
@@ -386,7 +394,7 @@ fn a_copied_rule_is_not_pasted_after_its_cells_have_moved() {
     assert_eq!(listed(&w), [row("Greater than =$F$2", "A2:A6")]);
     // Copied again, it has the right cell.
     go_to("A3");
-    assert!(w.invoke_action(A::Copy, 0));
+    copy();
     go_to("D5");
     assert!(w.invoke_action(A::Paste, 0));
     assert_eq!(listed(&w), [row("Greater than =$F$2", "A2:A6, D5")]);
