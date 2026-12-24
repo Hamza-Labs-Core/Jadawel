@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: MPL-2.0
+# Keeps the installer that signing needs in the cache, which a tag reads from
+# main. The same Maktab Kit version as in release.yml.
+name: Certum cache
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '43 4 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  keep:
+    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/certum-cache.yml@v0.9.37
