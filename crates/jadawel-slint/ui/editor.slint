@@ -176,8 +176,8 @@ export component JadawelEditor inherits Window {
     in property <string> pointed;
     in property <bool> writes-formula;
     /// An arrow in the text of a cell: which one, with Ctrl, with Shift, the caret and the other
-    /// end of the selection. Returns where the caret goes, -1 if the arrow is for the text, or
-    /// -2 if it leaves the cell.
+    /// end of the selection. Returns where the caret goes, -1 if the arrow is for the text,
+    /// -2 if it leaves the cell, or -3 if it must not, because the formula is not finished.
     callback point-key(string, bool, bool, int, int) -> int;
     /// A press on the grid while a cell is typed, in the same way. -1: it is not for the formula.
     callback point-at(float, float, bool, int, int) -> int;
@@ -520,7 +520,7 @@ export component JadawelEditor inherits Window {
             ? root.point-key(kind,jump,extend,formula.cursor-position-byte-offset,formula.anchor-position-byte-offset)
             : root.point-key(kind,jump,extend,entry.cursor-position-byte-offset,entry.anchor-position-byte-offset);
         if (to >= 0) { root.place-caret(to); return true; }
-        if (to == -1 && !(root.entering && root.entering-chosen)) { root.entering = false; return false; }
+        if (to == -3 || (to == -1 && !(root.entering && root.entering-chosen))) { root.entering = false; return false; }
         if (jump) { root.jump-cell(kind,extend); }
         else if (kind == "up" || kind == "down") { root.move-cell(kind == "up" ? -1 : 1,0,extend); }
         else { root.move-cell(0,(kind == "left") == root.sheet-rtl ? 1 : -1,extend); }

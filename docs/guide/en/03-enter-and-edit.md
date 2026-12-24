@@ -6,7 +6,7 @@
 2. Start typing. The text appears in the cell.
 3. Press <kbd>Enter</kbd>.
 
-Pressing <kbd>Enter</kbd> moves down one row. Pressing <kbd>Tab</kbd> moves to the next column. Hold <kbd>Shift</kbd> to go the other way. An arrow key keeps what you typed too, and goes to the next cell on that side.
+Pressing <kbd>Enter</kbd> moves down one row. Pressing <kbd>Tab</kbd> moves to the next column. Hold <kbd>Shift</kbd> to go the other way. An arrow key keeps what you typed too, and goes to the next cell on that side. With <kbd>Shift</kbd> it keeps the text and extends the selection. If a formula is not finished, the arrow key stays in the text.
 
 To leave a cell without keeping what you typed, press <kbd>Esc</kbd>. <kbd>Ctrl+Z</kbd> does the same: it drops everything you typed since you opened the cell.
 

@@ -6,7 +6,7 @@ use crate::model::{MAX_EXCEL_COLS, MAX_EXCEL_ROWS};
 
 /// Whether a reference can stand at these bytes of a formula, in place of what is there: after
 /// the `=`, an operator, a bracket or a separator, and not in a text or the name of a sheet.
-/// Where numbers have a decimal comma, `=1,` is the start of a number.
+/// Where numbers have a decimal comma, `=1,` is the start of a number, and `=SUM(A1,` is not.
 pub fn takes_reference(text: &str, start: usize, end: usize, has_decimal_comma: bool) -> bool {
     let (Some(before), Some(after)) = (text.get(..start), text.get(end..)) else {
         return false;
@@ -31,9 +31,32 @@ pub fn takes_reference(text: &str, start: usize, end: usize, has_decimal_comma: 
     }
     let next = after.trim_start().chars().next();
     !in_braces
-        && !(last == ',' && has_decimal_comma)
+        && !(has_decimal_comma && ends_in_number(before))
         && "=+-*/^&<>(,;:@".contains(last)
         && next.is_none_or(|c| "=+-*/^&<>),;:%".contains(c))
+}
+
+/// Whether every quote and square bracket is closed.
+pub(crate) fn is_closed(formula: &str) -> bool {
+    let mut chars = formula.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' | '\'' if !chars.any(|other| other == c) => return false,
+            '[' if !skip_brackets(&mut chars) => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Whether this ends with a number and its decimal comma, as in `ROUND(1,`.
+fn ends_in_number(text: &str) -> bool {
+    let Some(text) = text.trim_end().strip_suffix(',') else {
+        return false;
+    };
+    let is_part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '.' | '$');
+    let rest = text.trim_end_matches(is_part);
+    text[rest.len()..].starts_with(|c: char| c.is_ascii_digit())
 }
 
 /// Go behind the bracket that closes this one. `false` if there is none.
@@ -143,7 +166,41 @@ mod tests {
         assert!(takes_reference("=A1+B1", 4, 6, false), "in place of B1");
         // Where `1,5` is one and a half.
         assert!(!takes_reference("=1,", 3, 3, true));
-        assert!(takes_reference("=ROUND(1,5;", 11, 11, true));
+        assert!(!takes_reference("=ROUND(A1,2,", 12, 12, true));
+        for text in [
+            "=ROUND(1,5;",
+            "=SUM(A1,",
+            "=SUM(مبيعات,",
+            "=SUM(B1:B2, ",
+            "=ROUND(SUM(A1),",
+        ] {
+            assert!(
+                takes_reference(text, text.len(), text.len(), true),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_start_of_a_formula_is_not_one() {
+        let book = crate::model::Workbook::new("", crate::model::SourceFormat::Xlsx);
+        for text in ["=A1", "= SUM(A1:B2) ", "=T[a]", "='ورقة'!A1", "=\"a [\""] {
+            assert!(book.reads_as_formula(text), "{text}");
+        }
+        for text in [
+            "5",
+            "=",
+            "=\"a ",
+            "=Prices!",
+            "='ورقة'!",
+            "=T[",
+            "=T[[a]",
+            "=SUM(A1",
+            "=A1)",
+            "=A1+",
+        ] {
+            assert!(!book.reads_as_formula(text), "{text}");
+        }
     }
 
     #[test]

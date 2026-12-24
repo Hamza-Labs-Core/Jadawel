@@ -10,6 +10,8 @@ use jadawel_core::model::MergedRange;
 const NOT_HERE: i32 = -1;
 /// The text is complete and the arrow leaves the cell.
 const LEAVE: i32 = -2;
+/// The formula is not finished, so the arrow goes through the text and stores nothing.
+const UNFINISHED: i32 = -3;
 
 /// Cells that were picked for the formula and can still be changed with the next key.
 pub(super) struct Pick {
@@ -90,7 +92,7 @@ impl Editor {
         !w.get_update_installing() && !w.get_read_only() && self.viewport.selection.is_some()
     }
 
-    /// An arrow. Returns where the caret goes, or one of the two answers above.
+    /// An arrow. Returns where the caret goes, or one of the answers above.
     fn point_key(
         &mut self,
         w: &Window,
@@ -112,6 +114,10 @@ impl Editor {
                 return NOT_HERE;
             }
             if !can_stand(&draft, &target) {
+                let book = self.session.workbook();
+                if draft.starts_with('=') && !book.reads_as_formula(&draft) {
+                    return UNFINISHED;
+                }
                 // Somebody who went back in the text is changing it.
                 return if target.start == draft.len() {
                     LEAVE

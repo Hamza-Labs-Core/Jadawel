@@ -149,6 +149,51 @@ fn an_arrow_after_typing_goes_to_the_next_cell() {
 }
 
 #[test]
+fn an_arrow_does_not_store_an_unfinished_formula() {
+    let w = editor(numbers(false), false);
+    let texts = [
+        "=\"hello ",
+        "=Prices!",
+        "='ورقة'!",
+        "=T[",
+        "=SUM(A1",
+        "=A1+B1)",
+    ];
+    for text in texts {
+        for key in [
+            Key::LeftArrow,
+            Key::RightArrow,
+            Key::UpArrow,
+            Key::DownArrow,
+        ] {
+            for chosen in [false, true] {
+                go(&w, 5, 3);
+                write(&w, text);
+                if chosen {
+                    press(&w, &[Key::F2]);
+                    press(&w, &[Key::F2]);
+                    assert_eq!(w.get_mode_name(), "Enter");
+                }
+                press(&w, &[key]);
+                assert_eq!(w.get_address(), "D6", "{text}");
+                assert_eq!(w.get_draft(), text);
+                assert!(w.get_inline_edit());
+                press(&w, &[Key::Escape]);
+                assert_eq!(w.get_draft(), "", "nothing is stored");
+            }
+        }
+    }
+    // Shift keeps a finished text and selects from there.
+    go(&w, 5, 3);
+    write(&w, "7");
+    press(&w, &[Key::Shift, Key::DownArrow]);
+    assert!(!w.get_inline_edit());
+    assert_eq!(w.get_address(), "D7");
+    go(&w, 5, 3);
+    assert_eq!(w.get_draft(), "7");
+}
+
+#[test]
 fn f2_switches_between_the_text_and_the_cells() {
     let w = editor(numbers(false), false);
     // The cell is opened to be changed.
