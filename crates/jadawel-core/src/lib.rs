@@ -63,7 +63,7 @@ pub use formula::{
 };
 pub use go_to::{find_places, named_places, search_key, shown_part, NoPlace, Place};
 pub use layout::{
-    longest_text, DisplayCommand, DisplayList, GridLayout, Rect, SelectionRange, Viewport,
+    DisplayCommand, DisplayList, GridLayout, LongText, Rect, SelectionRange, Viewport,
 };
 pub use model::{Cell, CellError, CellStyle, CellValue, Sheet, SourceFormat, Workbook};
 pub use parser::parse_bytes;
