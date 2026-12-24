@@ -41,7 +41,8 @@ In many regions `1,5` is one and a half, for example in Morocco, Algeria, Tunisi
 - Type `1,5` or `1.234,56`. If your region puts a space between the thousands, type `1 234,56`.
 - `1.5` stays text there, because it is not a number in that region.
 - Cells, the formula bar, the status bar, charts and conditional formatting show numbers the same way. Best fit columns counts these signs too.
-- In a formula, put `;` between the arguments: `=ROUND(1,25;1)`. The columns of a list in braces have `\` between them: `={1,5\2;3\4}`.
+- In a formula, `;` replaces `,` between the arguments: `=ROUND(1,25;1)` or `=TIME(18;30;0)`. The columns of a list in braces have `\` between them: `={1,5\2;3\4}`.
+- In a condition in quotes, write a point: `=COUNTIF(A1:A9;">1.5")`. Or use a cell: `">"&B1`. With `">1,5"` the formula shows `#UNKNOWN!`.
 - Number format codes stay the same everywhere: `#,##0.00` shows `1.234,50`.
 - The file does not change. Somebody in another region sees `1.5` and `=ROUND(1.25,1)`.
 - A text that a formula makes, such as `=A1&" kg"` or `=TEXT(A1,"0.0")`, still has a point. So do CSV and TSV files that you open or export.

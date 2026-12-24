@@ -503,7 +503,7 @@ fn read_limit(wb: &Workbook, node: Node<'_, '_>, dates: bool) -> Option<Limit> {
             .trim()
             .parse()
             .is_ok_and(|n: f64| (0. ..=100.).contains(&n));
-        is_share.then(|| value.trim().to_owned())
+        is_share.then(|| wb.region.signs().of_plain(value.trim().to_owned()))
     };
     Some(match node.attribute("type")? {
         "min" => Limit::Lowest,

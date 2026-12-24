@@ -108,7 +108,12 @@ impl Needle {
     }
 
     fn fold(&self, c: char) -> impl Iterator<Item = char> {
-        let c = if self.exact { c } else { plain(c) };
+        let c = match c {
+            // Those between the thousands of a number look like the one on the keyboard.
+            '\u{a0}' | '\u{2009}' | '\u{202f}' => ' ',
+            c if self.exact => c,
+            c => plain(c),
+        };
         let same = self.match_case.then_some(c);
         let lower = (!self.match_case).then(|| c.to_lowercase());
         same.into_iter().chain(lower.into_iter().flatten())
@@ -367,6 +372,10 @@ mod tests {
             assert!(!finds(query, hay, exact), "{query} in {hay}");
         }
         assert!(finds("أحمد", "أحمد", exact));
+        assert!(finds("1 234", "1\u{a0}234,50", loose));
+        assert!(finds("1 234", "1\u{202f}234,50", exact));
+        assert!(finds("1\u{a0}234", "1 234", loose));
+        assert!(!finds("1234", "1\u{a0}234,50", loose));
         assert!(!finds("علي", "على", loose), "other words stay other words");
         // Tatweel alone is looked for itself, so that it can be taken out.
         assert_eq!(ranges("ـ", "كتـاـب", loose).len(), 2);

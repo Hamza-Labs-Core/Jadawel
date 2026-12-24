@@ -2,10 +2,12 @@
 //! Regions where `1,5` is one and a half: what is typed and shown there, and that the file
 //! has the standard signs.
 use jadawel_core::edit::ReplaceIn;
+use jadawel_core::model::Color;
 use jadawel_core::model::FindOptions;
-use jadawel_core::rules::{Compare, ReadyLook, RuleSpec, RuleTest};
+use jadawel_core::rules::{Compare, Limit, ReadyLook, RuleSpec, RuleTest};
+use jadawel_core::table::DxfStyle;
 use jadawel_core::typing::{Region, COMMA_MESSAGE};
-use jadawel_core::{CellValue, Clip, EditSession, PasteMode};
+use jadawel_core::{CellError, CellValue, Clip, EditSession, PasteMode, TableCreateOptions};
 
 mod cells;
 use cells::*;
@@ -95,6 +97,92 @@ fn formulas_have_a_semicolon_and_the_file_has_a_comma() {
     assert_eq!(formula(&s, "B1"), "ROUND(A1,1)+0.5");
 }
 
+/// Formulas from a book or a web page often have commas between the arguments.
+#[test]
+fn a_comma_after_a_cell_stands_between_arguments() {
+    let mut s = book(&[
+        ("A1", "2,345"),
+        ("A2", "1"),
+        ("B1", "=ROUND(A1,2)"),
+        ("B2", "=ROUND(SUM(A1:A2),2)"),
+        ("B3", "=EDATE(A2,3)"),
+        ("B4", "=ROUND(,5;0)"),
+    ]);
+    assert_eq!(formula(&s, "B1"), "ROUND(A1,2)");
+    assert_eq!(formula(&s, "B2"), "ROUND(SUM(A1:A2),2)");
+    assert_eq!(formula(&s, "B3"), "EDATE(A2,3)");
+    assert_eq!(formula(&s, "B4"), "ROUND(.5,0)");
+    assert_eq!(value(&s, "B4"), CellValue::Number(1.));
+    let clip = Clip::from_text("=EOMONTH(A2,0)\n").unwrap();
+    paste(&mut s, "B5", &clip);
+    assert_eq!(formula(&s, "B5"), "EOMONTH(A2,0)");
+    // Two arguments or three: nobody knows, so it is not guessed.
+    let error = s.set_cell_input(0, 5, 1, "=SUM(A1,5,2)").unwrap_err();
+    assert!(error.to_string().contains(COMMA_MESSAGE), "{error}");
+}
+
+#[test]
+fn a_condition_with_a_comma_is_not_counted_wrong() {
+    let cells = [("A1", "1,5"), ("A2", "2,5"), ("A3", "Feige, rot")];
+    let unknown = CellValue::Error(CellError::Unknown);
+    for (typed, wanted) in [
+        ("=COUNTIF(A1:A9;\">1,5\")", unknown.clone()),
+        ("=COUNTIFS(A1:A9;\">1,5\")", unknown.clone()),
+        ("=SUMIF(A1:A9;\">1,5\")", unknown.clone()),
+        ("=AVERAGEIF(A1:A9;\">1,5\")", unknown.clone()),
+        ("=COUNTIF(A1:A9;\"1,5\")", unknown),
+        // No number here can be meant.
+        ("=COUNTIF(A1:A9;\"7,5\")", CellValue::Number(0.)),
+        ("=COUNTIF(A1:A9;\"feige, rot\")", CellValue::Number(1.)),
+        ("=COUNTIF(A1:A9;\">1.5\")", CellValue::Number(1.)),
+        ("=COUNTIF(A1:A9;\">\"&A1)", CellValue::Number(1.)),
+    ] {
+        let mut s = book(&cells);
+        put(&mut s, "C1", typed);
+        assert_eq!(value(&s, "C1"), wanted, "{typed}");
+    }
+}
+
+#[test]
+fn numbers_are_typed_as_they_are_shown() {
+    let french = Region {
+        thousands: Some('\u{202f}'),
+        ..german()
+    };
+    let swiss = Region {
+        has_decimal_comma: Some(false),
+        thousands: Some('’'),
+        ..Default::default()
+    };
+    let cases = [
+        (french, "١٬٢٣٤٫٥", "1\u{a0}234,50"),
+        (swiss, "1'234.5", "1’234.50"),
+    ];
+    for (region, text, looks) in cases {
+        let mut s = EditSession::new_blank(false);
+        s.set_region(region);
+        put(&mut s, "A1", text);
+        put(&mut s, "A2", looks);
+        paste(&mut s, "A3", &Clip::from_text(looks).unwrap());
+        for cell in ["A1", "A2", "A3"] {
+            assert_eq!(value(&s, cell), CellValue::Number(1234.5), "{cell} {text}");
+        }
+        for cell in ["A1", "A2"] {
+            assert_eq!(shown(&s, cell), looks, "{cell} {text}");
+        }
+    }
+}
+
+#[test]
+fn a_number_in_a_table_header_looks_as_in_a_cell() {
+    let mut s = book(&[("A1", "Zahl"), ("A2", "1"), ("C1", "1,5")]);
+    s.create_table(0, 0, 0, 1, 0, TableCreateOptions::default())
+        .unwrap();
+    let clip = copy(&s, "C1");
+    paste(&mut s, "A1", &clip);
+    assert_eq!(value(&s, "A1"), CellValue::text("1,5"));
+}
+
 #[test]
 fn replacing_reads_what_it_shows() {
     let mut s = book(&[("A1", "1,5"), ("A2", "=ROUND(1,25;1)")]);
@@ -150,6 +238,32 @@ fn rules_have_the_signs_too() {
     assert_eq!(tests(&read), wanted);
     read.set_region(german());
     assert_eq!(tests(&read), [formula, above]);
+}
+
+#[test]
+fn shares_in_rules_have_the_signs_too() {
+    let mut s = book(&[("A1", "1"), ("A2", "2")]);
+    let scale = RuleTest::Scale(vec![
+        (Limit::Percent("12,5".into()), Color::rgb(1, 2, 3)),
+        (Limit::Percentile("87,5".into()), Color::rgb(4, 5, 6)),
+    ]);
+    let spec = RuleSpec {
+        test: scale.clone(),
+        format: DxfStyle::default(),
+        stop: false,
+    };
+    s.add_format_rule(0, &[at("A1:A2")], &spec).unwrap();
+    assert_eq!(s.format_rules(0)[0].spec.test, scale);
+    // What is read can be written again.
+    let clip = copy(&s, "A1");
+    assert_eq!(paste(&mut s, "C1", &clip).rules_left, 0);
+    assert!(s.format_rules(0).iter().all(|rule| rule.spec.test == scale));
+    s.set_region(Region::default());
+    let standard = Limit::Percent("12.5".into());
+    let RuleTest::Scale(points) = &s.format_rules(0)[0].spec.test else {
+        panic!("not a scale");
+    };
+    assert_eq!(points[0].0, standard);
 }
 
 #[test]
