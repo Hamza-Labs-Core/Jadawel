@@ -2791,8 +2791,9 @@ pub fn save_xlsx_atomic(
     write_bytes_atomic(&bytes, target, protected_input, allow_overwrite)
 }
 
+/// Whether both are one file. Only to refuse something, never to permit a write.
 #[cfg(not(target_arch = "wasm32"))]
-fn same_file_identity(a: &Path, b: &Path) -> bool {
+pub fn same_file_identity(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }

@@ -11,6 +11,7 @@ mod formula_help;
 mod go_to;
 mod missing;
 mod old_results;
+pub(crate) mod over;
 mod pictures;
 mod point;
 mod point_sheets;
@@ -32,7 +33,6 @@ use std::time::{Duration, Instant};
 use jadawel_core::model::{
     format_cell_ref, Color, FindMatcher, HorizontalAlign, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
 };
-use jadawel_core::write::{save_xlsx_atomic, write_bytes_atomic};
 use jadawel_core::{
     write_delimited, write_excel, AcceptedLosses, CellStyle, CellValue, Clip, CsvExportOptions,
     EditSession, ExcelKind, FillDirection, GridLayout, JadawelError, PasteMode, Result,
@@ -44,6 +44,7 @@ use slint::{
     SharedString, VecModel,
 };
 
+use crate::download_mark::Mark;
 use crate::reopen::View;
 use crate::update::{UpdateBackend, UpdateHandle, UpdateInjection};
 use crate::{
@@ -256,7 +257,11 @@ pub(crate) fn bind_editor_inner(
         }
         None => crate::update::attach_editor(win),
     };
+    let mark = source.as_deref().map(Mark::of).unwrap_or_default();
     let recovered = document.take_recovery(win.get_ui_rtl());
+    if let Some(found) = &recovered {
+        mark.add_to(found.path());
+    }
     let mut state = Editor {
         recovered,
         layout: GridLayout::for_editor(sheet),
@@ -266,6 +271,7 @@ pub(crate) fn bind_editor_inner(
         old_page: 0,
         session,
         source,
+        mark,
         protected_install_dirs,
         sheet: first,
         viewport: Viewport::default(),
@@ -280,6 +286,8 @@ pub(crate) fn bind_editor_inner(
         this: Weak::new(),
         copied: None,
         notice: None,
+        info: None,
+        told: None,
         used: None,
         held: None,
         places: BTreeMap::new(),
@@ -894,7 +902,7 @@ const ENTRIES_LEFT: (&str, &str) = (
     "تعذّر نسخ بعض قواعد التحقق من صحة البيانات.",
 );
 
-fn editor_error(err: &JadawelError, arabic: bool) -> String {
+pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
     use JadawelError::*;
     if let SecurityLimit(reason) = err {
         if reason.starts_with("refusing to save inside installation directory") {
@@ -1200,6 +1208,9 @@ struct Editor {
     old_page: usize,
     session: EditSession,
     source: Option<PathBuf>,
+    /// The download mark of the file it was opened from, for its copies. It
+    /// stays after Save as: the new file has the same one.
+    mark: Mark,
     protected_install_dirs: Vec<PathBuf>,
     sheet: usize,
     layout: GridLayout,
@@ -1219,6 +1230,10 @@ struct Editor {
     copied: Option<Copied>,
     /// Something to say about an action that worked.
     notice: Option<String>,
+    /// What the user asked for, which is no warning.
+    info: Option<String>,
+    /// Why an action failed, in the words for the person.
+    told: Option<String>,
     /// The revision and sheet of the last used area, and its rows and columns.
     used: Option<((u64, usize), (u32, u32))>,
     /// The header, or its edge, that the pointer holds.
@@ -1405,16 +1420,15 @@ impl Editor {
             }
             w.set_confirming_stale(false);
         }
-        let source = self.source.as_deref();
-        let book = self.session.workbook();
         let kind = ExcelKind::of(path);
         // Only the system's window asks before it replaces a file.
         let replace = !name.is_empty() && w.get_replace_path() == name;
+        let book = self.session.workbook();
         match ext.as_str() {
             _ if kind.is_some() && !export => {
                 let bytes = write_excel(book, kind.unwrap_or_default())?;
                 EditSession::open(&bytes, Some("book.xlsx"), &Default::default())?;
-                write_bytes_atomic(&bytes, path, source, replace)?;
+                self.put(path, &bytes, replace, w)?;
                 self.document.saved(path.to_owned(), bytes);
                 self.source = Some(path.to_owned());
                 // The dialog has named them.
@@ -1422,7 +1436,10 @@ impl Editor {
                 w.set_can_replace(true);
                 w.set_other_format(false);
             }
-            _ if kind.is_some() => save_xlsx_atomic(book, path, source, replace)?,
+            _ if kind.is_some() => {
+                let bytes = write_excel(book, kind.unwrap_or_default())?;
+                self.put(path, &bytes, replace, w)?;
+            }
             "csv" | "tsv" if export => {
                 let bytes = write_delimited(
                     book,
@@ -1433,7 +1450,7 @@ impl Editor {
                         ..Default::default()
                     },
                 )?;
-                write_bytes_atomic(&bytes, path, source, replace)?;
+                self.put(path, &bytes, replace, w)?;
             }
             _ => {
                 return Err(invalid(if export {
@@ -1475,6 +1492,38 @@ impl Editor {
             );
         }
         Ok(())
+    }
+
+    /// Write a file that is not the open one, and remember what to tell.
+    fn put(&mut self, path: &Path, bytes: &[u8], replace: bool, w: &Window) -> Result<()> {
+        let rtl = w.get_ui_rtl();
+        let seen = w.get_replace_seen();
+        let seen = Some(seen.as_str()).filter(|seen| replace && !seen.is_empty());
+        let why = match over::write(
+            path,
+            bytes,
+            seen,
+            self.source.as_deref(),
+            &self.mark,
+            replace,
+            rtl,
+        ) {
+            Ok(kept) => {
+                self.notice = kept;
+                return Ok(());
+            }
+            Err(over::Unwritten::Error(error)) => return Err(error),
+            Err(over::Unwritten::Changed) => {
+                // Who saves again now has been told, and replaces what is there.
+                let now = over::seen(path).ok().flatten();
+                w.set_replace_seen(now.unwrap_or_default().into());
+                over::changed(rtl).into()
+            }
+            Err(over::Unwritten::Told(why)) => why,
+        };
+        let error = invalid(&why);
+        self.told = Some(why);
+        Err(error)
     }
 
     fn current(&self) -> &Sheet {
@@ -1609,12 +1658,15 @@ impl Editor {
     fn finish(&mut self, w: &Window, result: Result<()>) -> bool {
         w.set_notice("".into());
         let notice = self.notice.take().unwrap_or_default();
+        w.set_info(self.info.take().unwrap_or_default().into());
+        let told = self.told.take();
         if let Err(err) = result {
             // The question says it, unless it has to make way for the one before an update.
             let is_asked = Self::asks_about_entry(w) && !w.get_update_asking();
-            w.set_message(match is_asked {
-                true => "".into(),
-                false => editor_error(&err, w.get_ui_rtl()).into(),
+            w.set_message(match (told, is_asked) {
+                (Some(why), _) => why.into(),
+                (None, true) => "".into(),
+                (None, false) => editor_error(&err, w.get_ui_rtl()).into(),
             });
             self.sync_revision(w);
             self.paint(w);

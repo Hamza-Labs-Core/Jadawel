@@ -588,14 +588,16 @@ impl Renderer {
     ) -> Seen {
         let whole = pictures::whole(rect, picture.crop);
         let seen = (self.pictures).get(picture, whole.map_or(1., |r| r.w.max(r.h)) * scale);
-        let (Seen::Ready(pixels), Some(mut whole)) = (&seen, whole) else {
+        let (Seen::Ready(levels), Some(mut whole)) = (&seen, whole) else {
             return seen;
         };
         let mut rect = rect;
         if let Some(in_cell) = in_cell {
-            rect = in_cell.place(rect, (pixels.width() as f32, pixels.height() as f32));
+            let size = (levels[0].width() as f32, levels[0].height() as f32);
+            rect = in_cell.place(rect, size);
             whole = rect;
         }
+        let pixels = pictures::enough(levels, whole.w * scale, whole.h * scale);
         // Below 0, the crop leaves room beside the picture.
         let (x, y) = (rect.x.max(whole.x), rect.y.max(whole.y));
         let right = rect.right().min(whole.right());
@@ -607,7 +609,7 @@ impl Renderer {
             );
             let paint = Paint {
                 shader: Pattern::new(
-                    Pixmap::as_ref(pixels),
+                    pixels.as_ref(),
                     SpreadMode::Pad,
                     FilterQuality::Bilinear,
                     picture.opacity,
