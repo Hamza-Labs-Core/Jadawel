@@ -356,6 +356,42 @@ fn the_online_question_keeps_what_is_being_typed() {
     assert!(ui.get_formula_has_focus());
 }
 
+/// The rules are the kit's, and tested there.
+#[test]
+fn the_arrows_home_and_end_follow_arabic_text_in_a_cell_and_the_formula_bar() {
+    i_slint_backend_testing::init_no_event_loop();
+    settings::start_in(None, choose(Language::Arabic, Theme::Light));
+    let ui = window();
+    let write = |text: &str| {
+        for letter in text.chars() {
+            press(&ui, &[letter.into()]);
+        }
+    };
+    let by_word = if cfg!(target_os = "macos") {
+        Key::Alt
+    } else {
+        Key::Control
+    };
+    write("بحر");
+    assert!(ui.get_inline_edit());
+    press(&ui, &[Key::Home.into()]);
+    write("م");
+    // Over one letter, to the left.
+    press(&ui, &[Key::LeftArrow.into()]);
+    write("و");
+    assert_eq!(ui.get_draft(), "مبوحر");
+    ui.invoke_focus_formula();
+    press(&ui, &[Key::End.into()]);
+    write(" 12");
+    // By a word: over the number, and over the word before it.
+    press(&ui, &[by_word.into(), Key::RightArrow.into()]);
+    write("+");
+    press(&ui, &[by_word.into(), Key::RightArrow.into()]);
+    press(&ui, &[Key::Shift.into(), Key::LeftArrow.into()]);
+    write("ن");
+    assert_eq!(ui.get_draft(), "نبوحر +12");
+}
+
 #[test]
 fn settings_and_help_leave_a_cell_edit_open() {
     i_slint_backend_testing::init_no_event_loop();
