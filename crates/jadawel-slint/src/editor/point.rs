@@ -53,6 +53,7 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
             e.point_at(&w, (x, y), extend, (caret, anchor))
         })
     });
+    win.on_has_lines(|text| text.contains('\n'));
     let weak = win.as_weak();
     let model = editor.clone();
     win.on_end_pointing(move || {

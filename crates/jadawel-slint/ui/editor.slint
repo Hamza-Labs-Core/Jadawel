@@ -188,6 +188,7 @@ export component JadawelEditor inherits Window {
     in property <string> home-cell;
     /// What was picked stays as it is.
     callback end-pointing();
+    pure callback has-lines(string) -> bool;
     /// What the keys do now, as the status bar says it.
     out property <string> mode-name: root.read-only || !(root.inline-edit || formula.has-focus) ? ""
         : root.pointed != "" ? (root.ui-rtl ? "اختيار خلايا" : "Point")
@@ -1143,10 +1144,12 @@ export component JadawelEditor inherits Window {
                 }
                 if ((root.entering || root.pointed != "") && (ev.text == Key.UpArrow || ev.text == Key.DownArrow
                     || ev.text == Key.LeftArrow || ev.text == Key.RightArrow)) {
-                    return root.arrow-in-text(ev.text == Key.UpArrow ? "up" : ev.text == Key.DownArrow ? "down"
+                    if (root.arrow-in-text(ev.text == Key.UpArrow ? "up" : ev.text == Key.DownArrow ? "down"
                         : ev.text == Key.LeftArrow ? "left" : "right",
-                        ev.modifiers.control || ev.modifiers.meta,ev.modifiers.shift) ? accept : reject;
+                        ev.modifiers.control || ev.modifiers.meta,ev.modifiers.shift)) { return accept; }
                 }
+                // Without a line above or below, the field would go to the start or the end.
+                if ((ev.text == Key.UpArrow || ev.text == Key.DownArrow) && !root.has-lines(root.draft)) { return accept; }
             }
             if (ev.modifiers.control || ev.modifiers.meta) {
                 if ev.modifiers.shift && (Keyboard.is(ev.text,"l","م")) { root.show-filter(0); return accept; }
@@ -1682,7 +1685,8 @@ export component JadawelEditor inherits Window {
                     accessible-role: text;
                     accessible-label: root.pointed == "" ? ""
                         : (root.ui-rtl ? "الخلايا المختارة: " : "Cells picked: ") + root.pointed;
-                    accessible-live-region: AccessibleLiveness.polite;
+                    // Off without cells, or the end of the picking would be said as an empty text.
+                    accessible-live-region: root.pointed == "" ? AccessibleLiveness.off : AccessibleLiveness.polite;
                 }
             }
             // Under the grid and not on it, so that it hides no cells.
