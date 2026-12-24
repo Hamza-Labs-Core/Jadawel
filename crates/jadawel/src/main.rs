@@ -315,6 +315,7 @@ fn main() {
         }
         return;
     }
+    jadawel_slint::region::use_computer_region();
     shared::start(&start.opening);
     let window = start_window(&start.opening, args.is_empty(), default_update_config, None)
         .unwrap_or_else(|e| fail_window(&e));

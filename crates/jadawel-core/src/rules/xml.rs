@@ -189,7 +189,7 @@ fn type_of(test: &RuleTest) -> (&'static str, Option<&'static str>) {
 fn limit(wb: &Workbook, limit: &Limit, is_high: bool) -> Result<(&'static str, Option<String>)> {
     let share = |text: &str| {
         let text = text.trim().trim_end_matches(['%', '٪']);
-        let share = typed_number(text).filter(|n: &f64| (0. ..=100.).contains(n));
+        let share = typed_number(text, wb.region).filter(|n: &f64| (0. ..=100.).contains(n));
         share
             .map(|n| Some(number(n)))
             .ok_or_else(|| refuse(PERCENT_MESSAGE))

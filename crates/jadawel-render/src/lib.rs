@@ -196,6 +196,16 @@ impl Renderer {
                     };
                     rules::draw_bar(&mut pixmap, &bar, scale, mask);
                 }
+                DisplayCommand::DrawMark {
+                    rect,
+                    size,
+                    on_right,
+                    background,
+                } => {
+                    let mask = clip_mask(cur_clip, full_clip, pw, ph, scale, &mut mask_cache);
+                    let behind = background.map_or(theme.paper, screen);
+                    rules::draw_mark(&mut pixmap, *rect, *size, *on_right, behind, scale, mask);
+                }
                 DisplayCommand::DrawIcon {
                     rect,
                     icon,

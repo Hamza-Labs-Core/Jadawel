@@ -9,6 +9,7 @@ mod format;
 mod paste;
 mod replace;
 mod rules;
+mod sheet_ranges;
 mod size;
 mod sort_filter;
 mod tables;
@@ -24,7 +25,7 @@ use crate::drawing_shift;
 use crate::error::{JadawelError, Result};
 use crate::formula::{
     gives_block, recalculate_workbook_with_clock, recalculate_workbook_with_date_and_clock, spill,
-    CellCoord, EvalLimits, RecalcReport,
+    CellCoord, EvalLimits, OldResult, RecalcReport,
 };
 use crate::keep::Step;
 use crate::model::{
@@ -56,6 +57,7 @@ pub use paste::{
     PASTE_CELL_FORMATS_MESSAGE, PASTE_FILTER_MESSAGE, PASTE_MERGE_MESSAGE,
     PASTE_NUMBER_FORMATS_MESSAGE, PASTE_SPACE_MESSAGE,
 };
+use sheet_ranges::{Ends, SheetChange};
 
 pub use replace::{ReplaceIn, ReplaceReport};
 pub use rules::{read_rule_areas, rule_areas_text};
@@ -247,13 +249,18 @@ impl EditSession {
 
     /// Wrap an already-loaded [`Workbook`] in an editing session.
     pub fn from_workbook(wb: Workbook) -> Self {
+        let recalc = RecalcReport {
+            // Those that were out of date when the file was saved.
+            old_results: wb.old_results.clone(),
+            ..Default::default()
+        };
         Self {
             wb,
             eval_limits: EvalLimits::default(),
             eval_time: None,
             civil_date: None,
             clock: Arc::new(SystemClock),
-            recalc: RecalcReport::default(),
+            recalc,
             revision: 0,
             next_revision: 1,
             saved_revision: 0,
@@ -301,6 +308,12 @@ impl EditSession {
         let rules = SheetRules::for_sheet(&self.wb, sheet, now, before.as_deref());
         self.shown_rules = Some((self.revision, sheet, rules.clone()));
         rules
+    }
+
+    /// Take down what the formulas read before an edit changes it.
+    fn note_inputs(&mut self) {
+        let old = &self.recalc.old_results;
+        crate::formula::note_inputs(&mut self.wb, |at| old.contains_key(&at));
     }
 
     fn recalculate(&mut self) -> Result<RecalcReport> {
@@ -383,6 +396,7 @@ impl EditSession {
     ) -> Result<RecalcReport> {
         let prev_date = self.civil_date;
         self.civil_date = date;
+        self.note_inputs();
         let res = self.recalculate();
         self.civil_date = prev_date;
         match res {
@@ -455,10 +469,29 @@ impl EditSession {
         &self.wb
     }
 
+    /// How numbers and dates are typed on this computer.
+    pub fn set_region(&mut self, region: crate::typing::Region) {
+        self.wb.region = region;
+    }
+
     /// Most recent recalculation for this revision, including sheet operations.
     /// Style and view edits inherit it. Opening a workbook is cache-first.
     pub fn recalc_report(&self) -> &RecalcReport {
         &self.recalc
+    }
+
+    /// Why the result in a cell may be out of date, if it may be, and the cell with the
+    /// formula. That is another one if the formula fills more cells.
+    pub fn old_result(&self, sheet: usize, row: u32, col: u32) -> Option<(CellCoord, &OldResult)> {
+        let old = &self.recalc.old_results;
+        if old.is_empty() {
+            return None;
+        }
+        let find = |at: CellCoord| old.get(&at).map(|why| (at, why));
+        find((sheet, row, col)).or_else(|| {
+            let area = self.wb.sheets.get(sheet)?.filled_by(row, col)?;
+            find((sheet, area.start_row, area.start_col))
+        })
     }
 
     /// Changes when cells or sheets that formulas refer to move, are renamed or go away
@@ -540,6 +573,7 @@ impl EditSession {
             .apply(&mut self.wb.sheets[i]);
         }
         std::mem::swap(&mut entry.recalc, &mut self.recalc);
+        self.wb.old_results = self.recalc.old_results.clone();
         std::mem::swap(&mut entry.revision, &mut self.revision);
         let target = if redo {
             &mut self.undo_stack
@@ -680,6 +714,7 @@ impl EditSession {
         M: FnOnce(&mut Workbook, bool) -> T,
         R: FnOnce(&mut Workbook, T),
     {
+        self.note_inputs();
         let cur_bytes = approx_workbook_bytes(&self.wb);
         let totals = totals::Totals::of(&self.wb);
         if cur_bytes <= MAX_HISTORY_BYTES {
@@ -750,6 +785,7 @@ impl EditSession {
                 Ok(_) => {
                     rollback(&mut self.wb, rollback_token);
                     spill::put_back(&mut self.wb);
+                    self.wb.old_results = self.recalc.old_results.clone();
                     Err(JadawelError::SecurityLimit(
                         "recalculation exceeded session cell budget".to_string(),
                     ))
@@ -757,6 +793,7 @@ impl EditSession {
                 Err(e) => {
                     rollback(&mut self.wb, rollback_token);
                     spill::put_back(&mut self.wb);
+                    self.wb.old_results = self.recalc.old_results.clone();
                     Err(e)
                 }
             }
@@ -848,6 +885,12 @@ impl EditSession {
                         .get_cell(row, col)
                         .is_some_and(|cell| cell.formula.is_some()))
         });
+        let formula = formula.map(|formula| {
+            crate::formula::sheet_range::with_quotes(formula, |name| {
+                format_sheet_qualifier(name).starts_with('\'')
+            })
+        });
+        let formula = formula.as_deref();
         if let Some(formula) = formula {
             check_formula_length(formula)?;
         }
@@ -885,6 +928,16 @@ impl EditSession {
             );
         }
 
+        // The first cell of a new row in a table is read like the ones above it.
+        let sheet = &self.wb.sheets[sheet_idx];
+        let style_above = (existing_style == 0 && !raw.is_empty())
+            .then(|| table_to_extend(sheet, row, col))
+            .flatten()
+            .filter(|&table| !sheet.tables[table].is_header_row(row - 1))
+            .and_then(|_| sheet.get_cell(row - 1, col))
+            .map(|cell| cell.style_id)
+            .filter(|&id| id < self.wb.styles.len());
+        let existing_style = style_above.unwrap_or(existing_style);
         let report = self.run_recalc_transaction_with_rollback(
             ArrayBudgetProjection::SetCell {
                 sheet: sheet_idx,
@@ -955,7 +1008,7 @@ impl EditSession {
                         },
                     );
                 } else {
-                    let val = typed_value(wb, target_style, raw);
+                    let (val, target_style) = typed_value(wb, target_style, raw);
                     wb.sheets[sheet_idx].set_cell(
                         row,
                         col,
@@ -990,6 +1043,7 @@ impl EditSession {
         if wraps || sheet.rows.get(&row).is_some_and(|spec| spec.fitted) {
             self.refit_rows(sheet_idx, row..=row);
         }
+        self.widen_for_number(sheet_idx, row, col);
         Ok(report)
     }
 
@@ -1162,6 +1216,7 @@ impl EditSession {
                             array_range: None,
                             spill: src.spill.as_ref().map(|_| Arc::default()),
                             worked_out: Default::default(),
+                            inputs: Default::default(),
                         })
                     }
                 };
@@ -1575,6 +1630,7 @@ impl EditSession {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, at_row, 0)?;
         if count == 0 {
+            self.note_inputs();
             self.recalc = self.recalculate()?;
             return Ok(self.recalc.clone());
         }
@@ -1723,6 +1779,7 @@ impl EditSession {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, at_row, 0)?;
         if count == 0 {
+            self.note_inputs();
             self.recalc = self.recalculate()?;
             return Ok(self.recalc.clone());
         }
@@ -1922,6 +1979,7 @@ impl EditSession {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, 0, at_col)?;
         if count == 0 {
+            self.note_inputs();
             self.recalc = self.recalculate()?;
             return Ok(self.recalc.clone());
         }
@@ -2113,6 +2171,7 @@ impl EditSession {
         self.ensure_editable()?;
         self.check_coords(sheet_idx, 0, at_col)?;
         if count == 0 {
+            self.note_inputs();
             self.recalc = self.recalculate()?;
             return Ok(self.recalc.clone());
         }
@@ -2337,6 +2396,7 @@ impl EditSession {
             entry.hidden = false;
             // Excel max column width is 255 characters = 255 * 7 + 5 = 1790 logical px.
             entry.width_px = Some(width_px.clamp(MIN_CELL_SIZE_PX, 1790.0));
+            entry.fitted = false;
         }
         Ok(())
     }
@@ -2511,7 +2571,7 @@ impl EditSession {
                     }
                 }
             }
-            rewrite_sheet_name_in_formulas(wb, &removed_name, None);
+            rewrite_sheet_name_in_formulas(wb, &removed_name, SheetChange::Deleted(sheet_idx));
             for (disp, internal) in removed_tables {
                 rewrite_workbook_structured_refs(
                     wb,
@@ -2762,7 +2822,7 @@ impl EditSession {
         let clean = validate_sheet_name(new_name, &self.wb.sheets, Some(sheet_idx))?;
         self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
             let old_name = std::mem::replace(&mut wb.sheets[sheet_idx].name, clean.clone());
-            rewrite_sheet_name_in_formulas(wb, &old_name, Some(&clean));
+            rewrite_sheet_name_in_formulas(wb, &old_name, SheetChange::Renamed(&clean));
         })?;
         Ok(())
     }
@@ -3203,6 +3263,7 @@ impl EditSession {
                 sort_filter::refresh_visibility(wb, sheet_idx);
             })?;
         } else {
+            self.note_inputs();
             self.push_undo_checkpoint();
             let totals = totals::Totals::of(&self.wb);
             self.wb.sheets[sheet_idx].tables[pos] = next;
@@ -3436,16 +3497,14 @@ fn next_row_of_table(sheet: &Sheet, row: u32, col: u32) -> impl Iterator<Item = 
         .flatten()
 }
 
-/// Whether the table got the row.
-fn maybe_extend_table_for_cell(sheet: &mut Sheet, row: u32, col: u32) -> bool {
-    let Some(t_idx) = sheet.tables.iter().position(|t| {
+/// The table that gets this row when something is typed in the cell.
+fn table_to_extend(sheet: &Sheet, row: u32, col: u32) -> Option<usize> {
+    let t_idx = sheet.tables.iter().position(|t| {
         !t.total_row
             && t.range.end_row.checked_add(1) == Some(row)
             && col >= t.range.start_col
             && col <= t.range.end_col
-    }) else {
-        return false;
-    };
+    })?;
     let candidate = MergedRange::clamped(
         row,
         sheet.tables[t_idx].range.start_col,
@@ -3461,9 +3520,15 @@ fn maybe_extend_table_for_cell(sheet: &mut Sheet, row: u32, col: u32) -> bool {
         .merged_cells
         .iter()
         .any(|&m| ranges_intersect(m, candidate));
-    if overlaps_other_table || overlaps_merge || touches_array(sheet, candidate) {
+    let is_free = !overlaps_other_table && !overlaps_merge && !touches_array(sheet, candidate);
+    is_free.then_some(t_idx)
+}
+
+/// Whether the table got the row.
+fn maybe_extend_table_for_cell(sheet: &mut Sheet, row: u32, col: u32) -> bool {
+    let Some(t_idx) = table_to_extend(sheet, row, col) else {
         return false;
-    }
+    };
     extend_table(&mut sheet.tables[t_idx], row);
     true
 }
@@ -4056,19 +4121,15 @@ pub fn used_part(sheet: &Sheet, mut range: MergedRange) -> MergedRange {
     range
 }
 
-/// The value of what is typed in a cell with this style. A date is typed by its digits.
-fn typed_value(wb: &Workbook, style_id: usize, raw: &str) -> CellValue {
-    if wb.format_code_for(style_id) == Some("@") {
-        // A cell for text keeps what is typed, such as 007.
-        return CellValue::text(raw);
-    }
-    let date = raw.contains('-')
-        && wb
-            .format_code_for(style_id)
-            .is_some_and(crate::numfmt::is_calendar_date);
-    date.then(|| crate::hijri::parse_iso_datetime_to_serial(raw, wb.date_1904))
-        .flatten()
-        .map_or_else(|| parse_literal_input(raw), CellValue::Number)
+/// The value of what is typed in a cell with this style, and the style that it gets.
+fn typed_value(wb: &mut Workbook, style_id: usize, raw: &str) -> (CellValue, usize) {
+    let (value, format) = crate::typing::typed(wb, style_id, raw);
+    let Some(format) = format else {
+        return (value, style_id);
+    };
+    let mut style = wb.style(style_id).clone();
+    style.num_fmt_code = Some(format.into());
+    (value, intern_style_in(wb, style))
 }
 
 pub(crate) fn parse_literal_input(raw: &str) -> CellValue {
@@ -4100,16 +4161,6 @@ pub(crate) fn parse_literal_input(raw: &str) -> CellValue {
         }
     }
     CellValue::text(raw)
-}
-
-/// Whether `text` must be shown with a leading `'` while editing, because typing it back
-/// without one would store a formula, number, boolean or error instead of this text.
-pub fn text_needs_quote_prefix(text: &str) -> bool {
-    text.starts_with(['=', '\''])
-        || !matches!(
-            parse_literal_input(text),
-            CellValue::Text(_) | CellValue::RichText(_)
-        )
 }
 
 pub(crate) fn drawings_too_large() -> JadawelError {
@@ -4523,11 +4574,11 @@ pub(crate) fn quote_sheet_names(formula: &str) -> std::borrow::Cow<'_, str> {
             continue;
         }
         let before = formula[..i].chars().next_back();
-        // The last sheet of `Jan:Q1!A1` cannot be in quotes alone.
+        // In `Jan:Q1!A1` both names are in the same quotes.
         let starts = before
             .is_none_or(|c| !(c.is_alphanumeric() || matches!(c, '_' | '!' | '.' | '$' | ':')));
         if let Some((len, name)) = parse_sheet_prefix(&formula[i..]).filter(|_| starts) {
-            if ch != '\'' && looks_like_a_cell(&name) {
+            if ch != '\'' && name.split(':').any(looks_like_a_cell) {
                 out.push_str(&formula[done..i]);
                 out.push_str(&format_sheet_qualifier(&name));
                 done = i + len;
@@ -4556,7 +4607,18 @@ fn format_sheet_qualifier(name: &str) -> String {
     }
 }
 
-fn rewrite_sheet_name_in_formulas(wb: &mut Workbook, old_name: &str, new_name: Option<&str>) {
+/// Follow a sheet that has another name now, or that was deleted.
+fn rewrite_sheet_name_in_formulas(wb: &mut Workbook, old_name: &str, change: SheetChange<'_>) {
+    let new_name = match change {
+        SheetChange::Renamed(new) => Some(new),
+        SheetChange::Deleted(_) => None,
+    };
+    let names: Vec<String> = wb.sheets.iter().map(|sheet| sheet.name.clone()).collect();
+    let rewrite = |formula: &str| {
+        replace_sheet_names(formula, old_name, new_name, &|first, last| {
+            sheet_ranges::follow(&names, old_name, change, first, last)
+        })
+    };
     wb.record(match new_name {
         Some(new) => Step::Rename {
             old: old_name.to_owned(),
@@ -4567,15 +4629,11 @@ fn rewrite_sheet_name_in_formulas(wb: &mut Workbook, old_name: &str, new_name: O
     wb.references.0 = new_reference_state();
     let mut drawings = crate::chart_parts::Rewriter::default();
     for sheet in wb.sheets.iter_mut() {
-        drawings.sheet(sheet, |f| {
-            replace_sheet_refs_in_formula(f, old_name, new_name)
-        });
+        drawings.sheet(sheet, rewrite);
         for cell in sheet.cells.values_mut() {
-            rewrite_link(cell, |place| {
-                replace_sheet_refs_in_formula(place, old_name, new_name)
-            });
+            rewrite_link(cell, rewrite);
             if let Some(ref f) = cell.formula {
-                let updated = replace_sheet_refs_in_formula(f, old_name, new_name);
+                let updated = rewrite(f);
                 if updated != f.as_ref() {
                     cell.formula = Some(Arc::from(updated));
                 }
@@ -4585,11 +4643,11 @@ fn rewrite_sheet_name_in_formulas(wb: &mut Workbook, old_name: &str, new_name: O
     drawings.finish(wb);
     for sheet in &mut wb.sheets {
         for expr in sheet.local_names.values_mut() {
-            *expr = replace_sheet_refs_in_formula(expr, old_name, new_name);
+            *expr = rewrite(expr);
         }
     }
     for expr in wb.defined_names.values_mut() {
-        let updated = replace_sheet_refs_in_formula(expr, old_name, new_name);
+        let updated = rewrite(expr);
         if updated != *expr {
             *expr = updated;
         }
@@ -4626,12 +4684,14 @@ fn parse_sheet_prefix(slice: &str) -> Option<(usize, String)> {
         while i < bytes.len() {
             let b = bytes[i];
             if b == b'!' {
-                if i == 0 {
+                if i == 0 || slice[..i].ends_with(':') {
                     return None;
                 }
                 return Some((i + 1, slice[..i].to_string()));
             }
-            if b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || !b.is_ascii() {
+            // `Jan:Mar!` is several sheets.
+            let is_second = b == b':' && i > 0 && !slice[..i].contains(':');
+            if b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || !b.is_ascii() || is_second {
                 let ch = slice[i..].chars().next()?;
                 i += ch.len_utf8();
             } else {
@@ -4698,10 +4758,21 @@ fn external_ref_len(formula: &str, start: usize) -> Option<usize> {
     Some(end + 1 + cells - start)
 }
 
+/// References to one sheet get another name, or `#REF!` without one. Those to several
+/// sheets stay.
 pub(crate) fn replace_sheet_refs_in_formula(
     formula: &str,
     old_name: &str,
     new_name: Option<&str>,
+) -> String {
+    replace_sheet_names(formula, old_name, new_name, &|_, _| Ends::Same)
+}
+
+fn replace_sheet_names(
+    formula: &str,
+    old_name: &str,
+    new_name: Option<&str>,
+    ends: &dyn Fn(&str, &str) -> Ends,
 ) -> String {
     let bytes = formula.as_bytes();
     let n = bytes.len();
@@ -4741,7 +4812,19 @@ pub(crate) fn replace_sheet_refs_in_formula(
         };
         if prev_ok {
             if let Some((prefix_len, ref_sheet)) = parse_sheet_prefix(&formula[i..]) {
-                if ref_sheet.to_lowercase() == old_name.to_lowercase() {
+                let mut is_gone = false;
+                if let Some((first, last)) = ref_sheet.split_once(':') {
+                    match ends(first, last) {
+                        Ends::Same => {}
+                        Ends::Now(prefix) => {
+                            out.push_str(&prefix);
+                            i += prefix_len;
+                            continue;
+                        }
+                        Ends::Gone => is_gone = true,
+                    }
+                }
+                if is_gone || ref_sheet.to_lowercase() == old_name.to_lowercase() {
                     if let Some(nn) = new_name {
                         out.push_str(&format_sheet_qualifier(nn));
                         i += prefix_len;

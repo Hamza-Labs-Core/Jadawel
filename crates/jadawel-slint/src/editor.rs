@@ -1,6 +1,7 @@
 //! Window-owned editor state. Only the journal owns a workbook. Grid layout and
 //! the on-screen raster are derived from its current revision.
 mod format;
+mod old_results;
 mod replace;
 mod rules;
 mod size;
@@ -13,7 +14,6 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use jadawel_core::edit::text_needs_quote_prefix;
 use jadawel_core::model::{
     format_cell_ref, Color, FindMatcher, HorizontalAlign, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
 };
@@ -196,6 +196,7 @@ pub(crate) fn bind_editor_inner(
         session
     };
     session.set_text_measurer(Arc::new(jadawel_render::NososShaper::new()));
+    session.set_region(crate::region::region());
     win.set_all_sheets_hidden(all_hidden);
     win.set_app_version(env!("CARGO_PKG_VERSION").into());
     let (first, sheet) = session
@@ -226,6 +227,7 @@ pub(crate) fn bind_editor_inner(
         document,
         accepted: AcceptedLosses::default(),
         accepted_stale: false,
+        old_page: 0,
         session,
         source,
         protected_install_dirs,
@@ -295,6 +297,7 @@ pub(crate) fn bind_editor_inner(
     replace::bind(win, &editor);
     table::bind(win, &editor);
     rules::bind(win, &editor);
+    old_results::bind(win, &editor);
 
     let weak = win.as_weak();
     let model = editor.clone();
@@ -461,14 +464,21 @@ pub(crate) fn bind_editor_inner(
         }
     });
     let hover = editor.clone();
+    let weak = win.as_weak();
     win.on_chart_tip(move |x, y| {
-        hover
-            .borrow()
+        let editor = hover.borrow();
+        let old = || {
+            let (row, col) = editor.layout.hit_test(x, y, &editor.viewport)?;
+            let ar = weak.upgrade()?.get_ui_rtl();
+            editor.old_note(row, col, ar).map(SharedString::from)
+        };
+        editor
             .category_hints
             .iter()
             .rev()
             .find(|hint| hint.contains(x, y))
             .map(|hint| SharedString::from(hint.text.as_str()))
+            .or_else(old)
             .unwrap_or_default()
     });
     let weak = win.as_weak();
@@ -723,6 +733,7 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             "Confirm use of potentially stale formula results" => {
                 "أكّد استخدام نتائج الصيغ التي قد تكون قديمة."
             }
+            "This cell is on a hidden sheet." => "هذه الخلية في ورقة مخفية.",
             "Select a range to merge" => "حدّد خليتين أو أكثر للدمج.",
             "merged range overlaps an existing merge" => {
                 "يتداخل النطاق مع خلايا مدمجة. ألغِ الدمج أولًا."
@@ -948,6 +959,8 @@ struct Editor {
     /// What the file on disk has lost already, and the user knows about.
     accepted: AcceptedLosses,
     accepted_stale: bool,
+    /// Which part of the list of old results is shown.
+    old_page: usize,
     session: EditSession,
     source: Option<PathBuf>,
     protected_install_dirs: Vec<PathBuf>,
@@ -1261,11 +1274,12 @@ impl Editor {
             }
             let before = self.place();
             let (row, col) = self.active();
-            let height = self.current().row_height_px(row);
+            let size = |sheet: &Sheet| (sheet.row_height_px(row), sheet.col_width_px(col));
+            let before_size = size(self.current());
             self.session
                 .set_cell_input(self.sheet, row, col, draft.as_str())?;
             self.remember_place(before);
-            if self.current().row_height_px(row) != height {
+            if size(self.current()) != before_size {
                 self.lay_out();
             }
             w.set_confirming_stale(false);
@@ -2486,6 +2500,7 @@ impl Editor {
         self.refresh_find(w);
         self.layout.set_rules(self.session.rules(self.sheet));
         self.sync_rules(w);
+        self.sync_old_results(w);
         let sheet = self.current();
         let book = self.session.workbook();
         self.sync_revision(w);
@@ -2573,6 +2588,9 @@ impl Editor {
         w.set_rule_icon(place.into());
         w.set_rule_icons(count.into());
         w.set_by_rule(look.is_some());
+        let old = self.viewport.selection;
+        let old = old.and_then(|_| self.old_note(r, c, w.get_ui_rtl()));
+        w.set_old_note(old.unwrap_or_default().into());
         let filled = self.viewport.selection.and_then(|_| sheet.filled_by(r, c));
         let from = filled.filter(|area| (area.start_row, area.start_col) != (r, c));
         w.set_filled_from(
@@ -2594,20 +2612,8 @@ impl Editor {
             .selection
             .and_then(|_| sheet.get_cell(r, c))
             .map(|cell| {
-                if let Some(formula) = &cell.formula {
-                    format!("={}", book.shown_formula(formula))
-                } else if let CellValue::Number(n) = &cell.value {
-                    if n.fract() == 0.
-                        && book
-                            .format_code_for(cell.style_id)
-                            .is_some_and(jadawel_core::numfmt::is_calendar_date)
-                    {
-                        jadawel_core::hijri::excel_serial_to_date_parts(*n, book.date_1904)
-                            .map(|(year, month, day)| format!("{year:04}-{month:02}-{day:02}"))
-                            .unwrap_or_else(|| n.to_string())
-                    } else {
-                        n.to_string()
-                    }
+                if cell.formula.is_some() || matches!(cell.value, CellValue::Number(_)) {
+                    book.input_text(cell)
                 } else {
                     let text = cell.value.to_plain_string();
                     let is_text = matches!(cell.value, CellValue::Text(_) | CellValue::RichText(_));
@@ -2615,7 +2621,7 @@ impl Editor {
                     // formula or a number.
                     if is_text
                         && (book.style(cell.style_id).quote_prefix
-                            || text_needs_quote_prefix(&text))
+                            || book.text_needs_quote_prefix(&text))
                     {
                         format!("'{text}")
                     } else {
@@ -2671,6 +2677,8 @@ impl Editor {
         let (used_w, used_h) = self.used_size();
         let s = self.selection();
         self.layout.set_rules(self.session.rules(self.sheet));
+        let old = &self.session.recalc_report().old_results;
+        self.layout.set_old_results(self.sheet, old);
         let l = &self.layout;
         let v = &mut self.viewport;
         v.scroll_x = v.scroll_x.clamp(0., (l.total_width() - width).max(0.));

@@ -1469,6 +1469,7 @@ fn parse_worksheet(
                             c,
                             ColumnSpec {
                                 width_px,
+                                fitted: false,
                                 hidden,
                                 default_style_id: style,
                                 outline: outline_level(col_node),
@@ -2079,6 +2080,7 @@ fn parse_cell_node(
             array_range,
             spill: None,
             worked_out: Default::default(),
+            inputs: Default::default(),
         },
         pending_si,
     ))

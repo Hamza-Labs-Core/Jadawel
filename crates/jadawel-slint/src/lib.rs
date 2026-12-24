@@ -14,6 +14,7 @@ pub mod data;
 mod editor;
 mod loss_text;
 pub mod recent;
+pub mod region;
 pub mod reopen;
 mod save_text;
 pub mod shared;

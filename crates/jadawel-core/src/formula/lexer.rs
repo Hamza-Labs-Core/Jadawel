@@ -223,6 +223,19 @@ pub(crate) fn tokenize_with_strings(
             continue;
         }
 
+        // Several sheets, `Jan:Mar!`. In `Sales!A1:Sales!B2` a cell comes before the colon.
+        let follows_sheet = matches!(
+            tokens.last(),
+            Some(Token::SheetPrefix(_) | Token::ExternalRef(_))
+        );
+        if let Some((_, end)) =
+            super::sheet_range::sheet_range(&chars, i).filter(|_| !follows_sheet)
+        {
+            tokens.push(Token::SheetPrefix(chars[i..end].iter().collect()));
+            i = end + 1;
+            continue;
+        }
+
         // Number literal
         if ch.is_ascii_digit() || (ch == '.' && i + 1 < len && chars[i + 1].is_ascii_digit()) {
             let start = i;

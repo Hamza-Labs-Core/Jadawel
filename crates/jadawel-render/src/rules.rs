@@ -174,6 +174,49 @@ fn star() -> Vec<(f32, f32)> {
     (0..10).map(point).collect()
 }
 
+/// The corner of a cell whose result may be out of date, with a line that sets it off from
+/// the cell.
+pub(crate) fn draw_mark(
+    pixmap: &mut Pixmap,
+    cell: Rect,
+    size: f32,
+    on_right: bool,
+    behind: Color,
+    scale: f32,
+    mask: Option<&Mask>,
+) {
+    let y = (cell.y * scale).round();
+    let (x, inward) = match on_right {
+        true => ((cell.right() * scale).round(), -1.0),
+        false => ((cell.x * scale).round(), 1.0),
+    };
+    let is_dark = u32::from(behind.r) + u32::from(behind.g) + u32::from(behind.b) < 384;
+    let ink = match is_dark {
+        true => Color::rgb(251, 191, 36),
+        false => Color::rgb(180, 83, 9),
+    };
+    for (color, size) in [(behind, size + 1.5), (ink, size)] {
+        let side = size * scale;
+        let mut path = PathBuilder::new();
+        path.move_to(x, y);
+        path.line_to(x + inward * side, y);
+        path.line_to(x, y + side);
+        path.close();
+        let mut paint = Paint::default();
+        paint.set_color(crate::to_skia(color));
+        paint.anti_alias = true;
+        if let Some(path) = path.finish() {
+            pixmap.fill_path(
+                &path,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                mask,
+            );
+        }
+    }
+}
+
 /// `behind` is the color of the page or the fill under the icon.
 pub(crate) fn draw_icon(
     pixmap: &mut Pixmap,

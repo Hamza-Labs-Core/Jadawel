@@ -8,7 +8,7 @@ use tracing::{debug, warn};
 use crate::clock::{CalcClock, CivilDate, ClockError, MonotonicDeadline, SystemClock};
 use crate::decimal::{self, Rounding};
 use crate::error::Result;
-use crate::formula::ast::{BinaryOp, CellCoord, DependencyGraph, Expr, Grid, UnaryOp};
+use crate::formula::ast::{BinaryOp, CellCoord, DependencyGraph, Expr, Grid, Loose, UnaryOp};
 use crate::formula::cells::{FormulaCells, RangeKey};
 use crate::formula::tables;
 use crate::hijri::{self, HijriDate, HijriLang};
@@ -22,16 +22,20 @@ mod arrays;
 mod conditions;
 mod dates;
 mod info;
+mod inputs;
 mod lines;
 mod lookup;
 mod moving;
+mod old_results;
 mod rules;
 pub(crate) mod spill;
 mod text_order;
 pub(crate) use arrays::{gives_block, is_newer};
 use arrays::{has_blocks, known_gaps, literal, unknown};
-pub(crate) use dates::names_month;
+pub(crate) use dates::{month_named, names_month, MonthName};
+pub(crate) use inputs::{note as note_inputs, text_number, WAS_OLD};
 use lines::{array_cells, settle_lines};
+pub use old_results::{OldResult, OldResults};
 pub(crate) use rules::{holds, Checks, Shared};
 use spill::Spills;
 
@@ -85,6 +89,9 @@ pub struct RecalcReport {
     pub unsupported_coords: BTreeSet<CellCoord>,
     /// Formula cells skipped or aborted after step or monotonic-deadline exhaustion.
     pub timed_out_coords: BTreeSet<CellCoord>,
+    /// The cells whose result may be out of date, those included that are worked out from
+    /// one that is.
+    pub old_results: OldResults,
 }
 
 impl RecalcReport {
@@ -168,7 +175,8 @@ pub(crate) fn local_now() -> Option<NaiveDateTime> {
 /// - Opt-in (loading stays cache-first).
 /// - Dependency graph construction and evaluation both run under [`EvalLimits`].
 /// - Circular references are marked `#CIRC!`.
-/// - External workbook references are inert and evaluate to `#REF!`.
+/// - Other workbooks are never read. A formula with a link to one keeps the value cached in
+///   the file, and is `#UNKNOWN!` if there is none.
 /// - Budget exhaustion (`#LIMIT!`) **never overwrites an existing cached value**.
 /// - A formula that uses a function or name this engine does not implement keeps the
 ///   value cached in the file, so its dependents are computed from that value. It only
@@ -234,9 +242,11 @@ fn recalculate_workbook_inner(
 ) -> Result<RecalcReport> {
     let mut deadline = MonotonicDeadline::start(clock, limits.max_duration)?;
     let seed = random_seed();
-    spill::settle(wb, limits, &mut deadline, |wb, limits, deadline, spills| {
+    let report = spill::settle(wb, limits, &mut deadline, |wb, limits, deadline, spills| {
         recalculate_once(wb, limits, now, seed, deadline, spills)
-    })
+    })?;
+    wb.old_results = report.old_results.clone();
+    Ok(report)
 }
 
 /// Where the numbers of `RANDARRAY` start, another place each time.
@@ -258,6 +268,7 @@ fn recalculate_once(
     let mut parsed: HashMap<CellCoord, Expr> = HashMap::new();
     let mut parse_errors: Vec<(CellCoord, CellError)> = Vec::new();
     let mut array_anchors: Vec<(CellCoord, crate::model::MergedRange, Arc<str>)> = Vec::new();
+    let mut loose = Loose::default();
 
     for (s_idx, sheet) in wb.sheets.iter().enumerate() {
         for (&(r, c), cell) in &sheet.cells {
@@ -269,6 +280,10 @@ fn recalculate_once(
                 }
                 match wb.parse_formula(formula, limits.max_depth) {
                     Ok(mut expr) => {
+                        let reads = inputs::loose(wb, (s_idx, r, c), formula, Some(&expr));
+                        if !reads.is_empty() {
+                            loose.reads.push(((s_idx, r, c), reads));
+                        }
                         tables::resolve(wb, (s_idx, r, c), &mut expr);
                         spills.moving.hold(wb, (s_idx, r, c), &expr);
                         // One that fills other cells works with blocks as it is.
@@ -281,6 +296,9 @@ fn recalculate_once(
                         // The error text can quote the formula, so only its position is logged.
                         warn!(sheet = s_idx, row = r, col = c, "formula parse error");
                         parse_errors.push(((s_idx, r, c), CellError::Value));
+                        let reads = inputs::loose(wb, (s_idx, r, c), formula, None);
+                        loose.unread.push((s_idx, r, c));
+                        loose.reads.push(((s_idx, r, c), reads));
                     }
                 }
             }
@@ -290,6 +308,7 @@ fn recalculate_once(
     // Run bounded array-follower preflight BEFORE mutating any cell in `wb`.
     let mut preflight_steps = 0usize;
     if !preflight_array_cell_budget(wb, &array_anchors, limits, deadline, &mut preflight_steps)? {
+        let late: BTreeSet<CellCoord> = parsed.keys().copied().collect();
         let report = RecalcReport {
             evaluated_cells: 0,
             circular_cells: 0,
@@ -300,7 +319,8 @@ fn recalculate_once(
             evaluated_coords: BTreeSet::new(),
             circular_coords: BTreeSet::new(),
             unsupported_coords: BTreeSet::new(),
-            timed_out_coords: parsed.keys().copied().collect(),
+            old_results: old_results::all_late(wb, &late),
+            timed_out_coords: late,
         };
         warn!(
             ?report,
@@ -313,11 +333,17 @@ fn recalculate_once(
         preflight_steps += moving::guess(wb, limits, deadline, now, &mut spills.moving);
     }
 
+    let areas: Vec<(CellCoord, crate::model::MergedRange)> = array_anchors
+        .iter()
+        .map(|&(at, area, _)| (at, area))
+        .collect();
+    loose.areas = &areas;
     let (graph, graph_steps, graph_timed_out) = DependencyGraph::build_with_deadline(
         wb,
         &parsed,
         spills.expected(),
         &spills.moving.told(wb),
+        &loose,
         deadline,
         limits.max_steps.saturating_sub(preflight_steps),
         true,
@@ -334,6 +360,8 @@ fn recalculate_once(
                 unsupported_coords.insert((*s, *r, *c));
             }
         }
+        let mut late: BTreeSet<CellCoord> = parsed.keys().copied().collect();
+        late.extend(&unsupported_coords);
         let report = RecalcReport {
             evaluated_cells: 0,
             circular_cells: 0,
@@ -344,7 +372,8 @@ fn recalculate_once(
             evaluated_coords: BTreeSet::new(),
             circular_coords: BTreeSet::new(),
             unsupported_coords,
-            timed_out_coords: parsed.keys().copied().collect(),
+            old_results: old_results::all_late(wb, &late),
+            timed_out_coords: late,
         };
         warn!(
             ?report,
@@ -416,6 +445,7 @@ fn recalculate_once(
         no_clock: false,
         limit_coords: BTreeSet::new(),
         unknown_coords,
+        lacks: Default::default(),
         totals: Some(HashMap::new()),
         blocks: HashMap::new(),
         too_long: Vec::new(),
@@ -471,6 +501,8 @@ fn recalculate_once(
     let mut evaluated = 0usize;
     let mut evaluated_coords: BTreeSet<CellCoord> = BTreeSet::new();
     let mut timed_out_coords: BTreeSet<CellCoord> = BTreeSet::new();
+    // Array formulas whose results may still have changed when the time was up.
+    let mut unsettled: BTreeSet<CellCoord> = BTreeSet::new();
     for &coord in &order {
         if ctx.is_exhausted() {
             ctx.timed_out = true;
@@ -490,8 +522,7 @@ fn recalculate_once(
         let Some(expr) = parsed.get(&coord) else {
             continue;
         };
-        ctx.unsupported = false;
-        ctx.limit_hit = false;
+        ctx.begin();
         let placed = ctx.placed(wb, coord, spills, cells_of(wb, coord));
         let expr = placed.as_ref().unwrap_or(expr);
         let val = if spills.holds(coord) {
@@ -502,6 +533,7 @@ fn recalculate_once(
         if ctx.deadline.clock_error().is_some() {
             break;
         }
+        ctx.note_lack(coord);
         let used_unsupported = ctx.unsupported;
         let hit_limit = ctx.limit_hit;
         if let Some(cell) = wb
@@ -619,14 +651,14 @@ fn recalculate_once(
                             break;
                         }
                         // The older way to enter such a function: a range with its result.
-                        ctx.unsupported = false;
-                        ctx.limit_hit = false;
+                        ctx.begin();
                         let placed =
                             ctx.placed(wb, (s, ar_r, ar_c), spills, cells_of(wb, (s, ar_r, ar_c)));
                         let base_expr = placed.as_ref().unwrap_or(base_expr);
                         let whole =
                             has_blocks(base_expr).then(|| ctx.grid(wb, (s, ar_r, ar_c), base_expr));
                         let whole_missing = (ctx.unsupported, ctx.limit_hit);
+                        let whole_lack = ctx.lacks.clone_now();
                         for r in range.start_row..=range.end_row {
                             for c in range.start_col..=range.end_col {
                                 if ctx.is_exhausted() {
@@ -651,16 +683,17 @@ fn recalculate_once(
                                     None => project_array_expr(base_expr, dr, dc),
                                 };
                                 let was_limited = ctx.limit_coords.contains(&(s, r, c));
-                                ctx.unsupported = false;
-                                ctx.limit_hit = false;
+                                ctx.begin();
                                 let val = ctx.eval_cell(wb, (s, r, c), &elem_expr);
                                 if whole.is_some() || placed.is_some() {
                                     ctx.unsupported |= whole_missing.0;
                                     ctx.limit_hit |= whole_missing.1;
+                                    ctx.lacks.also(&whole_lack);
                                 }
                                 if ctx.deadline.clock_error().is_some() {
                                     break;
                                 }
+                                ctx.note_lack((s, r, c));
                                 let hit_limit = ctx.limit_hit;
                                 let val = ctx.without_result(val);
                                 let original = original_values
@@ -756,8 +789,7 @@ fn recalculate_once(
                             continue;
                         };
                         let was_limited = ctx.limit_coords.contains(&coord);
-                        ctx.unsupported = false;
-                        ctx.limit_hit = false;
+                        ctx.begin();
                         let placed = ctx.placed(wb, coord, spills, cells_of(wb, coord));
                         let expr = placed.as_ref().unwrap_or(expr);
                         let val = if spills.holds(coord) {
@@ -770,6 +802,7 @@ fn recalculate_once(
                         if ctx.deadline.clock_error().is_some() {
                             break;
                         }
+                        ctx.note_lack(coord);
                         let used_unsupported = ctx.unsupported;
                         let hit_limit = ctx.limit_hit;
                         if let Some(cell) = wb
@@ -844,6 +877,7 @@ fn recalculate_once(
                 }
                 if !converged {
                     ctx.timed_out = true;
+                    unsettled.extend(&anchor_coords);
                 }
             }
         }
@@ -860,6 +894,15 @@ fn recalculate_once(
         ctx.find_late(&mut spills.moving, &formulas, &order);
     }
 
+    unsettled.extend(&timed_out_coords);
+    let pass = old_results::Pass {
+        graph: &graph,
+        order: &order,
+        without: &unsupported_coords,
+        late: &unsettled,
+        areas: &areas,
+    };
+    let old_results = ctx.old_results(wb, &pass);
     let report = RecalcReport {
         evaluated_cells: evaluated,
         circular_cells: circular.len(),
@@ -871,6 +914,7 @@ fn recalculate_once(
         circular_coords: circular.into_iter().collect(),
         unsupported_coords,
         timed_out_coords,
+        old_results,
     };
     debug!(?report, "recalculated workbook");
     Ok(report)
@@ -954,6 +998,7 @@ pub fn evaluate_formula_str_at(
         no_clock: false,
         limit_coords: BTreeSet::new(),
         unknown_coords: BTreeSet::new(),
+        lacks: Default::default(),
         totals: Some(HashMap::new()),
         blocks: HashMap::new(),
         too_long: Vec::new(),
@@ -1013,6 +1058,7 @@ pub fn evaluate_formula_str_with_clock(
         no_clock: false,
         limit_coords: BTreeSet::new(),
         unknown_coords: BTreeSet::new(),
+        lacks: Default::default(),
         totals: Some(HashMap::new()),
         blocks: HashMap::new(),
         too_long: Vec::new(),
@@ -1097,6 +1143,7 @@ struct EvalCtx<'a, 'c> {
     /// Cells whose own formula is not supported and that have no saved result. What another
     /// formula makes of them, such as `ISERROR`, is not known either.
     unknown_coords: BTreeSet<CellCoord>,
+    lacks: old_results::Lacks,
     /// What the ranges that were read add up to. Every cell of a range is worked out
     /// before the first formula that reads it, so the next one can use the same totals.
     totals: Option<HashMap<RangeKey, RangeTotals>>,
@@ -1347,7 +1394,10 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             Expr::Text(s) => bounded_text(s.clone()),
             Expr::Bool(b) => CellValue::Bool(*b),
             Expr::Error(e) => CellValue::Error(*e),
-            Expr::ExternalInert(_) => CellValue::Error(CellError::Ref),
+            Expr::ExternalInert(_) => {
+                self.lacks_file();
+                CellValue::Error(CellError::Ref)
+            }
             Expr::Missing => CellValue::Empty,
             Expr::Array(grid) => grid.first(),
             Expr::Spilled(_) => self.grid(wb, (sheet_idx, cur_row, cur_col), expr).first(),
@@ -1368,13 +1418,13 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                         }
                     }
                 } else {
-                    self.unsupported = true;
+                    self.lacks_name(name);
                     CellValue::Error(CellError::Name)
                 }
             }
             Expr::CellRef { sheet, row, col } => {
                 let s_idx = match sheet {
-                    Some(name) => match wb.sheet_index_by_name(name) {
+                    Some(name) => match self.sheet_named(wb, name) {
                         Some(idx) => idx,
                         None => return CellValue::Error(CellError::Ref),
                     },
@@ -1556,7 +1606,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             return Vec::new();
         };
         let s_idx = match sheet {
-            Some(name) => match wb.sheet_index_by_name(name) {
+            Some(name) => match self.sheet_named(wb, name) {
                 Some(idx) => idx,
                 None => return vec![CellValue::Error(CellError::Ref)],
             },
@@ -1661,6 +1711,14 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         Some(totals)
     }
 
+    /// The sheet with this name. No sheet can have some names: they mean several sheets, as
+    /// `'Jan 1:Mar 3'!B2` does, or a file. What is there is not known, so it is no `#REF!`.
+    fn sheet_named(&mut self, wb: &Workbook, name: &str) -> Option<usize> {
+        let index = wb.sheet_index_by_name(name);
+        self.unsupported |= index.is_none() && name.contains([':', '\\', '/', '?', '*', '[', ']']);
+        index
+    }
+
     /// The cells that are meant. Nobody knows how many `A1#` are if A1 is not known, so
     /// that counts as reading A1.
     fn resolve_range_bounds(
@@ -1678,14 +1736,14 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 end_col,
             } => {
                 let s = match sheet {
-                    Some(name) => wb.sheet_index_by_name(name)?,
+                    Some(name) => self.sheet_named(wb, name)?,
                     None => sheet_idx,
                 };
                 Some((s, *start_row, *start_col, *end_row, *end_col))
             }
             Expr::CellRef { sheet, row, col } => {
                 let s = match sheet {
-                    Some(name) => wb.sheet_index_by_name(name)?,
+                    Some(name) => self.sheet_named(wb, name)?,
                     None => sheet_idx,
                 };
                 Some((s, *row, *col, *row, *col))
@@ -1705,11 +1763,16 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 let mut def = wb.parse_formula(def, self.limits.max_depth).ok()?;
                 tables::resolve(wb, (scope, u32::MAX, u32::MAX), &mut def);
                 match def {
-                    def @ (Expr::RangeRef { .. } | Expr::CellRef { .. } | Expr::Spilled(_)) => {
-                        self.resolve_range_bounds(wb, scope, &def)
-                    }
+                    def @ (Expr::RangeRef { .. }
+                    | Expr::CellRef { .. }
+                    | Expr::Spilled(_)
+                    | Expr::ExternalInert(_)) => self.resolve_range_bounds(wb, scope, &def),
                     _ => None,
                 }
+            }
+            Expr::ExternalInert(_) => {
+                self.lacks_file();
+                None
             }
             _ => None,
         }
@@ -2999,7 +3062,7 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             }
 
             _ => {
-                self.unsupported = true;
+                self.lacks_function(name);
                 CellValue::Error(CellError::Name)
             }
         }

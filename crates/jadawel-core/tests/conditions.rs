@@ -138,7 +138,7 @@ fn arabic_text_is_found() {
         &["فرع الرياض", "تين", "10"],
         &["فرع جدة", "تين", "20"],
         &["فرع الرياض", "تمر", "40"],
-        &["فرع الرياض", "٥", "80"],
+        &["فرع الرياض", "'٥", "80"],
     ]);
     check(
         &s,
@@ -204,7 +204,7 @@ fn is_left(book: &Workbook, formula: &str) -> bool {
 fn a_result_that_is_not_sure_is_left() {
     let s = session(&[
         &["TRUE", "x", "5", "1/2/2026"],
-        &["2", "y", "٥", "z"],
+        &["2", "y", "'٥", "z"],
         &["3", "y", "7", "z"],
     ]);
     for (formula, left) in [
@@ -220,6 +220,23 @@ fn a_result_that_is_not_sure_is_left() {
     ] {
         assert_eq!(is_left(s.workbook(), formula), left, "{formula}");
     }
+}
+
+/// What is typed in a cell is read in more ways than a condition in a formula is.
+#[test]
+fn typing_numbers_in_arabic_digits_does_not_change_conditions() {
+    let s = session(&[&["1", "٥"], &["2", "'٥"], &["4", "7"]]);
+    let number = &s.workbook().sheets[0].get_cell(0, 1).unwrap().value;
+    assert_eq!(*number, CellValue::Number(5.));
+    check(
+        &s,
+        &[
+            ("SUMIFS(A2:A3,B2:B3,\"٥\")", 2.),
+            ("SUMIFS(A3:A3,B3:B3,\"٥\")", 0.),
+        ],
+    );
+    // Whether Excel finds the number is not known, so no sum is made up.
+    assert!(is_left(s.workbook(), "SUMIFS(A1:A3,B1:B3,\"٥\")"));
 }
 
 /// Excel finds a date that was typed as text, so a sum without it would be wrong.

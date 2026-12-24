@@ -6,10 +6,11 @@ use super::xml::refuse;
 use crate::edit::parse_literal_input;
 use crate::formula::names_month;
 use crate::model::{CellValue, Workbook};
+use crate::typing::{part_of_day, read_time, Region, SECONDS_OF_DAY};
 use crate::Result;
 
 /// The text with the digits and signs of a formula. Marks for the direction are left out.
-fn plain(text: &str) -> String {
+pub(crate) fn plain(text: &str) -> String {
     let sign = |c: char| {
         Some(match c {
             '٠'..='٩' => char::from(b'0' + (c as u32 - '٠' as u32) as u8),
@@ -48,17 +49,40 @@ fn without_commas(text: &str) -> Option<String> {
     is_right.then(|| text.replace(',', ""))
 }
 
-fn read_number(plain: &str) -> Option<f64> {
+pub(crate) fn read_number(plain: &str) -> Option<f64> {
     match parse_literal_input(&without_commas(plain)?) {
         CellValue::Number(n) => Some(n),
         _ => None,
     }
 }
 
+/// A part of a hundred, without its sign. `5.12` is exactly the number `0.0512`.
+pub(crate) fn read_share(plain: &str) -> Option<f64> {
+    let text = without_commas(plain)?;
+    let is_digit = |c: char| c.is_ascii_digit() || "+-.".contains(c);
+    if text.chars().all(is_digit) {
+        return format!("{text}e-2")
+            .parse()
+            .ok()
+            .filter(|n: &f64| n.is_finite());
+    }
+    read_number(&text).map(|n| n / 100.)
+}
+
+/// Whether the commas of a number stand between its thousands in this region. The Arabic
+/// signs for them are the same everywhere.
+pub(crate) fn has_thousands(text: &str, region: Region) -> bool {
+    let commas = text.matches(',').count();
+    let is_certain = || commas > 1 || text.contains(['.', '٫']);
+    commas == 0 || region.has_decimal_comma.map_or_else(is_certain, |is| !is)
+}
+
 /// A number that somebody types, with commas between the thousands or not, in the digits of
 /// either language.
-pub fn typed_number(text: &str) -> Option<f64> {
-    read_number(&plain(text))
+pub fn typed_number(text: &str, region: Region) -> Option<f64> {
+    has_thousands(text, region)
+        .then(|| read_number(&plain(text)))
+        .flatten()
 }
 
 /// A date with the year first, and the time if there is one.
@@ -74,14 +98,21 @@ fn read_date(plain: &str, date_1904: bool) -> Option<f64> {
             (1..=most).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_digit())
         })
     };
+    let time = match time {
+        Some(time) => {
+            read_time(time)
+                .filter(|(seconds, _)| *seconds < SECONDS_OF_DAY)?
+                .0
+        }
+        None => 0,
+    };
     let has_year = date.find('-') == Some(4) && is_part(parts.next(), 4);
     if !(has_year && is_part(parts.next(), 2) && is_part(parts.next(), 2) && parts.next().is_none())
     {
         return None;
     }
-    let text = time.map_or_else(|| date.clone(), |time| format!("{date} {time}"));
-    let serial = crate::hijri::parse_iso_datetime_to_serial(&text, date_1904);
-    serial.filter(|serial| *serial >= 0.)
+    let day = crate::hijri::parse_iso_datetime_to_serial(&date, date_1904)?;
+    (day >= 0.).then(|| day + part_of_day(time))
 }
 
 /// Whether Excel may take a text for a number, a date or a time.
@@ -101,6 +132,17 @@ fn may_be_number(plain: &str) -> bool {
     if time.unwrap_or(&lower).chars().all(is_sign) {
         return true;
     }
+    // A date with a time that is written in another way, as in `2025-12-31T08:00Z`.
+    let is_time = |text: &str| {
+        text.starts_with(|c: char| c.is_ascii_digit())
+            && text
+                .chars()
+                .all(|c| c.is_ascii_digit() || " +-.:z".contains(c))
+    };
+    let day = lower.split_once([' ', 't']);
+    if day.is_some_and(|(day, time)| read_date(day, false).is_some() && is_time(time)) {
+        return true;
+    }
     // A date with the name of the month.
     let mut words = lower
         .split(|c: char| !c.is_alphanumeric())
@@ -118,13 +160,12 @@ fn may_be_number(plain: &str) -> bool {
 /// hundred and a date count as numbers too.
 pub(super) fn typed(wb: &Workbook, text: &str) -> Result<CellValue> {
     let plain = plain(text);
-    if let Some(share) = plain
-        .strip_suffix('%')
-        .and_then(|n| read_number(n.trim_end()))
-    {
-        return Ok(CellValue::Number(share / 100.));
-    }
-    if let Some(n) = read_number(&plain).or_else(|| read_date(&plain, wb.date_1904)) {
+    let number = || match plain.strip_suffix('%') {
+        Some(share) => read_share(share.trim_end()),
+        None => read_number(&plain),
+    };
+    let number = has_thousands(text, wb.region).then(number).flatten();
+    if let Some(n) = number.or_else(|| read_date(&plain, wb.date_1904)) {
         return Ok(CellValue::Number(n));
     }
     let value = parse_literal_input(&plain);

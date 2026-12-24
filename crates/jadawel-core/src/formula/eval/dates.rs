@@ -146,6 +146,69 @@ fn month_of(word: &str) -> Option<u32> {
     Some(MONTHS.iter().position(is)? as u32 + 1)
 }
 
+/// How a month was named.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum MonthName {
+    Short,
+    Full,
+    /// As it is shown in Arabic.
+    Arabic,
+    /// Another Arabic name, as in the Levant.
+    OtherArabic,
+}
+
+/// The month with this name in small letters.
+pub(crate) fn month_named(name: &str) -> Option<(u32, MonthName)> {
+    let word = name.strip_suffix('.').unwrap_or(name);
+    if let Some(month) = month_of(name) {
+        let is_short = word.len() == 3;
+        return Some((
+            month,
+            if is_short {
+                MonthName::Short
+            } else {
+                MonthName::Full
+            },
+        ));
+    }
+    if word == "sept" {
+        return Some((9, MonthName::Short));
+    }
+    let names: [&[&str]; 12] = [
+        &["يناير", "كانون الثاني"],
+        &["فبراير", "شباط"],
+        &["مارس", "آذار"],
+        &["أبريل", "إبريل", "ابريل", "نيسان"],
+        &["مايو", "أيار"],
+        &["يونيو", "يونيه", "حزيران"],
+        &["يوليو", "يوليه", "تموز"],
+        &["أغسطس", "اغسطس", "آب"],
+        &["سبتمبر", "أيلول"],
+        &["أكتوبر", "اكتوبر", "تشرين الأول", "تشرين الاول"],
+        &["نوفمبر", "تشرين الثاني"],
+        &["ديسمبر", "كانون الأول", "كانون الاول"],
+    ];
+    let month = names.iter().position(|names| names.contains(&name))?;
+    let is_shown = !name.contains("ون ") && !name.contains("ين ") && !LEVANT.contains(&name);
+    let kind = if is_shown {
+        MonthName::Arabic
+    } else {
+        MonthName::OtherArabic
+    };
+    Some((month as u32 + 1, kind))
+}
+
+const LEVANT: [&str; 8] = [
+    "شباط",
+    "آذار",
+    "نيسان",
+    "أيار",
+    "حزيران",
+    "تموز",
+    "آب",
+    "أيلول",
+];
+
 /// Whether a word is the name of a month, also one that is not read here.
 fn is_month(word: &str) -> bool {
     month_of(word).is_some() || word == "sept" || ARABIC_MONTHS.contains(&word)

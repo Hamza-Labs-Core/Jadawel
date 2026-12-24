@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: MPL-2.0
+//! How this computer writes dates and numbers, so that `31/12/2025` typed in a cell means
+//! what it means in the other programs here.
+use std::sync::OnceLock;
+
+use jadawel_core::typing::{DateOrder, DateStyle, Region};
+
+static REGION: OnceLock<Region> = OnceLock::new();
+
+/// Read numbers and dates as they are written in the region of this computer. Without it,
+/// only dates that are the same everywhere are read.
+pub fn use_computer_region() {
+    let _ = REGION.set(of_computer());
+}
+
+/// Read numbers and dates as in this region.
+pub fn use_region(region: Region) {
+    let _ = REGION.set(region);
+}
+
+pub(crate) fn region() -> Region {
+    REGION.get().copied().unwrap_or_default()
+}
+
+#[cfg(windows)]
+fn of_computer() -> Region {
+    use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+    let settings = RegKey::predef(HKEY_CURRENT_USER).open_subkey(r"Control Panel\International");
+    let value = |name: &str| -> Option<String> { settings.as_ref().ok()?.get_value(name).ok() };
+    let style = value("sShortDate").and_then(|pattern| DateStyle::from_pattern(&pattern));
+    let calendar = value("iCalendarType").unwrap_or_default();
+    Region {
+        dates: style.and_then(|style| match calendar.trim() {
+            // Our calendar, by its names in other languages too.
+            "" | "1" | "2" | "9" | "10" | "11" | "12" => Some(style),
+            // The Hijri years are far from ours, unless they have only two digits.
+            "6" | "23" => Some(DateStyle {
+                has_short_years: false,
+                ..style
+            }),
+            // Others have years that could be ours.
+            _ => None,
+        }),
+        has_decimal_comma: value("sDecimal").and_then(|sign| is_comma(&sign)),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn of_computer() -> Region {
+    use objc2_foundation::{ns_string, NSDateFormatter, NSLocale};
+    let locale = NSLocale::currentLocale();
+    let pattern = NSDateFormatter::dateFormatFromTemplate_options_locale(
+        ns_string!("yyyyMMdd"),
+        0,
+        Some(&locale),
+    );
+    let style = pattern.and_then(|pattern| DateStyle::from_pattern(&pattern.to_string()));
+    let own = of_locale(&locale.localeIdentifier().to_string());
+    Region {
+        dates: style
+            .or(own.dates)
+            .filter(|_| own.dates.is_some())
+            .map(|style| DateStyle {
+                has_short_years: own.dates.is_some_and(|own| own.has_short_years),
+                ..style
+            }),
+        // A language such as Arabic has it in some countries and not in others.
+        has_decimal_comma: is_comma(&locale.decimalSeparator().to_string()),
+    }
+}
+
+/// Whether this sign before the parts of one is a comma. `None` if there is no sign.
+#[cfg(any(windows, target_os = "macos"))]
+fn is_comma(sign: &str) -> Option<bool> {
+    let sign = sign.trim();
+    (!sign.is_empty()).then_some(sign == ",")
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn of_computer() -> Region {
+    let named = |names: [&str; 3]| {
+        let mut names = names.iter().filter_map(|name| std::env::var(name).ok());
+        names.find(|name| !name.is_empty()).unwrap_or_default()
+    };
+    Region {
+        has_decimal_comma: of_locale(&named(["LC_ALL", "LC_NUMERIC", "LANG"])).has_decimal_comma,
+        ..of_locale(&named(["LC_ALL", "LC_TIME", "LANG"]))
+    }
+}
+
+/// The region of a locale such as `ar_EG.UTF-8`.
+#[cfg_attr(windows, allow(dead_code))]
+fn of_locale(name: &str) -> Region {
+    let name = name.split(['.', '@']).next().unwrap_or_default();
+    let (language, country) = match name.split_once(['_', '-']) {
+        Some((language, rest)) => {
+            let country = rest.rsplit(['_', '-']).next().unwrap_or(rest);
+            (language, country)
+        }
+        None => (name, ""),
+    };
+    // Without a country, English does not say which part comes first.
+    if country.is_empty() || language.eq_ignore_ascii_case("c") {
+        return Region::default();
+    }
+    let (order, separator) = match (language, country) {
+        (_, "US" | "PH") => (DateOrder::MonthFirst, '/'),
+        ("en", "CA") | ("sv", "SE") | ("lt", _) => (DateOrder::YearFirst, '-'),
+        ("zh" | "ja" | "ko" | "hu" | "mn" | "eu", _) => (DateOrder::YearFirst, '/'),
+        ("de" | "ru" | "pl" | "cs" | "sk" | "fi" | "nb" | "nn" | "no" | "da" | "tr" | "uk", _) => {
+            (DateOrder::DayFirst, '.')
+        }
+        ("nl", "NL") => (DateOrder::DayFirst, '-'),
+        _ => (DateOrder::DayFirst, '/'),
+    };
+    let has_own_calendar = matches!(country, "TH" | "IR" | "AF" | "TW" | "ET" | "NP");
+    Region {
+        dates: (!has_own_calendar).then_some(DateStyle {
+            order,
+            separator,
+            has_short_years: country != "SA",
+        }),
+        has_decimal_comma: has_decimal_comma(language, country),
+    }
+}
+
+/// Whether `1,5` is one and a half, by the Unicode data of the languages and countries.
+/// `None` where it is not sure, or has changed.
+fn has_decimal_comma(language: &str, country: &str) -> Option<bool> {
+    Some(match (language, country) {
+        ("ar", "DZ" | "LY" | "MA" | "TN") => true,
+        ("ar", "LB" | "MR") => return None,
+        ("ar", _) => false,
+        ("en", "AT" | "BE" | "DE" | "DK" | "FI" | "ID" | "NL" | "SE" | "SI") => true,
+        (
+            "en",
+            "AU" | "BW" | "CA" | "CH" | "GB" | "GH" | "HK" | "IE" | "IL" | "IN" | "JM" | "KE"
+            | "MT" | "MY" | "NG" | "NZ" | "PH" | "PK" | "SG" | "TZ" | "UG" | "US" | "ZM" | "ZW",
+        ) => false,
+        ("de" | "it", "CH") | ("de", "LI") => false,
+        ("es", "AR" | "BO" | "CL" | "CO" | "CR" | "EC" | "ES" | "PY" | "UY" | "VE") => true,
+        ("es", "DO" | "GT" | "HN" | "MX" | "NI" | "PA" | "PE" | "PR" | "SV" | "US") => false,
+        (
+            "bg" | "ca" | "cs" | "da" | "de" | "el" | "et" | "eu" | "fi" | "fr" | "gl" | "hr"
+            | "hu" | "id" | "is" | "it" | "lt" | "lv" | "nb" | "nl" | "nn" | "no" | "pl" | "pt"
+            | "ro" | "ru" | "sk" | "sl" | "sr" | "sv" | "tr" | "uk" | "vi",
+            _,
+        ) => true,
+        ("ms", "MY" | "SG") => false,
+        ("bn" | "fil" | "he" | "hi" | "ja" | "ko" | "th" | "ur" | "zh", _) => false,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locales_say_which_part_of_a_date_comes_first() {
+        let order = |name: &str| of_locale(name).dates.map(|style| style.order);
+        for (name, wanted) in [
+            ("ar_EG.UTF-8", Some(DateOrder::DayFirst)),
+            ("ar_SA", Some(DateOrder::DayFirst)),
+            ("en_GB.UTF-8", Some(DateOrder::DayFirst)),
+            ("en_US.UTF-8", Some(DateOrder::MonthFirst)),
+            ("zh-Hans-CN", Some(DateOrder::YearFirst)),
+            ("th_TH", None),
+            ("C.UTF-8", None),
+            ("POSIX", None),
+            ("", None),
+        ] {
+            assert_eq!(order(name), wanted, "{name}");
+        }
+    }
+
+    #[test]
+    fn locales_say_whether_a_comma_stands_before_the_parts_of_one() {
+        for (names, wanted) in [
+            (
+                "ar_MA ar_DZ ar_TN ar_LY en_DE en_NL en_AT en_ID fr_CH fr_FR.UTF-8 de_DE@euro \
+                 pt_BR es_ES tr_TR",
+                Some(true),
+            ),
+            (
+                "ar_EG ar_SA ar_AE en_US.UTF-8 en_GB de_CH it_CH es_MX he_IL zh-Hans-CN",
+                Some(false),
+            ),
+            // Not sure, or not a region at all.
+            ("ar_LB en_FR en_ZA xx_YY de C.UTF-8 POSIX", None),
+        ] {
+            for name in names.split_whitespace() {
+                assert_eq!(of_locale(name).has_decimal_comma, wanted, "{name}");
+            }
+        }
+        assert_eq!(of_locale("").has_decimal_comma, None);
+        assert_eq!(Region::default().has_decimal_comma, None);
+        // Whatever this computer says can be read.
+        of_computer();
+    }
+}

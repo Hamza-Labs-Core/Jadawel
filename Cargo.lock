@@ -1783,7 +1783,7 @@ dependencies = [
 
 [[package]]
 name = "guide-build"
-version = "0.1.54"
+version = "0.1.55"
 dependencies = [
  "maktab-kit",
 ]
@@ -2529,7 +2529,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jadawel"
-version = "0.1.54"
+version = "0.1.55"
 dependencies = [
  "i-slint-backend-testing",
  "jadawel-core",
@@ -2544,7 +2544,7 @@ dependencies = [
 
 [[package]]
 name = "jadawel-core"
-version = "0.1.54"
+version = "0.1.55"
 dependencies = [
  "chardetng",
  "chrono",
@@ -2561,7 +2561,7 @@ dependencies = [
 
 [[package]]
 name = "jadawel-render"
-version = "0.1.54"
+version = "0.1.55"
 dependencies = [
  "jadawel-core",
  "nosos-text",
@@ -2572,7 +2572,7 @@ dependencies = [
 
 [[package]]
 name = "jadawel-slint"
-version = "0.1.54"
+version = "0.1.55"
 dependencies = [
  "arboard",
  "clipboard-win",
@@ -2581,11 +2581,13 @@ dependencies = [
  "jadawel-core",
  "jadawel-render",
  "maktab-kit",
+ "objc2-foundation 0.3.2",
  "slint",
  "slint-build",
  "tempfile",
  "tiny-skia 0.12.0",
  "tracing",
+ "winreg",
  "zip",
 ]
 
@@ -6220,6 +6222,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "winreg"
+version = "0.56.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
+dependencies = [
+ "cfg-if",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

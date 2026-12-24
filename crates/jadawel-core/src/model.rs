@@ -482,6 +482,17 @@ impl PartialEq for WorkedOut {
     }
 }
 
+/// A number for what the formula read when the file was opened, or 0 if nobody took it down
+/// yet. Two cells that only differ in this are the same.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InputsBefore(pub(crate) u64);
+
+impl PartialEq for InputsBefore {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 /// A single sparse cell in a worksheet.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Cell {
@@ -497,6 +508,7 @@ pub struct Cell {
     /// array). Without this, `array_range` was chosen by somebody and stays as it is.
     pub spill: Option<Arc<Spill>>,
     pub worked_out: WorkedOut,
+    pub inputs: InputsBefore,
 }
 
 impl Cell {
@@ -586,6 +598,8 @@ impl MergedRange {
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ColumnSpec {
     pub width_px: Option<f32>,
+    /// The width came from a number that was typed, not from the user, and can still grow.
+    pub fitted: bool,
     pub hidden: bool,
     pub default_style_id: Option<usize>,
     /// Depth in the outline, from 1 to 7 in a group.
@@ -1238,6 +1252,10 @@ pub struct Workbook {
     /// Which state the references to cells and sheets are in, and those to tables.
     /// Undo brings back the state from before.
     pub(crate) references: (u64, u64),
+    /// The cells whose result may be out of date, which a save writes down.
+    pub(crate) old_results: crate::formula::OldResults,
+    /// How numbers and dates are typed on this computer. It is not in the file.
+    pub region: crate::typing::Region,
 }
 
 /// A number for a new state of references that no other state has.
@@ -1297,6 +1315,8 @@ impl Workbook {
             steps: Vec::new(),
             drawing_change: DrawingChange::None,
             references: (0, 0),
+            old_results: Default::default(),
+            region: Default::default(),
         }
     }
 
