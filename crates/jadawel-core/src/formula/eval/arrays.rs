@@ -233,7 +233,9 @@ pub(super) fn takes_whole(name: &str, index: usize) -> bool {
         "NETWORKDAYS.INTL" | "WORKDAY.INTL" => index == 3,
         "VLOOKUP" | "HLOOKUP" | "MATCH" | "CELL" => index == 1,
         "LOOKUP" => index > 0,
-        "AREAS" | "FORMULATEXT" | "ISFORMULA" | "ISREF" | "SHEET" | "SHEETS" => index == 0,
+        "AREAS" | "FORMULATEXT" | "ISFORMULA" | "ISREF" | "SHEET" | "SHEETS" | "TYPE" => {
+            index == 0
+        }
         _ => false,
     }
 }
