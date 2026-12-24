@@ -102,6 +102,48 @@ fn a_number_is_whole_rounded_or_not_there() {
     }
 }
 
+/// With these formats the text is the same as without one. A rounded number would still say
+/// something that the format does not.
+#[test]
+fn a_number_with_a_format_is_never_rounded() {
+    let numbers = [("0", "123456789"), ("0.00", "12.34")];
+    let mut s = session(false);
+    for (row, (code, number)) in numbers.into_iter().enumerate() {
+        for col in 0..3 {
+            s.set_cell_input(0, row as u32, col, number).unwrap();
+        }
+        // The first has its own format, the second gets it from a rule.
+        format(&mut s, row as u32, 0, code);
+        let rule = RuleSpec {
+            test: RuleTest::Formula("TRUE".into()),
+            format: DxfStyle {
+                num_fmt_code: Some(code.into()),
+                ..DxfStyle::default()
+            },
+            stop: false,
+        };
+        let area = MergedRange::clamped(row as u32, 1, row as u32, 1);
+        s.add_format_rule(0, &[area], &rule).unwrap();
+    }
+    let mut rounded = [false; 2];
+    for width in 20..=100 {
+        s.set_col_widths(0, 0..=2, width as f32).unwrap();
+        for zoom in [0.5, 1.0, 1.75, 4.0] {
+            let texts = texts(&mut s, zoom);
+            assert_eq!(texts.len(), 6);
+            for (row, (code, number)) in numbers.into_iter().enumerate() {
+                let is_cut = |text: &str| text.chars().all(|c| c == '#');
+                let cells = &texts[row * 3..row * 3 + 3];
+                for text in &cells[..2] {
+                    assert!(text == number || is_cut(text), "{code}, {width}: {text}");
+                }
+                rounded[row] |= cells[2] != number && !is_cut(&cells[2]);
+            }
+        }
+    }
+    assert_eq!(rounded, [true; 2]);
+}
+
 /// The cells beside it are empty, and still the number stays in its own.
 #[test]
 fn a_number_does_not_run_into_the_next_cell_but_a_text_does() {
