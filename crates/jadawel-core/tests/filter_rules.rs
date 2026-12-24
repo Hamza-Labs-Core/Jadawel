@@ -700,6 +700,8 @@ fn a_slow_pattern_changes_nothing() {
 
 #[test]
 fn a_word_is_found_in_a_quarter_of_a_million_long_texts() {
+    use std::io::Write;
+    let begun = std::time::Instant::now();
     let last = 250_000;
     let words = ["a needle here", "كلمة إبرة هنا", "nothing"].map(|end| {
         let start = if end == "nothing" {
@@ -720,7 +722,17 @@ fn a_word_is_found_in_a_quarter_of_a_million_long_texts() {
     let mut s = EditSession::from_workbook(book);
     let list = MergedRange::clamped(0, 0, last, 0);
     let rule = conditions(&s, false, &[(T::Contains, "NEEDLE"), (T::Contains, "إبرة")]);
+    let start = std::time::Instant::now();
     s.filter_column(0, list, 0, rule).unwrap();
+    // Not with eprintln!, which only shows when a test fails.
+    let filtered = start.elapsed();
+    let whole = begun.elapsed();
+    let mut log = std::io::stderr();
+    writeln!(
+        log,
+        "250,000 rows: filtered in {filtered:?}, whole test {whole:?}"
+    )
+    .unwrap();
     let sheet = &s.workbook().sheets[0];
     for row in [1, 2, 3, last - 2, last - 1, last] {
         assert_eq!(sheet.is_row_hidden(row), row % 3 == 2, "{row}");
