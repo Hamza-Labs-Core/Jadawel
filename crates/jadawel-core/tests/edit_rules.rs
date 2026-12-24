@@ -375,16 +375,20 @@ fn a_copy_of_a_sheet_has_the_changed_rules() {
 
 #[test]
 fn a_changed_rule_on_a_copy_reads_the_cells_of_the_copy() {
-    let mut s = book();
-    add(&mut s, "A1:A10", RuleTest::Formula("=Sales!$B$1>5".into()));
+    // Nobody can type the name of a sheet in a rule here, but a file can have it.
+    let mut s = with_rules(
+        r#"<conditionalFormatting sqref="A1:A10"><cfRule type="expression" priority="1"><formula>Sales!$B$1&gt;5</formula></cfRule></conditionalFormatting>"#,
+    );
+    // From now on the sheet has rules of its own.
+    add(&mut s, "B1:B10", greater("7"));
     let copy = s.duplicate_sheet(0).unwrap();
     s.insert_rows(copy, 0, 1).unwrap();
     for (sheet, formula) in [(0, "=Sales!$B$1>5"), (copy, "='Sales (2)'!$B$2>5")] {
-        let test = s.format_rules(sheet)[0].spec.test.clone();
-        assert_eq!(test, RuleTest::Formula(formula.into()));
+        let mut tests = s.format_rules(sheet).into_iter().map(|rule| rule.spec.test);
+        assert!(tests.any(|test| test == RuleTest::Formula(formula.into())));
     }
     let (read, _) = again("copy-reads-its-own", &s);
-    assert_eq!(read.format_rules(copy).len(), 1);
+    assert_eq!(read.format_rules(copy).len(), 2);
 }
 
 #[test]
