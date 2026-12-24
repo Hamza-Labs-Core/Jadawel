@@ -7,7 +7,7 @@ use jadawel_core::chart_look::LegendPlace;
 use jadawel_core::model::{ChartKind, MergedRange};
 use jadawel_core::{write_xlsx, EditSession, SecurityLimits, StylePatch};
 use jadawel_slint::{
-    bind_editor_with_clipboard, ChartBox, ChartForm, EditAction as A, JadawelEditor,
+    bind_editor_with_clipboard, CellFormat, ChartBox, ChartForm, EditAction as A, JadawelEditor,
     MemoryClipboard,
 };
 use slint::platform::{Key, PointerEventButton, WindowEvent};
@@ -449,6 +449,58 @@ fn enter_adds_the_new_series() {
         let chart = stored(&w).remove(0);
         assert_eq!(chart.series.len(), 3);
         assert_eq!(chart.series[2].values, "B2:B7");
+    }
+}
+
+#[test]
+fn the_buttons_over_the_series_begin_where_the_language_does() {
+    let labels = [
+        [
+            "Add series",
+            "Color",
+            "Move series up",
+            "Move series down",
+            "Delete series",
+        ],
+        [
+            "إضافة سلسلة",
+            "اللون",
+            "نقل السلسلة إلى أعلى",
+            "نقل السلسلة إلى أسفل",
+            "حذف السلسلة",
+        ],
+    ];
+    for rtl in [false, true] {
+        let w = shown(rtl);
+        let size = LogicalSize::new(1440., 1800.);
+        w.window().set_size(size.to_physical(1.));
+        w.window().dispatch_event(WindowEvent::Resized { size });
+        w.invoke_run_command(CHANGE);
+        let left = |label: &str| element(&w, label).absolute_position().x;
+        let is_ordered = |names: &[&str]| {
+            names.windows(2).all(|pair| match rtl {
+                true => left(pair[0]) > left(pair[1]),
+                false => left(pair[0]) < left(pair[1]),
+            })
+        };
+        assert!(is_ordered(&labels[usize::from(rtl)]));
+        let form = w.global::<ChartForm>();
+        assert!(form.invoke_run("new".into(), 0, "".into()));
+        assert!(is_ordered(
+            [["Cancel", "Add"], ["إلغاء", "إضافة"]][usize::from(rtl)].as_slice()
+        ));
+    }
+}
+
+#[test]
+fn a_reference_begins_at_the_left_and_a_name_where_it_reads_from() {
+    let w = shown(true);
+    let format = w.global::<CellFormat>();
+    for text in ["=B1", "='المبيعات'!B1", "Tons", "1,000", "2026-12-31"] {
+        assert!(!format.invoke_reads_right(text.into()), "{text}");
+    }
+    for text in ["طن", "2026 طن"] {
+        assert!(format.invoke_reads_right(text.into()), "{text}");
     }
 }
 

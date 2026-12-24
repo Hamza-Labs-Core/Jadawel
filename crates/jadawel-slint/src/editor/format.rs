@@ -119,6 +119,7 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
         let result = e.format_cells(&w, &kind, &value);
         e.finish(&w, result)
     });
+    format.on_reads_right(|text| !text.starts_with('=') && jadawel_core::text::is_rtl_text(&text));
     format.on_hex(|color| hex(color).into());
     format.on_typed(|text| {
         let color = parse_colour(&text);

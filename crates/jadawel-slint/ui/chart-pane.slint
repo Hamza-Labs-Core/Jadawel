@@ -130,7 +130,8 @@ component TextLine inherits VerticalLayout {
             x: 6px; width: parent.width - 12px; height: 100%; enabled: root.available;
             init => { self.text = root.value; }
             accessible-label: root.name;
-            horizontal-alignment: Tokens.rtl && !root.cells ? right : left;
+            // A name can be typed as text, or be the cell that has it.
+            horizontal-alignment: !root.cells && (self.text == "" ? Tokens.rtl : CellFormat.reads-right(self.text)) ? right : left;
             changed has-focus => {
                 CellFormat.typing = self.has-focus;
                 if (self.has-focus) { self.select-all(); root.entered(); } else { ChartForm.run("apply", 0, ""); }
@@ -237,6 +238,8 @@ export component ChartPane inherits VerticalLayout {
     changed is-rtl => { if (ChartForm.open) { ChartForm.run("show", 0, ""); } }
     private property <bool> has-row: ChartForm.row >= 0 && ChartForm.row < ChartForm.rows.length;
 
+    /// Where something of this width is that begins so far from the start of a line.
+    pure function start(place: length, width: length) -> length { return Tokens.rtl ? 216px - place - width : place; }
     public function focus-first() { close-button.focus-button(); }
     function turn(kind: string, index: int) {
         if (ChartForm.run(kind, index, "")) {
@@ -319,23 +322,24 @@ export component ChartPane inherits VerticalLayout {
             entered => { root.entered(); }
         }
         Caption { height: 16px; text: ChartForm.is-pie ? (Tokens.rtl ? "الشرائح" : "Slices") : (Tokens.rtl ? "السلاسل" : "Series"); }
-        HorizontalLayout {
-            spacing: 4px; alignment: Tokens.rtl ? end : start;
-            if !ChartForm.is-pie: IconButton { icon: EditIcons.new; text: Tokens.rtl ? "إضافة سلسلة" : "Add series"; enabled: root.can-data;
+        // Adding is at the start and deleting at the end, in both languages.
+        Rectangle {
+            height: 28px;
+            if !ChartForm.is-pie: IconButton { x: root.start(0px, 28px); y: 0px; icon: EditIcons.new; text: Tokens.rtl ? "إضافة سلسلة" : "Add series"; enabled: root.can-data;
                 checked: ChartForm.adding; clicked => { ChartForm.run(ChartForm.adding ? "no-new" : "new", 0, ""); } }
-            IconButton { icon: EditIcons.edit; text: Tokens.rtl ? "اللون" : "Color"; enabled: root.can-data && root.has-row;
+            IconButton { x: root.start(ChartForm.is-pie ? 0px : 32px, 28px); y: 0px; icon: EditIcons.edit; text: Tokens.rtl ? "اللون" : "Color"; enabled: root.can-data && root.has-row;
                 clicked => { root.color-row(); } }
-            if !ChartForm.is-pie: IconButton { icon: EditIcons.move-up; text: Tokens.rtl ? "نقل السلسلة إلى أعلى" : "Move series up";
+            if !ChartForm.is-pie: IconButton { x: root.start(64px, 28px); y: 0px; icon: EditIcons.move-up; text: Tokens.rtl ? "نقل السلسلة إلى أعلى" : "Move series up";
                 enabled: root.can-data && ChartForm.row > 0; clicked => { ChartForm.run("up", 0, ""); } }
-            if !ChartForm.is-pie: IconButton { icon: EditIcons.move-down; text: Tokens.rtl ? "نقل السلسلة إلى أسفل" : "Move series down";
+            if !ChartForm.is-pie: IconButton { x: root.start(96px, 28px); y: 0px; icon: EditIcons.move-down; text: Tokens.rtl ? "نقل السلسلة إلى أسفل" : "Move series down";
                 enabled: root.can-data && ChartForm.row + 1 < ChartForm.series-count; clicked => { ChartForm.run("down", 0, ""); } }
-            if !ChartForm.is-pie: IconButton { icon: EditIcons.delete; destructive: true; text: Tokens.rtl ? "حذف السلسلة" : "Delete series";
+            if !ChartForm.is-pie: IconButton { x: root.start(128px, 28px); y: 0px; icon: EditIcons.delete; destructive: true; text: Tokens.rtl ? "حذف السلسلة" : "Delete series";
                 enabled: root.can-data && ChartForm.series-count > 1; clicked => { ChartForm.run("remove", 0, ""); } }
         }
         if ChartForm.adding: VerticalLayout {
             spacing: 6px;
             TextLine {
-                name: Tokens.rtl ? "اسم السلسلة الجديدة" : "Name of the new series"; field: "new-name"; value: ChartForm.new-name; cells: true; available: root.can-data;
+                name: Tokens.rtl ? "اسم السلسلة الجديدة" : "Name of the new series"; field: "new-name"; value: ChartForm.new-name; available: root.can-data;
                 confirms: true; confirmed => { root.turn("add", 0); }
                 entered => { root.entered(); }
             }
@@ -344,10 +348,10 @@ export component ChartPane inherits VerticalLayout {
                 confirms: true; confirmed => { root.turn("add", 0); }
                 entered => { root.entered(); }
             }
-            HorizontalLayout {
-                spacing: 8px;
-                DialogButton { width: 104px; ghost: true; label: Tokens.rtl ? "إلغاء" : "Cancel"; clicked => { root.turn("no-new", 0); } }
-                DialogButton { width: 104px; primary: true; available: root.can-data; label: Tokens.rtl ? "إضافة" : "Add"; clicked => { root.turn("add", 0); } }
+            Rectangle {
+                height: 30px;
+                DialogButton { x: root.start(0px, 104px); y: 0px; width: 104px; ghost: true; label: Tokens.rtl ? "إلغاء" : "Cancel"; clicked => { root.turn("no-new", 0); } }
+                DialogButton { x: root.start(112px, 104px); y: 0px; width: 104px; primary: true; available: root.can-data; label: Tokens.rtl ? "إضافة" : "Add"; clicked => { root.turn("add", 0); } }
             }
         }
         Rows {
