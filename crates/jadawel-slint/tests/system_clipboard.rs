@@ -343,7 +343,8 @@ fn excel_for_windows() {
             .get_message()
             .starts_with("The full copy could not be read");
         assert_eq!(unread, with_xml && !read, "{}", w.get_message());
-        let total = if read { "=C4*D4+$G$1" } else { "4018" };
+        // The value is 4018, and the format that came with it is a percentage.
+        let total = if read { "=C4*D4+$G$1" } else { "401800%" };
         assert_eq!(cell(&w, 3, 4), total);
         assert_eq!(cell(&w, 2, 1), "فرع <A> & \"B\"");
         assert!(w.get_bold());
