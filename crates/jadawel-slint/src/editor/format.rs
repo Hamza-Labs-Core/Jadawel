@@ -3,7 +3,7 @@
 use super::*;
 use crate::{CellFormat, FormatSample, TypedColour};
 use jadawel_core::edit::{font_size, number_format_is_valid, NUMBER_FORMAT_MESSAGE};
-use jadawel_core::model::{BorderEdge, BorderLineStyle, MergedRange, VerticalAlign, MAX_INDENT};
+use jadawel_core::model::{BorderEdge, BorderLineStyle, VerticalAlign, MAX_INDENT};
 use jadawel_core::numfmt::is_date_time_format;
 use jadawel_core::{BorderPatch, Workbook};
 

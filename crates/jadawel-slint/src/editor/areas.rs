@@ -69,11 +69,13 @@ fn block(areas: &[MergedRange]) -> Option<Block> {
     };
     if areas.iter().all(|a| rows(a) == rows(first)) {
         let cols = in_order(areas.iter().map(cols).collect())?;
-        return Some((vec![first.start_row..=first.end_row], cols));
+        let rows = std::iter::once(first.start_row..=first.end_row);
+        return Some((rows.collect(), cols));
     }
     if areas.iter().all(|a| cols(a) == cols(first)) {
         let rows = in_order(areas.iter().map(rows).collect())?;
-        return Some((rows, vec![first.start_col..=first.end_col]));
+        let cols = std::iter::once(first.start_col..=first.end_col);
+        return Some((rows, cols.collect()));
     }
     None
 }
@@ -172,13 +174,14 @@ mod tests {
     #[test]
     fn areas_in_the_same_rows_or_columns_are_one_block() {
         let area = |r1, c1, r2, c2| MergedRange::clamped(r1, c1, r2, c2);
+        let lines = |from, to| std::iter::once(from..=to).collect::<Vec<_>>();
         let one = area(1, 1, 3, 2);
-        assert_eq!(block(&[one]), Some((vec![1..=3], vec![1..=2])));
+        assert_eq!(block(&[one]), Some((lines(1, 3), lines(1, 2))));
         // In the order of the sheet, however they were selected.
         let across = [area(1, 5, 3, 5), one];
-        assert_eq!(block(&across), Some((vec![1..=3], vec![1..=2, 5..=5])));
+        assert_eq!(block(&across), Some((lines(1, 3), vec![1..=2, 5..=5])));
         let down = [area(7, 1, 7, 2), one];
-        assert_eq!(block(&down), Some((vec![1..=3, 7..=7], vec![1..=2])));
+        assert_eq!(block(&down), Some((vec![1..=3, 7..=7], lines(1, 2))));
         for other in [area(2, 5, 3, 5), area(1, 2, 3, 4), area(3, 1, 5, 2)] {
             assert_eq!(block(&[one, other]), None);
         }

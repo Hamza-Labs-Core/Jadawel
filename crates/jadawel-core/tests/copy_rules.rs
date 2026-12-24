@@ -444,7 +444,12 @@ fn several_areas_bring_their_rules_in_order() {
     add(&mut s, "C1:C3", greater("9"));
     let clip = {
         let wb = s.workbook();
-        Clip::copy_areas(wb, &wb.sheets[0], &[0..=2], &[0..=0, 2..=2])
+        Clip::copy_areas(
+            wb,
+            &wb.sheets[0],
+            std::slice::from_ref(&(0..=2)),
+            &[0..=0, 2..=2],
+        )
     };
     assert_eq!(paste(&mut s, "F1", &clip).rules_left, 0);
     let mut rules = told(&s);

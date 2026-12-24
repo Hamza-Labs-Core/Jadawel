@@ -669,7 +669,7 @@ fn several_areas_are_copied_close_together() {
     let copy = |s: &EditSession, rows: &[_], cols: &[_]| {
         Clip::copy_areas(s.workbook(), &s.workbook().sheets[0], rows, cols)
     };
-    let across = copy(&s, &[0..=1], &[0..=0, 2..=2]);
+    let across = copy(&s, std::slice::from_ref(&(0..=1)), &[0..=0, 2..=2]);
     assert_eq!((across.rows(), across.cols()), (2, 2));
     let report = paste(&mut s, "E1", &across);
     assert_eq!(report.range, at("E1:F2"));
@@ -680,7 +680,7 @@ fn several_areas_are_copied_close_together() {
     assert_eq!(style(&s, "F1").fill.background, Some(Color::rgb(1, 2, 3)));
 
     merge(&mut s, "A6:B6");
-    let down = copy(&s, &[0..=0, 5..=5], &[0..=1]);
+    let down = copy(&s, &[0..=0, 5..=5], std::slice::from_ref(&(0..=1)));
     assert_eq!((down.rows(), down.cols()), (2, 2));
     paste(&mut s, "H1", &down);
     assert_eq!(shown(&s, "I1"), "x");

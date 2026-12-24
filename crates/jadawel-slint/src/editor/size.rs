@@ -280,7 +280,7 @@ impl Editor {
     fn held_lines(&self, column: bool, index: u32) -> Vec<RangeInclusive<u32>> {
         match self.is_whole(column, index) {
             true => self.whole_lines(column),
-            false => vec![index..=index],
+            false => std::iter::once(index..=index).collect(),
         }
     }
 
