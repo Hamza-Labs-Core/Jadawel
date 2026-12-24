@@ -76,6 +76,11 @@ fn plain(c: char) -> char {
     }
 }
 
+/// Spaces that look like the one on the keyboard, such as between the thousands of a number.
+fn is_special_space(c: char) -> bool {
+    matches!(c, '\u{a0}' | '\u{2009}' | '\u{202f}')
+}
+
 /// The text to find, ready to compare.
 #[derive(Debug, Clone)]
 struct Needle {
@@ -83,6 +88,9 @@ struct Needle {
     match_case: bool,
     whole_cell: bool,
     exact: bool,
+    /// A space on the keyboard also finds the special ones. Not if there are only spaces,
+    /// because then one of them is looked for.
+    any_space: bool,
 }
 
 impl Needle {
@@ -93,6 +101,7 @@ impl Needle {
             whole_cell: options.whole_cell,
             // Only marks or tatweel: they are what is looked for.
             exact: options.exact || query.chars().all(is_ignored),
+            any_space: !query.chars().all(char::is_whitespace),
         };
         needle.chars = query
             .chars()
@@ -108,12 +117,7 @@ impl Needle {
     }
 
     fn fold(&self, c: char) -> impl Iterator<Item = char> {
-        let c = match c {
-            // Those between the thousands of a number look like the one on the keyboard.
-            '\u{a0}' | '\u{2009}' | '\u{202f}' => ' ',
-            c if self.exact => c,
-            c => plain(c),
-        };
+        let c = if self.exact { c } else { plain(c) };
         let same = self.match_case.then_some(c);
         let lower = (!self.match_case).then(|| c.to_lowercase());
         same.into_iter().chain(lower.into_iter().flatten())
@@ -129,6 +133,7 @@ impl Needle {
             for f in self.fold(c) {
                 match self.chars.get(found) {
                     Some(&n) if n == f => found += 1,
+                    Some(' ') if self.any_space && is_special_space(f) => found += 1,
                     Some(_) => return None,
                     None => break,
                 }
@@ -374,7 +379,10 @@ mod tests {
         assert!(finds("أحمد", "أحمد", exact));
         assert!(finds("1 234", "1\u{a0}234,50", loose));
         assert!(finds("1 234", "1\u{202f}234,50", exact));
-        assert!(finds("1\u{a0}234", "1 234", loose));
+        assert!(!finds("1\u{a0}234", "1 234", loose), "only itself");
+        assert!(finds("1\u{a0}234", "1\u{a0}234", loose));
+        assert!(!finds("\u{a0}", "John Smith", loose));
+        assert!(!finds(" ", "a\u{a0}b", loose));
         assert!(!finds("1234", "1\u{a0}234,50", loose));
         assert!(!finds("علي", "على", loose), "other words stay other words");
         // Tatweel alone is looked for itself, so that it can be taken out.
