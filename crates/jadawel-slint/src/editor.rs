@@ -1169,14 +1169,10 @@ impl Editor {
         let book = self.session.workbook();
         let mut warning = String::new();
         if !self.accepted.cover(book, kind) {
-            warning = crate::loss_text::for_replacing(book, kind, rtl);
-        }
-        if let Some(list) = self.missing_list(rtl) {
-            if warning.is_empty() {
-                warning = crate::save_text::replacing(&list, rtl);
-            } else {
-                warning = format!("{warning}\n{list}");
-            }
+            warning = crate::loss_text::for_replacing(book, kind, self.missing(), rtl);
+        } else if !self.missing().is_empty() {
+            let list = crate::loss_text::kinds(self.missing(), rtl);
+            warning = crate::save_text::replacing(&list, rtl);
         }
         let stale = self.session.recalc_report().incomplete();
         if stale && !self.accepted_stale {
@@ -3047,6 +3043,18 @@ mod arabic_text_tests {
                 assert!(matches!(name, "$-1170000" | "$-1170401" | "Red"), "{code}");
             }
         }
+    }
+
+    #[test]
+    fn what_is_lost_twice_is_named_once() {
+        use jadawel_core::losses::LossKind;
+        let demo = crate::demo_workbook();
+        let missing = [LossKind::Signature, LossKind::Links];
+        let text = crate::loss_text::for_copy(&demo, ExcelKind::Xlsx, &missing, false);
+        assert_eq!(text.matches("Links in cells").count(), 1, "{text}");
+        assert_eq!(text.matches("digital signature").count(), 1, "{text}");
+        let same = crate::loss_text::for_replacing(&demo, ExcelKind::Xlsx, &missing, false);
+        assert_eq!(same.matches("Links in cells").count(), 1, "{same}");
     }
 
     #[test]

@@ -14,9 +14,7 @@ pub(crate) fn for_copy(
     missing: &[LossKind],
     arabic: bool,
 ) -> String {
-    let lists = [list(book, kind, arabic), kinds(missing, arabic)];
-    let lists: Vec<_> = lists.into_iter().filter(|list| !list.is_empty()).collect();
-    let list = lists.join("\n");
+    let list = list(book, kind, missing, arabic);
     let macros = macros(book, kind, arabic);
     if list.is_empty() {
         return macros;
@@ -34,8 +32,13 @@ pub(crate) fn for_copy(
 }
 
 /// The question before the open file is replaced.
-pub(crate) fn for_replacing(book: &Workbook, kind: ExcelKind, arabic: bool) -> String {
-    let list = list(book, kind, arabic);
+pub(crate) fn for_replacing(
+    book: &Workbook,
+    kind: ExcelKind,
+    missing: &[LossKind],
+    arabic: bool,
+) -> String {
+    let list = list(book, kind, missing, arabic);
     let macros = macros(book, kind, arabic);
     if list.is_empty() {
         return macros;
@@ -93,12 +96,16 @@ fn names(kinds: &[LossKind], arabic: bool) -> Vec<&'static str> {
     names.map(|(en, ar)| if arabic { ar } else { en }).collect()
 }
 
-/// A line for each kind of content that saving leaves out, with its sheets.
-pub(crate) fn list(book: &Workbook, kind: ExcelKind, arabic: bool) -> String {
-    let lines: Vec<_> = losses_on_save_as(book, kind)
-        .iter()
-        .map(|loss| line(loss, book, arabic))
-        .collect();
+/// A line for each kind of content that saving leaves out, with its sheets, and for what is
+/// `missing` already. A kind that is in both is named once, without
+/// sheets: nobody knows which ones had it.
+fn list(book: &Workbook, kind: ExcelKind, missing: &[LossKind], arabic: bool) -> String {
+    let losses = losses_on_save_as(book, kind);
+    let losses = losses.iter().filter(|loss| !missing.contains(&loss.kind));
+    let mut lines: Vec<_> = losses.map(|loss| line(loss, book, arabic)).collect();
+    if !missing.is_empty() {
+        lines.push(kinds(missing, arabic));
+    }
     lines.join("\n")
 }
 
@@ -360,7 +367,7 @@ mod tests {
     fn sheets_are_named_and_the_rest_are_counted() {
         let names: Vec<_> = (1..=9).map(|n| format!("ورقة{n}")).collect();
         let names: Vec<_> = names.iter().map(String::as_str).collect();
-        let text = |linked, arabic| list(&book(&names, linked), ExcelKind::Xlsx, arabic);
+        let text = |linked, arabic| list(&book(&names, linked), ExcelKind::Xlsx, &[], arabic);
         assert_eq!(text(0, false), "");
         assert_eq!(text(1, false), "• Links in cells: \u{2068}ورقة1\u{2069}");
         assert!(!text(4, false).contains("more"));
@@ -391,7 +398,12 @@ mod tests {
 
     #[test]
     fn a_sheet_name_cannot_rearrange_the_message() {
-        let text = list(&book(&["a\n\u{202e}b\u{2069}"], 1), ExcelKind::Xlsx, false);
+        let text = list(
+            &book(&["a\n\u{202e}b\u{2069}"], 1),
+            ExcelKind::Xlsx,
+            &[],
+            false,
+        );
         assert_eq!(text, "• Links in cells: \u{2068}ab\u{2069}");
     }
 }

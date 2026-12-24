@@ -106,7 +106,10 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
         .timer
         .start(slint::TimerMode::Repeated, ROUND, move || {
             if let (Some(w), Some(model)) = (weak.upgrade(), model.upgrade()) {
-                model.borrow_mut().look_at_copies(&w);
+                // A dialog of the system can run this in the middle of a command.
+                if let Ok(mut e) = model.try_borrow_mut() {
+                    e.look_at_copies(&w);
+                }
             }
         });
 }
@@ -299,12 +302,6 @@ impl Editor {
     /// What the file has and the copy that was restored had not.
     pub(super) fn missing(&self) -> &[LossKind] {
         &self.copies.missing
-    }
-
-    /// The same as a list.
-    pub(super) fn missing_list(&self, arabic: bool) -> Option<String> {
-        let missing = &self.copies.missing;
-        (!missing.is_empty()).then(|| loss_text::kinds(missing, arabic))
     }
 
     /// Offer the first copy that was found, as soon as nothing else is asked. Not over work:

@@ -20,7 +20,7 @@
 
 - ويندوز: `%LOCALAPPDATA%\Jadawel`
 - macOS: `~/Library/Application Support/Jadawel`
-- لينكس: `~/.local/share/Jadawel`
+- لينكس: `~/.local/share/Jadawel`، ونسخ العمل غير المحفوظ في `~/.local/state/Jadawel`
 
 أما اللغة والمظهر والصفحة الداكنة فليست في هذا المجلد، وتبقى لأنها لكل تطبيقات مكتب التي تستخدم الإعدادات المشتركة.
 

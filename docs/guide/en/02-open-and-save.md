@@ -88,7 +88,7 @@ The next time you start Jadawel without a file, or open the same file, it says *
 
 If the copy does not have everything that was in the workbook, the question names what is missing. A copy from a newer version of Jadawel stays as it is, and Jadawel tells you to update.
 
-Jadawel deletes the copy when you save, or when you choose **Discard changes**. The copies are on your computer only, in the `recovery` folder inside the [Jadawel data folder](11-fix-problems.md). They do not replace saving: work from the last few seconds before a power cut can be missing.
+Jadawel deletes the copy when you save, or when you choose **Discard changes**. The copies are on your computer only, in the `recovery` folder inside the [Jadawel data folder](11-fix-problems.md). On Linux that is `~/.local/state/Jadawel`. They do not replace saving: work from the last few seconds before a power cut can be missing.
 
 ## What a saved file loses
 
