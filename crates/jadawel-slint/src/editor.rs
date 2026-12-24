@@ -2696,10 +2696,26 @@ impl Editor {
         self.paint(w);
     }
 
+    /// Where the active cell starts and ends on the sheet, from top to bottom.
+    fn active_rows(&self) -> (f64, f64) {
+        let s = self.selection();
+        let merged = self.layout.merged_range_at(s.focus_row, s.focus_col);
+        let (first, last) = merged.map_or((s.focus_row, s.focus_row), |m| (m.start_row, m.end_row));
+        let end = self.layout.row_offset(last.saturating_add(1));
+        (self.layout.row_offset(first), end)
+    }
+
     fn paint(&mut self, w: &Window) {
+        let (top, bottom) = self.active_rows();
+        let (old, at) = (self.grid_size().1, self.viewport.scroll_y);
+        let was_seen = bottom > at && top < at + old;
         self.viewport.width = w.get_grid_width().clamp(1., 8192.);
         self.viewport.height = w.get_grid_height().clamp(1., 8192.);
         let (width, height) = self.grid_size();
+        // A message under the grid makes it lower. The active cell stays on the screen.
+        if was_seen && height < old && top >= self.layout.frozen_height() {
+            self.viewport.scroll_y = at.max(bottom - height);
+        }
         let (used_w, used_h) = self.used_size();
         let s = self.selection();
         self.layout.set_rules(self.session.rules(self.sheet));

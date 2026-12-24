@@ -133,7 +133,7 @@ Select the cell to read why at the bottom of the grid. The formula stays in the 
 A file from Excel can have a result that Jadawel cannot work out again after you change a number, for example because it does not know a function or because the formula reads another workbook. The result from the file stays, and an orange corner marks the cell. Cells that use this result are marked too. A result that does not depend on anything you changed is still right and gets no mark.
 
 - Point at the cell or select it to read why, and which function is missing. A screen reader says it as well.
-- Choose **Results that may be out of date** at the bottom of the grid, or run it from the command field, to see all of these cells beside the sheet. Click one to go there, or use the arrow keys and <kbd>Enter</kbd>.
+- Choose **Show them** under the grid, or run **Results that may be out of date** from the command field, to see all of these cells beside the sheet, each with its reason. Click one to go there, or use the arrow keys and <kbd>Enter</kbd>.
 - A long list has pages of 200 cells. The buttons below it, <kbd>Page Up</kbd> and <kbd>Page Down</kbd> turn them.
 - The marks are saved with the file, and you see them again when you open it here.
 - Excel works them all out when you open the saved file there. Once you save it in Excel, the marks are gone.
