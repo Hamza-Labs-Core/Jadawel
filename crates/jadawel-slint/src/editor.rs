@@ -1,12 +1,16 @@
 //! Window-owned editor state. Only the journal owns a workbook. Grid layout and
 //! the on-screen raster are derived from its current revision.
 mod areas;
+mod auto_sum;
 mod brush;
 mod cut_numbers;
+mod entry_rules;
 mod format;
+mod formula_help;
 mod go_to;
 mod missing;
 mod old_results;
+mod pictures;
 mod point;
 mod point_sheets;
 mod replace;
@@ -109,8 +113,19 @@ pub fn bind_editor_with_clipboard(
     source: Option<PathBuf>,
     clipboard: Arc<dyn ClipboardProvider>,
 ) -> Result<()> {
+    bind_editor_with_desktop(win, session, source, clipboard, Default::default())
+}
+
+/// Like [`bind_editor_with_clipboard`], with these printers and this file picker.
+pub fn bind_editor_with_desktop(
+    win: &Window,
+    session: EditSession,
+    source: Option<PathBuf>,
+    clipboard: Arc<dyn ClipboardProvider>,
+    desktop: crate::print::Desktop,
+) -> Result<()> {
     let document = crate::store::Document::default();
-    let _ = bind_editor_inner(win, session, source, document, None, clipboard)?;
+    let _ = bind_editor_inner(win, session, source, document, None, clipboard, desktop)?;
     Ok(())
 }
 
@@ -154,7 +169,15 @@ impl OpenedFile {
 pub fn bind_opened(win: &Window, file: OpenedFile) -> Result<()> {
     let clipboard = Arc::new(SystemClipboard);
     let path = Some(file.path);
-    let _ = bind_editor_inner(win, file.session, path, file.document, None, clipboard)?;
+    let _ = bind_editor_inner(
+        win,
+        file.session,
+        path,
+        file.document,
+        None,
+        clipboard,
+        Default::default(),
+    )?;
     Ok(())
 }
 
@@ -188,6 +211,7 @@ pub fn bind_editor_with_update_backend(
             on_exit,
         }),
         Arc::new(SystemClipboard),
+        Default::default(),
     )?;
     Ok(handle.expect("injected updater always returns a handle"))
 }
@@ -199,6 +223,7 @@ pub(crate) fn bind_editor_inner(
     document: crate::store::Document,
     injected: Option<UpdateInjection>,
     clipboard: Arc<dyn ClipboardProvider>,
+    desktop: crate::print::Desktop,
 ) -> Result<Option<Rc<UpdateHandle>>> {
     crate::register_document_font();
     let all_hidden = !session.workbook().sheets.iter().any(Sheet::is_visible);
@@ -244,7 +269,8 @@ pub(crate) fn bind_editor_inner(
         protected_install_dirs,
         sheet: first,
         viewport: Viewport::default(),
-        renderer: Renderer::new().with_selection_outline(SELECTION),
+        renderer: pictures::renderer(win),
+        told_picture: None,
         category_hints: Vec::new(),
         cut_numbers: Vec::new(),
         filter_values: Default::default(),
@@ -258,12 +284,15 @@ pub(crate) fn bind_editor_inner(
         held: None,
         places: BTreeMap::new(),
         rules: rules::Pane::default(),
+        entries: entry_rules::State::default(),
         pick: None,
         home: None,
         brush: None,
         names: None,
         areas: areas::Areas::default(),
         copies: unsaved_copy::Copies::default(),
+        help: formula_help::State::default(),
+        adds_up: false,
     };
     state.normalize_selection();
     win.set_families(ModelRc::from(Rc::new(VecModel::from(
@@ -298,9 +327,12 @@ pub(crate) fn bind_editor_inner(
     replace::bind(win, &editor);
     table::bind(win, &editor);
     rules::bind(win, &editor);
+    entry_rules::bind(win, &editor);
     old_results::bind(win, &editor);
     point::bind(win, &editor);
     point_sheets::bind(win, &editor);
+    formula_help::bind(win, &editor);
+    auto_sum::bind(win, &editor);
 
     let weak = win.as_weak();
     let model = editor.clone();
@@ -309,6 +341,7 @@ pub(crate) fn bind_editor_inner(
         let mut e = model.borrow_mut();
         let result = e.commit_here(&w).and_then(|_| e.overwrite(&w, confirmed));
         e.finish(&w, result);
+        e.after_entry(&w, entry_rules::After::Save);
     });
     let weak = win.as_weak();
     let model = editor.clone();
@@ -339,7 +372,9 @@ pub(crate) fn bind_editor_inner(
         let result = e
             .commit(&w)
             .map(|()| e.choose(extend, Go::Move, |e| e.jump(kind.as_str(), extend)));
-        e.finish(&w, result)
+        let done = e.finish(&w, result);
+        e.after_entry(&w, entry_rules::After::Jump(kind.into()));
+        done
     });
     let weak = win.as_weak();
     let model = editor.clone();
@@ -369,6 +404,32 @@ pub(crate) fn bind_editor_inner(
                 e.sync_cut(&w);
             }
         }
+    });
+    let weak = win.as_weak();
+    let model = editor.clone();
+    win.on_print(move || {
+        let Some(w) = weak.upgrade() else { return };
+        // Opening it again would end the job that is running, and what waits
+        // for an answer must not end up under it.
+        let opening = w.global::<crate::RecentFiles>().get_opening();
+        if !w.get_no_question() || w.get_closing() || !opening.is_empty() {
+            return;
+        }
+        // The edge of a column that is being dragged stays where it was.
+        w.global::<crate::CellSize>().invoke_cancel();
+        let (paper, suggested) = {
+            let mut e = model.borrow_mut();
+            let result = e.commit(&w);
+            if !e.finish(&w, result) {
+                return;
+            }
+            e.paper()
+        };
+        crate::print::open(&w, paper, suggested, desktop, |w, outcome| {
+            let told = crate::print::told(&outcome, w.get_ui_rtl());
+            w.set_notice(told.unwrap_or_default().into());
+            w.invoke_focus_grid();
+        });
     });
     let weak = win.as_weak();
     let model = editor.clone();
@@ -414,6 +475,10 @@ pub(crate) fn bind_editor_inner(
             );
             return false;
         }
+        // What is printed must be what is behind the print window.
+        if w.global::<crate::PrintState>().get_open() {
+            return false;
+        }
         let mut e = model.borrow_mut();
         let result = e.execute(&w, action, arg);
         e.finish(&w, result)
@@ -432,7 +497,9 @@ pub(crate) fn bind_editor_inner(
         let result = e
             .commit(&w)
             .map(|()| e.choose(extend, Go::Move, |e| e.step(dr, dc, extend)));
-        e.finish(&w, result)
+        let done = e.finish(&w, result);
+        e.after_entry(&w, entry_rules::After::Step(dr, dc));
+        done
     });
     let weak = win.as_weak();
     let model = editor.clone();
@@ -464,7 +531,9 @@ pub(crate) fn bind_editor_inner(
         let result = e
             .commit_here(&w)
             .map(|()| e.choose(extend, how, |e| e.select(row, col, extend)));
-        e.finish(&w, result)
+        let done = e.finish(&w, result);
+        e.after_entry(&w, entry_rules::After::Cell(row, col));
+        done
     });
     let weak = win.as_weak();
     let model = editor.clone();
@@ -553,7 +622,17 @@ pub(crate) fn bind_editor_inner(
             if w.get_update_asking() {
                 return CloseRequestResponse::KeepWindowShown;
             }
+            // A job on its way to the printer: the print window asks first.
+            // So does the system's window that asks where to save the PDF.
+            if crate::print_window::hold_close(&w) || crate::print::busy(&w) {
+                return CloseRequestResponse::KeepWindowShown;
+            }
             if w.get_dirty() || w.get_draft() != w.get_original() {
+                // The question must not end up under the print window.
+                let print = w.global::<crate::PrintState>();
+                if print.get_open() {
+                    print.invoke_close();
+                }
                 w.set_save_warning(SharedString::new());
                 w.invoke_open_dialog("discard".into(), "".into());
                 return CloseRequestResponse::KeepWindowShown;
@@ -595,6 +674,12 @@ fn set_up(session: &mut EditSession) {
     session.set_region(crate::region::region());
 }
 
+/// Whether the workbook takes changes: not during an update, and not behind the
+/// print window, which shows it as it was.
+fn can_change(w: &Window) -> bool {
+    !w.get_update_installing() && !w.global::<crate::PrintState>().get_open()
+}
+
 /// A blank page that stands in for a workbook whose sheets are all hidden. It
 /// counts as truncated, so it can be neither changed nor saved over anything.
 fn nothing_to_show(session: EditSession) -> EditSession {
@@ -630,13 +715,23 @@ fn corners(area: jadawel_core::model::MergedRange) -> (u32, u32, u32, u32) {
 }
 
 // Walk populated cells only. A selection can span the entire worksheet.
-/// Count, sum and average for the status bar. The count is that of the filled cells, and
-/// rows that a filter hides are left out.
+/// For the status bar. Without numbers there is only the count.
+#[derive(Default)]
+struct Statistics {
+    /// Of the filled cells.
+    count: SharedString,
+    sum: SharedString,
+    average: SharedString,
+    smallest: SharedString,
+    largest: SharedString,
+}
+
+/// What the status bar says about the selected cells. Rows that a filter hides are left out.
 fn statistics(
     book: &jadawel_core::Workbook,
     sheet: &Sheet,
     areas: &[jadawel_core::model::MergedRange],
-) -> (SharedString, SharedString, SharedString) {
+) -> Statistics {
     if let [area] = areas {
         if (area.start_row, area.start_col) == (area.end_row, area.end_col) {
             return Default::default();
@@ -645,6 +740,9 @@ fn statistics(
     let mut filled = 0_u32;
     let mut count = 0_u32;
     let mut sum = 0.;
+    // With the number format of their cells.
+    let mut smallest = (f64::INFINITY, None);
+    let mut largest = (f64::NEG_INFINITY, None);
     let cells = areas.iter().enumerate().flat_map(|(at, area)| {
         let (top, left, bottom, right) = corners(*area);
         let cells = sheet.cells.range((top, left)..=(bottom, right));
@@ -667,13 +765,17 @@ fn statistics(
             filled += 1;
         }
         if let CellValue::Number(value) = cell.value {
-            if book
-                .format_code_for(cell.style_id)
-                .is_some_and(jadawel_core::numfmt::is_calendar_date)
-            {
+            let code = book.format_code_for(cell.style_id);
+            if code.is_some_and(jadawel_core::numfmt::is_calendar_date) {
                 continue;
             }
             sum += value;
+            if value < smallest.0 {
+                smallest = (value, code);
+            }
+            if value > largest.0 {
+                largest = (value, code);
+            }
             count += 1;
         }
     }
@@ -683,20 +785,42 @@ fn statistics(
         slint::format!("{filled}")
     };
     if count == 0 || !sum.is_finite() {
-        return (filled, Default::default(), Default::default());
-    }
-    let display = |value: f64| {
-        let code = if value.fract() == 0. {
-            "#,##0"
-        } else {
-            "#,##0.00"
+        return Statistics {
+            count: filled,
+            ..Statistics::default()
         };
+    }
+    let show = |value: f64, code: &str| -> SharedString {
         let signs = crate::region::region().signs();
-        jadawel_core::numfmt::format_value_with(&CellValue::Number(value), Some(code), false, signs)
+        let value = CellValue::Number(value);
+        jadawel_core::numfmt::format_value_with(&value, Some(code), book.date_1904, signs)
             .text
             .into()
     };
-    (filled, display(sum), display(sum / f64::from(count)))
+    let display = |value: f64| match value.fract() == 0. {
+        true => show(value, "#,##0"),
+        // Two decimals would make a zero of it.
+        false if value.abs() < 0.01 => show(value, "General"),
+        false => show(value, "#,##0.00"),
+    };
+    // As its cell shows it, or with all its digits.
+    let own = |(value, code): (f64, Option<&str>)| {
+        let code = code.filter(|code| !code.eq_ignore_ascii_case("General") && *code != "@");
+        let shown = code.map(|code| show(value, code));
+        // Some formats hide the number.
+        match shown.filter(|text| !text.trim().is_empty()) {
+            Some(text) => text,
+            None if value.fract() == 0. => show(value, "#,##0"),
+            None => show(value, "General"),
+        }
+    };
+    Statistics {
+        count: filled,
+        sum: display(sum),
+        average: display(sum / f64::from(count)),
+        smallest: own(smallest),
+        largest: own(largest),
+    }
 }
 
 /// A name for one copy that no other window uses.
@@ -738,6 +862,12 @@ const RULES_LEFT: (&str, &str) = (
 const RULES_KEPT: (&str, &str) = (
     "The cells kept the conditional formatting that they had, because it could not be changed here.",
     "بقي للخلايا تنسيقها الشرطي السابق، لأنه تعذّر تغييره هنا.",
+);
+
+/// The same for a rule of data validation.
+const ENTRIES_LEFT: (&str, &str) = (
+    "Some data validation rules could not be copied.",
+    "تعذّر نسخ بعض قواعد التحقق من صحة البيانات.",
 );
 
 fn editor_error(err: &JadawelError, arabic: bool) -> String {
@@ -845,6 +975,8 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             "Sorting cannot preserve comments or hyperlinks." => {
                 "يتعذر الحفاظ على التعليقات والارتباطات التشعبية عند الفرز."
             }
+            r if entry_rules::is_said(r) => return r.to_owned(),
+            r if entry_rules::arabic(r).is_some() => entry_rules::arabic(r).unwrap_or_default(),
             r if rules::arabic(r).is_some() => rules::arabic(r).unwrap_or_default(),
             "Cannot sort because a formula result is unavailable." => "تعذّر الفرز لأن نتيجة إحدى الصيغ غير متاحة.",
             "Nothing to paste." => "لا يوجد ما يمكن لصقه.",
@@ -912,6 +1044,8 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             r if areas::in_arabic(r).is_some() => areas::in_arabic(r).unwrap_or_default(),
             r if brush::in_arabic(r).is_some() => brush::in_arabic(r).unwrap_or_default(),
             r if sheets::in_arabic(r).is_some() => sheets::in_arabic(r).unwrap_or_default(),
+            r if auto_sum::in_arabic(r).is_some() => auto_sum::in_arabic(r).unwrap_or_default(),
+            pictures::NO_PICTURES => "لا توجد صور في هذه الورقة.",
             r if go_to::in_arabic(r).is_some() => go_to::in_arabic(r).unwrap_or_default(),
             size::WIDTH_MESSAGE => "اكتب عرض عمود بين 0 و255.",
             size::HEIGHT_MESSAGE => "اكتب ارتفاع صف بين 0 و409.5.",
@@ -921,6 +1055,9 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
             jadawel_core::edit::TABLE_ROWS_MESSAGE => "يحتاج الجدول إلى صف تحت صف العناوين.",
             jadawel_core::edit::TABLE_ROOM_MESSAGE => {
                 "لا مكان لهذا الصف. أضف صفًا فارغًا بجوار الجدول أولًا."
+            }
+            jadawel_core::edit::SHEET_END_MESSAGE => {
+                "ينتهي الجدول في آخر صف من الورقة، فلا مكان لصف الإجمالي."
             }
             jadawel_core::edit::CELL_FORMATS_MESSAGE => {
                 "سيصبح في المصنف من تنسيقات الخلايا أكثر مما يتسع له Excel. استخدم تنسيقات موجودة فيه."
@@ -1065,6 +1202,8 @@ struct Editor {
     places: BTreeMap<u64, (Option<Place>, Option<Place>)>,
     /// The pane for conditional formatting.
     rules: rules::Pane,
+    /// Data validation: its pane, the open list, and what is asked about a value.
+    entries: entry_rules::State,
     /// The cells that were picked for the formula that is being typed.
     pick: Option<point::Pick>,
     /// Its cell, while it picks cells on another sheet.
@@ -1073,10 +1212,16 @@ struct Editor {
     brush: Option<brush::Brush>,
     /// For the name box.
     names: Option<go_to::Names>,
+    /// The last picture that was told, and the cell in which it begins.
+    told_picture: Option<((u32, u32), usize)>,
     /// The areas that are selected with the active one.
     areas: areas::Areas,
     /// The copies of what is not saved yet.
     copies: unsaved_copy::Copies,
+    /// What is shown at a formula while it is typed.
+    help: formula_help::State,
+    /// AutoSum opened the formula that is typed.
+    adds_up: bool,
 }
 
 impl Editor {
@@ -1127,6 +1272,31 @@ impl Editor {
             .join(filename)
             .to_string_lossy()
             .into_owned()
+    }
+
+    /// The active sheet for the print window, and where its PDF would go.
+    fn paper(&self) -> (crate::print::Paper, PathBuf) {
+        let suggested = PathBuf::from(self.suggested_path("print"));
+        let stem = self.source.as_deref().and_then(Path::file_stem);
+        let title = stem.map_or_else(
+            || self.session.workbook().title.clone(),
+            |s| s.to_string_lossy().into_owned(),
+        );
+        let (top, left, bottom, right) = self.selection().normalized();
+        let several = (top, left) != (bottom, right);
+        let range = jadawel_core::model::MergedRange::clamped(top, left, bottom, right);
+        let single = self.layout.merged_range_at(top, left) == Some(range);
+        // One cell is no part to print, but several areas are.
+        let chosen = !self.other_areas().is_empty() || (several && !single);
+        let selection = if chosen {
+            self.printed_areas()
+        } else {
+            Vec::new()
+        };
+        let book = self.session.workbook().clone();
+        let paper = crate::print::Paper::new(book, self.sheet, selection, title);
+        let name = stem.unwrap_or("Jadawel".as_ref()).to_string_lossy();
+        (paper, suggested.with_file_name(format!("{name}.pdf")))
     }
 
     /// The extension of an opened workbook that must never become an Excel file inside.
@@ -1391,13 +1561,20 @@ impl Editor {
             }
             self.finish_formula(w)?;
             let draft = w.get_draft();
+            let (row, col) = self.active();
+            self.check_typed(w, (row, col))?;
             self.stop_adding();
             let before = self.place();
-            let (row, col) = self.active();
             let size = |sheet: &Sheet| (sheet.row_height_px(row), sheet.col_width_px(col));
             let before_size = size(self.current());
-            self.session
-                .set_cell_input(self.sheet, row, col, draft.as_str())?;
+            if self.adds_up {
+                self.session
+                    .set_total_input(self.sheet, row, col, draft.as_str())?;
+            } else {
+                self.session
+                    .set_cell_input(self.sheet, row, col, draft.as_str())?;
+            }
+            self.adds_up = false;
             self.remember_place(before);
             if size(self.current()) != before_size {
                 self.lay_out();
@@ -1430,9 +1607,15 @@ impl Editor {
     }
 
     fn finish(&mut self, w: &Window, result: Result<()>) -> bool {
+        w.set_notice("".into());
         let notice = self.notice.take().unwrap_or_default();
         if let Err(err) = result {
-            w.set_message(editor_error(&err, w.get_ui_rtl()).into());
+            // The question says it, unless it has to make way for the one before an update.
+            let is_asked = Self::asks_about_entry(w) && !w.get_update_asking();
+            w.set_message(match is_asked {
+                true => "".into(),
+                false => editor_error(&err, w.get_ui_rtl()).into(),
+            });
             self.sync_revision(w);
             self.paint(w);
             return false;
@@ -1688,17 +1871,26 @@ impl Editor {
                 } else {
                     FillDirection::Right
                 };
+                let area = jadawel_core::model::MergedRange::clamped(r, c, r2, c2);
+                let misfits = self.try_here(w.get_ui_rtl(), |session| {
+                    session.fill_range(sheet, r, c, r2, c2, direction)?;
+                    Ok(vec![area])
+                })?;
                 let report = self.session.fill_range(sheet, r, c, r2, c2, direction)?;
                 let notices = [
                     (report.formulas_as_values > 0).then_some(FORMULAS_AS_RESULTS),
                     (report.rules_left > 0).then_some(RULES_LEFT),
                     report.rules_kept.then_some(RULES_KEPT),
+                    (report.entries_left > 0).then_some(ENTRIES_LEFT),
                 ];
                 let notices = notices.into_iter().flatten();
                 let notices = notices.map(|(en, ar)| if w.get_ui_rtl() { ar } else { en });
                 let notices: Vec<&str> = notices.collect();
                 if !notices.is_empty() {
                     self.notice = Some(notices.join(" "));
+                }
+                if let Some(text) = misfits {
+                    self.add_notice(text);
                 }
             }
             InsertRow => {
@@ -1731,6 +1923,11 @@ impl Editor {
                 session.unmerge_cells(sheet, r, c, r2, c2)
             })?,
             Direction => self.session.set_sheet_rtl(sheet, !rtl)?,
+            SetPrintArea => {
+                let areas = self.printed_areas();
+                self.session.set_print_area(sheet, &areas)?;
+            }
+            ClearPrintArea => self.session.set_print_area(sheet, &[])?,
             Freeze => {
                 let (rows, cols) = if self.frozen() {
                     (0, 0)
@@ -2175,11 +2372,13 @@ impl Editor {
         let sheet = self.current();
         let charts = sheet.charts.iter().map(|chart| &chart.anchor);
         for anchor in charts.chain(sheet.images.iter().map(|image| &image.anchor)) {
+            let [x, y, w, h] = self.layout.place_of(anchor);
+            let next = |index: u32| index.saturating_add(1);
             rows = rows
-                .max(anchor.to_row.saturating_add(1))
+                .max(next(self.layout.row_at_y(y + h)))
                 .min(MAX_EXCEL_ROWS);
             cols = cols
-                .max(anchor.to_col.saturating_add(1))
+                .max(next(self.layout.col_at_x(x + w)))
                 .min(MAX_EXCEL_COLS);
         }
         (self.layout.col_offset(cols), self.layout.row_offset(rows))
@@ -2199,6 +2398,7 @@ impl Editor {
             unread,
         } = self.clip_to_paste()?;
         let mut left_in_place = false;
+        let mut misfits = None;
         let range = match cut {
             Some(Cut::Done) => return Err(invalid("Nothing to paste.")),
             Some(Cut::Pending { .. }) if values => {
@@ -2226,7 +2426,11 @@ impl Editor {
                     PasteMode::All
                 };
                 let area = jadawel_core::model::MergedRange::clamped(r, c, r2, c2);
-                let report = self.session.paste(self.sheet, area, &clip, mode)?;
+                let sheet = self.sheet;
+                misfits = self.try_here(arabic, |session| {
+                    Ok(vec![session.paste(sheet, area, &clip, mode)?.range])
+                })?;
+                let report = self.session.paste(sheet, area, &clip, mode)?;
                 if report.formulas_as_values > 0 {
                     let (en, ar) = FORMULAS_AS_RESULTS;
                     notices.push(say(en, ar));
@@ -2243,6 +2447,10 @@ impl Editor {
                 }
                 if report.rules_kept {
                     let (en, ar) = RULES_KEPT;
+                    notices.push(say(en, ar));
+                }
+                if report.entries_left > 0 {
+                    let (en, ar) = ENTRIES_LEFT;
                     notices.push(say(en, ar));
                 }
                 if unread {
@@ -2263,6 +2471,9 @@ impl Editor {
         }
         if !notices.is_empty() {
             self.notice = Some(notices.join(" "));
+        }
+        if let Some(text) = misfits {
+            self.add_notice(text);
         }
         self.viewport.selection = Some(SelectionRange {
             anchor_row: range.end_row,
@@ -2689,12 +2900,15 @@ impl Editor {
     fn sync(&mut self, w: &Window) {
         // Whatever was typed is done.
         self.forget_pick(w);
+        self.clear_help(w);
+        self.adds_up = false;
         self.home = None;
         w.set_home_cell("".into());
         w.set_writes_formula(false);
         self.refresh_find(w);
         self.layout.set_rules(self.session.rules(self.sheet));
         self.sync_rules(w);
+        self.sync_entries(w);
         self.sync_old_results(w);
         self.sync_revision(w);
         self.sync_cut(w);
@@ -2764,7 +2978,9 @@ impl Editor {
             })
             .collect::<Vec<_>>()
             .join(" · ");
-        w.set_chart_summary(summary.into());
+        let pictures = self.picture_summary(w.get_ui_rtl());
+        let both = [summary, pictures].into_iter().filter(|s| !s.is_empty());
+        w.set_chart_summary(both.collect::<Vec<_>>().join(" · ").into());
         // Preserve the existing sheet list and its scroll position on cell edits.
         let names = w.get_sheets();
         if names.row_count() != book.sheets.iter().filter(|s| s.is_visible()).count()
@@ -2807,16 +3023,20 @@ impl Editor {
         } else {
             "".into()
         });
-        let (count, sum, average) = statistics(book, sheet, &areas);
-        w.set_selection_sum(sum);
-        w.set_selection_average(average);
-        w.set_count(count);
+        let statistics = statistics(book, sheet, &areas);
+        w.set_selection_sum(statistics.sum);
+        w.set_selection_average(statistics.average);
+        w.set_selection_smallest(statistics.smallest);
+        w.set_selection_largest(statistics.largest);
+        w.set_count(statistics.count);
         let raw = self
             .viewport
             .selection
             .and_then(|_| sheet.get_cell(r, c))
             .map(|cell| {
-                if cell.formula.is_some() || matches!(cell.value, CellValue::Number(_)) {
+                if let Some(picture) = cell.picture() {
+                    pictures::told(picture, w.get_ui_rtl())
+                } else if cell.formula.is_some() || matches!(cell.value, CellValue::Number(_)) {
                     book.input_text(cell)
                 } else {
                     let text = cell.value.to_plain_string();
@@ -2836,13 +3056,21 @@ impl Editor {
             .unwrap_or_default();
         w.set_draft(raw.as_str().into());
         w.set_original(raw.into());
+        let picture = sheet.get_cell(r, c).and_then(|cell| cell.picture());
         w.set_display_value(if self.viewport.selection.is_some() {
-            shown_text(book, self.sheet, r, c).into()
+            match picture {
+                Some(picture) => pictures::told(picture, w.get_ui_rtl()).into(),
+                None => shown_text(book, self.sheet, r, c).into(),
+            }
         } else {
             "".into()
         });
         let error = match sheet.get_cell(r, c).map(|cell| &cell.value) {
-            Some(CellValue::Error(error)) if self.viewport.selection.is_some() => error.as_str(),
+            Some(CellValue::Error(error))
+                if self.viewport.selection.is_some() && picture.is_none() =>
+            {
+                error.as_str()
+            }
             _ => "",
         };
         w.set_cell_error(error.into());
@@ -2966,6 +3194,7 @@ impl Editor {
         self.category_hints = jadawel_render::category_hints(&dl);
         self.cut_numbers.clone_from(&dl.cut_numbers);
         self.sync_narrow_note(w);
+        self.place_entries(w);
         w.set_chart_hover("".into());
         let pixmap = self.renderer.render(
             &dl,
@@ -3073,6 +3302,14 @@ mod arabic_text_tests {
 
         let undo_err = JadawelError::MalformedContent("Undo unavailable".into());
         let ar_undo = editor_error(&undo_err, true);
+        for (message, arabic) in [
+            (jadawel_core::edit::IN_TABLE_MESSAGE, "لا يوضع المجموع"),
+            (jadawel_core::edit::SHEET_END_MESSAGE, "ينتهي الجدول"),
+        ] {
+            let error = JadawelError::MalformedContent(message.into());
+            assert!(editor_error(&error, true).starts_with(arabic));
+            assert_eq!(editor_error(&error, false), message);
+        }
         assert!(
             ar_undo.contains("128") && ar_undo.contains("16 MiB"),
             "ar={ar_undo}"

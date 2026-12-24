@@ -45,14 +45,14 @@ pub(crate) use results::{
     add as add_results, own_parts, print as parts_print, read as read_results, List,
 };
 pub(crate) use rules::{
-    all_without, alone, can_sort, clear as clear_rules, for_copy as rules_for_copy,
-    has_lost as has_lost_rules, set as set_rules, sheet_with_rules, tidy as tidy_rules, written,
-    OwnRules,
+    all_without, alone, alone_of, can_sort, clear as clear_rules, clear_of,
+    for_copy as rules_for_copy, has_lost as has_lost_rules, set as set_rules, set_of, sheet_with,
+    sheet_with_rules, tidy as tidy_rules, written, Basis, Family, OwnRules,
 };
 pub(crate) use steps::{anchor, read_areas, relative, write_areas, Copied, Step};
 pub(crate) use xml::{child, elements, is_on, raw, tag_name, Edits};
 
-const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+pub(crate) const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
 /// The opened file. Undo steps share it.
@@ -211,6 +211,10 @@ impl SpecialCell {
             if name == "cm" && cell.spill.is_some() {
                 continue;
             }
+            // So does a cell with a picture.
+            if name == "vm" && cell.picture().is_some() {
+                continue;
+            }
             let value = node.attribute(name).and_then(|v| v.parse::<u32>().ok());
             if let Some(value) = value.filter(|v| *v > 0) {
                 special.attributes += &format!(" {name}=\"{value}\"");
@@ -279,6 +283,7 @@ fn print(sheet: &Sheet) -> u64 {
         cell.array_range.hash(&mut state);
         cell.spill.is_some().hash(&mut state);
         std::mem::discriminant(&cell.value).hash(&mut state);
+        cell.picture().map(|own| own.index).hash(&mut state);
         match &cell.value {
             CellValue::Empty => {}
             CellValue::Number(n) => n.to_bits().hash(&mut state),

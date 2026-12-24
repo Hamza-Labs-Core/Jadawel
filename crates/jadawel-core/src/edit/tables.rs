@@ -17,6 +17,9 @@ pub const TABLE_ROWS_MESSAGE: &str = "A table needs a row under its header.";
 /// Shown when a header or total row would split the cells beside a table.
 pub const TABLE_ROOM_MESSAGE: &str =
     "There is no room for this row. Make an empty row next to the table first.";
+/// Shown when a table that ends in the last row of a sheet is to get a total row.
+pub const SHEET_END_MESSAGE: &str =
+    "The table ends in the last row of the sheet, so there is no room for a total row.";
 
 /// The totals that a column can have, as files name them, with their code in `SUBTOTAL`.
 const TOTALS: [(&str, u32); 8] = [
@@ -377,7 +380,7 @@ impl EditSession {
                     ..TableCreateOptions::default()
                 },
             )?;
-            edit.set_up(sheet, id, setup)?;
+            edit.set_up(sheet, id, setup, &[])?;
             Ok(id)
         })
     }
@@ -386,10 +389,17 @@ impl EditSession {
     pub fn change_table(&mut self, sheet: usize, id: u32, setup: &TableSetup) -> Result<()> {
         self.ensure_editable()?;
         self.table(sheet, id)?;
-        self.as_one_step(|edit| edit.set_up(sheet, id, setup))
+        self.as_one_step(|edit| edit.set_up(sheet, id, setup, &[]))
     }
 
-    fn set_up(&mut self, sheet: usize, id: u32, setup: &TableSetup) -> Result<()> {
+    /// `sums` are the columns of the sheet that get a sum in a new total row.
+    pub(super) fn set_up(
+        &mut self,
+        sheet: usize,
+        id: u32,
+        setup: &TableSetup,
+        sums: &[u32],
+    ) -> Result<()> {
         let now = TableSetup::of(self.table(sheet, id)?);
         let name = setup.name.trim();
         let same = TableSetup {
@@ -408,7 +418,7 @@ impl EditSession {
             self.set_header_row(sheet, id, setup.header_row)?;
         }
         if setup.total_row != now.total_row {
-            self.set_total_row(sheet, id, setup.total_row, &setup.total_label)?;
+            self.set_total_row(sheet, id, setup.total_row, &setup.total_label, sums)?;
         }
         let options = |s: &TableSetup| {
             (
@@ -576,11 +586,22 @@ impl EditSession {
 
     /// Off, the row is emptied and the table remembers its totals. On, they come back, or
     /// else the first column gets the label and the last one a sum or a count, as in Excel.
-    fn set_total_row(&mut self, sheet: usize, id: u32, on: bool, label: &str) -> Result<()> {
+    /// With `sums` those columns get a sum instead of the last one.
+    fn set_total_row(
+        &mut self,
+        sheet: usize,
+        id: u32,
+        on: bool,
+        label: &str,
+        sums: &[u32],
+    ) -> Result<()> {
         let table = self.table(sheet, id)?.clone();
         let row = if on {
             let row = table.range.end_row + 1;
-            if row < MAX_EXCEL_ROWS && !self.is_free(sheet, row, &table) {
+            if row >= MAX_EXCEL_ROWS {
+                return Err(JadawelError::MalformedContent(SHEET_END_MESSAGE.into()));
+            }
+            if !self.is_free(sheet, row, &table) {
                 self.make_room(sheet, row, &table, true)?;
             }
             row
@@ -611,22 +632,27 @@ impl EditSession {
             let last = table.columns.len() - 1;
             for (index, column) in table.columns.iter().enumerate() {
                 let col = table.range.start_col + index as u32;
-                let (text, function) = if remembered {
+                let (text, function) = if sums.contains(&col) {
+                    (None, Some("sum".to_string()))
+                } else if remembered {
                     (
                         column.totals_row_label.clone(),
                         column.totals_row_function.clone(),
                     )
-                } else if index == last {
-                    let mut data = table.data_row_bounds().into_iter().flat_map(|(a, b)| a..=b);
-                    let numbers = data.any(|row| {
+                } else if index == last && sums.is_empty() {
+                    // Dates among the numbers would be added up too.
+                    let (mut numbers, mut dates) = (false, false);
+                    for row in table.data_row_bounds().into_iter().flat_map(|(a, b)| a..=b) {
                         let cell = wb.sheets[sheet].get_cell(row, col);
-                        cell.is_some_and(|cell| {
-                            matches!(cell.value, CellValue::Number(_))
-                                && !wb
-                                    .format_code_for(cell.style_id)
-                                    .is_some_and(crate::numfmt::is_calendar_date)
-                        })
-                    });
+                        let number = |cell: &&Cell| matches!(cell.value, CellValue::Number(_));
+                        if let Some(cell) = cell.filter(number) {
+                            let code = wb.format_code_for(cell.style_id);
+                            let is_date = code.is_some_and(crate::numfmt::is_calendar_date);
+                            numbers |= !is_date;
+                            dates |= is_date;
+                        }
+                    }
+                    let numbers = numbers && !dates;
                     (
                         None,
                         Some(if numbers { "sum" } else { "count" }.to_string()),

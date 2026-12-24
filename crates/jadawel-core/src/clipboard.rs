@@ -8,6 +8,7 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use crate::edit::copy_rules::CopiedRules;
+use crate::edit::entries::CopiedEntries;
 use crate::edit::MAX_RANGE_EDIT_CELLS;
 use crate::model::{
     BorderEdge, BorderLineStyle, CellError, CellStyle, CellValue, Color, HorizontalAlign,
@@ -45,6 +46,8 @@ pub struct Clip {
     /// The formatting rules of the cells. `None` if the copy does not say, and then the
     /// cells it lands on keep theirs.
     pub(crate) rules: Option<CopiedRules>,
+    /// The rules that say what may be typed in them.
+    pub(crate) entries: CopiedEntries,
     /// Not from this workbook: names, tables and other sheets are not the same here.
     pub(crate) foreign: bool,
     /// Reading stopped at the most cells that one paste can take.
@@ -63,6 +66,7 @@ pub(crate) struct ClipCell {
     pub lost: Option<Lost>,
     /// A result of a copied formula in another cell, which fills this one again.
     pub spilled: bool,
+    pub picture: Option<Arc<crate::picture::CellPicture>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -175,6 +179,7 @@ impl Clip {
             source_styles: vec![0],
             formatted,
             rules: None,
+            entries: CopiedEntries::default(),
             foreign,
             too_large: false,
         }
@@ -283,6 +288,8 @@ impl Clip {
         };
         let index = wb.sheets.iter().position(|page| std::ptr::eq(page, sheet));
         clip.rules = index.map(|index| CopiedRules::placed(wb, index, place));
+        let entries = index.map(|index| CopiedEntries::placed(wb, index, place));
+        clip.entries = entries.unwrap_or_default();
         // An array formula is copied as one only if all of it is.
         let whole = |array: &MergedRange| {
             rows.holds(array.start_row, array.end_row) && cols.holds(array.start_col, array.end_col)
@@ -337,6 +344,7 @@ impl Clip {
                     hyperlink: cell.hyperlink.clone(),
                     lost: None,
                     spilled: false,
+                    picture: cell.picture().cloned(),
                 },
             );
         }
@@ -1091,6 +1099,7 @@ fn read_xml_spreadsheet(xml: &str, text: Option<&str>) -> Option<Clip> {
                     hyperlink: link.and_then(|target| external_link(&target)),
                     lost,
                     spilled: false,
+                    picture: None,
                 },
             );
             if !room {
@@ -2209,6 +2218,7 @@ impl HtmlTable {
                 array: None,
                 lost,
                 spilled: attribute(&cell.attrs, SPILLED).is_some(),
+                picture: None,
             },
         );
     }

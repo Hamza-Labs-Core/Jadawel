@@ -53,7 +53,10 @@ impl Book {
         }
     }
     fn part(mut self, path: &str, ty: &str, data: impl Into<Vec<u8>>) -> Self {
-        self.types += &format!(r#"<Override PartName="/{path}" ContentType="{ty}"/>"#);
+        // A part that is replaced already has its type. Two would make the file a damaged one.
+        if !self.parts.contains_key(path) {
+            self.types += &format!(r#"<Override PartName="/{path}" ContentType="{ty}"/>"#);
+        }
         self.file(path, data)
     }
     fn file(mut self, path: &str, data: impl Into<Vec<u8>>) -> Self {
@@ -291,7 +294,10 @@ fn a_text_box_inside_a_chart_does_not_clash_with_a_later_sheet_drawing() {
         .drawing("drawing3.xml", &anchored("", &shape(2, "")), &[])
         .text_box_in_chart()
         .build("textbox-and-shape");
-    let saved = save(&open(&source), "textbox-and-shape");
+    let session = open(&source);
+    let undrawn = |sheet: usize| session.workbook().sheets[sheet].has_undrawn();
+    assert_eq!((undrawn(0), undrawn(1)), (false, true));
+    let saved = save(&session, "textbox-and-shape");
     assert_eq!(
         saved["xl/drawings/drawing2.xml"],
         unpack(&source)["xl/drawings/drawing2.xml"]
@@ -1020,6 +1026,30 @@ fn parts_beyond_the_limit_are_left_out_when_opening() {
     let saved = save(&EditSession::from_workbook(workbook), "over-the-limit-new");
     assert!(!saved.contains_key("xl/media/image1.png"));
     assert_eq!(names(drawing(&saved, 1)), ["Picture 3", "Chart 4"]);
+}
+
+#[test]
+fn a_picture_does_not_take_the_place_of_a_chart() {
+    // The picture and the chart after it are too large to be there both.
+    let limits = SecurityLimits {
+        max_drawing_bytes: 2 << 20,
+        ..Default::default()
+    };
+    let note = format!("<!--{}-->", "x".repeat(1 << 20));
+    let source = three_objects("../media/image1.png")
+        .chart("Sheet1", &note)
+        .file("xl/media/image1.png", photo(1))
+        .build("a-chart-first");
+    let mut session = EditSession::open(&source, Some("book.xlsx"), &limits).unwrap();
+    let sheet = &session.workbook().sheets[0];
+    assert_eq!(sheet.charts.len(), 1);
+    assert!(sheet.images[0].picture.is_none());
+    assert!(sheet.images[1].picture.is_some());
+    // The chart is in the file after a change, too.
+    session.set_cell_input(0, 0, 0, "5").unwrap();
+    let saved = save(&session, "a-chart-first");
+    assert!(saved["xl/charts/chart1.xml"].len() > 1 << 20);
+    assert!(names(drawing(&saved, 1)).contains(&"Chart 4"));
 }
 
 #[test]

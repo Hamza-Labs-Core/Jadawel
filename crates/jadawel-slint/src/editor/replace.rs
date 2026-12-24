@@ -9,7 +9,7 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
     let weak = win.as_weak();
     let model = editor.clone();
     win.global::<FindBar>().on_replace(move |all| {
-        if let Some(w) = weak.upgrade().filter(|w| !w.get_update_installing()) {
+        if let Some(w) = weak.upgrade().filter(can_change) {
             model.borrow_mut().replace(&w, all);
         }
     });

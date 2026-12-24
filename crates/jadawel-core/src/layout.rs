@@ -6,6 +6,10 @@
 //! text overflow into empty neighboring cells, and emits a renderer-agnostic
 //! [`DisplayList`] with zero GUI dependencies.
 
+mod long;
+
+pub use long::LongText;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tracing::trace;
@@ -175,6 +179,11 @@ pub struct Viewport {
     pub filled: Option<MergedRange>,
     /// The cells that were picked for the formula that is being typed.
     pub pointed: Option<MergedRange>,
+    /// The cells that the formula names, each with its color.
+    pub named: Vec<(MergedRange, Color)>,
+    /// A part of a printed page: text that starts on another page goes on here, however
+    /// many empty cells it runs over.
+    pub on_paper: bool,
 }
 
 impl Default for Viewport {
@@ -193,6 +202,8 @@ impl Default for Viewport {
             current_find_match: None,
             filled: None,
             pointed: None,
+            named: Vec::new(),
+            on_paper: false,
         }
     }
 }
@@ -313,6 +324,15 @@ pub enum DisplayCommand {
         name: String,
         description: Option<String>,
     },
+    /// A picture in this box, before it is turned.
+    DrawPicture {
+        rect: Rect,
+        picture: crate::picture::Picture,
+        /// It is the content of a cell, and the box is that cell.
+        in_cell: Option<crate::picture::InCell>,
+        name: String,
+        description: Option<String>,
+    },
     DrawChartPlaceholder {
         rect: Rect,
         chart: ChartModel,
@@ -363,6 +383,8 @@ pub struct DisplayList {
     /// Cells that show `####`, because their number does not fit. A merged cell is there
     /// with its first one.
     pub cut_numbers: Vec<(u32, u32)>,
+    /// Cells whose result may be out of date, in the same way.
+    pub old_cells: Vec<(u32, u32)>,
     pub commands: Vec<DisplayCommand>,
 }
 
@@ -372,6 +394,7 @@ struct FrameBudget {
     cells_left: usize,
     truncated: bool,
     cut_numbers: Vec<(u32, u32)>,
+    old_cells: Vec<(u32, u32)>,
 }
 
 /// Piecewise constant custom-size span `(start..=end)` for `SparseAxis`.
@@ -879,6 +902,36 @@ impl GridLayout {
         self.cols.offset_of(col)
     }
 
+    /// Where a chart or a picture is on the sheet: its start, its top, its width and its
+    /// height, at a zoom of 100%. A right-to-left sheet counts from the right.
+    pub fn place_of(&self, anchor: &crate::model::DrawingAnchor) -> [f64; 4] {
+        let edge = |axis: &SparseAxis, index: u32, offset: f32| {
+            let start = axis.offset_of(index);
+            // It cannot be further in the cell than the cell is wide.
+            let size = axis.offset_of(index.saturating_add(1)) - start;
+            start + f64::from(offset).clamp(0., size.max(0.))
+        };
+        let (dx, dy) = anchor.from_offset;
+        let (x, y) = match anchor.is_absolute {
+            true => (f64::from(dx), f64::from(dy)),
+            false => (
+                edge(&self.cols, anchor.from_col, dx),
+                edge(&self.rows, anchor.from_row, dy),
+            ),
+        };
+        let right = edge(&self.cols, anchor.to_col, anchor.to_offset.0);
+        let bottom = edge(&self.rows, anchor.to_row, anchor.to_offset.1);
+        let size = |own: Option<f32>, end: f64, start: f64| {
+            own.map_or_else(|| (end - start).max(0.), f64::from)
+        };
+        [
+            x,
+            y,
+            size(anchor.width_px, right, x),
+            size(anchor.height_px, bottom, y),
+        ]
+    }
+
     pub fn row_at_y(&self, sheet_y: f64) -> u32 {
         self.rows.index_at(sheet_y)
     }
@@ -1127,6 +1180,7 @@ impl GridLayout {
             cells_left: MAX_FRAME_CELLS,
             truncated: false,
             cut_numbers: Vec::new(),
+            old_cells: Vec::new(),
         };
 
         let body_clip = Rect::new(
@@ -1398,6 +1452,7 @@ impl GridLayout {
             visible_col_range: (scroll_col_start, scroll_col_end),
             cells_truncated: budget.truncated,
             cut_numbers: budget.cut_numbers,
+            old_cells: budget.old_cells,
             commands: cmds,
         }
     }
@@ -1529,10 +1584,10 @@ impl GridLayout {
                     .tables
                     .iter()
                     .filter(|t| {
+                        let is_beside = t.range.start_col > c_end || t.range.end_col < c_start;
                         t.range.start_row <= r_end
                             && t.range.end_row >= r_start
-                            && t.range.start_col <= c_end
-                            && t.range.end_col >= c_start
+                            && (vp.on_paper || !is_beside)
                     })
                     .map(|t| {
                         let def_idx = t.style_id.as_deref().map(|id| {
@@ -1589,6 +1644,7 @@ impl GridLayout {
         };
         let mut next_end = u32::MAX;
 
+        let long = (vp.on_paper).then(|| LongText::new(self, wb, sheet));
         'rows: for r in r_start..=r_end {
             let row_h = sheet.row_height_px(r) * zoom;
             if row_h <= 0.0 {
@@ -1642,7 +1698,13 @@ impl GridLayout {
                     .unwrap_or_else(|| sheet.get_cell(r, col))
             };
 
-            for c in c_start..=c_end {
+            let (before, after) = match &long {
+                Some(long) => self.reaching(long, wb, sheet, r, c_start, c_end),
+                None => (None, None),
+            };
+            for c in before.into_iter().chain(c_start..=c_end).chain(after) {
+                // Only the text of such a cell gets here.
+                let is_outside = c < c_start || c > c_end;
                 let col_w = sheet.col_width_px(c) * zoom;
                 if col_w <= 0.0 {
                     continue;
@@ -1686,7 +1748,7 @@ impl GridLayout {
                 };
                 let table_hit = if row_tables.is_empty() {
                     None
-                } else if anchor_r == r && anchor_c == c {
+                } else if anchor_r == r && anchor_c == c && !is_outside {
                     col_table_map[(c - c_start) as usize].map(|idx| &visible_tables[idx])
                 } else {
                     visible_tables
@@ -1700,7 +1762,13 @@ impl GridLayout {
                 } else {
                     None
                 };
-                let look = looks.get(&(anchor_r, anchor_c)).map(|look| &**look);
+                let own_look = if is_outside {
+                    self.look(wb, r, c)
+                } else {
+                    None
+                };
+                let look = looks.get(&(anchor_r, anchor_c)).or(own_look.as_ref());
+                let look = look.map(|look| &**look);
                 if cell_opt.is_some()
                     || table_hit.is_some()
                     || empty_style.is_some()
@@ -1721,16 +1789,19 @@ impl GridLayout {
                     }
                     let style: &crate::model::CellStyle = style_cow.as_ref();
 
-                    if let Some(bg) = style.fill.background {
+                    if let Some(bg) = style.fill.background.filter(|_| !is_outside) {
                         cmds.push(DisplayCommand::FillRect { rect, color: bg });
                     }
-                    if let Some(bar) = look.and_then(|look| look.bar) {
+                    if let Some(bar) = look.and_then(|look| look.bar).filter(|_| !is_outside) {
                         self.emit_bar(cmds, bar, rect, zoom, style.fill.background);
                     }
 
                     // Every cell of a merged one keeps its own lines. Those on the far
                     // sides belong to the last row and column.
                     let mut borders = style.borders;
+                    if is_outside {
+                        borders = Default::default();
+                    }
                     if let Some(m) = merge {
                         let far = |r: u32, c: u32| {
                             let cell = sheet.get_cell(r, c);
@@ -1791,7 +1862,8 @@ impl GridLayout {
                             Some(code) => wb.format_with_code(&cell.value, code),
                             None => wb.format_cell_styled(&cell.value, cell.style_id),
                         };
-                        if self.is_old(sheet, r, c) {
+                        if !is_outside && self.is_old(sheet, r, c) {
+                            budget.old_cells.push((anchor_r, anchor_c));
                             text_cmds.push(DisplayCommand::DrawMark {
                                 rect,
                                 size: (7.0 * zoom).min(rect.w / 2.0).min(rect.h / 2.0),
@@ -1815,6 +1887,27 @@ impl GridLayout {
                         }
                         if look.is_some_and(|look| look.hides_value) {
                             formatted.text.clear();
+                        }
+                        if let Some(own) = cell.picture() {
+                            formatted.text.clear();
+                            let gap = zoom.min(rect.w / 2.0).min(rect.h / 2.0);
+                            if !is_outside && rect.w > 0.0 && rect.h > 0.0 {
+                                text_cmds.push(DisplayCommand::DrawPicture {
+                                    rect: Rect::new(
+                                        rect.x + gap,
+                                        rect.y + gap,
+                                        rect.w - 2.0 * gap,
+                                        rect.h - 2.0 * gap,
+                                    ),
+                                    picture: own.picture.clone(),
+                                    in_cell: Some(crate::picture::InCell {
+                                        across: style.alignment.horizontal,
+                                        down: style.alignment.vertical,
+                                    }),
+                                    name: crate::model::format_cell_ref(anchor_r, anchor_c),
+                                    description: own.description.clone(),
+                                });
+                            }
                         }
                         if !formatted.text.is_empty() {
                             // Cap text length to Excel's 32,767 char limit before display list emission.
@@ -1864,6 +1957,7 @@ impl GridLayout {
                                     pane_col_min,
                                     pane_col_max,
                                     zoom,
+                                    vp.on_paper.then_some(vp.width),
                                 )
                             } else {
                                 rect
@@ -1973,11 +2067,14 @@ impl GridLayout {
             }
         }
 
-        let marked = [(vp.filled, false), (vp.pointed, true)];
-        let marked = marked
-            .into_iter()
-            .filter_map(|(area, is_pointed)| Some((area?, is_pointed)));
-        for (area, is_pointed) in marked.filter(|(area, _)| {
+        // The cells that are being picked have a frame of their own.
+        let named = (vp.named.iter())
+            .filter(|(area, _)| Some(*area) != vp.pointed)
+            .map(|&(area, color)| (area, Some((color, false))));
+        let marked = (vp.filled.map(|area| (area, None)).into_iter())
+            .chain(named)
+            .chain(vp.pointed.map(|area| (area, Some((POINTED, true)))));
+        for (area, frame) in marked.filter(|(area, _)| {
             area.start_row <= r_end
                 && area.end_row >= r_start
                 && area.start_col <= c_end
@@ -1994,23 +2091,23 @@ impl GridLayout {
             let end = x(area.end_col.min(c_end).saturating_add(1)) + beyond(area.end_col <= c_end);
             let (a, b) = (self.map_x(start, 0.0, vp), self.map_x(end, 0.0, vp));
             let rect = Rect::new(a.min(b), top, (a - b).abs(), bottom - top);
-            if !is_pointed {
+            let Some((color, dashed)) = frame else {
                 overlay_cmds.push(DisplayCommand::DrawSelectionBorder {
                     rect,
                     is_active: false,
                 });
                 continue;
-            }
+            };
             overlay_cmds.push(DisplayCommand::FillRect {
                 rect,
-                color: Color::rgba(POINTED.r, POINTED.g, POINTED.b, 40),
+                color: Color::rgba(color.r, color.g, color.b, 40),
             });
             // Within its cells, so that the sides at the edge of the grid are seen.
             overlay_cmds.push(DisplayCommand::StrokeRect {
                 rect: Rect::new(rect.x + 1., rect.y + 1., rect.w - 2., rect.h - 2.),
                 width: 2.,
-                color: POINTED,
-                dashed: true,
+                color,
+                dashed,
             });
         }
 
@@ -2019,8 +2116,78 @@ impl GridLayout {
         cmds.extend(overlay_cmds);
     }
 
+    /// Where the text of a cell ends on the sheet when it is this wide, if it goes on over
+    /// empty cells towards the last column. It does so exactly as it is drawn. The cells
+    /// after it can still stop it.
+    pub fn text_end(
+        &self,
+        col: u32,
+        cell: &crate::model::Cell,
+        style: &crate::model::CellStyle,
+        text: &str,
+        width: f64,
+    ) -> Option<f64> {
+        let alignment = &style.alignment;
+        let is_number = matches!(cell.value, CellValue::Number(_));
+        if is_number || alignment.wrap_text || alignment.text_rotation != 0 {
+            return None;
+        }
+        let order = alignment.reading_order;
+        let h_align = resolve_h_align(
+            alignment.horizontal,
+            &cell.value,
+            self.right_to_left,
+            order,
+            resolve_base_rtl(&cell.value, text, order),
+        );
+        let (left, right) = goes_on(h_align);
+        if !(if self.right_to_left { left } else { right }) {
+            return None;
+        }
+        let (from, to) = (self.col_offset(col), self.col_offset(col + 1));
+        let start = match h_align {
+            // Half of what does not fit is on the other side.
+            HorizontalAlign::Center => (from + to - width) / 2.0,
+            _ => from + f64::from(f32::from(alignment.indent) * INDENT_PX),
+        };
+        Some(start + width + 8.0)
+    }
+
+    /// The nearest cells beside these columns, if their text can be long enough to come
+    /// as far as here.
+    fn reaching(
+        &self,
+        long: &LongText,
+        wb: &Workbook,
+        sheet: &Sheet,
+        row: u32,
+        first: u32,
+        last: u32,
+    ) -> (Option<u32>, Option<u32>) {
+        let shows = |cell: &&crate::model::Cell| !cell.value.is_empty();
+        let before = sheet.cells.range((row, 0)..(row, first)).rev();
+        let before = before.map(|(at, cell)| (at.1, cell)).find(|c| shows(&c.1));
+        let after = (row, last.saturating_add(1))..=(row, u32::MAX);
+        let after = sheet.cells.range(after);
+        let after = after.map(|(at, cell)| (at.1, cell)).find(|c| shows(&c.1));
+        let reaches = |col: u32, cell: &crate::model::Cell, gap: f64| {
+            let longest = long.most(wb, cell);
+            longest.is_some_and(|longest| longest > gap) && self.merges.get(row, col).is_none()
+        };
+        let before = before.filter(|&(col, cell)| {
+            let gap = self.cols.offset_of(first) - self.cols.offset_of(col + 1);
+            reaches(col, cell, gap)
+        });
+        let after = after.filter(|&(col, cell)| {
+            let gap = self.cols.offset_of(col) - self.cols.offset_of(last.saturating_add(1));
+            reaches(col, cell, gap)
+        });
+        (before.map(|c| c.0), after.map(|c| c.0))
+    }
+
     /// Expands a cell's horizontal text clip rect into adjacent empty, unmerged
-    /// cells (up to 16 columns) within the same freeze-pane strip.
+    /// cells (up to 16 columns, or on `paper` of this width to its edges) within the
+    /// same freeze-pane strip.
     #[allow(clippy::too_many_arguments)]
     fn compute_overflow_clip_rect<'a>(
         &self,
@@ -2033,7 +2200,10 @@ impl GridLayout {
         pane_col_min: u32,
         pane_col_max: u32,
         zoom: f32,
+        paper: Option<f32>,
     ) -> Rect {
+        let most = paper.map_or(16, |_| crate::model::MAX_EXCEL_COLS);
+        let edge = paper.unwrap_or(f32::MAX);
         let is_empty_neighbor = |c: u32| -> bool {
             if self.merges.get(row, c).is_some() {
                 return false;
@@ -2074,15 +2244,14 @@ impl GridLayout {
         let mut x0 = cell_rect.x;
         let mut x1 = cell_rect.right();
 
-        let expand_right = matches!(
-            h_align,
-            HorizontalAlign::Left | HorizontalAlign::Center | HorizontalAlign::General
-        );
-        let expand_left = matches!(h_align, HorizontalAlign::Right | HorizontalAlign::Center);
+        let (expand_left, expand_right) = goes_on(h_align);
 
         if expand_right {
             let mut cur = col;
-            for _ in 0..16 {
+            for _ in 0..most {
+                if x1 >= edge {
+                    break;
+                }
                 let Some(next) = step_visual_right(cur) else {
                     break;
                 };
@@ -2095,7 +2264,10 @@ impl GridLayout {
         }
         if expand_left {
             let mut cur = col;
-            for _ in 0..16 {
+            for _ in 0..most {
+                if paper.is_some() && x0 <= 0.0 {
+                    break;
+                }
                 let Some(prev) = step_visual_left(cur) else {
                     break;
                 };
@@ -2129,25 +2301,39 @@ impl GridLayout {
         };
 
         let anchor_to_rect = |a: &crate::model::DrawingAnchor| -> Rect {
-            let y0 = hdr_h + ((self.rows.offset_of(a.from_row) - scroll_y) as f32) * zoom;
-            let h = a.height_px.map(|px| px * zoom).unwrap_or_else(|| {
-                let y1 = hdr_h
-                    + ((self.rows.offset_of(a.to_row.saturating_add(1)) - scroll_y) as f32) * zoom;
-                (y1 - y0).max(64.0 * zoom)
-            });
-            let gx0 = ((self.cols.offset_of(a.from_col) - scroll_x) as f32) * zoom;
-            let w = a.width_px.map(|px| px * zoom).unwrap_or_else(|| {
-                let gx1 =
-                    ((self.cols.offset_of(a.to_col.saturating_add(1)) - scroll_x) as f32) * zoom;
-                (gx1 - gx0).max(120.0 * zoom)
-            });
-            let x = self.map_x(gx0, w, vp);
-            Rect::new(x, y0, w, h)
+            let [x, y, w, h] = self.place_of(a);
+            let y = hdr_h + ((y - scroll_y) as f32) * zoom;
+            let (w, h) = ((w as f32) * zoom, (h as f32) * zoom);
+            Rect::new(self.map_x(((x - scroll_x) as f32) * zoom, w, vp), y, w, h)
         };
 
-        for img in &sheet.images {
+        for img in sheet.images.iter().filter(|img| !img.is_hidden) {
             let rect = anchor_to_rect(&img.anchor);
-            if rect.intersects(clip) {
+            // Its rows or columns are hidden.
+            if rect.w < 0.1 || rect.h < 0.1 {
+                continue;
+            }
+            if let Some(picture) = &img.picture {
+                let (x, y) = (rect.x + rect.w / 2., rect.y + rect.h / 2.);
+                let half = rect.w.hypot(rect.h) / 2.;
+                let around = match picture.turn == 0. {
+                    true => rect,
+                    false => Rect::new(x - half, y - half, half * 2., half * 2.),
+                };
+                let rect = match picture.is_on_its_side() {
+                    true => Rect::new(x - rect.h / 2., y - rect.w / 2., rect.h, rect.w),
+                    false => rect,
+                };
+                if around.intersects(clip) {
+                    cmds.push(DisplayCommand::DrawPicture {
+                        rect,
+                        picture: picture.clone(),
+                        in_cell: None,
+                        name: img.name.clone(),
+                        description: img.description.clone(),
+                    });
+                }
+            } else if rect.intersects(clip) {
                 cmds.push(DisplayCommand::DrawImagePlaceholder {
                     rect,
                     name: img.name.clone(),
@@ -2157,7 +2343,7 @@ impl GridLayout {
         }
         for (ordinal, ch) in sheet.charts.iter().enumerate() {
             let rect = anchor_to_rect(&ch.anchor);
-            if rect.intersects(clip) {
+            if rect.w >= 0.1 && rect.h >= 0.1 && rect.intersects(clip) {
                 cmds.push(DisplayCommand::DrawChartPlaceholder {
                     rect,
                     chart: ch.resolved(wb, sheet),
@@ -2329,6 +2515,16 @@ fn resolve_base_rtl(value: &CellValue, text: &str, reading_order: u8) -> bool {
         2 => true,
         1 => false,
         _ => is_rtl_text(text),
+    }
+}
+
+/// Whether a text that is too long goes on over the cells to its left and to its right.
+fn goes_on(h_align: HorizontalAlign) -> (bool, bool) {
+    match h_align {
+        HorizontalAlign::Center => (true, true),
+        HorizontalAlign::Right => (true, false),
+        HorizontalAlign::Left | HorizontalAlign::General => (false, true),
+        HorizontalAlign::Justify | HorizontalAlign::Fill => (false, false),
     }
 }
 

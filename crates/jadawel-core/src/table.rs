@@ -11,6 +11,7 @@ use crate::model::{
     default_theme_colors, parse_cell_ref, BorderEdge, BorderLineStyle, CellStyle, Color,
     MergedRange, Sheet, Workbook,
 };
+use crate::xml_text::looks_written;
 
 /// Maximum length of an Excel table name (in characters).
 pub const MAX_TABLE_NAME_CHARS: usize = 255;
@@ -439,13 +440,16 @@ fn column_name(text: &str, longest: usize) -> String {
     }
     let mut out = String::with_capacity(text.len());
     let mut room = longest;
-    for ch in shown.replace("\r\n", "\n").chars() {
+    let shown = shown.replace("\r\n", "\n");
+    for (at, ch) in shown.char_indices() {
         if ch.len_utf16() > room {
             break;
         }
         room -= ch.len_utf16();
         match ch {
             '\r' => out.push_str("_x000a_"),
+            // It would be read as another letter.
+            '_' if looks_written(&shown[at + 1..], char::is_control) => out.push_str("_x005F_"),
             _ if ch.is_control() => out.push_str(&format!("_x{:04x}_", ch as u32)),
             _ => out.push(ch),
         }

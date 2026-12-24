@@ -1460,6 +1460,7 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             w.push_str("\"")?;
         }
         w.push_str(">")?;
+        w.push_str(sheet.page_parts.first())?;
         w.push_str("<sheetViews><sheetView workbookViewId=\"0\"")?;
         if sheet.right_to_left {
             w.push_str(" rightToLeft=\"1\"")?;
@@ -1882,11 +1883,17 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             }
             w.push_str("</mergeCells>")?;
         }
-        let rules = crate::keep::written(wb, idx, true);
-        if let Some(rules) = &rules {
-            w.charge_nodes(rules.old.matches('<').count())?;
-            w.push_str(&rules.old)?;
+        let mut new_rules = String::new();
+        for family in [crate::keep::Family::Formats, crate::keep::Family::Entries] {
+            if let Some(rules) = crate::keep::written(wb, idx, true, family) {
+                w.charge_nodes(rules.old.matches('<').count())?;
+                w.push_str(&rules.old)?;
+                new_rules += &rules.new;
+            }
         }
+        let page = sheet.page_parts.last();
+        w.charge_nodes(page.matches('<').count())?;
+        w.push_str(&page)?;
         if sheet.drawing_parts.is_some() || !sheet.charts.is_empty() {
             w.charge_nodes(1)?;
             w.push_str(&format!(r#"<drawing r:id="{drawing_id}"/>"#))?;
@@ -1908,7 +1915,6 @@ pub(crate) fn rebuild(wb: &Workbook, kind: ExcelKind, budget: Budget) -> Result<
             }
             w.push_str("</tableParts>")?;
         }
-        let new_rules = rules.map_or(String::new(), |rules| rules.new);
         w.charge_nodes(new_rules.matches('<').count())?;
         if let Some(raw) = &sheet.filter_parts.extensions {
             w.charge_nodes(raw.matches('<').count())?;
@@ -2755,9 +2761,11 @@ pub fn write_bytes_atomic(
             return Err(err.into());
         }
     } else {
-        let link_res = fs::hard_link(&temp, target);
-        let _ = fs::remove_file(&temp);
-        match link_res {
+        let published = crate::new_name::publish(&temp, target);
+        if published.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        match published {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                 return Err(JadawelError::SecurityLimit(
@@ -2769,7 +2777,8 @@ pub fn write_bytes_atomic(
     }
     #[cfg(unix)]
     {
-        fs::File::open(parent)?.sync_all()?;
+        // The file is there, also on a drive that cannot flush a folder.
+        let _ = fs::File::open(parent).and_then(|dir| dir.sync_all());
     }
     Ok(())
 }
@@ -2841,8 +2850,53 @@ fn same_file_identity(a: &Path, b: &Path) -> bool {
 mod tests {
     use super::*;
     use crate::edit::{EditSession, StylePatch};
+    #[cfg(not(target_arch = "wasm32"))]
+    use crate::new_name::stick;
     use crate::parser::parse_bytes;
     use crate::security::SecurityLimits;
+
+    /// USB sticks with exFAT or FAT32 refuse every hard link.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_new_file_is_saved_without_hard_links() {
+        let folder = std::env::temp_dir().join(format!("jadawel-stick-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir(&folder).unwrap();
+        let count = || fs::read_dir(&folder).unwrap().count();
+        let session = EditSession::new_blank(false);
+        let (book, text) = (folder.join("مصنف.xlsx"), folder.join("مصنف.csv"));
+        stick::pretend(|| save_xlsx_atomic(session.workbook(), &book, None, false)).unwrap();
+        stick::pretend(|| write_bytes_atomic(b"1,2", &text, None, false)).unwrap();
+        let limits = SecurityLimits::default();
+        parse_bytes(&fs::read(&book).unwrap(), Some("a.xlsx"), &limits).unwrap();
+        // One that is there stays, and nothing is left beside it.
+        assert!(write_bytes_atomic(b"late", &text, None, false).is_err());
+        // Not even one that came after the look at the name.
+        let late = folder.join("late");
+        fs::write(&late, b"late").unwrap();
+        assert!(stick::pretend(|| crate::new_name::publish(&late, &text)).is_err());
+        fs::remove_file(&late).unwrap();
+        assert_eq!(fs::read(&text).unwrap(), b"1,2");
+        assert_eq!(count(), 2);
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_new_file_is_saved_in_a_folder_with_a_long_path() {
+        let root = std::env::temp_dir().join(format!("jadawel-long-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let folder = (0..6).fold(root.clone(), |path, _| {
+            path.join("long name ".repeat(5) + "x")
+        });
+        assert!(folder.as_os_str().len() > 300);
+        fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("new.csv");
+        write_bytes_atomic(b"whole", &file, None, false).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"whole");
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn xlsx_round_trip_preserves_arabic_rtl_formulas_styles_merges_and_freeze_panes() {

@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: MPL-2.0
+// Help with a formula while it is typed: what a word could become, the arguments of the
+// function at the caret, and a window with all functions.
+import { Tokens, Icon, AppIcons } from "@maktab-kit/kit.slint";
+import { Label, DialogButton, Field } from "widgets.slint";
+import { Card } from "format-dialogs.slint";
+
+/// A line of a list: a function, a name or a value, and what it is.
+export struct HelpLine { name: string, note: string }
+/// A piece of `SUM(number1, [number2])`.
+export struct HelpPart { text: string, current: bool }
+/// Cells that the formula names, with the color of their frame.
+export struct HelpCells { text: string, shade: color }
+
+export global FormulaHelp {
+    /// What could stand at the caret.
+    in property <[HelpLine]> offers;
+    /// The one that the arrows are on, or -1.
+    in-out property <int> chosen: -1;
+    /// The function whose arguments are typed, or nothing.
+    in property <string> called;
+    in property <[HelpPart]> parts;
+    /// The argument at the caret.
+    in property <string> argument;
+    in property <string> note;
+    in property <[HelpCells]> cells;
+    /// The card was closed for this cell.
+    in-out property <bool> closed;
+    /// The caret is at this byte. -1 if no formula is typed, and -2 if a part of it is selected.
+    callback refresh(int);
+    /// Put an offer in the place of the word at the caret. Returns where the caret goes, or -1.
+    callback accept(int, int) -> int;
+    /// Write a function at the caret. Returns where the caret goes, or -1.
+    callback insert(string, int) -> int;
+    /// Whether a function can be written in this text.
+    pure callback takes-function(string) -> bool;
+    /// Add up the numbers here. Returns where the caret goes in a formula that is open then,
+    /// -1 if all is done, and -2 if there is a message.
+    callback auto-sum() -> int;
+
+    /// The window with all functions: the kinds, and the functions that are listed.
+    in property <[string]> kinds;
+    in property <[HelpLine]> functions;
+    in property <[HelpPart]> about-parts;
+    in property <string> about-note;
+    in property <string> about-example;
+    in property <string> about-result;
+    /// The cells that the examples are about, A1 to D6.
+    in property <[string]> sample;
+    /// List the functions of a kind, 0 for all, that have this text in their name or note.
+    callback search(string, int);
+    /// Tell more about one of the listed functions.
+    callback show(int);
+}
+
+/// `SUM(number1, [number2])`, from left to right also in Arabic.
+component Signature inherits Rectangle {
+    in property <[HelpPart]> parts;
+    height: 20px; clip: true;
+    accessible-role: none;
+    HorizontalLayout {
+        x: Tokens.rtl ? parent.width - self.width : 0px; width: self.preferred-width; height: 100%;
+        for part in root.parts: Text {
+            text: part.text; font-size: 12.5px; vertical-alignment: center; accessible-role: none;
+            font-weight: part.current ? 700 : 500; color: part.current ? Tokens.accent-ink : Tokens.ink;
+        }
+    }
+}
+
+/// A list whose lines are only there while they show.
+component Lines inherits Rectangle {
+    in property <[HelpLine]> lines;
+    in property <int> chosen;
+    in property <bool> has-focus;
+    in property <length> name-width: 128px;
+    /// What a function does stands below its name, with all of the width.
+    in property <bool> two-lines;
+    callback pick(int);
+    callback done(int);
+    private property <length> line: root.two-lines ? 42px : 28px;
+    private property <int> count: root.lines.length;
+    clip: true;
+    accessible-role: list; accessible-item-count: root.count;
+    // The chosen one stays in view.
+    changed chosen => { root.show-chosen(); }
+    changed count => { scroller.content-y = 0px; root.show-chosen(); }
+    function show-chosen() {
+        if (root.chosen >= 0) {
+            scroller.content-y = min(0px, min(root.height - (root.chosen + 1) * root.line, max(0px - root.chosen * root.line, scroller.content-y)));
+        }
+    }
+    scroller := Flickable {
+        width: 100%; height: 100%;
+        content-width: self.width; content-height: max(self.height, root.count * root.line);
+        for slot in ceil(root.height / root.line) + 1: Rectangle {
+            property <int> i: slot + max(0, floor(-1 * scroller.content-y / root.line));
+            property <string> name: self.i < root.count ? root.lines[self.i].name : "";
+            property <string> note: self.i < root.count ? root.lines[self.i].note : "";
+            visible: self.i < root.count;
+            y: self.i * root.line; height: root.line; border-radius: 4px;
+            background: self.i == root.chosen ? (root.has-focus ? Tokens.accent-soft : Tokens.control) : area.has-hover ? Tokens.surface : transparent;
+            accessible-role: list-item;
+            accessible-label: self.name; accessible-description: self.note;
+            accessible-item-index: self.i; accessible-item-selected: self.i == root.chosen;
+            accessible-action-default => { root.pick(self.i); }
+            Text {
+                x: Tokens.rtl ? parent.width - self.width - 8px : 8px; width: root.two-lines ? parent.width - 16px : root.name-width;
+                y: root.two-lines ? 3px : 0px; height: root.two-lines ? 18px : parent.height;
+                vertical-alignment: center; horizontal-alignment: Tokens.rtl ? right : left;
+                text: parent.name; font-size: 12.5px; font-weight: 600; color: Tokens.ink; overflow: elide; accessible-role: none;
+            }
+            Text {
+                x: Tokens.rtl || root.two-lines ? 8px : root.name-width + 16px;
+                width: root.two-lines ? parent.width - 16px : max(0px, parent.width - root.name-width - 24px);
+                y: root.two-lines ? 20px : 0px; height: root.two-lines ? 19px : parent.height;
+                vertical-alignment: center; horizontal-alignment: Tokens.rtl ? right : left;
+                text: parent.note; font-size: 12px; color: Tokens.ink-body; overflow: elide; accessible-role: none;
+            }
+            area := TouchArea { clicked => { root.pick(parent.i); } double-clicked => { root.done(parent.i); } }
+        }
+    }
+}
+
+/// What is shown at a formula while it is typed. It never takes the focus.
+export component HelpCard inherits Rectangle {
+    callback pick(int);
+    out property <bool> has-offers: FormulaHelp.offers.length > 0;
+    /// Something to show.
+    out property <bool> has-help: root.has-offers || FormulaHelp.called != "";
+    private property <bool> has-parts: FormulaHelp.called != "";
+    // With a list there is no room for more than the arguments.
+    private property <bool> has-note: root.has-parts && !root.has-offers;
+    private property <length> list-height: root.has-offers ? min(8, FormulaHelp.offers.length) * 28px + 8px : 0px;
+    private property <length> parts-height: root.has-parts ? 32px : 0px;
+    private property <length> note-height: root.has-note ? note.preferred-height + 8px : 0px;
+    private property <length> cells-height: root.has-note && FormulaHelp.cells.length > 0 ? 28px : 0px;
+    width: 432px; height: root.list-height + root.parts-height + root.note-height + root.cells-height;
+    background: Tokens.popover; border-width: 1px; border-color: Tokens.border-control; border-radius: 8px;
+    drop-shadow-blur: 16px; drop-shadow-offset-y: 4px; drop-shadow-color: Tokens.dark ? #00000073 : #1118271f;
+    accessible-role: groupbox; accessible-label: Tokens.rtl ? "مساعدة الصيغة" : "Formula help";
+    TouchArea { scroll-event(ev) => { accept } }
+    if root.has-offers: Lines {
+        x: 4px; y: 4px; width: parent.width - 8px; height: root.list-height - 8px;
+        lines: FormulaHelp.offers; chosen: FormulaHelp.chosen;
+        accessible-label: Tokens.rtl ? "اقتراحات" : "Suggestions";
+        pick(index) => { root.pick(index); }
+    }
+    if root.has-parts && root.has-offers: Rectangle { y: root.list-height; height: 1px; width: 100%; background: Tokens.border-card; }
+    Signature {
+        visible: root.has-parts;
+        x: Tokens.rtl ? 36px : 12px; y: root.list-height + 7px; width: parent.width - 48px; parts: FormulaHelp.parts;
+    }
+    if root.has-parts: Rectangle {
+        x: Tokens.rtl ? 4px : parent.width - 28px; y: root.list-height + 4px; width: 24px; height: 24px; border-radius: 4px;
+        background: close.has-hover ? Tokens.surface : transparent;
+        accessible-role: button; accessible-label: Tokens.rtl ? "إخفاء المساعدة" : "Hide help";
+        accessible-action-default => { FormulaHelp.closed = true; }
+        Icon { width: 12px; height: 12px; icon: AppIcons.close; }
+        // Not a button of the kit, whose keyboard focus would end the typing.
+        close := TouchArea { clicked => { FormulaHelp.closed = true; } }
+    }
+    note := Text {
+        visible: root.has-note;
+        x: 12px; y: root.list-height + root.parts-height - 2px; width: parent.width - 24px;
+        text: FormulaHelp.note; wrap: word-wrap; font-size: 12px; color: Tokens.ink-body;
+        horizontal-alignment: Tokens.rtl ? right : left;
+    }
+    if root.cells-height > 0px: HorizontalLayout {
+        x: Tokens.rtl ? parent.width - self.width - 12px : 12px; y: root.height - 28px; height: 20px; width: self.preferred-width; spacing: 12px;
+        for one in FormulaHelp.cells: HorizontalLayout {
+            spacing: 5px;
+            VerticalLayout { alignment: center; Rectangle { width: 10px; height: 10px; border-radius: 3px; background: one.shade; } }
+            Text { text: one.text; font-size: 11.5px; color: Tokens.ink; vertical-alignment: center; }
+        }
+    }
+}
+
+export component FunctionsDialog inherits Rectangle {
+    in property <string> message;
+    callback done(string);
+    callback cancel();
+    private property <int> kind;
+    private property <int> chosen;
+    private property <bool> arabic: Tokens.rtl;
+    changed arabic => { if (root.visible) { root.refill(); } }
+    function refill() {
+        FormulaHelp.search(input.text, root.kind);
+        root.chosen = 0;
+        FormulaHelp.show(0);
+    }
+    function choose(index: int) {
+        if (FormulaHelp.functions.length == 0) { return; }
+        root.chosen = clamp(index, 0, FormulaHelp.functions.length - 1);
+        FormulaHelp.show(root.chosen);
+    }
+    function choose-kind(kind: int) {
+        root.kind = clamp(kind, 0, FormulaHelp.kinds.length - 1);
+        root.refill();
+    }
+    function insert() {
+        if (root.chosen < FormulaHelp.functions.length) { root.done(FormulaHelp.functions[root.chosen].name); }
+    }
+    public function open() {
+        input.text = "";
+        root.kind = 0;
+        root.refill();
+        input.focus();
+    }
+    /// Keep Tab inside the dialog. `true` when the focus went round.
+    public function wrap(backwards: bool) -> bool {
+        if (backwards && input.has-focus) { ok.focus(); return true; }
+        if (!backwards && ok.has-focus) { input.focus(); return true; }
+        return false;
+    }
+    /// The arrows go through the list while a text is typed.
+    public function step(by: int) -> bool {
+        if (!input.has-focus && !results.has-focus) { return false; }
+        root.choose(root.chosen + by);
+        return true;
+    }
+
+    background: Tokens.scrim;
+    TouchArea { scroll-event(ev) => { accept } }
+    Card {
+        title: Tokens.rtl ? "إدراج دالة" : "Insert function";
+        width: 804px; height: 480px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+        Rectangle {
+            x: Tokens.rtl ? 338px : 18px; y: 46px; width: 448px; height: 30px; border-radius: 6px; background: Tokens.base; clip: true;
+            border-width: input.has-focus ? 2px : 1px; border-color: input.has-focus ? Tokens.focus : Tokens.border-control;
+            input := Field {
+                x: 8px; width: parent.width - 16px; height: 100%;
+                horizontal-alignment: Tokens.rtl ? right : left;
+                accessible-label: Tokens.rtl ? "البحث عن دالة" : "Search for a function";
+                edited => { root.refill(); }
+                accepted => { root.insert(); }
+            }
+            if input.text == "": Label { x: 10px; width: parent.width - 20px; height: 100%; color: Tokens.ink-muted; accessible-role: none;
+                text: Tokens.rtl ? "اكتب اسمًا أو ما تريد حسابه" : "Type a name or what you want to do"; }
+        }
+        kinds := FocusScope {
+            x: Tokens.rtl ? 636px : 18px; y: 88px; width: 150px; height: 340px; focus-on-click: false;
+            accessible-role: list; accessible-item-count: FormulaHelp.kinds.length;
+            accessible-label: (Tokens.rtl ? "النوع" : "Kind") + " · " + FormulaHelp.kinds[root.kind];
+            key-pressed(ev) => {
+                if (ev.text == Key.UpArrow) { root.choose-kind(root.kind - 1); return accept; }
+                if (ev.text == Key.DownArrow) { root.choose-kind(root.kind + 1); return accept; }
+                if (ev.text == Key.Return) { root.insert(); return accept; }
+                reject
+            }
+            for name[i] in FormulaHelp.kinds: Rectangle {
+                y: i * 30px; width: 100%; height: 28px; border-radius: 6px;
+                background: root.kind == i ? (kinds.has-focus ? Tokens.accent-soft : Tokens.control) : pointer.has-hover ? Tokens.surface : transparent;
+                accessible-role: list-item; accessible-label: name; accessible-item-selected: root.kind == i;
+                accessible-action-default => { root.choose-kind(i); }
+                Label { x: 10px; width: parent.width - 20px; height: 100%; text: name; font-weight: root.kind == i ? 600 : 500; accessible-role: none; }
+                pointer := TouchArea { clicked => { root.choose-kind(i); } }
+            }
+        }
+        results := FocusScope {
+            x: Tokens.rtl ? 338px : 180px; y: 88px; width: 286px; height: 336px; focus-on-click: false;
+            accessible-role: list; accessible-item-count: FormulaHelp.functions.length;
+            accessible-label: (Tokens.rtl ? "الدوال" : "Functions")
+                + (root.chosen < FormulaHelp.functions.length ? " · " + FormulaHelp.functions[root.chosen].name : "");
+            key-pressed(ev) => {
+                if (ev.text == Key.PageUp || ev.text == Key.PageDown) { root.choose(root.chosen + (ev.text == Key.PageUp ? -7 : 7)); return accept; }
+                if (ev.text == Key.Home) { root.choose(0); return accept; }
+                if (ev.text == Key.End) { root.choose(FormulaHelp.functions.length - 1); return accept; }
+                if (ev.text == Key.Return) { root.insert(); return accept; }
+                reject
+            }
+            Lines {
+                width: 100%; height: 100%; lines: FormulaHelp.functions; chosen: root.chosen; has-focus: results.has-focus; two-lines: true;
+                accessible-label: Tokens.rtl ? "الدوال" : "Functions";
+                pick(index) => { root.choose(index); }
+                done(index) => { root.choose(index); root.insert(); }
+            }
+            if FormulaHelp.functions.length == 0: Label {
+                x: 8px; y: 6px; width: parent.width - 16px; height: 40px; wrap: word-wrap; color: Tokens.ink-body;
+                text: Tokens.rtl ? "لا توجد دالة كهذه." : "There is no such function."; accessible-live-region: polite;
+            }
+        }
+        Rectangle { x: Tokens.rtl ? 326px : 478px; y: 88px; width: 1px; height: 336px; background: Tokens.border-card; }
+        if FormulaHelp.functions.length > 0: Rectangle {
+            x: Tokens.rtl ? 18px : 490px; y: 46px; width: 296px; height: 378px;
+            Signature { y: 5px; width: 100%; parts: FormulaHelp.about-parts; }
+            about := Text {
+                y: 42px; width: 100%; height: 84px; text: FormulaHelp.about-note; wrap: word-wrap; font-size: 12.5px; color: Tokens.ink-body;
+                horizontal-alignment: Tokens.rtl ? right : left; overflow: elide; accessible-live-region: polite;
+            }
+            Label { y: 130px; width: 100%; height: 20px; font-size: 11px; color: Tokens.ink-body; text: Tokens.rtl ? "مثال" : "Example"; }
+            Rectangle {
+                y: 152px; width: 100%; height: 60px; border-radius: 6px; background: Tokens.base; border-width: 1px; border-color: Tokens.border-card; clip: true;
+                Text { x: 10px; y: 6px; width: parent.width - 20px; height: 22px; font-size: 12.5px; font-weight: 600; color: Tokens.ink;
+                    vertical-alignment: center; horizontal-alignment: left; overflow: elide; text: "\u{2066}" + FormulaHelp.about-example + "\u{2069}"; }
+                Text { x: 10px; y: 30px; width: parent.width - 20px; height: 22px; font-size: 12.5px; color: Tokens.accent-ink;
+                    vertical-alignment: center; horizontal-alignment: left; overflow: elide; text: "\u{2066}" + FormulaHelp.about-result + "\u{2069}"; }
+            }
+            Rectangle {
+                y: 222px; width: 100%; height: 148px; border-radius: 6px; clip: true; border-width: 1px; border-color: Tokens.border-card; background: Tokens.base;
+                accessible-role: groupbox; accessible-label: Tokens.rtl ? "خلايا المثال" : "Cells of the example";
+                // From left to right like the formula, with the letters and the numbers.
+                for letter[i] in ["A", "B", "C", "D"]: Text {
+                    x: 24px + i * 62px; y: 1px; width: i == 3 ? 82px : 62px; height: 20px; text: letter; font-size: 11px; color: Tokens.ink-body;
+                    horizontal-alignment: center; vertical-alignment: center;
+                }
+                for row in 6: Text {
+                    y: 21px + row * 21px; width: 24px; height: 21px; text: row + 1; font-size: 11px; color: Tokens.ink-body;
+                    x: 0px; horizontal-alignment: center; vertical-alignment: center;
+                }
+                for content[i] in FormulaHelp.sample: Rectangle {
+                    // The dates need more room than the rest.
+                    x: 24px + mod(i, 4) * 62px; y: 21px + floor(i / 4) * 21px; width: mod(i, 4) == 3 ? 83px : 63px; height: 22px;
+                    border-width: 1px; border-color: Tokens.border-card;
+                    Text { x: 4px; width: parent.width - 8px; height: 100%; text: content; font-size: 11px; color: Tokens.ink;
+                        font-weight: i < 4 ? 600 : 400; vertical-alignment: center; horizontal-alignment: left; overflow: elide; }
+                }
+            }
+        }
+        Label { x: Tokens.rtl ? 286px : 18px; y: 438px; width: 500px; height: 30px; color: Tokens.err-ink; text: root.message; accessible-live-region: polite; }
+        DialogButton { x: Tokens.rtl ? 146px : 538px; y: 438px; width: 120px; label: Tokens.rtl ? "إلغاء" : "Cancel"; clicked => { root.cancel(); } }
+        ok := DialogButton { x: Tokens.rtl ? 18px : 666px; y: 438px; width: 120px; primary: true;
+            available: FormulaHelp.functions.length > 0;
+            label: Tokens.rtl ? "إدراج" : "Insert"; clicked => { root.insert(); } }
+    }
+}

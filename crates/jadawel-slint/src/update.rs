@@ -37,6 +37,9 @@ pub const RELEASE_PUB_HEX: &str = include_str!("../../../packaging/release.pub")
 /// GitHub repository slug hosting signed `release.json` feeds and installers.
 pub const GITHUB_REPO: &str = "Hamza-Labs-Core/Jadawel";
 
+/// How often an update that waits for a print job looks again.
+const PRINTING_TICK: Duration = Duration::from_millis(250);
+
 /// Whether an update check was requested explicitly by the user or triggered
 /// quietly by the background scheduler.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -949,6 +952,8 @@ impl UpdateModel {
 
 trait UpdateHost: ComponentHandle + 'static {
     fn is_rtl(&self) -> bool;
+    /// Something is on its way to the printer or to a PDF.
+    fn is_printing(&self) -> bool;
     /// Closes the dialogs and enters what is being typed.
     fn settle(&self);
     /// Something would be lost if the window closed now.
@@ -972,7 +977,11 @@ impl UpdateHost for JadawelEditor {
     fn is_rtl(&self) -> bool {
         self.get_ui_rtl()
     }
+    fn is_printing(&self) -> bool {
+        crate::print::busy(self)
+    }
     fn settle(&self) {
+        crate::print::dismiss(self);
         self.invoke_close_dialogs();
         // What cannot be entered stays as it is, and the question says why.
         self.invoke_action(crate::EditAction::Commit, 0);
@@ -1105,21 +1114,15 @@ impl<W: UpdateHost> UpdateRuntime<W> {
         self.watch.borrow().as_ref().map(Watch::initiator)
     }
 
-    fn requested(&self, request: Request) {
+    fn requested(self: &Rc<Self>, request: Request) {
         let Some(ui) = self.window.upgrade() else {
             // Dropping an answer refuses.
             return;
         };
         match request {
             Request::Prepare(answer) => {
-                ui.settle();
                 *self.answer.borrow_mut() = Some(answer);
-                if ui.is_dirty() {
-                    tracing::info!("asking to save before the update");
-                    ui.ask_to_save(true);
-                } else {
-                    self.agree(&ui);
-                }
+                self.prepare();
             }
             Request::Release => {
                 tracing::info!("the update was called off; this window stays open");
@@ -1135,6 +1138,33 @@ impl<W: UpdateHost> UpdateRuntime<W> {
                 }
                 (self.on_exit)(&ui);
             }
+        }
+    }
+
+    /// Close for the update, or ask to save first.
+    fn prepare(self: &Rc<Self>) {
+        // It can be called off while this waits.
+        if self.answer.borrow().is_none() {
+            return;
+        }
+        let Some(ui) = self.window.upgrade() else {
+            return;
+        };
+        if ui.is_printing() {
+            let runtime = Rc::downgrade(self);
+            slint::Timer::single_shot(PRINTING_TICK, move || {
+                if let Some(runtime) = runtime.upgrade() {
+                    runtime.prepare();
+                }
+            });
+            return;
+        }
+        ui.settle();
+        if ui.is_dirty() {
+            tracing::info!("asking to save before the update");
+            ui.ask_to_save(true);
+        } else {
+            self.agree(&ui);
         }
     }
 
@@ -1604,6 +1634,28 @@ mod tests {
     use super::*;
     use maktab_kit::update::{ReleaseAsset, RECHECK_FLOOR, RECHECK_INTERVAL};
     use std::path::PathBuf;
+
+    #[test]
+    fn an_update_waits_for_a_print_job_and_closes_an_idle_print_window() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = JadawelEditor::new().unwrap();
+        let state = ui.global::<crate::PrintState>();
+        let weak = ui.as_weak();
+        state.on_close(move || {
+            let ui = weak.unwrap();
+            ui.global::<crate::PrintState>().set_open(false);
+        });
+        state.set_open(true);
+        state.set_printing(true);
+        assert!(ui.is_printing());
+        state.set_printing(false);
+        state.set_saving(true);
+        assert!(ui.is_printing());
+        state.set_saving(false);
+        assert!(!ui.is_printing());
+        ui.settle();
+        assert!(!state.get_open(), "the question would be under it");
+    }
 
     fn sample_staged(version: &str) -> StagedUpdate {
         StagedUpdate {

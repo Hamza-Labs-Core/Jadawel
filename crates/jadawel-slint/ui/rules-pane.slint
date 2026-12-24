@@ -74,7 +74,7 @@ export global RuleForm {
 component Line inherits Rectangle { height: 1px; background: Tokens.border-card; }
 
 /// A field that says at once what is typed.
-component Entry inherits Rectangle {
+export component Entry inherits Rectangle {
     in property <string> name;
     in property <string> value;
     /// Cells and formulas read from left to right in both languages.

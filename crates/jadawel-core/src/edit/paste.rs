@@ -51,6 +51,8 @@ pub struct PasteReport {
     pub arrays_as_values: usize,
     /// Formatting rules that could not go along.
     pub rules_left: usize,
+    /// The same for rules that say what may be typed.
+    pub entries_left: usize,
     /// The cells keep the formatting rules they had, because these could not be changed.
     pub rules_kept: bool,
 }
@@ -267,6 +269,8 @@ impl EditSession {
                         let code = code.unwrap_or("General");
                         let mut next = pasted.cell(own_format, (old, had), code, &self.wb);
                         if let Some((cell, _)) = &mut next {
+                            let picture = copied.picture.as_ref();
+                            cell.picture = picture.filter(|own| self.wb.owns(own)).cloned();
                             let known = copied.formula.as_ref().and_then(|f| f.spills);
                             cell.spill = match known {
                                 Some(spills) => {
@@ -354,6 +358,9 @@ impl EditSession {
         let rules = rules.map(|rules| self.plan_rules(sheet_idx, rules, &landing));
         let rules_left = rules.as_ref().map_or(0, |rules| rules.left);
         let rules_kept = rules.as_ref().is_some_and(|rules| rules.kept);
+        let entries =
+            (mode == PasteMode::All).then(|| self.plan_entries(sheet_idx, &clip.entries, &landing));
+        let entries_left = entries.as_ref().map_or(0, |entries| entries.left);
         let projection = ArrayBudgetProjection::FillRange {
             sheet: sheet_idx,
             r_lo: target.start_row,
@@ -405,6 +412,9 @@ impl EditSession {
             if let Some(rules) = rules {
                 rules.put(wb, sheet_idx);
             }
+            if let Some(entries) = entries {
+                entries.put(wb, sheet_idx);
+            }
         })?;
         self.refit_rows(sheet_idx, target.start_row..=target.end_row);
         let last_row = (rows.len() as u32 - 1) / clip.rows * clip.rows + filled_rows - 1;
@@ -418,6 +428,7 @@ impl EditSession {
             formulas_as_values: as_values,
             arrays_as_values,
             rules_left,
+            entries_left,
             rules_kept,
         })
     }

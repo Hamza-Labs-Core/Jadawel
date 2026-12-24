@@ -111,6 +111,13 @@ impl Editor {
             .collect()
     }
 
+    /// The areas in the order in which they were selected, as they are printed.
+    pub(super) fn printed_areas(&self) -> Vec<MergedRange> {
+        let mut areas = self.picked_areas();
+        areas.rotate_left(1);
+        areas
+    }
+
     /// For a command that can only work with one area.
     pub(super) fn one_area(&self) -> Result<()> {
         match self.other_areas() {

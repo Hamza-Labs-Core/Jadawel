@@ -628,8 +628,7 @@ fn save_lists_only_features_present_across_the_workbook() {
     other.images.push(ImagePlaceholder {
         name: "Image".into(),
         description: None,
-        target_part: None,
-        anchor: Default::default(),
+        ..Default::default()
     });
     other.set_cell(
         2,
@@ -741,7 +740,7 @@ fn a_file_with_macros_can_keep_them() {
 
 /// Sheets in both languages that lose much more than the dialog can show at once.
 fn losing_book() -> EditSession {
-    let everything = r#"<protectedRanges/><scenarios/><conditionalFormatting/><dataValidations/><pageMargins/><headerFooter><oddHeader/></headerFooter><rowBreaks><brk id="1"/></rowBreaks><ignoredErrors/><oleObjects/><controls/>"#;
+    let everything = r#"<protectedRanges/><scenarios/><conditionalFormatting/><dataValidations/><dataConsolidate/><customSheetViews/><cellWatches/><ignoredErrors/><oleObjects/><controls/>"#;
     let mut book = package::Package::new();
     for sheet in [package::SALES, package::ARABIC] {
         book = book.after(sheet, "</sheetData>", everything);
@@ -2212,6 +2211,9 @@ fn toolbar_preserves_quick_commands() {
         (35, "Insert chart"),
         (200, "Open a file"),
         (40, "Find in sheet"),
+        (110, "Print or save as PDF…"),
+        (111, "Set print area"),
+        (112, "Clear print area"),
         (47, "Cut selected cells"),
         (41, "Copy selected cells"),
         (43, "Paste"),
@@ -2259,6 +2261,14 @@ fn toolbar_preserves_quick_commands() {
         (87, "Go to special: errors"),
         (88, "Go to special: visible cells only"),
         (89, "Go to special: last cell"),
+        (118, "Next picture"),
+        (95, "AutoSum"),
+        (96, "Insert function"),
+        (113, "Data validation"),
+        (114, "Circle values that do not fit"),
+        (115, "Next value that does not fit"),
+        (116, "Clear circles"),
+        (117, "Open the list of the cell"),
     ];
     for rtl in [false, true] {
         w.set_ui_rtl(rtl);

@@ -4,11 +4,12 @@ use jadawel_core::layout::Rect;
 use jadawel_core::model::Color;
 use jadawel_core::rules::{Icon, Shape};
 use tiny_skia::{
-    FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Mask, Paint, Path, PathBuilder,
-    Pixmap, Point, Shader, SpreadMode, Stroke, Transform,
+    FillRule, GradientStop, LinearGradient, Mask, Paint, Path, PathBuilder, Pixmap, Point, Shader,
+    SpreadMode, Transform,
 };
 
 use crate::cell_ink::{contrast, READABLE};
+use crate::page::{Page, Target};
 use crate::RenderTheme;
 
 fn mix(a: Color, b: Color, share: f32) -> Color {
@@ -106,6 +107,42 @@ pub(crate) fn draw_bar(pixmap: &mut Pixmap, bar: &Bar, scale: f32, mask: Option<
     }
 }
 
+/// The same bar for paper.
+pub(crate) fn page_bar(page: &mut dyn Page, bar: &Bar) {
+    let Rect { x, y, w, h } = bar.rect;
+    if let Some(pale_left) = bar.pale_left {
+        let pale = mix(bar.color, bar.behind, 0.8);
+        let ends = if pale_left {
+            [pale, bar.color]
+        } else {
+            [bar.color, pale]
+        };
+        // Colors change from the top down, so draw it turned.
+        if let Some(turned) = rect(y, x, h, w) {
+            page.push_transform(Transform::from_row(0., 1., 1., 0., 0., 0.));
+            page.fade(&turned, x, x + w, &[(0., ends[0]), (1., ends[1])]);
+            page.pop();
+        }
+    } else if let Some(area) = rect(x, y, w, h) {
+        page.fill(&area, bar.color);
+    }
+    let Some(border) = bar.border else {
+        return;
+    };
+    let line = 1f32.min(w).min(h);
+    for side in [
+        rect(x, y, w, line),
+        rect(x, y + h - line, w, line),
+        rect(x, y, line, h),
+        rect(x + w - line, y, line, h),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        page.fill(&side, border);
+    }
+}
+
 /// A shape in a square with sides of 16.
 fn polygon(points: &[(f32, f32)]) -> Option<Path> {
     let mut path = PathBuilder::new();
@@ -186,62 +223,67 @@ pub(crate) fn draw_mark(
     mask: Option<&Mask>,
 ) {
     let y = (cell.y * scale).round();
-    let (x, inward) = match on_right {
-        true => ((cell.right() * scale).round(), -1.0),
-        false => ((cell.x * scale).round(), 1.0),
-    };
+    let x = if on_right { cell.right() } else { cell.x };
+    let at = ((x * scale).round(), y);
+    for (path, color) in mark(at, size, on_right, behind, scale) {
+        let mut paint = Paint::default();
+        paint.set_color(crate::to_skia(color));
+        paint.anti_alias = true;
+        pixmap.fill_path(
+            &path,
+            &paint,
+            FillRule::Winding,
+            Transform::identity(),
+            mask,
+        );
+    }
+}
+
+/// The same corner on a page of a print.
+pub(crate) fn page_mark(page: &mut dyn Page, cell: Rect, size: f32, on_right: bool, behind: Color) {
+    let x = if on_right { cell.right() } else { cell.x };
+    for (path, color) in mark((x, cell.y), size, on_right, behind, 1.0) {
+        page.fill(&path, color);
+    }
+}
+
+fn mark(
+    (x, y): (f32, f32),
+    size: f32,
+    on_right: bool,
+    behind: Color,
+    scale: f32,
+) -> impl Iterator<Item = (tiny_skia::Path, Color)> {
+    let inward = if on_right { -1.0 } else { 1.0 };
     let is_dark = u32::from(behind.r) + u32::from(behind.g) + u32::from(behind.b) < 384;
     let ink = match is_dark {
         true => Color::rgb(251, 191, 36),
         false => Color::rgb(180, 83, 9),
     };
-    for (color, size) in [(behind, size + 1.5), (ink, size)] {
+    let sides = [(behind, size + 1.5), (ink, size)];
+    sides.into_iter().filter_map(move |(color, size)| {
         let side = size * scale;
         let mut path = PathBuilder::new();
         path.move_to(x, y);
         path.line_to(x + inward * side, y);
         path.line_to(x, y + side);
         path.close();
-        let mut paint = Paint::default();
-        paint.set_color(crate::to_skia(color));
-        paint.anti_alias = true;
-        if let Some(path) = path.finish() {
-            pixmap.fill_path(
-                &path,
-                &paint,
-                FillRule::Winding,
-                Transform::identity(),
-                mask,
-            );
-        }
-    }
+        Some((path.finish()?, color))
+    })
 }
 
 /// `behind` is the color of the page or the fill under the icon.
-pub(crate) fn draw_icon(
-    pixmap: &mut Pixmap,
-    icon: Icon,
-    place: Rect,
-    behind: Color,
-    scale: f32,
-    mask: Option<&Mask>,
-) {
+pub(crate) fn draw_icon(to: &mut Target<'_>, icon: Icon, place: Rect, behind: Color, scale: f32) {
     let size = place.w * scale / 16.0;
     if size <= 0.0 {
         return;
     }
     let to_place =
         Transform::from_scale(size, size).post_translate(place.x * scale, place.y * scale);
-    let paint = |color: Color| {
-        let mut paint = Paint::default();
-        paint.set_color(crate::to_skia(color));
-        paint.anti_alias = true;
-        paint
-    };
     let mut fill = |path: Option<Path>, color: Color, turn: f32| {
         if let Some(path) = path {
             let turned = Transform::from_rotate_at(turn, 8.0, 8.0).post_concat(to_place);
-            pixmap.fill_path(&path, &paint(color), FillRule::Winding, turned, mask);
+            to.fill_placed(&path, color, turned);
         }
     };
     let disc = |radius: f32| PathBuilder::from_circle(8.0, 8.0, radius);
@@ -399,13 +441,7 @@ pub(crate) fn draw_icon(
         let Some(path) = path else {
             continue;
         };
-        let stroke = Stroke {
-            width,
-            line_cap: LineCap::Round,
-            line_join: LineJoin::Round,
-            ..Stroke::default()
-        };
-        pixmap.stroke_path(&path, &paint(color), &stroke, to_place, mask);
+        to.stroke_placed(&path, color, width, to_place);
     }
 }
 

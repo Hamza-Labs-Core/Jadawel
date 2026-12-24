@@ -92,7 +92,7 @@ Jadawel deletes the copy when you save, or when you choose **Discard changes**. 
 
 ## What a saved file loses
 
-Jadawel starts from the file you opened and changes only what you changed. What it cannot show, such as comments, data validation, pivot tables, sparklines and page setup, stays in the file. [Conditional formatting](06-sort-filter-and-charts.md#colors-bars-and-icons-from-rules) is shown and stays in the file too. When you insert, delete, sort or move cells, or rename a sheet, these follow their cells.
+Jadawel starts from the file you opened and changes only what you changed. What it cannot show, such as comments, pivot tables, sparklines and page setup, stays in the file. [Conditional formatting](06-sort-filter-and-charts.md#colors-bars-and-icons-from-rules) and [data validation](03-enter-and-edit.md#rules-for-what-may-be-typed) work here and stay in the file too. When you insert, delete, sort or move cells, or rename a sheet, these follow their cells.
 
 Some things cannot stay. Jadawel names them before it saves, with their sheets:
 
@@ -114,6 +114,28 @@ Export writes a file and leaves the saved state of the workbook as it was.
 
 - **Excel** files (`.xlsx`, `.xlsm`, `.xltx`, `.xltm`) hold the whole workbook, with the same limits as a save. See [What a saved file loses](02-open-and-save.md#what-a-saved-file-loses).
 - **CSV** and **TSV** write the active sheet only, as text, the way the cells show it. A CSV file separates values with commas. A TSV file separates them with tabs. Formulas, formatting and charts are not in these files. Text that starts with `=`, `+`, `-` or `@` gets a `'` in front of it, so that another program does not run it as a formula.
+
+## Print or save as PDF
+
+1. Press <kbd>Ctrl+P</kbd>, click **Print** on the side rail, or press <kbd>Ctrl+K</kbd> and run **Print or save as PDF…**.
+2. Look at the pages. They are the pages that will come out.
+3. Choose what to print: this sheet, the print area, the selection or every sheet. Each [selected area](03-enter-and-edit.md#select-several-areas) starts a new page.
+4. Choose the paper and the scale. **Fit to width** puts all columns on one page. **Repeat headings** prints the heading rows on every page. **Gridlines** prints the lines between the cells.
+5. Click **Print**, or click **Save as PDF** and choose a name.
+
+If something will not look right on paper, a line above the pages says so: results that may be out of date, numbers that do not fit their column, headers and footers in the file, a print area made by a formula, or cells to print that are all hidden. A result that may be out of date has a small orange corner on paper too.
+
+The PDF keeps the text, so you can search and copy it, in Arabic too. A right-to-left sheet starts on the right.
+
+Limits of printing:
+
+- Hidden sheets, rows and columns are not printed.
+- Headers and footers of the workbook are not printed yet. Shapes and text boxes are not printed.
+- On Windows, each page goes to the printer as a picture of up to 600 dots per inch. A PDF you save keeps the text as text.
+- On macOS and Linux, a print job uses one paper size: that of the first page, or the usual paper of the printer if it does not have that size. A larger page becomes smaller to fit.
+- The PDF has no accessibility tags. A screen reader can read its words, but does not learn the row and the column of a cell.
+
+To always print the same cells, select them and run **Set print area** from the command field. **Clear print area** removes it. Jadawel follows the page setup, the print area and the page breaks of an `.xlsx` file, and keeps them in the copy you save.
 
 ## Close with unsaved changes
 

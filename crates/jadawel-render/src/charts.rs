@@ -75,19 +75,50 @@ fn formatted(value: f64, code: Option<&str>, date_1904: bool, signs: Signs) -> S
     .text
 }
 
-struct Plot<'a> {
-    target: &'a mut Pixmap,
+/// Fills with colours that change downwards between two heights.
+fn fade(
+    target: &mut Target<'_>,
+    path: &tiny_skia::Path,
+    left: f32,
+    (top, bottom): (f32, f32),
+    stops: &[(f32, Color)],
+    scale: f32,
+) {
+    let (pixmap, mask) = match target {
+        Target::Pixels(pixmap, mask) => (pixmap, *mask),
+        Target::Page(page) => return page.fade(path, top, bottom, stops),
+    };
+    let stops = stops
+        .iter()
+        .map(|&(at, color)| GradientStop::new(at, to_skia(color)));
+    if let Some(shader) = LinearGradient::new(
+        Point::from_xy(left, top),
+        Point::from_xy(left, bottom),
+        stops.collect(),
+        SpreadMode::Pad,
+        Transform::identity(),
+    ) {
+        let paint = Paint {
+            shader,
+            ..Default::default()
+        };
+        let to_pixels = Transform::from_scale(scale, scale);
+        pixmap.fill_path(path, &paint, FillRule::Winding, to_pixels, mask);
+    }
+}
+
+struct Plot<'a, 't> {
+    target: Target<'t>,
     renderer: &'a Renderer,
     clip: Rect,
     theme: &'a RenderTheme,
     rtl: bool,
-    mask: Option<&'a Mask>,
     scale: f32,
     z: f32,
     muted: Color,
     colors: &'a [Option<Color>],
 }
-impl Plot<'_> {
+impl Plot<'_, '_> {
     fn color(&self, index: usize, pie: bool) -> Color {
         self.colors
             .get(index)
@@ -103,21 +134,11 @@ impl Plot<'_> {
     }
     fn path(&mut self, path: Option<tiny_skia::Path>, color: Color, width: f32) {
         let Some(path) = path else { return };
-        let mut paint = Paint::default();
-        paint.set_color(to_skia(color));
-        let transform = Transform::from_scale(self.scale, self.scale);
         if width > 0. {
-            let stroke = Stroke {
-                width: width * self.z,
-                line_cap: LineCap::Round,
-                line_join: LineJoin::Round,
-                ..Default::default()
-            };
             self.target
-                .stroke_path(&path, &paint, &stroke, transform, self.mask);
+                .stroke_path(&path, color, width * self.z, self.scale);
         } else {
-            self.target
-                .fill_path(&path, &paint, FillRule::Winding, transform, self.mask);
+            self.target.fill_path(&path, color, self.scale);
         }
     }
     fn dot(&mut self, x: f32, y: f32, r: f32, color: Color) {
@@ -152,8 +173,8 @@ impl Plot<'_> {
             shown = shown.chars().take(low).collect();
             shown.push('…');
         }
-        self.renderer.shaper.draw_text(
-            self.target,
+        self.renderer.shaper.draw_target(
+            &mut self.target,
             rect,
             rect,
             self.clip,
@@ -415,35 +436,23 @@ impl Plot<'_> {
             }
             for (j, path) in paths.into_iter().enumerate() {
                 let color = self.color(j, false);
-                let tint = |a| to_skia(Color::rgba(color.r, color.g, color.b, a));
+                let tint = |a| Color::rgba(color.r, color.g, color.b, a);
                 let mut stops = Vec::new();
                 if at > 0. {
-                    stops.push(GradientStop::new(0., tint(184)));
+                    stops.push((0., tint(184)));
                 }
-                stops.push(GradientStop::new(at, tint(26)));
+                stops.push((at, tint(26)));
                 if at < 1. {
-                    stops.push(GradientStop::new(1., tint(184)));
+                    stops.push((1., tint(184)));
                 }
-                if let (Some(path), Some(shader)) = (
-                    path.finish(),
-                    LinearGradient::new(
-                        Point::from_xy(left, top),
-                        Point::from_xy(left, top + h),
-                        stops,
-                        SpreadMode::Pad,
-                        Transform::identity(),
-                    ),
-                ) {
-                    let paint = Paint {
-                        shader,
-                        ..Default::default()
-                    };
-                    self.target.fill_path(
+                if let Some(path) = path.finish() {
+                    fade(
+                        &mut self.target,
                         &path,
-                        &paint,
-                        FillRule::Winding,
-                        Transform::from_scale(self.scale, self.scale),
-                        self.mask,
+                        left,
+                        (top, top + h),
+                        &stops,
+                        self.scale,
                     );
                 }
             }
@@ -455,17 +464,12 @@ impl Plot<'_> {
                 continue;
             }
             if value != 0. {
-                stroke_line(
-                    self.target,
-                    left,
-                    row,
-                    left + width,
-                    row,
+                self.target.line(
+                    (left, row),
+                    (left + width, row),
                     0.7 * z,
                     self.theme.gridline,
-                    false,
                     self.scale,
-                    self.mask,
                 );
             }
             let x = if self.rtl {
@@ -485,17 +489,12 @@ impl Plot<'_> {
                 },
             );
         }
-        stroke_line(
-            self.target,
-            left,
-            zero,
-            left + width,
-            zero,
+        self.target.line(
+            (left, zero),
+            (left + width, zero),
             1.15 * z,
             self.theme.header_border,
-            false,
             self.scale,
-            self.mask,
         );
         let categories = &chart.series[0].cached_categories;
         let long = categories.iter().any(|s| s.chars().count() > 14);
@@ -606,7 +605,7 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn plot(
         &self,
-        target: &mut Pixmap,
+        target: Target<'_>,
         rect: Rect,
         clip: Rect,
         chart: &ChartModel,
@@ -618,7 +617,6 @@ impl Renderer {
         theme: &RenderTheme,
         z: f32,
         scale: f32,
-        mask: Option<&Mask>,
     ) {
         let muted = if theme.dark {
             Color::rgb(188, 200, 211)
@@ -631,7 +629,6 @@ impl Renderer {
             clip,
             theme,
             rtl,
-            mask,
             scale,
             z,
             muted,

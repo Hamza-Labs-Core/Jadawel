@@ -509,6 +509,8 @@ pub struct Cell {
     pub spill: Option<Arc<Spill>>,
     pub worked_out: WorkedOut,
     pub inputs: InputsBefore,
+    /// What it shows in place of its value, as long as nobody changes that.
+    pub picture: Option<Arc<crate::picture::CellPicture>>,
 }
 
 impl Cell {
@@ -638,6 +640,12 @@ pub struct DrawingAnchor {
     pub to_col: u32,
     pub width_px: Option<f32>,
     pub height_px: Option<f32>,
+    /// How far into its first cell the object begins, to the side and down.
+    pub from_offset: (f32, f32),
+    /// How far into its last cell it ends.
+    pub to_offset: (f32, f32),
+    /// It has a place on the sheet, whatever the size of the cells.
+    pub is_absolute: bool,
 }
 
 impl DrawingAnchor {
@@ -652,13 +660,16 @@ impl DrawingAnchor {
     }
 }
 
-/// Placeholder for an embedded image in a worksheet.
-#[derive(Debug, Clone, PartialEq)]
+/// An embedded image in a worksheet.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct ImagePlaceholder {
     pub name: String,
     pub description: Option<String>,
     pub target_part: Option<String>,
     pub anchor: DrawingAnchor,
+    /// Without it, a frame shows where the image is.
+    pub picture: Option<crate::picture::Picture>,
+    pub is_hidden: bool,
 }
 
 /// Chart type modeled so Jadawel or Rosoom can render full charts later.
@@ -774,6 +785,7 @@ pub struct Sheet {
     pub(crate) visibility: Option<String>,
     pub(crate) protection: Option<Vec<(String, String)>>,
     pub(crate) local_names: BTreeMap<String, String>,
+    pub(crate) page_parts: crate::page_setup::PageParts,
     /// Those of them that the file keeps out of lists, in small letters.
     pub(crate) hidden_names: std::collections::HashSet<String>,
     /// Data was left out while loading (a cell, row, column or range cap was reached).
@@ -800,6 +812,8 @@ pub struct Sheet {
     pub(crate) kept: Option<Arc<crate::keep::Kept>>,
     /// The formatting rules since somebody changed one, instead of those of the file.
     pub(crate) rules: Option<Arc<crate::keep::OwnRules>>,
+    /// The same for the rules that say what may be typed.
+    pub(crate) entry_rules: Option<Arc<crate::keep::OwnRules>>,
     /// What cells of the opened file had besides a value, a formula and a format.
     pub(crate) special: Arc<crate::keep::Special>,
     /// Cells have changed places, so what is kept may point to the wrong ones.
@@ -823,6 +837,8 @@ pub struct Sheet {
     pub(crate) drawing_parts: Option<Arc<DrawingParts>>,
     /// A picture, chart or shape could not be read, or did not fit the limits.
     pub(crate) lost_drawings: bool,
+    /// See [`Self::has_undrawn`].
+    pub(crate) undrawn: bool,
     pub(crate) chart_paths: Vec<String>,
     pub(crate) chart_parts: Vec<Arc<str>>,
     pub(crate) chart_colors: Vec<Vec<Option<Color>>>,
@@ -860,6 +876,7 @@ impl Sheet {
             visibility: None,
             protection: None,
             local_names: BTreeMap::new(),
+            page_parts: Default::default(),
             hidden_names: Default::default(),
             truncated: false,
             is_unread: false,
@@ -873,6 +890,7 @@ impl Sheet {
             has_comments: false,
             has_conditional_formats: false,
             rules: None,
+            entry_rules: None,
             unkept: Default::default(),
             kept: None,
             special: Default::default(),
@@ -890,6 +908,7 @@ impl Sheet {
             charts: Vec::new(),
             drawing_parts: None,
             lost_drawings: false,
+            undrawn: false,
             chart_paths: Vec::new(),
             chart_parts: Vec::new(),
             chart_colors: Vec::new(),
@@ -931,6 +950,12 @@ impl Sheet {
     /// so saving leaves them out.
     pub fn loses_drawings(&self) -> bool {
         self.lost_drawings
+    }
+
+    /// Whether the file has shapes, text boxes or diagrams, which are kept but
+    /// not drawn.
+    pub fn has_undrawn(&self) -> bool {
+        self.undrawn
     }
 
     pub fn local_names(&self) -> &BTreeMap<String, String> {
@@ -1254,6 +1279,7 @@ pub struct Workbook {
     /// Workbook-level `defaultTableStyle` attribute from `xl/styles.xml`.
     pub default_table_style: Option<String>,
     pub number_formats: HashMap<u32, Arc<str>>,
+    pub(crate) cell_pictures: Arc<crate::picture::CellPictures>,
     pub theme_colors: Vec<Color>,
     pub indexed_colors: Vec<Color>,
     pub defined_names: HashMap<String, String>,
@@ -1292,6 +1318,11 @@ pub(crate) fn new_reference_state() -> u64 {
 }
 
 impl Workbook {
+    /// The cells whose result may be out of date, with the reason for each.
+    pub fn old_results(&self) -> &crate::formula::OldResults {
+        &self.old_results
+    }
+
     /// Read a formula of this workbook.
     pub(crate) fn parse_formula(
         &self,
@@ -1344,6 +1375,7 @@ impl Workbook {
             custom_table_styles: Vec::new(),
             default_table_style: None,
             number_formats: HashMap::new(),
+            cell_pictures: Default::default(),
             theme_colors: default_theme_colors(),
             indexed_colors: default_indexed_colors(),
             defined_names: HashMap::new(),
@@ -1365,7 +1397,9 @@ impl Workbook {
     }
 
     pub(crate) fn record(&mut self, step: crate::keep::Step) {
-        let own = || self.sheets.iter().filter_map(|sheet| sheet.rules.as_ref());
+        let sheets = || self.sheets.iter();
+        let own =
+            || sheets().flat_map(|sheet| [&sheet.rules, &sheet.entry_rules].into_iter().flatten());
         if self.source.is_some() || own().next().is_some() {
             // Rules that somebody changed, and copies, only follow the steps since then.
             let count = self.steps.len();

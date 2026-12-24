@@ -53,6 +53,9 @@ struct ParsedOdsFrame {
     is_chart: bool,
     width_px: Option<f32>,
     height_px: Option<f32>,
+    offset: (f32, f32),
+    /// The files of the picture, which can be there in two kinds.
+    files: Vec<String>,
 }
 
 /// Parses an `.ods` (OpenDocument Spreadsheet) from an already-validated [`SafeZip`].
@@ -255,6 +258,8 @@ pub fn parse_ods_from_zip(
         ));
     }
 
+    read_pictures(zip, &mut wb, limits);
+
     parse_ods_database_ranges(
         content_doc.root_element(),
         &mut wb,
@@ -263,6 +268,47 @@ pub fn parse_ods_from_zip(
     )?;
 
     Ok(wb)
+}
+
+/// Put the files of the pictures with them. One that is damaged or too large stays a frame.
+fn read_pictures(zip: &mut SafeZip, wb: &mut Workbook, limits: &SecurityLimits) {
+    let mut left = (limits.max_drawing_bytes, limits.max_drawing_input_bytes);
+    let mut read: HashMap<String, Option<Arc<[u8]>>> = HashMap::new();
+    for image in wb.sheets.iter_mut().flat_map(|sheet| &mut sheet.images) {
+        let Some(paths) = image.target_part.take() else {
+            continue;
+        };
+        let mut picture = None;
+        for path in paths.lines() {
+            let file = match read.get(path) {
+                Some(file) => file.clone(),
+                None => {
+                    let file = zip.drawing_part(path).and_then(|index| {
+                        let (bytes, packed) =
+                            zip.read_optional(index, path, left.0, left.1).ok()?;
+                        left = (left.0 - bytes.len() as u64, left.1.saturating_sub(packed));
+                        Some(Arc::from(bytes))
+                    });
+                    read.insert(path.to_owned(), file.clone());
+                    file
+                }
+            };
+            let Some(file) = file else {
+                continue;
+            };
+            if picture.is_none() {
+                image.target_part = Some(path.to_owned());
+            }
+            let kept = picture.get_or_insert_with(|| crate::picture::Picture::new(file.clone()));
+            // A drawing can have pixels beside it for programs that do not know its kind.
+            if path.to_ascii_lowercase().ends_with(".svg") {
+                kept.svg = Some(file);
+            } else {
+                kept.bytes = file;
+            }
+        }
+        image.picture = picture;
+    }
 }
 
 /// Parses ODF `<table:database-ranges><table:database-range .../>` metadata into
@@ -541,6 +587,19 @@ fn parse_ods_row(
                     is_chart,
                     width_px: w,
                     height_px: h,
+                    offset: ["x", "y"]
+                        .map(|name| attr_local(frame, name).and_then(parse_ods_length_px))
+                        .map(|px| px.unwrap_or(0.).max(0.))
+                        .into(),
+                    // One that is turned has its place in there too, which is not read.
+                    files: match attr_local(frame, "transform") {
+                        Some(_) => Vec::new(),
+                        None => (frame.children())
+                            .filter(|n| n.is_element() && n.tag_name().name() == "image")
+                            .filter_map(|n| attr_local(n, "href"))
+                            .map(|href| href.trim_start_matches("./").to_owned())
+                            .collect(),
+                    },
                 });
             }
         }
@@ -737,6 +796,8 @@ fn parse_ods_row(
                             to_col: c_cursor.saturating_add(4),
                             width_px: f.width_px,
                             height_px: f.height_px,
+                            from_offset: f.offset,
+                            ..DrawingAnchor::default()
                         }
                         .clamped();
                         if f.is_chart {
@@ -750,9 +811,9 @@ fn parse_ods_row(
                         } else {
                             sheet.images.push(ImagePlaceholder {
                                 name: f.name.clone(),
-                                description: None,
-                                target_part: None,
+                                target_part: Some(f.files.join("\n")).filter(|f| !f.is_empty()),
                                 anchor,
+                                ..ImagePlaceholder::default()
                             });
                         }
                     }
@@ -833,6 +894,7 @@ fn parse_ods_row(
                                 spill: None,
                                 worked_out: Default::default(),
                                 inputs: Default::default(),
+                                picture: None,
                             },
                         );
                     }

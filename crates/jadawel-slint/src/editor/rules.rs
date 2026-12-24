@@ -98,7 +98,7 @@ fn averages() -> [RuleTest; 10] {
 }
 
 /// A value inside a sentence, which keeps its own direction.
-fn apart(text: &str) -> String {
+pub(super) fn apart(text: &str) -> String {
     format!("\u{2068}{text}\u{2069}")
 }
 
@@ -278,7 +278,7 @@ impl Kind {
     }
 }
 
-fn compare(compare: Compare) -> (&'static str, &'static str) {
+pub(super) fn compare(compare: Compare) -> (&'static str, &'static str) {
     match compare {
         Compare::Greater => ("Greater than", "أكبر من"),
         Compare::Less => ("Less than", "أصغر من"),
@@ -578,7 +578,10 @@ pub(super) struct Pane {
 
 /// Put new rows in a model and keep those that are there, so that a field which has the
 /// keyboard does not lose it.
-fn fill<T: Clone + PartialEq + 'static>(model: &ModelRc<T>, rows: Vec<T>) -> Option<ModelRc<T>> {
+pub(super) fn fill<T: Clone + PartialEq + 'static>(
+    model: &ModelRc<T>,
+    rows: Vec<T>,
+) -> Option<ModelRc<T>> {
     let Some(list) = model.as_any().downcast_ref::<VecModel<T>>() else {
         return Some(ModelRc::from(Rc::new(VecModel::from(rows))));
     };
@@ -629,7 +632,7 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
     let weak = win.as_weak();
     let model = editor.clone();
     form.on_run(move |kind, index, value| {
-        let Some(w) = weak.upgrade().filter(|w| !w.get_update_installing()) else {
+        let Some(w) = weak.upgrade().filter(can_change) else {
             return false;
         };
         let mut e = model.borrow_mut();

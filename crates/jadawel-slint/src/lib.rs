@@ -2,6 +2,7 @@
 //! `JadawelViewer` component (`ui/viewer.slint`): [`ViewerState`].
 
 slint::include_modules!();
+maktab_kit::print_window!(JadawelEditor);
 
 /// Use the kit's existing variable font for documents that request Alexandria.
 fn register_document_font() {
@@ -13,6 +14,7 @@ pub mod chrome;
 pub mod data;
 mod editor;
 mod loss_text;
+pub mod print;
 pub mod recent;
 pub mod region;
 pub mod reopen;
@@ -21,8 +23,9 @@ pub mod shared;
 use maktab_kit::store;
 pub mod update;
 pub use editor::{
-    bind_editor, bind_editor_with_clipboard, bind_editor_with_update_backend, bind_opened,
-    keep_unsaved_work_in, open_editor_file, OpenedFile,
+    bind_editor, bind_editor_with_clipboard, bind_editor_with_desktop,
+    bind_editor_with_update_backend, bind_opened, keep_unsaved_work_in, open_editor_file,
+    OpenedFile,
 };
 
 #[cfg(not(target_os = "macos"))]
@@ -417,6 +420,8 @@ impl ViewerState {
                 current_find_match: None,
                 filled: None,
                 pointed: None,
+                named: Vec::new(),
+                on_paper: false,
             },
             dark_theme: false,
             ui_rtl: first_rtl,
@@ -1111,6 +1116,13 @@ impl ViewerState {
                     true,
                 );
             }
+            if let Some(picture) = cell.picture() {
+                return (
+                    cell_ref,
+                    picture.description.clone().unwrap_or_default(),
+                    false,
+                );
+            }
             return (
                 cell_ref,
                 self.workbook.format_cell_value(&cell.value, cell.style_id),
@@ -1651,10 +1663,9 @@ pub fn demo_workbook() -> Workbook {
         anchor: DrawingAnchor {
             from_row: 7,
             from_col: 0,
-            to_row: 13,
-            to_col: 2,
-            width_px: None,
-            height_px: None,
+            to_row: 14,
+            to_col: 3,
+            ..Default::default()
         },
     });
     ar.images.push(ImagePlaceholder {
@@ -1664,11 +1675,11 @@ pub fn demo_workbook() -> Workbook {
         anchor: DrawingAnchor {
             from_row: 7,
             from_col: 3,
-            to_row: 11,
-            to_col: 4,
-            width_px: None,
-            height_px: None,
+            to_row: 12,
+            to_col: 5,
+            ..Default::default()
         },
+        ..Default::default()
     });
 
     // Sheet 2: English LTR

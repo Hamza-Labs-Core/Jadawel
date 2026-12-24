@@ -11,7 +11,7 @@ use super::package::{Archive, Link};
 use super::priorities;
 use super::steps::{track_of, Fate, Track};
 use super::xml::{child, elements, raw};
-use super::{print, Kept, Source, Special, R};
+use super::{print, Family, Kept, Source, Special, R};
 use crate::excel_kind::ExcelKind;
 use crate::losses::{self, KindSet, LossKind as K};
 use crate::model::{Hyperlink, Sheet, Workbook};
@@ -55,6 +55,8 @@ pub(super) struct SheetPlan<'a> {
     pub links: Vec<Link>,
     /// The formatting rules, or `None` if they are the ones in the file.
     pub rules: Option<super::rules::Written>,
+    /// The same for the rules that say what may be typed.
+    pub entry_rules: Option<super::rules::Written>,
     /// The links in cells, or `None` if they are the ones in the file.
     pub hyperlinks: Option<String>,
     pub lost: KindSet,
@@ -287,6 +289,7 @@ fn same_shell(old: &Sheet, sheet: &Sheet) -> bool {
         && old.protection == sheet.protection
         && old.protected == sheet.protected
         && old.tab_color == sheet.tab_color
+        && old.page_parts == sheet.page_parts
         && old.merged_cells == sheet.merged_cells
         && old.columns == sheet.columns
         && old.auto_filter == sheet.auto_filter
@@ -610,8 +613,13 @@ impl<'a> Plan<'a> {
             // A new sheet, or one without a part in the file.
             let mut own = std::mem::take(&mut self.sheets[index]);
             own.lost.add(sheet.unkept.kinds());
-            if super::written(wb, index, true).is_some_and(|rules| rules.lost) {
-                own.lost.insert(K::ConditionalFormatting);
+            for (family, kind) in [
+                (Family::Formats, K::ConditionalFormatting),
+                (Family::Entries, K::DataValidation),
+            ] {
+                if super::written(wb, index, true, family).is_some_and(|rules| rules.lost) {
+                    own.lost.insert(kind);
+                }
             }
             own.hyperlinks = hyperlinks(None, sheet, &[], &mut own, changed);
             self.sheets[index] = own;
@@ -664,11 +672,7 @@ impl<'a> Plan<'a> {
             }
         }
         // Rules in the newer form that belong to those in the older one.
-        let is_rule = |node: Node<'_, '_>| {
-            let name = node.tag_name().name();
-            name == "conditionalFormatting"
-                || (name == "ext" && child(node, "conditionalFormattings").is_some())
-        };
+        let is_rule = |node: Node<'_, '_>| Family::Formats.has(node);
         let mut lost_rules = false;
         let mut rules = Vec::new();
         let by_id = by_id(&links);
@@ -706,7 +710,8 @@ impl<'a> Plan<'a> {
                 }
                 continue;
             }
-            if is_rule(node) && sheet.rules.is_some() {
+            let is_new = |family: Family| family.has(node) && family.own(sheet).is_some();
+            if is_new(Family::Formats) || is_new(Family::Entries) {
                 own.dropped.insert(node.range().start);
                 continue;
             }
@@ -784,9 +789,13 @@ impl<'a> Plan<'a> {
                 own.lost.add(losses::relationship(&link.kind));
             }
         }
-        own.rules = super::written(wb, index, false);
+        own.rules = super::written(wb, index, false, Family::Formats);
         if own.rules.as_ref().is_some_and(|rules| rules.lost) {
             own.lost.insert(K::ConditionalFormatting);
+        }
+        own.entry_rules = super::written(wb, index, false, Family::Entries);
+        if own.entry_rules.as_ref().is_some_and(|rules| rules.lost) {
+            own.lost.insert(K::DataValidation);
         }
         own.hyperlinks = hyperlinks(Some(root), sheet, &links, &mut own, changed);
 
@@ -868,6 +877,7 @@ impl<'a> Plan<'a> {
             && own.dropped.is_empty()
             && own.edits.is_empty()
             && own.rules.is_none()
+            && own.entry_rules.is_none()
             && own.hyperlinks.is_none();
         self.sheets[index] = own;
         Some(())

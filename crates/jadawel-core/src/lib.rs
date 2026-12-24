@@ -30,9 +30,13 @@ pub mod layout;
 pub mod logging;
 pub mod losses;
 pub mod model;
+#[cfg(not(target_arch = "wasm32"))]
+mod new_name;
 mod number_code;
 pub mod numfmt;
+pub mod page_setup;
 pub mod parser;
+pub mod picture;
 pub mod recovery;
 pub mod rules;
 mod search;
@@ -44,6 +48,7 @@ pub mod table_looks;
 pub mod table_xml;
 pub mod text;
 pub mod typing;
+pub mod validation;
 pub mod write;
 mod xml_text;
 
@@ -61,8 +66,12 @@ pub use formula::{
     recalculate_workbook, recalculate_workbook_at, recalculate_workbook_with_clock,
     recalculate_workbook_with_date_and_clock, EvalLimits, OldResult, OldResults, RecalcReport,
 };
-pub use go_to::{find_places, named_places, search_key, shown_part, NoPlace, Place};
-pub use layout::{DisplayCommand, DisplayList, GridLayout, Rect, SelectionRange, Viewport};
+pub use go_to::{
+    find_places, named_places, names_for_formulas, search_key, shown_part, NoPlace, Place,
+};
+pub use layout::{
+    DisplayCommand, DisplayList, GridLayout, LongText, Rect, SelectionRange, Viewport,
+};
 pub use model::{Cell, CellError, CellStyle, CellValue, Sheet, SourceFormat, Workbook};
 pub use parser::parse_bytes;
 #[cfg(not(target_arch = "wasm32"))]

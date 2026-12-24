@@ -112,7 +112,7 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
         let Some(w) = weak.upgrade() else {
             return false;
         };
-        if w.get_update_installing() {
+        if !can_change(&w) {
             return false;
         }
         let mut e = model.borrow_mut();

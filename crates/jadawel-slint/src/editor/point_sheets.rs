@@ -46,6 +46,13 @@ impl Editor {
         }
     }
 
+    /// The sheet of the cell that the formula is for.
+    pub(super) fn formula_sheet(&self) -> usize {
+        self.home
+            .as_ref()
+            .map_or(self.sheet, |home| home.shown.sheet)
+    }
+
     fn show(&mut self, shown: Shown) {
         self.sheet = shown.sheet;
         self.layout = GridLayout::for_editor(self.current());
@@ -132,7 +139,10 @@ impl Editor {
         let (draft, original) = (w.get_draft(), w.get_original());
         let pick = self.pick.take().filter(|pick| pick.draft == draft);
         let home = self.home.take();
+        let help = self.help_caret();
+        let adds_up = self.adds_up;
         self.sync(w);
+        self.adds_up = adds_up;
         w.set_read_only(self.session.ensure_editable().is_err());
         w.set_writes_formula(draft.starts_with('='));
         if let Some(pick) = &pick {
@@ -149,6 +159,10 @@ impl Editor {
             w.set_place_name("".into());
         }
         (self.pick, self.home) = (pick, home);
+        // The formula is open, so its help stays too.
+        if let Some(caret) = help {
+            self.refresh_help(w, caret);
+        }
         self.paint(w);
     }
 }

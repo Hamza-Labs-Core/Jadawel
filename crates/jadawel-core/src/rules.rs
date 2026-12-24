@@ -26,8 +26,8 @@ pub use spec::*;
 pub use typed::typed_number;
 pub use xml::sheet_rules;
 pub(crate) use xml::{
-    can_write, depends_on_place, in_text, moved, refuse, rules_of, Draft, InText, NewRule,
-    MAX_PRIORITY, MAX_RULES,
+    can_write, depends_on_place, in_text, moved, refuse, rule_formula, rules_of, Draft, InText,
+    NewRule, MAX_PRIORITY, MAX_RULES,
 };
 
 /// How many cells are remembered while somebody scrolls.
@@ -131,21 +131,28 @@ impl Look {
 
     /// The number format of the rules, if they have one.
     pub fn number_format<'a>(&'a self, wb: &'a Workbook) -> Option<&'a str> {
-        let id = self.format.num_fmt_id;
-        let code = self.format.num_fmt_code.as_deref();
+        self.format.number_format(wb)
+    }
+}
+
+impl DxfStyle {
+    /// Its number format, if it has one.
+    pub fn number_format<'a>(&'a self, wb: &'a Workbook) -> Option<&'a str> {
+        let id = self.num_fmt_id;
+        let code = self.num_fmt_code.as_deref();
         code.or_else(|| wb.number_formats.get(&id?).map(AsRef::as_ref))
             .or_else(|| crate::numfmt::builtin_format_code(id?))
     }
 }
 
 #[derive(Debug)]
-enum Operand {
+pub(crate) enum Operand {
     Fixed(CellValue),
     Formula(String),
 }
 
 impl Operand {
-    fn read(text: &str) -> Self {
+    pub(crate) fn read(text: &str) -> Self {
         let text = text.trim().trim_start_matches('=');
         if let Some(number) = text.parse().ok().filter(|n: &f64| n.is_finite()) {
             // Other texts that Rust reads as a number, such as `inf`, are not finite.
@@ -443,6 +450,11 @@ impl SheetRules {
             state: Mutex::new(state),
             rules,
         }))
+    }
+
+    /// The formats that the rules can give a cell.
+    pub(crate) fn formats(&self) -> impl Iterator<Item = &DxfStyle> {
+        self.rules.list.iter().map(|rule| &rule.format)
     }
 
     /// What the rules make of a cell, if anything.

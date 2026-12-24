@@ -136,7 +136,7 @@ impl CopiedRules {
 
 impl Landing {
     /// The ranges where a part of the copy lands, or `None` if there are too many.
-    fn areas(&self, parts: &[MergedRange]) -> Option<Vec<MergedRange>> {
+    pub fn areas(&self, parts: &[MergedRange]) -> Option<Vec<MergedRange>> {
         let runs = |lines: &[(u32, u32)], period: u32, first: u32, last: u32| {
             let mut runs: Vec<(u32, u32)> = Vec::new();
             for &(number, line) in lines {
@@ -180,7 +180,7 @@ impl Landing {
 }
 
 /// The same cells in fewer ranges, the first one first.
-fn compact(mut areas: Vec<MergedRange>) -> Vec<MergedRange> {
+pub(crate) fn compact(mut areas: Vec<MergedRange>) -> Vec<MergedRange> {
     loop {
         let before = areas.len();
         areas.sort_by_key(|a| (a.start_col, a.end_col, a.start_row));
