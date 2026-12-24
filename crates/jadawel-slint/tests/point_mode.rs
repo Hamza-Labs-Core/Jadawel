@@ -3,7 +3,7 @@
 //! cells of a formula.
 use i_slint_backend_testing::{AccessibleLiveness, ElementHandle};
 use jadawel_core::model::MergedRange;
-use jadawel_core::EditSession;
+use jadawel_core::{EditSession, StylePatch, TableCreateOptions};
 use jadawel_slint::{bind_editor, EditAction as A, JadawelEditor};
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model, SharedString};
@@ -207,6 +207,286 @@ fn an_arrow_does_not_store_an_unfinished_formula() {
     assert_eq!(w.get_address(), "D7");
     go(&w, 5, 3);
     assert_eq!(w.get_draft(), "7");
+}
+
+/// It stays open with the caret where something is missing, and says what.
+#[test]
+fn an_unfinished_formula_is_not_stored() {
+    i_slint_backend_testing::init_no_event_loop();
+    for rtl in [false, true] {
+        let w = window(numbers(rtl), rtl, 1.);
+        let b3 = middle(&w, 2, 1);
+        let is_open = |text: &str| {
+            assert_eq!((w.get_address(), w.get_draft()), ("D6".into(), text.into()));
+        };
+        for (text, english, arabic, rest, whole) in [
+            (
+                "=\"hello ",
+                "a \" at the end",
+                "علامة \"",
+                "\"",
+                "=\"hello \"",
+            ),
+            (
+                "='ورقة!A1",
+                "a ' at the end",
+                "علامة '",
+                "'!A1",
+                "='ورقة!A1'!A1",
+            ),
+            ("=ورقة!", "a cell after", "خلية بعد اسم", "A1", "=ورقة!A1"),
+            (
+                "=SUM(A1+)",
+                "a cell or a number",
+                "خلية أو رقم",
+                "B1",
+                "=SUM(A1+B1)",
+            ),
+        ] {
+            let message = if rtl { arabic } else { english };
+            for key in [Key::Return, Key::Tab] {
+                go(&w, 5, 3);
+                write(&w, text);
+                press(&w, &[key]);
+                is_open(text);
+                assert!(w.get_inline_edit());
+                let said = w.get_message();
+                assert!(said.contains(message), "{text}: {said}");
+                press(&w, &[Key::Escape]);
+                assert_eq!(w.get_draft(), "", "nothing is stored");
+                w.set_message("".into());
+            }
+            // Typing goes on at the caret.
+            go(&w, 5, 3);
+            write(&w, text);
+            press(&w, &[Key::Return]);
+            write(&w, rest);
+            assert_eq!(w.get_draft(), whole);
+            press(&w, &[Key::Escape]);
+        }
+
+        // A click where no cell can stand, and what stores the text first.
+        go(&w, 5, 3);
+        write(&w, "=A1+B1)");
+        click(&w, b3);
+        is_open("=A1+B1)");
+        assert!(!w.invoke_action(A::Save, 0));
+        is_open("=A1+B1)");
+        assert!(!w.invoke_action(A::Commit, 0));
+        is_open("=A1+B1)");
+        assert_ne!(w.get_message(), "");
+        // The caret is before the bracket that is too much.
+        press(&w, &[Key::Delete]);
+        press(&w, &[Key::Return]);
+        go(&w, 5, 3);
+        assert_eq!(w.get_draft(), "=A1+B1");
+        press(&w, &[Key::Delete]);
+
+        // In the formula bar.
+        w.invoke_focus_formula();
+        write(&w, "=SUM(A1+)");
+        press(&w, &[Key::Return]);
+        is_open("=SUM(A1+)");
+        write(&w, "2");
+        press(&w, &[Key::Return]);
+        go(&w, 5, 3);
+        assert_eq!(w.get_draft(), "=SUM(A1+2)");
+
+        // Brackets at the end are added.
+        write(&w, "=ROUND(SUM(A1:A4");
+        press(&w, &[Key::Return]);
+        go(&w, 5, 3);
+        assert_eq!(w.get_draft(), "=ROUND(SUM(A1:A4))");
+
+        // Not after a comma: an empty value would count as a zero.
+        write(&w, "=AVERAGE(A1:A4,");
+        press(&w, &[Key::Return]);
+        is_open("=AVERAGE(A1:A4,");
+        write(&w, "B1");
+        press(&w, &[Key::Return]);
+        go(&w, 5, 3);
+        assert_eq!(w.get_draft(), "=AVERAGE(A1:A4,B1)");
+
+        // What Jadawel does not know is whole, and stored.
+        write(&w, "=NEW.FUNCTION(A1)");
+        press(&w, &[Key::Return]);
+        go(&w, 5, 3);
+        assert_eq!(w.get_draft(), "=NEW.FUNCTION(A1)");
+    }
+    // In a cell for text it is a text.
+    let mut session = numbers(false);
+    let patch = StylePatch {
+        num_fmt_code: Some(Some("@".into())),
+        ..Default::default()
+    };
+    session.set_range_style(0, 5, 3, 5, 3, &patch).unwrap();
+    let w = window(session, false, 1.);
+    go(&w, 5, 3);
+    write(&w, "=A1+");
+    press(&w, &[Key::Return]);
+    go(&w, 5, 3);
+    assert_eq!(w.get_display_value(), "=A1+");
+}
+
+#[test]
+fn closing_the_window_asks_about_an_unfinished_formula() {
+    i_slint_backend_testing::init_no_event_loop();
+    for in_formula_bar in [false, true] {
+        for refused in [false, true] {
+            let w = window(EditSession::new_blank(false), false, 1.);
+            if in_formula_bar {
+                w.invoke_focus_formula();
+            }
+            // The window learns where the text is typed.
+            i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(20));
+            write(&w, "=SUM(A2+)");
+            if refused {
+                press(&w, &[Key::Return]);
+                assert_ne!(w.get_message(), "");
+            }
+            let close = || w.window().dispatch_event(WindowEvent::CloseRequested);
+            close();
+            assert_eq!(w.get_dialog(), "discard");
+            assert!(w.window().is_visible());
+            assert_eq!(w.get_draft(), "=SUM(A2+)");
+            // Esc goes back to the text, and the next one leaves the cell.
+            press(&w, &[Key::Escape]);
+            assert_eq!(
+                (w.get_dialog(), w.get_draft()),
+                ("".into(), "=SUM(A2+)".into())
+            );
+            assert_eq!(w.get_formula_has_focus(), in_formula_bar);
+            press(&w, &[Key::Escape]);
+            assert_eq!(w.get_draft(), "");
+            assert!(!w.get_inline_edit() && !w.get_pending_edit() && !w.get_dirty());
+            // Nothing is left to ask about.
+            close();
+            assert_eq!(w.get_dialog(), "");
+            assert!(!w.window().is_visible());
+        }
+    }
+}
+
+#[test]
+fn a_refused_command_keeps_the_keyboard_in_the_formula() {
+    i_slint_backend_testing::init_no_event_loop();
+    for in_formula_bar in [false, true] {
+        let w = window(numbers(false), false, 1.);
+        let header = LogicalPosition::new(w.get_grid_x() + 130., w.get_grid_y() + 8.);
+        let rows = LogicalPosition::new(w.get_grid_x() + 8., middle(&w, 2, 1).y);
+        let b3 = middle(&w, 2, 1);
+        for command in 0..8 {
+            go(&w, 5, 3);
+            if in_formula_bar {
+                w.invoke_focus_formula();
+                // The window learns where the text is typed.
+                i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(20));
+            }
+            write(&w, "=SUM(A1+)");
+            match command {
+                0 => {
+                    w.set_can_replace(true);
+                    w.invoke_quick_save(false);
+                }
+                1 => {
+                    w.set_can_replace(false);
+                    w.invoke_quick_save(false);
+                }
+                2 => click(&w, header),
+                3 => click(&w, rows),
+                4 => click(&w, b3),
+                // Bold, a copy, and a change of the theme from the command search.
+                5 => w.invoke_run_command(4),
+                6 => w.invoke_run_command(41),
+                _ => w.invoke_run_command(30),
+            }
+            assert_eq!(w.get_dialog(), "", "{command}");
+            assert_eq!(w.get_formula_has_focus(), in_formula_bar, "{command}");
+            // A change of the theme leaves the caret at the end.
+            let whole = if command == 7 {
+                "=SUM(A1+)2"
+            } else {
+                "=SUM(A1+2)"
+            };
+            write(&w, "2");
+            assert_eq!(w.get_draft(), whole, "{command}");
+            press(&w, &[Key::Escape]);
+            assert_eq!((w.get_address(), w.get_draft()), ("D6".into(), "".into()));
+        }
+    }
+}
+
+#[test]
+fn a_question_keeps_the_keyboard_when_the_formula_is_refused() {
+    let w = editor(numbers(false), false);
+    go(&w, 5, 3);
+    write(&w, "=SUM(A1+)");
+    w.invoke_ask_update(true);
+    // Save has nowhere to go before the formula is finished, and the question says why.
+    press(&w, &[Key::Return]);
+    assert_eq!(w.get_dialog(), "update");
+    assert_ne!(w.get_message(), "");
+    write(&w, "7");
+    assert_eq!(w.get_draft(), "=SUM(A1+)");
+    w.invoke_ask_update(false);
+    assert_eq!(w.get_dialog(), "");
+    write(&w, "2");
+    assert_eq!(w.get_draft(), "=SUM(A1+2)");
+}
+
+#[test]
+fn the_question_says_what_is_lost() {
+    i_slint_backend_testing::init_no_event_loop();
+    for (other, refused, wanted) in [
+        (true, false, "What you are typing and all other changes"),
+        (true, true, "What you are typing and all other changes"),
+        (false, true, "What you are typing will be lost"),
+    ] {
+        let w = window(EditSession::new_blank(false), false, 1.);
+        if other {
+            write(&w, "5");
+            press(&w, &[Key::Return]);
+        }
+        assert_eq!(w.get_dirty(), other);
+        write(&w, "=A1+");
+        if refused {
+            press(&w, &[Key::Return]);
+        }
+        w.window().dispatch_event(WindowEvent::CloseRequested);
+        assert_eq!(
+            (w.get_dialog(), w.get_message()),
+            ("discard".into(), "".into())
+        );
+        assert!(w.get_discard_note().starts_with(wanted));
+    }
+}
+
+#[test]
+fn a_table_header_is_a_text() {
+    let mut session = numbers(false);
+    session
+        .create_table(0, 0, 0, 3, 1, TableCreateOptions::default())
+        .unwrap();
+    let w = editor(session, false);
+    write(&w, "=A1+");
+    press(&w, &[Key::Return]);
+    assert_eq!((w.get_address(), w.get_message()), ("A2".into(), "".into()));
+    go(&w, 0, 0);
+    assert_eq!(w.get_display_value(), "=A1+");
+}
+
+/// Commands that store the text first wait, and Esc leaves the cell.
+#[test]
+fn a_search_does_not_disturb_an_unfinished_formula() {
+    let w = editor(numbers(false), false);
+    go(&w, 5, 3);
+    // It does not open before the formula is finished.
+    write(&w, "=SUM(A1+)");
+    w.invoke_open_find();
+    assert!(!w.get_find_open());
+    assert_eq!(w.get_draft(), "=SUM(A1+)");
+    press(&w, &[Key::Escape]);
+    assert_eq!((w.get_address(), w.get_draft()), ("D6".into(), "".into()));
 }
 
 #[test]
