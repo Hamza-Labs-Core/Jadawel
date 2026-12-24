@@ -698,11 +698,6 @@ impl Editor {
         true
     }
 
-    fn selected_areas(&self) -> Vec<MergedRange> {
-        let (r1, c1, r2, c2) = self.selected_cells();
-        vec![MergedRange::clamped(r1, c1, r2, c2)]
-    }
-
     fn run_rules(&mut self, w: &Window, kind: &str, index: i32) -> Result<()> {
         self.commit_here(w)?;
         if self.viewport.selection.is_none() {

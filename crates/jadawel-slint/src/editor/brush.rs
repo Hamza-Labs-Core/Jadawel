@@ -78,6 +78,7 @@ impl Editor {
         if self.viewport.selection.is_none() {
             return Err(invalid("No visible cells"));
         }
+        self.one_area()?;
         let mut range = self.brush_area();
         if self.whole(true).is_some() {
             (range.start_row, range.end_row) = (0, MAX_EXCEL_ROWS - 1);
@@ -107,6 +108,7 @@ impl Editor {
     /// Returns the cells that got the formatting.
     fn use_brush(&mut self, w: &Window) -> Result<Option<MergedRange>> {
         self.commit_here(w)?;
+        self.one_area()?;
         let revision = self.session.revision();
         let Some(brush) = self.brush.take_if(|brush| brush.revision == revision) else {
             return Ok(None);

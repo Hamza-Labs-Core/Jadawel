@@ -164,6 +164,8 @@ pub struct Viewport {
     pub zoom: f32,
     pub show_headers: bool,
     pub selection: Option<SelectionRange>,
+    /// More areas that are selected with it.
+    pub more: Vec<SelectionRange>,
     pub find_matches: Vec<(u32, u32)>,
     pub current_find_match: Option<(u32, u32)>,
     /// The cells that one formula fills, if the active cell is among them.
@@ -182,11 +184,21 @@ impl Default for Viewport {
             zoom: 1.0,
             show_headers: true,
             selection: Some(SelectionRange::single(0, 0)),
+            more: Vec::new(),
             find_matches: Vec::new(),
             current_find_match: None,
             filled: None,
             pointed: None,
         }
+    }
+}
+
+impl Viewport {
+    /// All selected areas, with the merged cells that are partly in them as a whole.
+    fn selected(&self, sheet: &Sheet) -> Vec<MergedRange> {
+        let more = self.more.iter().filter(|_| self.selection.is_some());
+        let areas = self.selection.iter().chain(more);
+        areas.map(|area| area.area_on(sheet)).collect()
     }
 }
 
@@ -1036,9 +1048,9 @@ impl GridLayout {
     ) -> DisplayList {
         let zoom = vp.zoom.clamp(0.25, 4.0);
         let z = zoom as f64;
-        let selected = vp.selection.map(|s| s.area_on(sheet));
-        let selected_row = |r| selected.is_some_and(|s| s.contains(r, s.start_col));
-        let selected_col = |c| selected.is_some_and(|s| s.contains(s.start_row, c));
+        let selected = vp.selected(sheet);
+        let selected_row = |r| selected.iter().any(|s| s.contains(r, s.start_col));
+        let selected_col = |c| selected.iter().any(|s| s.contains(s.start_row, c));
         let hdr_w = if vp.show_headers {
             self.header_col_width * zoom
         } else {
@@ -1430,7 +1442,7 @@ impl GridLayout {
             0.0
         };
 
-        let selected = vp.selection.map(|s| s.area_on(sheet));
+        let selected = vp.selected(sheet);
         let r_start = *row_range.start();
         let r_end = *row_range.end();
         let c_start = *col_range.start();
@@ -1926,7 +1938,7 @@ impl GridLayout {
                 }
 
                 if let Some(sel) = vp.selection {
-                    if selected.is_some_and(|s| s.contains(anchor_r, anchor_c)) {
+                    if selected.iter().any(|s| s.contains(anchor_r, anchor_c)) {
                         overlay_cmds.push(DisplayCommand::DrawSelectionFill { rect });
                     }
                     if sel.focus_row == anchor_r && sel.focus_col == anchor_c {

@@ -22,41 +22,53 @@ pub enum NoPlace {
     NotCells,
     /// It is on a hidden sheet.
     Hidden,
-    /// These are several areas, and only one can be selected.
-    Several,
+    /// These are areas on several sheets.
+    Apart,
 }
 
-/// Find what was typed: `AZ4000`, `B2:C5`, `B:C`, `2:5`, `Data!B2`, a name, a table or a sheet.
-/// `sheet` is the one that is shown. Capitals make no difference, and Arabic digits work too,
-/// but a name that is written exactly like that comes first.
-pub fn find_place(wb: &Workbook, sheet: usize, typed: &str) -> Result<Place, NoPlace> {
+/// Find what was typed: `AZ4000`, `B2:C5`, `B:C`, `2:5`, `Data!B2`, a name, a table or a sheet,
+/// or several areas such as `A1:A5,C3`. `sheet` is the one that is shown. Capitals make no
+/// difference, and Arabic digits work too, but a name that is written exactly like that comes
+/// first. All places are on one sheet, and there is at least one.
+pub fn find_places(wb: &Workbook, sheet: usize, typed: &str) -> Result<Vec<Place>, NoPlace> {
     let text = unmarked(typed);
     let text = text.trim();
     let text = text.strip_prefix('=').unwrap_or(text).trim_start();
-    let place = match in_book(wb, sheet, text, &unmarked) {
+    let find = |sheet, text: &str| match in_book(wb, sheet, text, &unmarked) {
         Err(NoPlace::Unknown) => in_book(wb, sheet, text, &plain),
         found => found,
     };
-    let place = place.map_err(|why| match why {
-        NoPlace::Unknown if is_several(text) => NoPlace::Several,
-        why => why,
-    })?;
-    let is_shown = |sheet: &Sheet| sheet.is_visible();
-    match wb.sheets.get(place.sheet).is_some_and(is_shown) {
-        true => Ok(place),
+    let mut places = find(sheet, text);
+    if places == Err(NoPlace::Unknown) && split_areas(text).nth(1).is_some() {
+        // One without a sheet is on the same one as the area before it.
+        let (mut all, mut on) = (Vec::new(), sheet);
+        for part in split_areas(text) {
+            let found = find(on, part.trim())?;
+            if found.iter().any(|place| place.cells.is_none()) {
+                return Err(NoPlace::Unknown);
+            }
+            on = found.last().map_or(on, |place| place.sheet);
+            all.extend(found);
+        }
+        places = on_one_sheet(all);
+    }
+    let places = places?;
+    let is_shown = |place: &Place| wb.sheets.get(place.sheet).is_some_and(Sheet::is_visible);
+    match places.iter().all(is_shown) {
+        true => Ok(places),
         false => Err(NoPlace::Hidden),
     }
 }
 
 /// The names that lead to cells, the tables and the sheets, with where they lead. Only those
 /// that can be shown.
-pub fn named_places(wb: &Workbook, sheet: usize) -> Vec<(String, Place)> {
+pub fn named_places(wb: &Workbook, sheet: usize) -> Vec<(String, Vec<Place>)> {
     let mut sheets = HashMap::new();
     for (index, other) in wb.sheets.iter().enumerate() {
         sheets.entry(key(&other.name)).or_insert(index);
     }
     let find = |name: &str| sheets.get(&key(name)).copied();
-    let mut all: Vec<(&String, Option<Place>)> = Vec::new();
+    let mut all: Vec<(&String, Option<Vec<Place>>)> = Vec::new();
     // One that Excel hides is not listed, and nor is another one that it stands in front of.
     if let Some(on) = wb.sheets.get(sheet) {
         for (name, value) in on.local_names() {
@@ -79,7 +91,7 @@ pub fn named_places(wb: &Workbook, sheet: usize) -> Vec<(String, Place)> {
                 sheet: index,
                 cells,
             };
-            all.push((&table.display_name, Some(place)));
+            all.push((&table.display_name, Some(vec![place])));
         }
     }
     // The first one with a name is the one that it leads to. Sorted by name.
@@ -88,14 +100,14 @@ pub fn named_places(wb: &Workbook, sheet: usize) -> Vec<(String, Place)> {
         found.entry(key(name)).or_insert((name, place));
     }
     let is_shown = |place: &Place| wb.sheets.get(place.sheet).is_some_and(|s| s.is_visible());
-    let mut names: Vec<(String, Place)> = found
+    let mut names: Vec<(String, Vec<Place>)> = found
         .iter()
         .filter(|(key, (name, _))| {
             // Excel's own names, and those that are taken for a cell.
             !key.starts_with("_xl") && cells(name).is_none()
         })
-        .filter_map(|(_, (name, place))| Some(((*name).clone(), (*place)?)))
-        .filter(|(_, place)| is_shown(place))
+        .filter_map(|(_, (name, places))| Some(((*name).clone(), places.clone()?)))
+        .filter(|(_, places)| places.iter().all(is_shown))
         .collect();
     for (index, other) in wb.sheets.iter().enumerate() {
         if !other.is_visible() {
@@ -116,7 +128,7 @@ pub fn named_places(wb: &Workbook, sheet: usize) -> Vec<(String, Place)> {
             true => name.clone(),
             false => format!("'{}'!", name.replace('\'', "''")),
         };
-        names.push((name, place));
+        names.push((name, vec![place]));
     }
     names
 }
@@ -165,12 +177,21 @@ fn key(name: &str) -> String {
     unmarked(name).trim().to_lowercase()
 }
 
-/// Two areas or more, such as `A1:A5,C3`.
-fn is_several(text: &str) -> bool {
-    let is_area =
-        |part: &str| cells(qualified(part.trim()).map_or(part, |(_, rest)| rest)).is_some();
-    let mut parts = text.split([',', ';', '،', '؛']);
-    text.contains([',', ';', '،', '؛']) && parts.all(is_area)
+/// The areas in a list such as `A1:A5,C3`. The name of a sheet may have a comma in it.
+fn split_areas(text: &str) -> impl Iterator<Item = &str> {
+    let mut is_quoted = false;
+    text.split(move |c: char| {
+        is_quoted ^= c == '\'';
+        !is_quoted && matches!(c, ',' | ';' | '،' | '؛')
+    })
+}
+
+fn on_one_sheet(places: Vec<Place>) -> Result<Vec<Place>, NoPlace> {
+    let is_apart = places.windows(2).any(|two| two[0].sheet != two[1].sheet);
+    if is_apart {
+        return Err(NoPlace::Apart);
+    }
+    Ok(places)
 }
 
 /// Whether these are the same names, when `read` says how they are read.
@@ -185,29 +206,29 @@ fn sheet_named(wb: &Workbook, name: &str, read: Read) -> Option<usize> {
     sheets.position(|sheet| is_same(&sheet.name, name, read))
 }
 
-fn in_book(wb: &Workbook, sheet: usize, text: &str, read: Read) -> Result<Place, NoPlace> {
+fn in_book(wb: &Workbook, sheet: usize, text: &str, read: Read) -> Result<Vec<Place>, NoPlace> {
     if let Some((name, rest)) = qualified(text) {
         let exact = sheet_named(wb, &name, &unmarked);
         let sheet = exact.or_else(|| sheet_named(wb, &name, read));
         let sheet = sheet.ok_or(NoPlace::Unknown)?;
         if rest.trim().is_empty() {
-            return Ok(Place { sheet, cells: None });
+            return Ok(vec![Place { sheet, cells: None }]);
         }
         return on_sheet(wb, sheet, rest.trim(), read);
     }
     match on_sheet(wb, sheet, text, read) {
         Err(NoPlace::Unknown) => {
             let sheet = sheet_named(wb, text, read).ok_or(NoPlace::Unknown)?;
-            Ok(Place { sheet, cells: None })
+            Ok(vec![Place { sheet, cells: None }])
         }
         found => found,
     }
 }
 
-fn on_sheet(wb: &Workbook, sheet: usize, text: &str, read: Read) -> Result<Place, NoPlace> {
+fn on_sheet(wb: &Workbook, sheet: usize, text: &str, read: Read) -> Result<Vec<Place>, NoPlace> {
     if let Some(cells) = cells(text) {
         let cells = Some(cells);
-        return Ok(Place { sheet, cells });
+        return Ok(vec![Place { sheet, cells }]);
     }
     let local = wb.sheets.get(sheet).map(|sheet| sheet.local_names());
     let mut local = local.into_iter().flatten();
@@ -225,7 +246,7 @@ fn on_sheet(wb: &Workbook, sheet: usize, text: &str, read: Read) -> Result<Place
         let mut tables = on.tables.iter();
         if let Some(table) = tables.find(|table| is_same(&table.display_name, text, read)) {
             let cells = Some(table_cells(table));
-            return Ok(Place { sheet, cells });
+            return Ok(vec![Place { sheet, cells }]);
         }
     }
     Err(NoPlace::Unknown)
@@ -236,21 +257,21 @@ fn named_cells(
     owner: usize,
     value: &str,
     sheet_named: impl Fn(&str) -> Option<usize>,
-) -> Result<Place, NoPlace> {
+) -> Result<Vec<Place>, NoPlace> {
     let value = value.trim();
     let value = value.strip_prefix('=').unwrap_or(value);
-    let (sheet, rest) = match qualified(value) {
-        Some((name, rest)) => (sheet_named(&name), rest),
-        None => (Some(owner), value),
-    };
-    match sheet.zip(cells(rest.trim())) {
-        Some((sheet, cells)) => Ok(Place {
-            sheet,
-            cells: Some(cells),
-        }),
-        None if is_several(value) => Err(NoPlace::Several),
-        None => Err(NoPlace::NotCells),
+    let mut places = Vec::new();
+    for part in split_areas(value) {
+        let (sheet, rest) = match qualified(part.trim()) {
+            Some((name, rest)) => (sheet_named(&name), rest),
+            None => (Some(owner), part),
+        };
+        let place = sheet.zip(cells(rest.trim()));
+        let (sheet, cells) = place.ok_or(NoPlace::NotCells)?;
+        let cells = Some(cells);
+        places.push(Place { sheet, cells });
     }
+    on_one_sheet(places)
 }
 
 /// The name of a table stands for its data, without the headings and totals.
@@ -348,15 +369,23 @@ mod tests {
         wb
     }
 
-    fn at(sheet: usize, r1: u32, c1: u32, r2: u32, c2: u32) -> Result<Place, NoPlace> {
+    fn place(sheet: usize, r1: u32, c1: u32, r2: u32, c2: u32) -> Place {
         let cells = Some(MergedRange::clamped(r1, c1, r2, c2));
-        Ok(Place { sheet, cells })
+        Place { sheet, cells }
+    }
+
+    fn at(sheet: usize, r1: u32, c1: u32, r2: u32, c2: u32) -> Result<Vec<Place>, NoPlace> {
+        Ok(vec![place(sheet, r1, c1, r2, c2)])
+    }
+
+    fn whole(sheet: usize) -> Result<Vec<Place>, NoPlace> {
+        Ok(vec![Place { sheet, cells: None }])
     }
 
     fn listed(wb: &Workbook, sheet: usize) -> Vec<String> {
         let places = named_places(wb, sheet);
-        for (name, place) in &places {
-            assert_eq!(find_place(wb, sheet, name), Ok(*place), "{name}");
+        for (name, places) in &places {
+            assert_eq!(find_places(wb, sheet, name), Ok(places.clone()), "{name}");
         }
         places.into_iter().map(|(name, _)| name).collect()
     }
@@ -365,10 +394,9 @@ mod tests {
     fn names_that_differ_in_their_digits_are_kept_apart() {
         let mut wb = book();
         wb.sheets.push(Sheet::new("ورقة 2"));
-        let whole = |sheet| Ok(Place { sheet, cells: None });
-        assert_eq!(find_place(&wb, 0, "ورقة ٢"), whole(3));
-        assert_eq!(find_place(&wb, 0, "ورقة 2"), whole(4));
-        assert_eq!(find_place(&wb, 0, "'ورقة 2'!A٣"), at(4, 2, 0, 2, 0));
+        assert_eq!(find_places(&wb, 0, "ورقة ٢"), whole(3));
+        assert_eq!(find_places(&wb, 0, "ورقة 2"), whole(4));
+        assert_eq!(find_places(&wb, 0, "'ورقة 2'!A٣"), at(4, 2, 0, 2, 0));
         for (name, value) in [
             ("سعر_٢", "'ورقة ٢'!$A$1"),
             ("سعر_2", "'ورقة 2'!$B$1"),
@@ -376,9 +404,9 @@ mod tests {
         ] {
             wb.defined_names.insert(name.into(), value.into());
         }
-        assert_eq!(find_place(&wb, 0, "سعر_٢"), at(3, 0, 0, 0, 0));
-        assert_eq!(find_place(&wb, 0, "سعر_2"), at(4, 0, 1, 0, 1));
-        assert_eq!(find_place(&wb, 0, "سعر_۲"), at(0, 0, 2, 0, 2));
+        assert_eq!(find_places(&wb, 0, "سعر_٢"), at(3, 0, 0, 0, 0));
+        assert_eq!(find_places(&wb, 0, "سعر_2"), at(4, 0, 1, 0, 1));
+        assert_eq!(find_places(&wb, 0, "سعر_۲"), at(0, 0, 2, 0, 2));
         assert_eq!(listed(&wb, 0).len(), 11);
     }
 
@@ -387,7 +415,7 @@ mod tests {
         let mut wb = book();
         wb.hidden_names.insert("rates".into());
         assert!(!listed(&wb, 0).contains(&"Rates".to_owned()));
-        assert_eq!(find_place(&wb, 0, "Rates"), at(1, 1, 1, 4, 2));
+        assert_eq!(find_places(&wb, 0, "Rates"), at(1, 1, 1, 4, 2));
         // One with the same name on a sheet is another one.
         let rates = ("Rates".to_owned(), "$B$1".to_owned());
         wb.sheets[2].local_names.extend([rates]);
@@ -399,7 +427,25 @@ mod tests {
         assert!(!listed(&wb, 2).contains(&"Rates".to_owned()));
         wb.defined_names
             .insert("Two".into(), "Data!$A$1,Data!$C$3".into());
-        assert_eq!(find_place(&wb, 0, "Two"), Err(NoPlace::Several));
+        let two = Ok(vec![place(0, 0, 0, 0, 0), place(0, 2, 2, 2, 2)]);
+        assert_eq!(find_places(&wb, 0, "Two"), two);
+    }
+
+    #[test]
+    fn several_areas_are_found_together() {
+        let mut wb = book();
+        wb.sheets[2].name = "Q1, Q2".into();
+        let two = [place(0, 0, 0, 4, 0), place(0, 2, 2, 2, 2)];
+        for typed in ["A1:A5,C3", "a1:a5; c3", "A١:A٥، C٣", "=$A$1:$A$5,Data!$C$3"] {
+            assert_eq!(find_places(&wb, 0, typed), Ok(two.to_vec()), "{typed}");
+        }
+        // The second one is on the sheet of the first one.
+        assert_eq!(find_places(&wb, 1, "Data!A1:A5,C3"), Ok(two.to_vec()));
+        let found = find_places(&wb, 0, "'Q1, Q2'!B2,A1");
+        assert_eq!(found, Ok(vec![place(2, 1, 1, 1, 1), place(2, 0, 0, 0, 0)]));
+        let found = find_places(&wb, 0, "Rates,'الأسعار 2026'!A1");
+        assert_eq!(found, Ok(vec![place(1, 1, 1, 4, 2), place(1, 0, 0, 0, 0)]));
+        assert_eq!(find_places(&wb, 0, "Rates,Loose"), Err(NoPlace::Apart));
     }
 
     #[test]
@@ -444,11 +490,11 @@ mod tests {
             ("Nowhere!A1", Err(NoPlace::Unknown)),
             ("'Data", Err(NoPlace::Unknown)),
             ("", Err(NoPlace::Unknown)),
-            ("A1:A5,C3", Err(NoPlace::Several)),
-            ("A1؛ Data!C3", Err(NoPlace::Several)),
             ("A1,", Err(NoPlace::Unknown)),
+            ("A1,Data", Err(NoPlace::Unknown)),
+            ("A1؛ Data!C3", Err(NoPlace::Apart)),
         ] {
-            assert_eq!(find_place(&book(), 1, typed), found, "{typed}");
+            assert_eq!(find_places(&book(), 1, typed), found, "{typed}");
         }
     }
 
@@ -456,22 +502,17 @@ mod tests {
     fn a_sheet_can_be_called_like_a_cell() {
         let mut wb = book();
         wb.sheets[2].name = "Q1".into();
-        assert_eq!(find_place(&wb, 0, "Q1"), at(0, 0, 16, 0, 16));
+        assert_eq!(find_places(&wb, 0, "Q1"), at(0, 0, 16, 0, 16));
         let names = listed(&wb, 0);
         assert!(names.contains(&"'Q1'!".to_owned()), "{names:?}");
-        let whole = Place {
-            sheet: 2,
-            cells: None,
-        };
-        assert_eq!(find_place(&wb, 0, "'Q1'!"), Ok(whole));
+        assert_eq!(find_places(&wb, 0, "'Q1'!"), whole(2));
         wb.sheets[2].visibility = Some("hidden".into());
-        assert_eq!(find_place(&wb, 0, "'Q1'!A1"), Err(NoPlace::Hidden));
+        assert_eq!(find_places(&wb, 0, "'Q1'!A1"), Err(NoPlace::Hidden));
         assert!(!listed(&wb, 0).contains(&"'Q1'!".to_owned()));
     }
 
     #[test]
     fn names_lead_to_their_cells() {
-        let whole = |sheet| Ok(Place { sheet, cells: None });
         for (typed, found) in [
             ("rates", at(1, 1, 1, 4, 2)),
             ("المبيعات", at(0, 2, 0, 2, 0)),
@@ -485,9 +526,9 @@ mod tests {
             ("Bob's!", whole(2)),
             ("ورقة 2", whole(3)),
         ] {
-            assert_eq!(find_place(&book(), 0, typed), found, "{typed}");
+            assert_eq!(find_places(&book(), 0, typed), found, "{typed}");
         }
-        assert_eq!(find_place(&book(), 1, "Here"), at(1, 8, 0, 8, 0));
+        assert_eq!(find_places(&book(), 1, "Here"), at(1, 8, 0, 8, 0));
         assert_eq!(
             listed(&book(), 1),
             [

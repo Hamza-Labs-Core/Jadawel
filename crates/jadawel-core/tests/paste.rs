@@ -2,7 +2,9 @@
 //! Pasting cells that were copied here, in Excel, in LibreOffice and in Google Sheets.
 use jadawel_core::{
     clipboard::marker_of,
-    model::{BorderLineStyle, CellError, CellValue, ChartKind, Color, HorizontalAlign},
+    model::{
+        BorderLineStyle, CellError, CellValue, ChartKind, Color, HorizontalAlign, MergedRange,
+    },
     table::TableCreateOptions,
     write_xlsx, Clip, EditSession, FillDirection, PasteMode, StylePatch,
 };
@@ -649,4 +651,67 @@ fn whole_columns_can_be_copied() {
     let report = paste(&mut s, "D1", &clip);
     assert_eq!(report.range, at("D1:E3"));
     assert_eq!(shown(&s, "E3"), "x");
+}
+
+#[test]
+fn several_areas_are_copied_close_together() {
+    let mut s = session(&[("A1", "1"), ("B1", "x"), ("C1", "=A1*2"), ("C2", "7")]);
+    let bold = StylePatch {
+        bold: Some(true),
+        ..Default::default()
+    };
+    restyle(&mut s, "A1", bold);
+    let fill = StylePatch {
+        fill_color: Some(Some(Color::rgb(1, 2, 3))),
+        ..Default::default()
+    };
+    restyle(&mut s, "C1", fill);
+    let copy = |s: &EditSession, rows: &[_], cols: &[_]| {
+        Clip::copy_areas(s.workbook(), &s.workbook().sheets[0], rows, cols)
+    };
+    let across = copy(&s, &[0..=1], &[0..=0, 2..=2]);
+    assert_eq!((across.rows(), across.cols()), (2, 2));
+    let report = paste(&mut s, "E1", &across);
+    assert_eq!(report.range, at("E1:F2"));
+    // The formula moves as far as its own cell does.
+    assert_eq!(formula(&s, "F1"), "D1*2");
+    assert_eq!(shown(&s, "F2"), "7");
+    assert!(style(&s, "E1").font.bold && !style(&s, "F1").font.bold);
+    assert_eq!(style(&s, "F1").fill.background, Some(Color::rgb(1, 2, 3)));
+
+    merge(&mut s, "A6:B6");
+    let down = copy(&s, &[0..=0, 5..=5], &[0..=1]);
+    assert_eq!((down.rows(), down.cols()), (2, 2));
+    paste(&mut s, "H1", &down);
+    assert_eq!(shown(&s, "I1"), "x");
+    let merged = &s.workbook().sheets[0].merged_cells;
+    assert!(merged.contains(&at("H2:I2")), "{merged:?}");
+}
+
+#[test]
+fn the_same_edit_of_several_areas_is_one_step() {
+    let mut s = session(&[("A1", "1"), ("B2", "2"), ("C3", "3")]);
+    s.mark_saved();
+    let before = saved(&s);
+    let clear = |s: &mut EditSession, r: MergedRange| {
+        s.clear_range(0, r.start_row, r.start_col, r.end_row, r.end_col)
+            .map(drop)
+    };
+    s.for_each(&[at("A1"), at("C3")], clear).unwrap();
+    assert_eq!(
+        ["A1", "B2", "C3"].map(|cell| shown(&s, cell)),
+        ["", "2", ""]
+    );
+    assert!(s.undo());
+    assert!(before == saved(&s));
+    assert!(s.can_redo());
+    let was_dirty = s.is_dirty();
+
+    // Cells cannot be merged twice, and then none of them are.
+    let merge = |s: &mut EditSession, r: MergedRange| {
+        s.merge_cells(0, r.start_row, r.start_col, r.end_row, r.end_col)
+    };
+    assert!(s.for_each(&[at("E1:F1"), at("F1:G1")], merge).is_err());
+    assert!(before == saved(&s));
+    assert_eq!((s.can_redo(), s.is_dirty()), (true, was_dirty));
 }

@@ -152,3 +152,28 @@ fn rtl_layout_mirrors_columns_and_hit_tests_accurately() {
     let hits = wb.sheets[0].find_cells("العمود ب", &wb);
     assert_eq!(hits, vec![(0, 1)]);
 }
+
+#[test]
+fn all_selected_areas_are_marked() {
+    let mut wb = Workbook::new("Areas", SourceFormat::Xlsx);
+    wb.sheets.push(Sheet::new("Sheet1"));
+    let layout = GridLayout::for_sheet(&wb.sheets[0]);
+    let marked = |more: Vec<SelectionRange>, selection: Option<SelectionRange>| {
+        let view = Viewport {
+            width: 1024.0,
+            height: 600.0,
+            selection,
+            more,
+            ..Viewport::default()
+        };
+        let list = layout.build_display_list(&wb, &wb.sheets[0], &view, &MetricTextMeasurer);
+        let is_mark = |c: &&DisplayCommand| matches!(c, DisplayCommand::DrawSelectionFill { .. });
+        list.commands.iter().filter(is_mark).count()
+    };
+    let active = Some(SelectionRange::single(0, 0));
+    let one = marked(Vec::new(), active);
+    let more = vec![SelectionRange::single(3, 2), SelectionRange::single(5, 1)];
+    assert_eq!(marked(more.clone(), active), one + 2);
+    // Without a visible cell nothing is selected.
+    assert_eq!(marked(more, None), 0);
+}

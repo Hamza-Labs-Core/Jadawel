@@ -1,0 +1,186 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Several areas that are selected together, and what is done with all of them.
+use super::*;
+use jadawel_core::model::MergedRange;
+use std::ops::RangeInclusive;
+
+const ONE_AREA: &str = "This does not work with several selected areas. Select one area.";
+const COPY_AREAS: (&str, &str) = (
+    "These areas cannot be copied together. Select areas in the same rows or the same columns.",
+    "لا يمكن نسخ هذه النطاقات معًا. حدد نطاقات في الصفوف نفسها أو في الأعمدة نفسها.",
+);
+
+pub(super) fn in_arabic(message: &str) -> Option<&'static str> {
+    Some(match message {
+        ONE_AREA => "لا يعمل هذا مع عدة نطاقات محددة. حدد نطاقًا واحدًا.",
+        _ => return None,
+    })
+}
+
+/// How the user goes to other cells.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Go {
+    /// With the keyboard.
+    Move,
+    /// With the mouse.
+    Click,
+    /// With Ctrl and the mouse: the cells that are selected stay so.
+    Add,
+}
+
+/// The areas that are selected next to the one with the active cell.
+#[derive(Default)]
+pub(super) struct Areas {
+    others: Vec<SelectionRange>,
+    /// The sheet and the area that they belong to. When something else gets selected, they
+    /// are not selected any more.
+    of: Option<(usize, SelectionRange)>,
+    /// Shift+F8: what is selected next is added.
+    adding: bool,
+    /// The active cell is only on its way to the cells that will be added.
+    moving: bool,
+}
+
+pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
+    let weak = win.as_weak();
+    let model = editor.clone();
+    win.on_add_areas(move |on| {
+        if let Some(w) = weak.upgrade() {
+            let mut e = model.borrow_mut();
+            (e.areas.adding, e.areas.moving) = (on, false);
+            e.sync_areas(&w);
+        }
+    });
+}
+
+/// The rows and columns that the areas share, if together they are one block of cells.
+pub(super) type Block = (Vec<RangeInclusive<u32>>, Vec<RangeInclusive<u32>>);
+
+fn block(areas: &[MergedRange]) -> Option<Block> {
+    let rows = |a: &MergedRange| (a.start_row, a.end_row);
+    let cols = |a: &MergedRange| (a.start_col, a.end_col);
+    let first = areas.first()?;
+    // One after the other, and none of them twice.
+    let in_order = |mut lines: Vec<(u32, u32)>| {
+        lines.sort_unstable();
+        let is_apart = lines.windows(2).all(|two| two[0].1 < two[1].0);
+        let lines = lines.into_iter().map(|(from, to)| from..=to);
+        is_apart.then(|| lines.collect::<Vec<_>>())
+    };
+    if areas.iter().all(|a| rows(a) == rows(first)) {
+        let cols = in_order(areas.iter().map(cols).collect())?;
+        return Some((vec![first.start_row..=first.end_row], cols));
+    }
+    if areas.iter().all(|a| cols(a) == cols(first)) {
+        let rows = in_order(areas.iter().map(rows).collect())?;
+        return Some((rows, vec![first.start_col..=first.end_col]));
+    }
+    None
+}
+
+impl Editor {
+    /// The areas that are selected with the one of the active cell.
+    pub(super) fn other_areas(&self) -> &[SelectionRange] {
+        let now = self.viewport.selection.map(|area| (self.sheet, area));
+        match now.is_some() && self.areas.of == now {
+            true => &self.areas.others,
+            false => &[],
+        }
+    }
+
+    /// Everything that is selected, first the area with the active cell.
+    pub(super) fn selected_areas(&self) -> Vec<MergedRange> {
+        let sheet = self.current();
+        let others = self.other_areas().iter();
+        std::iter::once(&self.selection())
+            .chain(others)
+            .map(|area| area.area_on(sheet))
+            .collect()
+    }
+
+    /// The same without the rest of merged cells that are only partly selected.
+    pub(super) fn picked_areas(&self) -> Vec<MergedRange> {
+        std::iter::once(&self.selection())
+            .chain(self.other_areas())
+            .map(|area| {
+                let (r1, c1, r2, c2) = area.normalized();
+                MergedRange::clamped(r1, c1, r2, c2)
+            })
+            .collect()
+    }
+
+    /// For a command that can only work with one area.
+    pub(super) fn one_area(&self) -> Result<()> {
+        match self.other_areas() {
+            [] => Ok(()),
+            _ => Err(invalid(ONE_AREA)),
+        }
+    }
+
+    /// The selected cells as one block to copy, or why they are none.
+    pub(super) fn copied_block(&self, arabic: bool) -> std::result::Result<Block, String> {
+        let (en, ar) = COPY_AREAS;
+        block(&self.selected_areas()).ok_or_else(|| if arabic { ar } else { en }.into())
+    }
+
+    /// Select these as well.
+    pub(super) fn select_others(&mut self, others: Vec<SelectionRange>) {
+        self.areas.of = self.viewport.selection.map(|area| (self.sheet, area));
+        self.areas.others = others;
+    }
+
+    /// Nothing more is added, and the next cells are selected alone.
+    pub(super) fn stop_adding(&mut self) {
+        (self.areas.adding, self.areas.moving) = (false, false);
+    }
+
+    /// Select other cells. `extend` makes the last area larger, and the others stay.
+    pub(super) fn choose(&mut self, extend: bool, how: Go, go: impl FnOnce(&mut Self)) {
+        let mut others = self.other_areas().to_vec();
+        let adding = self.areas.adding;
+        if !extend {
+            if how == Go::Add || (adding && !self.areas.moving) {
+                others.extend(self.viewport.selection);
+            } else if !adding {
+                others.clear();
+            }
+        }
+        self.areas.moving = adding && !extend && how == Go::Move;
+        go(self);
+        if let Some(active) = self.viewport.selection.filter(|_| !extend) {
+            others.retain(|area| area.normalized() != active.normalized());
+        }
+        self.select_others(others);
+    }
+
+    /// The marks in the grid and the note in the status bar.
+    pub(super) fn sync_areas(&mut self, w: &Window) {
+        self.viewport.more = self.other_areas().to_vec();
+        let count = match self.viewport.more.len() {
+            0 => 0,
+            others => others as i32 + 1,
+        };
+        w.set_area_count(count);
+        w.set_adding_areas(self.areas.adding);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn areas_in_the_same_rows_or_columns_are_one_block() {
+        let area = |r1, c1, r2, c2| MergedRange::clamped(r1, c1, r2, c2);
+        let one = area(1, 1, 3, 2);
+        assert_eq!(block(&[one]), Some((vec![1..=3], vec![1..=2])));
+        // In the order of the sheet, however they were selected.
+        let across = [area(1, 5, 3, 5), one];
+        assert_eq!(block(&across), Some((vec![1..=3], vec![1..=2, 5..=5])));
+        let down = [area(7, 1, 7, 2), one];
+        assert_eq!(block(&down), Some((vec![1..=3, 7..=7], vec![1..=2])));
+        for other in [area(2, 5, 3, 5), area(1, 2, 3, 4), area(3, 1, 5, 2)] {
+            assert_eq!(block(&[one, other]), None);
+        }
+    }
+}

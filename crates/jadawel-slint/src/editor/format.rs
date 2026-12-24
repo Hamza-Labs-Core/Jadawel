@@ -209,7 +209,7 @@ impl Editor {
         }
         let colour = || parse_colour(value).ok_or_else(|| invalid(COLOUR_MESSAGE));
         let format = w.global::<CellFormat>();
-        let (r1, c1, r2, c2) = self.selection().normalized();
+        let (sheet, areas) = (self.sheet, self.picked_areas());
         let mut patch = StylePatch::default();
         match kind {
             "line" => {
@@ -241,8 +241,9 @@ impl Editor {
                         borders
                     }
                 };
-                let range = MergedRange::clamped(r1, c1, r2, c2);
-                return self.session.set_range_borders(self.sheet, range, &borders);
+                return self.session.for_each(&areas, |session, area| {
+                    session.set_range_borders(sheet, area, &borders)
+                });
             }
             "wrap" => patch.wrap_text = Some(!self.style().alignment.wrap_text),
             "underline" => patch.underline = Some(!self.style().font.underline),
@@ -288,8 +289,10 @@ impl Editor {
             }
             _ => return Err(invalid("Invalid alignment")),
         }
-        self.session
-            .set_range_style(self.sheet, r1, c1, r2, c2, &patch)?;
+        self.session.for_each(&areas, |session, area| {
+            let (r1, c1, r2, c2) = corners(area);
+            session.set_range_style(sheet, r1, c1, r2, c2, &patch)
+        })?;
         if matches!(kind, "size" | "font" | "wrap" | "indent" | "number-format") {
             // Rows grow with their text.
             self.lay_out();
