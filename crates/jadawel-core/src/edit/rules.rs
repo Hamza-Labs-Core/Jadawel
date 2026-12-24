@@ -250,7 +250,7 @@ impl EditSession {
         self.ensure_editable()?;
         self.check_coords(sheet, 0, 0)?;
         let old = crate::keep::alone(&self.wb, sheet);
-        let new = crate::keep::clear_rules(&old, areas).map_err(|()| refuse(CLEAR_MESSAGE))?;
+        let new = crate::keep::clear_rules(&old, areas, &[]).map_err(|()| refuse(CLEAR_MESSAGE))?;
         if new == old {
             return Ok(false);
         }

@@ -51,6 +51,8 @@ pub struct PasteReport {
     pub arrays_as_values: usize,
     /// Formatting rules that could not go along.
     pub rules_left: usize,
+    /// The cells keep the formatting rules they had, because these could not be changed.
+    pub rules_kept: bool,
 }
 
 /// The format of a pasted cell, before it has a number in this workbook.
@@ -350,6 +352,7 @@ impl EditSession {
         let rules = clip.rules.as_ref().filter(|_| formatted);
         let rules = rules.map(|rules| self.plan_rules(sheet_idx, rules, &landing));
         let rules_left = rules.as_ref().map_or(0, |rules| rules.left);
+        let rules_kept = rules.as_ref().is_some_and(|rules| rules.kept);
         let projection = ArrayBudgetProjection::FillRange {
             sheet: sheet_idx,
             r_lo: target.start_row,
@@ -414,6 +417,7 @@ impl EditSession {
             formulas_as_values: as_values,
             arrays_as_values,
             rules_left,
+            rules_kept,
         })
     }
 

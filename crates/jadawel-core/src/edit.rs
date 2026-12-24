@@ -1245,7 +1245,7 @@ impl EditSession {
 
         let (rules, landing) = merges.rules(&self.wb, sheet_idx);
         let rules = self.plan_rules(sheet_idx, &rules, &landing);
-        let rules_left = rules.left;
+        let (rules_left, rules_kept) = (rules.left, rules.kept);
         let touches_table_header = self.wb.sheets[sheet_idx].tables.iter().any(|t| {
             t.header_row
                 && t.range.start_row >= merges.target.start_row
@@ -1281,6 +1281,7 @@ impl EditSession {
             })?;
             report.formulas_as_values = as_values;
             report.rules_left = rules_left;
+            report.rules_kept = rules_kept;
             return Ok(report);
         }
 
@@ -1328,6 +1329,7 @@ impl EditSession {
             },
         )?;
         report.rules_left = rules_left;
+        report.rules_kept = rules_kept;
         Ok(report)
     }
 

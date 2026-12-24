@@ -166,6 +166,11 @@ impl Clip {
         self.cells.values().any(|cell| cell.formula.is_some())
     }
 
+    /// Whether a formatting rule of the cells has a formula.
+    pub fn has_rule_formulas(&self) -> bool {
+        self.rules.as_ref().is_some_and(CopiedRules::has_formulas)
+    }
+
     /// Whether a formula names a table or its columns.
     pub fn has_table_references(&self) -> bool {
         let mut formulas = self.cells.values().filter_map(|cell| cell.formula.as_ref());

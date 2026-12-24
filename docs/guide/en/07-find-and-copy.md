@@ -87,7 +87,7 @@ If you select a whole column, it is filled down to the last row that has somethi
 
 - “Nothing to paste.” The clipboard is empty, or holds something that is not cells or text, such as a picture.
 - “Could not paste. The clipboard is not available right now.” Another program is using the clipboard or does not answer. Try again.
-- “The sheet changed after these cells were copied, so their formulas no longer fit. Copy them again, or paste only their values.”
+- “The sheet changed after these cells were copied, so their formulas or formatting rules no longer fit. Copy them again, or paste only their values.”
 - “We can't do that to a merged cell.” The paste would split a merged cell. Choose another place, or run **Unmerge** on that cell first.
 
 ## Jump to a cell
