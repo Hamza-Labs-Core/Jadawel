@@ -39,7 +39,7 @@ fn whole(text: &str) -> String {
 
 impl Editor {
     /// A cell with its sheet, unless that is the one on the screen.
-    fn place(&self, (sheet, row, col): (usize, u32, u32)) -> String {
+    fn cell_name(&self, (sheet, row, col): (usize, u32, u32)) -> String {
         let cell = format_cell_ref(row, col);
         match self.session.workbook().sheets.get(sheet) {
             Some(other) if sheet != self.sheet => whole(&format!("{}!{cell}", other.name)),
@@ -65,10 +65,13 @@ impl Editor {
             (OldResult::TooLarge, false) => "The formula takes too long to work out.".into(),
             (OldResult::TooLarge, true) => "حساب هذه الصيغة يستغرق وقتًا أطول من اللازم.".into(),
             (OldResult::Reads(at), false) => {
-                format!("It uses {}, which has no new result.", self.place(*at))
+                format!("It uses {}, which has no new result.", self.cell_name(*at))
             }
             (OldResult::Reads(at), true) => {
-                format!("تستخدم الخلية {}، وليس لها نتيجة جديدة.", self.place(*at))
+                format!(
+                    "تستخدم الخلية {}، وليس لها نتيجة جديدة.",
+                    self.cell_name(*at)
+                )
             }
             (_, false) => "Jadawel cannot work out part of the formula.".into(),
             (_, true) => "لا يستطيع جداول حساب جزء من الصيغة.".into(),
@@ -106,7 +109,7 @@ impl Editor {
             .listed_old()
             .take(MAX_ROWS)
             .map(|(&at, why)| OldRow {
-                cell: self.place(at).into(),
+                cell: self.cell_name(at).into(),
                 reason: self.reason(why, ar).into(),
                 value: book.sheets[at.0]
                     .formatted_cell_text(at.1, at.2, book)
