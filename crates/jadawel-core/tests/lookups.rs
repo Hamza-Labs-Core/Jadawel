@@ -1,6 +1,24 @@
 // SPDX-License-Identifier: MPL-2.0
 //! `HLOOKUP`, `LOOKUP`, `INDIRECT`, `OFFSET`, `ADDRESS` and what a formula can say about a
 //! cell or a sheet. Each one has the result of Excel, or keeps the one of the file.
+//!
+//! The results come from what Microsoft writes about the functions:
+//! - `LOOKUP`: <https://support.microsoft.com/en-us/office/lookup-function-446d94af-663b-451d-8251-369d5e3864cb>
+//! - `HLOOKUP`: <https://support.microsoft.com/en-us/office/hlookup-function-a3034eec-b719-4ba3-bb65-e1ad662ed95f>
+//! - `VLOOKUP`: <https://support.microsoft.com/en-us/office/vlookup-function-0bbc8083-26fe-4963-8ab8-93a18ad188a1>
+//! - `MATCH`: <https://support.microsoft.com/en-us/office/match-function-e8dffd45-c762-47d6-bf89-533f4a37673a>
+//! - `INDIRECT`: <https://support.microsoft.com/en-us/office/indirect-function-474b3a3a-8a26-4f44-b491-92b6306fa261>
+//! - `OFFSET`: <https://support.microsoft.com/en-us/office/offset-function-c8de19ae-dd79-4b9b-a14e-b4d906d11b66>
+//! - `ADDRESS`: <https://support.microsoft.com/en-us/office/address-function-d0c26c0d-3991-446b-8de4-ab46431d4f89>
+//! - `ISERR`, `ISEVEN`, `ISREF` and the like: <https://support.microsoft.com/en-us/office/is-functions-0f2d7971-6019-40a0-a171-f2d869135665>
+//! - `ISFORMULA`: <https://support.microsoft.com/en-us/office/isformula-function-e4d1355f-7121-4ef2-801e-3839bfd6b1e5>
+//! - `FORMULATEXT`: <https://support.microsoft.com/en-us/office/formulatext-function-0a786771-54fd-4ae2-96ee-09cda35439c8>
+//! - `ERROR.TYPE`: <https://support.microsoft.com/en-us/office/error-type-function-10958677-7c8d-44f7-ae77-b9a9ee6eefaa>
+//! - `TYPE`: <https://support.microsoft.com/en-us/office/type-function-45b4e688-4bc3-48b3-a105-ffa892995899>
+//! - `N`: <https://support.microsoft.com/en-us/office/n-function-a624cad1-3635-4208-b54a-29733d1278c9>
+//! - `CELL`: <https://support.microsoft.com/en-us/office/cell-function-51bd39a5-f338-4dbe-a33f-955d67c2b2cf>
+//! - `SHEET`: <https://support.microsoft.com/en-us/office/sheet-function-44718b6f-8b87-47a1-a9d6-b701c06cff24>
+//! - `SHEETS`: <https://support.microsoft.com/en-us/office/sheets-function-770515eb-e1e8-45ce-8066-b557e5e4b80b>
 use jadawel_core::model::{Cell, CellValue, Sheet, Workbook};
 use jadawel_core::{parse_bytes, write_xlsx, EditSession, SecurityLimits};
 
@@ -40,6 +58,7 @@ fn book() -> Workbook {
         ("F4", "=1/0"),
         ("F5", "TRUE"),
         ("F6", "=B2+B3"),
+        ("F7", "=A1&\"\""),
         ("G1", "ورقة1"),
         ("G2", "3"),
     ]);
@@ -133,6 +152,121 @@ fn values_are_looked_up_in_every_direction() {
     ]);
 }
 
+/// Texts are compared as sorting puts them in order, and a list that goes back after the
+/// value itself is not sorted.
+#[test]
+fn a_list_is_in_the_order_of_sorting() {
+    check(&[
+        ("LOOKUP(3,{1,3,2},{10,20,30})", KEPT),
+        ("VLOOKUP(3,{1,10;3,20;2,30},2)", KEPT),
+        ("MATCH(3,{1,3,2})", KEPT),
+        ("MATCH(3,{5,3,4},-1)", KEPT),
+        ("MATCH(3,{1,3,3,4})", "3"),
+        ("MATCH(9,{1,3,2})", "3"),
+        ("LOOKUP(9E+307,{1,3,2},{10,20,30})", "30"),
+        // The first two have the same letters but for the hamza.
+        (
+            "LOOKUP(\"إبراهيم\",{\"إبراهيم\";\"أحمد\";\"باسم\"},{1;2;3})",
+            "1",
+        ),
+        (
+            "VLOOKUP(\"إبراهيم\",{\"إبراهيم\",1;\"أحمد\",2;\"باسم\",3},2)",
+            "1",
+        ),
+        ("MATCH(\"إبراهيم\",{\"إبراهيم\";\"أحمد\";\"باسم\"})", "1"),
+        ("MATCH(\"باسم\",{\"إبراهيم\";\"أحمد\";\"باسم\"})", "3"),
+        (
+            "LOOKUP(\"إبراهيم\",{\"أحمد\";\"إيمان\";\"باسم\"},{1;2;3})",
+            "#N/A",
+        ),
+        (
+            "VLOOKUP(\"إبراهيم\",{\"أحمد\",1;\"إيمان\",2;\"باسم\",3},2)",
+            "#N/A",
+        ),
+        ("MATCH(\"إبراهيم\",{\"أحمد\";\"إيمان\";\"باسم\"})", "#N/A"),
+        ("LOOKUP(\"Frank\",{\"Adam\";\"Éric\";\"Zoe\"},{1;2;3})", "2"),
+        (
+            "VLOOKUP(\"Frank\",{\"Adam\",1;\"Éric\",2;\"Zoe\",3},2)",
+            "2",
+        ),
+        ("MATCH(\"Frank\",{\"Adam\";\"Éric\";\"Zoe\"})", "2"),
+        ("MATCH(\"Frank\",{\"Zoe\";\"Éric\";\"Adam\"},-1)", "1"),
+        ("XMATCH(\"Frank\",{\"Adam\";\"Éric\";\"Zoe\"},-1)", "2"),
+        ("XMATCH(\"Frank\",{\"Adam\";\"Éric\";\"Zoe\"},1)", "3"),
+        // Excel sorts it as `alzahra`, and Jadawel before all names that start with `Ali`.
+        ("MATCH(\"Ali\",{\"Adam\";\"Al-Zahra\";\"Omar\"})", KEPT),
+        ("MATCH(\"Omar\",{\"Adam\";\"Al-Zahra\";\"Omar\"})", "3"),
+    ]);
+}
+
+/// What sorting gives is found again.
+#[test]
+fn a_sorted_list_is_looked_through() {
+    let mut s = session(&[("A1", "باسم"), ("A2", "أحمد"), ("A3", "إبراهيم")]);
+    for (row, name) in ["Zoe", "Éric", "adam"].iter().enumerate() {
+        put(&mut s, &format!("A{}", row + 4), name);
+    }
+    put(&mut s, "C1", "=SORT(A1:A6)");
+    for row in 1..=6 {
+        put(&mut s, &format!("E{row}"), &format!("=MATCH(C{row},C1:C6)"));
+        assert_eq!(shown(&s, &format!("E{row}")), row.to_string());
+    }
+}
+
+/// `IF` does not need the place that it does not use.
+#[test]
+fn a_place_is_only_needed_where_it_is_used() {
+    check(&[
+        ("IF(Z9=\"\",\"empty\",INDIRECT(\"'\"&Z9&\"'!A1\"))", "empty"),
+        (
+            "IF(Z9=\"\",\"empty\",INDIRECT(\"[Book2.xlsx]Data!A1\"))",
+            "empty",
+        ),
+        (
+            "IF(Z9<>\"\",\"empty\",INDIRECT(\"[Book2.xlsx]Data!A1\"))",
+            KEPT,
+        ),
+        ("IFERROR(INDIRECT(\"[Book2.xlsx]Data!A1\"),0)", KEPT),
+        ("ISREF(INDIRECT(\"[Book2.xlsx]Data!A1\"))", KEPT),
+        ("ROWS(INDIRECT(\"[Book2.xlsx]Data!A1\"))", KEPT),
+        ("SUM(B2,INDIRECT(\"[Book2.xlsx]Data!A1\"))", KEPT),
+        ("SUMIF(INDIRECT(\"Q1!A1:A3\"),\">0\")", KEPT),
+        ("INDIRECT(\"'\"&Z9&\"'!A1\")", "#REF!"),
+        ("INDIRECT(\"'\"&Z9&\"'!R1C1\",FALSE)", "#REF!"),
+    ]);
+    let mut s = EditSession::from_workbook(book());
+    put(
+        &mut s,
+        "L1",
+        "=IF(Z9=\"\",\"\",INDIRECT(\"'\"&Z9&\"'!A1\"))",
+    );
+    assert_eq!(shown(&s, "L1"), "");
+    put(&mut s, "Z9", "My Sheet");
+    assert_eq!(shown(&s, "L1"), "7");
+    put(&mut s, "Z9", "");
+    assert_eq!(shown(&s, "L1"), "");
+    assert_eq!(s.recalc_report().unsupported_cells, 0);
+}
+
+/// What Excel says about cells that a formula next to them fills is not described.
+#[test]
+fn filled_cells_are_not_guessed_at() {
+    let mut s = session(&[("A1", "x"), ("C1", "=SEQUENCE(3)&\"\""), ("C9", "typed")]);
+    for (cell, formula, expected) in [
+        ("E1", "=ISFORMULA(C1)", "TRUE"),
+        ("E2", "=ISFORMULA(C2)", "#UNKNOWN!"),
+        ("E3", "=FORMULATEXT(C3)", "#UNKNOWN!"),
+        ("E4", "=ISFORMULA(INDIRECT(\"C2\"))", "#UNKNOWN!"),
+        ("E5", "=ISFORMULA(C9)", "FALSE"),
+        ("E6", "=ISFORMULA(A2)", "FALSE"),
+        ("E7", "=CELL(\"type\",C2)", "#UNKNOWN!"),
+        ("E8", "=CELL(\"type\",C9)", "l"),
+    ] {
+        put(&mut s, cell, formula);
+        assert_eq!(shown(&s, cell), expected, "{formula}");
+    }
+}
+
 #[test]
 fn a_text_says_which_cells() {
     check(&[
@@ -162,10 +296,10 @@ fn a_text_says_which_cells() {
         ("ISREF(INDIRECT(\"'Gone'!A1\"))", "FALSE"),
         ("ISREF(INDIRECT(\"'My Sheet'!A1\"))", "TRUE"),
         ("IFERROR(INDIRECT(\"'Gone'!A1\"),\"none\")", "none"),
-        // Another workbook is never open here.
-        ("INDIRECT(\"[Book2.xlsx]Data!A1\")", "#REF!"),
-        ("INDIRECT(\"'[Book 2.xlsx]Data'!A1\")", "#REF!"),
-        ("INDIRECT(\"[Book2.xlsx]Data!R1C1\",FALSE)", "#REF!"),
+        // Excel reads another workbook if it is open there.
+        ("INDIRECT(\"[Book2.xlsx]Data!A1\")", KEPT),
+        ("INDIRECT(\"'[Book 2.xlsx]Data'!A1\")", KEPT),
+        ("INDIRECT(\"[Book2.xlsx]Data!R1C1\",FALSE)", KEPT),
         // Names.
         ("SUM(INDIRECT(\"prices\"))", "60"),
         ("SUM(INDIRECT(\"again\"))", "60"),
@@ -190,6 +324,9 @@ fn a_text_says_which_cells() {
         // Which way Excel reads these is not described.
         ("INDIRECT(\" B3 \")", KEPT),
         ("INDIRECT(\"Q1!A1\")", KEPT),
+        ("INDIRECT(\"Q1!R1C1\",FALSE)", KEPT),
+        ("INDIRECT(\"2024!A1\")", KEPT),
+        ("INDIRECT(\"2024!R1C1\",FALSE)", KEPT),
         ("SUM(INDIRECT(\"B2,B3\"))", KEPT),
         ("SUM(INDIRECT(F1:F2))", KEPT),
         // Asking where the cells are.
@@ -307,6 +444,9 @@ fn values_and_cells_are_described() {
         ("CELL(\"type\",A1)", "l"),
         ("CELL(\"type\",B2)", "v"),
         ("CELL(\"type\",Z9)", "b"),
+        ("CELL(\"type\",F6)", "v"),
+        // Only a text that was typed is described.
+        ("CELL(\"type\",F7)", KEPT),
         // They depend on the computer, the file or the window.
         ("CELL(\"filename\",A1)", KEPT),
         ("CELL(\"address\",'My Sheet'!A1)", KEPT),
