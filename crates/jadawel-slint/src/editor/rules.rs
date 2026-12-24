@@ -564,7 +564,7 @@ pub(super) struct Form {
 pub(super) struct Pane {
     form: Option<Form>,
     /// What the list shows: the revision, the sheet, the language and the page.
-    listed: Option<(u64, usize, bool, bool)>,
+    listed: Option<(u64, usize, bool, bool, i32)>,
 }
 
 /// Put new rows in a model and keep those that are there, so that a field which has the
@@ -898,7 +898,7 @@ impl Editor {
             self.picture(w, spec, size, numbers).unwrap_or_default()
         };
         pane.set_editing(self.rules.form.is_some());
-        let key = (now.0, now.1, ar, w.get_page_dark());
+        let key = (now.0, now.1, ar, w.get_page_dark(), w.get_page_shade());
         if self.rules.listed != Some(key) {
             let rules = self.session.format_rules(self.sheet);
             let last = rules.len().saturating_sub(1);
@@ -980,7 +980,8 @@ impl Editor {
             }
         };
         // The pictures are the same as before while only the rest of the form changes.
-        let key = format!("{:?}{ar}{}", form.kind as u8, w.get_page_dark());
+        let page = (w.get_page_dark(), w.get_page_shade());
+        let key = format!("{:?}{ar}{page:?}", form.kind as u8);
         if !has_pictures || pane.get_choices_for() != key.as_str() {
             let rows = choices.iter().map(choice).collect();
             if let Some(new) = fill(&pane.get_choices(), rows) {
@@ -1086,7 +1087,7 @@ impl Editor {
             .iter()
             .position(|look| look.format() == *format);
         pane.set_look(look.map_or(-1, |at| at as i32));
-        let key = format!("{ar}{}", w.get_page_dark());
+        let key = format!("{ar}{}{}", w.get_page_dark(), w.get_page_shade());
         if pane.get_looks_for() != key.as_str() {
             let looks = ReadyLook::ALL.map(|look| {
                 let name = look_name(look);
@@ -1200,7 +1201,7 @@ impl Editor {
             ..Viewport::default()
         };
         let list = layout.build_display_list(wb, &wb.sheets[0], &view, self.renderer.shaper());
-        let theme = editor_theme(w.get_page_dark());
+        let theme = editor_theme(w.get_page_dark(), w.get_page_shade());
         let pixmap = (self.renderer).render(&list, &theme, w.window().scale_factor());
         let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(pixmap.width(), pixmap.height());
         buffer.make_mut_bytes().copy_from_slice(pixmap.data());

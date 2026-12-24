@@ -1219,8 +1219,7 @@ impl Editor {
             zoom: self.viewport.zoom,
             scroll: [self.viewport.scroll_x, self.viewport.scroll_y],
             selection: [s.anchor_row, s.anchor_col, s.focus_row, s.focus_col],
-            rtl: w.get_ui_rtl(),
-            dark: w.get_dark_theme(),
+            old_dark: false,
             rail: w.get_rail_open(),
             inspector: w.get_inspector_open(),
         }
@@ -1230,7 +1229,7 @@ impl Editor {
     /// The workbook may have changed since: a sheet that is not there any more
     /// gives the first one, and a place outside the sheet the nearest one.
     fn restore_view(&mut self, w: &Window, view: &View) {
-        view.restore_look(w);
+        view.restore_panes(w);
         let sheets = &self.session.workbook().sheets;
         if sheets.get(view.sheet).is_some_and(Sheet::is_visible) {
             self.sheet = view.sheet;
@@ -2739,7 +2738,7 @@ impl Editor {
         w.set_chart_hover("".into());
         let pixmap = self.renderer.render(
             &dl,
-            &editor_theme(w.get_page_dark()),
+            &editor_theme(w.get_page_dark(), w.get_page_shade()),
             w.window().scale_factor(),
         );
         let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(pixmap.width(), pixmap.height());
@@ -2766,9 +2765,9 @@ fn swatch_index(color: Option<Color>) -> i32 {
         .map_or(-1, |i| i as i32)
 }
 
-fn editor_theme(dark: bool) -> RenderTheme {
-    // Share Graphite with the reader. Keep the chart accent independent.
-    let graphite = super::graphite_theme();
+fn editor_theme(dark: bool, shade: i32) -> RenderTheme {
+    // Share the dark pages with the other apps. Keep the chart accent independent.
+    let page = super::dark_page_theme(shade);
     let gray = |light, night| {
         let v = if dark { night } else { light };
         Color::rgb(v, v, v)
@@ -2776,16 +2775,16 @@ fn editor_theme(dark: bool) -> RenderTheme {
     let pick = |light: Color, night: Color| if dark { night } else { light };
     let blue = Color::rgb(38, 134, 235);
     RenderTheme {
-        paper: pick(Color::rgb(255, 255, 255), graphite.paper),
+        paper: pick(Color::rgb(255, 255, 255), page.paper),
         header_bg: pick(Color::rgb(245, 247, 250), Color::rgb(33, 37, 45)),
         header_ink: pick(Color::rgb(75, 85, 99), Color::rgb(155, 167, 182)),
         header_border: pick(Color::rgb(220, 226, 234), Color::rgb(51, 57, 67)),
-        gridline: pick(Color::rgb(232, 232, 232), graphite.gridline),
-        ink: pick(Color::rgb(8, 8, 8), graphite.ink),
+        gridline: pick(Color::rgb(232, 232, 232), page.gridline),
+        ink: pick(Color::rgb(8, 8, 8), page.ink),
         header_selected_bg: pick(Color::rgb(214, 246, 235), Color::rgb(23, 57, 49)),
         header_selected_ink: pick(Color::rgb(0, 99, 70), Color::rgb(121, 236, 194)),
         accent: blue,
-        hyperlink: pick(blue, graphite.hyperlink),
+        hyperlink: pick(blue, page.hyperlink),
         selection_fill: Color::rgba(SELECTION.r, SELECTION.g, SELECTION.b, 31),
         freeze_divider: gray(136, 158),
         ..if dark {

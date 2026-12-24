@@ -122,6 +122,8 @@ export component Gallery inherits FocusScope {
 
 export component TableDialog inherits Rectangle {
     in property <string> message;
+    /// The dark page that the pictures are drawn on.
+    in property <int> shade;
     callback done();
     callback cancel();
     private property <bool> listing;
@@ -130,10 +132,11 @@ export component TableDialog inherits Rectangle {
         ? ["رمادي", "أزرق", "فيروزي", "أخضر", "زيتوني", "ذهبي", "وردي", "بنفسجي"]
         : ["Slate", "Blue", "Teal", "Green", "Olive", "Ochre", "Rose", "Violet"];
     private property <bool> per-column: !TableForm.excel && TableForm.layout == 5;
-    // The title bar can still change these.
+    // Settings can still change these.
     private property <bool> night: Tokens.dark;
     private property <bool> arabic: Tokens.rtl;
     changed night => { if (root.visible) { root.draw(); } }
+    changed shade => { if (root.visible) { root.draw(); } }
     changed arabic => { if (root.visible) { root.draw(); } }
     function confirm() { if (TableForm.apply()) { root.done(); } }
     function draw() { TableForm.refresh(root.listing); }

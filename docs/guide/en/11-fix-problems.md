@@ -16,11 +16,13 @@ If the update fails, the bar says **Update failed.** Choose **Try again**.
 
 On Windows, open **Settings** > **Apps** > **Installed apps**, choose Jadawel and uninstall it. On macOS and Linux, you can remove it with Maktab Setup. Your workbooks are not touched.
 
-Your settings, the list of recent files and the logs stay on your computer. To delete them too, tick **Delete my data** in the window that opens when you uninstall. It is off at first. It deletes the whole Jadawel data folder and everything in it, and you cannot undo that. The folder is:
+The list of recent files and the logs stay on your computer. To delete them too, tick **Delete my data** in the window that opens when you uninstall. It is off at first. It deletes the whole Jadawel data folder and everything in it, and you cannot undo that. The folder is:
 
 - Windows: `%LOCALAPPDATA%\Jadawel`
 - macOS: `~/Library/Application Support/Jadawel`
 - Linux: `~/.local/share/Jadawel`
+
+Language, theme and dark page are not in that folder. They stay, because they belong to all Maktab apps.
 
 ## The app warns before it opens
 
@@ -47,7 +49,7 @@ The formula needs more than one cell, and something is in the way: text, a merge
 
 ## Undo does not work
 
-Jadawel keeps up to 128 steps or 16 MiB of history. When the limit is passed, the line *Undo unavailable* appears at the bottom of the grid.
+Jadawel keeps up to 128 steps or 16 MiB of history. When the limit is passed, the line “Undo unavailable” appears at the bottom of the grid.
 
 ## Something is missing in the saved file
 

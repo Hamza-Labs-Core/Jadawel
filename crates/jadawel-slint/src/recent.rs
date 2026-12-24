@@ -24,7 +24,7 @@ const SAVING: Duration = Duration::from_secs(2);
 /// Join the window to the list of the workbooks opened last, and put its own
 /// workbook first there.
 pub fn remember(win: &JadawelEditor) {
-    remember_in(win, crate::page::data_folder());
+    remember_in(win, crate::data::data_folder());
 }
 
 fn remember_in(win: &JadawelEditor, folder: Option<PathBuf>) {

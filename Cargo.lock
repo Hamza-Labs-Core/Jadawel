@@ -1782,6 +1782,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "guide-build"
+version = "0.1.50"
+dependencies = [
+ "maktab-kit",
+]
+
+[[package]]
 name = "half"
 version = "2.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2522,7 +2529,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jadawel"
-version = "0.1.48"
+version = "0.1.50"
 dependencies = [
  "i-slint-backend-testing",
  "jadawel-core",
@@ -2537,7 +2544,7 @@ dependencies = [
 
 [[package]]
 name = "jadawel-core"
-version = "0.1.48"
+version = "0.1.50"
 dependencies = [
  "chardetng",
  "chrono",
@@ -2554,7 +2561,7 @@ dependencies = [
 
 [[package]]
 name = "jadawel-render"
-version = "0.1.48"
+version = "0.1.50"
 dependencies = [
  "jadawel-core",
  "nosos-text",
@@ -2565,10 +2572,11 @@ dependencies = [
 
 [[package]]
 name = "jadawel-slint"
-version = "0.1.48"
+version = "0.1.50"
 dependencies = [
  "arboard",
  "clipboard-win",
+ "guide-build",
  "i-slint-backend-testing",
  "jadawel-core",
  "jadawel-render",
@@ -2852,8 +2860,8 @@ dependencies = [
 
 [[package]]
 name = "maktab-kit"
-version = "0.9.19"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?tag=v0.9.19#ad20bdaf59560255ddd15a81ee4c33e73c75ee19"
+version = "0.9.22"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?tag=v0.9.22#76934b86eb0e8777f8101b001cdd577099519b02"
 dependencies = [
  "ed25519-dalek",
  "flate2",
