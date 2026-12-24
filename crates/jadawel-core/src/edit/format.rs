@@ -156,18 +156,24 @@ impl EditSession {
         run: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<()> {
         let before = self.wb.styles.len();
-        // A command makes less than 30 formats out of each that there is.
-        if before < MAX_CELL_FORMATS / 32 {
+        // A command makes less than 30 formats out of each that there is. With several areas
+        // the step looks at it once, at the end.
+        if before < MAX_CELL_FORMATS / 32 || self.in_step {
             return run(self);
         }
         self.as_one_step(|edit| {
             run(edit)?;
-            let after = edit.wb.styles.len();
-            if after > before && after > MAX_CELL_FORMATS {
-                return Err(too_many_formats());
-            }
-            Ok(())
+            edit.check_formats(before)
         })
+    }
+
+    /// Whether Excel can keep all formats, when there were so many before.
+    pub(super) fn check_formats(&self, before: usize) -> Result<()> {
+        let after = self.wb.styles.len();
+        if after > before && after > MAX_CELL_FORMATS {
+            return Err(too_many_formats());
+        }
+        Ok(())
     }
 
     /// Set the lines around and between the cells of a range, in one undo step. Rows

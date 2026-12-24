@@ -20,7 +20,7 @@ Cells that are not next to each other can be selected together, to format them, 
 
 The status bar shows how many areas are selected, and the sum of all their cells. A cell that is in two areas counts once. Formatting, conditional formatting, **Clear contents**, **Merge cells** and the size of rows and columns work on all areas, and one <kbd>Ctrl+Z</kbd> takes it back.
 
-- Cut, paste, fill, sort, filter, tables, charts, **Copy formatting**, and adding or deleting rows and columns need one area. Jadawel says so.
+- Cut, paste, fill, sort, filter, tables, charts, **Copy formatting**, adding or deleting rows and columns, and showing hidden ones need one area. Jadawel says so.
 - Clicking a selected cell again with <kbd>Ctrl</kbd> does not take it out of the selection. Click without <kbd>Ctrl</kbd> to start again.
 
 ## Edit a cell

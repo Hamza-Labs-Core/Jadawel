@@ -1640,10 +1640,7 @@ impl Editor {
                 }
             }
             Clear => {
-                self.session.for_each(&areas, |session, area| {
-                    let (r, c, r2, c2) = corners(area);
-                    session.clear_range(sheet, r, c, r2, c2).map(drop)
-                })?;
+                self.session.clear_areas(sheet, &areas)?;
             }
             Action::Cut => {
                 self.session.ensure_editable()?;

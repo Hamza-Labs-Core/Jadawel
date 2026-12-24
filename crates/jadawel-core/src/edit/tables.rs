@@ -327,7 +327,14 @@ impl EditSession {
         if let [one] = items {
             return run(self, one.clone());
         }
-        self.as_one_step(|edit| items.iter().try_for_each(|item| run(edit, item.clone())))
+        let before = self.wb.styles.len();
+        self.as_one_step(|edit| {
+            let outer = std::mem::replace(&mut edit.in_step, true);
+            let result = items.iter().try_for_each(|item| run(edit, item.clone()));
+            edit.in_step = outer;
+            result?;
+            edit.check_formats(before)
+        })
     }
 
     fn table(&self, sheet: usize, id: u32) -> Result<&Table> {

@@ -88,12 +88,15 @@ impl Editor {
             };
             let shown = if is_one { cells } else { shown };
             // From the first cell on, as when somebody drags to it.
-            areas.push(SelectionRange {
+            let area = SelectionRange {
                 anchor_row: shown.end_row,
                 anchor_col: shown.end_col,
                 focus_row: shown.start_row,
                 focus_col: shown.start_col,
-            });
+            };
+            if !areas.contains(&area) {
+                areas.push(area);
+            }
         }
         if areas.is_empty() && places.iter().any(|place| place.cells.is_some()) {
             return Err(invalid(HIDDEN_CELLS));
