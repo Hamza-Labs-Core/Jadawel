@@ -3,7 +3,9 @@
 use super::format::{number, shown};
 use super::*;
 use crate::{RuleField, RuleForm, RulePoint, RuleRow, RuleToggle, TableTile};
-use jadawel_core::model::{BorderEdge, BorderLineStyle, Cell, ColumnSpec, MergedRange, Workbook};
+use jadawel_core::model::{
+    BorderEdge, BorderLineStyle, Cell, ColumnSpec, MergedRange, RowSpec, Workbook, MIN_CELL_SIZE_PX,
+};
 use jadawel_core::rules::*;
 use jadawel_core::table::DxfStyle;
 use jadawel_core::{read_rule_areas, rule_areas_text, SourceFormat};
@@ -1143,6 +1145,20 @@ impl Editor {
         page.show_gridlines = false;
         page.right_to_left = self.current().right_to_left;
         let count = numbers.len().max(1) as u32;
+        // A border needs a pixel of room around the cell. The cells before it cannot be that
+        // small, so the picture starts inside of them.
+        let edge = u32::from(!spec.format.borders.is_empty());
+        let room = 2. * edge as f32;
+        if edge > 0 {
+            page.columns.insert(0, sized(MIN_CELL_SIZE_PX));
+            page.rows.insert(
+                0,
+                RowSpec {
+                    height_px: Some(MIN_CELL_SIZE_PX),
+                    ..RowSpec::default()
+                },
+            );
+        }
         // Small pictures have no room for the numbers.
         let hidden = wb.add_style(CellStyle {
             num_fmt_code: Some(";;;".into()),
@@ -1155,8 +1171,8 @@ impl Editor {
                 None => CellValue::text("Ab"),
             };
             page.set_cell(
-                0,
-                col,
+                edge,
+                col + edge,
                 Cell {
                     style_id: match numbers.is_empty() || size == PREVIEW {
                         true => 0,
@@ -1166,15 +1182,10 @@ impl Editor {
                     ..Cell::default()
                 },
             );
-            page.columns.insert(
-                col,
-                ColumnSpec {
-                    width_px: Some((size.0 / count as f32).floor()),
-                    ..ColumnSpec::default()
-                },
-            );
+            let width = ((size.0 - room) / count as f32).floor();
+            page.columns.insert(col + edge, sized(width));
         }
-        page.default_row_height_px = size.1;
+        page.default_row_height_px = size.1 - room;
         wb.sheets.push(page);
         let mut session = EditSession::from_workbook(wb);
         let spec = RuleSpec {
@@ -1186,7 +1197,7 @@ impl Editor {
             format: spec.format.clone(),
             stop: false,
         };
-        let cells = MergedRange::clamped(0, 0, 0, count - 1);
+        let cells = MergedRange::clamped(edge, edge, edge, count - 1 + edge);
         // A rule without a format draws the plain cell.
         let _ = session.add_format_rule(0, &[cells], &spec);
         let rules = session.rules(0);
@@ -1196,6 +1207,8 @@ impl Editor {
         let view = Viewport {
             width: size.0,
             height: size.1,
+            scroll_x: f64::from(edge) * f64::from(MIN_CELL_SIZE_PX - 1.),
+            scroll_y: f64::from(edge) * f64::from(MIN_CELL_SIZE_PX - 1.),
             show_headers: false,
             selection: None,
             ..Viewport::default()
@@ -1206,6 +1219,13 @@ impl Editor {
         let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(pixmap.width(), pixmap.height());
         buffer.make_mut_bytes().copy_from_slice(pixmap.data());
         Some(Image::from_rgba8_premultiplied(buffer))
+    }
+}
+
+fn sized(width: f32) -> ColumnSpec {
+    ColumnSpec {
+        width_px: Some(width),
+        ..ColumnSpec::default()
     }
 }
 

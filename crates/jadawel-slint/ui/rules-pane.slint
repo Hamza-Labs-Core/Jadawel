@@ -190,7 +190,7 @@ export component RulesPane inherits VerticalLayout {
             height: 24px; color: Tokens.ink-body; text: Tokens.rtl ? "لا توجد قواعد بعد." : "There are no rules yet.";
         }
         if RuleForm.rows.length > 0: HorizontalLayout {
-            spacing: 4px; alignment: start;
+            spacing: 4px; alignment: Tokens.rtl ? end : start;
             IconButton { icon: EditIcons.edit; text: Tokens.rtl ? "تعديل القاعدة" : "Edit rule";
                 enabled: root.enabled && root.has-row && RuleForm.rows[root.selected].can-edit;
                 clicked => { root.edit(); } }
@@ -309,27 +309,29 @@ export component RulesPane inherits VerticalLayout {
         for point[i] in RuleForm.points: VerticalLayout {
             spacing: 4px;
             Caption { height: 16px; text: point.name; }
-            HorizontalLayout {
-                spacing: 4px;
+            Rectangle {
+                width: 216px; height: 28px;
                 limit-button := DialogButton {
+                    x: Tokens.rtl ? parent.width - self.width : 0px;
                     width: point.typed ? (point.has-color || point.can-equal ? 100px : 132px) : (point.has-color ? 184px : 216px);
                     height: 28px; ghost: true; available: root.enabled;
                     label: point.kind-name + "  ⌄"; description: point.name + ": " + point.kind-name;
                     clicked => { root.open-point = root.open-point == i ? -1 : i; }
                 }
                 if point.typed: Entry {
-                    width: 80px; name: point.name + " · " + (Tokens.rtl ? "القيمة" : "Value"); value: point.value; code: true;
+                    x: Tokens.rtl ? parent.width - limit-button.width - 84px : limit-button.width + 4px; width: 80px; name: point.name + " · " + (Tokens.rtl ? "القيمة" : "Value"); value: point.value; code: true;
                     typed(text) => { RuleForm.run("limit", i, text); }
                     accepted => { root.turn("apply", 0); }
                 }
                 if point.has-color: IconButton {
+                    x: Tokens.rtl ? 0px : parent.width - 28px; width: 28px; height: 28px;
                     icon: JadawelIcons.palette; enabled: root.enabled; text: point.name + " · " + (Tokens.rtl ? "اللون" : "Color");
                     clicked => { root.more-colors("rule-" + i, point.color); }
                     Rectangle { x: 4px; y: parent.height - 5px; width: parent.width - 8px; height: 4px; border-radius: 2px;
                         border-width: 0.5px; border-color: Tokens.border-control; background: point.color; }
                 }
                 if point.can-equal: DialogButton {
-                    width: 28px; height: 28px; ghost: true; available: root.enabled; label: point.or-equal ? "≥" : ">";
+                    x: Tokens.rtl ? 0px : parent.width - 28px; width: 28px; height: 28px; ghost: true; available: root.enabled; label: point.or-equal ? "≥" : ">";
                     description: point.name + ": " + (point.or-equal ? (Tokens.rtl ? "أكبر من أو يساوي" : "Greater than or equal to") : (Tokens.rtl ? "أكبر من" : "Greater than"));
                     clicked => { RuleForm.run("or-equal", i, ""); }
                 }
@@ -351,7 +353,7 @@ export component RulesPane inherits VerticalLayout {
             done => { root.turn("apply", 0); }
         }
         if RuleForm.has-format: HorizontalLayout {
-            spacing: 4px; alignment: start;
+            spacing: 4px; alignment: Tokens.rtl ? end : start;
             IconButton { icon: FormatIcons.bold; checked: RuleForm.bold; enabled: root.enabled; text: Tokens.rtl ? "غامق في القاعدة" : "Bold in the rule";
                 clicked => { RuleForm.run("bold", 0, ""); } }
             IconButton { icon: FormatIcons.italic; checked: RuleForm.italic; enabled: root.enabled; text: Tokens.rtl ? "مائل في القاعدة" : "Italic in the rule";
