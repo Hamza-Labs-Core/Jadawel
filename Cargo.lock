@@ -2799,6 +2799,7 @@ dependencies = [
 name = "jadawel-render"
 version = "0.1.78"
 dependencies = [
+ "encoding_rs",
  "image",
  "jadawel-core",
  "nosos-text",

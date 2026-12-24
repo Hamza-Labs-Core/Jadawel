@@ -376,8 +376,8 @@ fn pictures_are_printed() {
         let pdf = Preview::open(Arc::new(printed.pdf)).unwrap();
         let page = pdf.page(0, 2., &Cancel::default()).unwrap();
         let count = |color: [u8; 3]| {
-            let pixels = page.rgba.chunks_exact(4);
-            let near = |p: &&[u8]| p.iter().zip(color).all(|(a, b)| a.abs_diff(b) < 8);
+            let pixels = page.rgba.as_chunks::<4>().0.iter();
+            let near = |p: &&[u8; 4]| p.iter().zip(color).all(|(a, b)| a.abs_diff(b) < 8);
             pixels.filter(near).count()
         };
         // The sun of the bay, and the sail of the last boat.

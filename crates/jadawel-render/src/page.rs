@@ -230,7 +230,7 @@ impl Renderer {
             return true;
         };
         // A drawing becomes pixels, at a size that is good enough for a page.
-        let drawn = match picture.svg.is_some() || svg::is_svg(&picture.bytes) {
+        let drawn = match pictures::is_drawing(picture) {
             true => match Pictures::read_now(picture) {
                 Some(pixels) => Some(pixels),
                 None => return false,

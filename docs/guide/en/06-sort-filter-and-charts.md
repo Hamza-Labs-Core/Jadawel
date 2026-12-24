@@ -140,7 +140,7 @@ If the selection does not fit, the dialog says: “Select headings, labels and n
 
 ## Pictures
 
-Jadawel shows the pictures of a workbook where the file puts them, over the cells or in a cell. They keep their size, and they are cropped, turned, mirrored and faded as the file says. PNG, JPEG, GIF, BMP, WebP and SVG pictures are shown. They are printed too.
+Jadawel shows the pictures of a workbook where the file puts them, over the cells or in a cell. They keep their size, and they are cropped, turned, mirrored and faded as the file says. PNG, JPEG, GIF, BMP, WebP, SVG, EMF and WMF pictures are shown. They are printed too.
 
 - To go to the pictures of the sheet one after another, run **Next picture** from the command field. Jadawel selects the cell where the picture begins and says what it shows.
 - A picture in a cell is shown whole, as large as the cell allows. Make the row or the column larger to see more of it. The cell can be copied, moved and sorted like others. What you type there takes the place of the picture.
@@ -151,7 +151,7 @@ You cannot insert, move, resize or edit pictures. The file you save keeps the or
 
 Some pictures have a frame in their place, with their name:
 
-- EMF and WMF drawings
+- an EMF or WMF drawing with something that Jadawel cannot draw, such as a color gradient or a pattern of lines
 - a damaged picture, or one with more than 64 million pixels
 - a picture that is not in the file but only linked. Jadawel does not fetch it.
 

@@ -6,6 +6,7 @@
 mod borders;
 mod charts;
 pub use charts::{category_hints, CategoryHint};
+mod metafile;
 mod page;
 mod pictures;
 mod svg;

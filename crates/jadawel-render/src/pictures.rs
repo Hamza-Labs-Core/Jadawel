@@ -11,7 +11,7 @@ use jadawel_core::layout::Rect;
 use jadawel_core::picture::Picture;
 use tiny_skia::{IntSize, Pixmap, Transform};
 
-use crate::svg;
+use crate::{metafile, svg};
 
 /// A picture with more pixels is not opened.
 const MAX_PIXELS: u64 = 64_000_000;
@@ -205,7 +205,15 @@ fn read(picture: &Picture, edge: u32) -> Option<Read> {
             pixels,
             has_more: edge < MAX_EDGE,
         });
-        svg.or_else(|| read_pixels(&picture.bytes, edge))
+        svg.or_else(|| match metafile::is_metafile(&picture.bytes) {
+            true => {
+                // Thin lines and small letters need more pixels than there is room for.
+                let pixels = metafile::draw(&picture.bytes, edge.max(MAX_EDGE / 2))?;
+                let size = (pixels.width(), pixels.height());
+                shrink(pixels.take(), size, edge)
+            }
+            false => read_pixels(&picture.bytes, edge),
+        })
     };
     catch_unwind(AssertUnwindSafe(read)).ok().flatten()
 }
@@ -235,6 +243,12 @@ fn read_pixels(bytes: &[u8], edge: u32) -> Option<Read> {
             pixel.0 = [by(r), by(g), by(b), a];
         }
     }
+    shrink(pixels.into_raw(), (w, h), edge)
+}
+
+/// The pixels with at most this many on the longer side.
+fn shrink(pixels: Vec<u8>, (w, h): (u32, u32), edge: u32) -> Option<Read> {
+    let mut pixels = image::RgbaImage::from_raw(w, h, pixels)?;
     let longer = w.max(h);
     let has_more = longer > edge;
     if has_more {
@@ -261,9 +275,15 @@ pub(crate) fn whole(rect: Rect, crop: [f32; 4]) -> Option<Rect> {
     Some(Rect::new(rect.x - left * w, rect.y - top * h, w, h))
 }
 
+/// Whether it is made of shapes and has no pixels of its own.
+pub(crate) fn is_drawing(picture: &Picture) -> bool {
+    let bytes = &picture.bytes;
+    picture.svg.is_some() || svg::is_svg(bytes) || metafile::is_metafile(bytes)
+}
+
 /// The width and the height of a picture, as its file says.
 pub(crate) fn size(picture: &Picture) -> Option<(f32, f32)> {
-    if picture.svg.is_some() || svg::is_svg(&picture.bytes) {
+    if is_drawing(picture) {
         let read = read(picture, MIN_EDGE)?;
         return Some((read.pixels.width() as f32, read.pixels.height() as f32));
     }
