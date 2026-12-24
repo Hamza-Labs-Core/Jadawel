@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 // Small controls that the editor window, its format pane and its dialogs share.
-import { Tokens, Icon, Tooltip } from "@maktab-kit/kit.slint";
+import { Tokens, Icon, Tooltip, Field as KitField } from "@maktab-kit/kit.slint";
 import { JadawelIcons } from "icons.slint";
 
 /// Jadawel's own ink on its accent fill (primary buttons, the selected sheet).
@@ -158,7 +158,10 @@ export component Swatches inherits Rectangle {
     }
 }
 
-export component Field inherits TextInput {
+/// The kit's field, whose arrows, Home and End go the right way in Arabic. For
+/// keys of its own a field sets `pressed`, not `key-pressed`.
+export component Field inherits KitField {
+    horizontal-alignment: start;
     font-size: 12.5px;
     color: Tokens.ink;
     single-line: true;
