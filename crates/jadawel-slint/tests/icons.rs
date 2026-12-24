@@ -29,6 +29,19 @@ fn button(component: &impl ComponentHandle, label: &str) -> ElementHandle {
     found.into_iter().next().unwrap()
 }
 
+/// Where the three answers about unsaved changes are. The title bar has a Save too.
+fn answers(component: &impl ComponentHandle, words: [&str; 3]) -> [f32; 3] {
+    let y = button(component, words[1]).absolute_position().y;
+    words.map(|word| {
+        ElementHandle::find_by_accessible_label(component, word)
+            .filter(|e| e.accessible_role() == Some(AccessibleRole::Button))
+            .map(|e| e.absolute_position())
+            .find(|at| (at.y - y).abs() < 1.)
+            .unwrap_or_else(|| panic!("no answer named {word:?}"))
+            .x
+    })
+}
+
 fn hover(component: &impl ComponentHandle, label: &str) {
     let e = button(component, label);
     let (at, size) = (e.absolute_position(), e.size());
@@ -208,8 +221,11 @@ fn editor_buttons_are_named_by_their_tooltips_in_both_languages() {
     }
     // A dialog: every button says what it does in words.
     w.invoke_open_dialog("discard".into(), "".into());
-    button(&w, "Cancel");
-    button(&w, "Discard changes");
+    let x = answers(&w, ["Save", "Keep editing", "Discard changes"]);
+    assert!(
+        x[0] < x[1] && x[1] < x[2],
+        "Keep editing is in the middle: {x:?}"
+    );
 }
 
 #[test]
@@ -255,11 +271,11 @@ fn editor_tooltips_show_on_hover_after_the_delay_and_on_focus() {
     wait(1);
     assert_eq!(tip(&w), None);
 
-    // A dialog focuses Cancel, which has its word on it and needs no tooltip.
+    // The buttons of a dialog have their words on them and need no tooltip.
     w.invoke_open_dialog("discard".into(), "".into());
     wait(delay + 50);
-    let cancel = button(&w, "إلغاء");
-    assert!(cancel.size().width >= 90., "Cancel is a button with a word");
+    let x = answers(&w, ["حفظ", "متابعة التحرير", "تجاهل التغييرات"]);
+    assert!(x[0] > x[1] && x[1] > x[2], "from right to left: {x:?}");
     assert_eq!(tip(&w), None);
     w.window().dispatch_event(WindowEvent::KeyPressed {
         text: Key::Escape.into(),

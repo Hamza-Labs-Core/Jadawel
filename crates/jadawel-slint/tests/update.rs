@@ -237,7 +237,7 @@ fn the_question_before_an_update_saves_through_the_save_dialog() {
     press_key(ui.window(), Key::Escape);
     assert_eq!(answers.take(), [false]);
 
-    // Tab goes from Save to Cancel, then to Don't save.
+    // Tab goes from Save to Keep editing, then to Discard changes.
     press_key(ui.window(), Key::Tab);
     press_key(ui.window(), Key::Tab);
     press_key(ui.window(), Key::Return);

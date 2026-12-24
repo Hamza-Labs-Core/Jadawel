@@ -565,6 +565,10 @@ pub(crate) fn bind_editor_inner(
                 );
                 return CloseRequestResponse::KeepWindowShown;
             }
+            // The question before an update is open already, and says how to go on.
+            if w.get_update_asking() {
+                return CloseRequestResponse::KeepWindowShown;
+            }
             if w.get_dirty() || w.get_draft() != w.get_original() {
                 w.set_save_warning(SharedString::new());
                 w.invoke_open_dialog("discard".into(), "".into());

@@ -438,9 +438,9 @@ fn a_question_keeps_the_keyboard_when_the_formula_is_refused() {
 fn the_question_says_what_is_lost() {
     i_slint_backend_testing::init_no_event_loop();
     for (other, refused, wanted) in [
-        (true, false, "What you are typing and all other changes"),
-        (true, true, "What you are typing and all other changes"),
-        (false, true, "What you are typing will be lost"),
+        (true, false, "what you are typing and your other changes"),
+        (true, true, "what you are typing and your other changes"),
+        (false, true, "what you are typing will be lost"),
     ] {
         let w = window(EditSession::new_blank(false), false, 1.);
         if other {
@@ -457,7 +457,7 @@ fn the_question_says_what_is_lost() {
             (w.get_dialog(), w.get_message()),
             ("discard".into(), "".into())
         );
-        assert!(w.get_discard_note().starts_with(wanted));
+        assert!(w.get_discard_note().contains(wanted));
     }
 }
 
