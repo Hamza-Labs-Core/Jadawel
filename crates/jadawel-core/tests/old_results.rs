@@ -266,6 +266,47 @@ fn another_workbook_and_several_sheets_have_a_reason() {
     assert_eq!(cells(&s), [(0, 3)]);
 }
 
+/// The cell that it reads keeps its number, but this number is out of date.
+#[test]
+fn a_sum_over_sheets_that_reads_an_old_result_is_old() {
+    for formula in ["SUM(One:Two!B1)", "SUM('One:Two'!B1)", "SUM(Quarter)"] {
+        let s = opened(&[(0, 1, 5., "[1]Data!A1*A1"), (0, 3, 6., formula)]);
+        let mut wb = s.workbook().clone();
+        let mut other = jadawel_core::Sheet::new("Two");
+        other.set_cell(0, 1, cell(1., None));
+        wb.sheets.push(other);
+        let name = "One:Two!$B$1".to_owned();
+        wb.defined_names.insert("Quarter".into(), name);
+        let mut s = EditSession::from_workbook(wb);
+        set(&mut s, 0, 0, "6");
+        assert_eq!(cells(&s), [(0, 1), (0, 3)], "{formula}");
+    }
+}
+
+#[test]
+fn the_names_inside_a_formula_are_not_unknown() {
+    let mut s = opened(&[
+        (0, 1, 5., "MYSTERY(LET(x,A1,y,x*2,x+y))"),
+        (0, 2, 5., "MYSTERY(_xlfn.LET(_xlpm.x,A1,_xlpm.x*2))"),
+        (0, 3, 5., "MYSTERY(A1,LAMBDA(a,b,a+b))"),
+    ]);
+    set(&mut s, 20, 20, "note");
+    assert!(cells(&s).is_empty(), "{:?}", old(&s));
+    set(&mut s, 0, 0, "6");
+    assert_eq!(cells(&s), [(0, 1), (0, 2), (0, 3)]);
+}
+
+/// A1 is not all that it reads.
+#[test]
+fn an_unknown_part_makes_a_formula_old_after_any_edit() {
+    let mut s = opened(&[
+        (0, 1, 5., "MYSTERY(A1)+No_such_name"),
+        (0, 2, 5., "MYSTERY(A1)"),
+    ]);
+    set(&mut s, 20, 20, "note");
+    assert_eq!(cells(&s), [(0, 1)]);
+}
+
 fn open(bytes: &[u8]) -> EditSession {
     EditSession::open(bytes, Some("a.xlsx"), &Default::default()).unwrap()
 }

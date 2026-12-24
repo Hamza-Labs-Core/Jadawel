@@ -280,7 +280,7 @@ fn recalculate_once(
                 }
                 match wb.parse_formula(formula, limits.max_depth) {
                     Ok(mut expr) => {
-                        let reads = inputs::loose(wb, (s_idx, r, c), formula, true);
+                        let reads = inputs::loose(wb, (s_idx, r, c), formula, Some(&expr));
                         if !reads.is_empty() {
                             loose.reads.push(((s_idx, r, c), reads));
                         }
@@ -296,7 +296,7 @@ fn recalculate_once(
                         // The error text can quote the formula, so only its position is logged.
                         warn!(sheet = s_idx, row = r, col = c, "formula parse error");
                         parse_errors.push(((s_idx, r, c), CellError::Value));
-                        let reads = inputs::loose(wb, (s_idx, r, c), formula, false);
+                        let reads = inputs::loose(wb, (s_idx, r, c), formula, None);
                         loose.unread.push((s_idx, r, c));
                         loose.reads.push(((s_idx, r, c), reads));
                     }
