@@ -17,6 +17,8 @@ export component Card inherits Rectangle {
 export component Entry inherits Rectangle {
     in property <string> name;
     in-out property <string> text <=> input.text;
+    /// It is for words, which begin at the right in Arabic.
+    in property <bool> words;
     out property <bool> has-focus: input.has-focus;
     callback edited(string);
     callback accepted();
@@ -26,7 +28,7 @@ export component Entry inherits Rectangle {
     input := Field {
         x: 8px; width: parent.width - 16px; height: 100%; accessible-label: root.name;
         // Codes and colours read from left to right in both languages.
-        horizontal-alignment: left;
+        horizontal-alignment: root.words && Tokens.rtl ? right : left;
         edited => { root.edited(self.text); }
         accepted => { root.accepted(); }
     }

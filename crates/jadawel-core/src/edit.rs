@@ -2,6 +2,7 @@
 //! Reversible spreadsheet editing session (`EditSession`), live formula recalculation,
 //! structural row/column shifting with A1 reference rewriting, and bounded undo/redo.
 
+mod advanced_filter;
 mod auto_sum;
 mod axis;
 mod cell_change;
@@ -53,6 +54,7 @@ use crate::table_xml::{
 use crate::validation::SheetEntries;
 use crate::xml_text::to_column;
 
+pub use advanced_filter::{CRITERIA_MESSAGE, LIST_MESSAGE, TARGET_MESSAGE};
 pub use auto_sum::{
     auto_sum, AutoSum, DATES_MESSAGE, HAS_TOTALS_MESSAGE, HIDDEN_TOTALS_MESSAGE, IN_TABLE_MESSAGE,
     NO_NUMBERS_MESSAGE, PARTLY_TABLE_MESSAGE, TOO_MANY_TOTALS_MESSAGE, TOTAL_SPACE_MESSAGE,
@@ -80,7 +82,7 @@ pub use replace::{ReplaceIn, ReplaceReport};
 pub use rules::{read_rule_areas, rule_areas_text};
 pub use sheets::HIDE_LAST_SHEET_MESSAGE;
 pub use size::{HIDE_ALL_MESSAGE, MAX_COL_WIDTH_PX, MAX_ROW_HEIGHT_PX};
-pub use sort_filter::SORT_RULES_MESSAGE;
+pub use sort_filter::{FILTER_KEPT_MESSAGE, FILTER_NUMBERS_MESSAGE, SORT_RULES_MESSAGE};
 pub use tables::{TableSetup, SHEET_END_MESSAGE, TABLE_ROOM_MESSAGE, TABLE_ROWS_MESSAGE};
 
 /// Shown when merged cells make a fill impossible. Same wording as Excel.
@@ -323,15 +325,20 @@ impl EditSession {
                 return rules.clone();
             }
         }
-        let now = match (self.civil_date, self.eval_time) {
-            (Some(date), _) => date.to_naive_datetime(),
-            (None, Some(now)) => Some(now),
-            (None, None) => self.clock.local_datetime().ok(),
-        };
+        let now = self.now();
         let before = self.shown_rules.take().and_then(|(_, _, rules)| rules);
         let rules = SheetRules::for_sheet(&self.wb, sheet, now, before.as_deref());
         self.shown_rules = Some((self.revision, sheet, rules.clone()));
         rules
+    }
+
+    /// The day and the time for rules and filters that depend on them.
+    fn now(&self) -> Option<NaiveDateTime> {
+        match (self.civil_date, self.eval_time) {
+            (Some(date), _) => date.to_naive_datetime(),
+            (None, Some(now)) => Some(now),
+            (None, None) => self.clock.local_datetime().ok(),
+        }
     }
 
     /// Take down what the formulas read before an edit changes it.

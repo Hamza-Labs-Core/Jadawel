@@ -970,6 +970,8 @@ pub(crate) fn read_dxf(
             "fill" => {
                 style.fill = parse_fill_node(ch, theme_colors, indexed_colors, true);
                 dxf_style.fill_color = style.fill.background;
+                dxf_style.front_color = front_color(ch, theme_colors, indexed_colors)
+                    .filter(|front| Some(*front) != dxf_style.fill_color);
                 dxf_style.has_other_fill = style.fill.has_other_fill;
             }
             "border" => {
@@ -998,6 +1000,22 @@ pub(crate) fn read_dxf(
         }
     }
     Ok((style, dxf_style))
+}
+
+/// The first color of a fill that says that it is plain.
+fn front_color(
+    fill: Node<'_, '_>,
+    theme_colors: &[Color],
+    indexed_colors: &[Color],
+) -> Option<Color> {
+    let mut parts = fill.children();
+    let pattern = parts.find(|n| n.tag_name().name() == "patternFill")?;
+    if pattern.attribute("patternType") != Some("solid") {
+        return None;
+    }
+    let mut colors = pattern.children();
+    let color = colors.find(|n| n.tag_name().name() == "fgColor")?;
+    parse_color_node(color, theme_colors, indexed_colors)
 }
 
 fn parse_dxf_font_node(

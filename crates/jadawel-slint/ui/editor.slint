@@ -18,6 +18,7 @@ import { FormatPane } from "format-pane.slint";
 import { FindBar, FindCard } from "find-card.slint";
 import { NameBox, PlaceList, Places } from "name-box.slint";
 import { TableForm, TableDialog } from "table-dialog.slint";
+import { FilterForm, FilterDialog } from "filter-dialog.slint";
 import { RuleForm, RulesPane } from "rules-pane.slint";
 import { EntryForm, ValidationPane, ValidationFoot } from "validation-pane.slint";
 import { EntryPick, EntryCheck, EntryListButton, EntryCircles, EntryHint, EntryListCard, EntryQuestion } from "entry-list.slint";
@@ -33,7 +34,7 @@ export enum EditAction {
     bold, italic, align, format, ink, fill, font-size, font-family,
     insert-row, delete-row, insert-col, delete-col, merge, unmerge,
     select-sheet, show-sheet, add-sheet, delete-sheet, rename, direction, freeze,
-    prepare-filter, apply-filter, clear-filter, sort-rows, insert-chart,
+    prepare-filter, apply-filter, clear-filter, reapply-filter, copy-matching, sort-rows, insert-chart,
     set-print-area, clear-print-area,
     paste, fill-down, fill-right, cut,
 }
@@ -346,11 +347,6 @@ export component JadawelEditor inherits Window {
     in property <bool> next-column;
     in property <int> filter-column;
     in property <string> filter-heading;
-    in property <[string]> filter-values;
-    in property <[bool]> filter-checked;
-    callback toggle-filter-value(int);
-    private property <int> value-index;
-    private property <int> page-start: floor(root.value-index / 6) * 6;
     function show-chart() {
         if (root.update-asking) { return; }
         root.message = "";
@@ -361,8 +357,7 @@ export component JadawelEditor inherits Window {
         if root.update-asking { return; }
         if root.action(EditAction.prepare-filter,offset) {
             root.dialog = "filter";
-            root.value-index = 0;
-            if root.filter-preserved { clear-filter.focus(); } else { choices.focus(); }
+            filters.open();
         } else { root.leave-command(false); }
     }
     function apply-data(action: EditAction, arg: int) {
@@ -1078,6 +1073,8 @@ export component JadawelEditor inherits Window {
         { id: 32, ar: "الانتقال إلى شريط العنوان", en: "Move to the title bar", keys: "F6" },
         { id: 33, ar: Tokens.rtl ? KitText.check-for-updates : "التحقق من وجود تحديثات", en: Tokens.rtl ? "Check for updates" : KitText.check-for-updates, keys: "" },
         { id: 34, ar: "فرز وتصفية", en: "Sort and filter", keys: "Ctrl+Shift+L" },
+        { id: 121, ar: "إعادة تطبيق التصفية", en: "Reapply filter", keys: "" },
+        { id: 122, ar: "نسخ الصفوف المطابقة", en: "Copy matching rows", keys: "" },
         { id: 35, ar: "إدراج مخطط", en: "Insert chart", keys: "Alt+F1" },
         { id: 119, ar: "المخطط التالي", en: "Next chart", keys: "" },
         { id: 120, ar: "تغيير المخطط", en: "Change chart", keys: "" },
@@ -1222,6 +1219,12 @@ export component JadawelEditor inherits Window {
         if (PrintState.open && id != 30 && id != 31) { return; }
         if id == 35 { root.show-chart(); return; }
         if id == 34 { root.show-filter(0); return; }
+        if id == 121 { root.run-action(EditAction.reapply-filter,0); return; }
+        if id == 122 {
+            root.show-filter(0);
+            if (root.dialog == "filter" && !root.filter-preserved) { filters.show-part(5); }
+            return;
+        }
         if (id == 33) {
             root.check-updates();
             if (!root.update-installing) { root.focus-work(false); }
@@ -1469,13 +1472,9 @@ export component JadawelEditor inherits Window {
             if (root.dialog == "" && ev.modifiers.alt && !ev.modifiers.control && !ev.modifiers.meta && !root.update-installing
                 && grid-keys.has-focus && (Keyboard.is(ev.text,";","ك") || ev.text == "…")) { root.go-to-special("visible"); return accept; }
             if root.dialog == "filter" {
-                if ev.text == Key.Escape { root.dismiss(); return accept; }
+                if ev.text == Key.Escape { if (!filters.step-back()) { root.dismiss(); } return accept; }
                 if ev.text == Key.Tab || ev.text == Key.Backtab {
-                    if (ev.modifiers.shift || ev.text == Key.Backtab) && (choices.has-focus || (root.filter-preserved && clear-filter.has-focus)) { close-filter.focus(); return accept; }
-                    if !ev.modifiers.shift && ev.text != Key.Backtab && close-filter.has-focus {
-                        if root.filter-preserved { clear-filter.focus(); } else { choices.focus(); }
-                        return accept;
-                    }
+                    if (filters.wrap(ev.modifiers.shift || ev.text == Key.Backtab)) { return accept; }
                 }
                 return reject;
             }
@@ -2465,81 +2464,20 @@ export component JadawelEditor inherits Window {
                 cancel-chart := DialogButton { x: root.ui-rtl ? 18px : 352px; y: 212px; width: 110px; label: root.ui-rtl ? "إلغاء" : "Cancel"; clicked => {root.dismiss();} }
             }
         }
-        Rectangle {
-            visible: root.dialog == "filter"; width: 100%; height: 100%; background: Tokens.scrim;
-            TouchArea { scroll-event(ev) => { accept } }
-            Rectangle {
-                width: 480px; height: root.filter-preserved ? 180px : 438px;
-                x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
-                background: Tokens.popover; border-width: 1px; border-color: Tokens.border-control; border-radius: 10px;
-                accessible-role: groupbox; accessible-label: root.ui-rtl ? "فرز وتصفية" : "Sort and filter";
-                Label { x: 18px; y: 10px; width: 444px; height: 32px; font-weight: 600;
-                    text: root.filter-preserved ? (root.ui-rtl ? "تصفية نشطة" : "Active filter") : root.filter-heading; }
-                if root.filter-preserved: Label {
-                    x: 18px; y: 44px; width: 444px; height: 66px; wrap: word-wrap;
-                    text: root.ui-rtl ? "تستخدم هذه الورقة قاعدة من Excel. تبقى الصفوف المخفية كما هي حتى تمسح التصفية." : "This sheet uses an Excel filter rule. Hidden rows stay as saved until you clear the filter.";
-                }
-                normal := Rectangle {
-                    visible: !root.filter-preserved; x: 18px; y: 44px; width: 444px; height: 330px;
-                    pure function start(p: length, w: length) -> length { return root.ui-rtl ? self.width - p - w : p; }
-                    choices := FocusScope {
-                        y: 112px; width: 100%; height: 180px;
-                        accessible-role: list;
-                        accessible-label: (root.ui-rtl ? "القيم" : "Values") + (root.value-index < root.filter-values.length ? " · " + root.filter-values[root.value-index] : "");
-                        accessible-item-count: root.filter-values.length;
-                        key-pressed(ev) => {
-                            if ev.text == Key.UpArrow || ev.text == Key.DownArrow {
-                                root.value-index = clamp(root.value-index + (ev.text == Key.UpArrow ? -1 : 1),0,max(0,root.filter-values.length - 1)); return accept;
-                            }
-                            if ev.text == " " { root.toggle-filter-value(root.value-index); return accept; }
-                            if ev.text == Key.Return { root.apply-data(EditAction.apply-filter,0); return accept; }
-                            return reject;
-                        }
-                        for k[i] in 6: Tool {
-                            property <int> idx: root.page-start + i;
-                            width: 100%; y: i * 30px; visible: self.idx < root.filter-values.length;
-                            active: root.value-index == self.idx && choices.has-focus;
-                            label: self.idx >= root.filter-values.length ? "" : root.filter-values[self.idx] == "" ? (root.ui-rtl ? "(فارغ)" : "(Blank)") : root.filter-values[self.idx];
-                            list-item: true; accessible-role: list-item; accessible-checkable: true; accessible-checked: self.idx < root.filter-checked.length && root.filter-checked[self.idx];
-                            clicked => { root.value-index = self.idx; choices.focus(); root.toggle-filter-value(self.idx); }
-                            Label { width: 26px; height: 30px; x: root.ui-rtl ? 0px : parent.width - 26px;
-                                color: Tokens.accent-ink; text: parent.idx < root.filter-checked.length && root.filter-checked[parent.idx] ? "✓" : "○"; }
-                        }
-                    }
-                    DialogButton { x: normal.start(0px,106px); width: 106px; ghost: true; available: root.previous-column;
-                        label: root.ui-rtl ? "العمود السابق" : "Previous column"; clicked => { root.show-filter(-1); } }
-                    DialogButton { x: normal.start(112px,106px); width: 106px; ghost: true; available: root.next-column;
-                        label: root.ui-rtl ? "العمود التالي" : "Next column"; clicked => { root.show-filter(1); } }
-                    DialogButton { x: normal.start(226px,106px); width: 106px; ghost: true;
-                        label: root.ui-rtl ? "فرز تصاعدي" : "Ascending"; clicked => { root.apply-data(EditAction.sort-rows,1); } }
-                    DialogButton { x: normal.start(338px,106px); width: 106px; ghost: true;
-                        label: root.ui-rtl ? "فرز تنازلي" : "Descending"; clicked => { root.apply-data(EditAction.sort-rows,-1); } }
-                    Label { y: 34px; height: 36px; width: 100%; wrap: word-wrap;
-                        text: root.ui-rtl ? "يبقى صف العناوين ثابتًا. ينقل الفرز كل صف بجميع أعمدته." : "The first row stays in place. Sorting moves entire rows, including all columns."; }
-                    DialogButton { y: 76px; x: normal.start(0px,90px); width: 90px; label: root.ui-rtl ? "تحديد الكل" : "Select all"; clicked => { root.toggle-filter-value(-1); } }
-                    DialogButton { y: 76px; x: normal.start(94px,90px); width: 90px; label: root.ui-rtl ? "إلغاء الكل" : "Select none"; clicked => { root.toggle-filter-value(-2); } }
-                    DialogButton { y: 76px; x: normal.start(232px,102px); width: 102px; available: root.page-start > 0;
-                        label: root.ui-rtl ? "صفحة سابقة" : "Previous page"; clicked => { root.value-index = root.page-start - 6; } }
-                    DialogButton { y: 76px; x: normal.start(340px,104px); width: 104px; available: root.page-start + 6 < root.filter-values.length;
-                        label: root.ui-rtl ? "صفحة تالية" : "Next page"; clicked => { root.value-index = root.page-start + 6; } }
-                    Label { y: 294px; height: 40px; width: 100%; wrap: word-wrap; color: root.message != "" ? Tokens.err-ink : Tokens.ink-body;
-                        text: root.message != "" ? root.message : (root.ui-rtl ? "تنقّل بالأسهم وحدّد بمفتاح المسافة." : "Use arrow keys to move and Space to select."); }
-                }
-                clear-filter := DialogButton {
-                    x: root.ui-rtl ? 306px : 18px; y: parent.height - 46px; width: 156px; ghost: true;
-                    visible: root.filter-active; label: root.ui-rtl ? "مسح التصفية" : "Clear filter";
-                    clicked => { root.apply-data(EditAction.clear-filter,0); }
-                }
-                apply-filter := DialogButton {
-                    x: root.ui-rtl ? 18px : 338px; y: parent.height - 46px; width: 124px;
-                    primary: true; visible: !root.filter-preserved; label: root.ui-rtl ? "تطبيق" : "Apply";
-                    clicked => { root.apply-data(EditAction.apply-filter,0); }
-                }
-                close-filter := DialogButton {
-                    x: root.ui-rtl ? 152px : 218px; y: parent.height - 46px; width: 110px;
-                    label: root.ui-rtl ? "إلغاء" : "Cancel"; clicked => { root.dismiss(); }
-                }
+        filters := FilterDialog {
+            visible: root.dialog == "filter"; width: 100%; height: 100%;
+            message <=> root.message; heading: root.filter-heading;
+            active: root.filter-active; preserved: root.filter-preserved;
+            previous: root.previous-column; next: root.next-column;
+            move(offset) => { root.show-filter(offset); }
+            sort(way) => { root.apply-data(EditAction.sort-rows,way); }
+            apply => {
+                if (FilterForm.part == 5) { root.apply-data(EditAction.copy-matching,0); }
+                else { root.apply-data(EditAction.apply-filter,FilterForm.part); }
             }
+            clear => { root.apply-data(EditAction.clear-filter,0); }
+            reapply => { root.apply-data(EditAction.reapply-filter,0); }
+            cancel => { root.dismiss(); }
         }
         colours := ColourDialog {
             visible: root.dialog == "colour"; width: 100%; height: 100%;

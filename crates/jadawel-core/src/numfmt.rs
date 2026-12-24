@@ -716,6 +716,16 @@ const AR_GREG_MONTHS: [&str; 12] = [
     "نوفمبر",
     "ديسمبر",
 ];
+/// The name of a Gregorian month from 1 to 12.
+pub fn month_name(month: u32, arabic: bool) -> &'static str {
+    let names = match arabic {
+        true => AR_GREG_MONTHS,
+        false => EN_MONTHS_FULL,
+    };
+    let at = month.checked_sub(1).map(|at| at as usize);
+    at.and_then(|at| names.get(at)).copied().unwrap_or("")
+}
+
 const EN_DAYS_SHORT: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const EN_DAYS_FULL: [&str; 7] = [
     "Monday",

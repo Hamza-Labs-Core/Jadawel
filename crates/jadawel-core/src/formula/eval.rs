@@ -3404,6 +3404,14 @@ fn wildcard_match(
     Some(p == pattern.len())
 }
 
+/// Whether a text is as a pattern with `*`, `?` and `~` says, whatever the case. A pattern
+/// that takes too long matches nothing.
+pub(crate) fn matches_pattern(pattern: &str, text: &str) -> bool {
+    const MAX_WORK: u64 = 1_000_000;
+    let pattern = parse_wildcard_pattern(&pattern.to_lowercase());
+    wildcard_match(&pattern, &lower_chars(text), &mut 0, MAX_WORK).unwrap_or(false)
+}
+
 impl Criteria {
     /// Parses a criterion value. A text criterion longer than [`MAX_CRITERIA_CHARS`]
     /// characters is `#VALUE!`, as in Excel.

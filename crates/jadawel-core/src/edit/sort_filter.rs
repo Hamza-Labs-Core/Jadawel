@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 use super::*;
-use crate::filter::{AutoFilter, FilterRule};
+use crate::filter::{AutoFilter, ColorRule, FilterParts, FilterRule};
 use icu_collator::Collator;
 use icu_locale_core::locale;
 use std::collections::BTreeSet;
@@ -8,6 +8,22 @@ use std::collections::BTreeSet;
 /// Shown when the cells of a formatting rule would not stay together.
 pub const SORT_RULES_MESSAGE: &str =
     "A formatting rule covers only some of these rows. Change its cells first.";
+
+/// Shown for the largest numbers or the average of a column without numbers.
+pub const FILTER_NUMBERS_MESSAGE: &str = "This column has no numbers.";
+
+/// Shown when a filter from Excel is kept but not understood.
+pub const FILTER_KEPT_MESSAGE: &str =
+    "This filter uses rules that Jadawel keeps but cannot apply. Clear it to make another one.";
+
+/// Change the rule of one column in a filter from a file.
+fn change_parts(parts: &mut FilterParts, offset: u32, rule: &FilterRule) -> Result<()> {
+    if parts.filter.is_some() {
+        let changed = parts.with_rule(offset, rule);
+        parts.filter = Some(changed.ok_or_else(|| invalid("Cannot safely update this filter."))?);
+    }
+    Ok(())
+}
 
 fn invalid(reason: &str) -> JadawelError {
     JadawelError::MalformedContent(reason.into())
@@ -22,11 +38,22 @@ impl EditSession {
         column: u32,
         values: BTreeSet<String>,
     ) -> Result<()> {
+        self.filter_column(index, range, column, FilterRule::Values(values))
+    }
+
+    /// The same with any rule. Its limits are those of the numbers and of the day of now.
+    pub fn filter_column(
+        &mut self,
+        index: usize,
+        range: MergedRange,
+        column: u32,
+        mut rule: FilterRule,
+    ) -> Result<()> {
         self.ensure_editable()?;
         self.check_coords(index, range.end_row, range.end_col)?;
         if range.start_row >= range.end_row
             || !(range.start_col..=range.end_col).contains(&column)
-            || values.is_empty()
+            || !rule.is_complete()
         {
             return Err(invalid(
                 "Select a header, at least one data row and a filter value.",
@@ -48,30 +75,97 @@ impl EditSession {
         if filter.is_preserved() || filter.range != range {
             return Err(invalid("Clear the current filter first."));
         }
+        let today = self.now().map(|now| now.date());
+        rule.find_limits(&self.wb, sheet, range, column, today);
+        if !rule.has_limits() {
+            return Err(invalid(FILTER_NUMBERS_MESSAGE));
+        }
         let offset = column - range.start_col;
-        let updated = sheet
-            .filter_parts
-            .filter
-            .as_ref()
-            .map(|_| {
-                sheet
-                    .filter_parts
-                    .with_values(offset, &values)
-                    .ok_or_else(|| invalid("Cannot safely update this filter."))
-            })
-            .transpose()?;
-        filter.columns.insert(offset, FilterRule::Values(values));
+        let mut parts = sheet.filter_parts.clone();
+        change_parts(&mut parts, offset, &rule)?;
+        filter.columns.insert(offset, rule);
         if (range.end_row - range.start_row) as usize > MAX_RANGE_EDIT_CELLS / filter.columns.len()
         {
             return Err(JadawelError::SecurityLimit(
                 "Filter exceeds the range limit.".into(),
             ));
         }
+        self.change_filter(index, filter, parts.filter)
+    }
+
+    fn change_filter(
+        &mut self,
+        index: usize,
+        filter: AutoFilter,
+        xml: Option<String>,
+    ) -> Result<()> {
         self.change_rows(index, 0, vec![], |sheet| {
-            sheet.filter_parts.filter = updated;
+            sheet.filter_parts.filter = xml;
             sheet.auto_filter = Some(filter);
         })?;
         Ok(())
+    }
+
+    /// Show the rows in which a cell, or with `font` its text, has a color.
+    pub fn filter_color(
+        &mut self,
+        index: usize,
+        range: MergedRange,
+        column: u32,
+        color: Color,
+        font: bool,
+    ) -> Result<()> {
+        self.ensure_editable()?;
+        let before = self.wb.dxf_styles.len();
+        let format = super::rules::format_id(&mut self.wb, &ColorRule::format_for(color, font))?;
+        let rule = ColorRule {
+            format: format.unwrap_or(before),
+            font,
+        };
+        let result = self.filter_column(index, range, column, FilterRule::Color(rule));
+        if result.is_err() {
+            self.wb.dxf_styles.truncate(before);
+            self.wb.dxfs.truncate(before);
+            return result;
+        }
+        let entry = self.undo_stack.back_mut();
+        if let Some(UndoState::Rows(change)) = entry.map(|entry| &mut entry.state) {
+            change.formats = Some((before, Vec::new()));
+        }
+        Ok(())
+    }
+
+    /// The colors of the cells and those of the text in a column, without its title.
+    pub fn filter_colors(&self, index: usize, range: MergedRange, column: u32) -> [Vec<Color>; 2] {
+        crate::filter::colors_in(&self.wb, index, range, column, self.now())
+    }
+
+    /// Look at all rows again, with the numbers, the colors and the day of now.
+    pub fn reapply_filter(&mut self, index: usize) -> Result<()> {
+        self.ensure_editable()?;
+        self.check_coords(index, 0, 0)?;
+        let sheet = &self.wb.sheets[index];
+        let Some(mut filter) = sheet.auto_filter.clone() else {
+            // The filters of tables are on the same rows.
+            if sheet.table_filter_active {
+                self.change_rows(index, 0, vec![], |_| {})?;
+            }
+            return Ok(());
+        };
+        if filter.is_preserved() {
+            return Err(invalid(FILTER_KEPT_MESSAGE));
+        }
+        let today = self.now().map(|now| now.date());
+        let mut parts = sheet.filter_parts.clone();
+        for (&offset, rule) in &mut filter.columns {
+            let before = rule.clone();
+            let column = filter.range.start_col + offset;
+            rule.find_limits(&self.wb, sheet, filter.range, column, today);
+            if *rule != before {
+                change_parts(&mut parts, offset, rule)?;
+            }
+        }
+        self.change_filter(index, filter, parts.filter)
     }
 
     pub fn clear_filter(&mut self, index: usize) -> Result<()> {
@@ -217,6 +311,7 @@ impl EditSession {
         order: Vec<u32>,
         apply: impl FnOnce(&mut Sheet),
     ) -> Result<RecalcReport> {
+        use crate::filter::Visibility::Reapply;
         self.note_inputs();
         let sheet = &mut self.wb.sheets[index];
         let mut change = RowChange::capture(sheet, index, first, &order);
@@ -236,7 +331,9 @@ impl EditSession {
             });
         }
         if order.is_empty() {
-            refresh_visibility(&mut self.wb, index);
+            let now = self.now();
+            crate::filter::visibility_at(&self.wb, &self.wb.sheets[index], Reapply, now)
+                .apply(&mut self.wb.sheets[index]);
         }
         let result = self.recalculate();
         let report = match result {
@@ -279,6 +376,8 @@ pub(super) struct RowChange {
     hidden: Vec<u32>,
     moved: bool,
     steps: Vec<std::sync::Arc<crate::keep::Step>>,
+    /// How many formats the workbook had, and those that come after them.
+    formats: Option<(usize, Vec<crate::table::DxfStyle>)>,
 }
 impl RowChange {
     fn capture(sh: &Sheet, index: usize, first: u32, order: &[u32]) -> Self {
@@ -304,6 +403,7 @@ impl RowChange {
             hidden: sh.filter_hidden_rows.iter().copied().collect(),
             moved: sh.moved,
             steps: Vec::new(),
+            formats: None,
         }
     }
     pub(super) fn size(&self) -> usize {
@@ -334,6 +434,12 @@ impl RowChange {
         sh.auto_filter = self.filter.take();
         sh.filter_parts = std::mem::take(&mut self.parts);
         sh.moved = self.moved;
+        if let Some((before, formats)) = self.formats.take() {
+            let after = wb.dxf_styles.split_off(before.min(wb.dxf_styles.len()));
+            wb.dxf_styles.extend(formats);
+            wb.dxfs.resize(wb.dxf_styles.len(), CellStyle::default());
+            inverse.formats = Some((before, after));
+        }
         inverse.steps = std::mem::replace(&mut wb.steps, std::mem::take(&mut self.steps));
         *self = inverse;
     }

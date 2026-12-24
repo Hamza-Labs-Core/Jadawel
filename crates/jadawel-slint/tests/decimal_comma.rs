@@ -2,7 +2,7 @@
 //! The window in a region where `1,5` is one and a half.
 use jadawel_core::typing::{DateStyle, Region};
 use jadawel_core::EditSession;
-use jadawel_slint::{bind_editor, region::use_region, EditAction as A, JadawelEditor};
+use jadawel_slint::{bind_editor, region::use_region, EditAction as A, FilterForm, JadawelEditor};
 use slint::platform::{Key, WindowEvent};
 use slint::{ComponentHandle, LogicalSize, Model, SharedString};
 
@@ -117,7 +117,8 @@ fn the_window_shows_the_signs_of_the_region() {
         assert!(w.invoke_navigate(-1, 0, false)); // A1
         assert!(w.invoke_navigate(4, 0, true));
         assert!(w.invoke_action(A::PrepareFilter, 0));
-        let values: Vec<String> = w.get_filter_values().iter().map(Into::into).collect();
+        let rows = w.global::<FilterForm>().get_rows();
+        let values: Vec<String> = rows.iter().map(|row| row.text.into()).collect();
         assert!(values.contains(&"1,5".to_owned()), "{values:?}");
     }
 }

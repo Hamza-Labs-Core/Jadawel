@@ -169,6 +169,19 @@ pub(crate) struct ClipFormula {
 }
 
 impl Clip {
+    /// Leave the values and the formats, without what refers to other cells.
+    pub(crate) fn keep_values(&mut self) {
+        for cell in self.cells.values_mut() {
+            cell.formula = None;
+            cell.array = None;
+            cell.lost = None;
+            cell.spilled = false;
+        }
+        self.merges.clear();
+        self.rules = None;
+        self.entries = CopiedEntries::default();
+    }
+
     fn empty(formatted: bool, foreign: bool) -> Self {
         Self {
             rows: 0,
