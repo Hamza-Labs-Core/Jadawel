@@ -64,12 +64,6 @@ fn a_workbook_is_saved_and_exported() {
     assert!(fs::read_to_string(folder.join("copy.csv"))
         .unwrap()
         .contains('5'));
-    if cfg!(target_os = "macos") && std::env::var_os("STICK_DIR").is_some() {
-        // Saving over a file there needs the Maktab Kit after 0.9.35. Remove
-        // this with it.
-        fs::remove_dir_all(folder).unwrap();
-        return;
-    }
     // Ctrl+S goes on in the new file.
     let first = fs::read(&file).unwrap();
     assert!(ui.invoke_action(A::AddSheet, 0));
