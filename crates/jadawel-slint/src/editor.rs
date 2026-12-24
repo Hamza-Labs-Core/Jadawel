@@ -271,6 +271,7 @@ pub(crate) fn bind_editor_inner(
             .collect::<Vec<_>>(),
     ))));
     win.set_workbook_title(state.session.workbook().title.as_str().into());
+    maktab_kit::install_unsaved! { ui: win, types: crate }
     win.set_on_disk(state.source.is_some());
     let opened = state
         .source

@@ -231,6 +231,7 @@ fn editor_buttons_are_named_by_their_tooltips_in_both_languages() {
     }
     // A dialog: every button says what it does in words.
     w.invoke_open_dialog("discard".into(), "".into());
+    wait(1);
     let x = answers(&w, ["Save", "Keep editing", "Discard changes"]);
     assert!(
         x[0] < x[1] && x[1] < x[2],

@@ -2862,13 +2862,14 @@ dependencies = [
 
 [[package]]
 name = "maktab-kit"
-version = "0.9.27"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?tag=v0.9.27#3db934801acff7ebeba83f15858041ea345685db"
+version = "0.9.35"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?rev=d63e1663555ce53c3ac5f47715b5781eea2026f8#d63e1663555ce53c3ac5f47715b5781eea2026f8"
 dependencies = [
  "ed25519-dalek",
  "flate2",
  "getrandom 0.3.4",
  "libc",
+ "objc2-app-kit 0.3.2",
  "rfd",
  "semver",
  "serde",
@@ -2883,6 +2884,7 @@ dependencies = [
  "ureq",
  "url",
  "windows-sys 0.61.2",
+ "x11rb",
 ]
 
 [[package]]
