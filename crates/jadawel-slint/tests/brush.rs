@@ -22,7 +22,9 @@ fn book(rtl: bool) -> EditSession {
 }
 
 fn window(session: EditSession, rtl: bool) -> JadawelEditor {
-    i_slint_backend_testing::init_no_event_loop();
+    // Once for each test, however many windows it opens.
+    thread_local!(static STARTED: () = i_slint_backend_testing::init_no_event_loop());
+    STARTED.with(|()| ());
     let w = JadawelEditor::new().unwrap();
     bind_editor(&w, session, None).unwrap();
     let size = LogicalSize::new(1440., 900.);
@@ -159,7 +161,9 @@ fn the_keyboard_picks_the_cells_and_enter_gives_them_the_format() {
     let rtl = w.get_sheet_rtl();
     press(&w, &[Key::DownArrow.into()]);
     press(&w, &[Key::Shift.into(), Key::DownArrow.into()]);
-    assert_eq!(w.get_brush_cells(), "A1", "moving does not use it");
+    // Moving does not use it. The note says which sheet it is from.
+    let cells = w.get_brush_cells();
+    assert!(cells.ends_with("!A1"), "{cells}");
     press(&w, &[Key::Return.into()]);
     assert_eq!(w.get_brush_cells(), "");
     assert_eq!(w.get_sheet_rtl(), rtl);
@@ -168,6 +172,64 @@ fn the_keyboard_picks_the_cells_and_enter_gives_them_the_format() {
     // Without it, Enter goes down as before.
     press(&w, &[Key::Return.into()]);
     assert_eq!(w.get_address(), "A5");
+}
+
+fn write(w: &JadawelEditor, text: &str) {
+    for c in text.chars() {
+        press(w, &[c.into()]);
+    }
+}
+
+fn button(w: &JadawelEditor, position: LogicalPosition, is_down: bool) {
+    let button = PointerEventButton::Left;
+    let window = w.window();
+    window.dispatch_event(WindowEvent::PointerMoved { position });
+    window.dispatch_event(match is_down {
+        true => WindowEvent::PointerPressed { position, button },
+        false => WindowEvent::PointerReleased { position, button },
+    });
+}
+
+#[test]
+fn the_mouse_does_not_use_it_in_an_open_formula() {
+    let mut s = book(false);
+    s.set_cell_input(0, 5, 3, "7").unwrap();
+    let w = window(s, false);
+    go(&w, 0, 0);
+    copy_format(&w, "c");
+    assert!(w.invoke_navigate(5, 0, false) && w.invoke_navigate(0, 3, false));
+    write(&w, "=SUM(1,");
+    assert_eq!(w.get_brush_cells(), "A1");
+    let corner = LogicalPosition::new(w.get_grid_x() + 3., w.get_grid_y() + 3.);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_secs(2));
+    button(&w, corner, true);
+    button(&w, corner, false);
+    assert_eq!(
+        (w.get_draft(), w.get_inline_edit()),
+        ("=SUM(1,".into(), true)
+    );
+    press(&w, &[Key::Escape.into()]);
+    assert_eq!((w.get_address(), w.get_draft()), ("D6".into(), "7".into()));
+    assert!(!w.get_bold());
+}
+
+#[test]
+fn a_double_click_opens_the_cell_while_it_is_on() {
+    let w = window(book(false), false);
+    let b4 = middle(&w, 3, 1);
+    go(&w, 0, 0);
+    copy_format(&w, "c");
+    copy_format(&w, "c");
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_secs(2));
+    for _ in 0..2 {
+        button(&w, b4, true);
+        button(&w, b4, false);
+    }
+    assert!(w.get_inline_edit());
+    press(&w, &[Key::Escape.into()]);
+    assert!(!w.get_inline_edit());
+    press(&w, &[Key::DownArrow.into()]);
+    assert_eq!(w.get_address(), "B5");
 }
 
 #[test]
@@ -226,17 +288,46 @@ fn what_cannot_be_done_is_said_and_other_cells_may_do() {
 }
 
 #[test]
+fn a_merged_cell_is_copied_and_gets_the_format_as_a_whole() {
+    let mut s = book(false);
+    s.merge_cells(0, 0, 0, 0, 1).unwrap();
+    let w = window(s, false);
+    // To cells that are free: they are merged too.
+    go(&w, 0, 0);
+    copy_format(&w, "c");
+    go(&w, 8, 2);
+    press(&w, &[Key::Return.into()]);
+    assert_eq!(w.get_message(), "");
+    assert!(is_bold(&w, 8, 2));
+    assert!(w.invoke_navigate(0, 1, false));
+    assert_eq!(w.get_address(), "E9");
+    // One plain cell to a merged one, which stays merged.
+    go(&w, 0, 0);
+    assert!(w.invoke_navigate(0, 1, false));
+    assert_eq!(w.get_address(), "C1");
+    copy_format(&w, "c");
+    assert_eq!(w.get_brush_cells(), "C1");
+    go(&w, 8, 2);
+    press(&w, &[Key::Return.into()]);
+    assert!(!is_bold(&w, 8, 2));
+    assert!(w.invoke_navigate(0, 1, false));
+    assert_eq!(w.get_address(), "E9");
+}
+
+#[test]
 fn a_screen_reader_hears_what_to_do_next() {
-    for (rtl, once, kept) in [
+    for (rtl, once, kept, done) in [
         (
             false,
             "Formatting of A1 copied. Select the cells that get it, or press Esc to cancel.",
             "Formatting of A1 copied for everything you select, until you press Esc.",
+            "Formatting applied to A2.",
         ),
         (
             true,
             "نُسخ تنسيق \u{2066}A1\u{2069}. حدد الخلايا التي تأخذه، أو اضغط Esc للإلغاء.",
             "تنسيق \u{2066}A1\u{2069} منسوخ لكل ما تحدده، حتى تضغط Esc.",
+            "أخذت الخلايا \u{2066}A2\u{2069} التنسيق.",
         ),
     ] {
         let w = window(book(rtl), rtl);
@@ -249,7 +340,11 @@ fn a_screen_reader_hears_what_to_do_next() {
         assert!(said(once));
         copy_format(&w, "c");
         assert!(said(kept) && !said(once));
+        // It says when the cells have it, and it is still on.
+        assert!(w.invoke_navigate(1, 0, false));
+        press(&w, &[Key::Return.into()]);
+        assert!(said(done) && said(kept));
         press(&w, &[Key::Escape.into()]);
-        assert!(!said(kept) && !said(once));
+        assert!(!said(kept) && !said(once) && !said(done));
     }
 }
