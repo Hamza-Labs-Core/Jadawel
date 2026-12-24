@@ -2,8 +2,9 @@
 //! Numbers in a cell that is too narrow for them. A part of a number looks like another
 //! number, so it is never drawn: the number is rounded, or `####` takes its place.
 use crate::decimal::{Decimal, Rounding};
-use crate::numfmt::{exponential, plain};
+use crate::numfmt::{exponential, format_general_number, plain};
 use crate::text::{TextMeasurer, TextStyleSpec};
+use crate::typing::Signs;
 
 /// How much smaller a number may be drawn. Another font than the one of the file is often
 /// a little wider, and the number fits in the file's own font.
@@ -34,6 +35,8 @@ pub(crate) struct Room<'a> {
     pub height: f32,
     /// How far the text is turned. 0 and 255 are not.
     pub degrees: i16,
+    /// Those that numbers have here.
+    pub signs: Signs,
 }
 
 impl Room<'_> {
@@ -88,9 +91,11 @@ impl Room<'_> {
         if width <= room {
             return Shown::Whole(1.0);
         }
+        let general = format_general_number(value);
         let is_general = is_general && value.is_finite();
         if is_general {
-            let mut fewer = fewer_decimals(value, text);
+            let fewer = fewer_decimals(value, &general);
+            let mut fewer = fewer.map(|text| self.signs.of_plain(text));
             if let Some(text) = fewer.find(|text| self.measure(text) <= room) {
                 return Shown::Rounded(text);
             }
@@ -101,7 +106,8 @@ impl Room<'_> {
         if is_general {
             let mut digits = (1..=6)
                 .rev()
-                .map(|digits| exponential(value, Decimal::of(value).rounded_to(digits)));
+                .map(|digits| exponential(value, Decimal::of(value).rounded_to(digits)))
+                .map(|text| self.signs.of_plain(text));
             if let Some(text) = digits.find(|text| self.measure(text) <= room) {
                 return Shown::Rounded(text);
             }
@@ -131,7 +137,6 @@ fn fewer_decimals(value: f64, text: &str) -> impl Iterator<Item = String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::numfmt::format_general_number;
     use crate::text::MetricTextMeasurer;
 
     /// Every character is ten pixels wide.
@@ -165,6 +170,7 @@ mod tests {
             width: chars * 10.0 + GAP_PX,
             height: 20.0,
             degrees,
+            signs: Signs::default(),
         }
     }
 
@@ -193,6 +199,17 @@ mod tests {
         assert_eq!(general(1234567890.0, 8.0), rounded("1.23E+09"));
         assert_eq!(general(1234567890.0, 5.0), rounded("1E+09"));
         assert_eq!(general(1234567890.0, 4.0), cut(4));
+    }
+
+    #[test]
+    fn a_rounded_number_has_the_signs_of_the_region() {
+        let mut room = room(8.0, 0);
+        room.signs.decimal = ',';
+        assert_eq!(room.show(1234.5678, "1234,5678", true), rounded("1234,568"));
+        assert_eq!(
+            room.show(1234567890.0, "1234567890", true),
+            rounded("1,23E+09")
+        );
     }
 
     #[test]

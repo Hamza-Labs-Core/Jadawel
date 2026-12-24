@@ -288,6 +288,8 @@ pub enum DisplayCommand {
         colors: Vec<Option<Color>>,
         number_format: Option<String>,
         date_1904: bool,
+        /// Of the numbers on its axis.
+        signs: crate::typing::Signs,
         rtl: bool,
     },
     DrawFreezeDivider {
@@ -1746,7 +1748,7 @@ impl GridLayout {
                     if let Some(cell) = cell_opt {
                         let code = look.and_then(|look| look.number_format(wb));
                         let mut formatted = match code {
-                            Some(_) => crate::numfmt::format_value(&cell.value, code, wb.date_1904),
+                            Some(code) => wb.format_with_code(&cell.value, code),
                             None => wb.format_cell_styled(&cell.value, cell.style_id),
                         };
                         if self.is_old(sheet, r, c) {
@@ -1856,6 +1858,7 @@ impl GridLayout {
                                     width: rect.w / zoom,
                                     height: rect.h / zoom,
                                     degrees: style.alignment.text_rotation,
+                                    signs: wb.region.signs(),
                                 };
                                 if !room.is_ample(&text, TEXT_PADDING_PX / zoom) {
                                     let mut share = 1.0;
@@ -2101,6 +2104,7 @@ impl GridLayout {
                     chart: ch.resolved(wb, sheet),
                     colors: sheet.chart_colors.get(ordinal).cloned().unwrap_or_default(),
                     date_1904: wb.date_1904,
+                    signs: wb.region.signs(),
                     number_format: ch.number_format(wb, sheet).map(str::to_owned),
                     rtl: sheet.right_to_left,
                 });

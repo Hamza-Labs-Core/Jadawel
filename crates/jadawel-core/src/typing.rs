@@ -2,7 +2,10 @@
 //! Numbers, dates and times as people type them in a cell: with commas between the
 //! thousands, in Arabic digits, and with the day and the month in the order of the
 //! computer's region. Whatever is not certain stays the text that it is.
+use std::borrow::Cow;
+
 use crate::edit::parse_literal_input;
+use crate::error::{JadawelError, Result};
 use crate::formula::{month_named, MonthName};
 use crate::hijri::{excel_serial_to_date_parts, parse_iso_datetime_to_serial};
 use crate::model::{CellValue, Workbook};
@@ -73,6 +76,35 @@ impl DateStyle {
     }
 }
 
+/// The signs in a number that is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Signs {
+    /// Before the parts of one.
+    pub decimal: char,
+    /// Between the thousands.
+    pub thousands: char,
+}
+
+impl Default for Signs {
+    /// Those of a file: `1,234.5`.
+    fn default() -> Self {
+        Self {
+            decimal: '.',
+            thousands: ',',
+        }
+    }
+}
+
+impl Signs {
+    /// A number without a format, written with the standard signs.
+    pub(crate) fn of_plain(self, text: String) -> String {
+        match self.decimal {
+            '.' => text,
+            decimal => text.replace('.', decimal.encode_utf8(&mut [0; 4])),
+        }
+    }
+}
+
 /// What the computer says about numbers and dates that are typed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Region {
@@ -81,7 +113,144 @@ pub struct Region {
     /// `1,5` is one and a half there, so a comma does not stand between thousands. `None` if
     /// it is not known. Then `1,500` is not certain.
     pub has_decimal_comma: Option<bool>,
+    /// What stands between the thousands, if it is known.
+    pub thousands: Option<char>,
 }
+
+impl Region {
+    /// The signs of the numbers that are shown.
+    pub fn signs(self) -> Signs {
+        let Some(is_comma) = self.has_decimal_comma else {
+            return Signs::default();
+        };
+        let (decimal, usual) = if is_comma { (',', '.') } else { ('.', ',') };
+        // The Arabic ones go with Arabic digits.
+        let thousands = self.thousands.filter(|c| *c != decimal && *c != '٬');
+        // Few fonts have the narrow space.
+        let thousands = thousands.map(|c| if c.is_whitespace() { '\u{a0}' } else { c });
+        Signs {
+            decimal,
+            thousands: thousands.unwrap_or(usual),
+        }
+    }
+
+    /// A formula of the file as it is typed here.
+    pub(crate) fn formula(self, formula: Cow<'_, str>) -> Cow<'_, str> {
+        if self.has_decimal_comma != Some(true) {
+            return formula;
+        }
+        Cow::Owned(crate::formula::signs::with_comma(&formula).into_owned())
+    }
+
+    /// A formula that is typed here as the file has it.
+    pub(crate) fn typed_formula(self, formula: &str) -> Result<Cow<'_, str>> {
+        if self.has_decimal_comma != Some(true) {
+            return Ok(formula.into());
+        }
+        crate::formula::signs::from_comma(formula)
+            .ok_or_else(|| JadawelError::MalformedContent(COMMA_MESSAGE.into()))
+    }
+
+    /// What people type between the thousands. There are two of some signs.
+    fn typed_thousands(self) -> char {
+        match self.signs().thousands {
+            space if space.is_whitespace() => ' ',
+            '’' => '\'',
+            sign => sign,
+        }
+    }
+
+    /// What is typed, with the digits and signs of this region instead of the Arabic ones.
+    pub(crate) fn plain(self, raw: &str) -> String {
+        match self.has_decimal_comma {
+            Some(true) => {
+                let thousands = self.typed_thousands();
+                let raw = raw.replace('٫', ",");
+                plain(&raw.replace('٬', thousands.encode_utf8(&mut [0; 4])))
+            }
+            _ => plain(raw),
+        }
+    }
+
+    /// A number that another program shows, with the standard signs. `None` if it has signs
+    /// that mean something else here.
+    pub(crate) fn shown_number(self, text: &str) -> Option<Cow<'_, str>> {
+        let Some(is_comma) = self.has_decimal_comma else {
+            return Some(text.into());
+        };
+        let plain = self.plain(text);
+        let inner = plain.strip_prefix('(').and_then(|t| t.strip_suffix(')'));
+        let standard = self.standard(inner.unwrap_or(&plain))?.into_owned();
+        // `1.500 €` is not read as one and a half.
+        let is_same = standard == inner.unwrap_or(&plain);
+        if is_comma && is_same && standard.contains(['.', ',']) {
+            return None;
+        }
+        Some(match (is_same, inner) {
+            (true, _) => text.into(),
+            (_, Some(_)) => format!("({standard})").into(),
+            _ => standard.into(),
+        })
+    }
+
+    /// A number that is typed here, with the standard signs. Everything else stays as it is.
+    /// `None` for what looks like a number and is none here, such as `1.5` for one and a
+    /// half.
+    pub(crate) fn standard(self, plain: &str) -> Option<Cow<'_, str>> {
+        let Some(is_comma) = self.has_decimal_comma else {
+            return Some(plain.into());
+        };
+        // `1.234`, `1 234` or `1’234`, as the region has it. The other ones stay a text.
+        let own = self.typed_thousands();
+        let plain_sign = |c: char| if own == '\'' && c == '’' { own } else { c };
+        if !is_comma && (own == ',' || !plain.chars().any(|c| plain_sign(c) == own)) {
+            return Some(plain.into());
+        }
+        let number = plain.strip_suffix('%').map_or(plain, str::trim_end);
+        let is_number = number.contains(|c: char| c.is_ascii_digit())
+            && number
+                .chars()
+                .all(|c| c.is_ascii_digit() || " +-.,'’eE".contains(c));
+        if !is_number || !number.contains(['.', ',', ' ', '\'', '’']) {
+            return Some(plain.into());
+        }
+        let share = &plain[number.len()..];
+        let (mantissa, exponent) = match number.find(['e', 'E']) {
+            Some(at) => number.split_at(at),
+            None => (number, ""),
+        };
+        let mantissa: String = mantissa.chars().map(plain_sign).collect();
+        let (whole, part) = match mantissa.split_once(self.signs().decimal) {
+            Some((whole, part)) => (whole, Some(part)),
+            None => (&*mantissa, None),
+        };
+        let unsigned = whole.trim_start_matches(['+', '-']);
+        let is_digits = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
+        let sign = unsigned.contains(own).then_some(own);
+        let mut groups = unsigned.split(|c| Some(c) == sign);
+        let first = groups.next()?;
+        let is_right = is_digits(first)
+            && part.is_none_or(|part| is_digits(part) && !part.is_empty())
+            && whole.len() - unsigned.len() <= 1
+            && (sign.is_none()
+                || (1..=3).contains(&first.len())
+                    && !first.starts_with('0')
+                    && groups.all(|group| group.len() == 3 && is_digits(group)));
+        if !is_right {
+            return (!is_comma).then(|| plain.into());
+        }
+        let whole = match sign {
+            Some(sign) => whole.replace(sign, ","),
+            None => whole.to_owned(),
+        };
+        let part = part.map(|part| format!(".{part}")).unwrap_or_default();
+        Some(format!("{whole}{part}{exponent}{share}").into())
+    }
+}
+
+/// For `=1.5` where a comma stands before the parts of one.
+pub const COMMA_MESSAGE: &str =
+    "Write decimals with a comma and put ; between arguments, for example =ROUND(1,25;1).";
 
 /// A value, and the format that a cell without one gets for it.
 #[derive(Debug, PartialEq)]
@@ -108,14 +277,22 @@ pub(crate) fn typed(wb: &Workbook, style_id: usize, raw: &str) -> (CellValue, Op
         // A cell for text keeps what is typed, such as 007.
         return (CellValue::text(raw), None);
     }
+    let typed = wb.region.plain(raw);
+    // What the file could have for it. Without that it is a date or a text.
+    let standard = wb.region.standard(&typed);
+    let literal: &str = match &standard {
+        Some(number) if **number != typed => number.as_ref(),
+        Some(_) => raw,
+        None => "",
+    };
     let in_cell = |n: f64| match is_percent(code) && n.abs() >= 1. {
         // As in Excel, 10 and 0.1 are both 10% there.
-        true => read_share(&plain(raw)).unwrap_or(n / 100.),
+        true => read_share(standard.as_deref().unwrap_or_default()).unwrap_or(n / 100.),
         false => n,
     };
-    let value = match parse_literal_input(raw) {
+    let value = match parse_literal_input(literal) {
         CellValue::Number(n) => return (CellValue::Number(in_cell(n)), None),
-        CellValue::Text(text) => CellValue::Text(text),
+        CellValue::Text(_) => CellValue::text(raw),
         value => return (value, None),
     };
     let Some(read) = read(raw, wb.region, wb.date_1904) else {
@@ -140,7 +317,8 @@ pub(crate) fn typed(wb: &Workbook, style_id: usize, raw: &str) -> (CellValue, Op
 }
 
 fn read(raw: &str, region: Region, date_1904: bool) -> Option<Read> {
-    let plain = plain(raw);
+    let plain = region.plain(raw);
+    let standard = region.standard(&plain);
     let plain = plain.as_str();
     let is = |kind: Kind, number: f64, format: String| Read {
         number,
@@ -150,9 +328,11 @@ fn read(raw: &str, region: Region, date_1904: bool) -> Option<Read> {
     if !plain.contains(|c: char| c.is_ascii_digit()) {
         return None;
     }
-    let share = plain.strip_suffix('%').map(str::trim_end);
-    let digits = share.unwrap_or(plain);
-    if has_thousands(raw, region) {
+    let is_comma = region.has_decimal_comma == Some(true);
+    let number = standard.as_deref().unwrap_or_default();
+    let share = number.strip_suffix('%').map(str::trim_end);
+    let digits = share.unwrap_or(number);
+    if !digits.is_empty() && (is_comma || has_thousands(raw, region)) {
         let has_part = digits.contains('.');
         if share.is_some() {
             if let Some(n) = read_share(digits) {
@@ -358,7 +538,9 @@ fn share_text(n: f64) -> String {
 /// number itself.
 pub(crate) fn number_text(wb: &Workbook, n: f64, code: &str) -> Option<String> {
     if is_percent(code) {
-        return n.is_finite().then(|| share_text(n));
+        return n
+            .is_finite()
+            .then(|| wb.region.signs().of_plain(share_text(n)));
     }
     date_pattern(code)?;
     let reads = |text: &str| {
@@ -403,6 +585,99 @@ impl Workbook {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbers_with_a_decimal_comma_are_read() {
+        let region = Region {
+            has_decimal_comma: Some(true),
+            ..Default::default()
+        };
+        let french = Region {
+            thousands: Some('\u{202f}'),
+            ..region
+        };
+        for (typed, wanted) in [("1 234,5", Some("1,234.5")), ("1.234", None)] {
+            assert_eq!(french.standard(typed).as_deref(), wanted, "{typed}");
+        }
+        assert_eq!(french.plain("١٬٢٣٤٫٥"), "1 234,5");
+        let arabic = french.plain("١٬٢٣٤٫٥");
+        assert_eq!(french.standard(&arabic).as_deref(), Some("1,234.5"));
+        assert_eq!(region.plain("١٬٢٣٤٫٥"), "1.234,5");
+        for (typed, wanted) in [
+            ("1,5", Some("1.5")),
+            ("-1.234", Some("-1,234")),
+            ("1.234.567,25", Some("1,234,567.25")),
+            ("100 200", None),
+            (",5", Some(".5")),
+            ("1,5E3", Some("1.5E3")),
+            ("12,5 %", Some("12.5 %")),
+            ("1500", Some("1500")),
+            ("31.12.2025", None),
+            ("1.5", None),
+            ("1.23", None),
+            ("1,234,567", None),
+            ("1,234.5", None),
+            ("0.123", None),
+            ("1,", None),
+            ("abc 1,5", Some("abc 1,5")),
+            ("8:30", Some("8:30")),
+        ] {
+            assert_eq!(region.standard(typed).as_deref(), wanted, "{typed}");
+        }
+        assert_eq!(Region::default().standard("1.5").as_deref(), Some("1.5"));
+    }
+
+    /// As in Switzerland, where a point stands before the parts of one.
+    #[test]
+    fn apostrophes_between_the_thousands_are_read() {
+        let swiss = Region {
+            has_decimal_comma: Some(false),
+            thousands: Some('’'),
+            ..Default::default()
+        };
+        for (typed, wanted) in [
+            ("1’234.50", "1,234.50"),
+            ("-1'234'567", "-1,234,567"),
+            ("1’234 %", "1,234 %"),
+            ("1,234.5", "1,234.5"),
+            ("1234.5", "1234.5"),
+            // Not between groups of three.
+            ("1’23", "1’23"),
+            ("5'11", "5'11"),
+            ("1’234’5", "1’234’5"),
+            ("1’234,5", "1’234,5"),
+            ("0’123", "0’123"),
+            ("l’été", "l’été"),
+        ] {
+            assert_eq!(swiss.standard(typed).as_deref(), Some(wanted), "{typed}");
+        }
+        assert_eq!(swiss.shown_number("(1’234.50)").unwrap(), "(1,234.50)");
+        assert_eq!(swiss.shown_number("1.50").unwrap(), "1.50");
+        let english = Region {
+            thousands: Some(','),
+            ..swiss
+        };
+        assert_eq!(english.standard("1’234").unwrap(), "1’234");
+    }
+
+    #[test]
+    fn a_region_has_two_different_signs() {
+        let signs = |comma, thousands| {
+            let region = Region {
+                has_decimal_comma: comma,
+                thousands,
+                ..Default::default()
+            };
+            let signs = region.signs();
+            (signs.decimal, signs.thousands)
+        };
+        assert_eq!(signs(None, Some(' ')), ('.', ','));
+        assert_eq!(signs(Some(true), None), (',', '.'));
+        assert_eq!(signs(Some(true), Some(',')), (',', '.'));
+        assert_eq!(signs(Some(true), Some('\u{202f}')), (',', '\u{a0}'));
+        assert_eq!(signs(Some(false), Some('’')), ('.', '’'));
+        assert_eq!(signs(Some(false), Some('٬')), ('.', ','));
+    }
 
     #[test]
     fn regions_say_how_dates_are_written() {

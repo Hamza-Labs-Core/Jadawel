@@ -195,7 +195,7 @@ impl Fitter<'_> {
             let look = looks.get(&(row, col)).filter(|look| !look.hides_value);
             let code = look.and_then(|look| look.number_format(self.wb));
             let mut text = match code {
-                Some(_) => crate::numfmt::format_value(&cell.value, code, self.wb.date_1904),
+                Some(code) => self.wb.format_with_code(&cell.value, code),
                 None => self.wb.format_cell_styled(&cell.value, cell.style_id),
             }
             .text;

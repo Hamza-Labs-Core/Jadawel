@@ -6,6 +6,7 @@ use chrono::{Datelike, NaiveDate, Weekday};
 use crate::decimal::{self, Decimal, Rounding};
 use crate::hijri::{self, HijriCalendar, HijriLang};
 use crate::model::{CellValue, Color};
+use crate::typing::Signs;
 
 /// Formatted display string plus optional format-driven color override (e.g. `[Red]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,11 +127,22 @@ pub(crate) fn exponential(v: f64, number: Decimal) -> String {
     )
 }
 
-/// Formats a `CellValue` according to an optional Excel format code string.
+/// Formats a `CellValue` according to an optional Excel format code string, with the signs
+/// that a file has. For people, use `format_value_with`.
 pub fn format_value(
     value: &CellValue,
     format_code: Option<&str>,
     date_1904: bool,
+) -> FormattedCell {
+    format_value_with(value, format_code, date_1904, Signs::default())
+}
+
+/// The same with the signs of a region in the numbers.
+pub fn format_value_with(
+    value: &CellValue,
+    format_code: Option<&str>,
+    date_1904: bool,
+    signs: Signs,
 ) -> FormattedCell {
     let code = format_code.unwrap_or("General").trim();
     match value {
@@ -151,7 +163,7 @@ pub fn format_value(
             let plain: String = runs.iter().map(|r| r.text.as_ref()).collect();
             format_text_section(&plain, code)
         }
-        CellValue::Number(n) => format_number(*n, code, date_1904),
+        CellValue::Number(n) => format_number(*n, code, date_1904, signs),
     }
 }
 
@@ -460,7 +472,7 @@ fn parse_bracket_color(lower: &str) -> Option<Color> {
     }
 }
 
-fn format_number(value: f64, code: &str, date_1904: bool) -> FormattedCell {
+fn format_number(value: f64, code: &str, date_1904: bool, signs: Signs) -> FormattedCell {
     if !value.is_finite() {
         return FormattedCell {
             text: "#NUM!".to_string(),
@@ -469,7 +481,7 @@ fn format_number(value: f64, code: &str, date_1904: bool) -> FormattedCell {
     }
     if code.is_empty() || code.eq_ignore_ascii_case("General") {
         return FormattedCell {
-            text: format_general_number(value),
+            text: signs.of_plain(format_general_number(value)),
             color: None,
         };
     }
@@ -495,7 +507,7 @@ fn format_number(value: f64, code: &str, date_1904: bool) -> FormattedCell {
             (idx, value < 0.0)
         } else {
             return FormattedCell {
-                text: format_general_number(value),
+                text: signs.of_plain(format_general_number(value)),
                 color: None,
             };
         }
@@ -539,12 +551,18 @@ fn format_number(value: f64, code: &str, date_1904: bool) -> FormattedCell {
         clean_trimmed
     };
 
+    // Arabic digits do not depend on the region.
+    let signs = if hints.arabic_digits {
+        Signs::default()
+    } else {
+        signs
+    };
     if effective_fmt.eq_ignore_ascii_case("General") || effective_fmt.is_empty() {
-        let mut t = format_general_number(if auto_negative_sign {
+        let mut t = signs.of_plain(format_general_number(if auto_negative_sign {
             value
         } else {
             value.abs()
-        });
+        }));
         if hints.arabic_digits {
             t = hijri::to_arabic_indic_digits(&t);
         }
@@ -567,7 +585,7 @@ fn format_number(value: f64, code: &str, date_1904: bool) -> FormattedCell {
     let minus = auto_negative_sign && value < 0.0;
     let mut text = match format_fraction_pattern(value.abs(), effective_fmt, minus) {
         Some(fraction) => fraction,
-        None => format_numeric_pattern(num_val, effective_fmt, minus),
+        None => format_numeric_pattern(num_val, effective_fmt, minus, signs),
     };
     if hints.arabic_digits {
         text = hijri::to_arabic_indic_digits(&text);
@@ -995,7 +1013,12 @@ fn weekday_index(d: NaiveDate) -> usize {
     }
 }
 
-fn format_numeric_pattern(raw_val: f64, pattern: &str, prepend_minus: bool) -> String {
+fn format_numeric_pattern(
+    raw_val: f64,
+    pattern: &str,
+    prepend_minus: bool,
+    signs: Signs,
+) -> String {
     let mut prefix = String::new();
     let mut suffix = String::new();
     let mut core = String::new();
@@ -1121,7 +1144,7 @@ fn format_numeric_pattern(raw_val: f64, pattern: &str, prepend_minus: bool) -> S
 
     let has_digits = core.contains(is_digit_placeholder);
     let formatted_num = if as_it_is {
-        format_general_number(raw_val.abs())
+        signs.of_plain(format_general_number(raw_val.abs()))
     } else if !has_digits {
         // Only text, such as `"none"`.
         String::new()
@@ -1131,14 +1154,14 @@ fn format_numeric_pattern(raw_val: f64, pattern: &str, prepend_minus: bool) -> S
             .filter(|&c| matches!(c, '0' | '#' | '?'))
             .count()
             .max(1);
-        format_scientific(
+        signs.of_plain(format_scientific(
             mag,
             int_slots,
             min_frac_digits,
             max_frac_digits,
             exp_always_signed,
             exp_min_digits,
-        )
+        ))
     } else {
         let rounded = mag.fixed(max_frac_digits);
         let (int_part, frac_part) = match rounded.split_once('.') {
@@ -1156,7 +1179,7 @@ fn format_numeric_pattern(raw_val: f64, pattern: &str, prepend_minus: bool) -> S
             int_str.insert_str(0, &"0".repeat(min_int_digits - int_str.len()));
         }
         if use_grouping && int_str.len() > 3 {
-            int_str = insert_thousands_sep(&int_str, ',');
+            int_str = insert_thousands_sep(&int_str, signs.thousands);
         }
 
         let mut frac_str = frac_part.to_string();
@@ -1171,7 +1194,7 @@ fn format_numeric_pattern(raw_val: f64, pattern: &str, prepend_minus: bool) -> S
                 int_str
             }
         } else {
-            format!("{int_str}.{frac_str}")
+            format!("{int_str}{}{frac_str}", signs.decimal)
         }
     };
 

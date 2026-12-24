@@ -76,6 +76,11 @@ fn plain(c: char) -> char {
     }
 }
 
+/// Spaces that look like the one on the keyboard, such as between the thousands of a number.
+fn is_special_space(c: char) -> bool {
+    matches!(c, '\u{a0}' | '\u{2009}' | '\u{202f}')
+}
+
 /// The text to find, ready to compare.
 #[derive(Debug, Clone)]
 struct Needle {
@@ -83,6 +88,9 @@ struct Needle {
     match_case: bool,
     whole_cell: bool,
     exact: bool,
+    /// A space on the keyboard also finds the special ones. Not if there are only spaces,
+    /// because then one of them is looked for.
+    any_space: bool,
 }
 
 impl Needle {
@@ -93,6 +101,7 @@ impl Needle {
             whole_cell: options.whole_cell,
             // Only marks or tatweel: they are what is looked for.
             exact: options.exact || query.chars().all(is_ignored),
+            any_space: !query.chars().all(char::is_whitespace),
         };
         needle.chars = query
             .chars()
@@ -124,6 +133,7 @@ impl Needle {
             for f in self.fold(c) {
                 match self.chars.get(found) {
                     Some(&n) if n == f => found += 1,
+                    Some(' ') if self.any_space && is_special_space(f) => found += 1,
                     Some(_) => return None,
                     None => break,
                 }
@@ -276,7 +286,7 @@ impl FindMatcher {
             let key = (formula.as_ptr() as usize, formula.len(), usize::MAX);
             let typed = self.look_in == LookIn::Formulas;
             let hit = self.memoized(key, |needle| {
-                let formula = wb.shown_formula(formula);
+                let formula = wb.typed_formula(formula);
                 if typed {
                     needle.matches(&format!("={formula}"))
                 } else {
@@ -322,14 +332,14 @@ impl Workbook {
     /// a percentage with its sign, or the plain value.
     pub fn input_text(&self, cell: &Cell) -> String {
         if let Some(formula) = &cell.formula {
-            return format!("={}", self.shown_formula(formula));
+            return format!("={}", self.typed_formula(formula));
         }
         let CellValue::Number(n) = &cell.value else {
             return cell.value.to_plain_string();
         };
         self.format_code_for(cell.style_id)
             .and_then(|code| crate::typing::number_text(self, *n, code))
-            .unwrap_or_else(|| n.to_string())
+            .unwrap_or_else(|| self.region.signs().of_plain(n.to_string()))
     }
 }
 
@@ -367,6 +377,13 @@ mod tests {
             assert!(!finds(query, hay, exact), "{query} in {hay}");
         }
         assert!(finds("أحمد", "أحمد", exact));
+        assert!(finds("1 234", "1\u{a0}234,50", loose));
+        assert!(finds("1 234", "1\u{202f}234,50", exact));
+        assert!(!finds("1\u{a0}234", "1 234", loose), "only itself");
+        assert!(finds("1\u{a0}234", "1\u{a0}234", loose));
+        assert!(!finds("\u{a0}", "John Smith", loose));
+        assert!(!finds(" ", "a\u{a0}b", loose));
+        assert!(!finds("1234", "1\u{a0}234,50", loose));
         assert!(!finds("علي", "على", loose), "other words stay other words");
         // Tatweel alone is looked for itself, so that it can be taken out.
         assert_eq!(ranges("ـ", "كتـاـب", loose).len(), 2);

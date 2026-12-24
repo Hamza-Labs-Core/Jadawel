@@ -887,7 +887,10 @@ impl EditSession {
                         .get_cell(row, col)
                         .is_some_and(|cell| cell.formula.is_some()))
         });
-        let formula = formula.map(|formula| {
+        let formula = formula
+            .map(|formula| self.wb.region.typed_formula(formula))
+            .transpose()?;
+        let formula = formula.as_deref().map(|formula| {
             crate::formula::sheet_range::with_quotes(formula, |name| {
                 format_sheet_qualifier(name).starts_with('\'')
             })
@@ -2975,8 +2978,7 @@ impl EditSession {
         let mut used_col_names = HashSet::new();
         for (i, c) in (range.start_col..=range.end_col).enumerate() {
             let preferred = if opts.header_row {
-                let txt =
-                    self.wb.sheets[sheet_idx].formatted_cell_text(range.start_row, c, &self.wb);
+                let txt = shown_text(&self.wb, sheet_idx, range.start_row, c);
                 (!txt.trim().is_empty()).then_some(txt)
             } else {
                 None
@@ -3256,7 +3258,7 @@ impl EditSession {
                 let mut used = HashSet::new();
                 for (i, col) in next.columns.iter_mut().enumerate() {
                     let c = next.range.start_col.saturating_add(i as u32);
-                    let txt = wb.sheets[sheet_idx].formatted_cell_text(next.range.start_row, c, wb);
+                    let txt = shown_text(wb, sheet_idx, next.range.start_row, c);
                     let pref = (!txt.trim().is_empty())
                         .then_some(txt.as_str())
                         .or_else(|| (!col.name.trim().is_empty()).then_some(col.name.as_str()));
@@ -4137,6 +4139,14 @@ pub fn used_part(sheet: &Sheet, mut range: MergedRange) -> MergedRange {
         range.end_col = used.1;
     }
     range
+}
+
+/// What a cell shows here, which becomes the name of a column.
+fn shown_text(wb: &Workbook, sheet: usize, row: u32, col: u32) -> String {
+    let cell = wb.sheets[sheet].get_cell(row, col);
+    cell.map_or_else(String::new, |cell| {
+        wb.format_cell_value(&cell.value, cell.style_id)
+    })
 }
 
 /// The value of what is typed in a cell with this style, and the style that it gets.

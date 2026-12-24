@@ -4,8 +4,8 @@ use super::*;
 use crate::{CellFormat, FormatSample, TypedColour};
 use jadawel_core::edit::{font_size, number_format_is_valid, NUMBER_FORMAT_MESSAGE};
 use jadawel_core::model::{BorderEdge, BorderLineStyle, MergedRange, VerticalAlign, MAX_INDENT};
-use jadawel_core::numfmt::{format_value, is_date_time_format};
-use jadawel_core::BorderPatch;
+use jadawel_core::numfmt::is_date_time_format;
+use jadawel_core::{BorderPatch, Workbook};
 
 pub(super) const SIZE_MESSAGE: &str = "Type a font size between 1 and 409.";
 pub(super) const FONT_MESSAGE: &str = "Type a font name of 1 to 31 characters.";
@@ -83,7 +83,7 @@ pub(super) fn number(text: &str) -> Option<f32> {
     latin.parse().ok()
 }
 
-fn sample(value: &CellValue, code: &str, date_1904: bool) -> String {
+fn sample(book: &Workbook, value: &CellValue, code: &str) -> String {
     let example = CellValue::Number(if is_date_time_format(code) {
         46_071.562_5
     } else {
@@ -94,7 +94,7 @@ fn sample(value: &CellValue, code: &str, date_1904: bool) -> String {
         CellValue::Text(_) | CellValue::RichText(_) if code == "@" => value,
         _ => &example,
     };
-    let mut text = format_value(value, Some(code), date_1904).text;
+    let mut text = book.format_with_code(value, code).text;
     if let Some((end, _)) = text.char_indices().nth(120) {
         text.truncate(end);
     }
@@ -135,8 +135,7 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
             .filter(|_| valid)
             .and_then(|e| {
                 let e = e.try_borrow().ok()?;
-                let date_1904 = e.session.workbook().date_1904;
-                Some(sample(&e.value(), &code, date_1904))
+                Some(sample(e.session.workbook(), &e.value(), &code))
             })
             .unwrap_or_default();
         FormatSample {
@@ -182,8 +181,8 @@ impl Editor {
         format.set_fill(style.fill.background.map(shown).unwrap_or_default());
         format.set_ink(style.font.color.map(shown).unwrap_or_default());
         format.set_code(self.format_code().into());
-        let (value, date_1904) = (self.value(), self.session.workbook().date_1904);
-        let samples = FORMATS.map(|code| sample(&value, code, date_1904).into());
+        let (value, book) = (self.value(), self.session.workbook());
+        let samples = FORMATS.map(|code| sample(book, &value, code).into());
         format.set_samples(ModelRc::from(Rc::new(VecModel::from(samples.to_vec()))));
         format.set_revision(format.get_revision().wrapping_add(1));
     }
@@ -321,15 +320,16 @@ mod tests {
 
     #[test]
     fn every_offered_format_is_one_that_excel_opens() {
+        let book = Workbook::new("a", jadawel_core::SourceFormat::Xlsx);
         for code in FORMATS.into_iter().chain(CODES) {
             assert!(number_format_is_valid(code), "{code}");
-            let text = sample(&CellValue::Empty, code, false);
+            let text = sample(&book, &CellValue::Empty, code);
             assert!(!text.is_empty() && !text.contains('#'), "{code}: {text}");
         }
         assert_eq!(
-            sample(&CellValue::Number(46_071.0), FORMATS[5], false),
+            sample(&book, &CellValue::Number(46_071.0), FORMATS[5]),
             "1447-09-01"
         );
-        assert_eq!(sample(&CellValue::text("007"), "@", false), "007");
+        assert_eq!(sample(&book, &CellValue::text("007"), "@"), "007");
     }
 }

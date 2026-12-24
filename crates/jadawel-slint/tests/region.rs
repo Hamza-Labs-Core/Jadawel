@@ -50,6 +50,7 @@ fn what_is_typed_becomes_what_it_says() {
     use_region(Region {
         dates: DateStyle::from_pattern("dd/MM/yyyy"),
         has_decimal_comma: Some(false),
+        ..Default::default()
     });
     let pictures = std::env::var_os("JADAWEL_SNAPSHOT_DIR").map(std::path::PathBuf::from);
     for rtl in [false, true] {
