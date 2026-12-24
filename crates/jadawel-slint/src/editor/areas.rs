@@ -35,12 +35,15 @@ pub(super) struct Areas {
     others: Vec<SelectionRange>,
     /// The sheet and the area that they belong to. When something else gets selected, they
     /// are not selected any more.
-    of: Option<(usize, SelectionRange)>,
+    of: Option<Owner>,
     /// Shift+F8: what is selected next is added.
     adding: bool,
     /// The active cell is only on its way to the cells that will be added.
     moving: bool,
 }
+
+/// A sheet, also by its name because another one can take its place, and the area there.
+type Owner = (usize, String, SelectionRange);
 
 pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
     let weak = win.as_weak();
@@ -74,10 +77,14 @@ fn block(areas: &[MergedRange]) -> Option<Block> {
 }
 
 impl Editor {
+    fn owner(&self) -> Option<Owner> {
+        let area = self.viewport.selection?;
+        Some((self.sheet, self.current().name.clone(), area))
+    }
+
     /// The areas that are selected with the one of the active cell.
     pub(super) fn other_areas(&self) -> &[SelectionRange] {
-        let now = self.viewport.selection.map(|area| (self.sheet, area));
-        match now.is_some() && self.areas.of == now {
+        match !self.areas.others.is_empty() && self.areas.of == self.owner() {
             true => &self.areas.others,
             false => &[],
         }
@@ -120,7 +127,7 @@ impl Editor {
 
     /// Select these as well.
     pub(super) fn select_others(&mut self, others: Vec<SelectionRange>) {
-        self.areas.of = self.viewport.selection.map(|area| (self.sheet, area));
+        self.areas.of = self.owner();
         self.areas.others = others;
     }
 
@@ -151,6 +158,10 @@ impl Editor {
     /// The marks in the grid and the note in the status bar.
     pub(super) fn sync_areas(&mut self, w: &Window) {
         self.viewport.more = self.other_areas().to_vec();
+        if self.viewport.more.is_empty() {
+            // They do not come back when the same cells are selected again.
+            self.areas.others.clear();
+        }
         let count = match self.viewport.more.len() {
             0 => 0,
             others => others as i32 + 1,

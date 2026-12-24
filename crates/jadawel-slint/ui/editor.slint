@@ -399,11 +399,12 @@ export component JadawelEditor inherits Window {
     /// Shift+F8: the next cells are selected as well.
     in property <bool> adding-areas;
     callback add-areas(bool);
-    private property <string> areas-note: root.adding-areas
-        ? (root.ui-rtl ? "إضافة إلى التحديد: انتقل إلى الخلايا التالية. Shift+F8 يبقيها محددة، وEsc ينهي الإضافة."
-            : "Adding to the selection: go to the next cells. Shift+F8 keeps them, and Esc finishes.")
-        : root.area-count == 0 ? ""
+    private property <string> areas-count: root.area-count == 0 ? ""
         : (root.ui-rtl ? "النطاقات المحددة: " : "Areas selected: ") + root.area-count;
+    private property <string> areas-note: root.adding-areas
+        ? (root.areas-count == "" ? "" : root.areas-count + "   ·   ") + (root.ui-rtl ? "إضافة إلى التحديد: انتقل إلى الخلايا التالية. Shift+F8 يبقيها محددة، وEsc ينهي الإضافة."
+            : "Adding to the selection: go to the next cells. Shift+F8 keeps them, and Esc finishes.")
+        : root.areas-count;
     callback redraw(float, float);
     callback chart-tip(float,float) -> string;
     in-out property <string> chart-hover;

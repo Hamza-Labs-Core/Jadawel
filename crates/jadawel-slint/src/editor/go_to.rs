@@ -105,7 +105,9 @@ impl Editor {
                 continue;
             };
             let shown = if is_one { cells } else { shown };
-            areas.push(shown);
+            if !areas.contains(&shown) {
+                areas.push(shown);
+            }
         }
         if areas.is_empty() && places.iter().any(|place| place.cells.is_some()) {
             return Err(invalid(HIDDEN_CELLS));

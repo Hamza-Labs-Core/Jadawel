@@ -14,7 +14,7 @@ use std::time::Duration;
 const ONE_AREA: &str = "This does not work with several selected areas. Select one area.";
 
 /// 1 to 5 in the rows of column A, tens in B and hundreds in C.
-fn book(rtl: bool) -> EditSession {
+fn book(rtl: bool, names: &[&str]) -> EditSession {
     let mut s = EditSession::new_blank(rtl);
     for row in 0..5 {
         for (col, times) in [1, 10, 100].into_iter().enumerate() {
@@ -22,16 +22,27 @@ fn book(rtl: bool) -> EditSession {
             s.set_cell_input(0, row, col as u32, &value).unwrap();
         }
     }
-    EditSession::from_workbook(s.workbook().clone())
+    // The same on more sheets.
+    let mut wb = s.workbook().clone();
+    for name in names {
+        let mut sheet = wb.sheets[0].clone();
+        sheet.name = (*name).into();
+        wb.sheets.push(sheet);
+    }
+    EditSession::from_workbook(wb)
 }
 
 fn editor(rtl: bool) -> (JadawelEditor, Arc<MemoryClipboard>) {
+    window(book(rtl, &[]), rtl)
+}
+
+fn window(session: EditSession, rtl: bool) -> (JadawelEditor, Arc<MemoryClipboard>) {
     // Once for each test, however many windows it opens.
     thread_local!(static STARTED: () = i_slint_backend_testing::init_no_event_loop());
     STARTED.with(|()| ());
     let clipboard = Arc::new(MemoryClipboard::new());
     let w = JadawelEditor::new().unwrap();
-    bind_editor_with_clipboard(&w, book(rtl), None, clipboard.clone()).unwrap();
+    bind_editor_with_clipboard(&w, session, None, clipboard.clone()).unwrap();
     let size = LogicalSize::new(1440., 900.);
     w.window().set_size(size.to_physical(1.));
     w.window().dispatch_event(WindowEvent::Resized { size });
@@ -172,6 +183,9 @@ fn shift_f8_adds_cells_with_the_keyboard() {
         arrow(Key::DownArrow);
     }
     assert_eq!((w.get_address(), w.get_area_count()), ("C4".into(), 3));
+    let note = "Areas selected: 3   ·   Adding to the selection: go to the next cells. Shift+F8 keeps them, and Esc finishes.";
+    let mut said = ElementHandle::find_by_accessible_label(&w, note);
+    assert!(said.next().is_some(), "the number stays in the note");
     f8();
     arrow(Key::LeftArrow);
     assert_eq!((w.get_address(), w.get_area_count()), ("B4".into(), 4));
@@ -336,7 +350,7 @@ fn go_to_special_selects_one_kind_of_cells() {
 
     special("special: blank");
     assert_eq!((w.get_address(), w.get_area_count()), ("B2".into(), 0));
-    // One step fills them, and nothing else.
+    // They get the format, and nothing else does.
     assert!(w.invoke_action(A::Bold, 0));
     assert!(is_bold(&w, "B2") && is_bold(&w, "B3"));
     assert!(!is_bold(&w, "B1") && !is_bold(&w, "A2"));
@@ -347,7 +361,7 @@ fn go_to_special_selects_one_kind_of_cells() {
     }
     go(&w, "A1");
     special("special: constants");
-    assert_eq!(w.get_selection_sum(), "1,095");
+    assert_eq!(w.get_selection_sum(), "1,115");
     go(&w, "A1");
     special("special: last");
     assert_eq!(w.get_address(), "C5");
@@ -384,6 +398,41 @@ fn visible_cells_are_copied_without_the_hidden_ones() {
         press(&w, &[Key::Delete.into()]);
         assert!(sizes.invoke_apply("select-all".into(), "".into()));
         // Those that nobody saw are still there.
-        assert_eq!(w.get_selection_sum(), "1,142");
+        assert_eq!(w.get_selection_sum(), "1,261");
     }
+}
+
+/// Delete must not empty cells that nobody selected any more.
+#[test]
+fn areas_do_not_come_back() {
+    // The next sheet takes the place of the deleted one, with the same active cell.
+    let (w, _) = window(book(false, &["Second"]), false);
+    go(&w, "A1,C3");
+    assert_eq!(w.get_area_count(), 2);
+    assert!(w.invoke_action(A::DeleteSheet, 0));
+    assert_eq!(w.get_area_count(), 0);
+    press(&w, &[Key::Delete.into()]);
+    assert_eq!(draft(&w, "A1"), "");
+    assert_eq!(draft(&w, "C3"), "300");
+    // Back to the first sheet, where only the active cell is selected.
+    assert!(w.invoke_action(A::Undo, 0) && w.invoke_action(A::Undo, 0));
+    assert_eq!(w.get_area_count(), 0);
+
+    // To another cell and back again, with the search or another sheet.
+    let (w, _) = window(book(false, &["Second"]), false);
+    go(&w, "A1,C3");
+    w.invoke_find_changed("500".into());
+    assert_eq!(w.get_address(), "C5");
+    w.invoke_find_changed("".into());
+    go(&w, "A1");
+    assert_eq!(w.get_area_count(), 0);
+    go(&w, "A1,C3");
+    assert!(w.invoke_action(A::SelectSheet, 1));
+    assert_eq!(w.get_area_count(), 0);
+    assert!(w.invoke_action(A::SelectSheet, 0));
+    assert_eq!(w.get_area_count(), 0);
+
+    // The same area twice is one.
+    go(&w, "A1,A1");
+    assert_eq!(w.get_area_count(), 0);
 }

@@ -754,3 +754,29 @@ fn thousands_of_areas_are_one_quick_step() {
     assert!(s.undo() && s.undo() && !s.can_undo());
     assert!(!style(&s, "A9999").font.bold);
 }
+
+#[test]
+fn clearing_several_areas_leaves_rows_that_a_filter_hides() {
+    let mut s = session(&[
+        ("A1", "Kind"),
+        ("B1", "Value"),
+        ("E1", "1"),
+        ("A2", "x"),
+        ("A3", "=IF($E$1=1,\"done\",\"x\")"),
+        ("A4", "x"),
+        ("B2", "2"),
+        ("B3", "3"),
+        ("B4", "4"),
+    ]);
+    filter(&mut s, "A1:B4", 0, &["x"]);
+    assert!(s.workbook().sheets[0].is_row_hidden(2));
+    let before = column(&s, "B", 1..=4);
+    // Without E1, row 3 is shown again. It was hidden when these cells were selected.
+    s.clear_areas(0, &[at("E1"), at("B2:B4")]).unwrap();
+    assert!(!s.workbook().sheets[0].is_row_hidden(2));
+    assert_eq!(column(&s, "B", 1..=4), ["Value", "", "3", ""]);
+    assert!(s.undo());
+    assert_eq!(column(&s, "B", 1..=4), before);
+    assert_eq!(shown(&s, "E1"), "1");
+    assert!(s.workbook().sheets[0].is_row_hidden(2));
+}
