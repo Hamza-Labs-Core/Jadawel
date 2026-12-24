@@ -10,7 +10,8 @@ use i_slint_backend_testing::ElementHandle;
 use jadawel_core::model::{
     FreezePanes, HorizontalAlign, MergedRange, SourceFormat, MAX_EXCEL_COLS, MAX_EXCEL_ROWS,
 };
-use jadawel_core::rules::SheetRules;
+use jadawel_core::rules::{RuleSpec, RuleTest, SheetRules};
+use jadawel_core::table::{DxfStyle, TableCreateOptions};
 use jadawel_core::{
     write_xlsx, Cell, CellValue, EditSession, GridLayout, Sheet, Viewport, Workbook,
 };
@@ -460,6 +461,94 @@ fn no_long_text_is_cut_off_after_the_last_column() {
             );
             // And not pages with nothing after it.
             assert!(ink.iter().rev().take(2).any(|&n| n > 0), "{name}: {ink:?}");
+        }
+    }
+}
+
+/// A table and a rule make a text bold, and a format adds words. The pages are
+/// as wide as the text that is drawn, for every length it can have.
+#[test]
+fn a_text_is_measured_as_it_is_drawn() {
+    // With another text far away nothing can be cut off. The pages are the same
+    // up to there.
+    let book = |case: &str, rtl: bool, text: &str, far: bool| -> Workbook {
+        let mut sheet = Sheet::new("Drawn");
+        sheet.right_to_left = rtl;
+        sheet.show_gridlines = false;
+        let mut book = Workbook::new("Drawn", SourceFormat::Xlsx);
+        book.sheets.push(sheet);
+        let mut style = book.style(0).clone();
+        if case == "format" {
+            style.num_fmt_code = Some("@\" (draft)\"".into());
+        }
+        let style_id = book.add_style(style);
+        let mut set = |row, col, text: &str| {
+            let cell = Cell {
+                value: CellValue::Text(text.into()),
+                style_id,
+                ..Cell::default()
+            };
+            book.sheets[0].set_cell(row, col, cell);
+        };
+        set(0, 7, text);
+        if far {
+            set(3, 40, "x");
+        }
+        let mut session = EditSession::from_workbook(book);
+        if case == "table" {
+            let look = TableCreateOptions {
+                style_id: Some("TableStyleLight1".into()),
+                ..Default::default()
+            };
+            session.create_table(0, 0, 5, 2, 7, look).unwrap();
+        }
+        if case == "rule" {
+            let spec = RuleSpec {
+                test: RuleTest::Formula("=TRUE".into()),
+                format: DxfStyle {
+                    bold: Some(true),
+                    font_size_pt: Some(16.),
+                    ..DxfStyle::default()
+                },
+                stop: false,
+            };
+            let area = [MergedRange::clamped(0, 7, 0, 7)];
+            session.add_format_rule(0, &area, &spec).unwrap();
+        }
+        session.workbook().clone()
+    };
+    for rtl in [false, true] {
+        let word = if rtl {
+            "عنوان طويل "
+        } else {
+            "Heading WM "
+        };
+        for case in ["table", "rule", "format"] {
+            let mut most = 0;
+            for length in (4..44).step_by(3) {
+                let text: String = word.chars().cycle().take(length).collect();
+                let print = |far| {
+                    let paper = Paper::new(book(case, rtl, text.trim(), far), 0, vec![], "Drawn");
+                    let setup = Setup {
+                        scale: Scale::Actual,
+                        paper: Sized::A5,
+                        orientation: Orientation::Portrait,
+                        margins: Margins::None,
+                        ..first(&paper)
+                    };
+                    ink(&build(&paper, &setup), 96. / 72.)
+                };
+                let (own, whole) = (print(false), print(true));
+                let name = format!("{case}, rtl {rtl}, {length}: {own:?} of {whole:?}");
+                let shown = own.len();
+                assert_eq!(own[..], whole[..shown], "{name}");
+                // The last page has the other text.
+                let rest = &whole[shown..whole.len() - 1];
+                assert!(rest.iter().all(|&n| n == 0), "{name}");
+                assert!(own.iter().sum::<usize>() > 20, "{name}");
+                most = most.max(shown);
+            }
+            assert!(most > 1, "{case}, rtl {rtl}: the text goes on");
         }
     }
 }

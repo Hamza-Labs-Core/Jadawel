@@ -6,6 +6,10 @@
 //! text overflow into empty neighboring cells, and emits a renderer-agnostic
 //! [`DisplayList`] with zero GUI dependencies.
 
+mod long;
+
+pub use long::LongText;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tracing::trace;
@@ -370,25 +374,6 @@ pub struct DisplayList {
     /// Cells whose result may be out of date, in the same way.
     pub old_cells: Vec<(u32, u32)>,
     pub commands: Vec<DisplayCommand>,
-}
-
-/// No text of this value is longer on one line, in logical pixels. `None` for what is
-/// not text.
-pub fn longest_text(value: &CellValue, style: &crate::model::CellStyle) -> Option<f64> {
-    let wide = |text: &str, points: f32| {
-        text.chars().count() as f64 * f64::from(points) * (96. / 72.) * 1.2
-    };
-    let size = style.font.size_pt;
-    Some(match value {
-        CellValue::Text(text) => 10. + wide(text, size),
-        CellValue::RichText(runs) => {
-            let run = |run: &crate::model::RichTextRun| {
-                wide(&run.text, run.font.as_ref().map_or(size, |f| f.size_pt))
-            };
-            10. + runs.iter().map(run).sum::<f64>()
-        }
-        _ => return None,
-    })
 }
 
 /// Remaining per-frame cell allowance shared by the freeze-pane quadrants.
@@ -1617,6 +1602,7 @@ impl GridLayout {
         };
         let mut next_end = u32::MAX;
 
+        let long = (vp.on_paper).then(|| LongText::new(self, wb, sheet));
         'rows: for r in r_start..=r_end {
             let row_h = sheet.row_height_px(r) * zoom;
             if row_h <= 0.0 {
@@ -1670,10 +1656,9 @@ impl GridLayout {
                     .unwrap_or_else(|| sheet.get_cell(r, col))
             };
 
-            let (before, after) = if vp.on_paper {
-                self.reaching(wb, sheet, r, c_start, c_end)
-            } else {
-                (None, None)
+            let (before, after) = match &long {
+                Some(long) => self.reaching(long, wb, sheet, r, c_start, c_end),
+                None => (None, None),
             };
             for c in before.into_iter().chain(c_start..=c_end).chain(after) {
                 // Only the text of such a cell gets here.
@@ -2106,6 +2091,7 @@ impl GridLayout {
     /// as far as here.
     fn reaching(
         &self,
+        long: &LongText,
         wb: &Workbook,
         sheet: &Sheet,
         row: u32,
@@ -2119,7 +2105,7 @@ impl GridLayout {
         let after = sheet.cells.range(after);
         let after = after.map(|(at, cell)| (at.1, cell)).find(|c| shows(&c.1));
         let reaches = |col: u32, cell: &crate::model::Cell, gap: f64| {
-            let longest = longest_text(&cell.value, wb.style(cell.style_id));
+            let longest = long.most(wb, cell);
             longest.is_some_and(|longest| longest > gap) && self.merges.get(row, col).is_none()
         };
         let before = before.filter(|&(col, cell)| {
