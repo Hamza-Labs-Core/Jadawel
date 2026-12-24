@@ -1,5 +1,6 @@
 //! Window-owned editor state. Only the journal owns a workbook. Grid layout and
 //! the on-screen raster are derived from its current revision.
+mod brush;
 mod cut_numbers;
 mod format;
 mod missing;
@@ -253,6 +254,7 @@ pub(crate) fn bind_editor_inner(
         rules: rules::Pane::default(),
         pick: None,
         home: None,
+        brush: None,
     };
     state.normalize_selection();
     win.set_families(ModelRc::from(Rc::new(VecModel::from(
@@ -302,6 +304,7 @@ pub(crate) fn bind_editor_inner(
     editor.borrow_mut().this = Rc::downgrade(&editor);
     format::bind(win, &editor);
     size::bind(win, &editor);
+    brush::bind(win, &editor);
     replace::bind(win, &editor);
     table::bind(win, &editor);
     rules::bind(win, &editor);
@@ -1032,6 +1035,8 @@ struct Editor {
     pick: Option<point::Pick>,
     /// Its cell, while it picks cells on another sheet.
     home: Option<point_sheets::Home>,
+    /// The formatting that the next cells get.
+    brush: Option<brush::Brush>,
 }
 
 impl Editor {
@@ -2580,10 +2585,11 @@ impl Editor {
         self.layout.set_rules(self.session.rules(self.sheet));
         self.sync_rules(w);
         self.sync_old_results(w);
-        let sheet = self.current();
-        let book = self.session.workbook();
         self.sync_revision(w);
         self.sync_cut(w);
+        self.sync_brush(w);
+        let sheet = self.current();
+        let book = self.session.workbook();
         w.set_no_visible_cells(self.viewport.selection.is_none());
         w.set_read_only(
             self.viewport.selection.is_none() || self.session.ensure_editable().is_err(),
