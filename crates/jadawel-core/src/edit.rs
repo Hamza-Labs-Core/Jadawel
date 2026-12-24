@@ -2,6 +2,7 @@
 //! Reversible spreadsheet editing session (`EditSession`), live formula recalculation,
 //! structural row/column shifting with A1 reference rewriting, and bounded undo/redo.
 
+mod auto_sum;
 mod axis;
 mod cell_change;
 pub(crate) mod copy_rules;
@@ -50,6 +51,10 @@ use crate::table_xml::{
 };
 use crate::xml_text::to_column;
 
+pub use auto_sum::{
+    auto_sum, AutoSum, HAS_TOTALS_MESSAGE, NO_NUMBERS_MESSAGE, TOO_MANY_TOTALS_MESSAGE,
+    TOTAL_SPACE_MESSAGE,
+};
 use copy_rules::{CopiedRules, Landing};
 pub(crate) use cut::{holds, map_references, same_name, Move, Moved};
 pub use cut::{MOVE_FILTER_MESSAGE, MOVE_HEADER_MESSAGE, MOVE_SPACE_MESSAGE};

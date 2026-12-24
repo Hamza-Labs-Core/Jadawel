@@ -417,6 +417,7 @@ impl ViewerState {
                 current_find_match: None,
                 filled: None,
                 pointed: None,
+                named: Vec::new(),
             },
             dark_theme: false,
             ui_rtl: first_rtl,

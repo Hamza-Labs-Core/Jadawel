@@ -50,7 +50,7 @@ pub(crate) fn is_closed(formula: &str) -> bool {
 }
 
 /// Whether this ends with a number and its decimal comma, as in `ROUND(1,`.
-fn ends_in_number(text: &str) -> bool {
+pub(super) fn ends_in_number(text: &str) -> bool {
     let Some(text) = text.trim_end().strip_suffix(',') else {
         return false;
     };

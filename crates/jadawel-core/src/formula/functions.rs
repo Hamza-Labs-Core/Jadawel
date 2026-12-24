@@ -1,0 +1,851 @@
+// SPDX-License-Identifier: MPL-2.0
+//! What each function is for, in English and Arabic: for the list and the hints that are shown
+//! while a formula is typed. Only functions that are worked out here are in it.
+
+/// What a function is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Kind {
+    Math,
+    Logic,
+    Lookup,
+    Text,
+    Date,
+    Hijri,
+    Statistics,
+    Lists,
+    About,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 9] = [
+        Kind::Math,
+        Kind::Logic,
+        Kind::Lookup,
+        Kind::Text,
+        Kind::Date,
+        Kind::Hijri,
+        Kind::Statistics,
+        Kind::Lists,
+        Kind::About,
+    ];
+
+    pub fn label(self, arabic: bool) -> &'static str {
+        let (en, ar) = match self {
+            Kind::Math => ("Math", "الرياضيات"),
+            Kind::Logic => ("Logic", "المنطق"),
+            Kind::Lookup => ("Lookup", "البحث"),
+            Kind::Text => ("Text", "النصوص"),
+            Kind::Date => ("Date and time", "التاريخ والوقت"),
+            Kind::Hijri => ("Hijri dates", "التاريخ الهجري"),
+            Kind::Statistics => ("Statistics", "الإحصاء"),
+            Kind::Lists => ("Lists", "القوائم"),
+            Kind::About => ("Information", "المعلومات"),
+        };
+        if arabic {
+            ar
+        } else {
+            en
+        }
+    }
+}
+
+/// One function, and how it is used.
+#[derive(Debug)]
+pub struct Function {
+    pub name: &'static str,
+    pub kind: Kind,
+    /// Those in square brackets can be left out. With `...` at the end the last one comes
+    /// again and again, and with `...2` the last two do.
+    args: &'static str,
+    /// It is worked out on the sheet of [`EXAMPLE_SHEET`].
+    pub example: &'static str,
+    en: &'static str,
+    ar: &'static str,
+}
+
+/// One argument of a function, as a hint shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Argument {
+    pub name: String,
+    pub is_optional: bool,
+}
+
+impl Function {
+    pub fn note(&self, arabic: bool) -> &'static str {
+        if arabic {
+            self.ar
+        } else {
+            self.en
+        }
+    }
+
+    pub fn has_arguments(&self) -> bool {
+        !self.args.is_empty()
+    }
+
+    /// The names, and how many of them come again at the end.
+    fn names(&self) -> (Vec<&'static str>, usize) {
+        let mut names: Vec<_> = self.args.split(',').filter(|a| !a.is_empty()).collect();
+        let again = names
+            .last()
+            .and_then(|last| last.strip_prefix("..."))
+            .map(|count| count.parse().unwrap_or(1));
+        if again.is_some() {
+            names.pop();
+        }
+        let again = again.unwrap_or(0).min(names.len());
+        (names, again)
+    }
+
+    /// The arguments, up to the one with this number if they come again. A number after them
+    /// goes on: `number1`, `number2`, `number3`.
+    pub fn arguments(&self, upto: usize, arabic: bool) -> Vec<Argument> {
+        let (names, again) = self.names();
+        let mut all: Vec<Argument> = names.iter().map(|n| argument(n, 0, arabic)).collect();
+        let first = names.len() - again;
+        // A formula has at most 255 of them.
+        while again > 0 && all.len() <= upto.min(255) {
+            let round = (all.len() - first) / again;
+            all.extend((names[first..].iter()).map(|name| argument(name, round, arabic)));
+        }
+        all
+    }
+
+    /// Whether more of the last arguments can follow.
+    pub fn goes_on(&self) -> bool {
+        self.names().1 > 0
+    }
+}
+
+fn argument(name: &str, round: usize, arabic: bool) -> Argument {
+    let bare = name.trim_start_matches('[').trim_end_matches(']');
+    let word = bare.trim_end_matches(|c: char| c.is_ascii_digit());
+    let number = bare[word.len()..].parse::<usize>().ok();
+    let shown = if arabic { in_arabic(word) } else { word };
+    Argument {
+        name: match number {
+            Some(number) => format!("{shown}{}", number + round),
+            None => shown.to_owned(),
+        },
+        is_optional: name.starts_with('['),
+    }
+}
+
+/// The cells that the examples are about, from A1 on.
+pub const EXAMPLE_SHEET: [[&str; 4]; 6] = [
+    ["Name", "Amount", "City", "Paid on"],
+    ["Mona", "120", "Riyadh", "2026-01-05"],
+    ["Omar", "80", "Cairo", "2026-01-12"],
+    ["Sara", "200", "Riyadh", "2026-02-02"],
+    ["Ali", "80", "Amman", "2026-02-16"],
+    ["Huda", "150", "Cairo", "2026-03-01"],
+];
+
+/// Those that are used most often. They come first in a list.
+pub const COMMON: &[&str] = &[
+    "SUM",
+    "AVERAGE",
+    "IF",
+    "COUNT",
+    "MAX",
+    "MIN",
+    "VLOOKUP",
+    "XLOOKUP",
+    "COUNTIF",
+    "SUMIF",
+    "SUMIFS",
+    "COUNTIFS",
+    "COUNTA",
+    "ROUND",
+    "INDEX",
+    "MATCH",
+    "IFERROR",
+    "AND",
+    "OR",
+    "TODAY",
+    "DATE",
+    "TEXT",
+    "LEFT",
+    "MID",
+    "RIGHT",
+    "FILTER",
+    "SORT",
+    "UNIQUE",
+    "HIJRI.TEXT",
+];
+
+/// All functions, sorted by name.
+pub fn functions() -> &'static [Function] {
+    FUNCTIONS
+}
+
+/// A function by its name, in any case.
+pub fn function(name: &str) -> Option<&'static Function> {
+    let name = name.to_ascii_uppercase();
+    let at = FUNCTIONS.binary_search_by(|f| f.name.cmp(name.as_str()));
+    at.ok().map(|at| &FUNCTIONS[at])
+}
+
+/// A value that an argument can have, with what it means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Choice {
+    pub value: &'static str,
+    en: &'static str,
+    ar: &'static str,
+}
+
+impl Choice {
+    pub fn note(&self, arabic: bool) -> &'static str {
+        if arabic {
+            self.ar
+        } else {
+            self.en
+        }
+    }
+}
+
+const fn c(value: &'static str, en: &'static str, ar: &'static str) -> Choice {
+    Choice { value, en, ar }
+}
+
+/// The values to choose from for an argument, counted from 0. Empty if it can be anything.
+pub fn choices(name: &str, index: usize) -> &'static [Choice] {
+    match (name.to_ascii_uppercase().as_str(), index) {
+        ("NETWORKDAYS.INTL" | "WORKDAY.INTL", 2) => WEEKENDS,
+        ("DATEDIF", 2) => UNITS,
+        ("VLOOKUP" | "HLOOKUP", 3) => NEAREST,
+        ("MATCH", 2) => MATCHES,
+        ("XLOOKUP", 4) | ("XMATCH", 2) => FINDS,
+        ("XLOOKUP", 5) | ("XMATCH", 3) => DIRECTIONS,
+        ("SORT", 2) | ("SORTBY", 2 | 4 | 6) => ORDERS,
+        ("RANK" | "RANK.EQ" | "RANK.AVG", 2) => RANKS,
+        ("WEEKDAY", 1) => DAY_NUMBERS,
+        ("WEEKNUM", 1) => WEEK_STARTS,
+        ("SUBTOTAL", 0) => TOTALS,
+        ("HIJRI.MONTH.NAME", 1) => LANGUAGES,
+        ("HIJRI.TEXT", 1) => HIJRI_LOOKS,
+        ("CELL", 0) => FACTS,
+        ("TEXTJOIN", 1) => SKIPS,
+        ("DAYS360", 2) => METHODS,
+        ("YEARFRAC", 2) => YEARS,
+        ("ADDRESS", 2) => FIXED_PARTS,
+        ("UNIQUE", 1) | ("SORT", 3) => LINES,
+        _ => &[],
+    }
+}
+
+/// Friday and Saturday first, and then the other ones that are common.
+const WEEKENDS: &[Choice] = &[
+    c("7", "Friday and Saturday", "الجمعة والسبت"),
+    c("1", "Saturday and Sunday", "السبت والأحد"),
+    c("6", "Thursday and Friday", "الخميس والجمعة"),
+    c("16", "Friday only", "الجمعة فقط"),
+    c("11", "Sunday only", "الأحد فقط"),
+    c("17", "Saturday only", "السبت فقط"),
+    c("2", "Sunday and Monday", "الأحد والاثنين"),
+    c("3", "Monday and Tuesday", "الاثنين والثلاثاء"),
+    c("4", "Tuesday and Wednesday", "الثلاثاء والأربعاء"),
+    c("5", "Wednesday and Thursday", "الأربعاء والخميس"),
+    c("12", "Monday only", "الاثنين فقط"),
+    c("13", "Tuesday only", "الثلاثاء فقط"),
+    c("14", "Wednesday only", "الأربعاء فقط"),
+    c("15", "Thursday only", "الخميس فقط"),
+];
+const UNITS: &[Choice] = &[
+    c("\"Y\"", "Full years", "السنوات الكاملة"),
+    c("\"M\"", "Full months", "الأشهر الكاملة"),
+    c("\"D\"", "Days", "الأيام"),
+    c(
+        "\"YM\"",
+        "Months after the full years",
+        "الأشهر بعد السنوات الكاملة",
+    ),
+    c(
+        "\"YD\"",
+        "Days after the full years",
+        "الأيام بعد السنوات الكاملة",
+    ),
+];
+const NEAREST: &[Choice] = &[
+    c("FALSE", "Exactly this value", "هذه القيمة بالضبط"),
+    c(
+        "TRUE",
+        "The next smaller one, in a sorted list",
+        "الأصغر الأقرب، في قائمة مرتبة",
+    ),
+];
+const MATCHES: &[Choice] = &[
+    c("0", "Exactly this value", "هذه القيمة بالضبط"),
+    c(
+        "1",
+        "The next smaller one, sorted upward",
+        "الأصغر الأقرب، والترتيب تصاعدي",
+    ),
+    c(
+        "-1",
+        "The next larger one, sorted downward",
+        "الأكبر الأقرب، والترتيب تنازلي",
+    ),
+];
+const FINDS: &[Choice] = &[
+    c("0", "Exactly this value", "هذه القيمة بالضبط"),
+    c(
+        "-1",
+        "This value or the next smaller one",
+        "هذه القيمة أو الأصغر الأقرب",
+    ),
+    c(
+        "1",
+        "This value or the next larger one",
+        "هذه القيمة أو الأكبر الأقرب",
+    ),
+    c(
+        "2",
+        "With * and ? for any characters",
+        "مع * و? بدل أي أحرف",
+    ),
+];
+const DIRECTIONS: &[Choice] = &[
+    c("1", "From the first one", "من البداية"),
+    c("-1", "From the last one", "من النهاية"),
+];
+const ORDERS: &[Choice] = &[
+    c("1", "Smallest first", "الأصغر أولًا"),
+    c("-1", "Largest first", "الأكبر أولًا"),
+];
+const RANKS: &[Choice] = &[
+    c("0", "The largest one is number 1", "الأكبر هو رقم 1"),
+    c("1", "The smallest one is number 1", "الأصغر هو رقم 1"),
+];
+const DAY_NUMBERS: &[Choice] = &[
+    c("1", "Sunday is 1, Saturday is 7", "الأحد 1 والسبت 7"),
+    c("16", "Saturday is 1, Friday is 7", "السبت 1 والجمعة 7"),
+    c("2", "Monday is 1, Sunday is 7", "الاثنين 1 والأحد 7"),
+    c("3", "Monday is 0, Sunday is 6", "الاثنين 0 والأحد 6"),
+];
+const WEEK_STARTS: &[Choice] = &[
+    c("1", "Weeks start on Sunday", "الأسبوع يبدأ بالأحد"),
+    c("16", "Weeks start on Saturday", "الأسبوع يبدأ بالسبت"),
+    c("2", "Weeks start on Monday", "الأسبوع يبدأ بالاثنين"),
+    c("21", "ISO weeks", "أسابيع ISO"),
+];
+const TOTALS: &[Choice] = &[
+    c("9", "Sum", "المجموع"),
+    c("1", "Average", "المتوسط"),
+    c("2", "Count of numbers", "عدد الأرقام"),
+    c("3", "Count of filled cells", "عدد الخلايا المملوءة"),
+    c("4", "Largest", "الأكبر"),
+    c("5", "Smallest", "الأصغر"),
+    c(
+        "109",
+        "Sum, without hidden rows",
+        "المجموع دون الصفوف المخفية",
+    ),
+    c(
+        "101",
+        "Average, without hidden rows",
+        "المتوسط دون الصفوف المخفية",
+    ),
+    c(
+        "103",
+        "Count of filled cells, without hidden rows",
+        "عدد الخلايا المملوءة دون الصفوف المخفية",
+    ),
+];
+const LANGUAGES: &[Choice] = &[
+    c("\"ar\"", "In Arabic", "بالعربية"),
+    c("\"en\"", "In English", "بالإنجليزية"),
+];
+const HIJRI_LOOKS: &[Choice] = &[
+    c(
+        "\"ar\"",
+        "In Arabic, with the name of the month",
+        "بالعربية مع اسم الشهر",
+    ),
+    c(
+        "\"en\"",
+        "In English, with the name of the month",
+        "بالإنجليزية مع اسم الشهر",
+    ),
+    c(
+        "\"iso\"",
+        "Year, month and day as numbers",
+        "السنة والشهر واليوم أرقامًا",
+    ),
+];
+const FACTS: &[Choice] = &[
+    c("\"address\"", "The address of the cell", "عنوان الخلية"),
+    c("\"row\"", "The number of the row", "رقم الصف"),
+    c("\"col\"", "The number of the column", "رقم العمود"),
+    c("\"contents\"", "What is in the cell", "محتوى الخلية"),
+    c(
+        "\"type\"",
+        "Empty (b), text (l) or a value (v)",
+        "فارغة (b) أو نص (l) أو قيمة (v)",
+    ),
+];
+const SKIPS: &[Choice] = &[
+    c("TRUE", "Leave out empty cells", "تجاهل الخلايا الفارغة"),
+    c("FALSE", "Include empty cells", "أدخل الخلايا الفارغة"),
+];
+const METHODS: &[Choice] = &[
+    c("FALSE", "The American way", "الطريقة الأمريكية"),
+    c("TRUE", "The European way", "الطريقة الأوروبية"),
+];
+const YEARS: &[Choice] = &[
+    c(
+        "0",
+        "Months of 30 days, American",
+        "أشهر من 30 يومًا، أمريكي",
+    ),
+    c("1", "The real days", "الأيام الفعلية"),
+    c(
+        "2",
+        "Real days, years of 360",
+        "أيام فعلية وسنة من 360 يومًا",
+    ),
+    c(
+        "3",
+        "Real days, years of 365",
+        "أيام فعلية وسنة من 365 يومًا",
+    ),
+    c(
+        "4",
+        "Months of 30 days, European",
+        "أشهر من 30 يومًا، أوروبي",
+    ),
+];
+const FIXED_PARTS: &[Choice] = &[
+    c("1", "$A$1", "$A$1"),
+    c("2", "A$1", "A$1"),
+    c("3", "$A1", "$A1"),
+    c("4", "A1", "A1"),
+];
+const LINES: &[Choice] = &[
+    c("FALSE", "Compare rows", "قارن الصفوف"),
+    c("TRUE", "Compare columns", "قارن الأعمدة"),
+];
+
+/// The name of an argument in Arabic.
+fn in_arabic(word: &str) -> &str {
+    match word {
+        "a1_style" => "نمط_a1",
+        "abs_num" => "نوع_المرجع",
+        "array" => "النطاق",
+        "average_range" => "نطاق_المتوسط",
+        "base" => "الأساس",
+        "basis" => "طريقة_العد",
+        "bins" => "الفئات",
+        "by_array" => "رتب_حسب",
+        "by_col" => "حسب_الأعمدة",
+        "case" => "حالة_الأحرف",
+        "col" => "العمود",
+        "col_delimiter" => "فاصل_الأعمدة",
+        "cols" => "الأعمدة",
+        "const" => "الثابت",
+        "criteria" => "الشرط",
+        "criteria_range" => "نطاق_الشرط",
+        "date" => "التاريخ",
+        "date_text" => "نص_التاريخ",
+        "day" => "اليوم",
+        "days" => "الأيام",
+        "decimal" => "الفاصلة_العشرية",
+        "decimals" => "المنازل_العشرية",
+        "delimiter" => "الفاصل",
+        "digits" => "عدد_الخانات",
+        "divisor" => "المقسوم_عليه",
+        "end_date" => "تاريخ_النهاية",
+        "error" => "الخطأ",
+        "exactly_once" => "مرة_واحدة_فقط",
+        "expression" => "التعبير",
+        "find_text" => "النص_المطلوب",
+        "format" => "التنسيق",
+        "function_num" => "رقم_العملية",
+        "group" => "فاصل_الآلاف",
+        "height" => "الارتفاع",
+        "holidays" => "العطل",
+        "hour" => "الساعة",
+        "if_empty" => "إذا_لم_يوجد",
+        "if_not_found" => "إذا_لم_يوجد",
+        "ignore_empty" => "تجاهل_الفارغ",
+        "include" => "ما_يبقى",
+        "index" => "الرقم",
+        "info_type" => "نوع_المعلومة",
+        "instance" => "رقم_التكرار",
+        "k" => "الترتيب",
+        "known_xs" => "قيم_س_المعروفة",
+        "known_ys" => "قيم_ص_المعروفة",
+        "language" => "اللغة",
+        "length" => "الطول",
+        "link" => "الرابط",
+        "logical" => "الشرط",
+        "lookup_array" => "نطاق_البحث",
+        "lookup_value" => "القيمة_المطلوبة",
+        "match_end" => "طابق_النهاية",
+        "match_mode" => "نوع_المطابقة",
+        "max_range" => "نطاق_الأكبر",
+        "method" => "الطريقة",
+        "min_range" => "نطاق_الأصغر",
+        "minute" => "الدقيقة",
+        "month" => "الشهر",
+        "months" => "عدد_الأشهر",
+        "multiple" => "المضاعف",
+        "name" => "الاسم",
+        "name_value" => "قيمة_الاسم",
+        "new_text" => "النص_الجديد",
+        "new_xs" => "قيم_س_الجديدة",
+        "no_commas" => "دون_فواصل",
+        "number" => "الرقم",
+        "old_text" => "النص_القديم",
+        "order" => "نوع_الترتيب",
+        "pad_with" => "املأ_بـ",
+        "part" => "النسبة",
+        "pattern" => "النمط",
+        "power" => "الأس",
+        "range" => "النطاق",
+        "ref" => "المرجع",
+        "ref_text" => "نص_المرجع",
+        "replacement" => "البديل",
+        "result" => "النتيجة",
+        "result_array" => "نطاق_النتيجة",
+        "return_mode" => "نوع_النتيجة",
+        "return_type" => "نوع_الترقيم",
+        "row" => "الصف",
+        "row_delimiter" => "فاصل_الصفوف",
+        "rows" => "الصفوف",
+        "search_mode" => "اتجاه_البحث",
+        "second" => "الثانية",
+        "sheet" => "الورقة",
+        "shown_text" => "النص_الظاهر",
+        "sort_index" => "رقم_العمود",
+        "start" => "البداية",
+        "start_date" => "تاريخ_البداية",
+        "step" => "الخطوة",
+        "sum_range" => "نطاق_الجمع",
+        "table" => "الجدول",
+        "test" => "الاختبار",
+        "text" => "النص",
+        "time" => "الوقت",
+        "time_text" => "نص_الوقت",
+        "times" => "عدد_المرات",
+        "unit" => "الوحدة",
+        "value" => "القيمة",
+        "value_if_error" => "القيمة_عند_الخطأ",
+        "value_if_false" => "القيمة_إذا_خطأ",
+        "value_if_na" => "القيمة_إذا_لم_يوجد",
+        "value_if_true" => "القيمة_إذا_صحيح",
+        "weekend" => "عطلة_الأسبوع",
+        "width" => "العرض",
+        "x" => "س",
+        "xs" => "قيم_س",
+        "year" => "السنة",
+        "ys" => "قيم_ص",
+        word => word,
+    }
+}
+
+const fn f(
+    name: &'static str,
+    kind: Kind,
+    args: &'static str,
+    example: &'static str,
+    en: &'static str,
+    ar: &'static str,
+) -> Function {
+    Function {
+        name,
+        kind,
+        args,
+        example,
+        en,
+        ar,
+    }
+}
+
+use Kind::{About, Date, Hijri, Lists, Logic, Lookup, Math, Statistics, Text};
+
+#[rustfmt::skip]
+const FUNCTIONS: &[Function] = &[
+    f("ABS", Math, "number", "ABS(-5)", "The number without its sign.", "الرقم دون إشارته."),
+    f("ADDRESS", Lookup, "row,col,[abs_num],[a1_style],[sheet]", "ADDRESS(2,3)", "The address of a cell as a text.", "عنوان خلية على شكل نص."),
+    f("AND", Logic, "logical1,[logical2],...", "AND(B2>100,B3>100)", "TRUE if every condition is true.", "‏TRUE إذا تحققت كل الشروط."),
+    f("AREAS", Lookup, "ref", "AREAS(B2:B6)", "How many areas a reference has.", "عدد المناطق في المرجع."),
+    f("ARRAYTOTEXT", Text, "array,[format]", "ARRAYTOTEXT(A2:A6)", "All values of a range in one text.", "كل قيم النطاق في نص واحد."),
+    f("ASC", Text, "text", "ASC(\"ABC\")", "Makes full-width letters half-width.", "يحول الأحرف العريضة إلى أحرف بنصف العرض."),
+    f("AVEDEV", Statistics, "number1,[number2],...", "AVEDEV(B2:B6)", "How far the numbers are from their average, on average.", "متوسط بُعد الأرقام عن متوسطها."),
+    f("AVERAGE", Statistics, "number1,[number2],...", "AVERAGE(B2:B6)", "The average of the numbers.", "متوسط الأرقام."),
+    f("AVERAGEA", Statistics, "value1,[value2],...", "AVERAGEA(B2:B6)", "The average, where a text counts as 0 and TRUE as 1.", "المتوسط، والنص يُحسب 0 و‏TRUE‏ تُحسب 1."),
+    f("AVERAGEIF", Statistics, "range,criteria,[average_range]", "AVERAGEIF(C2:C6,\"Cairo\",B2:B6)", "The average of the cells that meet a condition.", "متوسط الخلايا التي تحقق شرطًا."),
+    f("AVERAGEIFS", Statistics, "average_range,criteria_range1,criteria1,[criteria_range2],[criteria2],...2", "AVERAGEIFS(B2:B6,C2:C6,\"Cairo\",B2:B6,\">100\")", "The average of the cells that meet several conditions.", "متوسط الخلايا التي تحقق عدة شروط."),
+    f("CEILING", Math, "number,multiple", "CEILING(7,5)", "Rounds up to a multiple.", "يقرّب إلى أعلى حتى مضاعف."),
+    f("CELL", About, "info_type,ref", "CELL(\"address\",B2)", "Something about a cell, such as its address.", "معلومة عن خلية، مثل عنوانها."),
+    f("CHAR", Text, "number", "CHAR(65)", "The character with this number.", "الحرف الذي له هذا الرقم."),
+    f("CHOOSE", Lookup, "index,value1,[value2],...", "CHOOSE(2,A2,A3,A4)", "Picks one of the values by its number.", "يختار إحدى القيم برقمها."),
+    f("CLEAN", Text, "text", "CLEAN(A2)", "Removes characters that can't be printed.", "يحذف الأحرف التي لا تُطبع."),
+    f("CODE", Text, "text", "CODE(\"A\")", "The number of the first character.", "رقم الحرف الأول."),
+    f("COLUMN", Lookup, "[ref]", "COLUMN(C2)", "The number of the column.", "رقم العمود."),
+    f("COLUMNS", Lookup, "array", "COLUMNS(A2:C6)", "How many columns a range has.", "عدد أعمدة النطاق."),
+    f("CONCAT", Text, "text1,[text2],...", "CONCAT(A2,\" - \",C2)", "Joins texts and ranges.", "يصل النصوص والنطاقات."),
+    f("CONCATENATE", Text, "text1,[text2],...", "CONCATENATE(A2,\" \",C2)", "Joins texts.", "يصل النصوص."),
+    f("CORREL", Statistics, "ys,xs", "CORREL(B2:B6,D2:D6)", "How closely two lists move together, from -1 to 1.", "مدى ارتباط قائمتين، من ‎-1 إلى 1."),
+    f("COUNT", Statistics, "value1,[value2],...", "COUNT(B2:B6)", "How many cells have a number.", "عدد الخلايا التي فيها أرقام."),
+    f("COUNTA", Statistics, "value1,[value2],...", "COUNTA(A2:A6)", "How many cells are not empty.", "عدد الخلايا غير الفارغة."),
+    f("COUNTBLANK", Statistics, "range", "COUNTBLANK(A2:D6)", "How many cells are empty.", "عدد الخلايا الفارغة."),
+    f("COUNTIF", Statistics, "range,criteria", "COUNTIF(C2:C6,\"Cairo\")", "How many cells meet a condition.", "عدد الخلايا التي تحقق شرطًا."),
+    f("COUNTIFS", Statistics, "criteria_range1,criteria1,[criteria_range2],[criteria2],...2", "COUNTIFS(C2:C6,\"Cairo\",B2:B6,\">100\")", "How many rows meet several conditions.", "عدد الصفوف التي تحقق عدة شروط."),
+    f("COVAR", Statistics, "ys,xs", "COVAR(B2:B6,D2:D6)", "The covariance of two whole lists.", "التغاير بين قائمتين كاملتين."),
+    f("COVARIANCE.P", Statistics, "ys,xs", "COVARIANCE.P(B2:B6,D2:D6)", "The covariance of two whole lists.", "التغاير بين قائمتين كاملتين."),
+    f("COVARIANCE.S", Statistics, "ys,xs", "COVARIANCE.S(B2:B6,D2:D6)", "The covariance of two samples.", "التغاير بين عينتين."),
+    f("DATE", Date, "year,month,day", "DATE(2026,3,1)", "A date from its year, month and day.", "تاريخ من السنة والشهر واليوم."),
+    f("DATEDIF", Date, "start_date,end_date,unit", "DATEDIF(D2,D6,\"M\")", "The years, months or days between two dates.", "السنوات أو الأشهر أو الأيام بين تاريخين."),
+    f("DATEVALUE", Date, "date_text", "DATEVALUE(\"2026-03-01\")", "Makes a date of a text.", "يحول نصًا إلى تاريخ."),
+    f("DAY", Date, "date", "DAY(D2)", "The day of the month, from 1 to 31.", "اليوم من الشهر، من 1 إلى 31."),
+    f("DAYS", Date, "end_date,start_date", "DAYS(D6,D2)", "The days between two dates.", "عدد الأيام بين تاريخين."),
+    f("DAYS360", Date, "start_date,end_date,[method]", "DAYS360(D2,D6)", "The days between two dates, with 30 days in every month.", "الأيام بين تاريخين، وكل شهر 30 يومًا."),
+    f("DEVSQ", Statistics, "number1,[number2],...", "DEVSQ(B2:B6)", "The sum of the squared distances from the average.", "مجموع مربعات الفروق عن المتوسط."),
+    f("EDATE", Date, "start_date,months", "EDATE(D2,3)", "The same day some months later or earlier.", "اليوم نفسه بعد عدد من الأشهر أو قبله."),
+    f("EOMONTH", Date, "start_date,months", "EOMONTH(D2,0)", "The last day of a month.", "آخر يوم في الشهر."),
+    f("ERROR.TYPE", About, "error", "ERROR.TYPE(NA())", "The number of an error.", "رقم نوع الخطأ."),
+    f("EXACT", Text, "text1,text2", "EXACT(\"Cairo\",C3)", "TRUE if two texts are the same, with upper and lower case.", "‏TRUE إذا تطابق نصان، مع مراعاة حالة الأحرف."),
+    f("EXP", Math, "number", "EXP(1)", "The number e raised to a power.", "العدد e مرفوعًا إلى أس."),
+    f("FALSE", Logic, "", "FALSE()", "The value FALSE.", "القيمة FALSE."),
+    f("FILTER", Lists, "array,include,[if_empty]", "FILTER(A2:B6,B2:B6>100)", "The rows that meet a condition.", "الصفوف التي تحقق شرطًا."),
+    f("FIND", Text, "find_text,text,[start]", "FIND(\"a\",A2)", "Where a text stands in another one, with upper and lower case.", "موضع نص داخل نص آخر، مع مراعاة حالة الأحرف."),
+    f("FINDB", Text, "find_text,text,[start]", "FINDB(\"a\",A2)", "Like FIND, counted in bytes.", "مثل FIND، والعد بالبايت."),
+    f("FIXED", Text, "number,[decimals],[no_commas]", "FIXED(1234.567,1)", "A number as a text with a fixed number of decimals.", "رقم على شكل نص بعدد ثابت من المنازل العشرية."),
+    f("FLOOR", Math, "number,multiple", "FLOOR(7,5)", "Rounds down to a multiple.", "يقرّب إلى أسفل حتى مضاعف."),
+    f("FORECAST", Statistics, "x,known_ys,known_xs", "FORECAST(6,{2,4,6},{1,2,3})", "What comes next on a straight line through the known values.", "القيمة المتوقعة على خط مستقيم عبر القيم المعروفة."),
+    f("FORECAST.LINEAR", Statistics, "x,known_ys,known_xs", "FORECAST.LINEAR(6,{2,4,6},{1,2,3})", "What comes next on a straight line through the known values.", "القيمة المتوقعة على خط مستقيم عبر القيم المعروفة."),
+    f("FORMULATEXT", Lookup, "ref", "FORMULATEXT(F1)", "The formula of a cell as a text.", "صيغة خلية على شكل نص."),
+    f("FREQUENCY", Statistics, "array,bins", "FREQUENCY(B2:B6,{100,150})", "How many numbers fall between the limits.", "عدد الأرقام بين الحدود."),
+    f("GEOMEAN", Statistics, "number1,[number2],...", "GEOMEAN(B2:B6)", "The geometric mean, for growth rates.", "المتوسط الهندسي، لمعدلات النمو."),
+    f("HARMEAN", Statistics, "number1,[number2],...", "HARMEAN(B2:B6)", "The harmonic mean, for speeds and rates.", "المتوسط التوافقي، للسرعات والمعدلات."),
+    f("HIJRI.DATE", Hijri, "year,month,day", "HIJRI.DATE(1447,9,1)", "The date of a Hijri year, month and day. Only in Jadawel.", "التاريخ من السنة والشهر واليوم بالهجري. في جداول فقط."),
+    f("HIJRI.DAY", Hijri, "date", "HIJRI.DAY(D2)", "The Hijri day of a date. Only in Jadawel.", "اليوم الهجري لتاريخ. في جداول فقط."),
+    f("HIJRI.DAYS.IN.MONTH", Hijri, "year,month", "HIJRI.DAYS.IN.MONTH(1447,9)", "How many days a Hijri month has, 29 or 30. Only in Jadawel.", "عدد أيام الشهر الهجري، 29 أو 30. في جداول فقط."),
+    f("HIJRI.MONTH", Hijri, "date", "HIJRI.MONTH(D2)", "The Hijri month of a date, from 1 to 12. Only in Jadawel.", "الشهر الهجري لتاريخ، من 1 إلى 12. في جداول فقط."),
+    f("HIJRI.MONTH.NAME", Hijri, "date,[language]", "HIJRI.MONTH.NAME(D2)", "The name of the Hijri month of a date. Only in Jadawel.", "اسم الشهر الهجري لتاريخ. في جداول فقط."),
+    f("HIJRI.TEXT", Hijri, "date,[format]", "HIJRI.TEXT(D2,\"en\")", "A date written in the Hijri calendar. Only in Jadawel.", "تاريخ مكتوب بالتقويم الهجري. في جداول فقط."),
+    f("HIJRI.TODAY", Hijri, "", "HIJRI.TODAY()", "The date of today, to use with the other Hijri functions. Only in Jadawel.", "تاريخ اليوم، ويُستعمل مع بقية الدوال الهجرية. في جداول فقط."),
+    f("HIJRI.YEAR", Hijri, "date", "HIJRI.YEAR(D2)", "The Hijri year of a date. Only in Jadawel.", "السنة الهجرية لتاريخ. في جداول فقط."),
+    f("HLOOKUP", Lookup, "lookup_value,table,row,[match_mode]", "HLOOKUP(\"City\",A1:D6,2,FALSE)", "Finds a value in the first row, and gives the cell some rows below.", "يبحث عن قيمة في الصف الأول، ويعطي الخلية التي تحتها بعدد من الصفوف."),
+    f("HOUR", Date, "time", "HOUR(0.75)", "The hour of a time, from 0 to 23.", "الساعة من الوقت، من 0 إلى 23."),
+    f("HYPERLINK", Lookup, "link,[shown_text]", "HYPERLINK(\"https://example.com\",\"Example\")", "A text that opens a link.", "نص يفتح رابطًا."),
+    f("IF", Logic, "test,value_if_true,[value_if_false]", "IF(B2>100,\"High\",\"Low\")", "One value if a condition is true, and another one if not.", "قيمة إذا تحقق الشرط، وقيمة أخرى إذا لم يتحقق."),
+    f("IFERROR", Logic, "value,value_if_error", "IFERROR(1/0,0)", "Another value in place of an error.", "قيمة أخرى بدل الخطأ."),
+    f("IFNA", Logic, "value,value_if_na", "IFNA(NA(),\"None\")", "Another value in place of #N/A.", "قيمة أخرى بدل ‎#N/A."),
+    f("IFS", Logic, "test1,value_if_true1,[test2],[value_if_true2],...2", "IFS(B2>150,\"High\",B2>100,\"Medium\")", "The value of the first condition that is true.", "قيمة أول شرط يتحقق."),
+    f("INDEX", Lookup, "array,row,[col]", "INDEX(A2:C6,2,3)", "The cell in this row and column of a range.", "الخلية في هذا الصف والعمود من النطاق."),
+    f("INDIRECT", Lookup, "ref_text,[a1_style]", "INDIRECT(\"B2\")", "The cell whose address is written in a text.", "الخلية التي عنوانها مكتوب في نص."),
+    f("INT", Math, "number", "INT(7.8)", "Rounds down to a whole number.", "يقرّب إلى أسفل حتى عدد صحيح."),
+    f("INTERCEPT", Statistics, "known_ys,known_xs", "INTERCEPT({3,5,7},{1,2,3})", "Where a straight line through the values crosses the axis.", "نقطة تقاطع الخط المستقيم مع المحور."),
+    f("ISBLANK", About, "value", "ISBLANK(A2)", "TRUE for an empty cell.", "‏TRUE إذا كانت الخلية فارغة."),
+    f("ISERR", About, "value", "ISERR(1/0)", "TRUE for an error other than #N/A.", "‏TRUE لأي خطأ غير ‎#N/A."),
+    f("ISERROR", About, "value", "ISERROR(1/0)", "TRUE for an error.", "‏TRUE إذا كانت القيمة خطأ."),
+    f("ISEVEN", About, "number", "ISEVEN(4)", "TRUE for an even number.", "‏TRUE إذا كان الرقم زوجيًا."),
+    f("ISFORMULA", About, "ref", "ISFORMULA(F1)", "TRUE for a cell with a formula.", "‏TRUE إذا كانت في الخلية صيغة."),
+    f("ISLOGICAL", About, "value", "ISLOGICAL(TRUE)", "TRUE for TRUE or FALSE.", "‏TRUE إذا كانت القيمة TRUE أو FALSE."),
+    f("ISNA", About, "value", "ISNA(NA())", "TRUE for #N/A.", "‏TRUE إذا كانت القيمة ‎#N/A."),
+    f("ISNONTEXT", About, "value", "ISNONTEXT(B2)", "TRUE for anything but a text.", "‏TRUE لكل ما ليس نصًا."),
+    f("ISNUMBER", About, "value", "ISNUMBER(B2)", "TRUE for a number.", "‏TRUE إذا كانت القيمة رقمًا."),
+    f("ISODD", About, "number", "ISODD(4)", "TRUE for an odd number.", "‏TRUE إذا كان الرقم فرديًا."),
+    f("ISOWEEKNUM", Date, "date", "ISOWEEKNUM(D2)", "The ISO week of the year.", "رقم الأسبوع من السنة حسب ISO."),
+    f("ISREF", About, "value", "ISREF(B2)", "TRUE for a reference to cells.", "‏TRUE إذا كانت القيمة مرجعًا لخلايا."),
+    f("ISTEXT", About, "value", "ISTEXT(A2)", "TRUE for a text.", "‏TRUE إذا كانت القيمة نصًا."),
+    f("LARGE", Statistics, "array,k", "LARGE(B2:B6,2)", "The second largest number, the third, and so on.", "ثاني أكبر رقم أو ثالثه وهكذا."),
+    f("LEFT", Text, "text,[length]", "LEFT(A2,2)", "The first characters of a text.", "الأحرف الأولى من النص."),
+    f("LEFTB", Text, "text,[length]", "LEFTB(A2,2)", "Like LEFT, counted in bytes.", "مثل LEFT، والعد بالبايت."),
+    f("LEN", Text, "text", "LEN(A2)", "How many characters a text has.", "عدد أحرف النص."),
+    f("LENB", Text, "text", "LENB(A2)", "Like LEN, counted in bytes.", "مثل LEN، والعد بالبايت."),
+    f("LET", Lists, "name1,name_value1,[name2],[name_value2],...2", "LET(x,B2,x*2)", "Gives names to values. The last argument is the result.", "يعطي القيم أسماء، والوسيطة الأخيرة هي النتيجة."),
+    f("LN", Math, "number", "LN(10)", "The natural logarithm.", "اللوغاريتم الطبيعي."),
+    f("LOG", Math, "number,[base]", "LOG(8,2)", "The logarithm to a base, 10 if it is left out.", "اللوغاريتم لأساس، وهو 10 إذا تُرك."),
+    f("LOG10", Math, "number", "LOG10(1000)", "The logarithm to base 10.", "اللوغاريتم للأساس 10."),
+    f("LOOKUP", Lookup, "lookup_value,lookup_array,[result_array]", "LOOKUP(2,{1,2,3},{10,20,30})", "Finds a value in a sorted list, and gives the one beside it.", "يبحث عن قيمة في قائمة مرتبة، ويعطي القيمة المقابلة."),
+    f("LOWER", Text, "text", "LOWER(A2)", "In lower case.", "بأحرف صغيرة."),
+    f("MATCH", Lookup, "lookup_value,lookup_array,[match_mode]", "MATCH(\"Sara\",A2:A6,0)", "Where a value stands in a list.", "موضع القيمة في القائمة."),
+    f("MAX", Statistics, "number1,[number2],...", "MAX(B2:B6)", "The largest number.", "أكبر رقم."),
+    f("MAXA", Statistics, "value1,[value2],...", "MAXA(B2:B6)", "The largest value, where a text counts as 0 and TRUE as 1.", "أكبر قيمة، والنص يُحسب 0 و‏TRUE‏ تُحسب 1."),
+    f("MAXIFS", Statistics, "max_range,criteria_range1,criteria1,[criteria_range2],[criteria2],...2", "MAXIFS(B2:B6,C2:C6,\"Cairo\")", "The largest number of the cells that meet conditions.", "أكبر رقم في الخلايا التي تحقق شروطًا."),
+    f("MEDIAN", Statistics, "number1,[number2],...", "MEDIAN(B2:B6)", "The number in the middle.", "الرقم الأوسط."),
+    f("MID", Text, "text,start,length", "MID(A2,2,2)", "Characters from the middle of a text.", "أحرف من وسط النص."),
+    f("MIDB", Text, "text,start,length", "MIDB(A2,2,2)", "Like MID, counted in bytes.", "مثل MID، والعد بالبايت."),
+    f("MIN", Statistics, "number1,[number2],...", "MIN(B2:B6)", "The smallest number.", "أصغر رقم."),
+    f("MINA", Statistics, "value1,[value2],...", "MINA(B2:B6)", "The smallest value, where a text counts as 0 and TRUE as 1.", "أصغر قيمة، والنص يُحسب 0 و‏TRUE‏ تُحسب 1."),
+    f("MINIFS", Statistics, "min_range,criteria_range1,criteria1,[criteria_range2],[criteria2],...2", "MINIFS(B2:B6,C2:C6,\"Cairo\")", "The smallest number of the cells that meet conditions.", "أصغر رقم في الخلايا التي تحقق شروطًا."),
+    f("MINUTE", Date, "time", "MINUTE(0.76)", "The minute of a time, from 0 to 59.", "الدقيقة من الوقت، من 0 إلى 59."),
+    f("MOD", Math, "number,divisor", "MOD(7,5)", "What is left after dividing.", "باقي القسمة."),
+    f("MODE", Statistics, "number1,[number2],...", "MODE(B2:B6)", "The number that is there most often.", "الرقم الأكثر تكرارًا."),
+    f("MODE.MULT", Statistics, "number1,[number2],...", "MODE.MULT(B2:B6)", "All numbers that are there most often.", "كل الأرقام الأكثر تكرارًا."),
+    f("MODE.SNGL", Statistics, "number1,[number2],...", "MODE.SNGL(B2:B6)", "The number that is there most often.", "الرقم الأكثر تكرارًا."),
+    f("MONTH", Date, "date", "MONTH(D2)", "The month of a date, from 1 to 12.", "الشهر من التاريخ، من 1 إلى 12."),
+    f("N", About, "value", "N(TRUE)", "The value as a number.", "القيمة على شكل رقم."),
+    f("NA", About, "", "NA()", "The error #N/A, for a value that is missing.", "الخطأ ‎#N/A، لقيمة غير متوفرة."),
+    f("NETWORKDAYS", Date, "start_date,end_date,[holidays]", "NETWORKDAYS(D2,D6)", "The working days between two dates, with Saturday and Sunday off.", "أيام العمل بين تاريخين، والعطلة السبت والأحد."),
+    f("NETWORKDAYS.INTL", Date, "start_date,end_date,[weekend],[holidays]", "NETWORKDAYS.INTL(D2,D6,7)", "The working days between two dates, with your own weekend.", "أيام العمل بين تاريخين، مع عطلة الأسبوع التي تختارها."),
+    f("NOT", Logic, "logical", "NOT(B2>100)", "TRUE becomes FALSE, and FALSE becomes TRUE.", "تصبح TRUE‏ FALSE، وتصبح FALSE‏ TRUE."),
+    f("NOW", Date, "", "NOW()", "The date and time now.", "التاريخ والوقت الآن."),
+    f("NUMBERVALUE", Text, "text,[decimal],[group]", "NUMBERVALUE(\"1.234,5\",\",\",\".\")", "Makes a number of a text, with the signs that you say.", "يحول نصًا إلى رقم، بالفواصل التي تحددها."),
+    f("OFFSET", Lookup, "ref,rows,cols,[height],[width]", "OFFSET(A2,1,1)", "The cells some rows and columns away.", "الخلايا التي تبعد عددًا من الصفوف والأعمدة."),
+    f("OR", Logic, "logical1,[logical2],...", "OR(B2>100,B3>100)", "TRUE if one condition is true.", "‏TRUE إذا تحقق شرط واحد على الأقل."),
+    f("PEARSON", Statistics, "ys,xs", "PEARSON(B2:B6,D2:D6)", "How closely two lists move together, from -1 to 1.", "مدى ارتباط قائمتين، من ‎-1 إلى 1."),
+    f("PERCENTILE", Statistics, "array,part", "PERCENTILE(B2:B6,0.9)", "The number that this part of the list is not above.", "الرقم الذي لا تتجاوزه هذه النسبة من القائمة."),
+    f("PERCENTILE.EXC", Statistics, "array,part", "PERCENTILE.EXC(B2:B6,0.5)", "Like PERCENTILE.INC, without the ends 0 and 1.", "مثل PERCENTILE.INC، دون الطرفين 0 و1."),
+    f("PERCENTILE.INC", Statistics, "array,part", "PERCENTILE.INC(B2:B6,0.9)", "The number that this part of the list is not above.", "الرقم الذي لا تتجاوزه هذه النسبة من القائمة."),
+    f("PERCENTRANK", Statistics, "array,x,[digits]", "PERCENTRANK(B2:B6,120)", "Where a number stands in a list, from 0 to 1.", "موقع الرقم في القائمة، من 0 إلى 1."),
+    f("PERCENTRANK.EXC", Statistics, "array,x,[digits]", "PERCENTRANK.EXC(B2:B6,120)", "Like PERCENTRANK.INC, without the ends 0 and 1.", "مثل PERCENTRANK.INC، دون الطرفين 0 و1."),
+    f("PERCENTRANK.INC", Statistics, "array,x,[digits]", "PERCENTRANK.INC(B2:B6,120)", "Where a number stands in a list, from 0 to 1.", "موقع الرقم في القائمة، من 0 إلى 1."),
+    f("PI", Math, "", "PI()", "The number π.", "العدد π."),
+    f("POWER", Math, "number,power", "POWER(2,10)", "A number raised to a power.", "رقم مرفوع إلى أس."),
+    f("PRODUCT", Math, "number1,[number2],...", "PRODUCT(2,3,4)", "Multiplies the numbers.", "يضرب الأرقام."),
+    f("PROPER", Text, "text", "PROPER(\"new cairo\")", "Starts each word with a capital letter.", "يبدأ كل كلمة بحرف كبير."),
+    f("QUARTILE", Statistics, "array,k", "QUARTILE(B2:B6,1)", "The number at a quarter, half or three quarters of the list.", "الرقم عند ربع القائمة أو نصفها أو ثلاثة أرباعها."),
+    f("QUARTILE.EXC", Statistics, "array,k", "QUARTILE.EXC(B2:B6,1)", "Like QUARTILE.INC, without the ends 0 and 1.", "مثل QUARTILE.INC، دون الطرفين 0 و1."),
+    f("QUARTILE.INC", Statistics, "array,k", "QUARTILE.INC(B2:B6,1)", "The number at a quarter, half or three quarters of the list.", "الرقم عند ربع القائمة أو نصفها أو ثلاثة أرباعها."),
+    f("RANK", Statistics, "number,ref,[order]", "RANK(B2,B2:B6)", "The place of a number in a list. Equal numbers share the best place.", "ترتيب الرقم في القائمة. الأرقام المتساوية لها أفضل ترتيب."),
+    f("RANK.AVG", Statistics, "number,ref,[order]", "RANK.AVG(B3,B2:B6)", "The place of a number in a list. Equal numbers get the average place.", "ترتيب الرقم في القائمة. الأرقام المتساوية لها متوسط الترتيب."),
+    f("RANK.EQ", Statistics, "number,ref,[order]", "RANK.EQ(B2,B2:B6)", "The place of a number in a list. Equal numbers share the best place.", "ترتيب الرقم في القائمة. الأرقام المتساوية لها أفضل ترتيب."),
+    f("REGEXEXTRACT", Text, "text,pattern,[return_mode],[case]", "REGEXEXTRACT(\"Order 125\",\"[0-9]+\")", "The part of a text that fits a pattern.", "جزء النص الذي يطابق نمطًا."),
+    f("REGEXREPLACE", Text, "text,pattern,replacement,[instance],[case]", "REGEXREPLACE(\"Order 125\",\"[0-9]+\",\"200\")", "Replaces what fits a pattern.", "يستبدل ما يطابق نمطًا."),
+    f("REGEXTEST", Text, "text,pattern,[case]", "REGEXTEST(\"Order 125\",\"[0-9]+\")", "TRUE if a text fits a pattern.", "‏TRUE إذا طابق النص نمطًا."),
+    f("REPLACE", Text, "old_text,start,length,new_text", "REPLACE(A2,1,1,\"D\")", "Replaces characters by their place.", "يستبدل أحرفًا حسب موضعها."),
+    f("REPLACEB", Text, "old_text,start,length,new_text", "REPLACEB(A2,1,1,\"D\")", "Like REPLACE, counted in bytes.", "مثل REPLACE، والعد بالبايت."),
+    f("REPT", Text, "text,times", "REPT(\"*\",5)", "Repeats a text.", "يكرر النص."),
+    f("RIGHT", Text, "text,[length]", "RIGHT(A2,2)", "The last characters of a text.", "الأحرف الأخيرة من النص."),
+    f("RIGHTB", Text, "text,[length]", "RIGHTB(A2,2)", "Like RIGHT, counted in bytes.", "مثل RIGHT، والعد بالبايت."),
+    f("ROUND", Math, "number,digits", "ROUND(3.14159,2)", "Rounds to a number of decimals.", "يقرّب إلى عدد من المنازل العشرية."),
+    f("ROUNDDOWN", Math, "number,digits", "ROUNDDOWN(3.99,1)", "Rounds toward zero.", "يقرّب نحو الصفر."),
+    f("ROUNDUP", Math, "number,digits", "ROUNDUP(3.01,1)", "Rounds away from zero.", "يقرّب بعيدًا عن الصفر."),
+    f("ROW", Lookup, "[ref]", "ROW(B5)", "The number of the row.", "رقم الصف."),
+    f("ROWS", Lookup, "array", "ROWS(A2:A6)", "How many rows a range has.", "عدد صفوف النطاق."),
+    f("RSQ", Statistics, "known_ys,known_xs", "RSQ(B2:B6,D2:D6)", "How well a straight line fits, from 0 to 1.", "مدى ملاءمة الخط المستقيم، من 0 إلى 1."),
+    f("SEARCH", Text, "find_text,text,[start]", "SEARCH(\"A\",A2)", "Where a text stands in another one. Upper and lower case are the same.", "موضع نص داخل نص آخر، دون مراعاة حالة الأحرف."),
+    f("SEARCHB", Text, "find_text,text,[start]", "SEARCHB(\"A\",A2)", "Like SEARCH, counted in bytes.", "مثل SEARCH، والعد بالبايت."),
+    f("SECOND", Date, "time", "SECOND(0.7601)", "The second of a time, from 0 to 59.", "الثانية من الوقت، من 0 إلى 59."),
+    f("SEQUENCE", Lists, "rows,[cols],[start],[step]", "SEQUENCE(5)", "A list of numbers that count up.", "قائمة أرقام متسلسلة."),
+    f("SHEET", About, "[value]", "SHEET()", "The number of a sheet.", "رقم الورقة."),
+    f("SHEETS", About, "", "SHEETS()", "How many sheets the file has.", "عدد أوراق الملف."),
+    f("SIGN", Math, "number", "SIGN(-5)", "1, 0 or -1, for the sign of a number.", "‏1 أو 0 أو ‎-1 حسب إشارة الرقم."),
+    f("SLOPE", Statistics, "known_ys,known_xs", "SLOPE({3,5,7},{1,2,3})", "How steep a straight line through the values is.", "ميل الخط المستقيم عبر القيم."),
+    f("SMALL", Statistics, "array,k", "SMALL(B2:B6,2)", "The second smallest number, the third, and so on.", "ثاني أصغر رقم أو ثالثه وهكذا."),
+    f("SORT", Lists, "array,[sort_index],[order],[by_col]", "SORT(A2:B6,2,-1)", "Sorts the rows of a range.", "يرتب صفوف النطاق."),
+    f("SORTBY", Lists, "array,by_array1,[order1],[by_array2],[order2],...2", "SORTBY(A2:A6,B2:B6,-1)", "Sorts a range by another one.", "يرتب نطاقًا حسب نطاق آخر."),
+    f("SQRT", Math, "number", "SQRT(16)", "The square root.", "الجذر التربيعي."),
+    f("STDEV", Statistics, "number1,[number2],...", "STDEV(B2:B6)", "The standard deviation of a sample.", "الانحراف المعياري لعينة."),
+    f("STDEV.P", Statistics, "number1,[number2],...", "STDEV.P(B2:B6)", "The standard deviation of all values.", "الانحراف المعياري لكل القيم."),
+    f("STDEV.S", Statistics, "number1,[number2],...", "STDEV.S(B2:B6)", "The standard deviation of a sample.", "الانحراف المعياري لعينة."),
+    f("STDEVA", Statistics, "value1,[value2],...", "STDEVA(B2:B6)", "Like STDEV.S, where a text counts as 0 and TRUE as 1.", "مثل STDEV.S، والنص يُحسب 0 و‏TRUE‏ تُحسب 1."),
+    f("STDEVP", Statistics, "number1,[number2],...", "STDEVP(B2:B6)", "The standard deviation of all values.", "الانحراف المعياري لكل القيم."),
+    f("STDEVPA", Statistics, "value1,[value2],...", "STDEVPA(B2:B6)", "Like STDEV.P, where a text counts as 0 and TRUE as 1.", "مثل STDEV.P، والنص يُحسب 0 و‏TRUE‏ تُحسب 1."),
+    f("SUBSTITUTE", Text, "text,old_text,new_text,[instance]", "SUBSTITUTE(C2,\"Ri\",\"RI\")", "Replaces one text with another.", "يستبدل نصًا بنص آخر."),
+    f("SUBTOTAL", Math, "function_num,ref1,[ref2],...", "SUBTOTAL(9,B2:B6)", "A total of the rows that a filter shows.", "إجمالي الصفوف التي تظهر بعد التصفية."),
+    f("SUM", Math, "number1,[number2],...", "SUM(B2:B6)", "Adds the numbers.", "يجمع الأرقام."),
+    f("SUMIF", Math, "range,criteria,[sum_range]", "SUMIF(C2:C6,\"Cairo\",B2:B6)", "Adds the cells that meet a condition.", "يجمع الخلايا التي تحقق شرطًا."),
+    f("SUMIFS", Math, "sum_range,criteria_range1,criteria1,[criteria_range2],[criteria2],...2", "SUMIFS(B2:B6,C2:C6,\"Cairo\",B2:B6,\">100\")", "Adds the cells that meet several conditions.", "يجمع الخلايا التي تحقق عدة شروط."),
+    f("SUMPRODUCT", Math, "array1,[array2],...", "SUMPRODUCT(B2:B4,{1;2;3})", "Multiplies the lists row by row, and adds the results.", "يضرب القوائم صفًا بصف ثم يجمع النتائج."),
+    f("SWITCH", Logic, "expression,value1,result1,[value2],[result2],...2", "SWITCH(C2,\"Riyadh\",\"SA\",\"Cairo\",\"EG\")", "The result beside the first value that is equal. One more argument at the end is for all others.", "النتيجة المقابلة لأول قيمة مساوية. وسيطة إضافية في النهاية تكون لما سواها."),
+    f("T", Text, "value", "T(A2)", "The value if it is a text, and nothing if not.", "القيمة إذا كانت نصًا، ولا شيء إذا لم تكن."),
+    f("TEXT", Text, "value,format", "TEXT(1234.5,\"#,##0.00\")", "A number or date as a text with a format.", "رقم أو تاريخ على شكل نص بتنسيق."),
+    f("TEXTAFTER", Text, "text,delimiter,[instance],[match_mode],[match_end],[if_not_found]", "TEXTAFTER(\"Mona - Cairo\",\" - \")", "What stands after a separator.", "ما يأتي بعد فاصل."),
+    f("TEXTBEFORE", Text, "text,delimiter,[instance],[match_mode],[match_end],[if_not_found]", "TEXTBEFORE(\"Mona - Cairo\",\" - \")", "What stands before a separator.", "ما يأتي قبل فاصل."),
+    f("TEXTJOIN", Text, "delimiter,ignore_empty,text1,[text2],...", "TEXTJOIN(\", \",TRUE,A2:A6)", "Joins texts with a separator between them.", "يصل النصوص بفاصل بينها."),
+    f("TEXTSPLIT", Text, "text,col_delimiter,[row_delimiter],[ignore_empty],[match_mode],[pad_with]", "TEXTSPLIT(\"Mona,Omar,Sara\",\",\")", "Splits a text into several cells.", "يقسم النص على عدة خلايا."),
+    f("TIME", Date, "hour,minute,second", "TIME(14,30,0)", "A time from its hour, minute and second.", "وقت من الساعة والدقيقة والثانية."),
+    f("TIMEVALUE", Date, "time_text", "TIMEVALUE(\"14:30\")", "Makes a time of a text.", "يحول نصًا إلى وقت."),
+    f("TODAY", Date, "", "TODAY()", "The date of today.", "تاريخ اليوم."),
+    f("TRANSPOSE", Lists, "array", "TRANSPOSE(A2:B6)", "Turns rows into columns.", "يحول الصفوف إلى أعمدة."),
+    f("TREND", Statistics, "known_ys,[known_xs],[new_xs],[const]", "TREND({3;5;7},{1;2;3},{4;5})", "Several values on a straight line through the known ones.", "عدة قيم على خط مستقيم عبر القيم المعروفة."),
+    f("TRIM", Text, "text", "TRIM(\"  Mona   Ali \")", "Removes spaces that are not needed.", "يحذف المسافات الزائدة."),
+    f("TRIMMEAN", Statistics, "array,part", "TRIMMEAN(B2:B6,0.4)", "The average without the smallest and largest numbers.", "المتوسط دون أصغر الأرقام وأكبرها."),
+    f("TRUE", Logic, "", "TRUE()", "The value TRUE.", "القيمة TRUE."),
+    f("TRUNC", Math, "number,[digits]", "TRUNC(7.89,1)", "Cuts off decimals without rounding.", "يقطع المنازل العشرية دون تقريب."),
+    f("TYPE", About, "value", "TYPE(B2)", "The kind of a value: 1 is a number, 2 a text, 4 TRUE or FALSE.", "نوع القيمة: 1 رقم، 2 نص، 4 قيمة TRUE أو FALSE."),
+    f("UNICHAR", Text, "number", "UNICHAR(1580)", "The Unicode character with this number.", "حرف Unicode الذي له هذا الرقم."),
+    f("UNICODE", Text, "text", "UNICODE(\"ج\")", "The Unicode number of the first character.", "رقم Unicode للحرف الأول."),
+    f("UNIQUE", Lists, "array,[by_col],[exactly_once]", "UNIQUE(C2:C6)", "Each value once.", "كل قيمة مرة واحدة."),
+    f("UPPER", Text, "text", "UPPER(A2)", "In upper case.", "بأحرف كبيرة."),
+    f("VALUE", Text, "text", "VALUE(\"125\")", "Makes a number of a text.", "يحول نصًا إلى رقم."),
+    f("VALUETOTEXT", Text, "value,[format]", "VALUETOTEXT(B2)", "Any value as a text.", "أي قيمة على شكل نص."),
+    f("VAR", Statistics, "number1,[number2],...", "VAR(B2:B6)", "The variance of a sample.", "التباين لعينة."),
+    f("VAR.P", Statistics, "number1,[number2],...", "VAR.P(B2:B6)", "The variance of all values.", "التباين لكل القيم."),
+    f("VAR.S", Statistics, "number1,[number2],...", "VAR.S(B2:B6)", "The variance of a sample.", "التباين لعينة."),
+    f("VARA", Statistics, "value1,[value2],...", "VARA(B2:B6)", "Like VAR.S, where a text counts as 0 and TRUE as 1.", "مثل VAR.S، والنص يُحسب 0 و‏TRUE‏ تُحسب 1."),
+    f("VARP", Statistics, "number1,[number2],...", "VARP(B2:B6)", "The variance of all values.", "التباين لكل القيم."),
+    f("VARPA", Statistics, "value1,[value2],...", "VARPA(B2:B6)", "Like VAR.P, where a text counts as 0 and TRUE as 1.", "مثل VAR.P، والنص يُحسب 0 و‏TRUE‏ تُحسب 1."),
+    f("VLOOKUP", Lookup, "lookup_value,table,col,[match_mode]", "VLOOKUP(\"Sara\",A2:C6,3,FALSE)", "Finds a value in the first column, and gives another cell of its row.", "يبحث عن قيمة في العمود الأول، ويعطي خلية أخرى من صفها."),
+    f("WEEKDAY", Date, "date,[return_type]", "WEEKDAY(D2)", "The day of the week as a number.", "يوم الأسبوع على شكل رقم."),
+    f("WEEKNUM", Date, "date,[return_type]", "WEEKNUM(D2)", "The week of the year.", "رقم الأسبوع من السنة."),
+    f("WORKDAY", Date, "start_date,days,[holidays]", "WORKDAY(D2,10)", "The date after some working days, with Saturday and Sunday off.", "التاريخ بعد عدد من أيام العمل، والعطلة السبت والأحد."),
+    f("WORKDAY.INTL", Date, "start_date,days,[weekend],[holidays]", "WORKDAY.INTL(D2,10,7)", "The date after some working days, with your own weekend.", "التاريخ بعد عدد من أيام العمل، مع عطلة الأسبوع التي تختارها."),
+    f("XLOOKUP", Lookup, "lookup_value,lookup_array,result_array,[if_not_found],[match_mode],[search_mode]", "XLOOKUP(\"Sara\",A2:A6,C2:C6)", "Finds a value in one range, and gives the cell beside it in another.", "يبحث عن قيمة في نطاق، ويعطي الخلية المقابلة من نطاق آخر."),
+    f("XMATCH", Lookup, "lookup_value,lookup_array,[match_mode],[search_mode]", "XMATCH(\"Sara\",A2:A6)", "Where a value stands in a list.", "موضع القيمة في القائمة."),
+    f("XOR", Logic, "logical1,[logical2],...", "XOR(B2>100,B3>100)", "TRUE if an odd number of conditions is true.", "‏TRUE إذا كان عدد الشروط المتحققة فرديًا."),
+    f("YEAR", Date, "date", "YEAR(D2)", "The year of a date.", "السنة من التاريخ."),
+    f("YEARFRAC", Date, "start_date,end_date,[basis]", "YEARFRAC(D2,D6)", "The part of a year between two dates.", "الجزء من السنة بين تاريخين."),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn functions_are_found_by_name() {
+        assert!(FUNCTIONS.windows(2).all(|two| two[0].name < two[1].name));
+        assert_eq!(function("sum").unwrap().name, "SUM");
+        assert!(function("SUMX").is_none());
+        for name in COMMON {
+            assert!(function(name).is_some(), "{name}");
+        }
+    }
+
+    #[test]
+    fn every_argument_has_an_arabic_name() {
+        for function in FUNCTIONS {
+            for (en, ar) in function
+                .arguments(0, false)
+                .iter()
+                .zip(function.arguments(0, true))
+            {
+                let is_arabic = ar.name.chars().any(|c| ('ء'..='ي').contains(&c));
+                assert!(is_arabic, "{} {}", function.name, en.name);
+                assert_eq!(en.is_optional, ar.is_optional);
+            }
+            assert!(function
+                .note(true)
+                .chars()
+                .any(|c| ('ء'..='ي').contains(&c)));
+        }
+    }
+
+    #[test]
+    fn arguments_go_on() {
+        let names = |name: &str, upto: usize| {
+            let all = function(name).unwrap().arguments(upto, false);
+            let shown: Vec<_> = all.into_iter().map(|a| a.name).collect();
+            shown.join(" ")
+        };
+        assert_eq!(names("SUM", 0), "number1 number2");
+        assert_eq!(names("SUM", 3), "number1 number2 number3 number4");
+        assert_eq!(
+            names("COUNTIFS", 4),
+            "criteria_range1 criteria1 criteria_range2 criteria2 criteria_range3 criteria3"
+        );
+        // One that does not go on has no more of them.
+        assert_eq!(names("ABS", 9), "number");
+        assert_eq!(names("PI", 9), "");
+        assert!(names("SUM", usize::MAX).ends_with("number256"));
+    }
+
+    #[test]
+    fn choices_are_for_arguments_that_exist() {
+        for function in FUNCTIONS {
+            let count = function.arguments(0, false).len();
+            for index in count..count + 8 {
+                let is_there = function.goes_on() || choices(function.name, index).is_empty();
+                assert!(is_there, "{} {index}", function.name);
+            }
+        }
+        assert_eq!(choices("workday.intl", 2)[0].value, "7");
+        assert_eq!(choices("WORKDAY.INTL", 2)[0].note(true), "الجمعة والسبت");
+    }
+}
