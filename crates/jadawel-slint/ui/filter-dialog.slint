@@ -47,6 +47,8 @@ export global FilterForm {
     callback toggle-all(bool);
     /// Open or close a year or a month. The row that is current after it.
     callback fold(int, bool) -> int;
+    /// Fill `colors`, which stays empty until its part is opened.
+    callback find-colors();
 }
 
 /// Rows of which only those in view are drawn. The arrow keys go from one to the next.
@@ -219,6 +221,7 @@ export component FilterDialog inherits Rectangle {
         root.focus-part();
     }
     public function show-part(part: int) {
+        if (part == 4) { FilterForm.find-colors(); }
         FilterForm.part = part;
         root.message = "";
         root.choosing = 0;

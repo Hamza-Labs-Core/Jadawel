@@ -264,11 +264,12 @@ fn the_top_dates_and_colors_are_applied_and_applied_again() {
     form.set_top(4);
     assert_eq!(apply(2), [2, 3]);
     again();
+    form.invoke_find_colors();
     assert_eq!(form.get_colors().row_count(), 1);
     assert_eq!(apply(4), [3, 4]);
     // The dialog shows what is applied.
     assert!(w.invoke_action(A::PrepareFilter, 0));
-    assert_eq!(form.get_part(), 4);
+    assert_eq!((form.get_part(), form.get_colors().row_count()), (4, 1));
     w.invoke_run_command(REAPPLY);
     assert_eq!((w.get_message().as_str(), shown(&w)), ("", vec![3, 4]));
 
@@ -286,6 +287,25 @@ fn the_top_dates_and_colors_are_applied_and_applied_again() {
         .position(|name| name == "November of any year");
     form.set_period(november.unwrap() as i32);
     assert_eq!(apply(3), [1, 2, 4]);
+}
+
+#[test]
+fn colors_are_looked_up_when_their_part_opens() {
+    let mut session = orders();
+    let red = StylePatch {
+        fill_color: Some(Some(Color::rgb(200, 0, 0))),
+        ..Default::default()
+    };
+    session.set_range_style(0, 3, 2, 3, 2, &red).unwrap();
+    let w = window(session, false);
+    assert!(w.invoke_navigate(0, 2, false));
+    w.invoke_run_command(FILTER);
+    let form = w.global::<FilterForm>();
+    assert_eq!(form.get_colors().row_count(), 0);
+    click(&w, "Color");
+    assert_eq!((form.get_part(), form.get_colors().row_count()), (4, 1));
+    press(&w, Key::Return);
+    assert_eq!((w.get_dialog().as_str(), shown(&w)), ("", vec![3]));
 }
 
 #[test]

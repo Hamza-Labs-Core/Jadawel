@@ -13,7 +13,8 @@ pub use colors::ColorRule;
 pub(crate) use colors::{colors_in, Painted};
 pub use dates::{is_date, DateGroup};
 pub use moving::{MovingKind, MovingRule};
-pub use rule::{Condition, FilterCompare, FilterTest, TopRule};
+pub(crate) use rule::ReadyCondition;
+pub use rule::{Condition, FilterCompare, FilterTest, TopRule, CONDITION_LENGTH_MESSAGE};
 
 /// Only the validated XLSX reader can construct a raw XML fragment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,19 +105,11 @@ impl FilterRule {
                 let has_day = day.is_some_and(|day| day.is_in(groups));
                 Some(has_day || is_listed(values, book, sheet, at))
             }
-            Self::Conditions { list, all } => {
-                let value = cell.map_or(&CellValue::Empty, |cell| &cell.value);
-                let shown = || sheet.formatted_cell_text(at.0, at.1, book);
-                let mut results = list.iter().map(|one| one.matches(value, shown));
-                Some(match all {
-                    true => results.all(|is| is),
-                    false => results.any(|is| is),
-                })
-            }
             Self::Top(rule) => rule.matches(number()),
             Self::Moving(rule) => rule.matches(number(), book.date_1904),
             Self::Color(rule) => rule.matches(painted, book, sheet, at),
-            Self::Preserved(_) => None,
+            // Conditions are made ready first.
+            Self::Conditions { .. } | Self::Preserved(_) => None,
         }
     }
 
@@ -125,7 +118,9 @@ impl FilterRule {
         match self {
             Self::Values(values) => !values.is_empty(),
             Self::Dates { values, groups } => !(values.is_empty() && groups.is_empty()),
-            Self::Conditions { list, .. } => (1..=2).contains(&list.len()),
+            Self::Conditions { list, .. } => {
+                (1..=2).contains(&list.len()) && list.iter().all(Condition::is_short)
+            }
             Self::Top(rule) => {
                 let most = if rule.percent { 100. } else { 500. };
                 (1. ..=most).contains(&rule.count)
@@ -138,6 +133,10 @@ impl FilterRule {
     /// The same rule in the form in which it is read from a file.
     pub(crate) fn settled(mut self) -> Self {
         if let Self::Conditions { list, all } = &mut self {
+            if matches!(list.as_slice(), [one] if one.is_for_blanks()) {
+                // Excel has blank cells alone in its list of values.
+                return Self::Values(BTreeSet::from([String::new()]));
+            }
             *all |= list.len() == 1;
         }
         self
@@ -233,6 +232,8 @@ impl FilterRule {
                         let is_known = part.has_tag_name("customFilter")
                             && has_only(part, &["operator", "val"]);
                         let value = part.attribute("val").filter(|_| is_known)?;
+                        // Excel writes a space for blank cells.
+                        let value = if value.trim().is_empty() { "" } else { value };
                         Some(Condition {
                             compare: FilterCompare::read(part.attribute("operator"))?,
                             value: crate::xml_text::from_file(value).into_owned(),
@@ -278,6 +279,9 @@ impl FilterRule {
             } else {
                 ""
             };
+            if groups.is_empty() && values.iter().all(String::is_empty) {
+                return format!("<filters{blank}/>");
+            }
             let mut xml = format!("<filters{blank}>");
             for value in values.iter().filter(|v| !v.is_empty()) {
                 xml.push_str(&format!(r#"<filter val="{}"/>"#, escaped(value)));
@@ -306,7 +310,10 @@ impl FilterRule {
                         FilterCompare::Equal => String::new(),
                         other => format!(r#" operator="{}""#, other.name()),
                     };
-                    let value = escaped(&one.value);
+                    let value = match one.value.is_empty() {
+                        true => " ".into(),
+                        false => escaped(&one.value),
+                    };
                     xml.push_str(&format!(r#"<customFilter{operator} val="{value}"/>"#));
                 }
                 xml.push_str("</customFilters>");
@@ -360,47 +367,13 @@ impl AutoFilter {
             .values()
             .any(|r| matches!(r, FilterRule::Preserved(_)))
     }
-    pub(crate) fn folded(&self) -> Self {
-        let mut copy = self.clone();
-        for rule in copy.columns.values_mut() {
-            if let FilterRule::Values(values) | FilterRule::Dates { values, .. } = rule {
-                *values = fold(values);
-            }
-        }
-        copy
-    }
     pub fn matches(&self, book: &Workbook, sheet: &Sheet, row: u32) -> bool {
-        let result = self.folded().matches_folded(book, sheet, row, None);
+        let result = ReadyFilter::new(self).matches(book, sheet, row, None, &mut 0);
         result.unwrap_or_else(|| !sheet.is_row_hidden(row))
     }
     fn has_colors(&self) -> bool {
         let mut rules = self.columns.values();
         rules.any(|rule| matches!(rule, FilterRule::Color(_)))
-    }
-    /// `None` when only the file says whether the row stays.
-    pub(crate) fn matches_folded(
-        &self,
-        book: &Workbook,
-        sheet: &Sheet,
-        row: u32,
-        painted: Option<&Painted>,
-    ) -> Option<bool> {
-        if row <= self.range.start_row || row > self.range.end_row {
-            return Some(true);
-        }
-        if self.is_preserved() {
-            return None;
-        }
-        let mut is_known = true;
-        for (&offset, rule) in &self.columns {
-            let col = self.range.start_col.saturating_add(offset);
-            match rule.matches(book, sheet, (row, col), painted) {
-                Some(true) => {}
-                Some(false) => return Some(false),
-                None => is_known = false,
-            }
-        }
-        is_known.then_some(true)
     }
     pub(crate) fn read(node: roxmltree::Node<'_, '_>) -> Option<Self> {
         let range = crate::model::parse_range_ref(node.attribute("ref")?)?;
@@ -450,6 +423,95 @@ impl AutoFilter {
                 }
             })
             .sum()
+    }
+}
+
+/// The rule of a column, made ready for many rows.
+enum ReadyRule {
+    Conditions {
+        list: Vec<ReadyCondition>,
+        all: bool,
+    },
+    /// Its values are in lower case.
+    Other(FilterRule),
+}
+
+impl ReadyRule {
+    fn new(rule: &FilterRule) -> Self {
+        let mut rule = rule.clone();
+        match &mut rule {
+            FilterRule::Conditions { list, all } => {
+                return Self::Conditions {
+                    list: list.iter().map(ReadyCondition::new).collect(),
+                    all: *all,
+                };
+            }
+            FilterRule::Values(values) | FilterRule::Dates { values, .. } => *values = fold(values),
+            _ => {}
+        }
+        Self::Other(rule)
+    }
+}
+
+/// Whether all or any of these are true. `None` when that depends on one that is not known.
+fn join(results: impl Iterator<Item = Option<bool>>, all: bool) -> Option<bool> {
+    let mut is_known = true;
+    for is_true in results {
+        match is_true {
+            Some(is_true) if is_true != all => return Some(is_true),
+            Some(_) => {}
+            None => is_known = false,
+        }
+    }
+    is_known.then_some(all)
+}
+
+struct ReadyFilter {
+    range: MergedRange,
+    is_preserved: bool,
+    /// Each with the number of its column in the sheet.
+    rules: Vec<(u32, ReadyRule)>,
+}
+
+impl ReadyFilter {
+    fn new(filter: &AutoFilter) -> Self {
+        let rules = filter.columns.iter().map(|(offset, rule)| {
+            let col = filter.range.start_col.saturating_add(*offset);
+            (col, ReadyRule::new(rule))
+        });
+        Self {
+            range: filter.range,
+            is_preserved: filter.is_preserved(),
+            rules: rules.collect(),
+        }
+    }
+
+    /// `None` when only the file says whether the row stays, or when there is too much to do.
+    fn matches(
+        &self,
+        book: &Workbook,
+        sheet: &Sheet,
+        row: u32,
+        painted: Option<&Painted>,
+        work: &mut u64,
+    ) -> Option<bool> {
+        if row <= self.range.start_row || row > self.range.end_row {
+            return Some(true);
+        }
+        if self.is_preserved {
+            return None;
+        }
+        let results = self.rules.iter().map(|(col, rule)| match rule {
+            ReadyRule::Other(rule) => rule.matches(book, sheet, (row, *col), painted),
+            ReadyRule::Conditions { list, all } => {
+                let cell = sheet.get_cell(row, *col);
+                let value = cell.map_or(&CellValue::Empty, |cell| &cell.value);
+                let shown = || sheet.formatted_cell_text(row, *col, book);
+                let results = list.iter().map(|one| one.matches(value, shown, work));
+                join(results, *all)
+            }
+        });
+        join(results, true)
     }
 }
 
@@ -574,11 +636,23 @@ impl FilterParts {
         let xml = format!("{wrapper}{raw}</worksheet>");
         let doc = roxmltree::Document::parse(&xml).ok()?;
         let root = doc.root_element().first_element_child()?;
-        let column = rule.column_xml(id)?.replacen(
-            "<filterColumn",
-            r#"<filterColumn xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main""#,
-            1,
-        );
+        // Whether the title has an arrow is not a part of the rule.
+        let button = |child: roxmltree::Node<'_, '_>| {
+            let names = ["hiddenButton", "showButton"].into_iter();
+            let kept = names.filter_map(|name| {
+                let value = crate::table_xml::escape_xml_attr(child.attribute(name)?);
+                Some(format!(r#" {name}="{value}""#))
+            });
+            kept.collect::<String>()
+        };
+        let column = rule.column_xml(id)?;
+        let with = |button: &str| {
+            let start = format!(
+                r#"<filterColumn xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"{button}"#
+            );
+            column.replacen("<filterColumn", &start, 1)
+        };
+        let column = with("");
         let mut out = raw.to_owned();
         for child in root.children().filter(|n| n.is_element()) {
             let span = child.range();
@@ -588,7 +662,7 @@ impl FilterParts {
                 return Some(out);
             }
             if child.attribute("colId")?.parse::<u32>().ok()? == id {
-                out.replace_range(start..span.end - wrapper.len(), &column);
+                out.replace_range(start..span.end - wrapper.len(), &with(&button(child)));
                 return Some(out);
             }
         }
@@ -634,6 +708,20 @@ pub(crate) enum Visibility {
     Recalculated,
 }
 
+/// One look at the rows of filters. All of them share what may be done with long texts.
+#[derive(Default)]
+pub(crate) struct Pass {
+    /// For the colors of rules that depend on the day.
+    now: Option<NaiveDateTime>,
+    work: u64,
+}
+
+impl Pass {
+    pub(crate) fn new(now: Option<NaiveDateTime>) -> Self {
+        Self { now, work: 0 }
+    }
+}
+
 pub(crate) struct RowVisibility {
     filtered: BTreeSet<u32>,
     table_active: bool,
@@ -665,20 +753,16 @@ impl RowVisibility {
     }
 }
 
-pub(crate) fn visibility(book: &Workbook, sheet: &Sheet, mode: Visibility) -> RowVisibility {
-    visibility_at(book, sheet, mode, None)
-}
-
-/// `now` is for the colors of rules that depend on the day.
-pub(crate) fn visibility_at(
+pub(crate) fn visibility(
     book: &Workbook,
     sheet: &Sheet,
     mode: Visibility,
-    now: Option<NaiveDateTime>,
+    pass: &mut Pass,
 ) -> RowVisibility {
     let mut filtered = BTreeSet::new();
     let mut table_active = false;
     let mut remaining = crate::edit::MAX_RANGE_EDIT_CELLS;
+    let needs_colors = matches!(mode, Visibility::Reapply | Visibility::Recalculated);
     let mut add = |filter: &AutoFilter| {
         let range = filter.range;
         if range.start_row >= range.end_row {
@@ -689,13 +773,13 @@ pub(crate) fn visibility_at(
             return;
         }
         let preserved = filter.is_preserved();
-        let mut folded = None;
+        let mut ready = None;
         // Opening trusts the file, which does not say which rows were hidden for their color.
-        let painted = (mode != Visibility::Open && filter.has_colors())
+        let painted = (needs_colors && filter.has_colors())
             .then(|| {
                 let mut sheets = book.sheets.iter();
                 let index = sheets.position(|one| std::ptr::eq(one, sheet))?;
-                Some(Painted::new(book, index, now))
+                Some(Painted::new(book, index, pass.now))
             })
             .flatten();
         let cost = filter.columns.len().max(1);
@@ -708,8 +792,8 @@ pub(crate) fn visibility_at(
                 return as_before();
             }
             remaining -= cost;
-            let folded = folded.get_or_insert_with(|| filter.folded());
-            let stays = folded.matches_folded(book, sheet, row, painted.as_ref());
+            let ready = ready.get_or_insert_with(|| ReadyFilter::new(filter));
+            let stays = ready.matches(book, sheet, row, painted.as_ref(), &mut pass.work);
             stays.map_or_else(as_before, |stays| !stays)
         };
         let rows = range.start_row + 1..=range.end_row;

@@ -283,10 +283,28 @@ impl Clip {
         rows: &[RangeInclusive<u32>],
         cols: &[RangeInclusive<u32>],
     ) -> Self {
-        let mut clip = Self::empty(true, false);
         let rows = rows.iter().cloned().flatten();
         let rows = Taken::new(rows.filter(|&r| !sheet.filtered_out(r)));
-        let cols = Taken::new(cols.iter().cloned().flatten());
+        Self::copy_taken(wb, sheet, rows, Taken::new(cols.iter().cloned().flatten()))
+    }
+
+    /// The same with just these rows, whether they are hidden or not.
+    pub(crate) fn copy_rows(
+        wb: &Workbook,
+        sheet: &Sheet,
+        rows: &[u32],
+        cols: RangeInclusive<u32>,
+    ) -> Self {
+        Self::copy_taken(
+            wb,
+            sheet,
+            Taken::new(rows.iter().copied()),
+            Taken::new(cols),
+        )
+    }
+
+    fn copy_taken(wb: &Workbook, sheet: &Sheet, rows: Taken, cols: Taken) -> Self {
+        let mut clip = Self::empty(true, false);
         (clip.rows, clip.cols) = (rows.count, cols.count);
         // Where the part of a range that is copied is in the copy.
         let place = |range: &MergedRange| {

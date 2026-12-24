@@ -27,6 +27,7 @@ pub(super) fn in_arabic(message: &str) -> Option<&'static str> {
     Some(match message {
         VALUE_MESSAGE => "اكتب قيمة للشرط.",
         COUNT_MESSAGE => "اكتب عددًا صحيحًا ضمن هذا المجال.",
+        e::CONDITION_LENGTH_MESSAGE => "لا يزيد طول الشرط على 255 حرفًا.",
         COLOR_MESSAGE => "لا توجد ألوان في هذا العمود.",
         PLACES_MESSAGE => "اكتب خلايا من هذه الورقة، مثل \u{2068}A1:D20\u{2069}.",
         e::FILTER_NUMBERS_MESSAGE => "لا توجد أرقام في هذا العمود.",
@@ -45,7 +46,7 @@ struct Item {
     /// As the file has it.
     text: String,
     /// As people see it.
-    shown: String,
+    shown: SharedString,
     day: Option<DateGroup>,
 }
 
@@ -55,6 +56,8 @@ enum Row {
     Group(DateGroup),
 }
 
+type Counts = std::collections::HashMap<DateGroup, (usize, usize)>;
+
 /// What the open dialog lists.
 #[derive(Default)]
 pub(super) struct State {
@@ -62,11 +65,18 @@ pub(super) struct State {
     ticks: Vec<bool>,
     /// Those of a search, which begins with all that it finds.
     found: Option<Vec<bool>>,
+    /// Which items the search shows. The ticks of the others do not count.
+    shown: Vec<bool>,
     open: BTreeSet<DateGroup>,
     /// What was open before the search.
     was_open: Option<BTreeSet<DateGroup>>,
     rows: Vec<Row>,
-    colors: Vec<(Color, bool)>,
+    /// The rows for the window.
+    model: Rc<VecModel<FilterRow>>,
+    /// The column of the dialog.
+    place: Option<(MergedRange, u32)>,
+    /// `None` until somebody wants to see them.
+    colors: Option<Vec<(Color, bool)>>,
     arabic: bool,
 }
 
@@ -95,7 +105,7 @@ impl State {
     fn is_found(&self, item: &Item, matcher: &FindMatcher) -> bool {
         let is_blank = item.shown.is_empty();
         let blank = if self.arabic { "(فارغ)" } else { "(Blank)" };
-        let shown = if is_blank { blank } else { &item.shown };
+        let shown = if is_blank { blank } else { item.shown.as_str() };
         let is_month = item.day.is_some_and(|day| {
             let name = month_name(day.month.unwrap_or(0), self.arabic);
             matcher.matches_str(&format!("{name} {}", day.year))
@@ -105,11 +115,16 @@ impl State {
 
     /// List what a search finds, and tick it. An empty one brings back all, as it was.
     fn search(&mut self, query: &str) {
-        let shown = self.shown(query);
-        self.found = (!query.trim().is_empty()).then(|| shown.0.clone());
+        let matcher = FindMatcher::with(query.trim(), Default::default());
+        let all = matcher.is_empty();
+        let items = self.items.iter();
+        self.shown = items
+            .map(|item| all || self.is_found(item, &matcher))
+            .collect();
+        self.found = (!all).then(|| self.shown.clone());
         if self.found.is_some() {
             // Everything that was found is seen.
-            let items = self.items.iter().zip(&shown.0);
+            let items = self.items.iter().zip(&self.shown);
             let days = items.filter_map(|(item, is_shown)| item.day.filter(|_| *is_shown));
             let months: BTreeSet<_> = days.filter_map(DateGroup::parent).collect();
             let years: BTreeSet<_> = months.iter().filter_map(|m| m.parent()).collect();
@@ -118,14 +133,15 @@ impl State {
         } else if let Some(open) = self.was_open.take() {
             self.open = open;
         }
-        self.rows = self.rows_of(|item| shown.0[item]);
+        self.list_rows();
     }
 
-    fn rows_of(&self, is_there: impl Fn(usize) -> bool) -> Vec<Row> {
+    /// Work out the rows, and give them to the window.
+    fn list_rows(&mut self) {
         let mut rows = Vec::new();
         let mut last: [Option<DateGroup>; 2] = [None, None];
         for (at, item) in self.items.iter().enumerate() {
-            if !is_there(at) {
+            if !self.shown[at] {
                 continue;
             }
             let Some(month) = item.day.and_then(DateGroup::parent) else {
@@ -145,12 +161,15 @@ impl State {
             }
             last = [Some(year), Some(month)];
         }
-        rows
+        self.rows = rows;
+        let counts = self.counts();
+        let rows = self.rows.iter().map(|row| self.window_row(*row, &counts));
+        self.model.set_vec(rows.collect::<Vec<_>>());
     }
 
     /// The items of a row, as far as the search shows them.
     fn items_of(&self, row: Row) -> Vec<usize> {
-        match row {
+        let mut items = match row {
             Row::Item(at) => vec![at],
             Row::Group(group) => {
                 let list = BTreeSet::from([group]);
@@ -159,45 +178,32 @@ impl State {
                     .map(|(at, _)| at)
                     .collect()
             }
-        }
-    }
-}
-
-/// A search hides items, and their ticks must not count.
-struct Shown(Vec<bool>);
-
-impl State {
-    fn shown(&self, query: &str) -> Shown {
-        let matcher = FindMatcher::with(query.trim(), Default::default());
-        let all = matcher.is_empty();
-        let items = self.items.iter();
-        Shown(
-            items
-                .map(|item| all || self.is_found(item, &matcher))
-                .collect(),
-        )
+        };
+        items.retain(|at| self.shown[*at]);
+        items
     }
 
-    fn toggle(&mut self, at: usize, shown: &Shown) {
+    fn toggle(&mut self, at: usize) {
         let Some(&row) = self.rows.get(at) else {
             return;
         };
-        let mut items = self.items_of(row);
-        items.retain(|at| shown.0[*at]);
+        let items = self.items_of(row);
         let is_on = !items.iter().all(|at| self.is_on(*at));
         for at in items {
             self.ticks()[at] = is_on;
         }
+        self.show_ticks();
     }
 
-    fn toggle_all(&mut self, is_on: bool, shown: &Shown) {
-        for (tick, is_shown) in self.ticks().iter_mut().zip(&shown.0) {
-            *tick = is_on && *is_shown;
-        }
+    fn toggle_all(&mut self, is_on: bool) {
+        let ticks = self.shown.iter().map(|is_shown| is_on && *is_shown);
+        let ticks = ticks.collect();
+        *self.ticks() = ticks;
+        self.show_ticks();
     }
 
     /// Open or close a row, or the one around it. The row to go to.
-    fn fold(&mut self, at: usize, is_open: bool, shown: &Shown) -> usize {
+    fn fold(&mut self, at: usize, is_open: bool) -> usize {
         let Some(&row) = self.rows.get(at) else {
             return at;
         };
@@ -216,22 +222,28 @@ impl State {
             }
             (Row::Item(_), true) => return at,
             (_, false) => {
-                if let Some(group) = around {
-                    self.open.remove(&group);
-                }
+                let Some(group) = around else {
+                    return at;
+                };
+                self.open.remove(&group);
                 around
             }
         };
-        self.rows = self.rows_of(|item| shown.0[item]);
+        self.list_rows();
         let mut rows = self.rows.iter();
         rows.position(|row| matches!(row, Row::Group(group) if Some(*group) == place))
             .unwrap_or(at)
     }
 
-    /// The rows for the window.
-    fn model(&self, shown: &Shown) -> ModelRc<FilterRow> {
-        let mut counts: std::collections::HashMap<DateGroup, (usize, usize)> = Default::default();
-        for (at, item) in self.items.iter().enumerate().filter(|(at, _)| shown.0[*at]) {
+    /// How many days of each month and year are ticked, and how many there are.
+    fn counts(&self) -> Counts {
+        let mut counts = Counts::default();
+        for (at, item) in self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| self.shown[*at])
+        {
             let mut group = item.day.and_then(DateGroup::parent);
             while let Some(own) = group {
                 let count = counts.entry(own).or_default();
@@ -240,36 +252,56 @@ impl State {
                 group = own.parent();
             }
         }
-        let rows = self.rows.iter().map(|one| match one {
-            Row::Item(at) => FilterRow {
-                level: if self.items[*at].day.is_some() { 2 } else { 0 },
-                state: i32::from(self.is_on(*at)),
-                ..row(self.items[*at].shown.as_str())
+        counts
+    }
+
+    /// 0 for a row without a tick, 1 for one with it, and 2 when a part of it has one.
+    fn state_of(&self, row: Row, counts: &Counts) -> i32 {
+        match row {
+            Row::Item(at) => i32::from(self.is_on(at)),
+            Row::Group(group) => match counts.get(&group).copied().unwrap_or_default() {
+                (0, _) => 0,
+                (on, all) if on == all => 1,
+                _ => 2,
             },
-            Row::Group(group) => {
-                let (on, all) = counts.get(group).copied().unwrap_or_default();
-                FilterRow {
-                    level: i32::from(group.month.is_some()),
-                    state: match on {
-                        0 => 0,
-                        on if on == all => 1,
-                        _ => 2,
-                    },
-                    branch: true,
-                    open: self.open.contains(group),
-                    ..row(match group.month {
-                        Some(month) => month_name(month, self.arabic).to_owned(),
-                        None => group.year.to_string(),
-                    })
-                }
+        }
+    }
+
+    fn window_row(&self, one: Row, counts: &Counts) -> FilterRow {
+        let state = self.state_of(one, counts);
+        match one {
+            Row::Item(at) => FilterRow {
+                level: if self.items[at].day.is_some() { 2 } else { 0 },
+                state,
+                ..row(self.items[at].shown.clone())
+            },
+            Row::Group(group) => FilterRow {
+                level: i32::from(group.month.is_some()),
+                state,
+                branch: true,
+                open: self.open.contains(&group),
+                ..row(match group.month {
+                    Some(month) => month_name(month, self.arabic).to_owned(),
+                    None => group.year.to_string(),
+                })
+            },
+        }
+    }
+
+    /// Give the window only the rows whose tick is another one now.
+    fn show_ticks(&self) {
+        let counts = self.counts();
+        for (at, one) in self.rows.iter().enumerate() {
+            let state = self.state_of(*one, &counts);
+            if let Some(old) = self.model.row_data(at).filter(|old| old.state != state) {
+                self.model.set_row_data(at, FilterRow { state, ..old });
             }
-        });
-        model(rows.collect())
+        }
     }
 
     /// The rule for the ticks. Whole months and years are written as such.
-    fn rule(&self, shown: &Shown) -> FilterRule {
-        let is_on = |at: usize| self.is_on(at) && shown.0[at];
+    fn rule(&self) -> FilterRule {
+        let is_on = |at: usize| self.is_on(at) && self.shown[at];
         let mut values = BTreeSet::new();
         let mut groups = BTreeSet::new();
         let mut partly = BTreeSet::new();
@@ -383,14 +415,14 @@ impl Editor {
             };
             if seen.insert(key) {
                 // The file has the standard signs, and people see their own.
-                let shown = shown_text(book, self.sheet, row, col);
+                let shown = shown_text(book, self.sheet, row, col).into();
                 found.push((order(number, &text), Item { text, shown, day }));
             }
         }
         if let Some(FilterRule::Values(values) | FilterRule::Dates { values, .. }) = &rule {
             let there: BTreeSet<String> = found.iter().map(|(_, item)| lower(item)).collect();
             for text in values.iter().filter(|v| !there.contains(&v.to_lowercase())) {
-                let (shown, text) = (text.clone(), text.clone());
+                let (shown, text) = (text.as_str().into(), text.clone());
                 let day = None;
                 found.push((order(None, &text), Item { text, shown, day }));
             }
@@ -405,14 +437,11 @@ impl Editor {
             Some(FilterRule::Dates { values, groups }) => ticked(&items, values, groups),
             _ => vec![true; items.len()],
         };
-        let colors = self.session.filter_colors(self.sheet, range, col);
-        let [cells, texts] = colors;
-        let cells = cells.into_iter().map(|color| (color, false));
-        let colors = cells.chain(texts.into_iter().map(|color| (color, true)));
         let mut state = State {
+            shown: vec![true; items.len()],
             items,
             ticks,
-            colors: colors.collect(),
+            place: Some((range, col)),
             arabic,
             ..Default::default()
         };
@@ -425,26 +454,22 @@ impl Editor {
         if years.len() == 1 {
             state.open = years;
         }
-        state.rows = state.rows_of(|_| true);
+        state.list_rows();
         self.filter = state;
 
         let form = w.global::<FilterForm>();
         form.set_query("".into());
         form.set_has_numbers(has_numbers);
         form.set_has_dates(has_dates);
-        self.show_filter_rows(w);
+        form.set_rows(self.filter.model.clone().into());
+        form.set_colors(Default::default());
+        form.set_color(0);
         self.show_filter_rule(w, rule.as_ref(), has_dates);
         form.set_list(jadawel_core::edit::rule_areas_text(&[range]).into());
     }
 
-    fn show_filter_rows(&self, w: &Window) {
-        let form = w.global::<FilterForm>();
-        let shown = self.filter.shown(&form.get_query());
-        form.set_rows(self.filter.model(&shown));
-    }
-
     /// Fill the other parts, with the rule of the column if it has one.
-    fn show_filter_rule(&self, w: &Window, rule: Option<&FilterRule>, is_date: bool) {
+    fn show_filter_rule(&mut self, w: &Window, rule: Option<&FilterRule>, is_date: bool) {
         let form = w.global::<FilterForm>();
         let book = self.session.workbook();
         let arabic = self.filter.arabic;
@@ -508,7 +533,29 @@ impl Editor {
         };
         form.set_period(period.unwrap_or(0) as i32);
 
-        let colors = self.filter.colors.iter().map(|&(color, font)| {
+        let Some(FilterRule::Color(rule)) = rule else {
+            return;
+        };
+        let chosen = rule.color(book).flatten();
+        self.show_filter_colors(w);
+        let mut colors = self.filter.colors.iter().flatten();
+        let chosen = chosen.and_then(|color| {
+            colors.position(|(one, font)| *font == rule.font && is_same_color(*one, color))
+        });
+        form.set_color(chosen.unwrap_or(0) as i32);
+    }
+
+    /// Look for the colors of the column, which can take a while, when they are wanted.
+    fn show_filter_colors(&mut self, w: &Window) {
+        let (None, Some((range, col))) = (&self.filter.colors, self.filter.place) else {
+            return;
+        };
+        let [cells, texts] = self.session.filter_colors(self.sheet, range, col);
+        let cells = cells.into_iter().map(|color| (color, false));
+        let colors = cells.chain(texts.into_iter().map(|color| (color, true)));
+        let colors: Vec<_> = colors.collect();
+        let arabic = self.filter.arabic;
+        let rows = colors.iter().map(|&(color, font)| {
             let what = match (arabic, font) {
                 (true, true) => "لون النص",
                 (true, false) => "لون الخلية",
@@ -522,16 +569,8 @@ impl Editor {
                 ..row(format!("{what} \u{2066}#{code}\u{2069}"))
             }
         });
-        form.set_colors(model(colors.collect()));
-        let chosen = match rule {
-            Some(FilterRule::Color(rule)) => rule.color(book).flatten().zip(Some(rule.font)),
-            _ => None,
-        };
-        let chosen = chosen.and_then(|(color, font)| {
-            let mut colors = self.filter.colors.iter();
-            colors.position(|(one, is_font)| *is_font == font && is_same_color(*one, color))
-        });
-        form.set_color(chosen.unwrap_or(0) as i32);
+        w.global::<FilterForm>().set_colors(model(rows.collect()));
+        self.filter.colors = Some(colors);
     }
 
     fn typed_condition(&self, test: i32, text: &str) -> Result<Condition> {
@@ -592,11 +631,12 @@ impl Editor {
             }
             COLOR => {
                 let at = usize::try_from(form.get_color()).unwrap_or(0);
-                let color = self.filter.colors.get(at).copied();
+                self.show_filter_colors(w);
+                let color = self.filter.colors.iter().flatten().nth(at).copied();
                 let (color, font) = color.ok_or_else(|| invalid(COLOR_MESSAGE))?;
                 return (self.session).filter_color(self.sheet, range, col, color, font);
             }
-            _ => self.filter.rule(&self.filter.shown(&form.get_query())),
+            _ => self.filter.rule(),
         };
         self.session.filter_column(self.sheet, range, col, rule)
     }
@@ -638,44 +678,35 @@ fn ticked(items: &[Item], values: &BTreeSet<String>, groups: &BTreeSet<DateGroup
 
 pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
     let form = win.global::<FilterForm>();
-    // Let the state change, and show it.
-    let changes = |change: fn(&mut State, &Shown, i32, bool) -> i32| {
-        let (weak, model) = (win.as_weak(), editor.clone());
+    // Let the state change, which changes the rows in the window.
+    let changes = |change: fn(&mut State, usize, bool) -> usize| {
+        let model = editor.clone();
         move |row: i32, is_on: bool| {
-            let Some(w) = weak.upgrade() else {
-                return row;
-            };
-            let query = w.global::<FilterForm>().get_query();
             let mut e = model.borrow_mut();
-            let shown = e.filter.shown(&query);
-            let row = change(&mut e.filter, &shown, row, is_on);
-            e.show_filter_rows(&w);
-            row
+            change(&mut e.filter, row.max(0) as usize, is_on) as i32
         }
     };
-    let toggle = changes(|state, shown, row, _| {
-        state.toggle(row.max(0) as usize, shown);
+    let toggle = changes(|state, row, _| {
+        state.toggle(row);
         row
     });
     form.on_toggle(move |row| {
         toggle(row, true);
     });
-    let toggle_all = changes(|state, shown, row, is_on| {
-        state.toggle_all(is_on, shown);
+    let toggle_all = changes(|state, row, is_on| {
+        state.toggle_all(is_on);
         row
     });
     form.on_toggle_all(move |is_on| {
         toggle_all(0, is_on);
     });
-    form.on_fold(changes(|state, shown, row, is_open| {
-        state.fold(row.max(0) as usize, is_open, shown) as i32
-    }));
+    form.on_fold(changes(State::fold));
+    let model = editor.clone();
+    form.on_search(move |query| model.borrow_mut().filter.search(&query));
     let (weak, model) = (win.as_weak(), editor.clone());
-    form.on_search(move |query| {
+    form.on_find_colors(move || {
         if let Some(w) = weak.upgrade() {
-            let mut e = model.borrow_mut();
-            e.filter.search(&query);
-            e.show_filter_rows(&w);
+            model.borrow_mut().show_filter_colors(&w);
         }
     });
 }

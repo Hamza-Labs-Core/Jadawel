@@ -3404,12 +3404,22 @@ fn wildcard_match(
     Some(p == pattern.len())
 }
 
-/// Whether a text is as a pattern with `*`, `?` and `~` says, whatever the case. A pattern
-/// that takes too long matches nothing.
-pub(crate) fn matches_pattern(pattern: &str, text: &str) -> bool {
-    const MAX_WORK: u64 = 1_000_000;
-    let pattern = parse_wildcard_pattern(&pattern.to_lowercase());
-    wildcard_match(&pattern, &lower_chars(text), &mut 0, MAX_WORK).unwrap_or(false)
+/// A text with `*`, `?` and `~`, read once for many cells.
+#[derive(Debug, Clone)]
+pub(crate) struct Pattern(Vec<PatternToken>);
+
+impl Pattern {
+    /// `None` for one that is longer than [`MAX_CRITERIA_CHARS`].
+    pub(crate) fn new(text: &str) -> Option<Self> {
+        let is_long = text.chars().nth(MAX_CRITERIA_CHARS).is_some();
+        (!is_long).then(|| Self(parse_wildcard_pattern(&text.to_lowercase())))
+    }
+
+    /// Whether a text is as the pattern says, whatever the case. `None` when `work` is more
+    /// than `max_work`.
+    pub(crate) fn matches(&self, text: &str, work: &mut u64, max_work: u64) -> Option<bool> {
+        wildcard_match(&self.0, &lower_chars(text), work, max_work)
+    }
 }
 
 impl Criteria {

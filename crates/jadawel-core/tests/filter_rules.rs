@@ -3,13 +3,15 @@
 //! rows that match conditions in cells.
 use chrono::NaiveDate;
 use jadawel_core::edit::{
-    CRITERIA_MESSAGE, FILTER_KEPT_MESSAGE, FILTER_NUMBERS_MESSAGE, LIST_MESSAGE, TARGET_MESSAGE,
+    CONDITION_LENGTH_MESSAGE, CRITERIA_MESSAGE, FILTER_KEPT_MESSAGE, FILTER_NUMBERS_MESSAGE,
+    LIST_MESSAGE, TARGET_MESSAGE,
 };
 use jadawel_core::filter::{
-    Condition, DateGroup, FilterCompare, FilterRule, FilterTest, MovingKind, MovingRule, TopRule,
+    is_date, Condition, DateGroup, FilterCompare, FilterRule, FilterTest, MovingKind, MovingRule,
+    TopRule,
 };
-use jadawel_core::model::{Color, MergedRange};
-use jadawel_core::rules::{Compare, ReadyLook, RuleSpec, RuleTest};
+use jadawel_core::model::{CellValue, Color, MergedRange};
+use jadawel_core::rules::{Compare, Period, ReadyLook, RuleSpec, RuleTest};
 use jadawel_core::{write_xlsx, CivilDate, EditSession, SecurityLimits, StylePatch};
 use std::collections::BTreeSet;
 use FilterTest as T;
@@ -225,6 +227,16 @@ fn rules_are_written_as_excel_does() {
             CITY,
             conditions(&orders(), true, &[(T::Contains, "a&b")]),
             r#"<customFilters><customFilter val="*a&amp;b*"/></customFilters>"#,
+        ),
+        (
+            CITY,
+            conditions(&orders(), true, &[(T::Is, "")]),
+            r#"<filters blank="1"/>"#,
+        ),
+        (
+            CITY,
+            conditions(&orders(), true, &[(T::IsNot, "")]),
+            r#"<customFilters><customFilter operator="notEqual" val=" "/></customFilters>"#,
         ),
         (
             TONS,
@@ -484,4 +496,206 @@ fn a_copy_says_what_is_missing() {
         let error = s.copy_matching(0, list, criteria, to, false).unwrap_err();
         assert!(error.to_string().contains(message), "{error}");
     }
+}
+
+/// The filter of a file with ten rows of two numbers.
+fn filtered(columns: &str) -> Package {
+    let filter = format!(r#"<autoFilter ref="A1:B10">{columns}</autoFilter>"#);
+    Package::new().after(SALES, "</sheetData>", &filter)
+}
+
+#[test]
+fn blank_cells_are_known_in_every_form() {
+    let rules = ["", " "].map(|blank| {
+        let s = open(
+            &filtered(&format!(
+                r#"<filterColumn colId="0"><customFilters><customFilter operator="notEqual" val="{blank}"/></customFilters></filterColumn>"#
+            ))
+            .bytes(),
+        );
+        s.workbook().sheets[0].auto_filter.clone().unwrap().columns
+    });
+    assert_eq!(rules[0], rules[1]);
+    let mut s = orders();
+    let rule = conditions(&s, true, &[(T::IsNot, "")]);
+    s.filter_column(0, all(), 0, rule).unwrap();
+    let made = s.workbook().sheets[0].auto_filter.clone().unwrap();
+    assert_eq!(made.columns, rules[0]);
+}
+
+#[test]
+fn a_changed_rule_leaves_the_arrow_of_its_column_alone() {
+    let file = filtered(
+        r#"<filterColumn colId="0" hiddenButton="1"><customFilters><customFilter operator="greaterThan" val="5"/></customFilters></filterColumn><filterColumn colId="1" showButton="0"><dynamicFilter type="aboveAverage" val="1"/></filterColumn>"#,
+    );
+    let mut s = open(&file.bytes());
+    let range = MergedRange::clamped(0, 0, 9, 1);
+    let rule = conditions(&s, true, &[(T::Greater, "3")]);
+    s.filter_column(0, range, 0, rule).unwrap();
+    s.reapply_filter(0).unwrap();
+    let saved = write_xlsx(s.workbook()).unwrap();
+    let xml = sheet_xml(&saved);
+    for part in [
+        r#"hiddenButton="1""#,
+        r#"val="3""#,
+        r#"showButton="0""#,
+        r#"val="60""#,
+    ] {
+        assert_eq!(xml.matches(part).count(), 1, "{part}\n{xml}");
+    }
+    assert!(!open(&saved).workbook().sheets[0]
+        .auto_filter
+        .as_ref()
+        .unwrap()
+        .is_preserved());
+}
+
+#[test]
+fn a_color_filter_from_excel_is_applied_again() {
+    // Excel has the color of the filter where the others have that of the pattern.
+    let fill = r#"<patternFill patternType="solid"><fgColor rgb="FFC80000"/><bgColor indexed="64"/></patternFill>"#;
+    let border = "<border><left/><right/><top/><bottom/><diagonal/></border>";
+    let font = r#"<sz val="11"/><name val="Calibri"/>"#;
+    let file = filtered(r#"<filterColumn colId="0"><colorFilter dxfId="0"/></filterColumn>"#)
+        .format(SALES, font, fill, border, "")
+        .replace(SALES, r#"<c r="A3">"#, r#"<c r="A3" s="1">"#)
+        .replace(
+            "xl/styles.xml",
+            r#"<dxfs count="0"/>"#,
+            r#"<dxfs count="1"><dxf><fill><patternFill patternType="solid"><fgColor rgb="FFC80000"/><bgColor rgb="FF000000"/></patternFill></fill></dxf></dxfs>"#,
+        );
+    let mut s = open(&file.bytes());
+    s.reapply_filter(0).unwrap();
+    assert_eq!(shown(&s), [2]);
+}
+
+#[test]
+fn a_color_of_last_month_stays_when_rows_and_columns_move() {
+    let mut s = orders();
+    let spec = RuleSpec {
+        test: RuleTest::Date(Period::LastMonth),
+        format: ReadyLook::GreenFillDarkText.format(),
+        stop: false,
+    };
+    let green = spec.format.fill_color.unwrap();
+    let cells = MergedRange::clamped(1, DATE, 6, DATE);
+    s.add_format_rule(0, &[cells], &spec).unwrap();
+    s.filter_color(0, all(), DATE, green, false).unwrap();
+    assert_eq!(shown(&s), [1, 2]);
+    // The new row is blank and has no color.
+    s.insert_rows(0, 2, 1).unwrap();
+    assert_eq!(shown(&s), [1, 3]);
+    s.delete_rows(0, 1, 1).unwrap();
+    assert_eq!(shown(&s), [2]);
+    s.insert_cols(0, 0, 1).unwrap();
+    assert_eq!(shown(&s), [2]);
+    // A hidden row that gets the color appears. This is 5 November 2026.
+    put(&mut s, 3, 1, "46331");
+    assert_eq!(shown(&s), [2, 3]);
+}
+
+#[test]
+fn hours_and_minutes_are_not_dates() {
+    for code in [
+        "[h]:mm",
+        "[hh]:mm:ss",
+        "[mm]:ss",
+        "[s]",
+        "h:mm",
+        "B2dd/mm/yyyy",
+    ] {
+        assert!(!is_date(code), "{code}");
+    }
+    for code in ["mmm", "[$-409]mmmm yyyy", "dd/mm/yyyy h:mm"] {
+        assert!(is_date(code), "{code}");
+    }
+    let mut s = EditSession::new_blank(false);
+    let format = StylePatch {
+        num_fmt_code: Some(Some("[h]:mm".into())),
+        ..Default::default()
+    };
+    for (row, hours) in (0..).zip([8.25_f64, 25.5, 40.]) {
+        put(&mut s, row, 0, &(hours / 24.).to_string());
+        s.set_range_style(0, row, 0, row, 0, &format).unwrap();
+        let cell = s.workbook().sheets[0].get_cell(row, 0).unwrap();
+        assert_eq!(DateGroup::of(s.workbook(), cell), None);
+    }
+}
+
+#[test]
+fn dates_from_1904_have_the_same_periods() {
+    for rule in [
+        moving(M::LastMonth),
+        dates(&[], &[(2026, Some(11), None)]),
+        moving(M::Month(12)),
+    ] {
+        let mut book = orders().workbook().clone();
+        book.date_1904 = true;
+        for cell in book.sheets[0].cells.iter_mut() {
+            let ((row, col), cell) = cell;
+            if *row > 0 && *col == DATE {
+                let days = cell.value.as_f64().unwrap() - 1462.;
+                cell.value = CellValue::Number(days);
+            }
+        }
+        let mut s = EditSession::from_workbook(book);
+        s.set_civil_date(Some(CivilDate::new(2026, 12, 10).unwrap()));
+        let rows: &[u32] = match rule {
+            FilterRule::Moving(ref rule) if rule.kind == M::Month(12) => &[3],
+            _ => &[1, 2],
+        };
+        s.filter_column(0, all(), DATE, rule).unwrap();
+        assert_eq!(shown(&s), rows);
+        let mut read = open(&write_xlsx(s.workbook()).unwrap());
+        assert_eq!(shown(&read), rows);
+        read.set_civil_date(Some(CivilDate::new(2026, 12, 10).unwrap()));
+        read.reapply_filter(0).unwrap();
+        assert_eq!(shown(&read), rows);
+    }
+}
+
+#[test]
+fn a_slow_pattern_stops_and_leaves_the_other_rows() {
+    let mut s = EditSession::new_blank(false);
+    let long = "a".repeat(32_000);
+    let last = 40;
+    put(&mut s, 0, 0, "Text");
+    for row in 1..=last {
+        put(&mut s, row, 0, &long);
+    }
+    let pattern = format!("*{}b", "a".repeat(200));
+    let list = MergedRange::clamped(0, 0, last, 0);
+    let is_hidden = |s: &EditSession, row| s.workbook().sheets[0].is_row_hidden(row);
+    let rule = conditions(&s, true, &[(T::Is, &pattern)]);
+    s.filter_column(0, list, 0, rule).unwrap();
+    assert!(is_hidden(&s, 1) && !is_hidden(&s, last));
+    // Nor does "is not" hide or show what was not looked at.
+    s.clear_filter(0).unwrap();
+    let rule = conditions(&s, true, &[(T::IsNot, &pattern)]);
+    s.filter_column(0, list, 0, rule).unwrap();
+    assert!((1..=last).all(|row| !is_hidden(&s, row)));
+}
+
+#[test]
+fn a_condition_is_as_long_as_excel_takes_it() {
+    let s = orders();
+    let typed = |length| Condition::typed(s.workbook(), T::Contains, &"a".repeat(length));
+    assert!(typed(253).is_ok());
+    let error = typed(254).unwrap_err().to_string();
+    assert!(error.contains(CONDITION_LENGTH_MESSAGE), "{error}");
+}
+
+#[test]
+fn titles_in_a_hidden_row_are_copied_too() {
+    let mut s = orders();
+    put(&mut s, 0, 4, "City");
+    put(&mut s, 1, 4, "Cairo");
+    let rule = conditions(&s, true, &[(T::Greater, "1000")]);
+    s.filter_column(0, all(), TONS, rule).unwrap();
+    s.hide_rows(0, 0..=0).unwrap();
+    let criteria = MergedRange::clamped(0, 4, 1, 4);
+    let count = s.copy_matching(0, all(), criteria, (10, 0), false);
+    assert_eq!(count.unwrap(), 2);
+    let cities = [10, 11, 12, 13].map(|row| text(&s, row, CITY));
+    assert_eq!(cities, ["City", "Cairo", "cairo north", ""]);
 }

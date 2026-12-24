@@ -312,7 +312,6 @@ impl EditSession {
         order: Vec<u32>,
         apply: impl FnOnce(&mut Sheet),
     ) -> Result<RecalcReport> {
-        use crate::filter::Visibility::Reapply;
         self.note_inputs();
         let sheet = &mut self.wb.sheets[index];
         let mut change = RowChange::capture(sheet, index, first, &order);
@@ -333,8 +332,7 @@ impl EditSession {
         }
         if order.is_empty() {
             let now = self.now();
-            crate::filter::visibility_at(&self.wb, &self.wb.sheets[index], Reapply, now)
-                .apply(&mut self.wb.sheets[index]);
+            refresh_visibility(&mut self.wb, index, now);
         }
         let result = self.recalculate();
         let report = match result {
@@ -472,9 +470,10 @@ fn permute(sheet: &mut Sheet, first: u32, order: &[u32]) {
     recompute_sheet_extents(sheet);
 }
 
-pub(super) fn refresh_visibility(wb: &mut Workbook, index: usize) {
-    crate::filter::visibility(wb, &wb.sheets[index], crate::filter::Visibility::Reapply)
-        .apply(&mut wb.sheets[index]);
+/// `now` is for the colors of rules that depend on the day.
+pub(super) fn refresh_visibility(wb: &mut Workbook, index: usize, now: Option<NaiveDateTime>) {
+    use crate::filter::{visibility, Pass, Visibility::Reapply};
+    visibility(wb, &wb.sheets[index], Reapply, &mut Pass::new(now)).apply(&mut wb.sheets[index]);
 }
 
 enum Key {

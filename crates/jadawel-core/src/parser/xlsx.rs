@@ -296,6 +296,7 @@ pub fn parse_xlsx_from_zip(
         }
     }
 
+    let mut filters = crate::filter::Pass::default();
     for (sheet_name, sheet_path, index, visibility) in sheet_entries {
         let names = local_names.remove(&index).unwrap_or_default();
         let hidden = hidden_names.remove(&index).unwrap_or_default();
@@ -338,7 +339,8 @@ pub fn parse_xlsx_from_zip(
             &mut preserved,
             limits,
         )?;
-        crate::filter::visibility(&wb, &sheet, crate::filter::Visibility::Open).apply(&mut sheet);
+        crate::filter::visibility(&wb, &sheet, crate::filter::Visibility::Open, &mut filters)
+            .apply(&mut sheet);
         sheet.visibility = visibility;
         (sheet.local_names, sheet.hidden_names) = (names, hidden);
         if let Some(kept) = sheet.kept.as_mut().and_then(Arc::get_mut) {

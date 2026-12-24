@@ -537,6 +537,7 @@ impl EditSession {
         } else if table.data_row_bounds().is_none() {
             return Err(JadawelError::MalformedContent(TABLE_ROWS_MESSAGE.into()));
         }
+        let now = self.now();
         self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
             let page = &mut wb.sheets[sheet];
             let Some(at) = page.tables.iter().position(|t| t.id == id) else {
@@ -579,7 +580,7 @@ impl EditSession {
                 }
             }
             recompute_sheet_extents(page);
-            sort_filter::refresh_visibility(wb, sheet);
+            sort_filter::refresh_visibility(wb, sheet, now);
         })?;
         Ok(())
     }

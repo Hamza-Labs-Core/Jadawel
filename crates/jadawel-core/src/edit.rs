@@ -78,6 +78,7 @@ pub use paste::{
 };
 use sheet_ranges::{Ends, SheetChange};
 
+pub use crate::filter::CONDITION_LENGTH_MESSAGE;
 pub use replace::{ReplaceIn, ReplaceReport};
 pub use rules::{read_rule_areas, rule_areas_text};
 pub use sheets::HIDE_LAST_SHEET_MESSAGE;
@@ -351,18 +352,19 @@ impl EditSession {
         let report = self.calculate_values()?;
         // Filter keys can depend on cells anywhere in the workbook. Check the
         // evaluated results, then refresh visibility-dependent subtotals once.
+        use crate::filter::{visibility, Pass, Visibility};
         let mut before = Vec::new();
+        let mut pass = Pass::new(self.now());
         for index in 0..self.wb.sheets.len() {
             let sheet = &self.wb.sheets[index];
             if sheet.filter_hidden_rows.is_empty() {
                 continue;
             }
-            let next =
-                crate::filter::visibility(&self.wb, sheet, crate::filter::Visibility::Recalculated);
+            let next = visibility(&self.wb, sheet, Visibility::Recalculated, &mut pass);
             if next.changed(sheet) {
                 before.push((
                     index,
-                    crate::filter::visibility(&self.wb, sheet, crate::filter::Visibility::Restore),
+                    visibility(&self.wb, sheet, Visibility::Restore, &mut pass),
                 ));
                 next.apply(&mut self.wb.sheets[index]);
             }
@@ -610,6 +612,7 @@ impl EditSession {
                 &self.wb,
                 &self.wb.sheets[i],
                 crate::filter::Visibility::Restore,
+                &mut crate::filter::Pass::default(),
             )
             .apply(&mut self.wb.sheets[i]);
         }
@@ -1694,6 +1697,7 @@ impl EditSession {
         check_opaque_table_collision(&self.wb.sheets[sheet_idx], |op| {
             op.range_hint.is_none_or(|r| at_row <= r.end_row)
         })?;
+        let now = self.now();
         self.run_recalc_transaction(
             ArrayBudgetProjection::InsertRows {
                 sheet: sheet_idx,
@@ -1799,7 +1803,7 @@ impl EditSession {
                     }
                 }
                 rewrite_all_sheet_formulas(wb, &target_sheet_name, at_row, count as i64, true);
-                sort_filter::refresh_visibility(wb, sheet_idx);
+                sort_filter::refresh_visibility(wb, sheet_idx, now);
                 drawing_shift::shift(
                     &mut wb.sheets[sheet_idx],
                     before,
@@ -1868,6 +1872,7 @@ impl EditSession {
         check_opaque_table_collision(&self.wb.sheets[sheet_idx], |op| {
             op.range_hint.is_none_or(|r| at_row <= r.end_row)
         })?;
+        let now = self.now();
         self.run_recalc_transaction(
             ArrayBudgetProjection::DeleteRows {
                 sheet: sheet_idx,
@@ -2002,7 +2007,7 @@ impl EditSession {
                     }
                 }
                 rewrite_all_sheet_formulas(wb, &target_sheet_name, at_row, -(count as i64), true);
-                sort_filter::refresh_visibility(wb, sheet_idx);
+                sort_filter::refresh_visibility(wb, sheet_idx, now);
                 drawing_shift::shift(
                     &mut wb.sheets[sheet_idx],
                     before,
@@ -2058,6 +2063,7 @@ impl EditSession {
         check_opaque_table_collision(&self.wb.sheets[sheet_idx], |op| {
             op.range_hint.is_none_or(|r| at_col <= r.end_col)
         })?;
+        let now = self.now();
         self.run_recalc_transaction(
             ArrayBudgetProjection::InsertCols {
                 sheet: sheet_idx,
@@ -2193,7 +2199,7 @@ impl EditSession {
                     }
                 }
                 rewrite_all_sheet_formulas(wb, &target_sheet_name, at_col, count as i64, false);
-                sort_filter::refresh_visibility(wb, sheet_idx);
+                sort_filter::refresh_visibility(wb, sheet_idx, now);
                 drawing_shift::shift(
                     &mut wb.sheets[sheet_idx],
                     before,
@@ -2228,6 +2234,7 @@ impl EditSession {
         check_opaque_table_collision(&self.wb.sheets[sheet_idx], |op| {
             op.range_hint.is_none_or(|r| at_col <= r.end_col)
         })?;
+        let now = self.now();
         self.run_recalc_transaction(
             ArrayBudgetProjection::DeleteCols {
                 sheet: sheet_idx,
@@ -2391,7 +2398,7 @@ impl EditSession {
                     }
                 }
                 rewrite_all_sheet_formulas(wb, &target_sheet_name, at_col, -(count as i64), false);
-                sort_filter::refresh_visibility(wb, sheet_idx);
+                sort_filter::refresh_visibility(wb, sheet_idx, now);
                 drawing_shift::shift(
                     &mut wb.sheets[sheet_idx],
                     before,
@@ -3130,6 +3137,7 @@ impl EditSession {
             .iter()
             .position(|t| t.id == table_id)
             .ok_or_else(|| JadawelError::MalformedContent("Table not found.".to_string()))?;
+        let now = self.now();
         self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
             let old = wb.sheets[sheet_idx].tables.remove(pos);
             let mut drawings = crate::chart_parts::Rewriter::default();
@@ -3144,7 +3152,7 @@ impl EditSession {
                 });
             }
             drawings.finish(wb);
-            sort_filter::refresh_visibility(wb, sheet_idx);
+            sort_filter::refresh_visibility(wb, sheet_idx, now);
         })?;
         Ok(())
     }
@@ -3321,6 +3329,7 @@ impl EditSession {
                     "workbook cell budget exceeded".to_string(),
                 ));
             }
+            let now = self.now();
             self.run_recalc_transaction(ArrayBudgetProjection::None, |wb| {
                 let mut used = HashSet::new();
                 for (i, col) in next.columns.iter_mut().enumerate() {
@@ -3347,7 +3356,7 @@ impl EditSession {
                     );
                 }
                 wb.sheets[sheet_idx].tables[pos] = next;
-                sort_filter::refresh_visibility(wb, sheet_idx);
+                sort_filter::refresh_visibility(wb, sheet_idx, now);
             })?;
         } else {
             self.note_inputs();
@@ -3355,7 +3364,8 @@ impl EditSession {
             let totals = totals::Totals::of(&self.wb);
             self.wb.sheets[sheet_idx].tables[pos] = next;
             totals.follow(&mut self.wb);
-            sort_filter::refresh_visibility(&mut self.wb, sheet_idx);
+            let now = self.now();
+            sort_filter::refresh_visibility(&mut self.wb, sheet_idx, now);
             self.recalc = self.recalculate()?;
         }
         Ok(())

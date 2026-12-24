@@ -1,8 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
 //! What the filter of one column looks for, besides a list of values.
-use crate::formula::eval::matches_pattern;
+use crate::formula::eval::{Pattern, MAX_CRITERIA_CHARS};
 use crate::model::{CellValue, Workbook};
-use crate::Result;
+use crate::{JadawelError, Result};
+use std::borrow::Cow;
+use std::cmp::Ordering;
+
+/// The most steps for reading and comparing texts in one look at the rows of a filter.
+const MAX_WORK: u64 = 100_000_000;
+
+/// Shown for a condition that is too long for Excel.
+pub const CONDITION_LENGTH_MESSAGE: &str = "A condition can have at most 255 characters.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterCompare {
@@ -88,7 +96,15 @@ impl Condition {
     pub fn typed(wb: &Workbook, test: FilterTest, text: &str) -> Result<Self> {
         use FilterCompare as C;
         let text = text.trim();
-        let part = |compare, value| Ok(Self { compare, value });
+        let part = |compare, value| {
+            let condition = Self { compare, value };
+            match condition.is_short() {
+                true => Ok(condition),
+                false => Err(JadawelError::MalformedContent(
+                    CONDITION_LENGTH_MESSAGE.into(),
+                )),
+            }
+        };
         let compare = match test {
             FilterTest::Contains => return part(C::Equal, format!("*{text}*")),
             FilterTest::NotContains => return part(C::NotEqual, format!("*{text}*")),
@@ -106,7 +122,17 @@ impl Condition {
             CellValue::Empty => String::new(),
             _ => text.to_owned(),
         };
-        Ok(Self { compare, value })
+        part(compare, value)
+    }
+
+    /// Whether Excel takes a condition of this length.
+    pub(super) fn is_short(&self) -> bool {
+        self.value.chars().nth(MAX_CRITERIA_CHARS).is_none()
+    }
+
+    /// Whether it looks for blank cells.
+    pub(super) fn is_for_blanks(&self) -> bool {
+        self.compare == FilterCompare::Equal && self.value.trim().is_empty()
     }
 
     pub(crate) fn number(n: f64) -> Self {
@@ -157,42 +183,108 @@ impl Condition {
         };
         (test, text)
     }
+}
 
-    /// `shown` gives the text that the cell shows.
-    pub(crate) fn matches(&self, value: &CellValue, shown: impl Fn() -> String) -> bool {
-        use FilterCompare as C;
-        let wanted = self.value.trim();
-        let text = match value {
-            CellValue::Number(_) => String::new(),
-            value => value.to_plain_string(),
-        };
-        let is_blank = !matches!(value, CellValue::Number(_)) && text.is_empty();
-        if wanted.is_empty() {
-            return match self.compare {
-                C::Equal => is_blank,
-                C::NotEqual => !is_blank,
-                _ => false,
-            };
+/// A condition that was read once for many cells.
+#[derive(Debug, Clone)]
+pub(crate) struct ReadyCondition {
+    compare: FilterCompare,
+    /// Without the spaces around it.
+    wanted: String,
+    lower: String,
+    number: Option<f64>,
+    /// `None` for one that is too long.
+    pattern: Option<Pattern>,
+}
+
+/// The text of a cell without a number. `None` when there was too much to read.
+fn text_of<'a>(value: &'a CellValue, work: &mut u64) -> Option<Cow<'a, str>> {
+    if *work > MAX_WORK {
+        return None;
+    }
+    let size = match value {
+        CellValue::Text(text) => text.len(),
+        CellValue::RichText(runs) => runs.iter().map(|run| run.text.len() + 1).sum(),
+        _ => 0,
+    };
+    *work = work.saturating_add(size as u64);
+    (*work <= MAX_WORK).then(|| match value {
+        CellValue::Text(text) => Cow::Borrowed(text.as_ref()),
+        value => Cow::Owned(value.to_plain_string()),
+    })
+}
+
+impl ReadyCondition {
+    pub(crate) fn new(condition: &Condition) -> Self {
+        let wanted = condition.value.trim();
+        Self {
+            compare: condition.compare,
+            wanted: wanted.to_owned(),
+            lower: wanted.to_lowercase(),
+            number: number(wanted),
+            pattern: Pattern::new(&condition.value),
         }
-        let is_equal = || match value {
-            // A number has no parts, so a pattern does not find it.
-            CellValue::Number(n) => number(wanted) == Some(*n) || shown() == wanted,
-            _ => !is_blank && matches_pattern(&self.value, &text),
-        };
-        let order = || match (value, number(wanted)) {
-            (CellValue::Number(n), Some(wanted)) => n.partial_cmp(&wanted),
-            (CellValue::Text(_) | CellValue::RichText(_), None) if !is_blank => {
-                Some(text.to_lowercase().cmp(&wanted.to_lowercase()))
+    }
+
+    /// `shown` gives the text that the cell shows. All cells share the work, and `None` says
+    /// that there was too much of it.
+    pub(crate) fn matches(
+        &self,
+        value: &CellValue,
+        shown: impl Fn() -> String,
+        work: &mut u64,
+    ) -> Option<bool> {
+        let pattern = self.pattern.as_ref()?;
+        if let CellValue::Number(n) = value {
+            return Some(self.matches_number(*n, shown));
+        }
+        if self.wanted.is_empty() {
+            let is_blank = match value {
+                CellValue::Text(text) => text.is_empty(),
+                value => text_of(value, work)?.is_empty(),
+            };
+            return Some(self.is_right(is_blank, None));
+        }
+        let text = text_of(value, work)?;
+        let is_text = matches!(value, CellValue::Text(_) | CellValue::RichText(_));
+        let is_blank = text.is_empty();
+        Some(match self.compare {
+            FilterCompare::Equal | FilterCompare::NotEqual => {
+                let is_equal = !is_blank && pattern.matches(&text, work, MAX_WORK)?;
+                self.is_right(is_equal, None)
             }
-            _ => None,
+            _ => {
+                let has_order = is_text && !is_blank && self.number.is_none();
+                let order = has_order.then(|| text.to_lowercase().cmp(&self.lower));
+                self.is_right(false, order)
+            }
+        })
+    }
+
+    /// A number has no parts, so a pattern does not find it.
+    fn matches_number(&self, n: f64, shown: impl Fn() -> String) -> bool {
+        if self.wanted.is_empty() {
+            return self.is_right(false, None);
+        }
+        let is_wanted = match self.compare {
+            FilterCompare::Equal | FilterCompare::NotEqual => {
+                self.number == Some(n) || shown() == self.wanted
+            }
+            _ => false,
         };
+        let order = self.number.and_then(|wanted| n.partial_cmp(&wanted));
+        self.is_right(is_wanted, order)
+    }
+
+    fn is_right(&self, is_equal: bool, order: Option<Ordering>) -> bool {
+        use FilterCompare as C;
         match self.compare {
-            C::Equal => is_equal(),
-            C::NotEqual => !is_equal(),
-            C::Greater => order().is_some_and(|o| o.is_gt()),
-            C::GreaterOrEqual => order().is_some_and(|o| o.is_ge()),
-            C::Less => order().is_some_and(|o| o.is_lt()),
-            C::LessOrEqual => order().is_some_and(|o| o.is_le()),
+            C::Equal => is_equal,
+            C::NotEqual => !is_equal,
+            C::Greater => order.is_some_and(Ordering::is_gt),
+            C::GreaterOrEqual => order.is_some_and(Ordering::is_ge),
+            C::Less => order.is_some_and(Ordering::is_lt),
+            C::LessOrEqual => order.is_some_and(Ordering::is_le),
         }
     }
 }

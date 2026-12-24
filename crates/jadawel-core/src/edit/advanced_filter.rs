@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Copy the rows of a list for which the conditions in other cells are true.
 use super::*;
-use crate::filter::{Condition, FilterTest};
+use crate::filter::{Condition, FilterTest, ReadyCondition};
 use crate::Clip;
 
 pub const LIST_MESSAGE: &str = "Give a list with column titles and at least one row below them.";
@@ -17,8 +17,12 @@ fn refuse(message: &str) -> JadawelError {
     JadawelError::MalformedContent(message.into())
 }
 
+fn too_large() -> JadawelError {
+    JadawelError::SecurityLimit("Filter exceeds the range limit.".into())
+}
+
 /// One row of conditions: all of them must be true. They have the number of their column.
-type Conditions = Vec<(u32, Condition)>;
+type Conditions = Vec<(u32, ReadyCondition)>;
 
 /// A condition as it stands in a cell: `>1000`, `<>Cairo`, `=Cairo`, or the start of a text.
 fn read_condition(wb: &Workbook, value: &CellValue) -> Result<Option<Condition>> {
@@ -82,6 +86,7 @@ impl EditSession {
                 };
                 if let Some(condition) = read_condition(&self.wb, &cell.value)? {
                     let place = place.ok_or_else(|| refuse(CRITERIA_MESSAGE))?;
+                    let condition = ReadyCondition::new(&condition);
                     conditions.push((list.start_col + place as u32, condition));
                 }
             }
@@ -119,16 +124,29 @@ impl EditSession {
         };
         let checks = size(criteria).saturating_mul((list.end_row - list.start_row) as usize);
         if size(list) > MAX_RANGE_EDIT_CELLS || checks > MAX_CHECKS {
-            return Err(JadawelError::SecurityLimit(
-                "Filter exceeds the range limit.".into(),
-            ));
+            return Err(too_large());
         }
         let any = self.read_criteria(index, list, criteria)?;
         let sheet = &self.wb.sheets[index];
-        let is_true = |row: u32, (col, condition): &(u32, Condition)| {
+        let mut work = 0;
+        let mut is_true = |row: u32, (col, condition): &(u32, ReadyCondition)| {
             let value = sheet.get_cell(row, *col);
             let value = value.map_or(&CellValue::Empty, |cell| &cell.value);
-            condition.matches(value, || sheet.formatted_cell_text(row, *col, &self.wb))
+            let shown = || sheet.formatted_cell_text(row, *col, &self.wb);
+            let result = condition.matches(value, shown, &mut work);
+            result.ok_or_else(too_large)
+        };
+        let mut matches = |row: u32| -> Result<bool> {
+            for all in &any {
+                let mut is_right = true;
+                for one in all {
+                    is_right = is_right && is_true(row, one)?;
+                }
+                if is_right {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         };
         let mut seen = HashSet::new();
         let mut is_new = |row: u32| {
@@ -142,16 +160,14 @@ impl EditSession {
         };
         let mut rows = vec![list.start_row];
         for row in list.start_row + 1..=list.end_row {
-            let matches = |all: &Conditions| all.iter().all(|one| is_true(row, one));
-            if !sheet.filtered_out(row) && any.iter().any(matches) && is_new(row) {
+            if !sheet.filtered_out(row) && matches(row)? && is_new(row) {
                 rows.push(row);
             }
         }
         let target = self.copy_target(index, [list, criteria], to, rows.len() as u32)?;
-        let lines: Vec<_> = rows.iter().map(|&row| row..=row).collect();
+        // The titles are copied even when their row is hidden.
         let cols = list.start_col..=list.end_col;
-        let cols = std::slice::from_ref(&cols);
-        let mut clip = Clip::copy_areas(&self.wb, &self.wb.sheets[index], &lines, cols);
+        let mut clip = Clip::copy_rows(&self.wb, &self.wb.sheets[index], &rows, cols);
         clip.keep_values();
         self.paste(index, target, &clip, PasteMode::All)?;
         Ok(rows.len() - 1)

@@ -89,22 +89,5 @@ impl DateGroup {
 
 /// Whether a number format shows a day of the Gregorian calendar.
 pub fn is_date(code: &str) -> bool {
-    if !crate::numfmt::is_date_time_format(code) || crate::numfmt::is_hijri(code) {
-        return false;
-    }
-    let mut quoted = false;
-    let mut in_brackets = false;
-    let mut letters = String::new();
-    for c in code.to_ascii_lowercase().chars() {
-        match c {
-            '"' => quoted = !quoted,
-            '[' => in_brackets = true,
-            ']' => in_brackets = false,
-            c if !quoted && !in_brackets => letters.push(c),
-            _ => {}
-        }
-    }
-    let has = |c: char| letters.contains(c);
-    // An m beside hours or seconds stands for minutes.
-    has('y') || has('d') || (has('m') && !has('h') && !has('s'))
+    crate::numfmt::is_calendar_date(code) && !crate::numfmt::is_hijri(code)
 }
