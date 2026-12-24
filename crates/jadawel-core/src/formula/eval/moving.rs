@@ -244,6 +244,7 @@ pub(super) fn guess(
         blocks: HashMap::new(),
         too_long: Vec::new(),
         fillers: HashMap::new(),
+        ranks: Default::default(),
         circular: &none,
         seed: 0,
     };
