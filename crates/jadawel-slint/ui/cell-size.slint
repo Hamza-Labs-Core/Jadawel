@@ -25,7 +25,8 @@ export global CellSize {
     pure callback place(float, float) -> int;
     callback press(float, float, bool) -> bool;
     callback drag(float, float);
-    callback release();
+    /// `true` after columns or rows were selected.
+    callback release() -> bool;
     callback cancel();
     /// Fit the size at the edge under the pointer. `false` outside the headers.
     callback fit-at(float, float) -> bool;

@@ -109,13 +109,16 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
     let weak = win.as_weak();
     let model = editor.clone();
     sizes.on_release(move || {
-        if let Some(w) = weak.upgrade() {
-            let mut e = model.borrow_mut();
-            if let Some(result) = e.release_header() {
-                e.finish(&w, result);
-            }
-            e.show_held(&w);
+        let Some(w) = weak.upgrade() else {
+            return false;
+        };
+        let mut e = model.borrow_mut();
+        let is_selected = matches!(e.held, Some(Held::Select { .. }));
+        if let Some(result) = e.release_header() {
+            e.finish(&w, result);
         }
+        e.show_held(&w);
+        is_selected
     });
     let weak = win.as_weak();
     let model = editor.clone();

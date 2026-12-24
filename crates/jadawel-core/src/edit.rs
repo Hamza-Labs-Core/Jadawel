@@ -7,6 +7,7 @@ mod cell_change;
 pub(crate) mod copy_rules;
 mod cut;
 mod format;
+mod paint;
 mod paste;
 mod replace;
 mod rules;
@@ -53,6 +54,9 @@ pub use cut::{MOVE_FILTER_MESSAGE, MOVE_HEADER_MESSAGE, MOVE_SPACE_MESSAGE};
 pub use format::{
     font_size, number_format_is_valid, shown_borders, BorderPatch, CELL_FORMATS_MESSAGE,
     NUMBER_FORMAT_MESSAGE,
+};
+pub use paint::{
+    CellLook, PaintReport, PAINT_SIZE_MESSAGE, PAINT_SPACE_MESSAGE, PAINT_WHOLE_MESSAGE,
 };
 pub use paste::{
     PasteMode, PasteReport, ARRAY_IN_TABLE_MESSAGE, PASTE_ARRAY_FILTER_MESSAGE,

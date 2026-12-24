@@ -70,11 +70,12 @@ pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
 impl Editor {
     /// The picked cells stay in the formula, and are no longer marked.
     pub(super) fn forget_pick(&mut self, w: &Window) -> bool {
-        self.viewport.pointed = None;
         w.set_pointed("".into());
         let Some(pick) = self.pick.take() else {
+            // The frame may be around the cells of a copied format.
             return false;
         };
+        self.viewport.pointed = None;
         // On another sheet than the formula's they stay selected, for the next arrow or a command.
         if self.home.is_some() && pick.sheet == self.sheet {
             self.viewport.selection = Some(pick.cells);

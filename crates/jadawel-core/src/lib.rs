@@ -47,8 +47,8 @@ pub use accepted::AcceptedLosses;
 pub use clipboard::Clip;
 pub use clock::{CalcClock, CalcContext, CivilDate, ClockError, SystemClock};
 pub use edit::{
-    read_rule_areas, rule_areas_text, BorderPatch, EditSession, FillDirection, PasteMode,
-    PasteReport, StylePatch,
+    read_rule_areas, rule_areas_text, BorderPatch, CellLook, EditSession, FillDirection,
+    PaintReport, PasteMode, PasteReport, StylePatch,
 };
 pub use error::{JadawelError, Result};
 pub use excel_kind::ExcelKind;

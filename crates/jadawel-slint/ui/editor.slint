@@ -196,6 +196,18 @@ export component JadawelEditor inherits Window {
     in-out property <string> parameter;
     in-out property <string> dialog;
     in-out property <string> message;
+    /// The cells whose formatting the next ones get, and whether it stays on after that.
+    in property <string> brush-cells;
+    in property <bool> brush-kept;
+    /// The cells that just got it, for screen readers.
+    in property <string> brush-done;
+    /// The button (""), and "apply" or "stop".
+    callback use-brush(string) -> bool;
+    private property <string> brush-note: root.brush-cells == "" ? ""
+        : root.brush-kept ? (root.ui-rtl ? "تنسيق \u{2066}" + root.brush-cells + "\u{2069} منسوخ لكل ما تحدده، حتى تضغط Esc."
+            : "Formatting of " + root.brush-cells + " copied for everything you select, until you press Esc.")
+        : (root.ui-rtl ? "نُسخ تنسيق \u{2066}" + root.brush-cells + "\u{2069}. حدد الخلايا التي تأخذه، أو اضغط Esc للإلغاء."
+            : "Formatting of " + root.brush-cells + " copied. Select the cells that get it, or press Esc to cancel.");
     /// The cells that were cut and move with the next paste.
     in property <string> cut-cells;
     private property <string> cut-note: root.cut-cells == "" ? ""
@@ -267,11 +279,12 @@ export component JadawelEditor inherits Window {
         columns-chart.focus();
     }
     function show-filter(offset: int) {
-        if !root.update-asking && root.action(EditAction.prepare-filter,offset) {
+        if root.update-asking { return; }
+        if root.action(EditAction.prepare-filter,offset) {
             root.dialog = "filter";
             root.value-index = 0;
             if root.filter-preserved { clear-filter.focus(); } else { choices.focus(); }
-        }
+        } else { root.leave-command(false); }
     }
     function apply-data(action: EditAction, arg: int) {
         if root.action(action,arg) { root.dismiss(); }
@@ -464,7 +477,8 @@ export component JadawelEditor inherits Window {
     }
     /// The table of the active cell, or a new one of the selected cells.
     public function open-table() {
-        if (root.update-installing || root.read-only || root.dialog != "" || !TableForm.open()) { return; }
+        if (root.update-installing || root.read-only || root.dialog != "") { return; }
+        if (!TableForm.open()) { root.leave-command(false); return; }
         root.dialog = "table";
         tables.open();
     }
@@ -805,6 +819,7 @@ export component JadawelEditor inherits Window {
         { id: 40, ar: "بحث في الورقة", en: "Find in sheet", keys: "Ctrl+F" },
         { id: 47, ar: "قص الخلايا المحددة", en: "Cut selected cells", keys: "Ctrl+X" },
         { id: 41, ar: "نسخ الخلايا المحددة", en: "Copy selected cells", keys: "Ctrl+C" },
+        { id: 82, ar: "نسخ التنسيق", en: "Copy formatting", keys: "Ctrl+Shift+C" },
         { id: 43, ar: "لصق", en: "Paste", keys: "Ctrl+V" },
         { id: 44, ar: "لصق القيم فقط", en: "Paste values only", keys: "Ctrl+Shift+V" },
         { id: 45, ar: "تعبئة إلى الأسفل", en: "Fill down", keys: "Ctrl+D" },
@@ -843,6 +858,11 @@ export component JadawelEditor inherits Window {
         { id: 80, ar: "التنسيق الشرطي", en: "Conditional formatting", keys: "" },
         { id: 81, ar: "نتائج قد تكون قديمة", en: "Results that may be out of date", keys: "" },
     ];
+    function press-brush() {
+        if (root.update-installing) { return; }
+        root.use-brush("");
+        root.focus-work(false);
+    }
     public function run-command(id: int) {
         if id == 35 { root.show-chart(); return; }
         if id == 34 { root.show-filter(0); return; }
@@ -859,6 +879,7 @@ export component JadawelEditor inherits Window {
         if (id == 81) { root.open-old-results(); return; }
         if (id == 79) { TableForm.convert(); root.focus-work(false); return; }
         if (id == 41) { root.copy-selection(); root.focus-work(false); return; }
+        if (id == 82) { root.press-brush(); return; }
         if (id == 42) { root.open-about(); return; }
         if (id == 50) { root.run-format("underline",""); return; }
         if (id == 51) { root.run-format("strikethrough",""); return; }
@@ -1210,6 +1231,10 @@ export component JadawelEditor inherits Window {
                 }
                 return accept;
             }
+            if (root.brush-cells != "" && grid-keys.has-focus) {
+                if (ev.text == Key.Escape) { root.use-brush("stop"); return accept; }
+                if (ev.text == Key.Return) { root.use-brush("apply"); return accept; }
+            }
             if (ev.text == Key.Escape) { root.run-action(EditAction.cancel,0); return accept; }
             if (ev.text == Key.Return) { root.move-cell(ev.modifiers.shift ? -1 : 1,0,false); return accept; }
             if (ev.text == Key.Tab || ev.text == Key.Backtab) {
@@ -1311,10 +1336,13 @@ export component JadawelEditor inherits Window {
                 if tools.width >= 998px: IconButton { x: tools.start(682px,28px); y: 8px; icon: JadawelIcons.paste; enabled: !root.update-installing && !root.read-only;
                     text: root.ui-rtl ? "لصق" : "Paste";
                     clicked => { root.run-action(EditAction.paste,0); } }
-                if tools.width >= 998px: IconButton { x: tools.start(716px,28px); y: 8px; icon: JadawelIcons.fill-down; enabled: !root.update-installing && !root.read-only;
+                if tools.width >= 998px: IconButton { x: tools.start(716px,28px); y: 8px; icon: JadawelIcons.brush; checked: root.brush-cells != ""; enabled: !root.update-installing && !root.read-only;
+                    text: root.ui-rtl ? "نسخ التنسيق" : "Copy formatting";
+                    clicked => { root.press-brush(); } }
+                if tools.width >= 998px: IconButton { x: tools.start(750px,28px); y: 8px; icon: JadawelIcons.fill-down; enabled: !root.update-installing && !root.read-only;
                     text: root.ui-rtl ? "تعبئة إلى الأسفل" : "Fill down";
                     clicked => { root.run-action(EditAction.fill-down,0); } }
-                if tools.width >= 998px: IconButton { x: tools.start(750px,28px); y: 8px; icon: root.sheet-rtl ? JadawelIcons.fill-left : JadawelIcons.fill-right; enabled: !root.update-installing && !root.read-only;
+                if tools.width >= 998px: IconButton { x: tools.start(784px,28px); y: 8px; icon: root.sheet-rtl ? JadawelIcons.fill-left : JadawelIcons.fill-right; enabled: !root.update-installing && !root.read-only;
                     text: root.ui-rtl ? root.fill-across-ar : root.fill-across-en;
                     clicked => { root.run-action(EditAction.fill-right,0); } }
                 // The page and the quick formats are at the opposite end.
@@ -1443,16 +1471,17 @@ export component JadawelEditor inherits Window {
                             : ["Column width","Best fit columns","Hide columns","Unhide columns","Row height","Best fit rows","Hide rows","Unhide rows"][i];
                         clicked => { if (mod(i, 4) == 0) { root.open-size(i == 0); } else { root.run-size(kind,""); } }
                     }
-                    // Cut, copy, paste and paste values, then fill down and fill across.
-                    for id[i] in [47,41,43,44,45,46]: IconButton {
+                    // Cut, copy, paste and paste values, then copy formatting, fill down and fill across.
+                    for id[i] in [47,41,43,44,82,45,46]: IconButton {
                         private property <int> column: mod(i, 4);
                         x: root.ui-rtl ? 204px - 32px - self.column * 38px : self.column * 38px;
                         y: i < 4 ? 200px : 240px; size: 32px;
                         enabled: !root.update-installing && (id == 41 || !root.read-only);
-                        icon: [JadawelIcons.cut,EditIcons.copy,JadawelIcons.paste,JadawelIcons.paste-values,JadawelIcons.fill-down,
+                        icon: [JadawelIcons.cut,EditIcons.copy,JadawelIcons.paste,JadawelIcons.paste-values,JadawelIcons.brush,JadawelIcons.fill-down,
                             root.sheet-rtl ? JadawelIcons.fill-left : JadawelIcons.fill-right][i];
-                        text: root.ui-rtl ? ["قص","نسخ","لصق","لصق القيم فقط","تعبئة إلى الأسفل",root.fill-across-ar][i]
-                            : ["Cut","Copy","Paste","Paste values only","Fill down",root.fill-across-en][i];
+                        text: root.ui-rtl ? ["قص","نسخ","لصق","لصق القيم فقط","نسخ التنسيق","تعبئة إلى الأسفل",root.fill-across-ar][i]
+                            : ["Cut","Copy","Paste","Paste values only","Copy formatting","Fill down",root.fill-across-en][i];
+                        checked: id == 82 && root.brush-cells != "";
                         clicked => { root.run-command(id); }
                     }
                 }
@@ -1535,7 +1564,7 @@ export component JadawelEditor inherits Window {
                         if (root.update-installing) { return accept; }
                         if (root.dialog != "" || ev.modifiers.alt) { return reject; }
                         if (ev.modifiers.control || ev.modifiers.meta) {
-                            if (Keyboard.is(ev.text,"c","ؤ")) { root.copy-selection(); return accept; }
+                            if (Keyboard.is(ev.text,"c","ؤ")) { if (ev.modifiers.shift) { root.press-brush(); } else { root.copy-selection(); } return accept; }
                             if (Keyboard.is(ev.text,"x","ء")) { root.run-action(EditAction.cut,0); return accept; }
                             if (Keyboard.is(ev.text,"v","ر")) { root.run-action(EditAction.paste,ev.modifiers.shift ? 1 : 0); return accept; }
                             if (Keyboard.is(ev.text,"d","ي")) { root.run-action(EditAction.fill-down,0); return accept; }
@@ -1594,7 +1623,7 @@ export component JadawelEditor inherits Window {
                             return;
                         }
                         if (ev.kind != PointerEventKind.down && CellSize.held) {
-                            if (ev.kind == PointerEventKind.up) { CellSize.release(); }
+                            if (ev.kind == PointerEventKind.up && CellSize.release() && root.brush-cells != "") { root.use-brush("apply"); }
                             if (ev.kind == PointerEventKind.cancel) { CellSize.cancel(); }
                             return;
                         }
@@ -1609,13 +1638,19 @@ export component JadawelEditor inherits Window {
                             root.formats-open = false;
                             root.selecting = false;
                             root.focus-work(false);
+                            // The corner is not held, and selects the whole sheet.
+                            if (root.brush-cells != "" && !CellSize.held && grid-keys.has-focus) { root.use-brush("apply"); }
                             return;
                         }
                         if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
                             root.formats-open = false;
                             root.selecting = root.pick(self.mouse-x / 1px,self.mouse-y / 1px,ev.modifiers.shift);
                             if (root.selecting) { root.focus-grid(); }
-                        } else if (ev.kind == PointerEventKind.up) { root.selecting = false; }
+                        } else if (ev.kind == PointerEventKind.up) {
+                            // Not in an open cell: a click there, or the end of the double click that opened it.
+                            if (root.selecting && grid-keys.has-focus && root.pointed == "" && root.brush-cells != "") { root.use-brush("apply"); }
+                            root.selecting = false;
+                        }
                     }
                     moved => {
                         root.chart-hover = self.pressed ? "" : root.chart-tip(self.mouse-x / 1px, self.mouse-y / 1px);
@@ -1706,6 +1741,19 @@ export component JadawelEditor inherits Window {
                 Rectangle {
                     width: 1px; height: 1px;
                     accessible-role: text;
+                    accessible-label: root.brush-note;
+                    accessible-live-region: root.brush-note == "" ? AccessibleLiveness.off : AccessibleLiveness.polite;
+                }
+                Rectangle {
+                    width: 1px; height: 1px;
+                    accessible-role: text;
+                    accessible-label: root.brush-done == "" ? "" : root.ui-rtl ? "أخذت الخلايا \u{2066}" + root.brush-done + "\u{2069} التنسيق."
+                        : "Formatting applied to " + root.brush-done + ".";
+                    accessible-live-region: root.brush-done == "" ? AccessibleLiveness.off : AccessibleLiveness.polite;
+                }
+                Rectangle {
+                    width: 1px; height: 1px;
+                    accessible-role: text;
                     accessible-label: root.pointed == "" ? ""
                         : (root.ui-rtl ? "الخلايا المختارة: " : "Cells picked: ") + root.pointed;
                     // Off without cells, or the end of the picking would be said as an empty text.
@@ -1754,7 +1802,7 @@ export component JadawelEditor inherits Window {
                     color: Tokens.ink-body; font-size: 12px; overflow: elide;
                     text: (root.mode-name == "" ? "" : root.mode-name + "   ·   ")
                         + (root.home-cell == "" ? "" : (root.ui-rtl ? "الصيغة في " : "Formula in ") + root.home-cell + "   ·   ")
-                        + (root.cut-note != "" ? root.cut-note : root.sheet-name + (root.filled-note == "" ? "" : "   ·   " + root.filled-note)
+                        + (root.brush-note != "" ? root.brush-note : root.cut-note != "" ? root.cut-note : root.sheet-name + (root.filled-note == "" ? "" : "   ·   " + root.filled-note)
                         + (root.count == "" ? "" :
                         (root.ui-rtl ? "   ·   العدد: " : "   ·   Count: ") + root.count)
                         + (root.selection-sum == "" ? "" :
@@ -2078,10 +2126,13 @@ export component JadawelEditor inherits Window {
     }
     public function save-as() {
         if root.update-installing || !root.commit-to-save() { return; }
+        // The field of the cell is gone when the system's window closes.
+        if !root.update-asking { root.leave-command(true); }
         if !root.ask-save(false) { root.open-dialog("save",root.save-path); }
     }
     public function export() {
         if root.update-installing || root.update-asking || !root.action(EditAction.commit,0) { return; }
+        root.leave-command(true);
         if !root.ask-save(true) { root.open-dialog("export",root.export-path); }
     }
     /// Save as, or export to, the file chosen in the system's window. What it
