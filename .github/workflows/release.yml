@@ -27,11 +27,11 @@ permissions:
 jobs:
   release:
     # kit-ref must name the same Maktab-Kit ref as `uses:`.
-    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/release.yml@adb0407ac5b1bc77fbeffe2bff29ec54baa2b8fc
+    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/release.yml@v0.9.37
     permissions:
       contents: write
     with:
-      kit-ref: adb0407ac5b1bc77fbeffe2bff29ec54baa2b8fc
+      kit-ref: v0.9.37
       app-name: Jadawel
       app-name-ar: جداول
       package: jadawel
