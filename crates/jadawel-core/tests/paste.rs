@@ -3,10 +3,11 @@
 use jadawel_core::{
     clipboard::marker_of,
     model::{
-        BorderLineStyle, CellError, CellValue, ChartKind, Color, HorizontalAlign, MergedRange,
+        BorderLineStyle, Cell, CellError, CellValue, ChartKind, Color, HorizontalAlign, MergedRange,
     },
+    special_cells,
     table::TableCreateOptions,
-    write_xlsx, Clip, EditSession, FillDirection, PasteMode, StylePatch,
+    write_xlsx, Clip, EditSession, FillDirection, PasteMode, Special, StylePatch,
 };
 
 mod cells;
@@ -686,6 +687,96 @@ fn several_areas_are_copied_close_together() {
     assert_eq!(shown(&s, "I1"), "x");
     let merged = &s.workbook().sheets[0].merged_cells;
     assert!(merged.contains(&at("H2:I2")), "{merged:?}");
+}
+
+#[test]
+fn results_stay_beside_their_cells_when_a_row_between_them_is_left_out() {
+    let mut s = session(&[
+        ("A1", "=SEQUENCE(5)"),
+        ("B1", "a"),
+        ("B2", "b"),
+        ("B3", "c"),
+        ("B4", "d"),
+        ("B5", "e"),
+        ("B6", "f"),
+    ]);
+    let copy = |s: &EditSession, rows: &[_]| {
+        let cols = std::slice::from_ref(&(0..=1));
+        Clip::copy_areas(s.workbook(), &s.workbook().sheets[0], rows, cols)
+    };
+    // Row 3 is hidden. The formula would fill one more row than there is.
+    let clip = copy(&s, &[0..=1, 3..=5]);
+    assert!(paste(&mut s, "D1", &clip).arrays_as_values > 0);
+    assert_eq!(column(&s, "D", 1..=5), ["1", "2", "4", "5", ""]);
+    assert_eq!(column(&s, "E", 1..=5), ["a", "b", "d", "e", "f"]);
+    assert_eq!(formula(&s, "D1"), "");
+    // Row 5 is hidden, and another one comes after it.
+    let clip = copy(&s, &[0..=3, 5..=5]);
+    paste(&mut s, "G1", &clip);
+    assert_eq!(column(&s, "G", 1..=6), ["1", "2", "3", "4", "", ""]);
+    // With all of its rows it is a formula again, whatever is left out below.
+    let clip = copy(&s, &[0..=4, 7..=7]);
+    assert_eq!(paste(&mut s, "J1", &clip).arrays_as_values, 0);
+    assert_eq!(formula(&s, "J1"), "SEQUENCE(5)");
+    assert_eq!(column(&s, "J", 1..=6), ["1", "2", "3", "4", "5", ""]);
+}
+
+#[test]
+fn a_merged_cell_is_copied_without_its_hidden_column() {
+    let mut s = session(&[("A1", "Title"), ("A2", "1"), ("C2", "hidden"), ("E2", "5")]);
+    merge(&mut s, "A1:E1");
+    s.hide_cols(0, 2..=2).unwrap();
+    let clip = {
+        let wb = s.workbook();
+        let rows = std::slice::from_ref(&(0..=1));
+        Clip::copy_areas(wb, &wb.sheets[0], rows, &[0..=1, 3..=4])
+    };
+    paste(&mut s, "G1", &clip);
+    assert_eq!(
+        (shown(&s, "G1"), shown(&s, "J2")),
+        ("Title".into(), "5".into())
+    );
+    let merged = &s.workbook().sheets[0].merged_cells;
+    assert!(merged.contains(&at("G1:J1")), "{merged:?}");
+}
+
+#[test]
+fn a_large_filtered_list_is_copied_quickly() {
+    let mut wb = session(&[]).workbook().clone();
+    let sheet = &mut wb.sheets[0];
+    for row in 0..20_000 {
+        for col in 0..10 {
+            // One column is blank.
+            if col != 4 {
+                let cell = Cell {
+                    value: CellValue::Number(f64::from(row * 10 + col)),
+                    ..Cell::default()
+                };
+                sheet.set_cell(row, col, cell);
+            }
+        }
+        if row % 4 != 0 {
+            sheet.rows.entry(row).or_default().hidden = true;
+            sheet
+                .merged_cells
+                .push(MergedRange::clamped(row, 7, row, 8));
+        }
+    }
+    let limit = std::time::Duration::from_secs(20);
+    let start = std::time::Instant::now();
+    let sheet = &wb.sheets[0];
+    let shown = special_cells(sheet, &[at("A1:J20000")], Special::Visible).unwrap();
+    assert_eq!(shown.len(), 5000);
+    let rows: Vec<_> = shown.iter().map(|a| a.start_row..=a.end_row).collect();
+    let clip = Clip::copy_areas(&wb, sheet, &rows, std::slice::from_ref(&(0..=9)));
+    assert_eq!((clip.rows(), clip.cols()), (5000, 10));
+    assert!(start.elapsed() < limit);
+
+    let start = std::time::Instant::now();
+    let blanks = special_cells(sheet, &shown, Special::Blanks).unwrap();
+    assert!(start.elapsed() < limit);
+    assert_eq!(blanks.len(), 5000);
+    assert_eq!((blanks[1], blanks[4999]), (at("E5"), at("E19997")));
 }
 
 #[test]

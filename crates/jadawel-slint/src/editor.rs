@@ -1291,7 +1291,7 @@ impl Editor {
 
     /// The first and last row and column that an action is for.
     fn selected_cells(&self) -> (u32, u32, u32, u32) {
-        corners(self.selection().area_on(self.current()))
+        corners(self.viewport.cells_of(self.selection(), self.current()))
     }
 
     /// The cell that typing goes to: of a merged cell, the one that holds its value.

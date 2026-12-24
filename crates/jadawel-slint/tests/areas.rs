@@ -402,6 +402,51 @@ fn visible_cells_are_copied_without_the_hidden_ones() {
     }
 }
 
+#[test]
+fn a_merged_cell_does_not_bring_hidden_cells_back() {
+    for down in [false, true] {
+        let at = |line: u32, along: u32| if down { (line, along) } else { (along, line) };
+        let mut s = EditSession::new_blank(false);
+        for line in 0..5 {
+            for along in 1..10 {
+                let (row, col) = at(line, along);
+                s.set_cell_input(0, row, col, "100").unwrap();
+            }
+        }
+        s.set_cell_input(0, 0, 0, "Title").unwrap();
+        let (row, col) = at(4, 0);
+        s.merge_cells(0, 0, 0, row, col).unwrap();
+        if down {
+            s.hide_rows(0, 2..=2).unwrap();
+        } else {
+            s.hide_cols(0, 2..=2).unwrap();
+        }
+        let (w, clipboard) = window(s, false);
+        go(&w, if down { "A1:J5" } else { "A1:E10" });
+        press(&w, &[Key::Alt.into(), ";".into()]);
+        assert_eq!(w.get_area_count(), 2);
+        assert_eq!(w.get_selection_sum(), "3,600");
+        press(&w, &[Key::Control.into(), "c".into()]);
+        assert_eq!(w.get_message(), "");
+        let text = clipboard.read().unwrap().text.unwrap();
+        let columns: Vec<_> = text.split('\n').map(|l| l.split('\t').count()).collect();
+        assert_eq!(columns, if down { vec![10; 4] } else { vec![4; 10] });
+        press(&w, &[Key::Delete.into()]);
+        assert!(w
+            .global::<CellSize>()
+            .invoke_apply("select-all".into(), "".into()));
+        assert_eq!(
+            w.get_selection_sum(),
+            "900",
+            "the hidden cells are still there"
+        );
+        // Selected in the usual way, merged cells are whole again.
+        go(&w, "A1:B2");
+        assert_eq!(w.get_area_count(), 0);
+        assert_eq!(w.get_selection_sum(), "100");
+    }
+}
+
 /// Delete must not empty cells that nobody selected any more.
 #[test]
 fn areas_do_not_come_back() {

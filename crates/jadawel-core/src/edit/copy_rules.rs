@@ -29,8 +29,6 @@ pub(crate) struct CopiedRules {
 
 #[derive(Debug, Clone, PartialEq)]
 struct CopiedRule {
-    /// Its place in the order of the sheet.
-    order: usize,
     info: RuleInfo,
     says: Says,
     /// Where it applies in the copy, counted from its first row and column.
@@ -64,7 +62,7 @@ impl CopiedRules {
         range: MergedRange,
         rows: impl Fn(u32, u32) -> Option<(u32, u32)>,
     ) -> Self {
-        let part = |area: &MergedRange| {
+        Self::placed(wb, sheet, |area| {
             if !ranges_intersect(*area, range) {
                 return None;
             }
@@ -78,7 +76,15 @@ impl CopiedRules {
                 start_col: area.start_col.max(range.start_col) - range.start_col,
                 end_col: area.end_col.min(range.end_col) - range.start_col,
             })
-        };
+        })
+    }
+
+    /// `place` gives the part of an area that is copied, where it is in the copy.
+    pub fn placed(
+        wb: &Workbook,
+        sheet: usize,
+        place: impl Fn(&MergedRange) -> Option<MergedRange>,
+    ) -> Self {
         let xml = crate::keep::sheet_with_rules(wb, sheet);
         let rules = xml.map_or_else(Vec::new, |xml| {
             let texts = in_text(&xml, SOMEWHERE);
@@ -91,34 +97,15 @@ impl CopiedRules {
             sheet: wb.sheets[sheet].name.to_string(),
             // Those of a pivot table belong to it.
             rules: rules
-                .enumerate()
-                .filter(|(_, (_, info))| !info.is_pivot)
-                .map(|(order, (says, info))| CopiedRule {
-                    order,
+                .filter(|(_, info)| !info.is_pivot)
+                .map(|(says, info)| CopiedRule {
                     says,
-                    parts: info.areas.iter().filter_map(part).collect(),
+                    parts: info.areas.iter().filter_map(&place).collect(),
                     info,
                 })
                 .filter(|rule| !rule.parts.is_empty())
                 .collect(),
         }
-    }
-
-    /// Add the rules of another copy from the same sheet, which starts at this row and column.
-    pub fn join(&mut self, other: Self, at: (u32, u32)) {
-        for mut rule in other.rules {
-            for part in &mut rule.parts {
-                part.start_row += at.0;
-                part.end_row += at.0;
-                part.start_col += at.1;
-                part.end_col += at.1;
-            }
-            match self.rules.iter_mut().find(|own| own.order == rule.order) {
-                Some(own) => own.parts.append(&mut rule.parts),
-                None => self.rules.push(rule),
-            }
-        }
-        self.rules.sort_by_key(|rule| rule.order);
     }
 
     /// Whether a rule has a formula. It no longer fits once cells have moved.

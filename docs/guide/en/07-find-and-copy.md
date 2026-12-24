@@ -132,7 +132,7 @@ Open the command field with <kbd>Ctrl+K</kbd> and type “special”. Then choos
 | **Go to special: constants** | Numbers, text and dates that were typed |
 | **Go to special: formulas** | Formulas, and the cells that they fill |
 | **Go to special: errors** | Cells that show an error, such as `#N/A` |
-| **Go to special: visible cells only** | All cells, without hidden rows and columns. Or press <kbd>Alt+;</kbd> |
+| **Go to special: visible cells only** | All cells, without hidden rows and columns. Or press <kbd>Alt+;</kbd> (<kbd>Option+;</kbd> on a Mac) |
 | **Go to special: last cell** | The last cell with data |
 
 - Select a range first to look only there. If one cell is selected, the whole sheet counts.

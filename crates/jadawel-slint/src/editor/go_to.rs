@@ -153,6 +153,7 @@ impl Editor {
             })
         })?;
         self.select_all_of(&cells);
+        self.keep_exact();
         Ok(())
     }
 
@@ -170,6 +171,7 @@ impl Editor {
             self.viewport.selection = Some(first);
         }
         self.lay_out();
+        self.viewport.exact.clear();
         self.select_others(areas.collect());
         self.reveal();
     }

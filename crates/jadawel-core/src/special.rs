@@ -39,6 +39,11 @@ pub fn special_cells(
 ) -> Result<Vec<MergedRange>, NoSpecial> {
     let mut found = Vec::new();
     let filled = filled(sheet);
+    // Looked up once, because there can be thousands of areas.
+    let (hidden_rows, hidden_cols) = (hidden_rows(sheet), hidden_cols(sheet));
+    let results = |cell: &Cell| cell.array_range.filter(|_| cell.formula.is_some());
+    let arrays = Ranges::new(sheet.cells.values().filter_map(results));
+    let merges = Ranges::new(sheet.merged_cells.iter().copied());
     for area in within {
         let mut area = *area;
         if kind != Special::Visible {
@@ -50,7 +55,8 @@ pub fn special_cells(
             }
             (area.end_row, area.end_col) = (area.end_row.min(row), area.end_col.min(col));
         }
-        let (rows, cols) = (shown_rows(sheet, &area), shown_cols(sheet, &area));
+        let rows = without((area.start_row, area.end_row), &hidden_rows);
+        let cols = without((area.start_col, area.end_col), &hidden_cols);
         if kind == Special::Visible {
             if found.len() + rows.len() * cols.len() > MAX_AREAS {
                 return Err(NoSpecial::TooMany);
@@ -64,7 +70,8 @@ pub fn special_cells(
                 }));
             }
         } else {
-            search(sheet, area, (&rows, &cols), kind, &mut found)?;
+            let ranges = (&arrays, &merges);
+            search(sheet, area, (&rows, &cols), ranges, kind, &mut found)?;
         }
     }
     found.sort_by_key(|a| (a.start_row, a.start_col));
@@ -88,24 +95,25 @@ fn filled(sheet: &Sheet) -> Option<(u32, u32)> {
     })
 }
 
-fn shown_rows(sheet: &Sheet, area: &MergedRange) -> Vec<Lines> {
-    let rows = sheet.rows.range(area.start_row..=area.end_row);
-    let hidden = rows.filter(|(_, row)| row.hidden).map(|(&r, _)| (r, r));
-    let hidden = hidden.chain(sheet.hidden_row_ranges.iter().copied());
-    without((area.start_row, area.end_row), hidden.collect())
+fn hidden_rows(sheet: &Sheet) -> Vec<Lines> {
+    let rows = sheet.rows.iter().filter(|(_, row)| row.hidden);
+    let rows = rows.map(|(&r, _)| (r, r));
+    joined(
+        rows.chain(sheet.hidden_row_ranges.iter().copied())
+            .collect(),
+    )
 }
 
-fn shown_cols(sheet: &Sheet, area: &MergedRange) -> Vec<Lines> {
-    let cols = sheet.columns.range(area.start_col..=area.end_col);
-    let hidden = cols.filter(|(_, col)| col.hidden).map(|(&c, _)| (c, c));
-    without((area.start_col, area.end_col), hidden.collect())
+fn hidden_cols(sheet: &Sheet) -> Vec<Lines> {
+    let cols = sheet.columns.iter().filter(|(_, col)| col.hidden);
+    joined(cols.map(|(&c, _)| (c, c)).collect())
 }
 
-/// What is left of these lines.
-fn without((first, last): Lines, mut gone: Vec<Lines>) -> Vec<Lines> {
-    gone.sort_unstable();
+/// What is left of these lines without the others, which are in order.
+fn without((first, last): Lines, gone: &[Lines]) -> Vec<Lines> {
     let (mut left, mut next) = (Vec::new(), first);
-    for (from, to) in gone {
+    let start = gone.partition_point(|lines| lines.1 < first);
+    for &(from, to) in &gone[start..] {
         if from > last {
             break;
         }
@@ -147,6 +155,36 @@ fn joined(mut lines: Vec<Lines>) -> Vec<Lines> {
     lines
 }
 
+/// Ranges of the whole sheet. Those in one area are found without going through all.
+struct Ranges {
+    /// In the order of their first rows.
+    all: Vec<MergedRange>,
+    /// For each of them the last row of it and of all before it.
+    ends: Vec<u32>,
+}
+
+impl Ranges {
+    fn new(ranges: impl Iterator<Item = MergedRange>) -> Self {
+        let mut all: Vec<_> = ranges.collect();
+        all.sort_by_key(|range| range.start_row);
+        let ends = all.iter().scan(0, |last, range| {
+            *last = range.end_row.max(*last);
+            Some(*last)
+        });
+        let ends = ends.collect();
+        Self { all, ends }
+    }
+
+    fn within(&self, area: MergedRange) -> impl Iterator<Item = MergedRange> + '_ {
+        let first = self.ends.partition_point(|&end| end < area.start_row);
+        let last = self.all.partition_point(|r| r.start_row <= area.end_row);
+        let near = self.all.get(first..last).unwrap_or_default();
+        near.iter()
+            .copied()
+            .filter(move |range| ranges_intersect(*range, area))
+    }
+}
+
 /// Ranges that are gone through row by row.
 struct ByRow {
     all: std::iter::Peekable<std::vec::IntoIter<MergedRange>>,
@@ -154,9 +192,8 @@ struct ByRow {
 }
 
 impl ByRow {
-    fn new(ranges: impl Iterator<Item = MergedRange>, area: MergedRange) -> Self {
-        let mut all: Vec<_> = ranges.filter(|r| ranges_intersect(*r, area)).collect();
-        all.sort_by_key(|r| r.start_row);
+    fn new(ranges: &Ranges, area: MergedRange) -> Self {
+        let all: Vec<_> = ranges.within(area).collect();
         Self {
             all: all.into_iter().peekable(),
             now: Vec::new(),
@@ -181,12 +218,12 @@ fn search(
     sheet: &Sheet,
     area: MergedRange,
     (rows, cols): (&[Lines], &[Lines]),
+    (arrays, merges): (&Ranges, &Ranges),
     kind: Special,
     found: &mut Vec<MergedRange>,
 ) -> Result<(), NoSpecial> {
-    let results = |cell: &Cell| cell.array_range.filter(|_| cell.formula.is_some());
-    let mut arrays = ByRow::new(sheet.cells.values().filter_map(results), area);
-    let mut merges = ByRow::new(sheet.merged_cells.iter().copied(), area);
+    let mut arrays = ByRow::new(arrays, area);
+    let mut merged_in = ByRow::new(merges, area);
     let is_kind = |cell: &Cell, is_result: bool| {
         let is_formula = is_result || cell.formula.is_some();
         match kind {
@@ -202,7 +239,7 @@ fn search(
     let mut open: Vec<MergedRange> = Vec::new();
     for row in rows.iter().flat_map(|&(first, last)| first..=last) {
         let results = arrays.cols(row);
-        let merged = merges.cols(row);
+        let merged = merged_in.cols(row);
         let is_in = |lines: &[Lines], col: u32| {
             let at = lines.partition_point(|line| line.1 < col);
             lines.get(at).is_some_and(|line| line.0 <= col)
@@ -216,11 +253,11 @@ fn search(
         }
         let mut lines = joined(lines);
         if kind == Special::Blanks {
-            lines = without((area.start_col, area.end_col), lines);
+            lines = without((area.start_col, area.end_col), &lines);
         }
         // Merged cells are looked at as a whole, below.
         if !merged.is_empty() {
-            let rest = without((area.start_col, area.end_col), merged);
+            let rest = without((area.start_col, area.end_col), &merged);
             lines = among(&lines, &rest);
         }
         let lines = among(&lines, cols);
@@ -258,7 +295,7 @@ fn search(
     }
     found.append(&mut open);
 
-    for merge in &sheet.merged_cells {
+    for merge in merges.within(area) {
         let (row, col) = (merge.start_row, merge.start_col);
         let is_shown =
             |lines: &[Lines], line: u32| lines.iter().any(|l| l.0 <= line && line <= l.1);
@@ -269,7 +306,7 @@ fn search(
         let cell = sheet.get_cell(row, col);
         let is_it = cell.is_some_and(|cell| is_kind(cell, false));
         if is_it != (kind == Special::Blanks) {
-            found.push(*merge);
+            found.push(merge);
         }
     }
     match found.len() > MAX_AREAS {

@@ -89,7 +89,7 @@ impl Rect {
 
 /// Active selection state passed into layout so selection highlights are
 /// emitted directly in the display list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SelectionRange {
     pub anchor_row: u32,
     pub anchor_col: u32,
@@ -166,6 +166,9 @@ pub struct Viewport {
     pub selection: Option<SelectionRange>,
     /// More areas that are selected with it.
     pub more: Vec<SelectionRange>,
+    /// Those of them, or of `selection`, that are only the cells they say. The rest of a
+    /// merged cell does not come along, because it may be hidden.
+    pub exact: HashSet<SelectionRange>,
     pub find_matches: Vec<(u32, u32)>,
     pub current_find_match: Option<(u32, u32)>,
     /// The cells that one formula fills, if the active cell is among them.
@@ -185,6 +188,7 @@ impl Default for Viewport {
             show_headers: true,
             selection: Some(SelectionRange::single(0, 0)),
             more: Vec::new(),
+            exact: HashSet::new(),
             find_matches: Vec::new(),
             current_find_match: None,
             filled: None,
@@ -198,7 +202,16 @@ impl Viewport {
     fn selected(&self, sheet: &Sheet) -> Vec<MergedRange> {
         let more = self.more.iter().filter(|_| self.selection.is_some());
         let areas = self.selection.iter().chain(more);
-        areas.map(|area| area.area_on(sheet)).collect()
+        areas.map(|&area| self.cells_of(area, sheet)).collect()
+    }
+
+    /// The cells of one selected area.
+    pub fn cells_of(&self, area: SelectionRange, sheet: &Sheet) -> MergedRange {
+        if self.exact.contains(&area) {
+            let (r1, c1, r2, c2) = area.normalized();
+            return MergedRange::clamped(r1, c1, r2, c2);
+        }
+        area.area_on(sheet)
     }
 }
 

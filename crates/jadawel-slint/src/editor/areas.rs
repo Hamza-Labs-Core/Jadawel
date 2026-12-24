@@ -96,7 +96,7 @@ impl Editor {
         let others = self.other_areas().iter();
         std::iter::once(&self.selection())
             .chain(others)
-            .map(|area| area.area_on(sheet))
+            .map(|&area| self.viewport.cells_of(area, sheet))
             .collect()
     }
 
@@ -125,10 +125,19 @@ impl Editor {
         block(&self.selected_areas()).ok_or_else(|| if arabic { ar } else { en }.into())
     }
 
-    /// Select these as well.
+    /// Select these as well. If nothing more is, merged cells are selected whole again.
     pub(super) fn select_others(&mut self, others: Vec<SelectionRange>) {
         self.areas.of = self.owner();
+        if others.is_empty() {
+            self.viewport.exact.clear();
+        }
         self.areas.others = others;
+    }
+
+    /// Only these cells are selected, and not the hidden rest of merged cells.
+    pub(super) fn keep_exact(&mut self) {
+        let areas = self.viewport.selection.iter().chain(&self.areas.others);
+        self.viewport.exact = areas.copied().collect();
     }
 
     /// Nothing more is added, and the next cells are selected alone.
@@ -158,9 +167,10 @@ impl Editor {
     /// The marks in the grid and the note in the status bar.
     pub(super) fn sync_areas(&mut self, w: &Window) {
         self.viewport.more = self.other_areas().to_vec();
-        if self.viewport.more.is_empty() {
+        if self.areas.of != self.owner() {
             // They do not come back when the same cells are selected again.
             self.areas.others.clear();
+            self.viewport.exact.clear();
         }
         let count = match self.viewport.more.len() {
             0 => 0,
