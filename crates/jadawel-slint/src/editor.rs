@@ -265,6 +265,7 @@ pub(crate) fn bind_editor_inner(
         names: None,
         areas: areas::Areas::default(),
         help: formula_help::State::default(),
+        adds_up: false,
     };
     state.normalize_selection();
     win.set_families(ModelRc::from(Rc::new(VecModel::from(
@@ -1107,6 +1108,8 @@ struct Editor {
     areas: areas::Areas,
     /// What is shown at a formula while it is typed.
     help: formula_help::State,
+    /// AutoSum opened the formula that is typed.
+    adds_up: bool,
 }
 
 impl Editor {
@@ -1400,8 +1403,14 @@ impl Editor {
             let (row, col) = self.active();
             let size = |sheet: &Sheet| (sheet.row_height_px(row), sheet.col_width_px(col));
             let before_size = size(self.current());
-            self.session
-                .set_cell_input(self.sheet, row, col, draft.as_str())?;
+            if self.adds_up {
+                self.session
+                    .set_total_input(self.sheet, row, col, draft.as_str())?;
+            } else {
+                self.session
+                    .set_cell_input(self.sheet, row, col, draft.as_str())?;
+            }
+            self.adds_up = false;
             self.remember_place(before);
             if size(self.current()) != before_size {
                 self.lay_out();
@@ -2694,6 +2703,7 @@ impl Editor {
         // Whatever was typed is done.
         self.forget_pick(w);
         self.clear_help(w);
+        self.adds_up = false;
         self.home = None;
         w.set_home_cell("".into());
         w.set_writes_formula(false);

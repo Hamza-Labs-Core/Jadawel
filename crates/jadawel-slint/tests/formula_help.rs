@@ -405,6 +405,38 @@ fn auto_sum_fills_the_row_under_a_selection() {
 }
 
 #[test]
+fn one_total_looks_like_its_numbers() {
+    let mut session = numbers(false);
+    let patch = jadawel_core::StylePatch {
+        num_fmt_code: Some(Some("#,##0.00".into())),
+        ..Default::default()
+    };
+    session.set_range_style(0, 0, 1, 3, 1, &patch).unwrap();
+    let w = window(
+        EditSession::from_workbook(session.workbook().clone()),
+        false,
+    );
+    // A sum that is only typed gets no format, also after one that was left.
+    go(&w, 4, 1);
+    w.invoke_auto_sum();
+    key(&w, Key::Escape);
+    go(&w, 4, 1);
+    write(&w, "=SUM(B1:B4)");
+    key(&w, Key::Return);
+    go(&w, 4, 1);
+    assert_eq!(w.get_display_value(), "100");
+    assert!(w.invoke_action(A::Undo, 0));
+    assert!(!w.get_can_undo());
+    go(&w, 4, 1);
+    w.invoke_auto_sum();
+    key(&w, Key::Return);
+    go(&w, 4, 1);
+    assert_eq!(w.get_display_value(), "100.00");
+    assert!(w.invoke_action(A::Undo, 0));
+    assert!(!w.get_can_undo(), "the format and the formula are one step");
+}
+
+#[test]
 fn auto_sum_in_a_formula_and_under_a_table() {
     let w = window(numbers(false), false);
     go(&w, 5, 3);

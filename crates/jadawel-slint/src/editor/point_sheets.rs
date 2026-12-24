@@ -132,7 +132,9 @@ impl Editor {
         let pick = self.pick.take().filter(|pick| pick.draft == draft);
         let home = self.home.take();
         let help = self.help_caret();
+        let adds_up = self.adds_up;
         self.sync(w);
+        self.adds_up = adds_up;
         w.set_read_only(self.session.ensure_editable().is_err());
         w.set_writes_formula(draft.starts_with('='));
         if let Some(pick) = &pick {

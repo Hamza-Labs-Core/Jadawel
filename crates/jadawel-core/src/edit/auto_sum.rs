@@ -276,30 +276,63 @@ impl EditSession {
         for &(row, col, _) in totals {
             self.check_coords(sheet, row, col)?;
         }
-        self.for_each(totals, |edit, (row, col, cells)| {
-            let page = &edit.wb.sheets[sheet];
-            let start = start(&edit.wb, page, Some(cells));
-            let mut numbers = cells_of(cells).filter_map(|(row, col)| page.get_cell(row, col));
-            let number = numbers.find(|cell| matches!(cell.value, CellValue::Number(_)));
-            let format = number
-                .and_then(|cell| edit.wb.format_code_for(cell.style_id))
-                .filter(|code| !code.eq_ignore_ascii_case("General"))
-                .map(str::to_owned);
-            let own = format::base_style(&edit.wb, page, row, col);
-            let is_plain = edit
-                .wb
-                .format_code_for(own)
-                .is_none_or(|code| code.eq_ignore_ascii_case("General"));
-            if let Some(format) = format.filter(|_| is_plain) {
-                let patch = StylePatch {
-                    num_fmt_code: Some(Some(format.into())),
-                    ..StylePatch::default()
-                };
-                edit.set_range_style(sheet, row, col, row, col, &patch)?;
-            }
-            let formula = format!("={start}{})", reference_text(cells));
-            edit.set_cell_input(sheet, row, col, &formula).map(drop)
+        // `for_each` alone makes no step of a single total, which can be a format and a formula.
+        self.as_one_step(|edit| {
+            edit.for_each(totals, |edit, (row, col, cells)| {
+                let page = &edit.wb.sheets[sheet];
+                let start = start(&edit.wb, page, Some(cells));
+                let formula = format!("={start}{})", reference_text(cells));
+                edit.format_like(sheet, row, col, cells)?;
+                edit.set_cell_input(sheet, row, col, &formula).map(drop)
+            })
         })
+    }
+
+    /// Store a formula that AutoSum opened in a cell, in one step. As long as it is still a
+    /// total, it looks like the numbers that it adds up.
+    pub fn set_total_input(&mut self, sheet: usize, row: u32, col: u32, raw: &str) -> Result<()> {
+        self.ensure_editable()?;
+        self.check_coords(sheet, row, col)?;
+        let name = raw.trim_start_matches('=').split('(').next();
+        let name = name.unwrap_or_default().trim();
+        let is_total = raw.starts_with('=')
+            && (name.eq_ignore_ascii_case("SUM") || name.eq_ignore_ascii_case("SUBTOTAL"));
+        let cells = references(raw).into_iter().next();
+        let cells = cells.filter(|one| is_total && one.sheet.is_none());
+        self.as_one_step(|edit| {
+            if let Some(cells) = cells {
+                edit.format_like(sheet, row, col, cells.area)?;
+            }
+            edit.set_cell_input(sheet, row, col, raw).map(drop)
+        })
+    }
+
+    /// Give a cell without a number format the one of the first number in an area.
+    fn format_like(&mut self, sheet: usize, row: u32, col: u32, area: MergedRange) -> Result<()> {
+        let page = &self.wb.sheets[sheet];
+        let is_general = |code: &str| code.eq_ignore_ascii_case("General");
+        let own = format::base_style(&self.wb, page, row, col);
+        let is_plain = self.wb.format_code_for(own).is_none_or(is_general);
+        if !is_plain {
+            return Ok(());
+        }
+        // Only cells that are there: the area can be whole columns.
+        let first = (area.start_row, area.start_col);
+        let mut cells = page.cells.range(first..=(area.end_row, area.end_col));
+        let number = cells.find(|(&(_, col), cell)| {
+            (area.start_col..=area.end_col).contains(&col)
+                && matches!(cell.value, CellValue::Number(_))
+        });
+        let format = number.and_then(|(_, cell)| self.wb.format_code_for(cell.style_id));
+        let is_usable = |code: &&str| !is_general(code) && number_format_is_valid(code);
+        let Some(format) = format.filter(is_usable) else {
+            return Ok(());
+        };
+        let patch = StylePatch {
+            num_fmt_code: Some(Some(format.into())),
+            ..StylePatch::default()
+        };
+        self.set_range_style(sheet, row, col, row, col, &patch)
     }
 
     /// Give a table a row for totals. `label` stands in its first cell.

@@ -79,6 +79,7 @@ impl Editor {
         let draft = format!("={start})");
         let at = start.len() + 1;
         w.set_writes_formula(true);
+        self.adds_up = true;
         match cells {
             Some(area) => self.pick_area(w, &draft, at, area),
             None => {

@@ -189,6 +189,41 @@ fn totals_look_like_the_numbers() {
         (shown(&s, "B5"), shown(&s, "C5")),
         ("6.00".into(), "60".into())
     );
+
+    // A single total is one step too, however it is written.
+    for typed in [false, true] {
+        let mut s = block();
+        s.set_range_style(0, 1, 1, 3, 1, &patch).unwrap();
+        if typed {
+            s.set_total_input(0, 4, 1, "=SUM(B2:B4)").unwrap();
+        } else {
+            fill(&mut s, "B2:B4").unwrap();
+        }
+        assert_eq!(shown(&s, "B5"), "6.00");
+        assert!(s.undo());
+        assert_eq!(
+            (shown(&s, "B5"), shown(&s, "B4")),
+            ("".into(), "3.00".into())
+        );
+        put(&mut s, "B5", "7");
+        assert_eq!(shown(&s, "B5"), "7");
+    }
+
+    // Whole columns are fine. Another function, or a format of its own, stays as it is.
+    let mut s = block();
+    s.set_range_style(0, 1, 1, 3, 1, &patch).unwrap();
+    s.set_total_input(0, 0, 4, "=SUM(B:C)").unwrap();
+    s.set_total_input(0, 1, 4, "=COUNT(B2:B4)").unwrap();
+    let percent = jadawel_core::StylePatch {
+        num_fmt_code: Some(Some("0%".into())),
+        ..Default::default()
+    };
+    s.set_range_style(0, 2, 4, 2, 4, &percent).unwrap();
+    s.set_total_input(0, 2, 4, "=SUM(B2:B4)").unwrap();
+    assert_eq!(
+        (shown(&s, "E1"), shown(&s, "E2"), shown(&s, "E3")),
+        ("66.00".into(), "3".into(), "600%".into())
+    );
 }
 
 #[test]
