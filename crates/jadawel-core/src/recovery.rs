@@ -109,3 +109,19 @@ pub fn loss_named(name: &str) -> LossKind {
         .find(|&kind| loss_name(kind) == name)
         .unwrap_or(LossKind::Other)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_cannot_be_read_again_is_no_copy() {
+        let mut book = crate::EditSession::new_blank(false).workbook().clone();
+        let bytes = write_excel(&book, ExcelKind::Xlsx).unwrap();
+        check(&bytes, &book).unwrap();
+        assert!(check(&bytes[..bytes.len() / 2], &book).is_err());
+        book.sheets.push(crate::Sheet::new("Second"));
+        assert!(check(&bytes, &book).is_err(), "a sheet is missing");
+        assert!(tried(|| -> Result<()> { panic!("a mistake") }).is_err());
+    }
+}
