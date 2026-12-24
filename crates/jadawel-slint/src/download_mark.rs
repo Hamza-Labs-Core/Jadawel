@@ -80,6 +80,20 @@ impl Mark {
         }
     }
 
+    /// The first save of restored work over its own file. That one may have lost
+    /// the mark, or be another one by now. The mark of the document comes back,
+    /// and nothing is taken away. Later saves leave the file as the user has it.
+    pub(crate) fn give_back(
+        &self,
+        file: &Path,
+        bytes: &[u8],
+        done: &Result<(), store::Refused>,
+    ) {
+        if self.text.is_some() {
+            self.settle_replaced(file, bytes, done);
+        }
+    }
+
     /// Mark the version of the document that an interrupted save left at
     /// `file`, when the document has a mark.
     pub(crate) fn add_to(&self, file: &Path) {
@@ -326,6 +340,14 @@ pub(crate) mod tests {
         assert!(marked(&file));
         own.settle(&file, b"text");
         downloaded.add_to(&file);
+        assert!(marked(&file));
+        // What restored work gives back to its file, and never takes away.
+        own.give_back(&file, b"text", &Ok(()));
+        assert!(marked(&file));
+        own.settle(&file, b"text");
+        downloaded.give_back(&file, b"text", &changed);
+        assert!(!marked(&file));
+        downloaded.give_back(&file, b"text", &Err(store::Refused::Unverified));
         assert!(marked(&file));
         assert_eq!(fs::read(&file).unwrap(), b"text");
         fs::remove_dir_all(folder).unwrap();
