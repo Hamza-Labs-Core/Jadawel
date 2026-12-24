@@ -10,6 +10,7 @@ use crate::decimal::{self, Rounding};
 use crate::error::Result;
 use crate::formula::ast::{BinaryOp, CellCoord, DependencyGraph, Expr, Grid, Loose, UnaryOp};
 use crate::formula::cells::{FormulaCells, RangeKey};
+use crate::formula::over_sheets::{is_one_block, Allowance};
 use crate::formula::tables;
 use crate::hijri::{self, HijriDate, HijriLang};
 use crate::model::{
@@ -29,6 +30,7 @@ mod moving;
 mod old_results;
 mod rules;
 pub(crate) mod spill;
+mod statistics;
 mod text_order;
 pub(crate) use arrays::{gives_block, is_newer};
 use arrays::{has_blocks, known_gaps, literal, unknown};
@@ -273,22 +275,35 @@ fn recalculate_once(
     let mut parse_errors: Vec<(CellCoord, CellError)> = Vec::new();
     let mut array_anchors: Vec<(CellCoord, crate::model::MergedRange, Arc<str>)> = Vec::new();
     let mut loose = Loose::default();
+    let spilled = spills.expected().len() / 64;
+    let mut over_sheets = Allowance::for_workbook(limits, spilled);
+    let mut blocks: HashMap<CellCoord, Expr> = HashMap::new();
 
     for (s_idx, sheet) in wb.sheets.iter().enumerate() {
         for (&(r, c), cell) in &sheet.cells {
             if let Some(formula) = &cell.formula {
-                if let Some(ar) = cell.array_range {
-                    if ar.end_row > ar.start_row || ar.end_col > ar.start_col {
-                        array_anchors.push(((s_idx, r, c), ar, formula.clone()));
-                    }
+                let area = cell
+                    .array_range
+                    .filter(|ar| ar.end_row > ar.start_row || ar.end_col > ar.start_col);
+                if let Some(ar) = area {
+                    array_anchors.push(((s_idx, r, c), ar, formula.clone()));
                 }
                 match wb.parse_formula(formula, limits.max_depth) {
                     Ok(mut expr) => {
+                        let cells = area.map_or(1, |ar| {
+                            let rows = ar.end_row.saturating_sub(ar.start_row) as usize + 1;
+                            rows.saturating_mul(
+                                ar.end_col.saturating_sub(ar.start_col) as usize + 1,
+                            )
+                        });
+                        tables::resolve_one(wb, (s_idx, r, c), &mut expr, cells, &mut over_sheets);
+                        if area.is_some() {
+                            blocks.insert((s_idx, r, c), expr.clone());
+                        }
                         let reads = inputs::loose(wb, (s_idx, r, c), formula, Some(&expr));
                         if !reads.is_empty() {
                             loose.reads.push(((s_idx, r, c), reads));
                         }
-                        tables::resolve(wb, (s_idx, r, c), &mut expr);
                         spills.moving.hold(wb, (s_idx, r, c), &expr);
                         // One that fills other cells works with blocks as it is.
                         if !spills.holds((s_idx, r, c)) {
@@ -308,6 +323,12 @@ fn recalculate_once(
             }
         }
     }
+
+    // What the sums over several sheets take is not taken from the other formulas.
+    let limits = &EvalLimits {
+        max_steps: limits.max_steps.saturating_add(over_sheets.spent()),
+        ..limits.clone()
+    };
 
     // Run bounded array-follower preflight BEFORE mutating any cell in `wb`.
     let mut preflight_steps = 0usize;
@@ -458,6 +479,7 @@ fn recalculate_once(
         blocks: HashMap::new(),
         too_long: Vec::new(),
         fillers: HashMap::new(),
+        ranks: Default::default(),
         circular: &circular,
         seed,
     };
@@ -599,7 +621,7 @@ fn recalculate_once(
             let anchor_coords: HashSet<CellCoord> =
                 array_anchors.iter().map(|&(coord, _, _)| coord).collect();
             let mut parsed_anchors: Vec<(CellCoord, crate::model::MergedRange, Expr)> = Vec::new();
-            for (coord, range, formula) in array_anchors {
+            for (coord, range, _) in array_anchors {
                 let rows = range
                     .end_row
                     .saturating_sub(range.start_row)
@@ -613,8 +635,7 @@ fn recalculate_once(
                     unsupported_coords.insert(coord);
                     continue;
                 }
-                if let Ok(mut expr) = wb.parse_formula(&formula, limits.max_depth) {
-                    tables::resolve(wb, coord, &mut expr);
+                if let Some(mut expr) = blocks.remove(&coord) {
                     settle_lines(wb, coord, &mut expr, Some(rows as u64 * cols as u64));
                     parsed_anchors.push((coord, range, expr));
                 } else {
@@ -1013,6 +1034,7 @@ pub fn evaluate_formula_str_at(
         blocks: HashMap::new(),
         too_long: Vec::new(),
         fillers: HashMap::new(),
+        ranks: Default::default(),
         circular: &empty,
         seed: random_seed(),
     };
@@ -1073,6 +1095,7 @@ pub fn evaluate_formula_str_with_clock(
         blocks: HashMap::new(),
         too_long: Vec::new(),
         fillers: HashMap::new(),
+        ranks: Default::default(),
         circular: &empty,
         seed: random_seed(),
     };
@@ -1164,6 +1187,8 @@ struct EvalCtx<'a, 'c> {
     too_long: Vec<RangeKey>,
     /// By sheet, the cells whose formulas fill other cells or may do so.
     fillers: HashMap<usize, Arc<[(u32, u32)]>>,
+    /// Kept as long as there are totals.
+    ranks: statistics::Ranks,
     circular: &'a HashSet<CellCoord>,
     /// See [`random_seed`].
     seed: u64,
@@ -1417,9 +1442,13 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
             Expr::Missing => CellValue::Empty,
             Expr::Array(grid) => grid.first(),
             Expr::Spilled(_) => self.grid(wb, (sheet_idx, cur_row, cur_col), expr).first(),
-            Expr::StructuredRef(_) => {
+            Expr::StructuredRef(raw) => {
                 self.unsupported = true;
-                CellValue::Error(CellError::Name)
+                CellValue::Error(if raw == tables::NOT_KNOWN {
+                    CellError::Unknown
+                } else {
+                    CellError::Name
+                })
             }
             Expr::Name(name) => {
                 if let Some((scope, def)) = wb.resolve_name(sheet_idx, name) {
@@ -1679,16 +1708,35 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         out
     }
 
-    /// The totals of a function with one range for its argument.
+    /// The totals of a function with one range for its argument, or with the same cells of
+    /// several sheets.
     fn range_totals(
         &mut self,
         wb: &Workbook,
         sheet_idx: usize,
         args: &[Expr],
     ) -> Option<RangeTotals> {
-        let [arg @ Expr::RangeRef { .. }] = args else {
-            return None;
-        };
+        match args {
+            [arg @ Expr::RangeRef { .. }] => self.totals_of(wb, sheet_idx, arg),
+            _ if is_one_block(args) => {
+                let mut all = self.totals_of(wb, sheet_idx, &args[0])?;
+                for arg in &args[1..] {
+                    let one = self.totals_of(wb, sheet_idx, arg)?;
+                    all.unsure |= one.unsure;
+                    all.error = all.error.or(one.error);
+                    all.sum += one.sum;
+                    all.numbers += one.numbers;
+                    all.filled += one.filled;
+                    all.min = all.min.into_iter().chain(one.min).reduce(f64::min);
+                    all.max = all.max.into_iter().chain(one.max).reduce(f64::max);
+                }
+                Some(all)
+            }
+            _ => None,
+        }
+    }
+
+    fn totals_of(&mut self, wb: &Workbook, sheet_idx: usize, arg: &Expr) -> Option<RangeTotals> {
         let key = self.resolve_range_bounds(wb, sheet_idx, arg)?;
         if let Some(totals) = self.totals.as_ref()?.get(&key) {
             let totals = *totals;
@@ -1782,12 +1830,18 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                     def @ (Expr::RangeRef { .. }
                     | Expr::CellRef { .. }
                     | Expr::Spilled(_)
+                    | Expr::StructuredRef(_)
                     | Expr::ExternalInert(_)) => self.resolve_range_bounds(wb, scope, &def),
                     _ => None,
                 }
             }
             Expr::ExternalInert(_) => {
                 self.lacks_file();
+                None
+            }
+            // Where a name is that cannot be worked out here.
+            Expr::StructuredRef(raw) => {
+                self.unsupported |= raw == tables::NOT_KNOWN;
                 None
             }
             _ => None,
@@ -2860,6 +2914,11 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
                 } else {
                     CellValue::Error(CellError::Ref)
                 }
+            }
+
+            // === Statistics ===
+            name if statistics::is_known(name) => {
+                self.statistic(wb, (sheet_idx, cur_row, cur_col), name, args)
             }
 
             // What could be said about them was put in their place.

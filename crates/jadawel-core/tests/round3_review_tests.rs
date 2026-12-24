@@ -660,7 +660,7 @@ fn item11_defined_names_create_dependencies() {
         sheet.set_cell(r, 0, formula(&format!("nm_{row}*2"), CellValue::Empty));
         sheet.set_cell(r, 1, num(row as f64));
         sheet.set_cell(r, 2, formula(&format!("B{row}+1"), CellValue::Empty));
-        names.push((format!("nm_{row}"), format!("C{row}")));
+        names.push((format!("nm_{row}"), format!("$C${row}")));
     }
     // A cycle that only exists through a name.
     sheet.set_cell(200, 0, formula("Loop+1", CellValue::Empty));
@@ -669,7 +669,7 @@ fn item11_defined_names_create_dependencies() {
         wb.defined_names.insert(name, target);
     }
     wb.defined_names
-        .insert("Loop".to_string(), "A201".to_string());
+        .insert("Loop".to_string(), "$A$201".to_string());
 
     recalculate_workbook(&mut wb, &EvalLimits::default()).unwrap();
     for r in 0..150u32 {
@@ -787,7 +787,7 @@ fn item11_sum_coerces_literals_and_ignores_referenced_text_and_booleans() {
     sheet.set_cell(2, 0, num(10.0));
     let mut wb = workbook_with(sheet);
     wb.defined_names
-        .insert("Flag".to_string(), "A1".to_string());
+        .insert("Flag".to_string(), "$A$1".to_string());
 
     // Written in the formula: coerced.
     assert_eq!(eval_num(&wb, "SUM(\"5\",1)"), 6.0);

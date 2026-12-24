@@ -248,7 +248,7 @@ fn another_workbook_and_several_sheets_have_a_reason() {
     let mut s = opened(&[
         (0, 1, 5., "[1]Data!A1*A1"),
         (0, 2, 5., "[1]Data!A1"),
-        (0, 3, 6., "SUM('One:Two'!A1)"),
+        (0, 3, 6., "MEDIAN('One:Two'!A1)"),
     ]);
     let mut wb = s.workbook().clone();
     let mut other = jadawel_core::Sheet::new("Two");
