@@ -238,6 +238,8 @@ impl Default for FontStyle {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FillStyle {
     pub background: Option<Color>,
+    /// The file has a gradient or a pattern here, which is not drawn as it is.
+    pub has_other_fill: bool,
 }
 
 /// Line weight / dash pattern for a cell border edge.

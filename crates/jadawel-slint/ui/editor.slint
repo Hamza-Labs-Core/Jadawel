@@ -272,6 +272,14 @@ export component JadawelEditor inherits Window {
     in property <string> filled-from;
     property <string> filled-note: root.filled-from == "" ? "" :
         root.ui-rtl ? "تملؤها صيغة " + root.filled-from : "Filled by the formula in " + root.filled-from;
+    // What a formatting rule makes of the active cell: its icon, from 1 for the lowest
+    // values, or only colors.
+    in property <int> rule-icon;
+    in property <int> rule-icons;
+    in property <bool> by-rule;
+    property <string> rule-note: root.rule-icons > 0
+        ? (root.ui-rtl ? "أيقونة " + root.rule-icon + " من " + root.rule-icons : "Icon " + root.rule-icon + " of " + root.rule-icons)
+        : root.by-rule ? (root.ui-rtl ? "منسقة بقاعدة" : "Formatted by a rule") : "";
     in property <string> count;
     in property <string> display-value;
     /// The error in the active cell, such as `#UNKNOWN!`.
@@ -1270,7 +1278,7 @@ export component JadawelEditor inherits Window {
                 Image { source: root.grid-image; width: 100%; height: 100%; image-fit: ImageFit.fill; }
                 grid-keys := FocusScope {
                     accessible-role: groupbox;
-                    accessible-label: root.address + " " + (root.filled-note == "" ? "" : root.filled-note + " ") + root.chart-summary;
+                    accessible-label: root.address + " " + (root.filled-note == "" ? "" : root.filled-note + " ") + (root.rule-note == "" ? "" : root.rule-note + " ") + root.chart-summary;
                     width: 100%; height: 100%;
                     changed has-focus => { if (self.has-focus) { root.in-pane = false; } }
                     key-pressed(ev) => {

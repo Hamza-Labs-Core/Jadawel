@@ -746,59 +746,13 @@ fn parse_styles(
                             limits.max_dxf_records
                         )));
                     }
-                    let mut style = CellStyle::default();
-                    let mut dxf_style = DxfStyle::default();
-                    for ch in dxf.children().filter(|n| n.is_element()) {
-                        match ch.tag_name().name() {
-                            "font" => {
-                                let (font, dxf_font) = parse_dxf_font_node(
-                                    ch,
-                                    &wb.theme_colors,
-                                    &wb.indexed_colors,
-                                    total_bytes,
-                                    limits,
-                                )?;
-                                style.font = font;
-                                dxf_style.font_family = dxf_font.font_family;
-                                dxf_style.font_size_pt = dxf_font.font_size_pt;
-                                dxf_style.bold = dxf_font.bold;
-                                dxf_style.italic = dxf_font.italic;
-                                dxf_style.underline = dxf_font.underline;
-                                dxf_style.strikethrough = dxf_font.strikethrough;
-                                dxf_style.text_color = dxf_font.text_color;
-                                dxf_style.theme_text = dxf_font.theme_text;
-                            }
-                            "fill" => {
-                                style.fill =
-                                    parse_fill_node(ch, &wb.theme_colors, &wb.indexed_colors, true);
-                                dxf_style.fill_color = style.fill.background;
-                            }
-                            "border" => {
-                                let (b, tb) =
-                                    parse_dxf_border_node(ch, &wb.theme_colors, &wb.indexed_colors);
-                                style.borders = b;
-                                dxf_style.borders = tb;
-                            }
-                            "alignment" => {
-                                style.alignment = parse_alignment_node(ch);
-                            }
-                            "numFmt" => {
-                                if let Some(id_s) = ch.attribute("numFmtId") {
-                                    if let Ok(id) = id_s.parse::<u32>() {
-                                        style.num_fmt_id = id;
-                                        dxf_style.num_fmt_id = Some(id);
-                                    }
-                                }
-                                if let Some(code) = ch.attribute("formatCode") {
-                                    account_bytes(total_bytes, code.len(), limits)?;
-                                    let arc: Arc<str> = Arc::from(code);
-                                    style.num_fmt_code = Some(Arc::clone(&arc));
-                                    dxf_style.num_fmt_code = Some(arc);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
+                    let (style, dxf_style) = read_dxf(
+                        dxf,
+                        &wb.theme_colors,
+                        &wb.indexed_colors,
+                        total_bytes,
+                        limits,
+                    )?;
                     wb.dxfs.push(style);
                     wb.dxf_styles.push(dxf_style);
                 }
@@ -948,6 +902,64 @@ fn parse_styles(
     }
 
     Ok(())
+}
+
+/// A format that only says some things, such as the look of a rule.
+pub(crate) fn read_dxf(
+    dxf: Node<'_, '_>,
+    theme_colors: &[Color],
+    indexed_colors: &[Color],
+    total_bytes: &mut usize,
+    limits: &SecurityLimits,
+) -> Result<(CellStyle, DxfStyle)> {
+    let mut style = CellStyle::default();
+    let mut dxf_style = DxfStyle::default();
+    for ch in dxf.children().filter(|n| n.is_element()) {
+        match ch.tag_name().name() {
+            "font" => {
+                let (font, dxf_font) =
+                    parse_dxf_font_node(ch, theme_colors, indexed_colors, total_bytes, limits)?;
+                style.font = font;
+                dxf_style.font_family = dxf_font.font_family;
+                dxf_style.font_size_pt = dxf_font.font_size_pt;
+                dxf_style.bold = dxf_font.bold;
+                dxf_style.italic = dxf_font.italic;
+                dxf_style.underline = dxf_font.underline;
+                dxf_style.strikethrough = dxf_font.strikethrough;
+                dxf_style.text_color = dxf_font.text_color;
+                dxf_style.theme_text = dxf_font.theme_text;
+            }
+            "fill" => {
+                style.fill = parse_fill_node(ch, theme_colors, indexed_colors, true);
+                dxf_style.fill_color = style.fill.background;
+                dxf_style.has_other_fill = style.fill.has_other_fill;
+            }
+            "border" => {
+                let (b, tb) = parse_dxf_border_node(ch, theme_colors, indexed_colors);
+                style.borders = b;
+                dxf_style.borders = tb;
+            }
+            "alignment" => {
+                style.alignment = parse_alignment_node(ch);
+            }
+            "numFmt" => {
+                if let Some(id_s) = ch.attribute("numFmtId") {
+                    if let Ok(id) = id_s.parse::<u32>() {
+                        style.num_fmt_id = id;
+                        dxf_style.num_fmt_id = Some(id);
+                    }
+                }
+                if let Some(code) = ch.attribute("formatCode") {
+                    account_bytes(total_bytes, code.len(), limits)?;
+                    let arc: Arc<str> = Arc::from(code);
+                    style.num_fmt_code = Some(Arc::clone(&arc));
+                    dxf_style.num_fmt_code = Some(arc);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((style, dxf_style))
 }
 
 fn parse_dxf_font_node(
@@ -1135,7 +1147,12 @@ fn parse_fill_node(
     indexed_colors: &[Color],
     is_dxf: bool,
 ) -> FillStyle {
-    let mut fill = FillStyle::default();
+    let mut fill = FillStyle {
+        has_other_fill: node
+            .children()
+            .any(|n| n.tag_name().name() == "gradientFill"),
+        ..FillStyle::default()
+    };
     if let Some(pf) = node
         .children()
         .find(|n| n.tag_name().name() == "patternFill")
@@ -1143,19 +1160,22 @@ fn parse_fill_node(
         let ptype_attr = pf.attribute("patternType");
         let ptype = ptype_attr.unwrap_or(if is_dxf { "solid" } else { "none" });
         if ptype == "solid" {
-            if let Some(fg) = pf.children().find(|n| n.tag_name().name() == "fgColor") {
-                fill.background = parse_color_node(fg, theme_colors, indexed_colors);
-            }
-            if fill.background.is_none() && is_dxf {
-                if let Some(bg) = pf.children().find(|n| n.tag_name().name() == "bgColor") {
-                    fill.background = parse_color_node(bg, theme_colors, indexed_colors);
-                }
-            }
+            // In these formats Excel takes the second color for a plain fill.
+            let names = match is_dxf {
+                true => &["bgColor", "fgColor"][..],
+                false => &["fgColor"],
+            };
+            fill.background = names.iter().find_map(|name| {
+                let color = pf.children().find(|n| n.tag_name().name() == *name)?;
+                parse_color_node(color, theme_colors, indexed_colors)
+            });
+            fill.has_other_fill |= !is_dxf && fill.background.is_none();
         } else if ptype != "none" && ptype != "gray125" {
             if let Some(bg) = pf.children().find(|n| n.tag_name().name() == "bgColor") {
                 fill.background = parse_color_node(bg, theme_colors, indexed_colors);
             }
         }
+        fill.has_other_fill |= !matches!(ptype, "solid" | "none");
     }
     fill
 }
@@ -1253,7 +1273,7 @@ fn is_theme_text(node: Node<'_, '_>) -> bool {
             == 0.0
 }
 
-fn parse_color_node(
+pub(crate) fn parse_color_node(
     node: Node<'_, '_>,
     theme_colors: &[Color],
     indexed_colors: &[Color],
