@@ -394,6 +394,7 @@ impl EditSession {
         for col in cols {
             let spec = sheet.columns.entry(col).or_default();
             spec.width_px = Some(width);
+            spec.fitted = false;
             spec.hidden = false;
         }
         Ok(())
@@ -524,6 +525,34 @@ impl EditSession {
         if self.measurer.is_some() {
             let heights = self.fitted_heights(sheet_idx, &rows, false);
             self.apply_heights(sheet_idx, heights);
+        }
+    }
+
+    /// Make room for a number, date or time that was typed, as a part of the edit. Without its
+    /// first digits it would look like another one. A width that the user chose stays.
+    pub(super) fn widen_for_number(&mut self, sheet_idx: usize, row: u32, col: u32) {
+        let sheet = &self.wb.sheets[sheet_idx];
+        let Some(cell) = sheet.get_cell(row, col).filter(|_| self.measurer.is_some()) else {
+            return;
+        };
+        let code = self.wb.format_code_for(cell.style_id);
+        let has_format = code.is_some_and(|code| !code.eq_ignore_ascii_case("General"));
+        let is_number = matches!(cell.value, CellValue::Number(_)) && cell.formula.is_none();
+        let can_grow = sheet
+            .columns
+            .get(&col)
+            .is_none_or(|spec| !spec.hidden && (spec.fitted || spec.width_px.is_none()));
+        let is_merged = || sheet.merged_cells.iter().any(|m| m.contains(row, col));
+        if !(is_number && has_format && can_grow) || is_merged() {
+            return;
+        }
+        let text = self.wb.format_cell_styled(&cell.value, cell.style_id).text;
+        let fitter = self.fitter(sheet_idx);
+        let header = fitter.is_table_header(row, col);
+        let width = fitter.width(col, HashSet::from([(text, cell.style_id, header)]));
+        if width > sheet.col_width_px(col) {
+            let spec = self.wb.sheets[sheet_idx].columns.entry(col).or_default();
+            (spec.width_px, spec.fitted) = (Some(width), true);
         }
     }
 

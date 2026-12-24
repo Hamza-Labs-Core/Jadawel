@@ -19,7 +19,7 @@ use crate::table::DxfStyle;
 mod icons;
 mod read;
 mod spec;
-mod typed;
+pub(crate) mod typed;
 mod xml;
 pub use icons::{set_icons, Icon, Shape, SETS};
 pub use spec::*;

@@ -58,6 +58,14 @@ fn too_long() -> JadawelError {
     JadawelError::SecurityLimit("cell text exceeds maximum character limit".to_string())
 }
 
+/// What is typed, in a cell that keeps its format. What would need another one stays a text.
+fn typed_with_style(wb: &Workbook, style_id: usize, text: &str) -> CellValue {
+    match crate::typing::typed(wb, style_id, text) {
+        (value, None) => value,
+        _ => CellValue::text(text),
+    }
+}
+
 fn replaced(text: &str, found: &[Range<usize>], with: &str) -> String {
     let removed: usize = found.iter().map(|r| r.len()).sum();
     let mut out = String::with_capacity(text.len() - removed + found.len() * with.len());
@@ -369,7 +377,7 @@ impl EditSession {
             && is_text
             && (style.quote_prefix
                 || self.wb.format_code_for(cell.style_id) == Some("@")
-                || text_needs_quote_prefix(old));
+                || self.wb.text_needs_quote_prefix(old));
         if !literal {
             if let Some(formula) = formula(new) {
                 let was_valid = cell.formula.as_deref().is_none_or(valid);
@@ -391,14 +399,14 @@ impl EditSession {
             _ if new.is_empty() => CellValue::Empty,
             CellValue::RichText(runs) if cell.formula.is_none() => {
                 let runs = replaced_runs(runs, found, with);
-                match typed_value(&self.wb, cell.style_id, new) {
+                match typed_with_style(&self.wb, cell.style_id, new) {
                     CellValue::Text(_) => CellValue::RichText(runs.into()),
                     _ if literal => CellValue::RichText(runs.into()),
                     typed => typed,
                 }
             }
             _ if literal => CellValue::text(new),
-            _ => typed_value(&self.wb, cell.style_id, new),
+            _ => typed_with_style(&self.wb, cell.style_id, new),
         };
         Some(Cell {
             value,

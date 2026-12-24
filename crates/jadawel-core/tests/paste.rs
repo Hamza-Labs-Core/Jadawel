@@ -370,6 +370,24 @@ fn plain_text_becomes_values_and_keeps_the_formats() {
 }
 
 #[test]
+fn pasted_numbers_are_not_read_as_typed_in_a_percent_cell() {
+    let web = "<table><tr><td>4018</td><td>5</td></tr></table>";
+    for clip in [Clip::from_text("4018\t5\r\n"), Clip::from_html(web, None)] {
+        let mut s = session(&[]);
+        for cell in ["A1", "B1"] {
+            let percent = StylePatch {
+                num_fmt_id: Some(9),
+                ..Default::default()
+            };
+            restyle(&mut s, cell, percent);
+        }
+        paste(&mut s, "A1", &clip.unwrap());
+        assert_eq!(value(&s, "A1"), CellValue::Number(4018.0));
+        assert_eq!(value(&s, "B1"), CellValue::Number(5.0));
+    }
+}
+
+#[test]
 fn text_that_only_looks_like_a_number_is_kept() {
     let mut s = session(&[]);
     for text in [
@@ -385,6 +403,13 @@ fn text_that_only_looks_like_a_number_is_kept() {
         assert!(!matches!(value(&s, "A1"), CellValue::Number(_)), "{text}");
     }
     assert!(Clip::from_text("").is_none());
+}
+
+/// What the edit line shows for the cell.
+fn edited(s: &EditSession, cell: &str) -> String {
+    let at = at(cell);
+    let cell = s.workbook().sheets[0].get_cell(at.start_row, at.start_col);
+    s.workbook().input_text(cell.unwrap())
 }
 
 const EXCEL_XML: &str = include_str!("fixtures/excel-spreadsheet.xml");
@@ -457,6 +482,8 @@ fn a_copy_from_excel_for_mac_brings_values_and_formats() {
     let report = paste(&mut s, "A1", &clip);
     assert_eq!(report.range, at("A1:F10"));
     check_excel_copy(&s);
+    // The value of E4 is 4018. It is edited as the percentage that its own format shows.
+    assert_eq!(edited(&s, "E4"), "401800%");
     assert_eq!(shown(&s, "B6"), "item 6");
     assert_eq!(style(&s, "B6"), style(&session(&[]), "A1"));
 }
@@ -517,6 +544,7 @@ fn google_sheets_and_libreoffice_tables_are_read() {
     paste(&mut s, "F1", &Clip::from_html(libre, None).unwrap());
     assert_eq!(value(&s, "F1"), CellValue::Number(0.125));
     assert_eq!(shown(&s, "F1"), "12.50%");
+    assert_eq!(edited(&s, "F1"), "12.5%");
     assert!(style(&s, "F1").font.bold);
     assert_eq!(
         style(&s, "F1").fill.background,

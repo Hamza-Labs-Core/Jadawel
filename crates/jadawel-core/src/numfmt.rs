@@ -583,6 +583,23 @@ pub(crate) fn date_pattern(code: &str) -> Option<(String, bool)> {
     is_date_time_format(&clean).then_some((clean, elapsed))
 }
 
+/// Whether `code` shows a part of a hundred, such as 5% for 0.05.
+pub(crate) fn is_percent(code: &str) -> bool {
+    let first = split_sections(code).into_iter().next().unwrap_or_default();
+    let (clean, ..) = extract_brackets(first);
+    let (mut in_quotes, mut escaped, mut signs) = (false, false, 0);
+    for ch in clean.chars() {
+        match ch {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            '%' if !in_quotes => signs += 1,
+            _ => {}
+        }
+    }
+    signs == 1
+}
+
 /// Whether `code` shows dates of the Hijri calendar.
 pub(crate) fn is_hijri(code: &str) -> bool {
     split_sections(code).into_iter().any(|section| {

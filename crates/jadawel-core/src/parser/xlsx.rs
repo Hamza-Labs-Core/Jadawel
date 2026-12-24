@@ -1469,6 +1469,7 @@ fn parse_worksheet(
                             c,
                             ColumnSpec {
                                 width_px,
+                                fitted: false,
                                 hidden,
                                 default_style_id: style,
                                 outline: outline_level(col_node),

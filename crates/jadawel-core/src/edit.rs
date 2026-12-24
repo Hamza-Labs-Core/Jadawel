@@ -455,6 +455,11 @@ impl EditSession {
         &self.wb
     }
 
+    /// How numbers and dates are typed on this computer.
+    pub fn set_region(&mut self, region: crate::typing::Region) {
+        self.wb.region = region;
+    }
+
     /// Most recent recalculation for this revision, including sheet operations.
     /// Style and view edits inherit it. Opening a workbook is cache-first.
     pub fn recalc_report(&self) -> &RecalcReport {
@@ -885,6 +890,16 @@ impl EditSession {
             );
         }
 
+        // The first cell of a new row in a table is read like the ones above it.
+        let sheet = &self.wb.sheets[sheet_idx];
+        let style_above = (existing_style == 0 && !raw.is_empty())
+            .then(|| table_to_extend(sheet, row, col))
+            .flatten()
+            .filter(|&table| !sheet.tables[table].is_header_row(row - 1))
+            .and_then(|_| sheet.get_cell(row - 1, col))
+            .map(|cell| cell.style_id)
+            .filter(|&id| id < self.wb.styles.len());
+        let existing_style = style_above.unwrap_or(existing_style);
         let report = self.run_recalc_transaction_with_rollback(
             ArrayBudgetProjection::SetCell {
                 sheet: sheet_idx,
@@ -955,7 +970,7 @@ impl EditSession {
                         },
                     );
                 } else {
-                    let val = typed_value(wb, target_style, raw);
+                    let (val, target_style) = typed_value(wb, target_style, raw);
                     wb.sheets[sheet_idx].set_cell(
                         row,
                         col,
@@ -990,6 +1005,7 @@ impl EditSession {
         if wraps || sheet.rows.get(&row).is_some_and(|spec| spec.fitted) {
             self.refit_rows(sheet_idx, row..=row);
         }
+        self.widen_for_number(sheet_idx, row, col);
         Ok(report)
     }
 
@@ -2337,6 +2353,7 @@ impl EditSession {
             entry.hidden = false;
             // Excel max column width is 255 characters = 255 * 7 + 5 = 1790 logical px.
             entry.width_px = Some(width_px.clamp(MIN_CELL_SIZE_PX, 1790.0));
+            entry.fitted = false;
         }
         Ok(())
     }
@@ -3436,16 +3453,14 @@ fn next_row_of_table(sheet: &Sheet, row: u32, col: u32) -> impl Iterator<Item = 
         .flatten()
 }
 
-/// Whether the table got the row.
-fn maybe_extend_table_for_cell(sheet: &mut Sheet, row: u32, col: u32) -> bool {
-    let Some(t_idx) = sheet.tables.iter().position(|t| {
+/// The table that gets this row when something is typed in the cell.
+fn table_to_extend(sheet: &Sheet, row: u32, col: u32) -> Option<usize> {
+    let t_idx = sheet.tables.iter().position(|t| {
         !t.total_row
             && t.range.end_row.checked_add(1) == Some(row)
             && col >= t.range.start_col
             && col <= t.range.end_col
-    }) else {
-        return false;
-    };
+    })?;
     let candidate = MergedRange::clamped(
         row,
         sheet.tables[t_idx].range.start_col,
@@ -3461,9 +3476,15 @@ fn maybe_extend_table_for_cell(sheet: &mut Sheet, row: u32, col: u32) -> bool {
         .merged_cells
         .iter()
         .any(|&m| ranges_intersect(m, candidate));
-    if overlaps_other_table || overlaps_merge || touches_array(sheet, candidate) {
+    let is_free = !overlaps_other_table && !overlaps_merge && !touches_array(sheet, candidate);
+    is_free.then_some(t_idx)
+}
+
+/// Whether the table got the row.
+fn maybe_extend_table_for_cell(sheet: &mut Sheet, row: u32, col: u32) -> bool {
+    let Some(t_idx) = table_to_extend(sheet, row, col) else {
         return false;
-    }
+    };
     extend_table(&mut sheet.tables[t_idx], row);
     true
 }
@@ -4056,19 +4077,15 @@ pub fn used_part(sheet: &Sheet, mut range: MergedRange) -> MergedRange {
     range
 }
 
-/// The value of what is typed in a cell with this style. A date is typed by its digits.
-fn typed_value(wb: &Workbook, style_id: usize, raw: &str) -> CellValue {
-    if wb.format_code_for(style_id) == Some("@") {
-        // A cell for text keeps what is typed, such as 007.
-        return CellValue::text(raw);
-    }
-    let date = raw.contains('-')
-        && wb
-            .format_code_for(style_id)
-            .is_some_and(crate::numfmt::is_calendar_date);
-    date.then(|| crate::hijri::parse_iso_datetime_to_serial(raw, wb.date_1904))
-        .flatten()
-        .map_or_else(|| parse_literal_input(raw), CellValue::Number)
+/// The value of what is typed in a cell with this style, and the style that it gets.
+fn typed_value(wb: &mut Workbook, style_id: usize, raw: &str) -> (CellValue, usize) {
+    let (value, format) = crate::typing::typed(wb, style_id, raw);
+    let Some(format) = format else {
+        return (value, style_id);
+    };
+    let mut style = wb.style(style_id).clone();
+    style.num_fmt_code = Some(format.into());
+    (value, intern_style_in(wb, style))
 }
 
 pub(crate) fn parse_literal_input(raw: &str) -> CellValue {
@@ -4100,16 +4117,6 @@ pub(crate) fn parse_literal_input(raw: &str) -> CellValue {
         }
     }
     CellValue::text(raw)
-}
-
-/// Whether `text` must be shown with a leading `'` while editing, because typing it back
-/// without one would store a formula, number, boolean or error instead of this text.
-pub fn text_needs_quote_prefix(text: &str) -> bool {
-    text.starts_with(['=', '\''])
-        || !matches!(
-            parse_literal_input(text),
-            CellValue::Text(_) | CellValue::RichText(_)
-        )
 }
 
 pub(crate) fn drawings_too_large() -> JadawelError {

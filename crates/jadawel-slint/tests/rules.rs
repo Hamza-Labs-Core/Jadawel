@@ -3,8 +3,11 @@
 use std::io::{Cursor, Read, Write};
 
 use jadawel_core::model::{Color, HorizontalAlign};
+use jadawel_core::typing::Region;
 use jadawel_core::{write_xlsx, EditSession, StylePatch};
-use jadawel_slint::{bind_editor, CellFormat, EditAction as A, JadawelEditor, RuleForm};
+use jadawel_slint::{
+    bind_editor, region::use_region, CellFormat, EditAction as A, JadawelEditor, RuleForm,
+};
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model, SharedString};
 
@@ -470,6 +473,10 @@ fn a_cell_takes_the_keyboard_back_from_a_rule() {
 
 #[test]
 fn a_count_stays_as_it_is_typed() {
+    use_region(Region {
+        has_decimal_comma: Some(false),
+        ..Default::default()
+    });
     let w = numbers();
     w.invoke_open_rules();
     assert!(run(&w, "new", 5, ""));
