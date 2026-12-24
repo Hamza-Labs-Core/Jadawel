@@ -472,7 +472,10 @@ pub(crate) fn bind_editor_inner(
         let old = || {
             let (row, col) = editor.layout.hit_test(x, y, &editor.viewport)?;
             let ar = weak.upgrade()?.get_ui_rtl();
-            let notes = [editor.cut_note(row, col, ar), editor.old_note(row, col, ar)];
+            let notes = [
+                editor.narrow_note(row, col, ar),
+                editor.old_note(row, col, ar),
+            ];
             let notes: Vec<String> = notes.into_iter().flatten().collect();
             (!notes.is_empty()).then(|| SharedString::from(notes.join(" ")))
         };
@@ -2597,7 +2600,7 @@ impl Editor {
         let old = self.viewport.selection;
         let old = old.and_then(|_| self.old_note(r, c, w.get_ui_rtl()));
         w.set_old_note(old.unwrap_or_default().into());
-        self.sync_cut_note(w);
+        self.sync_narrow_note(w);
         let filled = self.viewport.selection.and_then(|_| sheet.filled_by(r, c));
         let from = filled.filter(|area| (area.start_row, area.start_col) != (r, c));
         w.set_filled_from(
@@ -2751,7 +2754,7 @@ impl Editor {
         let dl = l.build_display_list(book, sheet, v, self.renderer.shaper());
         self.category_hints = jadawel_render::category_hints(&dl);
         self.cut_numbers.clone_from(&dl.cut_numbers);
-        self.sync_cut_note(w);
+        self.sync_narrow_note(w);
         w.set_chart_hover("".into());
         let pixmap = self.renderer.render(
             &dl,

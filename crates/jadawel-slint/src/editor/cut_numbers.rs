@@ -4,7 +4,7 @@ use super::*;
 
 impl Editor {
     /// Why the cell shows `####`, with its number and what helps.
-    pub(super) fn cut_note(&self, row: u32, col: u32, ar: bool) -> Option<String> {
+    pub(super) fn narrow_note(&self, row: u32, col: u32, ar: bool) -> Option<String> {
         let merged = self.layout.merged_range_at(row, col);
         let (row, col) = merged.map_or((row, col), |area| (area.start_row, area.start_col));
         if !self.cut_numbers.contains(&(row, col)) {
@@ -48,10 +48,10 @@ impl Editor {
         })
     }
 
-    pub(super) fn sync_cut_note(&self, w: &Window) {
+    pub(super) fn sync_narrow_note(&self, w: &Window) {
         let (row, col) = self.active();
         let note = self.viewport.selection;
-        let note = note.and_then(|_| self.cut_note(row, col, w.get_ui_rtl()));
-        w.set_cut_note(note.unwrap_or_default().into());
+        let note = note.and_then(|_| self.narrow_note(row, col, w.get_ui_rtl()));
+        w.set_narrow_note(note.unwrap_or_default().into());
     }
 }

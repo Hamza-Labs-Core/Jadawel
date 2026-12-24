@@ -88,9 +88,9 @@ fn a_cell_says_why_it_shows_hashes() {
         w.invoke_focus_grid();
 
         assert!(w.invoke_navigate(1, 1, false)); // B2
-        assert_eq!(w.get_cut_note(), "", "18,500.00 fits");
+        assert_eq!(w.get_narrow_note(), "", "18,500.00 fits");
         assert!(w.invoke_navigate(3, 1, false)); // B4
-        let note = plain(w.get_cut_note());
+        let note = plain(w.get_narrow_note());
         assert!(note.contains("1,204,350.75"), "{note}");
         let command = ["Best fit columns", "ملاءمة عرض الأعمدة"][usize::from(rtl)];
         assert!(note.contains(command), "{note}");
@@ -120,7 +120,7 @@ fn a_cell_says_why_it_shows_hashes() {
         assert!(w
             .global::<CellSize>()
             .invoke_apply("fit-cols".into(), "".into()));
-        assert_eq!(w.get_cut_note(), "");
+        assert_eq!(w.get_narrow_note(), "");
         assert_eq!(w.invoke_chart_tip(at.0, at.1), "");
     }
 }
