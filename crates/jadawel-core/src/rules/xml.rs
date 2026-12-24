@@ -808,41 +808,76 @@ pub(crate) fn can_write(wb: &Workbook, spec: &RuleSpec, first: (u32, u32)) -> bo
 
 /// A rule as the text has it.
 pub(crate) struct InText {
-    /// All that it says, except for what changes when cells move: its place, its number and
-    /// its formulas.
+    /// All that it says, except for its place and its number. Its formulas are as they would
+    /// be for the cell that was asked for.
     pub look: String,
+    /// Whether it looks at other cells.
+    pub has_formulas: bool,
     /// Where the blocks with its halves start.
     pub blocks: Vec<usize>,
 }
 
-/// The rules in the XML of a sheet, in the order of their ids.
-pub(crate) fn in_text(xml: &str) -> Vec<InText> {
+/// The rules in the XML of a sheet, in the order of their ids. Formulas are written as for the
+/// cell `at`, so that they can be compared.
+pub(crate) fn in_text(xml: &str, at: (u32, u32)) -> Vec<InText> {
     let Ok(doc) = Document::parse(xml) else {
         return Vec::new();
     };
-    let look = |node: Node<'_, '_>| {
+    let is_formula = |text: &str| !text.is_empty() && text.parse::<f64>().is_err();
+    let lost = |text: &str| text.matches("#REF!").count();
+    let written = |formula: &str, anchor: Option<(u32, u32)>| {
+        let formula = formula.trim();
+        let moved = anchor
+            .filter(|_| is_formula(formula))
+            .map(|anchor| crate::keep::relative(formula, anchor, at))
+            .filter(|moved| lost(moved) == lost(formula));
+        moved.unwrap_or_else(|| formula.to_owned())
+    };
+    // The text of an element, and whether it has a formula.
+    let look = |node: Node<'_, '_>, anchor: Option<(u32, u32)>| {
         let name = node.tag_name().name();
         let mut look = format!("<{name}");
-        if matches!(name, "formula" | "f" | "id") {
-            return look;
+        if name == "id" {
+            return (look, false);
         }
+        let mut has_formula = false;
         for attribute in node.attributes() {
-            if !matches!(attribute.name(), "priority" | "id" | "uid" | "val") {
-                look.push_str(&format!(" {}={:?}", attribute.name(), attribute.value()));
-            }
+            let value = match attribute.name() {
+                "priority" | "id" | "uid" => continue,
+                "val" => {
+                    has_formula |= is_formula(attribute.value().trim());
+                    written(attribute.value(), anchor)
+                }
+                _ => attribute.value().to_owned(),
+            };
+            look.push_str(&format!(" {}={value:?}", attribute.name()));
         }
-        look.push_str(&text(node).unwrap_or_default());
-        look
+        let mut inner = text(node).unwrap_or_default();
+        if matches!(name, "formula" | "f") {
+            has_formula |= is_formula(&inner);
+            inner = written(&inner, anchor);
+        }
+        look.push_str(&format!(">{inner}"));
+        (look, has_formula)
     };
     let in_text = |entry: Entry<'_, '_>| {
         let halves: Vec<_> = [Some(entry.node), entry.linked]
             .into_iter()
             .flatten()
             .collect();
-        let parts = halves.iter().flat_map(|half| half.descendants());
+        let (mut all, mut has_formulas) = (String::new(), false);
+        for half in &halves {
+            let anchor = crate::keep::anchor(&areas_of(*half));
+            for node in half.descendants().filter(Node::is_element) {
+                let (look, has_formula) = look(node, anchor);
+                all.push_str(&look);
+                has_formulas |= has_formula;
+            }
+        }
         let blocks = halves.iter().filter_map(|half| half.parent_element());
         InText {
-            look: parts.filter(Node::is_element).map(look).collect(),
+            look: all,
+            has_formulas,
             blocks: blocks.map(|block| block.range().start).collect(),
         }
     };
