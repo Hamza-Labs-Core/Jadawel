@@ -4152,12 +4152,15 @@ fn shown_text(wb: &Workbook, sheet: usize, row: u32, col: u32) -> String {
 /// The value of what is typed in a cell with this style, and the style that it gets.
 fn typed_value(wb: &mut Workbook, style_id: usize, raw: &str) -> (CellValue, usize) {
     let (value, format) = crate::typing::typed(wb, style_id, raw);
-    let Some(format) = format else {
-        return (value, style_id);
-    };
+    let style = format.map(|format| with_format(wb, style_id, &format));
+    (value, style.unwrap_or(style_id))
+}
+
+/// This style with another format for numbers.
+fn with_format(wb: &mut Workbook, style_id: usize, format: &str) -> usize {
     let mut style = wb.style(style_id).clone();
     style.num_fmt_code = Some(format.into());
-    (value, intern_style_in(wb, style))
+    intern_style_in(wb, style)
 }
 
 pub(crate) fn parse_literal_input(raw: &str) -> CellValue {

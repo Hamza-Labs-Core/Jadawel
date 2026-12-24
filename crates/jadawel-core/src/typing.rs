@@ -312,6 +312,10 @@ pub(crate) fn typed(wb: &Workbook, style_id: usize, raw: &str) -> (CellValue, Op
         Kind::Number => in_cell(read.number),
         _ => read.number,
     };
+    if read.kind == Kind::Time && number >= 1. && !needs_format {
+        let format = longer_than_a_day(code, number).map(Into::into);
+        return (CellValue::Number(number), format);
+    }
     let format = (needs_format && !read.format.is_empty()).then_some(read.format);
     (CellValue::Number(number), format)
 }
@@ -361,6 +365,27 @@ fn read(raw: &str, region: Region, date_1904: bool) -> Option<Read> {
         let format = format!("{format} {time}");
         is_time.then(|| is(Kind::Day, day + part_of_day(seconds), format))
     })
+}
+
+/// The format for `30:00` in a cell that has the format `code` for a time of the day, where it
+/// would look like 6:00. `None` if the cell counts hours or minutes already.
+fn longer_than_a_day(code: &str, number: f64) -> Option<&'static str> {
+    // `[h]` and `[mm]`, but not `[Magenta]`.
+    let counts = |inside: &str| {
+        let is = |unit: char| inside.chars().all(|c| c.eq_ignore_ascii_case(&unit));
+        !inside.is_empty() && ['h', 'm', 's'].into_iter().any(is)
+    };
+    let mut brackets = code.split('[').skip(1);
+    if brackets.any(|part| {
+        part.split_once(']')
+            .is_some_and(|(inside, _)| counts(inside))
+    }) {
+        return None;
+    }
+    let (pattern, _) = date_pattern(code)?;
+    let seconds = (number * f64::from(SECONDS_OF_DAY)).round() as u32 % 60;
+    let has_seconds = pattern.contains(['s', 'S']) || seconds != 0;
+    Some(if has_seconds { "[h]:mm:ss" } else { "[h]:mm" })
 }
 
 /// Whether a format shows something of a date, if only its month.
