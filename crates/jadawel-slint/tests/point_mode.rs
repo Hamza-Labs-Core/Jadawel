@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The arrows and the mouse while a cell is typed: they go to the next cell, or pick the
 //! cells of a formula.
+use i_slint_backend_testing::{AccessibleLiveness, ElementHandle};
 use jadawel_core::model::MergedRange;
 use jadawel_core::EditSession;
 use jadawel_slint::{bind_editor, EditAction as A, JadawelEditor};
@@ -178,6 +179,10 @@ fn an_arrow_does_not_store_an_unfinished_formula() {
                 assert_eq!(w.get_address(), "D6", "{text}");
                 assert_eq!(w.get_draft(), text);
                 assert!(w.get_inline_edit());
+                if matches!(key, Key::UpArrow | Key::DownArrow) {
+                    write(&w, "x");
+                    assert_eq!(w.get_draft(), format!("{text}x"), "the caret stays");
+                }
                 press(&w, &[Key::Escape]);
                 assert_eq!(w.get_draft(), "", "nothing is stored");
             }
@@ -209,6 +214,11 @@ fn f2_switches_between_the_text_and_the_cells() {
     // Down does not leave the text either.
     press(&w, &[Key::DownArrow]);
     assert!(w.get_inline_edit());
+    // The caret stays between the 5 and the 0.
+    press(&w, &[Key::UpArrow]);
+    write(&w, "1");
+    assert_eq!(w.get_draft(), "2510");
+    press(&w, &[Key::Backspace]);
     press(&w, &[Key::F2]);
     assert_eq!(w.get_mode_name(), "Enter");
     press(&w, &[Key::LeftArrow]);
@@ -263,6 +273,33 @@ fn f2_switches_between_the_text_and_the_cells() {
     go(&w, 5, 1);
     assert_eq!(w.get_draft(), "=B4*2");
     assert_eq!(w.get_display_value(), "80");
+}
+
+#[test]
+fn a_screen_reader_is_told_the_picked_cells() {
+    i_slint_backend_testing::init_no_event_loop();
+    if !jadawel_slint::ui_has_debug_info() {
+        assert!(std::env::var_os("CI").is_none());
+        return;
+    }
+    for (rtl, text) in [(false, "Cells picked: B5"), (true, "الخلايا المختارة: B5")]
+    {
+        let w = window(numbers(rtl), rtl, 1.);
+        let said = |text: &str| {
+            ElementHandle::find_by_accessible_label(&w, text)
+                .filter(|e| e.accessible_live_region() == Some(AccessibleLiveness::Polite))
+                .count()
+        };
+        let empty = said("");
+        go(&w, 5, 1);
+        write(&w, "=");
+        press(&w, &[Key::UpArrow]);
+        assert_eq!((said(text), said("")), (1, empty));
+        // The end of the picking is not said as an empty text.
+        write(&w, "+");
+        assert_eq!((said(text), said("")), (0, empty));
+        press(&w, &[Key::Escape]);
+    }
 }
 
 #[test]
