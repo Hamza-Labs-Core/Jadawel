@@ -102,6 +102,9 @@ impl KindSet {
     pub(crate) fn insert(&mut self, kind: LossKind) {
         self.0 |= 1 << kind as u32;
     }
+    pub(crate) fn remove(&mut self, kind: LossKind) {
+        self.0 &= !(1 << kind as u32);
+    }
     pub(crate) fn is_empty(self) -> bool {
         self.0 == 0
     }
@@ -181,6 +184,12 @@ pub fn losses_on_save_as(wb: &Workbook, kind: ExcelKind) -> Vec<Loss> {
         if sheet.filter_parts.extensions.is_none() {
             kinds.add(sheet.unkept.extensions);
         }
+        if crate::keep::Family::Entries.own(sheet).is_some() {
+            kinds.remove(LossKind::DataValidation);
+            if crate::keep::has_lost_rules(wb, index, crate::keep::Family::Entries) {
+                kinds.insert(LossKind::DataValidation);
+            }
+        }
         let mut also = |present: bool, kind| {
             if present {
                 kinds.insert(kind);
@@ -190,7 +199,7 @@ pub fn losses_on_save_as(wb: &Workbook, kind: ExcelKind) -> Vec<Loss> {
         also(
             // Those that somebody made here are written.
             match sheet.rules {
-                Some(_) => crate::keep::has_lost_rules(wb, index),
+                Some(_) => crate::keep::has_lost_rules(wb, index, crate::keep::Family::Formats),
                 None => sheet.has_conditional_formats,
             },
             LossKind::ConditionalFormatting,

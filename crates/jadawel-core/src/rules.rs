@@ -26,8 +26,8 @@ pub use spec::*;
 pub use typed::typed_number;
 pub use xml::sheet_rules;
 pub(crate) use xml::{
-    can_write, depends_on_place, in_text, moved, refuse, rules_of, Draft, InText, NewRule,
-    MAX_PRIORITY, MAX_RULES,
+    can_write, depends_on_place, in_text, moved, refuse, rule_formula, rules_of, Draft, InText,
+    NewRule, MAX_PRIORITY, MAX_RULES,
 };
 
 /// How many cells are remembered while somebody scrolls.
@@ -146,13 +146,13 @@ impl DxfStyle {
 }
 
 #[derive(Debug)]
-enum Operand {
+pub(crate) enum Operand {
     Fixed(CellValue),
     Formula(String),
 }
 
 impl Operand {
-    fn read(text: &str) -> Self {
+    pub(crate) fn read(text: &str) -> Self {
         let text = text.trim().trim_start_matches('=');
         if let Some(number) = text.parse().ok().filter(|n: &f64| n.is_finite()) {
             // Other texts that Rust reads as a number, such as `inf`, are not finite.

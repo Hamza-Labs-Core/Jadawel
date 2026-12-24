@@ -42,6 +42,12 @@ fn quoted(text: &str) -> Result<String> {
 
 /// A formula as the file has it, if Excel takes it in a rule.
 fn formula(wb: &Workbook, text: &str) -> Result<String> {
+    rule_formula(wb, text, false)
+}
+
+/// The same. With `is_entry`, the rule says what may be typed. Such a rule can name other
+/// sheets, and all cells of a spilled result.
+pub(crate) fn rule_formula(wb: &Workbook, text: &str, is_entry: bool) -> Result<String> {
     let text = &*wb.region.typed_formula(text.trim())?;
     if text.is_empty() {
         return Err(refuse(VALUE_MESSAGE));
@@ -57,13 +63,13 @@ fn formula(wb: &Workbook, text: &str) -> Result<String> {
         "#REF!", "#NULL!", "#DIV/0!", "#NUM!", "#VALUE!", "#NAME?", "#N/A",
     ];
     let bare = (ERRORS.iter()).fold(bare.to_uppercase(), |bare, error| bare.replace(error, ""));
-    if bare.contains('!') {
+    if bare.contains('!') && !is_entry {
         return Err(refuse(OTHER_SHEET_MESSAGE));
     }
     if bare.contains('[') {
         return Err(refuse(TABLE_NAME_MESSAGE));
     }
-    if bare.contains(['{', '#']) {
+    if bare.contains('{') || (bare.contains('#') && !is_entry) {
         return Err(refuse(FORMULA_MESSAGE));
     }
     Ok(crate::formula::excel_names::to_file(text, &wb.own_functions).into_owned())
