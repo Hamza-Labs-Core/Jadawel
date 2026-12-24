@@ -1,5 +1,6 @@
 //! Window-owned editor state. Only the journal owns a workbook. Grid layout and
 //! the on-screen raster are derived from its current revision.
+mod cut_numbers;
 mod format;
 mod old_results;
 mod replace;
@@ -235,6 +236,7 @@ pub(crate) fn bind_editor_inner(
         viewport: Viewport::default(),
         renderer: Renderer::new().with_selection_outline(SELECTION),
         category_hints: Vec::new(),
+        cut_numbers: Vec::new(),
         clipboard,
         search: None,
         find_timer: slint::Timer::default(),
@@ -470,7 +472,12 @@ pub(crate) fn bind_editor_inner(
         let old = || {
             let (row, col) = editor.layout.hit_test(x, y, &editor.viewport)?;
             let ar = weak.upgrade()?.get_ui_rtl();
-            editor.old_note(row, col, ar).map(SharedString::from)
+            let notes = [
+                editor.narrow_note(row, col, ar),
+                editor.old_note(row, col, ar),
+            ];
+            let notes: Vec<String> = notes.into_iter().flatten().collect();
+            (!notes.is_empty()).then(|| SharedString::from(notes.join(" ")))
         };
         editor
             .category_hints
@@ -969,6 +976,8 @@ struct Editor {
     viewport: Viewport,
     renderer: Renderer,
     category_hints: Vec<jadawel_render::CategoryHint>,
+    /// The visible cells that show `####`.
+    cut_numbers: Vec<(u32, u32)>,
     clipboard: Arc<dyn ClipboardProvider>,
     search: Option<Search>,
     /// Continues a search that did not finish within one turn.
@@ -2591,6 +2600,7 @@ impl Editor {
         let old = self.viewport.selection;
         let old = old.and_then(|_| self.old_note(r, c, w.get_ui_rtl()));
         w.set_old_note(old.unwrap_or_default().into());
+        self.sync_narrow_note(w);
         let filled = self.viewport.selection.and_then(|_| sheet.filled_by(r, c));
         let from = filled.filter(|area| (area.start_row, area.start_col) != (r, c));
         w.set_filled_from(
@@ -2670,10 +2680,26 @@ impl Editor {
         self.paint(w);
     }
 
+    /// Where the active cell starts and ends on the sheet, from top to bottom.
+    fn active_rows(&self) -> (f64, f64) {
+        let s = self.selection();
+        let merged = self.layout.merged_range_at(s.focus_row, s.focus_col);
+        let (first, last) = merged.map_or((s.focus_row, s.focus_row), |m| (m.start_row, m.end_row));
+        let end = self.layout.row_offset(last.saturating_add(1));
+        (self.layout.row_offset(first), end)
+    }
+
     fn paint(&mut self, w: &Window) {
+        let (top, bottom) = self.active_rows();
+        let (old, at) = (self.grid_size().1, self.viewport.scroll_y);
+        let was_seen = bottom > at && top < at + old;
         self.viewport.width = w.get_grid_width().clamp(1., 8192.);
         self.viewport.height = w.get_grid_height().clamp(1., 8192.);
         let (width, height) = self.grid_size();
+        // A message under the grid makes it lower. The active cell stays on the screen.
+        if was_seen && height < old && top >= self.layout.frozen_height() {
+            self.viewport.scroll_y = at.max(bottom - height);
+        }
         let (used_w, used_h) = self.used_size();
         let s = self.selection();
         self.layout.set_rules(self.session.rules(self.sheet));
@@ -2743,6 +2769,8 @@ impl Editor {
         w.set_cell_y(y);
         let dl = l.build_display_list(book, sheet, v, self.renderer.shaper());
         self.category_hints = jadawel_render::category_hints(&dl);
+        self.cut_numbers.clone_from(&dl.cut_numbers);
+        self.sync_narrow_note(w);
         w.set_chart_hover("".into());
         let pixmap = self.renderer.render(
             &dl,

@@ -20,6 +20,7 @@ pub mod edit;
 pub mod error;
 mod excel_kind;
 pub mod filter;
+mod fit;
 pub mod formula;
 pub mod hijri;
 mod keep;

@@ -54,6 +54,12 @@ pub fn builtin_format_code(id: u32) -> Option<&'static str> {
     }
 }
 
+/// Whether numbers with this code have no format of their own.
+pub(crate) fn is_general(code: Option<&str>) -> bool {
+    let code = code.unwrap_or_default().trim();
+    code.is_empty() || code.eq_ignore_ascii_case("General")
+}
+
 /// Formats a floating-point number using Excel's `General` rules: at most 11 characters
 /// besides the minus, and digits with an exponent if that is not enough.
 pub fn format_general_number(v: f64) -> String {
@@ -98,7 +104,7 @@ pub fn plain_number(v: f64) -> String {
 }
 
 /// All digits of `number` with the sign of `v`.
-fn plain(v: f64, number: Decimal) -> String {
+pub(crate) fn plain(v: f64, number: Decimal) -> String {
     let text = number.fixed(number.places());
     if v < 0.0 && !number.is_zero() {
         format!("-{text}")
@@ -108,7 +114,7 @@ fn plain(v: f64, number: Decimal) -> String {
 }
 
 /// `1.23457E+11`, with the sign of `v`.
-fn exponential(v: f64, number: Decimal) -> String {
+pub(crate) fn exponential(v: f64, number: Decimal) -> String {
     let sign = if v < 0.0 { "-" } else { "" };
     let exponent = number.exponent();
     let digits = number.shifted(-exponent);
