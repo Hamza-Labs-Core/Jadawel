@@ -34,7 +34,8 @@ fn book() -> Workbook {
         ("E4", "top"),
         // Text that says where to look.
         ("F1", "B3"),
-        ("F2", "'My Sheet'!A1"),
+        // The first apostrophe only says that this is a text.
+        ("F2", "''My Sheet'!A1"),
         ("F3", "=NA()"),
         ("F4", "=1/0"),
         ("F5", "TRUE"),
