@@ -541,6 +541,7 @@ impl Renderer {
             }
         }
 
+        self.pictures.end_page();
         trace!(pw, ph, "finished tiny-skia display list render");
         pixmap
     }

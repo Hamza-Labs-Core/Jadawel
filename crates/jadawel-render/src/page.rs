@@ -35,6 +35,12 @@ pub trait Page {
     fn picture(&mut self, file: &Arc<[u8]>, rect: Rect) -> bool;
     /// The same for pixels: rows of red, green, blue and opacity, premultiplied.
     fn pixels(&mut self, data: &Arc<[u8]>, size: (u32, u32), rect: Rect) -> bool;
+    /// How many pixels are sharp enough for one unit.
+    fn sharpness(&self) -> f32;
+    /// Something cannot be drawn. A frame is in its place.
+    fn missing(&mut self);
+    /// Nobody waits for the page any more.
+    fn is_stopped(&self) -> bool;
     fn pop(&mut self);
 }
 
@@ -225,26 +231,47 @@ fn joined(fills: impl Iterator<Item = (Rect, Color)>) -> Vec<(Rect, Color)> {
 
 impl Renderer {
     /// A picture on paper, with all that its file has. Returns whether it is there.
-    fn page_picture(&self, page: &mut dyn Page, rect: Rect, picture: &Picture) -> bool {
+    fn page_picture(
+        &self,
+        page: &mut dyn Page,
+        rect: Rect,
+        in_cell: Option<InCell>,
+        picture: &Picture,
+    ) -> bool {
         let Some(whole) = pictures::whole(rect, picture.crop) else {
             return true;
         };
-        // A drawing becomes pixels, at a size that is good enough for a page.
+        // A drawing becomes pixels, at a size that is good enough for its place.
         let drawn = match pictures::is_drawing(picture) {
-            true => match Pictures::read_now(picture) {
-                Some(pixels) => Some(pixels),
-                None => return false,
-            },
+            true => {
+                let edge = whole.w.max(whole.h) * page.sharpness();
+                let stop = || page.is_stopped();
+                match self.pictures.on_paper(picture, edge, &stop) {
+                    Some(drawn) => Some(drawn),
+                    None => return false,
+                }
+            }
             false => None,
+        };
+        let (rect, whole) = match in_cell {
+            Some(in_cell) => {
+                let size = match &drawn {
+                    Some((_, (w, h))) => Some((*w as f32, *h as f32)),
+                    None => pictures::size(picture),
+                };
+                let Some(size) = size else {
+                    return false;
+                };
+                let place = in_cell.place(rect, size);
+                (place, place)
+            }
+            None => (rect, whole),
         };
         page.push_transform(pictures::turned(rect, picture));
         page.push_clip(rect);
         page.push_opacity(picture.opacity);
         let is_there = match drawn {
-            Some(pixels) => {
-                let size = (pixels.width(), pixels.height());
-                page.pixels(&pixels.data().into(), size, whole)
-            }
+            Some((pixels, size)) => page.pixels(&pixels, size, whole),
             None => page.picture(&picture.bytes, whole),
         };
         for _ in 0..3 {
@@ -374,15 +401,8 @@ impl Renderer {
                     description,
                 } => {
                     page.push_clip(full);
-                    let place = match in_cell {
-                        Some(in_cell) => {
-                            pictures::size(picture).map(|size| in_cell.place(*rect, size))
-                        }
-                        None => Some(*rect),
-                    };
-                    let is_there =
-                        place.is_some_and(|place| self.page_picture(page, place, picture));
-                    if !is_there {
+                    if !self.page_picture(page, *rect, *in_cell, picture) {
+                        page.missing();
                         self.draw_image_card(
                             &mut Target::Page(page),
                             *rect,

@@ -27,6 +27,8 @@ use slint::ComponentHandle;
 
 /// Points in one pixel of a sheet at 100%.
 const POINTS: f64 = 0.75;
+/// Drawings become pixels of this many to an inch.
+const DOTS: f64 = 300.;
 /// As small as a sheet is made to fit, like Excel.
 const SMALLEST: f64 = 0.1;
 /// More pages than this come from a forgotten cell far away.
@@ -937,7 +939,7 @@ impl Pages for Leaves<'_> {
         // Places on the page from the start of the sheet's reading direction.
         let place = |from: f64, w: f64| if rtl { width - from - w } else { from };
         if part.names.0 > 0. {
-            self.names(part, &rows, &cols, &place, canvas);
+            self.names(part, &rows, &cols, &place, canvas, cancel);
         }
         let mut y = part.names.1;
         for &row in &rows {
@@ -946,7 +948,9 @@ impl Pages for Leaves<'_> {
                 cancel.check()?;
                 let w = col.1 - col.0;
                 canvas.push_transform([1., 0., 0., 1., place(x, w) as f32, y as f32]);
-                self.tile(leaf.part, row, col, canvas);
+                self.tile(leaf.part, row, col, canvas, cancel);
+                // What it left out because of that is no page.
+                cancel.check()?;
                 canvas.pop();
                 x += w;
             }
@@ -977,7 +981,7 @@ impl Pages for Leaves<'_> {
 
 impl Leaves<'_> {
     /// Part of the sheet, from the top left corner.
-    fn tile(&self, index: usize, rows: Span, cols: Span, canvas: &mut Canvas<'_>) {
+    fn tile(&self, index: usize, rows: Span, cols: Span, canvas: &mut Canvas<'_>, cancel: &Cancel) {
         let part = &self.parts[index];
         let (w, h) = (cols.1 - cols.0, rows.1 - rows.0);
         let view = Viewport {
@@ -1015,8 +1019,8 @@ impl Leaves<'_> {
         if list.cells_truncated || list.commands.iter().any(is_frame) {
             self.partial.set(true);
         }
-        self.renderer
-            .draw(&list, &self.theme, &mut OnCanvas(canvas));
+        let mut page = self.page(part, canvas, cancel);
+        self.renderer.draw(&list, &self.theme, &mut page);
 
         let first = part.grid.row_at_y(rows.0 + 0.01);
         let last = part.grid.row_at_y(rows.1 - 0.01);
@@ -1050,6 +1054,20 @@ impl Leaves<'_> {
         }
     }
 
+    fn page<'a, 'b>(
+        &'a self,
+        part: &Part,
+        canvas: &'a mut Canvas<'b>,
+        cancel: &'a Cancel,
+    ) -> OnCanvas<'a, 'b> {
+        OnCanvas {
+            canvas,
+            sharpness: (POINTS * part.scale / 72. * DOTS) as f32,
+            partial: &self.partial,
+            cancel,
+        }
+    }
+
     /// The names of the columns above the cells and of the rows beside them.
     fn names(
         &self,
@@ -1058,6 +1076,7 @@ impl Leaves<'_> {
         cols: &[Span],
         place: &dyn Fn(f64, f64) -> f64,
         canvas: &mut Canvas<'_>,
+        cancel: &Cancel,
     ) {
         let (side, top) = part.names;
         let grid = &part.grid;
@@ -1074,8 +1093,8 @@ impl Leaves<'_> {
             );
             canvas.stroke(&border, &solid(self.theme.header_border), &Stroke::new(0.5));
             let ink = self.theme.header_ink;
-            self.renderer
-                .draw_label(name, rect, 9.5, ink, &mut OnCanvas(canvas));
+            let mut page = self.page(part, canvas, cancel);
+            self.renderer.draw_label(name, rect, 9.5, ink, &mut page);
         };
         cell("", 0., 0., side, top);
         let mut x = side;
@@ -1130,11 +1149,16 @@ fn letters_within(glyphs: &[(usize, f32, f32)], left: f32, right: f32) -> Vec<bo
 }
 
 /// The drawing of the grid on a page of the PDF.
-struct OnCanvas<'a, 'b>(&'a mut Canvas<'b>);
+struct OnCanvas<'a, 'b> {
+    canvas: &'a mut Canvas<'b>,
+    sharpness: f32,
+    partial: &'a Cell<bool>,
+    cancel: &'a Cancel,
+}
 
 impl jadawel_render::Page for OnCanvas<'_, '_> {
     fn fill(&mut self, path: &Shape, color: Color) {
-        self.0.fill(path, &solid(color), false);
+        self.canvas.fill(path, &solid(color), false);
     }
 
     fn stroke(&mut self, path: &Shape, color: Color, width: f32, round: bool, dashed: bool) {
@@ -1152,7 +1176,7 @@ impl jadawel_render::Page for OnCanvas<'_, '_> {
             dash: if dashed { vec![4., 3.] } else { Vec::new() },
             ..Stroke::new(width)
         };
-        self.0.stroke(path, &solid(color), &stroke);
+        self.canvas.stroke(path, &solid(color), &stroke);
     }
 
     fn fade(&mut self, path: &Shape, top: f32, bottom: f32, stops: &[(f32, Color)]) {
@@ -1162,7 +1186,7 @@ impl jadawel_render::Page for OnCanvas<'_, '_> {
             end: (0., bottom),
             stops: stops.collect(),
         };
-        self.0.fill(path, &paint, false);
+        self.canvas.fill(path, &paint, false);
     }
 
     fn text(
@@ -1197,32 +1221,46 @@ impl jadawel_render::Page for OnCanvas<'_, '_> {
                     })
                 })
                 .collect();
-            self.0.text(text, &glyphs, &clusters, &solid(ink(&run[0])));
+            self.canvas
+                .text(text, &glyphs, &clusters, &solid(ink(&run[0])));
         }
     }
 
     fn push_clip(&mut self, r: Rect) {
-        self.0.push_clip_rect(r.x, r.y, r.w, r.h);
+        self.canvas.push_clip_rect(r.x, r.y, r.w, r.h);
     }
 
     fn push_opacity(&mut self, opacity: f32) {
-        self.0.push_opacity(opacity);
+        self.canvas.push_opacity(opacity);
     }
 
     fn picture(&mut self, file: &Arc<[u8]>, r: Rect) -> bool {
-        self.0.picture(file, r.x, r.y, r.w, r.h)
+        self.canvas.picture(file, r.x, r.y, r.w, r.h)
     }
 
     fn pixels(&mut self, data: &Arc<[u8]>, size: (u32, u32), r: Rect) -> bool {
-        self.0.pixels(data, size, true, r.x, r.y, r.w, r.h)
+        self.canvas.pixels(data, size, true, r.x, r.y, r.w, r.h)
+    }
+
+    fn sharpness(&self) -> f32 {
+        self.sharpness
+    }
+
+    fn missing(&mut self) {
+        self.partial.set(true);
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.cancel.is_cancelled()
     }
 
     fn push_transform(&mut self, t: Transform) {
-        self.0.push_transform([t.sx, t.ky, t.kx, t.sy, t.tx, t.ty]);
+        self.canvas
+            .push_transform([t.sx, t.ky, t.kx, t.sy, t.tx, t.ty]);
     }
 
     fn pop(&mut self) {
-        self.0.pop();
+        self.canvas.pop();
     }
 }
 

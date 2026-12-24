@@ -152,7 +152,9 @@ You cannot insert, move, resize or edit pictures. The file you save keeps the or
 Some pictures have a frame in their place, with their name:
 
 - an EMF or WMF drawing with something that Jadawel cannot draw, such as a color gradient or a pattern of lines
-- a damaged picture, or one with more than 64 million pixels
+- a damaged picture, one with more than 64 million pixels, or one whose file is larger than 32 MB
+- a picture that is too much for the workbook: all pictures and charts together can take 64 MB in the file, and 128 MB when they are unpacked. Charts are read before pictures.
+- on paper, some of the drawings, when a print has very many large SVG, EMF or WMF drawings. The print window then says that something is missing.
 - a picture that is not in the file but only linked. Jadawel does not fetch it.
 
 An animated GIF shows its first picture. An SVG drawing with text shows the picture that Excel keeps beside it. Borders, shadows and crops to a shape are not shown, and neither are pictures in a group. A formula that brings a picture from another cell shows `#VALUE!`.
