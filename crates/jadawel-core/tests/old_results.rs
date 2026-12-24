@@ -369,9 +369,10 @@ fn the_marks_are_gone_once_the_file_was_worked_out() {
     let mut package = package.clone();
     package.parts.insert("xl/workbook.xml".into(), book.into());
     let mut s = open(&package.bytes());
-    assert!(old(&s).is_empty());
+    assert!(old(&s).is_empty(), "nobody has edited it: {:?}", old(&s));
+    // An edit marks only the formula with a name that nobody knows.
     set(&mut s, 20, 20, "note");
-    assert!(old(&s).is_empty(), "{:?}", old(&s));
+    assert_eq!(old(&s), [((1, 1), OldResult::Name("No_such_name".into()))]);
 }
 
 #[test]
