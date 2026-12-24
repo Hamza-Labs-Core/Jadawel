@@ -418,7 +418,7 @@ fn a_screen_reader_is_told_each_result() {
     said("تنتقل الخلايا المقصوصة بكل ما فيها. انسخها إن أردت لصق قيمها فقط.");
 }
 
-const STALE: &str = "The sheet changed after these cells were copied, so their formulas no longer fit. Copy them again, or paste only their values.";
+const STALE: &str = "The sheet changed after these cells were copied, so their formulas or formatting rules no longer fit. Copy them again, or paste only their values.";
 
 #[test]
 fn copied_formulas_are_not_pasted_after_their_cells_have_moved() {

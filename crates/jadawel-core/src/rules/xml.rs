@@ -21,9 +21,9 @@ const LINK: &str = "{B025F937-C7B1-47D3-B67F-A62EFF666E3E}";
 const X14: &str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main";
 const XM: &str = "http://schemas.microsoft.com/office/excel/2006/main";
 /// More rules than this are not looked at.
-const MAX_RULES: usize = 20_000;
+pub(crate) const MAX_RULES: usize = 20_000;
 /// The largest number that the format has for the place of a rule.
-const MAX_PRIORITY: i64 = i32::MAX as i64;
+pub(crate) const MAX_PRIORITY: i64 = i32::MAX as i64;
 /// More cells than this are not looked at to see whether rules are for dates.
 const MAX_DATE_CELLS: usize = 2_000_000;
 /// Excel's limit for a text in a formula.
@@ -792,6 +792,66 @@ fn with_priorities(
     all
 }
 
+/// A rule to add. Its formulas are written for the cell `first`.
+pub(crate) struct NewRule<'a> {
+    pub spec: &'a RuleSpec,
+    pub areas: &'a [MergedRange],
+    pub first: (u32, u32),
+    pub format: Option<usize>,
+    pub priority: i64,
+}
+
+/// Whether a rule with formulas for the cell `first` can be written.
+pub(crate) fn can_write(wb: &Workbook, spec: &RuleSpec, first: (u32, u32)) -> bool {
+    write(wb, spec, first, None, 1, "", "").is_ok()
+}
+
+/// A rule as the text has it.
+pub(crate) struct InText {
+    /// All that it says, except for what changes when cells move: its place, its number and
+    /// its formulas.
+    pub look: String,
+    /// Where the blocks with its halves start.
+    pub blocks: Vec<usize>,
+}
+
+/// The rules in the XML of a sheet, in the order of their ids.
+pub(crate) fn in_text(xml: &str) -> Vec<InText> {
+    let Ok(doc) = Document::parse(xml) else {
+        return Vec::new();
+    };
+    let look = |node: Node<'_, '_>| {
+        let name = node.tag_name().name();
+        let mut look = format!("<{name}");
+        if matches!(name, "formula" | "f" | "id") {
+            return look;
+        }
+        for attribute in node.attributes() {
+            if !matches!(attribute.name(), "priority" | "id" | "uid" | "val") {
+                look.push_str(&format!(" {}={:?}", attribute.name(), attribute.value()));
+            }
+        }
+        look.push_str(&text(node).unwrap_or_default());
+        look
+    };
+    let in_text = |entry: Entry<'_, '_>| {
+        let halves: Vec<_> = [Some(entry.node), entry.linked]
+            .into_iter()
+            .flatten()
+            .collect();
+        let parts = halves.iter().flat_map(|half| half.descendants());
+        let blocks = halves.iter().filter_map(|half| half.parent_element());
+        InText {
+            look: parts.filter(Node::is_element).map(look).collect(),
+            blocks: blocks.map(|block| block.range().start).collect(),
+        }
+    };
+    entries(doc.root_element())
+        .into_iter()
+        .map(in_text)
+        .collect()
+}
+
 /// The rules of a sheet on their own, as they are changed.
 pub(crate) struct Draft(pub String);
 
@@ -820,26 +880,48 @@ impl Draft {
         format: Option<usize>,
         priority: i64,
     ) -> Result<()> {
-        let id = crate::keep::part_id(&self.0, 0);
+        self.add_all(
+            wb,
+            &[NewRule {
+                spec,
+                areas,
+                first,
+                format,
+                priority,
+            }],
+        )
+    }
+
+    /// Add rules, each with a priority that no other one has.
+    pub fn add_all(&mut self, wb: &Workbook, rules: &[NewRule<'_>]) -> Result<()> {
+        let ids: Vec<String> = (0..rules.len())
+            .map(|at| crate::keep::part_id(&self.0, at))
+            .collect();
         self.change(|root, edits| {
             let name = tag_name(&raw(root)[1..]);
             let p = name.strip_suffix("worksheet").unwrap_or_default();
-            let rule = write(wb, spec, first, format, priority, p, &id)?;
-            let sqref = write_areas(areas);
-            let old = format!(r#"<{p}{BLOCK} sqref="{sqref}">{}</{p}{BLOCK}>"#, rule.old);
+            let (mut old, mut new) = (String::new(), String::new());
+            for (rule, id) in rules.iter().zip(&ids) {
+                let sqref = write_areas(rule.areas);
+                let rule = write(wb, rule.spec, rule.first, rule.format, rule.priority, p, id)?;
+                old.push_str(&format!(
+                    r#"<{p}{BLOCK} sqref="{sqref}">{}</{p}{BLOCK}>"#,
+                    rule.old
+                ));
+                if let Some(half) = rule.new {
+                    new.push_str(&format!(
+                        r#"<x14:{BLOCK} xmlns:x14="{X14}" xmlns:xm="{XM}">{half}<xm:sqref>{sqref}</xm:sqref></x14:{BLOCK}>"#
+                    ));
+                }
+            }
             let list = child(root, "extLst");
-            let new = rule.new.map(|new| {
-                format!(
-                    r#"<x14:{BLOCK} xmlns:x14="{X14}" xmlns:xm="{XM}">{new}<xm:sqref>{sqref}</xm:sqref></x14:{BLOCK}>"#
-                )
-            });
-            let Some(new) = new else {
+            if new.is_empty() {
                 match list {
                     Some(list) => edits.replace(list.range().start..list.range().start, old),
                     None => edits.append(root, &old),
                 }
                 return Ok(());
-            };
+            }
             let mut lists = list.into_iter().flat_map(|n| n.descendants());
             let newer = lists.find(|n| n.tag_name().name() == "conditionalFormattings");
             let ext = format!(
@@ -858,6 +940,33 @@ impl Draft {
             }
             Ok(())
         })
+    }
+
+    /// Take rules out, and give others another priority. The numbers of the rules hold for
+    /// both.
+    pub fn renew(&mut self, gone: &[usize], priorities: &[(usize, i64)]) -> Result<()> {
+        if !priorities.is_empty() || !gone.is_empty() {
+            self.change(|root, edits| {
+                let all = entries(root);
+                let entry = |id: usize| all.get(id).ok_or_else(|| refuse(RULE_GONE_MESSAGE));
+                for (id, priority) in priorities {
+                    let priority = priority.to_string();
+                    edits.attribute(entry(*id)?.node, "priority", Some(&priority));
+                }
+                for id in gone {
+                    let entry = entry(*id)?;
+                    edits.remove(entry.node);
+                    if let Some(half) = entry.linked {
+                        edits.remove(half);
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        if !gone.is_empty() {
+            self.0 = crate::keep::tidy_rules(std::mem::take(&mut self.0));
+        }
+        Ok(())
     }
 
     /// Make room for a rule with this priority: the ones from there on come after it. Those

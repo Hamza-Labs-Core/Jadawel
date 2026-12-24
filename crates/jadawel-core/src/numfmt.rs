@@ -55,6 +55,12 @@ pub fn builtin_format_code(id: u32) -> Option<&'static str> {
     }
 }
 
+/// Whether numbers with this code have no format of their own.
+pub(crate) fn is_general(code: Option<&str>) -> bool {
+    let code = code.unwrap_or_default().trim();
+    code.is_empty() || code.eq_ignore_ascii_case("General")
+}
+
 /// Formats a floating-point number using Excel's `General` rules: at most 11 characters
 /// besides the minus, and digits with an exponent if that is not enough.
 pub fn format_general_number(v: f64) -> String {

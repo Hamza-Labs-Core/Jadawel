@@ -6,11 +6,19 @@
 //! every paste would leave one more copy of it in the file.
 use super::rules::{first_cell, format_id, parts};
 use super::*;
-use crate::rules::{depends_on_place, moved, rules_of, Draft, RuleInfo, RuleSpec, RuleTest};
+use crate::keep::all_without;
+use crate::rules::{
+    can_write, depends_on_place, in_text, moved, rules_of, Draft, InText, Limit, NewRule, RuleInfo,
+    RuleSpec, RuleTest, MAX_PRIORITY, MAX_RULES,
+};
 use crate::table::DxfStyle;
 
 /// One rule gets no more areas than this, for example when it is pasted on filtered rows.
 const MAX_AREAS: usize = 1000;
+/// So many rules that say the same are tried when a rule gets more cells.
+const MAX_TRIES: usize = 20;
+/// The formulas of two rules are compared as if both were written for this cell.
+const SOMEWHERE: (u32, u32) = (500_000, 8_000);
 
 /// The rules of copied cells, the first one first.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -22,6 +30,7 @@ pub(crate) struct CopiedRules {
 #[derive(Debug, Clone, PartialEq)]
 struct CopiedRule {
     info: RuleInfo,
+    says: Says,
     /// Where it applies in the copy, counted from its first row and column.
     parts: Vec<MergedRange>,
 }
@@ -41,6 +50,8 @@ pub(super) struct NewRules {
     formats: Vec<DxfStyle>,
     /// Rules that could not go along.
     pub left: usize,
+    /// The cells keep the rules they had, because they could not be taken out of them.
+    pub kept: bool,
 }
 
 impl CopiedRules {
@@ -67,20 +78,45 @@ impl CopiedRules {
             })
         };
         let xml = crate::keep::sheet_with_rules(wb, sheet);
-        let rules = xml.map_or_else(Vec::new, |xml| rules_of(wb, sheet, &xml));
-        let rules = rules.into_iter().map(|(_, info)| info);
+        let rules = xml.map_or_else(Vec::new, |xml| {
+            let texts = in_text(&xml);
+            let rules = rules_of(wb, sheet, &xml).into_iter();
+            let rules = rules.map(|(_, info)| (Says::of(&info, &texts), info));
+            rules.collect()
+        });
+        let rules = rules.into_iter();
         Self {
             sheet: wb.sheets[sheet].name.to_string(),
             // Those of a pivot table belong to it.
             rules: rules
-                .filter(|info| !info.is_pivot)
-                .map(|info| CopiedRule {
+                .filter(|(_, info)| !info.is_pivot)
+                .map(|(says, info)| CopiedRule {
+                    says,
                     parts: info.areas.iter().filter_map(part).collect(),
                     info,
                 })
                 .filter(|rule| !rule.parts.is_empty())
                 .collect(),
         }
+    }
+
+    /// Whether a rule has a formula. It no longer fits once cells have moved.
+    pub fn has_formulas(&self) -> bool {
+        let is_formula = |typed: &String| typed.trim_start().starts_with('=');
+        let is_limit = |limit: &Limit| match limit {
+            Limit::Number(typed) | Limit::Percent(typed) | Limit::Percentile(typed) => {
+                is_formula(typed)
+            }
+            Limit::Lowest | Limit::Highest | Limit::Automatic => false,
+        };
+        self.rules.iter().any(|rule| match &rule.info.spec.test {
+            RuleTest::Formula(_) => true,
+            RuleTest::Compare(_, one, two) => is_formula(one) || is_formula(two),
+            RuleTest::Scale(points) => points.iter().any(|(limit, _)| is_limit(limit)),
+            RuleTest::Bar { low, high, .. } => is_limit(low) || is_limit(high),
+            RuleTest::Icons { limits, .. } => limits.iter().any(|(limit, _)| is_limit(limit)),
+            _ => false,
+        })
     }
 }
 
@@ -198,84 +234,273 @@ fn test_at(info: &RuleInfo, at: (u32, u32)) -> Option<RuleTest> {
     moved(&info.spec.test, info.anchor?, at)
 }
 
-impl CopiedRule {
-    /// Whether a rule of the sheet where it lands says the same, and can take more cells.
-    fn is_same(&self, other: &RuleInfo, new: &[MergedRange], is_home: bool) -> bool {
-        let (own, their) = (&self.info.spec, &other.spec);
-        if other.is_pivot || own.format != their.format || own.stop != their.stop {
-            return false;
-        }
-        if compares_cells(&own.test) {
-            let shares = |area: &MergedRange| {
-                let mut areas = self.info.areas.iter();
-                areas.any(|own| ranges_intersect(*own, *area))
-            };
-            if !is_home || !other.areas.iter().any(shares) || !touch(new, &other.areas) {
-                return false;
-            }
-        }
-        let first = first_cell(new);
-        let test = test_at(&self.info, first);
-        test.is_some() && test == test_at(other, first)
-    }
+/// What a rule says, wherever its cells are. Two rules that say the same can be one.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Says {
+    Known(String),
+    /// Of a kind that is not known. Its formulas are left out, so two of them can look the
+    /// same and be different.
+    Unknown(String),
+}
 
-    /// Give these cells the rule. It comes after the priority `after`. Returns its own.
-    fn put(
-        &self,
-        wb: &mut Workbook,
-        sheet: usize,
-        draft: &mut Draft,
-        new: &[MergedRange],
-        after: i64,
-        is_home: bool,
-    ) -> Option<i64> {
-        if self.info.spec.test == RuleTest::Other {
-            return None;
-        }
-        let mut areas = new.to_vec();
-        let mut from = None;
-        let mut priority = after + 1;
-        for (number, other) in rules_of(wb, sheet, &draft.0) {
-            if number <= after || !self.is_same(&other, new, is_home) {
-                continue;
+impl Says {
+    fn of(info: &RuleInfo, texts: &[InText]) -> Self {
+        let test = match info.spec.test {
+            RuleTest::Other => None,
+            _ => test_at(info, SOMEWHERE),
+        };
+        match test {
+            Some(test) => {
+                let RuleSpec { format, stop, .. } = &info.spec;
+                Self::Known(format!("{test:?} {format:?} {stop}"))
             }
-            let all = compact([&other.areas, new].concat());
-            // Its formulas need one first cell for all of them.
-            let has_place =
-                !depends_on_place(&other.spec.test) || crate::keep::anchor(&all).is_some();
-            if all.len() <= MAX_AREAS && has_place {
-                priority = draft.remove(&[other.id]).ok()?;
-                from = Some(first_cell(&all));
-                areas = all;
-                break;
+            None => {
+                let text = texts.get(info.id);
+                Self::Unknown(text.map_or_else(String::new, |text| text.look.clone()))
             }
         }
-        let depends = depends_on_place(&self.info.spec.test);
-        let parts = match from {
-            Some(_) => vec![areas],
-            None => parts(areas, depends),
-        };
-        let format = match self.info.spec.test.has_format() {
-            true => format_id(wb, &self.info.spec.format).ok()?,
-            false => None,
-        };
-        let mut last = after;
-        for part in parts {
+    }
+}
+
+/// A copied rule, ready for the cells where it lands.
+struct Ready {
+    areas: Vec<MergedRange>,
+    /// The rules that it becomes if no other one takes its cells.
+    parts: Vec<(RuleSpec, Vec<MergedRange>)>,
+}
+
+impl CopiedRule {
+    /// `None` if this rule cannot be written there.
+    fn ready(&self, wb: &Workbook, landing: &Landing) -> Option<Ready> {
+        let areas = landing.areas(&self.parts)?;
+        let part = |part: Vec<MergedRange>| {
             let first = first_cell(&part);
             let spec = RuleSpec {
                 test: test_at(&self.info, first)?,
                 ..self.info.spec.clone()
             };
-            let number = draft.make_room(priority).ok()?;
-            draft.add(wb, &spec, &part, first, format, number).ok()?;
-            last = last.max(number);
-            priority = number + 1;
+            can_write(wb, &spec, first).then_some((spec, part))
+        };
+        let parts = match areas.is_empty() {
+            true => Vec::new(),
+            false => parts(areas.clone(), depends_on_place(&self.info.spec.test)),
+        };
+        Some(Ready {
+            parts: parts.into_iter().map(part).collect::<Option<_>>()?,
+            areas,
+        })
+    }
+
+    /// Whether a rule that says the same can take these cells as well.
+    fn can_join(&self, other: &RuleInfo, new: &[MergedRange], is_home: bool) -> bool {
+        if other.is_pivot {
+            return false;
         }
-        Some(last)
+        if !compares_cells(&self.info.spec.test) {
+            return true;
+        }
+        let shares = |area: &MergedRange| {
+            let mut areas = self.info.areas.iter();
+            areas.any(|own| ranges_intersect(*own, *area))
+        };
+        is_home && other.areas.iter().any(shares) && touch(new, &other.areas)
+    }
+}
+
+/// A rule on the sheet where the copy lands.
+struct Planned {
+    priority: i64,
+    /// Its number and its priority in the text, if it was there before.
+    old: Option<(usize, i64)>,
+    info: RuleInfo,
+    is_changed: bool,
+}
+
+/// The rules of the sheet where the copy lands. They are read and written once, however
+/// many are copied.
+struct Plan {
+    all: Vec<Planned>,
+    /// All of them by their priority.
+    order: Vec<usize>,
+    by_text: HashMap<Says, Vec<usize>>,
+    has_pivot: bool,
+}
+
+impl Plan {
+    fn of(wb: &Workbook, sheet: usize, xml: &str) -> Self {
+        let texts = in_text(xml);
+        let mut plan = Self {
+            all: Vec::new(),
+            order: Vec::new(),
+            by_text: HashMap::new(),
+            has_pivot: false,
+        };
+        for (priority, info) in rules_of(wb, sheet, xml) {
+            let says = Says::of(&info, &texts);
+            plan.has_pivot |= info.is_pivot;
+            plan.order.push(plan.all.len());
+            plan.by_text.entry(says).or_default().push(plan.all.len());
+            plan.all.push(Planned {
+                priority,
+                old: Some((info.id, priority)),
+                info,
+                is_changed: false,
+            });
+        }
+        plan
+    }
+
+    /// Give the cells to a rule after this priority that says the same. Returns its own.
+    fn join(
+        &mut self,
+        rule: &CopiedRule,
+        new: &[MergedRange],
+        after: i64,
+        is_home: bool,
+    ) -> Option<i64> {
+        if !matches!(rule.says, Says::Known(_)) {
+            return None;
+        }
+        let mut same: Vec<(i64, usize)> = (self.by_text.get(&rule.says)?.iter())
+            .map(|&at| (self.all[at].priority, at))
+            .filter(|(priority, _)| *priority > after)
+            .collect();
+        same.sort_unstable();
+        let can_join = |at: &usize| rule.can_join(&self.all[*at].info, new, is_home);
+        let same = same.into_iter().map(|(_, at)| at).filter(can_join);
+        let (at, areas, test) = same.take(MAX_TRIES).find_map(|at| {
+            let other = &self.all[at].info;
+            let areas = compact([&other.areas, new].concat());
+            // Its formulas need one first cell for all of them.
+            let has_place =
+                !depends_on_place(&other.spec.test) || crate::keep::anchor(&areas).is_some();
+            let test = test_at(other, first_cell(&areas))?;
+            (areas.len() <= MAX_AREAS && has_place).then_some((at, areas, test))
+        })?;
+        let other = &mut self.all[at];
+        if other.info.areas != areas {
+            other.info.anchor = Some(first_cell(&areas));
+            other.info.areas = areas;
+            other.info.spec.test = test;
+            other.is_changed = true;
+        }
+        Some(other.priority)
+    }
+
+    /// Add a rule after this priority. Returns its own, or `None` if there is no place.
+    fn add(
+        &mut self,
+        says: &Says,
+        spec: RuleSpec,
+        areas: Vec<MergedRange>,
+        after: i64,
+    ) -> Option<i64> {
+        let priority_of = |plan: &Self, at: &usize| plan.all[*at].priority;
+        let mut priority = after + 1;
+        let mut place = (self.order).partition_point(|at| priority_of(self, at) <= after);
+        let next = self.order.get(place).map(|at| priority_of(self, at));
+        // Those of a pivot table cannot move, so then it goes behind all of them.
+        if self.has_pivot && next == Some(priority) {
+            let numbers = self.order.iter().map(|at| priority_of(self, at));
+            priority = numbers.filter(|number| *number < MAX_PRIORITY).max()? + 1;
+            place = (self.order).partition_point(|at| priority_of(self, at) < priority);
+        }
+        if priority >= MAX_PRIORITY || self.all.len() >= MAX_RULES {
+            return None;
+        }
+        let at = self.all.len();
+        self.all.push(Planned {
+            priority,
+            old: None,
+            info: RuleInfo {
+                id: at,
+                anchor: Some(first_cell(&areas)),
+                spec,
+                areas,
+                is_pivot: false,
+            },
+            is_changed: true,
+        });
+        self.by_text.entry(says.clone()).or_default().push(at);
+        self.order.insert(place, at);
+        if !self.has_pivot {
+            let mut last = priority;
+            for &at in &self.order[place + 1..] {
+                let number = &mut self.all[at].priority;
+                if *number > last || *number >= MAX_PRIORITY {
+                    break;
+                }
+                last += 1;
+                *number = last;
+            }
+        }
+        Some(priority)
+    }
+
+    /// Give the cells where a copied rule lands this rule. It comes after the priority
+    /// `after`. Returns its own.
+    fn put(
+        &mut self,
+        rule: &CopiedRule,
+        ready: Ready,
+        mut after: i64,
+        is_home: bool,
+    ) -> Option<i64> {
+        if ready.areas.is_empty() {
+            return Some(after);
+        }
+        if let Some(priority) = self.join(rule, &ready.areas, after, is_home) {
+            return Some(priority);
+        }
+        for (spec, areas) in ready.parts {
+            after = self.add(&rule.says, spec, areas, after)?;
+        }
+        Some(after)
+    }
+
+    /// Write what has changed.
+    fn write(&self, wb: &mut Workbook, draft: &mut Draft) -> Option<()> {
+        let (mut gone, mut priorities, mut new) = (Vec::new(), Vec::new(), Vec::new());
+        for at in &self.order {
+            let rule = &self.all[*at];
+            match rule.old {
+                Some((id, _)) if rule.is_changed => gone.push(id),
+                Some((id, old)) if old != rule.priority => priorities.push((id, rule.priority)),
+                _ => {}
+            }
+            if !rule.is_changed {
+                continue;
+            }
+            let format = match rule.info.spec.test.has_format() {
+                true => format_id(wb, &rule.info.spec.format).ok()?,
+                false => None,
+            };
+            new.push(NewRule {
+                spec: &rule.info.spec,
+                areas: &rule.info.areas,
+                first: first_cell(&rule.info.areas),
+                format,
+                priority: rule.priority,
+            });
+        }
+        draft.renew(&gone, &priorities).ok()?;
+        match new.is_empty() {
+            true => Some(()),
+            false => draft.add_all(wb, &new).ok(),
+        }
     }
 }
 
 impl NewRules {
+    fn none(left: usize, kept: bool) -> Self {
+        Self {
+            xml: None,
+            formats: Vec::new(),
+            left,
+            kept,
+        }
+    }
+
     pub fn put(self, wb: &mut Workbook, sheet: usize) {
         let Some(xml) = self.xml else { return };
         wb.dxf_styles.extend(self.formats);
@@ -289,54 +514,84 @@ impl NewRules {
 impl EditSession {
     /// The rules of a sheet once a copy has landed on it: the cells there have those of the
     /// copied cells, and no others. Nothing is changed yet.
+    ///
+    /// A rule that cannot be written again is not taken away from cells that have it and
+    /// would get it back.
     pub(super) fn plan_rules(
         &mut self,
         sheet: usize,
         copied: &CopiedRules,
         landing: &Landing,
     ) -> NewRules {
-        let none = |left: usize| NewRules {
-            xml: None,
-            formats: Vec::new(),
-            left,
-        };
         let has_rules = crate::keep::sheet_with_rules(&self.wb, sheet).is_some();
         if copied.rules.is_empty() && !has_rules {
-            return none(0);
+            return NewRules::none(0, false);
         }
         let old = crate::keep::alone(&self.wb, sheet);
-        let cleared = landing
-            .all()
-            .and_then(|cells| crate::keep::clear_rules(&old, &cells).ok());
+        let is_home = *self.wb.sheets[sheet].name == *copied.sheet;
+        let cells = landing.all();
+        let ready = copied.rules.iter();
+        let ready: Vec<_> = ready.map(|rule| rule.ready(&self.wb, landing)).collect();
+
+        let texts = in_text(&old);
+        let there = rules_of(&self.wb, sheet, &old).into_iter();
+        let there: Vec<_> = there
+            .filter(|(_, info)| !info.is_pivot)
+            .map(|(_, info)| (Says::of(&info, &texts), info))
+            .collect();
+        let (mut spared, mut left) = (Vec::new(), 0);
+        for (rule, _) in (copied.rules.iter().zip(&ready)).filter(|(_, ready)| ready.is_none()) {
+            let own = landing.areas(&rule.parts).or_else(|| cells.clone());
+            let mut missing = own.clone();
+            for (says, info) in &there {
+                let (Some(own), Some(missing)) = (&own, &mut missing) else {
+                    break;
+                };
+                if !is_home || *says != rule.says {
+                    continue;
+                }
+                let blocks = texts.get(info.id).map_or(&[][..], |text| &text.blocks[..]);
+                spared.extend(blocks.iter().map(|block| (*block, own.clone())));
+                *missing = all_without(missing, &info.areas);
+            }
+            left += usize::from(missing.is_none_or(|missing| !missing.is_empty()));
+        }
+
+        let is_there = |area: &MergedRange| {
+            let is_in = |lines: &[(u32, u32)], first: u32, last: u32| {
+                let next = lines.partition_point(|(_, line)| *line < first);
+                lines.get(next).is_some_and(|(_, line)| *line <= last)
+            };
+            is_in(&landing.rows, area.start_row, area.end_row)
+                && is_in(&landing.cols, area.start_col, area.end_col)
+        };
+        let cleared = if there.iter().flat_map(|(_, info)| &info.areas).any(is_there) {
+            cells.and_then(|cells| crate::keep::clear_rules(&old, &cells, &spared).ok())
+        } else {
+            Some(old.clone())
+        };
         // The rules stay as they are if these cells cannot be taken out of them.
         let Some(cleared) = cleared else {
-            return none(copied.rules.len());
+            return NewRules::none(copied.rules.len(), true);
         };
         let mut draft = Draft(cleared);
-        if copied.rules.is_empty() {
-            return NewRules {
-                xml: (draft.0 != old).then_some(draft.0),
-                ..none(0)
-            };
-        }
-        if draft.number().is_err() {
-            return none(copied.rules.len());
-        }
-        let is_home = *self.wb.sheets[sheet].name == *copied.sheet;
         let formats = self.wb.dxf_styles.len();
-        let (mut after, mut left) = (0, 0);
-        for rule in &copied.rules {
-            let before = draft.0.clone();
-            let put = landing
-                .areas(&rule.parts)
-                .filter(|new| !new.is_empty())
-                .and_then(|new| rule.put(&mut self.wb, sheet, &mut draft, &new, after, is_home));
-            match put {
-                Some(number) => after = number,
-                None => {
-                    draft.0 = before;
-                    left += 1;
+        if ready.iter().any(Option::is_some) {
+            let done = (|| {
+                draft.number().ok()?;
+                let mut plan = Plan::of(&self.wb, sheet, &draft.0);
+                let mut after = 0;
+                for (rule, ready) in copied.rules.iter().zip(ready) {
+                    if let Some(ready) = ready {
+                        after = plan.put(rule, ready, after, is_home)?;
+                    }
                 }
+                plan.write(&mut self.wb, &mut draft)
+            })();
+            if done.is_none() {
+                self.wb.dxf_styles.truncate(formats);
+                self.wb.dxfs.truncate(formats);
+                return NewRules::none(copied.rules.len(), true);
             }
         }
         // They are only added together with the rules.
@@ -346,6 +601,7 @@ impl EditSession {
             xml: (draft.0 != old).then_some(draft.0),
             formats: new_formats,
             left,
+            kept: false,
         }
     }
 }

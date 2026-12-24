@@ -11,8 +11,8 @@ use roxmltree::{Document, Node};
 
 use super::steps::Track;
 use super::xml::{child, elements, raw, tag_len, tag_name, Edits};
-use super::{adjust, priorities, Kept, MAIN};
-use crate::model::Workbook;
+use super::{adjust, priorities, steps, Kept, MAIN};
+use crate::model::{MergedRange, Workbook};
 
 const RULES: &str = "conditionalFormatting";
 
@@ -312,20 +312,45 @@ pub(crate) fn can_sort(wb: &Workbook, index: usize, first: u32, last: u32) -> bo
     })
 }
 
+/// The cells of `areas` that are in none of `holes`.
+pub(crate) fn all_without(areas: &[MergedRange], holes: &[MergedRange]) -> Vec<MergedRange> {
+    let mut left = areas.to_vec();
+    for hole in holes {
+        let parts = left.iter().flat_map(|area| steps::without(*area, *hole));
+        left = parts.collect();
+    }
+    left
+}
+
 /// Take cells away from all rules of a sheet that is in the form of [`alone`]. `Err` if
 /// one of them cannot do without these cells.
-pub(crate) fn clear(xml: &str, cells: &[crate::model::MergedRange]) -> Result<String, ()> {
+///
+/// `spared` has cells that a block of rules keeps, each with the place in the text where
+/// the block starts.
+pub(crate) fn clear(
+    xml: &str,
+    cells: &[MergedRange],
+    spared: &[(usize, Vec<MergedRange>)],
+) -> Result<String, ()> {
     let doc = Document::parse(xml).map_err(|_| ())?;
+    let take_away = |block: Node<'_, '_>, edits: &mut Edits<'_>| {
+        let start = block.range().start;
+        let mut own = Cow::Borrowed(cells);
+        for (_, spared) in spared.iter().filter(|(at, _)| *at == start) {
+            own = Cow::Owned(all_without(&own, spared));
+        }
+        adjust::take_away(block, &own, edits)
+    };
     let mut edits = Edits::new(xml);
     let mut nodes = Vec::new();
     for node in rules_in(doc.root_element()) {
         if node.tag_name().name() == "ext" {
             let list = child(node, "conditionalFormattings").into_iter();
             for part in list.flat_map(elements) {
-                adjust::take_away(part, cells, &mut edits)?;
+                take_away(part, &mut edits)?;
             }
         } else {
-            adjust::take_away(node, cells, &mut edits)?;
+            take_away(node, &mut edits)?;
         }
         nodes.push(node.range());
     }
