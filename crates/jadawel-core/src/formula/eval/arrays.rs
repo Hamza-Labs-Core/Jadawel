@@ -1083,7 +1083,13 @@ impl EvalCtx<'_, '_> {
                 given.push(self.whole(wb, at, name, arg, skips));
                 continue;
             }
-            let grid = if name == "IF" || name == "CHOOSE" {
+            let chooses = name == "IF" || name == "CHOOSE";
+            if *arg == Expr::Missing && !chooses {
+                // The function knows what that means. It is not the same as a blank cell.
+                given.push(Expr::Missing);
+                continue;
+            }
+            let grid = if chooses {
                 self.chosen(wb, at, arg)
             } else {
                 self.grid(wb, at, arg)

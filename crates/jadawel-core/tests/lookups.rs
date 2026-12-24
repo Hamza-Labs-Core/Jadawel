@@ -143,7 +143,7 @@ fn a_text_says_which_cells() {
         ("SUM(INDIRECT(\"B2:B4\"))", "12"),
         ("SUM(INDIRECT(\"B\"&2&\":B\"&G2))", "7"),
         ("SUM(INDIRECT(\"B:B\"))", "12"),
-        ("SUM(INDIRECT(\"3:3\"))", "30"),
+        ("SUM(INDIRECT(\"6:6\"))", "7"),
         (
             "SUMIF(INDIRECT(\"A2:A4\"),\"Fig\",INDIRECT(\"C2:C4\"))",
             "10",
