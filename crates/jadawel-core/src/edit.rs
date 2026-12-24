@@ -4,6 +4,7 @@
 
 mod axis;
 mod cell_change;
+pub(crate) mod copy_rules;
 mod cut;
 mod format;
 mod paste;
@@ -46,6 +47,7 @@ use crate::table_xml::{
     ShiftAxis, StructuredRefRewrite,
 };
 
+use copy_rules::{CopiedRules, Landing};
 pub(crate) use cut::{holds, map_references, same_name, Move, Moved};
 pub use cut::{MOVE_FILTER_MESSAGE, MOVE_HEADER_MESSAGE, MOVE_SPACE_MESSAGE};
 pub use format::{
@@ -885,7 +887,10 @@ impl EditSession {
                         .get_cell(row, col)
                         .is_some_and(|cell| cell.formula.is_some()))
         });
-        let formula = formula.map(|formula| {
+        let formula = formula
+            .map(|formula| self.wb.region.typed_formula(formula))
+            .transpose()?;
+        let formula = formula.as_deref().map(|formula| {
             crate::formula::sheet_range::with_quotes(formula, |name| {
                 format_sheet_qualifier(name).starts_with('\'')
             })
@@ -1244,6 +1249,9 @@ impl EditSession {
             ));
         }
 
+        let (rules, landing) = merges.rules(&self.wb, sheet_idx);
+        let rules = self.plan_rules(sheet_idx, &rules, &landing);
+        let (rules_left, rules_kept) = (rules.left, rules.kept);
         let touches_table_header = self.wb.sheets[sheet_idx].tables.iter().any(|t| {
             t.header_row
                 && t.range.start_row >= merges.target.start_row
@@ -1275,16 +1283,21 @@ impl EditSession {
                 }
                 paste::rename_table_headers(wb, sheet_idx, &written);
                 recompute_sheet_extents(&mut wb.sheets[sheet_idx]);
+                rules.put(wb, sheet_idx);
             })?;
             report.formulas_as_values = as_values;
+            report.rules_left = rules_left;
+            report.rules_kept = rules_kept;
             return Ok(report);
         }
 
-        self.run_recalc_transaction_with_rollback(
+        let formats = self.wb.dxf_styles.len();
+        let mut report = self.run_recalc_transaction_with_rollback(
             proj,
             |wb, needs_rollback| {
                 let sheet = &mut wb.sheets[sheet_idx];
                 let backup = needs_rollback.then(|| {
+                    let old_rules = (sheet.rules.clone(), sheet.has_conditional_formats);
                     let cells = CellDeltaBackup {
                         sheet: sheet_idx,
                         prev_cells: planned
@@ -1295,7 +1308,7 @@ impl EditSession {
                         prev_max_row: sheet.max_row,
                         prev_max_col: sheet.max_col,
                     };
-                    (cells, sheet.merged_cells.clone())
+                    (cells, sheet.merged_cells.clone(), old_rules)
                 });
                 merges.apply(&mut sheet.merged_cells);
                 for ((r, c), next_cell) in planned {
@@ -1307,15 +1320,23 @@ impl EditSession {
                     }
                 }
                 recompute_sheet_extents(sheet);
+                rules.put(wb, sheet_idx);
                 backup
             },
             |wb, backup| {
-                if let Some((delta, merged_cells)) = backup {
+                if let Some((delta, merged_cells, old_rules)) = backup {
                     delta.restore(wb);
-                    wb.sheets[sheet_idx].merged_cells = merged_cells;
+                    let sheet = &mut wb.sheets[sheet_idx];
+                    sheet.merged_cells = merged_cells;
+                    (sheet.rules, sheet.has_conditional_formats) = old_rules;
+                    wb.dxf_styles.truncate(formats);
+                    wb.dxfs.truncate(formats);
                 }
             },
-        )
+        )?;
+        report.rules_left = rules_left;
+        report.rules_kept = rules_kept;
+        Ok(report)
     }
 
     /// Clear values and formulas across an inclusive rectangular range while preserving cell styles.
@@ -2960,8 +2981,7 @@ impl EditSession {
         let mut used_col_names = HashSet::new();
         for (i, c) in (range.start_col..=range.end_col).enumerate() {
             let preferred = if opts.header_row {
-                let txt =
-                    self.wb.sheets[sheet_idx].formatted_cell_text(range.start_row, c, &self.wb);
+                let txt = shown_text(&self.wb, sheet_idx, range.start_row, c);
                 (!txt.trim().is_empty()).then_some(txt)
             } else {
                 None
@@ -3241,7 +3261,7 @@ impl EditSession {
                 let mut used = HashSet::new();
                 for (i, col) in next.columns.iter_mut().enumerate() {
                     let c = next.range.start_col.saturating_add(i as u32);
-                    let txt = wb.sheets[sheet_idx].formatted_cell_text(next.range.start_row, c, wb);
+                    let txt = shown_text(wb, sheet_idx, next.range.start_row, c);
                     let pref = (!txt.trim().is_empty())
                         .then_some(txt.as_str())
                         .or_else(|| (!col.name.trim().is_empty()).then_some(col.name.as_str()));
@@ -4122,6 +4142,14 @@ pub fn used_part(sheet: &Sheet, mut range: MergedRange) -> MergedRange {
         range.end_col = used.1;
     }
     range
+}
+
+/// What a cell shows here, which becomes the name of a column.
+fn shown_text(wb: &Workbook, sheet: usize, row: u32, col: u32) -> String {
+    let cell = wb.sheets[sheet].get_cell(row, col);
+    cell.map_or_else(String::new, |cell| {
+        wb.format_cell_value(&cell.value, cell.style_id)
+    })
 }
 
 /// The value of what is typed in a cell with this style, and the style that it gets. `old`
@@ -5325,6 +5353,37 @@ struct FillMergePlan {
 impl FillMergePlan {
     fn writes(&self, row: u32, col: u32) -> bool {
         self.target.contains(row, col)
+    }
+
+    /// The formatting rules of the source, and where they land.
+    fn rules(&self, wb: &Workbook, sheet: usize) -> (CopiedRules, Landing) {
+        let target = self.target;
+        let last = self.src_axis + self.period - 1;
+        let source = match self.direction {
+            FillDirection::Down => MergedRange {
+                start_row: self.src_axis,
+                end_row: last,
+                ..target
+            },
+            FillDirection::Right => MergedRange {
+                start_col: self.src_axis,
+                end_col: last,
+                ..target
+            },
+        };
+        let first = source.start_row;
+        let rules = CopiedRules::of(wb, sheet, source, |a, b| Some((a - first, b - first)));
+        let page = &wb.sheets[sheet];
+        let rows = (target.start_row..=target.end_row).filter(|&row| !page.filtered_out(row));
+        let landing = Landing {
+            rows: rows.map(|row| (row - target.start_row, row)).collect(),
+            cols: (target.start_col..=target.end_col)
+                .map(|col| (col - target.start_col, col))
+                .collect(),
+            height: source.end_row - source.start_row + 1,
+            width: source.end_col - source.start_col + 1,
+        };
+        (rules, landing)
     }
 
     /// Source cell for a target, and whether a merge will hide that target.

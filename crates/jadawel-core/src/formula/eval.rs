@@ -81,6 +81,10 @@ pub struct RecalcReport {
     /// Formulas that an edit replaced by their results, because a table header only
     /// holds text.
     pub formulas_as_values: usize,
+    /// Formatting rules that a fill could not take along.
+    pub rules_left: usize,
+    /// The filled cells keep the rules they had, because these could not be changed.
+    pub rules_kept: bool,
     /// Formula cells evaluated to a fresh result in this pass.
     pub evaluated_coords: BTreeSet<CellCoord>,
     /// Formula cells participating in a circular reference cycle.
@@ -315,6 +319,8 @@ fn recalculate_once(
             steps_used: preflight_steps,
             timed_out: true,
             formulas_as_values: 0,
+            rules_left: 0,
+            rules_kept: false,
             unsupported_cells: 0,
             evaluated_coords: BTreeSet::new(),
             circular_coords: BTreeSet::new(),
@@ -368,6 +374,8 @@ fn recalculate_once(
             steps_used: preflight_steps.saturating_add(graph_steps),
             timed_out: true,
             formulas_as_values: 0,
+            rules_left: 0,
+            rules_kept: false,
             unsupported_cells: unsupported_coords.len(),
             evaluated_coords: BTreeSet::new(),
             circular_coords: BTreeSet::new(),
@@ -909,6 +917,8 @@ fn recalculate_once(
         steps_used: ctx.steps,
         timed_out: ctx.timed_out,
         formulas_as_values: 0,
+        rules_left: 0,
+        rules_kept: false,
         unsupported_cells: unsupported_coords.len(),
         evaluated_coords,
         circular_coords: circular.into_iter().collect(),
@@ -1331,6 +1341,12 @@ impl<'a, 'c> EvalCtx<'a, 'c> {
         crit: &Criteria,
         val: &CellValue,
     ) -> std::result::Result<bool, CellError> {
+        if let (CriteriaTarget::Text { numbers, .. }, CellValue::Number(n)) = (&crit.target, val) {
+            // As a text it does not match the number, and that could be wrong.
+            let is_order = !matches!(crit.op, CriteriaOp::Eq | CriteriaOp::Ne);
+            let is_near = |other: &f64| is_order || numbers_equal(*n, *other);
+            self.unsupported |= numbers.iter().any(is_near);
+        }
         let mut work = 0u64;
         let hit = crit.matches(val, &mut work, self.work_allowance());
         if let Some(err) = self.charge_work(work) {
@@ -3340,7 +3356,31 @@ enum CriteriaTarget {
     Text {
         pattern: Vec<PatternToken>,
         lower: String,
+        /// What it could mean if it is a number with commas. See [`numbers_with_commas`].
+        numbers: Vec<f64>,
     },
+}
+
+/// `1,5` in a condition is one and a half in one region and nothing in another, and `1,500`
+/// can be both of these numbers.
+fn numbers_with_commas(text: &str) -> Vec<f64> {
+    let text = text.trim();
+    let (text, share) = match text.strip_suffix('%') {
+        Some(text) => (text.trim_end(), 100.),
+        None => (text, 1.),
+    };
+    let is_sign = |c: char| c.is_ascii_digit() || "+-.,e".contains(c);
+    let has_digit = text.contains(|c: char| c.is_ascii_digit());
+    if !text.contains(',') || !has_digit || !text.chars().all(is_sign) {
+        return Vec::new();
+    }
+    let between_thousands = text.replace(',', "");
+    let before_parts = text.replace('.', "").replace(',', ".");
+    [between_thousands, before_parts]
+        .iter()
+        .filter_map(|text| text.parse::<f64>().ok())
+        .map(|n| n / share)
+        .collect()
 }
 
 /// A parsed `COUNTIF` / `SUMIF` / `AVERAGEIF` criterion.
@@ -3505,6 +3545,7 @@ impl Criteria {
             let lower: String = rest.chars().flat_map(char::to_lowercase).collect();
             CriteriaTarget::Text {
                 pattern: parse_wildcard_pattern(&lower),
+                numbers: numbers_with_commas(&lower),
                 lower,
             }
         };

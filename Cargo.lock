@@ -1783,7 +1783,7 @@ dependencies = [
 
 [[package]]
 name = "guide-build"
-version = "0.1.55"
+version = "0.1.60"
 dependencies = [
  "maktab-kit",
 ]
@@ -2529,7 +2529,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jadawel"
-version = "0.1.55"
+version = "0.1.60"
 dependencies = [
  "i-slint-backend-testing",
  "jadawel-core",
@@ -2544,7 +2544,7 @@ dependencies = [
 
 [[package]]
 name = "jadawel-core"
-version = "0.1.55"
+version = "0.1.60"
 dependencies = [
  "chardetng",
  "chrono",
@@ -2561,7 +2561,7 @@ dependencies = [
 
 [[package]]
 name = "jadawel-render"
-version = "0.1.55"
+version = "0.1.60"
 dependencies = [
  "jadawel-core",
  "nosos-text",
@@ -2572,7 +2572,7 @@ dependencies = [
 
 [[package]]
 name = "jadawel-slint"
-version = "0.1.55"
+version = "0.1.60"
 dependencies = [
  "arboard",
  "clipboard-win",
@@ -2862,8 +2862,8 @@ dependencies = [
 
 [[package]]
 name = "maktab-kit"
-version = "0.9.26"
-source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?tag=v0.9.26#c287e04ebba2a40f837d5242e77416a2ff59ccd3"
+version = "0.9.27"
+source = "git+https://github.com/Hamza-Labs-Core/Maktab-Kit?tag=v0.9.27#3db934801acff7ebeba83f15858041ea345685db"
 dependencies = [
  "ed25519-dalek",
  "flate2",
@@ -2878,6 +2878,8 @@ dependencies = [
  "tar",
  "tempfile",
  "tracing",
+ "unicode-bidi",
+ "unicode-segmentation",
  "ureq",
  "url",
  "windows-sys 0.61.2",

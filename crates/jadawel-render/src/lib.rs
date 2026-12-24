@@ -18,6 +18,7 @@ use jadawel_core::layout::{DisplayCommand, DisplayList, GridLayout, Rect, Viewpo
 use jadawel_core::model::{ChartKind, ChartModel, Color, HorizontalAlign, VerticalAlign, Workbook};
 use jadawel_core::table_looks;
 use jadawel_core::text::TextStyleSpec;
+use jadawel_core::typing::Signs;
 
 /// Register runtime font bytes before rendering when bundled fonts are disabled.
 pub use nosos_text::FontRegistry;
@@ -497,6 +498,7 @@ impl Renderer {
                     rtl,
                     number_format,
                     date_1904,
+                    signs,
                     colors,
                 } => {
                     let mask = clip_mask(cur_clip, full_clip, pw, ph, scale, &mut mask_cache);
@@ -508,6 +510,7 @@ impl Renderer {
                         *rtl,
                         number_format.as_deref(),
                         *date_1904,
+                        *signs,
                         colors,
                         theme,
                         dl.zoom,
@@ -561,6 +564,7 @@ impl Renderer {
         rtl: bool,
         number_format: Option<&str>,
         date_1904: bool,
+        signs: Signs,
         colors: &[Option<Color>],
         theme: &RenderTheme,
         zoom: f32,
@@ -582,6 +586,7 @@ impl Renderer {
                 rtl,
                 number_format,
                 date_1904,
+                signs,
                 colors,
                 theme,
                 zoom,

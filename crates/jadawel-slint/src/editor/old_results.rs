@@ -140,10 +140,7 @@ impl Editor {
             .map(|(&at, why)| OldRow {
                 cell: self.cell_name(at).into(),
                 reason: self.reason(why, ar).into(),
-                value: book.sheets[at.0]
-                    .formatted_cell_text(at.1, at.2, book)
-                    .to_string()
-                    .into(),
+                value: shown_text(book, at.0, at.1, at.2).into(),
             })
             .collect();
         // The rows stay the same ones for the keyboard and a screen reader.
