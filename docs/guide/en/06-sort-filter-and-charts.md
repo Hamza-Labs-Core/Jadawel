@@ -166,7 +166,7 @@ Double-click a chart, or select it and press <kbd>Enter</kbd>. You can also run 
 | **Start from the right** | Puts the first category on the right, as in a new chart on a right-to-left sheet |
 | **Number format** | How the numbers of the axis look. The last choice writes Arabic digits |
 
-What you type is in the chart when you press <kbd>Enter</kbd> or leave the field. For a number, `1,500` is one thousand five hundred. Jadawel does not guess what `1,5` means, and asks you to write `1.5`.
+What you type is in the chart when you press <kbd>Enter</kbd> or leave the field. If Jadawel does not know whether the comma in a number like `1,500` separates thousands, it asks you to write the number without it.
 
 The name of a series is a text or a cell. For a cell, start with an equal sign: `=B1`.
 

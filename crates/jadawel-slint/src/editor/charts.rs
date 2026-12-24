@@ -9,9 +9,10 @@ use jadawel_core::chart_look::LegendPlace;
 use jadawel_core::edit::{number_format_is_valid, NUMBER_FORMAT_MESSAGE};
 use jadawel_core::layout::Rect;
 use jadawel_core::model::ChartKind;
+use jadawel_core::rules::typed_number;
 
 pub(super) const NO_CHARTS: &str = "There are no charts on this sheet.";
-const NUMBER_MESSAGE: &str = "Type a number, or leave the field empty.";
+const NUMBER_MESSAGE: &str = "Type a number such as 1500.5, or leave the field empty.";
 const STALE_CHART_MESSAGE: &str =
     "The sheet changed after this chart was copied, so it would show other cells. Copy it again.";
 
@@ -96,7 +97,7 @@ pub(super) struct State {
 pub(super) fn in_arabic(message: &str) -> Option<&'static str> {
     Some(match message {
             NO_CHARTS => "لا توجد مخططات في هذه الورقة.",
-            NUMBER_MESSAGE => "اكتب رقمًا، أو اترك الحقل فارغًا.",
+            NUMBER_MESSAGE => "اكتب رقمًا مثل 1500.5، أو اترك الحقل فارغًا.",
             STALE_CHART_MESSAGE => {
                 "تغيّرت الورقة بعد نسخ هذا المخطط، فسيعرض خلايا أخرى. انسخه من جديد."
             }
@@ -459,7 +460,7 @@ impl Editor {
         let own = || Some(text.trim().to_owned()).filter(|text| !text.is_empty());
         let numeric = || match text.trim() {
             "" => Ok(None),
-            text => match number_of(text) {
+            text => match typed_number(text, crate::region::region()) {
                 Some(number) => Ok(Some(number)),
                 None => Err(invalid(NUMBER_MESSAGE)),
             },
@@ -1032,36 +1033,6 @@ fn range_text(area: jadawel_core::model::MergedRange) -> String {
     }
 }
 
-/// A number with all its digits, typed with the digits of either language. `2,000` is two
-/// thousand. Nobody can know what `1,5` is, so it is not a number.
-fn number_of(text: &str) -> Option<f64> {
-    let latin: String = text
-        .trim()
-        .chars()
-        .map(|c| match c {
-            '٠'..='٩' => char::from(b'0' + (c as u32 - '٠' as u32) as u8),
-            '٫' => '.',
-            '٬' => ',',
-            '−' => '-',
-            c => c,
-        })
-        .collect();
-    let whole = latin.split('.').next().unwrap_or_default();
-    let mut groups = whole.split(',');
-    let first = groups.next().unwrap_or_default();
-    let first = first.trim_start_matches(['-', '+']);
-    let is_digits = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
-    let is_grouped = (1..=3).contains(&first.len())
-        && is_digits(first)
-        && groups.all(|group| group.len() == 3 && is_digits(group));
-    let plain = match latin.matches(',').count() {
-        0 => latin,
-        _ if is_grouped && !latin[whole.len()..].contains(',') => latin.replace(',', ""),
-        _ => return None,
-    };
-    plain.parse::<f64>().ok().filter(|n| n.is_finite())
-}
-
 fn holds(r: Rect, x: f32, y: f32) -> bool {
     x >= r.x && x < r.right() && y >= r.y && y < r.bottom()
 }
@@ -1133,18 +1104,5 @@ mod tests {
         assert_eq!((grip(true).across, grip(true).down), (1, 0));
         assert!(grip_at(r, 200., 150., false) == Some(WHOLE));
         assert!(grip_at(r, 90., 150., false).is_none());
-    }
-
-    #[test]
-    fn numbers_are_read_with_all_their_digits() {
-        assert_eq!(number_of("16777217"), Some(16_777_217.));
-        assert_eq!(number_of("١٢٫٥"), Some(12.5));
-        assert_eq!(number_of("−3"), Some(-3.));
-        assert_eq!(number_of(" 2,000 "), Some(2000.));
-        assert_eq!(number_of("-1,234,567.5"), Some(-1_234_567.5));
-        assert_eq!(number_of("٢٬٠٠٠"), Some(2000.));
-        for text in ["many", "1,5", "1,2,3", "1.5,000", "1,50.2", "", "inf"] {
-            assert_eq!(number_of(text), None, "{text}");
-        }
     }
 }

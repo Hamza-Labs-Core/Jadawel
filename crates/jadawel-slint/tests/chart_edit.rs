@@ -342,7 +342,7 @@ fn the_pane_changes_the_chart() {
     assert!(set("across-title", 0, "Month"));
     assert!(set("up-title", 0, "Tons"));
     assert!(set("min", 0, "500"));
-    assert!(set("max", 0, "2,000"));
+    assert!(set("max", 0, "٢٠٠٠"));
     assert!(set("step", 0, "250"));
     assert!(run("format", 1, ""));
     assert!(run("color", 0, "#C98B4B"));
