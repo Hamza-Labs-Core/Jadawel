@@ -320,8 +320,8 @@ fn a_screen_reader_hears_what_to_do_next() {
     for (rtl, once, kept, done) in [
         (
             false,
-            "Formatting of A1 copied. Select the cells that get it, or press Esc to cancel.",
-            "Formatting of A1 copied for everything you select, until you press Esc.",
+            "Formatting of \u{2066}A1\u{2069} copied. Select the cells that get it, or press Esc to cancel.",
+            "Formatting of \u{2066}A1\u{2069} copied for everything you select, until you press Esc.",
             "Formatting applied to A2.",
         ),
         (

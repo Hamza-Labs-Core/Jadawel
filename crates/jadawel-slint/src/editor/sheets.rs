@@ -17,6 +17,44 @@ pub(super) fn in_arabic(message: &str) -> Option<&'static str> {
     })
 }
 
+/// The words for a color, as the list of sheets counts them: three for each name.
+fn words(color: jadawel_core::model::Color) -> i32 {
+    let [r, g, b] = [color.r, color.g, color.b].map(i32::from);
+    let (most, least) = (r.max(g).max(b), r.min(g).min(b));
+    let (light, range) = ((most + least) / 2, most - least);
+    let tone = match light {
+        175.. => 1,
+        ..=70 => 2,
+        _ => 0,
+    };
+    if range < 24 {
+        return match light {
+            ..=30 => 0,
+            235.. => 3,
+            _ => 6 + tone,
+        };
+    }
+    let hue = if most == r {
+        (60 * (g - b) / range + 360) % 360
+    } else if most == g {
+        120 + 60 * (b - r) / range
+    } else {
+        240 + 60 * (r - g) / range
+    };
+    let name = match hue {
+        15..=44 if light < 90 => 5,
+        15..=44 => 4,
+        45..=69 => 6,
+        70..=164 => 7,
+        165..=194 => 8,
+        195..=254 => 9,
+        255..=289 => 10,
+        290..=344 => 11,
+        _ => 3,
+    };
+    3 * name + tone
+}
+
 pub(super) fn bind(win: &Window, editor: &Rc<RefCell<Editor>>) {
     let tools = win.global::<SheetTools>();
     let weak = win.as_weak();
@@ -59,6 +97,8 @@ impl Editor {
         match kind {
             "duplicate" => {
                 let copy = self.session.duplicate_sheet(sheet)?;
+                let missing = self.session.missing_on_copy(sheet, copy);
+                self.notice = crate::loss_text::for_sheet_copy(&missing, w.get_ui_rtl());
                 self.open_sheet(copy);
             }
             "up" | "down" => {
@@ -135,13 +175,47 @@ impl Editor {
             .filter(|sheet| sheet.is_visible())
             .map(|sheet| sheet.tab_color.map(shown).unwrap_or_default())
             .collect();
+        let sheets = self.session.workbook().sheets.iter();
+        let words: Vec<i32> = sheets
+            .filter(|sheet| sheet.is_visible())
+            .map(|sheet| sheet.tab_color.map_or(-1, words))
+            .collect();
         let tools = w.global::<SheetTools>();
+        let old = tools.get_color_words();
+        if !old.iter().eq(words.iter().copied()) {
+            tools.set_color_words(ModelRc::from(Rc::new(VecModel::from(words))));
+        }
         let own = self.current().tab_color;
         tools.set_has_color(own.is_some());
         tools.set_tab_color(own.map(shown).unwrap_or_default());
         let old = tools.get_colors();
         if !old.iter().eq(colors.iter().copied()) {
             tools.set_colors(ModelRc::from(Rc::new(VecModel::from(colors))));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_color_has_the_words_that_fit_it() {
+        for (code, name, tone) in [
+            ("#000000", 0, 0),
+            ("#ffffff", 1, 0),
+            ("#808080", 2, 0),
+            ("#c81e1e", 3, 0),
+            ("#ffc000", 6, 0),
+            ("#7a4a1e", 5, 0),
+            ("#047857", 7, 2),
+            ("#2686eb", 9, 0),
+            ("#e7f0fd", 1, 0),
+            ("#bdd7ee", 9, 1),
+            ("#db2777", 11, 0),
+        ] {
+            let color = parse_colour(code).unwrap();
+            assert_eq!(words(color), 3 * name + tone, "{code}");
         }
     }
 }

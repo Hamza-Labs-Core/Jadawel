@@ -468,7 +468,7 @@ fn every_window_comes_back_once_and_any_cancel_keeps_them_all() {
     let expected = [
         "A.xlsx|1|150|B5|",
         "C.xlsx|0|100|A1|",
-        "|0|100|A1|Could not open “B.xlsx”, which was open before the update. Check that the file is still in its place.",
+        "|0|100|A1|Could not open “\u{2068}B.xlsx\u{2069}”, which was open before the update. Check that the file is still in its place.",
     ];
     until("three windows", || app.opened().len() >= 3);
     assert_eq!(app.opened(), expected);

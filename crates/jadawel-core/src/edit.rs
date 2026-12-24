@@ -2596,6 +2596,8 @@ impl EditSession {
                 "workbook sheet limit exceeded".to_string(),
             ));
         }
+        // The copy would not have it, and nobody would know.
+        check_opaque_table_collision(&self.wb.sheets[sheet_idx], |_| true)?;
         if !crate::chart_parts::can_copy(&self.wb.sheets[sheet_idx]) {
             return Err(JadawelError::MalformedContent(
                 "This sheet has a styled chart or diagram that cannot be copied.".to_string(),
@@ -2640,17 +2642,14 @@ impl EditSession {
                 wb.drawing_change = DrawingChange::Rewritten;
             }
             dup.name = target_name.clone();
-            dup.is_copy = true;
+            let source = &wb.sheets[sheet_idx];
+            let copied = crate::keep::Copied::of(wb, source, &target_name);
+            dup.copied = Some(Arc::new(copied));
             // Its print area, for example, is on the copy.
             for expr in dup.local_names.values_mut() {
                 *expr = replace_sheet_refs_in_formula(expr, &source_name, Some(&target_name));
             }
-            if dup.rules.is_some() {
-                let rules = crate::keep::alone(wb, sheet_idx);
-                let lost = crate::keep::has_lost_rules(wb, sheet_idx);
-                dup.rules = Some(crate::keep::own_rules(wb, &target_name, rules, lost));
-            }
-            dup.opaque_tables.clear();
+            dup.rules = crate::keep::rules_for_copy(wb, sheet_idx, &target_name);
 
             let mut next_id = wb.next_table_id();
             let mut used_names: HashSet<String> =
@@ -3358,7 +3357,7 @@ fn check_opaque_table_collision(
             .or_else(|| op.part_path.as_deref().and_then(|p| p.rsplit('/').next()))
             .unwrap_or("table");
         return Err(JadawelError::MalformedContent(format!(
-            "{OPAQUE_TABLE_COLLISION_PREFIX} ({label}) that cannot be safely updated."
+            "{OPAQUE_TABLE_COLLISION_PREFIX} (\u{2068}{label}\u{2069}) that cannot be safely updated."
         )));
     }
     Ok(())
@@ -4933,7 +4932,11 @@ fn replace_sheet_names(
                 }
                 if is_gone || ref_sheet.to_lowercase() == old_name.to_lowercase() {
                     if let Some(nn) = new_name {
-                        out.push_str(&format_sheet_qualifier(nn));
+                        // The same name stays as it was written.
+                        match nn == old_name {
+                            true => out.push_str(&formula[i..i + prefix_len]),
+                            false => out.push_str(&format_sheet_qualifier(nn)),
+                        }
                         i += prefix_len;
                         continue;
                     } else {
