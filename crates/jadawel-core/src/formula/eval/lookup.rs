@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! `VLOOKUP`, `HLOOKUP`, `LOOKUP` and `MATCH`.
-use super::arrays::{unknown, Source};
+use super::arrays::{text_order, unknown, Source};
 use super::*;
 
 pub(super) type Attempt<T> = std::result::Result<T, CellError>;
@@ -145,6 +145,30 @@ impl EvalCtx<'_, '_> {
         }
     }
 
+    /// [`compare_same_type`] with texts in the order that sorting gives them. The order of
+    /// their characters is another one: there `é` comes after `z`, and `إ` after `أ`.
+    pub(super) fn compare_keys(
+        &mut self,
+        a: &CellValue,
+        b: &CellValue,
+        texts: &impl Fn(&str, &str) -> std::cmp::Ordering,
+    ) -> Option<i32> {
+        let order = compare_same_type(a, b)?;
+        if type_rank(a) != 2 {
+            return Some(order);
+        }
+        let (a, b) = (a.to_plain_string(), b.to_plain_string());
+        let sorted = texts(&a, &b);
+        // Two spellings of one text, as only one of the two ways sees them.
+        self.unsupported |= sorted.is_eq() != (order == 0);
+        // Excel sorts as if hyphens and apostrophes were not there.
+        const SKIPPED: [char; 2] = ['-', '\''];
+        if sorted.is_ne() && (a.contains(SKIPPED) || b.contains(SKIPPED)) {
+            self.unsupported |= sorted != texts(&a.replace(SKIPPED, ""), &b.replace(SKIPPED, ""));
+        }
+        Some(sorted as i32)
+    }
+
     /// Where a value is in a list, as `VLOOKUP` and `MATCH` look for it.
     fn position(
         &mut self,
@@ -176,7 +200,9 @@ impl EvalCtx<'_, '_> {
             _ => None,
         };
         let mut best: Option<(usize, CellValue)> = None;
+        let texts = text_order();
         let mut passed = false;
+        let mut is_there = false;
         let mut sorted = true;
         for index in 0..line.len {
             if let Some(error) = self.tick() {
@@ -200,7 +226,7 @@ impl EvalCtx<'_, '_> {
                 }
                 continue;
             }
-            let Some(order) = compare_same_type(&key, &value) else {
+            let Some(order) = self.compare_keys(&key, &value, &texts) else {
                 continue;
             };
             let on_its_side = if near == Near::Below {
@@ -214,7 +240,10 @@ impl EvalCtx<'_, '_> {
             }
             // Which one of many like it is not known.
             self.unsupported |= is_cut && index + 1 == line.len;
-            sorted &= !passed;
+            // After the value itself, the list may not go back. Otherwise it may, so that a
+            // number above all others finds the last one.
+            sorted &= !passed && !(is_there && order != 0);
+            is_there |= order == 0;
             if near == Near::Above {
                 sorted &= !best.is_some_and(|(_, best)| values_equal(&best, &key));
             }

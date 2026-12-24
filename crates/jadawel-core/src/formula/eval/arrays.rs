@@ -599,20 +599,24 @@ impl SortKey {
     }
 }
 
-/// The rows of a block in the order of their keys, the first key first.
-fn sorted(rows: usize, keys: &[(Vec<SortKey>, bool)]) -> Vec<usize> {
-    // As the sort button does, but upper and lower case are the same.
+/// The order in which the sort button puts texts, but upper and lower case are the same.
+pub(super) fn text_order() -> impl Fn(&str, &str) -> std::cmp::Ordering {
     let mut options = CollatorOptions::default();
     options.strength = Some(Strength::Secondary);
     let collator = Collator::try_new(locale!("ar").into(), options).ok();
-    let texts = |a: &str, b: &str| match &collator {
+    move |a, b| match &collator {
         Some(collator) => collator.compare(a, b),
         None => a.to_lowercase().cmp(&b.to_lowercase()),
-    };
+    }
+}
+
+/// The rows of a block in the order of their keys, the first key first.
+fn sorted(rows: usize, keys: &[(Vec<SortKey>, bool)]) -> Vec<usize> {
+    let texts = text_order();
     let mut order: Vec<usize> = (0..rows).collect();
     order.sort_by(|&a, &b| {
         keys.iter()
-            .map(|(key, down)| key[a].order(&key[b], *down, texts))
+            .map(|(key, down)| key[a].order(&key[b], *down, &texts))
             .find(|order| order.is_ne())
             .unwrap_or(std::cmp::Ordering::Equal)
     });
@@ -1555,10 +1559,11 @@ impl EvalCtx<'_, '_> {
             return Err(error);
         }
         self.unsupported |= unknown(value) || list.cells.iter().any(unknown);
+        let texts = text_order();
         if by_halves {
             // Where it looks in a list that is not sorted is not described.
             let in_order = list.cells.windows(2).all(|pair| {
-                compare_same_type(&pair[1], &pair[0])
+                self.compare_keys(&pair[1], &pair[0], &texts)
                     .is_some_and(|order| f64::from(order) * direction > 0.)
             });
             let same_type = compare_same_type(value, &list.cells[0]).is_some();
@@ -1612,10 +1617,11 @@ impl EvalCtx<'_, '_> {
                 break;
             }
             if kind == -1. || kind == 1. {
-                let on_its_side =
-                    compare_same_type(candidate, value).is_some_and(|o| f64::from(o) * kind > 0.);
+                let on_its_side = self
+                    .compare_keys(candidate, value, &texts)
+                    .is_some_and(|o| f64::from(o) * kind > 0.);
                 let nearer = near.is_none_or(|near| {
-                    compare_same_type(candidate, &list.cells[near])
+                    self.compare_keys(candidate, &list.cells[near], &texts)
                         .is_some_and(|o| f64::from(o) * kind < 0.)
                 });
                 if on_its_side && nearer {

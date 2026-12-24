@@ -4,7 +4,7 @@
 use super::lookup::Attempt;
 use super::*;
 use crate::losses::LossKind;
-use crate::model::{col_index_to_name, Sheet};
+use crate::model::col_index_to_name;
 
 pub(super) const FUNCTIONS: &[&str] = &[
     "ADDRESS",
@@ -114,10 +114,10 @@ impl EvalCtx<'_, '_> {
             ("ISFORMULA", [arg]) => {
                 let (sheet, r1, c1, r2, c2) = self.place_arg(wb, at, name, arg)?;
                 self.unsupported |= (r1, c1) != (r2, c2);
-                let sheet = wb.sheets.get(sheet).ok_or(CellError::Ref)?;
-                let has_one = sheet.get_cell(r1, c1).is_some_and(|c| c.formula.is_some());
+                let cells = wb.sheets.get(sheet).ok_or(CellError::Ref)?;
+                let has_one = cells.get_cell(r1, c1).is_some_and(|c| c.formula.is_some());
                 Ok(CellValue::Bool(
-                    has_one || self.is_in_array(sheet, (r1, c1))?,
+                    has_one || self.is_in_array(wb, (sheet, r1, c1))?,
                 ))
             }
             ("ISREF", [arg]) => {
@@ -195,16 +195,41 @@ impl EvalCtx<'_, '_> {
         }
     }
 
-    /// Whether a cell without a formula of its own belongs to an older array formula.
-    fn is_in_array(&mut self, sheet: &Sheet, (row, col): (u32, u32)) -> Attempt<bool> {
-        if sheet.get_cell(row, col).is_none_or(|c| c.value.is_empty()) {
-            return Ok(false);
-        }
-        if let Some(error) = self.charge_work(sheet.cells.len() as u64) {
+    /// Whether a cell without a formula of its own belongs to an older array formula. What
+    /// Excel says about a cell that a newer formula fills is not described.
+    fn is_in_array(&mut self, wb: &Workbook, at: CellCoord) -> Attempt<bool> {
+        let (index, row, col) = at;
+        let sheet = wb.sheets.get(index).ok_or(CellError::Ref)?;
+        let is_blank = sheet.get_cell(row, col).is_none_or(|c| c.value.is_empty());
+        let known = match self.fillers.get(&index) {
+            Some(known) => known.clone(),
+            None => {
+                if let Some(error) = self.charge_work(sheet.cells.len() as u64) {
+                    return Err(error);
+                }
+                let all = sheet.cells.iter();
+                let all = all.filter(|(_, c)| c.array_range.is_some() || c.spill.is_some());
+                let known: Arc<[(u32, u32)]> = all.map(|(&place, _)| place).collect();
+                self.fillers.insert(index, known.clone());
+                known
+            }
+        };
+        if let Some(error) = self.charge_work(known.len() as u64) {
             return Err(error);
         }
-        let mut arrays = sheet.cells.values().filter_map(Cell::fixed_array);
-        Ok(arrays.any(|range| range.contains(row, col)))
+        for &(r, c) in known.iter().take_while(|&&(r, _)| r <= row) {
+            let Some(cell) = sheet.get_cell(r, c) else {
+                continue;
+            };
+            let is_there = cell.array_range.is_some_and(|area| area.contains(row, col));
+            if cell.spill.is_some() {
+                // The result may come later, and then a blank cell can be in it.
+                self.unsupported |= is_there || (is_blank && c <= col);
+            } else if is_there && !is_blank {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn formula_text(
@@ -217,7 +242,7 @@ impl EvalCtx<'_, '_> {
         let cell = sheet.get_cell(row, col);
         let Some((cell, formula)) = cell.and_then(|c| Some((c, c.formula.as_deref()?))) else {
             // Excel shows the formula in all cells of an older array.
-            self.unsupported |= self.is_in_array(sheet, (row, col))?;
+            self.unsupported |= self.is_in_array(wb, place)?;
             return Err(CellError::Na);
         };
         let is_array = cell.fixed_array().is_some();
@@ -262,7 +287,13 @@ impl EvalCtx<'_, '_> {
             "type" => {
                 let kind = match self.cell(wb, sheet, (row, col)) {
                     CellValue::Empty => "b",
-                    CellValue::Text(_) | CellValue::RichText(_) => "l",
+                    CellValue::Text(_) | CellValue::RichText(_) => {
+                        // "l" is described for a text constant, and not for a result.
+                        let cell = wb.sheets[sheet].get_cell(row, col);
+                        self.unsupported |= cell.is_some_and(|cell| cell.formula.is_some())
+                            || self.is_in_array(wb, (sheet, row, col))?;
+                        "l"
+                    }
                     _ => "v",
                 };
                 Ok(CellValue::text(kind))

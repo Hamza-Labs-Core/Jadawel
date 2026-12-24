@@ -167,6 +167,7 @@ impl<'a> Checks<'a> {
             totals: Some(std::mem::take(&mut self.shared.totals)),
             blocks: std::mem::take(&mut self.shared.blocks),
             too_long: std::mem::take(&mut self.shared.too_long),
+            fillers: HashMap::new(),
             circular: &self.none,
             seed: random_seed(),
         };

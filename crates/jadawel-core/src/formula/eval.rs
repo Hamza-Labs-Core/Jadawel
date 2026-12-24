@@ -417,6 +417,7 @@ fn recalculate_once(
         totals: Some(HashMap::new()),
         blocks: HashMap::new(),
         too_long: Vec::new(),
+        fillers: HashMap::new(),
         circular: &circular,
         seed,
     };
@@ -954,6 +955,7 @@ pub fn evaluate_formula_str_at(
         totals: Some(HashMap::new()),
         blocks: HashMap::new(),
         too_long: Vec::new(),
+        fillers: HashMap::new(),
         circular: &empty,
         seed: random_seed(),
     };
@@ -1012,6 +1014,7 @@ pub fn evaluate_formula_str_with_clock(
         totals: Some(HashMap::new()),
         blocks: HashMap::new(),
         too_long: Vec::new(),
+        fillers: HashMap::new(),
         circular: &empty,
         seed: random_seed(),
     };
@@ -1100,6 +1103,8 @@ struct EvalCtx<'a, 'c> {
     blocks: HashMap<(usize, u32, u32), conditions::Blocks>,
     /// Ranges with more cells than conditions may read, so that they are only tried once.
     too_long: Vec<RangeKey>,
+    /// By sheet, the cells whose formulas fill other cells or may do so.
+    fillers: HashMap<usize, Arc<[(u32, u32)]>>,
     circular: &'a HashSet<CellCoord>,
     /// See [`random_seed`].
     seed: u64,

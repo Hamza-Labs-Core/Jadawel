@@ -60,7 +60,7 @@ Excel 2021 and later, and Excel for Microsoft 365, open these formulas the same 
 - `=INDIRECT("'"&A1&"'!B2")`: cell B2 of the sheet whose name is in A1. Sheet names in Arabic work too.
 - `=SUM(OFFSET(B1,1,0,COUNT(B:B)))`: a total that grows with the list in column B.
 
-`INDIRECT` cannot read another workbook and shows `#REF!`, as Excel does when that workbook is closed.
+`INDIRECT` cannot read another workbook. Jadawel then keeps the result of the file, or shows `#UNKNOWN!` if there is none.
 
 Some functions say something about a cell. `=ISFORMULA(A1)` tells you whether A1 has a formula, `=FORMULATEXT(A1)` shows that formula, and `=SHEETS()` counts the sheets. `INFO`, and `CELL` with a word such as `"filename"`, depend on the computer that Excel runs on. Jadawel keeps the result of the file for them, or shows `#UNKNOWN!` if there is none.
 

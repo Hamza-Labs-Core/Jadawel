@@ -199,6 +199,7 @@ pub(super) fn guess(
         totals: Some(HashMap::new()),
         blocks: HashMap::new(),
         too_long: Vec::new(),
+        fillers: HashMap::new(),
         circular: &none,
         seed: 0,
     };
@@ -376,9 +377,9 @@ impl EvalCtx<'_, '_> {
             self.indirect(wb, at, args, placing.home)
         };
         let is_known = !self.unsupported && !self.limit_hit;
-        self.unsupported |= before;
+        self.unsupported = before;
         if !is_known {
-            // The call stays, and has no result.
+            // The call stays, and has no result if it is needed. `IF` may not need it.
             return;
         }
         match found {
@@ -439,6 +440,16 @@ impl EvalCtx<'_, '_> {
         if is_unclear(&text) {
             return Err(self.not_known());
         }
+        if let Some((sheet, _)) = text.rsplit_once('!') {
+            // `INDIRECT("'"&A1&"'!B2")` with nothing in A1.
+            if sheet == "''" {
+                return Err(CellError::Ref);
+            }
+            // Excel wants the name of some sheets in quotes, and may not want it here.
+            if !sheet.starts_with('\'') && !is_plain_sheet(sheet) {
+                return Err(self.not_known());
+            }
+        }
         if !is_a1 {
             match r1c1(&text, home) {
                 R1c1::Cells(sheet, (r1, c1, r2, c2)) => {
@@ -454,7 +465,6 @@ impl EvalCtx<'_, '_> {
             }
         }
         let has_sheet = text.contains('!');
-        // Excel wants the name of some sheets in quotes, and may not want it here.
         if has_sheet && crate::edit::quote_sheet_names(&text) != *text {
             return Err(self.not_known());
         }
@@ -491,8 +501,8 @@ impl EvalCtx<'_, '_> {
                 let cell = reference(wb, range.ok_or(CellError::Ref)?);
                 Ok(Expr::Spilled(Box::new(cell)))
             }
-            // Another workbook, which is not open.
-            Expr::ExternalInert(_) => Err(CellError::Ref),
+            // Excel reads another workbook if it is open there.
+            Expr::ExternalInert(_) => Err(self.not_known()),
             _ if has_sheet => Err(self.not_known()),
             _ => Err(CellError::Ref),
         }
@@ -644,11 +654,17 @@ fn is_unclear(text: &str) -> bool {
     })
 }
 
+/// Whether a name of a sheet needs no quotes in Excel. `2024` and `Q1` do.
+fn is_plain_sheet(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_alphabetic() || c == '_')
+        && !crate::edit::looks_like_a_cell(name)
+}
+
 type Area = (u32, u32, u32, u32);
 
 enum R1c1 {
     Cells(Option<String>, Area),
-    /// No such cell, or another workbook.
+    /// No such cell.
     Outside,
     Unclear,
     /// Something else, such as a name.
@@ -666,8 +682,9 @@ enum Line {
 fn r1c1(text: &str, home: CellCoord) -> R1c1 {
     let (sheet, cells) = match text.rsplit_once('!') {
         Some((sheet, cells)) => {
+            // Another workbook.
             if sheet.contains('[') {
-                return R1c1::Outside;
+                return R1c1::Unclear;
             }
             let quoted = sheet.strip_prefix('\'').and_then(|s| s.strip_suffix('\''));
             let name = match quoted {
