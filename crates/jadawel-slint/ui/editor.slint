@@ -97,12 +97,13 @@ export component JadawelEditor inherits Window {
             MenuItem {
                 title: root.ui-rtl ? "إنهاء جداول" : "Quit Jadawel";
                 role: quit;
-                activated => { root.quit(); }
+                activated => { root.ask-to-quit(); }
             }
         }
     }
     /// Quit, as the close button does it.
-    public function quit() { root.chrome("close"); }
+    // Not named `quit`: `role: quit` above would then mean this function.
+    public function ask-to-quit() { root.chrome("close"); }
     /// True when the workbook on screen came from, or was saved to, a file on this device.
     in property <bool> on-disk;
     /// Which Maktab suite apps were found on this device, in switcher order.
