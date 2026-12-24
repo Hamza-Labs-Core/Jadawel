@@ -774,6 +774,7 @@ pub struct Sheet {
     pub(crate) visibility: Option<String>,
     pub(crate) protection: Option<Vec<(String, String)>>,
     pub(crate) local_names: BTreeMap<String, String>,
+    pub(crate) page_parts: crate::page_setup::PageParts,
     /// Those of them that the file keeps out of lists, in small letters.
     pub(crate) hidden_names: std::collections::HashSet<String>,
     /// Data was left out while loading (a cell, row, column or range cap was reached).
@@ -823,6 +824,8 @@ pub struct Sheet {
     pub(crate) drawing_parts: Option<Arc<DrawingParts>>,
     /// A picture, chart or shape could not be read, or did not fit the limits.
     pub(crate) lost_drawings: bool,
+    /// See [`Self::has_undrawn`].
+    pub(crate) undrawn: bool,
     pub(crate) chart_paths: Vec<String>,
     pub(crate) chart_parts: Vec<Arc<str>>,
     pub(crate) chart_colors: Vec<Vec<Option<Color>>>,
@@ -860,6 +863,7 @@ impl Sheet {
             visibility: None,
             protection: None,
             local_names: BTreeMap::new(),
+            page_parts: Default::default(),
             hidden_names: Default::default(),
             truncated: false,
             is_unread: false,
@@ -890,6 +894,7 @@ impl Sheet {
             charts: Vec::new(),
             drawing_parts: None,
             lost_drawings: false,
+            undrawn: false,
             chart_paths: Vec::new(),
             chart_parts: Vec::new(),
             chart_colors: Vec::new(),
@@ -931,6 +936,12 @@ impl Sheet {
     /// so saving leaves them out.
     pub fn loses_drawings(&self) -> bool {
         self.lost_drawings
+    }
+
+    /// Whether the file has shapes, text boxes or diagrams, which are kept but
+    /// not drawn.
+    pub fn has_undrawn(&self) -> bool {
+        self.undrawn
     }
 
     pub fn local_names(&self) -> &BTreeMap<String, String> {
@@ -1292,6 +1303,11 @@ pub(crate) fn new_reference_state() -> u64 {
 }
 
 impl Workbook {
+    /// The cells whose result may be out of date, with the reason for each.
+    pub fn old_results(&self) -> &crate::formula::OldResults {
+        &self.old_results
+    }
+
     /// Read a formula of this workbook.
     pub(crate) fn parse_formula(
         &self,

@@ -1431,6 +1431,7 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
             w.push_str("\"")?;
         }
         w.push_str(">")?;
+        w.push_str(sheet.page_parts.first())?;
         w.push_str("<sheetViews><sheetView workbookViewId=\"0\"")?;
         if sheet.right_to_left {
             w.push_str(" rightToLeft=\"1\"")?;
@@ -1858,6 +1859,9 @@ fn rebuild(wb: &Workbook, kind: ExcelKind) -> Result<Vec<u8>> {
             w.charge_nodes(rules.old.matches('<').count())?;
             w.push_str(&rules.old)?;
         }
+        let page = sheet.page_parts.last();
+        w.charge_nodes(page.matches('<').count())?;
+        w.push_str(&page)?;
         if sheet.drawing_parts.is_some() || !sheet.charts.is_empty() {
             w.charge_nodes(1)?;
             w.push_str(&format!(r#"<drawing r:id="{drawing_id}"/>"#))?;

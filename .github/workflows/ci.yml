@@ -105,7 +105,38 @@ jobs:
         env:
           SLINT_EMIT_DEBUG_INFO: "1"
           JADAWEL_CELL_SHOTS: ${{ runner.temp }}/website
-        run: cargo test --release --no-fail-fast --locked -j 4
+          JADAWEL_PRINT_OUT: ${{ runner.temp }}/print
+        run: cargo test --release --locked -j 4 --no-fail-fast
+      # Text, fonts and links as programs that share no code with ours read them.
+      - name: Read the PDFs with Poppler and PDFium
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y poppler-utils
+          python3 -m venv "$RUNNER_TEMP/pdf"
+          "$RUNNER_TEMP/pdf/bin/pip" install --quiet pypdfium2==4.30.0 pillow==12.0.0
+          kit=$(grep -om1 'Maktab-Kit?.*#[0-9a-f]\{7\}' Cargo.lock | tail -c 8)
+          check=$(ls ~/.cargo/git/checkouts/maktab-kit-*/"$kit"/.github/scripts/check_pdf.py)
+          for file in "$RUNNER_TEMP"/print/*.pdf; do
+            "$RUNNER_TEMP/pdf/bin/python" "$check" "$file" --any-order \
+              --lines "${file%.pdf}.txt" --png "$RUNNER_TEMP/print/pages"
+          done
+          # Every word of a text that goes on over several pages.
+          for file in "$RUNNER_TEMP"/print/whole/*.pdf; do
+            "$RUNNER_TEMP/pdf/bin/python" .github/scripts/whole_text.py "$file" "${file%.pdf}.txt"
+          done
+      - name: Capture the print window at 2x
+        if: runner.os == 'Linux'
+        env:
+          SLINT_EMIT_DEBUG_INFO: "1"
+          JADAWEL_PRINT_OUT: ${{ runner.temp }}/print
+        run: cargo test --release --locked -j 4 -p jadawel-slint --test print print_window_captures -- --ignored
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always() && runner.os == 'Linux'
+        with:
+          name: print
+          path: ${{ runner.temp }}/print
+          if-no-files-found: error
       # Replaces what is on the clipboard, so it is never part of a normal test run.
       - name: Copy and paste through the system clipboard
         shell: bash
