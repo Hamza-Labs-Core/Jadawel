@@ -16,7 +16,7 @@
 //! 4. Dirty/dialog/IME workbook -> save -> palette "Check for updates" restoring
 //!    `Available` (never auto-installing/exiting) until explicit "Update now"
 //! 5. The question about unsaved changes: Save (in the open file, or through the
-//!    save dialog; both name what the file would lose), Don't save and Cancel, and
+//!    save dialog; both name what the file would lose), Cancel update and Discard changes, and
 //!    what each leaves for the new version to open
 //! 6. Cooperative cancellation on dismiss, racing completion queued right before
 //!    dismissal staying dismissed, live `Checking -> Downloading` progress +
@@ -943,7 +943,7 @@ fn not_saving_brings_back_only_what_was_saved() {
         ui.invoke_install_update();
         pump_until("the question", || ui.get_update_asking());
         if jadawel_slint::ui_has_debug_info() {
-            click_button(&ui, "Don’t save");
+            click_button(&ui, "Discard changes");
         } else {
             ui.invoke_update_answer(true);
         }
