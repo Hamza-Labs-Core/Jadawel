@@ -10,7 +10,7 @@ mod formula_help;
 mod go_to;
 mod missing;
 mod old_results;
-mod over;
+pub(crate) mod over;
 mod pictures;
 mod point;
 mod point_sheets;
@@ -879,7 +879,7 @@ const ENTRIES_LEFT: (&str, &str) = (
     "تعذّر نسخ بعض قواعد التحقق من صحة البيانات.",
 );
 
-fn editor_error(err: &JadawelError, arabic: bool) -> String {
+pub(crate) fn editor_error(err: &JadawelError, arabic: bool) -> String {
     use JadawelError::*;
     if let SecurityLimit(reason) = err {
         if reason.starts_with("refusing to save inside installation directory") {
@@ -1392,14 +1392,12 @@ impl Editor {
         let kind = ExcelKind::of(path);
         // Only the system's window asks before it replaces a file.
         let replace = !name.is_empty() && w.get_replace_path() == name;
-        let seen = over::seen(path, replace)?;
-        let rtl = w.get_ui_rtl();
         let book = self.session.workbook();
         match ext.as_str() {
             _ if kind.is_some() && !export => {
                 let bytes = write_excel(book, kind.unwrap_or_default())?;
                 EditSession::open(&bytes, Some("book.xlsx"), &Default::default())?;
-                self.put(path, &bytes, seen, replace, rtl)?;
+                self.put(path, &bytes, replace, w)?;
                 self.document.saved(path.to_owned(), bytes);
                 self.source = Some(path.to_owned());
                 // The dialog has named them.
@@ -1409,7 +1407,7 @@ impl Editor {
             }
             _ if kind.is_some() => {
                 let bytes = write_excel(book, kind.unwrap_or_default())?;
-                self.put(path, &bytes, seen, replace, rtl)?;
+                self.put(path, &bytes, replace, w)?;
             }
             "csv" | "tsv" if export => {
                 let bytes = write_delimited(
@@ -1421,7 +1419,7 @@ impl Editor {
                         ..Default::default()
                     },
                 )?;
-                self.put(path, &bytes, seen, replace, rtl)?;
+                self.put(path, &bytes, replace, w)?;
             }
             _ => {
                 return Err(invalid(if export {
@@ -1466,26 +1464,27 @@ impl Editor {
     }
 
     /// Write a file that is not the open one, and remember what to tell.
-    fn put(
-        &mut self,
-        path: &Path,
-        bytes: &[u8],
-        seen: Option<Vec<u8>>,
-        replace: bool,
-        rtl: bool,
-    ) -> Result<()> {
-        match over::write(path, bytes, seen, self.source.as_deref(), replace, rtl) {
+    fn put(&mut self, path: &Path, bytes: &[u8], replace: bool, w: &Window) -> Result<()> {
+        let rtl = w.get_ui_rtl();
+        let seen = w.get_replace_seen();
+        let seen = Some(seen.as_str()).filter(|seen| replace && !seen.is_empty());
+        let why = match over::write(path, bytes, seen, self.source.as_deref(), replace, rtl) {
             Ok(kept) => {
                 self.notice = kept;
-                Ok(())
+                return Ok(());
             }
-            Err(over::Unwritten::Error(error)) => Err(error),
-            Err(over::Unwritten::Told(why)) => {
-                let error = invalid(&why);
-                self.told = Some(why);
-                Err(error)
+            Err(over::Unwritten::Error(error)) => return Err(error),
+            Err(over::Unwritten::Changed) => {
+                // Who saves again now has been told, and replaces what is there.
+                let now = over::seen(path).ok().flatten();
+                w.set_replace_seen(now.unwrap_or_default().into());
+                over::changed(rtl).into()
             }
-        }
+            Err(over::Unwritten::Told(why)) => why,
+        };
+        let error = invalid(&why);
+        self.told = Some(why);
+        Err(error)
     }
 
     fn current(&self) -> &Sheet {

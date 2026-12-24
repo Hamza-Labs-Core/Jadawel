@@ -922,10 +922,16 @@ export component JadawelEditor inherits Window {
         else if (root.action(root.dialog == "export" ? EditAction.export :
                      root.dialog == "save" ? EditAction.save :
                      root.dialog == "delete" ? EditAction.delete-sheet : EditAction.rename,0)) {
-            if (root.update-asking) { root.update-answer(true); return; }
+            // The save says where it kept the version of another program. That stays to be read.
+            let note = root.file-dialog ? root.message : "";
+            if (root.update-asking) {
+                if (note == "") { root.update-answer(true); } else { root.show-update-question(); }
+                return;
+            }
             let close = root.closing;
             root.dismiss();
-            if (close) { root.close-saved(); }
+            root.message = note;
+            if (close && note == "") { root.close-saved(); }
         }
     }
     function move-cell(dr: int, dc: int, extend: bool) {
@@ -2647,6 +2653,8 @@ export component JadawelEditor inherits Window {
     callback ask-save(bool) -> bool;
     /// The file that the user chose to replace, in the system's window.
     in-out property <string> replace-path;
+    /// What that file held when the user chose it. Empty: it was gone by then.
+    in-out property <string> replace-seen;
     /// Store what is typed before a save. What is refused goes back to the text, with the reason.
     function commit-to-save() -> bool {
         if (root.action(EditAction.commit,0)) { return true; }
@@ -2685,10 +2693,12 @@ export component JadawelEditor inherits Window {
         root.replace-path = "";
         if !root.update-asking {
             // An export is no save, so its window stays.
+            // What a save that worked has to tell is read before the window closes.
+            if saved && root.message != "" { root.closing = false; }
             if root.closing && !exporting { root.close-saved(); }
             else if root.dialog == "" { root.focus-work(false); }
         }
-        else if saved && !exporting { root.update-answer(true); }
+        else if saved && !exporting && root.message == "" { root.update-answer(true); }
         // The question stays open, with the reason.
         else { root.show-update-question(); }
     }

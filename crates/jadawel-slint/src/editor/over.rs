@@ -2,32 +2,38 @@
 //! Save as and Export to a file that may be there already. The system's window
 //! has asked about the file as it was then, so nothing that another program
 //! writes from the start of the save on is replaced.
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 
-#[cfg(windows)]
-use jadawel_core::write::copy_download_mark;
 use jadawel_core::write::{same_file_identity, write_bytes_atomic};
-#[cfg(windows)]
-use jadawel_core::ExcelKind;
-use jadawel_core::{JadawelError, Result};
+use jadawel_core::{ExcelKind, JadawelError, Result};
 use maktab_kit::store::{self, Refused};
+
+use crate::download_mark::{settle, settle_replaced};
 
 /// Why nothing was written.
 #[derive(Debug)]
 pub(super) enum Unwritten {
+    /// Another program changed the file since it was seen.
+    Changed,
     /// In the words for the person.
     Told(String),
     Error(JadawelError),
 }
 
-/// What the file holds that may be replaced, or nothing when none is there.
-/// To be asked before the workbook is packed, which can take a while.
-pub(super) fn seen(path: &Path, replace: bool) -> Result<Option<Vec<u8>>> {
-    if !replace {
-        return Ok(None);
-    }
+/// Tells one content of a file from another.
+fn stamp(bytes: &[u8]) -> String {
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    format!("{:x}-{:x}", bytes.len(), hasher.finish())
+}
+
+/// What the file holds that the person agreed to replace, or nothing when none
+/// is there. To be asked right after the answer: questions about what gets
+/// lost, and packing the workbook, can take a while.
+pub(crate) fn seen(path: &Path) -> Result<Option<String>> {
     match store::retry_while_in_use(|| std::fs::read(path)) {
-        Ok(now) => Ok(Some(now)),
+        Ok(now) => Ok(Some(stamp(&now))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
@@ -38,45 +44,50 @@ pub(super) fn seen(path: &Path, replace: bool) -> Result<Option<Vec<u8>>> {
 pub(super) fn write(
     path: &Path,
     bytes: &[u8],
-    seen: Option<Vec<u8>>,
+    seen: Option<&str>,
     source: Option<&Path>,
     replace: bool,
     rtl: bool,
 ) -> std::result::Result<Option<String>, Unwritten> {
-    let Some(seen) = seen else {
-        return match write_bytes_atomic(bytes, path, source, false) {
-            Ok(()) => Ok(None),
-            // It came after the look.
-            Err(_) if replace && path.exists() => Err(Unwritten::Told(changed(rtl).into())),
-            Err(error) => Err(Unwritten::Error(error)),
-        };
-    };
-    if source.is_some_and(|source| same_file_identity(source, path)) {
+    if seen.is_some() && source.is_some_and(|source| same_file_identity(source, path)) {
         return Err(Unwritten::Error(JadawelError::SecurityLimit(
             "refusing to overwrite protected input workbook".into(),
         )));
     }
-    // The writer itself compares what it reads back with `bytes`.
-    let done = store::replace(path, bytes, |now| now == seen, |_| true, rtl);
-    // The replaced file gives its own marks to the new one, but what comes from
-    // a downloaded workbook has to stay marked as downloaded.
-    #[cfg(windows)]
-    if let (Ok(()) | Err(Refused::Kept(_)), Some(source), Some(_)) =
-        (&done, source, ExcelKind::of(path))
-    {
-        copy_download_mark(source, path);
-    }
+    // Only an Excel file holds what Excel would keep from running.
+    let origin = source.filter(|_| ExcelKind::of(path).is_some());
+    let done = seen.map(|seen| {
+        // The writer itself compares what it reads back with `bytes`.
+        let done = store::replace(path, bytes, |now| stamp(now) == seen, |_| true, rtl);
+        settle_replaced(origin, path, bytes, &done);
+        #[cfg(test)]
+        let done = match tests::KEPT.take() {
+            true => Err(Refused::Kept(path.with_extension("kept"))),
+            false => done,
+        };
+        done
+    });
     match done {
-        Ok(()) => Ok(None),
+        // It is a new file, also when the old one went away since.
+        None | Some(Err(Refused::Gone)) => match write_bytes_atomic(bytes, path, source, false) {
+            Ok(()) => {
+                settle(origin, path);
+                Ok(None)
+            }
+            // One came after the look.
+            Err(_) if replace && path.exists() => Err(Unwritten::Changed),
+            Err(error) => Err(Unwritten::Error(error)),
+        },
+        Some(Ok(())) => Ok(None),
         // It was saved, and another version is beside it.
-        Err(kept @ Refused::Kept(_)) => Ok(Some(kept.message(rtl))),
-        // There is no question here: the system's window asks the next time.
-        Err(Refused::Changed | Refused::Busy) => Err(Unwritten::Told(changed(rtl).into())),
-        Err(refused) => Err(Unwritten::Told(refused.message(rtl))),
+        Some(Err(kept @ Refused::Kept(_))) => Ok(Some(kept.message(rtl))),
+        Some(Err(Refused::Changed | Refused::Busy)) => Err(Unwritten::Changed),
+        Some(Err(refused)) => Err(Unwritten::Told(why(&refused, rtl))),
     }
 }
 
-fn changed(rtl: bool) -> &'static str {
+/// There is no question here: the system's window asks the next time.
+pub(super) fn changed(rtl: bool) -> &'static str {
     if rtl {
         "غيّر برنامج آخر هذا الملف أثناء الحفظ، فلم يُستبدل. احفظ مرة أخرى لاستبداله، أو اختر اسمًا آخر."
     } else {
@@ -84,10 +95,49 @@ fn changed(rtl: bool) -> &'static str {
     }
 }
 
+/// Why the chosen file was not replaced. The words of the kit are for the open
+/// file and offer a copy, which this is already.
+fn why(refused: &Refused, rtl: bool) -> String {
+    let (en, ar) = match refused {
+        Refused::ReadOnly => (
+            "The file or its folder is read-only. Choose another name or folder.",
+            "الملف أو مجلده للقراءة فقط. اختر اسمًا أو مجلدًا آخر.",
+        ),
+        Refused::InUse => (
+            "Close the file in the other program, or choose another name.",
+            "أغلق الملف في البرنامج الآخر، أو اختر اسمًا آخر.",
+        ),
+        Refused::Full => (
+            "There is not enough space to save here. Free some space, or choose another drive.",
+            "لا توجد مساحة كافية للحفظ هنا. وفّر مساحة، أو اختر قرصًا آخر.",
+        ),
+        Refused::Linked => (
+            "This file has more than one name on the disk, another owner, or properties that cannot be kept. Choose another name.",
+            "لهذا الملف أكثر من اسم على القرص، أو مالك آخر، أو خصائص لا يمكن الاحتفاظ بها. اختر اسمًا آخر.",
+        ),
+        Refused::Unverified => (
+            "Could not confirm the save. Choose another name to keep your work.",
+            "تعذّر التحقق من الحفظ. اختر اسمًا آخر للاحتفاظ بعملك.",
+        ),
+        Refused::Failed => (
+            "Could not save there. Close the file in other programs, or choose another name or folder.",
+            "تعذّر الحفظ هنا. أغلق الملف في البرامج الأخرى، أو اختر اسمًا أو مجلدًا آخر.",
+        ),
+        // The others name the file that they are about.
+        _ => return refused.message(rtl),
+    };
+    if rtl { ar } else { en }.into()
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use std::fs;
+    use std::{cell::Cell, fs};
+
+    thread_local! {
+        /// The next replacement says that another version was kept.
+        pub(crate) static KEPT: Cell<bool> = const { Cell::new(false) };
+    }
 
     #[test]
     fn only_the_file_that_was_seen_is_replaced() {
@@ -95,20 +145,16 @@ mod tests {
         for name in ["book.xlsx", "book.csv"] {
             let path = folder.path().join(name);
             fs::write(&path, "before").unwrap();
-            let look = seen(&path, true).unwrap();
+            let look = seen(&path).unwrap();
             // Another program saves while the workbook is packed.
             fs::write(&path, "theirs").unwrap();
-            for rtl in [false, true] {
-                let refused = write(&path, b"ours", look.clone(), None, true, rtl);
-                assert!(matches!(refused, Err(Unwritten::Told(text)) if text == changed(rtl)));
-                assert_eq!(fs::read(&path).unwrap(), b"theirs");
-            }
+            let refused = write(&path, b"ours", look.as_deref(), None, true, false);
+            assert!(matches!(refused, Err(Unwritten::Changed)));
+            assert_eq!(fs::read(&path).unwrap(), b"theirs");
             // Saving again has seen it.
-            let look = seen(&path, true).unwrap();
-            assert_eq!(
-                write(&path, b"ours", look, None, true, false).unwrap(),
-                None
-            );
+            let look = seen(&path).unwrap();
+            let done = write(&path, b"ours", look.as_deref(), None, true, false);
+            assert_eq!(done.unwrap(), None);
             assert_eq!(fs::read(&path).unwrap(), b"ours");
         }
         assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 2);
@@ -118,35 +164,73 @@ mod tests {
     fn a_file_that_came_meanwhile_is_not_replaced() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("book.xlsx");
-        let look = seen(&path, true).unwrap();
-        assert!(look.is_none());
+        assert_eq!(seen(&path).unwrap(), None);
         fs::write(&path, "theirs").unwrap();
-        let refused = write(&path, b"ours", look, None, true, false);
-        assert!(matches!(refused, Err(Unwritten::Told(text)) if text == changed(false)));
+        let refused = write(&path, b"ours", None, None, true, false);
+        assert!(matches!(refused, Err(Unwritten::Changed)));
         // A path that was typed never replaces one, and says so as before.
-        let look = seen(&path, false).unwrap();
-        let refused = write(&path, b"ours", look, None, false, false);
+        let refused = write(&path, b"ours", None, None, false, false);
         assert!(matches!(refused, Err(Unwritten::Error(_))));
+        assert_eq!(fs::read(&path).unwrap(), b"theirs");
+        // One that went away since is a new file.
+        let look = seen(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        write(&path, b"ours", look.as_deref(), None, true, false).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"ours");
+    }
+
+    #[test]
+    fn a_file_with_two_names_stays_and_another_name_is_asked_for() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("book.xlsx");
+        fs::write(&path, "theirs").unwrap();
+        fs::hard_link(&path, folder.path().join("second.xlsx")).unwrap();
+        let look = seen(&path).unwrap();
+        for (rtl, end) in [(false, "Choose another name."), (true, "اختر اسمًا آخر.")] {
+            let refused = write(&path, b"ours", look.as_deref(), None, true, rtl);
+            assert!(matches!(refused, Err(Unwritten::Told(text)) if text.ends_with(end)));
+        }
         assert_eq!(fs::read(&path).unwrap(), b"theirs");
     }
 
     /// Excel does not run the macros of a downloaded file, nor may a copy get
-    /// around that when it takes the place of another file.
-    #[cfg(windows)]
+    /// around that when it takes the place of another file. And a workbook of
+    /// one's own does not get the mark of the file it replaces.
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
-    fn a_downloaded_workbook_stays_marked() {
+    fn only_a_downloaded_workbook_is_marked() {
+        use crate::download_mark::tests::{marked, put};
         let folder = tempfile::tempdir().unwrap();
-        let mark = |name: &str| folder.path().join(format!("{name}:Zone.Identifier"));
-        let text = "[ZoneTransfer]\r\nZoneId=3\r\n";
-        let source = folder.path().join("downloaded.xlsm");
-        fs::write(&source, "open").unwrap();
-        fs::write(mark("downloaded.xlsm"), text).unwrap();
-        let path = folder.path().join("mine.xlsm");
-        fs::write(&path, "before").unwrap();
-        let look = seen(&path, true).unwrap();
-        write(&path, b"ours", look, Some(&source), true, false).unwrap();
-        assert_eq!(fs::read(&path).unwrap(), b"ours");
-        assert_eq!(fs::read_to_string(mark("mine.xlsm")).unwrap(), text);
+        let [downloaded, own, path, csv] =
+            ["downloaded.xlsm", "own.xlsm", "old.xlsm", "old.csv"].map(|n| folder.path().join(n));
+        for file in [&downloaded, &own, &path, &csv] {
+            fs::write(file, "before").unwrap();
+        }
+        put(&downloaded);
+        for (source, wanted) in [
+            (Some(&downloaded), true),
+            (Some(&own), false),
+            (Some(&downloaded), true),
+            (None, false),
+        ] {
+            let source = source.map(|path| path.as_path());
+            let look = seen(&path).unwrap();
+            write(&path, b"ours", look.as_deref(), source, true, false).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"ours");
+            assert_eq!(marked(&path), wanted, "{source:?}");
+        }
+        put(&csv);
+        let look = seen(&csv).unwrap();
+        write(
+            &csv,
+            b"1,2",
+            look.as_deref(),
+            Some(&downloaded),
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(!marked(&csv) && fs::read(&csv).unwrap() == b"1,2");
     }
 
     #[test]
@@ -154,8 +238,8 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("book.csv");
         fs::write(&path, "open").unwrap();
-        let look = seen(&path, true).unwrap();
-        let refused = write(&path, b"ours", look, Some(&path), true, false);
+        let look = seen(&path).unwrap();
+        let refused = write(&path, b"ours", look.as_deref(), Some(&path), true, false);
         assert!(matches!(refused, Err(Unwritten::Error(_))));
         assert_eq!(fs::read(&path).unwrap(), b"open");
     }

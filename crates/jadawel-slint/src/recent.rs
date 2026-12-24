@@ -11,6 +11,7 @@ use maktab_kit::files::{self, Answer, Ask, Save};
 use maktab_kit::recent::Shown;
 use slint::ComponentHandle;
 
+use crate::editor::{editor_error, over};
 use crate::JadawelEditor;
 
 /// The endings of the files Jadawel opens.
@@ -199,7 +200,19 @@ fn save_to(win: &JadawelEditor, path: &Path, export: bool) {
         return;
     }
     let name = path.to_string_lossy();
-    // A file that appears only after the answer is not replaced.
+    // The person agreed to replace the file as it is now. What another program
+    // writes from here on stays, and so does a file that appears later.
+    let seen = match place.there.then(|| over::seen(path)).transpose() {
+        Ok(seen) => seen.flatten().unwrap_or_default(),
+        Err(error) => {
+            win.set_message(editor_error(&error, win.get_ui_rtl()).into());
+            if !export {
+                win.invoke_save_cancelled();
+            }
+            return;
+        }
+    };
+    win.set_replace_seen(seen.into());
     win.set_replace_path(if place.there { &*name } else { "" }.into());
     win.invoke_save_to((&*name).into(), export);
 }
@@ -716,9 +729,40 @@ mod tests {
         win.invoke_save_as();
         win.invoke_confirm();
         assert_eq!(std::fs::read(&old).unwrap(), b"another file");
+        // Another program saves while the question waits.
+        std::fs::write(&old, "newer").unwrap();
+        win.invoke_confirm();
+        assert_eq!(std::fs::read(&old).unwrap(), b"newer");
+        assert_eq!(win.get_dialog(), "save");
+        assert_eq!(win.get_message(), over::changed(false));
+
+        // Saving again replaces it. What is told then stays to be read.
+        over::tests::KEPT.set(true);
+        win.invoke_confirm();
+        assert_eq!(std::fs::read(&old).unwrap(), b"newer");
         win.invoke_confirm();
         assert!(win.get_dialog().is_empty(), "{}", win.get_message());
+        assert!(win.get_message().contains("beside it"));
         assert!(jadawel_core::parse_file(&old, &Default::default()).is_ok());
+    }
+
+    /// Where the version of another program is has to be read first.
+    #[test]
+    fn the_window_stays_open_once_when_another_version_was_kept() {
+        let folder = Folder::new("kept");
+        let old = folder.0.join("old.xlsx");
+        std::fs::write(&old, "another file").unwrap();
+        files::stand_in_save(move |_| Answer::Files(vec![old.clone()]));
+        let (win, _) = folder.window(None);
+        win.set_draft("typed".into());
+        over::tests::KEPT.set(true);
+        close(&win);
+        press(&win, Key::Return);
+        assert!(win.window().is_visible() && !win.get_closing());
+        assert!(!win.get_dirty() && win.get_dialog().is_empty());
+        assert!(win.get_message().contains("beside it"));
+        win.window().dispatch_event(WindowEvent::CloseRequested);
+        assert!(!win.window().is_visible());
     }
 
     #[test]
