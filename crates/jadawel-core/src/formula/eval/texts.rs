@@ -1,0 +1,1015 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Functions that count, cut, search and split texts. What Microsoft does not describe, or
+//! what depends on the computer, keeps the result of the file.
+use super::arrays::unknown;
+use super::lookup::Attempt;
+use super::patterns::Pattern;
+use super::*;
+
+const FUNCTIONS: &[&str] = &[
+    "ARRAYTOTEXT",
+    "ASC",
+    "CHAR",
+    "CLEAN",
+    "CODE",
+    "EXACT",
+    "FIND",
+    "FINDB",
+    "FIXED",
+    "LEFT",
+    "LEFTB",
+    "LEN",
+    "LENB",
+    "LOWER",
+    "MID",
+    "MIDB",
+    "NUMBERVALUE",
+    "PROPER",
+    "REGEXEXTRACT",
+    "REGEXREPLACE",
+    "REGEXTEST",
+    "REPLACE",
+    "REPLACEB",
+    "REPT",
+    "RIGHT",
+    "RIGHTB",
+    "SEARCH",
+    "SEARCHB",
+    "SUBSTITUTE",
+    "T",
+    "TEXT",
+    "TEXTAFTER",
+    "TEXTBEFORE",
+    "TRIM",
+    "UNICHAR",
+    "UNICODE",
+    "UPPER",
+    "VALUE",
+    "VALUETOTEXT",
+];
+
+/// The number of this space is the same in the code pages for all languages of Windows that
+/// have one byte for each letter.
+const HARD_SPACE: char = '\u{a0}';
+/// A number that is longer than this can be shown with fewer digits.
+const SHOWN_DIGITS: usize = 11;
+
+/// Whether `REGEXEXTRACT` is asked for one match and not for a list.
+pub(super) fn is_one_match(args: &[Expr]) -> bool {
+    matches!(args.get(2), None | Some(Expr::Missing | Expr::Number(0.)))
+}
+
+pub(super) fn is_known(name: &str) -> bool {
+    FUNCTIONS.binary_search(&name).is_ok()
+}
+
+/// The version of a function that counts bytes. They are letters, unless Windows is set to
+/// Chinese, Japanese or Korean.
+fn without_bytes(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "FINDB" => "FIND",
+        "LEFTB" => "LEFT",
+        "LENB" => "LEN",
+        "MIDB" => "MID",
+        "REPLACEB" => "REPLACE",
+        "RIGHTB" => "RIGHT",
+        "SEARCHB" => "SEARCH",
+        _ => return None,
+    })
+}
+
+/// Whether a workbook decides if this is one letter or two, as with an emoji.
+fn is_double(c: char) -> bool {
+    c > '\u{FFFF}'
+}
+
+/// How many letters there are if some of them count as two.
+fn units(chars: &[char]) -> f64 {
+    chars.iter().map(|c| c.len_utf16()).sum::<usize>() as f64
+}
+
+fn text_of(chars: &[char]) -> CellValue {
+    bounded_text(chars.iter().collect())
+}
+
+/// A letter for a search in which capital and small letters are the same.
+fn fold(c: char) -> char {
+    let mut small = c.to_lowercase();
+    match (small.next(), small.next()) {
+        (Some(small), None) => small,
+        _ => c,
+    }
+}
+
+/// The capital or small form of a letter, if there is one that is one letter as well.
+fn in_case(c: char, is_upper: bool) -> Option<char> {
+    // Unicode has had capitals for these letters since 2018. Excel may not use them.
+    if ('\u{10D0}'..='\u{10FF}').contains(&c) {
+        return None;
+    }
+    let (first, second) = if is_upper {
+        let mut large = c.to_uppercase();
+        (large.next(), large.next())
+    } else {
+        let mut small = c.to_lowercase();
+        (small.next(), small.next())
+    };
+    first.filter(|_| second.is_none())
+}
+
+/// Where the parts of a pattern are that `*` separates. `None` in a part stands for `?`.
+fn place(text: &[char], parts: &[Vec<Option<char>>], from: usize, work: &mut u64) -> Option<usize> {
+    let mut first = None;
+    let mut from = from;
+    for part in parts {
+        let last = text.len().checked_sub(part.len())?;
+        let found = (from..=last).find(|&at| {
+            let same = text[at..]
+                .iter()
+                .zip(part)
+                .take_while(|(c, wanted)| wanted.is_none_or(|wanted| wanted == **c))
+                .count();
+            *work += same as u64 + 1;
+            same == part.len()
+        })?;
+        first = first.or(Some(found));
+        from = found + part.len();
+    }
+    first
+}
+
+/// The parts of what `SEARCH` looks for. `None` if it is not described.
+fn parts_of(wanted: &str) -> Option<Vec<Vec<Option<char>>>> {
+    let mut parts = vec![Vec::new()];
+    let mut chars = wanted.chars();
+    while let Some(c) = chars.next() {
+        let sign = match c {
+            '*' => {
+                parts.push(Vec::new());
+                continue;
+            }
+            '?' => None,
+            '~' => Some(chars.next().filter(|c| matches!(*c, '*' | '?' | '~'))?),
+            c => Some(fold(c)),
+        };
+        parts.last_mut()?.push(sign);
+    }
+    Some(parts)
+}
+
+/// Where the marks are that a text is split at. `None` if some of them overlap: which one
+/// counts then is not described.
+fn places_of(text: &[char], marks: &[Vec<char>]) -> Option<Vec<(usize, usize)>> {
+    let mut found: Vec<(usize, usize)> = Vec::new();
+    for start in 0..text.len() {
+        for mark in marks {
+            if !text[start..].starts_with(mark) {
+                continue;
+            }
+            let place = (start, start + mark.len());
+            match found.last() {
+                Some(last) if *last == place => {}
+                Some(last) if last.1 > start => return None,
+                _ => found.push(place),
+            }
+        }
+    }
+    Some(found)
+}
+
+/// The number with commas between the thousands that a text is, such as `-1,234.5`.
+fn with_thousands(text: &str) -> Option<f64> {
+    let digits = text.trim().trim_start_matches(['+', '-']);
+    let (whole, rest) = digits.split_once('.').unwrap_or((digits, ""));
+    let mut groups = whole.split(',');
+    let is_digits = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
+    let first = groups.next().filter(|g| (1..=3).contains(&g.len()))?;
+    let others: Vec<&str> = groups.collect();
+    let fits = !others.is_empty()
+        && is_digits(first)
+        && is_digits(rest)
+        && others.iter().all(|g| g.len() == 3 && is_digits(g));
+    let number = text.trim().replace(',', "").parse::<f64>().ok();
+    number.filter(|n| fits && n.is_finite())
+}
+
+/// A value as `ARRAYTOTEXT` writes it. `None` if that is not described.
+fn written(value: &CellValue, is_strict: bool) -> Option<String> {
+    let text = value.to_plain_string();
+    match value {
+        CellValue::Empty => None,
+        CellValue::Number(n) if n.is_nan() || text.len() > SHOWN_DIGITS => None,
+        CellValue::Error(CellError::Unknown | CellError::Limit | CellError::Circular) => None,
+        CellValue::Text(_) | CellValue::RichText(_) if is_strict => {
+            Some(format!("\"{}\"", text.replace('"', "\"\"")))
+        }
+        _ => Some(text),
+    }
+}
+
+/// The number that `NUMBERVALUE` reads.
+fn number_value(text: &str, decimal: char, group: char) -> Attempt<Option<f64>> {
+    let text: String = text.chars().filter(|&c| c != ' ').collect();
+    if text.is_empty() {
+        return Ok(Some(0.));
+    }
+    let digits = text.trim_end_matches('%');
+    let percents = text.len() - digits.len();
+    let (whole, rest) = match digits.split_once(decimal) {
+        Some((whole, rest)) => (whole, Some(rest)),
+        None => (digits, None),
+    };
+    if rest.is_some_and(|rest| rest.contains([decimal, group])) {
+        return Err(CellError::Value);
+    }
+    let mut plain = whole.replace(group, "");
+    if let Some(rest) = rest {
+        plain.push('.');
+        plain.push_str(rest);
+    }
+    let is_plain = |c: char| c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | 'e' | 'E');
+    let number = plain.parse::<f64>().ok().filter(|n| n.is_finite());
+    match number.filter(|_| plain.chars().all(is_plain)) {
+        Some(number) => Ok(Some((0..percents).fold(number, |n, _| n / 100.))),
+        // Money, a date or digits of another language.
+        None if plain.contains(char::is_numeric) => Ok(None),
+        None => Err(CellError::Value),
+    }
+}
+
+impl EvalCtx<'_, '_> {
+    pub(super) fn text_function(
+        &mut self,
+        wb: &Workbook,
+        at: CellCoord,
+        name: &str,
+        args: &[Expr],
+    ) -> CellValue {
+        self.text_result(wb, at, name, args)
+            .unwrap_or_else(CellValue::Error)
+    }
+
+    fn text_arg(&mut self, wb: &Workbook, at: CellCoord, arg: &Expr) -> Attempt<String> {
+        let value = self.value(wb, at, arg)?;
+        self.unsupported |= unknown(&value);
+        let text = value.to_plain_string();
+        match self.charge_work(text.len() as u64) {
+            Some(error) => Err(error),
+            None => Ok(text),
+        }
+    }
+
+    fn letters(&mut self, wb: &Workbook, at: CellCoord, arg: &Expr) -> Attempt<Vec<char>> {
+        Ok(self.text_arg(wb, at, arg)?.chars().collect())
+    }
+
+    /// The one value of an argument that is not taken apart.
+    fn only_value(&mut self, wb: &Workbook, at: CellCoord, arg: &Expr) -> Attempt<CellValue> {
+        let grid = self.grid(wb, at, arg);
+        match grid.first() {
+            _ if !grid.is_one() => self.not_described(),
+            CellValue::Error(error) => Err(error),
+            value => {
+                self.unsupported |= unknown(&value);
+                Ok(value)
+            }
+        }
+    }
+
+    /// A setting that is no if it is left out, as 0 or 1.
+    fn is_set(
+        &mut self,
+        wb: &Workbook,
+        at: CellCoord,
+        args: &[Expr],
+        index: usize,
+    ) -> Attempt<bool> {
+        let arg = match args.get(index) {
+            None | Some(Expr::Missing) => return Ok(false),
+            Some(arg) => arg,
+        };
+        match coerce_number(&self.only_value(wb, at, arg)?)? {
+            0. => Ok(false),
+            1. => Ok(true),
+            _ => self.not_described(),
+        }
+    }
+
+    fn text_result(
+        &mut self,
+        wb: &Workbook,
+        at: CellCoord,
+        name: &str,
+        args: &[Expr],
+    ) -> Attempt<CellValue> {
+        let name = match without_bytes(name) {
+            Some(plain) => {
+                for arg in args {
+                    if !self.text_arg(wb, at, arg)?.is_ascii() {
+                        return self.not_described();
+                    }
+                }
+                plain
+            }
+            None => name,
+        };
+        match (name, args) {
+            ("LEN", [text]) => {
+                let chars = self.letters(wb, at, text)?;
+                if chars.iter().any(|&c| is_double(c)) {
+                    return self.not_described();
+                }
+                Ok(CellValue::Number(chars.len() as f64))
+            }
+            ("LEFT" | "RIGHT", [text] | [text, _]) => {
+                let chars = self.letters(wb, at, text)?;
+                let count = match args.get(1) {
+                    Some(count) => self.single_number(wb, at, count)?.trunc(),
+                    None => 1.,
+                };
+                if count < 0. {
+                    return Err(CellError::Value);
+                }
+                if count >= units(&chars) {
+                    return Ok(text_of(&chars));
+                }
+                let count = (count as usize).min(chars.len());
+                let part = match name {
+                    "LEFT" => &chars[..count],
+                    _ => &chars[chars.len() - count..],
+                };
+                if part.iter().any(|&c| is_double(c)) {
+                    return self.not_described();
+                }
+                Ok(text_of(part))
+            }
+            ("MID", [text, start, count]) | ("REPLACE", [text, start, count, _]) => {
+                let chars = self.letters(wb, at, text)?;
+                let start = self.single_number(wb, at, start)?.trunc();
+                let count = self.single_number(wb, at, count)?.trunc();
+                let new = match args.get(3) {
+                    Some(new) => Some(self.text_arg(wb, at, new)?),
+                    None => None,
+                };
+                if start < 1. || count < 0. {
+                    return Err(CellError::Value);
+                }
+                let (len, all) = (chars.len() as f64, units(&chars));
+                let (from, to) = if start > all {
+                    (chars.len(), chars.len())
+                } else if start == 1. && count >= all {
+                    (0, chars.len())
+                } else {
+                    let from = (start - 1.).min(len) as usize;
+                    let to = (start - 1. + count).min(len) as usize;
+                    if chars[..to].iter().any(|&c| is_double(c)) {
+                        return self.not_described();
+                    }
+                    (from, to)
+                };
+                let Some(new) = new else {
+                    return Ok(text_of(&chars[from..to]));
+                };
+                let (before, after) = (&chars[..from], &chars[to..]);
+                let text = before.iter().copied().chain(new.chars());
+                Ok(bounded_text(text.chain(after.iter().copied()).collect()))
+            }
+            ("TRIM", [text]) => {
+                let text = self.text_arg(wb, at, text)?;
+                let words: Vec<&str> = text.split(' ').filter(|word| !word.is_empty()).collect();
+                Ok(bounded_text(words.join(" ")))
+            }
+            ("CLEAN", [text]) => {
+                let text = self.text_arg(wb, at, text)?;
+                Ok(bounded_text(text.chars().filter(|&c| c >= ' ').collect()))
+            }
+            ("T", [value]) => Ok(match self.value(wb, at, value)? {
+                text @ (CellValue::Text(_) | CellValue::RichText(_)) => {
+                    bounded_text(text.to_plain_string())
+                }
+                _ => bounded_text(String::new()),
+            }),
+            ("ASC", [text]) => {
+                let text = self.text_arg(wb, at, text)?;
+                let is_wide = |c: char| {
+                    ('\u{3000}'..='\u{30FF}').contains(&c) || ('\u{FF00}'..='\u{FFEF}').contains(&c)
+                };
+                if text.contains(is_wide) {
+                    return self.not_described();
+                }
+                Ok(bounded_text(text))
+            }
+            ("UPPER" | "LOWER", [text]) => {
+                let text = self.text_arg(wb, at, text)?;
+                let changed: Option<String> =
+                    text.chars().map(|c| in_case(c, name == "UPPER")).collect();
+                match changed {
+                    Some(text) => Ok(bounded_text(text)),
+                    None => self.not_described(),
+                }
+            }
+            ("PROPER", [text]) => {
+                let text = self.text_arg(wb, at, text)?;
+                let mut proper = String::with_capacity(text.len());
+                let mut before = ' ';
+                for c in text.chars() {
+                    let changed = if c.is_alphabetic() {
+                        in_case(c, !before.is_alphabetic())
+                    } else {
+                        Some(c)
+                    };
+                    // Whether a sign on top of a letter ends the word is not described.
+                    let is_split = ('\u{300}'..='\u{36F}').contains(&before)
+                        && (c.is_uppercase() || c.is_lowercase());
+                    match changed.filter(|_| !is_split) {
+                        Some(changed) => proper.push(changed),
+                        None => return self.not_described(),
+                    }
+                    before = c;
+                }
+                Ok(bounded_text(proper))
+            }
+            ("CODE" | "UNICODE", [text]) => {
+                let text = self.text_arg(wb, at, text)?;
+                match text.chars().next() {
+                    None => Err(CellError::Value),
+                    Some(c) if name == "UNICODE" || c.is_ascii() || c == HARD_SPACE => {
+                        Ok(CellValue::Number(f64::from(u32::from(c))))
+                    }
+                    // It depends on the language of Windows.
+                    Some(_) => self.not_described(),
+                }
+            }
+            ("CHAR", [number]) => {
+                let number = self.single_number(wb, at, number)?.trunc();
+                if !(1. ..=255.).contains(&number) {
+                    return Err(CellError::Value);
+                }
+                match char::from(number as u8) {
+                    c if c.is_ascii() || c == HARD_SPACE => Ok(text_of(&[c])),
+                    _ => self.not_described(),
+                }
+            }
+            ("UNICHAR", [number]) => {
+                let number = self.single_number(wb, at, number)?.trunc();
+                if !(1. ..=1_114_111.).contains(&number) {
+                    return Err(CellError::Value);
+                }
+                let number = number as u32;
+                // The last two of each part of Unicode are no letters.
+                if number & 0xFFFE == 0xFFFE || (0xFDD0..=0xFDEF).contains(&number) {
+                    return self.not_described();
+                }
+                Ok(text_of(&[char::from_u32(number).ok_or(CellError::Na)?]))
+            }
+            ("EXACT", [a, b]) => {
+                let (a, b) = (self.text_arg(wb, at, a)?, self.text_arg(wb, at, b)?);
+                Ok(CellValue::Bool(a == b))
+            }
+            ("REPT", [text, count]) => {
+                let text = self.text_arg(wb, at, text)?;
+                let count = self.single_number(wb, at, count)?;
+                if count < 0. || !count.is_finite() {
+                    return Err(CellError::Value);
+                }
+                let count = count as usize;
+                if text.chars().count().saturating_mul(count) > MAX_CELL_TEXT_CHARS {
+                    return Err(CellError::Value);
+                }
+                // Nothing at all can be repeated any number of times.
+                let count = if text.is_empty() { 0 } else { count };
+                Ok(bounded_text(text.repeat(count)))
+            }
+            ("FIND" | "SEARCH", [wanted, text] | [wanted, text, _]) => {
+                let wanted = self.text_arg(wb, at, wanted)?;
+                let text = self.letters(wb, at, text)?;
+                let start = match args.get(2) {
+                    Some(start) => self.single_number(wb, at, start)?.trunc(),
+                    None => 1.,
+                };
+                self.search(name == "SEARCH", &wanted, text, start)
+            }
+            ("SUBSTITUTE", [text, old, new] | [text, old, new, _]) => {
+                let text = self.text_arg(wb, at, text)?;
+                let old = self.text_arg(wb, at, old)?;
+                let new = self.text_arg(wb, at, new)?;
+                let which = match args.get(3) {
+                    Some(Expr::Missing) => return self.not_described(),
+                    Some(which) => Some(self.single_number(wb, at, which)?.trunc()),
+                    None => None,
+                };
+                if which.is_some_and(|which| which < 1.) {
+                    return Err(CellError::Value);
+                }
+                if old.is_empty() {
+                    return Ok(bounded_text(text));
+                }
+                if let Some(which) = which {
+                    let found = text.match_indices(&old).nth(which as usize - 1);
+                    let Some(from) = found.map(|(from, _)| from) else {
+                        return Ok(bounded_text(text));
+                    };
+                    let mut text = text;
+                    text.replace_range(from..from + old.len(), &new);
+                    return Ok(bounded_text(text));
+                }
+                let times = text.matches(&old).count();
+                let len = |text: &str| text.chars().count();
+                let removed = times.saturating_mul(len(&old));
+                let added = times.saturating_mul(len(&new));
+                if (len(&text) - removed).saturating_add(added) > MAX_CELL_TEXT_CHARS {
+                    return Err(CellError::Value);
+                }
+                Ok(bounded_text(text.replace(&old, &new)))
+            }
+            ("VALUE", [value]) => {
+                let value = self.value(wb, at, value)?;
+                self.unsupported |= unknown(&value);
+                match value {
+                    CellValue::Number(_) => Ok(value),
+                    CellValue::Empty => Ok(CellValue::Number(0.)),
+                    CellValue::Bool(_) => Err(CellError::Value),
+                    text => {
+                        let text = text.to_plain_string();
+                        match dates::read(&text, wb.date_1904) {
+                            dates::Meant::Number(number) => Ok(CellValue::Number(number)),
+                            dates::Meant::Text => Err(CellError::Value),
+                            dates::Meant::Unsure => match with_thousands(&text) {
+                                Some(number) => Ok(CellValue::Number(number)),
+                                None => self.not_described(),
+                            },
+                        }
+                    }
+                }
+            }
+            ("NUMBERVALUE", [text] | [text, _] | [text, _, _]) => {
+                let text = self.text_arg(wb, at, text)?;
+                let mut signs = ['.', ','];
+                for (sign, arg) in signs.iter_mut().zip(&args[1..]) {
+                    match self.text_arg(wb, at, arg)?.chars().next() {
+                        Some(first) => *sign = first,
+                        None => return self.not_described(),
+                    }
+                }
+                let is_odd = |c: char| c.is_ascii_digit() || matches!(c, ' ' | '%' | '+' | '-');
+                if signs[0] == signs[1] || signs.into_iter().any(is_odd) {
+                    return self.not_described();
+                }
+                match number_value(&text, signs[0], signs[1])? {
+                    Some(number) => Ok(CellValue::Number(number)),
+                    None => self.not_described(),
+                }
+            }
+            ("FIXED", [number] | [number, _] | [number, _, _]) => {
+                let number = self.single_number(wb, at, number)?;
+                let places = match args.get(1) {
+                    Some(places) => self.single_number(wb, at, places)?,
+                    None => 2.,
+                };
+                let is_plain = match args.get(2) {
+                    Some(is_plain) => coerce_bool(&self.value(wb, at, is_plain)?)?,
+                    None => false,
+                };
+                if places > 127. {
+                    return Err(CellError::Value);
+                }
+                if places.fract() != 0. || !(-20. ..=20.).contains(&places) || number.abs() >= 1e15
+                {
+                    return self.not_described();
+                }
+                let rounded = decimal::round(number, places as i32, Rounding::Nearest);
+                if rounded == 0. && number < 0. {
+                    // Whether the minus stays is not described.
+                    return self.not_described();
+                }
+                let mut format = String::from(if is_plain { "0" } else { "#,##0" });
+                if places >= 1. {
+                    format.push('.');
+                    format.push_str(&"0".repeat(places as usize));
+                }
+                let rounded = CellValue::Number(rounded);
+                let shown = numfmt::format_value(&rounded, Some(&format), wb.date_1904);
+                Ok(bounded_text(shown.text))
+            }
+            ("TEXT", [value, format]) => {
+                let value = self.value(wb, at, value)?;
+                self.unsupported |= unknown(&value);
+                let format = self.text_arg(wb, at, format)?;
+                let shown = numfmt::format_value(&value, Some(&format), wb.date_1904);
+                Ok(bounded_text(shown.text))
+            }
+            ("VALUETOTEXT" | "ARRAYTOTEXT", [value] | [value, _]) => {
+                let is_strict = match args.get(1) {
+                    Some(format) => match self.single_number(wb, at, format)? {
+                        0. => false,
+                        1. => true,
+                        _ => return Err(CellError::Value),
+                    },
+                    None => false,
+                };
+                // Errors are written too.
+                let grid = self.grid(wb, at, value);
+                if self.limit_hit {
+                    return Err(CellError::Limit);
+                }
+                self.written_grid(&grid, is_strict, name == "ARRAYTOTEXT")
+            }
+            ("TEXTBEFORE" | "TEXTAFTER", [_, _, ..]) if args.len() <= 6 => {
+                self.beside(wb, at, args, name == "TEXTBEFORE")
+            }
+            ("REGEXTEST", [text, pattern] | [text, pattern, _]) => {
+                let (text, pattern) = self.pattern_of(wb, at, text, pattern, args.get(2))?;
+                match pattern.is_match(&text) {
+                    Some(found) => Ok(CellValue::Bool(found)),
+                    None => self.not_described(),
+                }
+            }
+            ("REGEXEXTRACT", [text, pattern, ..]) if args.len() <= 4 => {
+                // The other ways to call it are in `extracted`.
+                if self.is_set(wb, at, args, 2)? {
+                    return self.not_described();
+                }
+                let (text, pattern) = self.pattern_of(wb, at, text, pattern, args.get(3))?;
+                match pattern.find(&text) {
+                    Some(Some(found)) if !found.is_empty() => Ok(bounded_text(found)),
+                    Some(None) => Err(CellError::Na),
+                    _ => self.not_described(),
+                }
+            }
+            ("REGEXREPLACE", [text, pattern, new, ..]) if args.len() <= 5 => {
+                let new = self.text_arg(wb, at, new)?;
+                let which = match args.get(3) {
+                    None | Some(Expr::Missing) => 0.,
+                    Some(which) => self.single_number(wb, at, which)?,
+                };
+                if which.fract() != 0. || which.abs() > MAX_CELL_TEXT_CHARS as f64 {
+                    return self.not_described();
+                }
+                let (text, pattern) = self.pattern_of(wb, at, text, pattern, args.get(4))?;
+                match pattern.replace(&text, &new, which as i64, MAX_CELL_TEXT_CHARS) {
+                    Some(Some(text)) => Ok(bounded_text(text)),
+                    Some(None) => Err(CellError::Value),
+                    None => self.not_described(),
+                }
+            }
+            _ => self.not_described(),
+        }
+    }
+
+    /// Where a text is in another one, from a place on.
+    fn search(
+        &mut self,
+        has_signs: bool,
+        wanted: &str,
+        mut text: Vec<char>,
+        start: f64,
+    ) -> Attempt<CellValue> {
+        if start < 1. || start - 1. > units(&text) {
+            return Err(CellError::Value);
+        }
+        let from = start as usize - 1;
+        let parts = if has_signs {
+            text.iter_mut().for_each(|c| *c = fold(*c));
+            parts_of(wanted)
+        } else {
+            Some(vec![wanted.chars().map(Some).collect()])
+        };
+        let Some(parts) = parts else {
+            return self.not_described();
+        };
+        let has_double = text.iter().any(|&c| is_double(c));
+        if from > text.len() || (has_double && parts.iter().flatten().any(Option::is_none)) {
+            return self.not_described();
+        }
+        let mut work = 0;
+        let found = place(&text, &parts, from, &mut work);
+        if let Some(error) = self.charge_work(work) {
+            return Err(error);
+        }
+        if text[..found.unwrap_or(from)].iter().any(|&c| is_double(c)) {
+            return self.not_described();
+        }
+        match found {
+            Some(at) => Ok(CellValue::Number(at as f64 + 1.)),
+            None => Err(CellError::Value),
+        }
+    }
+
+    fn written_grid(&mut self, grid: &Grid, is_strict: bool, is_array: bool) -> Attempt<CellValue> {
+        // Whether one value has braces is not described.
+        let is_known = if is_array {
+            !grid.is_cut() && !(grid.is_one() && is_strict)
+        } else {
+            grid.is_one()
+        };
+        if !is_known {
+            return self.not_described();
+        }
+        if let Some(error) = self.charge_work(grid.cells.len() as u64) {
+            return Err(error);
+        }
+        let mut text = String::new();
+        for (index, value) in grid.cells.iter().enumerate() {
+            let Some(value) = written(value, is_strict) else {
+                return self.not_described();
+            };
+            text.push_str(match index {
+                0 => "",
+                _ if !is_strict => ", ",
+                _ if index % grid.cols == 0 => ";",
+                _ => ",",
+            });
+            text.push_str(&value);
+            if text.len() > 4 * MAX_CELL_TEXT_CHARS {
+                return Err(CellError::Value);
+            }
+        }
+        if is_strict && is_array {
+            text = format!("{{{text}}}");
+        }
+        Ok(bounded_text(text))
+    }
+
+    /// The texts that another one is split at.
+    fn marks(
+        &mut self,
+        wb: &Workbook,
+        at: CellCoord,
+        arg: Option<&Expr>,
+        ignores_case: bool,
+    ) -> Attempt<Vec<Vec<char>>> {
+        let grid = match arg {
+            None | Some(Expr::Missing) => return Ok(Vec::new()),
+            Some(arg) => self.grid(wb, at, arg),
+        };
+        if grid.is_cut() {
+            return self.not_described();
+        }
+        let mut marks = Vec::with_capacity(grid.cells.len());
+        for value in &grid.cells {
+            if let CellValue::Error(error) = value {
+                return Err(*error);
+            }
+            self.unsupported |= unknown(value);
+            let mark = value.to_plain_string();
+            let fold = |c| if ignores_case { fold(c) } else { c };
+            marks.push(mark.chars().map(fold).collect());
+        }
+        Ok(marks)
+    }
+
+    /// [`places_of`] with its work, for a text in which the case does not matter or does.
+    fn split_places(
+        &mut self,
+        text: &[char],
+        marks: &[Vec<char>],
+        ignores_case: bool,
+    ) -> Attempt<Vec<(usize, usize)>> {
+        let work = (text.len() as u64).saturating_mul(marks.len() as u64 + 1);
+        if let Some(error) = self.charge_work(work) {
+            return Err(error);
+        }
+        let found = if ignores_case {
+            let text: Vec<char> = text.iter().map(|&c| fold(c)).collect();
+            places_of(&text, marks)
+        } else {
+            places_of(text, marks)
+        };
+        match found {
+            Some(found) => Ok(found),
+            None => self.not_described(),
+        }
+    }
+
+    /// `TEXTBEFORE` and `TEXTAFTER`.
+    fn beside(
+        &mut self,
+        wb: &Workbook,
+        at: CellCoord,
+        args: &[Expr],
+        is_before: bool,
+    ) -> Attempt<CellValue> {
+        if args[..2].contains(&Expr::Missing) || args.get(5) == Some(&Expr::Missing) {
+            return self.not_described();
+        }
+        let text = self.letters(wb, at, &args[0])?;
+        let which = match args.get(2) {
+            None | Some(Expr::Missing) => 1.,
+            Some(which) => self.single_number(wb, at, which)?.trunc(),
+        };
+        let ignores_case = self.is_set(wb, at, args, 3)?;
+        let has_end = self.is_set(wb, at, args, 4)?;
+        let marks = self.marks(wb, at, args.get(1), ignores_case)?;
+        if text.is_empty() {
+            return self.not_described();
+        }
+        if which == 0. || which > units(&text) {
+            return Err(CellError::Value);
+        }
+        let from_end = which < 0.;
+        if which.abs() > text.len() as f64 || (from_end && has_end) {
+            return self.not_described();
+        }
+        if marks.iter().any(Vec::is_empty) {
+            // Nothing is found at once, at the start or at the end.
+            if marks.len() > 1 || which.abs() != 1. || has_end {
+                return self.not_described();
+            }
+            let is_all = is_before == from_end;
+            return Ok(text_of(if is_all { &text[..] } else { &[] }));
+        }
+        let mut places = self.split_places(&text, &marks, ignores_case)?;
+        if has_end {
+            if places.last().is_some_and(|place| place.1 == text.len()) {
+                return self.not_described();
+            }
+            places.push((text.len(), text.len()));
+        }
+        let which = which as i64;
+        let index = if from_end {
+            places.len() as i64 + which
+        } else {
+            which - 1
+        };
+        let found = usize::try_from(index).ok().and_then(|i| places.get(i));
+        match (found, args.get(5)) {
+            (Some(&(from, _)), _) if is_before => Ok(text_of(&text[..from])),
+            (Some(&(_, to)), _) => Ok(text_of(&text[to..])),
+            (None, Some(other)) => {
+                let other = self.value(wb, at, other)?;
+                self.unsupported |= unknown(&other);
+                Ok(other)
+            }
+            (None, None) => Err(CellError::Na),
+        }
+    }
+
+    pub(super) fn text_split(
+        &mut self,
+        wb: &Workbook,
+        at: CellCoord,
+        args: &[Expr],
+    ) -> Attempt<Grid> {
+        if !(2..=6).contains(&args.len()) || args[0] == Expr::Missing {
+            return self.not_described();
+        }
+        let text = self.only_value(wb, at, &args[0])?.to_plain_string();
+        let text: Vec<char> = text.chars().collect();
+        let skips_empty = match args.get(3) {
+            None | Some(Expr::Missing) => false,
+            Some(arg) => coerce_bool(&self.only_value(wb, at, arg)?)?,
+        };
+        let ignores_case = self.is_set(wb, at, args, 4)?;
+        let filler = match args.get(5) {
+            None | Some(Expr::Missing) => CellValue::Error(CellError::Na),
+            Some(arg) => {
+                let grid = self.grid(wb, at, arg);
+                if !grid.is_one() || unknown(&grid.first()) || grid.first().is_empty() {
+                    return self.not_described();
+                }
+                grid.first()
+            }
+        };
+        let across = self.marks(wb, at, args.get(1), ignores_case)?;
+        let down = self.marks(wb, at, args.get(2), ignores_case)?;
+        let all: Vec<Vec<char>> = across.iter().chain(&down).cloned().collect();
+        let is_odd = |mark: &Vec<char>| mark.is_empty() || across.contains(mark);
+        if text.is_empty()
+            || all.is_empty()
+            || across.iter().any(Vec::is_empty)
+            || down.iter().any(is_odd)
+        {
+            return self.not_described();
+        }
+        // Whether any of them overlap.
+        self.split_places(&text, &all, ignores_case)?;
+        let mut split = |text: &[char], marks: &[Vec<char>]| -> Attempt<Vec<Vec<char>>> {
+            let mut from = 0;
+            let mut pieces = Vec::new();
+            for (at, to) in self.split_places(text, marks, ignores_case)? {
+                pieces.push(text[from..at].to_vec());
+                from = to;
+            }
+            pieces.push(text[from..].to_vec());
+            pieces.retain(|piece| !skips_empty || !piece.is_empty());
+            Ok(pieces)
+        };
+        let mut rows = Vec::new();
+        for row in split(&text, &down)? {
+            rows.push(split(&row, &across)?);
+        }
+        if rows.is_empty() || rows.iter().any(Vec::is_empty) {
+            // A row in which there is nothing but what is left out.
+            return self.not_described();
+        }
+        let cols = rows.iter().map(Vec::len).max().unwrap_or(1);
+        if rows.len().saturating_mul(cols) > self.limits.max_range_elements {
+            return Err(self.hit_limit());
+        }
+        let mut cells = Vec::with_capacity(rows.len() * cols);
+        for row in &rows {
+            cells.extend(row.iter().map(|piece| text_of(piece)));
+            cells.extend(std::iter::repeat_n(filler.clone(), cols - row.len()));
+        }
+        Ok(Grid::new(rows.len(), cols, cells))
+    }
+
+    /// `REGEXEXTRACT` with a third argument that is no 0: all matches below each other, or
+    /// the group of the first one.
+    pub(super) fn extracted(
+        &mut self,
+        wb: &Workbook,
+        at: CellCoord,
+        args: &[Expr],
+        mode: f64,
+    ) -> Attempt<Grid> {
+        let text = self.only_value(wb, at, &args[0])?;
+        let pattern = self.only_value(wb, at, &args[1])?;
+        let [text, pattern] = [text, pattern].map(|value| Expr::Text(value.to_plain_string()));
+        let (text, pattern) = self.pattern_of(wb, at, &text, &pattern, args.get(3))?;
+        let found = if mode == 1. {
+            pattern.find_all(&text)
+        } else if mode == 2. {
+            // Whether several groups are below or beside each other is not described.
+            pattern.only_group(&text)
+        } else {
+            return self.not_described();
+        };
+        match found {
+            Some(found) if found.is_empty() => Err(CellError::Na),
+            Some(found) => {
+                let cells: Vec<CellValue> = found.into_iter().map(bounded_text).collect();
+                Ok(Grid::new(cells.len(), 1, cells))
+            }
+            None => self.not_described(),
+        }
+    }
+
+    /// A text and the pattern to look for in it.
+    fn pattern_of(
+        &mut self,
+        wb: &Workbook,
+        at: CellCoord,
+        text: &Expr,
+        pattern: &Expr,
+        ignores_case: Option<&Expr>,
+    ) -> Attempt<(String, Arc<Pattern>)> {
+        let text = self.text_arg(wb, at, text)?;
+        let pattern = self.text_arg(wb, at, pattern)?;
+        let ignores_case: Vec<Expr> = ignores_case.into_iter().cloned().collect();
+        let ignores_case = self.is_set(wb, at, &ignores_case, 0)?;
+        let (found, is_new) = self.patterns.get(pattern, ignores_case);
+        let reading = if is_new { 200_000 } else { 0 };
+        let work = reading + 16 * text.len() as u64;
+        if let Some(error) = self.charge_work(work) {
+            return Err(error);
+        }
+        match found.filter(|pattern| pattern.is_for(&text)) {
+            Some(pattern) => Ok((text, pattern)),
+            None => self.not_described(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn functions_are_in_order() {
+        assert!(FUNCTIONS.is_sorted());
+    }
+
+    #[test]
+    fn numbers_with_commas_are_read_only_in_groups_of_three() {
+        assert_eq!(with_thousands("-1,234,567.5"), Some(-1_234_567.5));
+        for text in [
+            "1,2",
+            "1,2345",
+            "1234,567",
+            ",123",
+            "12",
+            "--1,234",
+            "1,234.5,6",
+        ] {
+            assert_eq!(with_thousands(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn signs_of_a_search_stand_for_letters() {
+        for (wanted, text, found) in [
+            ("b?d", "abcd", Some(1)),
+            ("a*d", "xabcd", Some(1)),
+            ("*c", "abc", Some(0)),
+            ("~?", "ab?", Some(2)),
+            ("a*a", "ab", None),
+            ("", "", Some(0)),
+        ] {
+            let text: Vec<char> = text.chars().collect();
+            let parts = parts_of(wanted).unwrap();
+            assert_eq!(place(&text, &parts, 0, &mut 0), found, "{wanted}");
+        }
+        assert_eq!(parts_of("a~b"), None);
+    }
+}

@@ -18,6 +18,7 @@ logging = ["dep:tracing-appender", "dep:tracing-subscriber"]
 [dependencies]
 icu_collator = "2"
 icu_locale_core = "2"
+regex = "1.13"
 chrono.workspace = true
 chardetng.workspace = true
 encoding_rs.workspace = true
