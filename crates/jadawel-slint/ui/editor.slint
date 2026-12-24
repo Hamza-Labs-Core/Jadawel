@@ -1580,11 +1580,13 @@ export component JadawelEditor inherits Window {
                 property <length> room: root.frame-truncated ? 0px : self.height;
                 visible: root.warning != ""; clip: true; background: Tokens.base;
                 Rectangle { width: 100%; height: 100%; background: Tokens.warn-bg; }
-                Rectangle { width: 100%; height: 1px; background: Tokens.border-stage; }
+                Rectangle { y: 0px; width: 100%; height: 1px; background: Tokens.border-stage; }
                 StateIcon { x: root.ui-rtl ? parent.width - 28px : 12px; y: 10px; state: StateKind.warning; text: root.warning; }
                 warning-text := Text {
                     x: root.ui-rtl ? warning-bar.end + 8px : 36px; width: max(1px, parent.width - 44px - warning-bar.end); height: 100%;
-                    text: root.warning; wrap: word-wrap; font-size: 12px; color: Tokens.warn-ink; accessible-role: none;
+                    text: root.warning; wrap: word-wrap; font-size: 12px; accessible-role: none;
+                    // On this light background the usual color has a contrast of only 4.3.
+                    color: Tokens.dark ? Tokens.warn-ink : Tokens.warn-ink.darker(10%);
                     vertical-alignment: center; horizontal-alignment: root.ui-rtl ? right : left;
                 }
                 if root.message != "": IconButton { icon: AppIcons.close; x: root.ui-rtl ? 4px : parent.width - 32px; y: 4px;

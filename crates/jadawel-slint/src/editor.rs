@@ -680,6 +680,16 @@ const FORMULAS_AS_RESULTS: (&str, &str) = (
     "حلّت النتائج محل بعض الصيغ، لأنها لا تعمل في مكانها الجديد.",
 );
 
+/// When a rule of conditional formatting could not go along with the cells.
+const RULES_LEFT: (&str, &str) = (
+    "Some conditional formatting rules could not be copied.",
+    "تعذّر نسخ بعض قواعد التنسيق الشرطي.",
+);
+const RULES_KEPT: (&str, &str) = (
+    "The cells kept the conditional formatting that they had, because it could not be changed here.",
+    "بقي للخلايا تنسيقها الشرطي السابق، لأنه تعذّر تغييره هنا.",
+);
+
 fn editor_error(err: &JadawelError, arabic: bool) -> String {
     use JadawelError::*;
     if let SecurityLimit(reason) = err {
@@ -816,7 +826,7 @@ fn editor_error(err: &JadawelError, arabic: bool) -> String {
                 "لا يمكن وضع صيغة الصفيف هذه داخل جدول."
             }
             STALE_COPY_MESSAGE => {
-                "تغيّرت الورقة بعد نسخ هذه الخلايا، فلم تعد صيغها صالحة. انسخها من جديد، أو الصق قيمها فقط."
+                "تغيّرت الورقة بعد نسخ هذه الخلايا، فلم تعد صيغها أو قواعد تنسيقها صالحة. انسخها من جديد، أو الصق قيمها فقط."
             }
             UNREADABLE_COPY_MESSAGE => {
                 "تعذّرت قراءة الخلايا المنسوخة. انسخ عددًا أقل من الخلايا في كل مرة."
@@ -918,7 +928,7 @@ fn open_beside(w: &Window, path: &Path) -> bool {
 }
 
 /// A copied formula would refer to other cells than it did when it was copied.
-const STALE_COPY_MESSAGE: &str = "The sheet changed after these cells were copied, so their formulas no longer fit. Copy them again, or paste only their values.";
+const STALE_COPY_MESSAGE: &str = "The sheet changed after these cells were copied, so their formulas or formatting rules no longer fit. Copy them again, or paste only their values.";
 const UNREADABLE_COPY_MESSAGE: &str =
     "The copied cells could not be read. Copy fewer cells at a time.";
 
@@ -1547,9 +1557,16 @@ impl Editor {
                     FillDirection::Right
                 };
                 let report = self.session.fill_range(sheet, r, c, r2, c2, direction)?;
-                if report.formulas_as_values > 0 {
-                    let (en, ar) = FORMULAS_AS_RESULTS;
-                    self.notice = Some(if w.get_ui_rtl() { ar } else { en }.into());
+                let notices = [
+                    (report.formulas_as_values > 0).then_some(FORMULAS_AS_RESULTS),
+                    (report.rules_left > 0).then_some(RULES_LEFT),
+                    report.rules_kept.then_some(RULES_KEPT),
+                ];
+                let notices = notices.into_iter().flatten();
+                let notices = notices.map(|(en, ar)| if w.get_ui_rtl() { ar } else { en });
+                let notices: Vec<&str> = notices.collect();
+                if !notices.is_empty() {
+                    self.notice = Some(notices.join(" "));
                 }
             }
             InsertRow => {
@@ -2076,6 +2093,14 @@ impl Editor {
                         "نُسخ جزء فقط من صيغة صفيف، فلُصقت نتائجه بدل الصيغة.",
                     ));
                 }
+                if report.rules_left > 0 {
+                    let (en, ar) = RULES_LEFT;
+                    notices.push(say(en, ar));
+                }
+                if report.rules_kept {
+                    let (en, ar) = RULES_KEPT;
+                    notices.push(say(en, ar));
+                }
                 if unread {
                     notices.push(say(
                         "The full copy could not be read, so only what the cells show was pasted, without any formulas.",
@@ -2152,7 +2177,8 @@ impl Editor {
             if still_there {
                 let (cells, tables) = self.session.reference_state();
                 let clip = &copied.clip;
-                let stale = (cells != copied.references.0 && clip.has_formulas())
+                let has_formulas = clip.has_formulas() || clip.has_rule_formulas();
+                let stale = (cells != copied.references.0 && has_formulas)
                     || (tables != copied.references.1 && clip.has_table_references());
                 return Ok(ToPaste {
                     clip: clip.clone(),

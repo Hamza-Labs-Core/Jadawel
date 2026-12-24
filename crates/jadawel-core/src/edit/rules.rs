@@ -74,7 +74,7 @@ pub fn rule_areas_text(areas: &[MergedRange]) -> String {
 }
 
 /// The ranges in parts that have a first cell each, for which formulas can be written.
-fn parts(mut areas: Vec<MergedRange>, depends: bool) -> Vec<Vec<MergedRange>> {
+pub(super) fn parts(mut areas: Vec<MergedRange>, depends: bool) -> Vec<Vec<MergedRange>> {
     areas.sort_by_key(|area| (area.start_row, area.start_col));
     areas.dedup();
     if !depends || crate::keep::anchor(&areas).is_some() {
@@ -83,13 +83,13 @@ fn parts(mut areas: Vec<MergedRange>, depends: bool) -> Vec<Vec<MergedRange>> {
     areas.into_iter().map(|area| vec![area]).collect()
 }
 
-fn first_cell(areas: &[MergedRange]) -> (u32, u32) {
+pub(super) fn first_cell(areas: &[MergedRange]) -> (u32, u32) {
     let first = areas.first();
     first.map_or((0, 0), |area| (area.start_row, area.start_col))
 }
 
 /// The number of a format in the workbook, which gets it if it does not have it yet.
-fn format_id(wb: &mut Workbook, format: &DxfStyle) -> Result<Option<usize>> {
+pub(super) fn format_id(wb: &mut Workbook, format: &DxfStyle) -> Result<Option<usize>> {
     if format.is_empty() {
         return Ok(None);
     }
@@ -250,7 +250,7 @@ impl EditSession {
         self.ensure_editable()?;
         self.check_coords(sheet, 0, 0)?;
         let old = crate::keep::alone(&self.wb, sheet);
-        let new = crate::keep::clear_rules(&old, areas).map_err(|()| refuse(CLEAR_MESSAGE))?;
+        let new = crate::keep::clear_rules(&old, areas, &[]).map_err(|()| refuse(CLEAR_MESSAGE))?;
         if new == old {
             return Ok(false);
         }

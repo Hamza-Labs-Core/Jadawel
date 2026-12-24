@@ -6,7 +6,8 @@ use jadawel_core::model::{Color, HorizontalAlign};
 use jadawel_core::typing::Region;
 use jadawel_core::{write_xlsx, EditSession, StylePatch};
 use jadawel_slint::{
-    bind_editor, region::use_region, CellFormat, EditAction as A, JadawelEditor, RuleForm,
+    bind_editor_with_clipboard, region::use_region, CellFormat, EditAction as A, JadawelEditor,
+    MemoryClipboard, RuleForm,
 };
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model, SharedString};
@@ -174,7 +175,8 @@ fn sample(rtl: bool) -> EditSession {
 
 fn window(session: EditSession) -> JadawelEditor {
     let w = JadawelEditor::new().unwrap();
-    bind_editor(&w, session, None).unwrap();
+    let clipboard = std::sync::Arc::new(MemoryClipboard::new());
+    bind_editor_with_clipboard(&w, session, None, clipboard).unwrap();
     w.window().set_size(LogicalSize::new(1440., 900.));
     w.show().unwrap();
     w.set_ui_rtl(false);
@@ -340,6 +342,62 @@ fn a_rule_is_added_changed_moved_and_deleted_in_the_pane() {
     w.set_ui_rtl(true);
     assert!(!run(&w, "clear-sheet", 0, ""));
     assert_eq!(form.get_message(), "لا توجد هنا قواعد لمسحها.");
+}
+
+#[test]
+fn filled_cells_get_the_rules_too() {
+    let w = numbers();
+    w.invoke_open_rules();
+    assert!(run(&w, "new", 0, "") && run(&w, "field", 0, "3") && run(&w, "apply", 0, ""));
+    assert_eq!(listed(&w), [row("Greater than 3", "A1:A5")]);
+    w.invoke_focus_grid();
+    // From A1:A5 to A1:C5.
+    assert!(w.invoke_navigate(0, 2, true));
+    assert!(w.invoke_action(A::FillRight, 0));
+    assert_eq!(listed(&w), [row("Greater than 3", "A1:C5")]);
+    assert_eq!(w.get_message(), "");
+    assert!(w.invoke_action(A::Undo, 0));
+    assert_eq!(listed(&w), [row("Greater than 3", "A1:A5")]);
+}
+
+/// The formula would look at the cell above the one that it had.
+#[test]
+fn a_copied_rule_is_not_pasted_after_its_cells_have_moved() {
+    let w = numbers();
+    w.invoke_open_rules();
+    assert!(run(&w, "new", 0, "") && run(&w, "field", 0, "=$F$1") && run(&w, "apply", 0, ""));
+    assert_eq!(listed(&w), [row("Greater than =$F$1", "A1:A5")]);
+    w.invoke_focus_grid();
+    let go_to = |at: &str| {
+        w.invoke_navigate(-20, -20, false);
+        let cell = at.as_bytes();
+        let (row, col) = (i32::from(cell[1] - b'1'), i32::from(cell[0] - b'A'));
+        w.invoke_navigate(row, col, false);
+        assert_eq!(w.get_address(), at);
+    };
+    let copy = || {
+        let control: SharedString = Key::Control.into();
+        let text = control.clone();
+        w.window().dispatch_event(WindowEvent::KeyPressed { text });
+        press(&w, "c");
+        w.window()
+            .dispatch_event(WindowEvent::KeyReleased { text: control });
+    };
+    go_to("A3");
+    copy();
+    go_to("A1");
+    assert!(w.invoke_action(A::InsertRow, 0));
+    assert_eq!(listed(&w), [row("Greater than =$F$2", "A2:A6")]);
+    go_to("D5");
+    assert!(!w.invoke_action(A::Paste, 0));
+    assert!(w.get_message().contains("formatting rules no longer fit"));
+    assert_eq!(listed(&w), [row("Greater than =$F$2", "A2:A6")]);
+    // Copied again, it has the right cell.
+    go_to("A3");
+    copy();
+    go_to("D5");
+    assert!(w.invoke_action(A::Paste, 0));
+    assert_eq!(listed(&w), [row("Greater than =$F$2", "A2:A6, D5")]);
 }
 
 #[test]
@@ -661,5 +719,10 @@ fn pictures_of_rules() {
             save(&format!("rules-{what}"));
             assert!(run(&w, "cancel", 0, ""));
         }
+        // Three more rows get the rules of the last one.
+        w.invoke_focus_grid();
+        assert!(w.invoke_navigate(8, -3, false) && w.invoke_navigate(3, 6, true));
+        assert!(w.invoke_action(A::FillDown, 0));
+        save("rules-filled");
     }
 }

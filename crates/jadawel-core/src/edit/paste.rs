@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+use super::copy_rules::Landing;
 use super::*;
 use crate::clipboard::{
     shown_value, Clip, ClipCell, ClipContent, ClipFormula, Lost, StyleIndex, DAYS_1904, NO_DAY,
@@ -48,6 +49,10 @@ pub struct PasteReport {
     pub formulas_as_values: usize,
     /// Cells of an array formula that was not copied whole, pasted as their results.
     pub arrays_as_values: usize,
+    /// Formatting rules that could not go along.
+    pub rules_left: usize,
+    /// The cells keep the formatting rules they had, because these could not be changed.
+    pub rules_kept: bool,
 }
 
 /// The format of a pasted cell, before it has a number in this workbook.
@@ -325,6 +330,29 @@ impl EditSession {
             ));
         }
 
+        // One cell on a merged one is all of it.
+        let whole = self.wb.sheets[sheet_idx]
+            .merged_cells
+            .iter()
+            .find(|m| on_merge && m.contains(target.start_row, target.start_col));
+        let landing = match whole {
+            Some(m) => Landing {
+                rows: (0..).zip(m.start_row..=m.end_row).collect(),
+                cols: (0..).zip(m.start_col..=m.end_col).collect(),
+                height: 1,
+                width: 1,
+            },
+            None => Landing {
+                rows: (0..).zip(rows.iter().copied()).collect(),
+                cols: (0..).zip(cols.clone()).collect(),
+                height: clip.rows,
+                width: clip.cols,
+            },
+        };
+        let rules = clip.rules.as_ref().filter(|_| formatted);
+        let rules = rules.map(|rules| self.plan_rules(sheet_idx, rules, &landing));
+        let rules_left = rules.as_ref().map_or(0, |rules| rules.left);
+        let rules_kept = rules.as_ref().is_some_and(|rules| rules.kept);
         let projection = ArrayBudgetProjection::FillRange {
             sheet: sheet_idx,
             r_lo: target.start_row,
@@ -373,6 +401,9 @@ impl EditSession {
                 formatted && target.contains(row, col)
             });
             recompute_sheet_extents(&mut wb.sheets[sheet_idx]);
+            if let Some(rules) = rules {
+                rules.put(wb, sheet_idx);
+            }
         })?;
         self.refit_rows(sheet_idx, target.start_row..=target.end_row);
         let last_row = (rows.len() as u32 - 1) / clip.rows * clip.rows + filled_rows - 1;
@@ -385,6 +416,8 @@ impl EditSession {
             },
             formulas_as_values: as_values,
             arrays_as_values,
+            rules_left,
+            rules_kept,
         })
     }
 
