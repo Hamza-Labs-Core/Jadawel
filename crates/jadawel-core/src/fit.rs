@@ -2,7 +2,7 @@
 //! Numbers in a cell that is too narrow for them. A part of a number looks like another
 //! number, so it is never drawn: the number is rounded, or `####` takes its place.
 use crate::decimal::{Decimal, Rounding};
-use crate::numfmt::{exponential, format_general_number, plain};
+use crate::numfmt::{exponential, plain};
 use crate::text::{TextMeasurer, TextStyleSpec};
 
 /// How much smaller a number may be drawn. Another font than the one of the file is often
@@ -79,14 +79,16 @@ impl Room<'_> {
             .max(0.0)
     }
 
-    /// What this cell shows of `value`, which is `text` in its number format.
-    pub(crate) fn show(&self, value: f64, text: &str) -> Shown {
+    /// What this cell shows of `value`, which is `text` in its number format. Only a number
+    /// without a format of its own (`is_general`) is rounded. The text does not tell: with
+    /// the format `0`, many look the same.
+    pub(crate) fn show(&self, value: f64, text: &str, is_general: bool) -> Shown {
         let room = self.length();
         let width = self.measure(text);
         if width <= room {
             return Shown::Whole(1.0);
         }
-        let is_general = text == format_general_number(value);
+        let is_general = is_general && value.is_finite();
         if is_general {
             let mut fewer = fewer_decimals(value, text);
             if let Some(text) = fewer.find(|text| self.measure(text) <= room) {
@@ -129,6 +131,7 @@ fn fewer_decimals(value: f64, text: &str) -> impl Iterator<Item = String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::numfmt::format_general_number;
     use crate::text::MetricTextMeasurer;
 
     /// Every character is ten pixels wide.
@@ -166,7 +169,7 @@ mod tests {
     }
 
     fn general(value: f64, chars: f32) -> Shown {
-        room(chars, 0).show(value, &format_general_number(value))
+        room(chars, 0).show(value, &format_general_number(value), true)
     }
 
     fn rounded(text: &str) -> Shown {
@@ -205,30 +208,42 @@ mod tests {
     /// The number of decimals is a part of the format, so nothing is rounded.
     #[test]
     fn a_number_with_a_format_is_whole_or_not_there() {
-        let show = |chars| room(chars, 0).show(1234.5, "$1,234.50");
+        let show = |chars| room(chars, 0).show(1234.5, "$1,234.50", false);
         assert_eq!(show(9.0), Shown::Whole(1.0));
         assert_eq!(show(8.2), Shown::Whole(82.0 / 90.0));
         assert_eq!(show(8.0), cut(8));
         assert_eq!(show(0.0), cut(1));
-        assert_eq!(room(9.0, 0).show(46_387.0, "31/12/2026"), Shown::Whole(0.9));
-        assert_eq!(room(8.0, 0).show(46_387.0, "31/12/2026"), cut(8));
+        assert_eq!(
+            room(9.0, 0).show(46_387.0, "31/12/2026", false),
+            Shown::Whole(0.9)
+        );
+        assert_eq!(room(8.0, 0).show(46_387.0, "31/12/2026", false), cut(8));
+        // Also if the text looks like one without a format.
+        assert_eq!(room(8.0, 0).show(123_456_789.0, "123456789", false), cut(8));
+        assert_eq!(room(4.0, 0).show(12.34, "12.34", false), cut(4));
     }
 
     #[test]
     fn a_turned_number_uses_the_height() {
         for degrees in [90, -90] {
             let mut cell = room(2.0, degrees);
-            assert_eq!(cell.show(2026.0, "2026"), cut(1));
+            assert_eq!(cell.show(2026.0, "2026", false), cut(1));
             cell.height = 42.0;
-            assert_eq!(cell.show(2026.0, "2026"), Shown::Whole(1.0));
+            assert_eq!(cell.show(2026.0, "2026", false), Shown::Whole(1.0));
         }
         // At an angle, both sides count.
         let mut cell = room(10.0, 45);
         cell.height = 60.0;
-        assert_eq!(cell.show(2026.0, "2026"), Shown::Whole(1.0));
-        assert!(matches!(cell.show(46_387.0, "31/12/2026"), Shown::Cut(_)));
+        assert_eq!(cell.show(2026.0, "2026", false), Shown::Whole(1.0));
+        assert!(matches!(
+            cell.show(46_387.0, "31/12/2026", false),
+            Shown::Cut(_)
+        ));
         // This one is not turned.
-        assert_eq!(room(4.0, 255).show(2026.0, "2026"), Shown::Whole(1.0));
+        assert_eq!(
+            room(4.0, 255).show(2026.0, "2026", false),
+            Shown::Whole(1.0)
+        );
     }
 
     #[test]
@@ -239,7 +254,11 @@ mod tests {
             cell.width = width as f32;
             for text in ["7", "2026", "1,234.50", "31/12/2026"] {
                 if cell.is_ample(text, 10.0) {
-                    assert_eq!(cell.show(1.0, text), Shown::Whole(1.0), "{width} {text}");
+                    assert_eq!(
+                        cell.show(1.0, text, false),
+                        Shown::Whole(1.0),
+                        "{width} {text}"
+                    );
                 }
             }
             assert!(!cell.is_ample("WWWW", 10.0) && !cell.is_ample("5%", 10.0));
